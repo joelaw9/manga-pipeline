@@ -4,10 +4,11 @@ import io
 import os
 import time
 import zipfile
+from contextlib import closing
 
-from manga_pipeline import archive, config, retention
+from manga_pipeline import archive, config, db, retention
 
-from tests.builders import site_cfg
+from tests.builders import add_series, site_cfg
 from tests.timing import budget
 
 
@@ -130,3 +131,49 @@ def test_put_library_keeps_every_version_of_1_name_and_respects_zero_days(tmp_pa
         "Ch.1 (3).cbz": b"v3",
     }, "each replaced library version keeps its own collision-numbered link"
     assert retention.put_library(with_days(cfg, 0), lib_file) is None, "period 0 links nothing"
+
+
+@budget(load="fs")
+def test_purge_skips_protected_paths(tmp_path):
+    cfg = with_days(site_cfg(tmp_path), 7)
+    kept_download = a_download(cfg, title="Protected")
+    stale_download = a_download(cfg, title="Expired")
+    protected = retention.put(cfg, kept_download)
+    expired = retention.put(cfg, stale_download)
+    assert protected is not None
+    assert expired is not None
+    old = time.time() - 8 * 86400
+    os.utime(protected, (old, old))
+    os.utime(expired, (old, old))
+    assert retention.purge(cfg, protected={protected}) == 1
+    assert protected.exists(), "a protected retention file is never purged"
+    assert not expired.exists(), "an unprotected expired file is purged"
+
+
+@budget(load="db")
+def test_protected_paths_includes_pending_previous_and_purge_preserves_it(tmp_path):
+    cfg = with_days(site_cfg(tmp_path), 7)
+    lib_file = config.abs_path(cfg["paths"]["library"]) / "Alpha" / "Ch.1.cbz"
+    lib_file.parent.mkdir(parents=True, exist_ok=True)
+    lib_file.write_bytes(b"old-version")
+    kept = retention.put_library(cfg, lib_file)
+    assert kept is not None
+    old = time.time() - 30 * 86400
+    os.utime(kept, (old, old))
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO published_file (
+                    library_path, series_id, identity, state, origin,
+                    pending_path, pending_staged, pending_step, pending_previous
+                ) VALUES (
+                    'library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline',
+                    'library/Alpha/Ch.1.cbz', 'staging/s.cbz', 2, %s
+                )""",
+                (sid, config.to_stored(cfg, kept)),
+            )
+        protected = retention.protected_paths(cfg, conn)
+        assert kept in protected
+        assert retention.purge(cfg, protected=protected) == 0
+    assert kept.exists(), "pending_previous is preserved past retention_days until finish settles"

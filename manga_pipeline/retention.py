@@ -11,10 +11,11 @@ import glob
 import logging
 import os
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import NoReturn
 
-from manga_pipeline import archive, config, errors
+from manga_pipeline import archive, config, db, errors
 
 log = logging.getLogger(__name__)
 DAY = 86400
@@ -100,18 +101,37 @@ def put_library(cfg: config.Config, file: Path) -> Path | None:
     return target
 
 
-def purge(cfg: config.Config, now: float | None = None) -> int:
+def protected_paths(cfg: config.Config, conn: db.Connection) -> set[Path]:
+    """Return retention paths still referenced by open rebuilds, queued restores, or pending rewrites."""
+    rows = conn.execute(
+        """SELECT f.original FROM chapter c JOIN published_file f ON f.id = c.published_file_id
+        WHERE c.status <> 'done' AND f.original IS NOT NULL
+            AND starts_with(coalesce(c.download_path, ''), %s) AND f.origin <> 'library'
+        UNION
+        SELECT previous FROM published_file
+        WHERE pending_path IS NOT NULL AND pending_copy->>'restore' = 'true' AND previous IS NOT NULL
+        UNION
+        SELECT pending_previous FROM published_file
+        WHERE pending_path IS NOT NULL AND pending_previous IS NOT NULL""",
+        (f"staging/{config.LINK_FOLDER}/",),
+    ).fetchall()
+    return {config.to_local(cfg, row[0]) for row in rows}
+
+
+def purge(cfg: config.Config, now: float | None = None, *, protected: Collection[Path] = ()) -> int:
     """Delete retained files older than export.retention_days by modification time, and the folders that leaves empty.
 
-    Returns how many files were deleted. A folder that cannot be read raises.
+    Paths in `protected` are skipped even when past retention_days. Returns how many files were deleted. A folder that
+    cannot be read raises.
     """
     root = config.abs_path(cfg["paths"]["retention"])
     cutoff = (time.time() if now is None else now) - cfg["export"]["retention_days"] * DAY
+    keep = set(protected)
     deleted = 0
     for folder, _, files in root.walk(top_down=False, on_error=_raise):
         for name in files:
             path = folder / name
-            if path.is_dir():  # a link to a folder: Path.walk lists it as a file; never purged, its folder kept
+            if path.is_dir() or path in keep:  # a link to a folder, or a file still referenced by open work
                 continue
             if path.stat().st_mtime < cutoff:
                 path.unlink()

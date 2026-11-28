@@ -754,3 +754,28 @@ def test_state_reset_clears_naming_meta_and_recompares_all_series(world):
     assert world.rows("SELECT count(*) FROM series_naming") == [(0,)]
     world.run(export)
     assert world.rows("SELECT dirty FROM series_naming") == [(False,)], "next export compares all series cleanly"
+
+
+@budget(load="db", seconds=30)
+def test_metadata_rewrite_with_missing_staged_file_is_cleared_and_recompared(world, monkeypatch):
+    library(world)
+    world.rows(
+        """INSERT INTO naming_edit (series_id, season, side, number, title, edited_at)
+        SELECT id, NULL, false, '1', 'Renamed', '2026-01-01T00:00:00+00:00' FROM series WHERE origin = 'kavita'
+        RETURNING series_id"""
+    )
+    with monkeypatch.context() as m:
+        m.setattr(export.rewrite, "finish_all", lambda _ctx: set())
+        world.run(export)
+    ((file_id, staged),) = world.rows(
+        "SELECT id, pending_staged FROM published_file WHERE pending_path IS NOT NULL AND pending_copy IS NULL"
+    )
+    config.to_local(world.cfg, staged).unlink()
+    world.run(export)
+    assert world.rows("SELECT pending_path, pending_attempts FROM published_file WHERE id = %s", file_id) == [
+        (None, 0)
+    ], "a metadata rewrite with missing staged file is cleared cleanly"
+    world.run(export)
+    assert world.rows("SELECT comicinfo_title FROM published_file WHERE id = %s", file_id) == [("Renamed",)], (
+        "the next export re-compares and completes the metadata rewrite"
+    )

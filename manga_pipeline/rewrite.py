@@ -834,7 +834,8 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
     """Go on with a queued rewrite whose staged file is missing before its rename; return its step, None once dropped.
 
     Renamed in before a crash recorded it: STEP_RENAMED is recorded. A restore not renamed in makes its staged link
-    (again); any other rewrite not renamed in is given up.
+    (again); a better copy or conversion raises FileNotFoundError (recorded on the row without silently dropping its
+    handled record); a metadata or cover rewrite not renamed in is given up.
     """
     cfg, conn = ctx.cfg, ctx.conn
     staged = config.to_local(cfg, row["pending_staged"])
@@ -847,6 +848,9 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
         return step
     if _renamed(row, target, old):
         return record_step(conn, row["id"], STEP_RENAMED)
+    if row["pending_copy"] is not None:
+        msg = f"staged file {row['pending_staged']} is gone"
+        raise FileNotFoundError(msg)
     _clear(conn, row["id"])
     log.warning("%s: rewrite of %s dropped: its staged file is gone", ctx.part, row["library_path"])
     return None
@@ -1050,7 +1054,7 @@ def record_step(conn: db.Connection, file_id: int, step: int) -> int:
 
 
 def _give_up_copy(conn: db.Connection, row: db.Row) -> None:
-    """Give up a better copy's queued replacement (its staged file gone, or `rewrite drop`).
+    """Give up a better copy's queued replacement (`rewrite drop`).
 
     The copy's handled record says dropped, not published; its download stays in retention. Inside the caller's
     transaction. A restore made no handled record: nothing to give up.

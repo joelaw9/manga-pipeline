@@ -10,7 +10,7 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import comicinfo, config, db, export, intake, process, workflow
+from manga_pipeline import comicinfo, config, db, errors, export, intake, process, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.stages import comicinfo as comicinfo_stage
 
@@ -352,6 +352,10 @@ def test_a_failed_scan_request_is_logged_left_due_and_charges_nothing(world, sol
     world.run(export)
     assert world.rows("SELECT scan_due FROM series") == [(1,)], "the next run requests it"
     assert world.rows("SELECT value FROM meta WHERE key = %s", export.REQUESTED_AT) == [], "no request on record"
+    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: kavita",)]
+    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_success'") == [], (
+        "a failed scan request never advances export.last_success"
+    )
     assert world.rows("SELECT stage, status, attempts FROM chapter") == [("confirm", "waiting", 0)]
     monkeypatch.undo()
     world.run(export)
@@ -374,3 +378,68 @@ def test_a_failed_repeat_request_keeps_the_earlier_request_and_charges_nothing(w
     world.run(export)
     assert world.rows("SELECT value FROM meta WHERE key = %s", export.REQUESTED_AT) == [("2000-01-01T00:00:01+00:00",)]
     assert world.rows("SELECT status, attempts FROM chapter") == [("waiting", 0)], "a charge needs a request"
+
+
+@budget(load="db", seconds=3)
+def test_confirm_marks_chapter_needs_human_when_published_file_is_missing_from_disk(world, solo):
+    _, manga = solo
+    world.download(manga, "Chapter 2")
+    through(world)
+    assert world.rows("SELECT stage, status, waiting_on FROM chapter") == [("confirm", "waiting", "kavita_scan")]
+    published(world, "Ch.2.cbz").unlink()
+    world.run(export)
+    ((stage, status, error),) = world.rows("SELECT stage, status, last_error FROM chapter")
+    assert (stage, status) == ("confirm", "needs_human")
+    assert "missing from disk" in error
+
+
+@budget(load="db", seconds=3)
+def test_confirm_treats_missing_library_root_as_unreachable_share(world, solo, monkeypatch):
+    _, manga = solo
+    world.download(manga, "Chapter 2")
+    through(world)
+    published(world, "Ch.2.cbz").unlink()
+    real_exists = errors.exists
+    library_root = config.abs_path(world.cfg["paths"]["library"])
+
+    def unmounted(path):
+        if path == library_root:
+            return False
+        return real_exists(path)
+
+    monkeypatch.setattr(errors, "exists", unmounted)
+    world.run(export)
+    assert world.rows("SELECT stage, status FROM chapter") == [("confirm", "waiting")], (
+        "share unmount never marks needs_human"
+    )
+    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: share",)]
+
+
+@budget(load="db", seconds=3)
+def test_export_confirm_wait_propagates_kavita_http_error_without_charging_attempts(world, solo, monkeypatch):
+    _, manga = solo
+    world.download(manga, "Chapter 2")
+    through(world)
+    world.rows("DELETE FROM meta WHERE key = 'export.last_success' RETURNING key")
+
+    def boom(_series_id):
+        raise http.HttpError(500, "http://kavita/api/Series/volumes", b"")
+
+    monkeypatch.setattr(world.kavita, "series_files", boom)
+    with pytest.raises(http.HttpError):
+        world.run(export)
+    assert world.rows("SELECT stage, status, attempts FROM chapter") == [("confirm", "waiting", 0)]
+    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_success'") == []
+
+
+@budget(load="db", seconds=3)
+def test_export_frees_dead_claims_of_other_parts_at_start(world, solo):
+    _, manga = solo
+    world.download(manga, "Chapter 2")
+    world.run(intake)
+    ((cid,),) = world.rows("SELECT id FROM chapter")
+    world.rows(
+        "UPDATE chapter SET status = 'claimed', claimed_by = 'process@dead-host' WHERE id = %s RETURNING id", cid
+    )
+    world.run(export)
+    assert world.rows("SELECT status, claimed_by FROM chapter WHERE id = %s", cid) == [("ready", None)]

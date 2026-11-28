@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "config.yaml"
 EXAMPLE = ROOT / "config.yaml.example"
 ENV_PREFIX = "MANGA_PIPELINE"
+LINK_FOLDER = "adopted"  # under paths.staging: hard links for adopted conversions and rebuilds
 INT = re.compile(r"-?[0-9]+")
 DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 

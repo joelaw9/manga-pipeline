@@ -8,6 +8,7 @@ it in and `rewrite._settle_restore` writes the row. The command writes nothing o
 
 import json
 import logging
+import os
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
@@ -104,6 +105,12 @@ def _restore_one(ctx: workflow.Context, file_id: int, listings: Listings) -> str
                 file_id,
             ),
         )
+    previous_local = config.to_local(cfg, first["previous"])
+    try:
+        with workflow.share_errors():
+            os.utime(previous_local)
+    except OSError as e:
+        log.warning("restore: could not refresh retention mtime of %s: %s", previous_local, e)
     log.info("restore: %s queued as %s from %s", first["library_path"], _target(first), first["previous"])
     return None
 

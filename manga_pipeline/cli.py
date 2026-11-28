@@ -336,6 +336,7 @@ def series_rename(cfg: config.Config, args: argparse.Namespace, conn: db.Connect
         msg = "export.retention_days is 0: a rewritten file's original would not be kept"
         raise workflow.Refused(msg)
     ctx = workflow.context(cfg, conn, "export")
+    workflow.free_dead_claims(conn, cfg)
     planned = rename.check(ctx, rename.read_db(cfg, conn, None if args.all else args.series_ids))
     outcome = rename.Outcome()
     try:

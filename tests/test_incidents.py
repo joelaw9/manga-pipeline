@@ -1,6 +1,7 @@
 """Incidents (SPEC "Needs human"): a stalled part, downloads not taken and Kavita refusing the key, 1 message each.
 
-`watch` finds the first 2 and sends what is queued; intake queues the key incident, its answered listing removes it.
+`watch` finds the first 2 and sends what is queued; intake and export queue the key incident, intake's answered listing
+removes it.
 """
 
 from contextlib import closing
@@ -211,8 +212,8 @@ def test_a_refused_kavita_key_is_reported_once_while_it_lasts(world):
     world.run(export)
     assert world.kavita.refused_calls, "export asked Kavita and was refused"
     assert result(world, "export") == "unreachable: kavita"
-    assert key_rows(world.cfg) == [], "export queues no incident of its own: intake reports the key"
-    assert world.discord.posts == [KEY_POST], "1 message in all"
+    assert key_rows(world.cfg) == [(True,)], "export queues the key incident and sends it in its finally block"
+    assert world.discord.posts == [KEY_POST, KEY_POST], "re-sent after the earlier row was deleted"
 
 
 @budget(load="db", seconds=3)

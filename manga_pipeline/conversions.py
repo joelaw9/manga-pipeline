@@ -284,6 +284,11 @@ def _rebuild_one(
         )
         if workflow.add_chapter(conn, new) is None:
             return "queued"
+    try:
+        with workflow.share_errors():
+            os.utime(original)
+    except OSError as e:
+        log.warning("rebuild: could not refresh retention mtime of %s: %s", original, e)
     return None
 
 
