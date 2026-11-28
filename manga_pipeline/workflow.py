@@ -349,6 +349,14 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
             sql.SQL("""UPDATE chapter SET status = 'claimed', claimed_by = %(owner)s, claim_count = claim_count + 1,
                 updated_at = %(now)s
             WHERE id = (
+                WITH unscanned AS MATERIALIZED (
+                    SELECT u.series_id, bool_or(NOT {u_adopted}) AS plain
+                    FROM chapter u
+                    WHERE u.stage = 'junk' AND u.status = 'ready' AND u.id <> ALL(%(failed)s::bigint[])
+                        AND {u_not_paused}
+                        AND (%(series_id)s::bigint IS NULL OR u.series_id = %(series_id)s::bigint)
+                        AND NOT {u_scanned}
+                    GROUP BY u.series_id)
                 SELECT c.id FROM chapter c JOIN series s ON s.id = c.series_id
                 WHERE c.status = 'ready' AND c.stage = ANY(%(stages)s::text[])
                     AND s.status = 'ok' AND {scope} AND {admitted}
@@ -368,10 +376,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
                             AND j.id <> ALL(%(failed)s::bigint[]) AND {j_not_paused}
                             AND ({c_adopted} OR NOT {j_adopted})))
                     AND NOT (c.stage = 'junk' AND {c_scanned} AND EXISTS (
-                        SELECT 1 FROM chapter u
-                        WHERE u.series_id = c.series_id AND u.stage = 'junk' AND u.status = 'ready'
-                            AND u.id <> ALL(%(failed)s::bigint[]) AND {u_not_paused}
-                            AND NOT {u_scanned} AND ({c_adopted} OR NOT {u_adopted})))
+                        SELECT 1 FROM unscanned x WHERE x.series_id = c.series_id AND ({c_adopted} OR x.plain)))
                 AND NOT (c.stage = 'validate' AND s.origin = 'new' AND s.naming_basis IS NULL AND EXISTS (
                     SELECT 1 FROM chapter d WHERE d.series_id = c.series_id AND d.stage = 'discover'
                         AND d.status IN ('ready', 'claimed')))
