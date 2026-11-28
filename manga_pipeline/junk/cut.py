@@ -384,7 +384,7 @@ def _read(cbz: Path) -> list[tuple[str, bytes]] | None:
 
 def _extracted(ch: Scanned, cbz: Path, pages: Sequence[tuple[str, bytes]], work: Path) -> chapter_scan.Extracted:
     """Write a chapter's pages read from cbz under work (stages.junk.write_pages), measured with its page rows."""
-    measured = images.measure_pages(cbz, ch.pages)
+    measured = images.measure_pages(cbz, ch.pages, members=pages)
     paths, names, sizes, _ = junk_stage.write_pages(pages, measured, _pages_folder(work, ch.row["id"]))
     return chapter_scan.Extracted(paths, names, sizes)
 

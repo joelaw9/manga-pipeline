@@ -161,8 +161,9 @@ def extract(
 
     known: its page rows (page_store.load), so a page is measured only for what they lack.
     """
-    measured = images.measure_pages(cbz, known)
-    return write_pages(archive.pages(cbz), measured, work)
+    members = archive.pages(cbz)
+    measured = images.measure_pages(cbz, known, members=members)
+    return write_pages(members, measured, work)
 
 
 def write_pages(
