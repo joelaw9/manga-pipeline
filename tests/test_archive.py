@@ -7,6 +7,7 @@ with its member replace and test. Ported from the bulk converter's tests/test_fo
 
 import errno
 import hashlib
+import struct
 import zipfile
 
 import pytest
@@ -327,3 +328,121 @@ def test_verify_crcs_checks_matches_and_closes_handle_before_raising(tmp_path):
     archive.write(cbz2, MEMBERS)
     with pytest.raises(RuntimeError, match="missing member"):
         archive.verify_crcs(cbz2, [("999.jpg", 0)], "missing member")
+
+
+@budget(load="fs")
+def test_append_member_is_byte_identical_to_write_and_falls_back_when_present(tmp_path):
+    pages_only = [(n, d) for n, d in MEMBERS if n.lower() != archive.COMICINFO.lower()]
+    xml1 = b"<ComicInfo><Number>1</Number></ComicInfo>"
+    xml2 = b"<ComicInfo><Number>2</Number></ComicInfo>"
+    appended = tmp_path / "appended.cbz"
+    oracle = tmp_path / "oracle.cbz"
+    archive.write(appended, pages_only)
+    size = archive.append_member(appended, archive.COMICINFO, xml1)
+    archive.write(oracle, [*pages_only, (archive.COMICINFO, xml1)])
+    assert size == oracle.stat().st_size
+    assert appended.read_bytes() == oracle.read_bytes(), "append_member is byte-identical to archive.write"
+    assert not (tmp_path / "appended.cbz.cd.bak").exists()
+    assert not (tmp_path / "appended.cbz.cd.bak.part").exists()
+
+    oracle2 = tmp_path / "oracle2.cbz"
+    size2 = archive.append_member(appended, archive.COMICINFO, xml2)
+    archive.write(oracle2, [*pages_only, (archive.COMICINFO, xml2)])
+    assert size2 == oracle2.stat().st_size
+    assert appended.read_bytes() == oracle2.read_bytes(), "repeat append falls back to replace_member"
+
+
+@budget(load="fs")
+def test_append_member_recovers_from_mid_append_crash_and_ignores_partial_backup(tmp_path):
+    pages_only = [(n, d) for n, d in MEMBERS if n.lower() != archive.COMICINFO.lower()]
+    xml = b"<ComicInfo><Number>3</Number></ComicInfo>"
+    cbz = tmp_path / "crash.cbz"
+    oracle = tmp_path / "oracle.cbz"
+    archive.write(cbz, pages_only)
+    archive.write(oracle, [*pages_only, (archive.COMICINFO, xml)])
+
+    with zipfile.ZipFile(cbz, "r") as z:
+        old_cd = z.start_dir
+    raw = cbz.read_bytes()
+    bak = tmp_path / "crash.cbz.cd.bak"
+    bak.write_bytes(struct.pack("<Q", old_cd) + raw[old_cd:])
+    # Simulate a crash mid-append that overwrote the central directory with truncated garbage
+    cbz.write_bytes(raw[:old_cd] + b"PK\x03\x04truncated")
+
+    size = archive.append_member(cbz, archive.COMICINFO, xml)
+    assert size == oracle.stat().st_size
+    assert cbz.read_bytes() == oracle.read_bytes(), "recovers original CD tail and completes append byte-identically"
+    assert not bak.exists()
+
+    # Partial .cd.bak.part from a crash before replacing .cd.bak must be ignored without truncating cbz
+    cbz2 = tmp_path / "partial.cbz"
+    archive.write(cbz2, pages_only)
+    bak_part = tmp_path / "partial.cbz.cd.bak.part"
+    bak_part.write_bytes(b"partial garbage")
+    archive.append_member(cbz2, archive.COMICINFO, xml)
+    assert cbz2.read_bytes() == oracle.read_bytes()
+    assert not bak_part.exists()
+
+
+@budget(load="fs")
+def test_append_member_preserves_archive_with_comment(tmp_path):
+    pages_only = [(n, d) for n, d in MEMBERS if n.lower() != archive.COMICINFO.lower()]
+    cbz = tmp_path / "comment.cbz"
+    with zipfile.ZipFile(cbz, "w", zipfile.ZIP_STORED) as z:
+        for name, data in pages_only:
+            z.writestr(name, data)
+        z.comment = b"archive comment"
+    xml = b"<ComicInfo><Number>4</Number></ComicInfo>"
+    archive.append_member(cbz, archive.COMICINFO, xml)
+    with zipfile.ZipFile(cbz, "r") as z:
+        assert z.testzip() is None
+        assert z.read(archive.COMICINFO) == xml
+        assert [(n, z.read(n)) for n in archive.archive_pages(z.namelist())] == sorted(pages_only)
+
+
+@budget(load="fs")
+def test_stream_copy_copies_and_verifies_bytes(tmp_path, monkeypatch):
+    src = tmp_path / "src.cbz"
+    dest = tmp_path / "dest.cbz"
+    archive.write_local(src, MEMBERS)
+    size = archive.stream_copy(src, dest)
+    assert size == src.stat().st_size
+    assert dest.read_bytes() == src.read_bytes()
+    assert not (tmp_path / "dest.cbz.part").exists()
+
+    # Verification failure unlinks dest
+    dest2 = tmp_path / "bad.cbz"
+
+    def bad_verify(_dest, _size, _digest):
+        msg = "staged sha256 mismatch"
+        raise OSError(msg)
+
+    monkeypatch.setattr(archive, "_verify_copy", bad_verify)
+    with pytest.raises(OSError, match="staged sha256 mismatch"):
+        archive.stream_copy(src, dest2)
+    assert not dest2.exists(), "failed verification unlinks dest"
+    assert not (tmp_path / "bad.cbz.part").exists()
+
+
+@budget(load="fs")
+def test_append_member_handles_zip64_and_crash_after_complete_append(tmp_path, monkeypatch):
+    pages_only = [(n, d * 50) for n, d in MEMBERS if n.lower() != archive.COMICINFO.lower()]
+    xml = b"<ComicInfo><Number>5</Number></ComicInfo>"
+    monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 100)
+    cbz = tmp_path / "zip64.cbz"
+    oracle = tmp_path / "oracle64.cbz"
+    archive.write(cbz, pages_only)
+    archive.write(oracle, [*pages_only, (archive.COMICINFO, xml)])
+
+    with zipfile.ZipFile(cbz, "r") as z:
+        old_cd = z.start_dir
+    raw_before = cbz.read_bytes()
+    # Crash after ZipFile("a") already appended ComicInfo.xml, leaving .cd.bak behind
+    archive.append_member(cbz, archive.COMICINFO, xml)
+    bak = tmp_path / "zip64.cbz.cd.bak"
+    bak.write_bytes(struct.pack("<Q", old_cd) + raw_before[old_cd:])
+
+    size = archive.append_member(cbz, archive.COMICINFO, xml)
+    assert size == oracle.stat().st_size
+    assert cbz.read_bytes() == oracle.read_bytes(), "ZIP64 crash recovery after complete append stays byte-identical"
+    assert not bak.exists()

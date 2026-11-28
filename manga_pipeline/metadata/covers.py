@@ -48,34 +48,89 @@ class Cover:
 
 
 def pick(
-    ctx: workflow.Context, clients: sources.Sources, manga_rows: Sequence[Manga], records: Records
+    ctx: workflow.Context,
+    clients: sources.Sources,
+    manga_rows: Sequence[Manga],
+    records: Records,
+    *,
+    series_id: int | None = None,
 ) -> Cover | None:
     """Return the series' cover, written under paths.covers, or None when no source has one."""
+    stored = _stored_cover(ctx.conn, series_id)
     thumbnails: list[Candidate] = []
-    for manga in manga_rows:
-        found = _image(f"suwayomi:manga/{manga['id']}/thumbnail", ctx.suwayomi.thumbnail(manga["id"]))
+    for m in manga_rows:
+        found = _image(f"suwayomi:manga/{m['id']}/thumbnail", ctx.suwayomi.thumbnail(m["id"]))
         if found is not None:
             thumbnails.append(found)
             if found[2][0] >= WIDE_ENOUGH:
                 return _write(ctx.cfg, *found)
-    manga = records["mangadex"]
-    if manga is not None:
-        file_name = mangadex_choice(manga, records["mangadex_covers"] or [])
-        if file_name:
-            found = _image(
-                f"mangadex:{manga['id']}/{file_name}",
-                sources.gone(lambda: clients.mangadex.cover_image(manga["id"], file_name)),
-            )
-            if found is not None:
-                return _write(ctx.cfg, *found)
+    if (md_cover := _mangadex_cover(ctx, clients, stored, records)) is not None:
+        return md_cover
     choices = list(thumbnails)
-    media = records["anilist"]
-    url = ((media or {}).get("coverImage") or {}).get("extraLarge")
-    if url and (found := _image(url, sources.gone(lambda: clients.anilist.cover_image(url)))) is not None:
-        choices.append(found)
+    if (al_choice := _anilist_candidate(ctx, clients, stored, records)) is not None:
+        choices.append(al_choice)
     if not choices:
         return None
     return _write(ctx.cfg, *max(choices, key=lambda c: c[2][0]))
+
+
+def _mangadex_cover(
+    ctx: workflow.Context, clients: sources.Sources, stored: db.Row | None, records: Records
+) -> Cover | None:
+    manga = records["mangadex"]
+    if manga is None:
+        return None
+    md_file = mangadex_choice(manga, records["mangadex_covers"] or [])
+    if not md_file:
+        return None
+    md_url = f"mangadex:{manga['id']}/{md_file}"
+    if (cached := _cached_cover(ctx.cfg, stored, md_url)) is not None:
+        return cached
+    found = _image(md_url, sources.gone(lambda: clients.mangadex.cover_image(manga["id"], md_file)))
+    return None if found is None else _write(ctx.cfg, *found)
+
+
+def _anilist_candidate(
+    ctx: workflow.Context, clients: sources.Sources, stored: db.Row | None, records: Records
+) -> Candidate | None:
+    media = records["anilist"]
+    url = ((media or {}).get("coverImage") or {}).get("extraLarge")
+    if not url:
+        return None
+    cached = _cached_candidate(ctx.cfg, stored, url)
+    return cached if cached is not None else _image(url, sources.gone(lambda: clients.anilist.cover_image(url)))
+
+
+def _stored_cover(conn: db.Connection, series_id: int | None) -> db.Row | None:
+    if series_id is None:
+        return None
+    return conn.execute(
+        "SELECT source_url, path, sha256 FROM series_cover WHERE series_id = %s", (series_id,)
+    ).fetchone()
+
+
+def _cached_cover(cfg: config.Config, stored: db.Row | None, expected_url: str) -> Cover | None:
+    if stored is None or stored["source_url"] != expected_url:
+        return None
+    local = config.to_local(cfg, stored["path"])
+    if not _holds(local, stored["sha256"]):
+        return None
+    return Cover(stored["source_url"], stored["path"], stored["sha256"])
+
+
+def _cached_candidate(cfg: config.Config, stored: db.Row | None, expected_url: str) -> Candidate | None:
+    if stored is None or stored["source_url"] != expected_url:
+        return None
+    local = config.to_local(cfg, stored["path"])
+    try:
+        data = local.read_bytes()
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        return None
+    if hashlib.sha256(data).hexdigest() != stored["sha256"]:
+        return None
+    return _image(expected_url, data)
 
 
 def mangadex_choice(manga: MangaDexManga, covers: Sequence[MangaDexCover]) -> str | None:

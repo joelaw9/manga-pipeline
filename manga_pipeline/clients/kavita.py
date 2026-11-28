@@ -7,6 +7,7 @@ ported from. 1 object per run: it keeps the token, the library folders and wheth
 """
 
 import base64
+import copy
 import json as jsonlib
 import logging
 import urllib.parse
@@ -102,6 +103,10 @@ class Kavita:
         self._service = service or http.Service("kavita")
         self._token: str | None = None
         self._library_folders: set[str] | None = None
+        self._series_cache: dict[int, Series | None] = {}
+        self._metadata_cache: dict[int, SeriesMetadata] = {}
+        self._volumes_cache: dict[int, list[Volume]] = {}
+        self._library_series_cache: dict[int, list[Series]] = {}
         self.refused: str | None = None  # why Kavita refused the API key in this run (SPEC "Needs human")
 
     # --- reads
@@ -115,6 +120,9 @@ class Kavita:
 
         Filtered to the library and sorted by name (pages of an unsorted list can repeat or miss a series).
         """
+        lid = int(library_id)
+        if lid in self._library_series_cache:
+            return copy.deepcopy(self._library_series_cache[lid])
         body: dict[str, object] = {
             "statements": [{"comparison": 0, "field": LIBRARY_FILTER_FIELD, "value": str(library_id)}],
             "combination": 1,
@@ -129,6 +137,7 @@ class Kavita:
             )
             out += batch
             if len(batch) < PAGE_SIZE:
+                self._library_series_cache[lid] = copy.deepcopy(out)
                 return out
             page += 1
 
@@ -153,20 +162,36 @@ class Kavita:
 
         None for a 404, or an empty reply for a series deleted since it was listed.
         """
+        sid = int(series_id)
+        if sid in self._series_cache:
+            return copy.deepcopy(self._series_cache[sid])
         try:
-            reply = self._call("GET", f"/api/Series/{int(series_id)}")
+            reply = self._call("GET", f"/api/Series/{sid}")
         except http.HttpError as e:
             if e.status == HTTPStatus.NOT_FOUND:
+                self._series_cache[sid] = None
                 return None
             raise
-        return reply.parse(_series) if reply.body.strip() else None
+        result = reply.parse(_series) if reply.body.strip() else None
+        self._series_cache[sid] = copy.deepcopy(result)
+        return result
 
     def metadata(self, series_id: int) -> SeriesMetadata:
         """GET /api/Series/metadata: the series' metadata (web links, summary, genres, tags, people, locks)."""
-        return self._call("GET", f"/api/Series/metadata?seriesId={int(series_id)}").parse(_metadata)
+        sid = int(series_id)
+        if sid in self._metadata_cache:
+            return copy.deepcopy(self._metadata_cache[sid])
+        result = self._call("GET", f"/api/Series/metadata?seriesId={sid}").parse(_metadata)
+        self._metadata_cache[sid] = copy.deepcopy(result)
+        return result
 
     def update_metadata(self, metadata: SeriesMetadata) -> None:
         """POST /api/Series/metadata: Kavita applies the whole series metadata as sent (read it fresh first)."""
+        sid = metadata.get("seriesId")
+        if isinstance(sid, int):
+            self._metadata_cache.pop(sid, None)
+        else:
+            self._metadata_cache.clear()
         self._call("POST", "/api/Series/metadata", {"seriesMetadata": metadata})
 
     def rename_series(self, series_id: int, name: str, localized: str) -> Series | None:
@@ -202,6 +227,8 @@ class Kavita:
             raise ReplyError(msg)
         body: dict[str, object] = {name: series.get(name) for name in UPDATE_SERIES_FIELDS}
         body.update(changes, id=series["id"])
+        self._series_cache.pop(int(series["id"]), None)
+        self._library_series_cache.clear()
         self._call("POST", "/api/Series/update", body)
 
     def upload_cover(self, series_id: int, image: bytes) -> None:
@@ -209,6 +236,8 @@ class Kavita:
 
         Kavita has answered 200 while failing to write the file. CoverError when Kavita does not serve it.
         """
+        self._series_cache.pop(int(series_id), None)
+        self._library_series_cache.clear()
         self._call("POST", "/api/Upload/series", {"id": int(series_id), "url": base64.b64encode(image).decode()})
         if not self.has_uploaded_cover(series_id):
             msg = f"Kavita accepted the cover of series {series_id} but does not serve it"
@@ -229,9 +258,21 @@ class Kavita:
                 return False
             raise
 
+    def invalidate_volumes(self, series_id: int | None = None) -> None:
+        """Drop cached volume listings (1 series, or all when series_id is None) before polling after a scan."""
+        if series_id is None:
+            self._volumes_cache.clear()
+        else:
+            self._volumes_cache.pop(int(series_id), None)
+
     def volumes(self, series_id: int) -> list[Volume]:
         """GET /api/Series/volumes: the series' volumes, each with its chapters, each with its files (Kavita paths)."""
-        return self._call("GET", f"/api/Series/volumes?seriesId={int(series_id)}").parse(_volumes)
+        sid = int(series_id)
+        if sid in self._volumes_cache:
+            return copy.deepcopy(self._volumes_cache[sid])
+        result = self._call("GET", f"/api/Series/volumes?seriesId={sid}").parse(_volumes)
+        self._volumes_cache[sid] = copy.deepcopy(result)
+        return result
 
     def series_files(self, series_id: int) -> list[SeriesFile]:
         """Return every file Kavita holds for the series.
@@ -273,6 +314,7 @@ class Kavita:
             "libraryId": series["libraryId"],
             "bookScrollId": None,
         }
+        self._volumes_cache.pop(int(series_id), None)
         self._call("POST", "/api/reader/progress", json=body)
 
     def mark_read(self, series_id: int, chapter_ids: Iterable[int]) -> None:
@@ -283,6 +325,7 @@ class Kavita:
             "chapterIds": list(chapter_ids),
             "generateReadingSession": False,
         }
+        self._volumes_cache.pop(int(series_id), None)
         self._call("POST", "/api/reader/mark-multiple-read", json=body)
 
     def refresh_covers(self, library_id: int, series_id: int) -> None:
@@ -291,6 +334,7 @@ class Kavita:
         Forced: a library scan keeps a re-read chapter's old one. The series' locked cover stays.
         """
         body: dict[str, object] = {"libraryId": library_id, "seriesId": series_id, "forceUpdate": True}
+        self._series_cache.pop(int(series_id), None)
         self._call("POST", "/api/Series/refresh-metadata", json=body)
 
     def series_folder(self, series_id: int) -> Path:
@@ -340,6 +384,10 @@ class Kavita:
         requested while one runs does not work. (POST /api/Library/scan-folder is never used: it rewrites a series'
         folderPath to the top folder.)
         """
+        self._volumes_cache.clear()
+        self._series_cache.clear()
+        self._metadata_cache.clear()
+        self._library_series_cache.pop(int(library_id), None)
         self._call("POST", f"/api/Library/scan?libraryId={int(library_id)}&force=false")
 
     # --- transport

@@ -5,12 +5,12 @@ Reads the file; writes nothing.
 
 import statistics
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from manga_pipeline import archive, comicinfo, images, measures, names
+from manga_pipeline import archive, comicinfo, images, measures, names, volumes
 
 MISLABEL_HAMMING = 6  # pHash bits: the old integrity.flag_mislabelled threshold
 MISLABEL_SHARE = 0.90  # of a chapter's non-blank pages
@@ -44,37 +44,47 @@ class Verdict:
     reason: str = ""
     pages: list[images.MeasuredPage] = field(default_factory=list[images.MeasuredPage])
     notes: list[str] = field(default_factory=list[str])
+    comicinfo_fields: dict[str, str] = field(default_factory=dict[str, str])
+    comicinfo_problem: str | None = None
 
 
 def check[P: Published](
-    cbz: Path, key: ChapterKey, published: Sequence[P], same: Callable[[P], bool] = lambda _p: True
+    cbz: Path,
+    key: ChapterKey,
+    published: Sequence[P],
+    same: Callable[[P, Mapping[str, str]], bool] = lambda _p, _f: True,
 ) -> Verdict:
     """Return the verdict on a download.
 
     key: its (season, side label, number); published: the series' published files as [{key, page_phashes (list or
-    None), strip_length (int or None), ...}]; same(p): whether a published file of the download's key is the same
-    chapter (chapter_names.same_chapter), asked only once the pages have passed.
+    None), strip_length (int or None), ...}]; same(p, comicinfo_fields): whether a published file of the download's key
+    is the same chapter (chapter_names.same_chapter), asked only once the pages have passed.
     """
     try:
-        members = archive.pages(cbz)
+        members, ci_bytes, ci_error = archive.inspect(cbz)
     except archive.UNREADABLE as e:
         return Verdict("bad", f"the archive cannot be read: {type(e).__name__}: {e}")
+    ci_fields, comicinfo_problem = comicinfo.parse_download_xml(ci_bytes, ci_error)
     # In this order (SPEC "Validation"): each page's bytes and format, page by page; then every page decoded; then
     # every page's orientation. The first defect found decides.
     defect = _page_bytes(members)
     if defect:
+        if defect.kind == "human":
+            return Verdict("human", defect.reason, comicinfo_fields=ci_fields, comicinfo_problem=comicinfo_problem)
         return defect
     try:
-        pages = images.measure_pages(cbz)
+        pages = images.measure_pages(cbz, members=members)
     except ValueError as e:
         return Verdict("bad", str(e))
-    held = _rotated(members) or _mislabelled(pages, key, published, same)
+    try:
+        held = _rotated(members) or _mislabelled(pages, key, published, lambda p: same(p, ci_fields))
+    except volumes.VolumeError as e:
+        held = str(e)
     if held:
-        return Verdict("human", held)
-    _, comicinfo_problem = comicinfo.download_xml(cbz)
+        return Verdict("human", held, pages=pages, comicinfo_fields=ci_fields, comicinfo_problem=comicinfo_problem)
     ignored = [f"{comicinfo_problem}: its fields are ignored"] if comicinfo_problem else []
     notes = ignored + _duplicates(pages) + _blank(pages) + _widths(pages) + _short(pages, published)
-    return Verdict("ok", pages=pages, notes=notes)
+    return Verdict("ok", pages=pages, notes=notes, comicinfo_fields=ci_fields, comicinfo_problem=comicinfo_problem)
 
 
 def _page_bytes(members: list[tuple[str, bytes]]) -> Verdict | None:

@@ -29,11 +29,12 @@ log = logging.getLogger(__name__)
 SOURCE_FIX = "install the source; then series new {series_id}"  # a series with no source folder: the fix
 
 
-def run(ctx: workflow.Context, listing: Sequence[Series]) -> None:
+def run(ctx: workflow.Context, listing: Sequence[Series]) -> set[int]:
     """Admit every in-scope pending new series whose check completed and is not due again at once.
 
     `series new` makes it due at once: the check runs first. listing: the library's series (Kavita's
     `series_in_library`, unfiltered). Suwayomi's sources are listed once, only when a series is pending.
+    Returns the ids of the series admitted in this run.
     """
     conn, cfg = ctx.conn, ctx.cfg
     pending = conn.execute(
@@ -44,11 +45,10 @@ def run(ctx: workflow.Context, listing: Sequence[Series]) -> None:
         workflow.scope_params(cfg),
     ).fetchall()
     if not pending:
-        return
+        return set()
     library = _Library(listing, config.abs_path(cfg["paths"]["library"]))
     sources = ctx.suwayomi.sources()
-    for series in pending:
-        _admit(ctx, series, library, sources)
+    return {series["id"] for series in pending if _admit(ctx, series, library, sources)}
 
 
 def source_folder(
@@ -138,7 +138,7 @@ def name_for(conn: db.Connection, series: db.Row) -> series_name.Chosen:
     return series_name.Chosen(name, series_name.romaji_beside(name, chosen.romaji), "arrived")
 
 
-def _admit(ctx: workflow.Context, series: db.Row, library: _Library, sources: Sequence[Source]) -> None:
+def _admit(ctx: workflow.Context, series: db.Row, library: _Library, sources: Sequence[Source]) -> bool:
     conn = ctx.conn
     chosen = name_for(conn, series)
     name = chosen.name
@@ -154,7 +154,7 @@ def _admit(ctx: workflow.Context, series: db.Row, library: _Library, sources: Se
             (series["id"],),
         ).fetchone()
         if fresh is None:
-            return
+            return False
         if fresh["admit_name"] != series["admit_name"]:
             chosen = name_for(conn, fresh)
             name = chosen.name
@@ -198,8 +198,9 @@ def _admit(ctx: workflow.Context, series: db.Row, library: _Library, sources: Se
             )
     if clash:
         log.warning("series %s (%s): not admitted: %s", series["id"], series["name"], clash)
-    else:
-        log.info("series %s (%s): admitted as new series %r in %r", series["id"], series["name"], name, source)
+        return False
+    log.info("series %s (%s): admitted as new series %r in %r", series["id"], series["name"], name, source)
+    return True
 
 
 def _id_clash(conn: db.Connection, series: db.Row) -> str | None:

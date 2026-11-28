@@ -12,6 +12,7 @@ import logging
 import re
 import shutil
 import time
+from pathlib import Path
 
 from manga_pipeline import config, db, errors, rewrite_covers, workflow
 from manga_pipeline.stages import convert, junk
@@ -58,8 +59,17 @@ def clean_scratch(cfg: config.Config) -> None:
             shutil.rmtree(entry)
 
 
+def _keep_staging_entry(cfg: config.Config, entry: Path, named: set[str]) -> bool:
+    if config.to_stored(cfg, entry) in named:
+        return True
+    if entry.name.endswith(".cbz.cd.bak"):
+        cbz_entry = entry.with_name(entry.name.removesuffix(".cd.bak"))
+        return config.to_stored(cfg, cbz_entry) in named and errors.exists(cbz_entry)
+    return False
+
+
 def clean_staging(ctx: workflow.Context) -> None:
-    """Delete a staged .cbz no chapter names, or a .cbz.part (a killed archive write's), once it is a day old.
+    """Delete a staged .cbz no chapter names, or leftover .part/.cd.bak files, once a day old.
 
     A run whose claim was freed may have left one; the owner file and anything else in the staging folder are kept. A
     file another machine's process start deleted first is skipped.
@@ -71,8 +81,13 @@ def clean_staging(ctx: workflow.Context) -> None:
         row[0] for row in ctx.conn.execute("SELECT pending_staged FROM published_file WHERE pending_path IS NOT NULL")
     }
     cutoff = time.time() - STAGED_KEEP_S
-    for entry in [*root.glob("*.cbz"), *root.glob("*.cbz.part")]:
-        if config.to_stored(ctx.cfg, entry) in named:
+    for entry in [
+        *root.glob("*.cbz"),
+        *root.glob("*.cbz.part"),
+        *root.glob("*.cbz.cd.bak"),
+        *root.glob("*.cbz.cd.bak.part"),
+    ]:
+        if _keep_staging_entry(ctx.cfg, entry, named):
             continue
         try:
             if entry.stat().st_mtime >= cutoff:

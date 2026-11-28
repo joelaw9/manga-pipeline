@@ -9,6 +9,7 @@ never sees half a file.
 """
 
 import hashlib
+import os
 import re
 import struct
 import zipfile
@@ -142,6 +143,32 @@ def verify_crcs(cbz: Path, expected: Iterable[tuple[str, int]], message: str) ->
         verify_crcs_zip(z, expected, message)
 
 
+_COPY_CHUNK = 1024 * 1024  # 1 MiB sequential stream buffer for staging copy & verification
+_EOCD_MIN_SIZE = 22
+_EOCD_SIG = b"PK\x05\x06"
+_OFFSET_HDR = struct.Struct("<Q")
+
+
+def _zip_info(name: str) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(name, FIXED_TIME)
+    info.compress_type = zipfile.ZIP_STORED
+    info.create_system = 0
+    info.external_attr = 0
+    return info
+
+
+def _write_zip(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_STORED) as z:
+        for name, data in members:
+            z.writestr(_zip_info(name), data)
+    return dest.stat().st_size
+
+
+def write_local(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
+    """Write a store-mode CBZ in local scratch directly (caller runs post-check before streaming to staging)."""
+    return _write_zip(Path(dest), members)
+
+
 def write(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
     """Write a store-mode CBZ of members ([(name, bytes)], stored in that order) at dest; return dest's size.
 
@@ -151,14 +178,7 @@ def write(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
     dest = Path(dest)
     part = dest.with_name(dest.name + ".part")
     try:
-        with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED) as z:
-            for name, data in members:
-                info = zipfile.ZipInfo(name, FIXED_TIME)
-                info.compress_type = zipfile.ZIP_STORED
-                info.create_system = 0
-                info.external_attr = 0
-                z.writestr(info, data)
-        size = part.stat().st_size
+        size = _write_zip(part, members)
         part.replace(dest)
     except BaseException:
         part.unlink(missing_ok=True)
@@ -167,10 +187,93 @@ def write(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
     return size
 
 
+def _verify_copy(dest: Path, expected_size: int, expected_sha256: str) -> None:
+    actual_size = dest.stat().st_size
+    if actual_size != expected_size:
+        msg = f"{dest} is {actual_size} bytes, expected {expected_size}"
+        raise OSError(msg)
+    actual = hashlib.sha256()
+    with dest.open("rb") as f:
+        while chunk := f.read(_COPY_CHUNK):
+            actual.update(chunk)
+    if actual.hexdigest() != expected_sha256:
+        msg = f"{dest}: staged sha256 mismatch after copy"
+        raise OSError(msg)
+
+
+def stream_copy(src: Path, dest: Path) -> int:
+    """Stream src to dest via dest.part and verify dest by size and 1 sequential SHA-256 read; return dest's size."""
+    src, dest = Path(src), Path(dest)
+    part = dest.with_name(dest.name + ".part")
+    expected = hashlib.sha256()
+    size = 0
+    try:
+        with src.open("rb") as inp, part.open("wb") as out:
+            while chunk := inp.read(_COPY_CHUNK):
+                out.write(chunk)
+                expected.update(chunk)
+                size += len(chunk)
+        part.replace(dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    try:
+        _verify_copy(dest, size, expected.hexdigest())
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    return size
+
+
 def pages(cbz: Path) -> list[tuple[str, bytes]]:
     """[(name, bytes)] of an archive's pages in reading order (archive_pages), bytes untouched."""
     with zipfile.ZipFile(cbz) as z:
         return [(n, z.read(n)) for n in archive_pages(z.namelist())]
+
+
+def _unreadable_comicinfo(error: Exception) -> str:
+    return f"ComicInfo.xml cannot be read: {type(error).__name__}: {error}"
+
+
+def inspect(cbz: Path) -> tuple[list[tuple[str, bytes]], bytes | None, str | None]:
+    """Open cbz once and return (page members, ComicInfo.xml bytes or None, ComicInfo read error or None).
+
+    Raises UNREADABLE when the archive or any page member cannot be read; an unreadable ComicInfo.xml member is
+    returned as (None, error) so validation can still judge the pages.
+    """
+    with zipfile.ZipFile(cbz) as z:
+        members = [(n, z.read(n)) for n in archive_pages(z.namelist())]
+        try:
+            ci_bytes = read_comicinfo_zip(z)
+            ci_error = None
+        except UNREADABLE as e:
+            ci_bytes = None
+            ci_error = _unreadable_comicinfo(e)
+    return members, ci_bytes, ci_error
+
+
+def inspect_discover(cbz: Path) -> tuple[str | None, bytes | None, str | None]:
+    """Open cbz once for discover and return (content_digest or None, ComicInfo.xml bytes or None, read error or None).
+
+    An unreadable archive returns (None, None, read error); an archive whose ComicInfo.xml reads but whose page
+    members fail to read still returns its ComicInfo.xml bytes with digest=None so validate can judge it.
+    """
+    try:
+        z = zipfile.ZipFile(cbz)
+    except UNREADABLE as e:
+        return None, None, _unreadable_comicinfo(e)
+    with z:
+        try:
+            ci_bytes = read_comicinfo_zip(z)
+            ci_error = None
+        except UNREADABLE as e:
+            ci_bytes = None
+            ci_error = _unreadable_comicinfo(e)
+        try:
+            digest: str | None = sha1s_digest([sha1(z.read(n)) for n in archive_pages(z.namelist())])
+        except UNREADABLE:
+            digest = None
+    return digest, ci_bytes, ci_error
 
 
 def replace_member(cbz: Path, name: str, data: bytes) -> int:
@@ -182,6 +285,74 @@ def replace_member(cbz: Path, name: str, data: bytes) -> int:
     with zipfile.ZipFile(cbz) as z:
         members = [(n, z.read(n)) for n in z.namelist() if n.lower() != name.lower()]
     return write(cbz, [*members, (name, data)])
+
+
+def _recover_append(cbz: Path, bak: Path, bak_part: Path) -> None:
+    """Restore cbz's original Central Directory tail from a prior crashed append, and remove leftover backup files."""
+    bak_part.unlink(missing_ok=True)
+    if not errors.exists(bak):
+        return
+    raw = bak.read_bytes()
+    if len(raw) < _OFFSET_HDR.size + _EOCD_MIN_SIZE:
+        msg = f"{bak}: truncated central-directory backup ({len(raw)} bytes)"
+        raise OSError(msg)
+    (old_cd_offset,) = _OFFSET_HDR.unpack_from(raw)
+    tail = raw[_OFFSET_HDR.size :]
+    if _EOCD_SIG not in tail or old_cd_offset > cbz.stat().st_size:
+        msg = f"{bak}: invalid central-directory backup for {cbz}"
+        raise OSError(msg)
+    with cbz.open("r+b") as f:
+        f.seek(old_cd_offset)
+        f.truncate(old_cd_offset)
+        f.write(tail)
+        f.flush()
+        os.fsync(f.fileno())
+    bak.unlink(missing_ok=True)
+
+
+def append_member(cbz: Path, name: str, data: bytes) -> int:
+    """Append store-mode member `name` to cbz in place with crash-safe Central Directory backup; return new size.
+
+    Produces a byte-identical archive to write([*existing, (name, data)]). If `name` (case-insensitive) already exists,
+    falls back to replace_member. A crash mid-append leaves <cbz>.cd.bak so the next call restores the original tail
+    before appending again.
+    """
+    cbz = Path(cbz)
+    bak = cbz.with_name(cbz.name + ".cd.bak")
+    bak_part = cbz.with_name(cbz.name + ".cd.bak.part")
+    _recover_append(cbz, bak, bak_part)
+    tail = b""
+    with cbz.open("rb") as f:
+        with zipfile.ZipFile(f, "r") as z:
+            exists = any(n.lower() == name.lower() for n in z.namelist())
+            old_cd_offset = z.start_dir
+        if not exists:
+            f.seek(old_cd_offset)
+            tail = f.read()
+    if exists:
+        return replace_member(cbz, name, data)
+    try:
+        with bak_part.open("wb") as out:
+            out.write(_OFFSET_HDR.pack(old_cd_offset))
+            out.write(tail)
+            out.flush()
+            os.fsync(out.fileno())
+        bak_part.replace(bak)
+    except BaseException:
+        bak_part.unlink(missing_ok=True)
+        raise
+    with cbz.open("r+b") as f:
+        with zipfile.ZipFile(f, "a", zipfile.ZIP_STORED) as z:
+            z.writestr(_zip_info(name), data)
+        f.flush()
+        os.fsync(f.fileno())
+    size = cbz.stat().st_size
+    with zipfile.ZipFile(cbz, "r") as z:
+        if z.read(name) != data:
+            msg = f"{cbz}: appended member {name} failed verification"
+            raise zipfile.BadZipFile(msg)
+    bak.unlink(missing_ok=True)
+    return size
 
 
 def test(cbz: Path, size: int) -> None:

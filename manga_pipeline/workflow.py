@@ -28,6 +28,7 @@ from manga_pipeline.errors import Unreachable, is_share_error
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.replies import Json
 from manga_pipeline.replies import kavita as kavita_replies
+from manga_pipeline.replies import suwayomi as suwayomi_replies
 
 log = logging.getLogger(__name__)
 STAGES = ("discover", "validate", "junk", "convert", "comicinfo", "publish", "confirm")
@@ -118,6 +119,15 @@ class KavitaCache:
     attach: dict[int, int | None] = field(default_factory=dict)  # {series id: its Kavita id once searched for}
 
 
+@dataclass
+class SuwayomiCache:
+    """What a run learnt from Suwayomi once: library manga and re-download search/chapter hits."""
+
+    library: list[suwayomi_replies.Manga] | None = None
+    searches: dict[tuple[str, str], list[suwayomi_replies.Manga]] = field(default_factory=dict)
+    fetched_chapters: dict[int, list[suwayomi_replies.Chapter]] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class Context:
     """A run's state: context builds it from the config.
@@ -144,6 +154,15 @@ class Context:
     counts: Counter[str] = field(default_factory=Counter)
     # What the run learnt from Kavita once: the library listing, each new series' id search (SPEC "Publishing").
     kavita_cache: KavitaCache = field(default_factory=KavitaCache)
+    # What the run learnt from Suwayomi once: shared across discovery, metadata step, and re-downloads.
+    suwayomi_cache: SuwayomiCache = field(default_factory=SuwayomiCache)
+
+
+def suwayomi_library(ctx: Context) -> list[suwayomi_replies.Manga]:
+    """Return Suwayomi's library manga list, read once per run."""
+    if ctx.suwayomi_cache.library is None:
+        ctx.suwayomi_cache.library = list(ctx.suwayomi.library_manga())
+    return ctx.suwayomi_cache.library
 
 
 def context(cfg: config.Config, conn: db.Connection, part: str) -> Context:
@@ -773,10 +792,12 @@ def reset(conn: db.Connection) -> None:
     with db.transaction(conn):
         for table in db.WORKFLOW_TABLES:
             conn.execute(sql.SQL("DELETE FROM {}").format(sql.Identifier(table)))
+        conn.execute("DELETE FROM meta WHERE key IN ('naming_code', 'naming_overrides_stat')")
         conn.execute(
             """UPDATE series SET status = 'ok', status_reason = NULL
             WHERE folder IS NOT NULL AND (kavita_series_id IS NOT NULL OR admitted_at IS NOT NULL)"""
         )
+        conn.execute("DELETE FROM series_naming")
 
 
 def _ready_again(conn: db.Connection, where: sql.SQL, value: int) -> int:

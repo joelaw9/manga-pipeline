@@ -291,7 +291,7 @@ def _convert(
         return workflow.NeedsHuman(str(e))
     rec, cover, calibrated = _encode(ctx, chapter, chapter_plan, _volume_cover(ctx, chapter, chapter_plan), scratch)
     staged = config.abs_path(ctx.cfg["paths"]["staging"]) / staged_name(ctx.conn, chapter)
-    size = _write_staged(staged, rec, out_dir, chapter_plan)
+    size = _write_staged(staged, rec, out_dir, chapter_plan, scratch)
     result = _result(chapter_plan, rec, cover)
     chapter_notes = notes.notes(
         chapter_plan,
@@ -339,11 +339,11 @@ def _plan(
     drops every page) or plan.EditError.
     """
     cbz = config.to_local(ctx.cfg, chapter["download_path"])
-    files, problems = pages.extract(cbz, x_dir)
+    files, members, problems = pages.extract_members(cbz, x_dir)
     if problems:
         msg = "; ".join(problems)
         raise plan.NeedsHuman(msg)
-    measured = images.measure_pages(cbz, known=page_store.load(ctx.conn, chapter["id"]))
+    measured = images.measure_pages(cbz, known=page_store.load(ctx.conn, chapter["id"]), members=members)
     chapter_plan = plan.build(f"chapter {chapter['id']}", measured, files, edit, layout)
     if not chapter_plan.kept():
         msg = "the chapter edit drops every page"
@@ -465,18 +465,21 @@ def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool) -> _
     return _Pages(blanked, encoded, calibrate.units(chapter_plan, x_dir, rendered) if sampling else {})
 
 
-def _write_staged(staged: Path, rec: image.ChapterRecord, out_dir: Path, chapter_plan: plan.ChapterPlan) -> int:
-    """Write the output pages as the staged CBZ and post-check it; return its size.
+def _write_staged(
+    staged: Path, rec: image.ChapterRecord, out_dir: Path, chapter_plan: plan.ChapterPlan, scratch: Path
+) -> int:
+    """Build and post-check the CBZ in local scratch, then stream it to staged and verify; return its size.
 
     A staged file that fails is deleted: none is left behind without its chapter's record.
     """
+    local_cbz = scratch / "staged.cbz"
+    archive.write_local(local_cbz, ((p["name"], (out_dir / p["name"]).read_bytes()) for p in rec["output"]))
+    _post_check(local_cbz, rec, chapter_plan)
     try:
-        size = archive.write(staged, [(p["name"], (out_dir / p["name"]).read_bytes()) for p in rec["output"]])
-        _post_check(staged, rec, chapter_plan)
+        return archive.stream_copy(local_cbz, staged)
     except BaseException:
         staged.unlink(missing_ok=True)
         raise
-    return size
 
 
 def _result(chapter_plan: plan.ChapterPlan, rec: image.ChapterRecord, cover: _EncodedCover | None) -> ConvertResult:

@@ -524,3 +524,233 @@ def test_publish_path_clash_distinguishes_library_queued_and_own_file(tmp_path):
         assert publish.path_clash(conn, sid, "library/Alpha/Ch.3.cbz", f1) == "queued"
         assert publish.path_clash(conn, sid, "library/Alpha/Ch.3.cbz", f2) is None
         assert publish.path_clash(conn, sid, "library/Alpha/Ch.4.cbz", f1) is None
+
+
+@budget(load="db", seconds=30)
+def test_export_restore_all_skips_files_finished_in_the_same_run(world, monkeypatch):
+    library(world)
+    world.rows(
+        """INSERT INTO naming_edit (series_id, season, side, number, title, edited_at)
+        SELECT id, NULL, false, '1', 'Renamed', '2026-01-01T00:00:00+00:00' FROM series WHERE origin = 'kavita'
+        RETURNING series_id"""
+    )
+    orig_files = world.kavita.series_files
+    calls = 0
+
+    def spy_files(series_id):
+        nonlocal calls
+        calls += 1
+        return orig_files(series_id)
+
+    monkeypatch.setattr(world.kavita, "series_files", spy_files)
+    world.run(export)
+    # 1 call in publish_run (progress snapshot), 0 calls in restore_all for the file just finished in this run
+    assert calls == 1, "restore_all skips polling Kavita for files finished in the same export run"
+
+
+@budget(load="db", seconds=30)
+def test_unchanged_second_compare_makes_zero_hash_and_override_reads(world, monkeypatch):
+    library(world)
+    world.run(export)
+    override_reads = 0
+    inputs_calls = 0
+    real_override = rewrite.volumes.override_file
+    real_inputs = rewrite.chapter_names.inputs
+
+    def spy_override(folder, key):
+        nonlocal override_reads
+        override_reads += 1
+        return real_override(folder, key)
+
+    def spy_inputs(ctx, series, *args, **kwargs):
+        nonlocal inputs_calls
+        inputs_calls += 1
+        return real_inputs(ctx, series, *args, **kwargs)
+
+    monkeypatch.setattr(rewrite.volumes, "override_file", spy_override)
+    monkeypatch.setattr(rewrite.chapter_names, "inputs", spy_inputs)
+    world.run(export)
+    assert (override_reads, inputs_calls) == (0, 0), "2nd unchanged export skips _hash/_plan and override_file"
+
+    # Adding an override file flips dirty=true via _mark_global_dirty
+    override(world, {1: "1", 2: "2-"})
+    world.run(export)
+    assert override_reads >= 1, "new override file triggers re-compare"
+
+    # Deleting the override file also flips dirty=true
+    override_reads = 0
+    (config.abs_path(world.cfg["paths"]["naming_overrides"]) / f"{SERIES}.yaml").unlink()
+    world.run(export)
+    assert override_reads >= 1, "deleted override file triggers re-compare"
+
+
+@budget(load="db", seconds=30)
+def test_all_eight_naming_dirty_triggers_mark_series_dirty_and_increment_seq(world):
+    library(world)
+    world.run(export)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+
+    def assert_dirtied(action):
+        world.rows("UPDATE series_naming SET dirty = false WHERE series_id = %s RETURNING series_id", sid)
+        ((seq_before,),) = world.rows("SELECT dirty_seq FROM series_naming WHERE series_id = %s", sid)
+        action()
+        ((dirty, seq_after),) = world.rows("SELECT dirty, dirty_seq FROM series_naming WHERE series_id = %s", sid)
+        assert dirty is True
+        assert seq_after > seq_before
+
+    # 1. fetched
+    assert_dirtied(
+        lambda: world.rows(
+            "INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at) "
+            "VALUES (%s, 'mangadex', 'aggregate', '{}'::jsonb, 'h1', '2026-01-01') "
+            "ON CONFLICT (series_id, source, kind) DO UPDATE SET payload_hash = 'h2' RETURNING series_id",
+            sid,
+        )
+    )
+    # 2. published_file
+    assert_dirtied(
+        lambda: world.rows(
+            "UPDATE published_file SET comicinfo_title = 'Changed' WHERE series_id = %s RETURNING id", sid
+        )
+    )
+    # 3. chapter
+    assert_dirtied(
+        lambda: world.rows(
+            "INSERT INTO chapter "
+            "(series_id, kind, identity, number, download_path, stage, status, discovered_at, updated_at) "
+            "VALUES (%s, 'download', '[\"\",null,\"\",\"99\",\"\"]', 99.0, 'downloads/t.cbz', 'validate', "
+            "'ready', '2026-01-01', '2026-01-01') RETURNING id",
+            sid,
+        )
+    )
+    ((cid,),) = world.rows("SELECT id FROM chapter WHERE download_path = 'downloads/t.cbz'")
+    # 4. volume_cover (resolves series_id via chapter)
+    assert_dirtied(
+        lambda: world.rows(
+            "INSERT INTO volume_cover (chapter_id, path, sha256, volume) "
+            "VALUES (%s, 'c.jpg', 's', '1') RETURNING chapter_id",
+            cid,
+        )
+    )
+    # 5. series_volume_cover
+    assert_dirtied(
+        lambda: world.rows(
+            "INSERT INTO series_volume_cover (series_id, volume, source_url, path, sha256) "
+            "VALUES (%s, 1, 'https://example.invalid/v1.jpg', 'v1.jpg', 's') RETURNING series_id",
+            sid,
+        )
+    )
+    # 6. volume_cover_wanted
+    assert_dirtied(
+        lambda: world.rows(
+            "INSERT INTO volume_cover_wanted (series_id, volume) VALUES (%s, 2) RETURNING series_id", sid
+        )
+    )
+    # 7. naming_edit
+    assert_dirtied(
+        lambda: world.rows(
+            "INSERT INTO naming_edit (series_id, season, side, number, title, edited_at) "
+            "VALUES (%s, NULL, false, 1, 'Edited', '2026-01-01') RETURNING series_id",
+            sid,
+        )
+    )
+    # 8. series (tracked columns) + DELETE paths (volume_cover, naming_edit)
+    assert_dirtied(lambda: world.rows("UPDATE series SET naming_basis = 'override' WHERE id = %s RETURNING id", sid))
+    assert_dirtied(lambda: world.rows("UPDATE series SET baseline_at = '2026-01-02' WHERE id = %s RETURNING id", sid))
+    assert_dirtied(lambda: world.rows("DELETE FROM volume_cover WHERE chapter_id = %s RETURNING chapter_id", cid))
+    assert_dirtied(lambda: world.rows("DELETE FROM naming_edit WHERE series_id = %s RETURNING series_id", sid))
+
+
+@budget(load="db", seconds=30)
+def test_volume_error_leaves_series_dirty_for_next_export(world, monkeypatch):
+    library(world)
+    world.run(export)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    world.rows(
+        "UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1 WHERE series_id = %s RETURNING series_id", sid
+    )
+    fail_once = True
+    real_inputs = rewrite.chapter_names.inputs
+
+    def bad_vol(ctx, series, *args, **kwargs):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            msg = "fractional volume"
+            raise rewrite.volumes.VolumeError(msg)
+        return real_inputs(ctx, series, *args, **kwargs)
+
+    monkeypatch.setattr(rewrite.chapter_names, "inputs", bad_vol)
+    # Force hash mismatch so _plan -> chapter_names.inputs runs
+    world.rows("UPDATE series_naming SET naming_hash = 'stale' WHERE series_id = %s RETURNING series_id", sid)
+    world.run(export)
+    ((dirty,),) = world.rows("SELECT dirty FROM series_naming WHERE series_id = %s", sid)
+    assert dirty is True, "VolumeError leaves dirty=true so the next export retries"
+    world.run(export)
+    ((dirty2,),) = world.rows("SELECT dirty FROM series_naming WHERE series_id = %s", sid)
+    assert dirty2 is False, "retry clears dirty once VolumeError is gone"
+
+
+@budget(load="db", seconds=30)
+def test_compare_runs_plan_and_override_reads_without_holding_write_lock(world, monkeypatch):
+    library(world)
+    write_lock_free: list[bool] = []
+    real_inputs = rewrite.chapter_names.inputs
+
+    def spy_inputs(ctx, series, *args, **kwargs):
+        with closing(db.connect(world.cfg)) as other:
+            got = other.execute("SELECT pg_try_advisory_lock(%s)", (db.WRITE_LOCK,)).fetchone()
+            assert got is not None
+            if got[0]:
+                other.execute("SELECT pg_advisory_unlock(%s)", (db.WRITE_LOCK,))
+            write_lock_free.append(bool(got[0]))
+        return real_inputs(ctx, series, *args, **kwargs)
+
+    monkeypatch.setattr(rewrite.chapter_names, "inputs", spy_inputs)
+    world.run(export)
+    assert write_lock_free == [True], "_plan runs in a REPEATABLE READ snapshot without holding WRITE_LOCK"
+
+
+@budget(load="db", seconds=30)
+def test_concurrent_dirty_during_snapshot_aborts_commit_without_clearing_dirty(world, monkeypatch):
+    library(world)
+    world.run(export)
+    override(world, {1: "1", 2: "2-"})
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    real_inputs = rewrite.chapter_names.inputs
+    mutated = False
+
+    def race_during_plan(ctx, series, *args, **kwargs):
+        nonlocal mutated
+        result = real_inputs(ctx, series, *args, **kwargs)
+        if not mutated:
+            mutated = True
+            with closing(db.connect(world.cfg)) as other, db.transaction(other):
+                other.execute(
+                    "INSERT INTO volume_cover_wanted (series_id, volume) VALUES (%s, 99) ON CONFLICT DO NOTHING",
+                    (sid,),
+                )
+        return result
+
+    monkeypatch.setattr(rewrite.chapter_names, "inputs", race_during_plan)
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.compare(world.context(conn, "export"))
+    ((dirty,),) = world.rows("SELECT dirty FROM series_naming WHERE series_id = %s", sid)
+    assert dirty is True, "concurrent dirty aborts commit cleanly without clearing dirty=true"
+    assert world.rows("SELECT count(*) FROM chapter WHERE kind = 'rewrite'") == [(0,)], "no stale rewrites queued"
+
+
+@budget(load="db", seconds=30)
+def test_state_reset_clears_naming_meta_and_recompares_all_series(world):
+    library(world)
+    world.run(export)
+    assert world.rows("SELECT key FROM meta WHERE key IN ('naming_code', 'naming_overrides_stat') ORDER BY key") == [
+        ("naming_code",),
+        ("naming_overrides_stat",),
+    ]
+    with closing(db.connect(world.cfg)) as conn:
+        workflow.reset(conn)
+    assert world.rows("SELECT key FROM meta WHERE key IN ('naming_code', 'naming_overrides_stat')") == []
+    assert world.rows("SELECT count(*) FROM series_naming") == [(0,)]
+    world.run(export)
+    assert world.rows("SELECT dirty FROM series_naming") == [(False,)], "next export compares all series cleanly"

@@ -10,6 +10,9 @@ An adopted file's conversion (it names its published file: SPEC "State") first g
 file (conversions.link), and is never put aside as a handled chapter: its pages are already published.
 """
 
+import json
+from pathlib import Path
+
 from manga_pipeline import (
     archive,
     comicinfo,
@@ -41,35 +44,35 @@ def _settle(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     if not errors.exists(download):
         # Moved away after discovery listed it, or put aside by a run that crashed before its outcome.
         return workflow.Dropped("the download is gone")
-    number = comicinfo.download_number(download)
+    digest, ci_bytes, ci_error = archive.inspect_discover(download)
+    fields, problem = comicinfo.parse_download_xml(ci_bytes, ci_error)
+    number = fields.get("Number", "")
     title = notices.title(ctx.cfg, download, number)
     if title.kind == names.NON_CHAPTER and title.number is None:
-        return notices.drop(ctx, chapter, download)
-    digest = archive.digest_or_none(download)
+        return notices.drop(ctx, chapter, download, digest=digest)
     item = names.parse(download.stem, number)
     if item.number is None:
-        _, problem = comicinfo.download_xml(download)
         why = f"; {problem}" if problem else ""
         return workflow.NeedsHuman(f"{download.name}: no chapter number in its name or its ComicInfo Number{why}")
     chapter_number = float(item.number)
     why = digest and chapter["published_file_id"] is None and handled.put_aside(ctx, chapter, digest)
     if why:
         return workflow.Dropped(why)
-    stop = _stop(ctx, chapter, item, digest, download.name)
+    stop = _stop(ctx, chapter, item, digest, fields)
     if stop is not None:
         return stop
 
     def record(conn: db.Connection) -> None:
         conn.execute(
-            "UPDATE chapter SET identity = %s, number = %s, content_digest = %s WHERE id = %s",
-            (names.identity(item), chapter_number, digest, chapter["id"]),
+            "UPDATE chapter SET identity = %s, number = %s, content_digest = %s, download_comicinfo = %s WHERE id = %s",
+            (names.identity(item), chapter_number, digest, json.dumps(fields), chapter["id"]),
         )
 
     return workflow.Done(record)
 
 
 def _stop(
-    ctx: workflow.Context, chapter: db.Row, item: names.Item, digest: str | None, name: str
+    ctx: workflow.Context, chapter: db.Row, item: names.Item, digest: str | None, fields: dict[str, str]
 ) -> workflow.NeedsHuman | workflow.Dropped | None:
     """Return what holds or drops a numbered download before it is recorded, else None.
 
@@ -77,5 +80,5 @@ def _stop(
     """
     unclear = names.two_readings(item.number)
     if unclear:
-        return workflow.NeedsHuman(f"{name}: {unclear}")
-    return library_copy.held_part(ctx, chapter, names.identity(item), digest)
+        return workflow.NeedsHuman(f"{Path(chapter['download_path']).name}: {unclear}")
+    return library_copy.held_part(ctx, chapter, names.identity(item), digest, fields=fields)

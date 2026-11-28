@@ -633,6 +633,7 @@ def wait_for_kavita(
         ctx.kavita.scan_library(library_id)
         while waiting_ and time.monotonic() - start < minutes * 60:
             sleep(POLL_SECONDS)
+            ctx.kavita.invalidate_volumes()
             waiting_ = [one for one in waiting_ if not _followed(ctx, one)]
             if waiting_ and time.monotonic() - last_request >= RESCAN_MINUTES * 60:
                 ctx.kavita.scan_library(library_id)

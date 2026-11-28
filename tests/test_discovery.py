@@ -4,6 +4,7 @@ SPEC "Suwayomi", "Series identification", "Bad downloads".
 """
 
 import errno
+import zipfile
 from contextlib import closing
 
 import pytest
@@ -473,3 +474,24 @@ def test_an_unnumbered_name_with_a_comicinfo_that_does_not_parse_needs_a_human(w
     ((status, error),) = world.rows("SELECT status, last_error FROM chapter")
     assert status == "needs_human", "no number anywhere"
     assert "ComicInfo.xml does not parse" in error, "the reason names why the ComicInfo Number is missing"
+
+
+@budget(load="db")
+def test_discover_opens_download_cbz_once_and_persists_download_comicinfo(world, monkeypatch):
+    chapter_id, path = discovered(
+        world, "Chapter 7", data=cbz(comicinfo=comicinfo(Number="7", Title="Awaken", Volume="2"))
+    )
+    opens = 0
+    real_zip = zipfile.ZipFile
+
+    def spy_zip(file, *args, **kwargs):
+        nonlocal opens
+        if str(file) == str(path):
+            opens += 1
+        return real_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip)
+    assert isinstance(run_stage(world, chapter_id), workflow.Done)
+    assert opens == 1, "discover opens the download CBZ once for ComicInfo.xml and pages_digest"
+    ((stored,),) = world.rows("SELECT download_comicinfo FROM chapter WHERE id = %s", chapter_id)
+    assert stored == {"Number": "7", "Title": "Awaken", "Volume": "2"}

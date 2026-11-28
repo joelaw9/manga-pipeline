@@ -10,6 +10,7 @@ What cannot be taken is collected and, once the listing is complete, replaces un
 import logging
 import os
 import time
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 from manga_pipeline import config, db, errors, identify, names, workflow
@@ -20,8 +21,8 @@ from manga_pipeline.replies import suwayomi as suwayomi_replies
 log = logging.getLogger(__name__)
 
 
-def scan(ctx: workflow.Context) -> None:
-    """Record each new settled download as a chapter.
+def scan(ctx: workflow.Context) -> list[workflow.NewChapter]:
+    """Record each new settled download as a chapter; return settled downloads of pending new series.
 
     A manga folder that cannot be listed is not taken (`_list`); any other folder that cannot be read raises its OSError
     (the caller decides whether the share is unreachable); an unreachable service raises Unreachable before anything is
@@ -43,9 +44,10 @@ def scan(ctx: workflow.Context) -> None:
             folders[key] = files
     unmatched: list[tuple[Path, str]] = list(unlistable)
     found: list[workflow.NewChapter] = []
+    pending_new: list[workflow.NewChapter] = []
     if folders:
         by_folder: dict[tuple[str, str], list[tuple[suwayomi_replies.Manga, suwayomi_replies.Source]]] = {}
-        for manga in ctx.suwayomi.library_manga():
+        for manga in workflow.suwayomi_library(ctx):
             source = manga["source"]
             if source is not None:  # no extension installed: no folder name to rebuild
                 by_folder.setdefault(suwayomi.download_folders(source, manga["title"]), []).append((manga, source))
@@ -57,12 +59,18 @@ def scan(ctx: workflow.Context) -> None:
                 unmatched += [(p, f"{len(mangas)} library manga map to its folder") for p in paths]
                 continue
             if mangas:
-                unmatched_here, found_here = _manga_downloads(ctx, mangas[0][0], mangas[0][1], paths, kavita_series)
+                unmatched_here, found_here, pending_here = _manga_downloads(
+                    ctx, mangas[0][0], mangas[0][1], paths, kavita_series
+                )
             else:
-                unmatched_here, found_here = _folder_downloads(ctx, f"{key[0]}/{key[1]}", paths, kavita_series)
+                unmatched_here, found_here, pending_here = _folder_downloads(
+                    ctx, f"{key[0]}/{key[1]}", paths, kavita_series
+                )
             unmatched += unmatched_here
             found += found_here
+            pending_new += pending_here
     _record(ctx, found, unmatched)
+    return pending_new
 
 
 def _settled(path: Path, settled_by: float) -> bool:
@@ -140,45 +148,111 @@ def _manga_downloads(
     source: suwayomi_replies.Source,
     paths: list[Path],
     kavita_series: identify.KavitaSeries,
-) -> tuple[list[tuple[Path, str]], list[workflow.NewChapter]]:
-    """([(path, reason)] not taken, [workflow.NewChapter]) for 1 manga's downloads."""
+) -> tuple[list[tuple[Path, str]], list[workflow.NewChapter], list[workflow.NewChapter]]:
+    """([(path, reason)] not taken, [NewChapter] taken, [NewChapter] pending new series) for 1 manga's downloads."""
     series = identify.series_for(ctx, manga, kavita_series)
-    if isinstance(series, identify.NotTaken):
-        return ([(p, series.reason) for p in paths] if series.listed else []), []
+    pending = isinstance(series, identify.NotTaken)
+    if pending:
+        if series.series_id is None:
+            return ([(p, series.reason) for p in paths] if series.listed else []), [], []
+        series_id = series.series_id
+    else:
+        series_id = series["id"]
     chapters: dict[str, list[suwayomi_replies.Chapter]] = {}
     for chapter in ctx.suwayomi.chapters(manga["id"]):
         chapters.setdefault(suwayomi.chapter_file(chapter["scanlator"], chapter["name"]), []).append(chapter)
     unmatched: list[tuple[Path, str]] = []
-    found: list[workflow.NewChapter] = []
+    matched: list[workflow.NewChapter] = []
     for path in paths:
         hits = chapters.get(path.name, [])
         if len(hits) > 1:
             why = f"{len(hits)} chapters of Suwayomi manga {manga['id']} rebuild to this file name"
             unmatched.append((path, why))
         elif hits:
-            found.append(_found(ctx, series, path, hits[0], source["displayName"]))
+            matched.append(_found(ctx, series_id, path, hits[0], source["displayName"]))
+            if pending:
+                unmatched.append((path, series.reason))
         else:  # no chapter rebuilds to it: a hand-placed chapter of the manga's series
-            found.append(_found(ctx, series, path, None, None))
-    return unmatched, found
+            matched.append(_found(ctx, series_id, path, None, None))
+            if pending:
+                unmatched.append((path, series.reason))
+    return (unmatched, [], matched) if pending else (unmatched, matched, [])
 
 
 def _folder_downloads(
     ctx: workflow.Context, folder: str, paths: list[Path], kavita_series: identify.KavitaSeries
-) -> tuple[list[tuple[Path, str]], list[workflow.NewChapter]]:
-    """([(path, reason)] not taken, [workflow.NewChapter]) for a hand-placed folder's downloads."""
+) -> tuple[list[tuple[Path, str]], list[workflow.NewChapter], list[workflow.NewChapter]]:
+    """([(path, reason)] not taken, [NewChapter] taken, [NewChapter] pending new series) for a hand-placed folder."""
     series = identify.series_for_folder(ctx, folder, paths, kavita_series)
     if isinstance(series, identify.NotTaken):
-        return ([(p, series.reason) for p in paths] if series.listed else []), []
-    return [], [_found(ctx, series, path, None, None) for path in paths]
+        unmatched = [(p, series.reason) for p in paths] if series.listed else []
+        if series.series_id is None:
+            return unmatched, [], []
+        return unmatched, [], [_found(ctx, series.series_id, path, None, None) for path in paths]
+    return [], [_found(ctx, series["id"], path, None, None) for path in paths], []
 
 
 def _found(
-    ctx: workflow.Context, series: db.Row, path: Path, chapter: suwayomi_replies.Chapter | None, source: str | None
+    ctx: workflow.Context, series_id: int, path: Path, chapter: suwayomi_replies.Chapter | None, source: str | None
 ) -> workflow.NewChapter:
     """chapter: the Suwayomi chapter the file rebuilds to, None for a hand-placed one."""
     identity = names.identity(names.parse(path.stem))
     chapter_id, url = (chapter["id"], chapter["realUrl"] or None) if chapter else (None, None)
-    return workflow.NewChapter(series["id"], identity, config.to_stored(ctx.cfg, path), chapter_id, source, url)
+    return workflow.NewChapter(series_id, identity, config.to_stored(ctx.cfg, path), chapter_id, source, url)
+
+
+def _open_paths(conn: db.Connection, paths: Sequence[str]) -> set[str]:
+    if not paths:
+        return set()
+    return {
+        r[0]
+        for r in conn.execute(
+            "SELECT download_path FROM chapter WHERE status != 'done' AND download_path = ANY(%s)",
+            (list(paths),),
+        )
+    }
+
+
+def _filter_kept(ctx: workflow.Context, chapters: Sequence[workflow.NewChapter]) -> list[workflow.NewChapter]:
+    """Keep chapters not already open and still present on disk (checked outside the write lock)."""
+    already_open = _open_paths(ctx.conn, [c.download_path for c in chapters])
+    return [
+        c
+        for c in chapters
+        if c.download_path not in already_open and errors.exists(config.to_local(ctx.cfg, c.download_path))
+    ]
+
+
+def _insert_kept(conn: db.Connection, kept: Sequence[workflow.NewChapter]) -> tuple[int, set[int]]:
+    """Insert kept chapters that are still not open inside the caller's transaction; return (added, series_ids)."""
+    added = 0
+    now_open = _open_paths(conn, [c.download_path for c in kept])
+    series_ids: set[int] = set()
+    for new in kept:
+        if new.download_path not in now_open:
+            workflow.add_chapter(conn, new)
+            now_open.add(new.download_path)
+            series_ids.add(new.series_id)
+            added += 1
+    return added, series_ids
+
+
+def record_admitted(
+    ctx: workflow.Context, chapters: Sequence[workflow.NewChapter], admitted_ids: Collection[int]
+) -> None:
+    """Record settled downloads of series just admitted in this run, clearing only their unmatched_download rows.
+
+    Does not call check.make_urgent: their first metadata check just completed before admission.
+    """
+    ready = [c for c in chapters if c.series_id in admitted_ids]
+    if not ready:
+        return
+    kept = _filter_kept(ctx, ready)
+    with db.transaction(ctx.conn):
+        added, _ = _insert_kept(ctx.conn, kept)
+        ctx.conn.execute("DELETE FROM unmatched_download WHERE path = ANY(%s)", ([c.download_path for c in ready],))
+    if added:
+        log.info("%s: admitted %d new download(s)", ctx.part, added)
 
 
 def _record(ctx: workflow.Context, found: list[workflow.NewChapter], unmatched: list[tuple[Path, str]]) -> None:
@@ -186,37 +260,12 @@ def _record(ctx: workflow.Context, found: list[workflow.NewChapter], unmatched: 
 
     Each file is checked before the write transaction, so a stalled share never holds the write lock.
     """
-
-    def open_paths(paths: list[str]) -> set[str]:
-        if not paths:
-            return set()
-        return {
-            r[0]
-            for r in ctx.conn.execute(
-                "SELECT download_path FROM chapter WHERE status != 'done' AND download_path = ANY(%s)",
-                (paths,),
-            )
-        }
-
     stamp = workflow.now(ctx.conn)
     # Checked after the row: confirm moves a download away before its chapter is done, so a file still here once its
     # chapter reads done is a new download, not one an export confirmed since the listing.
-    already_open = open_paths([new.download_path for new in found])
-    kept = [
-        new
-        for new in found
-        if new.download_path not in already_open and errors.exists(config.to_local(ctx.cfg, new.download_path))
-    ]
+    kept = _filter_kept(ctx, found)
     with db.transaction(ctx.conn):
-        added = 0
-        now_open = open_paths([new.download_path for new in kept])
-        urgent_series: set[int] = set()
-        for new in kept:
-            if new.download_path not in now_open:
-                workflow.add_chapter(ctx.conn, new)
-                now_open.add(new.download_path)
-                urgent_series.add(new.series_id)
-                added += 1
+        added, urgent_series = _insert_kept(ctx.conn, kept)
         for series_id in sorted(urgent_series):
             check.make_urgent(ctx.conn, series_id)  # a new chapter makes its series' check due at once
         seen = dict(ctx.conn.execute("SELECT path, first_seen FROM unmatched_download").fetchall())

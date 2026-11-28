@@ -496,3 +496,75 @@ def test_valid_filename_always_gives_a_name_suwayomi_would_write(name):
     assert len(got.encode("utf-8", "surrogatepass")) <= 240, "at most 240 UTF-8 bytes"
     if len(name.encode("utf-8", "surrogatepass")) <= 240:
         assert suwayomi.valid_filename(got) == got, "a name that needs no cut is changed once, not twice"
+
+
+@budget(load="pure")
+def test_read_caches_hit_deepcopy_and_invalidate_on_writes():
+    refreshed = {**CHAPTER, "id": 91, "name": "Ch.2"}
+    s, service = client(
+        {"data": {"sources": {"nodes": [{"id": "1", "name": "MD", "lang": "en", "displayName": "MD (EN)"}]}}},
+        {"data": {"mangas": {"nodes": [MANGA]}}},
+        {"data": {"chapters": {"nodes": [CHAPTER]}}},
+        {"data": {"downloadStatus": {"state": "STOPPED", "queue": []}}},
+        {"data": {"enqueueChapterDownloads": {"downloadStatus": {"state": "STARTED"}}}},
+        {"data": {"downloadStatus": {"state": "STARTED", "queue": []}}},
+        {"data": {"fetchMangaAndChapters": {"manga": MANGA, "chapters": [CHAPTER, refreshed]}}},
+        {"data": {"updateManga": {"manga": {"id": MANGA["id"]}}}},
+        {"data": {"mangas": {"nodes": [{**MANGA, "inLibrary": False}]}}},
+    )
+    src = s.sources()
+    src[0]["name"] = "mutated"
+    assert s.sources()[0]["name"] == "MD"
+
+    m = s.manga(MANGA["id"])
+    assert m is not None
+    m["title"] = "mutated"
+    m2 = s.manga(MANGA["id"])
+    assert m2 is not None
+    assert m2["title"] == MANGA["title"]
+
+    assert s.chapters(MANGA["id"]) == [CHAPTER]
+    assert s.chapters(MANGA["id"]) == [CHAPTER]
+
+    assert s.download_queue()["state"] == "STOPPED"
+    assert s.download_queue()["state"] == "STOPPED"
+    assert len(service.sent) == 4, "4 distinct reads hit the network once each"
+
+    s.enqueue([CHAPTER["id"]])
+    assert s.download_queue()["state"] == "STARTED", "enqueue invalidates download_queue cache"
+
+    s.fetch_manga_and_chapters(MANGA["id"])
+    assert len(s.chapters(MANGA["id"])) == 2, "fetch_manga_and_chapters refreshes the chapters cache"
+    assert len(service.sent) == 7
+
+    s.set_in_library(MANGA["id"], in_library=False)
+    m3 = s.manga(MANGA["id"])
+    assert m3 is not None
+    assert m3["inLibrary"] is False, "set_in_library invalidates manga cache"
+    assert len(service.sent) == 9
+
+
+@budget(load="pure")
+def test_read_caches_handle_negative_manga_and_queue_write_invalidations():
+    s, service = client(
+        {"data": {"mangas": {"nodes": []}}},
+        {"data": {"downloadStatus": {"state": "STOPPED", "queue": []}}},
+        {"data": {"dequeueChapterDownloads": {"downloadStatus": {"state": "STOPPED"}}}},
+        {"data": {"downloadStatus": {"state": "STOPPED", "queue": []}}},
+        {"data": {"deleteDownloadedChapters": {"chapters": []}}},
+        {"data": {"downloadStatus": {"state": "STOPPED", "queue": []}}},
+        {"data": {"startDownloader": {"downloadStatus": {"state": "STARTED"}}}},
+        {"data": {"downloadStatus": {"state": "STARTED", "queue": []}}},
+    )
+    assert s.manga(999) is None
+    assert s.manga(999) is None
+    assert len(service.sent) == 1, "missing manga is negatively cached"
+
+    assert s.download_queue()["state"] == "STOPPED"
+    s.dequeue([1])
+    assert s.download_queue()["state"] == "STOPPED"
+    s.delete_downloaded([1])
+    assert s.download_queue()["state"] == "STOPPED"
+    s.start_downloader()
+    assert s.download_queue()["state"] == "STARTED"
+    assert len(service.sent) == 8, "each queue-mutating write invalidates cached download_queue"

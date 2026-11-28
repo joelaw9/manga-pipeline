@@ -227,6 +227,8 @@ def test_an_edit_file_that_is_not_json_is_refused(tmp_path):
 def test_series_edit_reads_no_download_inside_its_transaction(world, monkeypatch):
     library(world)
     open_download(world, "Chapter 4")
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET download_comicinfo = NULL")  # exercise pre-PR-2 fallback path
     with closing(db.connect(world.cfg)) as conn:
         inside: list[bool] = []
         read = comicinfo_xml.read_download

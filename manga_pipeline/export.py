@@ -53,7 +53,7 @@ def _work(ctx: workflow.Context) -> None:
             continue
         workflow.drain(ctx, {"publish": _publish}, series_id)
     # Every queued rewrite, this run's and what a crash or a reset left: 1 try a run
-    rewrite.finish_all(ctx)
+    finished = rewrite.finish_all(ctx)
     # Kavita unreachable here ends the run: what is left all needs Kavita.
     workflow.end_waits(ctx, "kavita_scan", confirm.wait_over)
     # Confirm before the new series and the request: every chapter a run published before is then indexed or waiting
@@ -61,7 +61,7 @@ def _work(ctx: workflow.Context) -> None:
     workflow.drain(ctx, {"confirm": confirm.run})
     with workflow.share_errors():
         new_series(ctx)
-    rewrite.restore_all(ctx)
+    rewrite.restore_all(ctx, skip=finished)
     # Kavita holds series writes while its scan runs: written by a run when no scan is awaited
     if scan_awaited(ctx) is None:
         with workflow.share_errors():
@@ -208,16 +208,21 @@ def folder_moved(ctx: workflow.Context, series_id: int) -> bool:
     return True
 
 
+def _is_awaited(ctx: workflow.Context, previous: str | None, waiting: int) -> bool:
+    """Return whether a library scan requested at `previous` is still awaited by `waiting` chapters."""
+    if previous is None or waiting <= 0:
+        return False
+    cutoff = workflow.after(workflow.now(ctx.conn), -timedelta(minutes=ctx.cfg["kavita"]["rescan_after_minutes"]))
+    return previous > cutoff
+
+
 def scan_awaited(ctx: workflow.Context) -> str | None:
     """Return the time of the last library scan request while it is still awaited, else None.
 
     Awaited: less than kavita.rescan_after_minutes ago, with chapters still waiting on kavita_scan.
     """
     previous = workflow.get_meta(ctx.conn, REQUESTED_AT)
-    if previous is None or not _waiting(ctx):
-        return None
-    cutoff = workflow.after(workflow.now(ctx.conn), -timedelta(minutes=ctx.cfg["kavita"]["rescan_after_minutes"]))
-    return previous if previous > cutoff else None
+    return previous if _is_awaited(ctx, previous, _waiting(ctx)) else None
 
 
 def _waiting(ctx: workflow.Context) -> int:
@@ -246,9 +251,9 @@ def request_scan(ctx: workflow.Context) -> None:
     minutes = ctx.cfg["kavita"]["rescan_after_minutes"]
     previous = workflow.get_meta(ctx.conn, REQUESTED_AT)
     waiting = _waiting(ctx)
-    if scan_awaited(ctx) is not None:
+    if _is_awaited(ctx, previous, waiting):
         log.info("%s: library scan requested at %s still awaited (%d chapter(s) wait)", ctx.part, previous, waiting)
-        return  # ponytail: scan_awaited reads the same 2 values again; 2 cheap queries
+        return
     due = db.one_row(ctx.conn, "SELECT EXISTS (SELECT 1 FROM series WHERE scan_due = 1)")[0]
     if not (due or waiting):
         return

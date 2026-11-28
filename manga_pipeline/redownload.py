@@ -159,20 +159,20 @@ def pick(
     reference = reference_manga(ctx, chapter["series_id"]) if hand_placed else original["manga_id"]
     if hand_placed and reference is None:
         return workflow.NeedsHuman("the series has no Suwayomi manga to check numbering against; no source tried")
-    installed = {s["displayName"]: s["id"] for s in ctx.suwayomi.sources()}
+    candidates = _candidate_sources(ctx, state, original)
     down: list[str] = []
-    for name in ctx.cfg["sources"]["ranking"]:
-        if name in state["tried"] or name == original["source"] or name not in installed:
-            continue
-        try:
-            found = _match(ctx, chapter, series, reference, installed[name])
-        except suwayomi.SourceUnavailableError as e:
-            down.append(f"{name} ({str(e).splitlines()[0]})")  # Suwayomi appends the source's Java stack trace
-            continue
-        if found and not held_elsewhere(ctx, chapter, found):
-            return found
-        state["tried"].append(name)
-        save(ctx, chapter, state)
+    if candidates:
+        known, ours = _reference_inputs(ctx, series, reference)
+        for name, source_id in candidates:
+            try:
+                found = _match(ctx, chapter, known, ours, source_id)
+            except suwayomi.SourceUnavailableError as e:
+                down.append(f"{name} ({str(e).splitlines()[0]})")  # Suwayomi appends the source's Java stack trace
+                continue
+            if found and not held_elsewhere(ctx, chapter, found):
+                return found
+            state["tried"].append(name)
+            save(ctx, chapter, state)
     first = original["source"] or ("the hand-placed file" if hand_placed else "the original source")
     tried = ", ".join(dict.fromkeys([first, *state["tried"]]))
     if down:
@@ -214,27 +214,55 @@ def reference_manga(ctx: workflow.Context, series_id: int) -> int | None:
     return None if best is None else best[1]
 
 
+def _candidate_sources(
+    ctx: workflow.Context, state: workflow.Redownload, original: workflow.Original
+) -> list[tuple[str, str]]:
+    installed = {s["displayName"]: s["id"] for s in ctx.suwayomi.sources()}
+    return [
+        (name, installed[name])
+        for name in ctx.cfg["sources"]["ranking"]
+        if name not in state["tried"] and name != original["source"] and name in installed
+    ]
+
+
+def _reference_inputs(
+    ctx: workflow.Context, series: db.Row, reference: int | None
+) -> tuple[list[str], list[tuple[str, float | None]]]:
+    names_given: list[str | None] = [series["name"], series["localized_name"], series["original_name"]]
+    ref_manga = ctx.suwayomi.manga(reference) if reference else None
+    if ref_manga:
+        names_given.append(ref_manga["title"])
+    known = list(dict.fromkeys(n for n in names_given if n))
+    ours = [numbering(row) for row in ctx.suwayomi.chapters(reference)] if reference else []
+    return known, ours
+
+
 def _match(
-    ctx: workflow.Context, chapter: db.Row, series: db.Row, reference: int | None, source_id: str
+    ctx: workflow.Context,
+    chapter: db.Row,
+    known: Sequence[str],
+    ours: Sequence[tuple[str, float | None]],
+    source_id: str,
 ) -> workflow.Target | None:
     """Return the target on another source matching the chapter (SPEC "Bad downloads"), or None.
 
-    reference is the manga whose chapters the source's numbering must agree with (None: no source agrees).
+    ours is the reference manga's chapter numbering (empty when there is no reference manga).
     """
-    names_given: list[str | None] = [series["name"], series["localized_name"], series["original_name"]]
-    manga = ctx.suwayomi.manga(reference) if reference else None
-    if manga:
-        names_given.append(manga["title"])
-    known = list(dict.fromkeys(n for n in names_given if n))
     hits: dict[int, suwayomi_replies.Manga] = {}
+    searches = ctx.suwayomi_cache.searches
     for query in known:
-        for hit in ctx.suwayomi.search_source(source_id, query):
+        key = (source_id, query)
+        if key not in searches:
+            searches[key] = ctx.suwayomi.search_source(source_id, query)
+        for hit in searches[key]:
             hits[hit["id"]] = hit
     found = pick_manga(list(hits.values()), known)
     if found is None:
         return None
-    other = ctx.suwayomi.fetch_manga_and_chapters(found["id"])["chapters"]
-    ours = [numbering(row) for row in ctx.suwayomi.chapters(reference)] if reference else []
+    fetched = ctx.suwayomi_cache.fetched_chapters
+    if found["id"] not in fetched:
+        fetched[found["id"]] = ctx.suwayomi.fetch_manga_and_chapters(found["id"])["chapters"]
+    other = fetched[found["id"]]
     row = pick_chapter(chapter["identity"], chapter["number"], ours, other)  # a download past discover has one
     return None if row is None else target(ctx, row["id"])
 

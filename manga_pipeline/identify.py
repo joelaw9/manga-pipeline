@@ -33,25 +33,27 @@ class NotTaken:
 
     reason: str
     listed: bool
+    series_id: int | None = None
 
 
 OUT_OF_SCOPE = NotTaken("out of scope", listed=False)
-NOT_ADMITTED = NotTaken("new series, metadata not fetched yet", listed=True)
+
+
+def not_admitted(series_id: int) -> NotTaken:
+    """Return the NotTaken marker for a pending new series, carrying its series_id for same-run admission intake."""
+    return NotTaken("new series, metadata not fetched yet", listed=True, series_id=series_id)
 
 
 class KavitaSeries:
-    """The library's series, read from Kavita once per discovery and only when a manga needs them."""
+    """The library's series, read from Kavita once per run and only when a manga needs them."""
 
     def __init__(self, ctx: workflow.Context) -> None:
         """Keep the run's context; Kavita is not read until rows() is first called."""
         self._ctx = ctx
-        self._rows: list[kavita_replies.Series] | None = None
 
     def rows(self) -> list[kavita_replies.Series]:
         """Return the series of kavita.library_id, read from Kavita on the first call only."""
-        if self._rows is None:
-            self._rows = self._ctx.kavita.series_in_library(self._ctx.cfg["kavita"]["library_id"])
-        return self._rows
+        return kavita_link.listing(self._ctx)
 
 
 ALL_COLUMNS = sql.SQL("s.*")  # every series column: what _Subject.linked reads by default
@@ -262,8 +264,7 @@ def _by_names(
     alt_name = tried[1] if len(tried) > 1 else None
     if held:
         return _store_held_series(ctx.conn, subject, held, alt_name)
-    _store_new_series(ctx.conn, subject, alt_name)
-    return NOT_ADMITTED
+    return not_admitted(_store_new_series(ctx.conn, subject, alt_name))
 
 
 def _near(title: str, kseries: kavita_replies.Series) -> bool:
@@ -281,7 +282,7 @@ def _taken(ctx: workflow.Context, row: db.Row) -> db.Row | NotTaken:
     NotTaken for a pending new series (a held one is returned: its chapters are recorded and held).
     """
     if row["origin"] == "new" and row["admitted_at"] is None and row["status"] == "ok":
-        return NOT_ADMITTED
+        return not_admitted(row["id"])
     return _with_folder(ctx, row)
 
 
@@ -372,8 +373,8 @@ def _folder(ctx: workflow.Context, kavita_series_id: int) -> tuple[str, None] | 
         return None, str(e)
 
 
-def _store_new_series(conn: db.Connection, subject: _Subject, alt_name: str | None) -> None:
-    """Store a pending new series' row (origin new, status ok, not admitted) and the subject's link to it."""
+def _store_new_series(conn: db.Connection, subject: _Subject, alt_name: str | None) -> int:
+    """Store a pending new series' row (origin new, status ok, not admitted) and the subject's link; return its id."""
     with db.transaction(conn):
         series_id = db.one_row(
             conn,
@@ -384,6 +385,7 @@ def _store_new_series(conn: db.Connection, subject: _Subject, alt_name: str | No
     log.info(
         "%s: new series %s (%s): admitted after its first metadata check", subject.label, series_id, subject.held_name
     )
+    return series_id
 
 
 def _store_held_series(conn: db.Connection, subject: _Subject, reason: str, alt_name: str | None = None) -> db.Row:

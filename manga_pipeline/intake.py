@@ -17,7 +17,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
 
 
 def work(ctx: workflow.Context) -> None:
-    """Run 1 intake pass: discover new downloads, run the metadata step, queue conversions, then drain the chapters.
+    """Run 1 intake pass: sync library, discover downloads, check/admit new series, queue conversions, then drain.
 
     The waits for a re-download, a bulk conversion and a metadata check are ended on the way; the link folders no open
     chapter uses are removed before the queue; the chapters go through discover and validate by priority. Kavita
@@ -27,8 +27,12 @@ def work(ctx: workflow.Context) -> None:
         # Before discovery, so a re-download that ended is judged by validate, not listed as a new download.
         workflow.end_waits(ctx, "suwayomi_download", redownload.wait_over)
         with workflow.share_errors():
-            discovery.scan(ctx)
-            step.run(ctx, ctx.sources)
+            synced = step.sync_and_sweep(ctx)
+            pending_new = discovery.scan(ctx)
+            if synced:
+                admitted = step.checks_and_admit(ctx, ctx.sources)
+                if admitted and pending_new:
+                    discovery.record_admitted(ctx, pending_new, admitted)
             workflow.end_waits(ctx, "bulk_conversion", validate.bulk_conversion_over)
         workflow.end_waits(ctx, "metadata_check", check.completed)
         conversions.clean_links(ctx.cfg, ctx.conn)

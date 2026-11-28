@@ -5,6 +5,7 @@ Candidates, the junk_decision wait, the junk commands, cleanup and state reset.
 
 import io
 import json
+import os
 import zipfile
 import zlib
 from contextlib import closing
@@ -1949,3 +1950,30 @@ def test_the_log_names_agreed_junk_of_a_refused_edit_and_only_kept_blocks_left_w
     assert got == ["block rows 0-100 junk by decisions 1 7", "block rows 200-300 keep by decisions 1 8"], (
         "a kept block a card range cuts into is not left whole: not named"
     )
+
+
+@budget(load="fs")
+def test_extract_opens_the_cbz_once(tmp_path, monkeypatch):
+    archive_path = tmp_path / "ch1.cbz"
+    archive_path.write_bytes(cbz(seed="single-open"))
+    work = tmp_path / "work"
+    opens: list[Path] = []
+    real_zipfile = zipfile.ZipFile
+
+    def spy_zipfile(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and Path(file) == archive_path:
+            opens.append(Path(file))
+        return real_zipfile(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zipfile)
+    paths, names, sizes, measured = junk_stage.extract(archive_path, {}, work)
+    assert len(opens) == 1, f"extract should open the CBZ once, opened {len(opens)} times"
+    assert len(paths) == len(names) == len(sizes) == len(measured) > 0
+    assert all(p.is_file() for p in paths)
+
+    opens.clear()
+    known = {m["index"]: m for m in measured}
+    paths2, names2, sizes2, measured2 = junk_stage.extract(archive_path, known, work)
+    assert len(opens) == 1, f"extract with known pages should still open the CBZ once, opened {len(opens)} times"
+    assert (names2, sizes2, measured2) == (names, sizes, measured)
+    assert len(paths2) == len(paths)

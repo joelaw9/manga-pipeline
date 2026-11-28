@@ -87,11 +87,16 @@ class Rules:
     fingerprint: str  # sha256 of the rule files and of the code that applies them
 
 
+_DEFAULT_RULES: list[Rules] = []
+
+
 def load(folder: Path = RULES) -> Rules:
     """Load the rules of the rule files in folder.
 
     A file that is not valid raises ValueError naming it and the line or entry.
     """
+    if folder == RULES and _DEFAULT_RULES:
+        return _DEFAULT_RULES[0]
     data = {name: (folder / name).read_bytes() for name in FILES}
     code = [Path(__file__).read_bytes(), Path(names.__file__).read_bytes()]  # this module and the name key it uses
     parts = [name.encode() + b"\0" + data[name] + b"\0" for name in FILES] + code
@@ -118,7 +123,7 @@ def load(folder: Path = RULES) -> Rules:
             (allow_genres if to_kind == "genre" else allow_tags).setdefault(term_key(to), to)
     for tag in allowlisted:
         allow_tags.setdefault(term_key(tag), tag)
-    return Rules(
+    built = Rules(
         table=table,
         derived=derived,
         allow_genres=allow_genres,
@@ -128,6 +133,9 @@ def load(folder: Path = RULES) -> Rules:
         last=frozenset(term_key(t) for t in last),
         fingerprint=fingerprint,
     )
+    if folder == RULES:
+        _DEFAULT_RULES[:] = [built]
+    return built
 
 
 def compute(records: SeriesRecords, rules: Rules) -> tuple[list[str], list[str]]:

@@ -48,7 +48,7 @@ def place(world, folder, name, data):
 
 
 @budget(load="db", seconds=2)
-def test_a_new_series_is_admitted_under_its_anilist_english_title_and_taken_by_the_next_run(world):
+def test_a_new_series_is_admitted_under_its_anilist_english_title_and_taken_in_the_same_run(world):
     world.kavita_series("Solo Leveling")
     anilist(world, "Brand New Thing", "The Brand New Thing @COMIC")
     world.download(world.manga("Brand New Thing"), "Chapter 1")
@@ -60,10 +60,12 @@ def test_a_new_series_is_admitted_under_its_anilist_english_title_and_taken_by_t
         f"library/{SOURCE_FOLDER}/The Brand New Thing",
         True,
     ), "admitted after its first check: AniList English title (its @COMIC mark dropped), folder in its source folder"
-    assert world.rows("SELECT count(*) FROM chapter") == [(0,)], "discovery ran before the admission"
-    world.run(intake)
-    assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")], "taken and validated next run"
+    assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")], "taken and validated in the same run"
     assert world.rows("SELECT naming_basis FROM series WHERE origin = 'new'") == [("none",)], "nothing gives a volume"
+    assert world.rows("SELECT count(*) FROM unmatched_download") == [(0,)], "admitted downloads cleared from unmatched"
+    assert world.rows(
+        "SELECT urgent FROM series_check WHERE series_id = (SELECT id FROM series WHERE origin = 'new')"
+    ) == [(False,)], "admitted downloads do not re-trigger an urgent check right after the first check completed"
 
 
 @budget(load="db", seconds=2)
@@ -83,6 +85,35 @@ def test_a_hand_placed_new_folder_is_named_by_its_files_comicinfo_series(world):
     assert world.rows("SELECT name, alt_name, comicinfo_series, folder FROM series") == [
         ("raw dump", "Clean Name", "Clean Name", "library/Local/Clean Name")
     ], "no AniList title: the files' ComicInfo Series before the title folder"
+    assert world.rows("SELECT stage, status FROM chapter ORDER BY id") == [
+        ("junk", "ready"),
+        ("junk", "ready"),
+    ], "hand-placed new folder downloads are taken and validated in the same intake run"
+    assert world.rows("SELECT count(*) FROM unmatched_download") == [(0,)]
+
+
+@budget(load="db", seconds=2)
+def test_admitting_one_new_series_preserves_other_unmatched_downloads(world):
+    anilist(world, "Other Series", "Other Series")
+    other = world.manga("Other Series")
+    world.suwayomi.add_chapter(other, "Chapter 1", scanlator="A")
+    world.download(other, "Chapter 1", scanlator="A")  # 2 chapters rebuild to the same filename -> stays unmatched
+    world.run(intake)
+    ((other_path, first_seen),) = world.rows("SELECT path, first_seen FROM unmatched_download")
+    assert "Other Series" in other_path
+
+    anilist(world, "Brand New Thing", "Brand New Thing", al_id=8)
+    manga = world.manga("Brand New Thing")
+    world.download(manga, "Chapter 1")
+    world.suwayomi.add_chapter(manga, "Chapter 2", scanlator="A")
+    world.download(manga, "Chapter 2", scanlator="A")  # 2 chapters rebuild to the same filename -> ambiguous
+    world.run(intake)
+    unmatched = dict(world.rows("SELECT path, first_seen FROM unmatched_download"))
+    assert unmatched.get(other_path) == first_seen, "unrelated unmatched_download keeps its first_seen timestamp"
+    assert any("Brand New Thing" in p and "Chapter 2" in p for p in unmatched), (
+        "ambiguous file stays in unmatched_download even after admission"
+    )
+    assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")]
 
 
 @budget(load="db", seconds=2)
@@ -97,10 +128,14 @@ def test_sources_down_at_the_first_check_leave_the_series_pending_until_a_run_re
         m.setattr(world.sources.anilist, "search", down)
         world.run(intake)
         assert series(world)[0][4] is False, "no completed check: not admitted"
+        assert world.rows("SELECT count(*) FROM chapter") == [(0,)], "unadmitted downloads not taken"
+        assert world.rows("SELECT count(*) FROM unmatched_download") == [(1,)], "unadmitted download stays unmatched"
     world.run(intake)
     assert series(world)[0][2:] == ("Brand New Thing", f"library/{SOURCE_FOLDER}/Brand New Thing", True), (
         "admitted once reached"
     )
+    assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")]
+    assert world.rows("SELECT count(*) FROM unmatched_download") == [(0,)]
 
 
 @budget(load="db", seconds=2)
@@ -159,8 +194,7 @@ def test_a_new_series_goes_through_process_to_publish(world):
     for n in (1, 2, 3, 4):  # only the last carries a volume: a choice over chapter 1 alone would be none
         world.download(manga, f"{'Vol.1 ' if n == 4 else ''}Chapter {n}", data=cbz(seed=str(n), pages=4))
     world.run(intake)
-    world.run(intake)
-    assert world.rows("SELECT naming_basis FROM series") == [("filename",)], "chosen over the whole batch"
+    assert world.rows("SELECT naming_basis FROM series") == [("filename",)], "chosen over the whole batch in 1 intake"
     world.run(process)
     assert set(world.rows("SELECT stage, status FROM chapter")) == {("comicinfo", "ready")}, "ready for export"
 
@@ -183,7 +217,6 @@ def test_a_new_series_layout_is_measured_over_a_sample_of_its_chapters(world):
     world.download(manga, "Chapter 1", data=page_manga_cbz())  # alone, it measures as pages
     for n in (2, 3):  # 1-colour pages: every join continuous, as a strip's slices
         world.download(manga, f"Chapter {n}", data=cbz(seed=str(n), pages=4))
-    world.run(intake)
     world.run(intake)
     world.run(process)
     assert world.rows("SELECT layout, origin FROM series_conversion") == [("strip", "computed")], (

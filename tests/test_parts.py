@@ -350,3 +350,27 @@ def test_run_end_line_counts_waiting_and_failed(site, monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger="manga_pipeline"):
         run_part(site.cfg, process)
     assert f"{workflow.owner('process')}: run ended: ok (3 done, 1 waiting, 1 failed)" in caplog.text
+
+
+@budget(load="db", seconds=5)
+def test_clean_staging_removes_day_old_cd_bak_and_part_files(site):
+    site.download("Alpha", 2)
+    run_part(site.cfg, intake)
+    run_part(site.cfg, process)
+    ((active_stored,),) = rows(site.cfg, "SELECT staged_path FROM chapter WHERE staged_path IS NOT NULL")
+    active_cbz = config.to_local(site.cfg, active_stored)
+    active_bak = active_cbz.with_name(active_cbz.name + ".cd.bak")
+    staging = config.abs_path(site.cfg["paths"]["staging"])
+    old_bak = staging / "old.cbz.cd.bak"
+    old_part = staging / "old.cbz.cd.bak.part"
+    fresh_bak = staging / "fresh.cbz.cd.bak"
+    for p in (active_bak, old_bak, old_part, fresh_bak):
+        p.write_bytes(b"bak")
+    old_time = old_bak.stat().st_mtime - process.STAGED_KEEP_S - 60
+    for p in (active_bak, old_bak, old_part):
+        os.utime(p, (old_time, old_time))
+    run_part(site.cfg, process)
+    assert active_bak.exists(), "day-old .cbz.cd.bak for an active staged .cbz on disk is kept for crash recovery"
+    assert not old_bak.exists(), "day-old abandoned .cbz.cd.bak is removed"
+    assert not old_part.exists(), "day-old abandoned .cbz.cd.bak.part is removed"
+    assert fresh_bak.exists(), "fresh .cbz.cd.bak is kept"

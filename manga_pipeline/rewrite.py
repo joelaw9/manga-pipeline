@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import zipfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -114,6 +114,46 @@ def open_count(conn: db.Connection) -> int:
     return db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN_REWRITES))[0]
 
 
+def _overrides_stat(cfg: config.Config) -> str:
+    """Return a deterministic JSON fingerprint of every *.yaml file in paths.naming_overrides."""
+    folder = config.abs_path(cfg["paths"]["naming_overrides"])
+    stats: dict[str, list[int]] = {}
+    with workflow.share_errors():
+        try:
+            it = os.scandir(folder)
+        except FileNotFoundError as e:
+            if errors.dropped_share(e):
+                raise
+            return json.dumps(stats, sort_keys=True)
+        with it:
+            for entry in it:
+                if not entry.name.endswith(".yaml"):
+                    continue
+                try:
+                    if entry.is_file():
+                        st = entry.stat()
+                        stats[entry.name[:-5]] = [st.st_mtime_ns, st.st_ctime_ns, st.st_size]
+                except FileNotFoundError as e:
+                    if errors.dropped_share(e):
+                        raise
+    return json.dumps(stats, sort_keys=True)
+
+
+def _mark_global_dirty(ctx: workflow.Context) -> None:
+    """Mark all series_naming rows dirty in 1 transaction when naming code or any override file changed."""
+    conn = ctx.conn
+    overrides_stat = _overrides_stat(ctx.cfg)
+    if (
+        workflow.get_meta(conn, "naming_code") == CODE
+        and workflow.get_meta(conn, "naming_overrides_stat") == overrides_stat
+    ):
+        return
+    with db.transaction(conn):
+        workflow.set_meta(conn, "naming_code", CODE)
+        workflow.set_meta(conn, "naming_overrides_stat", overrides_stat)
+        conn.execute("UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1")
+
+
 def compare(ctx: workflow.Context) -> None:
     """Compare every in-scope ok series with a Kavita id and its baseline taken whose naming inputs changed.
 
@@ -122,9 +162,13 @@ def compare(ctx: workflow.Context) -> None:
     the cover images wanted. A series compared whole stores the hash it was compared with; one cut short, or whose
     files' covers could not be read, is compared again next run.
     """
+    _mark_global_dirty(ctx)
     conn, cap = ctx.conn, ctx.cfg["export"]["rewrites_open"]
     candidates = conn.execute(
-        sql.SQL("""SELECT s.* FROM series s WHERE s.status = 'ok' AND s.kavita_series_id IS NOT NULL AND {scope}
+        sql.SQL("""SELECT s.* FROM series s
+        LEFT JOIN series_naming sn ON sn.series_id = s.id
+        WHERE s.status = 'ok' AND s.kavita_series_id IS NOT NULL AND {scope}
+            AND (sn.series_id IS NULL OR sn.dirty)
         ORDER BY s.id""").format(scope=workflow.SCOPE),
         workflow.scope_params(ctx.cfg),
     ).fetchall()
@@ -137,52 +181,80 @@ def compare(ctx: workflow.Context) -> None:
             return
         if not rewrite_covers.fill_states(ctx, series):  # outside the lock: it may read many files once
             continue
-        if _compare_series(ctx, series, room):
+        if _compare_series(ctx, series, cap):
             room = cap - open_count(conn)
 
 
-def _compare_series(ctx: workflow.Context, series: db.Row, room: int) -> int:
-    """Compare 1 series whose naming inputs changed since its stored hash; return how many rewrites were queued.
+class _Snapshot(NamedTuple):
+    digest: str
+    seq: int | None
+    unchanged: bool
+    todo: dict[int, "Change"]
+    wants: set[str]
 
-    Record the cover images wanted and queue up to room rewrite chapters; store the hash once every change is queued.
-    The hash is first computed with no lock: an unchanged series ends there. Otherwise 1 transaction (the database-wide
-    write lock) hashes again and compares, so the hash and the comparison read the same inputs once.
-    """
-    conn = ctx.conn
-    try:
-        if _hash(ctx, series) == _stored_hash(conn, series["id"]):
-            return 0
-    except volumes.VolumeError:
-        pass  # reported under the lock below, where needs_human can run
-    # ponytail: a changed series is hashed twice, and its open downloads' ComicInfo.xml is read under the lock
+
+def _snapshot_compare(ctx: workflow.Context, series: db.Row) -> _Snapshot:
+    """Warm overrides outside the DB snapshot, then read dirty_seq, _hash and (if changed) _plan lock-free."""
+    conn, sid = ctx.conn, series["id"]
+    with workflow.share_errors():
+        volumes.override_file(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), series["rules_key"])
+    with db.snapshot(conn):
+        sn = conn.execute("SELECT naming_hash, dirty_seq FROM series_naming WHERE series_id = %s", (sid,)).fetchone()
+        seq = None if sn is None else sn["dirty_seq"]
+        stored = None if sn is None else sn["naming_hash"]
+        digest = _hash(ctx, series)
+        if sn is not None and digest == stored:
+            return _Snapshot(digest, seq, unchanged=True, todo={}, wants=set())
+        todo, wants, _, _ = _plan(ctx, series)
+        return _Snapshot(digest, seq, unchanged=False, todo=todo, wants=wants)
+
+
+def _commit_compare(ctx: workflow.Context, series: db.Row, snap: _Snapshot, cap: int) -> int:
+    """Commit a snapshot's comparison under WRITE_LOCK, aborting cleanly if concurrently dirtied or out of room."""
+    conn, sid = ctx.conn, series["id"]
     with db.transaction(conn):
-        try:
-            digest = _hash(ctx, series)
-            if digest == _stored_hash(conn, series["id"]):
-                return 0
-            todo, wants, _, _ = _plan(ctx, series)
-        except volumes.OverrideError as e:  # the series' own file: a person must fix it, as at comicinfo
-            workflow.needs_human(conn, "series", series["id"], f"{e} (comparing its published files)")
-            log.warning("%s: series %s (%s): %s", ctx.part, series["id"], series["name"], e)
+        current = conn.execute("SELECT dirty_seq FROM series_naming WHERE series_id = %s", (sid,)).fetchone()
+        if (None if current is None else current[0]) != snap.seq:
             return 0
-        except volumes.VolumeError as e:  # a download's volume: its chapter is held at comicinfo; compared again
-            log.warning("%s: series %s (%s): not compared: %s", ctx.part, series["id"], series["name"], e)
+        if snap.unchanged:
+            conn.execute("UPDATE series_naming SET dirty = false WHERE series_id = %s", (sid,))
             return 0
-        if wants:
+        room = max(0, cap - open_count(conn))
+        if room <= 0:
+            return 0  # out of room under WRITE_LOCK: dirty stays true so the next run compares again
+        if snap.wants:
             conn.execute(
                 """INSERT INTO volume_cover_wanted (series_id, volume)
                 SELECT %s, v FROM unnest(%s::bigint[]) AS v ON CONFLICT DO NOTHING""",
-                (series["id"], [int(v) for v in sorted(wants)]),  # a wanted volume is whole (_plan)
+                (sid, [int(v) for v in sorted(snap.wants)]),  # a wanted volume is whole (_plan)
             )
-        made = _queue(ctx, series, todo, room)
-        if made >= room and len(todo) > room:
-            return made  # cut short: compared again next run
+        made = _queue(ctx, series, snap.todo, room)
+        if made >= room and len(snap.todo) > room:
+            return made  # cut short: dirty stays true so the next run compares again
         conn.execute(
-            """INSERT INTO series_naming (series_id, naming_hash, compared_at) VALUES (%s, %s, %s)
+            """INSERT INTO series_naming (series_id, naming_hash, compared_at, dirty, dirty_seq)
+            VALUES (%s, %s, %s, false, 1)
             ON CONFLICT (series_id) DO UPDATE SET naming_hash = excluded.naming_hash,
-                compared_at = excluded.compared_at""",
-            (series["id"], digest, workflow.now(conn)),
+                compared_at = excluded.compared_at, dirty = false""",
+            (sid, snap.digest, workflow.now(conn)),
         )
+        return made
+
+
+def _compare_series(ctx: workflow.Context, series: db.Row, cap: int) -> int:
+    """Compare 1 dirty series lock-free in a snapshot, then commit under WRITE_LOCK if still current."""
+    conn = ctx.conn
+    try:
+        snap = _snapshot_compare(ctx, series)
+    except volumes.OverrideError as e:  # the series' own file: a person must fix it, as at comicinfo
+        with db.transaction(conn):
+            workflow.needs_human(conn, "series", series["id"], f"{e} (comparing its published files)")
+        log.warning("%s: series %s (%s): %s", ctx.part, series["id"], series["name"], e)
+        return 0
+    except volumes.VolumeError as e:  # a download's volume: its chapter is held at comicinfo; compared again
+        log.warning("%s: series %s (%s): not compared: %s", ctx.part, series["id"], series["name"], e)
+        return 0
+    made = _commit_compare(ctx, series, snap, cap)
     if made:
         log.info("%s: series %s (%s): %d rewrite(s) queued", ctx.part, series["id"], series["name"], made)
     return made
@@ -297,11 +369,6 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
         volume, source = moved.get(fid, current)
         todo[fid] = Change(volume, source, cover.get(fid), title, kept)
     return todo, wants, unknown, files
-
-
-def _stored_hash(conn: db.Connection, series_id: int) -> str | None:
-    row = conn.execute("SELECT naming_hash FROM series_naming WHERE series_id = %s", (series_id,)).fetchone()
-    return row[0] if row else None
 
 
 def _hash(ctx: workflow.Context, series: db.Row) -> str:
@@ -675,16 +742,18 @@ def copy_shift(read: int, old_pages: int, new_pages: int) -> int:
     return round(read * new_pages / old_pages) - read if old_pages else 0
 
 
-def finish_all(ctx: workflow.Context) -> None:
+def finish_all(ctx: workflow.Context) -> set[int]:
     """Finish every queued rewrite that has failed fewer than workflow.attempt_limit times.
 
     A row whose act fails records its error and 1 attempt and resumes at its next step on the next run; the others go
     on (a share error ends the run). At the limit it waits for `rewrite retry` (or, before its rename, `rewrite drop`).
+    Returns the published_file ids finished in this run.
     """
     rows = ctx.conn.execute(
         "SELECT * FROM published_file WHERE pending_path IS NOT NULL AND pending_attempts < %s ORDER BY id",
         (ctx.cfg["workflow"]["attempt_limit"],),
     ).fetchall()
+    finished: set[int] = set()
     for row in rows:
         try:
             with workflow.share_errors():
@@ -699,6 +768,9 @@ def finish_all(ctx: workflow.Context) -> None:
                     (f"{type(e).__name__}: {e}", row["id"]),
                 )
             log.warning("%s: rewrite of %s failed: %s", ctx.part, row["library_path"], e)
+        else:
+            finished.add(int(row["id"]))
+    return finished
 
 
 def finish(ctx: workflow.Context, row: db.Row) -> None:
@@ -1030,7 +1102,6 @@ def drop(conn: db.Connection, file_id: int, limit: int) -> db.Row:
                 WHERE id = %s""").format(_set_null((*PENDING, *(CARRY if row["pending_path"] else PROGRESS)))),
             (file_id,),
         )
-        conn.execute("DELETE FROM series_naming WHERE series_id = %s", (row["series_id"],))
     return row
 
 
@@ -1055,11 +1126,11 @@ def retry(conn: db.Connection, file_id: int) -> db.Row:
 # --- the progress restore
 
 
-def restore_all(ctx: workflow.Context) -> None:
+def restore_all(ctx: workflow.Context, *, skip: Collection[int] = ()) -> None:
     """Restore progress for every rewritten file Kavita has re-read and end its wait; then refresh the covers.
 
     Re-read: listed at its size, its chapter modified after the snapshot. The API key's user's progress is restored
-    where Kavita lost it.
+    where Kavita lost it. `skip`: published_file ids finished in this run (before the run's scan request).
     """
     rows = ctx.conn.execute(
         """SELECT p.*, s.kavita_series_id AS kid FROM published_file p JOIN series s ON s.id = p.series_id
@@ -1068,6 +1139,8 @@ def restore_all(ctx: workflow.Context) -> None:
     ).fetchall()
     listed: dict[int, dict[Path, kavita_client.SeriesFile]] = {}
     for row in rows:
+        if row["id"] in skip:
+            continue
         if row["kid"] not in listed:
             try:
                 listed[row["kid"]] = {f["path"]: f for f in ctx.kavita.series_files(row["kid"])}

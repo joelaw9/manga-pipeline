@@ -30,22 +30,23 @@ CHECK_FAILURES = (
 BASELINE_PASS_AT = "intake.baseline_pass_at"  # noqa: S105  # a meta key's name, not a secret: when the last baseline pass completed
 
 
-def run(ctx: workflow.Context, clients: sources.Sources) -> None:
-    """Run the metadata step: sync and link the library, wanted covers, the due checks, the baseline pass, admission.
-
-    A service failure while syncing or linking skips the rest; a baseline pass, a cover fetch or a check that does not
-    complete is logged and tried again next run. A database or share failure in a check raises; any other check
-    failure is that series' (logged).
-    """
+def sync_and_sweep(ctx: workflow.Context) -> bool:
+    """Sync the Kavita library and sweep unlinked Suwayomi manga; return False when a service failure skipped it."""
     kavita_series = identify.KavitaSeries(ctx)
     try:
         listed = kavita_series.rows()
         incidents.clear_key_refused(ctx.conn)  # Kavita answered: a key incident already sent is over
         library.sync(ctx, listed)
-        identify.sweep(ctx, ctx.suwayomi.library_manga(), kavita_series)
+        identify.sweep(ctx, workflow.suwayomi_library(ctx), kavita_series)
     except CHECK_FAILURES as e:
         log.warning("%s: metadata step skipped: %s", ctx.part, e)
-        return
+        return False
+    return True
+
+
+def checks_and_admit(ctx: workflow.Context, clients: sources.Sources) -> set[int]:
+    """Fetch wanted covers, run due checks, baseline pass, and admit pending new series; return admitted series ids."""
+    kavita_series = identify.KavitaSeries(ctx)
     try:
         covers.fetch_wanted(ctx)
     except CHECK_FAILURES as e:  # MangaDex down or failing: tried again next run
@@ -64,7 +65,9 @@ def run(ctx: workflow.Context, clients: sources.Sources) -> None:
     # after the checks: a series whose check completed now is adopted now
     _tried(ctx, "baseline pass", lambda: baseline_pass(ctx, kavita_series.rows()))
     # admission lists Suwayomi's sources: a service down leaves the series pending until the next run
-    _tried(ctx, "admission", lambda: admit.run(ctx, kavita_series.rows()))
+    admitted: set[int] = set()
+    _tried(ctx, "admission", lambda: admitted.update(admit.run(ctx, kavita_series.rows())))
+    return admitted
 
 
 def _tried(ctx: workflow.Context, what: str, work: Callable[[], None]) -> None:

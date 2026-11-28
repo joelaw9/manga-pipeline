@@ -575,7 +575,7 @@ def queued_on_its_row(world, monkeypatch):
     world.run(intake)
     world.run(process)
     with monkeypatch.context() as m:
-        m.setattr(export.rewrite, "finish_all", lambda _ctx: None)
+        m.setattr(export.rewrite, "finish_all", lambda _ctx: set())
         world.run(export)
     ((file_id, staged),) = world.rows("SELECT id, pending_staged FROM published_file WHERE pending_path IS NOT NULL")
     assert staged is not None, "set up: queued"

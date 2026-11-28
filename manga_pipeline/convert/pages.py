@@ -220,19 +220,28 @@ def name_problems(names: list[str]) -> list[str]:
     return out
 
 
-def extract(cbz: Path, x_dir: Path) -> tuple[list[Path], list[str]]:
+def extract_members(cbz: Path, x_dir: Path) -> tuple[list[Path], list[tuple[str, bytes]], list[str]]:
     """Write a CBZ's pages (archive.archive_pages order) into x_dir under target_names.
 
-    Returns (their paths, the name_problems); with a problem nothing is written.
+    Returns (their paths, the in-memory page members, the name_problems); with a problem nothing is written.
     """
     members = archive.pages(cbz)
     names = target_names([(n, images.detect(d)) for n, d in members])
     problems = name_problems(names)
     if problems:
-        return [], problems
+        return [], members, problems
     x_dir = Path(x_dir)
     x_dir.mkdir(parents=True, exist_ok=True)
     paths = [x_dir / n for n in names]
     for path, (_, data) in zip(paths, members, strict=True):
         path.write_bytes(data)
-    return paths, []
+    return paths, members, []
+
+
+def extract(cbz: Path, x_dir: Path) -> tuple[list[Path], list[str]]:
+    """Write a CBZ's pages (archive.archive_pages order) into x_dir under target_names.
+
+    Returns (their paths, the name_problems); with a problem nothing is written.
+    """
+    paths, _, problems = extract_members(cbz, x_dir)
+    return paths, problems
