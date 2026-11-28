@@ -147,6 +147,9 @@ def _write(cfg: config.Config, source_url: str, data: bytes, size: tuple[int, st
 
 def store(conn: db.Connection, series_id: int, cover: Cover) -> None:
     """Record the series' cover; inside the caller's transaction."""
+    if not db.in_transaction(conn):
+        msg = "store runs inside the caller's transaction"
+        raise RuntimeError(msg)
     conn.execute(
         """INSERT INTO series_cover (series_id, source_url, path, sha256) VALUES (%s, %s, %s, %s)
         ON CONFLICT (series_id) DO UPDATE SET source_url = excluded.source_url, path = excluded.path,

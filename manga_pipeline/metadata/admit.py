@@ -147,41 +147,53 @@ def _admit(ctx: workflow.Context, series: db.Row, library: _Library, sources: Se
     if source is not None:
         library.read(source)
     with db.transaction(conn):
-        double = _id_clash(conn, series)
+        fresh = conn.execute(
+            """SELECT s.* FROM series s JOIN series_check k ON k.series_id = s.id
+            WHERE s.id = %s AND s.origin = 'new' AND s.admitted_at IS NULL AND s.status = 'ok'
+                AND k.data_version > 0 AND NOT k.urgent""",
+            (series["id"],),
+        ).fetchone()
+        if fresh is None:
+            return
+        if fresh["admit_name"] != series["admit_name"]:
+            chosen = name_for(conn, fresh)
+            name = chosen.name
+        double = _id_clash(conn, fresh)
         if double:
             clash = double
             workflow.needs_human(
                 conn,
                 "series",
-                series["id"],
+                fresh["id"],
                 f"new series {name!r}: {double}, a double hit -> series link (MANGA_ID, or --folder FOLDER)"
-                f" KAVITA_SERIES_ID if it is that series, else series new {series['id']}",
+                f" KAVITA_SERIES_ID if it is that series, else series new {fresh['id']}",
             )
         elif source is None:
             workflow.needs_human(
                 conn,
                 "series",
-                series["id"],
-                f"new series {name!r}: {clash} -> {SOURCE_FIX.format(series_id=series['id'])}",
+                fresh["id"],
+                f"new series {name!r}: {clash} -> {SOURCE_FIX.format(series_id=fresh['id'])}",
             )
-        elif clash := _clash(conn, series, name, library, source):
+        elif clash := _clash(conn, fresh, name, library, source):
             workflow.needs_human(
-                conn, "series", series["id"], f"new series {name!r}: {clash} -> series new {series['id']} --name NAME"
+                conn, "series", fresh["id"], f"new series {name!r}: {clash} -> series new {fresh['id']} --name NAME"
             )
         else:
             folder = library.root / source / names.folder_name(name)
-            romaji = chosen.romaji and not _held(conn, series, chosen.romaji, library)
+            romaji = chosen.romaji and not _held(conn, fresh, chosen.romaji, library)
             if chosen.romaji and not romaji:
-                log.info("series %s: its romanized name %r is taken: left out", series["id"], chosen.romaji)
-            conn.execute(
+                log.info("series %s: its romanized name %r is taken: left out", fresh["id"], chosen.romaji)
+            db.one_row(
+                conn,
                 """UPDATE series SET comicinfo_series = %s, localized_name = %s, folder = %s, admitted_at = %s
-                WHERE id = %s""",
+                WHERE id = %s AND origin = 'new' AND admitted_at IS NULL AND status = 'ok' RETURNING id""",
                 (
                     name,
                     chosen.romaji if romaji else None,
                     config.to_stored(ctx.cfg, folder),
                     workflow.now(conn),
-                    series["id"],
+                    fresh["id"],
                 ),
             )
     if clash:

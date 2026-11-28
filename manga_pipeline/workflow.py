@@ -726,6 +726,9 @@ def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None
     An open chapter past junk goes back to junk, ready, attempts 0, so the new series' baseline and handled-digest
     check apply; a part holding its claim then drops its outcome.
     """
+    if not db.in_transaction(conn):
+        msg = "move_chapters runs inside the caller's transaction"
+        raise RuntimeError(msg)
     junk = STAGES.index("junk")
     later = STAGES[junk + 1 :]
     _back_to_junk(
@@ -745,6 +748,9 @@ def layout_changed(conn: db.Connection, series_id: int) -> None:
     (SCANNED compares the layout) and are kept, so the candidates a needs_human junk chapter waits on stay open. A
     chapter past convert is published as converted.
     """
+    if not db.in_transaction(conn):
+        msg = "layout_changed runs inside the caller's transaction"
+        raise RuntimeError(msg)
     _back_to_junk(
         conn, sql.SQL("series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done'"), (series_id,)
     )
@@ -893,6 +899,9 @@ def replace_notes(conn: db.Connection, chapter_id: int, prefix: str, notes: Iter
 
     In the caller's transaction (a stage's Done record).
     """
+    if not db.in_transaction(conn):
+        msg = "replace_notes runs inside the caller's transaction"
+        raise RuntimeError(msg)
     new = list(notes)
     wrong = [n for n in new if not n.startswith(prefix)]
     if wrong:
@@ -1026,11 +1035,12 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
             services |= set(ctx.unreachable.values())
             if services:
                 result = f"unreachable: {', '.join(sorted(services))}"
-        end = now(ctx.conn)
-        _set_meta(ctx, "last_end", end)
-        _set_meta(ctx, "last_result", result)
-        if result == "ok":
-            _set_meta(ctx, "last_success", end)
+        with db.transaction(ctx.conn):
+            end = now(ctx.conn)
+            set_meta(ctx.conn, f"{ctx.owner}.last_end", end)
+            set_meta(ctx.conn, f"{ctx.owner}.last_result", result)
+            if result == "ok":
+                set_meta(ctx.conn, f"{ctx.owner}.last_success", end)
         counts = ", ".join(f"{ctx.counts[kind]} {kind}" for kind in ("done", "waiting", "failed"))
         log.info("%s: run ended: %s (%s)", ctx.owner, result, counts)
 

@@ -49,8 +49,9 @@ class RenameError(Exception):
 
 @dataclass(frozen=True)
 class File:
-    """A published file of a series: its stored path and whether its row records a size."""
+    """A published file of a series: its id, stored path and whether its row records a size."""
 
+    id: int
     path: str
     sized: bool
 
@@ -161,13 +162,13 @@ def read_db(
     by_series: dict[int, list[File]] = {}
     if not for_status:
         for f in conn.execute(
-            sql.SQL("""SELECT p.series_id, p.library_path, p.size IS NOT NULL AS sized FROM published_file p
+            sql.SQL("""SELECT p.id, p.series_id, p.library_path, p.size IS NOT NULL AS sized FROM published_file p
             JOIN series s ON s.id = p.series_id WHERE {where} AND {scope} ORDER BY p.library_path""").format(
                 where=where, scope=workflow.SCOPE
             ),
             params,
         ):
-            by_series.setdefault(f["series_id"], []).append(File(f["library_path"], f["sized"]))
+            by_series.setdefault(f["series_id"], []).append(File(f["id"], f["library_path"], f["sized"]))
     fetched: dict[int, list[db.Row]] = {}
     for r in conn.execute(
         sql.SQL("""SELECT f.series_id, f.source, f.kind, f.payload FROM fetched f JOIN series s ON s.id = f.series_id
@@ -555,15 +556,21 @@ def _store(cfg: config.Config, conn: db.Connection, one: Planned, names_: tuple[
     Its folder and file paths, the recorded sizes of its files on disk, the series' names (names_: Kavita's name,
     localized name and the series' ComicInfo.xml name) and, when they were rewritten, its files' names.
     """
-    sid, target = one.series["id"], one.target
+    sid, old, target = one.series["id"], one.series["folder"], one.target
     sizes = [
-        (config.to_local(cfg, path).stat().st_size, path)
-        for path in (target + f.path[len(one.series["folder"]) :] for f in one.files if f.sized)
+        (
+            config.to_local(cfg, target + f.path[len(old) :] if f.path.startswith(old + "/") else f.path)
+            .stat()
+            .st_size,
+            f.id,
+        )
+        for f in one.files
+        if f.sized
     ]
     with db.transaction(conn):
-        if target != one.series["folder"]:
-            folder_rows(conn, sid, one.series["folder"], target)
-        db.executemany(conn, "UPDATE published_file SET size = %s WHERE library_path = %s", sizes)
+        if target != old:
+            folder_rows(conn, sid, old, target)
+        db.executemany(conn, "UPDATE published_file SET size = %s WHERE id = %s", sizes)
         kavita_name, localized, comicinfo_name = names_
         conn.execute(
             "UPDATE series SET name = %s, comicinfo_series = %s, localized_name = %s WHERE id = %s",

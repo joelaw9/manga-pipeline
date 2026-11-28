@@ -233,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cfg = config.init(args.config)
     with closing(db.open_connection(cfg)) as conn:
-        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         report = replay(workflow.context(cfg, conn, "replay"))
     folder = config.abs_path(cfg["paths"]["scratch"]) / "id-replay"
     folder.mkdir(parents=True, exist_ok=True)

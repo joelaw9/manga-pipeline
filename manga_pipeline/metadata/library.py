@@ -40,35 +40,44 @@ def sync(ctx: workflow.Context, listing: Sequence[Series]) -> None:
     held = {r["kavita_series_id"] for r in rows}
     gone = [r for r in rows if r["kavita_series_id"] not in listed]
     holding = [(r, listed[r["kavita_series_id"]]) for r in rows if r["kavita_series_id"] in listed]
+    to_insert: list[tuple[object, ...]] = []
     for kseries in (s for s in listed.values() if s["id"] not in held):
         row = _recreated(ctx, kseries, gone)
-        with db.transaction(conn):
-            if row is None:
-                conn.execute(
-                    """INSERT INTO series (name, kavita_series_id, kavita_library_id, origin, localized_name,
-                        original_name) VALUES (%s, %s, %s, 'kavita', %s, %s)""",
-                    (
-                        kseries["name"],
-                        kseries["id"],
-                        kseries["libraryId"],
-                        kseries.get("localizedName") or None,
-                        kseries.get("originalName") or None,
-                    ),
+        if row is None:
+            to_insert.append(
+                (
+                    kseries["name"],
+                    kseries["id"],
+                    kseries["libraryId"],
+                    kseries.get("localizedName") or None,
+                    kseries.get("originalName") or None,
                 )
-            else:
-                gone.remove(row)
-                conn.execute("UPDATE series SET kavita_series_id = %s WHERE id = %s", (kseries["id"], row["id"]))
-                # A new Kavita entity the old metadata tool never wrote: a lock on it is no longer the old tool's
-                conn.execute("DELETE FROM series_import WHERE series_id = %s", (row["id"],))
-                check.make_urgent(conn, row["id"])  # its check was put off while Kavita held no series
-        if row is not None:
-            holding.append((row, kseries))
-            log.warning(
-                "series %s (%s): Kavita series %s is now %s (Kavita recreated it)",
-                row["id"],
-                row["name"],
-                row["kavita_series_id"],
-                kseries["id"],
+            )
+            continue
+        with db.transaction(conn):
+            gone.remove(row)
+            db.one_row(
+                conn, "UPDATE series SET kavita_series_id = %s WHERE id = %s RETURNING id", (kseries["id"], row["id"])
+            )
+            # A new Kavita entity the old metadata tool never wrote: a lock on it is no longer the old tool's
+            conn.execute("DELETE FROM series_import WHERE series_id = %s", (row["id"],))
+            check.make_urgent(conn, row["id"])  # its check was put off while Kavita held no series
+        holding.append((row, kseries))
+        log.warning(
+            "series %s (%s): Kavita series %s is now %s (Kavita recreated it)",
+            row["id"],
+            row["name"],
+            row["kavita_series_id"],
+            kseries["id"],
+        )
+    if to_insert:
+        with db.transaction(conn):
+            db.executemany(
+                conn,
+                """INSERT INTO series (name, kavita_series_id, kavita_library_id, origin, localized_name,
+                    original_name) VALUES (%s, %s, %s, 'kavita', %s, %s)
+                ON CONFLICT (kavita_series_id) DO NOTHING""",
+                to_insert,
             )
     _rename(conn, holding)
 

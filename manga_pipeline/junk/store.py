@@ -582,6 +582,9 @@ def _log(conn: db.Connection, act: int, ids: Iterable[int], change: str) -> None
 
 def new_act(conn: db.Connection, command: str, at: str, undoes: int | None = None) -> int:
     """Record an act of junk redecide or junk undo in the caller's transaction; return its id."""
+    if not db.in_transaction(conn):
+        msg = "new_act runs inside the caller's transaction"
+        raise RuntimeError(msg)
     return db.one_row(
         conn, "INSERT INTO junk_act (command, at, undoes) VALUES (%s, %s, %s) RETURNING id", (command, at, undoes)
     )[0]
@@ -589,6 +592,9 @@ def new_act(conn: db.Connection, command: str, at: str, undoes: int | None = Non
 
 def retire(conn: db.Connection, ids: Iterable[int], act: int) -> None:
     """Retire active decisions by act, logged; ValueError for one that is not active."""
+    if not db.in_transaction(conn):
+        msg = "retire runs inside the caller's transaction"
+        raise RuntimeError(msg)
     for i in ids:
         done = conn.execute(
             sql.SQL("UPDATE junk_decision SET retired_by = %s WHERE id = %s AND {}").format(ACTIVE), (act, i)
@@ -601,6 +607,9 @@ def retire(conn: db.Connection, ids: Iterable[int], act: int) -> None:
 
 def write(conn: db.Connection, rows: Iterable[Decision], act: int) -> list[int]:
     """Insert decisions written by act, logged; return their ids. The caller has retired what they replace."""
+    if not db.in_transaction(conn):
+        msg = "write runs inside the caller's transaction"
+        raise RuntimeError(msg)
     ids: list[int] = []
     for r in rows:
         _check(r)
@@ -611,8 +620,18 @@ def write(conn: db.Connection, rows: Iterable[Decision], act: int) -> list[int]:
 
 def restore(conn: db.Connection, ids: Iterable[int], act: int) -> None:
     """Make decisions an act retired active again, logged (the partial unique index refuses a key now taken)."""
+    if not db.in_transaction(conn):
+        msg = "restore runs inside the caller's transaction"
+        raise RuntimeError(msg)
     for i in ids:
-        conn.execute("UPDATE junk_decision SET retired_by = NULL WHERE id = %s", (i,))
+        done = conn.execute(
+            "UPDATE junk_decision SET retired_by = NULL WHERE id = %s AND retired_by IS NOT NULL"
+            " AND superseded_by IS NULL",
+            (i,),
+        ).rowcount
+        if done != 1:
+            msg = f"decision {i} is not retired: it cannot be restored"
+            raise ValueError(msg)
         _log(conn, act, [i], "restored")
 
 

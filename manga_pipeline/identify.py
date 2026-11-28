@@ -163,6 +163,9 @@ def series_for_folder(
 
 def link_manga(conn: db.Connection, manga: suwayomi_replies.Manga, series_id: int) -> None:
     """Store a manga's link to a series; inside the caller's transaction."""
+    if not db.in_transaction(conn):
+        msg = "link_manga runs inside the caller's transaction"
+        raise RuntimeError(msg)
     _manga_subject(manga).write_link(conn, series_id)
 
 
@@ -320,6 +323,8 @@ def _store_kavita_series(ctx: workflow.Context, subject: _Subject, found: kavita
     folder, problem = _folder(ctx, found["id"]) if existing is None else (None, None)
     with db.transaction(conn):
         if existing is None:
+            existing = conn.execute("SELECT id FROM series WHERE kavita_series_id = %s", (found["id"],)).fetchone()
+        if existing is None:
             series_id = db.one_row(
                 conn,
                 """INSERT INTO series (name, kavita_series_id, kavita_library_id, folder, origin, localized_name,
@@ -353,7 +358,7 @@ def _with_folder(ctx: workflow.Context, row: db.Row) -> db.Row:
     folder, problem = _folder(ctx, row["kavita_series_id"])
     with db.transaction(ctx.conn):
         if problem is None:
-            ctx.conn.execute("UPDATE series SET folder = %s WHERE id = %s", (folder, row["id"]))
+            ctx.conn.execute("UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL", (folder, row["id"]))
         else:
             workflow.needs_human(ctx.conn, "series", row["id"], problem)
     return db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (row["id"],))

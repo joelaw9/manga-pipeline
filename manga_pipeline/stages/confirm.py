@@ -32,8 +32,9 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     original = None if kept is None else config.to_stored(ctx.cfg, kept)
 
     def record(conn: db.Connection) -> None:
-        conn.execute(
-            "UPDATE published_file SET state = 'confirmed', original = %s WHERE library_path = %s",
+        db.one_row(
+            conn,
+            "UPDATE published_file SET state = 'confirmed', original = %s WHERE library_path = %s RETURNING id",
             (original, chapter["library_path"]),
         )
 

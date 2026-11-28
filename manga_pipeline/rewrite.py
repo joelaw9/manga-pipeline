@@ -154,7 +154,7 @@ def _compare_series(ctx: workflow.Context, series: db.Row, room: int) -> None:
             digest = _hash(ctx, series)
             if digest == _stored_hash(conn, series["id"]):
                 return
-            todo, wants, _ = _plan(ctx, series)
+            todo, wants, _, _ = _plan(ctx, series)
         except volumes.OverrideError as e:  # the series' own file: a person must fix it, as at comicinfo
             workflow.needs_human(conn, "series", series["id"], f"{e} (comparing its published files)")
             log.warning("%s: series %s (%s): %s", ctx.part, series["id"], series["name"], e)
@@ -208,8 +208,8 @@ class Change(NamedTuple):
     unedited: naming.Unedited | None
 
 
-def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set[str], bool]:
-    """Return (todo, wants, unknown) of 1 series.
+def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set[str], bool, dict[int, db.Row]]:
+    """Return (todo, wants, unknown, files) of 1 series.
 
     todo: {published file id: Change} of the files whose volume, cover or (by a hand edit) title should change, in id
     order; wants: the volumes whose cover image intake should fetch (that file's cover is then left for later); unknown:
@@ -288,7 +288,7 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
         title, kept = edited.get(fid, (None, None, files[fid]["comicinfo_title"] or "", files[fid]["unedited"]))[2:]
         volume, source = moved.get(fid, current)
         todo[fid] = Change(volume, source, cover.get(fid), title, kept)
-    return todo, wants, unknown
+    return todo, wants, unknown, files
 
 
 def _stored_hash(conn: db.Connection, series_id: int) -> str | None:
@@ -521,6 +521,17 @@ def copy_replacing(source: Path, dest: Path, name: str, data: bytes) -> int:
     return size
 
 
+def _assert_target_free(conn: db.Connection, series_id: int, library_path: str, file_id: int, target: Path) -> None:
+    if conn.execute(
+        "SELECT id FROM published_file WHERE library_path = %s AND id <> %s", (library_path, file_id)
+    ).fetchone():
+        msg = f"{target} is already in the library"
+        raise RuntimeError(msg)
+    if publish.queued(conn, series_id, library_path, file_id):
+        msg = f"{target} is queued for another file"
+        raise RuntimeError(msg)
+
+
 def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.NeedsHuman:
     """Queue the rewrite, or a better copy's replacement, on its file's row with the API key's user's progress.
 
@@ -532,7 +543,9 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     """
     conn = ctx.conn
     file = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (chapter["published_file_id"],))
-    if file["pending_path"] == chapter["library_path"] or file["indexed_since"] is not None:
+    if (file["pending_path"] == chapter["library_path"] and file["pending_staged"] == chapter["staged_path"]) or file[
+        "indexed_since"
+    ] is not None:
         return workflow.Done()  # queued, or finished, by an earlier run of this stage
     series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
     old = config.to_local(ctx.cfg, file["library_path"])
@@ -574,14 +587,16 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
         pending_copy = None
 
     def record(c: db.Connection) -> None:
+        _assert_target_free(c, file["series_id"], chapter["library_path"], file["id"], target)
         now = cover and rewrite_covers.current_state(c, chapter["id"], chapter["series_id"], cover)
-        c.execute(
+        db.one_row(
+            c,
             """UPDATE published_file SET pending_path = %s, pending_staged = %s, pending_size = %s,
                 pending_volume = %s, pending_volume_source = %s, pending_cover = %s, pending_step = 0,
                 pending_attempts = 0, carry_pages_read = %s, carry_old_pages = %s, carry_new_pages = %s,
                 carry_page_shift = %s, carry_kavita_modified = %s, carry_cover = %s, pending_copy = %s,
                 pending_title = %s, pending_unedited = %s, pending_parts = %s
-            WHERE id = %s AND pending_path IS NULL""",
+            WHERE id = %s AND pending_path IS NULL RETURNING id""",
             (
                 chapter["library_path"],
                 chapter["staged_path"],
@@ -989,17 +1004,17 @@ def drop(conn: db.Connection, file_id: int, limit: int) -> db.Row:
     file stays busy until refresh_covers runs. workflow.Refused otherwise: a rewrite export is still working on, or one
     past its rename (`rewrite retry` finishes it).
     """
-    row = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
-    if row is None or not (
-        (row["pending_path"] is not None and row["pending_attempts"] >= limit)
-        or (row["indexed_since"] is not None and row["pending_error"] is not None)
-    ):
-        msg = f"published file {file_id} has no stuck rewrite"
-        raise workflow.Refused(msg)
-    if row["pending_path"] is not None and row["pending_step"] >= STEP_RENAMED:
-        msg = f"published file {file_id}'s rewrite has renamed its file in: rewrite retry {file_id} finishes it"
-        raise workflow.Refused(msg)
     with db.transaction(conn):
+        row = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
+        if row is None or not (
+            (row["pending_path"] is not None and row["pending_attempts"] >= limit)
+            or (row["indexed_since"] is not None and row["pending_error"] is not None)
+        ):
+            msg = f"published file {file_id} has no stuck rewrite"
+            raise workflow.Refused(msg)
+        if row["pending_path"] is not None and row["pending_step"] >= STEP_RENAMED:
+            msg = f"published file {file_id}'s rewrite has renamed its file in: rewrite retry {file_id} finishes it"
+            raise workflow.Refused(msg)
         _give_up_copy(conn, row)
         conn.execute(
             sql.SQL("""UPDATE published_file SET {},
@@ -1016,11 +1031,11 @@ def retry(conn: db.Connection, file_id: int) -> db.Row:
 
     workflow.Refused when the row holds no error.
     """
-    row = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
-    if row is None or row["pending_error"] is None:
-        msg = f"published file {file_id} has no failed rewrite"
-        raise workflow.Refused(msg)
     with db.transaction(conn):
+        row = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
+        if row is None or row["pending_error"] is None:
+            msg = f"published file {file_id} has no failed rewrite"
+            raise workflow.Refused(msg)
         conn.execute(
             """UPDATE published_file SET pending_error = NULL, pending_attempts = 0, wait_charges = 0,
                 indexed_since = CASE WHEN indexed_since IS NULL THEN NULL ELSE %s END WHERE id = %s""",
@@ -1173,8 +1188,7 @@ def diff(ctx: workflow.Context, series: db.Row) -> Diff:
     """
     rows, overrides, mangadex, platform = chapter_names.inputs(ctx, series)
     basis = series["naming_basis"]
-    todo, wants, unknown = _plan(ctx, series)
-    files = {r["id"]: r for r in ctx.conn.execute("SELECT * FROM published_file WHERE series_id = %s", (series["id"],))}
+    todo, wants, unknown, files = _plan(ctx, series)
     busy = {
         r[0]
         for r in ctx.conn.execute(

@@ -201,7 +201,8 @@ def _import_ids(conn: db.Connection, series_id: int, entry: Mapping[str, str | i
         found = ids.form(source, value) if source and value is not None else None
         if found:
             conn.execute(
-                "INSERT INTO series_source_id VALUES (%s, %s, 'import', %s) ON CONFLICT DO NOTHING",
+                "INSERT INTO series_source_id (series_id, source, origin, source_id)"
+                " VALUES (%s, %s, 'import', %s) ON CONFLICT DO NOTHING",
                 (series_id, source, found),
             )
 

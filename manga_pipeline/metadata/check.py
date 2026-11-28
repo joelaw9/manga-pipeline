@@ -108,6 +108,9 @@ def due(ctx: workflow.Context) -> list[int]:
 
 def make_urgent(conn: db.Connection, series_id: int) -> None:
     """Make the series' check due at once, for a new chapter; inside the caller's transaction."""
+    if not db.in_transaction(conn):
+        msg = "make_urgent runs inside the caller's transaction"
+        raise RuntimeError(msg)
     conn.execute(
         """INSERT INTO series_check (series_id, urgent) VALUES (%s, true)
         ON CONFLICT (series_id) DO UPDATE SET urgent = true""",

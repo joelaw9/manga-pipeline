@@ -136,6 +136,9 @@ def seen_rows(
 
 def write_seen(conn: db.Connection, rows: Iterable[SeenRow]) -> None:
     """Record seen units inside the caller's transaction; a unit seen again keeps its first time."""
+    if not db.in_transaction(conn):
+        msg = "write_seen runs inside the caller's transaction"
+        raise RuntimeError(msg)
     db.executemany(
         conn,
         """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
@@ -285,6 +288,9 @@ def join(conn: db.Connection, series_key: str, picks: Iterable[Candidate], at: s
     A new candidate opens in the folder its images were written to (p["folder"]). Gone for a pick that found a candidate
     when its images were not written and now finds none. Returns each pick's id, in pick order (picks may share one).
     """
+    if not db.in_transaction(conn):
+        msg = "join runs inside the caller's transaction"
+        raise RuntimeError(msg)
     ids: list[int] = []
     decisions = store.Decisions(conn, series_key)
     for p in picks:

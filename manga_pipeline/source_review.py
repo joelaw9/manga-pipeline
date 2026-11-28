@@ -229,10 +229,11 @@ def survey(ctx: workflow.Context) -> list[str]:
     ).fetchall()
     found: list[tuple[int, str]] = []
     for series in rows:
-        files = published(ctx.conn, series["id"])[-RECENT:]
+        with ctx.conn.transaction():
+            files = published(ctx.conn, series["id"])[-RECENT:]
+            series_layout = layout(ctx.conn, series["id"]) if files else None
         if not files:
             continue
-        series_layout = layout(ctx.conn, series["id"])
         head = f"series {series['id']} {series['name']} ({series_layout or 'no layout'}, {len(files)} files)"
         measured: list[FileMeasures] = []
         for f in files:
@@ -253,16 +254,22 @@ def survey(ctx: workflow.Context) -> list[str]:
 
 def measure(ctx: workflow.Context, series_id: int) -> list[str]:
     """Return the series' published files with their measures, the combined measures, and its linked manga."""
-    series = reviewed(ctx, series_id)
-    series_layout = layout(ctx.conn, series_id)
-    files = [measure_file(ctx, r, series_layout) for r in published(ctx.conn, series_id)]
+    with ctx.conn.transaction():
+        series = reviewed(ctx, series_id)
+        series_layout = layout(ctx.conn, series_id)
+        published_rows = published(ctx.conn, series_id)
+        manga_ids = [
+            manga_id
+            for (manga_id,) in ctx.conn.execute(
+                "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s ORDER BY manga_id", (series_id,)
+            ).fetchall()
+        ]
+    files = [measure_file(ctx, r, series_layout) for r in published_rows]
     c = combine(files[-RECENT:])
     out = [f"series {series_id} {series['name']} ({series_layout or 'no layout'})", *map(file_text, files)]
     out.append(f"combined (latest {min(RECENT, len(files))}): {combined_text(c)}")
     out.append(f"triggers: {', '.join(triggers(c, series_layout)) or 'none'}")
-    for (manga_id,) in ctx.conn.execute(
-        "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s ORDER BY manga_id", (series_id,)
-    ).fetchall():
+    for manga_id in manga_ids:
         m = ctx.suwayomi.manga(manga_id)
         if m is None:
             out.append(f"manga {manga_id}: Suwayomi has none")
@@ -278,9 +285,10 @@ def search(ctx: workflow.Context, series_id: int, source_names: Sequence[str]) -
 
     source_names: the sources to search, in order; none: sources.ranking.
     """
-    series = reviewed(ctx, series_id)
-    rows = published(ctx.conn, series_id)
-    known = _names(ctx.conn, series)
+    with ctx.conn.transaction():
+        series = reviewed(ctx, series_id)
+        rows = published(ctx.conn, series_id)
+        known = _names(ctx.conn, series)
     installed = {s["displayName"]: s["id"] for s in ctx.suwayomi.sources()}
     out: list[str] = []
     for name in source_names or ctx.cfg["sources"]["ranking"]:
@@ -344,14 +352,16 @@ def switch(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
     """
     reviewed(ctx, series_id)
     found, _ = manga(ctx, manga_id)
-    row = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (manga_id,)).fetchone()
-    if row is not None and row["series_id"] != series_id:
-        msg = f"manga {manga_id} is linked to series {row['series_id']}"
-        raise workflow.Refused(msg)
-    if row is not None and found["inLibrary"]:
-        return [f"manga {manga_id} is already linked to series {series_id} and in Suwayomi's library: nothing changed"]
-    if row is None:
-        with db.transaction(ctx.conn):
+    with db.transaction(ctx.conn):
+        row = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (manga_id,)).fetchone()
+        if row is not None and row["series_id"] != series_id:
+            msg = f"manga {manga_id} is linked to series {row['series_id']}"
+            raise workflow.Refused(msg)
+        if row is not None and found["inLibrary"]:
+            return [
+                f"manga {manga_id} is already linked to series {series_id} and in Suwayomi's library: nothing changed"
+            ]
+        if row is None:
             ctx.conn.execute(
                 "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) VALUES (%s, %s, %s, %s)",
                 (manga_id, str(found["sourceId"]), found["title"], series_id),

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from manga_pipeline import config, db
+from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, chapter_scan, store
 from manga_pipeline.stages import junk as junk_stage
 
@@ -117,7 +118,11 @@ def listing(
 def chapters(conn: db.Connection, candidate_id: int) -> int:
     """How many chapters wait on a candidate."""
     return db.one_row(
-        conn, "SELECT count(*) FROM junk_scan WHERE candidates::jsonb @> to_jsonb(%s::bigint)", (candidate_id,)
+        conn,
+        sql.SQL("SELECT count(*) FROM {} AND js.candidates::jsonb @> to_jsonb(%s::bigint)").format(
+            candidates.WAITING_SCANS
+        ),
+        (candidate_id,),
     )[0]
 
 
