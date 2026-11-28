@@ -405,11 +405,13 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_10_and_names_its_show_and_cut_forms():
+def test_the_prompt_is_version_11_and_names_its_show_and_cut_forms():
+    """Prompt v11 names all cut/show/batch forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 10" in text, "the version with --edge, --credit, --apply-if-clean and mixed bundles"
+    assert "prompt version 11" in text, "the version with pre-injection, --batch, and context.png-only strips"
     forms = (
         "{prefix} show ID [ID ...]",
+        "{prefix} decide --batch ID:junk|keep|unsure",
         "{prefix} cut --spans ID",
         "{prefix} cut --spans CHAPTER A:B",
         "{prefix} cut --spans CHAPTER head|tail",
@@ -420,6 +422,8 @@ def test_the_prompt_is_version_10_and_names_its_show_and_cut_forms():
         "--record DIGEST",
         "When a bundle mixes junk and content across separate members",
         "When junk and content share rows inside 1 bundle member",
+        "read `context.png` only",
+        "already provided at the",
     )
     for form in forms:
         assert form in text, f"the prompt names the form {form!r}"
@@ -525,3 +529,122 @@ def test_a_review_records_an_edge_with_apply_if_clean_in_one_call(site, tmp_path
     assert site.rows("SELECT verdict, decider, chain IS NOT NULL FROM junk_decision WHERE retired_by IS NULL") == [
         ("junk", "claude", True),
     ]
+
+
+@budget(load="pure")
+def test_claude_model_is_passed_when_set_and_omitted_when_empty(tmp_path):
+    """junk.claude_model passes --model only when non-empty, is machine-local, and is no secret."""
+    exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
+    exe.write_text("", encoding="utf-8")
+    exe.chmod(0o755)
+    base = config.load()
+    base["junk"]["claude_path"] = str(exe)
+    base["junk"]["claude_model"] = ""
+    argv_default = review_run.command(base, "p")
+    assert "--model" not in argv_default, argv_default
+    base["junk"]["claude_model"] = "claude-sonnet-4-6"
+    argv_model = review_run.command(base, "p")
+    assert argv_model[-2:] == ["--model", "claude-sonnet-4-6"], argv_model
+    assert "claude_model" not in fleet.shared_settings(base).get("junk", {}), "claude_model is machine-local"
+    assert review_run.child_config(base)["junk"]["claude_model"] == "claude-sonnet-4-6", "not treated as a secret"
+
+
+@budget(load="subprocess", seconds=30)
+def test_review_preinjects_listing_and_show_details_and_preserves_literal_prefix_in_ocr(world, tmp_path):
+    """Prompt stdin includes the listing and show blocks, without substituting literal {prefix} in OCR text."""
+    with closing(db.connect(world.cfg)) as conn:
+        folder = one(conn, "SELECT folder FROM junk_candidate")
+    info_path = config.abs_path(world.cfg["paths"]["candidates"]) / folder / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["text"] = "literal {prefix} in ocr"
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["decide_batch:keep"])
+    code, cfg = review_cmd(tmp_path, world.cfg, exe)
+    assert code == 0, dumps(tmp_path / "claude", "log")
+    prompt = (tmp_path / "claude" / "dump" / "prompt-0.txt").read_text(encoding="utf-8")
+    assert "## Candidates to review" in prompt, prompt
+    assert "## Candidate details" in prompt, prompt
+    assert "text: literal {prefix} in ocr" in prompt, "manifest is appended after {prefix} substitution"
+    (log,) = dumps(tmp_path / "claude", "log")
+    assert [(e[0], e[1]) for e in log] == [("decide_batch", 0)], f"0 list/show calls needed: {log}"
+    assert [(r["reviews"], r["review_open"]) for r in candidate_rows(cfg)] == [(1, 0)], "counted once"
+    with closing(db.connect(cfg)) as conn:
+        assert one(conn, "SELECT verdict FROM junk_decision") == "keep"
+
+
+@budget(load="db", seconds=15)
+def test_review_handles_share_unreachable_during_manifest_build_and_empty_listing_race(world, tmp_path, monkeypatch):
+    """Share drop during manifest build records unreachable and exits 0; empty listing race spawns no Claude."""
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, ["decide_batch:keep"]))
+    with closing(db.connect(world.cfg)) as conn:
+        monkeypatch.setattr(review, "format_listing", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(5, "share")))
+        review_run.run(world.cfg, conn)
+        last = one(conn, "SELECT value FROM meta WHERE key = 'junk-review.last_result'")
+        assert last == "unreachable: share", last
+        assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], "not counted"
+        monkeypatch.setattr(review, "listing", lambda *_a, **_kw: [])
+        review_run.run(world.cfg, conn)
+        assert one(conn, "SELECT value FROM meta WHERE key = 'junk-review.last_result'") == "ok: nothing to review"
+
+
+@budget(load="db", seconds=15)
+@pytest.mark.parametrize(
+    ("argv", "needle"),
+    [
+        ([], "junk decide takes"),
+        (["1:junk"], "junk decide takes"),
+        (["1:junk", "keep"], "use --batch"),
+        (["1", "bogus"], "verdict must be one of"),
+        (["--batch", "badtoken"], "bad --batch item"),
+        (["--batch", "1:junk", "1:keep"], "named twice"),
+        (["2", "keep", "--batch", "1:junk"], "not positional arguments"),
+        (["--batch", "1:junk", "--keep-rest"], "not --batch"),
+    ],
+    ids=[
+        "empty",
+        "single-batch-token-no-flag",
+        "colon-id-no-flag",
+        "bad-verdict",
+        "bad-batch",
+        "dup-id-batch",
+        "mixed-pos",
+        "keep-rest",
+    ],
+)
+def test_cli_junk_decide_refuses_malformed_inputs_with_exit_2(world, tmp_path, capsys, argv, needle):
+    """Malformed positional or --batch junk decide invocations exit 2 (never uncaught exit 1)."""
+    cfg_path = str(config_file(tmp_path, world.cfg))
+    code = cli.main(["--config", cfg_path, "junk", "decide", *argv])
+    err = capsys.readouterr().err
+    assert code == 2, err
+    assert needle in err, err
+
+
+@budget(load="db", seconds=15)
+def test_cli_junk_decide_batch_supports_repeated_flag(site, tmp_path, capsys):
+    """Repeated --batch flags extend rather than overwrite earlier pairs."""
+    c1 = real_head(site, 2, "Long")
+    c2 = real_head(site, 2, "Other")
+    ids = [r[0] for r in site.rows("SELECT id FROM junk_candidate ORDER BY id")]
+    assert len(ids) == 2, (c1, c2, ids)
+    cfg_path = str(config_file(tmp_path, site.cfg))
+    code = cli.main(["--config", cfg_path, "junk", "decide", "--batch", f"{ids[0]}:junk", "--batch", f"{ids[1]}:keep"])
+    err = capsys.readouterr().err
+    assert code == 0, err
+    verdicts = dict(site.rows("SELECT source, verdict FROM junk_decision ORDER BY id"))
+    assert verdicts == {f"candidate {ids[0]}": "junk", f"candidate {ids[1]}": "keep"}, verdicts
+
+
+@budget(load="db", seconds=15)
+def test_timeout_with_zero_json_lines_counts_no_review(world, tmp_path, monkeypatch):
+    """A Claude timeout before emitting any JSON line clears review_open without incrementing reviews."""
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["decide_batch:keep"])
+    world.cfg["junk"]["claude_path"] = str(exe)
+
+    def raise_timeout(*_a, **_kw):
+        raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
+
+    monkeypatch.setattr(review_run.subprocess, "run", raise_timeout)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
+        review_run.run(world.cfg, conn)
+    assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], "0 reviews counted"

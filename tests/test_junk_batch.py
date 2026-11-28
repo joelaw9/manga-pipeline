@@ -266,7 +266,7 @@ def test_near_candidates_of_1_kind_form_a_group_with_sheets_within_the_bounds(si
     rows = review.listing(conn, cfg, "r1")
     near = groups.near_groups(rows)
     assert [[r["id"] for r in g] for g in near] == [tall, wide], "2 groups of near blocks; the far one in none"
-    written = groups.write_sheets(cfg, "r1", [(f"group-{n}", g) for n, g in enumerate(near, 1)])
+    written = groups.write_sheets(cfg, "r1", [(f"group-{n}", g, "unit.png") for n, g in enumerate(near, 1)])
     assert [len(members) for members, _ in written] == [6, 5], "every member is on its group's sheets"
     for _, sheets in written:
         for sheet in sheets:
@@ -370,3 +370,74 @@ def test_a_decision_made_from_a_candidate_names_its_images(site):
     review.decide(conn, [cid], "junk", None, AT)
     folder = one(conn, "SELECT folder FROM junk_candidate WHERE id = %s", (cid,))
     assert one(conn, "SELECT images FROM junk_decision") == folder, "the decision keeps the candidate's images"
+
+
+@budget(load="db")
+def test_bundle_sheets_tile_context_png_while_group_sheets_tile_unit_png(site):
+    """review.format_listing tiles context.png for bundles and unit.png for near groups."""
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    c1 = a.candidate(FAR[0])
+    c2 = a.candidate(FAR[0] ^ 1)
+    with db.transaction(conn):
+        conn.execute(
+            "UPDATE junk_scan SET bundles = %s WHERE chapter_id = (SELECT min(chapter_id) FROM junk_scan)",
+            (json.dumps([{"ids": [c1, c2], "size": 2}]),),
+        )
+    for cid in (c1, c2):
+        folder = candidates.folder(cfg, one(conn, "SELECT folder FROM junk_candidate WHERE id = %s", (cid,)))
+        Image.new("RGB", (200, 120), (220, 0, 0)).save(folder / "unit.png")
+        Image.new("RGB", (200, 120), (0, 0, 220)).save(folder / "context.png")
+    rows = review.listing(conn, cfg, "r1")
+    lines = review.format_listing(cfg, conn, rows, "r1")
+    group_sheet = next(ln.split("\t")[2] for ln in lines if ln.startswith("group 1\t"))
+    bundle_sheet = next(ln.split("\t")[2] for ln in lines if ln.startswith("bundle 1\t"))
+    with Image.open(group_sheet) as im:
+        assert im.getpixel((10, 10)) == (220, 0, 0), "group sheet tiles unit.png"
+    with Image.open(bundle_sheet) as im:
+        assert im.getpixel((10, 10)) == (0, 0, 220), "bundle sheet tiles context.png"
+
+
+@budget(load="db")
+def test_decide_batch_records_mixed_verdicts_across_series_in_one_transaction(site):
+    """review.decide_batch writes junk, keep and unsure across series in 1 atomic transaction."""
+    cfg, conn = site
+    c1 = Series(cfg, conn, "A").candidate(FAR[0])
+    c2 = Series(cfg, conn, "B").candidate(FAR[1])
+    c3 = Series(cfg, conn, "B").candidate(FAR[2])
+    review.listing(conn, cfg, "r1")
+    overrides = review.decide_batch(conn, [(c1, "junk"), (c2, "keep"), (c3, "unsure")], "r1", AT)
+    assert overrides == [], overrides
+    decisions = dict(conn.execute("SELECT source, verdict FROM junk_decision ORDER BY id").fetchall())
+    assert decisions == {f"candidate {c1}": "junk", f"candidate {c2}": "keep"}, decisions
+    assert one(conn, "SELECT verdict FROM junk_candidate WHERE id = %s", (c3,)) == "unsure"
+
+
+@budget(load="db")
+def test_decide_batch_is_atomic_and_refuses_duplicates_and_bad_tokens(site):
+    """Duplicate IDs, closed IDs or bad tokens refuse the entire batch with nothing written."""
+    cfg, conn = site
+    c1 = Series(cfg, conn, "A").candidate(FAR[0])
+    review.listing(conn, cfg, "r1")
+    with pytest.raises(review.Refused, match="named twice"):
+        review.decide_batch(conn, [(c1, "junk"), (c1, "keep")], "r1", AT)
+    with pytest.raises(review.Refused, match="no such candidate"):
+        review.decide_batch(conn, [(c1, "junk"), (999999, "keep")], "r1", AT)
+    with pytest.raises(review.Refused, match="bad --batch item"):
+        review.parse_batch_item("notanid:junk")
+    with pytest.raises(review.Refused, match="bad --batch item"):
+        review.parse_batch_item("1:bogus")
+    assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "nothing written on refusal"
+
+
+@budget(load="db")
+def test_decide_batch_refuses_conflicting_verdicts_on_matching_candidates(site):
+    """Conflicting verdicts on 2 matching open candidates in 1 --batch roll back atomically."""
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    c1 = a.candidate(FAR[0], kind="block")
+    c2 = a.candidate(FAR[0] ^ 1, kind="probe")
+    review.listing(conn, cfg, "r1")
+    with pytest.raises(review.Refused, match="conflicts with another verdict"):
+        review.decide_batch(conn, [(c1, "junk"), (c2, "keep")], "r1", AT)
+    assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "entire batch rolled back"

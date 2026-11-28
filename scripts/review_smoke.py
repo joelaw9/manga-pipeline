@@ -5,11 +5,11 @@ Runs 1 real junk review on fixture chapters, apart from the pipeline: a scratch 
 holds 3 chapters at junk, made from synthetic images: story panels of noise, then the same 2 tail blocks, a scanlator
 credit ("join our discord": a keyword reason, junk) and an official localization credit ("translated by" a publisher:
 keyword `translat`, and in all 3 chapters; keep). `process` opens their candidates, then `junk review` runs with the
-real Claude. It passes when the review's result is `ok`, it read at least 4 images and showed both candidates, the
+real Claude. It passes when the review's result is `ok`, it read at least 2 images, the
 credit is junk and the localization credit keep; a verdict miss runs it once more from scratch, a second miss fails.
 
 The scratch config is config.yaml.example with the test login, every path under the scratch folder, and from this
-machine's config only the Claude executable, the OCR device and workers and the image tools. Its Claude token
+machine's config only the Claude executable and model, the OCR device and workers and the image tools. Its Claude token
 (junk.claude_token, from the file or MANGA_PIPELINE_JUNK_CLAUDE_TOKEN) reaches the commands as that variable, the only
 MANGA_PIPELINE_ variable they are given, and is written nowhere. The scratch database
 and folder are removed at the end, a failed run's too. Costs about 1 review of tokens a run. No lock: it touches
@@ -48,7 +48,7 @@ LOGIN = {"host": "localhost", "port": 5432, "user": "mp_test", "password": "mp_t
 SERIES = "Smoke Strip"
 CREDIT = ("JOIN OUR DISCORD", "for early chapters")  # junk
 LOCALIZATION = ("Translated by Lezhin Entertainment", "Lettering by Kim Min")  # keep: an official credit
-MIN_READS, MIN_SHOWN = 4, 2  # each candidate's 2 images; show on each
+MIN_READS, MIN_SHOWN = 2, 0  # 1 context.png read per strip candidate; show is pre-injected into the prompt
 WIDTH, PAGE_H, PAGES = 800, 2000, 3
 TOOLS = ("avifenc", "avifdec", "jpegtran", "oxipng", "vship")  # config.ToolsConfig
 Run = Callable[[Path, list[str]], None]  # runs 1 pipeline command with a config file
@@ -97,6 +97,7 @@ def scratch_config(machine: config.Config, folder: Path) -> Path:
     values |= {
         "logging.dir": (folder / "logs").as_posix(),
         "junk.claude_path": machine["junk"]["claude_path"],
+        "junk.claude_model": machine["junk"]["claude_model"],
         "junk.ocr_device": machine["junk"]["ocr_device"],
         "junk.ocr_workers": machine["junk"]["ocr_workers"],
     }

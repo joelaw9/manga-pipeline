@@ -180,6 +180,7 @@ class JunkConfig(TypedDict):
 
     claude_token: str | None
     claude_path: str
+    claude_model: str
     review_limit: int
     review_batch: int
     ocr_device: str

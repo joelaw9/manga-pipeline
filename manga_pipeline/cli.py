@@ -49,7 +49,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.junk import backup, candidates, cut, groups, late, redecide, review, review_run, show, store, where
+from manga_pipeline.junk import backup, candidates, cut, late, redecide, review, review_run, show, store, where
 from manga_pipeline.metadata import audit, human, importer, naming, sources
 
 # Not __name__: under python -m it is "__main__", outside the package logger that logs.setup configures.
@@ -492,10 +492,6 @@ def _junk_db(cfg: config.Config) -> closing[db.Connection]:
     return _database(cfg, "list, show, decide or re-decide")
 
 
-def _folder(cfg: config.Config, row: db.Row) -> Path:
-    return candidates.folder(cfg, row["folder"])
-
-
 def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
     """Print the published files whose junk edit would remove other pixels today (`junk late`, read only).
 
@@ -519,29 +515,7 @@ def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
             rows = review.listing(conn, cfg, review_id, everything=args.all)
         except review.Refused as e:
             raise workflow.Refused(str(e)) from None
-        near = groups.near_groups(rows) if review_id else []
-        bundled = review.listed_bundles(rows, candidates.bundles(conn))
-        labels: dict[int, list[str]] = {}
-        for n, members in enumerate(near, 1):
-            for r in members:
-                labels.setdefault(r["id"], []).append(f"group {n}")
-        for n, members in enumerate(bundled, 1):
-            for r in members:
-                labels.setdefault(r["id"], []).append(f"bundle {n}")
-        for r in rows:
-            folder = _folder(cfg, r)
-            fields: list[str] = [str(r["id"]), r["series_key"], r["kind"], f"chapters {review.chapters(conn, r['id'])}"]
-            if args.all:
-                fields += [f"reviews {r['reviews']}", f"verdict {r['verdict'] or '-'}"]
-            fields += labels.get(r["id"], [])
-            print("	".join([*fields, str(folder / "unit.png"), str(folder / "context.png")]))
-    if review_id:
-        named = [(f"group-{n}", g) for n, g in enumerate(near, 1)] + [
-            (f"bundle-{n}", b) for n, b in enumerate(bundled, 1)
-        ]
-        for (name, _), (members, sheets) in zip(named, groups.write_sheets(cfg, review_id, named), strict=True):
-            ids = ",".join(str(r["id"]) for r in members)
-            print("	".join([name.replace("-", " "), f"ids {ids}", *(str(s) for s in sheets)]))
+        _lines(review.format_listing(cfg, conn, rows, review_id, everything=args.all))
 
 
 def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -556,27 +530,68 @@ def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
             print("\n".join(show.lines(cfg, conn, row)))
 
 
+def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: str | None, decider: str) -> None:
+    if args.tokens:
+        msg = "--batch takes ID:VERDICT pairs, not positional arguments"
+        raise workflow.Refused(msg)
+    if args.keep_rest:
+        msg = "--keep-rest goes with positional IDs junk, not --batch"
+        raise workflow.Refused(msg)
+    try:
+        items = [review.parse_batch_item(t) for t in args.batch]
+    except review.Refused as e:
+        raise workflow.Refused(str(e)) from None
+    with _junk_db(cfg) as conn:
+        try:
+            overrides = review.decide_batch(conn, items, review_id, workflow.now(conn))
+        except review.Refused as e:
+            raise workflow.Refused(str(e)) from None
+    log.info("junk candidate(s) %s decided in batch by %s", items, decider)
+    for o in overrides:
+        log.warning("%s", review.override_text(o))
+
+
+def _parse_decide_tokens(tokens: Sequence[str]) -> tuple[list[int], str]:
+    min_decide_tokens = 2  # at least 1 candidate ID and 1 verdict
+    if len(tokens) < min_decide_tokens:
+        msg = "junk decide takes ID [ID ...] junk|keep|unsure, or --batch ID:VERDICT ..."
+        raise workflow.Refused(msg)
+    *id_tokens, verdict = tokens
+    if not all(t.isdecimal() for t in id_tokens):
+        bad = next(t for t in id_tokens if not t.isdecimal())
+        msg = f"candidate id must be a whole number, got {bad!r} (use --batch for ID:VERDICT pairs)"
+        raise workflow.Refused(msg)
+    if verdict not in review.VERDICTS:
+        msg = f"verdict must be one of {review.VERDICTS}, got {verdict!r}"
+        raise workflow.Refused(msg)
+    return [int(t) for t in id_tokens], verdict
+
+
 def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
     """Record a verdict on junk candidates, by claude under a review run, else by a human (`junk decide`), all or none.
 
-    --keep-rest (junk, inside a review): the rest of that series the review listed is kept. Then a warning for each
-    page keep that overrides a frame junk decision it leaves (A24, review.page_keeps_over).
+    Supports either positional `ID [ID ...] junk|keep|unsure [--keep-rest]` or `--batch ID:VERDICT [ID:VERDICT ...]`.
+    Then logs a warning for each page keep that overrides a frame junk decision it leaves (A24, review.page_keeps_over).
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
     decider = "claude" if review_id else "human"
-    if args.keep_rest and args.verdict != "junk":
-        msg = f"--keep-rest goes with junk, not {args.verdict}"
+    if args.batch:
+        _junk_decide_batch(cfg, args, review_id, decider)
+        return
+    ids, verdict = _parse_decide_tokens(args.tokens)
+    if args.keep_rest and verdict != "junk":
+        msg = f"--keep-rest goes with junk, not {verdict}"
         raise workflow.Refused(msg)
     with _junk_db(cfg) as conn:
         try:
             if args.keep_rest:
-                kept, overrides = review.decide_junk_keeping_rest(conn, args.ids, review_id, workflow.now(conn))
+                kept, overrides = review.decide_junk_keeping_rest(conn, ids, review_id, workflow.now(conn))
             else:
-                overrides = review.decide(conn, args.ids, args.verdict, review_id, workflow.now(conn))
+                overrides = review.decide(conn, ids, verdict, review_id, workflow.now(conn))
                 kept = []
         except review.Refused as e:
             raise workflow.Refused(str(e)) from None
-    log.info("junk candidate(s) %s decided %s by %s", args.ids, args.verdict, decider)
+    log.info("junk candidate(s) %s decided %s by %s", ids, verdict, decider)
     if kept:
         log.info("junk candidate(s) %s kept as the rest by %s", [r["id"] for r in kept], decider)
     for o in overrides:
@@ -983,9 +998,17 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     show = junk.add_parser("show", help="candidates' images, OCR text and reason")
     show.add_argument("ids", type=int, nargs="+", metavar="ID", help="candidate ids")
     show.set_defaults(command="junk show")
-    decide = junk.add_parser("decide", help="record a verdict on candidates")
-    decide.add_argument("ids", type=int, nargs="+", metavar="ID", help="candidate ids, decided together or not at all")
-    decide.add_argument("verdict", choices=review.VERDICTS, help="junk, keep or unsure")
+    decide = junk.add_parser("decide", help="record verdicts on candidates")
+    decide.add_argument(
+        "tokens", nargs="*", metavar="ID... VERDICT", help="candidate ids followed by junk, keep or unsure"
+    )
+    decide.add_argument(
+        "--batch",
+        action="extend",
+        nargs="+",
+        metavar="ID:VERDICT",
+        help="mixed verdicts recorded atomically in 1 transaction",
+    )
     decide.add_argument(
         "--keep-rest", action="store_true", help="with junk, inside a review: keep the rest of the series it listed"
     )

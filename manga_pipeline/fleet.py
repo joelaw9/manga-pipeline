@@ -30,6 +30,7 @@ MACHINE_LOCAL_KEYS = (
     ("junk", "ocr_device"),
     ("junk", "ocr_workers"),
     ("junk", "claude_path"),
+    ("junk", "claude_model"),
     ("suwayomi", "url"),
     ("kavita", "url"),
 )

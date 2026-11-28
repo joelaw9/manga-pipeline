@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from manga_pipeline import config, db
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chapter_scan, store
+from manga_pipeline.junk import candidates, chapter_scan, groups, store
 from manga_pipeline.stages import junk as junk_stage
 
 REVIEW_ID_VARIABLE = "MANGA_JUNK_REVIEW_ID"  # set by junk review in Claude's environment
@@ -113,6 +113,43 @@ def listing(
                 (review_id, [r["id"] for r in rows]),
             )
     return rows
+
+
+def format_listing(
+    cfg: config.Config,
+    conn: db.Connection,
+    rows: Sequence[db.Row],
+    review_id: str | None,
+    *,
+    everything: bool = False,
+) -> list[str]:
+    """Format `junk list` lines for `rows` and, under a review id, write group and bundle sheets."""
+    near = groups.near_groups(rows) if review_id else []
+    bundled = listed_bundles(rows, candidates.bundles(conn))
+    labels: dict[int, list[str]] = {}
+    for n, members in enumerate(near, 1):
+        for r in members:
+            labels.setdefault(r["id"], []).append(f"group {n}")
+    for n, members in enumerate(bundled, 1):
+        for r in members:
+            labels.setdefault(r["id"], []).append(f"bundle {n}")
+    out: list[str] = []
+    for r in rows:
+        folder = candidates.folder(cfg, r["folder"])
+        fields: list[str] = [str(r["id"]), r["series_key"], r["kind"], f"chapters {chapters(conn, r['id'])}"]
+        if everything:
+            fields += [f"reviews {r['reviews']}", f"verdict {r['verdict'] or '-'}"]
+        fields += labels.get(r["id"], [])
+        out.append("\t".join([*fields, str(folder / "unit.png"), str(folder / "context.png")]))
+    if review_id:
+        named: Sequence[tuple[str, Sequence[db.Row], str]] = [
+            *((f"group-{n}", g, "unit.png") for n, g in enumerate(near, 1)),
+            *((f"bundle-{n}", b, "context.png") for n, b in enumerate(bundled, 1)),
+        ]
+        for (name, _, _), (members, sheet_paths) in zip(named, groups.write_sheets(cfg, review_id, named), strict=True):
+            ids = ",".join(str(r["id"]) for r in members)
+            out.append("\t".join([name.replace("-", " "), f"ids {ids}", *(str(s) for s in sheet_paths)]))
+    return out
 
 
 def chapters(conn: db.Connection, candidate_id: int) -> int:
@@ -303,6 +340,49 @@ def decide(
     with db.transaction(conn):
         rows = _open_all(conn, candidate_ids, review_id)
         written = _record(conn, rows, verdict, review_id, at)
+    return overrides_of(conn, written)
+
+
+def parse_batch_item(token: str) -> tuple[int, str]:
+    """Parse 1 `ID:VERDICT` token for `junk decide --batch`; Refused on bad syntax or verdict."""
+    id_s, sep, verdict = token.partition(":")
+    if not (sep and id_s.isdecimal() and verdict in VERDICTS):
+        msg = f"bad --batch item {token!r}: expected ID:VERDICT with verdict in {VERDICTS}"
+        raise Refused(msg)
+    return int(id_s), verdict
+
+
+def decide_batch(
+    conn: db.Connection, items: Sequence[tuple[int, str]], review_id: str | None, at: str
+) -> list[Override]:
+    """Record mixed verdicts `(candidate_id, verdict)` in 1 atomic transaction, all or none; return frame overrides."""
+    if not items:
+        msg = "--batch requires at least 1 ID:VERDICT pair"
+        raise Refused(msg)
+    for _, verdict in items:
+        if verdict not in VERDICTS:
+            msg = f"verdict must be one of {VERDICTS}, got {verdict!r}"
+            raise Refused(msg)
+    with db.transaction(conn):
+        rows = _open_all(conn, [cid for cid, _ in items], review_id)
+        by_verdict: dict[str, list[db.Row]] = {v: [] for v in VERDICTS}
+        for row, (_, verdict) in zip(rows, items, strict=True):
+            by_verdict[verdict].append(row)
+        written: list[store.Decision] = []
+        for verdict in VERDICTS:
+            group = by_verdict[verdict]
+            if not group:
+                continue
+            if written:
+                lookup = store.by_series(conn)
+                for r in group:
+                    if (cov := candidates.covering(lookup, r)) is not None:
+                        msg = (
+                            f"junk candidate {r['id']} conflicts with another verdict in this batch:"
+                            f" {_covered(cov, r['series_key'])}"
+                        )
+                        raise Refused(msg)
+            written.extend(_record(conn, group, verdict, review_id, at))
     return overrides_of(conn, written)
 
 

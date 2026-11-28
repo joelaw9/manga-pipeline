@@ -20,14 +20,14 @@ import shutil
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePath
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import yaml
 
 from manga_pipeline import config, db, workflow
-from manga_pipeline.junk import candidates, groups, review
+from manga_pipeline.junk import candidates, groups, review, show
 
 log = logging.getLogger(__name__)
 
@@ -155,8 +155,8 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
     if claude is None:
         msg = f"junk.claude_path {cfg['junk']['claude_path']!r} is no executable"
         raise ReviewError(msg)
-    candidates = str(config.abs_path(cfg["paths"]["candidates"]))
-    return [
+    candidates_dir = str(config.abs_path(cfg["paths"]["candidates"]))
+    argv = [
         claude,
         "-p",
         "--output-format",
@@ -167,14 +167,17 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
         "--tools",
         "Read,Bash",
         "--allowedTools",
-        f"Read({rule_path(candidates)}/**)",
+        f"Read({rule_path(candidates_dir)}/**)",
         f"Bash({prefix} list)",  # exactly: `list --all` is a person's
         f"Bash({prefix} show *)",
         f"Bash({prefix} decide *)",
         f"Bash({prefix} cut *)",
         "--add-dir",
-        candidates,
+        candidates_dir,
     ]
+    if model := cfg["junk"]["claude_model"].strip():
+        argv.extend(["--model", model])
+    return argv
 
 
 def _meta(conn: db.Connection, values: Iterable[tuple[str, str]]) -> None:
@@ -186,8 +189,67 @@ def _meta(conn: db.Connection, values: Iterable[tuple[str, str]]) -> None:
         )
 
 
+class _ClaudeCall(NamedTuple):
+    """Validated inputs for 1 `claude -p` invocation."""
+
+    cmd: Sequence[str]
+    env: Mapping[str, str]
+    prefix: str
+    review_id: str
+    manifest: str
+
+
+def _build_manifest(cfg: config.Config, conn: db.Connection, rows: Sequence[db.Row], review_id: str) -> str:
+    """Format the pre-injected listing and `show` details for `rows`, writing group and bundle sheets."""
+    with workflow.share_errors():
+        list_lines = review.format_listing(cfg, conn, rows, review_id)
+        details = ["\n".join(show.lines(cfg, conn, r)) for r in rows]
+    return "## Candidates to review\n\n" + "\n".join(list_lines) + "\n\n## Candidate details\n\n" + "\n\n".join(details)
+
+
+def _finish_candidates(conn: db.Connection, review_id: str, *, ran: bool) -> tuple[int, int]:
+    """Close `review_open` for `review_id`; increment `reviews` only when Claude emitted >= 1 JSON line."""
+    with db.transaction(conn):
+        if ran:
+            reviewed = conn.execute(
+                """UPDATE junk_candidate SET reviews = reviews + 1, review_open = 0
+                WHERE review_id = %s AND review_open = 1 RETURNING verdict = 'unsure'""",
+                (review_id,),
+            ).fetchall()
+            return len(reviewed), sum(bool(r[0]) for r in reviewed)
+        conn.execute(
+            "UPDATE junk_candidate SET review_open = 0 WHERE review_id = %s AND review_open = 1",
+            (review_id,),
+        )
+        return 0, 0
+
+
+def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_id: str) -> tuple[str, bool, bool]:
+    """Build config, list candidates, build manifest, and invoke Claude; returns `(result, ran, unreachable)`."""
+    folder.mkdir(parents=True)
+    child = folder / f"{review_id}.yaml"
+    child.write_bytes(yaml.safe_dump(child_config(cfg), sort_keys=False).encode("utf-8"))
+    prefix = join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
+    try:
+        cmd = command(cfg, prefix)
+        env = child_env(cfg["junk"]["claude_token"], review_id)
+    except ReviewError as e:  # Claude could not start: recorded as the result, nothing listed
+        return f"error: {e}", False, False
+    rows = review.listing(conn, cfg, review_id)
+    if not rows:
+        log.info("junk review: no candidate to review")
+        return "ok: nothing to review", False, False
+    try:
+        manifest = _build_manifest(cfg, conn, rows, review_id)
+    except workflow.Unreachable as e:
+        log.warning("junk review: unreachable (%s), review ended", e)
+        return f"unreachable: {e.service}", False, True
+    result, ran = _claude(cfg, _ClaudeCall(cmd, env, prefix, review_id, manifest))
+    return result, ran, False
+
+
 def run(cfg: config.Config, conn: db.Connection) -> None:
-    """Run 1 review. Raises ReviewError when Claude's run failed; the reviews are counted either way."""
+    """Run 1 review. Raises ReviewError when Claude's run failed; the reviews are counted once Claude runs."""
     _meta(conn, [("last_start", workflow.now(conn))])
     with db.transaction(conn):
         conn.execute("UPDATE junk_candidate SET review_open = 0 WHERE review_open = 1")  # left by a killed review
@@ -209,74 +271,65 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         _meta(conn, [("last_end", end), ("last_result", "ok: nothing to review"), ("last_success", end)])
         return
     review_id = uuid.uuid4().hex
-    result = "error: not run"
+    result, ran, unreachable = "error: not run", False, False
     try:
-        folder.mkdir(parents=True)
-        child = folder / f"{review_id}.yaml"
-        child.write_bytes(yaml.safe_dump(child_config(cfg), sort_keys=False).encode("utf-8"))
-        prefix = join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
-        try:
-            result = _claude(cfg, prefix, review_id)
-        except ReviewError as e:  # Claude could not start: recorded as the result
-            result = f"error: {e}"
+        result, ran, unreachable = _run_session(cfg, conn, folder, review_id)
     finally:
-        with db.transaction(conn):
-            reviewed = conn.execute(
-                """UPDATE junk_candidate SET reviews = reviews + 1, review_open = 0
-                WHERE review_id = %s AND review_open = 1 RETURNING verdict = 'unsure'""",
-                (review_id,),
-            ).fetchall()
-            counted = len(reviewed)
-            unsure = sum(bool(r[0]) for r in reviewed)
+        counted, unsure = _finish_candidates(conn, review_id, ran=ran)
         shutil.rmtree(folder, ignore_errors=True)
         groups.remove_all(cfg)
         end = workflow.now(conn)
         ok = result.startswith("ok")
         _meta(conn, [("last_end", end), ("last_result", result)] + ([("last_success", end)] if ok else []))
         log.info("junk review %s: %s; %d candidate(s) reviewed, %d unsure", review_id, result, counted, unsure)
-    if not ok:
+    if not unreachable and not ok:
         raise ReviewError(result)
 
 
-def _claude(cfg: config.Config, prefix: str, review_id: str) -> str:
-    """Run Claude; returns "ok: ..." or "error: ..."."""
-    prompt = PROMPT.read_text(encoding="utf-8").replace("{prefix}", prefix)
-    env = child_env(cfg["junk"]["claude_token"], review_id)
+def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
+    """Run Claude; returns `("ok: ..." | "error: ...", ran)` where `ran` is True when Claude emitted >= 1 JSON line."""
+    prompt = PROMPT.read_text(encoding="utf-8").replace("{prefix}", call.prefix)
+    if call.manifest:
+        prompt = f"{prompt}\n\n{call.manifest}\n"
     cwd = config.abs_path(cfg["paths"]["candidates"])
     cwd.mkdir(parents=True, exist_ok=True)
     # stdout to a file in the review's scratch: stream-json repeats every image read, too much to hold in memory
-    out = config.abs_path(cfg["paths"]["scratch"]) / "junk-review" / f"{review_id}.jsonl"
+    out = config.abs_path(cfg["paths"]["scratch"]) / "junk-review" / f"{call.review_id}.jsonl"
     try:
         with out.open("wb") as stdout:
             done = subprocess.run(
-                command(cfg, prefix),
+                call.cmd,
                 input=prompt.encode("utf-8"),
                 stdout=stdout,
                 stderr=subprocess.DEVNULL,
-                env=env,
+                env=call.env,
                 cwd=cwd,
                 timeout=TIMEOUT_S,
                 check=False,  # the exit is judged below
             )
     except subprocess.TimeoutExpired:
         lines = _reply(out)
-        return f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, prefix)}"
+        return (
+            f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}",
+            bool(lines),
+        )
     lines = _reply(out)
-    seen = acts(lines, prefix)
+    ran = bool(lines)
+    seen = acts(lines, call.prefix)
     results = [line for line in lines if line.get("type") == "result"]
     reply = results[-1] if results else None
     if reply is None:
         why = f"claude exited {done.returncode}" if done.returncode else "claude printed no JSON result"
-        return f"error: {why}; {contexts(lines)}, {seen}"
+        return f"error: {why}; {contexts(lines)}, {seen}", ran
     used = f"{usage(lines, reply)}, {seen}"
     if denials := reply.get("permission_denials"):
-        log.warning("junk review %s: claude was refused %s", review_id, denials)
-        return f"error: claude was refused {len(denials)} tool call(s); {used}"
+        log.warning("junk review %s: claude was refused %s", call.review_id, denials)
+        return f"error: claude was refused {len(denials)} tool call(s); {used}", ran
     if done.returncode != 0:
-        return f"error: claude exited {done.returncode}; {used}"
+        return f"error: claude exited {done.returncode}; {used}", ran
     if reply.get("is_error"):
-        return f"error: claude reported an error ({reply.get('subtype')}); {used}"
-    return f"ok: {reply.get('num_turns')} turn(s), {used}"
+        return f"error: claude reported an error ({reply.get('subtype')}); {used}", ran
+    return f"ok: {reply.get('num_turns')} turn(s), {used}", ran
 
 
 def context(u: Usage) -> int:

@@ -54,15 +54,17 @@ def folder(cfg: config.Config, review_id: str) -> Path:
     return config.abs_path(cfg["paths"]["candidates"]) / f"{FOLDER_PREFIX}{review_id}"
 
 
-def _cell(cfg: config.Config, row: db.Row, width: int, height: int) -> Image.Image:
-    """Return a member's unit image scaled to fit width x height (never enlarged)."""
-    with Image.open(candidates.folder(cfg, row["folder"]) / "unit.png") as im:
+def _cell(cfg: config.Config, row: db.Row, width: int, height: int, image: str = "unit.png") -> Image.Image:
+    """Return a member's image (`unit.png` or `context.png`) scaled to fit width x height (never enlarged)."""
+    with Image.open(candidates.folder(cfg, row["folder"]) / image) as im:
         unit = im.convert("RGB")
     scale = min(width / unit.width, height / unit.height, 1.0)
     return unit.resize((max(1, round(unit.width * scale)), max(1, round(unit.height * scale))))
 
 
-def sheets(cfg: config.Config, review_id: str, name: str, members: Sequence[db.Row]) -> list[Path]:
+def sheets(
+    cfg: config.Config, review_id: str, name: str, members: Sequence[db.Row], image: str = "unit.png"
+) -> list[Path]:
     """Write the sheets of members named `name` (group-<n>, bundle-<n>), <name>-<m>.png; return their paths in order.
 
     Each sheet holds up to PER_ROW members a row, each under SHEET_LONG_EDGE / PER_ROW px wide and labelled with its
@@ -72,7 +74,7 @@ def sheets(cfg: config.Config, review_id: str, name: str, members: Sequence[db.R
     cell_w = SHEET_LONG_EDGE // PER_ROW
     sheet_w = cols * cell_w
     max_h = min(SHEET_LONG_EDGE, SHEET_PIXELS // sheet_w)
-    cells = [_cell(cfg, r, cell_w, max_h - LABEL_PX) for r in members]
+    cells = [_cell(cfg, r, cell_w, max_h - LABEL_PX, image) for r in members]
     rows = [list(range(i, min(i + cols, len(members)))) for i in range(0, len(members), cols)]
     pages: list[list[list[int]]] = [[]]
     used = 0
@@ -104,14 +106,14 @@ def sheets(cfg: config.Config, review_id: str, name: str, members: Sequence[db.R
 
 
 def write_sheets(
-    cfg: config.Config, review_id: str, named: Sequence[tuple[str, Sequence[db.Row]]]
+    cfg: config.Config, review_id: str, named: Sequence[tuple[str, Sequence[db.Row], str]]
 ) -> list[tuple[Sequence[db.Row], list[Path]]]:
-    """Write the sheets of every named member set (group-<n>, bundle-<n>) for a review, its folder emptied first.
+    """Write sheets for every `(name, members, image)` set of a review, its folder emptied first.
 
     Returns each set's members with its sheets, in order.
     """
     shutil.rmtree(folder(cfg, review_id), ignore_errors=True)  # a second list in 1 review writes them anew
-    return [(members, sheets(cfg, review_id, name, members)) for name, members in named]
+    return [(members, sheets(cfg, review_id, name, members, image)) for name, members, image in named]
 
 
 def remove_all(cfg: config.Config) -> None:
