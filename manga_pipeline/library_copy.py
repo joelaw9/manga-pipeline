@@ -464,10 +464,13 @@ def _take(ctx: workflow.Context, chapter: db.Row, published: db.Row) -> workflow
                 "lists it): retry once its rewrite has finished"
             )
         ctx.conn.execute("UPDATE chapter SET published_file_id = %s WHERE id = %s", (published["id"], chapter["id"]))
-        ctx.conn.execute("DELETE FROM volume_cover WHERE chapter_id = %s", (chapter["id"],))
-        if cover is not None:
+        if cover is None:
+            ctx.conn.execute("DELETE FROM volume_cover WHERE chapter_id = %s", (chapter["id"],))
+        else:
             ctx.conn.execute(
-                "INSERT INTO volume_cover (chapter_id, path, sha256, volume) VALUES (%s, %s, %s, %s)",
+                """INSERT INTO volume_cover (chapter_id, path, sha256, volume) VALUES (%s, %s, %s, %s)
+                ON CONFLICT (chapter_id) DO UPDATE SET path = excluded.path, sha256 = excluded.sha256,
+                    volume = excluded.volume""",
                 (chapter["id"], *cover),
             )
     return None

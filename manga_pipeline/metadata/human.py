@@ -23,16 +23,19 @@ def set_id(conn: db.Connection, series_id: int, source: str, value: str) -> str:
     if found is None:
         msg = f"{value!r} is not a {source} id"
         raise workflow.Refused(msg)
-    if conn.execute("SELECT 1 FROM series WHERE id = %s", (series_id,)).fetchone() is None:
-        msg = f"no series {series_id}"
-        raise workflow.Refused(msg)
     with db.transaction(conn):
+        if conn.execute("SELECT 1 FROM series WHERE id = %s", (series_id,)).fetchone() is None:
+            msg = f"no series {series_id}"
+            raise workflow.Refused(msg)
         conn.execute(
             """DELETE FROM series_source_id
             WHERE series_id = %s AND (origin = 'search' OR (source = %s AND origin = 'human'))""",
             (series_id, source),
         )
-        conn.execute("INSERT INTO series_source_id VALUES (%s, %s, 'human', %s)", (series_id, source, found))
+        conn.execute(
+            "INSERT INTO series_source_id (series_id, source, origin, source_id) VALUES (%s, %s, 'human', %s)",
+            (series_id, source, found),
+        )
         check.make_urgent(conn, series_id)
     return found
 

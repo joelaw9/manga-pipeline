@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from manga_pipeline import config, db
+from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, chapter_scan, store
 from manga_pipeline.stages import junk as junk_stage
 
@@ -106,18 +107,22 @@ def listing(
         if shown:
             return [r for r in candidates.open_rows(conn) if r["id"] in shown and r["verdict"] is None]
         rows = listable(conn, cfg)
-        db.executemany(
-            conn,
-            "UPDATE junk_candidate SET review_id = %s, review_open = 1 WHERE id = %s",
-            [(review_id, r["id"]) for r in rows],
-        )
+        if rows:
+            conn.execute(
+                "UPDATE junk_candidate SET review_id = %s, review_open = 1 WHERE id = ANY(%s)",
+                (review_id, [r["id"] for r in rows]),
+            )
     return rows
 
 
 def chapters(conn: db.Connection, candidate_id: int) -> int:
     """How many chapters wait on a candidate."""
     return db.one_row(
-        conn, "SELECT count(*) FROM junk_scan WHERE candidates::jsonb @> to_jsonb(%s::bigint)", (candidate_id,)
+        conn,
+        sql.SQL("SELECT count(*) FROM {} AND js.candidates::jsonb @> to_jsonb(%s::bigint)").format(
+            candidates.WAITING_SCANS
+        ),
+        (candidate_id,),
     )[0]
 
 
@@ -270,7 +275,8 @@ def _record(
     bundle mark (SPEC "Junk decisions": a marked keep protects no gap). Returns the decisions written ([] for unsure).
     """
     if verdict == "unsure":
-        db.executemany(conn, "UPDATE junk_candidate SET verdict = 'unsure' WHERE id = %s", [(r["id"],) for r in rows])
+        if rows:
+            conn.execute("UPDATE junk_candidate SET verdict = 'unsure' WHERE id = ANY(%s)", ([r["id"] for r in rows],))
         return []
     decider = "claude" if review_id else "human"
     bundled = {i for ids in candidates.bundles(conn) for i in ids}
@@ -296,7 +302,8 @@ def decide(
         raise Refused(msg)
     with db.transaction(conn):
         rows = _open_all(conn, candidate_ids, review_id)
-        return overrides_of(conn, _record(conn, rows, verdict, review_id, at))
+        written = _record(conn, rows, verdict, review_id, at)
+    return overrides_of(conn, written)
 
 
 def decide_junk_keeping_rest(
@@ -324,7 +331,7 @@ def decide_junk_keeping_rest(
             (review_id, series.pop(), list(candidate_ids)),
         ).fetchall()
         lookup = store.by_series(conn)  # read after the junk rows: a candidate they cover is not kept
-        kept = [r for r in rest if candidates.is_open(conn, r, lookup)]
+        active = candidates.waited_on(conn)
+        kept = [r for r in rest if r["id"] in active and candidates.covering(lookup, r) is None]
         _record(conn, kept, "keep", review_id, at)
-        overrides = overrides_of(conn, junk)
-    return kept, overrides
+    return kept, overrides_of(conn, junk)

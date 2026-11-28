@@ -147,6 +147,9 @@ def _write(cfg: config.Config, source_url: str, data: bytes, size: tuple[int, st
 
 def store(conn: db.Connection, series_id: int, cover: Cover) -> None:
     """Record the series' cover; inside the caller's transaction."""
+    if not db.in_transaction(conn):
+        msg = "store runs inside the caller's transaction"
+        raise RuntimeError(msg)
     conn.execute(
         """INSERT INTO series_cover (series_id, source_url, path, sha256) VALUES (%s, %s, %s, %s)
         ON CONFLICT (series_id) DO UPDATE SET source_url = excluded.source_url, path = excluded.path,
@@ -155,7 +158,24 @@ def store(conn: db.Connection, series_id: int, cover: Cover) -> None:
     )
 
 
-def volume_cover(ctx: workflow.Context, series_id: int, volume: float) -> tuple[str, str] | None:
+def _mangadex_records(conn: db.Connection, series_id: int) -> tuple[MangaDexManga | None, Sequence[MangaDexCover]]:
+    records = {
+        r["kind"]: r["payload"]
+        for r in conn.execute(
+            """SELECT kind, payload FROM fetched
+            WHERE series_id = %s AND source = 'mangadex' AND kind IN ('manga', 'covers')""",
+            (series_id,),
+        )
+    }
+    return records.get("manga"), records.get("covers") or []
+
+
+def volume_cover(
+    ctx: workflow.Context,
+    series_id: int,
+    volume: float,
+    mangadex: tuple[MangaDexManga | None, Sequence[MangaDexCover]] | None = None,
+) -> tuple[str, str] | None:
     """Return (path relative to paths.covers, sha256) of the series' cover of `volume`.
 
     Fetched and stored the first time, again when its file is missing or holds other bytes, and again when MangaDex's
@@ -169,14 +189,8 @@ def volume_cover(ctx: workflow.Context, series_id: int, volume: float) -> tuple[
     ).fetchone()
     root = config.abs_path(ctx.cfg["paths"]["covers"])
     stored = row if row is not None and _holds(root / row["path"], row["sha256"]) else None
-    records = {
-        r["kind"]: r["payload"]
-        for r in ctx.conn.execute(
-            "SELECT kind, payload FROM fetched WHERE series_id = %s AND source = 'mangadex'", (series_id,)
-        )
-    }
-    manga = records.get("manga")
-    choices = volume_choices(manga, records.get("covers") or [], volume) if manga else []
+    manga, covers = _mangadex_records(ctx.conn, series_id) if mangadex is None else mangadex
+    choices = volume_choices(manga, covers, volume) if manga else []
     urls = [f"{sources.MANGADEX_UPLOADS}/covers/{manga['id']}/{f}" for f in choices] if manga else []
     if stored is not None and (not urls or stored["source_url"] in urls):  # still 1 of MangaDex's best: it stays
         return stored["path"], stored["sha256"]
@@ -230,11 +244,18 @@ def refresh_volumes(ctx: workflow.Context, series_id: int) -> None:
     the next check; MangaDex unreachable, timing out or failing on its side ends the refresh and leaves the series'
     check due now (among the capped checks, not urgent).
     """
-    for (volume,) in ctx.conn.execute(
-        "SELECT volume FROM series_volume_cover WHERE series_id = %s ORDER BY volume", (series_id,)
-    ).fetchall():
+    volumes = [
+        volume
+        for (volume,) in ctx.conn.execute(
+            "SELECT volume FROM series_volume_cover WHERE series_id = %s ORDER BY volume", (series_id,)
+        ).fetchall()
+    ]
+    if not volumes:
+        return
+    mangadex = _mangadex_records(ctx.conn, series_id)
+    for volume in volumes:
         try:
-            volume_cover(ctx, series_id, volume)
+            volume_cover(ctx, series_id, volume, mangadex)
         except (NotAnImageError, errors.Unreachable, http.HttpTimeoutError, http.HttpError) as e:
             log.warning("%s: series %s volume %s cover not refreshed: %s", ctx.part, series_id, volume, e)
             if isinstance(e, NotAnImageError) or (
@@ -262,9 +283,13 @@ def fetch_wanted(ctx: workflow.Context) -> None:
         ),
         {**workflow.scope_params(ctx.cfg), "limit": ctx.cfg["workflow"]["attempt_limit"]},
     ).fetchall()
+    cached: dict[int, tuple[MangaDexManga | None, Sequence[MangaDexCover]]] = {}
     for r in rows:
+        sid = r["series_id"]
+        if sid not in cached:
+            cached[sid] = _mangadex_records(ctx.conn, sid)
         try:
-            found = volume_cover(ctx, r["series_id"], r["volume"])
+            found = volume_cover(ctx, sid, r["volume"], cached[sid])
         except Exception as e:
             if (
                 isinstance(e, (db.Error, errors.Unreachable, http.HttpTimeoutError))

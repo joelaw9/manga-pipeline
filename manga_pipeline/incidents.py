@@ -74,7 +74,11 @@ def queue_downloads(conn: db.Connection) -> list[str]:
 
 def _key_open(conn: db.Connection) -> list[str]:
     """Return [KEY_REFUSED] while the key incident's row is open, else []."""
-    row = conn.execute("SELECT 1 FROM notification WHERE kind = 'incident' AND text = %s", (KEY_REFUSED,)).fetchone()
+    row = conn.execute(
+        """SELECT 1 FROM notification WHERE kind = 'incident' AND item_id = 0
+        AND md5(text) = md5(%(t)s) AND text = %(t)s LIMIT 1""",
+        {"t": KEY_REFUSED},
+    ).fetchone()
     return [] if row is None else [KEY_REFUSED]
 
 

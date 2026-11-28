@@ -68,7 +68,7 @@ def clean_staging(ctx: workflow.Context) -> None:
     named = {row[0] for row in ctx.conn.execute("SELECT staged_path FROM chapter WHERE staged_path IS NOT NULL")}
     # a queued rewrite's staged file belongs to its published file's row, whatever became of its chapter
     named |= {
-        row[0] for row in ctx.conn.execute("SELECT pending_staged FROM published_file WHERE pending_staged IS NOT NULL")
+        row[0] for row in ctx.conn.execute("SELECT pending_staged FROM published_file WHERE pending_path IS NOT NULL")
     }
     cutoff = time.time() - STAGED_KEEP_S
     for entry in [*root.glob("*.cbz"), *root.glob("*.cbz.part")]:

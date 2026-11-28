@@ -56,7 +56,7 @@ def originals(cfg: config.Config, conn: db.Connection, *, write: bool) -> tuple[
         if write and len(batch) == BATCH:
             record(conn, batch)
             batch = []
-    if write:
+    if write and batch:
         record(conn, batch)
     return found, listed
 

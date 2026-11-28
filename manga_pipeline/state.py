@@ -22,7 +22,7 @@ def reset(cfg: config.Config, conn: db.Connection) -> None:
     workflow.reset(conn)
     queued = {
         config.to_local(cfg, r[0])
-        for r in conn.execute("SELECT pending_staged FROM published_file WHERE pending_staged IS NOT NULL")
+        for r in conn.execute("SELECT pending_staged FROM published_file WHERE pending_path IS NOT NULL")
     }
     owner = preflight.owner_file(cfg)
     candidates.keep_decided(cfg, conn)  # decisions are knowledge: their images stay, in decided/

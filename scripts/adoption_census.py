@@ -53,7 +53,8 @@ def census(ctx: workflow.Context) -> dict[str, object]:
         counted += 1
         if isinstance(folder, str) and PurePosixPath(folder).parts[:3] == LOCAL:
             local += 1
-        waits = adoption.waiting(conn, series["id"])
+        with conn.transaction():
+            waits = adoption.waiting(conn, series["id"])
         unchecked += waits == adoption.CHECK_WAIT
         at_discover += waits == adoption.DISCOVER_WAIT
         downloads += _downloads(ctx, series["id"])

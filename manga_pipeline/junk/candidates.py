@@ -136,6 +136,9 @@ def seen_rows(
 
 def write_seen(conn: db.Connection, rows: Iterable[SeenRow]) -> None:
     """Record seen units inside the caller's transaction; a unit seen again keeps its first time."""
+    if not db.in_transaction(conn):
+        msg = "write_seen runs inside the caller's transaction"
+        raise RuntimeError(msg)
     db.executemany(
         conn,
         """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
@@ -285,6 +288,9 @@ def join(conn: db.Connection, series_key: str, picks: Iterable[Candidate], at: s
     A new candidate opens in the folder its images were written to (p["folder"]). Gone for a pick that found a candidate
     when its images were not written and now finds none. Returns each pick's id, in pick order (picks may share one).
     """
+    if not db.in_transaction(conn):
+        msg = "join runs inside the caller's transaction"
+        raise RuntimeError(msg)
     ids: list[int] = []
     decisions = store.Decisions(conn, series_key)
     for p in picks:
@@ -380,21 +386,31 @@ def is_open(conn: db.Connection, row: db.Row, decisions: Callable[[str], store.D
     return waiting is not None and _undecided(decisions or store.by_series(conn), row)
 
 
+def waited_on(conn: db.Connection) -> set[int]:
+    """Return the candidate ids at least 1 not-done junk-stage chapter currently waits on."""
+    query = sql.SQL("SELECT DISTINCT jsonb_array_elements(js.candidates::jsonb)::bigint FROM {}").format(WAITING_SCANS)
+    return {r[0] for r in conn.execute(query)}
+
+
 def open_rows(conn: db.Connection) -> list[db.Row]:
     """Return the open candidate rows, fewest reviews first, in a fixed number of queries whatever their count.
 
     Among those, the candidates a waiting chapter that does not replace an adopted file shows first (SPEC "State"),
     then the oldest.
     """
-    rows = conn.execute(
-        sql.SQL("""SELECT k.* FROM junk_candidate k ORDER BY k.reviews, NOT EXISTS (
-            SELECT 1 FROM junk_scan js JOIN chapter c ON c.id = js.chapter_id
-            WHERE c.stage = 'junk' AND c.status != 'done' AND js.candidates::jsonb @> to_jsonb(k.id)
-                AND NOT {adopted}), k.id""").format(adopted=workflow.REPLACES_ADOPTED.format(c=sql.Identifier("c")))
+    waiting = conn.execute(
+        sql.SQL("""WITH waited AS (
+            SELECT e.val::bigint AS cid, bool_or(NOT {adopted}) AS non_adopted
+            FROM junk_scan js JOIN chapter c ON c.id = js.chapter_id
+            CROSS JOIN LATERAL jsonb_array_elements_text(js.candidates::jsonb) AS e(val)
+            WHERE c.stage = 'junk' AND c.status != 'done'
+            GROUP BY e.val::bigint
+        )
+        SELECT k.* FROM junk_candidate k JOIN waited w ON w.cid = k.id
+        ORDER BY k.reviews, NOT w.non_adopted, k.id""").format(
+            adopted=workflow.REPLACES_ADOPTED.format(c=sql.Identifier("c"))
+        )
     ).fetchall()
-    query = sql.SQL("SELECT DISTINCT jsonb_array_elements(js.candidates::jsonb)::bigint FROM {}").format(WAITING_SCANS)
-    waited_on = {r[0] for r in conn.execute(query)}
-    waiting = [r for r in rows if r["id"] in waited_on]
     decisions = store.decisions_of(conn, {r["series_key"] for r in waiting})
     return [r for r in waiting if _undecided(decisions, r)]
 
@@ -411,23 +427,23 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
         now = db.now(conn)
         cutoff = (datetime.fromisoformat(now) - CLOSED_KEEP).isoformat(timespec="seconds")
         decisions = store.by_series(conn)
-        stamp: list[tuple[str, int]]
-        unstamp: list[tuple[int]]
-        gone: list[db.Row]
-        stamp, unstamp, gone = [], [], []
+        active = waited_on(conn)
+        stamp: list[int] = []
+        unstamp: list[int] = []
+        gone: list[db.Row] = []
         for row in conn.execute("SELECT * FROM junk_candidate").fetchall():
             if row["review_open"]:
                 continue
-            if is_open(conn, row, decisions):
+            if row["id"] in active and _undecided(decisions, row):
                 if row["closed_at"] is not None:
-                    unstamp.append((row["id"],))
+                    unstamp.append(row["id"])
             elif row["closed_at"] is None:
-                stamp.append((now, row["id"]))
+                stamp.append(row["id"])
             elif row["closed_at"] <= cutoff:
                 gone.append(row)
-        db.executemany(conn, "UPDATE junk_candidate SET closed_at = %s WHERE id = %s", stamp)
-        db.executemany(conn, "UPDATE junk_candidate SET closed_at = NULL WHERE id = %s", unstamp)
-        db.executemany(conn, "DELETE FROM junk_candidate WHERE id = %s", [(row["id"],) for row in gone])
+        conn.execute("UPDATE junk_candidate SET closed_at = %s WHERE id = ANY(%s)", (now, stamp))
+        conn.execute("UPDATE junk_candidate SET closed_at = NULL WHERE id = ANY(%s)", (unstamp,))
+        conn.execute("DELETE FROM junk_candidate WHERE id = ANY(%s)", ([row["id"] for row in gone],))
         named = {r[0] for r in conn.execute("SELECT folder FROM junk_candidate")}
     root = config.abs_path(cfg["paths"]["candidates"])
     keep_decided(cfg, conn)  # a decision's images move to decided/ before the gone rows' folders are removed

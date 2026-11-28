@@ -221,17 +221,13 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
             result = f"error: {e}"
     finally:
         with db.transaction(conn):
-            unsure = db.one_row(
-                conn,
-                """SELECT count(*) AS n FROM junk_candidate
-                WHERE review_id = %s AND review_open = 1 AND verdict = 'unsure'""",
-                (review_id,),
-            )["n"]
-            counted = conn.execute(
+            reviewed = conn.execute(
                 """UPDATE junk_candidate SET reviews = reviews + 1, review_open = 0
-                WHERE review_id = %s AND review_open = 1""",
+                WHERE review_id = %s AND review_open = 1 RETURNING verdict = 'unsure'""",
                 (review_id,),
-            ).rowcount
+            ).fetchall()
+            counted = len(reviewed)
+            unsure = sum(bool(r[0]) for r in reviewed)
         shutil.rmtree(folder, ignore_errors=True)
         groups.remove_all(cfg)
         end = workflow.now(conn)

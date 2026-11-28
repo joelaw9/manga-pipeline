@@ -44,23 +44,37 @@ def save(conn: db.Connection, chapter_id: int, pages: Sequence[images.MeasuredPa
     )
 
 
+def _measured(row: db.Row) -> images.MeasuredPage:
+    return {
+        "index": row["page_index"],
+        "name": row["name"],
+        "bytes": row["bytes"],
+        "sha1": row["sha1"],
+        "width": row["width"],
+        "height": row["height"],
+        "format": row["format"],
+        "blank": bool(row["blank"]),
+        "phash": row["phash"],
+        "junk_signature": row["junk_signature"],
+        "colour_class": row["colour_class"],
+        "chroma": row["chroma"],
+    }
+
+
 def load(conn: db.Connection, chapter_id: int) -> dict[int, images.MeasuredPage]:
     """{index: {field: value}} of the chapter's page rows, every field (None included), blank as a bool."""
-    out: dict[int, images.MeasuredPage] = {}
     query = sql.SQL("SELECT {} FROM page WHERE chapter_id = %s ORDER BY page_index").format(_columns())
-    for row in conn.execute(query, (chapter_id,)):
-        out[row["page_index"]] = {
-            "index": row["page_index"],
-            "name": row["name"],
-            "bytes": row["bytes"],
-            "sha1": row["sha1"],
-            "width": row["width"],
-            "height": row["height"],
-            "format": row["format"],
-            "blank": bool(row["blank"]),
-            "phash": row["phash"],
-            "junk_signature": row["junk_signature"],
-            "colour_class": row["colour_class"],
-            "chroma": row["chroma"],
-        }
+    return {row["page_index"]: _measured(row) for row in conn.execute(query, (chapter_id,))}
+
+
+def load_many(conn: db.Connection, chapter_ids: Sequence[int]) -> dict[int, dict[int, images.MeasuredPage]]:
+    """{chapter_id: {index: {field: value}}} for every chapter in chapter_ids, in 1 query."""
+    out: dict[int, dict[int, images.MeasuredPage]] = {cid: {} for cid in chapter_ids}
+    if not out:
+        return out
+    query = sql.SQL(
+        "SELECT chapter_id, {} FROM page WHERE chapter_id = ANY(%s) ORDER BY chapter_id, page_index"
+    ).format(_columns())
+    for row in conn.execute(query, (list(out),)):
+        out[row["chapter_id"]][row["page_index"]] = _measured(row)
     return out

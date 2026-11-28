@@ -227,12 +227,13 @@ def rebuild(cfg: config.Config, conn: db.Connection, file_ids: Sequence[int]) ->
     chapter. A dropped share raises Unreachable("share").
     """
     queued, listed, seen = 0, list[str](), set[int]()
+    chapters_cache: dict[int, dict[str, list[db.Row]]] = {}
     for file_id in file_ids:
         if file_id in seen:
             listed.append(f"file {file_id}: named twice")
             continue
         seen.add(file_id)
-        why = _rebuild_one(cfg, conn, file_id)
+        why = _rebuild_one(cfg, conn, file_id, chapters_cache)
         if why is None:
             queued += 1
         else:
@@ -242,7 +243,9 @@ def rebuild(cfg: config.Config, conn: db.Connection, file_ids: Sequence[int]) ->
     return queued, listed
 
 
-def _rebuild_one(cfg: config.Config, conn: db.Connection, file_id: int) -> str | None:
+def _rebuild_one(
+    cfg: config.Config, conn: db.Connection, file_id: int, chapters_cache: dict[int, dict[str, list[db.Row]]]
+) -> str | None:
     """Queue 1 file's rebuild; return None when queued, else why not."""
     file = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
     why = None if file is None else _lasting(file)
@@ -256,11 +259,10 @@ def _rebuild_one(cfg: config.Config, conn: db.Connection, file_id: int) -> str |
     parsed = names.identity(names.parse(file["source_name"], number))
     if parsed != file["identity"]:
         return f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)"
-    named = [
-        c
-        for c in download_chapters(conn, file["series_id"]).get(file["source_name"], [])
-        if c["source"] == file["source"]
-    ]
+    sid = file["series_id"]
+    if sid not in chapters_cache:
+        chapters_cache[sid] = download_chapters(conn, sid)
+    named = [c for c in chapters_cache[sid].get(file["source_name"], []) if c["source"] == file["source"]]
     chapter = named[0] if named else None
     params: dict[str, object] = {**workflow.scope_params(cfg), "file": file_id, "original": file["original"]}
     with db.transaction(conn):

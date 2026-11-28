@@ -29,10 +29,13 @@ CHAPTERS = """SELECT c.id, c.status FROM chapter c
 
 def run(conn: db.Connection, *, dry_run: bool) -> list[str]:
     """Clear the chapters' recorded candidates and bundles in 1 transaction (none with dry_run); return the lines."""
-    with db.transaction(conn):
+    if dry_run:
         rows = conn.execute(CHAPTERS).fetchall()
         ids = [r["id"] for r in rows]
-        if not dry_run:
+    else:
+        with db.transaction(conn):
+            rows = conn.execute(CHAPTERS).fetchall()
+            ids = [r["id"] for r in rows]
             conn.execute("UPDATE junk_scan SET candidates = '[]', bundles = '[]' WHERE chapter_id = ANY(%s)", (ids,))
     by_status = {s: sum(r["status"] == s for r in rows) for s in ("waiting", "needs_human")}
     counts = ", ".join(f"{s} {n}" for s, n in by_status.items())

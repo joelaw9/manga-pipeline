@@ -61,8 +61,10 @@ def with_folder(ctx: workflow.Context, series: db.Row) -> db.Row | adoption.Prob
     if isinstance(folder, adoption.Problem):
         return folder
     with db.transaction(ctx.conn):
-        ctx.conn.execute("UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL", (folder, series["id"]))
-    return db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (series["id"],))
+        updated = ctx.conn.execute(
+            "UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL RETURNING *", (folder, series["id"])
+        ).fetchone()
+    return updated or db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (series["id"],))
 
 
 def record_problem(cfg: config.Config, series: db.Row) -> str | None:
@@ -240,6 +242,7 @@ def _fill_naming(conn: db.Connection, series: db.Row, record: record_reader.Reco
         " AND kind IS NULL",
         (series["id"],),
     ).fetchall()
+    updates: list[tuple[str | None, str, str | None, int]] = []
     for r in rows:
         c = chapters.get(PurePosixPath(r["library_path"]).name)
         values: tuple[str | None, str, str | None]
@@ -248,19 +251,20 @@ def _fill_naming(conn: db.Connection, series: db.Row, record: record_reader.Reco
             values = (None, names.SIDE if side else names.MAIN, None)
         else:
             values = (Path(c["file"]).stem, c["kind"], c["volume_source"])
-        conn.execute(
-            "UPDATE published_file SET source_name = %s, kind = %s, volume_source = %s WHERE id = %s",
-            (*values, r["id"]),
-        )
+        updates.append((values[0], values[1], values[2], r["id"]))
+    db.executemany(
+        conn, "UPDATE published_file SET source_name = %s, kind = %s, volume_source = %s WHERE id = %s", updates
+    )
 
 
 def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, name: str, layout: str) -> None:
     stamp = workflow.now(conn)
-    for c in record["chapters"]:
-        conn.execute(
-            """INSERT INTO published_file (library_path, series_id, identity, state, pages_out, comicinfo_series,
-                comicinfo_volume, comicinfo_number, comicinfo_title, origin, source_name, kind, volume_source)
-            VALUES (%s, %s, %s, 'confirmed', %s, %s, %s, %s, %s, 'bulk', %s, %s, %s)""",
+    db.executemany(
+        conn,
+        """INSERT INTO published_file (library_path, series_id, identity, state, pages_out, comicinfo_series,
+            comicinfo_volume, comicinfo_number, comicinfo_title, origin, source_name, kind, volume_source)
+        VALUES (%s, %s, %s, 'confirmed', %s, %s, %s, %s, %s, 'bulk', %s, %s, %s)""",
+        [
             (
                 f"{series['folder']}/{c['output']}",  # stored form: the folder's, then the file name
                 series["id"],
@@ -273,34 +277,37 @@ def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, na
                 Path(c["file"]).stem,
                 c["kind"],
                 c["volume_source"],
-            ),
-        )
-    for s in record["sources"]:
-        if not s["file"].lower().endswith(".cbz"):
-            continue  # a carried ComicInfo.xml or a replaced cover: not a chapter
-        conn.execute(
-            """INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)
-            VALUES (%s, %s, %s, %s, %s)""",
+            )
+            for c in record["chapters"]
+        ],
+    )
+    db.executemany(
+        conn,
+        """INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)
+        VALUES (%s, %s, %s, %s, %s)""",
+        [
             (
                 series["id"],
                 names.identity(names.parse(Path(s["file"]).stem)),
                 OUTCOME[s["fate"]],
                 s.get("pages_digest"),
                 stamp,
-            ),
-        )
+            )
+            for s in record["sources"]
+            if s["file"].lower().endswith(".cbz")  # a carried ComicInfo.xml or a replaced cover: not a chapter
+        ],
+    )
     aspect = record["series"]["layout"].get("page_aspect")
     conn.execute(
         "INSERT INTO series_conversion (series_id, layout, page_aspect, aspect_origin, origin)"
         " VALUES (%s, %s, %s, %s, 'record')",
         (series["id"], layout, None if aspect is None else json.dumps(aspect), None if aspect is None else "record"),
     )
-    for group, (q, why) in calibrate.from_record(record).items():
-        conn.execute(
-            "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why) VALUES (%s, %s,"
-            " %s, 1, 'record', %s)",
-            (series["id"], group, q, why),
-        )
+    db.executemany(
+        conn,
+        "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why) VALUES (%s, %s, %s, 1, 'record', %s)",
+        [(series["id"], group, q, why) for group, (q, why) in calibrate.from_record(record).items()],
+    )
     rows, unsignable = importing.signable(importing.winners(importing.record_rows(record)))
     if unsignable:
         log.info("series %s: %s record decision(s) on an unsignable key not imported", series["id"], unsignable)

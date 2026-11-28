@@ -163,6 +163,9 @@ def series_for_folder(
 
 def link_manga(conn: db.Connection, manga: suwayomi_replies.Manga, series_id: int) -> None:
     """Store a manga's link to a series; inside the caller's transaction."""
+    if not db.in_transaction(conn):
+        msg = "link_manga runs inside the caller's transaction"
+        raise RuntimeError(msg)
     _manga_subject(manga).write_link(conn, series_id)
 
 
@@ -320,6 +323,8 @@ def _store_kavita_series(ctx: workflow.Context, subject: _Subject, found: kavita
     folder, problem = _folder(ctx, found["id"]) if existing is None else (None, None)
     with db.transaction(conn):
         if existing is None:
+            existing = conn.execute("SELECT id FROM series WHERE kavita_series_id = %s", (found["id"],)).fetchone()
+        if existing is None:
             series_id = db.one_row(
                 conn,
                 """INSERT INTO series (name, kavita_series_id, kavita_library_id, folder, origin, localized_name,
@@ -353,9 +358,11 @@ def _with_folder(ctx: workflow.Context, row: db.Row) -> db.Row:
     folder, problem = _folder(ctx, row["kavita_series_id"])
     with db.transaction(ctx.conn):
         if problem is None:
-            ctx.conn.execute("UPDATE series SET folder = %s WHERE id = %s", (folder, row["id"]))
-        else:
-            workflow.needs_human(ctx.conn, "series", row["id"], problem)
+            updated = ctx.conn.execute(
+                "UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL RETURNING *", (folder, row["id"])
+            ).fetchone()
+            return updated or db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (row["id"],))
+        workflow.needs_human(ctx.conn, "series", row["id"], problem)
     return db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (row["id"],))
 
 
@@ -547,9 +554,9 @@ def _merge_held(conn: db.Connection, held_id: int, series_id: int) -> None:
     """Move a held row's chapters, links and human ids to the series row, and delete it (inside link's transaction).
 
     Its chapters (workflow.move_chapters), handled chapters, manga and folder links and the ids a person set move; its
-    other Phase 7 rows go with it (ON DELETE CASCADE). A held row is never admitted, so it publishes nothing; a layout
-    or calibration computed for it is dropped. A human id the series row already holds is kept once; a different one is
-    then a disagreement (SPEC "Source ids").
+    other Phase 7 rows go with it (ON DELETE CASCADE). A held row is never admitted, so it publishes nothing; its
+    stale junk scans, layout and calibration are dropped. A human id the series row already holds is kept once; a
+    different one is then a disagreement (SPEC "Source ids").
     """
     workflow.move_chapters(conn, held_id, series_id)
     conn.execute("UPDATE handled_chapter SET series_id = %s WHERE series_id = %s", (series_id, held_id))
@@ -561,6 +568,7 @@ def _merge_held(conn: db.Connection, held_id: int, series_id: int) -> None:
         ON CONFLICT DO NOTHING""",
         (series_id, held_id),
     )
+    conn.execute("DELETE FROM junk_scan WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_conversion WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_calibration WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series WHERE id = %s", (held_id,))

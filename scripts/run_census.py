@@ -1,6 +1,6 @@
 """The split-chapter run census (agent-workspace/plans/phase-10-3-split-chapters.md, step 1 and the 10.18 pilot).
 
-Read only, no lock: a plain connection whose session is read only, as scripts/id_replay.py. Over every series'
+Read only, no lock (`db.read_only` in 1 snapshot). Over every series'
 published files, `parts.runs` with the origin test off (every run the rule sees, whatever its files' origin) and with
 it on (the runs a join takes today), plus the part numbers beside a whole N that no join takes (SPEC "Split chapters":
 P7/P9, by the whole file's origin). Prints the report as JSON.
@@ -70,8 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", help="config file (default: config.yaml)")
     args = parser.parse_args(argv)
     cfg = config.init(args.config)
-    with closing(db.open_connection(cfg)) as conn:
-        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+    with closing(db.read_only(cfg)) as conn, conn.transaction():
         report = census(joins.published(conn, None))
     sys.stdout.write(json.dumps(report) + "\n")
     return 0

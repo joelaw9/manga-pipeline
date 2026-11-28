@@ -359,7 +359,8 @@ def naming_diff(cfg: config.Config, args: argparse.Namespace) -> None:
         ).fetchall()
         for series in series_rows:
             try:
-                queued, wants, unknown, apart, edits = rewrite.diff(ctx, series)
+                with conn.transaction():
+                    queued, wants, unknown, apart, edits = rewrite.diff(ctx, series)
             except volumes.VolumeError as e:
                 print(f"series {series['id']} ({series['name']}): {e}")
                 continue

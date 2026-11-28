@@ -71,7 +71,8 @@ SERIES = sql.SQL("""SELECT s.id, s.name, c.layout, c.page_aspect FROM series s
     scope=workflow.SCOPE, open=conversions.OPEN
 )
 FILES = """SELECT id, library_path FROM published_file WHERE series_id = %s AND origin = 'library'
-    AND state = 'confirmed' ORDER BY comicinfo_number::double precision, id"""
+    AND state = 'confirmed'
+    ORDER BY CASE WHEN comicinfo_number ~ '^[0-9]+(\\.[0-9]+)?$' THEN comicinfo_number::double precision END, id"""
 
 type Units = dict[str, list[calibrate.Unit]]  # a file's units by group
 
