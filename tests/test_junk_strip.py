@@ -22,6 +22,7 @@ from manga_pipeline.junk import strip_units as su
 
 from tests import pages as fx
 from tests.builders import db_row, problem_text
+from tests.test_junk_anchored import layout
 from tests.timing import budget
 
 JUNK_FIX = Path(__file__).parent / "fixtures_pages" / "junk"
@@ -659,13 +660,6 @@ def test_pieces_after_the_first_tail_band_measured(tmp_path):
 
 
 # ---------------------------------------------------------------- tail pieces, W1 and W3 (direct)
-
-
-def layout(height, spans, width=1000):
-    """Return a Layout whose gaps are the walkable runs of at least 1 gutter between and around the spans."""
-    lay = an.Layout(height, width, spans, [])
-    gaps = [r for r in lay.runs() if r[1] - r[0] >= su.gutter(width)]
-    return an.Layout(height, width, spans, gaps)
 
 
 def scan_of(height, spans, gaps, width) -> su.StripScan:

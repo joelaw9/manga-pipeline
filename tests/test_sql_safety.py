@@ -309,6 +309,7 @@ def test_calibrate_spread_files_query_handles_non_numeric_comicinfo_number(tmp_p
             },
             1,
         ),
+        lambda conn, _cfg: store.upsert(conn, []),
         lambda conn, _cfg: store.new_act(conn, "redecide", "2026-01-01T00:00:00+00:00"),
         lambda conn, _cfg: store.retire(conn, [1], 1),
         lambda conn, _cfg: store.write(conn, [], 1),

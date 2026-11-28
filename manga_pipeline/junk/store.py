@@ -556,9 +556,7 @@ def upsert(conn: db.Connection, rows: Iterable[Decision]) -> dict[str, int]:
     superseded by it; over an active pipeline row, unchanged. ValueError for a row that is no junk decision, or on an
     unsignable key. Returns {"inserted", "updated", "unchanged"} counts (updated: an older row superseded).
     """
-    if not db.in_transaction(conn):
-        msg = "upsert runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "upsert")
     counts = {"inserted": 0, "updated": 0, "unchanged": 0}
     for r in rows:
         _check(r)
@@ -582,9 +580,7 @@ def _log(conn: db.Connection, act: int, ids: Iterable[int], change: str) -> None
 
 def new_act(conn: db.Connection, command: str, at: str, undoes: int | None = None) -> int:
     """Record an act of junk redecide or junk undo in the caller's transaction; return its id."""
-    if not db.in_transaction(conn):
-        msg = "new_act runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "new_act")
     return db.one_row(
         conn, "INSERT INTO junk_act (command, at, undoes) VALUES (%s, %s, %s) RETURNING id", (command, at, undoes)
     )[0]
@@ -604,9 +600,7 @@ def _check_batch_result(id_list: Sequence[int], updated: set[int], state: str, a
 
 def retire(conn: db.Connection, ids: Iterable[int], act: int) -> None:
     """Retire active decisions by act, logged; ValueError for one that is not active."""
-    if not db.in_transaction(conn):
-        msg = "retire runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "retire")
     id_list = list(ids)
     if not id_list:
         return
@@ -623,9 +617,7 @@ def retire(conn: db.Connection, ids: Iterable[int], act: int) -> None:
 
 def write(conn: db.Connection, rows: Iterable[Decision], act: int) -> list[int]:
     """Insert decisions written by act, logged; return their ids. The caller has retired what they replace."""
-    if not db.in_transaction(conn):
-        msg = "write runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "write")
     ids: list[int] = []
     for r in rows:
         _check(r)
@@ -636,9 +628,7 @@ def write(conn: db.Connection, rows: Iterable[Decision], act: int) -> list[int]:
 
 def restore(conn: db.Connection, ids: Iterable[int], act: int) -> None:
     """Make decisions an act retired active again, logged (the partial unique index refuses a key now taken)."""
-    if not db.in_transaction(conn):
-        msg = "restore runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "restore")
     id_list = list(ids)
     if not id_list:
         return

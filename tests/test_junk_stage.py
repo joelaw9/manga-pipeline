@@ -114,17 +114,7 @@ def strip_cbz(seed):
 
     The chapter's own panels, but the last panel is the same credit panel in every chapter.
     """
-    data = io.BytesIO()
-    with zipfile.ZipFile(data, "w") as z:
-        for n in range(1, 4):
-            im = Image.new("RGB", (300, 1200), "white")
-            im.paste(Image.open(io.BytesIO(noise(f"{seed} {n} a", (260, 400)))), (20, 100))
-            last = n == 3
-            im.paste(Image.open(io.BytesIO(noise("credit" if last else f"{seed} {n} b", (260, 400)))), (20, 700))
-            out = io.BytesIO()
-            im.save(out, "PNG")
-            z.writestr(f"{n:03}.png", out.getvalue())
-    return data.getvalue()
+    return panels_cbz([f"{seed} 1 a", f"{seed} 1 b", f"{seed} 2 a", f"{seed} 2 b", f"{seed} 3 a", "credit"])
 
 
 def open_candidates(site):
@@ -1769,22 +1759,11 @@ def test_a_published_chapter_counts_at_publish_or_confirm_and_one_dropped_there_
     assert (stored_aspect(site) == [1.42, 1.5]) is counted, "chapter 1's 4 pages at 1.5: a 2nd candidate when counted"
 
 
-def png_cbz(images):
-    """Return a CBZ of these images (numpy arrays) as PNG pages 001.png, 002.png, ..."""
-    data = io.BytesIO()
-    with zipfile.ZipFile(data, "w") as z:
-        for n, a in enumerate(images, 1):
-            out = io.BytesIO()
-            Image.fromarray(a).save(out, "PNG")
-            z.writestr(f"{n:03}.png", out.getvalue())
-    return data.getvalue()
-
-
 @budget(load="db", seconds=20)
 def test_junk_records_a_re_sliced_chapters_page_count_in_its_edit(site):
-    site.download("Resliced", 1, png_cbz([reslice_page(100 + i) for i in range(12)]))
-    site.download("Resliced", 2, png_cbz([reslice_page(200 + i) for i in range(12)]))
-    site.download("Resliced", 3, png_cbz(recut(PAGES_28, [224] * 21)))
+    site.download("Resliced", 1, fx.png_cbz([reslice_page(100 + i) for i in range(12)]))
+    site.download("Resliced", 2, fx.png_cbz([reslice_page(200 + i) for i in range(12)]))
+    site.download("Resliced", 3, fx.png_cbz(recut(PAGES_28, [224] * 21)))
     site.parts()
     decide_junk(site.cfg, "keep")
     run_part(site.cfg, process)

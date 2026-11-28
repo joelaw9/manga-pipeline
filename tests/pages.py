@@ -82,6 +82,15 @@ def solid_png(size, colour=(0, 0, 0)):
     return png(Image.new("RGB", size, colour))
 
 
+def png_cbz(arrays):
+    """Return a CBZ of numpy image arrays as PNG pages 001.png, 002.png, ..."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for n, arr in enumerate(arrays, 1):
+            z.writestr(f"{n:03}.png", png(Image.fromarray(arr)))
+    return data.getvalue()
+
+
 def counting_decode(measured):
     """Return (decoded, decode) where decode records each call and returns measured fields by sha1."""
     decoded, by_sha1 = [], {p["sha1"]: p for p in measured}
