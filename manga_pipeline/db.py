@@ -294,6 +294,17 @@ def transaction(conn: Connection) -> Generator[Connection]:
         yield conn
 
 
+@contextmanager
+def snapshot(conn: Connection) -> Generator[Connection]:
+    """Run 1 read-only repeatable-read snapshot on conn without taking WRITE_LOCK."""
+    if in_transaction(conn):
+        msg = "a transaction is already open on this connection"
+        raise RuntimeError(msg)
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        yield conn
+
+
 def in_transaction(conn: Connection) -> bool:
     """Return whether the connection is inside a transaction (its status is not idle)."""
     return conn.info.transaction_status != TransactionStatus.IDLE

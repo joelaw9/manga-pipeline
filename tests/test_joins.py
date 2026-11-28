@@ -329,3 +329,15 @@ def test_a_joined_file_has_no_original(world):
     assert world.rows("SELECT original FROM published_file WHERE library_path = %s", f"library/{SERIES}/Ch.3.cbz") == [
         (None,)
     ], "its pages come from several downloads: no single original (SPEC 'Retroactive updates')"
+
+
+@budget(load="db", seconds=60)
+def test_deferred_join_queues_on_next_export_when_series_naming_is_clean(world):
+    published(world, "Chapter 3.1", "Chapter 3.2")
+    world.cfg["export"]["rewrites_open"] = 0
+    world.run(export)  # cap=0 defers join, while series_naming is compared/clean
+    assert world.rows("SELECT count(*) FROM chapter WHERE join_parts IS NOT NULL") == [(0,)]
+    world.rows("UPDATE series_naming SET dirty = false RETURNING series_id")
+    world.cfg["export"]["rewrites_open"] = 10
+    world.run(export)
+    assert (world.library / SERIES / "Ch.3.cbz").exists(), "deferred join queues on next export even with dirty=false"
