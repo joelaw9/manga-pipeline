@@ -1,7 +1,6 @@
 """Source review's survey, measure, search, switch, replace and retire (SPEC "Source review")."""
 
 import errno
-import logging
 from contextlib import closing
 
 import pytest
@@ -11,14 +10,6 @@ from manga_pipeline import cli, config, db, export, intake, library_copy, lock, 
 from tests.builders import WinFileNotFoundError, add_chapter, add_series, running, settle
 from tests.source_world import FILES, SERIES, candidate, library, link, main, make_world, pages, zipped
 from tests.timing import budget
-
-
-@pytest.fixture(autouse=True)
-def reset_logging():
-    yield
-    for handler in logging.getLogger("manga_pipeline").handlers[:]:
-        logging.getLogger("manga_pipeline").removeHandler(handler)
-        handler.close()
 
 
 @pytest.fixture

@@ -112,7 +112,7 @@ def run(ctx: workflow.Context) -> None:
         try:
             write(ctx, series_id, rules)
         except (http.HttpError, kavita_client.CoverError, kavita_client.ReplyError, OSError) as e:
-            if isinstance(e, OSError) and (errors.dropped_share(e) or e.errno in errors.SHARE_ERRNOS):
+            if errors.is_share_error(e):
                 raise  # the share: the run's problem
             log.warning("series %s: fields not written: %s", series_id, e)
 

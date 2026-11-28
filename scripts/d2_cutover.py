@@ -16,11 +16,10 @@ python -m scripts.d2_cutover [--dry-run] [--config PATH]
 Exit 0; 3 when a part runs.
 """
 
-import argparse
 import sys
-from contextlib import closing
 
-from manga_pipeline import config, db, lock
+from manga_pipeline import db
+from scripts import _common
 
 CHAPTERS = """SELECT c.id FROM chapter c JOIN junk_scan js ON js.chapter_id = c.id JOIN series s ON s.id = c.series_id
     WHERE c.stage = 'junk' AND c.status = 'waiting' AND c.waiting_on = 'junk_decision' AND s.status = 'ok'
@@ -35,33 +34,15 @@ def run(conn: db.Connection, *, dry_run: bool) -> list[str]:
     else:
         with db.transaction(conn):
             ids = [r["id"] for r in conn.execute(CHAPTERS).fetchall()]
-            conn.execute("UPDATE junk_scan SET candidates = '[]', bundles = '[]' WHERE chapter_id = ANY(%s)", (ids,))
+            _common.clear_junk_scan_candidates(conn, ids)
     return [
         f"chapters waiting on junk candidates: {len(ids)}" + (" (dry run: nothing cleared)" if dry_run else " cleared")
     ]
 
 
-def parse(argv: list[str] | None) -> argparse.Namespace:
-    """Return the script's arguments."""
-    parser = argparse.ArgumentParser(description="Decide again the chapters waiting on junk candidates.")
-    parser.add_argument("--dry-run", action="store_true", help="count only; write nothing")
-    parser.add_argument("--config", help="config file (default: config.yaml)")
-    return parser.parse_args(argv)
-
-
 def main(argv: list[str] | None = None) -> int:
     """Clear them on the configured database; print the count."""
-    args = parse(argv)
-    cfg = config.init(args.config)
-    with closing(db.open_database(cfg, builds=False)) as conn:
-        try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE):
-                lines = run(conn, dry_run=args.dry_run)
-        except lock.LockHeld as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 3
-    sys.stdout.write("".join(f"{line}\n" for line in lines))
-    return 0
+    return _common.run_cutover("Decide again the chapters waiting on junk candidates.", run, argv)
 
 
 if __name__ == "__main__":

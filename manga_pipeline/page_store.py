@@ -23,9 +23,7 @@ def save(conn: db.Connection, chapter_id: int, pages: Sequence[images.MeasuredPa
 
     Runs in the caller's transaction: raises RuntimeError when none is open, ValueError when a page lacks a field.
     """
-    if not db.in_transaction(conn):
-        msg = "page_store.save needs an open transaction (db.transaction)"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "page_store.save")
     rows: list[tuple[int | str | bool | None, ...]] = []
     for page in pages:
         missing = [f for f in images.PAGE_FIELDS if f not in page]

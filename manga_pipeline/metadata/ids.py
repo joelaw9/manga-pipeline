@@ -70,6 +70,21 @@ def form(source: str, value: str | int | None) -> str | None:
     return str(int(text)) if text.isascii() and text.isdigit() and int(text) > 0 else None
 
 
+DIGITS36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def to_base36(number: int, width: int = 0) -> str:
+    """Return non-negative integer number in lowercase base 36, left-padded with '0' to width."""
+    if number < 0:
+        msg = f"base-36 id must be non-negative: {number}"
+        raise ValueError(msg)
+    out = ""
+    while number:
+        number, rest = divmod(number, 36)
+        out = DIGITS36[rest] + out
+    return (out or "0").zfill(width)
+
+
 def mangaupdates_link(text: str) -> str | None:
     """Return a MangaUpdates id from a link's base-36 text; None for an all-digit (legacy) one."""
     return None if text.isdigit() else form("mangaupdates", text)

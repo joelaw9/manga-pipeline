@@ -24,7 +24,7 @@ from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.db import sql
-from manga_pipeline.errors import SHARE_ERRNOS, SHARE_WINERRORS, Unreachable
+from manga_pipeline.errors import Unreachable, is_share_error
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.replies import Json
 from manga_pipeline.replies import kavita as kavita_replies
@@ -286,9 +286,7 @@ def add_chapter(conn: db.Connection, new: NewChapter) -> int | None:
 
     Returns its id; None when it names a published file another open chapter already names (nothing inserted).
     """
-    if not db.in_transaction(conn):
-        msg = "add_chapter runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "add_chapter")
     stamp = now(conn)
     row = conn.execute(
         """INSERT INTO chapter (series_id, kind, identity, download_path, suwayomi_chapter_id, source, source_url,
@@ -586,9 +584,7 @@ def charge_waits(ctx: Context, on: str, reason: str, waited_since: str, at: str)
     updated_at with `at`, so a charged chapter's wait counts from then. A chapter reaching the attempt limit becomes
     needs_human. Runs inside the caller's transaction; returns how many were charged.
     """
-    if not db.in_transaction(ctx.conn):
-        msg = "charge_waits runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(ctx.conn, "charge_waits")
     limit = ctx.cfg["workflow"]["attempt_limit"]
     rows = ctx.conn.execute(
         sql.SQL("""UPDATE chapter SET attempts = attempts + 1, last_error = %(reason)s, updated_at = %(at)s
@@ -640,9 +636,7 @@ def needs_human(conn: db.Connection, kind: Literal["chapter", "series"], item_id
 
     Runs inside the caller's transaction, and queues its Discord report there (SPEC "Needs human").
     """
-    if not db.in_transaction(conn):
-        msg = "needs_human runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "needs_human")
     row: db.Row
     if kind == "chapter":
         row = db.one_row(
@@ -731,9 +725,7 @@ def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None
     An open chapter past junk goes back to junk, ready, attempts 0, so the new series' baseline and handled-digest
     check apply; a part holding its claim then drops its outcome.
     """
-    if not db.in_transaction(conn):
-        msg = "move_chapters runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "move_chapters")
     junk = STAGES.index("junk")
     later = STAGES[junk + 1 :]
     _back_to_junk(
@@ -751,9 +743,7 @@ def layout_changed(conn: db.Connection, series_id: int) -> None:
     (SCANNED compares the layout) and are kept, so the candidates a needs_human junk chapter waits on stay open. A
     chapter past convert is published as converted.
     """
-    if not db.in_transaction(conn):
-        msg = "layout_changed runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "layout_changed")
     _back_to_junk(
         conn, sql.SQL("series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done'"), (series_id,)
     )
@@ -902,9 +892,7 @@ def replace_notes(conn: db.Connection, chapter_id: int, prefix: str, notes: Iter
 
     In the caller's transaction (a stage's Done record).
     """
-    if not db.in_transaction(conn):
-        msg = "replace_notes runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "replace_notes")
     new = list(notes)
     wrong = [n for n in new if not n.startswith(prefix)]
     if wrong:
@@ -1128,7 +1116,7 @@ def share_errors() -> Generator[None]:
     try:
         yield
     except OSError as e:
-        if e.errno not in SHARE_ERRNOS and getattr(e, "winerror", None) not in SHARE_WINERRORS:
+        if not is_share_error(e):
             raise
         raise Unreachable(SHARE, str(e)) from e
 
@@ -1144,9 +1132,7 @@ def _set_meta(ctx: Context, name: str, value: str) -> None:
 
 def set_meta(conn: db.Connection, key: str, value: str) -> None:
     """Store a meta value; runs inside the caller's transaction."""
-    if not db.in_transaction(conn):
-        msg = "set_meta runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "set_meta")
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         (key, value),

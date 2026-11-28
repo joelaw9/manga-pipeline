@@ -163,9 +163,7 @@ def series_for_folder(
 
 def link_manga(conn: db.Connection, manga: suwayomi_replies.Manga, series_id: int) -> None:
     """Store a manga's link to a series; inside the caller's transaction."""
-    if not db.in_transaction(conn):
-        msg = "link_manga runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "link_manga")
     _manga_subject(manga).write_link(conn, series_id)
 
 
@@ -218,7 +216,7 @@ def comicinfo_series(paths: Iterable[Path]) -> str | None:
             name = comicinfo.read_fields(xml, ("Series",))["Series"] if xml else ""
         except (*archive.UNREADABLE, *comicinfo.UNPARSEABLE, OSError) as e:
             # A file this machine cannot read (permissions, held open, gone) says nothing; a failing share ends the run
-            if isinstance(e, OSError) and (errors.dropped_share(e) or e.errno in errors.SHARE_ERRNOS):
+            if errors.is_share_error(e):
                 raise
             continue
         if name:

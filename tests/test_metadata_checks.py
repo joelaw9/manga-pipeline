@@ -3,20 +3,19 @@
 Run by intake for every library series, storing ids, records and covers, holding a series whose ids disagree.
 """
 
-import io
 import json
 import typing
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from PIL import Image
 
 from manga_pipeline import db, intake
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import check, human, ids, records, search
 
 from tests.fakes.sources import FakeMangaUpdates
+from tests.pages import solid_png
 from tests.timing import budget
 from tests.world import World
 from tests.world import cbz as world_cbz
@@ -30,9 +29,7 @@ def world(tmp_path):
 
 
 def png(width):
-    out = io.BytesIO()
-    Image.new("RGB", (width, 10)).save(out, "PNG")
-    return out.getvalue()
+    return solid_png((width, 10))
 
 
 def checks(world):

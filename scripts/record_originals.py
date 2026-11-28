@@ -17,9 +17,9 @@ import argparse
 import sys
 import time
 from collections.abc import Sequence
-from contextlib import closing
 
-from manga_pipeline import config, conversions, db, lock, retention, workflow
+from manga_pipeline import config, conversions, db, retention, workflow
+from scripts import _common
 
 BATCH = 500
 
@@ -80,17 +80,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parse(argv)
     cfg = config.init(args.config)
     start = time.monotonic()
-    with closing(db.open_database(cfg, builds=False)) as conn:
-        try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE):
-                found, listed = originals(cfg, conn, write=not args.dry_run)
-        except lock.LockHeld as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 3
-    verb = "found" if args.dry_run else "recorded"
-    lines = [f"files {verb} {found}, listed {len(listed)}, in {time.monotonic() - start:.0f} s", *listed]
-    sys.stdout.write("".join(f"{line}\n" for line in lines))
-    return 1 if listed else 0
+
+    def _run(conn: db.Connection) -> int:
+        found, listed = originals(cfg, conn, write=not args.dry_run)
+        verb = "found" if args.dry_run else "recorded"
+        lines = [f"files {verb} {found}, listed {len(listed)}, in {time.monotonic() - start:.0f} s", *listed]
+        sys.stdout.write("".join(f"{line}\n" for line in lines))
+        return 1 if listed else 0
+
+    return _common.run_exclusive(cfg, _run)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import psycopg
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, db, images, page_store, workflow
+from manga_pipeline import db, images, page_store, workflow
 
 from tests import pages
 from tests.builders import add_chapter, add_series, one, site_cfg
@@ -47,19 +47,7 @@ def test_saved_pages_load_back_and_are_not_decoded_again(conn, tmp_path):
         page_store.save(conn, chapter_id, measured)
     known = page_store.load(conn, chapter_id)
     assert [known[i] for i in sorted(known)] == measured, "load gives back what save stored, None and bools included"
-    decoded, by_sha1 = [], {p["sha1"]: p for p in measured}
-
-    def decode(data) -> images.Decoded:  # the stand-in decode: counts the decodes, gives the page's measured fields
-        decoded.append(data)
-        page = by_sha1[archive.sha1(data)]
-        return {
-            "width": page["width"],
-            "height": page["height"],
-            "blank": page["blank"],
-            "phash": page["phash"],
-            "junk_signature": page["junk_signature"],
-            "colour_class": page["colour_class"],
-        }
+    decoded, decode = pages.counting_decode(measured)
 
     assert images.measure_pages(cbz, known=known, decode=decode) == measured
     assert decoded == [], "a page whose rows are stored is not decoded again, a blank page included"

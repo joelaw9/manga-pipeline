@@ -6,12 +6,10 @@ naming, the baseline's naming fields on an older baseline, the volume-cover supp
 """
 
 import hashlib
-import io
 import json
 from contextlib import closing
 
 import pytest
-from PIL import Image
 
 from manga_pipeline import baseline, chapter_names, config, db, export, intake, names, process, workflow
 from manga_pipeline.clients import http
@@ -19,6 +17,7 @@ from manga_pipeline.metadata import covers, episodes, platforms
 from manga_pipeline.stages import publish
 
 from tests.builders import episode_record, platform_list
+from tests.pages import solid_png
 from tests.timing import budget
 from tests.world import World, bulk_record, cbz
 
@@ -33,9 +32,7 @@ def world(tmp_path):
 
 
 def png(width, height=1400):
-    out = io.BytesIO()
-    Image.new("RGB", (width, height), (200, 30, 30)).save(out, "PNG")
-    return out.getvalue()
+    return solid_png((width, height), (200, 30, 30))
 
 
 def mangadex_series(world):

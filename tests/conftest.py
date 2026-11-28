@@ -4,6 +4,7 @@ The per-test timing report is tests/timing.py's. Under pytest-xdist each worker 
 tests with their budgets (user_properties) and the controller, which receives every report, writes the 1 report.
 """
 
+import logging
 import socket
 from pathlib import Path
 
@@ -33,6 +34,17 @@ def no_network(monkeypatch):
     """Refuse every socket connection in every test: tests are offline."""
     monkeypatch.setattr(socket.socket, "connect", _refuse)
     monkeypatch.setattr(socket.socket, "connect_ex", _refuse)
+
+
+@pytest.fixture(autouse=True)
+def reset_logging():
+    """Close and remove manga_pipeline logger handlers and reset its level after every test."""
+    yield
+    logger = logging.getLogger("manga_pipeline")
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+    logger.setLevel(logging.NOTSET)
 
 
 def pytest_addoption(parser):

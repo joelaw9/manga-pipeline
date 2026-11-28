@@ -46,9 +46,7 @@ def save_in(ctx: workflow.Context, chapter: db.Row, state: workflow.Redownload |
 
     Runs while this part holds the chapter's claim; raises when a person changed the row meanwhile.
     """
-    if not db.in_transaction(ctx.conn):
-        msg = "save_in runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(ctx.conn, "save_in")
     sets = sql.SQL("").join(sql.SQL(", {} = %s").format(sql.Identifier(name)) for name in columns)
     changed = ctx.conn.execute(
         sql.SQL(

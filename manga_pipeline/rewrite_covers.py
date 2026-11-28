@@ -362,10 +362,11 @@ def _size(data: bytes) -> tuple[int, int]:
 def _check(staged: Path, kept: list[tuple[str, bytes, int]], inserted: EncodedPage | None) -> None:
     """Every copied member's CRC is the source's; the cover decodes in its format."""
     with zipfile.ZipFile(staged) as z:
-        got = {i.filename: i.CRC for i in z.infolist()}
-        if any(got.get(n) != crc for n, _, crc in kept):
-            msg = f"{staged}: a copied member's CRC differs from the library file's"
-            raise RuntimeError(msg)
+        archive.verify_crcs_zip(
+            z,
+            ((n, crc) for n, _, crc in kept),
+            f"{staged}: a copied member's CRC differs from the library file's",
+        )
         if inserted and images.detect(z.read(inserted["name"])) != inserted["format"]:
             msg = f"{staged}: its cover does not decode as {inserted['format']}"
             raise RuntimeError(msg)

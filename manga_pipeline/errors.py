@@ -36,6 +36,11 @@ def dropped_share(error: BaseException) -> bool:
     return getattr(error, "winerror", None) in SHARE_WINERRORS
 
 
+def is_share_error(error: BaseException) -> bool:
+    """Return whether an exception is an OSError from a dropped/unreachable share or full disk."""
+    return isinstance(error, OSError) and (dropped_share(error) or error.errno in SHARE_ERRNOS)
+
+
 def exists(path: str | Path) -> bool:
     """Return whether a file exists on the share.
 

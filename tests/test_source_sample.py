@@ -1,7 +1,6 @@
 """Source review's samples (SPEC "Source review", Samples), and the review run on a Windows share root."""
 
 import io
-import logging
 import os
 import subprocess
 import sys
@@ -16,14 +15,6 @@ from tests.builders import settle
 from tests.source_world import FILES, candidate, link, main, make_world, pages, zipped
 from tests.timing import budget
 from tests.world import credit_page, decide_junk
-
-
-@pytest.fixture(autouse=True)
-def reset_logging():
-    yield
-    for handler in logging.getLogger("manga_pipeline").handlers[:]:
-        logging.getLogger("manga_pipeline").removeHandler(handler)
-        handler.close()
 
 
 @pytest.fixture

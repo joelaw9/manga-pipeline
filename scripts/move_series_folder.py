@@ -22,15 +22,15 @@ Exit 0; 2 when a series was refused; 3 when a part runs.
 import argparse
 import sys
 from collections.abc import Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from manga_pipeline import config, db, errors, lock, rename, rewrite
+from manga_pipeline import config, db, errors, rename, rewrite
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import admit
 from manga_pipeline.replies.suwayomi import Source
+from scripts import _common
 
 # What a move does: its rows only (a rename not committed; no files), or the rename and its rows
 THERE, RESUME, ROWS, RENAME = "already there", "rows only (resumed)", "rows only (no files)", "moved"
@@ -210,14 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     """Move the series' folders on the configured database and share; print 1 line per series."""
     args = parse(argv)
     cfg = config.init(args.config)
-    with closing(db.open_database(cfg, builds=False)) as conn:
-        try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE):
-                refused = run(cfg, conn, args)
-        except lock.LockHeld as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 3
-    return 2 if refused else 0
+    return _common.run_exclusive(cfg, lambda conn: 2 if run(cfg, conn, args) else 0)
 
 
 if __name__ == "__main__":

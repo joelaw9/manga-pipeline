@@ -23,7 +23,7 @@ import yaml
 from manga_pipeline import cli, config, db
 
 from tests import pg
-from tests.builders import add_chapter, add_series, one, present
+from tests.builders import add_chapter, add_series, one, present, site_cfg
 from tests.timing import budget
 
 SHIPPED = db.SCHEMA
@@ -836,3 +836,14 @@ def test_step_0080_refuses_an_override_layout_holding_a_page_aspect(tmp_path, mo
 def test_row_reads_as_a_query_row():
     row = db.row(id=4, key="k")
     assert (row["id"], row["KEY"], row[1], row.keys()) == (4, "k", "k", ["id", "key"]), "by name, any case, or position"
+
+
+@budget(load="db")
+def test_require_transaction_refuses_autocommit_and_allows_open_transaction(tmp_path):
+    """require_transaction raises RuntimeError naming caller outside a transaction and passes inside one."""
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        with pytest.raises(RuntimeError, match=r"my_writer runs inside the caller's transaction"):
+            db.require_transaction(conn, "my_writer")
+        with db.transaction(conn):
+            db.require_transaction(conn, "my_writer")

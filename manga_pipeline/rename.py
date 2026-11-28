@@ -224,7 +224,7 @@ def with_override(cfg: config.Config, one: Planned) -> Planned:
     except volumes.OverrideError as e:
         return replace(one, problem=str(e))
     except OSError as e:
-        if errors.dropped_share(e) or e.errno in errors.SHARE_ERRNOS:
+        if errors.is_share_error(e):
             raise  # the share's, not the file's: the caller's to report
         return replace(one, problem=f"its override file cannot be read: {e}")
 
@@ -401,7 +401,7 @@ def _comicinfo(cfg: config.Config, stored: str) -> bytes:
     try:
         xml = archive.read_comicinfo(config.to_local(cfg, stored))
     except OSError as e:
-        if errors.dropped_share(e) or e.errno in errors.SHARE_ERRNOS:
+        if errors.is_share_error(e):
             raise
         msg = f"{stored}: cannot be read ({e})"
         raise _LeftError(msg) from e
