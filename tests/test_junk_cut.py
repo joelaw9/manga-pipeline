@@ -29,6 +29,7 @@ from manga_pipeline import cli, config, db, process, retention
 from manga_pipeline.junk import anchored, chains, cut, groups, ocr, review, sheet_draw, store
 
 from tests.builders import config_file, present, run_part
+from tests.pages import png_cbz as pages_cbz
 from tests.test_junk_stage import KEYWORD_TEXT, Site, edits, imported, panels_cbz, strip_logo_cbz
 from tests.timing import budget
 from tests.world import cbz, decide_junk
@@ -63,17 +64,6 @@ class Cli:
 @pytest.fixture
 def run(site, tmp_path, capsys):
     return Cli(site, tmp_path, capsys)
-
-
-def pages_cbz(pages):
-    """Return a CBZ of RGB arrays, 1 page each, in order."""
-    data = io.BytesIO()
-    with zipfile.ZipFile(data, "w") as z:
-        for n, a in enumerate(pages, 1):
-            out = io.BytesIO()
-            Image.fromarray(a).save(out, "PNG")
-            z.writestr(f"{n:03}.png", out.getvalue())
-    return data.getvalue()
 
 
 def noise(seed, w, h):

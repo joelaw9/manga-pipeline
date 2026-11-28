@@ -154,13 +154,7 @@ def format_listing(
 
 def chapters(conn: db.Connection, candidate_id: int) -> int:
     """How many chapters wait on a candidate."""
-    return db.one_row(
-        conn,
-        sql.SQL("SELECT count(*) FROM {} AND js.candidates::jsonb @> to_jsonb(%s::bigint)").format(
-            candidates.WAITING_SCANS
-        ),
-        (candidate_id,),
-    )[0]
+    return db.one_row(conn, sql.SQL("SELECT count(*) FROM {}").format(candidates.WAITING_FOR), (candidate_id,))[0]
 
 
 def get_open(conn: db.Connection, candidate_id: int, review_id: str | None) -> db.Row:

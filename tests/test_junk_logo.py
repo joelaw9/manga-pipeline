@@ -13,16 +13,13 @@ from PIL import Image
 from manga_pipeline.junk import logo_units, marks, store
 
 from tests.builders import db_row, present
+from tests.test_junk_marks import solid
 from tests.timing import budget
 from tests.world import logo_page
 
 
 def page_rgb(badge="marks_scans_plain.png"):
     return Image.open(io.BytesIO(logo_page(badge))).convert("RGB")
-
-
-def solid(grey, w=40):
-    return marks.Template(np.full((20, w, 3), grey, np.uint8), np.ones((20, w), bool))
 
 
 def logo(page, grey=200, ring_frac=1.0, tight=(100, 100, 140, 120)) -> logo_units.Logo:

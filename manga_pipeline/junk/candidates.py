@@ -136,9 +136,7 @@ def seen_rows(
 
 def write_seen(conn: db.Connection, rows: Iterable[SeenRow]) -> None:
     """Record seen units inside the caller's transaction; a unit seen again keeps its first time."""
-    if not db.in_transaction(conn):
-        msg = "write_seen runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "write_seen")
     db.executemany(
         conn,
         """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
@@ -288,9 +286,7 @@ def join(conn: db.Connection, series_key: str, picks: Iterable[Candidate], at: s
     A new candidate opens in the folder its images were written to (p["folder"]). Gone for a pick that found a candidate
     when its images were not written and now finds none. Returns each pick's id, in pick order (picks may share one).
     """
-    if not db.in_transaction(conn):
-        msg = "join runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "join")
     ids: list[int] = []
     decisions = store.Decisions(conn, series_key)
     for p in picks:
@@ -320,6 +316,7 @@ def stuck(row: db.Row, limit: int) -> bool:
 WAITING_SCANS = sql.SQL(
     "junk_scan js JOIN chapter c ON c.id = js.chapter_id WHERE c.stage = 'junk' AND c.status != 'done'"
 )
+WAITING_FOR = sql.SQL("{} AND js.candidates::jsonb @> to_jsonb(%s::bigint)").format(WAITING_SCANS)
 
 
 class Bundle(TypedDict):
@@ -379,10 +376,7 @@ def is_open(conn: db.Connection, row: db.Row, decisions: Callable[[str], store.D
 
     decisions: a store.by_series lookup to share across calls.
     """
-    waiting = conn.execute(
-        sql.SQL("SELECT 1 FROM {} AND js.candidates::jsonb @> to_jsonb(%s::bigint) LIMIT 1").format(WAITING_SCANS),
-        (row["id"],),
-    ).fetchone()
+    waiting = conn.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(WAITING_FOR), (row["id"],)).fetchone()
     return waiting is not None and _undecided(decisions or store.by_series(conn), row)
 
 

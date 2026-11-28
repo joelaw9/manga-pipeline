@@ -85,13 +85,13 @@ def cited_lines(cfg: config.Config, conn: db.Connection, info: candidates.Candid
 
 
 def waiting_line(conn: db.Connection, row: db.Row) -> str:
-    """Return the chapters waiting on the candidate (candidates.WAITING_SCANS) by id.
+    """Return the chapters waiting on the candidate (candidates.WAITING_FOR) by id.
 
     For a strip block, probe or piece, each shown chapter with the rows of its units matching the candidate; only the
     shown chapters' scans are read.
     """
-    query = sql.SQL("SELECT js.chapter_id FROM {} AND js.candidates::jsonb @> to_jsonb(%s::bigint) ORDER BY 1")
-    ids = [int(r[0]) for r in conn.execute(query.format(candidates.WAITING_SCANS), (row["id"],))]
+    query = sql.SQL("SELECT js.chapter_id FROM {} ORDER BY 1")
+    ids = [int(r[0]) for r in conn.execute(query.format(candidates.WAITING_FOR), (row["id"],))]
     listed = shown(ids)
     rows: dict[int, list[strip.Rows]] = {}
     if row["kind"] in STRIP_KINDS:

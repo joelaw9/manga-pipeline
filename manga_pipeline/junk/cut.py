@@ -17,7 +17,6 @@ the arguments and the decision built) is unchanged.
 import contextlib
 import hashlib
 import itertools
-import json
 import os
 import re
 import shutil
@@ -210,8 +209,7 @@ def digest(args: Json, db_state: Json, chapters: Sequence[tuple[int, str]]) -> s
     digest).
     """
     value: Json = [args, db_state, sorted([list(c) for c in chapters])]
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(text.encode()).hexdigest()[:DIGEST_HEX]
+    return hashlib.sha256(chains.text(value).encode()).hexdigest()[:DIGEST_HEX]
 
 
 def _strip_scan(text: str) -> strip_units.StripScan:
@@ -367,7 +365,7 @@ def _read(cbz: Path) -> list[tuple[str, bytes]] | None:
     try:
         return archive.pages(cbz)
     except (*archive.UNREADABLE, OSError) as e:
-        if isinstance(e, OSError) and (errors.dropped_share(e) or e.errno in errors.SHARE_ERRNOS):
+        if errors.is_share_error(e):
             raise
         return None
 
