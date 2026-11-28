@@ -573,8 +573,9 @@ def test_review_preinjects_listing_and_show_details_and_preserves_literal_prefix
 
 
 @budget(load="db", seconds=15)
-def test_review_handles_share_unreachable_during_manifest_build_and_empty_listing_race(world, monkeypatch):
+def test_review_handles_share_unreachable_during_manifest_build_and_empty_listing_race(world, tmp_path, monkeypatch):
     """Share drop during manifest build records unreachable and exits 0; empty listing race spawns no Claude."""
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, ["decide_batch:keep"]))
     with closing(db.connect(world.cfg)) as conn:
         monkeypatch.setattr(review, "format_listing", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(5, "share")))
         review_run.run(world.cfg, conn)
