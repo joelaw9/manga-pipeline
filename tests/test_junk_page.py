@@ -327,7 +327,7 @@ def test_other_width_pages_at_both_ends():
 
 @budget(load="pure")
 def test_taller_signoffs_listed_volume_cover_inside_the_margin_not():
-    """Akuyaku ch17: p1 / p39 Nerissa pages at 1855 listed; p2 (vol 3 cover, 1706: -1.0%) inside the 1% margin."""
+    """Akuyaku ch17: p1 / p39 Nerissa pages at 1855 listed; p2 (vol 3 cover, 1706: -1.0%) inside the 3% margin."""
     assert cands(AK_CH17) == [(1, "tall"), (39, "tall")], "taller sign-offs listed, a page inside the margin not"
 
 
@@ -369,8 +369,18 @@ def test_spread_excluded():
 
 @budget(load="pure")
 def test_variable_scan_heights_use_the_chapter_range():
-    """Gunslinger Girl ch13 (heights 1121-1205 in the middle): only p30 (1222, +1.4% above the range) is listed."""
-    assert cands(GG_CH13, aspects=[1.45]) == [(30, "tall")], "the middle pages' range, widened by 1%"
+    """Gunslinger Girl ch13 (heights 1121-1205 in the middle): p30 (1222, +1.4% above max) is inside the 3% margin."""
+    assert cands(GG_CH13, aspects=[1.45]) == [], "the middle pages' range, widened by 3%"
+
+
+@budget(load="pure")
+def test_page_aspect_margin_ignores_up_to_3_percent_and_flags_above_3_percent():
+    """3% aspect margin: +-2.5% stays ignored, +-4% is flagged."""
+    base = [(800, 1000)] * 7
+    assert cands([*base, (800, 1025)], aspects=[1.25]) == [], "+2.5% is inside the 3% margin"
+    assert cands([*base, (800, 975)], aspects=[1.25]) == [], "-2.5% is inside the 3% margin"
+    assert cands([*base, (800, 1040)], aspects=[1.25]) == [(8, "tall")], "+4% is above the 3% margin"
+    assert cands([*base, (800, 960)], aspects=[1.25]) == [(8, "short")], "-4% is below the 3% margin"
 
 
 @budget(load="pure")
@@ -607,16 +617,38 @@ def test_a_junk_band_is_cropped_to_its_kept_box(tmp_path):
 
 
 @budget(3.0, load="fs")
-def test_an_undecided_band_on_an_edge_page_makes_the_page_a_band_candidate(tmp_path):
-    """A band on edge page 0 that no decision covers: a band unit, and the page is undecided with reason 'band'."""
+def test_an_undecided_band_on_an_edge_page_offers_only_the_band_not_the_page(tmp_path):
+    """A band on edge page 0 that no decision covers: a band unit only, not double-offered on the page."""
     sc = banded_chapter(tmp_path, 0)
     (b,) = sc["bands"]["0"]
     out = page_units.decide(sc, decider({}))
     (page,) = [u for u in out["undecided"] if u["page"] == 0 and u["kind"] != "band"]
     (band,) = [u for u in out["undecided"] if u["kind"] == "band"]
-    assert page["reasons"] == ["band"], "the edge page's reason is its undecided band"
-    assert (band["page"], band["key"], band["where"]) == (0, b["sig"], "top"), "the band is a unit"
+    assert page["reasons"] == [], "an undecided band does not double-offer its edge page"
+    assert (band["page"], band["key"], band["where"], band["reasons"]) == (0, b["sig"], "top", ["band"]), (
+        "the band itself is offered"
+    )
     assert out["edit"]["bands"] == [], "an undecided band crops nothing"
+
+
+@budget(3.0, load="fs")
+def test_an_edge_page_whose_junk_bands_leave_too_little_is_still_offered_as_band(tmp_path):
+    """When junk bands on an edge page would leave < band_min_px, the page stays whole and is offered as 'band'."""
+    sc = banded_chapter(tmp_path, 0)
+    (b,) = sc["bands"]["0"]
+    bottom: page_units.Band = {
+        "where": "bottom",
+        "cut": b["cut"] + 5,
+        "height": sc["sizes"][0][1] - (b["cut"] + 5),
+        "how": "gap",
+        "sig": b["sig"],
+        "box": [0, b["cut"] + 5, sc["sizes"][0][0], sc["sizes"][0][1]],
+    }
+    sc["bands"]["0"] = [b, bottom]
+    out = page_units.decide(sc, decider({("band", b["sig"]): row(1, "junk")}))
+    (page,) = [u for u in out["undecided"] if u["page"] == 0 and u["kind"] != "band"]
+    assert page["reasons"] == ["band"], "too_much still offers the parent edge page"
+    assert out["edit"]["bands"] == [], "too_much leaves the page whole"
 
 
 @budget(load="pure")

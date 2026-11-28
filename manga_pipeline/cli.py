@@ -49,7 +49,19 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.junk import backup, candidates, cut, late, redecide, review, review_run, show, store, where
+from manga_pipeline.junk import (
+    backup,
+    candidates,
+    cut,
+    inspect_pages,
+    late,
+    redecide,
+    review,
+    review_run,
+    show,
+    store,
+    where,
+)
 from manga_pipeline.metadata import audit, human, importer, naming, sources
 
 # Not __name__: under python -m it is "__main__", outside the package logger that logs.setup configures.
@@ -97,6 +109,8 @@ REVIEW_CHECKS = (
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR).
 CUT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE, preflight.OCR_DEVICE)
+# junk inspect reads downloads and retention originals on the share and writes sheets (no OCR).
+INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
 # junk late reads the published files' originals on the share and extracts strip ones into the scratch folder.
 LATE_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE)
 # state version digests the program, the shared settings, the packages and the tools of this machine.
@@ -503,6 +517,14 @@ def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
         _lines(late.run(cfg, conn))
 
 
+def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (`junk inspect`, read only)."""
+    if not db.built(cfg):
+        raise _no_database(cfg, "inspect")
+    review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
+    _lines(inspect_pages.inspect_chapter(cfg, args.chapter, args.page, review_id))
+
+
 def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print the open junk candidates to decide, 1 line each with its image paths (`junk list`; --all: every one).
 
@@ -832,6 +854,7 @@ COMMANDS = {
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
+    "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
     "junk restore": Command(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
@@ -1044,7 +1067,22 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     restore = junk.add_parser("restore", help="restore a junk backup into an empty junk store, ids kept")
     restore.add_argument("dir", help="the junk-<time> folder junk backup wrote")
     restore.set_defaults(command="junk restore")
-    cut_ = junk.add_parser("cut", help="span sheets, and cut or card-side proposals and their record")
+    _junk_cut_command(junk.add_parser("cut", help="span sheets, and cut or card-side proposals and their record"))
+    inspect_ = junk.add_parser(
+        "inspect", help="draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (read only)"
+    )
+    inspect_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
+    inspect_.add_argument("page", nargs="?", type=int, metavar="PAGE", help="0-indexed page in archive order")
+    inspect_.set_defaults(command="junk inspect")
+    late_ = junk.add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
+    late_.set_defaults(command="junk late")
+    junk.add_parser("review", help="let Claude decide the open candidates (claude -p)").set_defaults(
+        command="junk review"
+    )
+
+
+def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
+    """Add the `junk cut` arguments to its subparser."""
     cut_.add_argument("ranges", nargs="*", metavar="CHAPTER:START:END[:keep]", help="strip rows of a chapter to cut")
     cut_.add_argument(
         "--spans",
@@ -1060,11 +1098,6 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
         "--apply-if-clean", action="store_true", help="check and record immediately when 0 checked chapters miss"
     )
     cut_.set_defaults(command="junk cut")
-    late_ = junk.add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
-    late_.set_defaults(command="junk late")
-    junk.add_parser("review", help="let Claude decide the open candidates (claude -p)").set_defaults(
-        command="junk review"
-    )
 
 
 def _chapter_commands(command: argparse.ArgumentParser) -> None:

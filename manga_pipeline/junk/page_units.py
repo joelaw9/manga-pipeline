@@ -47,7 +47,7 @@ BAND: BandSettings = {
     "band_seam_min_px": 100,  # a band cut on a seam (no gutter) is at least this tall
     "band_search": 0.12,  # the cut is looked for within this share of the page height around the naive cut
     "page_review_width_tolerance": 0.05,  # size rule: a width this far off the modal width is another size
-    "page_review_aspect_margin": 0.01,  # size rule: the middle pages' aspect range widened by this
+    "page_review_aspect_margin": 0.03,  # size rule: the middle pages' aspect range widened by this
 }
 END_PAGES = MappingProxyType(
     {
@@ -756,8 +756,8 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
     joined = {i for pair in joins for i in pair}
     reasons = _reasons(sc, band.banded, joined)
-    # "band" for an edge page with an undecided band, or whose junk bands would leave too little
-    band_pages = {b["page"] for b in band.units} | band.too_much
+    # "band" for an edge page whose junk bands would leave too little (undecided bands are offered by their own units)
+    band_pages = band.too_much
     for i in sorted(band_pages & {u["page"] for u in sc["edges"]}):
         reasons.setdefault(i, []).append("band")
     undecided: list[PageUnit] = []

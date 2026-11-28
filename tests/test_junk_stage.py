@@ -505,25 +505,28 @@ def test_a_strip_context_washes_and_labels_each_removed_range_and_fits_the_reade
 
 @budget(load="pool", seconds=60)
 def test_a_page_candidates_context_boxes_its_page_and_a_bands_context_its_band(site):
-    data = band_cbz("e2", on=0)
+    data = band_cbz("e2", on=0, wide_on=7)
     site.download("Alpha", 2, data)
     site.parts()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         page_h = Image.open(io.BytesIO(z.read("001.png"))).height
     got = open_candidates(site)
-    assert sorted(c["kind"] == "band" for c in got) == [False, True], "the edge page and its band are both offered"
+    assert sorted(c["kind"] == "band" for c in got) == [False, True], "the unbanded edge page and the band are offered"
     for row in got:
         info, context = candidate_files(site, row)
         assert context.width <= candidates.UNIT_WIDTH, "drawn 1:1, so the box is where it is drawn"
         pos = present(info.get("position"))
-        assert pos.get("page") == 0, pos
         if row["kind"] == "band":
+            assert pos.get("page") == 0, pos
             x0, y0, x1, y1 = (round(v * 800 / page_h) for v in present(pos.get("box")))
             assert pos.get("where") in {"top", "bottom"}, pos
             assert context.getpixel(((x0 + x1) // 2, y0 + 1)) == sheet_draw.RED, "the band's top edge boxed red"
             assert context.getpixel(((x0 + x1) // 2, y1 - 2)) == sheet_draw.RED, "and its bottom edge"
         else:
-            assert context.getpixel((1, 400)) == sheet_draw.RED, "the unit's page boxed red among its neighbours"
+            assert pos.get("page") == 7, pos
+            assert context.getpixel((context.width - 2, context.height // 2)) == sheet_draw.RED, (
+                "the unit's page boxed red among its neighbours"
+            )
 
 
 @budget(load="pool", seconds=60)
@@ -905,21 +908,26 @@ def test_a_badge_is_painted_over_in_the_published_chapter_only_when_junk(site, v
 # ---------------------------------------------------------------- bands at 1 chapter (D5.16)
 
 
-def band_cbz(seed, on, pages=8):
+def band_cbz(seed, on, pages=8, *, on_seed=None, wide_on=None):
     """Return a page-format chapter of 600 x 852 art pages.
 
     Page `on` (a download index) has the same WARNING band stacked over it behind a gutter in every chapter (as
-    tests/test_junk_page.banded_chapter). 8 pages: 3 middle pages, so the edge pages have middle pages of their size
-    beside them.
+    tests/test_junk_page.banded_chapter). `on_seed` fixes page `on`'s art seed across chapters and fills the other pages
+    with random noise so only page `on` recurs; `wide_on` gives an unbanded edge page a different width (480 x 852) so
+    it is offered as a size candidate.
     """
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as z:
         for n in range(pages):
-            page_seed = zlib.crc32(f"{seed}{n}".encode())
-            im = fx.manga_page((600, 852), seed=page_seed, noise=3)
+            page_seed = zlib.crc32(f"{on_seed if n == on and on_seed is not None else seed}{n}".encode())
+            w = 480 if n == wide_on else 600
             if n == on:
                 im = fx.stack(fx.warning_banner(), (40, 600), fx.manga_page((600, 840), seed=page_seed, noise=3))
-            z.writestr(f"{n + 1:03}.png", fx.png(im))
+                z.writestr(f"{n + 1:03}.png", fx.png(im))
+            elif on_seed is not None:
+                z.writestr(f"{n + 1:03}.png", noise(f"{seed}-{n}", (w, 852)))
+            else:
+                z.writestr(f"{n + 1:03}.png", fx.png(fx.manga_page((w, 852), seed=page_seed, noise=3)))
     return data.getvalue()
 
 
@@ -940,18 +948,20 @@ def test_a_band_on_a_middle_page_holds_its_chapter_and_1_decision_frees_the_next
 
 @budget(load="pool", seconds=60)
 def test_an_edge_page_decided_junk_frees_its_chapter_though_its_band_is_unsure(site):
-    site.download("Alpha", 2, band_cbz("e2", on=0))
+    for n in (2, 3, 4):  # 3-chapter recurrence (RECUR_CHAPTERS) offers the recurring banded edge page itself
+        site.download("Alpha", n, band_cbz(f"e{n}", on=0, on_seed="shared-edge"))
     site.parts()
     got = open_candidates(site)
-    assert sorted(c["kind"] == "band" for c in got) == [False, True], "the edge page and its band are both offered"
+    assert sorted(c["kind"] == "band" for c in got) == [False, True], "the recurring edge page and its band are offered"
     with closing(db.connect(site.cfg)) as conn:
         for c in got:
             verdict = "unsure" if c["kind"] == "band" else "junk"
             review.decide(conn, [c["id"]], verdict, None, workflow.now(conn))
     run_part(site.cfg, process)
-    assert site.chapters()[0][0] != "junk", "the page is dropped, so its band holds nothing: no person is asked"
-    (edit,) = edits(site)
-    assert (edit["drop_pages"], edit["bands"]) == ([0], []), "the page goes whole"
+    assert all(ch[0] != "junk" for ch in site.chapters()), (
+        "the page is dropped, so its band holds nothing: no person is asked"
+    )
+    assert [(e["drop_pages"], e["bands"]) for e in edits(site)] == [([0], [])] * 3, "the page goes whole"
 
 
 @budget(load="pool", seconds=60)
@@ -961,7 +971,7 @@ def test_a_candidate_deleted_under_a_waiting_chapter_ends_its_wait(site):
     A chapter waiting on one and on another, still undecided, is decided again at once, and waits on what is undecided
     then.
     """
-    site.download("Alpha", 2, band_cbz("g2", on=0))
+    site.download("Alpha", 2, band_cbz("g2", on=0, wide_on=7))
     site.parts()
     ((before,),) = site.rows("SELECT candidates FROM junk_scan")
     page = next(c["id"] for c in open_candidates(site) if c["kind"] != "band")  # the edge page (or its frame)
