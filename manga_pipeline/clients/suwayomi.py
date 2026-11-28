@@ -4,6 +4,7 @@ Field and input names are Suwayomi-Server's schema at v2.4.2366 (introspected). 
 Suwayomi was found unreachable. Every call returns plain dicts shaped like the GraphQL reply.
 """
 
+import copy
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from http import HTTPStatus
@@ -167,6 +168,10 @@ class Suwayomi:
         """Store the server's URL and the Service its requests go through."""
         self.base = url.rstrip("/")
         self._service = service or http.Service("suwayomi")
+        self._sources_cache: list[Source] | None = None
+        self._manga_cache: dict[int, Manga | None] = {}
+        self._chapters_cache: dict[int, list[Chapter]] = {}
+        self._queue_cache: DownloadStatus | None = None
 
     def graphql[T](
         self, query: str, read: Callable[[bytes], Reply[T]], variables: Mapping[str, object] | None = None
@@ -211,17 +216,27 @@ class Suwayomi:
 
     def manga(self, manga_id: int) -> Manga | None:
         """1 manga, in the library or not; None when Suwayomi holds no manga of that id."""
+        mid = int(manga_id)
+        if mid in self._manga_cache:
+            return copy.deepcopy(self._manga_cache[mid])
         query = f"query ($id: Int!) {{ mangas(condition: {{id: $id}}) {{ nodes {{ {MANGA} }} }} }}"
-        nodes = self.graphql(query, _mangas, {"id": manga_id})["mangas"]["nodes"]
-        return nodes[0] if nodes else None
+        nodes = self.graphql(query, _mangas, {"id": mid})["mangas"]["nodes"]
+        result = nodes[0] if nodes else None
+        self._manga_cache[mid] = copy.deepcopy(result)
+        return result
 
     def chapters(self, manga_id: int) -> list[Chapter]:
         """Every chapter Suwayomi lists for 1 manga, in the source's order."""
+        mid = int(manga_id)
+        if mid in self._chapters_cache:
+            return copy.deepcopy(self._chapters_cache[mid])
         query = (
             "query ($id: Int!) { chapters(condition: {mangaId: $id}, order: [{by: SOURCE_ORDER}])"
             f" {{ nodes {{ {CHAPTER} }} }} }}"
         )
-        return self.graphql(query, _chapters, {"id": manga_id})["chapters"]["nodes"]
+        result = self.graphql(query, _chapters, {"id": mid})["chapters"]["nodes"]
+        self._chapters_cache[mid] = copy.deepcopy(result)
+        return result
 
     def chapter(self, chapter_id: int) -> Chapter | None:
         """1 chapter by its id (of any manga, in the library or not); None when Suwayomi holds no chapter of that id."""
@@ -258,36 +273,50 @@ class Suwayomi:
         The state is STARTED or STOPPED; each entry has its state (QUEUED, DOWNLOADING, FINISHED, ERROR), tries,
         progress and chapter {id mangaId}. A finished download has left the queue.
         """
+        if self._queue_cache is not None:
+            return copy.deepcopy(self._queue_cache)
         query = "{ downloadStatus { state queue { state tries progress position chapter { id mangaId } } } }"
-        return self.graphql(query, _downloads)["downloadStatus"]
+        result = self.graphql(query, _downloads)["downloadStatus"]
+        self._queue_cache = copy.deepcopy(result)
+        return result
 
     def sources(self) -> list[Source]:
         """Return every source Suwayomi has, each with its id, name, lang and displayName."""
-        return self.graphql("{ sources { nodes { id name lang displayName } } }", _sources)["sources"]["nodes"]
+        if self._sources_cache is not None:
+            return copy.deepcopy(self._sources_cache)
+        result = self.graphql("{ sources { nodes { id name lang displayName } } }", _sources)["sources"]["nodes"]
+        self._sources_cache = copy.deepcopy(result)
+        return result
 
     # --- writes
 
     def enqueue(self, chapter_ids: Iterable[int]) -> None:
         """Queue chapters for download. Suwayomi skips one already queued, and one whose file is in place."""
+        self._queue_cache = None
         query = "mutation ($ids: [Int!]!) { enqueueChapterDownloads(input: {ids: $ids}) { downloadStatus { state } } }"
         self.graphql(query, _unread, {"ids": list(chapter_ids)})
 
     def delete_downloaded(self, chapter_ids: Iterable[int]) -> None:
         """Delete the downloaded files of chapters and clear their downloaded flag."""
+        self._queue_cache = None
+        self._chapters_cache.clear()
         query = "mutation ($ids: [Int!]!) { deleteDownloadedChapters(input: {ids: $ids}) { chapters { id } } }"
         self.graphql(query, _unread, {"ids": list(chapter_ids)})
 
     def dequeue(self, chapter_ids: Iterable[int]) -> None:
         """Remove chapters from the download queue (a chapter not queued is no error)."""
+        self._queue_cache = None
         query = "mutation ($ids: [Int!]!) { dequeueChapterDownloads(input: {ids: $ids}) { downloadStatus { state } } }"
         self.graphql(query, _unread, {"ids": list(chapter_ids)})
 
     def start_downloader(self) -> None:
         """Start Suwayomi's downloader."""
+        self._queue_cache = None
         self.graphql("mutation { startDownloader(input: {}) { downloadStatus { state } } }", _unread)
 
     def set_in_library(self, manga_id: int, *, in_library: bool) -> None:
         """Put a manga in Suwayomi's library, or take it out (its chapters and files stay)."""
+        self._manga_cache.pop(int(manga_id), None)
         query = (
             "mutation ($id: Int!, $in: Boolean!)"
             " { updateManga(input: {id: $id, patch: {inLibrary: $in}}) { manga { id } } }"
@@ -315,11 +344,17 @@ class Suwayomi:
         Any manga, in the library or not; none of the updater's filters apply. SourceUnavailableError when the source
         cannot serve it.
         """
+        mid = int(manga_id)
+        self._manga_cache.pop(mid, None)
+        self._chapters_cache.pop(mid, None)
         query = (
             "mutation ($id: Int!) { fetchMangaAndChapters(input: {id: $id, fetchManga: false, fetchChapters: true})"
             f" {{ manga {{ {MANGA} }} chapters {{ {CHAPTER} }} }} }}"
         )
-        return self._source_call(query, _fetched, {"id": manga_id})["fetchMangaAndChapters"]
+        result = self._source_call(query, _fetched, {"id": mid})["fetchMangaAndChapters"]
+        self._manga_cache[mid] = copy.deepcopy(result["manga"])
+        self._chapters_cache[mid] = copy.deepcopy(result["chapters"])
+        return result
 
     def chapter_pages(self, chapter_id: int) -> list[str]:
         """Return the page URLs Suwayomi's reader serves for a chapter, relative to the base URL, in reading order.

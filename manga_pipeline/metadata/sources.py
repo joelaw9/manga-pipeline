@@ -8,6 +8,7 @@ results; which result is accepted is `match`'s job. Every record is the source's
 per source per run, each on its own `http.Service` with the source's minimum gap between requests.
 """
 
+import copy
 import json
 import urllib.parse
 from collections.abc import Callable, Collection
@@ -215,10 +216,16 @@ class MangaBaka:
     def __init__(self, service: http.Service | None = None) -> None:
         """Take the client's service; by default a new one with a 0.5 s gap (a search keeps MANGABAKA_SEARCH_GAP)."""
         self._service = service or http.Service("mangabaka", 0.5)
+        self._series_cache: dict[str, MangaBakaSeries | None] = {}
 
     def series(self, mb_id: str) -> MangaBakaSeries | None:
         """Return MangaBaka's series record of mb_id, or None when MangaBaka no longer has it."""
-        return gone(lambda: self._get(f"/series/{mb_id}", _mangabaka_series))
+        key = str(mb_id)
+        if key in self._series_cache:
+            return copy.deepcopy(self._series_cache[key])
+        result = gone(lambda: self._get(f"/series/{key}", _mangabaka_series))
+        self._series_cache[key] = copy.deepcopy(result)
+        return result
 
     def by_source(self, source: str, source_id: str) -> MangaBakaSeries | None:
         """Return the 1 active series MangaBaka holds for an AniList ("anilist") or MangaUpdates ("manga-updates") id.
@@ -233,7 +240,10 @@ class MangaBaka:
         """Return the active series among the results of MangaBaka's title search for name."""
         query = urllib.parse.urlencode({"q": name})
         results = self._get(f"/series/search?{query}", _mangabaka_search, MANGABAKA_SEARCH_GAP) or []
-        return [r for r in results if r.get("state", "active") == "active"]
+        active = [r for r in results if r.get("state", "active") == "active"]
+        for r in active:
+            self._series_cache[str(r["id"])] = copy.deepcopy(r)
+        return active
 
     def _get[T](self, path: str, read: Callable[[bytes], _MangaBakaReply[T]], min_gap: float | None = None) -> T:
         return self._service.request("GET", MANGABAKA + path, min_gap=min_gap).parse(read)["data"]
@@ -245,10 +255,16 @@ class MangaUpdates:
     def __init__(self, service: http.Service | None = None) -> None:
         """Take the client's service; by default a new one with a 0.5 s gap between requests."""
         self._service = service or http.Service("mangaupdates", 0.5)
+        self._series_cache: dict[str, MangaUpdatesSeries | None] = {}
 
     def series(self, mu_id: int | str) -> MangaUpdatesSeries | None:
         """Return MangaUpdates' series record of mu_id, or None when MangaUpdates no longer has it."""
-        return gone(lambda: self._service.request("GET", f"{MANGAUPDATES}/series/{mu_id}").parse(_mangaupdates_series))
+        key = str(mu_id)
+        if key in self._series_cache:
+            return copy.deepcopy(self._series_cache[key])
+        result = gone(lambda: self._service.request("GET", f"{MANGAUPDATES}/series/{key}").parse(_mangaupdates_series))
+        self._series_cache[key] = copy.deepcopy(result)
+        return result
 
     def search(self, name: str) -> list[MangaUpdatesResult]:
         """Return the search's results: each {"record": {...}, "hit_title": ...}."""
@@ -263,11 +279,16 @@ class MangaDex:
     def __init__(self, service: http.Service | None = None) -> None:
         """Take the client's service; by default a new one with a 0.25 s gap and the User-Agent MangaDex accepts."""
         self._service = service or http.Service("mangadex", 0.25, MANGADEX_USER_AGENT)
+        self._manga_cache: dict[str, MangaDexManga | None] = {}
 
     def manga(self, md_id: str) -> MangaDexManga | None:
         """Return the manga's record with its cover art included, or None when MangaDex no longer has it."""
+        if md_id in self._manga_cache:
+            return copy.deepcopy(self._manga_cache[md_id])
         query = urllib.parse.urlencode([("includes[]", "cover_art")])
-        return gone(lambda: self._get(f"/manga/{md_id}?{query}", _mangadex_manga)["data"])
+        result = gone(lambda: self._get(f"/manga/{md_id}?{query}", _mangadex_manga)["data"])
+        self._manga_cache[md_id] = copy.deepcopy(result)
+        return result
 
     def aggregate(self, md_id: str) -> MangaDexAggregate | None:
         """Return the manga's aggregate (its volumes and their chapters), or None when MangaDex no longer has it."""
@@ -327,7 +348,10 @@ class MangaDex:
         query = urllib.parse.urlencode(
             [("title", name), ("limit", SEARCH_RESULTS), ("includes[]", "cover_art"), *MANGADEX_RATINGS]
         )
-        return self._get(f"/manga?{query}", _mangadex_search)["data"]
+        results = self._get(f"/manga?{query}", _mangadex_search)["data"]
+        for r in results:
+            self._manga_cache[r["id"]] = copy.deepcopy(r)
+        return results
 
     def cover_image(self, md_id: str, file_name: str) -> bytes:
         """Return the bytes of the manga's cover image file_name, from MangaDex's uploads host."""
@@ -344,11 +368,17 @@ class AniList:
     def __init__(self, service: http.Service | None = None) -> None:
         """Take the client's service; by default a new one with a 2.1 s gap between requests."""
         self._service = service or http.Service("anilist", 2.1)
+        self._media_cache: dict[str, AniListMedia | None] = {}
 
     def media(self, al_id: int | str) -> AniListMedia | None:
         """Return the manga's Media record, or None when AniList no longer has it."""
+        key = str(int(al_id))
+        if key in self._media_cache:
+            return copy.deepcopy(self._media_cache[key])
         data = gone(lambda: self._query(ANILIST_MEDIA, {"id": int(al_id)}, _anilist_media))
-        return None if data is None else data["Media"]
+        result = None if data is None else data["Media"]
+        self._media_cache[key] = copy.deepcopy(result)
+        return result
 
     def search(self, name: str) -> list[AniListHit]:
         """Return the manga media of AniList's title search for name (its first page)."""

@@ -843,3 +843,117 @@ def test_a_failed_mangadex_feed_ends_the_check_and_no_mangadex_record_removes_th
     execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
     world.run(intake)
     assert stored_list(world) == [], "a series MangaDex no longer has keeps no list of it"
+
+
+@budget(load="db")
+def test_intake_reads_kavita_and_suwayomi_libraries_once_per_run(world, monkeypatch):
+    world.kavita_series("Solo Leveling")
+    manga = world.manga("Solo Leveling")
+    world.download(manga, "Chapter 1")
+    counts = {"series_in_library": 0, "library_manga": 0}
+    orig_k = world.kavita.series_in_library
+    orig_s = world.suwayomi.library_manga
+
+    def count_k(library_id):
+        counts["series_in_library"] += 1
+        return orig_k(library_id)
+
+    def count_s():
+        counts["library_manga"] += 1
+        return orig_s()
+
+    monkeypatch.setattr(world.kavita, "series_in_library", count_k)
+    monkeypatch.setattr(world.suwayomi, "library_manga", count_s)
+    world.run(intake)
+    assert counts == {"series_in_library": 1, "library_manga": 1}, (
+        "discovery and metadata step share 1 Kavita and 1 Suwayomi library listing per intake run"
+    )
+
+
+@budget(load="db")
+def test_series_cover_cache_skips_mangadex_redownload_and_compares_cached_anilist_width(world, monkeypatch):
+    md_fetches = 0
+    al_fetches = 0
+    orig_md = world.sources.mangadex.cover_image
+    orig_al = world.sources.anilist.cover_image
+
+    def spy_md(md_id, file_name):
+        nonlocal md_fetches
+        md_fetches += 1
+        return orig_md(md_id, file_name)
+
+    def spy_al(url):
+        nonlocal al_fetches
+        al_fetches += 1
+        return orig_al(url)
+
+    monkeypatch.setattr(world.sources.mangadex, "cover_image", spy_md)
+    monkeypatch.setattr(world.sources.anilist, "cover_image", spy_al)
+
+    kid = world.kavita_series("Solo Leveling")
+    world.kavita.metadata_rows[kid] = {"webLinks": f"https://mangadex.org/title/{MD}"}
+    world.sources.mangadex.records[("manga", MD)] = {"id": MD, "attributes": {"originalLanguage": "ja"}}
+    world.sources.mangadex.records[("covers", MD)] = [{"volume": "1", "locale": "en", "fileName": "v1.png"}]
+    world.sources.mangadex.images[(MD, "v1.png")] = png(800)
+    world.run(intake)
+    assert md_fetches == 1
+
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert md_fetches == 1, "cached immutable MangaDex cover on disk is reused without re-downloading"
+
+    kid2 = world.kavita_series("AniList Only")
+    manga2 = world.manga("AniList Only")
+    world.kavita.metadata_rows[kid2] = {"webLinks": "https://anilist.co/manga/55"}
+    world.sources.anilist.records[("media", "55")] = {
+        "id": 55,
+        "format": "MANGA",
+        "coverImage": {"extraLarge": "https://al.invalid/55.png"},
+    }
+    world.sources.anilist.images["https://al.invalid/55.png"] = png(600)
+    world.suwayomi.thumbnails[manga2] = png(400)
+    world.run(intake)
+    assert al_fetches == 1
+
+    world.suwayomi.thumbnails[manga2] = png(900)  # wider than cached AniList (600), still < 1500
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert al_fetches == 1, "cached AniList cover skips HTTP download"
+    sid2 = series_id(world, kid2)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid2) == [
+        (f"suwayomi:manga/{manga2}/thumbnail",)
+    ], "wider Suwayomi thumbnail still beats the cached AniList cover"
+
+
+@budget(load="db")
+def test_completed_refresh_chapters_are_reused_by_last_update_without_second_chapters_call(world, monkeypatch):
+    kid = world.kavita_series("Solo Leveling")
+    manga = world.manga("Solo Leveling")
+    world.suwayomi.manga_rows[manga]["status"] = "COMPLETED"
+    world.suwayomi.add_chapter(manga, "Chapter 1")
+    world.run(intake)
+    sid = series_id(world, kid)
+
+    fetched = False
+    calls_after_fetch = 0
+    orig_chapters = world.suwayomi.chapters
+    orig_fetch = world.suwayomi.fetch_manga_and_chapters
+
+    def spy_chapters(manga_id):
+        nonlocal calls_after_fetch
+        if fetched:
+            calls_after_fetch += 1
+        return orig_chapters(manga_id)
+
+    def spy_fetch(manga_id):
+        nonlocal fetched
+        result = orig_fetch(manga_id)
+        fetched = True
+        return result
+
+    monkeypatch.setattr(world.suwayomi, "chapters", spy_chapters)
+    monkeypatch.setattr(world.suwayomi, "fetch_manga_and_chapters", spy_fetch)
+    with closing(db.connect(world.cfg)) as conn:
+        check.run(world.context(conn, "intake"), world.sources, sid)
+    assert fetched, "completed manga was refreshed"
+    assert calls_after_fetch == 0, "_last_update reuses the refreshed chapters without calling suwayomi.chapters again"

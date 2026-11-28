@@ -596,3 +596,31 @@ def test_a_chosen_download_with_a_comicinfo_that_does_not_parse_is_held(world, n
     ((status, error),) = world.rows("SELECT status, last_error FROM chapter")
     assert status == "needs_human", "its number cannot be checked, or is another"
     assert ("ComicInfo.xml does not parse" in error) == named, "named only when the name has no number of its own"
+
+
+@budget(load="db")
+def test_redownload_reuses_source_search_and_fetched_chapters_within_one_run(world, monkeypatch):
+    bad_download(world)
+    world.download(world.manga_id, "Chapter 14", data=BAD)
+    world.run(intake)  # queues same-source retry for Ch. 14 too
+    world.suwayomi.finish_downloads(BAD)  # both same-source retries fail -> both fall through to Other
+    searches = 0
+    fetches = 0
+    orig_search = world.suwayomi.search_source
+    orig_fetch = world.suwayomi.fetch_manga_and_chapters
+
+    def spy_search(source_id, query):
+        nonlocal searches
+        searches += 1
+        return orig_search(source_id, query)
+
+    def spy_fetch(manga_id):
+        nonlocal fetches
+        fetches += 1
+        return orig_fetch(manga_id)
+
+    monkeypatch.setattr(world.suwayomi, "search_source", spy_search)
+    monkeypatch.setattr(world.suwayomi, "fetch_manga_and_chapters", spy_fetch)
+    world.run(intake)
+    assert searches == 1, "2 bad chapters of the same series reuse the cached source search in 1 run"
+    assert fetches == 1, "2 bad chapters of the same series reuse the cached fetched chapters in 1 run"

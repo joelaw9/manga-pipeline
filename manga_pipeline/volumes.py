@@ -6,6 +6,7 @@ unpadded: YAML reads `010` as octal 8).
 The volume bases' names. Volumes themselves are resolved by metadata/naming.py.
 """
 
+import copy
 import itertools
 from collections.abc import Mapping
 from pathlib import Path
@@ -127,17 +128,62 @@ def _mapping(data: Yaml) -> None:
         raise ValueError(msg)
 
 
+_OVERRIDE_CACHE: dict[Path, tuple[int, int, int, Overrides]] = {}
+
+
+def _read_override(path: Path) -> tuple[str, tuple[int, int, int] | None] | None:
+    """Read raw override YAML text and its stable (mtime_ns, ctime_ns, size) key, or None if missing."""
+    try:
+        before = path.stat()
+        raw = path.read_text(encoding="utf-8")
+        after = path.stat()
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        _OVERRIDE_CACHE.pop(path, None)
+        return None
+    key_before = (before.st_mtime_ns, before.st_ctime_ns, before.st_size)
+    key_after = (after.st_mtime_ns, after.st_ctime_ns, after.st_size)
+    return raw, (key_before if key_before == key_after else None)
+
+
+def _cached_override(path: Path) -> tuple[bool, Overrides | None]:
+    """Check `_OVERRIDE_CACHE` against the file's current stat; returns (hit, cached_value_or_None)."""
+    try:
+        stat = path.stat()
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        _OVERRIDE_CACHE.pop(path, None)
+        return True, None
+    cached = _OVERRIDE_CACHE.get(path)
+    if cached is not None and cached[:3] == (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size):
+        return True, copy.deepcopy(cached[3])
+    return False, None
+
+
+def _store_override(path: Path, file_key: tuple[int, int, int] | None, data: Overrides) -> None:
+    if file_key is not None:
+        _OVERRIDE_CACHE[path] = (*file_key, copy.deepcopy(data))
+
+
 def override_file(overrides: Path, folder_name: str) -> Overrides | None:
     """Return the series' override file as a checked mapping, None when it does not exist.
 
     OverrideError when malformed.
     """
     path = Path(overrides) / f"{folder_name}.yaml"
-    if not errors.exists(path):
+    hit, cached_value = _cached_override(path)
+    if hit:
+        return cached_value
+    loaded = _read_override(path)
+    if loaded is None:
         return None
+    raw, file_key = loaded
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.safe_load(raw)
         if not data:  # an empty file: no overrides
+            _store_override(path, file_key, {})
             return {}
         _mapping(data)
         check_volumes(data.get("volumes"))
@@ -148,13 +194,15 @@ def override_file(overrides: Path, folder_name: str) -> Overrides | None:
         if "name" in data:
             _check_name(data["name"])
         _no_old_keys(data)
-        for key in ("join_parts", "source_titles"):
-            if key in data:
-                _check_bool(key, data[key])
+        for field_name in ("join_parts", "source_titles"):
+            if field_name in data:
+                _check_bool(field_name, data[field_name])
         layout(data)
     except (yaml.YAMLError, ValueError) as e:
+        _OVERRIDE_CACHE.pop(path, None)
         msg = f"{path}: {e}"
         raise OverrideError(msg) from None
+    _store_override(path, file_key, data)
     return data
 
 

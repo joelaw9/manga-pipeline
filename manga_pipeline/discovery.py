@@ -45,7 +45,7 @@ def scan(ctx: workflow.Context) -> None:
     found: list[workflow.NewChapter] = []
     if folders:
         by_folder: dict[tuple[str, str], list[tuple[suwayomi_replies.Manga, suwayomi_replies.Source]]] = {}
-        for manga in ctx.suwayomi.library_manga():
+        for manga in workflow.suwayomi_library(ctx):
             source = manga["source"]
             if source is not None:  # no extension installed: no folder name to rebuild
                 by_folder.setdefault(suwayomi.download_folders(source, manga["title"]), []).append((manga, source))

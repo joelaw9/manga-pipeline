@@ -167,3 +167,83 @@ def test_sources_gone_returns_none_for_matching_status_and_reraises_others():
     with pytest.raises(http.HttpError) as exc:
         sources.gone(lambda: fail(500))
     assert exc.value.status == 500
+
+
+@budget(load="pure")
+def test_mangabaka_and_mangaupdates_cache_records_by_id():
+    mb_rec = {"id": 42, "state": "active", "title": "Yona"}
+    mb_svc = CannedService(
+        "mangabaka",
+        {
+            "/v1/series/search?": {"data": [mb_rec]},
+            "/v1/series/999": http.HttpError(404, "https://api.mangabaka.dev/v1/series/999", b""),
+        },
+    )
+    mb = sources.MangaBaka(mb_svc)
+    assert mb.search("Yona") == [mb_rec]
+    got_mb = mb.series("42")
+    assert got_mb is not None
+    assert got_mb == mb_rec, "search seeds the series cache"
+    got_mb["title"] = "mutated"
+    got_mb2 = mb.series("42")
+    assert got_mb2 is not None
+    assert got_mb2.get("title") == "Yona", "cached series returns a deepcopy"
+    assert mb.series("999") is None
+    assert mb.series("999") is None, "negative lookup is cached"
+    assert len(mb_svc.sent) == 2
+
+    mu_rec = {"series_id": MU_ID, "title": "Yona"}
+    mu_svc = CannedService(
+        "mangaupdates",
+        {
+            f"/v1/series/{MU_ID}": mu_rec,
+            "/v1/series/999": http.HttpError(404, "https://api.mangaupdates.com/v1/series/999", b""),
+        },
+    )
+    mu = sources.MangaUpdates(mu_svc)
+    got_mu = mu.series(MU_ID)
+    assert got_mu is not None
+    assert got_mu == mu_rec
+    got_mu["title"] = "mutated"
+    got_mu2 = mu.series(str(MU_ID))
+    assert got_mu2 is not None
+    assert got_mu2.get("title") == "Yona"
+    assert mu.series("999") is None
+    assert mu.series("999") is None
+    assert len(mu_svc.sent) == 2
+
+
+@budget(load="pure")
+def test_mangadex_and_anilist_cache_records_by_id():
+    md_rec = mangadex_record(MD_ID, "04gtb06")
+    md_svc = CannedService(
+        "mangadex",
+        {
+            "/manga?": {"data": [md_rec]},
+            "/manga/missing": http.HttpError(404, "https://api.mangadex.org/manga/missing", b""),
+        },
+    )
+    md = sources.MangaDex(md_svc)
+    assert md.search("Yona") == [md_rec]
+    got_md = md.manga(MD_ID)
+    assert got_md is not None
+    assert got_md == md_rec, "MangaDex search seeds the manga cache"
+    got_md["id"] = "mutated"
+    got_md2 = md.manga(MD_ID)
+    assert got_md2 is not None
+    assert got_md2["id"] == MD_ID
+    assert md.manga("missing") is None
+    assert md.manga("missing") is None
+    assert len(md_svc.sent) == 2
+
+    al_rec = {"id": 10, "format": "MANGA"}
+    al_svc = CannedService("anilist", {"": {"data": {"Media": al_rec}}})
+    al = sources.AniList(al_svc)
+    got_al = al.media("10")
+    assert got_al is not None
+    assert got_al == al_rec
+    got_al["format"] = "mutated"
+    got_al2 = al.media(10)
+    assert got_al2 is not None
+    assert got_al2.get("format") == "MANGA"
+    assert len(al_svc.sent) == 1

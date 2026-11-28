@@ -40,18 +40,15 @@ NOT_ADMITTED = NotTaken("new series, metadata not fetched yet", listed=True)
 
 
 class KavitaSeries:
-    """The library's series, read from Kavita once per discovery and only when a manga needs them."""
+    """The library's series, read from Kavita once per run and only when a manga needs them."""
 
     def __init__(self, ctx: workflow.Context) -> None:
         """Keep the run's context; Kavita is not read until rows() is first called."""
         self._ctx = ctx
-        self._rows: list[kavita_replies.Series] | None = None
 
     def rows(self) -> list[kavita_replies.Series]:
         """Return the series of kavita.library_id, read from Kavita on the first call only."""
-        if self._rows is None:
-            self._rows = self._ctx.kavita.series_in_library(self._ctx.cfg["kavita"]["library_id"])
-        return self._rows
+        return kavita_link.listing(self._ctx)
 
 
 ALL_COLUMNS = sql.SQL("s.*")  # every series column: what _Subject.linked reads by default

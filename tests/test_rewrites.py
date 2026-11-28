@@ -524,3 +524,25 @@ def test_publish_path_clash_distinguishes_library_queued_and_own_file(tmp_path):
         assert publish.path_clash(conn, sid, "library/Alpha/Ch.3.cbz", f1) == "queued"
         assert publish.path_clash(conn, sid, "library/Alpha/Ch.3.cbz", f2) is None
         assert publish.path_clash(conn, sid, "library/Alpha/Ch.4.cbz", f1) is None
+
+
+@budget(load="db", seconds=30)
+def test_export_restore_all_skips_files_finished_in_the_same_run(world, monkeypatch):
+    library(world)
+    world.rows(
+        """INSERT INTO naming_edit (series_id, season, side, number, title, edited_at)
+        SELECT id, NULL, false, '1', 'Renamed', '2026-01-01T00:00:00+00:00' FROM series WHERE origin = 'kavita'
+        RETURNING series_id"""
+    )
+    orig_files = world.kavita.series_files
+    calls = 0
+
+    def spy_files(series_id):
+        nonlocal calls
+        calls += 1
+        return orig_files(series_id)
+
+    monkeypatch.setattr(world.kavita, "series_files", spy_files)
+    world.run(export)
+    # 1 call in publish_run (progress snapshot), 0 calls in restore_all for the file just finished in this run
+    assert calls == 1, "restore_all skips polling Kavita for files finished in the same export run"

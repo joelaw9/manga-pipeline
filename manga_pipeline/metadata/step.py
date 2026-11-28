@@ -42,7 +42,7 @@ def run(ctx: workflow.Context, clients: sources.Sources) -> None:
         listed = kavita_series.rows()
         incidents.clear_key_refused(ctx.conn)  # Kavita answered: a key incident already sent is over
         library.sync(ctx, listed)
-        identify.sweep(ctx, ctx.suwayomi.library_manga(), kavita_series)
+        identify.sweep(ctx, workflow.suwayomi_library(ctx), kavita_series)
     except CHECK_FAILURES as e:
         log.warning("%s: metadata step skipped: %s", ctx.part, e)
         return

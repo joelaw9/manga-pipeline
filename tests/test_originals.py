@@ -154,7 +154,7 @@ def test_a_copy_queued_without_an_original_records_none(world, monkeypatch):
     better_copy(world)
     for part in (intake, intake, process):
         world.run(part)
-    monkeypatch.setattr(rewrite, "finish_all", lambda _ctx: None)
+    monkeypatch.setattr(rewrite, "finish_all", lambda _ctx: set())
     world.run(export)  # publishes the copy: its replace is queued, not finished
     monkeypatch.undo()
     ((file_id, queued),) = world.rows("SELECT id, pending_copy FROM published_file WHERE pending_copy IS NOT NULL")

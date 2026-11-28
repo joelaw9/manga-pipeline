@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import zipfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -675,16 +675,18 @@ def copy_shift(read: int, old_pages: int, new_pages: int) -> int:
     return round(read * new_pages / old_pages) - read if old_pages else 0
 
 
-def finish_all(ctx: workflow.Context) -> None:
+def finish_all(ctx: workflow.Context) -> set[int]:
     """Finish every queued rewrite that has failed fewer than workflow.attempt_limit times.
 
     A row whose act fails records its error and 1 attempt and resumes at its next step on the next run; the others go
     on (a share error ends the run). At the limit it waits for `rewrite retry` (or, before its rename, `rewrite drop`).
+    Returns the published_file ids finished in this run.
     """
     rows = ctx.conn.execute(
         "SELECT * FROM published_file WHERE pending_path IS NOT NULL AND pending_attempts < %s ORDER BY id",
         (ctx.cfg["workflow"]["attempt_limit"],),
     ).fetchall()
+    finished: set[int] = set()
     for row in rows:
         try:
             with workflow.share_errors():
@@ -699,6 +701,9 @@ def finish_all(ctx: workflow.Context) -> None:
                     (f"{type(e).__name__}: {e}", row["id"]),
                 )
             log.warning("%s: rewrite of %s failed: %s", ctx.part, row["library_path"], e)
+        else:
+            finished.add(int(row["id"]))
+    return finished
 
 
 def finish(ctx: workflow.Context, row: db.Row) -> None:
@@ -1055,11 +1060,11 @@ def retry(conn: db.Connection, file_id: int) -> db.Row:
 # --- the progress restore
 
 
-def restore_all(ctx: workflow.Context) -> None:
+def restore_all(ctx: workflow.Context, *, skip: Collection[int] = ()) -> None:
     """Restore progress for every rewritten file Kavita has re-read and end its wait; then refresh the covers.
 
     Re-read: listed at its size, its chapter modified after the snapshot. The API key's user's progress is restored
-    where Kavita lost it.
+    where Kavita lost it. `skip`: published_file ids finished in this run (before the run's scan request).
     """
     rows = ctx.conn.execute(
         """SELECT p.*, s.kavita_series_id AS kid FROM published_file p JOIN series s ON s.id = p.series_id
@@ -1068,6 +1073,8 @@ def restore_all(ctx: workflow.Context) -> None:
     ).fetchall()
     listed: dict[int, dict[Path, kavita_client.SeriesFile]] = {}
     for row in rows:
+        if row["id"] in skip:
+            continue
         if row["kid"] not in listed:
             try:
                 listed[row["kid"]] = {f["path"]: f for f in ctx.kavita.series_files(row["kid"])}

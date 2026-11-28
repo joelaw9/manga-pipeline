@@ -276,3 +276,31 @@ def test_the_former_list_titles_key_is_refused_naming_source_titles(tmp_path):
     write_override(tmp_path, "Solo Leveling", "list_titles: false\n")
     with pytest.raises(volumes.OverrideError, match="source_titles"):
         volumes.override_file(tmp_path, "Solo Leveling")
+
+
+@budget(load="fs")
+def test_override_file_caches_until_modified_or_deleted(tmp_path, monkeypatch):
+    path = tmp_path / "Solo Leveling.yaml"
+    write_override(tmp_path, "Solo Leveling", "name: First\n")
+    loads = 0
+    real_load = volumes.yaml.safe_load
+
+    def spy_load(text):
+        nonlocal loads
+        loads += 1
+        return real_load(text)
+
+    monkeypatch.setattr(volumes.yaml, "safe_load", spy_load)
+    first = volumes.override_file(tmp_path, "Solo Leveling")
+    assert first is not None
+    assert first == {"name": "First"}
+    first["name"] = "mutated"
+    assert volumes.override_file(tmp_path, "Solo Leveling") == {"name": "First"}
+    assert loads == 1, "unchanged override file is served from cache"
+
+    write_override(tmp_path, "Solo Leveling", "name: Second Name\n")
+    assert volumes.override_file(tmp_path, "Solo Leveling") == {"name": "Second Name"}
+    assert loads == 2, "modified file invalidates cache"
+
+    path.unlink()
+    assert volumes.override_file(tmp_path, "Solo Leveling") is None, "deleted file invalidates cache"

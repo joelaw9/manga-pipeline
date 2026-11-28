@@ -237,3 +237,14 @@ def test_spelling_variants_have_one_spelling(rules):
     mb: MangaBakaSeries = {"id": 1, "genres": [], "tags_v2": []}  # MangaDex's spelling alone: the identity row
     genres, _ = tags.compute(series_records(mangabaka=mb, mangadex=md), rules)
     assert [g for g in genres if "love" in g.lower()] == ["Girls Love"], "1 spelling per name: Kavita's Girls Love"
+
+
+@budget(load="fs")
+def test_load_caches_default_rules_but_not_custom_folders(tmp_path):
+    assert tags.load() is tags.load(), "default RULES load is cached"
+    folder = tmp_path / "rules"
+    shutil.copytree(tags.RULES, folder)
+    first = tags.load(folder)
+    (folder / "top_up_exclude.txt").write_bytes(b"Time Loop\n")
+    second = tags.load(folder)
+    assert first.fingerprint != second.fingerprint, "custom folder loads are not cached across edits"

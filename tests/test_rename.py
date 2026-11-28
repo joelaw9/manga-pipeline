@@ -4,6 +4,7 @@ Kavita first, then the files, the folder, the rows.
 """
 
 import copy
+import dataclasses
 import errno
 import sys
 from contextlib import closing
@@ -13,9 +14,11 @@ import pytest
 
 from manga_pipeline import archive, cli, comicinfo, config, db, intake, rename, status, workflow
 from manga_pipeline.clients import http
+from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.metadata import check, series_name, step
 
 from tests.builders import anilist_media, config_file
+from tests.fakes.http import CannedService, Each
 from tests.timing import budget
 from tests.world import World
 from tests.world import comicinfo as comicinfo_xml
@@ -561,3 +564,55 @@ def test_a_series_with_no_romanized_name_kavita_has_not_followed_is_finished_by_
         "the old name no longer the localized name: a series with no romanized name is not left with it"
     )
     assert kavita(world, sid)[1][:2] == ("Solo Leveling", "")
+
+
+@budget(load="db", seconds=10)
+def test_wait_for_kavita_invalidates_cached_volumes_between_polls(world):
+    sid = checked(world, "Solo Leveling")
+    (kid,) = world.rows("SELECT kavita_series_id FROM series WHERE id = %s", sid)[0]
+    root = "/manga"
+    old_vols = [
+        {
+            "id": 1,
+            "chapters": [
+                {
+                    "id": 10,
+                    "pagesRead": 0,
+                    "lastModifiedUtc": "",
+                    "files": [{"id": 100, "filePath": f"{root}/Ore Dake/Ch.1.cbz", "bytes": 1, "pages": 1}],
+                }
+            ],
+        }
+    ]
+    new_vols = [
+        {
+            "id": 1,
+            "chapters": [
+                {
+                    "id": 10,
+                    "pagesRead": 0,
+                    "lastModifiedUtc": "",
+                    "files": [{"id": 100, "filePath": f"{root}/Solo Leveling/Ch.1.cbz", "bytes": 1, "pages": 1}],
+                }
+            ],
+        }
+    ]
+    service = CannedService(
+        "kavita",
+        {
+            "/api/Plugin/authenticate": {"token": "t"},
+            "/api/Library/libraries": [{"id": 1, "name": "Manga", "folders": [root]}],
+            "/api/Library/scan": {},
+            "/api/Series/volumes": Each([old_vols, new_vols]),
+        },
+    )
+    real_kavita = kavita_client.Kavita("http://kavita.invalid", "k", {root: str(world.library)}, service)
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        plans = rename.check(ctx, rename.read_db(world.cfg, conn, [sid]))
+        moved = [p for p in plans if p.series["id"] == sid]
+        real_ctx = dataclasses.replace(ctx, kavita=real_kavita)
+        behind = rename.wait_for_kavita(real_ctx, moved, minutes=1, sleep=lambda _: None)
+    assert behind == [], "poll 2 sees the moved folder because wait_for_kavita invalidates the volumes cache"
+    vol_calls = [p for _, p, _ in service.sent if p.startswith(f"/api/Series/volumes?seriesId={kid}")]
+    assert len(vol_calls) == 2

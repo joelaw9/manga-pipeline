@@ -391,3 +391,113 @@ def test_an_upload_kavita_does_not_serve_is_a_cover_error():
     kv, _ = client({"/api/Upload/series": {}, "/api/Series/7": {"id": 7, "coverImage": "v01.png"}})
     with pytest.raises(kavita.CoverError):
         kv.upload_cover(7, b"img")
+
+
+@budget(load="pure")
+def test_read_caches_hit_deepcopy_and_invalidate_before_writes():
+    first_meta = {"seriesId": 7, "summary": "old"}
+    second_meta = {"seriesId": 7, "summary": "new"}
+    first_vols = volumes(f"{ROOT}/S/Ch.1.cbz")
+    second_vols = volumes(f"{ROOT}/S2/Ch.1.cbz")
+    third_vols = volumes(f"{ROOT}/S3/Ch.1.cbz")
+    kv, service = client(
+        {
+            "/api/Series/7": Each(
+                [
+                    kavita_series(7, "N"),
+                    {**kavita_series(7, "N"), "coverImage": "series7.png"},
+                    {**kavita_series(7, "N2"), "coverImage": "series7.png"},
+                ]
+            ),
+            "/api/Series/metadata": Each([first_meta, {}, second_meta]),
+            "/api/Series/volumes": Each([first_vols, second_vols, third_vols]),
+            "/api/Series/all-v2": [{"id": 7, "name": "N"}],
+            "/api/Series/update": {},
+            "/api/Upload/series": {},
+            "/api/Image/series-cover": b"png",
+            "/api/Library/scan": {},
+        }
+    )
+    s1 = kv.series(7)
+    assert s1 is not None
+    s1["name"] = "mutated"
+    s2 = kv.series(7)
+    assert s2 is not None
+    assert s2["name"] == "N", "cached series returns a deepcopy"
+    assert sum(1 for _, p, _ in service.sent if p == "/api/Series/7") == 1
+
+    m1 = kv.metadata(7)
+    m1["summary"] = "mutated"
+    assert kv.metadata(7).get("summary") == "old"
+    assert sum(1 for _, p, _ in service.sent if p.startswith("/api/Series/metadata")) == 1
+    kv.update_metadata(m1)
+    assert kv.metadata(7).get("summary") == "new", "update_metadata invalidates cached metadata"
+
+    assert kv.series_in_library(1) == [{"id": 7, "name": "N"}]
+    assert kv.series_in_library(1) == [{"id": 7, "name": "N"}]
+    assert sum(1 for _, p, _ in service.sent if p.startswith("/api/Series/all-v2")) == 1
+
+    assert kv.volumes(7) == first_vols
+    assert kv.volumes(7) == first_vols
+    assert sum(1 for _, p, _ in service.sent if p.startswith("/api/Series/volumes")) == 1
+    kv.invalidate_volumes(7)
+    assert kv.volumes(7) == second_vols, "invalidate_volumes forces a fresh fetch"
+    assert sum(1 for _, p, _ in service.sent if p.startswith("/api/Series/volumes")) == 2
+
+    kv.upload_cover(7, b"img")
+    assert sum(1 for _, p, _ in service.sent if p == "/api/Series/7") == 2, (
+        "upload_cover invalidates cached series before has_uploaded_cover reads coverImage"
+    )
+    kv.series_in_library(1)
+    assert sum(1 for _, p, _ in service.sent if p.startswith("/api/Series/all-v2")) == 2, (
+        "upload_cover invalidates cached library series listing"
+    )
+    kv.scan_library(1)
+    assert kv.volumes(7) == third_vols, "scan_library invalidates cached volumes"
+    s3 = kv.series(7)
+    assert s3 is not None
+    assert s3["name"] == "N2", "scan_library invalidates cached series"
+
+
+@budget(load="pure")
+def test_read_caches_handle_negative_lookups_and_progress_invalidations():
+    meta_a = {"seriesId": 7, "summary": "a"}
+    meta_b = {"seriesId": 7, "summary": "b"}
+    vols_a = volumes(f"{ROOT}/S/Ch.1.cbz")
+    vols_b = volumes(f"{ROOT}/S/Ch.2.cbz")
+    vols_c = volumes(f"{ROOT}/S/Ch.3.cbz")
+    kv, service = client(
+        {
+            "/api/Series/999": http.HttpError(404, "http://k/api/Series/999", b""),
+            "/api/Series/7": Each([kavita_series(7, "N"), kavita_series(7, "N2"), kavita_series(7, "N3")]),
+            "/api/Series/metadata": Each([meta_a, meta_b]),
+            "/api/Series/volumes": Each([vols_a, vols_b, vols_c]),
+            "/api/Series/update": {},
+            "/api/Series/refresh-metadata": {},
+            "/api/reader/progress": {},
+            "/api/reader/mark-multiple-read": {},
+            "/api/Library/scan": {},
+        }
+    )
+    assert kv.series(999) is None
+    assert kv.series(999) is None
+    assert sum(1 for _, p, _ in service.sent if p == "/api/Series/999") == 1, "404 negative lookup is cached"
+
+    assert kv.volumes(7) == vols_a
+    kv.save_progress(7, 1, 10, 5)
+    assert kv.volumes(7) == vols_b, "save_progress invalidates cached volumes"
+    kv.mark_read(7, [10])
+    assert kv.volumes(7) == vols_c, "mark_read invalidates cached volumes"
+
+    kv.refresh_covers(1, 7)
+    s2 = kv.series(7)
+    assert s2 is not None
+    assert s2["name"] == "N2", "refresh_covers invalidates cached series"
+    kv.update_series(s2)
+    s3 = kv.series(7)
+    assert s3 is not None
+    assert s3["name"] == "N3", "update_series invalidates cached series"
+
+    assert kv.metadata(7).get("summary") == "a"
+    kv.scan_library(1)
+    assert kv.metadata(7).get("summary") == "b", "scan_library invalidates cached metadata"
