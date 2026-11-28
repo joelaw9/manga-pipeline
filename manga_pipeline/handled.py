@@ -68,9 +68,7 @@ def record(conn: db.Connection, series_id: int, identity: str, outcome: Outcome,
 
     digest: None for an archive that could not be read.
     """
-    if not db.in_transaction(conn):
-        msg = "record runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "record")
     conn.execute(
         "INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)"
         " VALUES (%s, %s, %s, %s, %s)",

@@ -341,12 +341,7 @@ def _raise_if_share(cfg: config.Config, e: OSError, path: str) -> None:
     The share's: a dropped share, an errno or winerror of the share, or a missing file while the share is not mounted
     (Linux: its folders or owner file missing too).
     """
-    if (
-        errors.dropped_share(e)
-        or e.errno in errors.SHARE_ERRNOS
-        or getattr(e, "winerror", None) in errors.SHARE_WINERRORS
-        or (isinstance(e, FileNotFoundError) and not _share_present(cfg))
-    ):
+    if errors.is_share_error(e) or (isinstance(e, FileNotFoundError) and not _share_present(cfg)):
         raise workflow.Unreachable(workflow.SHARE, f"{path}: {e}") from e
 
 

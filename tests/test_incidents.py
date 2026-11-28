@@ -3,7 +3,6 @@
 `watch` finds the first 2 and sends what is queued; intake queues the key incident, its answered listing removes it.
 """
 
-import logging
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -20,14 +19,6 @@ from tests.world import World
 
 KEY_POST = f"{incidents.KEY_REFUSED} -> {incidents.KEY_FIX}"
 WEBHOOK = "https://discord.invalid/api/webhooks/0/watch"
-
-
-@pytest.fixture(autouse=True)
-def reset_logging():
-    yield
-    for handler in logging.getLogger("manga_pipeline").handlers[:]:
-        logging.getLogger("manga_pipeline").removeHandler(handler)
-        handler.close()
 
 
 @pytest.fixture

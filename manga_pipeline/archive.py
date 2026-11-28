@@ -117,11 +117,29 @@ def digest_or_none(cbz: Path) -> str | None:
         return None
 
 
+def read_comicinfo_zip(z: zipfile.ZipFile) -> bytes | None:
+    """Return the bytes of the open archive's ComicInfo.xml, or None when it has none."""
+    member = comicinfo_member(z.namelist())
+    return None if member is None else z.read(member)
+
+
 def read_comicinfo(cbz: Path) -> bytes | None:
     """Return the bytes of the archive's ComicInfo.xml, or None when it has none."""
     with zipfile.ZipFile(cbz) as z:
-        member = comicinfo_member(z.namelist())
-        return None if member is None else z.read(member)
+        return read_comicinfo_zip(z)
+
+
+def verify_crcs_zip(z: zipfile.ZipFile, expected: Iterable[tuple[str, int]], message: str) -> None:
+    """Raise RuntimeError(message) unless every (name, crc) pair in expected matches the open archive's CRC."""
+    got = {i.filename: i.CRC for i in z.infolist()}
+    if any(got.get(name) != crc for name, crc in expected):
+        raise RuntimeError(message)
+
+
+def verify_crcs(cbz: Path, expected: Iterable[tuple[str, int]], message: str) -> None:
+    """Raise RuntimeError(message) unless every (name, crc) pair in expected matches cbz; closes cbz before raising."""
+    with zipfile.ZipFile(cbz) as z:
+        verify_crcs_zip(z, expected, message)
 
 
 def write(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:

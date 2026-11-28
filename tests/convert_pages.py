@@ -4,7 +4,6 @@ Synthetic colour and gray pages as JPEG / PNG / WebP bytes, a CBZ of them, its e
 of it (convert.plan.build).
 """
 
-import io
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -13,6 +12,8 @@ from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, images
 from manga_pipeline.convert import image, pages, plan, vship
+
+from tests import pages as test_pages
 
 NO_EDIT: plan.ChapterEdit = {
     "drop_pages": [],
@@ -56,24 +57,22 @@ def gray(size=(96, 128), seed=2):
 
 def encoded(im, fmt, **opts):
     """Return im saved in format `fmt` with Pillow's save options `opts`, as bytes."""
-    buf = io.BytesIO()
-    im.save(buf, fmt, **opts)
-    return buf.getvalue()
+    return test_pages.encode(im, fmt, **opts)
 
 
 def jpeg(im, quality=92):
     """Return im as JPEG bytes at `quality`, converted to RGB unless its mode is L, RGB or CMYK."""
-    return encoded(im.convert("RGB") if im.mode not in ("L", "RGB", "CMYK") else im, "JPEG", quality=quality)
+    return test_pages.jpeg(im.convert("RGB") if im.mode not in ("L", "RGB", "CMYK") else im, quality=quality)
 
 
 def png(im):
     """Return im as PNG bytes."""
-    return encoded(im, "PNG")
+    return test_pages.png(im)
 
 
 def webp(im, *, lossless=False):
     """Return im as WebP bytes: lossless, or lossy at quality 80."""
-    return encoded(im, "WEBP", lossless=lossless, quality=80)
+    return test_pages.webp(im, lossless=lossless)
 
 
 class Chapter:

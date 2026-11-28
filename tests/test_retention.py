@@ -110,3 +110,23 @@ def test_kept_finds_a_download_put_aside_before_a_crash_by_its_content_digest(tm
     moved = retention.put(cfg, download)  # the move done; the crash before its outcome was recorded
     assert retention.kept(cfg, download, digest) == moved, "the retry finds the kept file by its pages"
     assert retention.kept(cfg, download, "0" * 64) is None, "never another download of its name"
+
+
+@budget(load="fs")
+def test_put_library_keeps_every_version_of_1_name_and_respects_zero_days(tmp_path):
+    """put_library numbers colliding versions (2), (3) under library-files/ and returns None at 0 days."""
+    cfg = with_days(site_cfg(tmp_path), 7)
+    lib_file = config.abs_path(cfg["paths"]["library"]) / "Alpha" / "Ch.1.cbz"
+    lib_file.parent.mkdir(parents=True, exist_ok=True)
+    for content in (b"v1", b"v2", b"v3"):
+        tmp_file = lib_file.with_suffix(".cbz.new")
+        tmp_file.write_bytes(content)
+        tmp_file.replace(lib_file)
+        retention.put_library(cfg, lib_file)
+    folder = config.abs_path(cfg["paths"]["retention"]) / "library-files" / "Alpha"
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == {
+        "Ch.1.cbz": b"v1",
+        "Ch.1 (2).cbz": b"v2",
+        "Ch.1 (3).cbz": b"v3",
+    }, "each replaced library version keeps its own collision-numbered link"
+    assert retention.put_library(with_days(cfg, 0), lib_file) is None, "period 0 links nothing"

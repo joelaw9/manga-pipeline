@@ -520,22 +520,24 @@ def copy_replacing(source: Path, dest: Path, name: str, data: bytes) -> int:
     with zipfile.ZipFile(source) as z:
         members = [(i.filename, z.read(i), i.CRC) for i in z.infolist() if i.filename.lower() != name.lower()]
     size = archive.write(dest, [*((n, d) for n, d, _ in members), (name, data)])
-    with zipfile.ZipFile(dest) as z:
-        got = {i.filename: i.CRC for i in z.infolist()}
-    if any(got.get(n) != crc for n, _, crc in members):
+    try:
+        archive.verify_crcs(
+            dest,
+            ((n, crc) for n, _, crc in members),
+            f"{dest}: a copied member's CRC differs from {source}'s",
+        )
+    except RuntimeError:
         dest.unlink()
-        msg = f"{dest}: a copied member's CRC differs from {source}'s"
-        raise RuntimeError(msg)
+        raise
     return size
 
 
 def _assert_target_free(conn: db.Connection, series_id: int, library_path: str, file_id: int, target: Path) -> None:
-    if conn.execute(
-        "SELECT id FROM published_file WHERE library_path = %s AND id <> %s", (library_path, file_id)
-    ).fetchone():
+    clash = publish.path_clash(conn, series_id, library_path, file_id)
+    if clash == "library":
         msg = f"{target} is already in the library"
         raise RuntimeError(msg)
-    if publish.queued(conn, series_id, library_path, file_id):
+    if clash == "queued":
         msg = f"{target} is queued for another file"
         raise RuntimeError(msg)
 
@@ -572,12 +574,10 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     converted: rewrite_covers.RewriteResult | None = (
         None if chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
     )
-    clash = conn.execute(
-        "SELECT id FROM published_file WHERE library_path = %s AND id <> %s", (chapter["library_path"], file["id"])
-    ).fetchone()
-    if clash or (target != old and errors.exists(target)):
+    clash = publish.path_clash(conn, file["series_id"], chapter["library_path"], file["id"])
+    if clash == "library" or (target != old and errors.exists(target)):
         return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
-    if publish.queued(conn, file["series_id"], chapter["library_path"], file["id"]):
+    if clash == "queued":
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
     copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
     read, old_pages = _read_pages(files) if joined else (files[0]["pages_read"], page_count(old))

@@ -10,7 +10,7 @@ import hashlib
 import io
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -64,28 +64,18 @@ def pick(
         if file_name:
             found = _image(
                 f"mangadex:{manga['id']}/{file_name}",
-                _gone_is_none(clients.mangadex.cover_image, manga["id"], file_name),
+                sources.gone(lambda: clients.mangadex.cover_image(manga["id"], file_name)),
             )
             if found is not None:
                 return _write(ctx.cfg, *found)
     choices = list(thumbnails)
     media = records["anilist"]
     url = ((media or {}).get("coverImage") or {}).get("extraLarge")
-    if url and (found := _image(url, _gone_is_none(clients.anilist.cover_image, url))) is not None:
+    if url and (found := _image(url, sources.gone(lambda: clients.anilist.cover_image(url)))) is not None:
         choices.append(found)
     if not choices:
         return None
     return _write(ctx.cfg, *max(choices, key=lambda c: c[2][0]))
-
-
-def _gone_is_none[*Args](fetch: Callable[[*Args], bytes], *args: *Args) -> bytes | None:
-    """Return the image's bytes; None when its host answers 404 (a cover file deleted since the record was fetched)."""
-    try:
-        return fetch(*args)
-    except http.HttpError as e:
-        if e.status == HTTPStatus.NOT_FOUND:
-            return None
-        raise
 
 
 def mangadex_choice(manga: MangaDexManga, covers: Sequence[MangaDexCover]) -> str | None:
@@ -147,9 +137,7 @@ def _write(cfg: config.Config, source_url: str, data: bytes, size: tuple[int, st
 
 def store(conn: db.Connection, series_id: int, cover: Cover) -> None:
     """Record the series' cover; inside the caller's transaction."""
-    if not db.in_transaction(conn):
-        msg = "store runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "store")
     conn.execute(
         """INSERT INTO series_cover (series_id, source_url, path, sha256) VALUES (%s, %s, %s, %s)
         ON CONFLICT (series_id) DO UPDATE SET source_url = excluded.source_url, path = excluded.path,
@@ -199,7 +187,7 @@ def volume_cover(
     # a missing stored file is fetched again as the same file while it is still among the best: no tie flips it
     k = urls.index(row["source_url"]) if row is not None and row["source_url"] in urls else 0
     file_name, url = choices[k], urls[k]
-    data = _gone_is_none(ctx.sources.mangadex.cover_image, manga["id"], file_name)
+    data = sources.gone(lambda: ctx.sources.mangadex.cover_image(manga["id"], file_name))
     if data is None:  # MangaDex no longer serves the file: no new cover
         return (stored["path"], stored["sha256"]) if stored is not None else None
     image = _image(url, data)
@@ -294,7 +282,7 @@ def fetch_wanted(ctx: workflow.Context) -> None:
             if (
                 isinstance(e, (db.Error, errors.Unreachable, http.HttpTimeoutError))
                 or (isinstance(e, http.HttpError) and e.status >= HTTPStatus.INTERNAL_SERVER_ERROR)
-                or (isinstance(e, OSError) and (errors.dropped_share(e) or e.errno in errors.SHARE_ERRNOS))
+                or errors.is_share_error(e)
             ):
                 raise
             with db.transaction(ctx.conn):

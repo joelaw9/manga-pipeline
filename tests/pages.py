@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from manga_pipeline import archive, images
+
 PAGE_FIX = Path(__file__).with_name("fixtures_pages")
 PILOT = (1200, 1723)  # Akuyaku Kizoku's page size (the gray-mark caps are relative to it)
 ZERO_BYTE = b""  # page entry written with no data (seen: 5 chapters on the share)
@@ -73,6 +75,30 @@ def jpeg(im, quality=92, **kw):
 def png(im):
     """Return im as PNG bytes."""
     return encode(im, "PNG")
+
+
+def solid_png(size, colour=(0, 0, 0)):
+    """Return a solid RGB PNG of size and colour as bytes."""
+    return png(Image.new("RGB", size, colour))
+
+
+def counting_decode(measured):
+    """Return (decoded, decode) where decode records each call and returns measured fields by sha1."""
+    decoded, by_sha1 = [], {p["sha1"]: p for p in measured}
+
+    def decode(data: bytes) -> images.Decoded:
+        decoded.append(data)
+        page = by_sha1[archive.sha1(data)]
+        return {
+            "width": page["width"],
+            "height": page["height"],
+            "blank": page["blank"],
+            "phash": page["phash"],
+            "junk_signature": page["junk_signature"],
+            "colour_class": page["colour_class"],
+        }
+
+    return decoded, decode
 
 
 def webp(im, *, lossless=False, extended=False):

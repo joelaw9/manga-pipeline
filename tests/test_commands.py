@@ -3,7 +3,6 @@
 SPEC "CLI", "Needs human", "State", "Preflight".
 """
 
-import logging
 import shutil
 import sys
 from contextlib import closing
@@ -28,14 +27,6 @@ if sys.platform == "win32":
     import _winapi
 
 PARTS = ("intake", "process", "export", "junk-review")
-
-
-@pytest.fixture(autouse=True)
-def reset_logging():
-    yield
-    for handler in logging.getLogger("manga_pipeline").handlers[:]:
-        logging.getLogger("manga_pipeline").removeHandler(handler)
-        handler.close()
 
 
 def main(tmp_path, cfg, *argv):

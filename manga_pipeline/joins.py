@@ -217,7 +217,7 @@ def _read(cfg: config.Config, files: Sequence[db.Row]) -> tuple[bytes, list[_Pag
             with workflow.share_errors(), zipfile.ZipFile(path) as z:
                 infos = {i.filename: i for i in z.infolist()}
                 page_names = archive.archive_pages(infos)
-                xmls.append(archive.read_comicinfo(path))
+                xmls.append(archive.read_comicinfo_zip(z))
                 for i, name in enumerate(page_names):
                     if n and rewrite_covers.is_cover(name):
                         continue  # a later file's volume cover
@@ -275,8 +275,8 @@ def _entries(
 
 def _check(staged: Path, pages: Sequence[_Page]) -> None:
     """Every page's CRC in the joined file is its source's."""
-    with zipfile.ZipFile(staged) as z:
-        got = {i.filename: i.CRC for i in z.infolist()}
-    if any(got.get(n) != crc for n, _, crc in pages):
-        msg = f"{staged}: a joined page's CRC differs from its file's"
-        raise RuntimeError(msg)
+    archive.verify_crcs(
+        staged,
+        ((n, crc) for n, _, crc in pages),
+        f"{staged}: a joined page's CRC differs from its file's",
+    )

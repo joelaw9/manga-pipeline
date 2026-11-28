@@ -205,3 +205,28 @@ def test_a_type_suffix_also_limits_mangabakas_title_search():
     mb.results["Bastard"] = [{"id": 1, "title": "Bastard!!", "type": "manga"}]
     assert search.mangabaka(mb, search.variants(["Bastard (Manhwa)"]), {}) is None, "the manga is not the manhwa"
     assert search.mangabaka(mb, ["Bastard"], {}) == "1", "without a suffix: taken"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("number", "width", "expected"),
+    [
+        (0, 0, "0"),
+        (0, 7, "0000000"),
+        (35, 0, "z"),
+        (36, 0, "10"),
+        (100000000, 7, "1njchs".zfill(7)),
+        (36**7, 7, "10000000"),
+    ],
+    ids=["zero", "zero-padded", "single-digit", "two-digit", "padded-7", "wider-than-width"],
+)
+def test_to_base36_encodes_and_pads_non_negative_integers(number, width, expected):
+    """to_base36 encodes non-negative integers in lowercase base 36 with optional zero-padding."""
+    assert ids.to_base36(number, width) == expected
+
+
+@budget(load="pure")
+def test_to_base36_rejects_negative_numbers():
+    """to_base36 raises ValueError on negative inputs instead of looping."""
+    with pytest.raises(ValueError, match="non-negative"):
+        ids.to_base36(-1)

@@ -26,8 +26,9 @@ from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
-from manga_pipeline import config, db, lock
+from manga_pipeline import config, db
 from manga_pipeline.junk import importing, store
+from scripts import _common
 
 FORMS = ("junk.sqlite3", "record")  # a source's text before " junk row N": the store import's, a record's
 ROW_INFIX = " junk row "
@@ -141,15 +142,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     old = old_store(args.store)
     cfg = config.init(args.config)
-    with closing(db.open_database(cfg, builds=False)) as conn:
-        try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE):
-                lines = run(conn, old, dry_run=args.dry_run)
-        except lock.LockHeld as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 3
-    sys.stdout.write("".join(f"{line}\n" for line in lines))
-    return 0
+
+    def _run(conn: db.Connection) -> int:
+        lines = run(conn, old, dry_run=args.dry_run)
+        sys.stdout.write("".join(f"{line}\n" for line in lines))
+        return 0
+
+    return _common.run_exclusive(cfg, _run)
 
 
 if __name__ == "__main__":

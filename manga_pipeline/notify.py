@@ -35,9 +35,7 @@ def queue(conn: db.Connection, kind: Kind, item_id: int, text: str, fix: str) ->
 
     Nothing when the same kind, item and text is queued already (sent or not).
     """
-    if not db.in_transaction(conn):
-        msg = "notify.queue runs inside the caller's transaction"
-        raise RuntimeError(msg)
+    db.require_transaction(conn, "notify.queue")
     conn.execute(
         """INSERT INTO notification (kind, item_id, text, fix, queued_at) VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (kind, item_id, md5(text)) DO NOTHING""",

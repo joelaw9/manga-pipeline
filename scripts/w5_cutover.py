@@ -13,11 +13,10 @@ python -m scripts.w5_cutover [--dry-run] [--config PATH]
 Exit 0; 3 when a part runs.
 """
 
-import argparse
 import sys
-from contextlib import closing
 
-from manga_pipeline import config, db, lock
+from manga_pipeline import db
+from scripts import _common
 
 CHAPTERS = """SELECT c.id, c.status FROM chapter c
     JOIN junk_scan js ON js.chapter_id = c.id
@@ -36,33 +35,15 @@ def run(conn: db.Connection, *, dry_run: bool) -> list[str]:
         with db.transaction(conn):
             rows = conn.execute(CHAPTERS).fetchall()
             ids = [r["id"] for r in rows]
-            conn.execute("UPDATE junk_scan SET candidates = '[]', bundles = '[]' WHERE chapter_id = ANY(%s)", (ids,))
+            _common.clear_junk_scan_candidates(conn, ids)
     by_status = {s: sum(r["status"] == s for r in rows) for s in ("waiting", "needs_human")}
     counts = ", ".join(f"{s} {n}" for s, n in by_status.items())
     return [f"chapters: {len(ids)} ({counts})" + (" (dry run: nothing cleared)" if dry_run else " cleared")]
 
 
-def parse(argv: list[str] | None) -> argparse.Namespace:
-    """Return the script's arguments."""
-    parser = argparse.ArgumentParser(description="Clear the unbundled tail-piece candidates chapters wait on.")
-    parser.add_argument("--dry-run", action="store_true", help="count only; write nothing")
-    parser.add_argument("--config", help="config file (default: config.yaml)")
-    return parser.parse_args(argv)
-
-
 def main(argv: list[str] | None = None) -> int:
     """Clear them on the configured database; print the count."""
-    args = parse(argv)
-    cfg = config.init(args.config)
-    with closing(db.open_database(cfg, builds=False)) as conn:
-        try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE):
-                lines = run(conn, dry_run=args.dry_run)
-        except lock.LockHeld as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 3
-    sys.stdout.write("".join(f"{line}\n" for line in lines))
-    return 0
+    return _common.run_cutover("Clear the unbundled tail-piece candidates chapters wait on.", run, argv)
 
 
 if __name__ == "__main__":

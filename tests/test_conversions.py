@@ -15,7 +15,6 @@ import zipfile
 from contextlib import closing
 
 import pytest
-from PIL import Image
 
 from manga_pipeline import (
     archive,
@@ -38,6 +37,7 @@ from manga_pipeline.metadata import episodes, platforms
 from manga_pipeline.stages import discover, publish, validate
 
 from tests.builders import add_chapter, add_series, claimed, episode_record, one, platform_list
+from tests.pages import solid_png
 from tests.timing import budget
 from tests.world import LIBRARY_ID, World, cbz
 
@@ -116,9 +116,7 @@ def report(world):
 
 
 def png(colour, size=(40, 60)):
-    out = io.BytesIO()
-    Image.new("RGB", size, colour).save(out, "PNG")
-    return out.getvalue()
+    return solid_png(size, colour)
 
 
 def archive_of(members):

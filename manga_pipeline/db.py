@@ -299,6 +299,13 @@ def in_transaction(conn: Connection) -> bool:
     return conn.info.transaction_status != TransactionStatus.IDLE
 
 
+def require_transaction(conn: Connection, caller: str) -> None:
+    """Raise RuntimeError unless the connection is inside a caller's transaction."""
+    if not in_transaction(conn):
+        msg = f"{caller} runs inside the caller's transaction"
+        raise RuntimeError(msg)
+
+
 def executemany(conn: Connection, statement: Query, rows: Iterable[Params]) -> None:
     """Execute the statement once per row, on 1 cursor of the connection."""
     with conn.cursor() as cur:

@@ -37,7 +37,6 @@ AGE_RATING = {
 }
 WRITER_ROLES = {"Story", "Story & Art"}  # AniList staff roles, exactly
 PENCILLER_ROLES = {"Art", "Story & Art"}
-DIGITS36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 @dataclass(frozen=True)
@@ -153,7 +152,7 @@ def _links(
     if al and agreed.get("anilist"):
         found.append(f"https://anilist.co/manga/{agreed['anilist']}")
     if mu and agreed.get("mangaupdates"):
-        found.append(f"https://www.mangaupdates.com/series/{_base36(int(agreed['mangaupdates']))}")
+        found.append(f"https://www.mangaupdates.com/series/{ids.to_base36(int(agreed['mangaupdates']))}")
     if md and agreed.get("mangadex"):
         found.append(f"https://mangadex.org/title/{agreed['mangadex']}")
     if mb and (mb.get("canonical_url") or agreed.get("mangabaka")):
@@ -165,14 +164,6 @@ def _links(
 
 def _int(value: str | None) -> int | None:
     return int(value) if value is not None else None
-
-
-def _base36(number: int) -> str:
-    out = ""
-    while number:
-        number, rest = divmod(number, 36)
-        out = DIGITS36[rest] + out
-    return out or "0"
 
 
 # --- text

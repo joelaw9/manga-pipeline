@@ -288,3 +288,42 @@ def test_test_passes_a_sound_archive(tmp_path):
     cbz = tmp_path / "a.cbz"
     size = archive.write(cbz, MEMBERS)
     archive.test(cbz, size)
+
+
+@budget(load="fs")
+def test_read_comicinfo_zip_reads_case_insensitively_and_returns_none_when_absent(tmp_path):
+    """read_comicinfo_zip returns ComicInfo bytes regardless of case and None when absent."""
+    with_ci = tmp_path / "with.cbz"
+    archive.write(with_ci, [("001.jpg", b"a"), ("comicinfo.xml", b"<ComicInfo/>")])
+    with zipfile.ZipFile(with_ci) as z:
+        assert archive.read_comicinfo_zip(z) == b"<ComicInfo/>"
+
+    without_ci = tmp_path / "without.cbz"
+    archive.write(without_ci, [("001.jpg", b"a")])
+    with zipfile.ZipFile(without_ci) as z:
+        assert archive.read_comicinfo_zip(z) is None
+
+
+@budget(load="fs")
+def test_verify_crcs_checks_matches_and_closes_handle_before_raising(tmp_path):
+    """verify_crcs passes matching CRCs, raises exact message on mismatch/missing, and closes the file for unlink."""
+    cbz = tmp_path / "v.cbz"
+    archive.write(cbz, MEMBERS)
+    with zipfile.ZipFile(cbz) as z:
+        expected = [(i.filename, i.CRC) for i in z.infolist()]
+        archive.verify_crcs_zip(z, expected, "should not fail")
+        with pytest.raises(RuntimeError, match="bad zip crc"):
+            archive.verify_crcs_zip(z, [("001.jpg", expected[0][1] ^ 1)], "bad zip crc")
+        with pytest.raises(RuntimeError, match="missing zip member"):
+            archive.verify_crcs_zip(z, [("999.jpg", 0)], "missing zip member")
+    archive.verify_crcs(cbz, expected, "should not fail")
+
+    with pytest.raises(RuntimeError, match="bad crc"):
+        archive.verify_crcs(cbz, [("001.jpg", expected[0][1] ^ 1)], "bad crc")
+    cbz.unlink()  # must succeed on Windows (archive handle already closed)
+    assert not cbz.exists()
+
+    cbz2 = tmp_path / "v2.cbz"
+    archive.write(cbz2, MEMBERS)
+    with pytest.raises(RuntimeError, match="missing member"):
+        archive.verify_crcs(cbz2, [("999.jpg", 0)], "missing member")

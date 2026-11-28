@@ -140,7 +140,7 @@ def _mangabaka_by_ids(client: sources.MangaBaka, agreed: Mapping[str, str]) -> t
     if "anilist" in agreed:
         lookups.append(("anilist", agreed["anilist"]))
     if "mangaupdates" in agreed:
-        lookups.append(("manga-updates", _base36(int(agreed["mangaupdates"]))))
+        lookups.append(("manga-updates", ids.to_base36(int(agreed["mangaupdates"]), 7)))
     novel = False
     for source, value in lookups:
         found = client.by_source(source, value)
@@ -245,13 +245,3 @@ def anilist(client: sources.AniList, series_names: Sequence[str]) -> str | None:
 
 def _novel(record: MangaBakaSeries) -> bool:
     return (record.get("type") or "").lower() == "novel"
-
-
-def _base36(number: int) -> str:
-    """Return a MangaUpdates id as the 7 base-36 digits MangaBaka and MangaDex keep ("04gtb06")."""
-    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    out = ""
-    while number:
-        number, rest = divmod(number, 36)
-        out = digits[rest] + out
-    return (out or "0").zfill(7)

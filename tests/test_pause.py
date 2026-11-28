@@ -13,18 +13,12 @@ from manga_pipeline import cli, db, lock, pause, preflight, status
 
 from tests import pg
 from tests.builders import running
-from tests.test_cli import adopt, close_logs, log_files, make_site, site_cfg
+from tests.test_cli import adopt, log_files, make_site, site_cfg
 from tests.timing import budget
 
 UNITS = Path(__file__).parent.parent / "deploy" / "systemd"
 AUTOMATED = {"intake", "process", "export", "junk review", "watch"}
 ARGV = {"intake": ["intake"], "process": ["process"], "watch": ["watch"]}
-
-
-@pytest.fixture(autouse=True)
-def reset_logging():
-    yield
-    close_logs()
 
 
 @pytest.fixture

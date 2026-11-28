@@ -152,3 +152,18 @@ def test_mangadex_chapter_list_reads_every_page_keeps_untitled_entries_and_skips
     sent = [path for _, path, _ in service.sent]
     assert all("translatedLanguage%5B%5D=en" in p and "order%5BcreatedAt%5D=asc" in p for p in sent)
     assert [p.rsplit("offset=", 1)[1].split("&")[0] for p in sent] == ["0", "500"]
+
+
+@budget(load="pure")
+def test_sources_gone_returns_none_for_matching_status_and_reraises_others():
+    """sources.gone suppresses configured HTTP statuses (default 404) and re-raises others."""
+    assert sources.gone(lambda: "ok") == "ok"
+
+    def fail(status):
+        raise http.HttpError(status, "https://example.invalid", b"err")
+
+    assert sources.gone(lambda: fail(404)) is None
+    assert sources.gone(lambda: fail(410), (404, 410)) is None
+    with pytest.raises(http.HttpError) as exc:
+        sources.gone(lambda: fail(500))
+    assert exc.value.status == 500

@@ -94,19 +94,6 @@ SPEC = {
 }
 
 
-@pytest.fixture(autouse=True)
-def reset_logging():
-    yield
-    close_logs()
-
-
-def close_logs():
-    """Remove and close the handlers a run's logs.setup added to the program's logger."""
-    for handler in logging.getLogger("manga_pipeline").handlers[:]:
-        logging.getLogger("manga_pipeline").removeHandler(handler)
-        handler.close()
-
-
 @pytest.fixture
 def site(tmp_path):
     """Provide --set items giving a run its own folders under tmp_path (make_site)."""

@@ -35,10 +35,7 @@ def put(cfg: config.Config, download: Path) -> Path | None:
         return None
     folder = _folder(cfg, download)
     folder.mkdir(parents=True, exist_ok=True)
-    target, n = folder / download.name, 1
-    while errors.exists(target):  # an earlier download of the same name is kept: this one is "<stem> (2)<suffix>", ...
-        n += 1
-        target = folder / f"{download.stem} ({n}){download.suffix}"
+    target = _unique_target(folder, download)
     os.utime(download)  # the period runs from the move, not from the download; touched first, so a crash keeps it
     download.replace(target)
     log.info("retention: moved %s to %s", download, target)
@@ -70,6 +67,15 @@ def find(cfg: config.Config, download: Path, content_digest: str) -> Path | None
     return next((p for p in kept if archive.digest_or_none(p) == content_digest), None)
 
 
+def _unique_target(folder: Path, source: Path) -> Path:
+    """Return folder / source.name, or '<stem> (<n>)<suffix>' when earlier copies already exist."""
+    target, n = folder / source.name, 1
+    while errors.exists(target):
+        n += 1
+        target = folder / f"{source.stem} ({n}){source.suffix}"
+    return target
+
+
 def _folder(cfg: config.Config, download: Path) -> Path:
     """Return where put keeps a download: <paths.retention>/<source>/<title>/."""
     return config.abs_path(cfg["paths"]["retention"]) / download.parent.parent.name / download.parent.name
@@ -87,10 +93,7 @@ def put_library(cfg: config.Config, file: Path) -> Path | None:
     root = config.abs_path(cfg["paths"]["library"])
     folder = config.abs_path(cfg["paths"]["retention"]) / "library-files" / file.parent.relative_to(root)
     folder.mkdir(parents=True, exist_ok=True)
-    target, n = folder / file.name, 1
-    while errors.exists(target):
-        n += 1
-        target = folder / f"{file.stem} ({n}){file.suffix}"
+    target = _unique_target(folder, file)
     os.link(file, target)
     os.utime(target)  # 1 inode with the library file until the replace: the period runs from now
     log.info("retention: kept %s as %s", file, target)

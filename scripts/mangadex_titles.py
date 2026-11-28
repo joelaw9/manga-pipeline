@@ -16,14 +16,14 @@ Exit 0; 1 when a fetch failed or the run stopped; 2 a listed series out of scope
 import argparse
 import sys
 from collections.abc import Sequence
-from contextlib import closing
 
-from manga_pipeline import config, db, lock, workflow
+from manga_pipeline import config, db, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.db import sql
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import check, sources
 from manga_pipeline.metadata.records import STORED
+from scripts import _common
 
 
 class RefusedError(Exception):
@@ -85,18 +85,17 @@ def main(argv: list[str] | None = None, mangadex: sources.MangaDex | None = None
     """Store the lists on the configured database; print the summary. mangadex: the client (default: a new one)."""
     args = parse(argv)
     cfg = config.init(args.config)
-    with closing(db.open_database(cfg, builds=False)) as conn:
+
+    def _run(conn: db.Connection) -> int:
         try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE):
-                lines = run(cfg, conn, mangadex or sources.MangaDex(), args.series)
-        except lock.LockHeld as e:
-            sys.stderr.write(f"error: {e}\n")
-            return 3
+            lines = run(cfg, conn, mangadex or sources.MangaDex(), args.series)
         except RefusedError as e:
             sys.stderr.write(f"refused: {e}\n")
             return 2
-    sys.stdout.write("".join(f"{line}\n" for line in lines))
-    return 1 if len(lines) > 1 else 0  # the summary line, then 1 per failed series
+        sys.stdout.write("".join(f"{line}\n" for line in lines))
+        return 1 if len(lines) > 1 else 0  # the summary line, then 1 per failed series
+
+    return _common.run_exclusive(cfg, _run)
 
 
 if __name__ == "__main__":

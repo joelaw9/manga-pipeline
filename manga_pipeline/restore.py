@@ -195,9 +195,6 @@ def _series_why(conn: db.Connection, file: db.Row) -> str | None:
     if file["kid"] is None:
         return "its series is not in Kavita"
     target = _target(file)
-    clash = conn.execute(
-        "SELECT 1 FROM published_file WHERE library_path = %s AND id <> %s", (target, file["id"])
-    ).fetchone()
-    if clash or publish.queued(conn, file["series_id"], target, file["id"]):
+    if publish.path_clash(conn, file["series_id"], target, file["id"]) is not None:
         return f"its previous name {target} is taken"
     return None

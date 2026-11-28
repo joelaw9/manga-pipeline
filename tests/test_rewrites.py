@@ -28,8 +28,9 @@ from manga_pipeline import (
 )
 from manga_pipeline import comicinfo as comicinfo_xml
 from manga_pipeline.metadata import naming
+from manga_pipeline.stages import publish
 
-from tests.builders import one
+from tests.builders import add_series, one, site_cfg
 from tests.timing import budget
 from tests.world import World, cbz, comicinfo
 
@@ -493,3 +494,33 @@ def test_a_stored_edit_matching_an_adopted_file_rewrites_nothing(world):
         "an edit stored before the file was adopted does not reach it until it is converted"
     )
     assert world.rows("SELECT count(*) FROM chapter WHERE kind = 'rewrite'") == [(0,)]
+
+
+@budget(load="db")
+def test_publish_path_clash_distinguishes_library_queued_and_own_file(tmp_path):
+    """publish.path_clash reports 'library', 'queued', or None and ignores the file's own row."""
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        with db.transaction(conn):
+            f1 = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline') RETURNING id""",
+                (sid,),
+            )[0]
+            f2 = db.one_row(
+                conn,
+                """INSERT INTO published_file (
+                    library_path, series_id, identity, state, origin, pending_path, pending_staged, pending_step
+                ) VALUES (
+                    'library/Alpha/Ch.2.cbz', %s, '["",null,null,2,""]', 'confirmed', 'pipeline',
+                    'library/Alpha/Ch.3.cbz', 'staging/s.cbz', 0
+                ) RETURNING id""",
+                (sid,),
+            )[0]
+        assert publish.path_clash(conn, sid, "library/Alpha/Ch.1.cbz", f1) is None
+        assert publish.path_clash(conn, sid, "library/Alpha/Ch.1.cbz", f2) == "library"
+        assert publish.path_clash(conn, sid, "library/Alpha/Ch.3.cbz", f1) == "queued"
+        assert publish.path_clash(conn, sid, "library/Alpha/Ch.3.cbz", f2) is None
+        assert publish.path_clash(conn, sid, "library/Alpha/Ch.4.cbz", f1) is None

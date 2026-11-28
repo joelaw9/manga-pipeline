@@ -199,22 +199,12 @@ class SourceError(Exception):
     """A source answered with an error that is not "not found" (AniList's GraphQL `errors`)."""
 
 
-def _gone[T](call: Callable[[], T], statuses: Collection[int] = (404,)) -> T | None:
-    """Return the call's result, or None when the site answers that the page is gone."""
+def gone[T](call: Callable[[], T], statuses: Collection[int] = (HTTPStatus.NOT_FOUND,)) -> T | None:
+    """Return the call's result, or None when the site answers with a status in statuses (default 404)."""
     try:
         return call()
     except http.HttpError as e:
         if e.status in statuses:
-            return None
-        raise
-
-
-def _unless_gone[T](call: Callable[[], T]) -> T | None:
-    """Return the call's result, or None when the source answers 404 (the entry is gone or merged)."""
-    try:
-        return call()
-    except http.HttpError as e:
-        if e.status == HTTPStatus.NOT_FOUND:
             return None
         raise
 
@@ -228,14 +218,14 @@ class MangaBaka:
 
     def series(self, mb_id: str) -> MangaBakaSeries | None:
         """Return MangaBaka's series record of mb_id, or None when MangaBaka no longer has it."""
-        return _unless_gone(lambda: self._get(f"/series/{mb_id}", _mangabaka_series))
+        return gone(lambda: self._get(f"/series/{mb_id}", _mangabaka_series))
 
     def by_source(self, source: str, source_id: str) -> MangaBakaSeries | None:
         """Return the 1 active series MangaBaka holds for an AniList ("anilist") or MangaUpdates ("manga-updates") id.
 
         None for none or several.
         """
-        data = _unless_gone(lambda: self._get(f"/source/{source}/{source_id}", _mangabaka_source)) or {}
+        data = gone(lambda: self._get(f"/source/{source}/{source_id}", _mangabaka_source)) or {}
         active = [s for s in data.get("series") or [] if s.get("state") == "active"]
         return active[0] if len(active) == 1 else None
 
@@ -258,9 +248,7 @@ class MangaUpdates:
 
     def series(self, mu_id: int | str) -> MangaUpdatesSeries | None:
         """Return MangaUpdates' series record of mu_id, or None when MangaUpdates no longer has it."""
-        return _unless_gone(
-            lambda: self._service.request("GET", f"{MANGAUPDATES}/series/{mu_id}").parse(_mangaupdates_series)
-        )
+        return gone(lambda: self._service.request("GET", f"{MANGAUPDATES}/series/{mu_id}").parse(_mangaupdates_series))
 
     def search(self, name: str) -> list[MangaUpdatesResult]:
         """Return the search's results: each {"record": {...}, "hit_title": ...}."""
@@ -279,11 +267,11 @@ class MangaDex:
     def manga(self, md_id: str) -> MangaDexManga | None:
         """Return the manga's record with its cover art included, or None when MangaDex no longer has it."""
         query = urllib.parse.urlencode([("includes[]", "cover_art")])
-        return _unless_gone(lambda: self._get(f"/manga/{md_id}?{query}", _mangadex_manga)["data"])
+        return gone(lambda: self._get(f"/manga/{md_id}?{query}", _mangadex_manga)["data"])
 
     def aggregate(self, md_id: str) -> MangaDexAggregate | None:
         """Return the manga's aggregate (its volumes and their chapters), or None when MangaDex no longer has it."""
-        return _unless_gone(lambda: self._get(f"/manga/{md_id}/aggregate", _mangadex_aggregate))
+        return gone(lambda: self._get(f"/manga/{md_id}/aggregate", _mangadex_aggregate))
 
     def covers(self, md_id: str) -> list[MangaDexCover]:
         """Every cover's attributes (volume, locale, fileName), in volume order, page by page."""
@@ -359,7 +347,7 @@ class AniList:
 
     def media(self, al_id: int | str) -> AniListMedia | None:
         """Return the manga's Media record, or None when AniList no longer has it."""
-        data = _unless_gone(lambda: self._query(ANILIST_MEDIA, {"id": int(al_id)}, _anilist_media))
+        data = gone(lambda: self._query(ANILIST_MEDIA, {"id": int(al_id)}, _anilist_media))
         return None if data is None else data["Media"]
 
     def search(self, name: str) -> list[AniListHit]:
@@ -392,7 +380,7 @@ class Tapas:
         The id is the page's `tapastic://series/<id>` meta; the page carries it only when asked for HTML.
         """
         url = f"{TAPAS}/series/{urllib.parse.quote(slug)}/info"
-        reply = _gone(lambda: self._get(url, "text/html"), self.GONE)
+        reply = gone(lambda: self._get(url, "text/html"), self.GONE)
         if reply is None:
             return None
         finder = _MetaFinder("tapastic://series/")
@@ -410,7 +398,7 @@ class Tapas:
         while True:
             url = f"{TAPAS}/series/{series_id}/episodes?page={page}&sort=OLDEST&max_limit={TAPAS_PAGE}"
             # a gone first page is no list; a page gone later is an error: the stored list is kept
-            reply = _gone(lambda url=url: self._get(url), self.GONE if page == 1 else ())
+            reply = gone(lambda url=url: self._get(url), self.GONE if page == 1 else ())
             if reply is None:
                 return None
             data = reply.parse(_tapas_page)["data"]
@@ -455,7 +443,7 @@ class Webtoons:
             url = f"{WEBTOONS_API}/{kind}/{number}/episodes?pageSize={WEBTOONS_PAGE}"
             url += f"&cursor={cursor}" if cursor else ""
             # a gone first page is no list; a page gone later is an error: the stored list is kept
-            reply = _gone(lambda url=url: self._service.request("GET", url), self.GONE if cursor is None else ())
+            reply = gone(lambda url=url: self._service.request("GET", url), self.GONE if cursor is None else ())
             if reply is None:
                 return None
             data = reply.parse(_webtoons_page)

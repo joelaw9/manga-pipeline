@@ -3,7 +3,6 @@
 Series fields from stored records, the chapter's source, pages, and the folder check before publish.
 """
 
-import io
 import json
 import xml.etree.ElementTree as ET
 import zipfile
@@ -13,7 +12,6 @@ from pathlib import Path
 
 import pytest
 import xmlschema
-from PIL import Image
 
 from manga_pipeline import comicinfo, config, db, export, intake, process
 from manga_pipeline.metadata import merge, tags
@@ -22,6 +20,7 @@ from manga_pipeline.stages import convert
 
 from tests.builders import present, settle
 from tests.fakes.suwayomi import cbz
+from tests.pages import solid_png
 from tests.timing import budget
 from tests.world import World
 from tests.world import comicinfo as ci
@@ -188,9 +187,7 @@ MD = "2bdf5af2-7d55-4c03-8a1b-8b6b1b9a2b4c"
 
 
 def png(width, height=1400):
-    out = io.BytesIO()
-    Image.new("RGB", (width, height), (200, 30, 30)).save(out, "PNG")
-    return out.getvalue()
+    return solid_png((width, height), (200, 30, 30))
 
 
 @budget(load="db", seconds=5)

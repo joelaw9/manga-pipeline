@@ -32,6 +32,7 @@ from manga_pipeline.metadata import covers as cover_images
 from manga_pipeline.metadata import naming, rewrite_plan
 
 from tests.builders import claimed, one
+from tests.pages import solid_png
 from tests.test_rewrites import SERIES, files, override, progress, read, scan
 from tests.timing import budget
 from tests.world import World, bulk_record, cbz, comicinfo
@@ -43,9 +44,7 @@ def world(tmp_path):
 
 
 def png(width, height=None, colour=(200, 40, 40)):
-    out = io.BytesIO()
-    Image.new("RGB", (width, height or width * 3 // 2), colour).save(out, "PNG")
-    return out.getvalue()
+    return solid_png((width, height or width * 3 // 2), colour)
 
 
 def jpeg(width=64, colour=(40, 40, 200)):

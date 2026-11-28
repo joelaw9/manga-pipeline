@@ -6,7 +6,7 @@ with the rename's outcome. The scan itself is `export`'s 1 library scan, after a
 
 import json
 from pathlib import PurePosixPath
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from manga_pipeline import config, db, errors, handled, measures, page_store, rewrite_covers, workflow
 from manga_pipeline.convert import plan
@@ -105,6 +105,19 @@ def queued(conn: db.Connection, series_id: int, stored_path: str, file_id: int |
         ).fetchone()
         is not None
     )
+
+
+def path_clash(
+    conn: db.Connection, series_id: int, stored_path: str, file_id: int
+) -> Literal["library", "queued"] | None:
+    """Return why stored_path is taken by another published_file ('library' or 'queued'), or None when free."""
+    if conn.execute(
+        "SELECT 1 FROM published_file WHERE library_path = %s AND id <> %s", (stored_path, file_id)
+    ).fetchone():
+        return "library"
+    if queued(conn, series_id, stored_path, file_id):
+        return "queued"
+    return None
 
 
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:

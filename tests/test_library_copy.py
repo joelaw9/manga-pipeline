@@ -1004,9 +1004,7 @@ COVERED = zipped({"000_cover.png": fake_page(9, "cover"), **{f"{n:03}.png": fake
 
 def png(width, height, shade):
     """Return a plain PNG page of this size."""
-    out = io.BytesIO()
-    Image.new("RGB", (width, height), (shade, 90, 200 - shade)).save(out, "PNG")
-    return out.getvalue()
+    return fx.solid_png((width, height), (shade, 90, 200 - shade))
 
 
 # a wide 000_cover page before pages 16, 16 and 30 px wide: every page's median width 23, the content pages' 16
