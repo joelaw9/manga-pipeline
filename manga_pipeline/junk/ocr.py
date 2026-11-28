@@ -14,9 +14,11 @@ candidates), each read on 1 engine of its own: a device's engines are made as re
 asked for in the process, and kept for the process (loading one costs ~1 s).
 """
 
+import functools
 import importlib.resources
 import logging
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -188,7 +190,7 @@ def text(im: Image.Image, device: str) -> str:
     finally:
         _engines[device].idle.put(read)
     log.debug("ocr %s %dx%d -> %d line(s) %.3fs", device, im.width, im.height, len(lines), time.perf_counter() - t0)
-    return "\n".join(lines)
+    return "\n".join(lines).replace("\x00", "")
 
 
 def texts(images: Sequence[Image.Image], device: str, workers: int) -> list[str]:
@@ -225,27 +227,71 @@ def normalize(s: str) -> str:
     return " ".join(s.split()).lower()
 
 
+def _ascii_alnum(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum()
+
+
+def _bad_term(term: str) -> bool:
+    """Return whether a keyword/suppress term is empty, star-only, carries an interior *, or is a malformed .tld."""
+    t = normalize(term)
+    if not t:
+        return True
+    if t.startswith("."):
+        return len(t) == 1 or not all(_ascii_alnum(c) for c in t[1:])
+    core = t.removeprefix("*").removesuffix("*")
+    return not core or "*" in core
+
+
+@functools.lru_cache(maxsize=256)
+def _pattern(term: str) -> re.Pattern[str]:
+    """Compile a normalized OCR term into a flat boundary-aware pattern (SPEC "Junk decisions", candidates)."""
+    t = normalize(term)
+    if t.startswith("."):
+        return re.compile(rf"(?<![a-z0-9-])[a-z0-9-]+{re.escape(t)}(?![a-z0-9])")
+    left_open = t.startswith("*")
+    right_open = t.endswith("*")
+    core = t.removeprefix("*").removesuffix("*")
+    prefix = r"(?<![a-z0-9])" if not left_open and _ascii_alnum(core[0]) else ""
+    suffix = r"(?![a-z0-9])" if not right_open and _ascii_alnum(core[-1]) else ""
+    return re.compile(prefix + re.escape(core) + suffix)
+
+
 def word_list_problem(words: WordLists) -> str | None:
     """Return what is wrong with config `junk`'s word lists, or None.
 
-    A weak or a paired term only restricts when a keyword counts, so each must be a keyword.
+    A weak or a paired term only restricts when a keyword counts, so each must be a keyword; every term across all 4
+    lists must be non-empty, carry no interior or standalone `*`, and any `.tld` term must have an ASCII alnum TLD.
     """
-    stray = {key: sorted(set(words[key]) - set(words["keywords"])) for key in ("weak", "paired")}
-    return "; ".join(f"junk.{key} terms not in junk.keywords: {terms}" for key, terms in stray.items() if terms) or None
+    problems: list[str] = []
+    for key, terms in (("weak", words["weak"]), ("paired", words["paired"])):
+        stray = sorted(set(terms) - set(words["keywords"]))
+        if stray:
+            problems.append(f"junk.{key} terms not in junk.keywords: {stray}")
+    for key, terms in (
+        ("keywords", words["keywords"]),
+        ("weak", words["weak"]),
+        ("paired", words["paired"]),
+        ("suppress", words["suppress"]),
+    ):
+        bad = [t for t in terms if _bad_term(t)]
+        if bad:
+            problems.append(f"junk.{key} malformed terms: {bad}")
+    return "; ".join(problems) or None
 
 
 def text_hits(text_: str, height: int, words: WordLists) -> list[str]:
     """Return the keywords found in a unit's OCR text, in list order.
 
-    Each a case-insensitive substring of the normalized text; a weak term counts only on a unit at most MAX_WEAK_PX
-    tall; a paired term only beside a hit of a keyword that is not paired; none at all when a suppress term is found.
+    Each a case-insensitive boundary-aware match on the normalized text (`.tld` domain tokens, `*` prefix/suffix,
+    per-edge ASCII alphanumeric boundaries); a weak term counts only on a unit at most MAX_WEAK_PX tall; a paired term
+    only beside a hit of a keyword that is not paired; none at all when a suppress term matches.
     words: config `junk` (keywords, weak, paired, suppress).
     """
     problem = word_list_problem(words)
     if problem:
         raise ValueError(problem)
     t = normalize(text_)
-    if any(s.lower() in t for s in words["suppress"]):
+    if any(_pattern(s).search(t) for s in words["suppress"]):
         return []
-    hits = [k for k in words["keywords"] if k.lower() in t and (height <= MAX_WEAK_PX or k not in words["weak"])]
+    hits = [k for k in words["keywords"] if _pattern(k).search(t) and (height <= MAX_WEAK_PX or k not in words["weak"])]
     return hits if any(k not in words["paired"] for k in hits) else []

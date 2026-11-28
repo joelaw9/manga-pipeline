@@ -21,7 +21,7 @@ from manga_pipeline.junk import groups, ocr, review, review_run
 from manga_pipeline.metadata import sources
 
 from tests.builders import config_file, one, problem_text, run_part
-from tests.test_junk_cut import oracle, real_head, sheets_of
+from tests.test_junk_cut import PANELS, candidate_for, oracle, panel_strip, real_head, sheets_of
 from tests.test_junk_stage import KEYWORD_TEXT, Site
 from tests.timing import budget
 from tests.world import World, cbz
@@ -405,16 +405,21 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_9_and_names_its_show_and_cut_forms():
+def test_the_prompt_is_version_10_and_names_its_show_and_cut_forms():
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 9" in text, "the version the show and spans window text came in"
+    assert "prompt version 10" in text, "the version with --edge, --credit, --apply-if-clean and mixed bundles"
     forms = (
         "{prefix} show ID [ID ...]",
         "{prefix} cut --spans ID",
         "{prefix} cut --spans CHAPTER A:B",
         "{prefix} cut --spans CHAPTER head|tail",
         "{prefix} cut CHAPTER:START:END[:keep]",
+        "{prefix} cut --edge ID above|below [--apply-if-clean]",
+        "--credit",
+        "--apply-if-clean",
         "--record DIGEST",
+        "When a bundle mixes junk and content across separate members",
+        "When junk and content share rows inside 1 bundle member",
     )
     for form in forms:
         assert form in text, f"the prompt names the form {form!r}"
@@ -485,3 +490,38 @@ def test_a_refused_cut_is_no_refused_tool_call_and_the_review_ends_ok(site, tmp_
     assert [(e[0], e[1]) for e in log] == [("list", 0), ("cut", 2), ("decide", 0)], log
     assert code == 0, f"the command's refusal is no refused tool call: the review ends ok: {log}"
     assert cut_rows(cfg) == [], "nothing is recorded"
+
+
+@budget(load="subprocess", seconds=30)
+def test_a_review_records_a_cut_with_apply_if_clean_in_one_call(site, tmp_path):
+    """A clean cut under review records in 1 Bash call with --apply-if-clean and writes 0 proposal sheets."""
+    chapter = real_head(site)
+    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    plan = ["list", f"spans:{cid}", "cut_clean:" + " ".join(oracle(chapter)), "decide:keep"]
+    exe = fake_claude(tmp_path / "claude", site.cfg, plan)
+    code, cfg = review_cmd(tmp_path, site.cfg, exe)
+    (log,) = dumps(tmp_path / "claude", "log")
+    assert code == 0, f"the review ends ok: {log}"
+    assert [(e[0], e[1]) for e in log] == [("list", 0), ("spans", 0), ("cut_clean", 0), ("decide", 0)], log
+    assert "junk act " in log[2][2], log[2][2]
+    assert "sheet: " not in log[2][2], log[2][2]
+    (act,) = {a for _, a in cut_rows(cfg)}
+    assert cut_rows(cfg) == [("claude", act)], "the review's cut is recorded in 1 call, by claude"
+
+
+@budget(load="subprocess", seconds=30)
+def test_a_review_records_an_edge_with_apply_if_clean_in_one_call(site, tmp_path):
+    """A clean --edge under review records junk + edge chain in 1 Bash call with --apply-if-clean."""
+    chapter = panel_strip(site, PANELS)
+    cid, _ = candidate_for(site, chapter, 2500)
+    plan = ["list", f"edge_clean:{cid} below"]
+    exe = fake_claude(tmp_path / "claude", site.cfg, plan)
+    code, _cfg = review_cmd(tmp_path, site.cfg, exe)
+    (log,) = dumps(tmp_path / "claude", "log")
+    assert code == 0, f"the review ends ok: {log}"
+    assert [(e[0], e[1]) for e in log] == [("list", 0), ("edge_clean", 0)], log
+    assert "junk act " in log[1][2], log[1][2]
+    assert "sheet: " not in log[1][2], log[1][2]
+    assert site.rows("SELECT verdict, decider, chain IS NOT NULL FROM junk_decision WHERE retired_by IS NULL") == [
+        ("junk", "claude", True),
+    ]

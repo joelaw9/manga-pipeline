@@ -88,7 +88,7 @@ junk:
   review_batch: 20     # candidates junk list gives Claude per review
   ocr_device: "cpu"    # cpu | dml (DirectML, Windows) | cuda (NVIDIA, Linux)
   ocr_workers: 4       # OCR engines reading a chapter's units at once; 1 reads serially; 1 on dml
-  keywords: [repost, discord, scans, scanlat, translat, typeset, proofread, clean, redraw, read on, support us, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit, official domain, fastest, uploading, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, .com, .net, .org, .io]   # OCR keyword hits: case-insensitive substrings
-  weak: [.com, .net, .org, .io, scans]   # keywords that count only on a unit at most 800 px tall
-  paired: [clean]      # keywords that count only beside another keyword
-  suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc]   # official credits: a text holding one has no hit
+  keywords: [repost*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, fastest, uploading, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, .com, .net, .org, .io, .ink]   # OCR keyword hits: case-insensitive boundary-aware matches
+  weak: [.com, .net, .org, .io, .ink, "*scans"]   # keywords that count only on a unit at most 800 px tall
+  paired: [clean*, fastest, recruit*, join us, join our, support us]   # keywords that count only beside another keyword
+  suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc, yen press, kodansha, viz media, seven seas, 다음 화에 계속]   # official credits: a text holding one has no hit

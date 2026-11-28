@@ -32,12 +32,111 @@ def words() -> ocr.WordLists:
         ("visit  mysite.COM\nnow", 800, [".com"]),
         ("visit mysite.com now", 801, []),  # a weak term on a tall unit is story art, not a notice
         ("I will clean the house", 300, []),  # a paired term alone is dialogue
-        ("Translator: A  Clean: B", 300, ["translat", "clean"]),
+        ("Translator: A  Clean: B", 300, ["translat*", "clean*"]),
         ("Translator: A, Head of Localization: B", 300, []),  # an official credit: suppress cancels every hit
     ],
 )
 def test_keyword_hits_follow_the_weak_paired_and_suppress_rules(text, height, hits):
     assert ocr.text_hits(text, height, words()) == hits, "the keyword rules decide which terms count"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("text", "height", "hits"),
+    [
+        ("discord.gg/abc", 300, ["discord", "gg/"]),
+        ("discord.gg/\nabc", 300, ["discord", "gg/"]),
+        ("discord.gg/", 300, ["discord", "gg/"]),
+        ("egg/milk", 300, []),
+        ("discord에서", 300, ["discord"]),
+        ("hello a.company there", 300, []),
+        ("wait...com now", 300, []),
+        ("read at sub.mysite.ink/ch1", 800, [".ink"]),
+        ("AsuraScans", 800, ["*scans"]),
+        ("scanstation", 800, []),
+        ("Scanlation by Cleaner Bob", 300, ["scanlat*", "clean*"]),
+        ("The fastest hero will recruit you to join us and support us", 300, []),
+        ("The fastest scanlation team", 300, ["scanlat*", "fastest"]),
+        ("Support the team on Patreon", 300, ["support the team", "patreon"]),
+        ("Published by Yen Press discord.gg/abc", 300, []),
+        ("다음 화에 계속 discord.gg/abc", 300, []),
+    ],
+    ids=[
+        "gg-slash-path",
+        "gg-slash-newline",
+        "gg-slash-trailing",
+        "egg-slash-no-hit",
+        "ascii-beside-hangul",
+        "tld-mid-word-no-hit",
+        "bare-dots-tld-no-hit",
+        "ink-domain-weak",
+        "suffix-scans-compound",
+        "suffix-scans-mid-word-no-hit",
+        "prefix-stems-match-inflections",
+        "paired-only-dialogue-no-hit",
+        "paired-beside-unpaired-hits",
+        "support-the-team-hits",
+        "yen-press-suppress",
+        "korean-end-card-suppress",
+    ],
+)
+def test_boundary_matching_handles_stems_domains_gg_and_cjk(text, height, hits):
+    """Boundary-aware matching rejects mid-word/bad-TLD false positives and keeps stems, domains, gg/ and CJK."""
+    assert ocr.text_hits(text, height, words()) == hits, "boundary-aware matching applies to keywords and suppress"
+
+
+@budget(load="pure")
+def test_text_strips_nul_bytes_from_reader_output(monkeypatch):
+    """RapidOCR NUL bytes are stripped on read so scans never fail PostgreSQL storage."""
+    fresh_engines(monkeypatch, lambda _arr: ["CREDITS\x00", "LINE\x002"])
+    assert ocr.text(Image.new("RGB", (10, 10)), "cpu") == "CREDITS\nLINE2", "NUL bytes are removed from OCR text"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("keywords", [""]),
+        ("keywords", ["   "]),
+        ("keywords", ["*"]),
+        ("keywords", ["**"]),
+        ("keywords", ["scan*lat"]),
+        ("keywords", ["."]),
+        ("keywords", ["..com"]),
+        ("keywords", [".com!"]),
+        ("suppress", [""]),
+        ("suppress", ["*"]),
+        ("suppress", ["a*b"]),
+    ],
+    ids=[
+        "kw-empty",
+        "kw-space",
+        "kw-star",
+        "kw-double-star",
+        "kw-interior-star",
+        "kw-bare-dot",
+        "kw-double-dot",
+        "kw-non-alnum-tld",
+        "sup-empty",
+        "sup-star",
+        "sup-interior-star",
+    ],
+)
+def test_word_list_problem_refuses_malformed_terms_across_all_lists(field, bad):
+    """Empty, star-only, interior-star and malformed TLD terms are refused in keywords and suppress."""
+    cfg_words: ocr.WordLists = {
+        "keywords": bad if field == "keywords" else [],
+        "weak": bad if field == "weak" else [],
+        "paired": bad if field == "paired" else [],
+        "suppress": bad if field == "suppress" else [],
+    }
+    assert ocr.word_list_problem(cfg_words) is not None, f"{field}={bad!r} must be refused"
+
+
+@budget(load="pure")
+def test_word_list_problem_accepts_empty_lists():
+    """Empty word lists stay valid when OCR matching is disabled."""
+    assert ocr.word_list_problem({"keywords": [], "weak": [], "paired": [], "suppress": []}) is None, "empty is valid"
 
 
 @budget()
