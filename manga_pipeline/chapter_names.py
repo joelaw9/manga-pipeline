@@ -25,20 +25,35 @@ OPEN_WHERE = sql.SQL(
 type Inputs = tuple[
     list[naming.Row[naming.RowKey]], volumes.Overrides | None, naming.MangaDex, platforms.PlatformList | None
 ]
+type DownloadOverride = tuple[str, Mapping[str, str]]
 
 
 def resolve(
-    ctx: workflow.Context, series: db.Row, downloads: Mapping[int, str] | None = None, *, edited: bool = True
+    ctx: workflow.Context, series: db.Row, downloads: Mapping[int, DownloadOverride] | None = None
 ) -> dict[naming.RowKey, naming.Naming]:
     """Return the names of the series' open download chapters, with the series' hand edits.
 
-    {chapter id: naming.Naming}; edited=False: as the sources alone name them. downloads: {chapter id: stored path} read
-    instead of the chapter's own download (validate's re-download candidate). VolumeError (volumes.OverrideError
-    included) for a malformed override file, an `override` basis without one, or a volume that is not whole.
+    {chapter id: naming.Naming}. downloads: {chapter id: (stored path, parsed ComicInfo fields)} used instead of the
+    chapter's own download (validate's judged download). VolumeError (volumes.OverrideError included) for a malformed
+    override file, an `override` basis without one, or a volume that is not whole.
     """
     rows, overrides, mangadex, platform = inputs(ctx, series, downloads)
-    found = edits(ctx.conn, series["id"]) if edited else None
+    found = edits(ctx.conn, series["id"])
     return naming.resolve(series["naming_basis"], rows, overrides, mangadex, platform, edits=found)
+
+
+def resolve_with_unedited(
+    ctx: workflow.Context, series: db.Row, downloads: Mapping[int, DownloadOverride] | None = None
+) -> tuple[dict[naming.RowKey, naming.Naming], dict[naming.RowKey, naming.Naming] | None]:
+    """Return (edited_names, unedited_names_or_None) from 1 inputs() load; unedited is None when no hand edits exist."""
+    rows, overrides, mangadex, platform = inputs(ctx, series, downloads)
+    found = edits(ctx.conn, series["id"])
+    if not found:
+        return naming.resolve(series["naming_basis"], rows, overrides, mangadex, platform, edits=None), None
+    return (
+        naming.resolve(series["naming_basis"], rows, overrides, mangadex, platform, edits=found),
+        naming.resolve(series["naming_basis"], rows, overrides, mangadex, platform, edits=None),
+    )
 
 
 def edits(conn: db.Connection, series_id: int) -> dict[naming.EditKey, naming.Edit]:
@@ -53,7 +68,7 @@ def edits(conn: db.Connection, series_id: int) -> dict[naming.EditKey, naming.Ed
     }
 
 
-def choose_basis(ctx: workflow.Context, series: db.Row, downloads: Mapping[int, str] | None = None) -> str:
+def choose_basis(ctx: workflow.Context, series: db.Row, downloads: Mapping[int, DownloadOverride] | None = None) -> str:
     """Choose and store a new series' volume basis over its chapters known now (SPEC "Publishing").
 
     Kept when another run stored one first. downloads: as resolve's. Returns the series' basis. VolumeError for a
@@ -71,7 +86,7 @@ def choose_basis(ctx: workflow.Context, series: db.Row, downloads: Mapping[int, 
 def inputs(
     ctx: workflow.Context,
     series: db.Row,
-    downloads: Mapping[int, str] | None = None,
+    downloads: Mapping[int, DownloadOverride] | None = None,
     *,
     planned: Sequence[naming.Row[naming.RowKey]] = (),
 ) -> Inputs:
@@ -82,8 +97,6 @@ def inputs(
     overrides = volumes.override_file(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), series["rules_key"])
     mangadex = mangadex_data(ctx.conn, series["id"])
     platform = platform_list(ctx.conn, series["id"])
-    # ponytail: each call reads every open unnamed chapter's ComicInfo.xml; a series with hundreds of open chapters
-    # (a back catalogue) costs that many reads per chapter; store the read fields at validate if that bites
     rows = [*_published(ctx.conn, series["id"]), *planned, *_open(ctx, series["id"], downloads or {})]
     return rows, overrides, mangadex, platform
 
@@ -136,7 +149,9 @@ def _published(conn: db.Connection, series_id: int) -> list[naming.Row[naming.Ro
     return out
 
 
-def _open(ctx: workflow.Context, series_id: int, downloads: Mapping[int, str]) -> list[naming.Row[naming.RowKey]]:
+def _open(
+    ctx: workflow.Context, series_id: int, downloads: Mapping[int, DownloadOverride]
+) -> list[naming.Row[naming.RowKey]]:
     out: list[naming.Row[naming.RowKey]] = []
     chapters = ctx.conn.execute(
         sql.SQL("SELECT * FROM chapter WHERE {open} ORDER BY id").format(open=OPEN_WHERE),
@@ -162,13 +177,7 @@ def _open(ctx: workflow.Context, series_id: int, downloads: Mapping[int, str]) -
                 )
             )
             continue
-        path = config.to_local(ctx.cfg, downloads.get(c["id"], c["download_path"]))
-        try:
-            fields, item = comicinfo.read_download(path)
-        except FileNotFoundError as e:  # a chapter between a rejected download and its re-download: its name counts
-            if errors.dropped_share(e):
-                raise
-            fields, item = {}, names.parse(path.stem)
+        fields, item = _open_download(ctx.cfg, c, downloads)
         number = item.num
         if item.kind not in (names.MAIN, names.SIDE) or number is None:
             continue
@@ -192,17 +201,37 @@ def _open(ctx: workflow.Context, series_id: int, downloads: Mapping[int, str]) -
     return out
 
 
-def download_volume(cfg: config.Config, download: str) -> int | float | None:
+def _open_download(
+    cfg: config.Config, chapter: db.Row, downloads: Mapping[int, DownloadOverride]
+) -> tuple[dict[str, str], names.Item]:
+    """Return (fields, item) of an open unnamed chapter, ignoring rejected downloads' stored ComicInfo."""
+    if chapter["id"] in downloads:
+        stored_path, ci_fields = downloads[chapter["id"]]
+        return comicinfo.read_stored(ci_fields, config.to_local(cfg, stored_path))
+    path = config.to_local(cfg, chapter["download_path"])
+    if chapter["redownload"] is not None and "original" in workflow.read_redownload(chapter["redownload"]):
+        return {}, names.parse(path.stem)  # between a rejected download and its re-download: its name counts
+    try:
+        return comicinfo.read_stored(chapter["download_comicinfo"], path)
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        return {}, names.parse(path.stem)
+
+
+def download_volume(
+    cfg: config.Config, download: str, *, fields: Mapping[str, str] | None = None
+) -> int | float | None:
     """Return the volume a download gives itself (its name's, else its ComicInfo Volume) when it is a main chapter.
 
     Else None (a side story's volume is assigned). A ComicInfo.xml that cannot be read gives none of its own.
     VolumeError for a volume that is not whole.
     """
     path = config.to_local(cfg, download)
-    fields, item = comicinfo.read_download(path)
+    read, item = comicinfo.read_stored(fields, path)
     if item.kind != names.MAIN:
         return None
-    volume = names.to_volume(item.volume if item.volume is not None else fields.get("Volume"))
+    volume = names.to_volume(item.volume if item.volume is not None else read.get("Volume"))
     if volume is not None and volume != int(volume):
         msg = f"{path.name!r}: volume {names.fmt_num(volume)} is not a whole number"
         raise volumes.VolumeError(msg)

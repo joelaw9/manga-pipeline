@@ -616,17 +616,23 @@ def _known_decoded(page: KnownPage, data: bytes, decode: Callable[[bytes], Decod
 
 
 def measure_pages(
-    cbz: Path, known: Mapping[int, KnownPage] | None = None, *, decode: Callable[[bytes], Decoded] = _measure_decoded
+    cbz: Path,
+    known: Mapping[int, KnownPage] | None = None,
+    *,
+    decode: Callable[[bytes], Decoded] = _measure_decoded,
+    members: Sequence[tuple[str, bytes]] | None = None,
 ) -> list[MeasuredPage]:
     """Return [{PAGE_FIELDS}] of a CBZ's pages in archive.archive_pages order: the one page measurement.
 
     known: {index: dict of fields measured before}; a page keeps its known fields and gets only the missing ones, and is
-    decoded only when a Decoded field is missing (decode(page bytes): its Decoded fields). A known sha1 that is
-    not the page's raises ValueError (stale measurements). Pure: writes nothing.
+    decoded only when a Decoded field is missing (decode(page bytes): its Decoded fields). members: pre-read
+    [(name, bytes)] in archive.archive_pages order, avoiding a second open of cbz. A known sha1 that is not the page's
+    raises ValueError (stale measurements). Pure: writes nothing.
     """
     known = known or {}
     out: list[MeasuredPage] = []
-    for index, (name, data) in enumerate(archive.pages(cbz)):
+    page_members = archive.pages(cbz) if members is None else members
+    for index, (name, data) in enumerate(page_members):
         page = known.get(index, {})
         digest = archive.sha1(data)
         if page.get("sha1", digest) != digest:

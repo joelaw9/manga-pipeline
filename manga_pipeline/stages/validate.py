@@ -10,8 +10,8 @@ series that has never completed a metadata check waits on metadata_check (a plat
 its new chapter made due completes: check.completed): its chapters' names and volume covers need both.
 """
 
-import functools
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import ReadOnly, TypedDict
 
@@ -19,7 +19,6 @@ from manga_pipeline import (
     archive,
     baseline,
     chapter_names,
-    comicinfo,
     config,
     db,
     errors,
@@ -59,6 +58,7 @@ class Adopted(TypedDict):
     source: str
     source_url: str | None
     content_digest: str | None
+    download_comicinfo: str
 
 
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
@@ -179,30 +179,38 @@ def _check(ctx: workflow.Context, chapter: db.Row, path: str) -> validation.Verd
     ]
     ours = validation.chapter_key(chapter["identity"])
     local = config.to_local(ctx.cfg, path)  # path: a stored download path
-    volume = functools.cache(lambda: chapter_names.download_volume(ctx.cfg, path))
-    try:
-        verdict = validation.check(
-            local, ours, published, lambda p: chapter_names.same_chapter(volume, p["volume"], p["volume_source"])
-        )
-    except volumes.VolumeError as e:
-        return validation.Verdict("human", str(e))
-    theirs = _file_key(local)
-    if verdict.kind != "bad" and theirs != ours:
-        # A file numbered otherwise (only a person's choice can bring one) would be published under its own number
-        # (comicinfo reads the file's name) while the chapter's identity and records say ours. Checked on every look,
-        # so a retry of such a chapter is held again.
-        _, problem = comicinfo.download_xml(local)  # a name with no number takes it from a ComicInfo.xml not used
-        why = f"; {problem}" if problem and names.parse(local.stem).number is None else ""
-        return validation.Verdict("human", f"it is numbered {theirs}, not {ours} (season, side label, number){why}")
+    verdict = validation.check(
+        local,
+        ours,
+        published,
+        lambda p, ci: chapter_names.same_chapter(
+            lambda: chapter_names.download_volume(ctx.cfg, path, fields=ci), p["volume"], p["volume_source"]
+        ),
+    )
+    if verdict.kind != "bad":
+        theirs = _file_key(local, verdict.comicinfo_fields)
+        if theirs != ours:
+            # A file numbered otherwise (only a person's choice can bring one) would be published under its own number
+            # (comicinfo reads the file's name) while the chapter's identity and records say ours. Checked on every
+            # look, so a retry of such a chapter is held again.
+            problem = verdict.comicinfo_problem
+            why = f"; {problem}" if problem and names.parse(local.stem).number is None else ""
+            return validation.Verdict(
+                "human",
+                f"it is numbered {theirs}, not {ours} (season, side label, number){why}",
+                pages=verdict.pages,
+                comicinfo_fields=verdict.comicinfo_fields,
+                comicinfo_problem=problem,
+            )
     return verdict
 
 
-def _file_key(path: Path) -> validation.ChapterKey:
+def _file_key(path: Path, fields: Mapping[str, str]) -> validation.ChapterKey:
     """Return (season, side label, number) of a download as discover reads it.
 
     Its name, numbered by its ComicInfo Number when the name has none.
     """
-    return validation.chapter_key(names.identity(names.parse(Path(path).stem, comicinfo.download_number(path))))
+    return validation.chapter_key(names.identity(names.parse(Path(path).stem, fields.get("Number", ""))))
 
 
 def _series(ctx: workflow.Context, chapter: db.Row) -> db.Row:
@@ -249,12 +257,18 @@ def _candidate(
     if verdict.kind == "bad":
         _reject(ctx, chapter, state, expected, verdict.reason)
         return None
+    digest = (
+        archive.sha1s_digest([p["sha1"] for p in verdict.pages])
+        if verdict.pages
+        else archive.digest_or_none(config.to_local(ctx.cfg, expected["path"]))
+    )
     adopted: Adopted = {
         "download_path": expected["path"],
         "suwayomi_chapter_id": expected["chapter_id"],
         "source": expected["source"],
         "source_url": expected.get("url"),  # a re-download queued before schema step 0053 recorded none
-        "content_digest": archive.digest_or_none(config.to_local(ctx.cfg, expected["path"])),
+        "content_digest": digest,
+        "download_comicinfo": json.dumps(verdict.comicinfo_fields),
     }
     if verdict.kind == "human":
         # The replacement becomes the chapter's own download: chapter drop removes it, retry judges it again.
@@ -272,11 +286,12 @@ def _done(
     The volume cover is that of a chapter that opens a covered volume (SPEC "Metadata", Volume covers).
     """
     download = chapter["download_path"] if adopted is None else adopted["download_path"]
+    override: dict[int, chapter_names.DownloadOverride] = {chapter["id"]: (download, verdict.comicinfo_fields)}
     try:
         series = _series(ctx, chapter)
         if series["origin"] == "new" and series["naming_basis"] is None:  # the claim waited for the whole batch
-            chapter_names.choose_basis(ctx, series, {chapter["id"]: download})
-        cover = _volume_cover(ctx, chapter, download)
+            chapter_names.choose_basis(ctx, series, override)
+        cover = _volume_cover(ctx, chapter, override)
     except volumes.VolumeError as e:
         if adopted:  # the replacement becomes the chapter's own download, as for a held verdict
             with db.transaction(ctx.conn):
@@ -315,7 +330,9 @@ def bulk_conversion_over(ctx: workflow.Context, chapter: db.Row) -> bool:
     return not baseline.needed(ctx.conn, series) or baseline.take(ctx, series) is None
 
 
-def _volume_cover(ctx: workflow.Context, chapter: db.Row, download: str) -> tuple[str, str, str] | None:
+def _volume_cover(
+    ctx: workflow.Context, chapter: db.Row, override: Mapping[int, chapter_names.DownloadOverride]
+) -> tuple[str, str, str] | None:
     """Return (path, sha256, volume) of the cover the chapter takes, else None.
 
     It takes one when it opens a covered volume and MangaDex has that volume's cover. A chapter that already has its
@@ -327,7 +344,7 @@ def _volume_cover(ctx: workflow.Context, chapter: db.Row, download: str) -> tupl
     if chapter["published_file_id"] is not None:
         file = db.one_row(ctx.conn, "SELECT * FROM published_file WHERE id = %s", (chapter["published_file_id"],))
         return rewrite_covers.held_cover(ctx, file)
-    named = chapter_names.resolve(ctx, _series(ctx, chapter), {chapter["id"]: download}).get(chapter["id"])
+    named = chapter_names.resolve(ctx, _series(ctx, chapter), override).get(chapter["id"])
     if named is None or (covered := named.covered_volume) is None:
         return None
     volume = names.fmt_num(covered)  # the chapter's volume

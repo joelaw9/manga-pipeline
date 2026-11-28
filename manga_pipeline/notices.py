@@ -9,12 +9,20 @@ again.
 
 import json
 import statistics
+from enum import Enum
 from pathlib import Path
 
 from manga_pipeline import archive, comicinfo, config, db, handled, names, retention, validation, workflow
 from manga_pipeline.db import sql
 
 KEPT = "a numbered notice title kept as a chapter"
+
+
+class _Unset(Enum):
+    TOKEN = 0
+
+
+_UNSET = _Unset.TOKEN
 
 
 def title(cfg: config.Config, download: Path, number: str) -> names.Item:
@@ -83,7 +91,9 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | None:
     if any(n.startswith(KEPT) for n in notes):
         return None
     download = config.to_local(ctx.cfg, chapter["download_path"])
-    item = title(ctx.cfg, download, comicinfo.download_number(download))
+    stored = chapter["download_comicinfo"]
+    number = stored.get("Number", "") if stored is not None else comicinfo.download_number(download)
+    item = title(ctx.cfg, download, number)
     if item.kind != names.NON_CHAPTER:
         return None
     pages = db.one_row(ctx.conn, "SELECT count(*) FROM page WHERE chapter_id = %s", (chapter["id"],))[0]
@@ -92,7 +102,12 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | None:
         raise ValueError(msg)
     why = keep(pages, item.title, median(ctx.conn, chapter["series_id"]))
     if why is None:
-        return drop(ctx, chapter, download)
+        return drop(
+            ctx,
+            chapter,
+            download,
+            digest=chapter["content_digest"] if chapter["content_digest"] is not None else _UNSET,
+        )
     note = f"{KEPT} (title {item.title!r}, number {item.number}): {why}"
     with db.transaction(ctx.conn):
         workflow.holds_claim(ctx, chapter)
@@ -100,13 +115,15 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | None:
     return None
 
 
-def drop(ctx: workflow.Context, chapter: db.Row, download: Path) -> workflow.Dropped:
+def drop(
+    ctx: workflow.Context, chapter: db.Row, download: Path, *, digest: str | _Unset | None = _UNSET
+) -> workflow.Dropped:
     """Drop a notice: remove its download the retention way; the outcome records it as a dropped handled chapter."""
-    digest = archive.digest_or_none(download)
+    content_digest = archive.digest_or_none(download) if isinstance(digest, _Unset) else digest
     workflow.holds_claim(ctx, chapter)
     retention.put(ctx.cfg, download)
 
     def record(conn: db.Connection) -> None:
-        handled.record(conn, chapter["series_id"], chapter["identity"], "dropped", digest)
+        handled.record(conn, chapter["series_id"], chapter["identity"], "dropped", content_digest)
 
     return workflow.Dropped(f"{download.name}: a notice, not a chapter (validate.non_chapter_names)", record)

@@ -173,6 +173,51 @@ def pages(cbz: Path) -> list[tuple[str, bytes]]:
         return [(n, z.read(n)) for n in archive_pages(z.namelist())]
 
 
+def _unreadable_comicinfo(error: Exception) -> str:
+    return f"ComicInfo.xml cannot be read: {type(error).__name__}: {error}"
+
+
+def inspect(cbz: Path) -> tuple[list[tuple[str, bytes]], bytes | None, str | None]:
+    """Open cbz once and return (page members, ComicInfo.xml bytes or None, ComicInfo read error or None).
+
+    Raises UNREADABLE when the archive or any page member cannot be read; an unreadable ComicInfo.xml member is
+    returned as (None, error) so validation can still judge the pages.
+    """
+    with zipfile.ZipFile(cbz) as z:
+        members = [(n, z.read(n)) for n in archive_pages(z.namelist())]
+        try:
+            ci_bytes = read_comicinfo_zip(z)
+            ci_error = None
+        except UNREADABLE as e:
+            ci_bytes = None
+            ci_error = _unreadable_comicinfo(e)
+    return members, ci_bytes, ci_error
+
+
+def inspect_discover(cbz: Path) -> tuple[str | None, bytes | None, str | None]:
+    """Open cbz once for discover and return (content_digest or None, ComicInfo.xml bytes or None, read error or None).
+
+    An unreadable archive returns (None, None, read error); an archive whose ComicInfo.xml reads but whose page
+    members fail to read still returns its ComicInfo.xml bytes with digest=None so validate can judge it.
+    """
+    try:
+        z = zipfile.ZipFile(cbz)
+    except UNREADABLE as e:
+        return None, None, _unreadable_comicinfo(e)
+    with z:
+        try:
+            ci_bytes = read_comicinfo_zip(z)
+            ci_error = None
+        except UNREADABLE as e:
+            ci_bytes = None
+            ci_error = _unreadable_comicinfo(e)
+        try:
+            digest: str | None = sha1s_digest([sha1(z.read(n)) for n in archive_pages(z.namelist())])
+        except UNREADABLE:
+            digest = None
+    return digest, ci_bytes, ci_error
+
+
 def replace_member(cbz: Path, name: str, data: bytes) -> int:
     """Rewrite cbz with member `name` (compared without case) stored last with data; return the new size.
 

@@ -9,7 +9,7 @@ junk can change (judge), the rest once its junk is decided, on the lengths after
 import dataclasses
 import functools
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -266,7 +266,11 @@ def _file_of(ctx: workflow.Context, chapter: db.Row) -> db.Row | workflow.NeedsH
         and any(errors.exists(config.to_local(ctx.cfg, p)) for p in (r["library_path"], r["pending_path"]) if p)
     ]
     if rows:
-        ours = functools.cache(lambda: chapter_names.download_volume(ctx.cfg, chapter["download_path"]))
+        ours = functools.cache(
+            lambda: chapter_names.download_volume(
+                ctx.cfg, chapter["download_path"], fields=chapter["download_comicinfo"]
+            )
+        )
         try:
             rows = [r for r in rows if chapter_names.same_chapter(ours, r["comicinfo_volume"], r["volume_source"])]
         except volumes.VolumeError as e:
@@ -356,7 +360,12 @@ def published_junk(ctx: workflow.Context, published: db.Row, layout: str, width:
 
 
 def held_part(
-    ctx: workflow.Context, chapter: db.Row, identity: str, digest: str | None
+    ctx: workflow.Context,
+    chapter: db.Row,
+    identity: str,
+    digest: str | None,
+    *,
+    fields: Mapping[str, str] | None = None,
 ) -> workflow.Dropped | workflow.NeedsHuman | None:
     """Drop a new download of a part N.j that a joined file of its series holds (SPEC "Split chapters").
 
@@ -380,7 +389,10 @@ def held_part(
     ]
     if not rows:
         return None
-    ours = functools.cache(lambda: chapter_names.download_volume(ctx.cfg, chapter["download_path"]))
+    stored_fields = chapter["download_comicinfo"] if fields is None else fields
+    ours = functools.cache(
+        lambda: chapter_names.download_volume(ctx.cfg, chapter["download_path"], fields=stored_fields)
+    )
     try:
         rows = [r for r in rows if chapter_names.same_chapter(ours, r["comicinfo_volume"], r["volume_source"])]
     except volumes.VolumeError as e:

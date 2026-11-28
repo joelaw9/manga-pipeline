@@ -54,13 +54,10 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         why = baseline.take(ctx, series)
         if why:
             return workflow.Waiting("bulk_conversion", {"why": why})
-    read, _ = comicinfo.read_download(config.to_local(ctx.cfg, chapter["download_path"]))
+    read, _ = comicinfo.read_stored(chapter["download_comicinfo"], config.to_local(ctx.cfg, chapter["download_path"]))
     fields: dict[str, str | int | None] = {k: v for k, v in read.items() if k not in OWN}
     try:
-        named = _copy_name(ctx, series, chapter) or chapter_names.resolve(ctx, series)[chapter["id"]]
-        unedited = None
-        if chapter["published_file_id"] is None and chapter_names.edits(ctx.conn, series["id"]):
-            unedited = naming.unedited(named, chapter_names.resolve(ctx, series, edited=False)[chapter["id"]])
+        named, unedited = _resolve_name(ctx, series, chapter)
         elements = series_fields(ctx, series, chapter["source"], chapter["source_url"], read)
     except volumes.VolumeError as e:
         return workflow.NeedsHuman(str(e))
@@ -113,6 +110,18 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 
 def _file(ctx: workflow.Context, chapter: db.Row) -> db.Row:
     return db.one_row(ctx.conn, "SELECT * FROM published_file WHERE id = %s", (chapter["published_file_id"],))
+
+
+def _resolve_name(
+    ctx: workflow.Context, series: db.Row, chapter: db.Row
+) -> tuple[naming.Naming, naming.Unedited | None]:
+    copy_named = _copy_name(ctx, series, chapter)
+    if copy_named is not None:
+        return copy_named, None
+    edited_map, unedited_map = chapter_names.resolve_with_unedited(ctx, series)
+    named = edited_map[chapter["id"]]
+    unedited = None if unedited_map is None else naming.unedited(named, unedited_map[chapter["id"]])
+    return named, unedited
 
 
 def _copy_name(ctx: workflow.Context, series: db.Row, chapter: db.Row) -> naming.Naming | None:

@@ -200,6 +200,37 @@ def build(fields: Mapping[str, str | int | None], pages: Sequence[Mapping[str, s
     return xml
 
 
+def parse_download_xml(xml: bytes | None, read_error: str | None = None) -> tuple[dict[str, str], str | None]:
+    """Parse raw download ComicInfo.xml bytes into (schema-valid fields, problem or None).
+
+    Returns ({}, read_error) when reading failed, ({}, None) when absent, ({}, parse_error) when unparseable, and
+    (valid_fields, None) when parsed.
+    """
+    if read_error is not None:
+        return {}, read_error
+    if xml is None:
+        return {}, None
+    try:
+        root = ET.fromstring(xml)
+    except UNPARSEABLE as e:
+        return {}, f"ComicInfo.xml does not parse: {type(e).__name__}: {e}"
+    fields = {
+        child.tag: text
+        for child in root
+        if child.tag != "Pages" and (text := (child.text or "").strip()) and field_ok(child.tag, text)
+    }
+    return fields, None
+
+
+def read_stored(stored: Mapping[str, str] | None, path: Path) -> tuple[dict[str, str], names.Item]:
+    """Return (fields, item) using persisted download_comicinfo when present, else reading path."""
+    path = Path(path)
+    if stored is None:
+        return read_download(path)
+    fields = dict(stored)
+    return fields, names.parse(path.stem, fields.get("Number", ""))
+
+
 def download_xml(path: Path) -> tuple[bytes | None, str | None]:
     """Return a download's ComicInfo.xml and why it is not used (SPEC "Validation").
 

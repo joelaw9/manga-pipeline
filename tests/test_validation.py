@@ -5,7 +5,7 @@ import zipfile
 import pytest
 from PIL import Image
 
-from manga_pipeline import images, measures, validation
+from manga_pipeline import images, measures, validation, volumes
 
 from tests.pages import ZERO_BYTE, cbz, crc_bad_comicinfo, jpeg, jxl_of_jpeg, manga_page, png
 from tests.timing import budget
@@ -264,3 +264,40 @@ def test_a_comicinfo_with_schema_errors_only_is_not_noted(tmp_path):
     xml = b"<ComicInfo><Unknown>x</Unknown><Number>5</Number></ComicInfo>"
     verdict = validation.check(cbz(tmp_path / "f.cbz", {"001.jpg": jpeg(manga_page(seed=1))}, comicinfo=xml), KEY, [])
     assert (verdict.kind, verdict.notes) == ("ok", []), "it parses: schema errors are the comicinfo stage's"
+
+
+@budget(load="fs")
+def test_validation_check_opens_cbz_once(tmp_path, monkeypatch):
+    xml = b"<ComicInfo><Number>5</Number><Title>Awaken</Title></ComicInfo>"
+    path = cbz(tmp_path / "f.cbz", {"001.jpg": jpeg(manga_page(seed=1))}, comicinfo=xml)
+    opens = 0
+    real_zip = zipfile.ZipFile
+
+    def spy_zip(file, *args, **kwargs):
+        nonlocal opens
+        if str(file) == str(path):
+            opens += 1
+        return real_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip)
+    verdict = validation.check(path, KEY, [])
+    assert verdict.kind == "ok"
+    assert opens == 1, "validation.check opens the CBZ once for pages, measurement, and ComicInfo.xml"
+    assert verdict.comicinfo_fields == {"Number": "5", "Title": "Awaken"}
+
+
+@budget(load="fs")
+def test_validation_check_preserves_pages_and_comicinfo_on_volume_error(tmp_path):
+    xml = b"<ComicInfo><Number>5</Number><Title>Keep Me</Title></ComicInfo>"
+    series = [measured(tmp_path, (None, "", str(i)), pages(seed=10 * i), f"s{i}.cbz") for i in (1, 2, 5)]
+    path = cbz(tmp_path / "f.cbz", pages(seed=50), comicinfo=xml)
+
+    def bad_volume(_p, _fields):
+        msg = "volume 2.5 is not a whole number"
+        raise volumes.VolumeError(msg)
+
+    verdict = validation.check(path, KEY, series, bad_volume)
+    assert verdict.kind == "human"
+    assert "2.5" in verdict.reason
+    assert len(verdict.pages) == 3, "measured pages preserved on VolumeError"
+    assert verdict.comicinfo_fields == {"Number": "5", "Title": "Keep Me"}, "ComicInfo fields preserved on VolumeError"

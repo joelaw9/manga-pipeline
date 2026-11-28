@@ -16,8 +16,8 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import (
+    archive,
     cli,
-    comicinfo,
     config,
     db,
     export,
@@ -603,7 +603,7 @@ def test_an_earlier_copy_reaching_junk_after_the_later_passed_it_waits(world, mo
     """The earlier copy fails once at discover; it reaches junk while the later is past junk, unconfirmed: it waits."""
     _, earlier = world.download(other_manga(world), "Chapter 5 - Arise", "Alpha", data=cbz(seed="alpha 5"))
     _, later = world.download(world.manga_id, "Chapter 5 - Rise", "Beta", data=cbz(seed="beta 5"))
-    real = comicinfo.download_number
+    real = archive.inspect_discover
 
     def unreadable_once(path):
         if path.name == earlier.name:
@@ -612,7 +612,7 @@ def test_an_earlier_copy_reaching_junk_after_the_later_passed_it_waits(world, mo
         return real(path)
 
     with monkeypatch.context() as m:
-        m.setattr(comicinfo, "download_number", unreadable_once)
+        m.setattr(archive, "inspect_discover", unreadable_once)
         world.run(intake)
     assert state(world, earlier)[:2] == ("discover", "ready"), "set up: 1 failed attempt at discover"
     assert arrival(world) == [earlier.name, later.name], "set up: Other's folder is listed first"

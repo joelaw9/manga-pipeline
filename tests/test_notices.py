@@ -6,6 +6,7 @@ or no median is known.
 """
 
 import json
+import zipfile
 from contextlib import closing
 
 import pytest
@@ -174,3 +175,29 @@ def test_a_strip_series_median_counts_its_adopted_files_pages(tmp_path):
     assert got == 14, (
         "an adopted strip file holds its download's pages; a bulk or pipeline file's output pages are re-cut"
     )
+
+
+@budget(load="db")
+def test_notices_judge_reads_zero_cbzs_when_download_comicinfo_is_populated(world, monkeypatch):
+    _, path = world.download(world.manga_id, "Chapter 12 - Normal Title", data=cbz(pages=4))
+    world.run(intake)
+    opens = 0
+    real_zip = zipfile.ZipFile
+
+    def spy_zip(file, *args, **kwargs):
+        nonlocal opens
+        if str(file) == str(path):
+            opens += 1
+        return real_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip)
+    with closing(db.connect(world.cfg)) as conn:
+        row = db.one_row(conn, "SELECT * FROM chapter WHERE id = 1", ())
+        assert notices.judge(world.context(conn, "process"), row) is None
+    assert opens == 0, "notices.judge uses persisted download_comicinfo without opening the CBZ"
+
+    world.rows("UPDATE chapter SET download_comicinfo = NULL WHERE id = 1 RETURNING 1")
+    with closing(db.connect(world.cfg)) as conn:
+        row = db.one_row(conn, "SELECT * FROM chapter WHERE id = 1", ())
+        assert notices.judge(world.context(conn, "process"), row) is None
+    assert opens == 1, "pre-PR-2 NULL download_comicinfo falls back to reading the CBZ"

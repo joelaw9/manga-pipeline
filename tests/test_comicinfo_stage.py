@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import xmlschema
 
-from manga_pipeline import comicinfo, config, db, export, intake, process
+from manga_pipeline import chapter_names, comicinfo, config, db, export, intake, process, workflow
 from manga_pipeline.metadata import merge, tags
 from manga_pipeline.stages import comicinfo as stage
 from manga_pipeline.stages import convert
@@ -369,3 +369,62 @@ def test_series_fields_reads_the_stored_type_language_terms_and_the_files_own_ge
     assert (got["Manga"], got["Genre"] or None) == want, (
         "the stored records through series_fields, as the stage reads them"
     )
+
+
+@budget(load="db", seconds=15)
+def test_comicinfo_stage_opens_zero_download_cbzs_and_resolves_once(world, monkeypatch):
+    known_series(world)
+    _, dl_path = world.download(
+        world.manga("Solo Leveling"),
+        "Chapter 2",
+        data=cbz(comicinfo=ci(Number="2", Title="Original Title", Year="2024")),
+    )
+    world.run(intake)
+    world.run(process)  # stops at comicinfo ready
+    world.rows(
+        "INSERT INTO naming_edit (series_id, season, side, number, title, volume, edited_at) "
+        "VALUES (1, NULL, false, 2.0, 'Hand Edited', NULL, '2026-01-01T00:00:00+00:00') RETURNING series_id"
+    )
+    dl_opens = 0
+    inputs_calls = 0
+    real_zip = zipfile.ZipFile
+    real_inputs = chapter_names.inputs
+
+    def spy_zip(file, *args, **kwargs):
+        nonlocal dl_opens
+        if str(file) == str(dl_path):
+            dl_opens += 1
+        return real_zip(file, *args, **kwargs)
+
+    def spy_inputs(*args, **kwargs):
+        nonlocal inputs_calls
+        inputs_calls += 1
+        return real_inputs(*args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip)
+    monkeypatch.setattr(chapter_names, "inputs", spy_inputs)
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        row = workflow.claim(ctx, ("comicinfo",))
+        assert row is not None
+        workflow.work(ctx, row, stage.run)
+    assert dl_opens == 0, "comicinfo stage and chapter_names._open read persisted download_comicinfo, never the CBZ"
+    assert inputs_calls == 1, "resolve_with_unedited loads chapter_names.inputs once even when hand edits exist"
+    ((title, unedited),) = world.rows("SELECT comicinfo_title, naming_unedited FROM chapter WHERE id = 1")
+    assert title == "Hand Edited"
+    assert unedited == {"title": "Original Title"}
+
+    # Pre-PR-2 NULL fallback: clearing download_comicinfo falls back to reading the download CBZ
+    world.rows(
+        "UPDATE chapter SET stage = 'comicinfo', status = 'ready', naming_kind = NULL, download_comicinfo = NULL "
+        "WHERE id = 1 RETURNING 1"
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        row = workflow.claim(ctx, ("comicinfo",))
+        assert row is not None
+        workflow.work(ctx, row, stage.run)
+    assert dl_opens >= 1, "pre-PR-2 row with NULL download_comicinfo falls back to reading the CBZ"
+    ((title2, unedited2),) = world.rows("SELECT comicinfo_title, naming_unedited FROM chapter WHERE id = 1")
+    assert title2 == "Hand Edited"
+    assert unedited2 == {"title": "Original Title"}

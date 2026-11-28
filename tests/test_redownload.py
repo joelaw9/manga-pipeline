@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, images, intake, measures, redownload, status, workflow
+from manga_pipeline import chapter_names, cli, config, db, images, intake, measures, redownload, status, workflow
 
 from tests.timing import budget
 from tests.world import World, cbz
@@ -624,3 +624,45 @@ def test_redownload_reuses_source_search_and_fetched_chapters_within_one_run(wor
     world.run(intake)
     assert searches == 1, "2 bad chapters of the same series reuse the cached source search in 1 run"
     assert fetches == 1, "2 bad chapters of the same series reuse the cached fetched chapters in 1 run"
+
+
+@budget(load="db")
+def test_redownload_updates_persisted_download_comicinfo(world, monkeypatch):
+    _, path = bad_download(world)
+    world.suwayomi.finish_downloads(
+        cbz(seed="good-ci", comicinfo=b"<ComicInfo><Number>12</Number><Title>Replacement Title</Title></ComicInfo>")
+    )
+    opens = 0
+    real_zip = zipfile.ZipFile
+
+    def spy_zip(file, *args, **kwargs):
+        nonlocal opens
+        if str(file) == str(path):
+            opens += 1
+        return real_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip)
+    world.run(intake)
+    assert opens == 1, "validate.run opens the candidate CBZ once (validation, digest, and naming reuse parsed data)"
+    ((stored,),) = world.rows("SELECT download_comicinfo FROM chapter WHERE id = 1")
+    assert stored == {"Number": "12", "Title": "Replacement Title"}, (
+        "adopted re-download persists its own ComicInfo fields on chapter"
+    )
+
+
+@budget(load="db")
+def test_rejected_chapter_waiting_for_redownload_ignores_stale_download_comicinfo(world):
+    world.download(
+        world.manga_id,
+        "Chapter 12",
+        data=cbz(
+            seed="empty", pages=0, comicinfo=b"<ComicInfo><Number>12</Number><Title>Stale Title</Title></ComicInfo>"
+        ),
+    )
+    world.run(intake)  # discover persists Stale Title; validate rejects 0-page CBZ and queues re-download
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = 1", ())
+        rows, _, _, _ = chapter_names.inputs(ctx, series)
+    open_row = next(r for r in rows if r.key == 1)
+    assert open_row.title == "", "waiting re-download uses path.stem, never the rejected download's download_comicinfo"
