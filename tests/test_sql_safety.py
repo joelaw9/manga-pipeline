@@ -1,6 +1,7 @@
-"""Regression tests for SQL audit Batch 1 data-safety fixes."""
+"""Regression tests for SQL audit Batch 1 (data safety) and Batch 2 (schema step 0085)."""
 
 import json
+import shutil
 from contextlib import closing
 
 import pytest
@@ -311,3 +312,109 @@ def test_in_transaction_helpers_refuse_autocommit_calls(tmp_path, call):
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn, pytest.raises(RuntimeError, match="transaction"):
         call(conn, cfg)
+
+
+@budget(load="db")
+def test_schema_0085_indexes_types_and_constraints(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        found = {r[0] for r in conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")}
+        expected = {
+            "chapter_open_status_stage",
+            "chapter_open_library_path",
+            "published_file_pending",
+            "published_file_indexed_since",
+            "junk_act_row_decision",
+            "junk_scan_series",
+            "series_rules_key",
+            "junk_candidate_review_open",
+            "suwayomi_manga_series",
+            "download_folder_series",
+        }
+        assert expected <= found, f"missing expected indexes: {sorted(expected - found)}"
+        col_type = db.one_row(
+            conn,
+            "SELECT data_type FROM information_schema.columns"
+            " WHERE table_name = 'naming_edit' AND column_name = 'series_id'",
+        )[0]
+        assert col_type == "bigint", "naming_edit.series_id matches series.id (BIGINT)"
+        sid = add_series(conn, name="Alpha")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '[]', 'confirmed', 'pipeline') RETURNING id""",
+                (sid,),
+            )[0]
+        with pytest.raises(db.Error, match="published_file_pending_whole"), db.transaction(conn):
+            conn.execute("UPDATE published_file SET pending_previous = 'retention/a.cbz' WHERE id = %s", (fid,))
+        cid = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
+        with pytest.raises(db.Error, match="junk_scan_series_id_fkey"), db.transaction(conn):
+            conn.execute(
+                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                VALUES (%s, 999999, 'd', '{}', %s)""",
+                (cid, db.now(conn)),
+            )
+
+
+@budget(3.0, load="db")
+def test_schema_0085_refuses_partial_pending_and_cleans_orphan_junk_scans(tmp_path, monkeypatch):
+    pre = tmp_path / "pre_0085"
+    shutil.copytree(db.SCHEMA, pre)
+    (pre / "0085_sql_audit_indexes.sql").unlink()
+    monkeypatch.setattr(db, "SCHEMA", pre)
+    cfg = site_cfg(tmp_path, built=False)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        cid = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, pending_previous)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '[]', 'confirmed', 'pipeline', 'retention/a.cbz') RETURNING id""",
+                (sid,),
+            )[0]
+            conn.execute(
+                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                VALUES (%s, 999999, 'd', '{}', %s)""",
+                (cid, db.now(conn)),
+            )
+    monkeypatch.undo()
+    with closing(db.open_database(cfg, builds=False)) as conn:
+        with pytest.raises(db.SchemaError, match=str(fid)):
+            db.apply_steps(conn)
+        with db.transaction(conn):
+            conn.execute("UPDATE published_file SET pending_previous = NULL WHERE id = %s", (fid,))
+        db.apply_steps(conn)
+        assert conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone() is None, (
+            "orphan junk_scan rows are cleaned before adding junk_scan_series_id_fkey"
+        )
+
+
+@budget(load="db")
+def test_series_link_merge_held_and_cascade_clean_up_junk_scan(tmp_path):
+    world = World(tmp_path)
+    kseries_id = world.kavita_series("Alpha")
+    manga_id = world.suwayomi.add_manga("Alpha", world.source)
+    with closing(db.connect(world.cfg)) as conn:
+        target_sid = add_series(conn, name="Alpha", kavita_library_id=LIBRARY_ID)
+        held_sid = add_series(conn, name="AlphaHeld", origin="new", kavita_library_id=LIBRARY_ID)
+        cid = add_chapter(conn, held_sid, identity='["",null,null,1,""]', stage="junk", status="ready")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = %s WHERE id = %s", (kseries_id, target_sid))
+            conn.execute("UPDATE series SET admitted_at = NULL WHERE id = %s", (held_sid,))
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) VALUES (%s, %s, 'Alpha', %s)",
+                (manga_id, str(world.source), held_sid),
+            )
+            conn.execute(
+                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                VALUES (%s, %s, 'd', '{}', %s)""",
+                (cid, held_sid, db.now(conn)),
+            )
+        ctx = world.context(conn, "intake")
+        identify.link(world.cfg, conn, ctx.kavita, kseries_id, identify.manga_link_subject(ctx.suwayomi, manga_id))
+        assert conn.execute("SELECT 1 FROM series WHERE id = %s", (held_sid,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone() is None, (
+            "merging a held series removes its stale junk_scan rows"
+        )

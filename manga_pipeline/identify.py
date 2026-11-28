@@ -552,9 +552,9 @@ def _merge_held(conn: db.Connection, held_id: int, series_id: int) -> None:
     """Move a held row's chapters, links and human ids to the series row, and delete it (inside link's transaction).
 
     Its chapters (workflow.move_chapters), handled chapters, manga and folder links and the ids a person set move; its
-    other Phase 7 rows go with it (ON DELETE CASCADE). A held row is never admitted, so it publishes nothing; a layout
-    or calibration computed for it is dropped. A human id the series row already holds is kept once; a different one is
-    then a disagreement (SPEC "Source ids").
+    other Phase 7 rows go with it (ON DELETE CASCADE). A held row is never admitted, so it publishes nothing; its
+    stale junk scans, layout and calibration are dropped. A human id the series row already holds is kept once; a
+    different one is then a disagreement (SPEC "Source ids").
     """
     workflow.move_chapters(conn, held_id, series_id)
     conn.execute("UPDATE handled_chapter SET series_id = %s WHERE series_id = %s", (series_id, held_id))
@@ -566,6 +566,7 @@ def _merge_held(conn: db.Connection, held_id: int, series_id: int) -> None:
         ON CONFLICT DO NOTHING""",
         (series_id, held_id),
     )
+    conn.execute("DELETE FROM junk_scan WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_conversion WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_calibration WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series WHERE id = %s", (held_id,))

@@ -606,8 +606,10 @@ def test_a_busy_file_or_a_drop_at_publish_is_not_listed_as_replacement_given_up(
     file_id, _staged = queued_on_its_row(world, monkeypatch)
     assert not [line for line in report(world) if "left as it is" in line], "a queued replacement is busy: not listed"
     world.rows(
-        """UPDATE published_file SET pending_path = NULL, pending_staged = NULL, pending_step = NULL,
-            pending_copy = NULL, carry_cover = NULL WHERE id = %s RETURNING id""",
+        """UPDATE published_file SET pending_path = NULL, pending_staged = NULL, pending_size = NULL,
+            pending_volume = NULL, pending_volume_source = NULL, pending_step = NULL, pending_cover = NULL,
+            pending_copy = NULL, pending_title = NULL, pending_unedited = NULL, pending_parts = NULL,
+            pending_previous = NULL, carry_cover = NULL WHERE id = %s RETURNING id""",
         file_id,
     )
     world.rows("UPDATE chapter SET last_error = 'dropped: a duplicate' RETURNING id")

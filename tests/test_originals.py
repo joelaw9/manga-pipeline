@@ -216,8 +216,7 @@ def test_a_copy_given_up_after_its_retention_act_leaves_previous_as_it_was(world
 def test_a_publish_over_a_gone_files_row_clears_its_original(world):
     confirmed_chapter_3(world)
     world.rows(  # a row left at Ch.4.cbz whose file is gone (the target is free)
-        "UPDATE published_file SET library_path = %s, previous = original, pending_previous = original"
-        " WHERE library_path = %s RETURNING id",
+        "UPDATE published_file SET library_path = %s, previous = original WHERE library_path = %s RETURNING id",
         f"library/{SERIES}/Ch.4.cbz",
         f"library/{SERIES}/Ch.3.cbz",
     )
