@@ -301,7 +301,8 @@ def decide(
         raise Refused(msg)
     with db.transaction(conn):
         rows = _open_all(conn, candidate_ids, review_id)
-        return overrides_of(conn, _record(conn, rows, verdict, review_id, at))
+        written = _record(conn, rows, verdict, review_id, at)
+    return overrides_of(conn, written)
 
 
 def decide_junk_keeping_rest(
@@ -329,7 +330,7 @@ def decide_junk_keeping_rest(
             (review_id, series.pop(), list(candidate_ids)),
         ).fetchall()
         lookup = store.by_series(conn)  # read after the junk rows: a candidate they cover is not kept
-        kept = [r for r in rest if candidates.is_open(conn, r, lookup)]
+        active = candidates.waited_on(conn)
+        kept = [r for r in rest if r["id"] in active and candidates.covering(lookup, r) is None]
         _record(conn, kept, "keep", review_id, at)
-        overrides = overrides_of(conn, junk)
-    return kept, overrides
+    return kept, overrides_of(conn, junk)

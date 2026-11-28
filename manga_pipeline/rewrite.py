@@ -109,6 +109,11 @@ def is_restore(row: db.Row) -> bool:
 # --- the comparison
 
 
+def open_count(conn: db.Connection) -> int:
+    """Return how many rewrite / better-copy chapters are currently open (under export.rewrites_open)."""
+    return db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN_REWRITES))[0]
+
+
 def compare(ctx: workflow.Context) -> None:
     """Compare every in-scope ok series with a Kavita id and its baseline taken whose naming inputs changed.
 
@@ -123,20 +128,21 @@ def compare(ctx: workflow.Context) -> None:
         ORDER BY s.id""").format(scope=workflow.SCOPE),
         workflow.scope_params(ctx.cfg),
     ).fetchall()
+    room = cap - open_count(conn)
     for series in candidates:
         if baseline.needed(conn, series):
             continue
-        room = cap - db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN_REWRITES))[0]
         if room <= 0:
             log.info("%s: %d rewrites open (export.rewrites_open): the comparison waits", ctx.part, cap)
             return
         if not rewrite_covers.fill_states(ctx, series):  # outside the lock: it may read many files once
             continue
-        _compare_series(ctx, series, room)
+        if _compare_series(ctx, series, room):
+            room = cap - open_count(conn)
 
 
-def _compare_series(ctx: workflow.Context, series: db.Row, room: int) -> None:
-    """Compare 1 series whose naming inputs changed since its stored hash.
+def _compare_series(ctx: workflow.Context, series: db.Row, room: int) -> int:
+    """Compare 1 series whose naming inputs changed since its stored hash; return how many rewrites were queued.
 
     Record the cover images wanted and queue up to room rewrite chapters; store the hash once every change is queued.
     The hash is first computed with no lock: an unchanged series ends there. Otherwise 1 transaction (the database-wide
@@ -145,7 +151,7 @@ def _compare_series(ctx: workflow.Context, series: db.Row, room: int) -> None:
     conn = ctx.conn
     try:
         if _hash(ctx, series) == _stored_hash(conn, series["id"]):
-            return
+            return 0
     except volumes.VolumeError:
         pass  # reported under the lock below, where needs_human can run
     # ponytail: a changed series is hashed twice, and its open downloads' ComicInfo.xml is read under the lock
@@ -153,23 +159,24 @@ def _compare_series(ctx: workflow.Context, series: db.Row, room: int) -> None:
         try:
             digest = _hash(ctx, series)
             if digest == _stored_hash(conn, series["id"]):
-                return
+                return 0
             todo, wants, _, _ = _plan(ctx, series)
         except volumes.OverrideError as e:  # the series' own file: a person must fix it, as at comicinfo
             workflow.needs_human(conn, "series", series["id"], f"{e} (comparing its published files)")
             log.warning("%s: series %s (%s): %s", ctx.part, series["id"], series["name"], e)
-            return
+            return 0
         except volumes.VolumeError as e:  # a download's volume: its chapter is held at comicinfo; compared again
             log.warning("%s: series %s (%s): not compared: %s", ctx.part, series["id"], series["name"], e)
-            return
-        for v in sorted(wants):
+            return 0
+        if wants:
             conn.execute(
-                "INSERT INTO volume_cover_wanted (series_id, volume) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                (series["id"], int(v)),  # a wanted volume is whole (_plan)
+                """INSERT INTO volume_cover_wanted (series_id, volume)
+                SELECT %s, v FROM unnest(%s::bigint[]) AS v ON CONFLICT DO NOTHING""",
+                (series["id"], [int(v) for v in sorted(wants)]),  # a wanted volume is whole (_plan)
             )
         made = _queue(ctx, series, todo, room)
         if made >= room and len(todo) > room:
-            return  # cut short: compared again next run
+            return made  # cut short: compared again next run
         conn.execute(
             """INSERT INTO series_naming (series_id, naming_hash, compared_at) VALUES (%s, %s, %s)
             ON CONFLICT (series_id) DO UPDATE SET naming_hash = excluded.naming_hash,
@@ -178,6 +185,7 @@ def _compare_series(ctx: workflow.Context, series: db.Row, room: int) -> None:
         )
     if made:
         log.info("%s: series %s (%s): %d rewrite(s) queued", ctx.part, series["id"], series["name"], made)
+    return made
 
 
 def _queue(ctx: workflow.Context, series: db.Row, todo: dict[int, "Change"], room: int) -> int:
@@ -815,11 +823,10 @@ def _version(conn: db.Connection, file_id: int) -> dict[str, object]:
     return {c: file[c] for c in VERSION}
 
 
-def _record_previous(conn: db.Connection, file_id: int, before: dict[str, object]) -> None:
+def _record_previous(conn: db.Connection, file: db.Row, before: dict[str, object]) -> None:
     """Record previous_values once a replace has written the row: its previous, the replaced version, COMPARED now."""
-    file = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (file_id,))
     values = {"previous": file["previous"], "before": before, "after": compared(file)}
-    conn.execute("UPDATE published_file SET previous_values = %s WHERE id = %s", (json.dumps(values), file_id))
+    conn.execute("UPDATE published_file SET previous_values = %s WHERE id = %s", (json.dumps(values), file["id"]))
 
 
 def _settle(conn: db.Connection, row: db.Row) -> None:
@@ -836,31 +843,31 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
         before = _version(conn, row["id"]) if row["pending_copy"] else None
         if row["pending_parts"]:
             _joined(conn, row)
-        elif row["pending_copy"]:
-            conn.execute("UPDATE published_file SET joined_parts = NULL WHERE id = %s", (row["id"],))
+        extra_sets = sql.SQL("")
+        extra_params: list[object] = []
         if row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
-            values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in ("size", "cover_state")}
+            skip = ("size", "cover_state", "comicinfo_volume", "volume_source", "comicinfo_title")
+            values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}
             # Its original always: a copy queued before originals were recorded carries none, not the earlier one.
             values["original"] = row["pending_copy"].get("original")
-            conn.execute(
-                sql.SQL("UPDATE published_file SET {} WHERE id = %s").format(
-                    sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values)
-                ),
-                (*values.values(), row["id"]),
+            extra_sets = sql.SQL(", joined_parts = NULL, ") + sql.SQL(", ").join(
+                sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values
             )
-        conn.execute(
+            extra_params = list(values.values())
+        updated = db.one_row(
+            conn,
             sql.SQL("""UPDATE published_file SET library_path = pending_path, size = pending_size,
                 comicinfo_volume = pending_volume, volume_source = pending_volume_source,
                 comicinfo_title = pending_title, unedited = pending_unedited,
                 cover_state = coalesce(pending_cover, cover_state),
                 previous = CASE WHEN pending_copy IS NOT NULL THEN pending_previous ELSE previous END,
                 {}, pending_error = NULL, pending_attempts = 0,
-                indexed_since = %s, wait_charges = 0
-            WHERE id = %s""").format(_set_null(PENDING)),
-            (workflow.now(conn), row["id"]),
+                indexed_since = %s, wait_charges = 0{}
+            WHERE id = %s RETURNING *""").format(_set_null(PENDING), extra_sets),
+            (workflow.now(conn), *extra_params, row["id"]),
         )
         if before is not None:
-            _record_previous(conn, row["id"], before)
+            _record_previous(conn, updated, before)
         conn.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (row["series_id"],))
 
 
@@ -876,17 +883,18 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
         # a version recorded before junk_chapter was (schema 0084) lacks it: NULL
         values = {"junk_chapter": None} | row["pending_copy"]["values"]
         kept = [c for c in VERSION if c not in ("library_path", "size", "cover_state", "unedited")]
-        conn.execute(
+        updated = db.one_row(
+            conn,
             sql.SQL("""UPDATE published_file SET {kept}, unedited = %s, library_path = pending_path,
                 size = pending_size, cover_state = pending_cover, previous = pending_previous,
                 {pending}, pending_error = NULL, pending_attempts = 0, wait_charges = 0, indexed_since = %s
-            WHERE id = %s""").format(
+            WHERE id = %s RETURNING *""").format(
                 kept=sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(c)) for c in kept),
                 pending=_set_null(PENDING),
             ),
             (*(values[c] for c in kept), _json(values["unedited"]), workflow.now(conn), row["id"]),
         )
-        _record_previous(conn, row["id"], undone)
+        _record_previous(conn, updated, undone)
         conn.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (row["series_id"],))
 
 
@@ -1144,18 +1152,13 @@ def charge_waits(ctx: workflow.Context, waited_since: str, at: str) -> int:
     the caller's transaction; returns how many were charged.
     """
     limit = ctx.cfg["workflow"]["attempt_limit"]
-    rows = ctx.conn.execute(
-        """UPDATE published_file SET wait_charges = wait_charges + 1
-        WHERE indexed_since IS NOT NULL AND pending_error IS NULL AND indexed_since <= %s RETURNING id, wait_charges""",
-        (waited_since,),
-    ).fetchall()
-    for row in rows:
-        if row["wait_charges"] >= limit:
-            ctx.conn.execute(
-                "UPDATE published_file SET pending_error = %s WHERE id = %s",
-                (f"not re-read by Kavita after {limit} library scan requests (at {at})", row["id"]),
-            )
-    return len(rows)
+    error = f"not re-read by Kavita after {limit} library scan requests (at {at})"
+    return ctx.conn.execute(
+        """UPDATE published_file SET wait_charges = wait_charges + 1,
+            pending_error = CASE WHEN wait_charges + 1 >= %s THEN %s ELSE pending_error END
+        WHERE indexed_since IS NOT NULL AND pending_error IS NULL AND indexed_since <= %s""",
+        (limit, error, waited_since),
+    ).rowcount
 
 
 def waiting(conn: db.Connection) -> int:

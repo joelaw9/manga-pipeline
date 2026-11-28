@@ -172,8 +172,11 @@ def read_db(
     fetched: dict[int, list[db.Row]] = {}
     for r in conn.execute(
         sql.SQL("""SELECT f.series_id, f.source, f.kind, f.payload FROM fetched f JOIN series s ON s.id = f.series_id
-        WHERE {where} AND {scope}""").format(where=where, scope=workflow.SCOPE),
-        params,
+        WHERE {where} AND {scope}
+            AND (f.source, f.kind) IN (SELECT * FROM unnest(%(sources)s::text[], %(kinds)s::text[]))""").format(
+            where=where, scope=workflow.SCOPE
+        ),
+        {**params, "sources": merge.RECORD_SOURCES, "kinds": merge.RECORD_KINDS},
     ):
         fetched.setdefault(r["series_id"], []).append(r)
     planned: list[Planned] = []

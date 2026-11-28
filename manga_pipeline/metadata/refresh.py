@@ -22,10 +22,11 @@ def completed(ctx: workflow.Context, series_id: int, manga_rows: Iterable[Manga]
     Only a chapter the refresh added whose key the series does not hold is queued (1 per key), and the downloader
     started; a manga whose source is unavailable is logged and skipped.
     """
+    done = [m for m in manga_rows if m["status"] == COMPLETED]
+    if not done:
+        return
     held = _held_keys(ctx.conn, series_id)
-    for manga in manga_rows:
-        if manga["status"] != COMPLETED:
-            continue
+    for manga in done:
         before = {c["id"] for c in ctx.suwayomi.chapters(manga["id"])}
         try:
             after = ctx.suwayomi.fetch_manga_and_chapters(manga["id"])["chapters"]

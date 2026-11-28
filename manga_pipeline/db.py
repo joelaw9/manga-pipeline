@@ -11,7 +11,7 @@ import os
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, LiteralString, SupportsIndex, overload
+from typing import Any, ClassVar, LiteralString, SupportsIndex, overload
 
 import psycopg
 from psycopg import sql
@@ -72,6 +72,7 @@ class Row(tuple[Any, ...]):  # pyright: ignore[reportExplicitAny]
 
     __slots__ = ()
     _keys: tuple[str, ...] = ()
+    _index: ClassVar[dict[str, int]] = {}
 
     # Any (ANN401, reportExplicitAny): a column's value is whatever type its column holds, which only the query knows.
     @overload
@@ -81,12 +82,11 @@ class Row(tuple[Any, ...]):  # pyright: ignore[reportExplicitAny]
     def __getitem__(self, key: SupportsIndex | str | slice) -> Any:  # pyright: ignore[reportExplicitAny]
         """Return a value by position or slice, or by column name (case-insensitive); IndexError for an unknown name."""
         if isinstance(key, str):
-            folded = key.casefold()
-            for i, name in enumerate(self._keys):
-                if name.casefold() == folded:
-                    return super().__getitem__(i)
-            msg = f"no column named {key!r}"
-            raise IndexError(msg)
+            i = self._index.get(key.casefold())
+            if i is None:
+                msg = f"no column named {key!r}"
+                raise IndexError(msg)
+            return super().__getitem__(i)
         return super().__getitem__(key)
 
     def keys(self) -> list[str]:
@@ -120,7 +120,8 @@ type Params = Sequence[object] | Mapping[str, object]
 
 @functools.cache
 def _row_class(keys: tuple[str, ...]) -> type[Row]:
-    return type("Row", (Row,), {"__slots__": (), "_keys": keys})
+    index = {name.casefold(): i for i, name in reversed(list(enumerate(keys)))}
+    return type("Row", (Row,), {"__slots__": (), "_keys": keys, "_index": index})
 
 
 def row(**columns: object) -> Row:

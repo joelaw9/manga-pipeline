@@ -210,19 +210,30 @@ def _id_clash(conn: db.Connection, series: db.Row) -> str | None:
     """
     if series["admit_confirmed"]:
         return None
+    own_rows = conn.execute(
+        "SELECT source, origin, source_id FROM series_source_id WHERE series_id = %s", (series["id"],)
+    ).fetchall()
+    own, _ = ids.resolve([(r["source"], r["origin"], r["source_id"]) for r in own_rows])
+    if not own:
+        return None
+    sources_, values = list(own.keys()), list(own.values())
     rows = conn.execute(
         """SELECT s.id, s.name, i.source, i.origin, i.source_id
         FROM series_source_id i JOIN series s ON s.id = i.series_id
-        WHERE s.id = %s OR s.kavita_series_id IS NOT NULL OR s.admitted_at IS NOT NULL
+        WHERE i.series_id IN (
+            SELECT DISTINCT m.series_id FROM series_source_id m
+            WHERE (m.source, m.source_id) IN (SELECT * FROM unnest(%s::text[], %s::text[]))
+        )
+            AND (s.kavita_series_id IS NOT NULL OR s.admitted_at IS NOT NULL)
+            AND s.id <> %s
         ORDER BY s.id""",
-        (series["id"],),
+        (sources_, values, series["id"]),
     ).fetchall()
     known: dict[int, list[ids.Known]] = {}
     series_names: dict[int, str] = {}
     for r in rows:
         known.setdefault(r["id"], []).append((r["source"], r["origin"], r["source_id"]))
         series_names[r["id"]] = r["name"]
-    own, _ = ids.resolve(known.pop(series["id"], []))
     for other, held in known.items():
         agreed, _ = ids.resolve(held)
         for source, value in sorted(own.items()):

@@ -263,19 +263,20 @@ def _aspects(ctx: workflow.Context, series: db.Row, sizes: Sequence[strip.Size])
 
     A record's stored candidates stand (aspect_origin record). Else those of the measured pages of the series' live
     chapters (workflow.live_page_sizes) replace the stored ones when the 2 differ to 2 decimals; with no page-like page
-    among them, the stored ones stand, else this chapter's are taken. Read and written in 1 transaction.
+    among them, the stored ones stand, else this chapter's are taken.
     """
-    with db.transaction(ctx.conn):
-        aspects, stored = chapter_scan.page_aspects(ctx.conn, series["id"], sizes)
-        row = db.one_row(ctx.conn, "SELECT aspect_origin FROM series_conversion WHERE series_id = %s", (series["id"],))
-        whole = None
-        if not (stored and row["aspect_origin"] == "record"):
-            whole = strip.page_aspect([workflow.live_page_sizes(ctx.conn, series["id"])])
-        if whole is not None and not (stored and strip.same_aspects(aspects, whole)):
-            aspects, stored = whole, False
-        if aspects and not stored:
+    aspects, stored = chapter_scan.page_aspects(ctx.conn, series["id"], sizes)
+    row = db.one_row(ctx.conn, "SELECT aspect_origin FROM series_conversion WHERE series_id = %s", (series["id"],))
+    whole = None
+    if not (stored and row["aspect_origin"] == "record"):
+        whole = strip.page_aspect([workflow.live_page_sizes(ctx.conn, series["id"])])
+    if whole is not None and not (stored and strip.same_aspects(aspects, whole)):
+        aspects, stored = whole, False
+    if aspects and not stored:
+        with db.transaction(ctx.conn):
             ctx.conn.execute(
-                "UPDATE series_conversion SET page_aspect = %s, aspect_origin = 'computed' WHERE series_id = %s",
+                """UPDATE series_conversion SET page_aspect = %s, aspect_origin = 'computed'
+                WHERE series_id = %s AND aspect_origin IS DISTINCT FROM 'record'""",
                 (json.dumps(aspects), series["id"]),
             )
     return aspects
@@ -727,15 +728,22 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
     gone: the chapter is decided again and waits on what is still undecided then (a decision can make another candidate
     moot: a dropped page's band). Else NeedsHuman when one is unsure or stuck; else False.
     """
-    row = ctx.conn.execute("SELECT * FROM junk_scan WHERE chapter_id = %s", (chapter["id"],)).fetchone()
-    if row is None or current_scan(ctx.conn, chapter) is None:
+    row = ctx.conn.execute(
+        sql.SQL(
+            "SELECT s.candidates, s.bundles FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id"
+            " WHERE c.id = %s AND {}"
+        ).format(workflow.SCANNED.format(c=sql.Identifier("c"))),
+        (chapter["id"],),
+    ).fetchone()
+    if row is None:
         return True
     limit = ctx.cfg["junk"]["review_limit"]
     ids = _candidate_ids(row["candidates"])
     held: list[db.Row] = []
     decisions = store.by_series(ctx.conn)
+    by_id = {c["id"]: c for c in ctx.conn.execute("SELECT * FROM junk_candidate WHERE id = ANY(%s)", (ids,)).fetchall()}
     for cid in ids:
-        c = ctx.conn.execute("SELECT * FROM junk_candidate WHERE id = %s", (cid,)).fetchone()
+        c = by_id.get(cid)
         if c is None:
             return True  # cleaned up: it was closed
         if decisions(c["series_key"]).decide(c["kind"], store.parse_key(c["kind"], c["key"])) is not None:

@@ -11,7 +11,7 @@ import json
 import statistics
 from pathlib import Path
 
-from manga_pipeline import archive, comicinfo, config, db, handled, names, page_store, retention, validation, workflow
+from manga_pipeline import archive, comicinfo, config, db, handled, names, retention, validation, workflow
 from manga_pipeline.db import sql
 
 KEPT = "a numbered notice title kept as a chapter"
@@ -49,7 +49,10 @@ def median(conn: db.Connection, series_id: int) -> float | None:
     pages; an adopted file holds its download's).
     """
     row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
-    if row is None and not conn.execute("SELECT 1 FROM published_file WHERE series_id = %s", (series_id,)).fetchone():
+    if (
+        row is None
+        and not conn.execute("SELECT 1 FROM published_file WHERE series_id = %s LIMIT 1", (series_id,)).fetchone()
+    ):
         return None  # a new series before its layout is measured: nothing published to compare with
     if row is None:
         msg = f"series {series_id} has no layout (series_conversion): its page counts cannot be compared"
@@ -83,7 +86,7 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | None:
     item = title(ctx.cfg, download, comicinfo.download_number(download))
     if item.kind != names.NON_CHAPTER:
         return None
-    pages = len(page_store.load(ctx.conn, chapter["id"]))
+    pages = db.one_row(ctx.conn, "SELECT count(*) FROM page WHERE chapter_id = %s", (chapter["id"],))[0]
     if not pages:
         msg = f"chapter {chapter['id']} has no page rows: validate stores them"
         raise ValueError(msg)

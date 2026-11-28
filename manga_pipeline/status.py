@@ -194,10 +194,11 @@ def _conversions(conn: db.Connection) -> list[str]:
     "replacement given up" for one done at publish without a drop. A restored adopted file (`rewrite restore`; only a
     restore sets an adopted file's previous version) is counted on 1 line instead.
     """
-    adopted = db.one_row(conn, "SELECT count(*) FROM published_file WHERE origin = 'library'")[0]
-    restored = db.one_row(
-        conn, "SELECT count(*) FROM published_file WHERE origin = 'library' AND previous IS NOT NULL"
-    )[0]
+    adopted, restored = db.one_row(
+        conn,
+        """SELECT count(*), count(*) FILTER (WHERE previous IS NOT NULL)
+        FROM published_file WHERE origin = 'library'""",
+    )
     rebuild = workflow.REBUILD.format(c=sql.Identifier("chapter"))
     counts = db.one_row(
         conn,
@@ -210,8 +211,8 @@ def _conversions(conn: db.Connection) -> list[str]:
     opened = counts["opened"]
     rows = conn.execute(
         sql.SQL("""SELECT p.id, p.library_path, c.id AS chapter_id, c.stage, c.last_error FROM published_file p
-        JOIN (SELECT DISTINCT ON (published_file_id) * FROM chapter WHERE published_file_id IS NOT NULL
-            ORDER BY published_file_id, id DESC) c ON c.published_file_id = p.id
+        JOIN (SELECT DISTINCT ON (published_file_id) id, published_file_id, stage, last_error FROM chapter
+            WHERE published_file_id IS NOT NULL ORDER BY published_file_id, id DESC) c ON c.published_file_id = p.id
         WHERE p.origin = 'library' AND p.previous IS NULL AND NOT {busy} ORDER BY p.id""").format(
             busy=rewrite.BUSY.format(p=sql.Identifier("p"))
         )
@@ -375,7 +376,10 @@ def _series_notes(conn: db.Connection) -> list[str]:
     fetched: dict[int, list[db.Row]] = {}
     for f in conn.execute(
         """SELECT f.series_id, f.source, f.kind, f.payload FROM fetched f
-        JOIN series_conversion c ON c.series_id = f.series_id WHERE c.layout = 'pages'"""
+        JOIN series_conversion c ON c.series_id = f.series_id
+        WHERE c.layout = 'pages'
+            AND (f.source, f.kind) IN (SELECT * FROM unnest(%s::text[], %s::text[]))""",
+        (merge.RECORD_SOURCES, merge.RECORD_KINDS),
     ):
         fetched.setdefault(f["series_id"], []).append(f)
     for r in rows:

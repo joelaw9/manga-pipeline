@@ -16,7 +16,7 @@ from markdown_it import MarkdownIt
 
 from manga_pipeline import db
 from manga_pipeline.metadata import ids, tags
-from manga_pipeline.metadata.records import STORED, SeriesRecords
+from manga_pipeline.metadata.records import SOURCE_RECORDS, STORED, SeriesRecords
 from manga_pipeline.replies.sources import (
     AniListMedia,
     AniListStaffEdge,
@@ -85,9 +85,19 @@ def fields(records: SeriesRecords, agreed: Mapping[str, str], rules: tags.Rules)
     )
 
 
+RECORD_SOURCES = [STORED[k][0] for k in SOURCE_RECORDS]
+RECORD_KINDS = [STORED[k][1] for k in SOURCE_RECORDS]
+
+
 def stored_records(conn: db.Connection, series_id: int) -> SeriesRecords:
     """Return the series' stored records (None for a source without one)."""
-    return records_of(conn.execute("SELECT source, kind, payload FROM fetched WHERE series_id = %s", (series_id,)))
+    return records_of(
+        conn.execute(
+            """SELECT source, kind, payload FROM fetched WHERE series_id = %s
+                AND (source, kind) IN (SELECT * FROM unnest(%s::text[], %s::text[]))""",
+            (series_id, RECORD_SOURCES, RECORD_KINDS),
+        )
+    )
 
 
 def records_of(rows: Iterable[db.Row]) -> SeriesRecords:

@@ -336,7 +336,8 @@ def _volume_cover(ctx: workflow.Context, chapter: db.Row, download: str) -> tupl
         WHERE c.series_id = %(series)s AND v.volume = %(volume)s AND c.status != 'done'
         UNION ALL SELECT 1 FROM published_file WHERE series_id = %(series)s
             AND (cover_state IN ('volume:' || %(volume)s, 'stale:' || %(volume)s)
-                OR pending_cover IN ('volume:' || %(volume)s, 'stale:' || %(volume)s))""",
+                OR pending_cover IN ('volume:' || %(volume)s, 'stale:' || %(volume)s))
+        LIMIT 1""",
         {"series": chapter["series_id"], "volume": volume},
     ).fetchone()
     if taken:  # an open chapter of that volume, or a published file, took its cover first: it keeps it

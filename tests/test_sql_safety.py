@@ -1,4 +1,4 @@
-"""Regression tests for SQL audit Batch 1 (data safety) and Batch 2 (schema step 0085)."""
+"""Regression tests for SQL audit Batches 1-3 (data safety, schema 0085, efficiency)."""
 
 import json
 import shutil
@@ -6,7 +6,18 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import config, db, handled, identify, redownload, rewrite, source_review, workflow
+from manga_pipeline import (
+    config,
+    db,
+    handled,
+    identify,
+    images,
+    page_store,
+    redownload,
+    rewrite,
+    source_review,
+    workflow,
+)
 from manga_pipeline.junk import candidates, review, store
 from manga_pipeline.metadata import admit, check, covers, library
 from manga_pipeline.stages import confirm
@@ -417,4 +428,155 @@ def test_series_link_merge_held_and_cascade_clean_up_junk_scan(tmp_path):
         assert conn.execute("SELECT 1 FROM series WHERE id = %s", (held_sid,)).fetchone() is None
         assert conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone() is None, (
             "merging a held series removes its stale junk_scan rows"
+        )
+
+
+@budget(load="db")
+def test_db_row_lookup_is_case_insensitive_first_column_wins_and_raises_index_error(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        row = db.one_row(conn, "SELECT 1 AS Alpha, 2 AS alpha, 3 AS Beta")
+        assert row["alpha"] == 1, "first column of repeated name wins"
+        assert row["ALPHA"] == 1, "lookup is case-insensitive"
+        assert row["beta"] == 3
+        with pytest.raises(IndexError, match="missing"):
+            _ = row["missing"]
+
+
+@budget(load="db")
+def test_page_store_load_many_matches_load_for_multiple_chapters(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        c1 = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
+        c2 = add_chapter(conn, sid, identity='["",null,null,2,""]', stage="junk", status="ready")
+        c3 = add_chapter(conn, sid, identity='["",null,null,3,""]', stage="junk", status="ready")
+        sample: images.MeasuredPage = {
+            "index": 0,
+            "name": "001.png",
+            "bytes": 100,
+            "sha1": "a" * 40,
+            "width": 800,
+            "height": 1200,
+            "format": "png",
+            "blank": False,
+            "phash": "0" * 16,
+            "junk_signature": None,
+            "colour_class": "colour",
+            "chroma": "444",
+        }
+        p0: images.MeasuredPage = {**sample, "index": 0, "blank": True}
+        p1: images.MeasuredPage = {**sample, "index": 1, "name": "002.png"}
+        with db.transaction(conn):
+            page_store.save(conn, c1, [sample])
+            page_store.save(conn, c2, [p0, p1])
+        loaded = page_store.load_many(conn, [c1, c2, c3])
+        assert loaded[c1] == page_store.load(conn, c1)
+        assert loaded[c2] == page_store.load(conn, c2)
+        assert loaded[c3] == {}
+        assert page_store.load_many(conn, []) == {}
+
+
+@budget(load="db")
+def test_admit_id_clash_respects_candidate_human_override(tmp_path):
+    world = World(tmp_path)
+    kseries_id = world.kavita_series("Existing")
+    manga_id = world.suwayomi.add_manga("NewSeries", world.source)
+    with closing(db.connect(world.cfg)) as conn:
+        existing_sid = add_series(conn, name="Existing", kavita_library_id=LIBRARY_ID)
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = %s WHERE id = %s", (kseries_id, existing_sid))
+            # Existing has search id 100 overridden by human id 200
+            conn.execute(
+                "INSERT INTO series_source_id (series_id, source, origin, source_id)"
+                " VALUES (%s, 'anilist', 'search', '100'), (%s, 'anilist', 'human', '200')",
+                (existing_sid, existing_sid),
+            )
+            new_sid = db.one_row(
+                conn,
+                "INSERT INTO series (name, origin, kavita_library_id) VALUES ('NewSeries', 'new', %s) RETURNING id",
+                (LIBRARY_ID,),
+            )[0]
+            conn.execute("INSERT INTO series_check (series_id, data_version, urgent) VALUES (%s, 1, false)", (new_sid,))
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) VALUES (%s, %s, 'NewSeries', %s)",
+                (manga_id, str(world.source), new_sid),
+            )
+            conn.execute(
+                "INSERT INTO series_source_id (series_id, source, origin, source_id)"
+                " VALUES (%s, 'anilist', 'search', '100')",
+                (new_sid,),
+            )
+        admit.run(world.context(conn, "intake"), world.kavita.series_in_library(LIBRARY_ID))
+        after = db.one_row(conn, "SELECT admitted_at, status FROM series WHERE id = %s", (new_sid,))
+        assert after["admitted_at"] is not None, "overridden search id 100 on existing series must not false-clash"
+        assert after["status"] == "ok"
+
+
+@budget(load="db")
+def test_candidates_open_rows_cte_ordering_dedup_and_adopted_priority(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'library') RETURNING id""",
+                (sid,),
+            )[0]
+        c_adopted = add_chapter(
+            conn,
+            sid,
+            identity='["",null,null,1,""]',
+            stage="junk",
+            status="waiting",
+            waiting_on="junk_decision",
+            published_file_id=fid,
+        )
+        c_plain = add_chapter(
+            conn, sid, identity='["",null,null,2,""]', stage="junk", status="waiting", waiting_on="junk_decision"
+        )
+        c_done = add_chapter(conn, sid, identity='["",null,null,3,""]', stage="junk", status="done")
+        with db.transaction(conn):
+            now = db.now(conn)
+            k_adopted_only = db.one_row(
+                conn,
+                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
+                VALUES ('Alpha', 'page', '1111111111111111|1.0', 'r', 'f1', %s) RETURNING id""",
+                (now,),
+            )[0]
+            k_both = db.one_row(
+                conn,
+                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
+                VALUES ('Alpha', 'page', '2222222222222222|1.0', 'r', 'f2', %s) RETURNING id""",
+                (now,),
+            )[0]
+            k_done_only = db.one_row(
+                conn,
+                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
+                VALUES ('Alpha', 'page', '3333333333333333|1.0', 'r', 'f3', %s) RETURNING id""",
+                (now,),
+            )[0]
+            conn.execute(
+                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
+                VALUES (%s, %s, 'd1', '{}', %s, %s), (%s, %s, 'd2', '{}', %s, %s), (%s, %s, 'd3', '{}', %s, %s)""",
+                (
+                    c_adopted,
+                    sid,
+                    now,
+                    json.dumps([k_adopted_only, k_both, k_both]),
+                    c_plain,
+                    sid,
+                    now,
+                    json.dumps([k_both]),
+                    c_done,
+                    sid,
+                    now,
+                    json.dumps([k_done_only]),
+                ),
+            )
+        ids = [r["id"] for r in candidates.open_rows(conn)]
+        assert ids == [k_both, k_adopted_only], (
+            "non-adopted candidate sorts before adopted-only, duplicates collapse, done chapter excluded"
         )

@@ -124,7 +124,7 @@ def waiting(conn: db.Connection, series_id: int) -> str | None:
     ).fetchone():
         return CHECK_WAIT
     if conn.execute(
-        "SELECT 1 FROM chapter WHERE series_id = %s AND stage = 'discover' AND status IN ('ready', 'claimed')",
+        "SELECT 1 FROM chapter WHERE series_id = %s AND stage = 'discover' AND status IN ('ready', 'claimed') LIMIT 1",
         (series_id,),
     ).fetchone():
         return DISCOVER_WAIT

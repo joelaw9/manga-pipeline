@@ -262,9 +262,9 @@ def _loaded(conn: db.Connection, ids: Sequence[int], scanned: set[int]) -> dict[
             "SELECT chapter_id, scan FROM junk_scan WHERE chapter_id = ANY(%s)", (sorted(set(ids) & scanned),)
         ).fetchall()
     )
+    pages = page_store.load_many(conn, [r["id"] for r in rows])
     return {
-        r["id"]: Scanned(r, _strip_scan(scans[r["id"]]) if r["id"] in scans else None, page_store.load(conn, r["id"]))
-        for r in rows
+        r["id"]: Scanned(r, _strip_scan(scans[r["id"]]) if r["id"] in scans else None, pages[r["id"]]) for r in rows
     }
 
 
@@ -291,7 +291,7 @@ def _in_review_scope(conn: db.Connection, series: db.Row, chapters: Sequence[int
         return series
     key = store.series_key(series)
     listed = conn.execute(
-        "SELECT 1 FROM junk_candidate WHERE review_id = %s AND review_open = 1 AND series_key = %s",
+        "SELECT 1 FROM junk_candidate WHERE review_id = %s AND review_open = 1 AND series_key = %s LIMIT 1",
         (review_id, key),
     ).fetchone()
     if listed is None:

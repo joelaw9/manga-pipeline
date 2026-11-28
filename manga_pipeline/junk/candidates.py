@@ -386,21 +386,31 @@ def is_open(conn: db.Connection, row: db.Row, decisions: Callable[[str], store.D
     return waiting is not None and _undecided(decisions or store.by_series(conn), row)
 
 
+def waited_on(conn: db.Connection) -> set[int]:
+    """Return the candidate ids at least 1 not-done junk-stage chapter currently waits on."""
+    query = sql.SQL("SELECT DISTINCT jsonb_array_elements(js.candidates::jsonb)::bigint FROM {}").format(WAITING_SCANS)
+    return {r[0] for r in conn.execute(query)}
+
+
 def open_rows(conn: db.Connection) -> list[db.Row]:
     """Return the open candidate rows, fewest reviews first, in a fixed number of queries whatever their count.
 
     Among those, the candidates a waiting chapter that does not replace an adopted file shows first (SPEC "State"),
     then the oldest.
     """
-    rows = conn.execute(
-        sql.SQL("""SELECT k.* FROM junk_candidate k ORDER BY k.reviews, NOT EXISTS (
-            SELECT 1 FROM junk_scan js JOIN chapter c ON c.id = js.chapter_id
-            WHERE c.stage = 'junk' AND c.status != 'done' AND js.candidates::jsonb @> to_jsonb(k.id)
-                AND NOT {adopted}), k.id""").format(adopted=workflow.REPLACES_ADOPTED.format(c=sql.Identifier("c")))
+    waiting = conn.execute(
+        sql.SQL("""WITH waited AS (
+            SELECT e.val::bigint AS cid, bool_or(NOT {adopted}) AS non_adopted
+            FROM junk_scan js JOIN chapter c ON c.id = js.chapter_id
+            CROSS JOIN LATERAL jsonb_array_elements_text(js.candidates::jsonb) AS e(val)
+            WHERE c.stage = 'junk' AND c.status != 'done'
+            GROUP BY e.val::bigint
+        )
+        SELECT k.* FROM junk_candidate k JOIN waited w ON w.cid = k.id
+        ORDER BY k.reviews, NOT w.non_adopted, k.id""").format(
+            adopted=workflow.REPLACES_ADOPTED.format(c=sql.Identifier("c"))
+        )
     ).fetchall()
-    query = sql.SQL("SELECT DISTINCT jsonb_array_elements(js.candidates::jsonb)::bigint FROM {}").format(WAITING_SCANS)
-    waited_on = {r[0] for r in conn.execute(query)}
-    waiting = [r for r in rows if r["id"] in waited_on]
     decisions = store.decisions_of(conn, {r["series_key"] for r in waiting})
     return [r for r in waiting if _undecided(decisions, r)]
 
@@ -417,6 +427,7 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
         now = db.now(conn)
         cutoff = (datetime.fromisoformat(now) - CLOSED_KEEP).isoformat(timespec="seconds")
         decisions = store.by_series(conn)
+        active = waited_on(conn)
         stamp: list[tuple[str, int]]
         unstamp: list[tuple[int]]
         gone: list[db.Row]
@@ -424,7 +435,7 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
         for row in conn.execute("SELECT * FROM junk_candidate").fetchall():
             if row["review_open"]:
                 continue
-            if is_open(conn, row, decisions):
+            if row["id"] in active and _undecided(decisions, row):
                 if row["closed_at"] is not None:
                     unstamp.append((row["id"],))
             elif row["closed_at"] is None:

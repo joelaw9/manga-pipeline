@@ -94,6 +94,7 @@ def _read(conn: db.Connection, series_id: int, params: workflow.ScopeParams) -> 
         {**params, "series": series_id},
     ).fetchall()
     strip = series["layout"] == "strip"
+    pages = page_store.load_many(conn, [r["junk_chapter"] for r in rows]) if strip else {}
     files = [
         Candidate(
             r["id"],
@@ -102,7 +103,7 @@ def _read(conn: db.Connection, series_id: int, params: workflow.ScopeParams) -> 
             r["edit"],
             r["scan"],
             list(r["scan_watermarks"] or []),
-            page_store.load(conn, r["junk_chapter"]) if strip else {},
+            pages[r["junk_chapter"]] if strip else {},
         )
         for r in rows
     ]

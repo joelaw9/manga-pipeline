@@ -187,25 +187,38 @@ def _record(ctx: workflow.Context, found: list[workflow.NewChapter], unmatched: 
     Each file is checked before the write transaction, so a stalled share never holds the write lock.
     """
 
-    def open_at(download_path: str) -> bool:
-        sql = "SELECT 1 FROM chapter WHERE download_path = %s AND status != 'done'"
-        return ctx.conn.execute(sql, (download_path,)).fetchone() is not None
+    def open_paths(paths: list[str]) -> set[str]:
+        if not paths:
+            return set()
+        return {
+            r[0]
+            for r in ctx.conn.execute(
+                "SELECT download_path FROM chapter WHERE status != 'done' AND download_path = ANY(%s)",
+                (paths,),
+            )
+        }
 
     stamp = workflow.now(ctx.conn)
     # Checked after the row: confirm moves a download away before its chapter is done, so a file still here once its
     # chapter reads done is a new download, not one an export confirmed since the listing.
+    already_open = open_paths([new.download_path for new in found])
     kept = [
         new
         for new in found
-        if not open_at(new.download_path) and errors.exists(config.to_local(ctx.cfg, new.download_path))
+        if new.download_path not in already_open and errors.exists(config.to_local(ctx.cfg, new.download_path))
     ]
     with db.transaction(ctx.conn):
         added = 0
+        now_open = open_paths([new.download_path for new in kept])
+        urgent_series: set[int] = set()
         for new in kept:
-            if not open_at(new.download_path):
+            if new.download_path not in now_open:
                 workflow.add_chapter(ctx.conn, new)
-                check.make_urgent(ctx.conn, new.series_id)  # a new chapter makes its series' check due at once
+                now_open.add(new.download_path)
+                urgent_series.add(new.series_id)
                 added += 1
+        for series_id in sorted(urgent_series):
+            check.make_urgent(ctx.conn, series_id)  # a new chapter makes its series' check due at once
         seen = dict(ctx.conn.execute("SELECT path, first_seen FROM unmatched_download").fetchall())
         ctx.conn.execute("DELETE FROM unmatched_download")
         db.executemany(
