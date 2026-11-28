@@ -1,4 +1,4 @@
-"""The dead-code check (CLAUDE.md "Core commands"): vulture over the program, less its TypedDict fields.
+"""The dead-code check (AGENTS.md "Core commands"): vulture over the program, less its TypedDict fields.
 
 A TypedDict field is read by key (`cfg["logging"]["dir"]`), which vulture cannot see, so it reports every field as an
 unused variable. This runs vulture over manga_pipeline/ with `[tool.vulture]` of pyproject.toml and drops only the

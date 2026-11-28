@@ -1,6 +1,6 @@
 #!/bin/sh
 # The merge gate pre-merge-commit and pre-commit run: lint, format, types (Windows and Linux), import contracts, dead code,
-# then the full test suite (CLAUDE.md "Merging").
+# then the full test suite (AGENTS.md "Merging").
 python -m ruff check . || exit 1
 python -m ruff format --check . || exit 1
 python -m basedpyright --warnings || exit 1
