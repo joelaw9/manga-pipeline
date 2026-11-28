@@ -5,6 +5,7 @@ records.
 """
 
 import errno
+import os
 from contextlib import closing
 
 import pytest
@@ -562,6 +563,136 @@ def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(c
     first = other if old_scan else scanned
     assert present(workflow.claim(ctx, ("junk",)))["id"] == first, (
         "a chapter with a scan before logos is rescanned first"
+    )
+
+
+def scan_series(ctx, name):
+    """Add a series with a computed pages layout: its junk chapters' scans are current under it."""
+    series = add_series(ctx.conn, name)
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (series,)
+        )
+    return series
+
+
+def junk(ctx, series, name, *, scanned, adopted=False):
+    """Add a ready junk chapter (claimed in the order added), its content digest its name; return its id.
+
+    scanned: it holds a current scan. adopted: it replaces an adopted file (a published file of origin library).
+    """
+    published = None
+    if adopted:
+        with db.transaction(ctx.conn):
+            published = one(
+                ctx.conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES (%s, %s, '["", null, "", "1", ""]', 'confirmed', 'library') RETURNING id""",
+                (f"library/{series}/{name}.cbz", series),
+            )
+    chapter_id = add_chapter(
+        ctx.conn,
+        series,
+        name,
+        "junk",
+        content_digest=name,
+        number=1,
+        published_file_id=published,
+    )
+    if scanned:
+        with db.transaction(ctx.conn):
+            ctx.conn.execute(
+                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                VALUES (%s, %s, %s, '{"marks": [], "layout": "pages"}', 't')""",
+                (chapter_id, series, name),
+            )
+    return chapter_id
+
+
+@budget(load="db")
+def test_a_scanned_download_ignores_an_unscanned_chapter_that_replaces_an_adopted_file(ctx):
+    series = scan_series(ctx, "S")
+    scanned = junk(ctx, series, "a", scanned=True)
+    junk(ctx, series, "b", scanned=False, adopted=True)
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned, (
+        "a download is decided without waiting for its series' conversions to be scanned"
+    )
+
+
+@budget(load="db")
+def test_a_scanned_chapter_that_replaces_an_adopted_file_waits_for_an_unscanned_download(ctx, monkeypatch):
+    """The download is ordered first: the wait shows only where this machine cannot claim it.
+
+    On Windows, a name Windows cannot use: still ready for the fleet, so the conversion waits for it.
+    """
+    series = scan_series(ctx, "S")
+    junk(ctx, series, "a", scanned=True, adopted=True)
+    unscanned = junk(ctx, series, "b", scanned=False)
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE chapter SET download_path = 'downloads/mangas/Src (EN)/S/Ch 1?.cbz' WHERE id = %s", (unscanned,)
+        )
+    monkeypatch.setattr(os, "name", "nt")
+    assert workflow.claim(ctx, ("junk",)) is None, "a conversion waits for every chapter of its series to be scanned"
+
+
+@budget(load="db")
+def test_a_scanned_chapter_that_replaces_an_adopted_file_waits_for_an_unscanned_one_that_does(ctx):
+    series = scan_series(ctx, "S")
+    junk(ctx, series, "a", scanned=True, adopted=True)
+    unscanned = junk(ctx, series, "b", scanned=False, adopted=True)
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == unscanned, (
+        "a conversion waits for its series' other unscanned conversions"
+    )
+
+
+@budget(load="db")
+def test_a_scanned_download_waits_while_its_series_holds_an_unscanned_download_beside_an_unscanned_conversion(ctx):
+    series = scan_series(ctx, "S")
+    junk(ctx, series, "a", scanned=True)
+    junk(ctx, series, "b", scanned=False, adopted=True)
+    unscanned = junk(ctx, series, "c", scanned=False)
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == unscanned, (
+        "any unscanned download of the series holds a scanned download back, whatever else is unscanned"
+    )
+
+
+@budget(load="db")
+def test_an_unscanned_chapter_holds_back_only_its_own_series(ctx):
+    scanned = junk(ctx, scan_series(ctx, "A"), "a", scanned=True)
+    junk(ctx, scan_series(ctx, "B"), "b", scanned=False)
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned, "another series' unscanned chapter is no gate"
+
+
+@budget(load="db")
+@pytest.mark.parametrize("held", ["failed", "paused"])
+def test_a_failed_or_paused_unscanned_chapter_does_not_hold_back_a_scanned_one(ctx, held):
+    series = scan_series(ctx, "S")
+    scanned = junk(ctx, series, "a", scanned=True)
+    unscanned = junk(ctx, series, "b", scanned=False)
+    if held == "failed":
+        ctx.failed.add(unscanned)
+    else:
+        with db.transaction(ctx.conn):
+            ctx.conn.execute("UPDATE chapter SET retry_after = '2999-01-01T00:00:00+00:00' WHERE id = %s", (unscanned,))
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned, (
+        "a chapter no machine may claim now holds back no other"
+    )
+
+
+@budget(load="db")
+def test_a_series_claim_is_held_back_only_by_its_own_series(ctx):
+    series = scan_series(ctx, "A")
+    scanned = junk(ctx, series, "a", scanned=True)
+    junk(ctx, scan_series(ctx, "B"), "b", scanned=False)
+    assert present(workflow.claim(ctx, ("junk",), series_id=series))["id"] == scanned, (
+        "a claim of 1 series is gated by that series' unscanned chapters only"
+    )
+    gated = scan_series(ctx, "C")
+    junk(ctx, gated, "c", scanned=True)
+    unscanned = junk(ctx, gated, "d", scanned=False)
+    assert present(workflow.claim(ctx, ("junk",), series_id=gated))["id"] == unscanned, (
+        "a claim of 1 series is gated by that series' unscanned chapters"
     )
 
 
