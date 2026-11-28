@@ -79,9 +79,16 @@ class Run:
     A tool use's message carries the context of the last `call:` (0 before one).
     """
 
-    def __init__(self, junk):
+    def __init__(self, junk, prompt_ids=()):
         """Start with no list, no log and no message printed."""
-        self.junk, self.listed, self.log, self.calls, self.context = junk, [], [], 0, 0
+        self.junk, self.listed, self.prompt_ids, self.log, self.calls, self.context = (
+            junk,
+            [],
+            list(prompt_ids),
+            [],
+            0,
+            0,
+        )
 
     def act(self, action):
         """Run 1 action of the plan (crash aside): a printed message, or junk commands (a list prints its own)."""
@@ -120,6 +127,13 @@ class Run:
             self.log.append(["list", code, self.listed])
         elif action.startswith("decide:"):
             self.log.extend(["decide", *junk("decide", cid, action.split(":")[1])] for cid in self.listed)
+        elif action.startswith("decide_batch:"):
+            raw = action.split(":", 1)[1].strip()
+            pairs = raw.split() if ":" in raw else [f"{cid}:{raw}" for cid in (self.listed or self.prompt_ids)]
+            cmd_text = junk.text("decide", "--batch", *pairs)
+            tool_uses(f"m{self.calls}", [(f"t{self.calls}", "Bash", {"command": cmd_text})], self.context)
+            self.calls += 1
+            self.log.append(["decide_batch", *junk("decide", "--batch", *pairs)])
         elif action.startswith("spans:"):
             self.log.append(["spans", *junk("cut", "--spans", action.split(":")[1])])
         elif action.startswith("cut:"):
@@ -140,11 +154,16 @@ def main():
     runs = len(list(dump.glob("argv-*.json")))
     (dump / f"argv-{runs}.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
     (dump / f"env-{runs}.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
-    (dump / f"prompt-{runs}.txt").write_bytes(sys.stdin.buffer.read())  # the prompt arrives as UTF-8 bytes
+    prompt_bytes = sys.stdin.buffer.read()
+    (dump / f"prompt-{runs}.txt").write_bytes(prompt_bytes)  # the prompt arrives as UTF-8 bytes
+    prompt_text = prompt_bytes.decode("utf-8", errors="replace")
+    prompt_ids = [
+        line.split("\t")[0] for line in prompt_text.splitlines() if "\t" in line and line.split("\t")[0].isdecimal()
+    ]
     (child,) = Path(plan["scratch"], "junk-review").glob("*.yaml")
     (dump / f"config-{runs}.yaml").write_bytes(child.read_bytes())  # secret-free by design
     junk = Junk(child, sys.argv[1:])
-    run = Run(junk)
+    run = Run(junk, prompt_ids)
     for action in plan["actions"]:
         if action == "crash":
             sys.exit(3)

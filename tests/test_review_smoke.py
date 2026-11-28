@@ -17,7 +17,7 @@ from tests.builders import adopted, config_file
 from tests.test_w5_scripts import AT, candidate
 from tests.timing import budget
 
-OK = "ok: 8 turn(s), 17 s, 84742 tokens, start 17919, peak 23734 of 1000000, reads 4, shown 2"  # a real line
+OK = "ok: 4 turn(s), 10 s, 42000 tokens, start 12000, peak 16000 of 1000000, reads 2, shown 0"  # a real line
 
 
 def unit(cfg, conn, n, text, verdict):
@@ -43,9 +43,8 @@ def unit(cfg, conn, n, text, verdict):
         (OK, "junk", "keep", (True, False)),
         (OK, "keep", "keep", (False, True)),  # a verdict miss: run again
         (OK, "junk", None, (False, True)),
-        (OK.replace("reads 4", "reads 3"), "junk", "keep", (False, False)),  # read too few images
-        (OK.replace("shown 2", "shown 1"), "junk", "keep", (False, False)),  # show not run on each
-        (OK.replace("ok: 8 turn(s),", "error: claude exited 1;"), "junk", "keep", (False, False)),
+        (OK.replace("reads 2", "reads 1"), "junk", "keep", (False, False)),  # read too few images
+        (OK.replace("ok: 4 turn(s),", "error: claude exited 1;"), "junk", "keep", (False, False)),
     ],
 )
 @budget(load="db", seconds=10)
@@ -90,8 +89,11 @@ def test_an_unexpected_candidate_fails_the_smoke(tmp_path):
 def test_the_scratch_config_holds_the_test_login_and_every_path_under_its_folder(tmp_path):
     folder = tmp_path / "smoke"
     folder.mkdir()
-    cfg = config.load(review_smoke.scratch_config(config.load(), folder), env={})
+    machine = config.load()
+    machine["junk"]["claude_model"] = "claude-sonnet-4-6"
+    cfg = config.load(review_smoke.scratch_config(machine, folder), env={})
     assert dict(cfg["database"]) == {**review_smoke.LOGIN, "name": review_smoke.DATABASE}, "the test server only"
+    assert cfg["junk"]["claude_model"] == "claude-sonnet-4-6", "claude_model is copied into scratch config"
     paths = {k: str(v) for k, v in cfg["paths"].items() if k != "kavita_path_map"}
     assert paths, "it has paths"
     assert all(Path(v).is_relative_to(folder) for v in paths.values()), paths

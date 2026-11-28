@@ -606,6 +606,20 @@ def test_junk_decide_through_the_cli_prints_the_page_keep_warning(site, tmp_path
 
 
 @budget(load="db")
+def test_junk_decide_batch_through_the_cli_prints_the_page_keep_warning(site, tmp_path, capsys):
+    """CLI junk decide --batch logs overriding page keeps on frame junk decisions."""
+    cfg, conn = site
+    chapter = page_chapter(conn, "S", "c1")
+    keep = write(conn, "S", "page", PAGE_SIG, "keep")
+    cid = frame_candidate(conn, "S", chapter)
+    path = str(config_file(tmp_path, cfg))
+    capsys.readouterr()
+    assert cli.main(["--config", path, "junk", "decide", "--batch", f"{cid}:junk"]) == 0
+    captured = capsys.readouterr()
+    assert f"page keep {keep} keeps series 'S' chapter {chapter} page 5" in captured.out + captured.err, captured
+
+
+@budget(load="db")
 def test_redecide_series_on_a_series_decision_through_the_cli(site, tmp_path, capsys):
     cfg, conn = site
     more_series(conn, "U")

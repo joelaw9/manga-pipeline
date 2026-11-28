@@ -86,6 +86,7 @@ validate:
 junk:
   claude_token: "test-token"
   claude_path: "claude"
+  claude_model: ""
   review_limit: 2
   review_batch: 20
   ocr_device: "cpu"
