@@ -982,3 +982,198 @@ def test_an_unreadable_archive_is_refused_and_a_share_error_is_not_1(site, run, 
         f"an unreadable archive is refused; a share error ({error}) ends the command as the share's: {err}"
     )
     assert code != 0, err
+
+
+# ---------------------------------------------------------------- spans table, miss context, --apply-if-clean
+
+
+@budget(load="db", seconds=60)
+def test_spans_prints_indented_table_with_spans_seeds_removed_candidate_ids_and_cached_ocr(site, run):
+    """All 3 --spans forms print indented span/seed/removed/OCR tables and head|tail marks open candidates."""
+    chapter = real_head(site)
+    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    for argv in (
+        ("junk", "cut", "--spans", str(cid)),
+        ("junk", "cut", "--spans", str(chapter), "head"),
+        ("junk", "cut", "--spans", str(chapter), "0:600"),
+    ):
+        code, out, err = run(*argv)
+        assert code == 0, (argv, err)
+        assert "  span " in out, (argv, out)
+        assert "  seed " in out, (argv, out)
+        assert f"[#{cid}]" in out, (argv, out)
+        assert "ocr: join our discord" in out, (argv, out)
+    # head|tail prints candidate line and draws the green bar like A:B
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "head")
+    assert code == 0, err
+    assert f"candidate {cid}: unit " in out, out
+    (head_sheet,) = sheets_of(out)
+    with Image.open(head_sheet) as im:
+        bar = np.asarray(im.convert("RGB"))[:, cut.RULER_W - cut.MARK_W : cut.RULER_W]
+    assert np.flatnonzero((bar == cut.GREEN).all(axis=(1, 2))).size > 0, "head sheet draws green candidate bar"
+    # Scan without cached OCR text omits `ocr:` cleanly
+    scan = scan_of(site, chapter)
+    for b in scan["blocks"]:
+        b.pop("text", None)
+        for j in b["joins"]:
+            j.pop("text", None)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE junk_scan SET scan = %s WHERE chapter_id = %s", (json.dumps(scan), chapter))
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "head")
+    assert code == 0, err
+    assert "  span " in out, out
+    assert "ocr:" not in out, "no ocr: tag when scan holds no cached OCR text"
+    # Partial span removal via --inside tags `[part removed; kept ...]`
+    logo = (111751 - CROP, 111787 - CROP)
+    code, out, err = run(
+        "junk",
+        "cut",
+        f"{chapter}:{logo[0]}:{logo[0] + 19}",
+        f"{chapter}:{logo[0] + 19}:{logo[1]}:keep",
+        "--inside",
+        "--apply-if-clean",
+    )
+    assert code == 0, err
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "tail")
+    assert code == 0, err
+    assert f"[part removed; kept {logo[0] + 19}:{logo[1]}]" in out, out
+    # After deciding junk, the table marks wholly removed spans and prints `  removed ...`
+    decide_junk(site.cfg, "junk")
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "head")
+    assert code == 0, err
+    assert "[removed]" in out, out
+    assert "  removed " in out, out
+
+
+@budget(load="pure")
+def test_propose_prints_miss_context_for_up_to_limit_and_omits_above_limit(monkeypatch):
+    """format_proposal prints indented context + hint for 1..MISS_CONTEXT_MAX misses and omits above."""
+    decision: store.Decision = {
+        "series_key": "s",
+        "kind": "cut",
+        "key": "k",
+        "verdict": "junk",
+        "decider": "human",
+        "decided_at": "2026-11-28T00:00:00+00:00",
+        "source": "cut",
+    }
+    plan = cut.Plan(
+        inputs=None,  # type: ignore[arg-type]
+        args=[],
+        decision=decision,
+        hand=[],
+        pieces=[],
+        lines=["cut of series s"],
+        candidate=None,
+    )
+    o1 = cut.Outcome(10, ["bad tiles"], taken=False, also=[], miss_context=("  context rows 0:600 of 1000:",))
+    o2 = cut.Outcome(11, ["bad tiles"], taken=False, also=[], miss_context=("  context rows 0:600 of 1000:",))
+    checked_one = cut.Checked([o1], {}, [], "0 not checked")
+    checked_two = cut.Checked([o1, o2], {}, [], "0 not checked")
+    cut_args = cut.CutArgs([cut.Named(10, 100, 200, "cut")], credit=False, inside=False)
+    edge_args = cut.EdgeArgs(1, "below")
+    out_cut = "\n".join(cut.format_proposal(plan, cut_args, checked_one, []))
+    assert "  context rows 0:600 of 1000:" in out_cut, out_cut
+    assert "multi-version cut" in out_cut, out_cut
+    out_edge = "\n".join(cut.format_proposal(plan, edge_args, checked_one, []))
+    assert "--edge takes 1 version" in out_edge, out_edge
+    monkeypatch.setattr(cut, "MISS_CONTEXT_MAX", 1)
+    out_many = "\n".join(cut.format_proposal(plan, cut_args, checked_two, []))
+    assert "  context rows" not in out_many, "miss context is omitted when misses exceed MISS_CONTEXT_MAX"
+    assert "  hint:" not in out_many, out_many
+
+
+@budget(load="db", seconds=60)
+def test_apply_if_clean_records_cut_without_writing_sheets_even_when_other_chapters_also_remove(site, run):
+    """--apply-if-clean records on 0 misses (even with non-empty o.also on other chapters) and writes 0 PNG sheets."""
+    c1 = real_head(site, 2)
+    real_head(site, 3)
+    scratch_cut = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH
+    shutil.rmtree(scratch_cut, ignore_errors=True)
+    code, out, err = run("junk", "cut", *oracle(c1), "--apply-if-clean")
+    assert code == 0, err
+    assert "checked 2 chapters: 2 taken, 0 no cut" in out, out
+    assert "junk act " in out, out
+    assert "sheet: " not in out, out
+    assert "digest: " not in out, out
+    assert list(scratch_cut.rglob("*.png")) == [], "no PNG sheets written on clean --apply-if-clean"
+    assert len(cuts(site)) == 1, "the cut decision was recorded"
+
+
+@budget(load="db", seconds=60)
+def test_apply_if_clean_records_edge_without_writing_sheets(site, run):
+    """--apply-if-clean records an --edge decision directly and writes 0 PNG sheets."""
+    chapter = panel_strip(site, PANELS)
+    cid, _ = candidate_for(site, chapter, 2500)
+    scratch_cut = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH
+    shutil.rmtree(scratch_cut, ignore_errors=True)
+    code, out, err = run("junk", "cut", "--edge", str(cid), "below", "--apply-if-clean")
+    assert code == 0, err
+    assert "junk act " in out, out
+    assert list(scratch_cut.rglob("*.png")) == [], "no PNG sheets written on clean --edge --apply-if-clean"
+    assert site.rows("SELECT verdict, chain IS NOT NULL FROM junk_decision WHERE retired_by IS NULL") == [
+        ("junk", True),
+    ]
+
+
+@budget(load="db", seconds=60)
+def test_apply_if_clean_does_not_record_on_miss_and_writes_named_sheets(site, run, monkeypatch):
+    """When any checked chapter misses, --apply-if-clean writes named sheets, prints no digest, and records nothing."""
+    chapter = real_head(site)
+    real_decide = cut.strip_units.decide
+    calls = 0
+
+    def decide_with_miss(scan, decide_unit, known, active_cuts, render):
+        nonlocal calls
+        calls += 1
+        got = real_decide(scan, decide_unit, known, active_cuts, render)
+        if calls == 3:  # 1: _hand, 2: _own_check, 3: _check with proposed cut
+            return {**got, "misses": [*got["misses"], f"decision {cut.NEW_ROW} rows 232-304: forced miss"]}
+        return got
+
+    monkeypatch.setattr(cut.strip_units, "decide", decide_with_miss)
+    code, out, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
+    assert code == 0, err
+    assert "no digest:" in out, out
+    assert "  context rows " in out, out
+    assert "    spans: " in out, out
+    assert "    seeds: " in out, out
+    assert sheets_of(out), "named sheets are written on miss"
+    assert cuts(site) == [], "nothing is recorded when a chapter misses"
+
+
+@budget(load="db", seconds=60)
+def test_apply_if_clean_refuses_stale_when_state_changes_before_transaction(site, run, monkeypatch):
+    """A concurrent decision between _check() and _write_decision() makes --apply-if-clean refuse stale."""
+    chapter = real_head(site)
+    real_state = cut.state
+    calls = 0
+
+    def state_mutating_second(conn, series):
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # 1: _inputs snapshot, 2: inside _write_decision transaction
+            return ["mutated"]
+        return real_state(conn, series)
+
+    monkeypatch.setattr(cut, "state", state_mutating_second)
+    code, _, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
+    assert code == 2, err
+    assert "stale:" in err, err
+    assert cuts(site) == [], "nothing is recorded when stale"
+
+
+@budget(load="db", seconds=30)
+@pytest.mark.parametrize(
+    ("argv", "needle"),
+    [
+        (["--spans", "1", "--apply-if-clean"], "draws sheets only"),
+        (["1:0:100", "--record", "0" * cut.DIGEST_HEX, "--apply-if-clean"], "go apart"),
+    ],
+    ids=["spans-with-apply-if-clean", "record-with-apply-if-clean"],
+)
+def test_apply_if_clean_refused_with_spans_or_record(run, argv, needle):
+    """--apply-if-clean is mutually exclusive with --spans and --record."""
+    code, _, err = run("junk", "cut", *argv)
+    assert code == 2, err
+    assert needle in err, err

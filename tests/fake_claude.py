@@ -124,6 +124,12 @@ class Run:
             self.log.append(["spans", *junk("cut", "--spans", action.split(":")[1])])
         elif action.startswith("cut:"):
             self.log.extend(cut(junk, action.split(":", 1)[1].split()))
+        elif action.startswith("cut_clean:"):
+            self.log.append(["cut_clean", *junk("cut", *action.split(":", 1)[1].split(), "--apply-if-clean")])
+        elif action.startswith("edge_clean:"):
+            self.log.append(
+                ["edge_clean", *junk("cut", "--edge", *action.split(":", 1)[1].split(), "--apply-if-clean")]
+            )
 
 
 def main():

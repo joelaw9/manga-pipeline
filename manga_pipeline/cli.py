@@ -708,8 +708,8 @@ def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
 def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Draw span sheets, or propose a cut or a card side, or record one (`junk cut`).
 
-    Exactly 1 form: --spans, --edge, or named ranges; --record goes with a proposal's arguments, --credit and --inside
-    with ranges.
+    Exactly 1 form: --spans, --edge, or named ranges; --record or --apply-if-clean goes with a proposal's arguments,
+    --credit and --inside with ranges.
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
     forms = [name for name, given in (("--spans", args.spans), ("--edge", args.edge), ("ranges", args.ranges)) if given]
@@ -717,11 +717,14 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
         msg = f"junk cut takes 1 of --spans, --edge or ranges, got {', '.join(forms) or 'none'}"
         raise workflow.Refused(msg)
     if args.spans:
-        if args.record is not None or args.credit or args.inside:
-            msg = "--spans draws sheets only: no --record, --credit or --inside"
+        if args.record is not None or args.apply_if_clean or args.credit or args.inside:
+            msg = "--spans draws sheets only: no --record, --apply-if-clean, --credit or --inside"
             raise workflow.Refused(msg)
         _lines(cut.spans(cfg, args.spans, review_id))
         return
+    if args.record is not None and args.apply_if_clean:
+        msg = "--record and --apply-if-clean go apart"
+        raise workflow.Refused(msg)
     if args.edge and (args.credit or args.inside):
         msg = "--credit and --inside go with ranges, not --edge"
         raise workflow.Refused(msg)
@@ -730,6 +733,12 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
         if args.edge
         else cut.CutArgs([cut.parse_range(t) for t in args.ranges], args.credit, args.inside)
     )
+    if args.apply_if_clean:
+        act, lines = cut.apply_if_clean(cfg, locked_connection(conn), request, review_id)
+        _lines(lines)
+        if act is not None:
+            log.info("junk act %s: %s", act, cut.command_text(request))
+        return
     if args.record is None:
         _lines(cut.propose(cfg, request, review_id))
         return
@@ -1024,6 +1033,9 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     cut_.add_argument("--credit", action="store_true", help="the cut's tail ranges are tail bands")
     cut_.add_argument("--inside", action="store_true", help="an end inside a span is an exact boundary")
     cut_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
+    cut_.add_argument(
+        "--apply-if-clean", action="store_true", help="check and record immediately when 0 checked chapters miss"
+    )
     cut_.set_defaults(command="junk cut")
     late_ = junk.add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
     late_.set_defaults(command="junk late")
