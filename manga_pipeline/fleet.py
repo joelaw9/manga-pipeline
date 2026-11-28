@@ -79,7 +79,7 @@ def _parts(cfg: config.Config) -> Iterator[tuple[str, object]]:
     yield "program", _program()
     yield "shared settings", shared_settings(cfg)
     yield "runtime packages", _packages()
-    yield "tools", _tools(cfg)
+    yield "tools", tool_versions(cfg)
 
 
 def shared_settings(cfg: config.Config) -> dict[str, dict[str, object]]:
@@ -119,7 +119,10 @@ def package_name(spec: str) -> str:
     return spec[:end]
 
 
-def _tools(cfg: config.Config) -> dict[str, str]:
+VERSION_TIMEOUT_S = 10  # seconds for a tool's --version probe
+
+
+def tool_versions(cfg: config.Config) -> dict[str, str]:
     """Return {tool: its version}.
 
     The first line each executable prints (jpegtran's build date left out) and the scorer library's major.minor.patch
@@ -133,7 +136,7 @@ def _tools(cfg: config.Config) -> dict[str, str]:
         ("oxipng", "--version"),
     )
     for name, flag in flags:
-        done = tools.run(config.abs_path(cfg["tools"][name]), flag)
+        done = tools.run(config.abs_path(cfg["tools"][name]), flag, timeout=VERSION_TIMEOUT_S)
         lines = (done.stdout or done.stderr).decode(errors="replace").strip().splitlines()
         if not lines:
             msg = f"tools.{name} printed no version for {flag}"

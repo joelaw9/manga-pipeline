@@ -424,3 +424,97 @@ def test_a_part_running_exits_3_and_a_scorer_that_does_not_load_exits_1_before_a
     assert site.main() == 1
     assert read == [], "nothing read"
     assert site.groups(series_id) == {}
+
+
+@budget(load="pool")
+def test_calibrate_probe_writes_ref_png_once_per_sample_across_all_7_qualities(site, tmp_path, monkeypatch):
+    """calibrate.probe writes each sample's ref/gray PNG once across all 7 qualities (including jpeg_feed=True)."""
+    colour_page = tmp_path / "001.png"
+    gray_page = tmp_path / "002.png"
+    jpeg_page = tmp_path / "003.jpg"
+    colour_page.write_bytes(png(colour(seed=1)))
+    gray_page.write_bytes(png(gray(seed=2)))
+    jpeg_page.write_bytes(jpeg(colour(seed=3)))
+    picked: list[calibrate.Unit] = [
+        {
+            "path": colour_page,
+            "sha1": "s1",
+            "class": images.COLOUR,
+            "yuv": "444",
+            "fmt": images.PNG,
+            "jpeg_feed": False,
+            "rendered": False,
+        },
+        {
+            "path": gray_page,
+            "sha1": "s2",
+            "class": images.GRAY,
+            "yuv": "400",
+            "fmt": images.PNG,
+            "jpeg_feed": False,
+            "rendered": False,
+        },
+        {
+            "path": jpeg_page,
+            "sha1": "s3",
+            "class": images.COLOUR,
+            "yuv": "420",
+            "fmt": images.JPEG,
+            "jpeg_feed": True,
+            "rendered": False,
+        },
+    ]
+    saved = []
+    real_save = images.save_png
+
+    def spy_save(im, path):
+        saved.append(Path(path).name)
+        return real_save(im, path)
+
+    refs_seen: dict[str, set[bytes]] = {}
+
+    def checking_score(ref, dec):
+        refs_seen.setdefault(ref.name, set()).add(ref.read_bytes())
+        return by_quality(ref, dec)
+
+    fake.SCORE[0] = checking_score
+    monkeypatch.setattr(images, "save_png", spy_save)
+    work_dir = tmp_path / "probe"
+    with convert.encoder(site.cfg) as enc:
+        scores = calibrate.probe(enc, picked, work_dir)
+    assert sorted(saved) == ["001.ref.png", "002.gray.png", "003.ref.png"], (
+        "1 reference PNG per sample across all 7 qualities"
+    )
+    assert {name: len(blobs) for name, blobs in refs_seen.items()} == {
+        "001.ref.png": 1,
+        "002.gray.png": 1,
+        "003.ref.png": 1,
+    }, "identical reference PNG bytes scored across every quality"
+    # Compare reused ref bytes against an uncached encode_page for both gray and jpeg_feed=True colour
+    tool_paths = {name: str(tmp_path / name) for name in tools.NAMES}
+    for u, ref_name in ((picked[1], "002.gray.png"), (picked[2], "003.ref.png")):
+        uncached_dir = tmp_path / f"uncached-{u['sha1']}"
+        uncached_dir.mkdir()
+        got = image.encode_page(
+            (
+                {
+                    "src": str(u["path"]),
+                    "out": str(uncached_dir / f"{u['path'].stem}.avif"),
+                    "tmp": str(uncached_dir),
+                    "fmt": u["fmt"],
+                    "cls": u["class"],
+                    "yuv": u["yuv"],
+                    "jpeg_feed": u["jpeg_feed"],
+                    "q": calibrate.CEILING,
+                    "retry_q": None,
+                    "tools": tool_paths,
+                },
+                calibrate.CEILING,
+            )
+        )
+        assert refs_seen[ref_name] == {Path(got["ref"]).read_bytes()}, "shared ref PNG matches uncached encode_page"
+        assert scores[u["sha1"]][str(calibrate.CEILING)][1] == got["bytes_out"], "AVIF bytes match uncached encode_page"
+    want_qs = {str(q) for q in (calibrate.CEILING, *calibrate.LADDER)}
+    for sha in ("s1", "s2", "s3"):
+        assert set(scores[sha]) == want_qs
+    assert not (work_dir / "ref").exists(), "shared ref folder cleaned up after probe"
