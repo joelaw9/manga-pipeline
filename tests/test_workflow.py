@@ -5,6 +5,7 @@ records.
 """
 
 import errno
+import os
 from contextlib import closing
 
 import pytest
@@ -619,13 +620,20 @@ def test_a_scanned_download_ignores_an_unscanned_chapter_that_replaces_an_adopte
 
 
 @budget(load="db")
-def test_a_scanned_chapter_that_replaces_an_adopted_file_waits_for_an_unscanned_download(ctx):
+def test_a_scanned_chapter_that_replaces_an_adopted_file_waits_for_an_unscanned_download(ctx, monkeypatch):
+    """The download is ordered first: the wait shows only where this machine cannot claim it.
+
+    On Windows, a name Windows cannot use: still ready for the fleet, so the conversion waits for it.
+    """
     series = scan_series(ctx, "S")
     junk(ctx, series, "a", scanned=True, adopted=True)
     unscanned = junk(ctx, series, "b", scanned=False)
-    assert present(workflow.claim(ctx, ("junk",)))["id"] == unscanned, (
-        "a conversion waits for every chapter of its series to be scanned"
-    )
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE chapter SET download_path = 'downloads/mangas/Src (EN)/S/Ch 1?.cbz' WHERE id = %s", (unscanned,)
+        )
+    monkeypatch.setattr(os, "name", "nt")
+    assert workflow.claim(ctx, ("junk",)) is None, "a conversion waits for every chapter of its series to be scanned"
 
 
 @budget(load="db")
@@ -679,6 +687,12 @@ def test_a_series_claim_is_held_back_only_by_its_own_series(ctx):
     junk(ctx, scan_series(ctx, "B"), "b", scanned=False)
     assert present(workflow.claim(ctx, ("junk",), series_id=series))["id"] == scanned, (
         "a claim of 1 series is gated by that series' unscanned chapters only"
+    )
+    gated = scan_series(ctx, "C")
+    junk(ctx, gated, "c", scanned=True)
+    unscanned = junk(ctx, gated, "d", scanned=False)
+    assert present(workflow.claim(ctx, ("junk",), series_id=gated))["id"] == unscanned, (
+        "a claim of 1 series is gated by that series' unscanned chapters"
     )
 
 
