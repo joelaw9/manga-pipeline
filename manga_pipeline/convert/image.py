@@ -46,14 +46,16 @@ LOSSLESS_GRAY = (images.GRAY, images.GRAY_MARK)  # the lossless path drops their
 
 
 class PageTask(TypedDict):
-    """1 AVIF page to encode: its source, output and work folder, format, class, avifenc --yuv, JPEG feed, qualities.
+    """1 AVIF page to encode: source, output, work folder, optional shared ref_dir, format, class, --yuv, JPEG feed.
 
-    q: the quality encoded first; retry_q: the quality of the one retry under the floor (None: no retry).
+    q: the quality encoded first; retry_q: the quality of the one retry under the floor (None: no retry); ref_dir:
+    shared folder for reference PNGs reused across qualities.
     """
 
     src: str
     out: str
     tmp: str
+    ref_dir: NotRequired[str]
     fmt: str
     cls: str
     yuv: str
@@ -199,8 +201,9 @@ def encode_page(job: tuple[EncodeTask, int]) -> Encoded:
     """Run the worker half of 1 AVIF page attempt (job: (task, q)).
 
     Decode the page, write its score reference, encode at q at the planned chroma, decode the AVIF with avifdec. The
-    reference is our decode (images.open_image), as a gray version for a 4:0:0 encode. jpeg_feed: avifenc reads the JPEG
-    page itself, else the reference PNG. Returns {"ref", "dec" (paths in task["tmp"]), "bytes_out", "sec"}.
+    reference is our decode (images.open_image), as a gray version for a 4:0:0 encode, written into task["ref_dir"]
+    when given (reused if already present) else task["tmp"]. jpeg_feed: avifenc reads the JPEG page itself, else the
+    reference PNG. Returns {"ref", "dec", "bytes_out", "sec"}.
     """
     task, q = job
     src, out, tmp = Path(task["src"]), Path(task["out"]), Path(task["tmp"])
@@ -208,13 +211,14 @@ def encode_page(job: tuple[EncodeTask, int]) -> Encoded:
     if task["jpeg_feed"] and (task["fmt"] != images.JPEG or task["yuv"] == "400"):
         msg = f"{src.name}: a JPEG feed needs a colour-encoded JPEG page, not {task['fmt']} at --yuv {task['yuv']}"
         raise ValueError(msg)
-    im, alpha = images.open_image(src)
-    if task["yuv"] == "400":
-        ref = _tmp(tmp, src, "gray")
-        images.save_png(images.to_gray(im, alpha=alpha), ref)
-    else:
-        ref = _tmp(tmp, src, "ref")
-        images.save_png(im.convert("RGBA" if alpha else "RGB"), ref)
+    ref_root = Path(task["ref_dir"]) if "ref_dir" in task else tmp
+    ref = _tmp(ref_root, src, "gray" if task["yuv"] == "400" else "ref")
+    if not ("ref_dir" in task and ref.is_file()):
+        im, alpha = images.open_image(src)
+        if task["yuv"] == "400":
+            images.save_png(images.to_gray(im, alpha=alpha), ref)
+        else:
+            images.save_png(im.convert("RGBA" if alpha else "RGB"), ref)
     feed, extra = (src, ("--ignore-exif", "--ignore-xmp")) if task["jpeg_feed"] else (ref, ())
     t = task["tools"]
     tools.run(t["avifenc"], "-q", q, "-s", SPEED, "-j", 1, "--yuv", task["yuv"], *extra, feed, out)
@@ -224,7 +228,7 @@ def encode_page(job: tuple[EncodeTask, int]) -> Encoded:
 
 
 def _cleanup(task: PageTask, qs: list[int]) -> None:
-    """Remove a page's reference and decodes (the .avif is the output)."""
+    """Remove a page's work files in task["tmp"] (the .avif is the output; a shared ref_dir is kept for the caller)."""
     src, tmp = Path(task["src"]), Path(task["tmp"])
     for tag in ("ref", "gray", *(f"q{q}" for q in qs)):
         _tmp(tmp, src, tag).unlink(missing_ok=True)
@@ -319,7 +323,7 @@ class Encoder:
         encoded once more at task["retry_q"] (None: no retry, a calibration probe). With stop_on_fail, once a page fails
         after its retry the queued work is cancelled and the running work waited for.
         An exception cancels the rest, waits for the running work and is raised.
-        task: {"src", "out", "tmp", "fmt", "cls", "yuv", "jpeg_feed", "q", "retry_q"}.
+        task: {"src", "out", "tmp", "fmt", "cls", "yuv", "jpeg_feed", "q", "retry_q"} (optional "ref_dir").
         Returns (the finished pages' records in task order, the failing page's record or None): {"name", "fmt",
         "class", "yuv", "jpeg_feed", "bytes_in", "q", "score", "bytes_out", "ok", "retried", "sec"}.
         """

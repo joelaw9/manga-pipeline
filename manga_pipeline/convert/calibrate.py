@@ -8,6 +8,7 @@ Rows: series_calibration (schema 0030). A group with no row is open, with no sam
 """
 
 import json
+import shutil
 import statistics
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -166,29 +167,36 @@ def pick(group_units: Sequence[Unit], sampled: Collection[str]) -> list[Unit]:
 def probe(encoder: image.Encoder, picked: Sequence[Unit], work_dir: Path) -> dict[str, Scores]:
     """Encode each picked unit at CEILING and at every LADDER step, no retry, and score it.
 
-    Returns {sha1: {"<q>": [score, bytes_out]}}. Work files in work_dir/q<q>/. encoder: the run's image.Encoder.
+    Returns {sha1: {"<q>": [score, bytes_out]}}. Shared reference PNGs live in work_dir/ref/ (removed on exit) and
+    per-quality work files in work_dir/q<q>/. encoder: the run's image.Encoder.
     """
     scores: dict[str, Scores] = {u["sha1"]: {} for u in picked}
-    for q in (CEILING, *LADDER):
-        tmp = Path(work_dir) / f"q{q}"
-        tmp.mkdir(parents=True, exist_ok=True)
-        tasks: list[image.PageTask] = [
-            {
-                "src": str(u["path"]),
-                "out": str(tmp / f"{Path(u['path']).stem}.avif"),
-                "tmp": str(tmp),
-                "fmt": u["fmt"],
-                "cls": u["class"],
-                "yuv": u["yuv"],
-                "jpeg_feed": u["jpeg_feed"],
-                "q": q,
-                "retry_q": None,
-            }
-            for u in picked
-        ]
-        recs, _ = encoder.avif_pages(tasks)
-        for u, r in zip(picked, recs, strict=True):
-            scores[u["sha1"]][str(q)] = [r["score"], r["bytes_out"]]
+    ref_dir = Path(work_dir) / "ref"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for q in (CEILING, *LADDER):
+            tmp = Path(work_dir) / f"q{q}"
+            tmp.mkdir(parents=True, exist_ok=True)
+            tasks: list[image.PageTask] = [
+                {
+                    "src": str(u["path"]),
+                    "out": str(tmp / f"{Path(u['path']).stem}.avif"),
+                    "tmp": str(tmp),
+                    "ref_dir": str(ref_dir),
+                    "fmt": u["fmt"],
+                    "cls": u["class"],
+                    "yuv": u["yuv"],
+                    "jpeg_feed": u["jpeg_feed"],
+                    "q": q,
+                    "retry_q": None,
+                }
+                for u in picked
+            ]
+            recs, _ = encoder.avif_pages(tasks)
+            for u, r in zip(picked, recs, strict=True):
+                scores[u["sha1"]][str(q)] = [r["score"], r["bytes_out"]]
+    finally:
+        shutil.rmtree(ref_dir, ignore_errors=True)
     return scores
 
 

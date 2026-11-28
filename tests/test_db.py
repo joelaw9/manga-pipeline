@@ -847,3 +847,32 @@ def test_require_transaction_refuses_autocommit_and_allows_open_transaction(tmp_
             db.require_transaction(conn, "my_writer")
         with db.transaction(conn):
             db.require_transaction(conn, "my_writer")
+
+
+@budget(load="db")
+def test_open_connection_sets_keepalives_and_idle_in_transaction_timeout(tmp_path, monkeypatch):
+    """open_connection configures libpq TCP keepalives and a 5-minute idle_in_transaction_session_timeout."""
+    cfg = db_cfg(tmp_path)
+    real, seen = psycopg.Connection.connect.__func__, []
+
+    def spy(cls, *args, **kwargs):
+        seen.append(kwargs)
+        return real(cls, *args, **kwargs)
+
+    monkeypatch.setattr(psycopg.Connection, "connect", classmethod(spy))
+    with closing(db.open_connection(cfg)) as conn:
+        idle_timeout = one(conn, "SHOW idle_in_transaction_session_timeout")
+    assert len(seen) == 1
+    assert {
+        k: seen[0].get(k) for k in ("keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count")
+    } == {
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+    }
+    assert f"idle_in_transaction_session_timeout={db.IDLE_IN_TRANSACTION_TIMEOUT}" in seen[0]["options"]
+    assert f"tcp_keepalives_idle={db.KEEPALIVES_IDLE_S}" in seen[0]["options"]
+    assert f"tcp_keepalives_interval={db.KEEPALIVES_INTERVAL_S}" in seen[0]["options"]
+    assert f"tcp_keepalives_count={db.KEEPALIVES_COUNT}" in seen[0]["options"]
+    assert idle_timeout == "5min"

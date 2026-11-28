@@ -4,12 +4,15 @@ A part or junk review runs only when its program, shared settings, packages and 
 keys may differ.
 """
 
+import subprocess
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 from manga_pipeline import config, db, fleet, preflight, workflow
+from manga_pipeline.convert import tools
 
 from tests.builders import WinOSError, add_chapter, add_series, adopted, loaded_cfg, present, problem_text
 from tests.fakes import convert as fake_convert
@@ -84,9 +87,11 @@ def test_another_program_or_package_or_tool_version_stops_the_machine(cfg, monke
     assert "runtime packages" in problem_text(problem(cfg)), "an older Pillow changes junk scans"
     monkeypatch.undo()
 
-    monkeypatch.setattr(fleet, "_tools", lambda _cfg: {**fake_convert.FAKE_TOOL_VERSIONS, "avifenc": "Version: 1.2.1"})
+    monkeypatch.setattr(
+        fleet, "tool_versions", lambda _cfg: {**fake_convert.FAKE_TOOL_VERSIONS, "avifenc": "Version: 1.2.1"}
+    )
     assert "tools" in problem_text(problem(cfg)), "another avifenc version output"
-    monkeypatch.setattr(fleet, "_tools", lambda _cfg: dict(fake_convert.FAKE_TOOL_VERSIONS))
+    monkeypatch.setattr(fleet, "tool_versions", lambda _cfg: dict(fake_convert.FAKE_TOOL_VERSIONS))
     monkeypatch.setattr(fleet, "_program", lambda: {"manga_pipeline/x.py": "another"})
     assert "program" in problem_text(problem(cfg))
     assert fleet.digest(cfg) != real
@@ -121,3 +126,20 @@ def test_a_winerror_59_share_drop_costs_no_attempt(cfg):
         assert isinstance(workflow.work(ctx, row, stage), workflow.Unreachable)
         after = conn.execute("SELECT status, attempts FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
     assert tuple(present(after)) == ("ready", 0), "a Windows share drop is the share unreachable, not a failed attempt"
+
+
+@budget(load="pure")
+def test_fleet_tool_versions_probes_versions_with_short_timeout(monkeypatch):
+    """fleet.tool_versions passes VERSION_TIMEOUT_S to tools.run for every image tool version probe."""
+    timeouts = []
+
+    def spy_run(*args, timeout=None):
+        timeouts.append(timeout)
+        return subprocess.CompletedProcess([str(a) for a in args], 0, b"tool 1.0\n", b"")
+
+    fake_vship = SimpleNamespace(Vship_GetVersion=lambda: SimpleNamespace(major=1, minor=0, patch=0, backend=0))
+    monkeypatch.setattr(tools, "run", spy_run)
+    monkeypatch.setattr(fleet.ctypes, "CDLL", lambda _path: fake_vship)
+    got = fake_convert.REAL_FLEET_TOOLS(config.cached())
+    assert timeouts == [fleet.VERSION_TIMEOUT_S] * len(tools.NAMES)
+    assert got["avifenc"] == "tool 1.0"

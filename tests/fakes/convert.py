@@ -24,7 +24,9 @@ from PIL import Image
 from manga_pipeline import config, fleet
 from manga_pipeline.convert import image, tools, vship
 
+REAL_RUN = tools.run  # taken at import, before install replaces it
 REAL_SCORER = vship.Scorer  # taken at import, before install replaces it
+REAL_FLEET_TOOLS = fleet.tool_versions  # taken at import, before install replaces it
 CALLS = []
 DEFAULT_SCORE = 90.0
 SCORE: list[Callable[..., float]] = [lambda _ref, _dec: DEFAULT_SCORE]  # 1-element holder: tests replace SCORE[0]
@@ -38,7 +40,8 @@ def _after(args, flag):
     return args[args.index(flag) + 1]
 
 
-def fake_run(*args):
+def fake_run(*args, timeout=None):
+    del timeout
     args = [str(a) for a in args]
     name, rest = _tool(args[0]), args[1:]
     CALLS.append((name, rest))
@@ -71,7 +74,7 @@ class FakeScorer:
         return SCORE[0](Path(reference), Path(distorted))
 
 
-# What fleet._tools reports for the fake tools (SPEC "State": the tools' versions enter the fleet digest).
+# What fleet.tool_versions reports for the fake tools (SPEC "State": the tools' versions enter the fleet digest).
 FAKE_TOOL_VERSIONS = {"avifenc": "fake", "avifdec": "fake", "jpegtran": "fake", "oxipng": "fake", "vship": "fake"}
 
 
@@ -88,6 +91,6 @@ def install(patch):
     patch(tools, "run", fake_run)
     patch(image, "pool", ThreadPoolExecutor)  # threads: the fake tools reach the workers
     patch(vship, "Scorer", FakeScorer)
-    patch(fleet, "_tools", lambda _cfg: dict(FAKE_TOOL_VERSIONS))  # the fakes have no version to print
+    patch(fleet, "tool_versions", lambda _cfg: dict(FAKE_TOOL_VERSIONS))  # the fakes have no version to print
     CALLS.clear()
     SCORE[0] = lambda _ref, _dec: DEFAULT_SCORE

@@ -8,6 +8,7 @@ import dataclasses
 import io
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -946,3 +947,69 @@ def test_every_cover_format_but_avif_has_its_encoder():
     assert set(covers.SAVERS) == set(plan.COVER_FORMATS) - {images.AVIF}, (
         "a volume cover matches its pages in AVIF (copied) or in a format encoded here: the 2 lists are 1"
     )
+
+
+@budget(load="pure")
+def test_tools_run_raises_tool_error_on_timeout(monkeypatch):
+    """tools.run converts subprocess.TimeoutExpired into ToolError naming the timeout (no fake signal name)."""
+
+    def hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"], stderr=b"stalled")
+
+    monkeypatch.setattr(tools, "run", fake.REAL_RUN)
+    monkeypatch.setattr(tools.subprocess, "run", hang)
+    with pytest.raises(tools.ToolError, match=r"exit status 124.*timed out after 5 s; stalled") as exc_info:
+        tools.run("avifenc", "in.png", "out.avif", timeout=5)
+    assert "Signals." not in str(exc_info.value)
+
+
+@budget(load="pure")
+def test_tools_run_passes_default_timeout(monkeypatch):
+    """tools.run forwards DEFAULT_TIMEOUT_S when no explicit timeout is given."""
+    seen = []
+
+    def ok(*args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(args[0], 0, b"", b"")
+
+    monkeypatch.setattr(tools, "run", fake.REAL_RUN)
+    monkeypatch.setattr(tools.subprocess, "run", ok)
+    tools.run("avifenc", "--version")
+    assert seen == [tools.DEFAULT_TIMEOUT_S]
+
+
+@budget(load="fs")
+def test_encode_page_reuses_existing_shared_ref_png(tmp_path, monkeypatch):
+    """encode_page writes ref.png once into ref_dir and reuses it on subsequent qualities."""
+    src = tmp_path / "001.png"
+    src.write_bytes(png(colour(seed=1)))
+    ref_dir = tmp_path / "ref"
+    ref_dir.mkdir()
+    saved = []
+    real_save = images.save_png
+
+    def spy_save(im, path):
+        saved.append(Path(path))
+        return real_save(im, path)
+
+    monkeypatch.setattr(images, "save_png", spy_save)
+    tool_paths = {name: str(tmp_path / name) for name in tools.NAMES}
+    for q in (80, 75):
+        out_dir = tmp_path / f"q{q}"
+        out_dir.mkdir()
+        task: image.EncodeTask = {
+            "src": str(src),
+            "out": str(out_dir / "001.avif"),
+            "tmp": str(out_dir),
+            "ref_dir": str(ref_dir),
+            "fmt": images.PNG,
+            "cls": images.COLOUR,
+            "yuv": "444",
+            "jpeg_feed": False,
+            "q": q,
+            "retry_q": None,
+            "tools": tool_paths,
+        }
+        got = image.encode_page((task, q))
+        assert Path(got["ref"]) == ref_dir / "001.ref.png"
+    assert saved == [ref_dir / "001.ref.png"], "ref.png written once and reused across qualities"

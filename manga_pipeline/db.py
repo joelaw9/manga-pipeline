@@ -22,8 +22,14 @@ from manga_pipeline import config
 
 SCHEMA = Path(__file__).with_name("schema")
 CONNECT_TIMEOUT_S = 10
+KEEPALIVES = 1
+KEEPALIVES_IDLE_S = 30
+KEEPALIVES_INTERVAL_S = 10
+KEEPALIVES_COUNT = 3
 # How long a statement waits for a lock (the write lock included) before it fails, as SQLite's busy timeout did.
 LOCK_TIMEOUT = "30s"
+# Cap idle-in-transaction sessions so a stalled client cannot pin locks indefinitely; wide enough for NFS/ZIP snapshots.
+IDLE_IN_TRANSACTION_TIMEOUT = "5min"
 # The key of the database-wide advisory lock every write transaction takes first (SPEC "State").
 WRITE_LOCK = 0x6D616E6761
 # Workflow-state tables, emptied by `state reset` in this order (children first). A step adding one adds it here,
@@ -166,9 +172,17 @@ def open_connection(cfg: config.Config, dbname: str | None = None) -> Connection
             password=login["password"] or "",
             passfile=os.devnull,
             connect_timeout=CONNECT_TIMEOUT_S,
+            keepalives=KEEPALIVES,
+            keepalives_idle=KEEPALIVES_IDLE_S,
+            keepalives_interval=KEEPALIVES_INTERVAL_S,
+            keepalives_count=KEEPALIVES_COUNT,
             application_name="manga_pipeline",
             # Read committed: a write transaction's statements after the write lock see what committed before it.
-            options=f"-c lock_timeout={LOCK_TIMEOUT} -c default_transaction_isolation=read\\ committed",
+            options=(
+                f"-c lock_timeout={LOCK_TIMEOUT} -c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_TIMEOUT}"
+                f" -c tcp_keepalives_idle={KEEPALIVES_IDLE_S} -c tcp_keepalives_interval={KEEPALIVES_INTERVAL_S}"
+                f" -c tcp_keepalives_count={KEEPALIVES_COUNT} -c default_transaction_isolation=read\\ committed"
+            ),
             autocommit=True,
             row_factory=_rows,
         )
