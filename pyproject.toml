@@ -65,7 +65,7 @@ pythonVersion = "3.13"
 pythonPlatform = "Windows"  # CI's platform; CI and the merge hook also run --pythonplatform Linux (the LXC)
 include = ["manga_pipeline", "tests", "scripts"]
 
-# The program and scripts/ are held to strict mode's settings but 2 (CLAUDE.md, Types); tests stay basic. The first
+# The program and scripts/ are held to strict mode's settings but 2 (AGENTS.md, Types); tests stay basic. The first
 # root that holds a file decides its rules, so tests comes first and "." takes the rest; each environment needs
 # extraPaths to import the package. An environment cannot set typeCheckingMode, and a `strict` path cannot relax a
 # rule, so the second environment lists every setting basedpyright 1.40.2's strict mode changes from basic, less:
@@ -127,7 +127,7 @@ reportUnusedVariable = "error"
 reportWildcardImportFromLibrary = "error"
 reportExplicitAny = "error"
 
-# Import rules (lint-imports --no-cache): each contract encodes a rule CLAUDE.md or SPEC states. A new contract or
+# Import rules (lint-imports --no-cache): each contract encodes a rule AGENTS.md or SPEC states. A new contract or
 # ignore_imports entry needs the user's approval, as a noqa does. The ignore_imports of C3 and C4 name the 1 module each
 # rule allows, so they are the rule itself.
 [tool.importlinter]
