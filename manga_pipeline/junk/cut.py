@@ -292,17 +292,7 @@ def _in_review_scope(conn: db.Connection, series: db.Row, chapters: Sequence[int
 
     As review.get_open refuses a candidate the review did not list; outside a review nothing is checked.
     """
-    if review_id is None:
-        return series
-    key = store.series_key(series)
-    listed = conn.execute(
-        "SELECT 1 FROM junk_candidate WHERE review_id = %s AND review_open = 1 AND series_key = %s LIMIT 1",
-        (review_id, key),
-    ).fetchone()
-    if listed is None:
-        msg = f"chapter {', '.join(map(str, chapters))}: this review listed no candidate of its series ({key})"
-        raise workflow.Refused(msg)
-    return series
+    return review.check_series_in_scope(conn, series, f"chapter {', '.join(map(str, chapters))}", review_id)
 
 
 def _open_candidate(conn: db.Connection, candidate: int, review_id: str | None) -> db.Row:

@@ -312,7 +312,7 @@ def test_a_review_that_cannot_start_claude_records_why(world, tmp_path):
 
 
 @budget(load="subprocess", seconds=20)
-def test_claude_may_read_only_the_candidates_folder_and_run_4_junk_commands(world, tmp_path):
+def test_claude_may_read_only_the_candidates_folder_and_run_5_junk_commands(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, [])
     _, cfg = review_cmd(tmp_path, world.cfg, exe)
     (argv,) = dumps(tmp_path / "claude", "argv")
@@ -320,8 +320,8 @@ def test_claude_may_read_only_the_candidates_folder_and_run_4_junk_commands(worl
     candidates = review_run.rule_path(config.abs_path(cfg["paths"]["candidates"]))
     assert candidates.startswith("//"), "Read: the candidates folder only"
     assert allowed[0] == f"Read({candidates}/**)", "Read: the candidates folder only"
-    assert [a.split(" junk ")[1] for a in allowed[1:]] == ["list)", "show *)", "decide *)", "cut *)"], (
-        "the 4 junk commands; list exactly, so never list --all"
+    assert [a.split(" junk ")[1] for a in allowed[1:]] == ["list)", "show *)", "decide *)", "cut *)", "inspect *)"], (
+        "the 5 junk commands; list exactly, so never list --all"
     )
     assert argv[argv.index("--tools") + 1] == "Read,Bash"
     assert "--permission-prompts" in argv
@@ -405,10 +405,10 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_11_and_names_its_show_and_cut_forms():
-    """Prompt v11 names all cut/show/batch forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_12_and_names_its_show_cut_and_inspect_forms():
+    """Prompt v12 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 11" in text, "the version with pre-injection, --batch, and context.png-only strips"
+    assert "prompt version 12" in text, "the version with junk inspect, pre-injection, --batch, and context.png strips"
     forms = (
         "{prefix} show ID [ID ...]",
         "{prefix} decide --batch ID:junk|keep|unsure",
@@ -417,6 +417,7 @@ def test_the_prompt_is_version_11_and_names_its_show_and_cut_forms():
         "{prefix} cut --spans CHAPTER head|tail",
         "{prefix} cut CHAPTER:START:END[:keep]",
         "{prefix} cut --edge ID above|below [--apply-if-clean]",
+        "{prefix} inspect CHAPTER [PAGE]",
         "--credit",
         "--apply-if-clean",
         "--record DIGEST",

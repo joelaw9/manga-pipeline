@@ -892,18 +892,25 @@ def _px(size: float) -> int:
     return max(1, int(size + 1e-6))
 
 
-def _page_images(
-    paths: Sequence[Path], u: page_units.PageUnit | page_units.BandUnit
-) -> tuple[Image.Image, Image.Image]:
-    """Return a page unit's image (its page, or a band's crop) and its page among its neighbours, the unit boxed red.
+def page_context(
+    sources: Sequence[Path | bytes],
+    index: int,
+    box: Sequence[int] | None = None,
+    *,
+    page: Image.Image | None = None,
+) -> Image.Image:
+    """Return page `index` among its neighbours (`index - 1`, `index`, `index + 1`), boxed red.
 
-    The neighbours are drawn PAGE_CONTEXT_H high, lower when that is wider than candidates.UNIT_WIDTH, so the context is
-    never scaled after the box is drawn.
+    `sources` holds each page's Path or raw bytes in order; `page`, when given, reuses the already-decoded RGB image of
+    page `index`. The neighbours are drawn PAGE_CONTEXT_H high, lower when that is wider than candidates.UNIT_WIDTH, so
+    the context is never scaled after the box is drawn.
     """
-    i = u["page"]
-    page = images.open_flat(paths[i])[0].convert("RGB")
-    unit_im = page.crop(_box(u["box"])) if "box" in u else page  # a band's crop
-    near = [(j, images.open_flat(paths[j])[0].convert("RGB")) for j in (i - 1, i, i + 1) if 0 <= j < len(paths)]
+    decoded = images.open_flat(sources[index])[0].convert("RGB") if page is None else page
+    near = [
+        (j, decoded if j == index else images.open_flat(sources[j])[0].convert("RGB"))
+        for j in (index - 1, index, index + 1)
+        if 0 <= j < len(sources)
+    ]
     gaps = PAGE_GAP * (len(near) - 1)
     h = _px(min(PAGE_CONTEXT_H, (candidates.UNIT_WIDTH - gaps) / sum(im.width / im.height for _, im in near)))
     near = [(j, im.resize((_px(im.width * h / im.height), h))) for j, im in near]
@@ -912,12 +919,25 @@ def _page_images(
     x = 0
     for j, im in near:
         context.paste(im, (x, 0))
-        if j == i:
-            scale = h / page.height
-            x0, y0, x1, y1 = [round(v * scale) for v in u["box"]] if "box" in u else [0, 0, im.width, h]
+        if j == index:
+            scale = h / decoded.height
+            x0, y0, x1, y1 = [round(v * scale) for v in box] if box is not None else [0, 0, im.width, h]
             draw.rectangle((x + x0, y0, x + max(x0, x1 - 1), max(y0, y1 - 1)), outline=sheet_draw.RED, width=BOX_W)
         x += im.width + PAGE_GAP
-    return unit_im, context
+    return context
+
+
+def _page_images(
+    paths: Sequence[Path], u: page_units.PageUnit | page_units.BandUnit
+) -> tuple[Image.Image, Image.Image]:
+    """Return a page unit's image (its page, or a band's crop) and its page among its neighbours, the unit boxed red."""
+    i = u["page"]
+    page = images.open_flat(paths[i])[0].convert("RGB")
+    if "box" in u:
+        unit_im, box = page.crop(_box(u["box"])), u["box"]
+    else:
+        unit_im, box = page, None
+    return unit_im, page_context(paths, i, box, page=page)
 
 
 def _box(box: Sequence[int]) -> tuple[int, int, int, int]:
