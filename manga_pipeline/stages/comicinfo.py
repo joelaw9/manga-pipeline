@@ -78,7 +78,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     fields["BlackAndWhite"] = "Yes" if result["gray"] else "No"
     xml = comicinfo.build(fields, entries)
     workflow.holds_claim(ctx, chapter)
-    size = archive.replace_member(config.to_local(ctx.cfg, chapter["staged_path"]), archive.COMICINFO, xml)
+    size = archive.append_member(config.to_local(ctx.cfg, chapter["staged_path"]), archive.COMICINFO, xml)
     target = config.to_local(ctx.cfg, series["folder"]) / names.file_name(named.number, named.title, named.volume)
     if chapter["published_file_id"] is not None:  # a better copy takes its file's place, in its file's folder
         stored = names.renamed(_file(ctx, chapter)["library_path"], named.number, named.title, named.volume)

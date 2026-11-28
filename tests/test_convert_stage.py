@@ -212,7 +212,7 @@ def test_a_share_error_while_staging_reaches_the_workflow_as_an_oserror(site, mo
         raise OSError(errno.EIO, "Input/output error")
 
     chapter_id = site.chapter(site.series(), pages(1))
-    monkeypatch.setattr(archive, "write", eio)
+    monkeypatch.setattr(archive, "stream_copy", eio)
     with pytest.raises(OSError, match="Input/output error") as e:
         site.run(chapter_id)
     assert e.value.errno == errno.EIO, "workflow.share_errors turns it into Unreachable('share')"
@@ -1508,3 +1508,29 @@ def test_status_counts_done_chapters_with_only_routine_notes_apart(site):
     assert listed(site, open_) == [f"{blank}; {width}"], "an open chapter is listed whole"
     assert "  2 done chapter(s) with only blank-page or width notes: not listed" in lines, "of every age"
     assert not any("updated over 7 days ago" in line for line in lines), "the old routine-only one is not there"
+
+
+@budget(load="pool")
+def test_convert_opens_download_once_and_never_zip_opens_staged_file(site, monkeypatch):
+    chapter_id = site.chapter(site.series(), pages(2))
+    ((dl_stored,),) = site.conn.execute("SELECT download_path FROM chapter WHERE id = %s", (chapter_id,)).fetchall()
+    dl_path = config.to_local(site.cfg, dl_stored)
+    staging = config.abs_path(site.cfg["paths"]["staging"])
+    dl_opens = 0
+    staged_zip_opens = 0
+    real_zip = zipfile.ZipFile
+
+    def spy_zip(file, *args, **kwargs):
+        nonlocal dl_opens, staged_zip_opens
+        p = Path(file) if isinstance(file, (str, Path)) else None
+        if p is not None:
+            if p == dl_path:
+                dl_opens += 1
+            elif p.parent == staging:
+                staged_zip_opens += 1
+        return real_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip)
+    assert isinstance(site.run(chapter_id), workflow.Done)
+    assert dl_opens == 1, "convert opens the download CBZ once (extract_members feeds measure_pages)"
+    assert staged_zip_opens == 0, "post-check runs in local scratch; staged CBZ is verified by size + SHA-256"
