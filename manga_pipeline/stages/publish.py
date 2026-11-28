@@ -8,7 +8,7 @@ import json
 from pathlib import PurePosixPath
 from typing import TypedDict
 
-from manga_pipeline import config, db, errors, measures, page_store, rewrite_covers, workflow
+from manga_pipeline import config, db, errors, handled, measures, page_store, rewrite_covers, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
@@ -156,11 +156,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
             ),
             tuple(values.values()),
         )
-        conn.execute(
-            """INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)
-            VALUES (%s, %s, 'published', %s, %s)""",
-            (chapter["series_id"], chapter["identity"], chapter["content_digest"], workflow.now(conn)),
-        )
+        handled.record(conn, chapter["series_id"], chapter["identity"], "published", chapter["content_digest"])
         conn.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (chapter["series_id"],))
         conn.execute("UPDATE chapter SET library_path = %s WHERE id = %s", (library_path, chapter["id"]))
 

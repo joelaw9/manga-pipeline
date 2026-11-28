@@ -57,7 +57,7 @@ def queue(ctx: workflow.Context) -> None:
     (logged; the comparison holds it).
     """
     conn, cap = ctx.conn, ctx.cfg["export"]["rewrites_open"]
-    if _open(conn) >= cap:  # nothing read while the cap is full (at 0 until the pilot)
+    if rewrite.open_count(conn) >= cap:  # nothing read while the cap is full (at 0 until the pilot)
         return
     overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
     made = 0
@@ -73,18 +73,13 @@ def queue(ctx: workflow.Context) -> None:
             log.warning("%s: series %s: no join: %s", ctx.part, series["id"], e)
             continue
         for run in runs:
-            if _open(conn) >= cap:
+            if rewrite.open_count(conn) >= cap:
                 if made:
                     log.info("%s: %d join(s) queued; the rewrite cap is full", ctx.part, made)
                 return
             made += _queue_run(ctx, series, run)
     if made:
         log.info("%s: %d join(s) queued", ctx.part, made)
-
-
-def _open(conn: db.Connection) -> int:
-    """Return how many chapters the rewrite cap counts (rewrite.OPEN_REWRITES)."""
-    return db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(rewrite.OPEN_REWRITES))[0]
 
 
 def _queue_run(ctx: workflow.Context, series: db.Row, run: parts.Run) -> int:

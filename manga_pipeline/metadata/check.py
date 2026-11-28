@@ -368,15 +368,20 @@ def store_mangadex_list(conn: db.Connection, series_id: int, chapters: list[list
     the stored list. Its texts are scrubbed as every stored record's.
     """
     source, kind = MANGADEX_LIST
-    conn.execute("DELETE FROM fetched WHERE series_id = %s AND source = %s AND kind = %s", (series_id, source, kind))
-    if chapters is not None:
-        if _scrub(chapters):
-            log.warning("series %s: MangaDex chapter list: %s", series_id, SCRUBBED)
+    if chapters is None:
         conn.execute(
-            """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
-            VALUES (%s, %s, %s, %s, %s, %s)""",
-            (series_id, source, kind, json.dumps(chapters), _hash(chapters, source, kind), now),
+            "DELETE FROM fetched WHERE series_id = %s AND source = %s AND kind = %s", (series_id, source, kind)
         )
+        return
+    if _scrub(chapters):
+        log.warning("series %s: MangaDex chapter list: %s", series_id, SCRUBBED)
+    conn.execute(
+        """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (series_id, source, kind) DO UPDATE SET payload = excluded.payload,
+            payload_hash = excluded.payload_hash, fetched_at = excluded.fetched_at""",
+        (series_id, source, kind, json.dumps(chapters), _hash(chapters, source, kind), now),
+    )
 
 
 type _Step = Callable[[sources.Sources, Records, list[ids.Known], str], None]  # 1 source's fetch by its id

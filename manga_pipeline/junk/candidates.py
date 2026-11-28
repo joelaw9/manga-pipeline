@@ -428,23 +428,22 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
         cutoff = (datetime.fromisoformat(now) - CLOSED_KEEP).isoformat(timespec="seconds")
         decisions = store.by_series(conn)
         active = waited_on(conn)
-        stamp: list[tuple[str, int]]
-        unstamp: list[tuple[int]]
-        gone: list[db.Row]
-        stamp, unstamp, gone = [], [], []
+        stamp: list[int] = []
+        unstamp: list[int] = []
+        gone: list[db.Row] = []
         for row in conn.execute("SELECT * FROM junk_candidate").fetchall():
             if row["review_open"]:
                 continue
             if row["id"] in active and _undecided(decisions, row):
                 if row["closed_at"] is not None:
-                    unstamp.append((row["id"],))
+                    unstamp.append(row["id"])
             elif row["closed_at"] is None:
-                stamp.append((now, row["id"]))
+                stamp.append(row["id"])
             elif row["closed_at"] <= cutoff:
                 gone.append(row)
-        db.executemany(conn, "UPDATE junk_candidate SET closed_at = %s WHERE id = %s", stamp)
-        db.executemany(conn, "UPDATE junk_candidate SET closed_at = NULL WHERE id = %s", unstamp)
-        db.executemany(conn, "DELETE FROM junk_candidate WHERE id = %s", [(row["id"],) for row in gone])
+        conn.execute("UPDATE junk_candidate SET closed_at = %s WHERE id = ANY(%s)", (now, stamp))
+        conn.execute("UPDATE junk_candidate SET closed_at = NULL WHERE id = ANY(%s)", (unstamp,))
+        conn.execute("DELETE FROM junk_candidate WHERE id = ANY(%s)", ([row["id"] for row in gone],))
         named = {r[0] for r in conn.execute("SELECT folder FROM junk_candidate")}
     root = config.abs_path(cfg["paths"]["candidates"])
     keep_decided(cfg, conn)  # a decision's images move to decided/ before the gone rows' folders are removed

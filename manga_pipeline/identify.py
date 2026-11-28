@@ -358,9 +358,11 @@ def _with_folder(ctx: workflow.Context, row: db.Row) -> db.Row:
     folder, problem = _folder(ctx, row["kavita_series_id"])
     with db.transaction(ctx.conn):
         if problem is None:
-            ctx.conn.execute("UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL", (folder, row["id"]))
-        else:
-            workflow.needs_human(ctx.conn, "series", row["id"], problem)
+            updated = ctx.conn.execute(
+                "UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL RETURNING *", (folder, row["id"])
+            ).fetchone()
+            return updated or db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (row["id"],))
+        workflow.needs_human(ctx.conn, "series", row["id"], problem)
     return db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (row["id"],))
 
 

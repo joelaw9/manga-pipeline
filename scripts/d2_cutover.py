@@ -30,9 +30,11 @@ CHAPTERS = """SELECT c.id FROM chapter c JOIN junk_scan js ON js.chapter_id = c.
 
 def run(conn: db.Connection, *, dry_run: bool) -> list[str]:
     """Clear the chapters' recorded candidates and bundles in 1 transaction (none with dry_run); return the lines."""
-    with db.transaction(conn):
+    if dry_run:
         ids = [r["id"] for r in conn.execute(CHAPTERS).fetchall()]
-        if not dry_run:
+    else:
+        with db.transaction(conn):
+            ids = [r["id"] for r in conn.execute(CHAPTERS).fetchall()]
             conn.execute("UPDATE junk_scan SET candidates = '[]', bundles = '[]' WHERE chapter_id = ANY(%s)", (ids,))
     return [
         f"chapters waiting on junk candidates: {len(ids)}" + (" (dry run: nothing cleared)" if dry_run else " cleared")

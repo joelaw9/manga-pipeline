@@ -1212,14 +1212,7 @@ def diff(ctx: workflow.Context, series: db.Row) -> Diff:
             title if title != (files[i]["comicinfo_title"] or "") else None,
         )
         for i, (v, _, cover, title, _) in todo.items()
-        if files[i]["state"] == "confirmed"
-        and i not in busy
-        and not (
-            files[i]["pending_path"]
-            or files[i]["indexed_since"]
-            or files[i]["pending_error"]
-            or files[i]["carry_cover"]
-        )
+        if files[i]["state"] == "confirmed" and i not in busy
     ]
     edits = chapter_names.edits(ctx.conn, series["id"])
     held = rewrite_plan.held(rows, edits, {i: f["unedited"] for i, f in files.items()})

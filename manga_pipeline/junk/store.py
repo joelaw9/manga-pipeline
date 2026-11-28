@@ -590,19 +590,35 @@ def new_act(conn: db.Connection, command: str, at: str, undoes: int | None = Non
     )[0]
 
 
+def _check_batch_result(id_list: Sequence[int], updated: set[int], state: str, action: str) -> None:
+    missing = next((i for i in id_list if i not in updated), None)
+    if missing is not None:
+        msg = f"decision {missing} is not {state}: it cannot be {action}"
+        raise ValueError(msg)
+    if len(updated) != len(id_list):
+        seen: set[int] = set()
+        dup = next(i for i in id_list if i in seen or seen.add(i))
+        msg = f"decision {dup} is not {state}: it cannot be {action}"
+        raise ValueError(msg)
+
+
 def retire(conn: db.Connection, ids: Iterable[int], act: int) -> None:
     """Retire active decisions by act, logged; ValueError for one that is not active."""
     if not db.in_transaction(conn):
         msg = "retire runs inside the caller's transaction"
         raise RuntimeError(msg)
-    for i in ids:
-        done = conn.execute(
-            sql.SQL("UPDATE junk_decision SET retired_by = %s WHERE id = %s AND {}").format(ACTIVE), (act, i)
-        ).rowcount
-        if done != 1:
-            msg = f"decision {i} is not active: it cannot be retired"
-            raise ValueError(msg)
-        _log(conn, act, [i], "retired")
+    id_list = list(ids)
+    if not id_list:
+        return
+    updated = {
+        r[0]
+        for r in conn.execute(
+            sql.SQL("UPDATE junk_decision SET retired_by = %s WHERE id = ANY(%s) AND {} RETURNING id").format(ACTIVE),
+            (act, id_list),
+        )
+    }
+    _check_batch_result(id_list, updated, "active", "retired")
+    _log(conn, act, id_list, "retired")
 
 
 def write(conn: db.Connection, rows: Iterable[Decision], act: int) -> list[int]:
@@ -623,16 +639,19 @@ def restore(conn: db.Connection, ids: Iterable[int], act: int) -> None:
     if not db.in_transaction(conn):
         msg = "restore runs inside the caller's transaction"
         raise RuntimeError(msg)
-    for i in ids:
-        done = conn.execute(
-            "UPDATE junk_decision SET retired_by = NULL WHERE id = %s AND retired_by IS NOT NULL"
-            " AND superseded_by IS NULL",
-            (i,),
-        ).rowcount
-        if done != 1:
-            msg = f"decision {i} is not retired: it cannot be restored"
-            raise ValueError(msg)
-        _log(conn, act, [i], "restored")
+    id_list = list(ids)
+    if not id_list:
+        return
+    updated = {
+        r[0]
+        for r in conn.execute(
+            """UPDATE junk_decision SET retired_by = NULL
+            WHERE id = ANY(%s) AND retired_by IS NOT NULL AND superseded_by IS NULL RETURNING id""",
+            (id_list,),
+        )
+    }
+    _check_batch_result(id_list, updated, "retired", "restored")
+    _log(conn, act, id_list, "restored")
 
 
 def unknown_series(conn: db.Connection, keys: Sequence[str]) -> list[str]:

@@ -166,7 +166,7 @@ def _rewrites(conn: db.Connection) -> list[str]:
         FROM published_file
         WHERE pending_path IS NOT NULL OR indexed_since IS NOT NULL OR pending_error IS NOT NULL ORDER BY id"""
     ).fetchall()
-    open_rewrites = db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(rewrite.OPEN_REWRITES))[0]
+    open_rewrites = rewrite.open_count(conn)
     if open_rewrites:
         lines.append(f"  rewrite chapters open: {open_rewrites}")
     unknown = db.one_row(conn, "SELECT count(DISTINCT series_id) FROM published_file WHERE cover_state IS NULL")[0]

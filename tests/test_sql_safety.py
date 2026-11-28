@@ -1,4 +1,4 @@
-"""Regression tests for SQL audit Batches 1-3 (data safety, schema 0085, efficiency)."""
+"""Regression tests for SQL audit Batches 1-4 (data safety, schema 0085, efficiency, simplicity)."""
 
 import json
 import shutil
@@ -580,3 +580,42 @@ def test_candidates_open_rows_cte_ordering_dedup_and_adopted_priority(tmp_path):
         assert ids == [k_both, k_adopted_only], (
             "non-adopted candidate sorts before adopted-only, duplicates collapse, done chapter excluded"
         )
+
+
+@budget(load="db")
+def test_store_retire_and_restore_batch_reject_duplicates_and_report_missing_first(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            now = db.now(conn)
+            act = store.new_act(conn, "redecide", now)
+            (d1,) = store.write(
+                conn,
+                [
+                    {
+                        "series_key": "Alpha",
+                        "kind": "page",
+                        "key": "1111111111111111|1.0",
+                        "verdict": "junk",
+                        "decider": "human",
+                        "decided_at": now,
+                        "source": "test",
+                    }
+                ],
+                act,
+            )
+        with pytest.raises(ValueError, match="decision 999 is not active: it cannot be retired"), db.transaction(conn):
+            store.retire(conn, [999, d1, d1], act)
+        with (
+            pytest.raises(ValueError, match=f"decision {d1} is not active: it cannot be retired"),
+            db.transaction(conn),
+        ):
+            store.retire(conn, [d1, d1], act)
+        with db.transaction(conn):
+            store.retire(conn, [d1], act)
+            act2 = store.new_act(conn, "undo", now, undoes=act)
+        with (
+            pytest.raises(ValueError, match=f"decision {d1} is not retired: it cannot be restored"),
+            db.transaction(conn),
+        ):
+            store.restore(conn, [d1, d1], act2)

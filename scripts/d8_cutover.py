@@ -27,16 +27,24 @@ HELD = sql.SQL("""SELECT DISTINCT jsonb_array_elements(js.candidates::jsonb)::bi
 )""").format(candidates.WAITING_SCANS)
 
 
+def _targets(conn: db.Connection) -> list[int]:
+    held = {r[0] for r in conn.execute(HELD)}
+    return [
+        r["id"]
+        for r in candidates.open_rows(conn)
+        if r["reviews"] == 0 and r["verdict"] is None and r["id"] not in held
+    ]
+
+
 def run(conn: db.Connection, *, dry_run: bool) -> list[str]:
     """Delete the open unreviewed candidates no held chapter lists, in 1 transaction; return the lines."""
-    with db.transaction(conn):
-        held = {r[0] for r in conn.execute(HELD)}
-        ids = [
-            r["id"]
-            for r in candidates.open_rows(conn)
-            if r["reviews"] == 0 and r["verdict"] is None and r["id"] not in held
-        ]
-        if not dry_run:
+    if dry_run:
+        with conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            ids = _targets(conn)
+    else:
+        with db.transaction(conn):
+            ids = _targets(conn)
             conn.execute("DELETE FROM junk_candidate WHERE id = ANY(%s)", (ids,))
     return [f"open unreviewed candidates: {len(ids)}" + (" (dry run: nothing deleted)" if dry_run else " deleted")]
 

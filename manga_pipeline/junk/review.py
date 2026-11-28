@@ -107,11 +107,11 @@ def listing(
         if shown:
             return [r for r in candidates.open_rows(conn) if r["id"] in shown and r["verdict"] is None]
         rows = listable(conn, cfg)
-        db.executemany(
-            conn,
-            "UPDATE junk_candidate SET review_id = %s, review_open = 1 WHERE id = %s",
-            [(review_id, r["id"]) for r in rows],
-        )
+        if rows:
+            conn.execute(
+                "UPDATE junk_candidate SET review_id = %s, review_open = 1 WHERE id = ANY(%s)",
+                (review_id, [r["id"] for r in rows]),
+            )
     return rows
 
 
@@ -275,7 +275,8 @@ def _record(
     bundle mark (SPEC "Junk decisions": a marked keep protects no gap). Returns the decisions written ([] for unsure).
     """
     if verdict == "unsure":
-        db.executemany(conn, "UPDATE junk_candidate SET verdict = 'unsure' WHERE id = %s", [(r["id"],) for r in rows])
+        if rows:
+            conn.execute("UPDATE junk_candidate SET verdict = 'unsure' WHERE id = ANY(%s)", ([r["id"] for r in rows],))
         return []
     decider = "claude" if review_id else "human"
     bundled = {i for ids in candidates.bundles(conn) for i in ids}

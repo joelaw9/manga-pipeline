@@ -413,7 +413,7 @@ def _free_dead_claims(ctx: Context) -> None:
     freed = ctx.conn.execute(
         sql.SQL("""UPDATE chapter c SET status = 'ready', claimed_by = NULL, updated_at = %(now)s
         WHERE c.status = 'claimed' AND c.claimed_by <> %(owner)s
-            AND (c.claimed_by = %(part)s OR c.claimed_by LIKE %(part)s || '@%%')
+            AND (c.claimed_by = %(part)s OR starts_with(c.claimed_by, %(part)s || '@'))
             AND NOT {held}
         RETURNING c.id, c.claimed_by""").format(held=lock.held_sql(sql.Identifier("c", "claimed_by"))),
         _params(ctx),
@@ -640,21 +640,21 @@ def needs_human(conn: db.Connection, kind: Literal["chapter", "series"], item_id
         raise RuntimeError(msg)
     row: db.Row
     if kind == "chapter":
-        conn.execute(
-            """UPDATE chapter SET status = 'needs_human', claimed_by = NULL, waiting_on = NULL, wait_data = NULL,
-                last_error = %s, updated_at = %s
-            WHERE id = %s""",
-            (reason, now(conn), item_id),
-        )
         row = db.one_row(
             conn,
-            """SELECT c.id, c.identity, c.stage, s.name FROM chapter c JOIN series s ON s.id = c.series_id
-            WHERE c.id = %s""",
-            (item_id,),
+            """UPDATE chapter c SET status = 'needs_human', claimed_by = NULL, waiting_on = NULL, wait_data = NULL,
+                last_error = %s, updated_at = %s
+            FROM series s WHERE c.id = %s AND s.id = c.series_id
+            RETURNING c.id, c.identity, c.stage, s.name""",
+            (reason, now(conn), item_id),
         )
     else:
-        conn.execute("UPDATE series SET status = 'needs_human', status_reason = %s WHERE id = %s", (reason, item_id))
-        row = db.one_row(conn, "SELECT id, name, origin, admitted_at FROM series WHERE id = %s", (item_id,))
+        row = db.one_row(
+            conn,
+            "UPDATE series SET status = 'needs_human', status_reason = %s WHERE id = %s"
+            " RETURNING id, name, origin, admitted_at",
+            (reason, item_id),
+        )
     notify.queue(conn, kind, item_id, *human_line(kind, row, reason))
     log.warning("needs human: %s %s: %s", kind, item_id, reason)
 
@@ -733,10 +733,8 @@ def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None
     later = STAGES[junk + 1 :]
     _back_to_junk(
         conn,
-        sql.SQL("series_id = %s AND status NOT IN ('done', 'needs_human') AND stage IN ({stages})").format(
-            stages=sql.SQL(",").join([sql.Placeholder()] * len(later))
-        ),
-        (from_series, *later),
+        sql.SQL("series_id = %s AND status NOT IN ('done', 'needs_human') AND stage = ANY(%s)"),
+        (from_series, list(later)),
     )
     conn.execute("UPDATE chapter SET series_id = %s WHERE series_id = %s", (to_series, from_series))
 

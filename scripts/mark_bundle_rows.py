@@ -111,10 +111,12 @@ def plan(conn: db.Connection, old: OldStore) -> tuple[list[int], Counter[str], l
 
 def run(conn: db.Connection, old: OldStore, *, dry_run: bool) -> list[str]:
     """Mark the rows plan finds in 1 transaction (none with dry_run); return the lines to print."""
-    with db.transaction(conn):
-        marks, counts, judged = plan(conn, old)
-        marked = 0
-        if not dry_run:
+    marked = 0
+    if dry_run:
+        _marks, counts, judged = plan(conn, old)
+    else:
+        with db.transaction(conn):
+            marks, counts, judged = plan(conn, old)
             marked = conn.execute(
                 "UPDATE junk_decision SET bundle = true WHERE id = ANY(%s) AND NOT bundle", (marks,)
             ).rowcount

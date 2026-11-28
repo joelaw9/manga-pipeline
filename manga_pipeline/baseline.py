@@ -61,8 +61,10 @@ def with_folder(ctx: workflow.Context, series: db.Row) -> db.Row | adoption.Prob
     if isinstance(folder, adoption.Problem):
         return folder
     with db.transaction(ctx.conn):
-        ctx.conn.execute("UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL", (folder, series["id"]))
-    return db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (series["id"],))
+        updated = ctx.conn.execute(
+            "UPDATE series SET folder = %s WHERE id = %s AND folder IS NULL RETURNING *", (folder, series["id"])
+        ).fetchone()
+    return updated or db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (series["id"],))
 
 
 def record_problem(cfg: config.Config, series: db.Row) -> str | None:

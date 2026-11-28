@@ -1036,9 +1036,11 @@ def ensure_series_layout(conn: db.Connection, series_id: int, chapter_pages: Ite
         return row[0]
     layout, _, _ = classify_layout(chapter_pages)
     with db.transaction(conn):
-        conn.execute(
+        inserted = conn.execute(
             """INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, %s, 'computed')
-            ON CONFLICT (series_id) DO NOTHING""",
+            ON CONFLICT (series_id) DO NOTHING RETURNING layout""",
             (series_id, layout),
-        )
+        ).fetchone()
+        if inserted is not None:
+            return inserted[0]
         return db.one_row(conn, "SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,))[0]
