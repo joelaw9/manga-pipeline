@@ -161,6 +161,7 @@ class FakeSuwayomi(suwayomi.Suwayomi):
         return self._manga(manga_id) if manga_id in self.manga_rows else None
 
     def chapters(self, manga_id):
+        _int_id(manga_id)
         rows = [c for c in self.chapter_rows.values() if c["mangaId"] == manga_id]
         return copy.deepcopy(sorted(rows, key=lambda c: c["sourceOrder"]))
 
@@ -170,6 +171,7 @@ class FakeSuwayomi(suwayomi.Suwayomi):
         return copy.deepcopy(row)
 
     def thumbnail(self, manga_id):
+        _int_id(manga_id)
         return self.thumbnails.get(manga_id)
 
     def download_queue(self):
@@ -194,8 +196,9 @@ class FakeSuwayomi(suwayomi.Suwayomi):
         A chapter already queued is skipped; so is one flagged with its file in place; one flagged whose file is gone is
         queued again.
         """
-        self.writes.append(("enqueue", list(chapter_ids)))
-        for chapter_id in chapter_ids:
+        ids = [_int_id(i) for i in chapter_ids]
+        self.writes.append(("enqueue", ids))
+        for chapter_id in ids:
             queued = any(e["chapter"] == chapter_id for e in self.queue)
             in_place = self.chapter_rows[chapter_id]["isDownloaded"] and self.path(chapter_id).exists()
             if not queued and not in_place:
@@ -203,8 +206,9 @@ class FakeSuwayomi(suwayomi.Suwayomi):
 
     def delete_downloaded(self, chapter_ids):
         """As Suwayomi: the file goes (a missing one is no error), emptied folders go, the flag is cleared."""
-        self.writes.append(("delete_downloaded", list(chapter_ids)))
-        for chapter_id in chapter_ids:
+        ids = [_int_id(i) for i in chapter_ids]
+        self.writes.append(("delete_downloaded", ids))
+        for chapter_id in ids:
             path = self.path(chapter_id)
             path.unlink(missing_ok=True)
             for folder in (path.parent, path.parent.parent):
@@ -214,8 +218,9 @@ class FakeSuwayomi(suwayomi.Suwayomi):
 
     def dequeue(self, chapter_ids):
         """As Suwayomi: the chapters leave the queue; one not queued is no error."""
-        self.writes.append(("dequeue", list(chapter_ids)))
-        self.queue = [e for e in self.queue if e["chapter"] not in chapter_ids]
+        ids = [_int_id(i) for i in chapter_ids]
+        self.writes.append(("dequeue", ids))
+        self.queue = [e for e in self.queue if e["chapter"] not in ids]
 
     def start_downloader(self):
         self.writes.append(("start_downloader",))
@@ -223,13 +228,17 @@ class FakeSuwayomi(suwayomi.Suwayomi):
 
     def search_source(self, source_id, title):
         """Return the source's manga whose title contains `title`, whatever the case."""
-        self.writes.append(("search_source", str(source_id), title))
-        self._check_source(str(source_id))
+        if not isinstance(source_id, str):
+            msg = f"search_source: source_id must be str, got {type(source_id).__name__}"
+            raise TypeError(msg)
+        self.writes.append(("search_source", source_id, title))
+        self._check_source(source_id)
         rows = self.manga_rows.values()
-        hits = [m["id"] for m in rows if m["sourceId"] == str(source_id) and title.casefold() in m["title"].casefold()]
+        hits = [m["id"] for m in rows if m["sourceId"] == source_id and title.casefold() in m["title"].casefold()]
         return [self._manga(manga_id) for manga_id in sorted(hits)]
 
     def fetch_manga_and_chapters(self, manga_id):
+        _int_id(manga_id)
         self.writes.append(("fetch_manga_and_chapters", manga_id))
         self._check_source(self.manga_rows[manga_id]["sourceId"])
         for chapter_id in [i for i, c in self.unlisted.items() if c["mangaId"] == manga_id]:
@@ -243,6 +252,7 @@ class FakeSuwayomi(suwayomi.Suwayomi):
 
     def chapter_pages(self, chapter_id):
         """As Suwayomi's reader: the page URLs of a chapter whose pages were set; nothing is downloaded."""
+        _int_id(chapter_id)
         self.writes.append(("chapter_pages", chapter_id))
         chapter = self.chapter_rows[chapter_id]
         self._check_source(self.manga_rows[chapter["mangaId"]]["sourceId"])
@@ -251,6 +261,9 @@ class FakeSuwayomi(suwayomi.Suwayomi):
 
     def page(self, url):
         """Return the bytes of a page URL chapter_pages gave."""
+        if not url.startswith("/api/v1/"):
+            msg = f"FakeSuwayomi.page: URL must start with '/api/v1/', got {url!r}"
+            raise ValueError(msg)
         _, manga_id, _, order, _, n = url.removeprefix("/api/v1/").split("/")
         self._check_source(self.manga_rows[int(manga_id)]["sourceId"])
         (chapter_id,) = [
@@ -287,6 +300,7 @@ class FakeSuwayomi(suwayomi.Suwayomi):
 
 
 def _int_id(value):
-    """As Suwayomi: an id variable is Int!, so a missing one is a GraphQL error, not an empty answer."""
-    if not isinstance(value, int):
+    """As Suwayomi: an id variable is Int!, so a missing or non-int one is a GraphQL error, not an empty answer."""
+    if type(value) is not int:
         raise suwayomi.GraphQLError([{"message": f"Variable '$id' has an invalid value: {value!r}"}])
+    return value

@@ -24,6 +24,17 @@ LOADS = {
     ("yaml", "safe_load_all"),
     ("yaml", "full_load_all"),
     ("yaml", "unsafe_load_all"),
+    ("yaml", "compose"),
+    ("yaml", "compose_all"),
+    ("yaml", "compose_node"),
+    ("yaml", "BaseLoader"),
+    ("yaml", "SafeLoader"),
+    ("yaml", "FullLoader"),
+    ("yaml", "UnsafeLoader"),
+    ("yaml", "CLoader"),
+    ("yaml", "CSafeLoader"),
+    ("yaml", "CFullLoader"),
+    ("yaml", "CUnsafeLoader"),
 }
 
 # (module path below manga_pipeline/, enclosing function) of every load allowed; "" for module level.
@@ -90,29 +101,46 @@ READERS = {
 def _aliases(tree: ast.Module) -> dict[str, tuple[str, str]]:
     """Return {local name: (module, function or "")} of every json / yaml import in a module, aliases included.
 
-    `import json as jsonlib` gives {"jsonlib": ("json", "")}, `from json import loads` {"loads": ("json", "loads")}.
+    `import json as jsonlib` gives {"jsonlib": ("json", "")}, `from json import loads` {"loads": ("json", "loads")},
+    and submodule imports (`import json.decoder`, `from yaml.loader import SafeLoader`) normalize to ("json"|"yaml").
     """
     names: dict[str, tuple[str, str]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name in {"json", "yaml"}:
-                    names[alias.asname or alias.name] = (alias.name, "")
-        elif isinstance(node, ast.ImportFrom) and node.module in {"json", "yaml"}:
-            for alias in node.names:
-                names[alias.asname or alias.name] = (node.module, alias.name)
+                top = alias.name.split(".", 1)[0]
+                if top in {"json", "yaml"}:
+                    names[alias.asname or top] = (top, "")
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            top = node.module.split(".", 1)[0]
+            if top in {"json", "yaml"}:
+                for alias in node.names:
+                    names[alias.asname or alias.name] = (top, alias.name)
     return names
 
 
+def _root_name(node: ast.expr) -> str | None:
+    """Return the leftmost Name id of a dotted Attribute chain (`a.b.c` -> `'a'`), else None."""
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
 def _is_load(node: ast.AST, aliases: dict[str, tuple[str, str]]) -> bool:
-    """Return whether a node references a JSON or YAML loader (LOADS, through its import alias) or is a .json() call."""
+    """Return whether a node references a JSON or YAML loader (LOADS, through its import alias) or a .json attribute."""
     if isinstance(node, ast.Call):
         return isinstance(node.func, ast.Attribute) and node.func.attr == "json"
     if isinstance(node, ast.Name):
         return aliases.get(node.id) in LOADS
-    if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name) or node.value.id not in aliases:
+    if not isinstance(node, ast.Attribute):
         return False
-    module, name = aliases[node.value.id]
+    if node.attr == "json":
+        return True
+    root = _root_name(node.value)
+    if root is None or root not in aliases:
+        return False
+    module, name = aliases[root]
     return not name and (module, node.attr) in LOADS
 
 
@@ -154,8 +182,10 @@ def test_every_json_and_yaml_load_is_in_a_listed_reader():
 def test_every_loader_reference_is_found_through_aliases_and_nested_scopes():
     text = """\
 import json as jsonlib
+import json.decoder
 import yaml
 from json import loads as parse
+from yaml.loader import SafeLoader
 
 class Service:
     def json(self, r):
@@ -165,6 +195,18 @@ def reply(r):
     def inner():
         return r.json()
     return inner
+
+def uncalled_json(r):
+    return r.json
+
+def submod_decoder():
+    return json.decoder.JSONDecoder().decode
+
+def submod_loader(t):
+    return SafeLoader(t)
+
+def composed(t):
+    return yaml.compose(t)
 
 def read(t):
     return yaml.safe_load(t)
@@ -193,6 +235,10 @@ def imported(t):
     assert sites("m.py", text) == {
         ("m.py", "Service.json"),
         ("m.py", "reply.inner"),
+        ("m.py", "uncalled_json"),
+        ("m.py", "submod_decoder"),
+        ("m.py", "submod_loader"),
+        ("m.py", "composed"),
         ("m.py", "read"),
         ("m.py", "unsafe"),
         ("m.py", "every"),

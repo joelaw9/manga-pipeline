@@ -131,7 +131,7 @@ LINK_CHECKS = SMOKE_CHECKS
 EDIT_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.NAMING_OVERRIDES)
 # series names reads Kavita, the override files and every file of a series due a rename; series rename writes them.
 NAMES_CHECKS = (*EDIT_CHECKS, preflight.SERVICE_SETTINGS)
-RENAME_CHECKS = (*RESET_CHECKS, *NAMES_CHECKS)
+RENAME_CHECKS = tuple(dict.fromkeys((*RESET_CHECKS, *NAMES_CHECKS)))
 # source survey, measure and search read the clients and scope; survey and measure read library files.
 SOURCE_READ_CHECKS = SMOKE_CHECKS
 SOURCE_MEASURE_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT)

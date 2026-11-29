@@ -29,7 +29,12 @@ class Junk:
     def __init__(self, child_config, argv):
         """Keep the child config and the Bash rules of argv's --allowedTools."""
         self.prefix = [sys.executable, "-m", "manga_pipeline.cli", "--config", str(child_config), "junk"]
-        allowed = argv[argv.index("--allowedTools") + 1 : argv.index("--add-dir")] if "--allowedTools" in argv else []
+        allowed = []
+        if "--allowedTools" in argv:
+            for item in argv[argv.index("--allowedTools") + 1 :]:
+                if item.startswith("--"):
+                    break
+                allowed.append(item)
         self.rules = [a[len("Bash(") : -1] for a in allowed if a.startswith("Bash(") and a.endswith(")")]
         self.denials = []
 
@@ -111,6 +116,7 @@ class Run:
             tool_uses(f"m{self.calls}", reads, self.context)
             self.calls += 1
         else:  # show
+            assert self.listed, "fake_claude: 'show' requires a non-empty prior 'list'"
             for cid in self.listed:
                 self.log.append(["show", *self.junk("show", cid)])
                 show = [(f"t{self.calls}", "Bash", {"command": self.junk.text("show", cid)})]
@@ -126,6 +132,7 @@ class Run:
             self.listed = [line.split("\t")[0] for line in out.splitlines() if line]
             self.log.append(["list", code, self.listed])
         elif action.startswith("decide:"):
+            assert self.listed, f"fake_claude: {action!r} requires a non-empty prior 'list'"
             self.log.extend(["decide", *junk("decide", cid, action.split(":")[1])] for cid in self.listed)
         elif action.startswith("decide_batch:"):
             raw = action.split(":", 1)[1].strip()
@@ -144,6 +151,9 @@ class Run:
             self.log.append(
                 ["edge_clean", *junk("cut", "--edge", *action.split(":", 1)[1].split(), "--apply-if-clean")]
             )
+        else:
+            msg = f"fake_claude: unknown action {action!r}"
+            raise ValueError(msg)
 
 
 def main():

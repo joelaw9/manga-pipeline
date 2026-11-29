@@ -20,8 +20,11 @@ _rows, _tags = {}, {}
 TAG = "timing_budget"  # user_properties name carrying a test's budget tag from a worker to the controller
 
 
-class NetworkBlockedError(AssertionError):
+class NetworkBlockedError(BaseException):
     """A test attempted a network connection; tests are offline."""
+
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def _refuse(*_args, **_kwargs):
@@ -29,11 +32,46 @@ def _refuse(*_args, **_kwargs):
     raise NetworkBlockedError(msg)
 
 
+def _check_host(host: object) -> None:
+    if host is None:
+        return
+    name = (host.decode() if isinstance(host, bytes) else str(host)).lower()
+    if name in _LOCAL_HOSTS:
+        return
+    if name != config.cached()["database"]["host"].lower():
+        msg = f"tests are offline: DNS lookup for {name!r} was attempted"
+        raise NetworkBlockedError(msg)
+
+
+def block_network(patch) -> None:
+    """Refuse every socket connect and non-loopback DNS lookup: tests are offline."""
+    real_getaddrinfo = socket.getaddrinfo
+    real_gethostbyname = socket.gethostbyname
+    real_gethostbyname_ex = socket.gethostbyname_ex
+
+    def guarded_getaddrinfo(host, port, *args, **kwargs):
+        _check_host(host)
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    def guarded_gethostbyname(hostname):
+        _check_host(hostname)
+        return real_gethostbyname(hostname)
+
+    def guarded_gethostbyname_ex(hostname):
+        _check_host(hostname)
+        return real_gethostbyname_ex(hostname)
+
+    patch(socket.socket, "connect", _refuse)
+    patch(socket.socket, "connect_ex", _refuse)
+    patch(socket, "getaddrinfo", guarded_getaddrinfo)
+    patch(socket, "gethostbyname", guarded_gethostbyname)
+    patch(socket, "gethostbyname_ex", guarded_gethostbyname_ex)
+
+
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
-    """Refuse every socket connection in every test: tests are offline."""
-    monkeypatch.setattr(socket.socket, "connect", _refuse)
-    monkeypatch.setattr(socket.socket, "connect_ex", _refuse)
+    """Refuse every socket connection and non-loopback DNS lookup in every test: tests are offline."""
+    block_network(monkeypatch.setattr)
 
 
 @pytest.fixture(autouse=True)

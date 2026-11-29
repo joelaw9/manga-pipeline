@@ -45,6 +45,12 @@ def unit(cfg, conn, n, text, verdict):
         (OK, "junk", None, (False, True)),
         (OK.replace("reads 2", "reads 1"), "junk", "keep", (False, False)),  # read too few images
         (OK.replace("ok: 4 turn(s),", "error: claude exited 1;"), "junk", "keep", (False, False)),
+        (
+            f"{OK.replace('ok: 4 turn(s),', 'error: claude exited 1;')}; stderr: boom, shown bad",
+            "junk",
+            "keep",
+            (False, False),
+        ),
     ],
 )
 @budget(load="db", seconds=10)

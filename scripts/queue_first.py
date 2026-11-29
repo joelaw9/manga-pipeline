@@ -85,21 +85,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cfg = config.init(args.config)
     logs.setup(cfg, None)
-    if not db.built(cfg):
+    try:
+        conn = db.open_database(cfg, builds=False)
+    except db.NoDatabaseError:
         sys.stderr.write(f"no database {cfg['database']['name']} built yet: nothing to queue\n")
         return 2
-    if args.scheduled:
-        with closing(db.open_database(cfg, builds=False)) as conn:
+    with closing(conn):
+        if args.scheduled:
             since = pause.paused(conn)
-        if since is not None:
-            sys.stdout.write(f"automation paused since {since}: nothing queued\n")
-            return 0
-    try:
-        with closing(db.connect(cfg)) as conn:
+            if since is not None:
+                sys.stdout.write(f"automation paused since {since}: nothing queued\n")
+                return 0
+        try:
             lines = front_load(cfg, conn, kavita_client.from_config(cfg))
-    except (Unreachable, ReadingError) as e:
-        sys.stderr.write(f"queue_first: {e}\n")
-        return 1
+        except (Unreachable, ReadingError) as e:
+            sys.stderr.write(f"queue_first: {e}\n")
+            return 1
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
