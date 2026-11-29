@@ -13,7 +13,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, export, intake
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.metadata import human, kavita_write
+from manga_pipeline.metadata import human, kavita_write, merge
 
 from tests.timing import budget
 from tests.world import World
@@ -532,3 +532,123 @@ def test_a_written_series_gaining_a_wrong_link_gets_only_the_removal(world):
     world.run(export)
     assert field_writes(world)[before:] == [("metadata", kavita_id)], "1 metadata write, nothing else"
     assert "mangabaka.org/99" not in meta(world, kavita_id)["webLinks"], "the link to another MangaBaka id removed"
+
+
+# ---------------------------------------------------------------- Phase 10.14 (A8: Duplicate tag)
+
+
+@budget(load="pure")
+def test_find_duplicates_matches_ids_and_bracket_stripped_names_and_skips_parts_and_exempt():
+    entries: list[merge.DuplicateEntry] = [
+        {"series_id": 1, "library_id": 4, "name": "Solo Leveling", "ids": {}},
+        {"series_id": 2, "library_id": 4, "name": "Solo Leveling (Official) [Color]", "ids": {}},
+        {"series_id": 3, "library_id": 9, "name": "Solo Leveling", "ids": {}},  # other library
+        {"series_id": 4, "library_id": 4, "name": "Alpha", "ids": {"anilist": "999"}},
+        {"series_id": 5, "library_id": 4, "name": "Beta", "ids": {"anilist": "999"}},
+        {"series_id": 6, "library_id": 4, "name": "Tower Part 1", "ids": {"mangadex": MD}},
+        {"series_id": 7, "library_id": 4, "name": "Tower Part 2", "ids": {"mangadex": MD}},
+        {"series_id": 8, "library_id": 4, "name": "Solo Leveling (Webtoon)", "ids": {}},
+    ]
+    assert merge.find_duplicates(entries) == {1, 2, 4, 5, 8}, (
+        "same-library name/id matches are grouped; other libraries and numbered parts are excluded"
+    )
+    assert merge.find_duplicates(entries, exempt={2}) == {1, 4, 5, 8}, (
+        "exempting 1 member of a 3-way group leaves the other 2 paired"
+    )
+    assert merge.find_duplicates(entries, exempt={4}) == {1, 2, 8}, "exempting 1 member of a pair clears both members"
+
+    base = merge.SeriesFields(
+        summary=None,
+        genres=(),
+        tags=("Action",),
+        status=None,
+        age_rating=None,
+        age_rating_kavita=None,
+        language=None,
+        writers=(),
+        pencillers=(),
+        links=(),
+        kavita_ids={},
+    )
+    tagged = merge.with_duplicate(base, duplicate=True)
+    assert tagged.tags == ("Action", "Duplicate"), "Duplicate tag appended when duplicate=True"
+    assert merge.with_duplicate(tagged, duplicate=True).tags == ("Action", "Duplicate"), (
+        "Duplicate tag is not added twice"
+    )
+    assert merge.with_duplicate(base, duplicate=False).tags == ("Action",), "unchanged when duplicate=False"
+
+
+@budget(5.0, load="db")
+def test_duplicate_tag_is_added_and_pruned_when_peers_or_not_duplicates_change(world):
+    kid_a = checked(world, name="Solo Leveling", mb_id=50)
+    world.run(export)
+    assert "Duplicate" not in [t["title"] for t in meta(world, kid_a).get("tags", [])], (
+        "single series has no Duplicate tag"
+    )
+    assert due(world) == [], "written series is up to date"
+
+    # Adding a same-library peer with matching bracket-stripped name re-queues series A automatically.
+    kid_b = checked(world, name="Solo Leveling (Official)", mb_id=51)
+    assert sorted(due(world)) == sorted([kid_a, kid_b]), (
+        "adding a duplicate peer makes the already-written series due again without bumping its data_version"
+    )
+    world.run(export)
+    assert "Duplicate" in [t["title"] for t in meta(world, kid_a).get("tags", [])], "series A gets Duplicate tag"
+    assert "Duplicate" in [t["title"] for t in meta(world, kid_b).get("tags", [])], "series B gets Duplicate tag"
+    assert due(world) == [], "both series are up to date once tagged"
+
+    # Exempting series B via not_duplicates: true re-queues both A and B and prunes Duplicate from both
+    # (even when Duplicate was the only tag on the series).
+    execute(world, "UPDATE series SET rules_key = name WHERE rules_key IS NULL")
+    ((rules_key_b,),) = world.rows("SELECT rules_key FROM series WHERE kavita_series_id = %s", kid_b)
+    assert rules_key_b is not None, "rules_key is set on the series"
+    overrides = config.abs_path(world.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    (overrides / f"{rules_key_b}.yaml").write_text("not_duplicates: true\n", encoding="utf-8")
+    assert sorted(due(world)) == sorted([kid_a, kid_b]), (
+        "setting not_duplicates: true re-queues both peers to prune Duplicate"
+    )
+    world.run(export)
+    assert "Duplicate" not in [t["title"] for t in meta(world, kid_a).get("tags", [])], "Duplicate pruned from series A"
+    assert "Duplicate" not in [t["title"] for t in meta(world, kid_b).get("tags", [])], "Duplicate pruned from series B"
+    assert due(world) == [], "both series stay up to date after pruning"
+
+
+@budget(5.0, load="db")
+def test_deleting_duplicate_peer_in_kavita_prunes_duplicate_from_survivor(world):
+    kid_a = checked(world, name="Solo Leveling", mb_id=50)
+    kid_b = checked(world, name="Solo Leveling (Official)", mb_id=51)
+    world.run(export)
+    assert "Duplicate" in [t["title"] for t in meta(world, kid_a).get("tags", [])], "survivor starts tagged Duplicate"
+
+    # Deleting the redundant copy in Kavita leaves its DB row, but live library filtering excludes it.
+    del world.kavita.series_rows[kid_b]
+    assert kid_a in due(world), "deleting peer in Kavita re-queues survivor even before next library.sync"
+    world.run(export)
+    assert "Duplicate" not in [t["title"] for t in meta(world, kid_a).get("tags", [])], (
+        "Duplicate pruned from survivor after peer deletion"
+    )
+    assert due(world) == [], "both survivor and deleted peer settle after export"
+
+
+@budget(5.0, load="db")
+def test_duplicate_pruned_from_imported_or_multi_tag_series_when_sources_give_no_tags(world):
+    kid = checked(world, name="Solo Leveling", mb_id=50)
+    sid = series_id(world, kid)
+    # Simulate kavita_enrich having written locked tags including Duplicate while sources now yield no tags.
+    world.kavita.metadata_rows[kid]["tags"] = [
+        {"id": 1, "title": "ImportedTag"},
+        {"id": 2, "title": "Duplicate"},
+    ]
+    world.kavita.metadata_rows[kid]["tagsLocked"] = True
+    execute(
+        world,
+        "INSERT INTO series_import (series_id, fields) VALUES (%s, %s)",
+        sid,
+        '["tags"]',
+    )
+    world.run(export)
+    titles = [t["title"] for t in meta(world, kid).get("tags", [])]
+    assert titles == ["ImportedTag"], (
+        "Duplicate is pruned from imported locked tags while non-Duplicate tags stay when sources give none"
+    )

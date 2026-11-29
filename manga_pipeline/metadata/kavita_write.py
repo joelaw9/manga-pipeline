@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from manga_pipeline import config, db, errors, workflow
+from manga_pipeline import config, db, errors, volumes, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients.kavita_match import normalize
@@ -74,24 +74,71 @@ class _State(TypedDict):
     cover: str | None  # sha256
 
 
-def inputs(version: int, rules: tags.Rules) -> str:
-    """Return what a series' written fields come from: its data version, the tag rules and this code."""
-    return f"{version}:{rules.fingerprint}:{CODE}"
+def duplicate_series(ctx: workflow.Context) -> set[int]:
+    """Return the ids of live Kavita-held series currently in a duplicate group (merge.find_duplicates)."""
+    lib_id = ctx.cfg["kavita"]["library_id"]
+    live = {s["id"]: s for s in ctx.kavita.series_in_library(lib_id)}
+    if not live:
+        return set()
+    rows = ctx.conn.execute(
+        """SELECT id, kavita_series_id, kavita_library_id, name, rules_key FROM series
+        WHERE kavita_library_id = %s AND kavita_series_id = ANY(%s)""",
+        (lib_id, sorted(live)),
+    ).fetchall()
+    if not rows:
+        return set()
+    by_series: dict[int, list[tuple[str, str, str]]] = {}
+    for r in ctx.conn.execute(
+        """SELECT series_id, source, origin, source_id FROM series_source_id
+        WHERE source = ANY(%s)""",
+        (list(merge.DUPLICATE_SOURCES),),
+    ):
+        by_series.setdefault(r["series_id"], []).append((r["source"], r["origin"], r["source_id"]))
+    overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
+    exempt: set[int] = set()
+    entries: list[merge.DuplicateEntry] = []
+    for r in rows:
+        sid = r["id"]
+        if r["rules_key"]:
+            try:
+                if volumes.not_duplicates(overrides, r["rules_key"]):
+                    exempt.add(sid)
+            except volumes.OverrideError as e:
+                log.warning("series %s: ignoring malformed override file for not_duplicates: %s", sid, e)
+        agreed, _ = ids.resolve(by_series.get(sid, ()))
+        entries.append(
+            {
+                "series_id": sid,
+                "library_id": r["kavita_library_id"],
+                "name": live[r["kavita_series_id"]]["name"] or r["name"] or "",
+                "ids": agreed,
+            }
+        )
+    return merge.find_duplicates(entries, exempt)
 
 
-def due(ctx: workflow.Context, rules: tags.Rules) -> list[int]:
+def inputs(version: int, rules: tags.Rules, *, duplicate: bool = False) -> str:
+    """Return what a series' written fields come from: its data version, duplicate flag, tag rules and this code."""
+    return f"{version}:{int(duplicate)}:{rules.fingerprint}:{CODE}"
+
+
+def due(ctx: workflow.Context, rules: tags.Rules, *, duplicates: set[int] | None = None) -> list[int]:
     """Return the ids of the in-scope Kavita series with a completed check whose fields or cover need writing.
 
-    Their written fields or cover are out of date, or written to another Kavita series (Kavita recreated it).
+    Their written fields, duplicate status or cover are out of date, or written to another Kavita series (Kavita
+    recreated it).
     """
+    dups = duplicate_series(ctx) if duplicates is None else duplicates
     rows = ctx.conn.execute(
         sql.SQL("""SELECT s.id FROM series s JOIN series_check k ON k.series_id = s.id
         LEFT JOIN series_written w ON w.series_id = s.id LEFT JOIN series_cover c ON c.series_id = s.id
         WHERE s.status = 'ok' AND s.kavita_series_id IS NOT NULL AND k.data_version > 0 AND {scope}
-            AND (w.series_id IS NULL OR w.inputs <> k.data_version || ':' || %(tags)s || ':' || %(merge)s
+            AND (w.series_id IS NULL
+                OR w.inputs <> k.data_version || ':' || CASE WHEN s.id = ANY(%(dups)s) THEN '1' ELSE '0' END
+                    || ':' || %(tags)s || ':' || %(merge)s
                 OR w.kavita_series_id <> s.kavita_series_id OR c.sha256 IS DISTINCT FROM w.cover_sha256)
         ORDER BY s.id""").format(scope=workflow.SCOPE),
-        {**workflow.scope_params(ctx.cfg), "tags": rules.fingerprint, "merge": CODE},
+        {**workflow.scope_params(ctx.cfg), "dups": sorted(dups), "tags": rules.fingerprint, "merge": CODE},
     ).fetchall()
     return [r[0] for r in rows]
 
@@ -108,16 +155,17 @@ def run(ctx: workflow.Context) -> None:
         log.info("%s: tag rules changed: every series' fields are worked out again", ctx.part)
         with db.transaction(ctx.conn):
             workflow.set_meta(ctx.conn, FINGERPRINT, rules.fingerprint)
-    for series_id in due(ctx, rules):
+    duplicates = duplicate_series(ctx)
+    for series_id in due(ctx, rules, duplicates=duplicates):
         try:
-            write(ctx, series_id, rules)
+            write(ctx, series_id, rules, duplicate=series_id in duplicates)
         except (http.HttpError, kavita_client.CoverError, kavita_client.ReplyError, OSError) as e:
             if errors.is_share_error(e):
                 raise  # the share: the run's problem
             log.warning("series %s: fields not written: %s", series_id, e)
 
 
-def write(ctx: workflow.Context, series_id: int, rules: tags.Rules) -> None:
+def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate: bool | None = None) -> None:
     """Write 1 series' fields to its Kavita series: scalars, lists, people, links and ids, then its cover.
 
     Nothing is written when Kavita no longer holds the series: its inputs and current cover are recorded, so it is due
@@ -127,6 +175,7 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules) -> None:
     conn, kv = ctx.conn, ctx.kavita
     series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (series_id,))
     kid = series["kavita_series_id"]
+    is_dup = series_id in duplicate_series(ctx) if duplicate is None else duplicate
     # The version first: a check that commits before the fields are read only makes them newer than it says
     version = db.one_row(conn, "SELECT data_version FROM series_check WHERE series_id = %s", (series_id,))[0]
     state = _state(conn, series_id, kid)
@@ -134,13 +183,13 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules) -> None:
         log.info("series %s (%s): not written: Kavita no longer holds series %s", series_id, series["name"], kid)
         cover = conn.execute("SELECT sha256 FROM series_cover WHERE series_id = %s", (series_id,)).fetchone()
         state["cover"] = cover[0] if cover else None
-        _record(conn, series_id, kid, inputs(version, rules), state)
+        _record(conn, series_id, kid, inputs(version, rules, duplicate=is_dup), state)
         return
-    fields = merge.stored(conn, series_id, rules)
+    fields = merge.with_duplicate(merge.stored(conn, series_id, rules), duplicate=is_dup)
     imported = conn.execute("SELECT * FROM series_import WHERE series_id = %s", (series_id,)).fetchone()
 
     def record(*, final: bool = False) -> None:
-        _record(conn, series_id, kid, inputs(version, rules) if final else INCOMPLETE, state)
+        _record(conn, series_id, kid, inputs(version, rules, duplicate=is_dup) if final else INCOMPLETE, state)
 
     guard = _Guard(series, state, imported)
     _write_scalars(kv, kid, fields, guard)
@@ -201,11 +250,20 @@ def _write_lists(
     Recorded after its add step and once it is whole. A source that gives nothing never clears a list.
     """
     written = guard.state["written"]
+    dup_key = normalize(merge.DUPLICATE_TAG)
     for name, (key, lock, names_of) in LISTS.items():
         values = names_of(fields)
         if not values:
-            continue
-        meta = kv.metadata(kid)
+            if name != "tags":
+                continue
+            meta = kv.metadata(kid)
+            held_tags: list[Tag] = meta.get(key) or []
+            if dup_key not in {normalize(t["title"]) for t in held_tags}:
+                continue
+            # Sources gave no tags: prune only Duplicate (leaving any other tags untouched).
+            values = tuple(t["title"] for t in held_tags if normalize(t["title"]) != dup_key)
+        else:
+            meta = kv.metadata(kid)
         if not guard.may(name, locked=meta.get(lock), current=_list_key(meta.get(key)), ours=_key(values)):
             continue
 
@@ -302,12 +360,12 @@ def _set_list(
     held: list[Tag] = meta.get(key) or []
     have = {normalize(v["title"]) for v in held}
     added = [v for v in dict.fromkeys(values) if normalize(v) not in have]
-    if added or not meta.get(lock):
+    if added or (values and not meta.get(lock)):
         entries: list[Tag] = held + [{"id": 0, "title": v} for v in added]
         meta[key] = entries
         meta[lock] = True
         kv.update_metadata(meta)
-        added_step(_key(v["title"] for v in entries))  # entries is never empty: values is not
+        added_step(_key(v["title"] for v in entries))  # entries is non-empty: added or values is non-empty
     if have - wanted:
         meta = kv.metadata(kid)
         now: list[Tag] = meta.get(key) or []

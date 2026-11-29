@@ -263,7 +263,7 @@ def test_join_parts_is_read_from_the_file_and_true_without_it(tmp_path):
 
 
 @budget(load="fs")
-@pytest.mark.parametrize("key", ["join_parts", "source_titles"])
+@pytest.mark.parametrize("key", ["join_parts", "source_titles", "not_duplicates"])
 @pytest.mark.parametrize("value", ["'no'", "0", ""])
 def test_a_switch_that_is_not_true_or_false_is_an_override_error(tmp_path, key, value):
     write_override(tmp_path, "Solo Leveling", f"{key}: {value}\n")
@@ -304,3 +304,15 @@ def test_override_file_caches_until_modified_or_deleted(tmp_path, monkeypatch):
 
     path.unlink()
     assert volumes.override_file(tmp_path, "Solo Leveling") is None, "deleted file invalidates cache"
+
+
+@budget(load="fs")
+def test_not_duplicates_override_accepts_booleans_and_rejects_other_values(tmp_path):
+    assert volumes.not_duplicates(tmp_path, "Missing") is False, "missing override defaults to False"
+    write_override(tmp_path, "Series A", "not_duplicates: true\n")
+    assert volumes.not_duplicates(tmp_path, "Series A") is True, "not_duplicates: true is accepted"
+    write_override(tmp_path, "Series A", "not_duplicates: false\n")
+    assert volumes.not_duplicates(tmp_path, "Series A") is False, "not_duplicates: false is accepted"
+    write_override(tmp_path, "Series A", "not_duplicates: 'yes'\n")
+    with pytest.raises(volumes.OverrideError, match="not_duplicates"):
+        volumes.not_duplicates(tmp_path, "Series A")

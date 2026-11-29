@@ -8,15 +8,18 @@ D7.11): status from MangaBaka (else AniList, else MangaDex), age rating from Man
 language from MangaDex, writers and pencillers from AniList's staff.
 """
 
+import dataclasses
 import html.parser
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import override
+from typing import TypedDict, override
 
 from markdown_it import MarkdownIt
 
 from manga_pipeline import db
-from manga_pipeline.metadata import ids, tags
+from manga_pipeline.clients.kavita_match import normalize
+from manga_pipeline.metadata import ids, search, tags
 from manga_pipeline.metadata.records import SOURCE_RECORDS, STORED, SeriesRecords
 from manga_pipeline.replies.sources import (
     AniListMedia,
@@ -40,6 +43,52 @@ AGE_RATING = {
 }
 WRITER_ROLES = {"Story", "Story & Art"}  # AniList staff roles, exactly
 PENCILLER_ROLES = {"Art", "Story & Art"}
+DUPLICATE_TAG = "Duplicate"
+DUPLICATE_SOURCES = ("mangaupdates", "mangadex", "anilist")
+_DIGITS = re.compile(r"\d+")
+
+
+class DuplicateEntry(TypedDict):
+    """What find_duplicates reads of 1 Kavita-held series: its id, library, name and agreed source ids."""
+
+    series_id: int
+    library_id: int
+    name: str
+    ids: Mapping[str, str]
+
+
+def find_duplicates(entries: Sequence[DuplicateEntry], exempt: Collection[int] = ()) -> set[int]:
+    """Return the series ids in a same-library duplicate group (SPEC "Metadata", A8).
+
+    2 non-exempt series in the same library are duplicates when they share an agreed MangaUpdates, MangaDex or AniList
+    id, or have the same non-empty normalized name after stripping up to 2 trailing bracketed suffixes. Series whose
+    names hold different number sets ("Part 1" vs "Part 2") are treated as parts, not duplicates.
+    """
+    active = [e for e in entries if e["series_id"] not in exempt]
+    by_id = {e["series_id"]: e for e in active}
+    keys: dict[tuple[int, str, str], list[int]] = {}
+    for e in active:
+        sid, lib = e["series_id"], e["library_id"]
+        for site in DUPLICATE_SOURCES:
+            value = e["ids"].get(site)
+            if value:
+                keys.setdefault((lib, site, value), []).append(sid)
+        stripped = search.TRAILING_BRACKETS.sub("", search.TRAILING_BRACKETS.sub("", e["name"]))
+        norm = normalize(stripped)
+        if norm:
+            keys.setdefault((lib, "name", norm), []).append(sid)
+
+    duplicates: set[int] = set()
+    for sids in keys.values():
+        for i, a in enumerate(sids):
+            na = set(_DIGITS.findall(by_id[a]["name"]))
+            for b in sids[i + 1 :]:
+                nb = set(_DIGITS.findall(by_id[b]["name"]))
+                if na and nb and na != nb:
+                    continue
+                duplicates.add(a)
+                duplicates.add(b)
+    return duplicates
 
 
 @dataclass(frozen=True)
@@ -58,6 +107,13 @@ class SeriesFields:
     links: tuple[str, ...]  # series page URLs, 1 per source
     # {"aniListId", "malId", "mangaBakaId"}: ints, None when unknown; aniListId 0 when the AniList id has no record
     kavita_ids: dict[str, int | None]
+
+
+def with_duplicate(series_fields: SeriesFields, *, duplicate: bool) -> SeriesFields:
+    """Return series_fields with DUPLICATE_TAG appended to tags when duplicate is True (and not already present)."""
+    if not duplicate or any(normalize(t) == normalize(DUPLICATE_TAG) for t in series_fields.tags):
+        return series_fields
+    return dataclasses.replace(series_fields, tags=(*series_fields.tags, DUPLICATE_TAG))
 
 
 def fields(records: SeriesRecords, agreed: Mapping[str, str], rules: tags.Rules) -> SeriesFields:
