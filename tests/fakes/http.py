@@ -108,17 +108,21 @@ class CannedService(http.Service):
         self.answers = answers or {}
         self.sent = []
         self.options = []  # (timeout, retry_timeout) per request
+        self.waits = []
+        self.min_gaps = []
 
     def request(  # noqa: PLR0913  # mirrors the real Service.request signature
-        self, method, url, *, headers=None, json=None, timeout=60, retry_timeout=True, waits=None, min_gap=None
+        self, method, url, *, headers=None, json=None, timeout=60, retry_timeout=True, waits=http.WAITS, min_gap=None
     ):
-        del waits, min_gap  # the real request's parameters, passed by keyword; the fake does not retry or wait
         if self._down is not None:
             raise Unreachable(self.name, self._down)
+        self._prepare(method, url, headers, json)
         parts = urllib.parse.urlsplit(url)
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         self.sent.append((method, path, json))
         self.options.append((timeout, retry_timeout))
+        self.waits.append(waits)
+        self.min_gaps.append(min_gap)
         self.headers = headers
         for prefix, answer in self.answers.items():
             if path.startswith(prefix):

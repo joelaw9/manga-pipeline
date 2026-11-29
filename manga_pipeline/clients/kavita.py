@@ -108,6 +108,7 @@ class Kavita:
         self._metadata_cache: dict[int, SeriesMetadata] = {}
         self._volumes_cache: dict[int, list[Volume]] = {}
         self._library_series_cache: dict[int, list[Series]] = {}
+        self._cover_cache: dict[int, bytes | None] = {}
         self.refused: str | None = None  # why Kavita refused the API key in this run (SPEC "Needs human")
 
     # --- reads
@@ -263,6 +264,7 @@ class Kavita:
         Kavita has answered 200 while failing to write the file. CoverError when Kavita does not serve it.
         """
         self._series_cache.pop(int(series_id), None)
+        self._cover_cache.pop(int(series_id), None)
         self._library_series_cache.clear()
         self._call("POST", "/api/Upload/series", {"id": int(series_id), "url": base64.b64encode(image).decode()})
         if not self.has_uploaded_cover(series_id):
@@ -271,13 +273,19 @@ class Kavita:
 
     def series_cover(self, series_id: int) -> bytes | None:
         """Return the bytes of the series' current cover in Kavita, or None when Kavita serves none (404)."""
+        sid = int(series_id)
+        if sid in self._cover_cache:
+            return self._cover_cache[sid]
         try:
-            body = self._call("GET", f"/api/Image/series-cover?seriesId={int(series_id)}").body
+            body = self._call("GET", f"/api/Image/series-cover?seriesId={sid}").body
         except http.HttpError as e:
             if e.status == HTTPStatus.NOT_FOUND:
+                self._cover_cache[sid] = None
                 return None
             raise
-        return body or None
+        result = body or None
+        self._cover_cache[sid] = result
+        return result
 
     def has_uploaded_cover(self, series_id: int) -> bool:
         """Return whether the series' cover is one uploaded through the API.
@@ -366,6 +374,7 @@ class Kavita:
         """
         body: dict[str, object] = {"libraryId": library_id, "seriesId": series_id, "forceUpdate": True}
         self._series_cache.pop(int(series_id), None)
+        self._cover_cache.pop(int(series_id), None)
         self._call("POST", "/api/Series/refresh-metadata", json=body)
 
     def series_folder(self, series_id: int) -> Path:
@@ -418,6 +427,7 @@ class Kavita:
         self._volumes_cache.clear()
         self._series_cache.clear()
         self._metadata_cache.clear()
+        self._cover_cache.clear()
         self._library_series_cache.pop(int(library_id), None)
         self._call("POST", f"/api/Library/scan?libraryId={int(library_id)}&force=false")
 

@@ -1134,3 +1134,33 @@ def test_fallback_uses_pre_upscale_stored_width_only_when_pipeline_uploaded_and_
     assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid_m) == [
         (f"suwayomi:manga/{manga_m}/thumbnail",)
     ], "1300px fallback beats Kavita's 1200px manual cover"
+
+
+@budget(load="db")
+def test_set_id_deletes_only_overridden_source_fetched_and_leaves_unchecked_data_version_zero(world):
+    """M6: human.set_id deletes fetched only for the overridden source and does not bump data_version on unchecked."""
+    kid = world.kavita_series("Solo Leveling")
+    world.kavita.metadata_rows[kid] = {"webLinks": f"https://mangadex.org/title/{MD}"}
+    world.sources.mangabaka.results["Solo Leveling"] = [{"id": 50, "title": "Solo Leveling"}]
+    world.sources.mangabaka.records[("series", "50")] = {"id": 50, "title": "Solo Leveling"}
+    world.sources.mangadex.records[("manga", MD)] = {"id": MD, "attributes": {}}
+    world.run(intake)
+    sid = series_id(world, kid)
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, sid, "mangabaka", "51")
+    remaining = {r[0] for r in world.rows("SELECT source FROM fetched WHERE series_id = %s", sid)}
+    assert "mangabaka" not in remaining, "overridden source fetched payload must be deleted"
+    assert "mangadex" in remaining, "other sources' fetched payloads must stay"
+
+    # On an unchecked series (before intake), set_id must leave data_version = 0 and set urgent = true.
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        ((unchecked_sid,),) = conn.execute(
+            """INSERT INTO series (kavita_series_id, kavita_library_id, name, origin, status)
+            VALUES (9999, %s, 'Unchecked Series', 'kavita', 'ok') RETURNING id""",
+            (world.cfg["kavita"]["library_id"],),
+        ).fetchall()
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, unchecked_sid, "mangabaka", "52")
+    assert world.rows("SELECT data_version, urgent FROM series_check WHERE series_id = %s", unchecked_sid) == [
+        (0, True)
+    ], "human.set_id on an unchecked series leaves data_version = 0 and sets urgent = true"

@@ -551,3 +551,10 @@ def test_parse_handles_non_decimal_comicinfo_number_on_hyphen_chapter_and_ignore
     assert any("disagrees with ComicInfo Number 45-1" in n for n in item.notes), item.notes
     fw = names.parse("Chapter \uff12\uff16.\uff11\uff10")
     assert fw.number is None, f"fullwidth digits must not match ASCII chapter regex: {fw}"
+    # R6: fullwidth digits must not match CI_NUMBER, NUM_DOT, VOLUME_ONLY, SEASON_TAG, or RATING.
+    ci_fw = names.parse("Teaser", "\uff12\uff16.\uff11\uff10")
+    assert ci_fw.number is None, f"CI_NUMBER must reject fullwidth digits: {ci_fw}"
+    assert names.NUM_DOT.search("Ch.\uff11\uff10") is None
+    assert names.VOLUME_ONLY.fullmatch("Vol.\uff12") is None
+    assert names.SEASON_TAG.search("(S\uff12)") is None
+    assert names.RATING.search("[R\uff11\uff19]") is None

@@ -181,7 +181,7 @@ def _kavita_cover_width(
 def _cached_candidate(cfg: config.Config, stored: db.Row | None, expected_url: str) -> Candidate | None:
     if stored is None or stored["source_url"] != expected_url:
         return None
-    local = config.to_local(cfg, stored["path"])
+    local = config.confined_stored(cfg, "covers", stored["path"])
     try:
         data = local.read_bytes()
     except FileNotFoundError as e:
@@ -291,7 +291,7 @@ def volume_cover(
         (series_id, volume),
     ).fetchone()
     root = config.abs_path(ctx.cfg["paths"]["covers"])
-    stored = row if row is not None and _holds(root / row["path"], row["sha256"]) else None
+    stored = row if row is not None and _holds(config.confined_below(root, row["path"]), row["sha256"]) else None
     manga, covers = _mangadex_records(ctx.conn, series_id) if mangadex is None else mangadex
     choices = volume_choices(manga, covers, volume) if manga else []
     urls = [f"{sources.MANGADEX_UPLOADS}/covers/{manga['id']}/{f}" for f in choices] if manga else []
@@ -484,7 +484,7 @@ def clean(ctx: workflow.Context) -> None:
     covers = config.abs_path(ctx.cfg["paths"]["covers"])
     series = {row[0] for row in ctx.conn.execute("SELECT path FROM series_cover")}
     volume = {
-        config.to_stored(ctx.cfg, covers / row[0])
+        config.to_stored(ctx.cfg, config.confined_below(covers, row[0]))
         for row in ctx.conn.execute("SELECT path FROM series_volume_cover UNION SELECT path FROM volume_cover")
     }
     for folder, named in ((FOLDER, series), (VOLUME_FOLDER, volume)):

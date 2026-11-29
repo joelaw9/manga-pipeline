@@ -17,7 +17,7 @@ from typing import TypedDict, override
 
 from markdown_it import MarkdownIt
 
-from manga_pipeline import db
+from manga_pipeline import db, names
 from manga_pipeline.clients.kavita_match import normalize
 from manga_pipeline.metadata import ids, search, tags
 from manga_pipeline.metadata.records import SOURCE_RECORDS, STORED, SeriesRecords
@@ -81,9 +81,9 @@ def find_duplicates(entries: Sequence[DuplicateEntry], exempt: Collection[int] =
     duplicates: set[int] = set()
     for sids in keys.values():
         for i, a in enumerate(sids):
-            na = set(_DIGITS.findall(by_id[a]["name"]))
+            na = set(_DIGITS.findall(names.RATING.sub("", by_id[a]["name"])))
             for b in sids[i + 1 :]:
-                nb = set(_DIGITS.findall(by_id[b]["name"]))
+                nb = set(_DIGITS.findall(names.RATING.sub("", by_id[b]["name"])))
                 if na and nb and na != nb:
                     continue
                 duplicates.add(a)

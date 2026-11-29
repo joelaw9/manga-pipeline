@@ -156,7 +156,7 @@ def read_fields(
 ) -> dict[str, str]:
     """Return {name: text} of the named top-level elements, stripped; '' for one that is absent or empty."""
     root = ET.fromstring(xml_bytes)
-    return {n: _clean_xml((root.findtext(n) or "").strip()) for n in names}
+    return {n: (root.findtext(n) or "").strip() for n in names}
 
 
 def read_all(xml_bytes: bytes) -> dict[str, str]:

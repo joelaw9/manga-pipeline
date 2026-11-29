@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TypedDict, overload
 
 import yaml
@@ -328,7 +328,7 @@ def to_stored(cfg: Config, path: str | Path) -> str:
     raise PathError(msg)
 
 
-def join_below(base: Path, rel: str) -> Path:
+def join_below[P: PurePath](base: P, rel: str) -> P:
     """Join a POSIX relative path onto base, refusing backslashes, empty/'.'/'..' segments, or drive/root escapes."""
     if "\\" in rel:
         msg = f"invalid relative path {rel!r}: must use '/' separators"
@@ -345,6 +345,27 @@ def join_below(base: Path, rel: str) -> Path:
         msg = f"invalid relative path {rel!r}: escapes or alters {base}"
         raise PathError(msg)
     return out
+
+
+def confined_below(base: Path, rel: str) -> Path:
+    """Return base / rel confined inside base (after resolving symlinks); PathError if empty or escaping."""
+    if not rel:
+        msg = f"invalid relative path {rel!r}: empty path"
+        raise PathError(msg)
+    path = join_below(base, rel)
+    if not path.resolve().is_relative_to(base.resolve()):
+        msg = f"path {rel!r} escapes {base}"
+        raise PathError(msg)
+    return path
+
+
+def confined_stored(cfg: Config, root: str, stored: str) -> Path:
+    """Return the local path for a stored path under share root `root`, verified inside it after resolving links."""
+    head, sep, below = stored.partition("/")
+    if root not in SHARE_ROOTS or head != root or not sep or not below:
+        msg = f"stored path {stored!r} is not under {root}/"
+        raise PathError(msg)
+    return confined_below(abs_path(cfg["paths"][root]), below)
 
 
 def to_local(cfg: Config, stored: str) -> Path:

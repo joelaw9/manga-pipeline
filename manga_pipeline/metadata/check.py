@@ -640,8 +640,18 @@ def _store_ids(conn: db.Connection, series_id: int, known: Iterable[ids.Known]) 
 
 
 def _store(conn: db.Connection, series_id: int, known: Iterable[ids.Known], records: Records, now: str) -> bool:
-    """Store the ids and records; returns whether any record's hash changed (or is new)."""
-    _store_ids(conn, series_id, known)
+    """Store the ids and records; returns whether any record's hash, agreed id or Kavita id changed."""
+    old_ids: list[ids.Known] = [
+        (r["source"], r["origin"], r["source_id"])
+        for r in conn.execute(
+            "SELECT source, origin, source_id FROM series_source_id WHERE series_id = %s", (series_id,)
+        )
+    ]
+    known_list = list(dict.fromkeys(known))
+    _store_ids(conn, series_id, known_list)
+    ids_changed = ids.resolve(old_ids)[0] != ids.resolve(known_list)[0] or (
+        {(s, v) for s, o, v in old_ids if o == "kavita"} != {(s, v) for s, o, v in known_list if o == "kavita"}
+    )
     old = {
         (r["source"], r["kind"]): r["payload_hash"]
         for r in conn.execute("SELECT source, kind, payload_hash FROM fetched WHERE series_id = %s", (series_id,))
@@ -658,7 +668,7 @@ def _store(conn: db.Connection, series_id: int, known: Iterable[ids.Known], reco
             payload = excluded.payload, payload_hash = excluded.payload_hash, fetched_at = excluded.fetched_at""",
         rows,
     )
-    return any(old.get((source, kind)) != h for _, source, kind, _, h, _ in rows)
+    return ids_changed or any(old.get((source, kind)) != h for _, source, kind, _, h, _ in rows)
 
 
 def _hash(payload: object, source: str, kind: str) -> str:

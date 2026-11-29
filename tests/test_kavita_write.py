@@ -653,3 +653,64 @@ def test_duplicate_pruned_from_imported_or_multi_tag_series_when_sources_give_no
     assert titles == ["ImportedTag"], (
         "Duplicate is pruned from imported locked tags while non-Duplicate tags stay when sources give none"
     )
+
+
+@budget(5.0, load="db")
+def test_pruning_duplicate_when_sources_give_no_tags_does_not_lock_out_future_tags_and_adding_preserves_existing(
+    world,
+):
+    """M5: _list_key returns [] not None, and adding Duplicate with 0 source tags keeps existing Kavita tags."""
+    # Part 1: Adding Duplicate when sources give 0 tags preserves existing Kavita tags.
+    kid_a = checked(world, name="Solo Leveling", mb_id=50)
+    world.kavita.metadata_rows[kid_a]["tags"] = [{"id": 1, "title": "ExistingTag"}]
+    kid_b = checked(world, name="Solo Leveling (Official)", mb_id=51)
+    world.run(export)
+    tags_a = sorted(t["title"] for t in meta(world, kid_a).get("tags", []))
+    assert tags_a == ["Duplicate", "ExistingTag"], "adding Duplicate with 0 source tags must preserve ExistingTag"
+
+    # Part 2: Pruning Duplicate on kid_b (0 existing tags) stores [] and does NOT lock out future tag writes.
+    del world.kavita.series_rows[kid_a]
+    world.run(export)
+    assert meta(world, kid_b).get("tags", []) == [], "Duplicate pruned cleanly leaving empty tag list"
+
+    # Now sources gain a tag on kid_b; next export must write it instead of thinking [] != None is locked by hand.
+    world.sources.mangabaka.records[("series", "51")] = {
+        "id": 51,
+        "title": "Solo Leveling (Official)",
+        "tags_v2": [{"name": "Nobility", "weight": "core"}],
+    }
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    world.run(export)
+    tags_after = [t["title"] for t in meta(world, kid_b).get("tags", [])]
+    assert tags_after == ["Nobility"], f"expected future tag write after pruning Duplicate, got {tags_after!r}"
+
+
+@budget(5.0, load="db")
+def test_set_id_myanimelist_urgent_wait_and_novel_anilist_advance_kavita_writes(world):
+    """M6: set-id invalidates source fetched + marks series_written stale + export waits while urgent."""
+    kid = checked(world, name="Solo Leveling", mb_id=50)
+    sid = series_id(world, kid)
+    world.run(export)
+    assert world.kavita.series_rows[kid].get("malId") in (None, 0)
+
+    # set-id myanimelist must mark series_written stale and urgent; export must wait until intake checks.
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, sid, "myanimelist", "121496")
+    assert due(world) == [], "export must wait while series_check.urgent is true"
+    world.run(intake)
+    assert kid in due(world), "after urgent check completes, series is due to write malId/webLink"
+    world.run(export)
+    assert world.kavita.series_rows[kid].get("malId") == 121496
+    assert "myanimelist.net/manga/121496" in (meta(world, kid).get("webLinks") or "")
+
+    # Adding a novel aniListId in Kavita after Check 1 must increment data_version and clear aniListId -> 0.
+    world.kavita.series_rows[kid]["aniListId"] = 999
+    world.sources.anilist.records[("media", "999")] = {"id": 999, "format": "NOVEL"}
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    ((before_ver,),) = world.rows("SELECT data_version FROM series_check WHERE series_id = %s", sid)
+    world.run(intake)
+    ((after_ver,),) = world.rows("SELECT data_version FROM series_check WHERE series_id = %s", sid)
+    assert after_ver > before_ver, "novel aniListId added in Kavita must bump data_version"
+    world.run(export)
+    assert world.kavita.series_rows[kid].get("aniListId") == 0

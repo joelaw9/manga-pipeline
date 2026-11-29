@@ -15,7 +15,7 @@ list has its own updates: add, then prune (the old tool's set_list). Lists are c
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -32,17 +32,10 @@ FINGERPRINT = "metadata.tag_fingerprint"  # meta: the tag rules' fingerprint the
 INCOMPLETE = ""  # series_written.inputs of a write that has not finished: still due
 type _Value = str | int | list[str]  # a field's value as written: a scalar, or a list's comparison key (_key)
 # The scalar fields (summary, status, age rating, language) are written by _write_scalars, 1 by 1.
-# field: (Kavita's list key, its lock key, the field's names); each entry {id, title}
-LISTS: dict[
-    str,
-    tuple[
-        Literal["genres", "tags"],
-        Literal["genresLocked", "tagsLocked"],
-        Callable[[merge.SeriesFields], tuple[str, ...]],
-    ],
-] = {
-    "genres": ("genres", "genresLocked", lambda f: f.genres),
-    "tags": ("tags", "tagsLocked", lambda f: f.tags),
+# field: (Kavita's list key, its lock key); each entry {id, title}
+LISTS: dict[str, tuple[Literal["genres", "tags"], Literal["genresLocked", "tagsLocked"]]] = {
+    "genres": ("genres", "genresLocked"),
+    "tags": ("tags", "tagsLocked"),
 }
 # People are only added: Kavita keeps the people its scans read from the files whatever a metadata update sends
 # (seen on Kavita 0.9.1, 2026-11-15), so a list never matches the sources' exactly and is never guarded or pruned.
@@ -150,7 +143,7 @@ def due(ctx: workflow.Context, rules: tags.Rules, *, duplicates: set[int] | None
     rows = ctx.conn.execute(
         sql.SQL("""SELECT s.id FROM series s JOIN series_check k ON k.series_id = s.id
         LEFT JOIN series_written w ON w.series_id = s.id LEFT JOIN series_cover c ON c.series_id = s.id
-        WHERE s.status = 'ok' AND s.kavita_series_id IS NOT NULL AND k.data_version > 0 AND {scope}
+        WHERE s.status = 'ok' AND s.kavita_series_id IS NOT NULL AND k.data_version > 0 AND NOT k.urgent AND {scope}
             AND (w.series_id IS NULL
                 OR w.inputs <> k.data_version || ':' || CASE WHEN s.id = ANY(%(dups)s) THEN '1' ELSE '0' END
                     || ':' || %(tags)s || ':' || %(merge)s
@@ -203,7 +196,8 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate
         state["cover"] = cover[0] if cover else None
         _record(conn, series_id, kid, inputs(version, rules, duplicate=is_dup), state)
         return
-    fields = merge.with_duplicate(merge.stored(conn, series_id, rules), duplicate=is_dup)
+    raw_fields = merge.stored(conn, series_id, rules)
+    fields = merge.with_duplicate(raw_fields, duplicate=is_dup)
     imported = conn.execute("SELECT * FROM series_import WHERE series_id = %s", (series_id,)).fetchone()
 
     def record(*, final: bool = False) -> None:
@@ -212,7 +206,11 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate
     guard = _Guard(series, state, imported)
     _write_scalars(kv, kid, fields, guard)
     record()
-    _write_lists(kv, kid, fields, guard, record)
+    list_values: dict[str, tuple[str, ...] | None] = {
+        "genres": fields.genres or None,
+        "tags": _tag_values(kv, kid, raw_fields.tags, duplicate=is_dup),
+    }
+    _write_lists(kv, kid, list_values, guard, record)
     for key, lock, names_of in PEOPLE:
         _add_people(kv, kid, key, lock, names_of(fields))
     _links_and_ids(kv, kid, fields)
@@ -260,28 +258,42 @@ def _write_scalars(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesField
         kv.update_metadata(meta)
 
 
+def _tag_values(
+    kv: kavita_client.Kavita, kid: int, raw_tags: tuple[str, ...], *, duplicate: bool
+) -> tuple[str, ...] | None:
+    """Return the tag list to write (None to skip), preserving non-Duplicate Kavita tags when sources give none."""
+    dup_key = normalize(merge.DUPLICATE_TAG)
+    if raw_tags:
+        if duplicate and dup_key not in {normalize(t) for t in raw_tags}:
+            return (*raw_tags, merge.DUPLICATE_TAG)
+        return raw_tags
+    held_tags: list[Tag] = kv.metadata(kid).get("tags") or []
+    has_dup = dup_key in {normalize(t["title"]) for t in held_tags}
+    if duplicate:
+        kept = tuple(t["title"] for t in held_tags)
+        return kept if has_dup else (*kept, merge.DUPLICATE_TAG)
+    if not has_dup:
+        return None
+    return tuple(t["title"] for t in held_tags if normalize(t["title"]) != dup_key)
+
+
 def _write_lists(
-    kv: kavita_client.Kavita, kid: int, fields: merge.SeriesFields, guard: "_Guard", record: Callable[[], None]
+    kv: kavita_client.Kavita,
+    kid: int,
+    list_values: Mapping[str, tuple[str, ...] | None],
+    guard: "_Guard",
+    record: Callable[[], None],
 ) -> None:
     """Write each list field the sources give, where the guard lets it (_set_list).
 
     Recorded after its add step and once it is whole. A source that gives nothing never clears a list.
     """
     written = guard.state["written"]
-    dup_key = normalize(merge.DUPLICATE_TAG)
-    for name, (key, lock, names_of) in LISTS.items():
-        values = names_of(fields)
-        if not values:
-            if name != "tags":
-                continue
-            meta = kv.metadata(kid)
-            held_tags: list[Tag] = meta.get(key) or []
-            if dup_key not in {normalize(t["title"]) for t in held_tags}:
-                continue
-            # Sources gave no tags: prune only Duplicate (leaving any other tags untouched).
-            values = tuple(t["title"] for t in held_tags if normalize(t["title"]) != dup_key)
-        else:
-            meta = kv.metadata(kid)
+    for name, (key, lock) in LISTS.items():
+        values = list_values.get(name)
+        if values is None:
+            continue
+        meta = kv.metadata(kid)
         if not guard.may(name, locked=meta.get(lock), current=_list_key(meta.get(key)), ours=_key(values)):
             continue
 
@@ -355,8 +367,8 @@ def _key(values: Iterable[str]) -> list[str]:
     return sorted({normalize(v) for v in values})
 
 
-def _list_key(entries: Iterable[Tag] | None) -> list[str] | None:
-    return _key(v["title"] for v in entries or []) or None
+def _list_key(entries: Iterable[Tag] | None) -> list[str]:
+    return _key(v["title"] for v in entries or [])
 
 
 def _set_list(
@@ -372,7 +384,7 @@ def _set_list(
     2 updates of this list alone. added_step(key) is told what Kavita holds after the add step, before the prune can
     fail.
     """
-    key, lock, _ = LISTS[name]
+    key, lock = LISTS[name]
     wanted = {normalize(v) for v in values}
     meta = kv.metadata(kid)
     held: list[Tag] = meta.get(key) or []
@@ -465,7 +477,7 @@ def _cover(ctx: workflow.Context, kid: int, guard: _Guard, record: Callable[[], 
         return row["sha256"]  # settled: the person's cover stays, and the series is not due again for it
     if held == row["sha256"] and uploaded:
         return held
-    data = config.to_local(ctx.cfg, row["path"]).read_bytes()
+    data = config.confined_stored(ctx.cfg, "covers", row["path"]).read_bytes()
     state["cover"] = row["sha256"]  # recorded first: a verification that fails must not make it a person's cover
     record()
     ctx.kavita.upload_cover(kid, data)
