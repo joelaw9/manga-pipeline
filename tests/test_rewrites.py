@@ -892,3 +892,131 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
     assert row["pending_attempts"] == 0, f"pending_attempts was not reset: {row['pending_attempts']!r}"
     assert row["state"] == "unconfirmed"
     assert row["junk_chapter"] == cid
+
+
+@budget(load="db", seconds=15)
+def test_staged_gone_before_step_retained_does_not_treat_unchanged_target_as_renamed(world):
+    """M10: _staged_gone before STEP_RETAINED never treats unchanged target as renamed; samefile with previous too."""
+    library(world)
+    ((fid, lib_path),) = world.rows(
+        "SELECT id, library_path FROM published_file WHERE library_path LIKE %s", "%Ch.1.cbz"
+    )
+    target = config.to_local(world.cfg, lib_path)
+    size = target.stat().st_size
+    # Case 1: step = 0 (< STEP_RETAINED), same-name target already matches pending_size & Volume.
+    # Unlinking staged must NOT mark it STEP_RENAMED; non-copy rewrite is dropped cleanly.
+    world.rows(
+        """UPDATE published_file
+        SET pending_path = %s, pending_staged = 'staging/missing-1.cbz', pending_size = %s,
+            pending_volume = comicinfo_volume, pending_title = comicinfo_title, pending_step = 0
+        WHERE id = %s RETURNING id""",
+        lib_path,
+        size,
+        fid,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        finished = rewrite.finish_all(world.context(conn, "export"))
+    assert finished == {fid}
+    assert world.rows("SELECT pending_path, indexed_since FROM published_file WHERE id = %s", fid) == [(None, None)], (
+        "step < STEP_RETAINED with missing staged must drop the rewrite, NOT settle it as renamed"
+    )
+
+    # Case 2: step = STEP_RETAINED, pending_previous hard-linked to target (target.samefile(kept) is True).
+    kept = retention.put_library(world.cfg, target)
+    assert kept is not None
+    world.rows(
+        """UPDATE published_file
+        SET pending_path = %s, pending_staged = 'staging/missing-2.cbz', pending_size = %s,
+            pending_volume = comicinfo_volume, pending_title = comicinfo_title,
+            pending_step = %s, pending_previous = %s
+        WHERE id = %s RETURNING id""",
+        lib_path,
+        size,
+        rewrite.STEP_RETAINED,
+        config.to_stored(world.cfg, kept),
+        fid,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.finish_all(world.context(conn, "export"))
+    assert world.rows("SELECT pending_path, indexed_since FROM published_file WHERE id = %s", fid) == [(None, None)], (
+        "target.samefile(pending_previous) proves the rename never ran"
+    )
+
+
+@budget(load="db", seconds=15)
+def test_export_rewrite_helpers_respect_series_only_scope(world):
+    """M11: finish_all, restore_all, refresh_covers, waiting, charge_waits, request_scan respect workflow.SCOPE."""
+    library(world)
+    world.cfg["series"]["only"] = ["OtherSeriesOnly"]
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    rows = world.rows("SELECT id, library_path FROM published_file WHERE series_id = %s ORDER BY id", sid)
+    assert len(rows) >= 3
+    (fid1, path1), (fid2, _), (fid3, _) = rows[:3]
+    world.rows("UPDATE series SET scan_due = 1 WHERE id = %s RETURNING id", sid)
+    world.rows(
+        """UPDATE published_file
+        SET pending_path = %s, pending_staged = 'staging/out-of-scope.cbz', pending_size = 10,
+            pending_volume = comicinfo_volume, pending_title = comicinfo_title, pending_step = 0
+        WHERE id = %s RETURNING id""",
+        path1,
+        fid1,
+    )
+    world.rows(
+        "UPDATE published_file SET indexed_since = '2020-01-01T00:00:00+00:00' WHERE id = %s RETURNING id",
+        fid2,
+    )
+    world.rows("UPDATE published_file SET carry_cover = true WHERE id = %s RETURNING id", fid3)
+    scans_before = len([w for w in world.kavita.writes if w[0] == "scan_library"])
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        assert rewrite.finish_all(ctx) == set()
+        assert rewrite.waiting(ctx) == 0
+        with db.transaction(conn):
+            assert rewrite.charge_waits(ctx, "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00") == 0
+        rewrite.restore_all(ctx)
+        rewrite.refresh_covers(ctx)
+        export.request_scan(ctx)
+    assert len([w for w in world.kavita.writes if w[0] == "scan_library"]) == scans_before
+    assert world.rows("SELECT scan_due FROM series WHERE id = %s", sid) == [(1,)]
+    assert world.rows("SELECT indexed_since IS NOT NULL, wait_charges FROM published_file WHERE id = %s", fid2) == [
+        (True, 0)
+    ]
+    assert world.rows("SELECT carry_cover FROM published_file WHERE id = %s", fid3) == [(True,)]
+
+
+@budget(load="db", seconds=15)
+def test_rewrite_hash_changes_on_same_path_redownload_and_wanted_cover_limit(world):
+    """M9: rewrite naming_hash covers download metadata at the same path and volume_cover_wanted attempt limit."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, source, stage, status, download_path,
+            comicinfo_title, discovered_at, updated_at)
+        VALUES (%s, 'download', '10', 10, 'S', 'junk', 'ready', 'downloads/S/Solo/Ch10.cbz',
+            'Old Title', '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        rewrite.compare(ctx)
+        h1 = db.one_row(conn, "SELECT naming_hash FROM series_naming WHERE series_id = %s", (sid,))[0]
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET comicinfo_title = 'New Title' WHERE id = %s", (cid,))
+            conn.execute(
+                "UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1 WHERE series_id = %s", (sid,)
+            )
+        rewrite.compare(ctx)
+        h2 = db.one_row(conn, "SELECT naming_hash FROM series_naming WHERE series_id = %s", (sid,))[0]
+        assert h2 != h1, "changing comicinfo_title at the same download_path must change naming_hash"
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO volume_cover_wanted (series_id, volume, attempts) VALUES (%s, 1, %s)",
+                (sid, world.cfg["workflow"]["attempt_limit"]),
+            )
+            conn.execute(
+                "UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1 WHERE series_id = %s", (sid,)
+            )
+        rewrite.compare(ctx)
+        h3 = db.one_row(conn, "SELECT naming_hash FROM series_naming WHERE series_id = %s", (sid,))[0]
+        assert h3 != h2, "volume_cover_wanted reaching attempt_limit must change naming_hash"

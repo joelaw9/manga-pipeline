@@ -1541,3 +1541,21 @@ def test_target_names_prefixes_leading_zero_cover_when_plain_order_differs_from_
         got = convert_pages.target_names([(cover_name, images.JPEG), ("01.jpg", images.JPEG)])
         assert convert_pages.name_problems(got) == [], f"{cover_name}: {got}"
         assert got[0].startswith("000-"), got
+
+
+@budget(load="fs", seconds=2)
+def test_page_size_reads_avif_dimensions_without_full_decode(tmp_path, monkeypatch):
+    """Minor #5: images.page_size reads AVIF dimensions header-only without calling images.open_image."""
+    avif_path = tmp_path / "page.avif"
+    rng = np.random.default_rng(7)
+    arr = rng.integers(0, 256, (750, 550, 3), dtype=np.uint8)
+    Image.fromarray(arr, "RGB").save(avif_path, format="AVIF")
+    assert avif_path.stat().st_size > images.HEADER_BYTES
+    assert images.file_dimensions(avif_path) is None, "truncated AVIF header must fall through file_dimensions"
+
+    def boom(_src):
+        msg = "open_image must not be called for a readable AVIF header"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(images, "open_image", boom)
+    assert images.page_size(avif_path) == (550, 750)

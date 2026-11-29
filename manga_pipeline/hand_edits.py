@@ -7,6 +7,7 @@ chapters are named with them (metadata/naming.py).
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
@@ -62,7 +63,7 @@ def apply(ctx: workflow.Context, data: Json, series_id: int | None = None) -> li
     files = {
         r["id"]: r
         for r in ctx.conn.execute(
-            "SELECT id, library_path, origin FROM published_file WHERE series_id = %s", (series["id"],)
+            "SELECT id, library_path, origin, unedited FROM published_file WHERE series_id = %s", (series["id"],)
         )
     }
     # 1 transaction (the write lock): 2 edits of 1 series at once never merge against stale stored edits.
@@ -284,13 +285,24 @@ def _chapters(
 ) -> list[NamedChapter]:
     """Return the series' chapters as the edits would leave them: [{key, settled, kind, season, number, volume, name}].
 
-    found: chapter_names.inputs of the series; files: {id: its published_file row (id, library_path, origin)}.
+    found: chapter_names.inputs of the series; files: {id: its published_file row (id, library_path, origin, unedited)}.
     name: the file name it holds or would get. VolumeError when the chapters cannot be named.
     """
     rows, overrides, mangadex, platform = found
-    named = naming.resolve(series["naming_basis"], rows, overrides, mangadex, platform, edits=edits)
-    out: list[NamedChapter] = []
+    restored: list[naming.Row[naming.RowKey]] = []
     for r in rows:
+        file = files.get(r.key[1]) if isinstance(r.key, tuple) else None
+        was: naming.Unedited | None = None if file is None else file["unedited"]
+        row = r
+        if r.settled and was:
+            volume = names.to_volume(was["volume"]) if "volume" in was else r.volume
+            vsource = was.get("volume_source", r.volume_source)
+            title = (was["title"] or "") if "title" in was else r.title
+            row = replace(r, volume=volume, volume_source=vsource, title=title)
+        restored.append(row)
+    named = naming.resolve(series["naming_basis"], restored, overrides, mangadex, platform, edits=edits)
+    out: list[NamedChapter] = []
+    for r in restored:
         if r.settled:
             e = naming.apply_edit(r, edits)
             kind, volume, number, title = r.kind, e.volume, r.number, e.title

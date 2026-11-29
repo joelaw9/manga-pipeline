@@ -133,8 +133,14 @@ def file_dimensions(src: str | os.PathLike[str] | IO[bytes]) -> tuple[int, int] 
 
 
 def page_size(path: str | Path) -> tuple[int, int]:
-    """(width, height) of a page file: from its header, else by decoding it."""
-    return file_dimensions(path) or open_image(path)[0].size
+    """(width, height) of a page file: from its header, else by opening header-only, else by decoding it."""
+    if (size := file_dimensions(path)) is not None:
+        return size
+    try:
+        with Image.open(path) as im:
+            return im.size
+    except OSError:
+        return open_image(path)[0].size
 
 
 def exif_orientation(data: bytes) -> int:
