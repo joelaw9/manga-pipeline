@@ -3,6 +3,7 @@
 Reads the file; writes nothing.
 """
 
+import itertools
 import statistics
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -112,8 +113,35 @@ def _rotated(members: list[tuple[str, bytes]]) -> str | None:
     return None
 
 
-def _hamming(a: str, b: str) -> int:
-    return (int(a, 16) ^ int(b, 16)).bit_count()
+class HammingIndex:
+    """Exact radius search over 64-bit hashes by multi-index hashing (pigeonhole over radius + 1 bit bands)."""
+
+    def __init__(self, radius: int) -> None:
+        """Partition 64 bits into radius + 1 bands for exact Hamming search up to radius."""
+        if radius < 0:
+            msg = f"radius must be non-negative, got {radius}"
+            raise ValueError(msg)
+        self._radius = radius
+        cuts = [round(i * 64 / (radius + 1)) for i in range(radius + 2)]
+        self._bands = [(lo, (1 << (hi - lo)) - 1) for lo, hi in itertools.pairwise(cuts)]
+        self._tables: list[dict[int, list[int]]] = [{} for _ in self._bands]
+        self._seen: set[int] = set()
+
+    def add(self, h: int) -> None:
+        """Insert a 64-bit integer hash into the index (idempotent)."""
+        if h in self._seen:
+            return
+        self._seen.add(h)
+        for (lo, mask), table in zip(self._bands, self._tables, strict=True):
+            table.setdefault((h >> lo) & mask, []).append(h)
+
+    def matches(self, h: int) -> bool:
+        """Return whether any added hash is within self._radius bits of h."""
+        return any(
+            (h ^ c).bit_count() <= self._radius
+            for (lo, mask), table in zip(self._bands, self._tables, strict=True)
+            for c in table.get((h >> lo) & mask, ())
+        )
 
 
 def _mislabelled[P: Published](
@@ -123,12 +151,20 @@ def _mislabelled[P: Published](
     measured = [(p, phashes) for p in published if (phashes := p["page_phashes"]) is not None]
     if len(measured) < MIN_PUBLISHED:
         return None
-    # ponytail: compares every pair of pages, O(pages x series pages); a band index (old _HammingIndex) if it gets slow
-    others = [h for p, phashes in measured if not (p["key"] == key and same(p)) for h in phashes]
     ours = measures.summary(pages)["page_phashes"]
-    if not ours or not others:
+    if not ours:
         return None
-    matched = sum(any(_hamming(h, o) <= MISLABEL_HAMMING for o in others) for h in ours)
+    index = HammingIndex(MISLABEL_HAMMING)
+    has_other = False
+    for p, phashes in measured:
+        if p["key"] == key and same(p):
+            continue
+        for o in phashes:
+            index.add(int(o, 16))
+            has_other = True
+    if not has_other:
+        return None
+    matched = sum(index.matches(int(h, 16)) for h in ours)
     if matched < MISLABEL_SHARE * len(ours):
         return None
     return f"mislabelled: {matched} of {len(ours)} non-blank pages repeat pages of other published chapters"

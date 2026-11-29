@@ -9,6 +9,7 @@ import importlib
 import io
 import os
 import struct
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, ReadOnly, TypedDict
@@ -661,6 +662,40 @@ def measure_pages(
                 "chroma": colour,
             }
         )
+    return out
+
+
+class PageHash(TypedDict):
+    """A page's size and pHash (None when blank): the validation fields of a published library file."""
+
+    width: int
+    height: int
+    phash: str | None
+
+
+def measure_published(cbz: Path, *, skip: Callable[[str], bool] = lambda _n: False) -> list[PageHash]:
+    """Return [{width, height, phash}] of a published CBZ's pages, streaming 1 page at a time.
+
+    Matches measure_pages' dimensions, blank threshold and pHash without ICC conversion, junk signatures or colour
+    classification. Pages where skip(name) is True (such as 000_cover) are left out. Raises archive.UNREADABLE for a
+    broken archive, ValueError for a page that cannot be decoded.
+    """
+    out: list[PageHash] = []
+    with zipfile.ZipFile(cbz) as z:
+        for name in archive.archive_pages(z.namelist()):
+            if skip(name):
+                continue
+            data = z.read(name)
+            try:
+                with Image.open(io.BytesIO(data)) as raw:
+                    raw.load()
+                    width, height = raw.size
+                    thumb = np.asarray(raw.convert("L").resize(THUMB))
+            except Exception as e:  # Pillow raises many types on a page it cannot read
+                msg = f"{cbz}: page {name} cannot be measured: {e}"
+                raise ValueError(msg) from e
+            blank = bool(thumb.std() < BLANK_STD)
+            out.append({"width": width, "height": height, "phash": None if blank else f"{phash(thumb):016x}"})
     return out
 
 

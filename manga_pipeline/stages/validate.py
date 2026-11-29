@@ -11,7 +11,8 @@ its new chapter made due completes: check.completed): its chapters' names and vo
 """
 
 import json
-from collections.abc import Mapping
+import logging
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ReadOnly, TypedDict
 
@@ -23,6 +24,8 @@ from manga_pipeline import (
     db,
     errors,
     handled,
+    images,
+    measures,
     names,
     page_store,
     redownload,
@@ -33,6 +36,9 @@ from manga_pipeline import (
 )
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import check, covers
+
+log = logging.getLogger(__name__)
+MEASURE_BATCH = 25  # published files persisted per DB transaction during R13 backfill
 
 
 class PublishedFile(validation.Published):
@@ -162,21 +168,102 @@ def _phashes(text: str) -> list[str]:
     return json.loads(text)
 
 
-def _check(ctx: workflow.Context, chapter: db.Row, path: str) -> validation.Verdict:
-    published: list[PublishedFile] = [
-        {
-            "key": validation.chapter_key(row["identity"]),
-            "page_phashes": None if row["page_phashes"] is None else _phashes(row["page_phashes"]),
-            "strip_length": row["strip_length"],
-            "volume": row["comicinfo_volume"],
-            "volume_source": row["volume_source"],
-        }
-        for row in ctx.conn.execute(
-            """SELECT identity, page_phashes, strip_length, comicinfo_volume, volume_source FROM published_file
-            WHERE series_id = %s""",
-            (chapter["series_id"],),
+def _persist_published_measures(conn: db.Connection, batch: Sequence[tuple[str, int, int]]) -> None:
+    """Persist measured (page_phashes JSON, strip_length, file id) without overwriting existing values."""
+    with db.transaction(conn):
+        db.executemany(
+            conn,
+            """UPDATE published_file
+            SET page_phashes = COALESCE(page_phashes, %s), strip_length = COALESCE(strip_length, %s)
+            WHERE id = %s AND (page_phashes IS NULL OR strip_length IS NULL)""",
+            batch,
         )
-    ]
+
+
+def _published_local_path(cfg: config.Config, row: db.Row) -> Path | None:
+    """Return the local path of a published file on disk (falling back to pending_path), or None if absent/unusable."""
+    for stored in (row["library_path"], row["pending_path"]):
+        if not stored or workflow.unusable_here(stored):
+            continue
+        try:
+            local = config.to_local(cfg, stored)
+        except config.PathError:
+            continue
+        if errors.exists(local):
+            return local
+    return None
+
+
+def _fill_published_measures(ctx: workflow.Context, rows: Sequence[db.Row]) -> dict[int, tuple[list[str], int]]:
+    """Measure any published files lacking page_phashes or strip_length and persist them once (SPEC "Validation").
+
+    Reads library CBZs outside any DB transaction and persists in batches of MEASURE_BATCH so progress survives
+    interruption. Missing or unreadable library files are skipped with a warning; share errors propagate.
+    """
+    filled: dict[int, tuple[list[str], int]] = {}
+    batch: list[tuple[str, int, int]] = []
+    for row in rows:
+        if row["page_phashes"] is not None and row["strip_length"] is not None:
+            continue
+        local = _published_local_path(ctx.cfg, row)
+        if local is None:
+            log.warning(
+                "published file %s missing or unusable on disk (%s): skipped for validation measures",
+                row["id"],
+                row["library_path"],
+            )
+            continue
+        try:
+            pages = images.measure_published(local, skip=rewrite_covers.is_cover)
+        except archive.UNREADABLE as e:
+            log.warning("published file %s unreadable (%s): %s", row["id"], row["library_path"], e)
+            continue
+        except OSError as e:
+            if errors.is_share_error(e):
+                raise
+            log.warning("published file %s cannot be read (%s): %s", row["id"], row["library_path"], e)
+            continue
+        summary = measures.summary(pages)
+        phashes, length = summary["page_phashes"], summary["strip_length"]
+        if phashes is None or length is None:
+            log.warning("published file %s has no content pages (%s): skipped", row["id"], row["library_path"])
+            continue
+        filled[row["id"]] = (phashes, length)
+        batch.append((json.dumps(phashes), length, row["id"]))
+        if len(batch) >= MEASURE_BATCH:
+            _persist_published_measures(ctx.conn, batch)
+            batch.clear()
+    if batch:
+        _persist_published_measures(ctx.conn, batch)
+    return filled
+
+
+def _check(ctx: workflow.Context, chapter: db.Row, path: str) -> validation.Verdict:
+    rows = ctx.conn.execute(
+        """SELECT id, library_path, pending_path, identity, page_phashes, strip_length, comicinfo_volume, volume_source
+        FROM published_file
+        WHERE series_id = %s""",
+        (chapter["series_id"],),
+    ).fetchall()
+    filled = _fill_published_measures(ctx, rows)
+    published: list[PublishedFile] = []
+    for row in rows:
+        extra = filled.get(row["id"])
+        phashes = (
+            _phashes(row["page_phashes"])
+            if row["page_phashes"] is not None
+            else (extra[0] if extra is not None else None)
+        )
+        length = row["strip_length"] if row["strip_length"] is not None else (extra[1] if extra is not None else None)
+        published.append(
+            {
+                "key": validation.chapter_key(row["identity"]),
+                "page_phashes": phashes,
+                "strip_length": length,
+                "volume": row["comicinfo_volume"],
+                "volume_source": row["volume_source"],
+            }
+        )
     ours = validation.chapter_key(chapter["identity"])
     local = config.to_local(ctx.cfg, path)  # path: a stored download path
     verdict = validation.check(

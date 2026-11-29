@@ -357,11 +357,12 @@ def test_a_series_with_no_record_is_adopted_from_its_files_and_its_chapter_goes_
         ("Vol.1 Ch.2", '["", null, "", "2", ""]', "main", "2", "1", "filename", "Into the Gate", 2, "none"),
     ], "each file read as a download is"
     rows = world.rows(
-        """SELECT DISTINCT origin, state, comicinfo_series, pages_in, bpp, median_page_width, strip_length
+        """SELECT DISTINCT origin, state, comicinfo_series, pages_in, bpp, median_page_width,
+            strip_length IS NOT NULL, page_phashes IS NOT NULL
         FROM published_file"""
     )
-    assert rows == [("library", "confirmed", "Solo Leveling", None, None, None, None)], (
-        "adopted, confirmed, Kavita's name; measured from the file when a copy is checked"
+    assert rows == [("library", "confirmed", "Solo Leveling", None, None, None, True, True)], (
+        "adopted, confirmed, Kavita's name; original copy fields stay NULL while validate persists R13 measures"
     )
     assert world.rows("SELECT layout, origin FROM series_conversion") == [("strip", "computed")], (
         "measured over its files (1-colour fake pages join smoothly)"
