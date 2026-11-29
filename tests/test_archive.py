@@ -9,6 +9,7 @@ import errno
 import hashlib
 import struct
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -180,7 +181,10 @@ def test_a_changed_page_changes_the_pages_digest(tmp_path, page_set):
 @budget(load="fs")
 def test_pages_digest_is_sha256_of_the_ordered_page_sha1s(tmp_path):
     cbz = fx.cbz(tmp_path / "a.cbz", {"10.jpg": b"ten", "2.jpg": b"two"}, b"<ComicInfo/>")
-    want = hashlib.sha256(f"{archive.sha1(b'two')}\n{archive.sha1(b'ten')}".encode()).hexdigest()
+    want = hashlib.sha256(
+        f"{hashlib.sha1(b'two', usedforsecurity=False).hexdigest()}\n"
+        f"{hashlib.sha1(b'ten', usedforsecurity=False).hexdigest()}".encode()
+    ).hexdigest()
     assert archive.pages_digest(cbz) == want, "sha256 of the page sha1s in reading order, newline-joined"
 
 
@@ -287,8 +291,10 @@ def test_test_refuses_a_crc_failure(tmp_path):
 @budget(load="fs")
 def test_test_passes_a_sound_archive(tmp_path):
     cbz = tmp_path / "a.cbz"
-    size = archive.write(cbz, MEMBERS)
-    archive.test(cbz, size)
+    with zipfile.ZipFile(cbz, "w", compression=zipfile.ZIP_STORED) as z:
+        for name, data in MEMBERS:
+            z.writestr(name, data)
+    archive.test(cbz, cbz.stat().st_size)
 
 
 @budget(load="fs")
@@ -396,12 +402,13 @@ def test_append_member_preserves_archive_with_comment(tmp_path):
     archive.append_member(cbz, archive.COMICINFO, xml)
     with zipfile.ZipFile(cbz, "r") as z:
         assert z.testzip() is None
+        assert z.comment == b"archive comment"
         assert z.read(archive.COMICINFO) == xml
         assert [(n, z.read(n)) for n in archive.archive_pages(z.namelist())] == sorted(pages_only)
 
 
 @budget(load="fs")
-def test_stream_copy_copies_and_verifies_bytes(tmp_path, monkeypatch):
+def test_stream_copy_copies_and_verifies_bytes(tmp_path):
     src = tmp_path / "src.cbz"
     dest = tmp_path / "dest.cbz"
     archive.write_local(src, MEMBERS)
@@ -410,17 +417,32 @@ def test_stream_copy_copies_and_verifies_bytes(tmp_path, monkeypatch):
     assert dest.read_bytes() == src.read_bytes()
     assert not (tmp_path / "dest.cbz.part").exists()
 
-    # Verification failure unlinks dest
-    dest2 = tmp_path / "bad.cbz"
 
-    def bad_verify(_dest, _size, _digest):
-        msg = "staged sha256 mismatch"
-        raise OSError(msg)
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("mutate", "pattern"),
+    [
+        (lambda data: bytes([data[0] ^ 0xFF, *data[1:]]), "staged sha256 mismatch after copy"),
+        (lambda data: data + b"\x00", "bytes, expected"),
+    ],
+    ids=["byte-flip", "byte-append"],
+)
+def test_stream_copy_real_verify_copy_catches_tampering(tmp_path, monkeypatch, mutate, pattern):
+    src = tmp_path / "src.cbz"
+    archive.write(src, MEMBERS)
+    dest = tmp_path / "bad.cbz"
+    real_replace = Path.replace
 
-    monkeypatch.setattr(archive, "_verify_copy", bad_verify)
-    with pytest.raises(OSError, match="staged sha256 mismatch"):
-        archive.stream_copy(src, dest2)
-    assert not dest2.exists(), "failed verification unlinks dest"
+    def tamper(self, target):
+        out = real_replace(self, target)
+        if Path(target) == dest:
+            dest.write_bytes(mutate(dest.read_bytes()))
+        return out
+
+    monkeypatch.setattr(Path, "replace", tamper)
+    with pytest.raises(OSError, match=pattern):
+        archive.stream_copy(src, dest)
+    assert not dest.exists(), "failed verification unlinks dest"
     assert not (tmp_path / "bad.cbz.part").exists()
 
 

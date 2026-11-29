@@ -93,9 +93,17 @@ def test_link_run_again_refreshes_the_names_and_folder(world):
 
 @budget(load="db")
 @pytest.mark.parametrize(
-    "case", ["no manga", "no series", "other library", "no folder", "2 rows with chapters", "unknown series"]
+    ("case", "match"),
+    [
+        ("no manga", "Suwayomi holds no manga 9999"),
+        ("no series", "Kavita holds no series 9999"),
+        ("other library", r"in library 9, not kavita\.library_id"),
+        ("no folder", "0 folders"),
+        ("2 rows with chapters", "which has chapters: they are not moved"),
+        ("unknown series", "which has chapters: they are not moved"),
+    ],
 )
-def test_link_refuses_what_it_cannot_link(world, case):
+def test_link_refuses_what_it_cannot_link(world, case, match):
     kavita_id = world.kavita_series("Solo Leveling")
     manga = world.manga("Solo Leveling")
     if case == "no manga":
@@ -120,7 +128,7 @@ def test_link_refuses_what_it_cannot_link(world, case):
         world.download(other_manga, "Chapter 2")
         scan(world)  # Kavita "Other" -> series 2, with a chapter
         args = (manga, other)
-    with pytest.raises(workflow.Refused):
+    with pytest.raises(workflow.Refused, match=match):
         link(world, *args)
 
 

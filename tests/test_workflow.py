@@ -5,7 +5,6 @@ records.
 """
 
 import errno
-import os
 from contextlib import closing
 
 import pytest
@@ -442,7 +441,7 @@ def test_crash_after_an_unreachable_stage_records_error_and_raises(ctx):
         msg = "a bug in the loop"
         raise KeyError(msg)
 
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError, match="a bug in the loop"):
         workflow.run_part(ctx, body)
     got = meta(ctx)
     assert got["process.last_result"] == "error", "a crash is an error, whatever the run met before"
@@ -626,14 +625,19 @@ def test_a_scanned_chapter_that_replaces_an_adopted_file_waits_for_an_unscanned_
     On Windows, a name Windows cannot use: still ready for the fleet, so the conversion waits for it.
     """
     series = scan_series(ctx, "S")
-    junk(ctx, series, "a", scanned=True, adopted=True)
+    adopted_cid = junk(ctx, series, "a", scanned=True, adopted=True)
     unscanned = junk(ctx, series, "b", scanned=False)
     with db.transaction(ctx.conn):
         ctx.conn.execute(
             "UPDATE chapter SET download_path = 'downloads/mangas/Src (EN)/S/Ch 1?.cbz' WHERE id = %s", (unscanned,)
         )
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(workflow, "_is_windows", lambda: True)
     assert workflow.claim(ctx, ("junk",)) is None, "a conversion waits for every chapter of its series to be scanned"
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'done' WHERE id = %s", (unscanned,))
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == adopted_cid, (
+        "once no unscanned chapter remains, the scanned adopted conversion is claimed"
+    )
 
 
 @budget(load="db")

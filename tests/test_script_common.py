@@ -26,7 +26,17 @@ def test_run_exclusive_returns_work_code_and_exits_3_when_locked(tmp_path, capsy
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)):
         pass
-    assert _common.run_exclusive(cfg, lambda _conn: 7) == 7
+
+    def work(_conn: db.Connection) -> int:
+        with (
+            closing(db.open_database(cfg, builds=False)) as other,
+            pytest.raises(lock.LockHeld, match="a running command holds"),
+            lock.held(other, cfg, (), lock.SHARED),
+        ):
+            pass
+        return 7
+
+    assert _common.run_exclusive(cfg, work) == 7
     with closing(db.open_database(cfg, builds=False)) as holder, lock.held(holder, cfg, (), lock.SHARED):
         code = _common.run_exclusive(cfg, lambda _conn: 0)
     assert code == 3

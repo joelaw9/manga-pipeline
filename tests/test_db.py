@@ -226,9 +226,9 @@ def test_steps_from_2_branches_both_apply_whatever_merges_first(tmp_path, monkey
 @budget(BUILD, load="db")
 def test_database_with_an_unknown_step_is_refused(tmp_path, monkeypatch):
     cfg = db_cfg(tmp_path)
-    monkeypatch.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_newer", "CREATE TABLE n (x BIGINT);")))
-    db.connect(cfg).close()
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_newer", "CREATE TABLE n (x BIGINT);")))
+        db.connect(cfg).close()
     with pytest.raises(db.SchemaError, match="does not have: 0099_newer"):
         db.connect(cfg)
 
@@ -236,10 +236,10 @@ def test_database_with_an_unknown_step_is_refused(tmp_path, monkeypatch):
 @budget(BUILD, load="db")
 def test_failed_step_leaves_no_trace(tmp_path, monkeypatch):
     cfg = db_cfg(tmp_path)
-    monkeypatch.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_bad", "CREATE TABLE ok (x BIGINT); NOT SQL;")))
-    with pytest.raises(psycopg.errors.SyntaxError):
-        db.connect(cfg)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_bad", "CREATE TABLE ok (x BIGINT); NOT SQL;")))
+        with pytest.raises(psycopg.errors.SyntaxError):
+            db.connect(cfg)
     with closing(db.connect(cfg)) as conn:
         assert step_names(conn) == SHIPPED_STEPS
         assert "ok" not in tables(conn)
@@ -268,10 +268,10 @@ def test_read_only_reads_1_snapshot_while_another_connection_commits(tmp_path):
 @budget(BUILD, load="db")
 def test_read_only_refuses_a_database_with_other_steps_or_none(tmp_path, monkeypatch):
     cfg = db_cfg(tmp_path)
-    monkeypatch.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_newer", "CREATE TABLE n (x BIGINT);")))
-    with pytest.raises(db.SchemaError, match="not applied yet: 0099_newer"):
-        db.read_only(cfg)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_newer", "CREATE TABLE n (x BIGINT);")))
+        with pytest.raises(db.SchemaError, match="not applied yet: 0099_newer"):
+            db.read_only(cfg)
     with pytest.raises(db.SchemaError, match="holds no schema record"):
         db.read_only(db_cfg(tmp_path / "empty", built=False))
 
@@ -435,9 +435,9 @@ def test_a_reset_database_equals_a_new_one(tmp_path):
 @budget(BUILD, load="db")
 def test_a_database_left_with_a_fake_step_or_table_is_rebuilt(tmp_path, monkeypatch):
     cfg = db_cfg(tmp_path)
-    monkeypatch.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_fake", "CREATE TABLE fake (x BIGINT);")))
-    db.connect(cfg).close()
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", steps_folder(tmp_path, ("0099_fake", "CREATE TABLE fake (x BIGINT);")))
+        db.connect(cfg).close()
     pg.current().end_test()
     cfg = db_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
@@ -554,10 +554,10 @@ def test_a_database_whose_reset_failed_is_rebuilt_by_its_next_taker(own_pool, tm
                 raise RuntimeError(msg)
             return real(self, db_name, rebuild)
 
-        monkeypatch.setattr(pg.Process, "reset", failing)
-        with pytest.raises(RuntimeError, match="this reset fails"):
-            first.end_test()
-        monkeypatch.undo()
+        with monkeypatch.context() as m:
+            m.setattr(pg.Process, "reset", failing)
+            with pytest.raises(RuntimeError, match="this reset fails"):
+                first.end_test()
         assert first.slots != [name], "the failed database is retired: its slot takes another"
         assert not pg.print_of(first.owner, name), "its fingerprint is cleared: the next taker rebuilds it"
     finally:
@@ -684,10 +684,10 @@ def test_a_failed_reset_still_resets_the_tests_other_databases(tmp_path, monkeyp
             raise RuntimeError(msg)
         return real(self, name, rebuild)
 
-    monkeypatch.setattr(pg.Process, "reset", failing)
-    with pytest.raises(RuntimeError, match="this reset fails"):
-        pg.current().end_test()
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(pg.Process, "reset", failing)
+        with pytest.raises(RuntimeError, match="this reset fails"):
+            pg.current().end_test()
     with closing(db.connect(second)) as conn:
         assert one(conn, "SELECT count(*) FROM series") == 0, "the other database is emptied too"
 
@@ -724,16 +724,16 @@ def built_to_0060(tmp_path, monkeypatch, chapters):
         if step.stem < "0061":
             shutil.copy(step, older)
     cfg = db_cfg(tmp_path, built=False)
-    monkeypatch.setattr(db, "SCHEMA", older)
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
-        for identity, stage in chapters:
-            conn.execute(
-                """INSERT INTO chapter (series_id, kind, identity, stage, status, discovered_at, updated_at)
-                VALUES (1, 'download', %s, %s, 'ready', 't', 't')""",
-                (identity, stage),
-            )
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn, db.transaction(conn):
+            conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
+            for identity, stage in chapters:
+                conn.execute(
+                    """INSERT INTO chapter (series_id, kind, identity, stage, status, discovered_at, updated_at)
+                    VALUES (1, 'download', %s, %s, 'ready', 't', 't')""",
+                    (identity, stage),
+                )
     return cfg
 
 
@@ -767,15 +767,15 @@ def built_to_0079(tmp_path, monkeypatch, rows):
         if step.stem < "0080":
             shutil.copy(step, older)
     cfg = db_cfg(tmp_path, built=False)
-    monkeypatch.setattr(db, "SCHEMA", older)
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        for n, (origin, layout, aspect) in enumerate(rows, 1):
-            conn.execute("INSERT INTO series (name, origin) VALUES (%s, 'new')", (f"S{n}",))
-            conn.execute(
-                "INSERT INTO series_conversion (series_id, layout, page_aspect, origin) VALUES (%s, %s, %s, %s)",
-                (n, layout, aspect, origin),
-            )
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn, db.transaction(conn):
+            for n, (origin, layout, aspect) in enumerate(rows, 1):
+                conn.execute("INSERT INTO series (name, origin) VALUES (%s, 'new')", (f"S{n}",))
+                conn.execute(
+                    "INSERT INTO series_conversion (series_id, layout, page_aspect, origin) VALUES (%s, %s, %s, %s)",
+                    (n, layout, aspect, origin),
+                )
     return cfg
 
 
@@ -798,23 +798,23 @@ def test_step_0081_gives_stored_split_scans_and_every_edit_their_null_page_count
         if step.stem < "0081":
             shutil.copy(step, older)
     cfg = db_cfg(tmp_path, built=False)
-    monkeypatch.setattr(db, "SCHEMA", older)
     scans = ['{"layout": "pages", "split": true, "marks": []}', '{"layout": "pages", "split": false, "content": []}']
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
-        for n, scan in enumerate(scans, 1):
-            conn.execute(
-                """INSERT INTO chapter (series_id, kind, identity, number, stage, status, discovered_at, updated_at)
-                VALUES (1, 'download', %s, %s, 'junk', 'ready', 't', 't')""",
-                (f'["", null, "", "{n}", ""]', n),
-            )
-            conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
-                VALUES (%s, 1, 'd', %s, 't')""",
-                (n, scan),
-            )
-            conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, '{\"split\": false}')", (n,))
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn, db.transaction(conn):
+            conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
+            for n, scan in enumerate(scans, 1):
+                conn.execute(
+                    """INSERT INTO chapter (series_id, kind, identity, number, stage, status, discovered_at, updated_at)
+                    VALUES (1, 'download', %s, %s, 'junk', 'ready', 't', 't')""",
+                    (f'["", null, "", "{n}", ""]', n),
+                )
+                conn.execute(
+                    """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                    VALUES (%s, 1, 'd', %s, 't')""",
+                    (n, scan),
+                )
+                conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, '{\"split\": false}')", (n,))
     with closing(db.connect(cfg)) as conn:
         got = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
         edits = [json.loads(r[0]) for r in conn.execute("SELECT edit FROM chapter_edit ORDER BY chapter_id")]
@@ -903,7 +903,6 @@ def test_step_0088_upgrade_strips_parse_fields_and_settle_succeeds(tmp_path, mon
         if step.stem < "0088":
             shutil.copy(step, older)
     cfg = db_cfg(tmp_path, built=False)
-    monkeypatch.setattr(db, "SCHEMA", older)
     pending_copy = {
         "values": {
             "series_id": 1,
@@ -934,23 +933,24 @@ def test_step_0088_upgrade_strips_parse_fields_and_settle_succeeds(tmp_path, mon
         "original": None,
     }
     previous_values = {"before": {"parse_fields": None, "size": 5}, "after": {}}
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
-        conn.execute(
-            """INSERT INTO published_file (
-                series_id, identity, library_path, state, size, origin, kind, cover_state, volume_source,
-                comicinfo_series, comicinfo_number,
-                pending_staged, pending_path, pending_size, pending_cover, pending_volume_source,
-                pending_step, pending_copy, previous_values
-            ) VALUES (
-                1, '["", null, "", "1", ""]', 'library/S/Ch.1.cbz', 'confirmed', 5, 'pipeline', 'main', 'none',
-                'none', 'S', '1',
-                'staging/s.cbz', 'library/S/Ch.1.cbz', 10, 'none', 'none',
-                %s, %s::jsonb, %s::jsonb
-            )""",
-            (rewrite.STEP_OLD_REMOVED, json.dumps(pending_copy), json.dumps(previous_values)),
-        )
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn, db.transaction(conn):
+            conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
+            conn.execute(
+                """INSERT INTO published_file (
+                    series_id, identity, library_path, state, size, origin, kind, cover_state, volume_source,
+                    comicinfo_series, comicinfo_number,
+                    pending_staged, pending_path, pending_size, pending_cover, pending_volume_source,
+                    pending_step, pending_copy, previous_values
+                ) VALUES (
+                    1, '["", null, "", "1", ""]', 'library/S/Ch.1.cbz', 'confirmed', 5, 'pipeline', 'main', 'none',
+                    'none', 'S', '1',
+                    'staging/s.cbz', 'library/S/Ch.1.cbz', 10, 'none', 'none',
+                    %s, %s::jsonb, %s::jsonb
+                )""",
+                (rewrite.STEP_OLD_REMOVED, json.dumps(pending_copy), json.dumps(previous_values)),
+            )
     with closing(db.connect(cfg)) as conn:
         assert "parse_fields" not in _columns(conn, "published_file")
         assert "drop_cover" not in _columns(conn, "chapter")

@@ -348,8 +348,9 @@ def test_a_failed_scan_request_is_logged_left_due_and_charges_nothing(world, sol
     def refuse(_library_id):
         raise http.HttpError(500, "http://kavita/api/Library/scan", b"")
 
-    monkeypatch.setattr(world.kavita, "scan_library", refuse)
-    world.run(export)
+    with monkeypatch.context() as m:
+        m.setattr(world.kavita, "scan_library", refuse)
+        world.run(export)
     assert world.rows("SELECT scan_due FROM series") == [(1,)], "the next run requests it"
     assert world.rows("SELECT value FROM meta WHERE key = %s", export.REQUESTED_AT) == [], "no request on record"
     assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: kavita",)]
@@ -357,7 +358,6 @@ def test_a_failed_scan_request_is_logged_left_due_and_charges_nothing(world, sol
         "a failed scan request never advances export.last_success"
     )
     assert world.rows("SELECT stage, status, attempts FROM chapter") == [("confirm", "waiting", 0)]
-    monkeypatch.undo()
     world.run(export)
     assert world.kavita.pending == [world.cfg["kavita"]["library_id"]]
     assert world.rows("SELECT scan_due FROM series") == [(0,)]

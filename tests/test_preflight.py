@@ -17,11 +17,13 @@ from manga_pipeline.preflight import HARD, SOFT, Check
 
 from tests import pg, real_load
 from tests.builders import loaded_cfg, problem_text, share_paths, site_cfg
+from tests.conftest import REAL_LONG_PATHS_VALUE
 from tests.fakes import convert as fake_convert
 from tests.timing import budget
 
 if sys.platform == "win32":
     import _winapi
+    import winreg
 
 
 def ok(_cfg):
@@ -561,9 +563,38 @@ def test_long_paths_on_windows_need_the_registry_value_1(monkeypatch, value, pro
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(preflight, "long_paths_value", lambda: value)
     got = preflight.long_paths(config.cached())
-    assert got == problem or problem_text(got).startswith(problem), (
-        "a path of 260+ characters opens only with the value 1"
-    )
+    if problem is None:
+        assert got is None, "a path of 260+ characters opens with value 1"
+    else:
+        assert problem_text(got).startswith(problem), "a path of 260+ characters opens only with the value 1"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="winreg exists only on Windows")
+@budget(load="pure")
+def test_real_long_paths_value_reads_windows_registry_and_handles_missing_value(monkeypatch):
+    """M25: Exercise the real preflight.long_paths_value() unmocked via conftest.REAL_LONG_PATHS_VALUE."""
+    assert sys.platform == "win32"
+    live = REAL_LONG_PATHS_VALUE()
+    assert live is None or isinstance(live, int), f"expected int or None from live registry, got {live!r}"
+
+    class FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(winreg, "OpenKey", lambda *_a: FakeKey())
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda _k, _name: (1, winreg.REG_DWORD))
+    assert REAL_LONG_PATHS_VALUE() == 1
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda _k, _name: (0, winreg.REG_DWORD))
+    assert REAL_LONG_PATHS_VALUE() == 0
+
+    def missing(_k, _name):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(winreg, "QueryValueEx", missing)
+    assert REAL_LONG_PATHS_VALUE() is None
 
 
 @budget(load="pure")

@@ -29,7 +29,9 @@ def test_normalize_same_key(a, b):
 
     Kavita drops all of them. The punctuation: straight / curly apostrophes, &, :.
     """
-    assert normalize(a) == normalize(b)
+    got = normalize(a)
+    assert got
+    assert got == normalize(b)
 
 
 @budget(load="pure")

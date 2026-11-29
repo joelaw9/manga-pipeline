@@ -77,6 +77,7 @@ def test_a_stack_recut_at_1_1_3_pages_is_cut_back_into_its_pages_pixel_for_pixel
         {"name": f"{i + 1:03d}", "rows": [pl["cuts"][i], pl["cuts"][i + 1]]} for i in range(28)
     ]
     rendered = strip.render(outputs, tmp_path, tmp_path / "out", layout)
+    assert len(rendered) == 28
     for i, path in enumerate(rendered):
         with Image.open(path) as im:
             assert np.array_equal(np.asarray(im.convert("RGB")), page(i)), f"page {i} comes back pixel for pixel"

@@ -26,12 +26,12 @@ def test_a_database_holding_old_absolute_paths_is_refused(tmp_path, monkeypatch)
     before = tmp_path / "schema"
     shutil.copytree(db.SCHEMA, before)
     (before / "0043_concurrency.sql").unlink()
-    monkeypatch.setattr(db, "SCHEMA", before)
-    with closing(db.connect(cfg)) as conn:  # a database an older version built and filled
-        series_id = add_series(conn, "S")
-        with db.transaction(conn):
-            conn.execute("UPDATE series SET folder = '/mnt/share/library/S' WHERE id = %s", (series_id,))
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", before)
+        with closing(db.connect(cfg)) as conn:  # a database an older version built and filled
+            series_id = add_series(conn, "S")
+            with db.transaction(conn):
+                conn.execute("UPDATE series SET folder = '/mnt/share/library/S' WHERE id = %s", (series_id,))
     with pytest.raises(db.SchemaError, match=r"stored by an older version.*build a new database"):
         db.connect(cfg)
 
@@ -57,26 +57,37 @@ def test_a_series_folder_outside_the_library_needs_a_human(tmp_path):
 
 @budget(load="db")
 @pytest.mark.parametrize(
-    ("folder", "download", "windows_takes"),
+    ("paths", "windows_takes"),
     [
-        ("library/Plain", "downloads/mangas/Src (EN)/Plain/Chapter 1.cbz", True),
-        ("library/Re:Zero", "downloads/mangas/Src (EN)/Re_Zero/Chapter 1.cbz", False),
-        ("library/Who Am I?", "downloads/mangas/Src (EN)/Who Am I_/Chapter 1.cbz", False),
-        ("library/Trailing.", "downloads/mangas/Src (EN)/Trailing/Chapter 1.cbz", False),
-        ("library/Plain", 'downloads/mangas/Src (EN)/Plain/Ch "1".cbz', False),
+        (("library/Plain", "downloads/mangas/Src (EN)/Plain/Chapter 1.cbz", None), True),
+        (("library/Re:Zero", "downloads/mangas/Src (EN)/Re_Zero/Chapter 1.cbz", None), False),
+        (("library/Who Am I?", "downloads/mangas/Src (EN)/Who Am I_/Chapter 1.cbz", None), False),
+        (("library/Trailing.", "downloads/mangas/Src (EN)/Trailing/Chapter 1.cbz", None), False),
+        (("library/Plain", 'downloads/mangas/Src (EN)/Plain/Ch "1".cbz', None), False),
+        (("library/Plain", None, "library/Plain/Ch 1?.cbz"), False),
     ],
 )
-def test_a_windows_machine_skips_names_windows_cannot_use(tmp_path, monkeypatch, folder, download, windows_takes):
+def test_a_windows_machine_skips_names_windows_cannot_use(tmp_path, monkeypatch, paths, windows_takes):
+    folder, download, library_path = paths
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
         series_id = add_series(conn, "S")
         with db.transaction(conn):
             conn.execute("UPDATE series SET folder = %s WHERE id = %s", (folder, series_id))
-        add_chapter(conn, series_id, "c1", "junk", download_path=download, number=1)
+        cid = add_chapter(conn, series_id, "c1", "junk", download_path=download, number=1)
+        if library_path is not None:
+            with db.transaction(conn):
+                fid = db.one_row(
+                    conn,
+                    """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+                    VALUES (%s, %s, '["chapter",null,null,"1",""]', 'library', 'confirmed') RETURNING id""",
+                    (series_id, library_path),
+                )[0]
+                conn.execute("UPDATE chapter SET published_file_id = %s WHERE id = %s", (fid, cid))
         ctx = workflow.context(cfg, conn, "process")
-        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(workflow, "_is_windows", lambda: True)
         assert (workflow.claim(ctx, ("junk",)) is not None) == windows_takes
-        monkeypatch.setattr(os, "name", "posix")
+        monkeypatch.setattr(workflow, "_is_windows", lambda: False)
         if not windows_takes:
             assert workflow.claim(ctx, ("junk",)) is not None, "a Linux machine works it"
 

@@ -268,6 +268,7 @@ def test_near_candidates_of_1_kind_form_a_group_with_sheets_within_the_bounds(si
     assert [[r["id"] for r in g] for g in near] == [tall, wide], "2 groups of near blocks; the far one in none"
     written = groups.write_sheets(cfg, "r1", [(f"group-{n}", g, "unit.png") for n, g in enumerate(near, 1)])
     assert [len(members) for members, _ in written] == [6, 5], "every member is on its group's sheets"
+    assert [len(s) for _, s in written] == [2, 1], "each group writes the expected sheet count"
     for _, sheets in written:
         for sheet in sheets:
             with Image.open(sheet) as im:

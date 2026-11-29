@@ -208,6 +208,10 @@ def test_mangabaka_and_mangaupdates_cache_records_by_id():
     got_mu2 = mu.series(str(MU_ID))
     assert got_mu2 is not None
     assert got_mu2.get("title") == "Yona"
+    got_mu2["title"] = "mutated-hit"
+    got_mu3 = mu.series(MU_ID)
+    assert got_mu3 is not None
+    assert got_mu3.get("title") == "Yona"
     assert mu.series("999") is None
     assert mu.series("999") is None
     assert len(mu_svc.sent) == 2
@@ -232,6 +236,10 @@ def test_mangadex_and_anilist_cache_records_by_id():
     got_md2 = md.manga(MD_ID)
     assert got_md2 is not None
     assert got_md2["id"] == MD_ID
+    got_md2["id"] = "mutated-hit"
+    got_md3 = md.manga(MD_ID)
+    assert got_md3 is not None
+    assert got_md3["id"] == MD_ID
     assert md.manga("missing") is None
     assert md.manga("missing") is None
     assert len(md_svc.sent) == 2
@@ -246,4 +254,8 @@ def test_mangadex_and_anilist_cache_records_by_id():
     got_al2 = al.media(10)
     assert got_al2 is not None
     assert got_al2.get("format") == "MANGA"
+    got_al2["format"] = "mutated-hit"
+    got_al3 = al.media("10")
+    assert got_al3 is not None
+    assert got_al3.get("format") == "MANGA"
     assert len(al_svc.sent) == 1

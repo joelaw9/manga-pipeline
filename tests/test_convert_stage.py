@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import time
 import zipfile
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -814,26 +815,48 @@ def test_a_process_start_deletes_a_day_old_part_file(site):
     assert fresh.exists(), "a killed archive write's .part goes once a day old, as a .cbz does"
 
 
-@budget(load="db")
-@pytest.mark.parametrize("winerror", [None, 53])
-def test_a_staged_file_that_vanishes_during_the_clean_up(site, monkeypatch, winerror):
+def _vanishing_staged_file(site, monkeypatch, winerror):
     root = config.abs_path(site.cfg["paths"]["staging"])
-    (root / "gone.cbz").write_bytes(b"x")
-    real = pathlib.Path.stat
+    gone = root / "gone.cbz"
+    gone.write_bytes(b"x")
+    stale = root / "z_stale.cbz"
+    stale.write_bytes(b"y")
+    old = time.time() - 48 * 3600
+    os.utime(stale, (old, old))
+    real_stat = pathlib.Path.stat
+    real_iterdir = pathlib.Path.iterdir
+    error = WinFileNotFoundError(2, "No such file or directory")
+    error.winerror = winerror
 
     def stat(self, **kwargs):
         if self.name == "gone.cbz":  # another machine's process start removed it after this one listed it
-            error = WinFileNotFoundError(2, "No such file or directory")
-            error.winerror = winerror
             raise error
-        return real(self, **kwargs)
+        return real_stat(self, **kwargs)
+
+    def iterdir(self):
+        if self == root:
+            return iter([gone, stale])  # deterministic order across NTFS and Linux ext4/tmpfs
+        return real_iterdir(self)
 
     monkeypatch.setattr(pathlib.Path, "stat", stat)
-    if winerror is None:
-        process.clean_staging(site.ctx)  # skipped: nothing left to delete
-    else:
-        with pytest.raises(FileNotFoundError):
-            process.clean_staging(site.ctx)  # a dropped share is not a vanished file: share_errors reports it
+    monkeypatch.setattr(pathlib.Path, "iterdir", iterdir)
+    return stale, error
+
+
+@budget(load="db")
+def test_a_staged_file_that_vanishes_during_the_clean_up_is_skipped(site, monkeypatch):
+    stale, _ = _vanishing_staged_file(site, monkeypatch, winerror=None)
+    process.clean_staging(site.ctx)
+    assert not stale.exists(), "a vanished file is skipped and later aged files are still unlinked"
+
+
+@budget(load="db")
+def test_a_dropped_share_during_the_clean_up_is_reraised(site, monkeypatch):
+    _, error = _vanishing_staged_file(site, monkeypatch, winerror=53)
+    with pytest.raises(FileNotFoundError) as exc:
+        process.clean_staging(site.ctx)
+    assert exc.value is error, "a dropped share is not a vanished file: share_errors reports it"
+    assert errors.dropped_share(exc.value)
 
 
 @budget(load="pool")
@@ -1122,11 +1145,7 @@ def test_a_blanked_rendered_chapter_rendered_twice_stages_the_blanked_render(sit
     assert result["blanked"] == ["002.jpg"]
 
 
-@budget(load="pool")
-@pytest.mark.parametrize("winerror", [53, None])
-def test_a_dropped_share_while_reading_a_cover_reaches_the_caller_and_a_missing_file_is_a_cover_error(
-    site, monkeypatch, winerror
-):
+def _cover_read_error(site, monkeypatch, winerror):
     path = config.abs_path(site.cfg["paths"]["covers"]) / "vol" / "1.jpg"
     path.parent.mkdir(parents=True)
     path.write_bytes(COVER)
@@ -1137,11 +1156,19 @@ def test_a_dropped_share_while_reading_a_cover_reaches_the_caller_and_a_missing_
         raise error
 
     monkeypatch.setattr(Path, "read_bytes", gone)
-    row = db_row(path="vol/1.jpg", sha256=hashlib.sha256(COVER).hexdigest())
-    if winerror is None:
-        with pytest.raises(covers.CoverError, match="is missing"):
-            covers.load(site.cfg, row)
-        return
+    return error, db_row(path="vol/1.jpg", sha256=hashlib.sha256(COVER).hexdigest())
+
+
+@budget(load="pool")
+def test_a_missing_cover_file_is_a_cover_error(site, monkeypatch):
+    _, row = _cover_read_error(site, monkeypatch, winerror=None)
+    with pytest.raises(covers.CoverError, match="is missing"):
+        covers.load(site.cfg, row)
+
+
+@budget(load="pool")
+def test_a_dropped_share_while_reading_a_cover_reaches_the_caller(site, monkeypatch):
+    error, row = _cover_read_error(site, monkeypatch, winerror=53)
     with pytest.raises(FileNotFoundError) as e:
         covers.load(site.cfg, row)
     assert e.value is error, "a dropped share reaches workflow.share_errors as it is, to become Unreachable('share')"

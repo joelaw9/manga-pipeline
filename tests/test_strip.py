@@ -449,6 +449,8 @@ def test_every_page_within_limits_and_on_gaps():
     gaps = [(c, 80) for c in range(1200, 30000, 1300)]
     cuts, forced = strip.plan_cuts(30000, gaps)
     lens = [b - a for a, b in itertools.pairwise(cuts)]
+    assert (cuts[0], cuts[-1], sum(lens)) == (0, 30000, 30000)
+    assert len(lens) >= 2
     assert [n for n in lens if not RC["min_page"] <= n <= RC["max_page"]] == [], f"pages within limits: {lens}"
     assert forced == [], "no forced cut where gaps fit"
     assert set(cuts[1:-1]) <= {c for c, _ in gaps}, "every cut on a gap"
@@ -459,8 +461,11 @@ def test_prefers_lengths_near_the_middle():
     """Gaps every 500 px: every page within 1,000 px of the 3,250 middle."""
     gaps = [(c, 80) for c in range(500, 20000, 500)]
     cuts, _ = strip.plan_cuts(20000, gaps)
+    lens = [b - a for a, b in itertools.pairwise(cuts)]
+    assert (cuts[0], cuts[-1], sum(lens)) == (0, 20000, 20000)
+    assert len(lens) >= 2
     mid = (RC["min_page"] + RC["max_page"]) / 2
-    assert [b - a for a, b in itertools.pairwise(cuts) if abs(b - a - mid) > 1000] == [], "lengths near the middle"
+    assert [n for n in lens if abs(n - mid) > 1000] == [], "lengths near the middle"
 
 
 @budget(load="pure")
@@ -506,10 +511,8 @@ def test_a_chapter_up_to_max_page_is_one_page(length, gaps):
 @budget(load="pure")
 def test_a_gap_that_would_strand_a_short_last_page_is_not_the_cut():
     """Every page within [min_page, max_page]; a gap at 5,000 of 6,200 px leaves a 1,200 px page."""
-    cuts, _ = strip.plan_cuts(6200, [(5000, 80)])
-    lens = [b - a for a, b in itertools.pairwise(cuts)]
-    assert [n for n in lens if not RC["min_page"] <= n <= RC["max_page"]] == [], (
-        f"pages {lens}: only a chapter shorter than min_page may be one short page"
+    assert strip.plan_cuts(6200, [(5000, 80)]) == ([0, 3100, 6200], [3100]), (
+        "gap at 5,000 would strand a 1,200 px last page, so it splits evenly at 3,100"
     )
 
 

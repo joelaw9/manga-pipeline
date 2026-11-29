@@ -211,6 +211,9 @@ def test_a_platform_series_last_chapters_resolve_as_the_bulk_converter_named_the
     fixture = json.loads(path.read_text(encoding="utf-8"))
     platform = stored_list(fixture["platform"]["name"], fixture["platform"]["ref"])
     got = naming.resolve(fixture["basis"], _rows(fixture), None, naming.MangaDex({}), platform)
+    open_keys = {k for k, c in enumerate(fixture["chapters"]) if c["open"]}
+    assert open_keys, f"{fixture['series']}: fixture must have at least 1 open chapter"
+    assert set(got) == open_keys
     for k, c in enumerate(fixture["chapters"]):
         if c["open"]:
             want = (c["kind"], names.to_volume(c["volume"]), float(c["number"]), c["title"])
@@ -305,13 +308,13 @@ def test_a_platform_series_chapter_waits_for_the_check_its_arrival_made_due(worl
         msg = "tapas"
         raise http.Unreachable(msg, "HTTP 403: blocked")
 
-    monkeypatch.setattr(world.sources.tapas, "episodes", blocked)
-    world.download(world.manga("Solo Leveling"), "Chapter 4")
-    world.run(intake)
+    with monkeypatch.context() as m:
+        m.setattr(world.sources.tapas, "episodes", blocked)
+        world.download(world.manga("Solo Leveling"), "Chapter 4")
+        world.run(intake)
     assert world.rows("SELECT stage, status, waiting_on FROM chapter") == [("validate", "waiting", "metadata_check")], (
         "never named from a list older than its arrival"
     )
-    monkeypatch.undo()
     world.run(intake)
     assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")], "the check completed: it goes on"
 

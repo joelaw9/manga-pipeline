@@ -64,8 +64,10 @@ def test_a_series_no_source_knows_has_no_genres_or_tags(rules):
 
 @budget()
 def test_mangaupdates_plural_markers_and_a_final_s_are_one_name():
-    assert tags.term_key("Concubine/s") == tags.term_key("Concubines") == tags.term_key("concubine"), "1 name"
-    assert tags.term_key("Elf/ves") == tags.term_key("Elf"), "1 name"
+    assert tags.term_key("Concubine/s") == tags.term_key("Concubines") == tags.term_key("concubine") == "concubine", (
+        "1 name"
+    )
+    assert tags.term_key("Elf/ves") == tags.term_key("Elf") == "elf", "1 name"
     assert tags.display_name("Angel/s") == "Angel", "1 name"
 
 

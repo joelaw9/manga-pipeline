@@ -207,9 +207,17 @@ def test_the_cutover_clears_strip_chapters_piece_candidates_and_writes_no_status
     paged = waiting_chapter(conn, pages, "c1", "waiting", [band])
     before = conn.execute("SELECT id, stage, status, waiting_on, updated_at FROM chapter ORDER BY id").fetchall()
     path = str(config_file(tmp_path, cfg))
+    scans_before = {
+        r[0]: (r[1], r[2] == "[]") for r in conn.execute("SELECT chapter_id, candidates, bundles FROM junk_scan")
+    }
     assert w5_cutover.main(["--dry-run", "--config", path]) == 0
     assert "chapters: 2 (waiting 1, needs_human 1) (dry run" in capsys.readouterr().out
+    scans_after_dry = {
+        r[0]: (r[1], r[2] == "[]") for r in conn.execute("SELECT chapter_id, candidates, bundles FROM junk_scan")
+    }
+    assert scans_after_dry == scans_before, "--dry-run must leave junk_scan unchanged"
     assert w5_cutover.main(["--config", path]) == 0
+    assert "chapters: 2 (waiting 1, needs_human 1)" in capsys.readouterr().out
     scans = {r[0]: (r[1], r[2] == "[]") for r in conn.execute("SELECT chapter_id, candidates, bundles FROM junk_scan")}
     assert scans == {
         waits: ("[]", True),

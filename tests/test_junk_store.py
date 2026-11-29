@@ -514,18 +514,18 @@ def test_step_0021_keeps_decisions_and_candidate_ids_and_allows_logos(tmp_path, 
     before = tmp_path / "schema"
     shutil.copytree(db.SCHEMA, before)
     (before / "0021_logo.sql").unlink()
-    monkeypatch.setattr(db, "SCHEMA", before)
-    old = db.connect(cfg)
-    put(old, decision("S", "block", sig(), "junk"))
-    for key in ("a", "b", "c"):
-        old.execute(
-            "INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)"
-            " VALUES ('S', 'page', %s, 'r', 'f', 't')",
-            (key,),
-        )
-    old.execute("DELETE FROM junk_candidate WHERE key = 'c'")
-    old.close()
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", before)
+        old = db.connect(cfg)
+        put(old, decision("S", "block", sig(), "junk"))
+        for key in ("a", "b", "c"):
+            old.execute(
+                "INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)"
+                " VALUES ('S', 'page', %s, 'r', 'f', 't')",
+                (key,),
+            )
+        old.execute("DELETE FROM junk_candidate WHERE key = 'c'")
+        old.close()
     conn = db.connect(cfg)
     assert [r[0] for r in conn.execute("SELECT kind FROM junk_decision")] == ["block"], "decisions are kept"
     put(conn, decision("S", "logo", logo().key_text(), "junk"))
@@ -634,7 +634,7 @@ def unit_of(key) -> strip_units.BlockUnit:
 
 
 def schema_without(tmp_path, monkeypatch, *steps):
-    """db.SCHEMA replaced by a copy without `steps` (monkeypatch.undo() brings the program's back).
+    """db.SCHEMA replaced by a copy without `steps` (use inside `with monkeypatch.context() as m:`).
 
     A later step that reads what the tested step adds is left out with it: a real database never holds it without.
     """
@@ -648,22 +648,22 @@ def schema_without(tmp_path, monkeypatch, *steps):
 @budget(3.0, load="db")
 def test_step_0042_deletes_decisions_and_candidates_on_unsignable_keys(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path, built=False)
-    schema_without(tmp_path, monkeypatch, "0042_unsignable_keys.sql")
-    old = db.connect(cfg)
     flat, mixed = sig((FLAT, 0x8000000000000000), 2.0), sig((FLAT, T), 2.0)
-    for kind, key in (("block", flat), ("band", mixed), ("frame", "f")):
-        old.execute(
-            "INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at)"
-            " VALUES ('S', %s, %s, 'junk', 'human', 't')",
-            (kind, key),
-        )
-        old.execute(
-            "INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)"
-            " VALUES ('S', %s, %s, 'r', 'f', 't')",
-            (kind, key),
-        )
-    old.close()
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        schema_without(tmp_path, m, "0042_unsignable_keys.sql")
+        old = db.connect(cfg)
+        for kind, key in (("block", flat), ("band", mixed), ("frame", "f")):
+            old.execute(
+                "INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at)"
+                " VALUES ('S', %s, %s, 'junk', 'human', 't')",
+                (kind, key),
+            )
+            old.execute(
+                "INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)"
+                " VALUES ('S', %s, %s, 'r', 'f', 't')",
+                (kind, key),
+            )
+        old.close()
     conn = db.connect(cfg)
     for table in ("junk_decision", "junk_candidate"):
         left = sorted(tuple(r) for r in conn.execute(sql.SQL("SELECT kind, key FROM {}").format(sql.Identifier(table))))
@@ -678,14 +678,21 @@ def test_step_0042_deletes_decisions_and_candidates_on_unsignable_keys(tmp_path,
 @budget(3.0, load="db")
 def test_step_0040_names_each_series_by_its_first_folder_and_a_later_folder_leaves_it(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path, built=False)
-    schema_without(
-        tmp_path, monkeypatch, "0040_series_rules_key.sql", "0075_junk_refill.sql", "0085_sql_audit_indexes.sql"
-    )  # 0075 and 0085 read rules_key
-    old = db.connect(cfg)
-    for name, folder in (("win", r"C:\lib\Solo Leveling"), ("posix", "/lib/Top/Omniscient Reader/"), ("held", None)):
-        old.execute("INSERT INTO series (name, origin, folder) VALUES (%s, 'new', %s)", (name, folder))
-    old.close()
-    monkeypatch.undo()
+    steps = (
+        "0040_series_rules_key.sql",
+        "0075_junk_refill.sql",
+        "0085_sql_audit_indexes.sql",
+    )
+    with monkeypatch.context() as m:
+        schema_without(tmp_path, m, *steps)  # 0075 and 0085 read rules_key
+        old = db.connect(cfg)
+        for name, folder in (
+            ("win", r"C:\lib\Solo Leveling"),
+            ("posix", "/lib/Top/Omniscient Reader/"),
+            ("held", None),
+        ):
+            old.execute("INSERT INTO series (name, origin, folder) VALUES (%s, 'new', %s)", (name, folder))
+        old.close()
     conn = db.connect(cfg)
 
     def keys():

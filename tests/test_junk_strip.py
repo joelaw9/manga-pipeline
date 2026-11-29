@@ -714,6 +714,8 @@ def test_w1_drops_gaps_blank_uniform_and_unsignable_pieces():
         ("blank", blank),
         ("uniform", uniform),
         ("unsignable", {**uniform, "uniform": False, "unsignable": True}),
+        ("signed-uniform", {**p, "uniform": True}),
+        ("signed-unsignable", {**p, "unsignable": True}),
     ]
     for k, q in flagged:
         assert su.inked(q) is None, f"a {k} piece is blank"
@@ -781,11 +783,20 @@ def test_w3_measures_a_piece_with_its_gutters():
     }
 
 
+def _constant_luma_rgb(size=(200, 60)):
+    """Non-uniform RGB image whose pixels share the same grayscale luma (130), so it is unsignable."""
+    im = Image.new("RGB", size, (200, 100, 100))
+    im.putpixel((0, 0), (86, 158, 100))
+    return im
+
+
 @budget(load="pure")
 def test_measure_piece_reads_std_ink_and_signs_only_signable_pieces():
-    """A uniform run is uniform with no signature; an inked one is signed."""
+    """A uniform run is uniform with no signature; a constant-luma RGB run is unsignable; an inked one is signed."""
     flat = su.measure_piece(Image.new("RGB", (200, 60), (250, 250, 250)))
     assert (flat["uniform"], flat["sig"], flat["std"], flat["ink"]) == (True, None, 0.0, 0)
+    unsig = su.measure_piece(_constant_luma_rgb())
+    assert (unsig["uniform"], unsig["unsignable"], unsig["sig"]) == (False, True, None)
     inked = su.measure_piece(fx.blob(1, (200, 150)))
     assert not inked["uniform"]
     assert not inked["unsignable"]
@@ -874,6 +885,7 @@ def test_the_kept_check_spares_a_chapter_already_shorter_than_min_page():
 @budget(load="pure")
 def test_uniform_and_unsignable_images_have_no_signature():
     assert an.signable(Image.new("RGB", (100, 100), (90, 90, 90))) is None, "uniform: no signature"
+    assert an.signable(_constant_luma_rgb((100, 100))) is None, "non-uniform constant-luma: unsignable"
     assert an.signable(fx.blob(1, (200, 150))) == sig_of(fx.blob(1, (200, 150)))
 
 

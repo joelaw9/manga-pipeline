@@ -183,9 +183,9 @@ def test_a_write_that_fails_partway_keeps_the_fields_already_written_as_the_pipe
             raise kavita_write.http.HttpError(500, "http://kavita.invalid/api/Series/metadata", b"Could not update")
         real(metadata)
 
-    monkeypatch.setattr(world.kavita, "update_metadata", flaky)
-    world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(world.kavita, "update_metadata", flaky)
+        world.run(export)
     world.sources.mangabaka.records[("series", "50")]["description"] = "New words."
     execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
     world.run(intake)
@@ -265,9 +265,9 @@ def test_a_list_whose_prune_fails_stays_the_pipelines(world, monkeypatch, caplog
             raise kavita_write.http.HttpError(500, "http://kavita.invalid/api/Series/metadata", b"Could not update")
         real(metadata)
 
-    monkeypatch.setattr(world.kavita, "update_metadata", prune_fails)
-    world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(world.kavita, "update_metadata", prune_fails)
+        world.run(export)
     world.run(export)
     genres = sorted(g["title"] for g in meta(world, kavita_id)["genres"])
     assert genres == ["Action", "Completed", "Fantasy"], "the next run prunes: the half-written list is the pipeline's"

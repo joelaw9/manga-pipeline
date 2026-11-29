@@ -614,7 +614,8 @@ def test_a_crash_during_adoption_records_nothing_and_the_next_try_adopts(world, 
     checks_down(world, monkeypatch)
 
     def crash(*_args, **_kwargs):
-        raise RuntimeError
+        msg = "simulated adoption crash"
+        raise RuntimeError(msg)
 
     def half_written(conn, *_args):
         conn.execute("UPDATE series SET folder = 'library/x'")
@@ -627,7 +628,7 @@ def test_a_crash_during_adoption_records_nothing_and_the_next_try_adopts(world, 
                 m.setattr(adoption.chapter_names, "inputs", crash)
             else:
                 m.setattr(baseline, "_write_adopted", half_written)
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match=r"^simulated adoption crash$"):
                 baseline.take(world.context(conn, "intake"), series_row(conn))
         assert world.rows("SELECT count(*) FROM published_file") == [(0,)]
         assert world.rows("SELECT baseline_at, folder FROM series") == [(None, "library/Solo Leveling")], "rolled back"

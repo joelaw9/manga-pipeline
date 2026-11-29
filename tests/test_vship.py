@@ -171,11 +171,11 @@ def test_a_handle_vship_fails_to_free_raises_with_vships_message():
 @budget(load="fs")
 def test_score_files_decodes_avif_directly_with_pillow(tmp_path):
     """score_files reads a reference PNG and an encoded AVIF directly via Pillow without avifdec."""
-    seen: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    seen: list[tuple[np.ndarray, np.ndarray]] = []
     scorer = object.__new__(fake_convert.REAL_SCORER)
 
     def record(ref, dist):
-        seen.append((ref.shape, dist.shape))
+        seen.append((ref.copy(), dist.copy()))
         return 92.5
 
     scorer.score = record
@@ -184,4 +184,9 @@ def test_score_files_decodes_avif_directly_with_pillow(tmp_path):
     page.save(ref, "PNG")
     page.save(avif, "AVIF", quality=80, speed=10)
     assert scorer.score_files(ref, avif) == 92.5
-    assert seen == [((160, 120, 3), (160, 120, 3))]
+    assert len(seen) == 1
+    got_ref, got_dist = seen[0]
+    assert (got_ref.shape, got_dist.shape) == ((160, 120, 3), (160, 120, 3))
+    assert np.array_equal(got_ref, np.asarray(page.convert("RGB")))
+    assert np.array_equal(got_dist, np.asarray(Image.open(avif).convert("RGB")))
+    assert not np.array_equal(got_ref, got_dist), "lossy AVIF pixels differ from lossless reference PNG"

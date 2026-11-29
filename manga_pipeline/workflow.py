@@ -92,12 +92,17 @@ FILE_BUSY = sql.SQL("""({p}.pending_path IS NOT NULL OR {p}.indexed_since IS NOT
     OR EXISTS (SELECT 1 FROM published_file q WHERE q.pending_parts IS NOT NULL AND {p}.id = ANY(q.pending_parts)))""")
 
 
+def _is_windows() -> bool:
+    """Return whether this host is Windows (isolated for testing without mutating os.name)."""
+    return os.name == "nt"
+
+
 def unusable_here(stored: str) -> bool:
     """Return whether this machine cannot open a stored path: on Windows, one WINDOWS_UNUSABLE matches.
 
     The claim query tests the same in SQL (its `unusable` parameter).
     """
-    return os.name == "nt" and re.search(WINDOWS_UNUSABLE, stored) is not None
+    return _is_windows() and re.search(WINDOWS_UNUSABLE, stored) is not None
 
 
 def owner(part: str) -> str:
@@ -373,7 +378,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
             series_id=series_id,
             failed=sorted(ctx.failed),
             part_stages=list(PART_STAGES[ctx.part]),
-            windows=os.name == "nt",
+            windows=_is_windows(),
             unusable=WINDOWS_UNUSABLE,
             sample_chapters=strip.SAMPLE_CHAPTERS,
         )

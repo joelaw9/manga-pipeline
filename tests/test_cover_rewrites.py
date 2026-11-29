@@ -421,9 +421,9 @@ def test_validate_gives_no_second_cover_to_a_volume_a_published_file_is_queued_t
     store_image(world, 2, png(900))
     world.run(export)
     world.run(process)
-    monkeypatch.setattr(retention, "put_library", lambda *_a: (_ for _ in ()).throw(PermissionError("denied")))
-    world.run(export)  # published (queued as volume 2 with its cover), not finished
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(retention, "put_library", lambda *_a: (_ for _ in ()).throw(PermissionError("denied")))
+        world.run(export)  # published (queued as volume 2 with its cover), not finished
     assert world.rows("SELECT comicinfo_volume, pending_cover FROM published_file WHERE id = 3") == [(None, "volume:2")]
     manga = next(i for i, m in world.suwayomi.manga_rows.items() if m["title"] == SERIES)
     world.download(manga, "Chapter 4", data=cbz(pages=4, seed="4"))
@@ -497,10 +497,10 @@ def test_a_failed_cover_refresh_leaves_the_file_waiting_and_a_volume_only_rewrit
     world.run(process)
     world.run(export)
     err = http.HttpError(500, "http://kavita/api/Series/refresh-metadata", b"busy")
-    monkeypatch.setattr(world.kavita, "refresh_covers", lambda *_a: (_ for _ in ()).throw(err))
-    scan(world)
-    world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(world.kavita, "refresh_covers", lambda *_a: (_ for _ in ()).throw(err))
+        scan(world)
+        world.run(export)
     assert world.rows("SELECT library_path FROM published_file WHERE carry_cover") == [
         (f"library/{SERIES}/Vol.1 Ch.2.cbz",)
     ], "the refresh is still due; the volume-only rewrite asks none"

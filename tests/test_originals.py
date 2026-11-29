@@ -79,10 +79,10 @@ def test_a_crash_after_confirm_put_the_download_aside_records_it_on_the_retry(wo
         raise KeyboardInterrupt(msg)
 
     scan(world)
-    monkeypatch.setattr(retention, "put", put_then_die)
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(retention, "put", put_then_die)
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     world.run(export)  # confirm again: the download is gone already
     original = file_row(world, "Ch.3.cbz")["original"]
     assert original is not None, "found again by its content digest"
@@ -137,10 +137,10 @@ def test_a_crash_after_a_copy_put_its_download_aside_records_the_copys_original(
         msg = "killed"
         raise KeyboardInterrupt(msg)
 
-    monkeypatch.setattr(retention, "put", put_then_die)
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(retention, "put", put_then_die)
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     world.run(export)
     r = file_row(world, "Ch.3.cbz")
     assert r["source_name"] == COPY, "the copy took the file"
@@ -154,9 +154,9 @@ def test_a_copy_queued_without_an_original_records_none(world, monkeypatch):
     better_copy(world)
     for part in (intake, intake, process):
         world.run(part)
-    monkeypatch.setattr(rewrite, "finish_all", lambda _ctx: set())
-    world.run(export)  # publishes the copy: its replace is queued, not finished
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(rewrite, "finish_all", lambda _ctx: set())
+        world.run(export)  # publishes the copy: its replace is queued, not finished
     ((file_id, queued),) = world.rows("SELECT id, pending_copy FROM published_file WHERE pending_copy IS NOT NULL")
     del queued["original"]  # as a program before originals queued it
     world.rows("UPDATE published_file SET pending_copy = %s WHERE id = %s RETURNING id", json.dumps(queued), file_id)
@@ -195,10 +195,10 @@ def test_a_copy_given_up_after_its_retention_act_leaves_previous_as_it_was(world
             raise KeyboardInterrupt(msg)
         return done
 
-    monkeypatch.setattr(rewrite, "record_step", die_after_retained)
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(rewrite, "record_step", die_after_retained)
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     ((file_id, pending_previous),) = world.rows(
         "SELECT id, pending_previous FROM published_file WHERE pending_copy IS NOT NULL"
     )

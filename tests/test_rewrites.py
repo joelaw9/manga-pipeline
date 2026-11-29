@@ -165,11 +165,11 @@ def test_a_crash_after_each_act_of_a_rewrite_recovers_on_the_next_export(world, 
     read(world, kid, "Vol.1 Ch.2.cbz", 2)
     read(world, kid, "Ch.3.cbz", 2)
     override(world, {2: "2-"})
-    crash_after(monkeypatch, step, name)
     started = time.time() - 1
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, step, name)
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     world.run(export)
     assert files(world) == ["Vol.1 Ch.1.cbz", "Vol.1 Ch.2.cbz", "Vol.2 Ch.3.cbz"], "1 file per chapter"
     assert world.rows("SELECT library_path, comicinfo_volume, pending_path FROM published_file ORDER BY id")[1:] == [
@@ -191,10 +191,10 @@ def test_state_reset_mid_rewrite_loses_neither_the_file_nor_the_progress(world, 
     kid = library(world)
     read(world, kid, "Ch.3.cbz", 2)
     override(world, {2: "2-"})
-    crash_after(monkeypatch, 2, "Ch.3.cbz")  # linked into retention, not yet renamed in
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, 2, "Ch.3.cbz")  # linked into retention, not yet renamed in
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     with closing(db.connect(world.cfg)) as conn:
         state.reset(world.cfg, conn)
     assert world.rows("SELECT count(*) FROM chapter") == [(0,)], "the rewrite chapters are gone"
@@ -224,10 +224,10 @@ def test_a_target_already_in_the_library_is_never_overwritten(world):
 def test_a_rewrite_failing_before_its_rename_is_retried_then_stuck_and_dropped(world, monkeypatch):
     library(world)
     override(world, {2: "2-"})
-    monkeypatch.setattr(retention, "put_library", lambda *_a: (_ for _ in ()).throw(PermissionError("denied")))
-    for _ in range(4):  # workflow.attempt_limit 3: tried 3 times, then left for a person
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(retention, "put_library", lambda *_a: (_ for _ in ()).throw(PermissionError("denied")))
+        for _ in range(4):  # workflow.attempt_limit 3: tried 3 times, then left for a person
+            world.run(export)
     stuck = world.rows("SELECT id, pending_attempts, pending_error FROM published_file WHERE pending_error IS NOT NULL")
     assert [(n, "denied" in e) for _, n, e in stuck] == [(3, True), (3, True)], "3 attempts each; the run went on"
     with closing(db.connect(world.cfg)) as conn:
@@ -249,10 +249,10 @@ def test_a_rewrite_failing_after_its_rename_is_not_dropped_but_retried(world, mo
             raise PermissionError(msg)
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(type(world.library), "unlink", unlink)
-    for _ in range(3):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(type(world.library), "unlink", unlink)
+        for _ in range(3):
+            world.run(export)
     ((file_id,),) = world.rows("SELECT id FROM published_file WHERE pending_error IS NOT NULL")
     with closing(db.connect(world.cfg)) as conn, pytest.raises(workflow.Refused, match="rewrite retry"):
         rewrite.drop(conn, file_id, 3)
@@ -311,10 +311,10 @@ def test_naming_diff_lists_the_rewrites_and_the_differences_apart(world):
 def test_process_keeps_a_queued_rewrites_staged_file(world, monkeypatch):
     library(world)
     override(world, {2: "2-"})
-    crash_after(monkeypatch, 1, "Ch.3.cbz")
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, 1, "Ch.3.cbz")
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     with closing(db.connect(world.cfg)) as conn:
         state.reset(world.cfg, conn)
         ((staged,),) = conn.execute("SELECT pending_staged FROM published_file WHERE pending_staged IS NOT NULL")

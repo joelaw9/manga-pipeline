@@ -527,10 +527,7 @@ def test_status_tests_a_romaji_against_series_out_of_series_only(world):
     assert section == ["  none"], "the romaji another series of the library holds is left out, as series rename does"
 
 
-@pytest.mark.parametrize("denials", [1, 2])
-@budget(load="db", seconds=10)
-def test_a_folder_rename_the_share_denies_is_tried_once_more(world, monkeypatch, denials):
-    sid = checked(world, "Solo Leveling")
+def _patch_rename_denials(monkeypatch, denials):
     real, tries, waits = Path.rename, [], []
 
     def denied(self, target):
@@ -541,15 +538,26 @@ def test_a_folder_rename_the_share_denies_is_tried_once_more(world, monkeypatch,
 
     monkeypatch.setattr(rename.time, "sleep", waits.append)
     monkeypatch.setattr(Path, "rename", denied)
-    if denials == 1:
-        done, left = renamed(world, sid)
-        assert ([p.series["id"] for p in done], left) == ([sid], [])
-        assert waits[0] == rename.FOLDER_RETRY_SECONDS, "1 pause before the 2nd try"
-        assert (world.library / "Solo Leveling").is_dir(), "renamed on the 2nd try"
-    else:
-        with pytest.raises(PermissionError):
-            renamed(world, sid)
-        assert tries == ["Ore Dake", "Ore Dake"], "tried twice, then the share error ends the run"
+    return tries, waits
+
+
+@budget(load="db", seconds=10)
+def test_a_folder_rename_the_share_denies_once_succeeds_on_retry(world, monkeypatch):
+    sid = checked(world, "Solo Leveling")
+    _tries, waits = _patch_rename_denials(monkeypatch, denials=1)
+    done, left = renamed(world, sid)
+    assert ([p.series["id"] for p in done], left) == ([sid], [])
+    assert waits[0] == rename.FOLDER_RETRY_SECONDS, "1 pause before the 2nd try"
+    assert (world.library / "Solo Leveling").is_dir(), "renamed on the 2nd try"
+
+
+@budget(load="db", seconds=10)
+def test_a_folder_rename_the_share_denies_twice_raises(world, monkeypatch):
+    sid = checked(world, "Solo Leveling")
+    tries, _waits = _patch_rename_denials(monkeypatch, denials=2)
+    with pytest.raises(PermissionError, match="Access is denied"):
+        renamed(world, sid)
+    assert tries == ["Ore Dake", "Ore Dake"], "tried twice, then the share error ends the run"
 
 
 @budget(load="db", seconds=10)

@@ -188,10 +188,10 @@ def test_a_crash_after_each_act_of_a_copys_replacement_recovers(world, monkeypat
     copy(world, width=20)
     for part in (intake, intake, process):
         world.run(part)
-    crash_after(monkeypatch, step, "Vol.1 Ch.2.cbz")
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, step, "Vol.1 Ch.2.cbz")
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     world.run(export)
     assert files(world) == ["Vol.1 Ch.1.cbz", "Vol.1 Ch.2.cbz"]
     r = row(world)
@@ -211,10 +211,10 @@ def test_a_copy_changes_no_other_chapters_name(world):
 def test_a_dropped_copy_replacement_leaves_the_file_and_records_the_copy_dropped(world, monkeypatch):
     library(world)
     copy(world, width=20)
-    monkeypatch.setattr(retention, "put_library", lambda *_a: (_ for _ in ()).throw(PermissionError("denied")))
-    for part in (intake, intake, process, export, export, export):
-        world.run(part)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(retention, "put_library", lambda *_a: (_ for _ in ()).throw(PermissionError("denied")))
+        for part in (intake, intake, process, export, export, export):
+            world.run(part)
     ((file_id,),) = world.rows("SELECT id FROM published_file WHERE pending_copy IS NOT NULL")
     with closing(db.connect(world.cfg)) as conn:
         rewrite.drop(conn, file_id, world.cfg["workflow"]["attempt_limit"])

@@ -92,13 +92,13 @@ def test_step_0003_upgrades_a_database_with_page_rows(tmp_path, monkeypatch):
         if step.stem < "0003":
             shutil.copy(step, older)
     cfg = site_cfg(tmp_path, built=False)
-    monkeypatch.setattr(db, "SCHEMA", older)
-    conn = db.connect(cfg)
-    chapter_id = new_chapter(conn)
-    with db.transaction(conn):
-        conn.execute("INSERT INTO page (chapter_id, page_index, name) VALUES (%s, 0, '1.jpg')", (chapter_id,))
-    conn.close()
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        conn = db.connect(cfg)
+        chapter_id = new_chapter(conn)
+        with db.transaction(conn):
+            conn.execute("INSERT INTO page (chapter_id, page_index, name) VALUES (%s, 0, '1.jpg')", (chapter_id,))
+        conn.close()
     conn = db.connect(cfg)
     assert one(conn, "SELECT name FROM page WHERE chapter_id = %s", (chapter_id,)) == "1.jpg"
     chroma = one(

@@ -187,6 +187,10 @@ def test_admit_skips_series_made_urgent_concurrently(tmp_path, monkeypatch):
                 "INSERT INTO series (name, origin, kavita_library_id) VALUES ('NewOne', 'new', %s) RETURNING id",
                 (LIBRARY_ID,),
             )[0]
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) VALUES (901, '1', 'NewOne', %s)",
+                (sid,),
+            )
             conn.execute("INSERT INTO series_check (series_id, data_version, urgent) VALUES (%s, 1, false)", (sid,))
         orig_source_folder = admit.source_folder
 
@@ -229,13 +233,25 @@ def test_identify_reuses_concurrent_kavita_series_and_keeps_existing_folder(tmp_
 
 
 @budget(load="db")
-def test_library_sync_ignores_concurrent_kavita_series_conflict(tmp_path):
+def test_library_sync_ignores_concurrent_kavita_series_conflict(tmp_path, monkeypatch):
+    """T3: concurrent INSERT between library.sync's SELECT and INSERT hits ON CONFLICT (kavita_series_id) DO NOTHING."""
     world = World(tmp_path)
     kseries_id = world.kavita_series("Alpha")
     listing = world.kavita.series_in_library(LIBRARY_ID)
     with closing(db.connect(world.cfg)) as conn:
         ctx = world.context(conn, "intake")
-        library.sync(ctx, listing)
+        orig_executemany = db.executemany
+
+        def race_executemany(c, query, rows):
+            if "ON CONFLICT (kavita_series_id) DO NOTHING" in str(query):
+                c.execute(
+                    """INSERT INTO series (name, kavita_series_id, kavita_library_id, origin)
+                    VALUES ('Alpha', %s, %s, 'kavita')""",
+                    (kseries_id, LIBRARY_ID),
+                )
+            return orig_executemany(c, query, rows)
+
+        monkeypatch.setattr(db, "executemany", race_executemany)
         library.sync(ctx, listing)
         assert db.one_row(conn, "SELECT count(*) FROM series WHERE kavita_series_id = %s", (kseries_id,))[0] == 1
 
@@ -374,24 +390,26 @@ def test_schema_0085_refuses_partial_pending_and_cleans_orphan_junk_scans(tmp_pa
     pre = tmp_path / "pre_0085"
     shutil.copytree(db.SCHEMA, pre)
     (pre / "0085_sql_audit_indexes.sql").unlink()
-    monkeypatch.setattr(db, "SCHEMA", pre)
     cfg = site_cfg(tmp_path, built=False)
-    with closing(db.connect(cfg)) as conn:
-        sid = add_series(conn, name="Alpha")
-        cid = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
-        with db.transaction(conn):
-            fid = db.one_row(
-                conn,
-                """INSERT INTO published_file (library_path, series_id, identity, state, origin, pending_previous)
-                VALUES ('library/Alpha/Ch.1.cbz', %s, '[]', 'confirmed', 'pipeline', 'retention/a.cbz') RETURNING id""",
-                (sid,),
-            )[0]
-            conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
-                VALUES (%s, 999999, 'd', '{}', %s)""",
-                (cid, db.now(conn)),
-            )
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", pre)
+        with closing(db.connect(cfg)) as conn:
+            sid = add_series(conn, name="Alpha")
+            cid = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
+            with db.transaction(conn):
+                fid = db.one_row(
+                    conn,
+                    """INSERT INTO published_file
+                        (library_path, series_id, identity, state, origin, pending_previous)
+                    VALUES ('library/Alpha/Ch.1.cbz', %s, '[]', 'confirmed', 'pipeline', 'retention/a.cbz')
+                    RETURNING id""",
+                    (sid,),
+                )[0]
+                conn.execute(
+                    """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                    VALUES (%s, 999999, 'd', '{}', %s)""",
+                    (cid, db.now(conn)),
+                )
     with closing(db.open_database(cfg, builds=False)) as conn:
         with pytest.raises(db.SchemaError, match=str(fid)):
             db.apply_steps(conn)

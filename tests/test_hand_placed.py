@@ -113,12 +113,21 @@ def test_a_near_hit_folder_is_held_and_series_link_folder_settles_it(world):
     assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")]
 
 
-@pytest.mark.parametrize("folder", ["Local", "Local/Nothing here", "Local/../x", "Local\\Solo Leveling", "/Local/a"])
+@pytest.mark.parametrize(
+    ("folder", "match"),
+    [
+        ("Local", "--folder takes SOURCE_FOLDER/TITLE_FOLDER"),
+        ("Local/Nothing here", "no download folder"),
+        ("Local/../x", "--folder takes SOURCE_FOLDER/TITLE_FOLDER"),
+        ("Local\\Solo Leveling", "--folder takes SOURCE_FOLDER/TITLE_FOLDER"),
+        ("/Local/a", "--folder takes SOURCE_FOLDER/TITLE_FOLDER"),
+    ],
+)
 @budget(load="db")
-def test_series_link_folder_refuses_what_is_not_a_download_folder(world, folder):
+def test_series_link_folder_refuses_what_is_not_a_download_folder(world, folder, match):
     kavita_id = world.kavita_series("Solo Leveling")
     place(world, "Local/Solo Leveling", "Chapter 1")
-    with pytest.raises(workflow.Refused):
+    with pytest.raises(workflow.Refused, match=match):
         link(world, kavita_id, folder)
 
 
@@ -172,8 +181,9 @@ def test_series_link_folder_refuses_another_spelling_and_a_folder_a_library_mang
 def test_series_link_parses_a_manga_or_a_folder_but_not_both():
     args = cli.parser().parse_args(["series", "link", "--folder", "Local/Solo Leveling", "7"])
     assert (args.manga_id, args.folder, args.kavita_series_id) == (None, "Local/Solo Leveling", 7)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         cli.parser().parse_args(["series", "link", "3", "--folder", "Local/Solo Leveling", "7"])
+    assert exc.value.code == 2
 
 
 @budget(load="db")

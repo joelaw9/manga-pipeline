@@ -185,10 +185,10 @@ def test_a_previous_name_another_file_holds_is_listed(world, take):
 def test_a_crash_after_a_different_name_restores_rename_is_settled_without_its_retention_link(world, monkeypatch):
     before, old_bytes, copied = renamed_copy(world)
     restore(world, before["id"])
-    crash_after(monkeypatch, rewrite.STEP_RENAMED, copied["library_path"].rsplit("/", 1)[1])
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, rewrite.STEP_RENAMED, copied["library_path"].rsplit("/", 1)[1])
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     ((kept,),) = world.rows("SELECT pending_previous FROM published_file WHERE id = %s", before["id"])
     config.to_local(world.cfg, kept).unlink()  # purged: a new name needs no inode test
     world.run(export)
@@ -237,10 +237,10 @@ def test_a_crash_after_a_same_name_restores_rename_is_settled_by_the_next_export
     file_id = adopted["Ch.1.cbz"]["id"]
     restore(world, file_id)
     ((previous,),) = world.rows("SELECT pending_copy ->> 'previous' FROM published_file WHERE id = %s", file_id)
-    crash_after(monkeypatch, rewrite.STEP_RENAMED, "Ch.1.cbz")
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, rewrite.STEP_RENAMED, "Ch.1.cbz")
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     assert world.rows("SELECT pending_step FROM published_file") == [(rewrite.STEP_RETAINED,)], "set up: unrecorded"
     if purged:
         config.to_local(world.cfg, previous).unlink()
@@ -268,9 +268,9 @@ def test_a_restore_whose_rename_fails_once_finishes_and_carries_the_progress(wor
             raise PermissionError(msg)
         return real(self, target)
 
-    monkeypatch.setattr(Path, "replace", denied)
-    world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(Path, "replace", denied)
+        world.run(export)
     ((step, error, staged),) = world.rows("SELECT pending_step, pending_error, pending_staged FROM published_file")
     assert step == rewrite.STEP_RETAINED, "set up: failed at its rename"
     assert "denied" in error, "set up: failed at its rename"
@@ -499,10 +499,10 @@ def test_a_same_name_restore_crashed_after_its_rename_with_no_retention_link_wai
     _kid, adopted, _ = converted(world)
     file_id = adopted["Ch.1.cbz"]["id"]
     restore(world, file_id)
-    crash_after(monkeypatch, rewrite.STEP_RENAMED, "Ch.1.cbz")
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, rewrite.STEP_RENAMED, "Ch.1.cbz")
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     ((link,),) = world.rows("SELECT pending_previous FROM published_file WHERE id = %s", file_id)
     if kept == "null":
         world.rows("UPDATE published_file SET pending_previous = NULL WHERE id = %s RETURNING id", file_id)

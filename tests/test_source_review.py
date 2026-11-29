@@ -106,7 +106,7 @@ def test_a_series_in_flight_is_refused(world, capsys):
     for argv in (["measure", str(new)], ["search", str(new)], ["sample", str(new), "1"]):
         code, _, err = main(world, capsys, "source", *argv)
         assert code == 2, f"{argv}: a series Kavita does not hold yet is refused"
-    assert "not in Kavita yet: run once it is published" in err
+        assert "not in Kavita yet: run once it is published" in err, f"{argv}: {err!r}"
 
 
 @budget(load="db", seconds=3)
@@ -339,7 +339,7 @@ def test_retire_on_a_dropped_share_changes_nothing(world, capsys, monkeypatch):
 
     monkeypatch.setattr(source_review.Path, "iterdir", dropped)
     ran = main(world, capsys, "source", "retire", "1", str(old), "--yes")
-    assert ran.code != 0, "a download folder that cannot be seen is never read as empty"
+    assert ran.code == 1, "a download folder that cannot be seen is never read as empty"
     assert world.suwayomi.manga_rows[old]["inLibrary"], "the manga stays in the library"
     assert len(world.rows("SELECT 1 FROM suwayomi_manga")) == 2, "and stays linked"
 

@@ -45,85 +45,113 @@ def test_fmt_bytes_units_and_sign():
 
 @budget(load="fs")
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "match"),
     [
-        "not json",
-        json.dumps([]),
-        json.dumps({"summary": {}, "files": []}),
-        json.dumps({"paused": "2026-01-01T00:00:00Z", "summary": {}, "files": "nope"}),
-        json.dumps(
-            {
-                "paused": "2026-01-01T00:00:00Z",
-                "series": None,
-                "summary": {
-                    "rows_read": 1,
-                    "files_read": 1,
-                    "errors": {},
-                    "bytes": {"library": 10},
-                    "formats": {"library": {"jpeg": [1]}},
-                },
-                "files": [],
-            }
+        ("not json", "cannot read snapshot"),
+        (json.dumps([]), "expected JSON object"),
+        (json.dumps({"summary": {}, "files": []}), "paused"),
+        (
+            json.dumps(
+                {
+                    "paused": "2026-01-01T00:00:00Z",
+                    "series": None,
+                    "summary": {"rows_read": 0, "files_read": 0, "errors": {}, "bytes": {}, "formats": {}},
+                    "files": "nope",
+                }
+            ),
+            "files",
         ),
-        json.dumps(
-            {
-                "paused": "2026-01-01T00:00:00Z",
-                "series": None,
-                "summary": {
-                    "rows_read": True,
-                    "files_read": 0,
-                    "errors": {},
-                    "bytes": {},
-                    "formats": {},
-                },
-                "files": [],
-            }
+        (
+            json.dumps(
+                {
+                    "paused": "2026-01-01T00:00:00Z",
+                    "series": None,
+                    "summary": {
+                        "rows_read": 1,
+                        "files_read": 1,
+                        "errors": {},
+                        "bytes": {"library": 10},
+                        "formats": {"library": {"jpeg": [1]}},
+                    },
+                    "files": [],
+                }
+            ),
+            "formats",
+        ),
+        (
+            json.dumps(
+                {
+                    "paused": "2026-01-01T00:00:00Z",
+                    "series": None,
+                    "summary": {
+                        "rows_read": True,
+                        "files_read": 0,
+                        "errors": {},
+                        "bytes": {},
+                        "formats": {},
+                    },
+                    "files": [],
+                }
+            ),
+            "rows_read",
         ),
         # Duplicate file id
-        json.dumps(
-            {
-                "paused": "2026-01-01T00:00:00Z",
-                "series": None,
-                "summary": {"rows_read": 2, "files_read": 2, "errors": {}, "bytes": {}, "formats": {}},
-                "files": [
-                    {"id": 1, "origin": "library", "bytes": 10, "error": None},
-                    {"id": 1, "origin": "library", "bytes": 20, "error": None},
-                ],
-            }
+        (
+            json.dumps(
+                {
+                    "paused": "2026-01-01T00:00:00Z",
+                    "series": None,
+                    "summary": {"rows_read": 2, "files_read": 2, "errors": {}, "bytes": {}, "formats": {}},
+                    "files": [
+                        {"id": 1, "origin": "library", "bytes": 10, "error": None},
+                        {"id": 1, "origin": "library", "bytes": 20, "error": None},
+                    ],
+                }
+            ),
+            "duplicate",
         ),
         # Missing origin
-        json.dumps(
-            {
-                "paused": "2026-01-01T00:00:00Z",
-                "series": None,
-                "summary": {"rows_read": 1, "files_read": 1, "errors": {}, "bytes": {}, "formats": {}},
-                "files": [{"id": 1, "origin": "", "bytes": 10, "error": None}],
-            }
+        (
+            json.dumps(
+                {
+                    "paused": "2026-01-01T00:00:00Z",
+                    "series": None,
+                    "summary": {"rows_read": 1, "files_read": 1, "errors": {}, "bytes": {}, "formats": {}},
+                    "files": [{"id": 1, "origin": "", "bytes": 10, "error": None}],
+                }
+            ),
+            "origin",
         ),
         # bytes=None with error=None
-        json.dumps(
-            {
-                "paused": "2026-01-01T00:00:00Z",
-                "series": None,
-                "summary": {"rows_read": 1, "files_read": 0, "errors": {}, "bytes": {}, "formats": {}},
-                "files": [{"id": 1, "origin": "library", "bytes": None, "error": None}],
-            }
+        (
+            json.dumps(
+                {
+                    "paused": "2026-01-01T00:00:00Z",
+                    "series": None,
+                    "summary": {"rows_read": 1, "files_read": 0, "errors": {}, "bytes": {}, "formats": {}},
+                    "files": [{"id": 1, "origin": "library", "bytes": None, "error": None}],
+                }
+            ),
+            "bytes",
         ),
         # Negative bytes
-        json.dumps(
-            {
-                "paused": "2026-01-01T00:00:00Z",
-                "series": None,
-                "summary": {"rows_read": 1, "files_read": 1, "errors": {}, "bytes": {}, "formats": {}},
-                "files": [{"id": 1, "origin": "library", "bytes": -5, "error": None}],
-            }
+        (
+            json.dumps(
+                {
+                    "paused": "2026-01-01T00:00:00Z",
+                    "series": None,
+                    "summary": {"rows_read": 1, "files_read": 1, "errors": {}, "bytes": {}, "formats": {}},
+                    "files": [{"id": 1, "origin": "library", "bytes": -5, "error": None}],
+                }
+            ),
+            "bytes",
         ),
     ],
 )
-def test_load_snapshot_refuses_malformed_json(tmp_path, payload):
+def test_load_snapshot_refuses_malformed_json(tmp_path, payload, match):
     p = tmp_path / "bad.json"
     p.write_text(payload, encoding="utf-8")
-    with pytest.raises(workflow.Refused):
+    with pytest.raises(workflow.Refused, match=match):
         report.load_snapshot(p)
 
 

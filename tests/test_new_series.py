@@ -356,23 +356,28 @@ def new_one(world):
 
 
 @budget(load="db", seconds=5)
-@pytest.mark.parametrize(("human_id", "held"), [(None, True), ("9", False)], ids=["shared", "library-human-differs"])
-def test_a_pending_series_whose_id_a_library_series_holds_is_a_double_hit(world, human_id, held):
+def test_a_pending_series_whose_id_a_library_series_holds_is_a_double_hit(world):
     library = library_series_with_id(world)
-    if human_id is not None:
-        give_id(world, library, human_id, "human")
     anilist(world, "Brand New Thing", None, al_id=7)
     world.download(world.manga("Brand New Thing"), "Chapter 1")
     world.run(intake)
     ((sid, status, reason, admitted),) = new_one(world)
-    if not held:
-        assert (status, admitted) == ("ok", True), "a human id wins: the library series' AniList id is not 7"
-        return
     assert (status, admitted) == ("needs_human", False), "an id a library series holds is a double hit"
     assert f"series {library} (Solo Leveling) holds its anilist id 7" in reason, "the hold names the series and the id"
     assert "series link" in reason, "the hold names series link"
     assert f"series new {sid}" in reason, "the hold names series new"
     assert "set-id" not in reason, "set-id does not lift a hold"
+
+
+@budget(load="db", seconds=5)
+def test_a_library_human_id_override_prevents_a_double_hit(world):
+    library = library_series_with_id(world)
+    give_id(world, library, "9", "human")
+    anilist(world, "Brand New Thing", None, al_id=7)
+    world.download(world.manga("Brand New Thing"), "Chapter 1")
+    world.run(intake)
+    ((_sid, status, _reason, admitted),) = new_one(world)
+    assert (status, admitted) == ("ok", True), "a human id wins: the library series' AniList id is not 7"
 
 
 @budget(load="db", seconds=10)

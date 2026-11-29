@@ -116,14 +116,26 @@ def test_the_command_line_needs_an_executable_claude(tmp_path):
         review_run.command(cfg, "junk")
 
 
-@budget(load="subprocess", seconds=20)
+@budget(load="pure")
 def test_the_child_config_holds_no_secret_and_absolute_paths(world):
-    child = review_run.child_config(world.cfg)
+    """T6: child_config scrubs all 4 explicit secrets and absolutizes relative logging/paths entries."""
+    cfg = copy.deepcopy(world.cfg)
+    for section, key, val in (
+        ("database", "password", "dummy"),
+        ("kavita", "api_key", "dummy"),
+        ("notify", "discord_webhook", "https://discord.invalid/api/webhooks/1/x"),
+        ("junk", "claude_token", "dummy"),
+    ):
+        cfg[section][key] = val
+    cfg["logging"]["dir"] = "state/logs"
+    cfg["paths"]["candidates"] = "share/candidates"
+    child = review_run.child_config(cfg)
     assert child["kavita"]["api_key"] is None, "secrets are null"
     assert child["junk"]["claude_token"] is None, "secrets are null"
     assert child["database"]["password"] is None, "the database password is a secret too"
-    assert Path(child["logging"]["dir"]).is_absolute()
-    assert Path(child["paths"]["candidates"]).is_absolute()
+    assert child["notify"]["discord_webhook"] is None, "the discord webhook is a secret too"
+    assert child["logging"]["dir"] == str(config.ROOT / "state/logs")
+    assert child["paths"]["candidates"] == str(config.ROOT / "share/candidates")
 
 
 @budget(load="subprocess", seconds=20)

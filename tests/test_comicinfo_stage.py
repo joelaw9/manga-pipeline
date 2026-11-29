@@ -14,7 +14,6 @@ import pytest
 import xmlschema
 
 from manga_pipeline import chapter_names, comicinfo, config, db, export, intake, process, workflow
-from manga_pipeline.metadata import merge, tags
 from manga_pipeline.stages import comicinfo as stage
 from manga_pipeline.stages import convert
 
@@ -78,24 +77,24 @@ def test_a_published_file_holds_the_series_fields_its_source_and_its_pages(world
     xml = published_xml(world)
     xsd().validate(xml)  # the XSD itself, beside the program's own checker
     got = comicinfo.read_all(xml)
-    with closing(db.connect(world.cfg)) as conn:
-        sid = world.rows("SELECT id FROM series WHERE name = 'Solo Leveling'")[0][0]
-        fields = merge.stored(conn, sid, tags.load())
     assert got["Summary"] == "Hunters & gates.", "the stored records' summary, never the download's"
-    assert got["Genre"] == ", ".join(fields.genres), "genres from the tag rules"
+    assert got["Genre"] == "Action, Fantasy, Completed", "genres from the tag rules"
     assert "Isekai" not in got["Genre"], "genres from the tag rules"
     assert (got["AgeRating"], got["Writer"], got["Penciller"]) == ("Teen", "Dubu", "Dubu")
     assert got["Translator"] == "Grp", "a per-chapter element of the download is kept"
     assert got["Notes"] == "Source: Src (EN)"
-    assert got["Web"].split(" ") == [*fields.links, f"https://source.invalid/chapter/{chapter_id}"], (
-        "the series' links, then the chapter's page at its source"
-    )
+    assert got["Web"].split(" ") == [
+        "https://anilist.co/manga/7",
+        "https://mangabaka.org/50",
+        f"https://source.invalid/chapter/{chapter_id}",
+    ], "the series' links, then the chapter's page at its source"
     assert got["Manga"] == "YesAndRightToLeft", "a page series with no left-to-right genre reads right to left"
     root = ET.fromstring(xml)  # noqa: S314  # XML the program under test wrote
     pages = present(root.find("Pages")).findall("Page")
     assert got["PageCount"] == str(len(pages)) == "3"
-    assert got["BlackAndWhite"] in ("Yes", "No")
-    assert all(p.get("ImageWidth") and p.get("ImageSize") for p in pages), "each page measured"
+    assert got["BlackAndWhite"] == "No", "synthetic test pages are colour"
+    assert [(p.get("ImageWidth"), p.get("ImageHeight")) for p in pages] == [("16", "24")] * 3, "each page measured"
+    assert all(int(present(p.get("ImageSize"))) > 0 for p in pages), "each page has byte size"
     assert "Count" not in got, "Count is never written"
 
 

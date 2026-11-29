@@ -340,10 +340,10 @@ def test_a_better_copy_of_an_edited_file_keeps_the_edit(world):
 def test_a_crash_in_a_same_name_title_rewrite_recovers(world, monkeypatch, step):
     library(world)
     edit(world, {"1": {"title": "Awakening"}})
-    crash_after(monkeypatch, step, "Vol.1 Ch.1.cbz")  # a ComicInfo-only rewrite: 1 export compares and finishes it
-    with pytest.raises(KeyboardInterrupt):
-        world.run(export)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        crash_after(m, step, "Vol.1 Ch.1.cbz")  # a ComicInfo-only rewrite: 1 export compares and finishes it
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
     world.run(export)
     assert title(world, "Vol.1 Ch.1.cbz") == "Awakening"
     assert world.rows(

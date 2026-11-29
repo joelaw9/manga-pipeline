@@ -7,6 +7,7 @@ stay equal. Ported from the bulk converter's tests/test_restitch.py (text round 
 rule) and tests/test_image.py (chroma).
 """
 
+import hashlib
 import io
 import zipfile
 
@@ -281,11 +282,11 @@ def test_measure_pages_measures_every_page_in_reading_order(tmp_path):
         data = z.read("2.jpg")
     assert (real["bytes"], real["sha1"], real["width"], real["height"]) == (
         len(data),
-        images.archive.sha1(data),
+        hashlib.sha1(data, usedforsecurity=False).hexdigest(),
         300,
         464,
     ), "size, sha1 and dimensions of the page's bytes"
-    assert (real["format"], real["chroma"], real["blank"]) == (images.JPEG, images.chroma(data, images.JPEG), False), (
+    assert (real["format"], real["chroma"], real["blank"]) == (images.JPEG, "420", False), (
         "format and chroma from the header"
     )
     assert real["junk_signature"] == FILE_SIGNATURES["endpage_akuyaku_ch17_p39.jpg"], "the bulk converter's signature"

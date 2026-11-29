@@ -147,9 +147,7 @@ def test_a_banner_in_3_ready_chapters_holds_all_3_but_in_2_none(site):
     by_series = site.rows(
         "SELECT s.name, c.stage, c.status FROM chapter c JOIN series s ON s.id = c.series_id ORDER BY c.id"
     )
-    assert [r[1:] for r in by_series if r[0] == "Two"] == [("convert", "ready")] * 2 or all(
-        r[1] != "junk" for r in by_series if r[0] == "Two"
-    ), "2 chapters are no recurrence"
+    assert [r[1:] for r in by_series if r[0] == "Two"] == [("comicinfo", "ready")] * 2, "2 chapters are no recurrence"
     three = [r[1:] for r in by_series if r[0] == "Three"]
     assert three == [("junk", "waiting")] * 3, "scanned together, all 3 chapters showing the banner wait"
     reasons = [r["reason"] for r in open_candidates(site)]
@@ -773,7 +771,9 @@ def test_a_badge_holds_its_chapters_on_1_candidate_and_a_junk_decision_blanks_it
     assert decide_junk(site.cfg, "junk") == 1
     run_part(site.cfg, process)
     assert all(c[0] != "junk" for c in site.chapters()), "1 decision frees both"
-    for edit in edits(site):
+    got_edits = edits(site)
+    assert len(got_edits) == 2
+    for edit in got_edits:
         assert [b["page"] for b in edit["blank"]] == [3], "the badge page is blanked"
         assert edit["drop_pages"] == [], "the badge page is blanked"
         assert plan.check_edit(json.dumps(edit)) == edit, "convert accepts the blank"

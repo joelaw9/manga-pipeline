@@ -365,8 +365,7 @@ def test_a_chosen_download_numbered_otherwise_needs_a_human(world):
     )
 
 
-@budget(load="db")
-def test_a_chosen_download_numbered_12_10_is_never_taken_for_chapter_12_1(world):
+def _choose_otherwise_numbered(world):
     chapter_id, _ = world.download(world.manga_id, "Chapter 12.1", data=BAD)
     world.run(intake)
     world.suwayomi.fail_download(chapter_id)
@@ -377,6 +376,11 @@ def test_a_chosen_download_numbered_12_10_is_never_taken_for_chapter_12_1(world)
     world.run(intake)
     world.suwayomi.finish_downloads(cbz(seed="12.10"))
     world.run(intake)
+
+
+@budget(load="db")
+def test_a_chosen_download_numbered_12_10_is_never_taken_for_chapter_12_1(world):
+    _choose_otherwise_numbered(world)
     ((status, error, identity),) = world.rows("SELECT status, last_error, identity FROM chapter")
     assert status == "needs_human", (
         "a number with 2 readings is numbered otherwise than chapter 12.1: never published as it"
@@ -388,7 +392,7 @@ def test_a_chosen_download_numbered_12_10_is_never_taken_for_chapter_12_1(world)
 
 @budget(load="db")
 def test_a_retried_chapter_numbered_otherwise_is_held_again(world):
-    test_a_chosen_download_numbered_otherwise_needs_a_human(world)
+    _choose_otherwise_numbered(world)
     command(cli.retry, world, chapter=1, series=None)
     world.run(intake)
     ((stage, status),) = world.rows("SELECT stage, status FROM chapter")

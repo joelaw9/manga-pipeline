@@ -9,10 +9,11 @@ from typing import cast
 
 import pytest
 
-from manga_pipeline import baseline, config, db, intake, lock, workflow
+from manga_pipeline import baseline, db, intake, lock, workflow
 from manga_pipeline.convert import record_reader
 from scripts import backfill_bulk_fields
 
+from tests.builders import config_file
 from tests.pages import solid_png
 from tests.timing import budget
 from tests.world import World, bulk_record
@@ -137,15 +138,15 @@ def test_backfill_handles_missing_record_and_corrupt_strip_cbz(world):
 
 
 @budget(load="db")
-def test_backfill_main_does_not_apply_schema_steps_and_respects_exclusive_lock(tmp_path, monkeypatch, capsys):
+def test_backfill_main_does_not_apply_schema_steps_and_respects_exclusive_lock(tmp_path, capsys):
     world = World(tmp_path / "w")
     with closing(db.open_database(world.cfg, builds=False)) as conn:
         with db.transaction(conn):
             conn.execute("DELETE FROM schema_step WHERE name >= '0087'")
         before = [r[0] for r in conn.execute("SELECT name FROM schema_step ORDER BY name")]
 
-    monkeypatch.setattr(config, "init", lambda *_a, **_kw: world.cfg)
-    assert backfill_bulk_fields.main(["--dry-run"]) == 0
+    cfg_path = str(config_file(tmp_path, world.cfg))
+    assert backfill_bulk_fields.main(["--dry-run", "--config", cfg_path]) == 0
     assert "backfill_bulk_fields (dry-run):" in capsys.readouterr().out
     with closing(db.open_database(world.cfg, builds=False)) as conn:
         after = [r[0] for r in conn.execute("SELECT name FROM schema_step ORDER BY name")]
@@ -156,7 +157,14 @@ def test_backfill_main_does_not_apply_schema_steps_and_respects_exclusive_lock(t
         closing(db.open_database(world.cfg, builds=False)) as holder,
         lock.held(holder, world.cfg, (), lock.SHARED),
     ):
-        assert backfill_bulk_fields.main([]) == 3
+        assert backfill_bulk_fields.main(["--config", cfg_path]) == 3
+
+    # Once released, live mode runs cleanly and exits 0 without applying schema steps
+    assert backfill_bulk_fields.main(["--config", cfg_path]) == 0
+    assert "backfill_bulk_fields:" in capsys.readouterr().out
+    with closing(db.open_database(world.cfg, builds=False)) as conn:
+        after_live = [r[0] for r in conn.execute("SELECT name FROM schema_step ORDER BY name")]
+    assert after_live == before, "live backfill must not apply schema steps either"
 
 
 @budget(load="pure")
