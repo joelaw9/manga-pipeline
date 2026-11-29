@@ -327,7 +327,7 @@ def _disambiguate_exact(
     known: Sequence[str],
     ref: Sequence[tuple[str, float | None]],
     picked: Sequence[db.Row],
-) -> tuple[suwayomi_replies.Manga, list[suwayomi_replies.Chapter], int] | None:
+) -> tuple[suwayomi_replies.Manga, list[suwayomi_replies.Chapter], int] | str | None:
     keys = {k for n in known if (k := names.key(n))}
     exact = [h for h in hit_list if names.key(h["title"]) in keys]
     if len(exact) <= 1:
@@ -338,7 +338,7 @@ def _disambiguate_exact(
         agree = _agree_count(picked, ref, listed)
         if agree:
             matched.append((candidate, listed, agree))
-    return matched[0] if len(matched) == 1 else None
+    return matched[0] if len(matched) == 1 else "ambiguous"
 
 
 def _search_source(ctx: workflow.Context, source_id: str, known: Sequence[str], rows: Sequence[db.Row]) -> str:
@@ -355,6 +355,8 @@ def _search_source(ctx: workflow.Context, source_id: str, known: Sequence[str], 
         tie = _disambiguate_exact(ctx, hit_list, known, ref, picked)
         if tie is None:
             return f"no match ({len(hits)} hits)"
+        if isinstance(tie, str):
+            return f"no match ({len(hits)} hits, {tie})"
         found, listed, agree = tie
     else:
         listed = chapters(ctx, found)

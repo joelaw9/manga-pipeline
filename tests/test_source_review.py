@@ -393,16 +393,26 @@ def test_every_locked_source_command_holds_the_idle_lock_shared_so_state_reset_w
 
 @budget(load="db", seconds=4)
 def test_source_search_disambiguates_exact_title_ties_by_chapter_numbering(world, capsys):
-    """M24: source search breaks exact-title ties using chapter numbering over sample files."""
+    """M24/R8: source search breaks exact-title ties using chapter numbering (wrong first), else reports ambiguous."""
     src_id = world.suwayomi.add_source("TiedSrc")
-    world.cfg["sources"]["ranking"] = ["TiedSrc (EN)"]
-    good = world.suwayomi.add_manga(SERIES, src_id, in_library=False)
+    both_id = world.suwayomi.add_source("TiedBoth")
+    world.cfg["sources"]["ranking"] = ["TiedSrc (EN)", "TiedBoth (EN)"]
+    # Register wrong BEFORE good so returning exact[0] without disambiguation fails.
     wrong = world.suwayomi.add_manga(SERIES.upper(), src_id, in_library=False)
-    for n in range(1, 10):
-        world.suwayomi.add_chapter(good, f"Chapter {n}")
+    good = world.suwayomi.add_manga(SERIES, src_id, in_library=False)
     for n in range(100, 110):
         world.suwayomi.add_chapter(wrong, f"Chapter {n}")
+    for n in range(1, 10):
+        world.suwayomi.add_chapter(good, f"Chapter {n}")
+    # Unresolved tie: both exact-title hits match numbering -> reported as ambiguous.
+    a = world.suwayomi.add_manga(SERIES, both_id, in_library=False)
+    b = world.suwayomi.add_manga(SERIES.upper(), both_id, in_library=False)
+    for n in range(1, 10):
+        world.suwayomi.add_chapter(a, f"Chapter {n}")
+        world.suwayomi.add_chapter(b, f"Chapter {n}")
     code, lines, _ = main(world, capsys, "source", "search", "1")
     assert code == 0, lines
     out = "\n".join(lines)
     assert f"manga {good} {SERIES}" in out, f"expected disambiguated match for manga {good}, got:\n{out}"
+    both_line = next(line for line in lines if "TiedBoth (EN)" in line)
+    assert "ambiguous" in both_line, f"expected unresolved exact tie to say ambiguous, got: {both_line!r}"

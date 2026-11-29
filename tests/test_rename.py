@@ -306,7 +306,9 @@ def test_recorded_sizes_follow_the_rewritten_files(world):
     sid = checked(world, "Solo Leveling")
     world.rows("UPDATE published_file SET size = 1 WHERE series_id = %s RETURNING id", sid)
     renamed(world, sid)
-    for path, size in world.rows("SELECT library_path, size FROM published_file"):
+    rows = world.rows("SELECT library_path, size FROM published_file")
+    assert rows, "expected published_file rows after rename"
+    for path, size in rows:
         assert size == config.to_local(world.cfg, path).stat().st_size, "the size of the file on disk"
 
 
@@ -647,13 +649,17 @@ def test_series_rename_rewrites_subfolder_comicinfo_without_recreating_kavita_se
     """Series rename removes subfolder ComicInfo.xml so Kavita's entry-order scan keeps the series id."""
     sid = checked(world, "Solo Leveling", romaji="Ore Dake Level Up")
     kid, _ = kavita(world, sid)
-    for n, f in enumerate(sorted((world.library / "Ore Dake").glob("*.cbz")), 1):
+    before_cbzs = sorted((world.library / "Ore Dake").glob("*.cbz"))
+    assert before_cbzs, "expected CBZs in Ore Dake before rename"
+    for n, f in enumerate(before_cbzs, 1):
         pages = archive.pages(f)
         archive.write(f, [("Chapter 1/ComicInfo.xml", comicinfo_xml(Series="Ore Dake", Number=n).encode()), *pages])
     done, left = renamed(world)
     assert left == [], f"unexpected left: {left}"
     assert [p.series["id"] for p in done] == [sid]
-    for f in sorted((world.library / "Solo Leveling").glob("*.cbz")):
+    after_cbzs = sorted((world.library / "Solo Leveling").glob("*.cbz"))
+    assert len(after_cbzs) == len(before_cbzs), "every CBZ moved into Solo Leveling"
+    for f in after_cbzs:
         with zipfile.ZipFile(f) as z:
             ci = [n for n in z.namelist() if n.lower().endswith("comicinfo.xml") and not archive.is_junk(n)]
             assert ci == [archive.COMICINFO], f"{f.name} still holds subfolder ComicInfo.xml: {ci}"

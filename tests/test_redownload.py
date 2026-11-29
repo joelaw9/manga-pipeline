@@ -909,6 +909,23 @@ def test_held_elsewhere_checks_expected_chapter_id_chosen_and_remove(world):
                 "url": None,
             }
             assert redownload.held_elsewhere(ctx, ch, t) is True, f"should detect {t}"
+        unrelated: workflow.Target = {
+            "source": "Other",
+            "manga_id": 1,
+            "chapter_id": 9999,
+            "path": "downloads/Unrelated/free.cbz",
+            "url": None,
+        }
+        assert redownload.held_elsewhere(ctx, ch, unrelated) is False, "unrelated target is not held elsewhere"
+        other_ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (other_cid,))
+        own: workflow.Target = {
+            "source": "Other",
+            "manga_id": 1,
+            "chapter_id": 5001,
+            "path": "downloads/Other/S/Ch.5001.cbz",
+            "url": None,
+        }
+        assert redownload.held_elsewhere(ctx, other_ch, own) is False, "a chapter does not hold itself"
 
 
 @budget(load="db")
