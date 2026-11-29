@@ -4,6 +4,7 @@
 false; a lock dies with its session.
 """
 
+import time
 from contextlib import closing
 
 import pytest
@@ -69,7 +70,7 @@ def test_parts_share_the_idle_lock_and_a_state_command_needs_it_alone(cfg):
             pass
         with (
             lock.held(a, cfg, [], lock.EXCLUSIVE),
-            pytest.raises(lock.LockHeld),
+            pytest.raises(lock.LockHeld, match="a running command holds"),
             lock.held(b, cfg, ["intake"], lock.SHARED),
         ):
             pass
@@ -80,10 +81,11 @@ def test_a_lock_dies_with_its_session(cfg):
     with closing(db.connect(cfg)) as b:
         a = db.connect(cfg)
         with lock.held(a, cfg, ["process@gone"]):
+            assert held(cfg, b, "process@gone"), "the lock is held before the session closes"
             a.close()  # the machine vanished: its session ends
-            for _ in range(50):  # the server frees the lock once it has seen the session end
-                if not held(cfg, b, "process@gone"):
-                    break
+            deadline = time.monotonic() + 5.0
+            while held(cfg, b, "process@gone") and time.monotonic() < deadline:
+                time.sleep(0.02)
             assert not held(cfg, b, "process@gone"), "a closed session holds no lock"
         with lock.held(b, cfg, ["process@gone"]):
             pass

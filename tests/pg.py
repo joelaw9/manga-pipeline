@@ -87,9 +87,23 @@ def owned(name):
 
 
 def relations(conn):
-    """Return the relations of schema public (tables, sequences, indexes, views), as 1 fingerprint."""
+    """Return the schema public structure (relations, columns, constraints, triggers) as 1 fingerprint."""
     rows = conn.execute(
-        "SELECT relkind::text || ':' || relname FROM pg_class WHERE relnamespace = 'public'::regnamespace ORDER BY 1"
+        """SELECT 'rel:' || relkind::text || ':' || relname
+           FROM pg_class WHERE relnamespace = 'public'::regnamespace
+        UNION ALL
+        SELECT 'col:' || c.relname || '.' || a.attname || ':' || a.atttypid::regtype::text || ':' || a.attnotnull::text
+           FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+           WHERE c.relnamespace = 'public'::regnamespace AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL
+        SELECT 'con:' || c.relname || ':' || con.conname || ':' || pg_get_constraintdef(con.oid)
+           FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid
+           WHERE c.relnamespace = 'public'::regnamespace
+        UNION ALL
+        SELECT 'trg:' || c.relname || ':' || t.tgname || ':' || pg_get_triggerdef(t.oid)
+           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+           WHERE c.relnamespace = 'public'::regnamespace AND NOT t.tgisinternal
+        ORDER BY 1"""
     ).fetchall()
     return hashlib.sha256("\n".join(r[0] for r in rows).encode()).hexdigest()
 

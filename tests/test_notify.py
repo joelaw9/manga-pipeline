@@ -190,7 +190,7 @@ def test_export_sends_the_reports_even_when_its_run_fails(tmp_path, monkeypatch)
         raise RuntimeError(msg)
 
     monkeypatch.setattr(export, "_work", fails)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match=r"^boom$"):
         world.run(export)
     assert world.discord.posts == ["a -> retry 1"], "SPEC 'Needs human': a failed run still sends"
 

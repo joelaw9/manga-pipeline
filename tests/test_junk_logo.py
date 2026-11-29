@@ -79,11 +79,11 @@ def test_a_gray_mark_page_gives_its_logo_and_a_colour_page_none():
 @budget(0.5, load="pure")
 def test_a_busy_ring_is_measured_but_never_a_unit_or_a_blank():
     got = logo_units.measure(3, page_rgb("marks_scans_busy.png"))
-    assert got is None or got["ring_frac"] < marks.RING_FRAC, "the badge next to art is not blankable"
-    busy = logo(3, ring_frac=0.9)
-    out = logo_units.decide([busy], every, store_of())
+    assert got is not None, "the badge next to art is still measured"
+    assert got["ring_frac"] < marks.RING_FRAC, "the badge next to art is not blankable"
+    out = logo_units.decide([got], every, store_of())
     assert out == {"blank": [], "undecided": []}, "a logo whose ring is not plain is no unit"
-    out = logo_units.decide([busy], every, store_of(**{"200": "junk"}))
+    out = logo_units.decide([got], every, store_of(**{"200": "junk"}))
     assert out["blank"] == [], "and never blanked, even when its template is junk"
 
 

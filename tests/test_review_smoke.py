@@ -54,7 +54,7 @@ def unit(cfg, conn, n, text, verdict):
     ],
 )
 @budget(load="db", seconds=10)
-def test_the_smoke_passes_on_an_ok_review_that_read_and_showed_both_and_judged_each_right(
+def test_the_smoke_passes_on_an_ok_review_that_read_both_and_judged_each_right(
     tmp_path, result, credit, localization, outcome
 ):
     cfg = adopted(tmp_path)

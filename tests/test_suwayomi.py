@@ -317,7 +317,7 @@ def test_a_page_the_source_cannot_serve_means_the_source_is_unavailable():
         s.page("/api/v1/manga/9/chapter/3/page/0")
     missing = http.HttpError(404, "http://suwayomi.invalid/api/v1/manga/9/chapter/3/page/9", b"")
     s = suwayomi.Suwayomi("http://suwayomi.invalid", CannedService("suwayomi", {"/api/v1/": missing}))
-    with pytest.raises(http.HttpError):
+    with pytest.raises(http.HttpError, match="HTTP 404"):
         s.page("/api/v1/manga/9/chapter/3/page/9")
 
 

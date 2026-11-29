@@ -80,7 +80,9 @@ def test_a_joined_n_counts_as_its_parts_and_takes_the_next():
 @budget(load="pure")
 def test_a_run_needs_1_volume_and_1_season():
     assert runs([f("12.1", volume="2"), f("12.2", volume="3")]) == [], "2 volumes: no run"
-    assert runs([f("12.1", volume="2"), f("12.2", volume="2.0")]) != [], "the same volume written 2 ways"
+    assert runs([f("12.1", volume="2", fid=1), f("12.2", volume="2.0", fid=2)]) == [Run(None, 12, (1, 2), 2)], (
+        "the same volume written 2 ways"
+    )
     two = [f("3.1", season="1"), f("3.2", season="2")]
     assert runs(two) == [], "parts of 2 seasons are 2 chapters"
     one = [f("3.1", season="2", fid=1), f("3.2", season="2", fid=2)]
@@ -106,6 +108,8 @@ def test_every_member_is_a_confirmed_pipeline_file(member, why):
     assert runs(files) == [], why
     if "origin" in member:
         assert runs(files, any_origin=True) == [Run(None, 12, (1, 2), 2)], "the census counts it"
+    else:
+        assert runs(files, any_origin=True) == [], "an unconfirmed file never joins even with any_origin=True"
 
 
 @budget(load="pure")

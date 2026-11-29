@@ -104,6 +104,10 @@ def test_text_strips_nul_bytes_from_reader_output(monkeypatch):
         ("keywords", ["."]),
         ("keywords", ["..com"]),
         ("keywords", [".com!"]),
+        ("weak", [""]),
+        ("weak", ["a*b"]),
+        ("paired", [""]),
+        ("paired", ["a*b"]),
         ("suppress", [""]),
         ("suppress", ["*"]),
         ("suppress", ["a*b"]),
@@ -117,20 +121,26 @@ def test_text_strips_nul_bytes_from_reader_output(monkeypatch):
         "kw-bare-dot",
         "kw-double-dot",
         "kw-non-alnum-tld",
+        "weak-empty",
+        "weak-interior-star",
+        "paired-empty",
+        "paired-interior-star",
         "sup-empty",
         "sup-star",
         "sup-interior-star",
     ],
 )
 def test_word_list_problem_refuses_malformed_terms_across_all_lists(field, bad):
-    """Empty, star-only, interior-star and malformed TLD terms are refused in keywords and suppress."""
+    """Empty, star-only, interior-star and malformed TLD terms are refused in every word list."""
     cfg_words: ocr.WordLists = {
-        "keywords": bad if field == "keywords" else [],
+        "keywords": bad if field in ("keywords", "weak", "paired") else [],
         "weak": bad if field == "weak" else [],
         "paired": bad if field == "paired" else [],
         "suppress": bad if field == "suppress" else [],
     }
-    assert ocr.word_list_problem(cfg_words) is not None, f"{field}={bad!r} must be refused"
+    problem = ocr.word_list_problem(cfg_words)
+    assert problem is not None, f"{field}={bad!r} must be refused"
+    assert f"junk.{field} malformed terms" in problem, problem
 
 
 @budget(load="pure")

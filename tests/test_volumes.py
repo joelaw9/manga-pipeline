@@ -116,21 +116,21 @@ def test_a_malformed_volume_starts_is_an_override_error_naming_the_problem(tmp_p
 
 @budget(load="fs")
 @pytest.mark.parametrize(
-    "text",
+    ("text", "match"),
     [
-        "volumes: [1, 2]\n",
-        'volumes: {x: "1-5"}\n',
-        'volumes: {1: "9-2"}\n',
-        'volumes: {1: "a-b"}\n',
-        "- a\n",
-        "volumes: {1: [\n",
-        "layout: webtoon\n",
+        ("volumes: [1, 2]\n", "volumes must be a mapping"),
+        ('volumes: {x: "1-5"}\n', "not a volume number"),
+        ('volumes: {1: "9-2"}\n', "runs backwards"),
+        ('volumes: {1: "a-b"}\n', "not a chapter range"),
+        ("- a\n", "overrides must be a YAML mapping"),
+        ("volumes: {1: [\n", "while parsing"),
+        ("layout: webtoon\n", "overrides layout must be"),
     ],
     ids=["not-a-mapping", "bad-volume", "backwards", "bad-range", "file-not-a-mapping", "bad-yaml", "bad-layout"],
 )
-def test_a_malformed_override_is_an_override_error(tmp_path, text):
+def test_a_malformed_override_is_an_override_error(tmp_path, text, match):
     write_override(tmp_path, "Solo Leveling", text)
-    with pytest.raises(volumes.OverrideError, match="Solo Leveling"):
+    with pytest.raises(volumes.OverrideError, match=match):
         volumes.override_file(tmp_path, "Solo Leveling")
 
 

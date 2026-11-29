@@ -10,7 +10,7 @@ from tests.timing import budget
 
 
 @budget(load="pure")
-@pytest.mark.parametrize("code", sorted(errors.SHARE_ERRNOS))
+@pytest.mark.parametrize("code", [errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.ENOSPC])
 def test_is_share_error_matches_every_share_errno(code):
     """Any OSError carrying a SHARE_ERRNOS errno is classified as a share error."""
     assert errors.is_share_error(OSError(code, "share failure")) is True
@@ -25,7 +25,7 @@ class _DroppedShareError(FileNotFoundError):
 
 
 @budget(load="pure")
-@pytest.mark.parametrize("winerror", sorted(errors.SHARE_WINERRORS))
+@pytest.mark.parametrize("winerror", [39, 53, 59, 64, 67, 121, 1231])
 def test_is_share_error_matches_every_share_winerror(winerror):
     """Any OSError carrying a SHARE_WINERRORS winerror is classified as a share error."""
     assert errors.is_share_error(_DroppedShareError(winerror)) is True

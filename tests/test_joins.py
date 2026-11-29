@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import archive, comicinfo, config, db, export, intake, joins, process, rewrite, state
+from manga_pipeline import archive, comicinfo, config, db, export, intake, joins, process, rewrite, state, workflow
 from manga_pipeline.db import sql
 
 from tests.timing import budget
@@ -156,9 +156,35 @@ def test_the_parts_done_chapters_name_the_joined_file_and_their_rows_go(world):
 @budget(load="db", seconds=60)
 def test_a_reset_or_a_dropped_join_leaves_no_file_busy(world):
     published(world, "Chapter 3.1", "Chapter 3.2")
+    busy = sql.SQL("SELECT count(*) FROM published_file p WHERE {}").format(rewrite.BUSY.format(p=sql.Identifier("p")))
+
+    # 1. workflow.drop_chapter on a needs_human join chapter frees both files
     with closing(db.connect(world.cfg)) as conn:
         joins.queue(world.context(conn, "export"))
-    busy = sql.SQL("SELECT count(*) FROM published_file p WHERE {}").format(rewrite.BUSY.format(p=sql.Identifier("p")))
+    assert world.rows(busy)[0][0] == 2, "an open join holds both files"
+    ((join_cid,),) = world.rows("SELECT id FROM chapter WHERE kind = 'rewrite' AND status = 'ready'")
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET status = 'needs_human' WHERE id = %s", (join_cid,))
+        workflow.drop_chapter(conn, join_cid, lambda _c: None)
+    assert world.rows(busy)[0][0] == 0, "dropping the join chapter frees both files"
+
+    # 2. rewrite.drop on a queued join (pending_parts IS NOT NULL) frees both files
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        joins.queue(ctx)
+        workflow.drain(ctx, {"comicinfo": joins.comicinfo_run, "publish": rewrite.publish_run})
+    ((first_fid,),) = world.rows("SELECT id FROM published_file WHERE pending_parts IS NOT NULL")
+    assert world.rows(busy)[0][0] == 2, "a queued join with pending_parts holds both files"
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute("UPDATE published_file SET pending_attempts = 10 WHERE id = %s", (first_fid,))
+        rewrite.drop(conn, first_fid, 10)
+    assert world.rows(busy)[0][0] == 0, "rewrite.drop clears pending_parts and frees both files"
+
+    # 3. state.reset on an open join frees both files
+    with closing(db.connect(world.cfg)) as conn:
+        joins.queue(world.context(conn, "export"))
     assert world.rows(busy)[0][0] == 2, "an open join holds both files"
     with closing(db.connect(world.cfg)) as conn:
         state.reset(world.cfg, conn)

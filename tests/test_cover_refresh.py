@@ -211,7 +211,7 @@ def test_refetch_covers_makes_the_check_due_and_refuses_an_unknown_series(world)
     )
     with closing(db.connect(world.cfg)) as conn:
         human.refetch_covers(conn, sid)
-        with pytest.raises(workflow.Refused):
+        with pytest.raises(workflow.Refused, match="no series 999"):
             human.refetch_covers(conn, 999)
     assert world.rows("SELECT urgent FROM series_check WHERE series_id = %s", sid) == [(True,)]
     assert world.rows("SELECT attempts, last_error FROM volume_cover_wanted WHERE series_id = %s", sid) == [

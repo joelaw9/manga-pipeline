@@ -103,8 +103,9 @@ def test_the_census_gives_its_other_counts_and_main_prints_them_as_json(tmp_path
     assert counts["downloads present for those series"] == 1
     assert counts["chapters waiting on bulk_conversion"] == 1
     seconds = counts["seconds per series"]
-    assert seconds["mean"] is not None, "each prepared series is timed"
-    assert seconds["max"] is not None, "each prepared series is timed"
+    assert seconds["total"] >= 0, "each prepared series is timed"
+    assert seconds["mean"] >= 0, "each prepared series is timed"
+    assert seconds["max"] >= 0, "each prepared series is timed"
 
 
 @budget(load="db", seconds=3)

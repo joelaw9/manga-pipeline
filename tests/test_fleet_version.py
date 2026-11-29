@@ -6,6 +6,7 @@ keys may differ.
 
 import subprocess
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -83,18 +84,18 @@ def test_a_changed_shared_setting_stops_the_machine(cfg, section, key, value):
 @budget(load="db")
 def test_another_program_or_package_or_tool_version_stops_the_machine(cfg, monkeypatch):
     real = fleet.digest(cfg)
-    monkeypatch.setattr(fleet, "_packages", lambda: {"pillow": "12.3.0"})
-    assert "runtime packages" in problem_text(problem(cfg)), "an older Pillow changes junk scans"
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(fleet, "_packages", lambda: {"pillow": "12.3.0"})
+        assert "runtime packages" in problem_text(problem(cfg)), "an older Pillow changes junk scans"
 
-    monkeypatch.setattr(
-        fleet, "tool_versions", lambda _cfg: {**fake_convert.FAKE_TOOL_VERSIONS, "avifenc": "Version: 1.2.1"}
-    )
-    assert "tools" in problem_text(problem(cfg)), "another avifenc version output"
-    monkeypatch.setattr(fleet, "tool_versions", lambda _cfg: dict(fake_convert.FAKE_TOOL_VERSIONS))
-    monkeypatch.setattr(fleet, "_program", lambda: {"manga_pipeline/x.py": "another"})
-    assert "program" in problem_text(problem(cfg))
-    assert fleet.digest(cfg) != real
+    with monkeypatch.context() as m:
+        m.setattr(fleet, "tool_versions", lambda _cfg: {**fake_convert.FAKE_TOOL_VERSIONS, "avifenc": "Version: 1.2.1"})
+        assert "tools" in problem_text(problem(cfg)), "another avifenc version output"
+
+    with monkeypatch.context() as m:
+        m.setattr(fleet, "_program", lambda: {"manga_pipeline/x.py": "another"})
+        assert "program" in problem_text(problem(cfg))
+        assert fleet.digest(cfg) != real
 
 
 @budget(load="db")
@@ -105,7 +106,25 @@ def test_a_database_with_no_version_stops_every_machine(cfg):
 
 
 @budget(load="pure")
-def test_jpegtran_s_build_date_is_left_out_and_package_names_are_read_from_requirements():
+def test_jpegtran_s_build_date_is_left_out_and_package_names_are_read_from_requirements(monkeypatch):
+    """T2: REAL_FLEET_TOOLS strips jpegtran's `(build ...)` suffix from stderr; package_name strips extras/pins."""
+    cfg = config.cached()
+
+    def fake_run(exe, *args, timeout=None):
+        del timeout
+        name = Path(exe).stem
+        if name == "jpegtran":
+            return subprocess.CompletedProcess(
+                [str(exe), *args], 0, b"", b"libjpeg-turbo version 3.0.1 (build 20240510)\n"
+            )
+        return subprocess.CompletedProcess([str(exe), *args], 0, f"{name} 1.0\n".encode(), b"")
+
+    fake_vship = SimpleNamespace(Vship_GetVersion=lambda: SimpleNamespace(major=1, minor=0, patch=0, backend=0))
+    monkeypatch.setattr(tools, "run", fake_run)
+    monkeypatch.setattr(fleet.ctypes, "CDLL", lambda _path: fake_vship)
+    got = fake_convert.REAL_FLEET_TOOLS(cfg)
+    assert got["jpegtran"] == "libjpeg-turbo version 3.0.1"
+    assert got["vship"] == "1.0.0 backend 0"
     assert fleet.package_name("psycopg[binary]==3.3.9") == "psycopg"
     assert fleet.package_name("pillow==13.0.0") == "pillow"
 

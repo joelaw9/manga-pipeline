@@ -240,7 +240,7 @@ def test_unreadable_downloads_folder_is_an_unreachable_share(site, monkeypatch):
 @budget(load="db")
 def test_other_scan_error_fails_the_run_loudly(site, monkeypatch):
     failing_scan(monkeypatch, site.cfg, (errno.EACCES, "Permission denied"))
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionError, match="Permission denied"):
         run_part(site.cfg, intake)
     assert meta(site.cfg, "intake")["intake.last_result"] == "error"
 

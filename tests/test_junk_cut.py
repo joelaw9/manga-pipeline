@@ -280,7 +280,9 @@ def test_inside_a_review_claude_decides_and_the_sheets_go_to_its_cut_folder(site
     assert run("junk", "list")[0] == 0
     code, out, err = run("junk", "cut", *oracle(chapter))
     assert code == 0, err
-    assert all(p.parent == groups.folder(site.cfg, "r1-cut") for p in sheets_of(out)), out
+    paths = sheets_of(out)
+    assert paths, out
+    assert all(p.parent == groups.folder(site.cfg, "r1-cut") for p in paths), out
     assert run("junk", "cut", *oracle(chapter), "--record", digest_of(out))[0] == 0
     assert site.rows("SELECT decider FROM junk_decision WHERE kind = 'cut'") == [("claude",)]
     ((cid,),) = site.rows("SELECT id FROM junk_candidate")
@@ -352,18 +354,14 @@ def test_a_cut_that_cannot_be_built_is_refused(site, run, ranges, inside, why):
 
 
 @budget(load="db", seconds=30)
-def test_an_unsignable_span_cannot_be_a_segment(site, run, monkeypatch):
-    # a faint line whose every tile signs as a uniform image's (synthetic pixels rarely do: its signer says so here)
-    chapter = real_head(site)
-    line = (111612 - CROP, 111630 - CROP)
-    signed = anchored.span_sigs
-
-    def faint(render):
-        span_sig = signed(render)
-        return lambda a, b: None if (a, b) == line else span_sig(a, b)
-
-    monkeypatch.setattr(anchored, "span_sigs", faint)
-    code, _, err = run("junk", "cut", f"{chapter}:{line[0]}:{line[1]}")
+def test_an_unsignable_span_cannot_be_a_segment(site, run):
+    # High-frequency alternating columns: row_std=20 (a real span at 20:80), but 32x32 pHash averages flat (unsignable).
+    page = np.full((2400, 300, 3), 255, np.uint8)
+    page[20:80, :, :] = 200
+    page[20:80, ::2, :] = 160
+    page[200:2300] = noise("art", 300, 2100)
+    chapter = chapter_of(site, pages_cbz([page]))
+    code, _, err = run("junk", "cut", f"{chapter}:20:80")
     assert (code, "uniform or unsignable" in err) == (2, True), err
 
 
@@ -781,6 +779,7 @@ def test_an_edge_side_on_a_closed_candidate_or_one_no_block_or_probe_is_refused(
 
 
 def assert_within_bounds(paths):
+    assert paths, "expected at least 1 sheet"
     for p in paths:
         with Image.open(p) as im:
             assert im.height <= groups.SHEET_LONG_EDGE, (p, im.size)
@@ -789,7 +788,9 @@ def assert_within_bounds(paths):
 
 
 def sheets_of(out):
-    return [Path(ln.split(" ", 1)[1]) for ln in out.splitlines() if ln.startswith("sheet: ")]
+    out_paths = [Path(ln.split(" ", 1)[1]) for ln in out.splitlines() if ln.startswith("sheet: ")]
+    assert out_paths, out
+    return out_paths
 
 
 @budget(load="db", seconds=60)
@@ -971,7 +972,7 @@ def test_an_unreadable_archive_is_refused_and_a_share_error_is_not_1(site, run, 
     assert ("its pages cannot be read" in err) == refused, (
         f"an unreadable archive is refused; a share error ({error}) ends the command as the share's: {err}"
     )
-    assert code != 0, err
+    assert code == (2 if refused else 1), err
 
 
 # ---------------------------------------------------------------- spans table, miss context, --apply-if-clean

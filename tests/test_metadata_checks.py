@@ -242,14 +242,14 @@ def test_a_check_that_fails_on_a_bad_reply_holds_the_chapter_until_it_completes(
     manga = world.manga("Solo Leveling")
     world.suwayomi.thumbnails[manga] = b"<html>challenge</html>"
     world.download(manga, "Chapter 2")
-    monkeypatch.setattr(world.sources.mangaupdates, "search", lambda _name: [{"unexpected": "shape"}])
-    world.run(intake)
+    with monkeypatch.context() as m:
+        m.setattr(world.sources.mangaupdates, "search", lambda _name: [{"unexpected": "shape"}])
+        world.run(intake)
     assert world.rows("SELECT stage, waiting_on, attempts FROM chapter") == [("validate", "metadata_check", 0)], (
         "a series never checked holds its chapter at validate, at no attempt: its name and covers need the data"
     )
     assert world.rows("SELECT value FROM meta WHERE key LIKE %s", "%intake%last_result")[0][0].startswith("ok")
     assert world.rows("SELECT count(*) FROM series_check WHERE data_version > 0") == [(0,)], "the check stays due"
-    monkeypatch.undo()
     world.run(intake)
     assert world.rows("SELECT count(*) FROM series_cover") == [(0,)], "an error page is never a cover"
     assert world.rows("SELECT data_version FROM series_check") == [(1,)]
@@ -292,14 +292,12 @@ def test_a_new_chapter_key_2_manga_list_is_queued_once(world):
 
 @budget(load="db")
 def test_a_recreated_series_keeps_its_row(world):
-    old = world.kavita_series("Solo Leveling")
+    old = world.series_without_record("Solo Leveling", bulk=())
     world.run(intake)
     sid = series_id(world, old)
+    assert world.rows("SELECT folder FROM series WHERE id = %s", sid) == [(None,)], "folder stays NULL without files"
     row = world.kavita.series_rows.pop(old)
     world.kavita.series_rows[old + 50] = {**row, "id": old + 50}
-    for file in world.kavita.files.values():  # Kavita recreates a series with its files
-        if file["series"] == old:
-            file["series"] = old + 50
     world.run(intake)
     assert world.rows("SELECT id, kavita_series_id FROM series") == [(sid, old + 50)], "no ghost row is left"
 
@@ -528,9 +526,9 @@ def test_a_never_completed_series_kavita_no_longer_holds_is_not_due_on_the_next_
         msg = "mangabaka"
         raise http.Unreachable(msg, "down")
 
-    monkeypatch.setattr(world.sources.mangabaka, "search", down)
-    world.run(intake)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(world.sources.mangabaka, "search", down)
+        world.run(intake)
     sid = series_id(world, kavita_id)
     del world.kavita.series_rows[kavita_id]
     world.run(intake)
@@ -545,10 +543,10 @@ def test_a_never_completed_series_kavita_recreates_is_checked_at_the_next_intake
         msg = "mangabaka"
         raise http.Unreachable(msg, "down")
 
-    monkeypatch.setattr(world.sources.mangabaka, "search", down)
-    world.download(world.manga("Solo Leveling"), "Chapter 2")  # a download gives the row its folder
-    world.run(intake)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(world.sources.mangabaka, "search", down)
+        world.download(world.manga("Solo Leveling"), "Chapter 2")  # a download gives the row its folder
+        world.run(intake)
     sid = series_id(world, kavita_id)
     row = world.kavita.series_rows.pop(kavita_id)
     world.run(intake)  # gone: its next check moves by the quiet interval

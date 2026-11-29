@@ -984,10 +984,11 @@ def test_no_verdict_but_same_pages_before_junk(world, monkeypatch, published, ve
 
     with monkeypatch.context() as m:
         m.setattr(junk, "decide", killed)  # process killed once the scan is stored
-        try:
+        if verdict is None:
+            with pytest.raises(KeyboardInterrupt):
+                world.run(process)
+        else:
             world.run(process)
-        except KeyboardInterrupt:
-            assert verdict is None, "a copy dropped at once reaches no junk decision"
     scans = world.rows("SELECT count(*) FROM junk_scan")
     if verdict is None:
         assert scans == [(1,)], "no verdict before junk: it is scanned first"

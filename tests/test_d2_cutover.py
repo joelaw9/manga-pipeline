@@ -46,7 +46,9 @@ def test_a_chapter_waiting_only_by_the_first_3_rule_is_decided_again_and_its_wai
     assert d2_cutover.main(["--config", str(config_file(tmp_path, site.cfg))]) == 0
     assert "chapters waiting on junk candidates: 1 cleared" in capsys.readouterr().out
     run_part(site.cfg, process)
-    assert site.chapters()[0][0] != "junk", "decided again with no first-3 rule: no candidate, the chapter goes on"
+    assert site.chapters() == [("comicinfo", "ready", None)], (
+        "decided again with no first-3 rule: no candidate, the chapter goes on"
+    )
     assert open_candidates(site) == [], "no candidate is left open"
     assert site.rows("SELECT junk_decided_at, junk_candidates, junk_new_series FROM chapter") == refill, (
         "the refill keeps the first decide's record"

@@ -550,6 +550,9 @@ def test_a_records_last_chapters_resolve_as_the_bulk_converter_named_them(path):
         if c["volume_source"] == naming.MANGADEX
     }
     got = resolve(fixture["basis"], _rows(fixture), fixture["overrides"], naming.MangaDex(mangadex))
+    open_keys = {k for k, c in enumerate(fixture["chapters"]) if c["open"]}
+    assert open_keys, f"{fixture['series']}: fixture must have at least 1 open chapter"
+    assert set(got) == open_keys
     for k, c in enumerate(fixture["chapters"]):
         if c["open"]:
             want = (c["kind"], names.to_volume(c["volume"]), float(c["number"]), c["title"], _opens(fixture, k))

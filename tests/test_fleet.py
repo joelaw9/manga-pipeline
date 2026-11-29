@@ -5,6 +5,7 @@ Each machine here is its own connection holding its own run lock, with its own c
 
 import ast
 import dataclasses
+import time
 from contextlib import ExitStack, closing
 from datetime import datetime as real_datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 import yaml
 
 from manga_pipeline import cli, config, db, handled, images, lock, notices, page_store, state, workflow
+from manga_pipeline import fleet as fleet_mod
 from manga_pipeline.convert import calibrate
 from manga_pipeline.db import sql
 from manga_pipeline.workflow import Failed, Waiting
@@ -45,10 +47,15 @@ class Fleet:
 
     def vanish(self, name):
         """End the machine's session (it died, or slept until the server ended it)."""
+        assert one(self.conn, sql.SQL("SELECT {}").format(lock.held_sql(sql.Placeholder())), (f"process@{name}",)), (
+            f"expected {name} to hold its lock before closing"
+        )
         self.machines[name][0].conn.close()
-        for _ in range(50):  # until the server has seen the session end
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
             if not one(self.conn, sql.SQL("SELECT {}").format(lock.held_sql(sql.Placeholder())), (f"process@{name}",)):
                 return
+            time.sleep(0.02)
         msg = f"the server still holds {name}'s lock"
         raise AssertionError(msg)
 
@@ -132,7 +139,7 @@ def test_with_locks_off_no_claim_is_freed(fleet):
     _, (c1,) = fleet.series("S", chapters=1)
     a, b = fleet.machine("a", off), fleet.machine("b", off)
     workflow.claim(a, ("junk",))
-    workflow.release_own_claims(b)
+    workflow.release_own_claims(a)
     assert workflow.claim(b, ("junk",)) is None, "with no run locks every owner would look dead: nothing is freed"
     assert fleet.row(c1)["claimed_by"] == "process@a", "with no run locks every owner would look dead: nothing is freed"
 
@@ -289,11 +296,9 @@ def machine_clock_reads(source):
             modules |= {a.asname or a.name for a in node.names if a.name == "datetime"}
     lines = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        if not isinstance(node, ast.Attribute) or node.attr not in ("now", "utcnow", "today"):
             continue
-        if node.func.attr not in ("now", "utcnow", "today"):
-            continue
-        owner = node.func.value
+        owner = node.value
         if (isinstance(owner, ast.Name) and owner.id in classes) or (
             isinstance(owner, ast.Attribute)
             and owner.attr in ("datetime", "date")
@@ -309,6 +314,7 @@ def machine_clock_reads(source):
     "source",
     [
         "from datetime import datetime\ndatetime.now()",
+        "from datetime import datetime\nf = datetime.now",
         "from datetime import datetime as dt, timedelta\ndt.utcnow()",
         "import datetime\ndatetime.date.today()",
         "import datetime as d\nd.datetime.now(d.timezone.utc)",
@@ -347,11 +353,14 @@ def argv(cfg, tmp_path, *command):
 @budget(load="db", seconds=2)
 def test_a_second_process_on_1_host_exits_3_and_another_hosts_does_not_stop_it(tmp_path, capsys):
     cfg = site_cfg(tmp_path)
+    assert cli.main(argv(cfg, tmp_path, "state", "adopt", "--yes")) == 0
     with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            fleet_mod.store(conn, cfg)
         with lock.held(conn, cfg, [workflow.owner("process")]):
             assert cli.main(argv(cfg, tmp_path, "process")) == 3
         with lock.held(conn, cfg, ["process@another-host"]):
-            assert cli.main(argv(cfg, tmp_path, "process")) != 3, "another machine's process blocks nothing here"
+            assert cli.main(argv(cfg, tmp_path, "process")) == 0, "another machine's process blocks nothing here"
     assert "process" in capsys.readouterr().err
 
 

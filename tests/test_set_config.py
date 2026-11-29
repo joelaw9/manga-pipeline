@@ -305,11 +305,23 @@ def test_a_read_only_file_is_refused_up_front(cfg_file, capsys):
     assert "read-only" in capsys.readouterr().err, "the refusal says why"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX owners")
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX owners")
 @budget(load="fs")
-def test_the_files_owner_is_kept(cfg_file):
+def test_the_files_owner_is_kept(cfg_file, monkeypatch):
+    assert sys.platform != "win32"
     before = cfg_file.stat()
+    calls: list[tuple[Path, int, int]] = []
+    real_chown = os.chown
+
+    def spy_chown(path, uid, gid):
+        calls.append((Path(path), uid, gid))
+        real_chown(path, uid, gid)
+
+    monkeypatch.setattr(os, "chown", spy_chown)
     assert run(cfg_file, "export.rewrites_open=0") == 0
+    assert calls == [(cfg_file.with_name("config.yaml.part"), before.st_uid, before.st_gid)], (
+        "chown transfers the original uid/gid onto the staged .part file before replace"
+    )
     after = cfg_file.stat()
     assert (after.st_uid, after.st_gid) == (before.st_uid, before.st_gid), "the owner stays"
 

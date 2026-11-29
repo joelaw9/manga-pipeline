@@ -144,6 +144,9 @@ def fake_image_tools(request, monkeypatch):
     fake_convert.install(monkeypatch.setattr)
 
 
+REAL_LONG_PATHS_VALUE = preflight.long_paths_value
+
+
 @pytest.fixture(autouse=True)
 def long_paths_enabled(monkeypatch):
     """Make the machine's long-path setting read as on, so no test depends on it; its own tests set it."""

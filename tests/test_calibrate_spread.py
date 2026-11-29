@@ -397,11 +397,17 @@ def test_a_listed_series_that_is_not_taken_is_named(site, capsys):
 
 
 @budget(load="pool")
-def test_a_failed_preflight_check_exits_4_before_anything(site, monkeypatch):
+def test_a_failed_preflight_check_exits_4_before_anything(site, tmp_path):
+    assert calibrate_spread.CHECKS == (
+        preflight.SHARE_FOLDERS_PRESENT,
+        preflight.IMAGE_TOOLS,
+        preflight.SCRATCH_SPACE,
+        preflight.LONG_PATHS,
+    )
     series_id = site.series()
     site.file(series_id, 1, pages(8, seed=1))
-    full = preflight.Check("scratch space", preflight.HARD, lambda _cfg: "no space")
-    monkeypatch.setattr(calibrate_spread, "CHECKS", (full,))
+    # Trigger a real preflight check (SHARE_FOLDERS_PRESENT) without overwriting CHECKS.
+    site.cfg["paths"]["downloads"] = str(tmp_path / "missing-downloads-share")
     assert site.main() == 4
     assert site.groups(series_id) == {}
 

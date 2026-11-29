@@ -259,10 +259,10 @@ def test_an_outage_that_is_not_a_refusal_leaves_the_key_incident_open(world, mon
         service = "kavita"
         raise Unreachable(service, "down")
 
-    monkeypatch.setattr(world.kavita, "series_in_library", down)
-    world.run(intake)
+    with monkeypatch.context() as m:
+        m.setattr(world.kavita, "series_in_library", down)
+        world.run(intake)
     assert key_rows(world.cfg) == [(True,)], "an outage is not an answer: the incident stays open"
-    monkeypatch.undo()
     world.kavita.refuse_key = True
     world.run(intake)
     watch(world.cfg)
@@ -390,6 +390,25 @@ def test_watch_reports_stuck_rewrites_failed_covers_review_errors_and_long_pause
         workflow.set_meta(conn, "junk-review.last_result", "error: claude exited 2")
     watch(cfg)
     assert len(discord.posts) == 5, "a new failure after a recovery (new last_success) alerts again"
+    assert f"junk-review failing (last success: {ok_at})" in discord.posts[4]
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        sid = db.one_row(conn, "SELECT id FROM series LIMIT 1")[0]
+        fid2 = db.one_row(
+            conn,
+            """INSERT INTO published_file (
+                series_id, library_path, identity, origin, state,
+                pending_path, pending_staged, pending_attempts, pending_step, pending_error
+            ) VALUES (
+                %s, 'library/Alpha/Ch.2.cbz', '["",null,null,2,""]', 'pipeline', 'confirmed',
+                'library/Alpha/Ch.2.cbz', 'staging/r2.cbz', %s, 3, 'rename failed'
+            ) RETURNING id""",
+            (sid, limit),
+        )[0]
+    watch(cfg)
+    assert len(discord.posts) == 6
+    assert f"rewrite stuck for file {fid2} (library/Alpha/Ch.2.cbz): rename failed" in discord.posts[5]
+    assert f"-> rewrite retry {fid2}" in discord.posts[5]
+    assert f"rewrite drop {fid2}" not in discord.posts[5], "past rename (step >= 3): rewrite drop is omitted"
 
 
 @budget(load="db")

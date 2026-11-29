@@ -174,4 +174,7 @@ def test_2_unlocked_runs_of_a_part_never_work_a_chapter_twice(world: World, tmp_
     assert sorted(done) == sorted({(i, s) for i, s in done}), "every (chapter, stage) is worked at most once"
     assert len(done) == 80
     assert "outcome is dropped" not in text
+    assert "nothing recorded" not in text
+    scanned = outcome_lines(text, "scanned, ready again")
+    assert len(scanned) == len(set(scanned)) == 40
     assert rows(cfg, "SELECT DISTINCT stage, status FROM chapter") == [("comicinfo", "ready")]
