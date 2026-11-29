@@ -2,14 +2,28 @@
 
 What a series Kavita already holds is taken from its bulk-converter record before anything is published into it, or,
 with no record, adopted from its own files (adoption.py). Taken at validate (`intake`) and by the daily baseline pass;
-no library file is opened for a record series.
+for a record series, only a `strip` chapter with removed junk rows has its page widths read from its library file.
 """
 
 import json
 import logging
+import zipfile
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
-from manga_pipeline import adoption, config, db, errors, names, workflow
+from manga_pipeline import (
+    adoption,
+    archive,
+    config,
+    db,
+    errors,
+    images,
+    measures,
+    names,
+    rewrite_covers,
+    workflow,
+)
 from manga_pipeline.clients import http
 from manga_pipeline.convert import calibrate, record_reader
 from manga_pipeline.junk import importing, store
@@ -137,10 +151,17 @@ def _from_record(ctx: workflow.Context, series: db.Row) -> str | None:
             workflow.needs_human(ctx.conn, "series", series["id"], reason)
         return reason
     layout = record["series"]["layout"]["layout"]
+    local_folder = config.to_local(ctx.cfg, series["folder"])
+    prepared = _RecordBaseline(
+        name,
+        layout,
+        {c["output"]: chapter_junk(local_folder, c, layout) for c in record["chapters"]},
+        record_covers(record),
+    )
     with db.transaction(ctx.conn):
         if db.one_row(ctx.conn, "SELECT baseline_at FROM series WHERE id = %s", (series["id"],))[0]:
             return None  # another run took it meanwhile
-        _write(ctx.conn, series, record, name, layout)
+        _write(ctx.conn, series, record, prepared)
     log.info("%s: series %s baseline taken from its record", ctx.part, series["id"])
     return None
 
@@ -257,26 +278,86 @@ def _fill_naming(conn: db.Connection, series: db.Row, record: record_reader.Reco
     )
 
 
-def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, name: str, layout: str) -> None:
+def record_covers(record: record_reader.Record) -> dict[str, str]:
+    """Return {output filename: 'volume:<V>'} from a bulk record's series.covers.volumes (invalid entries skipped)."""
+    covers = record["series"].get("covers")
+    volumes = covers.get("volumes") if isinstance(covers, dict) else None
+    if not isinstance(volumes, dict):
+        return {}
+    out: dict[str, str] = {}
+    for v, ref in volumes.items():
+        vol = names.fmt_num(names.to_volume(str(v)))
+        if vol is not None and isinstance(ref, dict) and isinstance(chapter := ref.get("chapter"), str):
+            out[chapter] = f"volume:{vol}"
+    return out
+
+
+def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str) -> float | None:
+    """Return measures.junk for a bulk record chapter, or None when unknown or its strip CBZ cannot be read.
+
+    Pages and zero-removal strip chapters compute junk from the record alone; strip chapters with non-join removed rows
+    read median_page_width from the library CBZ headers (excluding 000_cover). Share errors re-raise.
+    """
+    edits = chapter.get("edits")
+    if not isinstance(edits, dict):
+        return None
+    removed = (edits.get("reshape") or {}).get("removed") or []
+    edit: measures.JunkEdit = {"drop_pages": edits.get("drops") or [], "strip_removed": removed}
+    if layout == "pages":
+        return measures.junk(edit, layout, 0)
+    rows = sum(r["end"] - r["start"] for r in edit["strip_removed"] if r["why"] != "join")
+    if rows == 0:
+        return 0.0
+    path = folder / chapter["output"]
+    try:
+        with zipfile.ZipFile(path) as z:
+            sizes = [
+                images.dimensions(z.read(n))
+                for n in archive.archive_pages(z.namelist())
+                if not rewrite_covers.is_cover(n)
+            ]
+    except (*archive.UNREADABLE, OSError) as e:
+        if isinstance(e, OSError) and errors.is_share_error(e):
+            raise
+        log.warning("bulk junk width not read for %s: %s", path, e)
+        return None
+    known = [s for s in sizes if s is not None]
+    if not sizes or len(known) < len(sizes):
+        log.warning("bulk junk width not read for %s: page sizes cannot be read", path)
+        return None
+    width = measures.summary([{"width": w, "height": h, "phash": None} for w, h in known])["median_page_width"]
+    return None if width is None else measures.junk(edit, layout, width)
+
+
+class _RecordBaseline(NamedTuple):
+    name: str
+    layout: str
+    junks: Mapping[str, float | None]
+    covers: Mapping[str, str]
+
+
+def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, prepared: _RecordBaseline) -> None:
     stamp = workflow.now(conn)
     db.executemany(
         conn,
-        """INSERT INTO published_file (library_path, series_id, identity, state, pages_out, comicinfo_series,
-            comicinfo_volume, comicinfo_number, comicinfo_title, origin, source_name, kind, volume_source)
-        VALUES (%s, %s, %s, 'confirmed', %s, %s, %s, %s, %s, 'bulk', %s, %s, %s)""",
+        """INSERT INTO published_file (library_path, series_id, identity, state, pages_out, junk, comicinfo_series,
+            comicinfo_volume, comicinfo_number, comicinfo_title, origin, source_name, kind, volume_source, cover_state)
+        VALUES (%s, %s, %s, 'confirmed', %s, %s, %s, %s, %s, %s, 'bulk', %s, %s, %s, %s)""",
         [
             (
                 f"{series['folder']}/{c['output']}",  # stored form: the folder's, then the file name
                 series["id"],
                 names.identity(names.parse(Path(c["file"]).stem)),
                 c["pages_out"],
-                name,
+                prepared.junks.get(c["output"]),
+                prepared.name,
                 None if c["volume"] is None else str(c["volume"]),
                 None if c["number"] is None else str(c["number"]),
                 c["title"] or None,
                 Path(c["file"]).stem,
                 c["kind"],
                 c["volume_source"],
+                prepared.covers.get(c["output"], rewrite_covers.NONE),
             )
             for c in record["chapters"]
         ],
@@ -301,7 +382,12 @@ def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, na
     conn.execute(
         "INSERT INTO series_conversion (series_id, layout, page_aspect, aspect_origin, origin)"
         " VALUES (%s, %s, %s, %s, 'record')",
-        (series["id"], layout, None if aspect is None else json.dumps(aspect), None if aspect is None else "record"),
+        (
+            series["id"],
+            prepared.layout,
+            None if aspect is None else json.dumps(aspect),
+            None if aspect is None else "record",
+        ),
     )
     db.executemany(
         conn,
@@ -314,5 +400,5 @@ def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, na
     store.upsert(conn, rows)  # the junk decisions it carries
     conn.execute(
         "UPDATE series SET baseline_at = %s, comicinfo_series = %s, naming_basis = %s WHERE id = %s",
-        (stamp, name, record["series"]["naming"].get("basis"), series["id"]),
+        (stamp, prepared.name, record["series"]["naming"].get("basis"), series["id"]),
     )

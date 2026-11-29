@@ -78,7 +78,7 @@ def test_survey_lists_only_a_file_read_as_the_file_s_defect(world, capsys, monke
         msg = "a program error past the file read"
         raise ValueError(msg)
 
-    monkeypatch.setattr(library_copy, "published_junk", broken)
+    monkeypatch.setattr(library_copy, "rating", broken)
     code, lines, err = main(world, capsys, "source", "survey")
     assert code == 1, "an error past reading the file is the program's, never listed as the file's defect"
     assert lines == [], lines

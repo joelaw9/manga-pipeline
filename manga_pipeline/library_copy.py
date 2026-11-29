@@ -31,7 +31,6 @@ from manga_pipeline import (
     volumes,
     workflow,
 )
-from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import parts
 
@@ -129,7 +128,7 @@ class Copy[B: float | None]:
     """A copy as the better-copy rule compares it: its measures, edition rating (rating) and junk removed.
 
     junk: measures.junk of what its download lost; None when not known (our copy's: not decided yet; a published
-    file's: published_junk found none).
+    file's: none stored on the row).
     """
 
     measures: Measures[B]
@@ -287,7 +286,7 @@ def _file_of(ctx: workflow.Context, chapter: db.Row) -> db.Row | workflow.NeedsH
 def published_copy(ctx: workflow.Context, published: db.Row, layout: str) -> PublishedCopy:
     """Return a published file as the better-copy rule compares a copy with it (SPEC "Library copies").
 
-    Its original's measures (original), its edition rating, the junk its download lost (published_junk), and the
+    Its original's measures (original), its edition rating, the junk its download lost (stored on the row), and the
     length the same-chapter test compares (a 000_cover page never counted):
     - a stored original whose junk is known: less its junk, against ours less ours;
     - a stored original whose junk is not known: as stored, against ours with its junk in;
@@ -296,7 +295,7 @@ def published_copy(ctx: workflow.Context, published: db.Row, layout: str) -> Pub
     - measured from an adopted file (origin library; its junk not known): as measured, against ours with its junk in.
     """
     m = original(ctx, published)
-    junk = published_junk(ctx, published, layout, m.median_page_width)
+    junk = published["junk"]
     length = m.strip_length if layout == "strip" else m.pages_in
     if published["pages_in"] is not None:  # a stored original
         if junk is not None:
@@ -331,32 +330,6 @@ def _layout(ctx: workflow.Context, series_id: int) -> str:
         msg = f"series {series_id} has no layout (series_conversion): its copies cannot be compared"
         raise ValueError(msg)
     return row["layout"]
-
-
-def published_junk(ctx: workflow.Context, published: db.Row, layout: str, width: int) -> float | None:
-    """Return the junk removed from the published file's download (measures.junk).
-
-    Stored when the pipeline published it, else from the bulk converter's record of its edits; None when unknown (a
-    pipeline file published before it was stored, or a record that no longer lists the file).
-    """
-    if published["origin"] != "bulk":
-        return published["junk"]
-    series = db.one_row(ctx.conn, "SELECT folder FROM series WHERE id = %s", (published["series_id"],))
-    try:
-        record = record_reader.load(config.to_local(ctx.cfg, series["folder"]))
-    except FileNotFoundError as e:
-        if errors.dropped_share(e):
-            raise
-        return None
-    except record_reader.RecordError:
-        return None
-    name = PurePosixPath(published["library_path"]).name
-    c = next((c for c in record["chapters"] if c["output"] == name), None)
-    if c is None or not isinstance(edits := c.get("edits"), dict):  # an older record keeps no edits: not known
-        return None
-    removed = (edits.get("reshape") or {}).get("removed") or []
-    edit: measures.JunkEdit = {"drop_pages": edits.get("drops") or [], "strip_removed": removed}
-    return measures.junk(edit, layout, width)
 
 
 def held_part(

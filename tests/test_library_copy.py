@@ -143,9 +143,9 @@ def test_a_chapter_without_a_content_digest_fails_before_any_check_acts(world):
 
 @budget(load="db")
 def test_a_lost_claim_puts_no_duplicate_aside(world, monkeypatch):
-    events, real_junk, real_put = [], library_copy.published_junk, retention.put
+    events, real_original, real_put = [], library_copy.original, retention.put
 
-    def junk(ctx, *args):
+    def original(ctx, *args):
         if not events:  # another run takes the claim while this one compares the copies
             with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
                 conn.execute(
@@ -153,14 +153,14 @@ def test_a_lost_claim_puts_no_duplicate_aside(world, monkeypatch):
                     " WHERE status = 'claimed'"
                 )
             events.append("taken")
-        return real_junk(ctx, *args)
+        return real_original(ctx, *args)
 
     def put(cfg, path):
         ((holder,),) = world.rows("SELECT claimed_by FROM chapter")
         events.append(f"put aside under {holder}'s claim")
         return real_put(cfg, path)
 
-    monkeypatch.setattr(library_copy, "published_junk", junk)
+    monkeypatch.setattr(library_copy, "original", original)
     monkeypatch.setattr(retention, "put", put)
     through_junk(world, copies=[{}])
     assert events == ["taken", f"put aside under {workflow.owner('process')}'s claim"], (

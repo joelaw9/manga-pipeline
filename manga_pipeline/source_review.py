@@ -157,14 +157,12 @@ def chapter_keys(rows: Sequence[suwayomi_replies.Chapter]) -> set[validation.Cha
 
 def measure_file(ctx: workflow.Context, row: db.Row, series_layout: str | None) -> FileMeasures:
     """Return a published file's measures (library_copy.original) and junk (None without a layout)."""
-    return with_original(ctx, row, series_layout, library_copy.original(ctx, row))
+    return with_original(row, series_layout, library_copy.original(ctx, row))
 
 
-def with_original(
-    ctx: workflow.Context, row: db.Row, series_layout: str | None, m: library_copy.Measures[float | None]
-) -> FileMeasures:
+def with_original(row: db.Row, series_layout: str | None, m: library_copy.Measures[float | None]) -> FileMeasures:
     """Return a published file's measures from its original's (m) and its junk (None without a layout)."""
-    junk = None if series_layout is None else library_copy.published_junk(ctx, row, series_layout, m.median_page_width)
+    junk = None if series_layout is None else row["junk"]
     return FileMeasures(row, m, junk, library_copy.rating(row["source_name"]))
 
 
@@ -243,7 +241,7 @@ def survey(ctx: workflow.Context) -> list[str]:
             except (OSError, *archive.UNREADABLE) as e:
                 found.append((0, f"{head}: file {f['id']} ({f['library_path']}) cannot be read: {e}"))
                 break
-            measured.append(with_original(ctx, f, series_layout, original))
+            measured.append(with_original(f, series_layout, original))
         else:
             c = combine(measured)
             crossed = triggers(c, series_layout)

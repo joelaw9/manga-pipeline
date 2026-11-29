@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
 from manga_pipeline import archive, config, db, images, names, workflow
-from manga_pipeline.convert import covers, plan, record_reader
+from manga_pipeline.convert import covers, plan
 from manga_pipeline.metadata import covers as cover_images
 from manga_pipeline.stages import convert
 
@@ -187,15 +187,14 @@ def member_state(members: list[str], volume: str | None) -> str:
 
 
 def fill_states(ctx: workflow.Context, series: db.Row) -> bool:
-    """Fill the cover_state of the series' published files that have none.
+    """Fill the cover_state of the series' published files that have none, from each file's member list.
 
-    A bulk file's from its series' record (the output covers.volumes names for each volume), any other file's from its
-    member list (member_state). Returns whether every state is known; a record or file
-    that cannot be read leaves them unknown and is logged (a share error raises Unreachable).
+    Returns whether every state is known; a file that cannot be read leaves them unknown and is logged (a share error
+    raises Unreachable).
     """
     conn, cfg = ctx.conn, ctx.cfg
     rows = conn.execute(
-        """SELECT id, library_path, origin, comicinfo_volume FROM published_file
+        """SELECT id, library_path, comicinfo_volume FROM published_file
         WHERE series_id = %s AND cover_state IS NULL ORDER BY id""",
         (series["id"],),
     ).fetchall()
@@ -203,10 +202,10 @@ def fill_states(ctx: workflow.Context, series: db.Row) -> bool:
         return True
     try:
         with workflow.share_errors():
-            states = _read_states(cfg, series, rows)
+            states = _read_states(cfg, rows)
     except workflow.Unreachable:
         raise
-    except Exception as e:  # noqa: BLE001  # this series' file or record: not compared this run; the run goes on
+    except Exception as e:  # noqa: BLE001  # this series' file: not compared this run; the run goes on
         log.warning("%s: series %s (%s): covers not read: %s", ctx.part, series["id"], series["name"], e)
         return False
     with db.transaction(conn):
@@ -214,20 +213,11 @@ def fill_states(ctx: workflow.Context, series: db.Row) -> bool:
     return True
 
 
-def _read_states(cfg: config.Config, series: db.Row, rows: list[db.Row]) -> list[tuple[str, int]]:
+def _read_states(cfg: config.Config, rows: list[db.Row]) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
-    by_output: dict[str, str | None] | None = None
     for r in rows:
-        if r["origin"] == "bulk":
-            if by_output is None:
-                record = record_reader.load(config.to_local(cfg, series["folder"]))
-                volumes = record["series"]["covers"]["volumes"]
-                by_output = {c["chapter"]: names.fmt_num(names.to_volume(v)) for v, c in volumes.items()}
-            v = by_output.get(PurePosixPath(r["library_path"]).name)
-            out.append((NONE if v is None else f"volume:{v}", r["id"]))
-        else:
-            with zipfile.ZipFile(config.to_local(cfg, r["library_path"])) as z:
-                out.append((member_state(z.namelist(), r["comicinfo_volume"]), r["id"]))
+        with zipfile.ZipFile(config.to_local(cfg, r["library_path"])) as z:
+            out.append((member_state(z.namelist(), r["comicinfo_volume"]), r["id"]))
     return out
 
 
