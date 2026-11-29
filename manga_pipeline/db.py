@@ -139,18 +139,26 @@ def _rows(cursor: psycopg.Cursor[Row]) -> RowMaker[Row]:
     return _row_class(tuple(c.name for c in cursor.description or ()))
 
 
+def _is_non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _is_valid_port(port: object) -> bool:
+    return not isinstance(port, bool) and isinstance(port, int) and 1 <= port <= PORT_MAX
+
+
 def _login(cfg: config.Config) -> config.DatabaseConfig:
     """Return the 5 database settings, checked (SPEC "Config"): a config error names what is wrong."""
     settings = cfg["database"]
     for key in ("host", "name", "user"):
-        if not isinstance(settings[key], str) or not settings[key]:
+        if not _is_non_empty_str(settings[key]):
             msg = f"database.{key} must be a non-empty string"
             raise config.ConfigError(msg)
     port = settings["port"]
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= PORT_MAX:
+    if not _is_valid_port(port):
         msg = f"database.port must be a whole number from 1 to {PORT_MAX}, got {port!r}"
         raise config.ConfigError(msg)
-    if settings["password"] is not None and (not isinstance(settings["password"], str) or not settings["password"]):
+    if settings["password"] is not None and not _is_non_empty_str(settings["password"]):
         msg = "database.password must be null or a non-empty string"
         raise config.ConfigError(msg)
     return settings  # whether a login needs the password is the server's to say (SPEC "Config")

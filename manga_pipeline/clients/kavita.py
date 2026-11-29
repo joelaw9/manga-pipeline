@@ -187,11 +187,7 @@ class Kavita:
 
     def update_metadata(self, metadata: SeriesMetadata) -> None:
         """POST /api/Series/metadata: Kavita applies the whole series metadata as sent (read it fresh first)."""
-        sid = metadata.get("seriesId")
-        if isinstance(sid, int):
-            self._metadata_cache.pop(sid, None)
-        else:
-            self._metadata_cache.clear()
+        self._metadata_cache.pop(metadata["seriesId"], None)
         self._call("POST", "/api/Series/metadata", {"seriesMetadata": metadata})
 
     def rename_series(self, series_id: int, name: str, localized: str) -> Series | None:

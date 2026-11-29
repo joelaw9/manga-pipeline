@@ -100,8 +100,7 @@ def provider_problem(device: str) -> str | None:
         import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
 
         if device == "cuda":
-            # onnxruntime's preload_dlls leaves its directory parameter unannotated: its type is partially Unknown
-            onnxruntime.preload_dlls()  # pyright: ignore[reportUnknownMemberType]
+            onnxruntime.preload_dlls()
         model = importlib.resources.files("rapidocr") / "models" / "PP-OCRv6_det_small.onnx"
         session = onnxruntime.InferenceSession(
             str(model), providers=list(dict.fromkeys([PROVIDERS[device], "CPUExecutionProvider"]))
@@ -121,8 +120,7 @@ def _new_reader(device: str) -> Reader:
     from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
 
     if device == "cuda":
-        # onnxruntime's preload_dlls leaves its directory parameter unannotated: its type is partially Unknown
-        onnxruntime.preload_dlls()  # pyright: ignore[reportUnknownMemberType]
+        onnxruntime.preload_dlls()
     engine = RapidOCR(params=PARAMS[device])
 
     def read(array: NDArray[np.uint8]) -> list[str]:
