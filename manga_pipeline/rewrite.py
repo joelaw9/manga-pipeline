@@ -33,6 +33,7 @@ from manga_pipeline import (
     volumes,
     workflow,
 )
+from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import covers as cover_images
@@ -1149,7 +1150,7 @@ def restore_all(ctx: workflow.Context, *, skip: Collection[int] = ()) -> None:
                 listed[row["kid"]] = {f["path"]: f for f in ctx.kavita.series_files(row["kid"])}
             except workflow.Unreachable:
                 raise
-            except Exception as e:  # noqa: BLE001  # e.g. a series Kavita no longer holds: its rows wait; the run goes on
+            except (http.HttpError, http.HttpTimeoutError, kavita_client.ReplyError, ValueError) as e:
                 log.warning("%s: Kavita series %s: files not read: %s", ctx.part, row["kid"], e)
                 listed[row["kid"]] = {}
         seen = listed[row["kid"]].get(config.to_local(ctx.cfg, row["library_path"]))
@@ -1188,7 +1189,7 @@ def refresh_covers(ctx: workflow.Context) -> None:
             ctx.kavita.refresh_covers(ctx.cfg["kavita"]["library_id"], row["kid"])
         except workflow.Unreachable:
             raise
-        except Exception as e:  # noqa: BLE001  # this series' problem: asked again next run; the run goes on
+        except (http.HttpError, http.HttpTimeoutError, kavita_client.ReplyError) as e:
             log.warning("%s: Kavita series %s: cover images not refreshed: %s", ctx.part, row["kid"], e)
             continue
         with db.transaction(ctx.conn):
