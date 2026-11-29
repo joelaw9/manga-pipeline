@@ -74,6 +74,16 @@ Known vulnerabilities (pip-audit; CI's non-required `audit` job runs it on every
 python -m pip_audit --strict
 ```
 
+Secrets (gitleaks 8.30.1, standalone binary; `.githooks/pre-commit` runs `--staged` on every commit and CI's `tests-linux` job scans git history; allowlists live in `.gitleaks.toml` and `.gitleaksignore`):
+
+```bash
+gitleaks git --staged --redact --no-banner
+```
+
+```bash
+gitleaks git --redact --no-banner
+```
+
 Run:
 
 ```bash
