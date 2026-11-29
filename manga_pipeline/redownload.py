@@ -19,6 +19,7 @@ from rapidfuzz import fuzz
 from manga_pipeline import config, db, errors, names, retention, workflow
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
+from manga_pipeline.metadata import merge
 from manga_pipeline.replies import suwayomi as suwayomi_replies
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,8 @@ NEIGHBOURS = 10  # chapters within this many numbers of ours check that 2 source
 MIN_NEIGHBOURS = 3
 AGREE_SHARE = 0.90
 NEIGHBOUR_TITLE_MIN = 80
+MAX_SEARCH_NAMES = 4  # cap source searches per fallback source to avoid scraper query explosion
+_TITLE_LANGS = ("en", "ja-ro", "ko-ro", "zh-ro")
 
 
 def load(chapter: db.Row) -> workflow.RedownloadState | None:
@@ -150,17 +153,17 @@ def pick(
     original = state["original"]
     original_id = original["chapter_id"]
     hand_placed = original_id is None
-    if not state["same_source_done"] and not hand_placed:
-        found = target(ctx, original_id)
-        if found and not held_elsewhere(ctx, chapter, found):
-            return {**found, "same_source": True}  # enqueue records it as done, with the expected download
-        state["same_source_done"] = True
-        save(ctx, chapter, state)
+    down: list[str] = []
+    if (
+        not state["same_source_done"]
+        and original_id is not None
+        and (found_same := _try_same_source(ctx, chapter, state, original_id, down))
+    ):
+        return found_same
     reference = reference_manga(ctx, chapter["series_id"]) if hand_placed else original["manga_id"]
     if hand_placed and reference is None:
         return workflow.NeedsHuman("the series has no Suwayomi manga to check numbering against; no source tried")
     candidates = _candidate_sources(ctx, state, original)
-    down: list[str] = []
     if candidates:
         known, ours = _reference_inputs(ctx, series, reference)
         for name, source_id in candidates:
@@ -225,16 +228,119 @@ def _candidate_sources(
     ]
 
 
+def _try_same_source(
+    ctx: workflow.Context, chapter: db.Row, state: workflow.Redownload, original_id: int, down: list[str]
+) -> workflow.SameSource | None:
+    """Try the original Suwayomi chapter once (refreshing its manga if its id disappeared); return target or None."""
+    original = state["original"]
+    found = target(ctx, original_id)
+    unavailable = False
+    if found is None and original["manga_id"] is not None:
+        try:
+            found = _refresh_same_source(ctx, chapter, original["manga_id"])
+        except suwayomi.SourceUnavailableError as e:
+            unavailable = True
+            source_name = original["source"] or "the original source"
+            down.append(f"{source_name} ({str(e).splitlines()[0]})")
+    if found and not held_elsewhere(ctx, chapter, found):
+        return {**found, "same_source": True}  # enqueue records it as done, with the expected download
+    if not unavailable:
+        state["same_source_done"] = True
+        save(ctx, chapter, state)
+    return None
+
+
+def _refresh_same_source(ctx: workflow.Context, chapter: db.Row, manga_id: int) -> workflow.Target | None:
+    """Refresh the original manga's chapter list once when the original chapter id disappeared.
+
+    Skips when the manga or its source is no longer installed. Propagates SourceUnavailableError so pick() keeps
+    same_source retryable and records the source as down. Matches uniquely by chapter key, filtering by original
+    scanlator on multi-group ties.
+    """
+    manga = ctx.suwayomi.manga(manga_id)
+    if manga is None or manga["source"] is None:
+        return None
+    fetched = ctx.suwayomi_cache.fetched_chapters
+    if manga_id not in fetched:
+        fetched[manga_id] = ctx.suwayomi.fetch_manga_and_chapters(manga_id)["chapters"]
+    me = names.read_identity(chapter["identity"])
+    key = tuple(me[1:4])
+    parsed = [(row, *_parsed(row)) for row in fetched[manga_id]]
+    rows = [(row, ident) for row, ident, _ in parsed if tuple(ident[1:4]) == key]
+    if len(rows) > 1:
+        rows = [(row, ident) for row, ident in rows if ident[0] == me[0]]
+    return target(ctx, rows[0][0]["id"]) if len(rows) == 1 else None
+
+
+def _fetched_titles(ctx: workflow.Context, series_id: int) -> list[str]:
+    """Return English, romaji, and associated titles from stored fetched metadata records for fallback search."""
+    records = merge.stored_records(ctx.conn, series_id)
+    primary: list[str | None] = []
+    extra: list[str | None] = []
+    if mb := records["mangabaka"]:
+        primary.extend([mb.get("title"), mb.get("romanized_title")])
+        secondary = mb.get("secondary_titles") or {}
+        primary.extend(item.get("title") for lang in _TITLE_LANGS for item in (secondary.get(lang) or ()))
+        extra.extend(item.get("title") for item in (secondary.get("unknown") or ()))
+    if al := records["anilist"]:
+        al_title = al.get("title") or {}
+        primary.extend([al_title.get("english"), al_title.get("romaji")])
+        extra.extend(al.get("synonyms") or ())
+    if md := records["mangadex"]:
+        attr = md.get("attributes") or {}
+        md_title = attr.get("title") or {}
+        primary.extend(md_title.get(lang) for lang in _TITLE_LANGS)
+        for alt in attr.get("altTitles") or ():
+            primary.extend(alt.get(lang) for lang in _TITLE_LANGS)
+    if mu := records["mangaupdates"]:
+        primary.append(mu.get("title"))
+        extra.extend(a.get("title") for a in (mu.get("associated") or ()))
+    return [t for t in (*primary, *extra) if t]
+
+
+def _is_latin(text: str) -> bool:
+    """Return whether text contains ASCII Latin letters (prioritized for English scraper queries)."""
+    return any(ch.isascii() and ch.isalpha() for ch in text)
+
+
 def _reference_inputs(
     ctx: workflow.Context, series: db.Row, reference: int | None
 ) -> tuple[list[str], list[tuple[str, float | None]]]:
-    names_given: list[str | None] = [series["name"], series["localized_name"], series["original_name"]]
     ref_manga = ctx.suwayomi.manga(reference) if reference else None
-    if ref_manga:
-        names_given.append(ref_manga["title"])
-    known = list(dict.fromkeys(n for n in names_given if n))
+    names_given: list[str | None] = [
+        series["name"],
+        series["alt_name"],
+        series["localized_name"],
+        None if ref_manga is None else ref_manga["title"],
+        series["comicinfo_series"],
+        *_fetched_titles(ctx, series["id"]),
+        series["original_name"],
+    ]
+    latin: list[str] = []
+    other: list[str] = []
+    seen: set[str] = set()
+    for name in names_given:
+        if not name:
+            continue
+        k = names.key(name)
+        if k and k not in seen:
+            seen.add(k)
+            (latin if _is_latin(name) else other).append(name)
+    known = [*latin, *other]
     ours = [numbering(row) for row in ctx.suwayomi.chapters(reference)] if reference else []
     return known, ours
+
+
+def _pick_from_hit(
+    ctx: workflow.Context,
+    chapter: db.Row,
+    ours: Sequence[tuple[str, float | None]],
+    hit: suwayomi_replies.Manga,
+) -> suwayomi_replies.Chapter | None:
+    fetched = ctx.suwayomi_cache.fetched_chapters
+    if hit["id"] not in fetched:
+        fetched[hit["id"]] = ctx.suwayomi.fetch_manga_and_chapters(hit["id"])["chapters"]
+    return pick_chapter(chapter["identity"], chapter["number"], ours, fetched[hit["id"]])
 
 
 def _match(
@@ -250,21 +356,27 @@ def _match(
     """
     hits: dict[int, suwayomi_replies.Manga] = {}
     searches = ctx.suwayomi_cache.searches
-    for query in known:
+    for query in known[:MAX_SEARCH_NAMES]:
         key = (source_id, query)
         if key not in searches:
             searches[key] = ctx.suwayomi.search_source(source_id, query)
         for hit in searches[key]:
             hits[hit["id"]] = hit
-    found = pick_manga(list(hits.values()), known)
-    if found is None:
+    hit_list = list(hits.values())
+    found = pick_manga(hit_list, known)
+    if found is not None:
+        row = _pick_from_hit(ctx, chapter, ours, found)
+        return None if row is None else target(ctx, row["id"])
+    keys = {names.key(n) for n in known}
+    exact = [h for h in hit_list if names.key(h["title"]) in keys]
+    if len(exact) <= 1:
         return None
-    fetched = ctx.suwayomi_cache.fetched_chapters
-    if found["id"] not in fetched:
-        fetched[found["id"]] = ctx.suwayomi.fetch_manga_and_chapters(found["id"])["chapters"]
-    other = fetched[found["id"]]
-    row = pick_chapter(chapter["identity"], chapter["number"], ours, other)  # a download past discover has one
-    return None if row is None else target(ctx, row["id"])
+    matched: list[suwayomi_replies.Chapter] = []
+    for candidate in exact:
+        row = _pick_from_hit(ctx, chapter, ours, candidate)
+        if row is not None:
+            matched.append(row)
+    return target(ctx, matched[0]["id"]) if len(matched) == 1 else None
 
 
 def pick_manga(hits: Sequence[suwayomi_replies.Manga], known: Iterable[str]) -> suwayomi_replies.Manga | None:

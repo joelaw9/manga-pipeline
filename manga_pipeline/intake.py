@@ -30,9 +30,9 @@ def work(ctx: workflow.Context) -> None:
         # Before discovery, so a re-download that ended is judged by validate, not listed as a new download.
         try:
             workflow.end_waits(ctx, "suwayomi_download", redownload.wait_over, transient=step.CHECK_FAILURES)
-        except workflow.Unreachable:
-            raise
         except step.CHECK_FAILURES as e:
+            if isinstance(e, workflow.Unreachable) and e.service == workflow.SHARE:
+                raise
             log.warning("%s: suwayomi_download wait check skipped: %s", ctx.part, e)
         with workflow.share_errors():
             synced = step.sync_and_sweep(ctx)

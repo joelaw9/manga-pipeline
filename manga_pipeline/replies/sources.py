@@ -141,6 +141,8 @@ class MangaDexAttributes(TypedDict):
     altTitles: NotRequired[list[dict[str, str]] | None]
     links: NotRequired[MangaDexLinks | None]
     originalLanguage: NotRequired[str | None]
+    status: NotRequired[str | None]
+    contentRating: NotRequired[str | None]
     description: NotRequired[dict[str, str] | None]
     tags: NotRequired[list[MangaDexTag] | None]
 

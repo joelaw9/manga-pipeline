@@ -14,8 +14,8 @@ A series' fields come from its stored records alone:
 |---|---|
 | summary | the first of AniList, MangaDex (English), MangaBaka, MangaUpdates that has one, as plain text (HTML and Markdown read by their parsers; a MangaDex summary ends at its first horizontal rule; a closing "(Source: …)" note dropped) |
 | genres, tags | SPEC "Tag rules" |
-| publication status | MangaBaka: releasing or upcoming = Ongoing, hiatus = Hiatus, completed = Completed, cancelled = Cancelled; never Ended |
-| age rating | MangaBaka's content rating: safe = Everyone, suggestive = Teen, erotica = Mature 17+, pornographic = Adults Only 18+ |
+| publication status | MangaBaka (`releasing` or `upcoming` = Ongoing, `hiatus` = Hiatus, `completed` = Completed, `cancelled` = Cancelled), else AniList (`RELEASING` or `NOT_YET_RELEASED` = Ongoing, `HIATUS` = Hiatus, `FINISHED` = Completed, `CANCELLED` = Cancelled), else MangaDex (`ongoing`, `hiatus`, `completed`, `cancelled`); never Ended |
+| age rating | MangaBaka's content rating, else MangaDex's `contentRating`: safe = Everyone, suggestive = Teen, erotica = Mature 17+, pornographic = Adults Only 18+ |
 | language | MangaDex's original language |
 | writers, pencillers | AniList's staff in the role Story or Art, and Story & Art for both |
 | web links | 1 page per source whose record was found, and MyAnimeList |
