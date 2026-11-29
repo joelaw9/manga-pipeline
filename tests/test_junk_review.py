@@ -295,7 +295,10 @@ def test_a_review_cut_short_still_counts_what_it_read(world, tmp_path, monkeypat
     assert code == 1
     log_text = review_log(cfg)
     assert "error: claude exited 3; start 0, peak 0, reads 1, shown 1" in log_text, "a run cut short counts its acts"
-    assert "1 candidate(s) reviewed, 0 unsure" in log_text, "an error review still counts its candidates"
+    assert "0 candidate(s) reviewed, 0 unsure" in log_text, (
+        "non-zero exit without permission denials clears review_open without burning review_limit"
+    )
+    assert [(r["reviews"], r["review_open"]) for r in candidate_rows(cfg)] == [(0, 0)]
 
 
 @budget(load="subprocess", seconds=20)
@@ -649,3 +652,54 @@ def test_timeout_with_zero_json_lines_counts_no_review(world, tmp_path, monkeypa
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
         review_run.run(world.cfg, conn)
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], "0 reviews counted"
+
+
+@budget(load="db", seconds=15)
+def test_timeout_after_json_lines_counts_no_review(world, tmp_path, monkeypatch):
+    """A Claude timeout even after emitting JSON lines clears review_open without incrementing reviews."""
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["decide_batch:keep"])
+    world.cfg["junk"]["claude_path"] = str(exe)
+
+    def write_then_timeout(*_a, **kw):
+        kw["stdout"].write(b'{"type":"assistant","message":{"id":"m1","content":[]}}\n')
+        kw["stderr"].write(b"timed out stderr\n")
+        raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
+
+    monkeypatch.setattr(review_run.subprocess, "run", write_then_timeout)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="timed out stderr"):
+        review_run.run(world.cfg, conn)
+    assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], (
+        "timeout after JSON lines still burns 0 reviews"
+    )
+
+
+@budget(load="db", seconds=15)
+def test_is_error_and_stderr_capture_do_not_burn_review_limit(world, tmp_path, monkeypatch):
+    """is_error clears review_open with 0 reviews; stderr tail is captured in error result on non-zero exit."""
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["decide_batch:keep"])
+    world.cfg["junk"]["claude_path"] = str(exe)
+
+    def fake_is_error(*_a, **kw):
+        kw["stdout"].write(
+            b'{"type":"result","is_error":true,"subtype":"rate_limit","num_turns":1,"duration_ms":1000}\n'
+        )
+        kw["stderr"].write(b"anthropic 429 rate limited\n")
+        return review_run.subprocess.CompletedProcess(["claude"], 0)
+
+    monkeypatch.setattr(review_run.subprocess, "run", fake_is_error)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="rate_limit"):
+        review_run.run(world.cfg, conn)
+    assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], (
+        "is_error does not increment reviews"
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        assert conn.execute("SELECT value FROM meta WHERE key = 'junk-review.first_start'").fetchone() is not None
+
+    def fake_crash_stderr(*_a, **kw):
+        kw["stderr"].write(b"fatal: OAuth token expired\n")
+        return review_run.subprocess.CompletedProcess(["claude"], 2)
+
+    monkeypatch.setattr(review_run.subprocess, "run", fake_crash_stderr)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="OAuth token expired"):
+        review_run.run(world.cfg, conn)
+    assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)]

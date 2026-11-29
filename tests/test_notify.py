@@ -65,7 +65,6 @@ def test_more_than_5_reports_go_as_1_digest_that_fits_discord(conn):
     queued(conn, *[f"series {i} (Name): {'a long reason ' * 60}" for i in range(7)])
     discord = FakeDiscord()
     notify.send(conn, discord)
-    notify.send(conn, discord)
     assert len(discord.posts) == 1, "SPEC 'Needs human': a burst is 1 digest"
     (text,) = discord.posts
     lines = text.split("\n")
@@ -75,7 +74,10 @@ def test_more_than_5_reports_go_as_1_digest_that_fits_discord(conn):
     assert len(lines) == 7, "the count, the first 5, and where the rest are"
     assert lines[-1] == "The rest: `status`."
     assert units(text) <= notify.LIMIT, "Discord refuses a message over 2000"
-    assert unsent(conn) == 0, "every report the digest covers is sent"
+    assert unsent(conn) == 2, "D4(a): only the 5 reports listed in the digest are claimed; the remaining 2 stay queued"
+    notify.send(conn, discord)
+    assert len(discord.posts) == 3, "the next send posts the remaining 2 reports individually"
+    assert unsent(conn) == 0
 
 
 @budget(load="pure")

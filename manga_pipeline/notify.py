@@ -56,9 +56,9 @@ def send(conn: db.Connection, discord: discord_client.Discord | None) -> None:
             return
     unsent = db.one_row(conn, sql.SQL("SELECT count(*) FROM notification WHERE {} AND {}").format(UNSENT, REPORTS))[0]
     if unsent > DIGEST_OVER:
-        rows = _claim(conn, REPORTS, None)
+        rows = _claim(conn, REPORTS, DIGEST_OVER)
         if rows:
-            _post(conn, discord, rows, digest(rows))
+            _post(conn, discord, rows, digest(rows, total=unsent))
         return
     for _ in range(unsent):
         rows = _claim(conn, REPORTS, 1)
@@ -72,13 +72,15 @@ def message(text: str, fix: str, limit: int = LIMIT) -> str:
     return _cut(text, limit - _units(suffix)) + suffix
 
 
-def digest(rows: Sequence[db.Row]) -> str:
+def digest(rows: Sequence[db.Row], *, total: int | None = None) -> str:
     """Return 1 message for many reports: their count, the first DIGEST_OVER (each cut to its share), the rest.
 
-    Fewer rows (another sender claimed some meanwhile) are listed whole, with no "the rest".
+    Fewer rows (another sender claimed some meanwhile) are listed whole, with no "the rest". When `total` is given,
+    it is the total unsent count before claiming only DIGEST_OVER rows.
     """
-    more = len(rows) > DIGEST_OVER
-    head = f"{len(rows)} reports need a look" + (f"; the first {DIGEST_OVER}:" if more else ":")
+    count = len(rows) if total is None or len(rows) < DIGEST_OVER else max(total, len(rows))
+    more = count > DIGEST_OVER
+    head = f"{count} reports need a look" + (f"; the first {DIGEST_OVER}:" if more else ":")
     foot = "The rest: `status`."
     share = (LIMIT - _units(head) - _units(foot) - (DIGEST_OVER + 1)) // DIGEST_OVER  # each line ends in a newline
     lines = [f"- {message(r['text'], r['fix'], share - _units('- '))}" for r in rows[:DIGEST_OVER]]

@@ -9,11 +9,11 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from manga_pipeline import cli, db, export, incidents, intake, notify, process, workflow
+from manga_pipeline import cli, db, export, incidents, intake, notify, pause, process, state, workflow
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.errors import Unreachable
 
-from tests.builders import config_file, site_cfg
+from tests.builders import add_chapter, add_series, config_file, running, site_cfg
 from tests.fakes.discord import FakeDiscord
 from tests.timing import budget
 from tests.world import World
@@ -157,12 +157,16 @@ def test_junk_review_s_stall_is_reported(cfg, discord):
 
 
 @budget(load="db")
-def test_a_part_that_never_succeeded_is_not_watched(cfg, discord):
+def test_a_part_that_never_succeeded_is_reported_once_first_start_is_over_24h_old(cfg, discord):
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        workflow.set_meta(conn, "export.last_start", ago(conn, 50))
+        first = ago(conn, 50)
+        workflow.set_meta(conn, "export.first_start", first)
+        workflow.set_meta(conn, "export.last_start", ago(conn, 1))
         workflow.set_meta(conn, "export.last_result", "error")
     watch(cfg)
-    assert discord.posts == [], "SPEC 'Needs human': a part that has never recorded a success is not watched"
+    assert discord.posts == [f"export: no successful run since first start {first} -> {incidents.STALL_FIX}"]
+    watch(cfg)
+    assert len(discord.posts) == 1, "deduped while the stall lasts"
 
 
 # --- downloads not taken
@@ -341,3 +345,96 @@ def test_a_refusal_that_ends_before_it_is_sent_is_still_sent_once(world):
     assert world.discord.posts == [KEY_POST]
     world.run(intake)
     assert key_rows(world.cfg) == [], "sent, the next answered listing removes it"
+
+
+@budget(load="db")
+def test_watch_reports_stuck_rewrites_failed_covers_review_errors_and_long_pause(cfg, discord):
+    limit = cfg["workflow"]["attempt_limit"]
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO published_file (
+                    library_path, series_id, identity, state, origin,
+                    pending_path, pending_staged, pending_step, pending_attempts, pending_error
+                ) VALUES (
+                    'library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline',
+                    'library/Alpha/Ch.1.cbz', 'staging/s.cbz', 0, %s, 'PermissionError: denied'
+                )""",
+                (sid, limit),
+            )
+            conn.execute(
+                """INSERT INTO volume_cover_wanted (series_id, volume, attempts, last_error)
+                VALUES (%s, 1, %s, 'HTTP 404')""",
+                (sid, limit),
+            )
+            end1 = ago(conn, 2)
+            workflow.set_meta(conn, "junk-review.last_end", end1)
+            workflow.set_meta(conn, "junk-review.last_result", "error: claude exited 1")
+            paused_at = f"{ago(conn, 30)} lxc"
+            workflow.set_meta(conn, pause.KEY, paused_at)
+    watch(cfg)
+    assert len(discord.posts) == 4
+    joined = "\n".join(discord.posts)
+    assert "rewrite stuck for file 1 (library/Alpha/Ch.1.cbz): PermissionError: denied" in joined
+    assert "volume cover fetch failed for series 1 (Alpha) vol 1: HTTP 404" in joined
+    assert "junk-review failing (last success: never)" in joined
+    assert f"automation paused since {paused_at}" in joined
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        workflow.set_meta(conn, "junk-review.last_end", ago(conn, 1))
+    watch(cfg)
+    assert len(discord.posts) == 4, "consecutive failures with unchanged last_success stay deduped"
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        ok_at = ago(conn, 1)
+        workflow.set_meta(conn, "junk-review.last_success", ok_at)
+        workflow.set_meta(conn, "junk-review.last_result", "error: claude exited 2")
+    watch(cfg)
+    assert len(discord.posts) == 5, "a new failure after a recovery (new last_success) alerts again"
+
+
+@budget(load="db")
+def test_scheduled_watch_reports_long_pause_while_paused_without_stall_spam(cfg, discord, tmp_path):
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        paused_at = f"{ago(conn, 30)} lxc"
+        workflow.set_meta(conn, pause.KEY, paused_at)
+        workflow.set_meta(conn, "export.last_success", ago(conn, 50))
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "--scheduled", "watch"]) == 0
+    assert discord.posts == [f"automation paused since {paused_at} -> {incidents.PAUSE_FIX}"], (
+        "scheduled watch checks long pause while paused and does not spam stall alerts"
+    )
+
+
+@budget(load="db")
+def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owners(cfg):
+    with closing(db.connect(cfg)) as conn:
+        with pytest.raises(workflow.Refused, match="no run records"):
+            state.retire_owner(conn, "process@ghost")
+        with db.transaction(conn):
+            for suffix in ("last_start", "last_end", "last_result", "last_success", "first_start"):
+                workflow.set_meta(conn, f"process@old.{suffix}", "2026-01-01T00:00:00+00:00")
+            workflow.set_meta(conn, "process@old_other.last_success", "2026-01-01T00:00:00+00:00")
+        with running(cfg, "process@old"), pytest.raises(workflow.Refused, match="run lock"):
+            state.retire_owner(conn, "process@old")
+        sid = add_series(conn, "Alpha")
+        cid = add_chapter(conn, sid, "c1", "junk", number=1)
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = 'process@old' WHERE id = %s", (cid,))
+        with pytest.raises(workflow.Refused, match="chapter claims"):
+            state.retire_owner(conn, "process@old")
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL WHERE id = %s", (cid,))
+        assert state.retire_owner(conn, "process@old") == 5
+        remaining = [
+            r[0] for r in conn.execute("SELECT key FROM meta WHERE key LIKE 'process@%' ORDER BY key").fetchall()
+        ]
+        assert remaining == ["process@old_other.last_success"], "no SQL LIKE _ wildcard collision"
+        with db.transaction(conn):
+            workflow.set_meta(conn, "junk-review.last_result", "ok")
+            conn.execute(
+                """INSERT INTO junk_candidate (
+                    series_key, kind, key, folder, reason, review_open, created_at
+                ) VALUES ('alpha', 'block', 'k1', 'f1', 'r', 1, '2026-01-01')"""
+            )
+        with pytest.raises(workflow.Refused, match="open review"):
+            state.retire_owner(conn, "junk-review")

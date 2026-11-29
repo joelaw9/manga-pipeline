@@ -202,12 +202,21 @@ def test_an_english_cover_replaces_a_stored_one_of_another_language(world):
 @budget(load="db", seconds=30)
 def test_refetch_covers_makes_the_check_due_and_refuses_an_unknown_series(world):
     library(world)
+    sid = series_id(world)
     world.rows("UPDATE series_check SET urgent = false RETURNING series_id")
+    world.rows(
+        "INSERT INTO volume_cover_wanted (series_id, volume, attempts, last_error) VALUES (%s, 1, 3, 'HTTP 404')"
+        " RETURNING series_id",
+        sid,
+    )
     with closing(db.connect(world.cfg)) as conn:
-        human.refetch_covers(conn, series_id(world))
+        human.refetch_covers(conn, sid)
         with pytest.raises(workflow.Refused):
             human.refetch_covers(conn, 999)
-    assert world.rows("SELECT urgent FROM series_check WHERE series_id = %s", series_id(world)) == [(True,)]
+    assert world.rows("SELECT urgent FROM series_check WHERE series_id = %s", sid) == [(True,)]
+    assert world.rows("SELECT attempts, last_error FROM volume_cover_wanted WHERE series_id = %s", sid) == [
+        (0, None)
+    ], "refetch_covers resets failed wanted volume covers so they are retried"
 
 
 # --- the pure part

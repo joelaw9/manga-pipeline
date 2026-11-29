@@ -1,0 +1,148 @@
+"""Read-only drift & health check (`state doctor`, SPEC "CLI").
+
+Reads 1 consistent read-only DB snapshot, closes it before any share or service call, then checks:
+1. published_file.library_path files exist on disk (when paths.library is mounted),
+2. retention.protected_paths (open rebuilds, queued restores, pending rewrites) exist on disk,
+3. paths.naming_overrides/*.yaml parse cleanly and match at least 1 series.rules_key,
+4. linked suwayomi_manga rows and series.kavita_series_id rows still exist in Suwayomi/Kavita (bulk-checked;
+   unreachable services yield a warning and are skipped cleanly).
+"""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+from manga_pipeline import config, db, errors, retention, volumes, workflow
+from manga_pipeline.clients import http
+from manga_pipeline.clients import kavita as kavita_client
+from manga_pipeline.clients import suwayomi as suwayomi_client
+
+SERVICE_ERRORS = (workflow.Unreachable, http.HttpError, http.HttpTimeoutError, suwayomi_client.GraphQLError)
+
+
+class DoctorError(Exception):
+    """`state doctor` found 1 or more drift/health problems (exit 1)."""
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    published: list[tuple[int, str]]
+    protected: set[Path]
+    rules_keys: set[str]
+    suwayomi_links: list[tuple[int, int, str]]
+    kavita_links: list[tuple[int, str, int]]
+
+
+def _read_snapshot(cfg: config.Config) -> _Snapshot:
+    library_id = cfg["kavita"]["library_id"]
+    with db.read_only(cfg) as conn, conn.transaction():
+        published = [
+            (int(r[0]), str(r[1]))
+            for r in conn.execute("SELECT id, library_path FROM published_file ORDER BY id").fetchall()
+        ]
+        protected = retention.protected_paths(cfg, conn)
+        rules_keys = {
+            str(r[0]) for r in conn.execute("SELECT DISTINCT rules_key FROM series WHERE rules_key IS NOT NULL")
+        }
+        suwayomi_links = [
+            (int(r[0]), int(r[1]), str(r[2]))
+            for r in conn.execute(
+                """SELECT sm.manga_id, sm.series_id, s.name FROM suwayomi_manga sm
+                JOIN series s ON s.id = sm.series_id ORDER BY sm.manga_id"""
+            ).fetchall()
+        ]
+        kavita_links = [
+            (int(r[0]), str(r[1]), int(r[2]))
+            for r in conn.execute(
+                """SELECT id, name, kavita_series_id FROM series
+                WHERE kavita_series_id IS NOT NULL AND (kavita_library_id IS NULL OR kavita_library_id = %s)
+                ORDER BY id""",
+                (library_id,),
+            ).fetchall()
+        ]
+    return _Snapshot(published, protected, rules_keys, suwayomi_links, kavita_links)
+
+
+def _check_library(cfg: config.Config, published: list[tuple[int, str]]) -> list[str]:
+    library_root = config.abs_path(cfg["paths"]["library"])
+    if not errors.exists(library_root):
+        return [f"library root {library_root} is missing"]
+    return [
+        f"missing library file (published_file {fid}): {stored}"
+        for fid, stored in published
+        if not errors.exists(config.to_local(cfg, stored))
+    ]
+
+
+def _check_protected_retention(cfg: config.Config, protected: set[Path]) -> list[str]:
+    return [
+        f"missing protected retention file: {config.to_stored(cfg, path)}"
+        for path in sorted(protected)
+        if not errors.exists(path)
+    ]
+
+
+def _check_overrides(cfg: config.Config, rules_keys: set[str]) -> list[str]:
+    overrides_dir = config.abs_path(cfg["paths"]["naming_overrides"])
+    problems: list[str] = []
+    for path in sorted(overrides_dir.glob("*.yaml")):
+        if not path.is_file():
+            continue
+        try:
+            volumes.override_file(overrides_dir, path.stem)
+        except volumes.OverrideError as e:
+            problems.append(f"bad override file {path.name}: {e}")
+            continue
+        if path.stem not in rules_keys:
+            problems.append(f"orphan override file {path.name}: no series has rules_key {path.stem!r}")
+    return problems
+
+
+def _check_suwayomi(cfg: config.Config, links: list[tuple[int, int, str]]) -> tuple[list[str], list[str]]:
+    if not links:
+        return [], []
+    client = suwayomi_client.from_config(cfg)
+    try:
+        library_ids = {m["id"] for m in client.library_manga()}
+        problems: list[str] = []
+        for manga_id, series_id, name in links:
+            if manga_id not in library_ids and client.manga(manga_id) is None:
+                problems.append(f"dead suwayomi_manga {manga_id} on series {series_id} ({name})")
+    except SERVICE_ERRORS as e:
+        return [], [f"warning: suwayomi unreachable, skipped link check: {e}"]
+    return problems, []
+
+
+def _check_kavita(cfg: config.Config, links: list[tuple[int, str, int]]) -> tuple[list[str], list[str]]:
+    if not links:
+        return [], []
+    client = kavita_client.from_config(cfg)
+    try:
+        kavita_ids = {s["id"] for s in client.series_in_library(cfg["kavita"]["library_id"])}
+    except SERVICE_ERRORS as e:
+        return [], [f"warning: kavita unreachable, skipped series check: {e}"]
+    problems = [
+        f"missing Kavita series {kid} on series {sid} ({name})" for sid, name, kid in links if kid not in kavita_ids
+    ]
+    return problems, []
+
+
+def run(cfg: config.Config) -> Iterator[str]:
+    """Run all read-only drift checks, yielding warnings and problem lines; raises DoctorError if any problem found."""
+    snap = _read_snapshot(cfg)
+    problems = (
+        _check_library(cfg, snap.published)
+        + _check_protected_retention(cfg, snap.protected)
+        + _check_overrides(cfg, snap.rules_keys)
+    )
+    suw_problems, suw_warnings = _check_suwayomi(cfg, snap.suwayomi_links)
+    kav_problems, kav_warnings = _check_kavita(cfg, snap.kavita_links)
+    problems.extend(suw_problems)
+    problems.extend(kav_problems)
+    yield from (*suw_warnings, *kav_warnings)
+    for problem in problems:
+        yield f"problem: {problem}"
+    if problems:
+        msg = f"{len(problems)} problem(s) found"
+        raise DoctorError(msg)
+    yield "doctor: ok"

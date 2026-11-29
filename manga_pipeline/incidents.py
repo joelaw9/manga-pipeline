@@ -1,15 +1,16 @@
-"""Incidents (SPEC "Needs human"): a stalled part, downloads not taken, Kavita refusing the API key.
+"""Incidents (SPEC "Needs human"): stalls, unmatched downloads, key refusal, stuck rewrites, covers, reviews, pause.
 
 Each is queued as a report of kind `incident` (notify), whose text names the incident's start where it has one, so the
-queue's unique key sends it once while it lasts. `watch` finds the first 2 every hour and sends what is queued; intake
-and export queue the key incident and intake's metadata step removes it, once sent, when Kavita answers.
+queue's unique key sends it once while it lasts. `watch` finds the 6 DB-checked incidents every hour and sends what is
+queued (while paused, `--scheduled watch` still checks long pauses via `watch_paused`); intake and export queue the key
+incident and intake's metadata step removes it, once sent, when Kavita answers.
 """
 
 import logging
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 
-from manga_pipeline import config, db, notify
+from manga_pipeline import config, db, notify, pause
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
 
@@ -17,9 +18,13 @@ log = logging.getLogger(__name__)
 
 STALL = timedelta(hours=24)  # a part with no successful run for longer is stalled
 UNMATCHED = timedelta(hours=24)  # a download not taken for longer is reported
+PAUSE_MAX = timedelta(hours=24)  # an automation pause open for longer is reported
 SUCCESS = ".last_success"  # meta: <owner>.last_success, written by every run that ended ok
+FIRST_START = ".first_start"  # meta: <owner>.first_start, set on first start and cleared on first success
 STALL_FIX = "status (Runs), then the part's log on its machine"
 DOWNLOADS_FIX = "status (Downloads not taken: each file's reason)"
+REVIEW_FIX = "check junk-review.log on the LXC"
+PAUSE_FIX = "state resume"
 KEY_REFUSED = "Kavita refuses the API key"
 KEY_FIX = (
     f"set kavita.api_key ({config.ENV_PREFIX}_KAVITA_API_KEY in /etc/manga-pipeline/pipeline.env)"
@@ -28,11 +33,21 @@ KEY_FIX = (
 
 
 def watch(cfg: config.Config, conn: db.Connection) -> None:
-    """Queue the stalled parts and the folders of downloads not taken, then send what is queued (`watch`).
+    """Queue all watch incidents (stalls, unmatched downloads, stuck rewrites, failed covers, review errors, pause).
 
-    Each open incident is logged, the key incident (queued by intake or export) included.
+    Then send what is queued (`watch`). Each open incident is logged, the key incident (queued by intake or export)
+    included.
     """
-    found = queue_stalls(conn) + queue_downloads(conn) + _key_open(conn)
+    limit = cfg["workflow"]["attempt_limit"]
+    found = (
+        queue_stalls(conn)
+        + queue_downloads(conn)
+        + queue_stuck_rewrites(conn, limit)
+        + queue_failed_covers(conn, limit)
+        + queue_review_errors(conn)
+        + queue_long_pause(conn)
+        + _key_open(conn)
+    )
     for text in found:
         log.warning("incident: %s", text)
     if not found:
@@ -40,15 +55,108 @@ def watch(cfg: config.Config, conn: db.Connection) -> None:
     notify.send(conn, discord_client.from_config(cfg))
 
 
+def watch_paused(cfg: config.Config, conn: db.Connection) -> None:
+    """Check only long-pause incidents while automation is paused (`--scheduled watch`) and send any queued reports."""
+    found = queue_long_pause(conn)
+    for text in found:
+        log.warning("incident: %s", text)
+    if found:
+        notify.send(conn, discord_client.from_config(cfg))
+
+
 def queue_stalls(conn: db.Connection) -> list[str]:
-    """Queue 1 incident per owner whose last success is over STALL old; return their texts."""
+    """Queue 1 incident per owner whose last success (or first start with no success) is over STALL old."""
     found: list[str] = []
     with db.transaction(conn):
         now = datetime.fromisoformat(db.now(conn))
-        for key, value in conn.execute("SELECT key, value FROM meta ORDER BY key").fetchall():
+        meta = dict(conn.execute("SELECT key, value FROM meta ORDER BY key").fetchall())
+        for key, value in meta.items():
             if key.endswith(SUCCESS) and now - datetime.fromisoformat(value) > STALL:
                 text = f"{key.removesuffix(SUCCESS)}: no successful run since {value}"
                 notify.queue(conn, "incident", 0, text, STALL_FIX)
+                found.append(text)
+            elif key.endswith(FIRST_START):
+                owner = key.removesuffix(FIRST_START)
+                if f"{owner}{SUCCESS}" not in meta and now - datetime.fromisoformat(value) > STALL:
+                    text = f"{owner}: no successful run since first start {value}"
+                    notify.queue(conn, "incident", 0, text, STALL_FIX)
+                    found.append(text)
+    return found
+
+
+def queue_stuck_rewrites(conn: db.Connection, limit: int) -> list[str]:
+    """Queue 1 incident per stuck published_file rewrite (pending_attempts >= limit)."""
+    step_renamed = 3  # rewrite.STEP_RENAMED: past rename, `rewrite drop` is refused
+    found: list[str] = []
+    with db.transaction(conn):
+        rows = conn.execute(
+            """SELECT id, library_path, pending_error, pending_step FROM published_file
+            WHERE pending_path IS NOT NULL AND pending_attempts >= %s ORDER BY id""",
+            (limit,),
+        ).fetchall()
+        for row in rows:
+            error = row["pending_error"] or "attempt limit reached"
+            text = f"rewrite stuck for file {row['id']} ({row['library_path']}): {error}"
+            fix = (
+                f"rewrite retry {row['id']}"
+                if row["pending_step"] >= step_renamed
+                else f"rewrite retry {row['id']} or rewrite drop {row['id']}"
+            )
+            notify.queue(conn, "incident", row["id"], text, fix)
+            found.append(text)
+    return found
+
+
+def queue_failed_covers(conn: db.Connection, limit: int) -> list[str]:
+    """Queue 1 incident per given-up volume_cover_wanted row (attempts >= limit)."""
+    found: list[str] = []
+    with db.transaction(conn):
+        rows = conn.execute(
+            """SELECT w.series_id, s.name, w.volume, w.last_error FROM volume_cover_wanted w
+            JOIN series s ON s.id = w.series_id
+            WHERE w.attempts >= %s ORDER BY w.series_id, w.volume""",
+            (limit,),
+        ).fetchall()
+        for row in rows:
+            error = row["last_error"] or "attempt limit reached"
+            text = (
+                f"volume cover fetch failed for series {row['series_id']} ({row['name']}) vol {row['volume']}: {error}"
+            )
+            fix = f"series refetch-covers {row['series_id']}"
+            notify.queue(conn, "incident", row["series_id"], text, fix)
+            found.append(text)
+    return found
+
+
+def queue_review_errors(conn: db.Connection) -> list[str]:
+    """Queue 1 incident when junk-review's last_result is an error, keyed by its last_success (1 alert per outage)."""
+    found: list[str] = []
+    with db.transaction(conn):
+        meta = dict(
+            conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('junk-review.last_result', 'junk-review.last_success')"
+            ).fetchall()
+        )
+        result = meta.get("junk-review.last_result", "")
+        if result.startswith("error:"):
+            since = meta.get("junk-review.last_success") or "never"
+            text = f"junk-review failing (last success: {since})"
+            notify.queue(conn, "incident", 0, text, REVIEW_FIX)
+            found.append(text)
+    return found
+
+
+def queue_long_pause(conn: db.Connection) -> list[str]:
+    """Queue 1 incident when the automation pause has been set for longer than PAUSE_MAX."""
+    found: list[str] = []
+    with db.transaction(conn):
+        value = pause.paused(conn)
+        if value is not None:
+            since, _, _ = value.partition(" ")
+            now = datetime.fromisoformat(db.now(conn))
+            if now - datetime.fromisoformat(since) > PAUSE_MAX:
+                text = f"automation paused since {value}"
+                notify.queue(conn, "incident", 0, text, PAUSE_FIX)
                 found.append(text)
     return found
 

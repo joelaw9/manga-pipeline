@@ -41,15 +41,20 @@ def set_id(conn: db.Connection, series_id: int, source: str, value: str) -> str:
 
 
 def refetch_covers(conn: db.Connection, series_id: int) -> None:
-    """Make the series' check due at once (`series refetch-covers SERIES_ID`).
+    """Make the series' check due at once and reset failed wanted covers (`series refetch-covers SERIES_ID`).
 
-    The next intake then fetches its MangaDex cover list and refreshes every stored volume cover image MangaDex now
-    chooses another file for (SPEC "Retroactive updates"). Refused for a series that does not exist.
+    The next intake then fetches its MangaDex cover list, refreshes every stored volume cover image MangaDex now
+    chooses another file for, and retries any given-up wanted volume covers (SPEC "Retroactive updates"). Refused for
+    a series that does not exist.
     """
     with db.transaction(conn):
         if conn.execute("SELECT 1 FROM series WHERE id = %s", (series_id,)).fetchone() is None:
             msg = f"no series {series_id}"
             raise workflow.Refused(msg)
+        conn.execute(
+            "UPDATE volume_cover_wanted SET attempts = 0, last_error = NULL WHERE series_id = %s",
+            (series_id,),
+        )
         check.make_urgent(conn, series_id)
 
 

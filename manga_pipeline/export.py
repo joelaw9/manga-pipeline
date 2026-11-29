@@ -32,11 +32,16 @@ def work(ctx: workflow.Context) -> None:
 
     The reports go even when the work ended early (SPEC "Needs human"); the run's result then records the send too.
     """
+    terminated = False
     try:
         _work(ctx)
+    except SystemExit:
+        terminated = True
+        raise
     finally:
-        incidents.check_key_refused(ctx.conn, ctx.kavita)
-        notify.send(ctx.conn, ctx.discord)
+        if not terminated:
+            incidents.check_key_refused(ctx.conn, ctx.kavita)
+            notify.send(ctx.conn, ctx.discord)
 
 
 def _work(ctx: workflow.Context) -> None:
