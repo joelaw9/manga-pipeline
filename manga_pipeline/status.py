@@ -39,17 +39,18 @@ def run(cfg: config.Config) -> list[str]:
     if not db.built(cfg):
         return [f"no database {cfg['database']['name']}: no run has built it yet"]
     with closing(db.read_only(cfg)) as conn:
-        lines = report(conn)
+        lines = report(conn, cfg["workflow"]["attempt_limit"])
         with conn.transaction():
             run = rename.read_db(cfg, conn, None, for_status=True)
         names = rename.waiting(cfg, run)  # override files: a share read, outside the snapshot
     return [*lines, "Series names waiting for series rename:", *(names or ["  none"])]
 
 
-def report(conn: db.Connection) -> list[str]:
+def report(conn: db.Connection, attempt_limit: int | None = None) -> list[str]:
     """Return the status report as lines, read in 1 read transaction so its sections agree while a part runs."""
+    limit = config.cached()["workflow"]["attempt_limit"] if attempt_limit is None else attempt_limit
     with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
-        return _report(conn)
+        return _report(conn, limit)
 
 
 def _pause(conn: db.Connection) -> list[str]:
@@ -70,7 +71,7 @@ def _redownload(row: db.Row) -> str:
     return f"  chapter {row['id']} ({row['name']} / {row['identity']}): {now}; tried: {tried}"
 
 
-def _report(conn: db.Connection) -> list[str]:
+def _report(conn: db.Connection, attempt_limit: int) -> list[str]:
     return [
         *_pause(conn),
         *_chapters(conn),
@@ -79,7 +80,7 @@ def _report(conn: db.Connection) -> list[str]:
         *_waits(conn),
         *_bulk_waits(conn),
         *_unattached(conn),
-        *_rewrites(conn),
+        *_rewrites(conn, attempt_limit),
         *_conversions(conn),
         *_needs_human(conn),
         *_junk_refill(conn),
@@ -162,7 +163,7 @@ def _unattached(conn: db.Connection) -> list[str]:
     )
 
 
-def _rewrites(conn: db.Connection) -> list[str]:
+def _rewrites(conn: db.Connection, limit: int) -> list[str]:
     lines = ["Rewrites (queued, waiting for Kavita, failed):"]
     rows = conn.execute(
         """SELECT id, library_path, pending_path, pending_step, pending_error, pending_attempts, indexed_since
@@ -175,7 +176,6 @@ def _rewrites(conn: db.Connection) -> list[str]:
     unknown = db.one_row(conn, "SELECT count(DISTINCT series_id) FROM published_file WHERE cover_state IS NULL")[0]
     if unknown:  # read by export's next comparison; a series whose files cannot be read stays here, logged
         lines.append(f"  series with published files whose cover is not known yet: {unknown}")
-    limit = config.cached()["workflow"]["attempt_limit"]
     given_up = conn.execute(
         """SELECT w.series_id, s.name, w.volume, w.last_error FROM volume_cover_wanted w
         JOIN series s ON s.id = w.series_id WHERE w.attempts >= %s ORDER BY w.series_id, w.volume""",
@@ -256,7 +256,8 @@ def _needs_human(conn: db.Connection) -> list[str]:
         "SELECT id, name, status_reason, origin, admitted_at FROM series WHERE status = 'needs_human' ORDER BY id"
     ).fetchall()
     chapters = conn.execute(
-        """SELECT c.id, c.identity, c.stage, c.last_error, s.name FROM chapter c JOIN series s ON s.id = c.series_id
+        """SELECT c.id, c.identity, c.stage, c.published_file_id, c.last_error, s.name
+        FROM chapter c JOIN series s ON s.id = c.series_id
         WHERE c.status = 'needs_human' ORDER BY c.id"""
     ).fetchall()
     human = [_human(workflow.human_line("series", r, r["status_reason"])) for r in series]

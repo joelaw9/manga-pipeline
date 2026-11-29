@@ -3,7 +3,7 @@
 import logging
 from contextlib import closing
 
-from manga_pipeline import config, db, export, intake, process, status, validation
+from manga_pipeline import config, db, export, intake, process, status, validation, workflow
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
@@ -60,3 +60,32 @@ def test_a_needs_human_chapter_and_series_each_give_1_log_line_1_status_entry_an
         posts = [p for p in world.discord.posts if p.startswith(f"{kind} {item} (")]
         assert len(posts) == 1, f"1 Discord message for the {kind}, none on the 3 later export runs"
     assert len(world.discord.posts) == 2, "nothing else was sent"
+
+
+@budget(load="db")
+def test_needs_human_rewrite_chapter_at_convert_includes_chapter_drop_fix(tmp_path):
+    """Minor #10: a needs_human chapter naming a published_file_id includes chapter drop even at convert."""
+    world = World(tmp_path)
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            sid = db.one_row(conn, "INSERT INTO series (name, origin) VALUES ('S', 'new') RETURNING id")[0]
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/S/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline') RETURNING id""",
+                (sid,),
+            )[0]
+            cid = db.one_row(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, stage, status, published_file_id,
+                    discovered_at, updated_at)
+                VALUES (%s, 'rewrite', '1', 'convert', 'ready', %s, '2026-01-01', '2026-01-01') RETURNING id""",
+                (sid, fid),
+            )[0]
+            workflow.needs_human(conn, "chapter", cid, "cover missing")
+        fix = one(conn, "SELECT fix FROM notification WHERE kind = 'chapter' AND item_id = %s", (cid,))
+        assert f"chapter drop {cid}" in fix
+        report_lines = status.report(conn)
+    entries = [line for line in report_lines if line.startswith(f"  chapter {cid} (")]
+    assert len(entries) == 1
+    assert f"chapter drop {cid}" in entries[0]

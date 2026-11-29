@@ -416,3 +416,12 @@ def test_report_command_table_is_read_only():
     assert cmd.automated is False
     assert cmd.checks == ()
     assert cmd.log is None
+
+
+@budget(load="fs")
+def test_load_snapshot_refuses_invalid_utf8(tmp_path):
+    """Minor #12: load_snapshot converts UnicodeDecodeError to workflow.Refused."""
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b"\xff\xfe")
+    with pytest.raises(workflow.Refused, match="cannot read snapshot"):
+        report.load_snapshot(bad)

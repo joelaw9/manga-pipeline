@@ -138,7 +138,7 @@ The Discord message is queued with the change, in its transaction, by whichever 
 - a part with no successful run in 24 hours: `intake`, `export`, `junk review`, and `process` per machine, each by the last success its run records hold (SPEC "Parts"), or by its first start when it has never recorded a success and its first start is over 24 hours old. Only a run whose result is `ok` succeeds, so a run that ended unreachable or with an error, one refused by its lock, its preflight or a missing database, and one killed before its end all leave the last success where it was;
 - downloads not taken (`status`'s downloads not taken) 24 hours after they were first seen: 1 incident per folder, named by its oldest such download;
 - Kavita refusing the API key (SPEC "Services"), queued at the end of an `intake` or `export` run that met it;
-- a stuck published-file rewrite (`pending_attempts >= workflow.attempt_limit`), 1 incident per file naming its path and error;
+- a stuck published-file rewrite (`pending_attempts >= workflow.attempt_limit`, or a post-rename Kavita re-read wait that failed with `indexed_since IS NOT NULL AND pending_error IS NOT NULL`), 1 incident per file naming its path and error;
 - a given-up wanted volume cover fetch (`attempts >= workflow.attempt_limit`), 1 incident per series and volume naming its error;
 - a failing `junk review` run (`junk-review.last_result` starting with `error:`), keyed by its `junk-review.last_success` (or `never`) so an ongoing outage alerts once and a new failure after recovery alerts again;
 - an automation pause (`state pause`) open for longer than 24 hours, naming its pause timestamp (checked by `--scheduled watch` even while paused, without checking other incidents or applying schema steps).

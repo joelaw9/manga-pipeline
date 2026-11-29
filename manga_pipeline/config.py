@@ -391,6 +391,12 @@ def _read(path: Path, *, allow_empty: bool = False) -> dict[YamlKey, Yaml]:
     except FileNotFoundError:
         msg = f"{path}: not found"
         raise ConfigError(msg) from None
+    except UnicodeDecodeError as e:
+        msg = f"{path}: not valid UTF-8 at byte {e.start}"
+        raise ConfigError(msg) from None
+    except OSError as e:
+        msg = f"{path}: cannot be read ({e})"
+        raise ConfigError(msg) from None
     try:
         data: Yaml = yaml.safe_load(text)
     except yaml.YAMLError as e:

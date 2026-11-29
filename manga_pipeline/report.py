@@ -146,7 +146,7 @@ def load_snapshot(path: Path) -> SnapshotData:
     """Read and validate a library_snapshot.py JSON file, raising workflow.Refused on missing or malformed input."""
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         msg = f"cannot read snapshot {path}: {e}"
         raise workflow.Refused(msg) from None
     root = _check_dict(raw, str(path))

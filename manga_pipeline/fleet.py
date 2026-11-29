@@ -47,11 +47,11 @@ def digest(cfg: config.Config) -> dict[str, str]:
     return {name: hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() for name, value in _parts(cfg)}
 
 
-def store(conn: db.Connection, cfg: config.Config) -> None:
+def store(conn: db.Connection, cfg: config.Config, built: Mapping[str, str] | None = None) -> None:
     """Make this machine's digest the fleet's; inside the caller's transaction."""
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        (META_KEY, json.dumps(digest(cfg), sort_keys=True)),
+        (META_KEY, json.dumps(digest(cfg) if built is None else built, sort_keys=True)),
     )
 
 

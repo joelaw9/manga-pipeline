@@ -438,3 +438,43 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
             )
         with pytest.raises(workflow.Refused, match="open review"):
             state.retire_owner(conn, "junk-review")
+
+
+@budget(load="db")
+def test_queue_stuck_rewrites_alerts_on_failed_kavita_reread_wait(cfg):
+    """M25: queue_stuck_rewrites alerts on failed post-rename Kavita re-read waits (pending_path IS NULL)."""
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (
+                    library_path, series_id, identity, state, origin, indexed_since, pending_error
+                ) VALUES (
+                    'library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline',
+                    '2026-01-01T00:00:00+00:00', 'not re-read by Kavita'
+                ) RETURNING id""",
+                (sid,),
+            )[0]
+        found = incidents.queue_stuck_rewrites(conn, 3)
+        assert len(found) == 1
+        assert f"rewrite stuck for file {fid} (library/Alpha/Ch.1.cbz): not re-read by Kavita" in found[0]
+        row = db.one_row(conn, "SELECT fix FROM notification WHERE kind = 'incident' AND item_id = %s", (fid,))
+        assert row["fix"] == f"rewrite retry {fid} or rewrite drop {fid}"
+
+
+@budget(load="db")
+def test_watch_paused_skips_discord_send_when_webhook_invalid(cfg, caplog):
+    """Minor #1: watch_paused queues long pause but logs error and skips notify.send on invalid webhook."""
+    cfg["notify"]["discord_webhook"] = "http://not-https.example/hook"
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            workflow.set_meta(conn, pause.KEY, f"{ago(conn, 30)} lxc")
+        with caplog.at_level("ERROR", logger="manga_pipeline"):
+            incidents.watch_paused(cfg, conn)
+        assert "skipping Discord send while paused" in caplog.text
+        rows = conn.execute(
+            "SELECT sent_at, failed FROM notification WHERE kind = 'incident' AND item_id = 0"
+        ).fetchall()
+        assert len(rows) == 1
+        assert (rows[0]["sent_at"], rows[0]["failed"]) == (None, None), "notification row not claimed or failed"

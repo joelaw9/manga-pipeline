@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from manga_pipeline import cli, config, db, discovery, fleet, lock, preflight, status, workflow
+from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.errors import Unreachable
@@ -84,7 +85,7 @@ SPEC = {
     "report": (set(), None, []),
     "retry": (set(), None, []),
     "chapter use": (set(), None, []),
-    "chapter drop": (set(), None, []),
+    "chapter drop": (set(), None, ["share folders"]),
     "smoke": (set(), None, ["workflow settings", "service settings"]),
     "watch": (set(), None, ["runtime version", "discord settings", "discord webhook"]),
     "series link": (set(), None, ["workflow settings", "service settings"]),
@@ -334,7 +335,7 @@ def test_crash_inside_a_part_exits_1_with_1_traceback_in_its_log(site, monkeypat
 
 @budget(load="fs")
 def test_unexpected_error_of_a_command_without_a_log_file_exits_1_with_its_traceback(site, capsys, monkeypatch):
-    def broken(_conn):
+    def broken(*_args):
         msg = "an unexpected fault"
         raise RuntimeError(msg)
 
@@ -627,3 +628,71 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
     out_present = capsys.readouterr().out
     assert "warning:" not in out_present
     assert "doctor: ok" in out_present
+
+
+@budget(load="db", seconds=5)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["series", "names"],
+        ["naming", "diff"],
+        ["junk", "late"],
+        ["source", "survey"],
+        ["source", "measure", "1"],
+        ["source", "search", "1"],
+    ],
+)
+def test_unlocked_read_only_commands_exit_2_without_database(tmp_path, monkeypatch, capsys, argv):
+    """M26: all 6 unlocked read-only commands exit 2 (Refused) when no database is built."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    cfg["database"]["name"] = f"{cfg['database']['name']}_missing"
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, *argv]) == 2
+    assert "built yet" in capsys.readouterr().err
+
+
+@budget(load="db", seconds=5)
+def test_state_doctor_exits_1_on_kavita_refused_key_and_preserves_suwayomi_problems_on_timeout(
+    tmp_path, monkeypatch, capsys
+):
+    """M27: state doctor exits 1 on Kavita 401 refused key and preserves Suwayomi problems found before timeout."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    lib_root = config.abs_path(cfg["paths"]["library"])
+    suw = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]) / "mangas")
+    kav = FakeKavita({cfg["kavita"]["library_id"]: "/kavita"}, {"/kavita": str(lib_root)})
+    monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: suw)
+    monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: kav)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 77 WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) "
+                "VALUES (101, '1', 'Alpha', %s), (102, '1', 'Alpha', %s)",
+                (sid, sid),
+            )
+
+    # Kavita refuses API key (401 sets client.refused and raises Unreachable).
+    def refuse_series(_lib_id):
+        svc, why = "kavita", "HTTP 401 Unauthorized"
+        kav.refused = why
+        raise workflow.Unreachable(svc, why)
+
+    monkeypatch.setattr(kav, "series_in_library", refuse_series)
+
+    # Suwayomi: manga 101 is dead (None -> problem), manga 102 times out mid-loop.
+    def flaky_manga(mid):
+        if mid == 101:
+            return
+        msg = "timed out"
+        raise http.HttpTimeoutError(msg)
+
+    monkeypatch.setattr(suw, "manga", flaky_manga)
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "kavita refused API key: HTTP 401 Unauthorized" in out
+    assert "dead suwayomi_manga 101 on series" in out
+    assert "warning: suwayomi unreachable, skipped link check" in out
