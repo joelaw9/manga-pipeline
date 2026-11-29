@@ -427,10 +427,10 @@ def test_a_lock_only_import_row_takes_over_the_locked_lists_and_status(world):
     world.run(export)
     m = meta(world, kavita_id)
     assert sorted(g["title"] for g in m["genres"]) == ["Action", "Completed", "Fantasy"], (
-        "a list `metadata import` recorded from Kavita's lock is the old tool's: replaced, pruned"
+        "a list series_import recorded from Kavita's lock is the old tool's: replaced, pruned"
     )
     assert [t["title"] for t in m["tags"]] == ["Nobility"], (
-        "a list `metadata import` recorded from Kavita's lock is the old tool's: replaced, pruned"
+        "a list series_import recorded from Kavita's lock is the old tool's: replaced, pruned"
     )
     assert m["publicationStatus"] == 2, "a lock-only import row makes the locked status the old tool's too"
 

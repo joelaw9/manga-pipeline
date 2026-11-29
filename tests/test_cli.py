@@ -368,6 +368,14 @@ def test_junk_import_is_no_command(capsys):
     assert "invalid choice: 'import'" in capsys.readouterr().err
 
 
+@budget(load="pure")
+def test_metadata_is_no_command(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["metadata", "audit"])
+    assert exit_.value.code == 2, "the old metadata tool's import and audit commands were removed after cutover"
+    assert "invalid choice: 'metadata'" in capsys.readouterr().err
+
+
 @budget(load="fs")
 def test_bad_config_is_a_usage_error(tmp_path, capsys):
     bad = tmp_path / "config.yaml"

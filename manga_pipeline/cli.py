@@ -65,7 +65,7 @@ from manga_pipeline.junk import (
     store,
     where,
 )
-from manga_pipeline.metadata import audit, human, importer, naming, sources
+from manga_pipeline.metadata import human, naming
 
 # Not __name__: under python -m it is "__main__", outside the package logger that logs.setup configures.
 log = logging.getLogger("manga_pipeline.cli")
@@ -126,8 +126,6 @@ SMOKE_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SERVICE_SETTINGS)
 DOCTOR_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT, preflight.NAMING_OVERRIDES)
 # series link reads both services and writes 1 series' link: what the clients and scope read.
 LINK_CHECKS = SMOKE_CHECKS
-# metadata import writes series rows and ids under intake's lock, reading both services.
-IMPORT_CHECKS = SMOKE_CHECKS
 # series edit reads the series' open downloads on the share and its override file to name its chapters.
 EDIT_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.NAMING_OVERRIDES)
 # series names reads Kavita, the override files and every file of a series due a rename; series rename writes them.
@@ -456,22 +454,6 @@ def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
     with _database(cfg, "retry a rewrite in") as conn:
         rewrite.retry(conn, args.file_id)
     log.info("published file %s: rewrite tried again by the next export", args.file_id)
-
-
-def metadata_import(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Import the old metadata tool's ids, covers and overrides from its state and config files (`metadata import`)."""
-    state, overrides = importer.read_state(args.state_file), importer.read_overrides(args.config_file)
-    importer.run(workflow.context(cfg, locked_connection(conn), "intake"), state, overrides)
-
-
-def metadata_audit(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print the library's source-id audit (`metadata audit`).
-
-    It lists the series whose source ids disagree, the sources no origin gives an id for and the Suwayomi manga no
-    series matches. Opens no database (SPEC "Metadata checks", Audit): it runs before cutover, with or without one.
-    """
-    state = importer.read_state(args.state) if args.state else None
-    _lines(audit.run(cfg, kavita.from_config(cfg), suwayomi.from_config(cfg), sources.new_sources(), state))
 
 
 def _lines(lines: Iterable[str]) -> None:
@@ -864,8 +846,6 @@ COMMANDS = {
     "rewrite retry": Command((), None, None, (), _unlocked(rewrite_retry)),
     "rewrite rebuild": Command((), None, None, REBUILD_CHECKS, _unlocked(rewrite_rebuild)),
     "rewrite restore": Command((), None, None, RESTORE_CHECKS, _unlocked(rewrite_restore)),
-    "metadata import": Command(("intake",), S, None, IMPORT_CHECKS, metadata_import),
-    "metadata audit": Command((), None, None, LINK_CHECKS, _unlocked(metadata_audit)),
     "junk list": Command((), None, None, (), _unlocked(junk_list)),
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
@@ -942,7 +922,6 @@ def parser() -> argparse.ArgumentParser:
     _series_commands(commands.add_parser("series", help="series identification"))
     _naming_commands(commands.add_parser("naming", help="chapter naming"))
     _rewrite_commands(commands.add_parser("rewrite", help="retroactive rewrites of published files"))
-    _metadata_commands(commands.add_parser("metadata", help="series metadata"))
     _junk_commands(commands.add_parser("junk", help="junk decisions"))
     _chapter_commands(commands.add_parser("chapter", help="settle a needs_human chapter"))
     _source_commands(commands.add_parser("source", help="review a series' source, step by step"))
@@ -1024,18 +1003,6 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     restore_ = rewrites.add_parser("restore", help="put files' previous versions back from retention")
     restore_.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")
     restore_.set_defaults(command="rewrite restore")
-
-
-def _metadata_commands(command: argparse.ArgumentParser) -> None:
-    """Add the metadata command's actions to its parser."""
-    metadata = command.add_subparsers(dest="metadata_command", required=True, metavar="ACTION")
-    import_metadata = metadata.add_parser("import", help="import the old metadata tool's ids, covers and overrides")
-    import_metadata.add_argument("state_file", help="its .sync_state.json (only read)")
-    import_metadata.add_argument("config_file", help="its config.yaml (only read)")
-    import_metadata.set_defaults(command="metadata import")
-    audit_ = metadata.add_parser("audit", help="list every library series whose source ids disagree (read-only)")
-    audit_.add_argument("--state", metavar="PATH", help="the old metadata tool's .sync_state.json (only read)")
-    audit_.set_defaults(command="metadata audit")
 
 
 def _junk_commands(command: argparse.ArgumentParser) -> None:

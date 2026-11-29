@@ -129,13 +129,6 @@ def row(series_key, kind, key, verdict, decider="human"):
     }
 
 
-def kept_scan(site, file):
-    ((text,),) = site.rows(
-        "SELECT e.scan FROM chapter_edit e JOIN published_file f ON f.junk_chapter = e.chapter_id WHERE f.id = %s", file
-    )
-    return json.loads(text)
-
-
 # ---------------------------------------------------------------- page chapters
 
 

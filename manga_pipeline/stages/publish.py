@@ -28,7 +28,6 @@ class FileValues(TypedDict):
     bpp: float | None
     junk: float | None
     pages_out: None
-    parse_fields: None
     comicinfo_series: str
     comicinfo_volume: str | None
     comicinfo_number: str
@@ -75,7 +74,6 @@ def row_values(conn: db.Connection, chapter: db.Row) -> FileValues:
         "bpp": measures.bits_per_pixel(pages) if pages else None,
         "junk": junk,
         "pages_out": None,
-        "parse_fields": None,
         "comicinfo_series": chapter["comicinfo_series"],
         "comicinfo_volume": chapter["comicinfo_volume"],
         "comicinfo_number": chapter["comicinfo_number"],

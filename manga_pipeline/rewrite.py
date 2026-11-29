@@ -447,8 +447,8 @@ def _queue_chapter(ctx: workflow.Context, series: db.Row, file_id: int, change: 
     made = conn.execute(
         """INSERT INTO chapter (series_id, kind, identity, source, stage, status, published_file_id, library_path,
             comicinfo_series, comicinfo_volume, comicinfo_number, comicinfo_title, comicinfo_date, naming_kind,
-            naming_volume_source, drop_cover, naming_unedited, discovered_at, updated_at)
-        VALUES (%s, 'rewrite', %s, %s, %s, 'ready', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            naming_volume_source, naming_unedited, discovered_at, updated_at)
+        VALUES (%s, 'rewrite', %s, %s, %s, 'ready', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (published_file_id) WHERE published_file_id IS NOT NULL AND status != 'done' DO NOTHING
         RETURNING id""",
         (
@@ -465,7 +465,6 @@ def _queue_chapter(ctx: workflow.Context, series: db.Row, file_id: int, change: 
             row["comicinfo_date"],
             row["kind"],
             change.source,
-            change.cover == ("drop",),
             None if change.unedited is None else json.dumps(change.unedited),
             now,
             now,
