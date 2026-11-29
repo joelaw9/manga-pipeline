@@ -27,7 +27,8 @@ from tests.test_rewrites import crash_after, progress, read, scan
 from tests.timing import budget
 from tests.world import LIBRARY_ID, World, cbz
 
-KEPT = tuple(c for c in rewrite.VERSION if c != "size")  # size: the file's, which an adopted row does not store
+# size, strip_length and page_phashes: filled at validate/restore, not present on the pre-validate adopted/bulk row
+KEPT = tuple(c for c in rewrite.VERSION if c not in {"size", "strip_length", "page_phashes"})
 
 
 @pytest.fixture

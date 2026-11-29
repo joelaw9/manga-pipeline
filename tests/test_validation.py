@@ -1,14 +1,19 @@
 """validation.check (SPEC "Validation"): each defect of a download and its outcome, from fixture CBZs."""
 
+import errno
+import json
+import random
 import zipfile
 
 import pytest
 from PIL import Image
 
-from manga_pipeline import images, measures, validation, volumes
+from manga_pipeline import images, intake, measures, rewrite_covers, validation, volumes
+from manga_pipeline.stages import validate as validate_stage
 
 from tests.pages import ZERO_BYTE, cbz, crc_bad_comicinfo, jpeg, jxl_of_jpeg, manga_page, png
 from tests.timing import budget
+from tests.world import World
 
 KEY = (None, "", "5")
 
@@ -301,3 +306,197 @@ def test_validation_check_preserves_pages_and_comicinfo_on_volume_error(tmp_path
     assert "2.5" in verdict.reason
     assert len(verdict.pages) == 3, "measured pages preserved on VolumeError"
     assert verdict.comicinfo_fields == {"Number": "5", "Title": "Keep Me"}, "ComicInfo fields preserved on VolumeError"
+
+
+# ---------------------------------------------------------------- Phase 10.11 (R13 + _HammingIndex)
+
+
+@budget(load="pure")
+def test_hamming_index_matches_brute_force_at_exact_boundary():
+    idx = validation.HammingIndex(validation.MISLABEL_HAMMING)
+    base = 0x0123456789ABCDEF
+    assert not idx.matches(base), "empty index matches nothing"
+    idx.add(base)
+    idx.add(base)  # duplicate add is idempotent
+    assert idx.matches(base), "exact 0-bit match"
+    # Flip 6 bits spread across distinct bands -> still within radius 6.
+    six_bits = base ^ (1 << 0) ^ (1 << 10) ^ (1 << 20) ^ (1 << 30) ^ (1 << 40) ^ (1 << 55)
+    assert (base ^ six_bits).bit_count() == 6
+    assert idx.matches(six_bits), "6-bit difference matches at MISLABEL_HAMMING=6"
+    # Flip 7 bits -> outside radius 6.
+    seven_bits = six_bits ^ (1 << 63)
+    assert (base ^ seven_bits).bit_count() == 7
+    assert not idx.matches(seven_bits), "7-bit difference does not match at MISLABEL_HAMMING=6"
+
+    # Random oracle against brute force (500 indexed x 100 queries, including near neighbors).
+    rng = random.Random(42)
+    pool = [rng.getrandbits(64) for _ in range(500)]
+    rand_idx = validation.HammingIndex(validation.MISLABEL_HAMMING)
+    for h in pool:
+        rand_idx.add(h)
+    queries = [rng.getrandbits(64) for _ in range(50)]
+    for i in range(50):
+        target = pool[i * 10]
+        bits = rng.sample(range(64), i % 9)  # 0..8 bit flips
+        mask = 0
+        for b in bits:
+            mask |= 1 << b
+        queries.append(target ^ mask)
+    for q in queries:
+        want = any((q ^ p).bit_count() <= validation.MISLABEL_HAMMING for p in pool)
+        assert rand_idx.matches(q) == want, f"index disagrees with brute force on {q:#x}"
+
+
+@budget(2.0, load="fs")
+def test_measure_published_matches_measure_pages_and_skips_cover(tmp_path):
+    members = {
+        "000_cover.jpg": jpeg(manga_page((200, 300), seed=99)),
+        "001.jpg": jpeg(manga_page((300, 420), seed=1)),
+        "002.png": blank_page(255),
+        "003.jpg": jpeg(manga_page((300, 500), seed=2)),
+    }
+    path = cbz(tmp_path / "lib.cbz", members)
+    full = rewrite_covers.content_pages(images.measure_pages(path))
+    light = images.measure_published(path, skip=rewrite_covers.is_cover)
+    assert measures.summary(light)["page_phashes"] == measures.summary(full)["page_phashes"], (
+        "light measurement produces the same non-blank pHashes as measure_pages"
+    )
+    assert measures.summary(light)["strip_length"] == measures.summary(full)["strip_length"], (
+        "light measurement produces the same strip length as measure_pages (000_cover excluded)"
+    )
+
+
+@budget(5.0, load="db")
+def test_validate_measures_and_persists_unmeasured_published_files_once(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.kavita_series(
+        "Solo Leveling",
+        bulk=(
+            ("Ch.1.cbz", "Grp_Chapter 1", "1"),
+            ("Ch.2.cbz", "Grp_Chapter 2", "2"),
+            ("Ch.3.cbz", "Grp_Chapter 3", "3"),
+        ),
+    )
+    manga_id = world.manga("Solo Leveling")
+    # Overwrite the 3 library CBZs with distinct real page sets so chapter 2's pages can be matched.
+    folder = world.library / "Solo Leveling"
+    for i, seed in ((1, 100), (2, 200), (3, 300)):
+        cbz(folder / f"Ch.{i}.cbz", pages(n=3, seed=seed))
+
+    # Download chapter 4 carrying chapter 2's exact pages -> must be caught as mislabelled on first validate.
+    copy_bytes = cbz(tmp_path / "copy.cbz", pages(n=3, seed=200)).read_bytes()
+    world.download(manga_id, "Chapter 4", data=copy_bytes)
+
+    calls: list[str] = []
+    real_measure = images.measure_published
+
+    def spy_measure(path, *, skip=lambda _n: False):
+        calls.append(path.name)
+        return real_measure(path, skip=skip)
+
+    monkeypatch.setattr(images, "measure_published", spy_measure)
+    world.run(intake)
+
+    assert sorted(calls) == ["Ch.1.cbz", "Ch.2.cbz", "Ch.3.cbz"], (
+        "first validate measures every unmeasured published file of the series once"
+    )
+    rows = world.rows(
+        "SELECT library_path, page_phashes, strip_length, pages_in FROM published_file ORDER BY library_path"
+    )
+    assert len(rows) == 3, "all 3 bulk published files exist"
+    for _path, phashes, length, pages_in in rows:
+        assert phashes is not None, "pHashes persisted on published_file"
+        assert len(json.loads(phashes)) == 3, "all 3 non-blank page pHashes stored"
+        assert length is not None, "strip_length persisted on published_file"
+        assert length > 0, "strip_length is positive"
+        assert pages_in is None, "pages_in stays NULL so library_copy still treats bulk rows as unstored originals"
+
+    ((stage, status, reason),) = world.rows("SELECT stage, status, last_error FROM chapter")
+    assert (stage, status) == ("validate", "needs_human"), "mislabelled download held at validate via R13 measures"
+    assert reason is not None, "mislabelled hold records a reason"
+    assert reason.startswith("mislabelled"), f"expected mislabelled reason, got {reason!r}"
+
+    # Second validate on the same series: 0 calls to measure_published for already-measured files.
+    calls.clear()
+    fresh_bytes = cbz(tmp_path / "fresh.cbz", pages(n=3, seed=500)).read_bytes()
+    world.download(manga_id, "Chapter 5", data=fresh_bytes)
+    world.run(intake)
+    assert calls == [], "subsequent validate performs 0 duplicate library CBZ reads"
+    ((ch5_stage, ch5_status),) = world.rows("SELECT stage, status FROM chapter WHERE identity LIKE '%\"5\"%'")
+    assert (ch5_stage, ch5_status) == ("junk", "ready"), "distinct chapter passes validate after R13 backfill"
+
+
+@budget(5.0, load="db")
+def test_validate_persists_completed_batches_before_propagating_share_error(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.kavita_series(
+        "Solo Leveling",
+        bulk=(
+            ("Ch.1.cbz", "Grp_Chapter 1", "1"),
+            ("Ch.2.cbz", "Grp_Chapter 2", "2"),
+            ("Ch.3.cbz", "Grp_Chapter 3", "3"),
+        ),
+    )
+    manga_id = world.manga("Solo Leveling")
+    folder = world.library / "Solo Leveling"
+    for i, seed in ((1, 100), (2, 200), (3, 300)):
+        cbz(folder / f"Ch.{i}.cbz", pages(n=2, seed=seed))
+    world.download(manga_id, "Chapter 4", data=cbz(tmp_path / "ch4.cbz", pages(n=2, seed=50)).read_bytes())
+
+    monkeypatch.setattr(validate_stage, "MEASURE_BATCH", 2)
+    real_zip = zipfile.ZipFile
+    lib_opens = 0
+
+    def flaky_zip(file, *args, **kwargs):
+        nonlocal lib_opens
+        if str(file).startswith(str(folder)):
+            lib_opens += 1
+            if lib_opens == 3:
+                raise OSError(errno.EIO, "share dropped")
+        return real_zip(file, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile, "ZipFile", flaky_zip)
+    world.run(intake)
+
+    # First batch of 2 persisted even though the 3rd file raised a share error; chapter stays ready at 0 attempts.
+    ((measured_count,),) = world.rows("SELECT count(*) FROM published_file WHERE page_phashes IS NOT NULL")
+    assert measured_count == 2, "completed batch of 2 persisted before share error on 3rd file"
+    ((stage, status, attempts),) = world.rows("SELECT stage, status, attempts FROM chapter")
+    assert (stage, status, attempts) == ("validate", "ready", 0), (
+        "share OSError inside measure_published propagates as Unreachable, not swallowed"
+    )
+
+
+@budget(5.0, load="db")
+def test_validate_skips_missing_corrupt_and_cover_only_published_files(tmp_path):
+    world = World(tmp_path)
+    world.kavita_series(
+        "Solo Leveling",
+        bulk=(
+            ("Ch.1.cbz", "Grp_Chapter 1", "1"),
+            ("Ch.2.cbz", "Grp_Chapter 2", "2"),
+            ("Ch.3.cbz", "Grp_Chapter 3", "3"),
+            ("Ch.4.cbz", "Grp_Chapter 4", "4"),
+        ),
+    )
+    manga_id = world.manga("Solo Leveling")
+    folder = world.library / "Solo Leveling"
+    cbz(folder / "Ch.1.cbz", pages(n=2, seed=100))  # valid
+    (folder / "Ch.2.cbz").unlink()  # missing on disk
+    (folder / "Ch.3.cbz").write_bytes(b"not a zip at all")  # corrupt (BadZipFile)
+    cbz(folder / "Ch.4.cbz", {"000_cover.jpg": jpeg(manga_page((200, 300), seed=9))})  # 0 content pages
+    world.download(manga_id, "Chapter 5", data=cbz(tmp_path / "ch5.cbz", pages(n=2, seed=500)).read_bytes())
+
+    world.run(intake)
+    by_name = {
+        path.rsplit("/", 1)[1]: (phashes is not None, length is not None)
+        for path, phashes, length in world.rows("SELECT library_path, page_phashes, strip_length FROM published_file")
+    }
+    assert by_name == {
+        "Ch.1.cbz": (True, True),
+        "Ch.2.cbz": (False, False),
+        "Ch.3.cbz": (False, False),
+        "Ch.4.cbz": (False, False),
+    }, "valid file is persisted while missing, corrupt, and cover-only files are skipped cleanly"
+    ((stage, status),) = world.rows("SELECT stage, status FROM chapter")
+    assert (stage, status) == ("junk", "ready"), "unreadable older library files do not block new downloads"
