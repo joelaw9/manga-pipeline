@@ -654,8 +654,6 @@ def _agreed_pages(sc: page_units.PageScan, edit: plan.ChapterEdit, memo: Memo) -
         row = page_units.page_decision(u, lookup)
         if row is not None:
             out += _named(f"{row['kind']} of page {u['page']}", row)
-        if u["frame"] and lookup("frame", u["frame"]) is not None:
-            skipped.add(u["page"])
     for page, listed in sc["bands"].items():
         if int(page) in skipped:
             continue
