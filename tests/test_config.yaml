@@ -67,7 +67,6 @@ notify:
 
 tools:
   avifenc: "$TMP/tools/avifenc"
-  avifdec: "$TMP/tools/avifdec"
   jpegtran: "$TMP/tools/jpegtran"
   oxipng: "$TMP/tools/oxipng"
   vship: "$TMP/tools/vship"

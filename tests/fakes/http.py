@@ -1,10 +1,10 @@
-"""Stand-ins for the HTTP transport: a clock, urlopen's replies, and a Service that answers from canned replies."""
+"""Stand-ins for the HTTP transport: a clock, PoolManager replies, and a Service that answers from canned replies."""
 
-import email.message
-import io
 import json
-import urllib.error
 import urllib.parse
+from dataclasses import dataclass
+
+import urllib3
 
 from manga_pipeline.clients import http
 from manga_pipeline.errors import Unreachable
@@ -26,39 +26,45 @@ class Clock:
 
 
 def headers(values=None):
-    message = email.message.Message()
-    for name, value in (values or {}).items():
-        message[name] = value
-    return message
+    return urllib3.HTTPHeaderDict(values or {})
 
 
 class Reply:
-    """What urllib.request.urlopen returns: a context manager with status, headers and read()."""
+    """What urllib3.PoolManager.request returns: status, headers and data."""
 
     def __init__(self, body: object = b"{}", status=200, header_values=None):
         self.status = status
         self.headers = headers({"Content-Type": "application/json", **(header_values or {})})
-        self._body = body if isinstance(body, bytes) else json.dumps(body).encode()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def read(self):
-        return self._body
+        self.data = body if isinstance(body, bytes) else json.dumps(body).encode()
 
 
 def http_error(status, body=b"", header_values=None):
-    return urllib.error.HTTPError("http://service.invalid", status, "error", headers(header_values), io.BytesIO(body))
+    return Reply(body, status=status, header_values=header_values)
 
 
-class Urlopen:
-    """Stands in for urllib.request.urlopen.
+@dataclass(frozen=True)
+class SentRequest:
+    method: str
+    full_url: str
+    data: bytes | None
+    headers: urllib3.HTTPHeaderDict
+
+    @property
+    def host(self):
+        return urllib.parse.urlsplit(self.full_url).netloc
+
+    def get_method(self):
+        return self.method
+
+    def get_header(self, name):
+        return self.headers.get(name)
+
+
+class Transport:
+    """Stands in for urllib3.PoolManager.request.
 
     Answers each call with the next scripted item (a Reply to return or an exception to raise) and records the
-    requests.
+    requests and timeouts.
     """
 
     def __init__(self, *script):
@@ -66,9 +72,11 @@ class Urlopen:
         self.requests = []
         self.timeouts = []
 
-    def __call__(self, request, timeout=None):
-        self.requests.append(request)
-        self.timeouts.append(timeout)
+    def __call__(self, method, url, **kwargs):
+        self.requests.append(
+            SentRequest(method, url, kwargs.get("body"), urllib3.HTTPHeaderDict(kwargs.get("headers") or {}))
+        )
+        self.timeouts.append(kwargs.get("timeout"))
         item = self.script.pop(0)
         if isinstance(item, BaseException):
             raise item

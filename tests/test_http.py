@@ -2,15 +2,18 @@
 
 import json
 import logging
-import urllib.error
+import socket
 
 import pytest
+import urllib3
+import urllib3.connection
+import urllib3.exceptions
 
 from manga_pipeline.clients import http
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources
 
-from tests.fakes.http import Clock, Reply, Urlopen, http_error
+from tests.fakes.http import Clock, Reply, Transport, http_error
 from tests.timing import budget
 
 URL = "http://service.invalid/api/thing"
@@ -24,9 +27,9 @@ def clock(monkeypatch):
 
 
 def scripted(monkeypatch, *script):
-    urlopen = Urlopen(*script)
-    monkeypatch.setattr(http.urllib.request, "urlopen", urlopen)
-    return urlopen
+    transport = Transport(*script)
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    return transport
 
 
 @budget(load="pure")
@@ -78,19 +81,25 @@ def test_mangadex_is_asked_with_a_user_agent_naming_the_client(monkeypatch):
     )
 
 
+def _max_retry(url, reason):
+    pool = urllib3.HTTPConnectionPool("service.invalid")
+    return urllib3.exceptions.MaxRetryError(pool, url, reason=reason)
+
+
 @budget(load="pure")
 @pytest.mark.parametrize(
     "failure",
     [
         TimeoutError("timed out"),
-        urllib.error.URLError(TimeoutError("timed out")),
-        urllib.error.URLError(ConnectionRefusedError("refused")),
+        urllib3.exceptions.ReadTimeoutError(urllib3.HTTPConnectionPool("service.invalid"), URL, "timed out"),
+        _max_retry(URL, ConnectionRefusedError("refused")),
+        urllib3.exceptions.ProtocolError("broken"),
         ConnectionResetError("reset"),
         http_error(429),
         http_error(500),
         http_error(503),
     ],
-    ids=["read-timeout", "connect-timeout", "refused", "reset", "429", "500", "503"],
+    ids=["timeout", "read-timeout", "refused", "protocol", "reset", "429", "500", "503"],
 )
 def test_a_failed_request_is_sent_again_and_its_answer_returned(monkeypatch, clock, failure):
     urlopen = scripted(monkeypatch, failure, Reply({"ok": True}))
@@ -164,10 +173,8 @@ def test_other_statuses_of_500_or_above_fail_after_their_retries(monkeypatch, st
 
 
 @budget(load="pure")
-def test_an_error_reply_whose_body_cannot_be_read_is_still_retried(monkeypatch, clock):
-    broken = http_error(503)
-    monkeypatch.setattr(broken, "read", lambda: (_ for _ in ()).throw(TimeoutError("timed out")))
-    urlopen = scripted(monkeypatch, broken, Reply())
+def test_a_truncated_or_unreadable_reply_is_retried(monkeypatch, clock):
+    urlopen = scripted(monkeypatch, urllib3.exceptions.ProtocolError("incomplete read"), Reply())
     assert http.Service("svc").request("GET", URL).status == 200
     assert len(urlopen.requests) == 2
     assert clock.sleeps == [2]
@@ -266,8 +273,14 @@ def test_a_client_can_mark_the_service_unreachable(monkeypatch):
 @budget(load="pure")
 @pytest.mark.parametrize(
     "failure",
-    [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out"))],
-    ids=["read", "connect"],
+    [
+        TimeoutError("timed out"),
+        urllib3.exceptions.ReadTimeoutError(urllib3.HTTPConnectionPool("service.invalid"), URL, "timed out"),
+        _max_retry(
+            URL, urllib3.exceptions.ConnectTimeoutError(urllib3.HTTPConnectionPool("service.invalid"), URL, "t")
+        ),
+    ],
+    ids=["builtin", "read", "connect"],
 )
 def test_a_timeout_not_to_be_retried_raises_timeout_and_marks_nothing(monkeypatch, clock, failure):
     urlopen = scripted(monkeypatch, failure, Reply())
@@ -360,3 +373,105 @@ def test_mangabaka_found_unreachable_by_a_search_is_unreachable_for_its_records(
     with pytest.raises(Unreachable):
         client.series("1")
     assert len(urlopen.requests) == len(http.WAITS) + 1, "MangaBaka found unreachable is asked nothing more in the run"
+
+
+@budget(load="pure")
+@pytest.mark.usefixtures("clock")
+def test_max_retry_error_never_leaks_url_secrets(monkeypatch, caplog):
+    secret_url = URL + "?apiKey=hunter2"
+    scripted(monkeypatch, *[_max_retry(secret_url, ConnectionRefusedError("refused")) for _ in range(5)])
+    with caplog.at_level(logging.DEBUG, logger="manga_pipeline"), pytest.raises(Unreachable) as down:
+        http.Service("svc").request("GET", secret_url)
+    assert "hunter2" not in str(down.value), "MaxRetryError's raw URL must not leak into Unreachable"
+    assert "hunter2" not in caplog.text, "MaxRetryError's raw URL must not leak into logs"
+    assert "ConnectionRefusedError" in str(down.value)
+
+
+@budget(load="pure")
+def test_service_reuses_one_pool_manager_per_service_and_disables_transport_retries(monkeypatch, clock):
+    pools = []
+    retries_seen = []
+
+    def fake_request(pool, _method, _url, **kwargs):
+        pools.append(pool)
+        retries_seen.append(kwargs.get("retries"))
+        return Reply({"ok": True})
+
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", fake_request)
+    first = http.Service("svc-a")
+    second = http.Service("svc-b")
+    first.request("GET", URL)
+    first.request("GET", URL)
+    second.request("GET", URL)
+    assert pools[0] is pools[1], "1 Service reuses 1 PoolManager across requests"
+    assert pools[0] is not pools[2], "separate Services own separate PoolManagers"
+    assert isinstance(pools[0], urllib3.PoolManager)
+    assert all(r is http.REDIRECTS for r in retries_seen)
+    assert (http.REDIRECTS.connect, http.REDIRECTS.read, http.REDIRECTS.status, http.REDIRECTS.redirect) == (
+        0,
+        0,
+        0,
+        10,
+    )
+    assert clock.sleeps == []
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("reason", "kind"),
+    [
+        (
+            urllib3.exceptions.NewConnectionError(urllib3.connection.HTTPConnection("service.invalid"), "refused"),
+            "NewConnectionError",
+        ),
+        (
+            urllib3.exceptions.NameResolutionError(
+                "service.invalid", urllib3.connection.HTTPConnection("service.invalid"), socket.gaierror("dns")
+            ),
+            "NameResolutionError",
+        ),
+    ],
+    ids=["new-conn", "name-resolution"],
+)
+def test_new_connection_and_dns_errors_are_not_misclassified_as_timeouts(monkeypatch, clock, reason, kind):
+    scripted(monkeypatch, _max_retry(URL, reason), Reply({"ok": True}))
+    assert http.Service("svc").request("GET", URL, retry_timeout=False).parse(json.loads) == {"ok": True}
+    assert clock.sleeps == [2], "NewConnectionError/NameResolutionError must retry even with retry_timeout=False"
+    scripted(monkeypatch, *[_max_retry(URL, reason) for _ in range(5)])
+    with pytest.raises(Unreachable) as down:
+        http.Service("svc").request("GET", URL)
+    assert kind in str(down.value), "must report the connection/DNS error class, not 'timed out'"
+    assert "timed out" not in str(down.value)
+
+
+@budget(load="pure")
+@pytest.mark.parametrize("status", [301, 302, 304])
+def test_unfollowed_3xx_responses_fail_as_http_error(monkeypatch, clock, status):
+    urlopen = scripted(monkeypatch, Reply(b"redirect", status=status))
+    with pytest.raises(http.HttpError) as err:
+        http.Service("svc").request("GET", URL)
+    assert err.value.status == status
+    assert len(urlopen.requests) == 1
+    assert clock.sleeps == []
+
+
+@budget(load="pure")
+@pytest.mark.usefixtures("clock")
+def test_malformed_url_and_request_errors_never_leak_secrets(monkeypatch, caplog):
+    bad_port = "https://discord.invalid:99999/api/webhooks/123/secret-token"
+    service = http.Service("discord", shown=lambda _u: "discord webhook")
+    with pytest.raises(ValueError, match="discord webhook") as bad:
+        service.request("POST", bad_port)
+    assert "secret-token" not in str(bad.value)
+
+    secret_url = URL + "?apiKey=hunter2"
+    scripted(monkeypatch, urllib3.exceptions.LocationParseError(secret_url))
+    with pytest.raises(ValueError, match="invalid URL") as redir:
+        http.Service("svc").request("GET", secret_url)
+    assert "hunter2" not in str(redir.value)
+
+    scripted(monkeypatch, *[_max_retry(secret_url, None) for _ in range(5)])
+    with caplog.at_level(logging.DEBUG, logger="manga_pipeline"), pytest.raises(Unreachable) as down:
+        http.Service("svc").request("GET", secret_url)
+    assert "hunter2" not in str(down.value)
+    assert "hunter2" not in caplog.text

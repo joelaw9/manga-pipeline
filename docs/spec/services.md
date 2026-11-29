@@ -4,7 +4,7 @@ Part of the spec; the index is [`SPEC.md`](../../SPEC.md). Update this file in t
 
 ## Services
 
-The pipeline talks to Suwayomi (GraphQL) and Kavita (REST) through 1 HTTP layer, which every later service (the metadata sources) uses too. A run has 1 client of each service, so what a client learns (Kavita's token, a service found unreachable) holds for the whole run.
+The pipeline talks to Suwayomi (GraphQL) and Kavita (REST) through 1 HTTP layer, which every later service (the metadata sources) uses too. A run has 1 client of each service, so what a client learns (Kavita's token, a service found unreachable) holds for the whole run, and each `Service` keeps 1 pooled HTTP connection manager (`urllib3.PoolManager`) for the run to reuse TCP/TLS connections across requests.
 
 - A request that ends in a network error, a timeout, HTTP 429 or a status of 500 or above is sent again, up to 4 times, after 2, 4, 8 and 16 seconds, or after the seconds its `Retry-After` header names. Suwayomi's own requests are sent again up to 5 times, after 10, 20, 60, 180 and 300 seconds: its library update starves its database pool for minutes at a time, and it then answers late or not at all. Its calls that reach a download source keep the 4 waits above, and a manga's thumbnail is asked once (a source's missing image answers the same on every try).
 - A service is unreachable (SPEC "Parts") when a request still ends, after those retries, in a network error, a timeout or HTTP 429, 502, 503 or 504, or as soon as it answers with a `Retry-After` above 60 seconds. A run that found a service unreachable does not ask it again.

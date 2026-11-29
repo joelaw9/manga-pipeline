@@ -7,7 +7,6 @@ the fakes (tests/fakes/convert.py): avifenc writes a real AVIF with Pillow, jpeg
 import dataclasses
 import io
 import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -32,10 +31,10 @@ def calls(tool):
 
 
 def score_by_q(scores):
-    """Return a fake score from the encode quality in the decode's name (<stem>.q<Q>.png): scores[q], else 90."""
+    """Return a fake score from the encode quality fake_run recorded for the AVIF: scores[q], else 90."""
 
     def f(_ref, dec):
-        return scores.get(int(present(re.search(r"\.q(\d+)\.png$", dec.name)).group(1)), 90.0)
+        return scores.get(fake.quality_of(dec), 90.0)
 
     return f
 

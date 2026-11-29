@@ -197,8 +197,8 @@ class Scorer:
     def score_files(self, reference: str | Path, distorted: str | Path) -> float:
         """Return the SSIMULACRA2 score of 2 image files.
 
-        8-bit PNGs: the pipeline's reference and avifdec's decode; gray ones are scored as RGB. With alpha on either
-        side: the lower score over a dark and a light backdrop.
+        The pipeline's 8-bit reference PNG and the encoded AVIF (decoded by Pillow); gray ones are scored as RGB. With
+        alpha on either side: the lower score over a dark and a light backdrop.
         """
         t0 = time.perf_counter()
         with Image.open(reference) as a, Image.open(distorted) as b:

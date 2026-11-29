@@ -11,7 +11,6 @@ import io
 import json
 import os
 import pathlib
-import re
 import zipfile
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -333,7 +332,7 @@ def q_scores(by_q):
     """Fake scores from the encode quality in the decode's name: by_q(q)."""
 
     def f(_ref, dec):
-        return by_q(int(present(re.search(r"\.q(\d+)\.png$", dec.name)).group(1)))
+        return by_q(fake.quality_of(dec))
 
     return f
 
@@ -384,9 +383,7 @@ def test_a_retried_chapter_adds_no_samples_twice(site):
 @budget(load="pool", seconds=15)
 def test_20_samples_with_fewer_than_20_counted_fix_the_group_at_q80(site):
     low = {"001", "002", "003"}
-    fake.SCORE[0] = lambda _ref, dec: (
-        70.0 if dec.name.split(".")[0] in low else 95 - (80 - int(dec.name.split(".q")[1][:2])) * 0.5
-    )
+    fake.SCORE[0] = lambda _ref, dec: 70.0 if dec.stem in low else 95 - (80 - fake.quality_of(dec)) * 0.5
     series_id = site.series()
     for n in range(3):
         site.record(site.run(site.chapter(series_id, pages(7, seed=n))))

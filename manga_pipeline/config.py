@@ -150,7 +150,6 @@ class ToolsConfig(TypedDict):
     """The tools section: each tool's path on this machine."""
 
     avifenc: str
-    avifdec: str
     jpegtran: str
     oxipng: str
     vship: str

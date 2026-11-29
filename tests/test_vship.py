@@ -166,3 +166,22 @@ def test_a_handle_vship_fails_to_free_raises_with_vships_message():
     scorer.score(np.zeros((500, 300, 3), np.uint8), np.zeros((500, 300, 3), np.uint8))
     with pytest.raises(vship.VshipError, match=r"free handle 300x500: Vship error 5"):
         scorer.score(np.zeros((10, 10, 3), np.uint8), np.zeros((10, 10, 3), np.uint8))
+
+
+@budget(load="fs")
+def test_score_files_decodes_avif_directly_with_pillow(tmp_path):
+    """score_files reads a reference PNG and an encoded AVIF directly via Pillow without avifdec."""
+    seen: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    scorer = object.__new__(fake_convert.REAL_SCORER)
+
+    def record(ref, dist):
+        seen.append((ref.shape, dist.shape))
+        return 92.5
+
+    scorer.score = record
+    page = manga_page((120, 160), 3)
+    ref, avif = tmp_path / "ref.png", tmp_path / "out.avif"
+    page.save(ref, "PNG")
+    page.save(avif, "AVIF", quality=80, speed=10)
+    assert scorer.score_files(ref, avif) == 92.5
+    assert seen == [((160, 120, 3), (160, 120, 3))]

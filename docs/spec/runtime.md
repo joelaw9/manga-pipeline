@@ -48,7 +48,7 @@ Each key comes from, in rising priority: `config.yaml`, an environment variable,
 | `export.retention_days` | days a removed download (or a rewritten library file) stays in `paths.retention`; 0 deletes it at once |
 | `export.rewrites_open` | at most this many file rewrites open at a time, and, counted apart, at most this many chapters replacing adopted files (rebuilds counted with them); 0 queues neither (SPEC "Retroactive updates", "State") |
 | `notify.discord_webhook` | the Discord webhook the reports go to (SPEC "Needs human"); null = Discord off (secret: null in the example; set `MANGA_PIPELINE_NOTIFY_DISCORD_WEBHOOK`) |
-| `tools.avifenc`, `tools.avifdec`, `tools.jpegtran`, `tools.oxipng` | the image tools' executables, per machine (relative = project root); nothing is searched on `PATH` (SPEC "Conversion") |
+| `tools.avifenc`, `tools.jpegtran`, `tools.oxipng` | the image tools' executables, per machine (relative = project root); nothing is searched on `PATH` (SPEC "Conversion") |
 | `tools.vship` | the Vship scorer library (`libvship.so`, or the Windows DLL), per machine |
 | `convert.workers` | processes that encode and decode one chapter's pages |
 | `convert.min_scratch_free_mb` | free space (MiB) on `paths.scratch`'s drive below which `process` does not run |
@@ -96,7 +96,7 @@ After config, the run lock and logging, and before the work, the run checks its 
 | workflow settings | hard | parts, review, smoke, `rewrite rebuild`, `rewrite restore`, `junk late`, `series names`, `series rename`, `series link`, `metadata import`, `metadata audit`, every `source` command | `workflow.attempt_limit`, `kavita.library_id`, `kavita.rescan_after_minutes`, `junk.review_limit`, `junk.review_batch`, `convert.workers`, `intake.settle_minutes` or a `metadata` key is below 1, `metadata.complete_months` is not above `metadata.recent_months`, `export.retention_days` below 0, `export.rewrites_open` below 0, or `series.only` holds a name that is not text |
 | OCR device | hard | `process`, `junk cut`, `source sample` | `junk.ocr_device` is not `cpu`, `dml` or `cuda`, or its onnxruntime execution provider does not load (a session's first provider is checked, not the listing), or `junk.ocr_workers` is below 1, or above 1 on `dml` |
 | junk word lists | hard | `process`, `source sample` | `junk.weak` or `junk.paired` holds a term that is not in `junk.keywords`, or any of `junk.keywords`, `junk.weak`, `junk.paired` or `junk.suppress` holds an empty/whitespace term, a `*`-only or interior-`*` term, or a `.tld` term without an ASCII alphanumeric TLD |
-| image tools | hard | `process`, version | a `tools.avifenc`, `tools.avifdec`, `tools.jpegtran`, `tools.oxipng` or `tools.vship` path is not an existing file |
+| image tools | hard | `process`, version | a `tools.avifenc`, `tools.jpegtran`, `tools.oxipng` or `tools.vship` path is not an existing file, or Pillow lacks AVIF support |
 | scorer | hard | `process`, version | the scorer library does not load, or its GPU check fails |
 | scratch space | hard | `process`, `junk cut`, `junk inspect`, `junk late`, `source sample` | less than `convert.min_scratch_free_mb` MiB free on the drive of `paths.scratch` (measured at its nearest existing folder) |
 | long paths | hard | `process` | on Windows, the registry value `LongPathsEnabled` (`HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`) is not 1: a share path of 260 or more characters could not be opened there |

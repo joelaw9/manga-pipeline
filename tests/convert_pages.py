@@ -115,11 +115,8 @@ class Chapter:
 
 
 def tool_paths():
-    """Return the test config's paths of avifenc, avifdec, jpegtran and oxipng, by tool name."""
-    return {
-        name: str(config.abs_path(config.cached()["tools"][name]))
-        for name in ("avifenc", "avifdec", "jpegtran", "oxipng")
-    }
+    """Return the test config's paths of avifenc, jpegtran and oxipng, by tool name."""
+    return {name: str(config.abs_path(config.cached()["tools"][name])) for name in ("avifenc", "jpegtran", "oxipng")}
 
 
 def scorer():

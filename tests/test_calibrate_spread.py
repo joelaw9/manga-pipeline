@@ -6,7 +6,6 @@ are the fakes.
 
 import errno
 import json
-import re
 from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
@@ -20,7 +19,7 @@ from manga_pipeline.convert import calibrate, image, tools, vship
 from manga_pipeline.stages import convert
 from scripts import calibrate_spread
 
-from tests.builders import add_chapter, add_series, adopted, config_file, present, running
+from tests.builders import add_chapter, add_series, adopted, config_file, running
 from tests.convert_pages import colour, gray, jpeg, png, webp
 from tests.fakes import convert as fake
 from tests.timing import budget
@@ -29,8 +28,8 @@ LADDER_SCORES = {80: 95.0, 75: 92.5, 70: 90.0, 65: 87.5, 60: 85.0, 55: 82.5, 50:
 
 
 def by_quality(_ref, dec):
-    """Score a decode by the quality in its name (`<stem>.q<Q>.png`): q60 is the last step to pass."""
-    return LADDER_SCORES[int(present(re.search(r"\.q(\d+)\.png$", dec.name)).group(1))]
+    """Score an AVIF by the quality fake_run encoded it at: q60 is the last step to pass."""
+    return LADDER_SCORES[fake.quality_of(dec)]
 
 
 @pytest.fixture

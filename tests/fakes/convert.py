@@ -1,13 +1,14 @@
-"""Fakes of the convert stage's outside world (SPEC "Tests": offline, no GPU): the 4 image tools and the scorer.
+"""Fakes of the convert stage's outside world (SPEC "Tests": offline, no GPU): the 3 image tools and the scorer.
 
 fake_run stands in for convert.tools.run and does each tool's job with Pillow, so the files it writes are real images
-of the right format: avifenc writes an AVIF of the feed (gray for --yuv 400), avifdec a PNG of the AVIF, jpegtran and
-oxipng copy their input (lossless by definition). Every call is appended to CALLS as (tool name, args).
+of the right format: avifenc writes an AVIF of the feed (gray for --yuv 400), jpegtran and oxipng copy their input
+(lossless by definition). Every call is appended to CALLS as (tool name, args), and each avifenc output's quality is
+recorded in QUALITIES (read with quality_of).
 
 install also runs the page workers as threads (convert.image.pool), so the fake tools reach them.
 
-FakeScorer stands in for convert.vship.Scorer. Its score comes from SCORE(ref path, decode path), by default 90; a
-test sets its own, e.g. reading the quality from the decode's name (`<stem>.q<Q>.png`).
+FakeScorer stands in for convert.vship.Scorer. Its score comes from SCORE(ref path, avif path), by default 90; a test
+sets its own, e.g. reading the quality with quality_of(dec).
 
 install(setattr) puts both in place and makes the tool files the config names, for a test (monkeypatch.setattr) or a
 process run as a world (tests/world_run.py).
@@ -28,8 +29,14 @@ REAL_RUN = tools.run  # taken at import, before install replaces it
 REAL_SCORER = vship.Scorer  # taken at import, before install replaces it
 REAL_FLEET_TOOLS = fleet.tool_versions  # taken at import, before install replaces it
 CALLS = []
+QUALITIES: dict[Path, int] = {}
 DEFAULT_SCORE = 90.0
 SCORE: list[Callable[..., float]] = [lambda _ref, _dec: DEFAULT_SCORE]  # 1-element holder: tests replace SCORE[0]
+
+
+def quality_of(path: Path) -> int:
+    """Return the quality fake_run last encoded path at."""
+    return QUALITIES[Path(path)]
 
 
 def _tool(path):
@@ -47,12 +54,11 @@ def fake_run(*args, timeout=None):
     CALLS.append((name, rest))
     if name == "avifenc":
         feed, out = rest[-2], rest[-1]
+        q = int(_after(rest, "-q"))
+        QUALITIES[Path(out)] = q
         with Image.open(feed) as src:
             im = src.convert("L" if _after(rest, "--yuv") == "400" else "RGB")
-            im.save(out, "AVIF", quality=int(_after(rest, "-q")), speed=10)
-    elif name == "avifdec":
-        with Image.open(rest[-2]) as im:
-            im.save(rest[-1], "PNG")
+            im.save(out, "AVIF", quality=q, speed=10)
     elif name == "jpegtran":
         shutil.copyfile(rest[-1], _after(rest, "-outfile"))
     elif name == "oxipng":
@@ -75,7 +81,7 @@ class FakeScorer:
 
 
 # What fleet.tool_versions reports for the fake tools (SPEC "State": the tools' versions enter the fleet digest).
-FAKE_TOOL_VERSIONS = {"avifenc": "fake", "avifdec": "fake", "jpegtran": "fake", "oxipng": "fake", "vship": "fake"}
+FAKE_TOOL_VERSIONS = {"avifenc": "fake", "jpegtran": "fake", "oxipng": "fake", "vship": "fake"}
 
 
 def install(patch):
@@ -93,4 +99,5 @@ def install(patch):
     patch(vship, "Scorer", FakeScorer)
     patch(fleet, "tool_versions", lambda _cfg: dict(FAKE_TOOL_VERSIONS))  # the fakes have no version to print
     CALLS.clear()
+    QUALITIES.clear()
     SCORE[0] = lambda _ref, _dec: DEFAULT_SCORE
