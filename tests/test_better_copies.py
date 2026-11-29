@@ -12,9 +12,22 @@ from contextlib import closing
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, export, intake, process, retention, rewrite
+from manga_pipeline import (
+    cli,
+    config,
+    db,
+    export,
+    intake,
+    library_copy,
+    measures,
+    process,
+    retention,
+    rewrite,
+    workflow,
+)
 from manga_pipeline import comicinfo as comicinfo_xml
 
+from tests.builders import one
 from tests.test_cover_rewrites import bulk_file, recorded_covers, refreshes
 from tests.test_rewrites import SERIES, crash_after, files, progress, read, scan
 from tests.timing import budget
@@ -256,3 +269,107 @@ def test_rewrite_drop_of_a_failed_kavita_wait_leaves_the_cover_refresh_to_the_ne
         "the copy's page 1 is new: the dropped wait leaves its cover refresh due"
     )
     assert row(world)["carry_cover"] is None, "the refresh ran: the file is free again"
+
+
+@budget(load="db", seconds=10)
+def test_better_copy_writes_published_file_id_atomically_in_done_record_and_layout_changed_clears_only_took_file(world):
+    """M2: after_junk returns Take without writing chapter; layout_changed clears only took_file better copies."""
+    library(world)
+    copy(world, width=20)
+    for part in (intake, intake):
+        world.run(part)
+    ((sid, fid),) = world.rows("SELECT series_id, id FROM published_file WHERE library_path LIKE '%%Ch.2.cbz'")
+    ((cid,),) = world.rows("SELECT id FROM chapter WHERE kind = 'download'")
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        empty_edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": []}
+        outcome = library_copy.after_junk(ctx, ch, empty_edit)
+        assert isinstance(outcome, library_copy.Take), f"expected Take, got {outcome!r}"
+        assert one(conn, "SELECT published_file_id FROM chapter WHERE id = %s", (cid,)) is None, (
+            "after_junk must not write published_file_id before Done.record commits"
+        )
+        with db.transaction(conn):
+            outcome.record(conn)
+            conn.execute("UPDATE chapter SET stage = 'convert' WHERE id = %s", (cid,))
+        assert one(conn, "SELECT published_file_id FROM chapter WHERE id = %s", (cid,)) == fid
+        assert one(conn, "SELECT took_file FROM chapter WHERE id = %s", (cid,)) is True
+
+        # Add a new download at convert with a validate-assigned volume_cover (took_file = false)
+        ((new_cid,),) = conn.execute(
+            """INSERT INTO chapter (series_id, kind, identity, number, stage, status, download_path,
+                discovered_at, updated_at)
+            VALUES (%s, 'download', '["",null,null,9,""]', 9, 'convert', 'ready', 'downloads/Src/S/Ch.9.cbz',
+                '2026-01-01', '2026-01-01') RETURNING id""",
+            (sid,),
+        ).fetchall()
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO volume_cover (chapter_id, path, sha256, volume) VALUES (%s, 'v.jpg', 'abc', 1)",
+                (new_cid,),
+            )
+            workflow.layout_changed(conn, sid)
+        assert one(conn, "SELECT published_file_id FROM chapter WHERE id = %s", (cid,)) is None, (
+            "layout_changed clears published_file_id on took_file better copy"
+        )
+        assert one(conn, "SELECT took_file FROM chapter WHERE id = %s", (cid,)) is False
+        assert one(conn, "SELECT count(*) FROM volume_cover WHERE chapter_id = %s", (new_cid,)) == 1, (
+            "layout_changed preserves validate-assigned volume_cover on new download"
+        )
+
+
+@budget(load="db", seconds=10)
+def test_library_copy_reads_pending_path_when_library_path_moved(world):
+    """M2: library_copy._file_path falls back to pending_path when library_path was already renamed."""
+    library(world)
+    copy(world, width=20)
+    for part in (intake, intake):
+        world.run(part)
+    ((fid, lib_path),) = world.rows("SELECT id, library_path FROM published_file WHERE library_path LIKE '%%Ch.2.cbz'")
+    ((cid,),) = world.rows("SELECT id FROM chapter WHERE kind = 'download'")
+    old_local = config.to_local(world.cfg, lib_path)
+    new_stored = lib_path.replace("Ch.2.cbz", "Ch.002.cbz")
+    new_local = config.to_local(world.cfg, new_stored)
+    old_local.rename(new_local)
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = %s, pending_staged = 'staging/s.cbz', pending_step = 1
+                WHERE id = %s""",
+                (new_stored, fid),
+            )
+        ctx = world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        pub = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        assert library_copy.judge(ctx, ch) is None
+        measured = library_copy.original(ctx, pub)
+        assert measured.pages_in > 0
+
+
+@budget(load="db", seconds=10)
+def test_take_record_raises_and_rolls_back_when_file_becomes_busy_mid_junk(world):
+    """M2: if FILE_BUSY flips between after_junk and Done.record, record raises RuntimeError and rolls back."""
+    library(world)
+    copy(world, width=20)
+    for part in (intake, intake):
+        world.run(part)
+    ((fid,),) = world.rows("SELECT id FROM published_file WHERE library_path LIKE '%%Ch.2.cbz'")
+    ((cid,),) = world.rows("SELECT id FROM chapter WHERE kind = 'download'")
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        empty_edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": []}
+        outcome = library_copy.after_junk(ctx, ch, empty_edit)
+        assert isinstance(outcome, library_copy.Take)
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = library_path, pending_staged = 'staging/s.cbz', pending_step = 0
+                WHERE id = %s""",
+                (fid,),
+            )
+        with pytest.raises(RuntimeError, match="became busy before junk finished"), db.transaction(conn):
+            outcome.record(conn)
+        assert one(conn, "SELECT published_file_id FROM chapter WHERE id = %s", (cid,)) is None
+        assert one(conn, "SELECT took_file FROM chapter WHERE id = %s", (cid,)) is False

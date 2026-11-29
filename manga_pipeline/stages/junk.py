@@ -402,7 +402,11 @@ def _copy_closed(
 
 
 def _done(
-    chapter: db.Row, key: str, applied: chapter_scan.Applied, members: list[strip_units.RestPiece], kept: Kept
+    chapter: db.Row,
+    key: str,
+    applied: chapter_scan.Applied,
+    members: list[strip_units.RestPiece],
+    kept: Kept,
 ) -> workflow.Done:
     """Return Done with the chapter's edit and its kept scan with the time; its junk_scan row goes.
 
@@ -429,6 +433,20 @@ def _done(
             )
 
     return workflow.Done(record=done)
+
+
+def _with_take(done: workflow.Done, take: library_copy.Take | None) -> workflow.Done:
+    """Wrap Done.record so a better copy's take commits in the same transaction."""
+    if take is None:
+        return done
+    base = done.record
+
+    def record(conn: db.Connection) -> None:
+        take.record(conn)
+        if base is not None:
+            base(conn)
+
+    return dataclasses.replace(done, record=record)
 
 
 MIXED_NOTE = "rest of card mixed:"  # a chapter note's start: its bundle's members' decisions differ
@@ -493,9 +511,10 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     if not picks:
         _log_agreed(chapter, agreed_units(sc, applied, memo))
         copy = library_copy.after_junk(ctx, chapter, applied.edit)
-        if copy is not None:
+        if isinstance(copy, (workflow.Dropped, workflow.NeedsHuman)):
             return _copy_closed(chapter, key, applied, copy)
-        return _done(chapter, key, applied, members, Kept(row["scan"], inputs.watermarks))
+        done = _done(chapter, key, applied, members, Kept(row["scan"], inputs.watermarks))
+        return _with_take(done, copy)
     limit = ctx.cfg["junk"]["review_limit"]
     rows = [candidates.find(ctx.conn, decisions, p["kind"], p["key"]) for p in picks]
     held = [r for r in rows if r is not None and (r["verdict"] == "unsure" or candidates.stuck(r, limit))]

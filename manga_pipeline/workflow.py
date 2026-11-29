@@ -824,6 +824,18 @@ def layout_changed(conn: db.Connection, series_id: int) -> None:
     chapter past convert is published as converted.
     """
     db.require_transaction(conn, "layout_changed")
+    conn.execute(
+        """DELETE FROM volume_cover WHERE chapter_id IN (
+            SELECT id FROM chapter
+            WHERE series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done' AND took_file
+        )""",
+        (series_id,),
+    )
+    conn.execute(
+        """UPDATE chapter SET published_file_id = NULL, took_file = false
+        WHERE series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done' AND took_file""",
+        (series_id,),
+    )
     _back_to_junk(
         conn, sql.SQL("series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done'"), (series_id,)
     )

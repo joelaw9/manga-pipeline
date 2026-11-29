@@ -938,3 +938,12 @@ def test_a_pipeline_chapter_of_an_adopted_series_is_written_with_its_files_name(
     info = archive.read_comicinfo(config.to_local(world.cfg, path))
     assert info is not None
     assert comicinfo_xml.read_all(info)["Series"] == "Na Honjaman Level Up", "the files' name: Kavita keeps 1 series"
+
+
+@budget(load="pure")
+def test_adoption_plan_rejects_fractional_volume_as_problem():
+    """M22: adoption.plan rejects fractional filename/ComicInfo volumes instead of failing later at comicinfo.build."""
+    found = adoption.plan("library/S/Vol.1.5 Ch.3.cbz", ["001.png"], None)
+    assert isinstance(found, adoption.Problem), f"expected Problem, got {found!r}"
+    assert found.kind == "volume"
+    assert "not a whole number" in found.text

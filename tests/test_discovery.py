@@ -495,3 +495,48 @@ def test_discover_opens_download_cbz_once_and_persists_download_comicinfo(world,
     assert opens == 1, "discover opens the download CBZ once for ComicInfo.xml and pages_digest"
     ((stored,),) = world.rows("SELECT download_comicinfo FROM chapter WHERE id = %s", chapter_id)
     assert stored == {"Number": "7", "Title": "Awaken", "Volume": "2"}
+
+
+@budget(load="db")
+def test_handled_unnumbered_download_is_put_aside_before_place_unnumbered(world):
+    """M21: an already-handled unnumbered download is put aside and dropped instead of hitting needs_human."""
+    data = cbz(seed="oneshot-handled")
+    chapter_id, path = discovered(world, "Oneshot", data=data)
+    digest = archive.pages_digest(path)
+    ((sid,),) = world.rows("SELECT series_id FROM chapter WHERE id = %s", chapter_id)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            """INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)
+            VALUES (%s, '["",null,"",null,"oneshot"]', 'dropped', %s, '2026-01-01')""",
+            (sid, digest),
+        )
+    outcome = run_stage(world, chapter_id)
+    assert isinstance(outcome, workflow.Dropped), f"expected Dropped for already-handled unnumbered, got {outcome!r}"
+    assert not path.exists(), "download was moved aside to retention"
+
+
+@budget(load="db")
+def test_existing_dated_excludes_redownloading_chapters_with_original(world):
+    """Minor #15: R8 date placement ignores chapters currently redownloading (redownload has 'original')."""
+    chapter_id, _ = discovered(world, "Oneshot", data=cbz(comicinfo=comicinfo(Year="2024", Month="5", Day="15")))
+    ((sid,),) = world.rows("SELECT series_id FROM chapter WHERE id = %s", chapter_id)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE series SET baseline_at = '2026-01-01' WHERE id = %s", (sid,))
+        conn.execute(
+            """INSERT INTO chapter (series_id, kind, identity, number, stage, status, waiting_on, download_path,
+                download_comicinfo, redownload, discovered_at, updated_at)
+            VALUES (%s, 'download', '["",null,null,1,""]', 1, 'validate', 'ready', NULL,
+                'downloads/Src/S/Ch.1.cbz', '{"Year": "2024", "Month": "1", "Day": "1"}', NULL,
+                '2026-01-01', '2026-01-01'),
+                (%s, 'download', '["",null,null,5,""]', 5, 'validate', 'waiting', 'suwayomi_download',
+                'downloads/Src/S/Ch.5.cbz', '{"Year": "2024", "Month": "5", "Day": "1"}',
+                '{"original": {"manga_id": 1}}', '2026-01-01', '2026-01-01'),
+                (%s, 'download', '["",null,null,6,""]', 6, 'validate', 'ready', NULL,
+                'downloads/Src/S/Ch.6.cbz', '{"Year": "2024", "Month": "6", "Day": "1"}', NULL,
+                '2026-01-01', '2026-01-01')""",
+            (sid, sid, sid),
+        )
+    outcome = run_stage(world, chapter_id)
+    assert isinstance(outcome, workflow.Done), f"expected Done, got {outcome!r}"
+    ((placed,),) = world.rows("SELECT number FROM chapter WHERE id = %s", chapter_id)
+    assert placed == 1.5, f"expected placement between Ch.1 and Ch.6 (1.5), not after redownloading Ch.5: {placed}"

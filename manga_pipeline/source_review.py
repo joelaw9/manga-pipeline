@@ -310,7 +310,35 @@ def _names(conn: db.Connection, series: db.Row) -> list[str]:
         )
     ]
     given += [r[0] for r in conn.execute("SELECT title FROM suwayomi_manga WHERE series_id = %s", (series["id"],))]
-    return list(dict.fromkeys(n for n in given if n))
+    return list(dict.fromkeys(n for n in given if n and names.key(n)))
+
+
+def _agree_count(
+    picked: Sequence[db.Row], ref: Sequence[tuple[str, float | None]], listed: Sequence[suwayomi_replies.Chapter]
+) -> int:
+    return sum(
+        redownload.pick_chapter(r["identity"], number(r["identity"]) or 0.0, ref, listed) is not None for r in picked
+    )
+
+
+def _disambiguate_exact(
+    ctx: workflow.Context,
+    hit_list: Sequence[suwayomi_replies.Manga],
+    known: Sequence[str],
+    ref: Sequence[tuple[str, float | None]],
+    picked: Sequence[db.Row],
+) -> tuple[suwayomi_replies.Manga, list[suwayomi_replies.Chapter], int] | None:
+    keys = {k for n in known if (k := names.key(n))}
+    exact = [h for h in hit_list if names.key(h["title"]) in keys]
+    if len(exact) <= 1:
+        return None
+    matched: list[tuple[suwayomi_replies.Manga, list[suwayomi_replies.Chapter], int]] = []
+    for candidate in exact:
+        listed = chapters(ctx, candidate)
+        agree = _agree_count(picked, ref, listed)
+        if agree:
+            matched.append((candidate, listed, agree))
+    return matched[0] if len(matched) == 1 else None
 
 
 def _search_source(ctx: workflow.Context, source_id: str, known: Sequence[str], rows: Sequence[db.Row]) -> str:
@@ -319,17 +347,20 @@ def _search_source(ctx: workflow.Context, source_id: str, known: Sequence[str], 
     for query in known:
         for hit in ctx.suwayomi.search_source(source_id, query):
             hits[hit["id"]] = hit
-    found = redownload.pick_manga(list(hits.values()), known)
-    if found is None:
-        return f"no match ({len(hits)} hits)"
-    listed = chapters(ctx, found)
-    keys = {validation.chapter_key(r["identity"]) for r in rows}
-    covered = len(keys & chapter_keys(listed))
+    hit_list = list(hits.values())
     ref = reference(rows)
     picked = sample_files(rows, SAMPLE_CHAPTERS)
-    agree = sum(
-        redownload.pick_chapter(r["identity"], number(r["identity"]) or 0.0, ref, listed) is not None for r in picked
-    )
+    found = redownload.pick_manga(hit_list, known)
+    if found is None:
+        tie = _disambiguate_exact(ctx, hit_list, known, ref, picked)
+        if tie is None:
+            return f"no match ({len(hits)} hits)"
+        found, listed, agree = tie
+    else:
+        listed = chapters(ctx, found)
+        agree = _agree_count(picked, ref, listed)
+    keys = {validation.chapter_key(r["identity"]) for r in rows}
+    covered = len(keys & chapter_keys(listed))
     link = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (found["id"],)).fetchone()
     return (
         f"manga {found['id']} {found['title']}: {len(listed)} chapters, lists {covered} of {len(keys)} published keys, "

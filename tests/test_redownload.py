@@ -9,6 +9,7 @@ import json
 import zipfile
 import zlib
 from contextlib import closing
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -18,6 +19,9 @@ from manga_pipeline import chapter_names, cli, config, db, images, intake, measu
 
 from tests.timing import budget
 from tests.world import World, cbz
+
+if TYPE_CHECKING:
+    from manga_pipeline.replies import suwayomi as suwayomi_replies
 
 
 class RedownloadWorld(World):
@@ -833,3 +837,119 @@ def test_exact_title_ties_are_disambiguated_by_chapter_neighbours(world, both_ma
         assert state(world)["expected"]["chapter_id"] == world.other_chapters[12], (
             "1 tied hit matching chapter neighbours wins disambiguation"
         )
+
+
+@budget(load="db")
+def test_missing_original_chapter_falls_back_to_suwayomi_manga_and_reference_manga(world):
+    """M20: when suwayomi_chapter_id disappeared before first validate, new_state/pick still find fallback source."""
+    orig_cid, _ = world.download(world.manga_id, "Chapter 12", data=BAD)
+    # Remove the original chapter from Suwayomi before validate runs
+    del world.suwayomi.chapter_rows[orig_cid]
+    world.run(intake)
+    # Should have resolved manga_id / reference_manga and queued from world.other instead of exhausting with ours=[]
+    assert state(world)["expected"]["chapter_id"] == world.other_chapters[12]
+
+
+@budget(load="pure")
+def test_pick_manga_ignores_symbol_only_known_names_and_empty_known_list():
+    """M24: symbol-only known names do not match empty-key hits, and empty known returns None."""
+    hits: list[suwayomi_replies.Manga] = [
+        {
+            "id": 1,
+            "title": "!!!",
+            "status": "ONGOING",
+            "url": "/m/1",
+            "description": None,
+            "inLibrary": False,
+            "sourceId": "1",
+            "source": None,
+            "trackRecords": {"nodes": []},
+        }
+    ]
+    assert redownload.pick_manga(hits, ["\uff01\uff1f"]) is None
+    assert redownload.pick_manga(hits, []) is None
+
+
+@budget(load="db")
+def test_held_elsewhere_checks_expected_chapter_id_chosen_and_remove(world):
+    """Minor #15: held_elsewhere matches expected.chapter_id, chosen, and remove entries on other open chapters."""
+    bad_download(world)
+    ((sid,),) = world.rows("SELECT id FROM series")
+    with WorldConn(world) as conn:
+        ((other_cid,),) = conn.execute(
+            """INSERT INTO chapter (series_id, kind, identity, number, stage, status, waiting_on, download_path,
+                redownload, discovered_at, updated_at)
+            VALUES (%s, 'download', '["",null,null,99,""]', 99, 'validate', 'waiting', 'suwayomi_download',
+                'downloads/Src/S/Ch.99.cbz', %s, '2026-01-01', '2026-01-01') RETURNING id""",
+            (
+                sid,
+                json.dumps(
+                    {
+                        "expected": {"chapter_id": 5001, "path": "downloads/Other/S/Ch.5001.cbz"},
+                        "chosen": 5002,
+                        "remove": [{"chapter_id": 5003, "path": "downloads/Other/S/Ch.5003.cbz", "dequeue": False}],
+                    }
+                ),
+            ),
+        ).fetchall()
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "intake")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id <> %s LIMIT 1", (other_cid,))
+        for target_cid, target_path in (
+            (5001, "downloads/Unrelated/a.cbz"),
+            (5002, "downloads/Unrelated/b.cbz"),
+            (5003, "downloads/Unrelated/c.cbz"),
+            (9999, "downloads/Other/S/Ch.5003.cbz"),
+        ):
+            t: workflow.Target = {
+                "source": "Other",
+                "manga_id": 1,
+                "chapter_id": target_cid,
+                "path": target_path,
+                "url": None,
+            }
+            assert redownload.held_elsewhere(ctx, ch, t) is True, f"should detect {t}"
+
+
+@budget(load="db")
+def test_pick_from_hit_reads_stored_chapters_for_in_library_completed_manga(world, monkeypatch):
+    """Minor #15: redownload.pick calls chapters() instead of fetch_manga_and_chapters() for in-library COMPLETED."""
+    bad_download(world)
+    world.suwayomi.manga_rows[world.other]["inLibrary"] = True
+    world.suwayomi.manga_rows[world.other]["status"] = "COMPLETED"
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "intake")
+        ch = db.one_row(conn, "SELECT * FROM chapter LIMIT 1")
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (ch["series_id"],))
+        st = workflow.read_redownload(ch["redownload"])
+        assert st is not None
+        assert "original" in st
+        called: list[int] = []
+        orig_chapters = ctx.suwayomi.chapters
+
+        def spy_chapters(manga_id):
+            called.append(manga_id)
+            return orig_chapters(manga_id)
+
+        def fail_fetch(_manga_id):
+            msg = "fetch_manga_and_chapters should not be called for in-library COMPLETED manga"
+            raise AssertionError(msg)
+
+        monkeypatch.setattr(ctx.suwayomi, "chapters", spy_chapters)
+        monkeypatch.setattr(ctx.suwayomi, "fetch_manga_and_chapters", fail_fetch)
+        picked = redownload.pick(ctx, ch, series, st)
+        assert isinstance(picked, dict)
+        assert picked["chapter_id"] == world.other_chapters[12]
+        assert world.other in called
+
+
+@budget(load="pure")
+def test_download_volume_accepts_unnumbered_download(tmp_path):
+    """Minor #15: chapter_names.download_volume reads volume from an unnumbered download's ComicInfo."""
+    cfg = config.load(None)
+    cfg["paths"]["downloads"] = str(tmp_path)
+    p = tmp_path / "Src" / "S" / "Oneshot.cbz"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(cbz())
+    stored = config.to_stored(cfg, p)
+    assert chapter_names.download_volume(cfg, stored, fields={"Volume": "3"}) == 3

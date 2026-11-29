@@ -230,14 +230,14 @@ def _open_download(
 def download_volume(
     cfg: config.Config, download: str, *, fields: Mapping[str, str] | None = None
 ) -> int | float | None:
-    """Return the volume a download gives itself (its name's, else its ComicInfo Volume) when it is a main chapter.
+    """Return a main or unnumbered download's own volume (its name's, else its ComicInfo Volume).
 
     Else None (a side story's volume is assigned). A ComicInfo.xml that cannot be read gives none of its own.
     VolumeError for a volume that is not whole.
     """
     path = config.to_local(cfg, download)
     read, item = comicinfo.read_stored(fields, path)
-    if item.kind != names.MAIN:
+    if item.kind not in (names.MAIN, names.UNNUMBERED):
         return None
     volume = names.to_volume(item.volume if item.volume is not None else read.get("Volume"))
     if volume is not None and volume != int(volume):

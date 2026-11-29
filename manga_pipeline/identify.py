@@ -474,7 +474,7 @@ def link(
     except (kavita_client.FolderError, config.PathError, ValueError) as e:
         raise workflow.Refused(str(e)) from None
     with db.transaction(conn):
-        series_id = _link_row(conn, subject, kavita_series_id)
+        series_id, converting_held_new = _link_row(conn, subject, kavita_series_id)
         values = (
             found["name"],
             kavita_series_id,
@@ -494,10 +494,16 @@ def link(
         else:
             conn.execute(
                 """UPDATE series SET name = %s, kavita_series_id = %s, kavita_library_id = %s, folder = %s,
-                    localized_name = %s, original_name = %s, origin = 'kavita'
+                    localized_name = %s, original_name = %s, origin = 'kavita',
+                    admit_name = NULL, admit_confirmed = false
                 WHERE id = %s""",
                 (*values, series_id),
             )
+            if converting_held_new:
+                workflow.move_chapters(conn, series_id, series_id)
+                conn.execute("DELETE FROM junk_scan WHERE series_id = %s", (series_id,))
+                conn.execute("DELETE FROM series_conversion WHERE series_id = %s", (series_id,))
+                conn.execute("DELETE FROM series_calibration WHERE series_id = %s", (series_id,))
         subject.write_link(conn, series_id)
     log.info("%s linked to series %s (Kavita %s)", subject.label, series_id, kavita_series_id)
     return series_id
@@ -521,11 +527,12 @@ def _kavita_series(cfg: config.Config, kavita: kavita_client.Kavita, kavita_seri
     return found
 
 
-def _link_row(conn: db.Connection, subject: _Subject, kavita_series_id: int) -> int | None:
-    """Return the id of the series row the link takes (inside link's transaction).
+def _link_row(conn: db.Connection, subject: _Subject, kavita_series_id: int) -> tuple[int | None, bool]:
+    """Return (series_id, converting_held_new) for the series row the link takes (inside link's transaction).
 
     The row holding the Kavita id (a held row of the subject merged into it), else the subject's row, else None (a new
-    row). workflow.Refused for an admitted new series, or another Kavita series' row that holds chapters.
+    row). converting_held_new is True only when a held row without a Kavita id is converted in place. workflow.Refused
+    for an admitted new series, or another Kavita series' row that holds chapters.
     """
     by_kavita = conn.execute("SELECT id FROM series WHERE kavita_series_id = %s", (kavita_series_id,)).fetchone()
     by_manga = subject.linked(conn, sql.SQL("s.id, s.kavita_series_id, s.origin, s.admitted_at"))
@@ -547,7 +554,8 @@ def _link_row(conn: db.Connection, subject: _Subject, kavita_series_id: int) -> 
         _merge_held(conn, by_manga["id"], by_kavita[0])
     if other:
         by_manga = None  # its row stays the other series'; the manga or folder alone moves
-    return (by_kavita or by_manga or [None])[0]
+    converting_held_new = by_kavita is None and by_manga is not None
+    return (by_kavita or by_manga or [None])[0], converting_held_new
 
 
 def _merge_held(conn: db.Connection, held_id: int, series_id: int) -> None:
