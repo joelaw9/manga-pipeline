@@ -142,13 +142,14 @@ def join_command(parts: Iterable[str]) -> str:
 def rule_path(path: str | PurePath) -> str:
     """Return an absolute path as a Claude Code permission rule writes it.
 
-    `//` and its POSIX form, a Windows drive as its lower-case letter (F: -> //f/...). A single leading `/` would
-    anchor to Claude's working directory.
+    `//` and its POSIX form, a Windows drive as its lower-case letter (F: -> //f/...), and UNC paths kept as
+    //server/share/.... A single leading `/` would anchor to Claude's working directory.
     """
     p = path if isinstance(path, PurePath) else Path(path)
-    if p.drive:
+    if p.drive.endswith(":"):
         return "//" + p.drive[0].lower() + p.as_posix()[len(p.drive) :]
-    return "/" + p.as_posix()
+    posix = p.as_posix()
+    return posix if posix.startswith("//") else "/" + posix
 
 
 def command(cfg: config.Config, prefix: str) -> list[str]:
@@ -315,11 +316,16 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         raise ReviewError(result)
 
 
-def _stderr_tail(path: Path) -> str:
-    """Return the last STDERR_TAIL characters of Claude's stderr file (trimmed), or empty string."""
+def _scrub(text: str, token: str) -> str:
+    """Replace non-empty token occurrences in text with [REDACTED]."""
+    return text.replace(token, "[REDACTED]") if token else text
+
+
+def _stderr_tail(path: Path, token: str = "") -> str:
+    """Return the last STDERR_TAIL characters of Claude's scrubbed stderr file (trimmed), or empty string."""
     if not path.is_file():
         return ""
-    text = path.read_bytes().decode("utf-8", errors="replace").strip()
+    text = _scrub(path.read_bytes().decode("utf-8", errors="replace").strip(), token)
     if len(text) > STDERR_TAIL:
         text = text[-STDERR_TAIL:]
     return " ".join(text.splitlines())
@@ -327,6 +333,7 @@ def _stderr_tail(path: Path) -> str:
 
 def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
     """Run Claude; returns `("ok: ..." | "error: ...", ran)` where `ran` is True on ok or permission denials only."""
+    token = call.env.get("CLAUDE_CODE_OAUTH_TOKEN", "")
     prompt = PROMPT.read_text(encoding="utf-8").replace("{prefix}", call.prefix)
     if call.manifest:
         prompt = f"{prompt}\n\n{call.manifest}\n"
@@ -350,7 +357,7 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
             )
     except subprocess.TimeoutExpired:
         lines = _reply(out)
-        tail = _stderr_tail(err)
+        tail = _stderr_tail(err, token)
         suffix = f"; stderr: {tail}" if tail else ""
         return (
             f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}",
@@ -358,7 +365,7 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
         )
     lines = _reply(out)
     seen = acts(lines, call.prefix)
-    tail = _stderr_tail(err)
+    tail = _stderr_tail(err, token)
     suffix = f"; stderr: {tail}" if tail else ""
     results = [line for line in lines if line.get("type") == "result"]
     reply = results[-1] if results else None
@@ -367,18 +374,23 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
         return f"error: {why}; {contexts(lines)}, {seen}{suffix}", False
     used = f"{usage(lines, reply)}, {seen}"
     if denials := reply.get("permission_denials"):
-        log.warning("junk review %s: claude was refused %s", call.review_id, denials)
+        log.warning("junk review %s: claude was refused %s", call.review_id, _scrub(str(denials), token))
         return f"error: claude was refused {len(denials)} tool call(s); {used}", True
     if done.returncode != 0:
         return f"error: claude exited {done.returncode}; {used}{suffix}", False
     if reply.get("is_error"):
-        return f"error: claude reported an error ({reply.get('subtype')}); {used}{suffix}", False
+        subtype = _scrub(str(reply.get("subtype")), token)
+        return f"error: claude reported an error ({subtype}); {used}{suffix}", False
     return f"ok: {reply.get('num_turns')} turn(s), {used}", True
 
 
 def context(u: Usage) -> int:
     """Return a call's context: its input, cache creation and cache read tokens (the old reviewer's measure)."""
-    return u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+    return (
+        (u.get("input_tokens") or 0)
+        + (u.get("cache_creation_input_tokens") or 0)
+        + (u.get("cache_read_input_tokens") or 0)
+    )
 
 
 def contexts(lines: list[ClaudeReply]) -> str:
@@ -390,7 +402,7 @@ def contexts(lines: list[ClaudeReply]) -> str:
     for line in lines:
         message = line.get("message")
         if line.get("type") == "assistant" and message is not None and "id" in message:
-            calls.setdefault(message["id"], context(message.get("usage", {})))
+            calls.setdefault(message["id"], context(message.get("usage") or {}))
     sizes = list(calls.values())
     start, peak = (sizes[0], max(sizes)) if sizes else (0, 0)
     return f"start {start}, peak {peak}"
@@ -409,14 +421,16 @@ def acts(lines: list[ClaudeReply], prefix: str) -> str:
         message = line.get("message")
         if line.get("type") != "assistant" or message is None:
             continue
-        for block in message.get("content", []):
+        for block in message.get("content") or []:
             if block.get("type") == "tool_use" and "id" in block:
                 uses.setdefault(block["id"], block)
     reads = sum(
-        1 for u in uses.values() if u.get("name") == "Read" and u.get("input", {}).get("file_path", "").endswith(".png")
+        1
+        for u in uses.values()
+        if u.get("name") == "Read" and ((u.get("input") or {}).get("file_path") or "").endswith(".png")
     )
     show = f"{prefix} show "
-    commands = (u.get("input", {}).get("command", "") for u in uses.values() if u.get("name") == "Bash")
+    commands = ((u.get("input") or {}).get("command") or "" for u in uses.values() if u.get("name") == "Bash")
     shown = {c for command in commands if command.startswith(show) for c in _ids(command[len(show) :])}
     return f"reads {reads}, shown {len(shown)}"
 
@@ -432,10 +446,10 @@ def _ids(args: str) -> list[int]:
 
 def usage(lines: list[ClaudeReply], reply: ClaudeReply) -> str:
     """Return a run's usage as the review result names it: seconds, tokens, its first call's context and the peak."""
-    total = reply.get("usage", {})
-    tokens = context(total) + total.get("output_tokens", 0)
-    window = max((m.get("contextWindow", 0) for m in reply.get("modelUsage", {}).values()), default=0)
-    return f"{reply.get('duration_ms', 0) // 1000} s, {tokens} tokens, {contexts(lines)} of {window}"
+    total = reply.get("usage") or {}
+    tokens = context(total) + (total.get("output_tokens") or 0)
+    window = max(((m or {}).get("contextWindow") or 0 for m in (reply.get("modelUsage") or {}).values()), default=0)
+    return f"{(reply.get('duration_ms') or 0) // 1000} s, {tokens} tokens, {contexts(lines)} of {window}"
 
 
 def _reply(path: Path) -> list[ClaudeReply]:

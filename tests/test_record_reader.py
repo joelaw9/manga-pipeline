@@ -10,6 +10,7 @@ import json
 import pytest
 
 from manga_pipeline.convert import record_reader as record
+from manga_pipeline.junk import importing
 
 from tests.timing import budget
 
@@ -355,3 +356,66 @@ def test_a_malformed_calibration_is_a_broken_record(groups):
     rec["series"]["calibration"] = {"groups": groups}
     with pytest.raises(record.RecordError, match=r"calibration\.groups"):
         record.check(rec)
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    "bad_rows",
+    [
+        {
+            "frames": [
+                {
+                    "row": 1,
+                    "series": "S",
+                    "decision": "approve",
+                    "added": "2026-01-01 00:00:00",
+                    "key": [{"b64": "AAAA" * 1056}, 0.0],
+                }
+            ]
+        },
+        {
+            "frames": [
+                {
+                    "row": 1,
+                    "series": "S",
+                    "decision": "approve",
+                    "added": "2026-01-01 00:00:00",
+                    "key": [{"b64": "AAAA" * 1056}, float("nan")],
+                }
+            ]
+        },
+        {
+            "frames": [
+                {
+                    "row": 1,
+                    "series": "S",
+                    "decision": "approve",
+                    "added": "2026-01-01 00:00:00",
+                    "key": [{"b64": "not!valid!base64"}, 1.4],
+                }
+            ]
+        },
+        {
+            "junk": [
+                {
+                    "row": 1,
+                    "series": "S",
+                    "origin": "block",
+                    "decision": "approve",
+                    "added": "",
+                    "review_id": None,
+                    "key": ["0000000000000001", 1.5],
+                }
+            ]
+        },
+    ],
+    ids=["zero-aspect", "nan-aspect", "bad-b64", "empty-added"],
+)
+def test_importing_record_rows_rejects_malformed_aspect_b64_and_timestamp(tmp_path, bad_rows):
+    """Minor #16: importing.record_rows rejects non-finite/non-positive aspect, invalid base64, and bad timestamps."""
+    rec = pilot_record()
+    rec["series"]["decisions"] = {"rows": {"junk": [], "frames": [], "marks": [], **bad_rows}, "templates": {}}
+    loaded = record.load(write(tmp_path, json.dumps(rec)))
+    assert loaded is not None
+    with pytest.raises(record.RecordError, match="malformed row"):
+        importing.record_rows(loaded)

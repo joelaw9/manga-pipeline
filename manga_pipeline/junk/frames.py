@@ -47,14 +47,9 @@ def frame_of_small(small: NDArray[np.uint8], aspect: float) -> Frame:
     return Frame(small[_MASK].reshape(-1), float(aspect))
 
 
-def frame(im: Image.Image, size: tuple[int, int] | None = None) -> Frame:
-    """Return the frame of a PIL page.
-
-    A JPEG not yet decoded is draft-decoded first, as the stored frames were (it changes the pixels). `size` = (width,
-    height) of the original page when `im` is already a draft decode; defaults to im.size.
-    """
-    w, h = size or im.size
-    im.draft("RGB", (W * 4, H * 4))  # JPEG only, no-op once decoded
+def frame(im: Image.Image) -> Frame:
+    """Return the frame of a PIL page."""
+    w, h = im.size
     return frame_of_small(np.asarray(im.convert("RGB").resize((W, H), Image.Resampling.BOX)), h / w)
 
 

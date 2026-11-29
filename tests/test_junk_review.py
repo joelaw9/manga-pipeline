@@ -703,3 +703,89 @@ def test_is_error_and_stderr_capture_do_not_burn_review_limit(world, tmp_path, m
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="OAuth token expired"):
         review_run.run(world.cfg, conn)
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)]
+
+
+@budget(load="db", seconds=15)
+def test_claude_token_scrubbed_across_boundary_straddling_stderr_denials_and_subtype(
+    world, tmp_path, monkeypatch, caplog
+):
+    """M19: non-empty claude_token is scrubbed from full stderr before tail slicing, denials, and subtype."""
+    tok = "sk-ant-oat-secret-987654321"
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["decide_batch:keep"])
+    world.cfg["junk"]["claude_path"] = str(exe)
+    world.cfg["junk"]["claude_token"] = tok
+
+    # Place token straddling the STDERR_TAIL boundary so post-slice scrubbing would leave a fragment behind.
+    pad_after = "y" * (review_run.STDERR_TAIL - len(tok) // 2)
+    raw_err = ("x" * 100 + tok + pad_after).encode("utf-8")
+
+    def fake_err(*_a, **kw):
+        kw["stdout"].write(
+            f'{{"type":"result","is_error":true,"subtype":"err-{tok}","num_turns":1,"duration_ms":1000}}\n'.encode()
+        )
+        kw["stderr"].write(raw_err)
+        return review_run.subprocess.CompletedProcess(["claude"], 0)
+
+    monkeypatch.setattr(review_run.subprocess, "run", fake_err)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError) as exc:
+        review_run.run(world.cfg, conn)
+    msg = str(exc.value)
+    assert tok not in msg
+    assert tok[len(tok) // 2 :] not in msg, f"token suffix leaked across STDERR_TAIL boundary: {msg!r}"
+    assert "[REDACTED]" in msg
+
+    def fake_denied(*_a, **kw):
+        kw["stdout"].write(
+            f'{{"type":"result","is_error":false,"subtype":"success",'
+            f'"permission_denials":[{{"tool_input":{{"command":"{tok}"}}}}],'
+            f'"num_turns":1,"duration_ms":1000}}\n'.encode()
+        )
+        return review_run.subprocess.CompletedProcess(["claude"], 0)
+
+    monkeypatch.setattr(review_run.subprocess, "run", fake_denied)
+    with (
+        caplog.at_level("WARNING"),
+        closing(db.connect(world.cfg)) as conn,
+        pytest.raises(review_run.ReviewError, match="refused 1 tool call"),
+    ):
+        review_run.run(world.cfg, conn)
+    assert tok not in caplog.text, f"token leaked in permission_denials warning: {caplog.text!r}"
+    assert "[REDACTED]" in caplog.text, f"expected redacted permission_denials warning, got: {caplog.text!r}"
+
+    # Empty token must not corrupt stderr text.
+    world.cfg["junk"]["claude_token"] = ""
+
+    def fake_plain(*_a, **kw):
+        kw["stderr"].write(b"plain failure message\n")
+        return review_run.subprocess.CompletedProcess(["claude"], 2)
+
+    monkeypatch.setattr(review_run.subprocess, "run", fake_plain)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="plain failure message"):
+        review_run.run(world.cfg, conn)
+
+
+@budget(load="pure")
+def test_rule_path_handles_windows_drive_unc_and_posix_paths():
+    """Minor #17a: rule_path preserves leading // for UNC paths while converting drive letters to //x/..."""
+    assert review_run.rule_path(PureWindowsPath("F:/share/candidates")) == "//f/share/candidates"
+    assert review_run.rule_path(PureWindowsPath("//server/share/candidates")) == "//server/share/candidates"
+    assert review_run.rule_path(PurePosixPath("/mnt/share/candidates")) == "//mnt/share/candidates"
+
+
+@budget(load="pure")
+def test_review_run_coalesces_null_json_fields():
+    """Minor #18: context, contexts, acts, and usage handle JSON null values without raising."""
+    null_usage = json.loads('{"input_tokens": null, "cache_creation_input_tokens": null}')
+    assert review_run.context(null_usage) == 0
+    lines = json.loads(
+        """[
+            {"type": "assistant", "message": {"id": "m1", "usage": null, "content": null}},
+            {"type": "assistant", "message": {"id": "m2", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": null}
+            ]}}
+        ]"""
+    )
+    assert review_run.contexts(lines) == "start 0, peak 0"
+    assert review_run.acts(lines, "p") == "reads 0, shown 0"
+    reply = json.loads('{"type": "result", "usage": null, "modelUsage": null, "duration_ms": null}')
+    assert review_run.usage(lines, reply) == "0 s, 0 tokens, start 0, peak 0 of 0"

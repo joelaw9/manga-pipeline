@@ -99,10 +99,12 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     if outcome:
         return outcome
     key = store.series_key(series)
+    try:
+        _sync_override_layout(ctx, series["id"], series["rules_key"])
+    except volumes.VolumeError as e:
+        return workflow.NeedsHuman(str(e))
     row = current_scan(ctx.conn, chapter)
-    if row is None:
-        return scan(ctx, chapter, series, key)
-    return decide(ctx, chapter, key, row)
+    return scan(ctx, chapter, series, key) if row is None else decide(ctx, chapter, key, row)
 
 
 def current_scan(conn: db.Connection, chapter: db.Row) -> db.Row | None:
@@ -185,6 +187,26 @@ def write_pages(
     return paths, names, sizes, measured
 
 
+def _sync_override_layout(ctx: workflow.Context, series_id: int, rules_key: str | None) -> str | None:
+    """Apply `<rules_key>.yaml`'s `layout` override if set, calling workflow.layout_changed when it differs."""
+    if not rules_key:
+        return None
+    wanted = volumes.override_layout(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), rules_key)
+    if not wanted:
+        return None
+    with db.transaction(ctx.conn):
+        before = ctx.conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
+        if before is not None and before[0] != wanted:
+            workflow.layout_changed(ctx.conn, series_id)
+        ctx.conn.execute(
+            """INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, %s, 'override')
+            ON CONFLICT (series_id) DO UPDATE SET layout = excluded.layout, origin = excluded.origin
+            WHERE series_conversion.layout <> excluded.layout OR series_conversion.origin <> excluded.origin""",
+            (series_id, wanted),
+        )
+    return wanted
+
+
 def _layout(ctx: workflow.Context, chapter: db.Row, series: db.Row, content_paths: list[Path]) -> str:
     """Return the series' layout (SPEC "State").
 
@@ -193,20 +215,8 @@ def _layout(ctx: workflow.Context, chapter: db.Row, series: db.Row, content_path
     OverrideError for a malformed override file. An override that changes a stored layout rescans the series' open
     downloads (workflow.layout_changed).
     """
-    wanted = volumes.override_layout(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), series["rules_key"])
+    wanted = _sync_override_layout(ctx, series["id"], series["rules_key"])
     if wanted:
-        with db.transaction(ctx.conn):
-            before = ctx.conn.execute(
-                "SELECT layout FROM series_conversion WHERE series_id = %s", (series["id"],)
-            ).fetchone()
-            if before is not None and before[0] != wanted:
-                workflow.layout_changed(ctx.conn, series["id"])
-            ctx.conn.execute(
-                """INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, %s, 'override')
-                ON CONFLICT (series_id) DO UPDATE SET layout = excluded.layout, origin = excluded.origin
-                WHERE series_conversion.layout <> excluded.layout OR series_conversion.origin <> excluded.origin""",
-                (series["id"], wanted),
-            )
         return wanted
     stored = ctx.conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series["id"],)).fetchone()
     if stored is not None:
@@ -657,6 +667,16 @@ def _agreed_strip(sc: chapter_scan.StoredStripScan, removed: Sequence[plan.Remov
         whole = all(r["end"] <= b["start"] or r["start"] >= b["end"] for r in removed)
         if row is not None and row["verdict"] == "keep" and whole:
             out += _named(f"block rows {b['start']}-{b['end']}", row)
+        for j in b["joins"]:
+            jwhole = all(r["end"] <= j["start"] or r["start"] >= j["end"] for r in removed)
+            jrow = memo.get(("probe", j["sig"]))
+            if jrow is not None and jrow["verdict"] == "keep" and jwhole:
+                out += _named(f"probe rows {j['start']}-{j['end']}", jrow)
+            rest = j["rest"]
+            if rest is not None and all(r["end"] <= rest["start"] or r["start"] >= rest["end"] for r in removed):
+                rrow = memo.get(("block", rest["sig"]))
+                if rrow is not None and rrow["verdict"] == "keep":
+                    out += _named(f"block rows {rest['start']}-{rest['end']}", rrow)
     return out
 
 
@@ -746,6 +766,11 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
     gone: the chapter is decided again and waits on what is still undecided then (a decision can make another candidate
     moot: a dropped page's band). Else NeedsHuman when one is unsure or stuck; else False.
     """
+    series = db.one_row(ctx.conn, "SELECT id, rules_key FROM series WHERE id = %s", (chapter["series_id"],))
+    try:
+        _sync_override_layout(ctx, series["id"], series["rules_key"])
+    except volumes.VolumeError as e:
+        return workflow.NeedsHuman(str(e))
     row = ctx.conn.execute(
         sql.SQL(
             "SELECT s.candidates, s.bundles FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id"
@@ -827,6 +852,7 @@ def write_images(ctx: workflow.Context, chapter: db.Row, key: str, drawn: Iterab
 
     info.json records where the unit sits, the removed ranges its context shows and the decisions its reason cites.
     """
+    seen_cache: candidates.SeenCache = {}
     for d in drawn:
         p = d.pick
         info: candidates.CandidateInfo = {
@@ -834,7 +860,7 @@ def write_images(ctx: workflow.Context, chapter: db.Row, key: str, drawn: Iterab
             "kind": p["kind"],
             "reason": p["reason"],
             "text": p["unit"].get("text", ""),
-            "chapters": candidates.chapters_showing(ctx.conn, key, seen_kind(p["kind"]), p["key"]),
+            "chapters": candidates.chapters_showing(ctx.conn, key, seen_kind(p["kind"]), p["key"], cache=seen_cache),
             "chapter": int(chapter["id"]),
             "position": d.position,
             "removed": d.removed,

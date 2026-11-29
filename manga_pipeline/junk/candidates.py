@@ -41,6 +41,8 @@ type Unit = (
 )
 # A junk_seen row: series key, kind, key, chapter identity, first seen, origin.
 type SeenRow = tuple[str, str, str, str, str, str]
+# Parsed junk_seen rows cached per (series_key, kind) across 1 chapter's decide.
+type SeenCache = dict[tuple[str, str], list[tuple[store.ParsedKey, str]]]
 
 
 class ProbeUnit(strip_units.Piece):
@@ -145,16 +147,28 @@ def write_seen(conn: db.Connection, rows: Iterable[SeenRow]) -> None:
     )
 
 
-def identities_showing(conn: db.Connection, series_key: str, kind: str, key: str) -> set[str]:
+def identities_showing(
+    conn: db.Connection, series_key: str, kind: str, key: str, *, cache: SeenCache | None = None
+) -> set[str]:
     """Return the chapter identities of the series that show a unit matching (kind, key)."""
     parsed = store.parse_key(kind, key)
+    if cache is not None:
+        ck = (series_key, kind)
+        if ck not in cache:
+            rows = conn.execute(
+                "SELECT key, identity FROM junk_seen WHERE series_key = %s AND kind = %s", (series_key, kind)
+            )
+            cache[ck] = [(store.parse_key(kind, k), ident) for k, ident in rows]
+        return {ident for stored, ident in cache[ck] if store.matches(stored, parsed)}
     rows = conn.execute("SELECT key, identity FROM junk_seen WHERE series_key = %s AND kind = %s", (series_key, kind))
     return {ident for k, ident in rows if store.matches(store.parse_key(kind, k), parsed)}
 
 
-def chapters_showing(conn: db.Connection, series_key: str, kind: str, key: str) -> int:
+def chapters_showing(
+    conn: db.Connection, series_key: str, kind: str, key: str, *, cache: SeenCache | None = None
+) -> int:
     """How many chapter identities of the series show a unit matching (kind, key)."""
-    return len(identities_showing(conn, series_key, kind, key))
+    return len(identities_showing(conn, series_key, kind, key, cache=cache))
 
 
 def strip_reasons(
@@ -185,9 +199,11 @@ def _key(unit: Unit) -> str:
     return unit["sig"]
 
 
-def _recurrence(conn: db.Connection, series_key: str, kind: str, key: str) -> list[str]:
+def _recurrence(
+    conn: db.Connection, series_key: str, kind: str, key: str, *, cache: SeenCache | None = None
+) -> list[str]:
     """["seen in N chapters"] when N >= RECUR_CHAPTERS chapters of the series show a unit matching (kind, key)."""
-    n = chapters_showing(conn, series_key, kind, key)
+    n = chapters_showing(conn, series_key, kind, key, cache=cache)
     return [f"seen in {n} chapters"] if n >= RECUR_CHAPTERS else []
 
 
@@ -206,7 +222,11 @@ def _flagged_probe(decisions: store.Decisions, block: strip_units.BlockUnit, wor
 
 
 def _block_candidate(
-    conn: db.Connection, decisions: store.Decisions, block: strip_units.BlockUnit, words: ocr.WordLists
+    conn: db.Connection,
+    decisions: store.Decisions,
+    block: strip_units.BlockUnit,
+    words: ocr.WordLists,
+    cache: SeenCache,
 ) -> Candidate | None:
     """Return a strip edge block's candidate, or None.
 
@@ -222,7 +242,7 @@ def _block_candidate(
     reasons, cited = strip_reasons(decisions, block, "block", words)
     if block.get("rest"):
         reasons.append("the rest of a block whose edge piece is junk")
-    reasons += _recurrence(conn, decisions.series_key, "block", key)
+    reasons += _recurrence(conn, decisions.series_key, "block", key, cache=cache)
     if not reasons:
         return None
     return {"kind": "block", "key": key, "unit": block, "reason": "; ".join(reasons), "cited": cited}
@@ -238,12 +258,13 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
     an unsignable key (no decision could be written on it), a block's probe included.
     """
     decisions = store.Decisions(conn, series_key)
+    seen_cache: SeenCache = {}
     out: list[Candidate] = []
     for u in undecided:
         kind, key = u["kind"], _key(u)
         found: Candidate | None
         if u["kind"] == "block":
-            found = _block_candidate(conn, decisions, u, words)
+            found = _block_candidate(conn, decisions, u, words, seen_cache)
         elif store.unsignable(kind, key):
             continue
         elif u["kind"] == "logo":
@@ -253,7 +274,7 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
             reasons: list[str] = (
                 ["tail piece after a credit band"]
                 if kind == "piece"
-                else [*u.get("reasons", []), *_recurrence(conn, series_key, kind, key)]
+                else [*u.get("reasons", []), *_recurrence(conn, series_key, kind, key, cache=seen_cache)]
             )
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)} if reasons else None
         if found is not None:

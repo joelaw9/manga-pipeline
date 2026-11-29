@@ -133,10 +133,11 @@ def format_listing(
     for n, members in enumerate(bundled, 1):
         for r in members:
             labels.setdefault(r["id"], []).append(f"bundle {n}")
+    counts = _waiting_counts(conn, [int(r["id"]) for r in rows])
     out: list[str] = []
     for r in rows:
         folder = candidates.folder(cfg, r["folder"])
-        fields: list[str] = [str(r["id"]), r["series_key"], r["kind"], f"chapters {chapters(conn, r['id'])}"]
+        fields: list[str] = [str(r["id"]), r["series_key"], r["kind"], f"chapters {counts.get(int(r['id']), 0)}"]
         if everything:
             fields += [f"reviews {r['reviews']}", f"verdict {r['verdict'] or '-'}"]
         fields += labels.get(r["id"], [])
@@ -150,6 +151,21 @@ def format_listing(
             ids = ",".join(str(r["id"]) for r in members)
             out.append("\t".join([name.replace("-", " "), f"ids {ids}", *(str(s) for s in sheet_paths)]))
     return out
+
+
+def _waiting_counts(conn: db.Connection, candidate_ids: Sequence[int]) -> dict[int, int]:
+    """Return {candidate_id: waiting chapter count} for all candidate_ids in 1 query."""
+    if not candidate_ids:
+        return {}
+    rows = conn.execute(
+        """SELECT cid::bigint, count(DISTINCT c.id) FROM junk_scan js
+        JOIN chapter c ON c.id = js.chapter_id
+        CROSS JOIN LATERAL jsonb_array_elements_text(js.candidates::jsonb) AS cid
+        WHERE c.stage = 'junk' AND c.status != 'done' AND cid::bigint = ANY(%s)
+        GROUP BY cid::bigint""",
+        (list(candidate_ids),),
+    ).fetchall()
+    return {int(cid): int(n) for cid, n in rows}
 
 
 def chapters(conn: db.Connection, candidate_id: int) -> int:

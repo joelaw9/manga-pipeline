@@ -2004,3 +2004,154 @@ def test_unsure_candidate_is_held_for_human_despite_other_series_agreement(site)
         )
         assert c3 in {r["id"] for r in candidates.open_rows(conn)}, "unsure candidate c3 remains open"
         review.decide(conn, [c3], "keep", None, "2026-01-01T00:01:00Z")
+
+
+@budget(load="db", seconds=15)
+def test_override_layout_change_rescans_waiting_junk_and_pulls_convert_chapter_back(site):
+    """M1: changing layout in <rules_key>.yaml wakes waiting junk chapters and pulls convert chapters back."""
+    site.download("Alpha", 1, cbz(seed="wait-ch", credit=True))
+    site.download("Alpha", 2, cbz(seed="clean-ch", credit=False))
+    site.parts()
+    # Ch 1 is waiting on junk_decision (has junk_scan under pages); Ch 2 passed junk -> convert/comicinfo.
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        ((sid, rules_key),) = conn.execute("SELECT id, rules_key FROM series WHERE name = 'Alpha'").fetchall()
+        conn.execute(
+            "UPDATE chapter SET stage = 'convert', status = 'ready' WHERE series_id = %s AND number = 2", (sid,)
+        )
+    assert site.rows("SELECT layout FROM series_conversion WHERE series_id = %s", sid) == [("pages",)]
+    overrides = config.abs_path(site.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    (overrides / f"{rules_key}.yaml").write_text("layout: strip\n", encoding="utf-8")
+
+    # Run process: junk_decision_over syncs override layout, pulls Ch 2 back, and rescans Ch 1.
+    run_part(site.cfg, process)
+    assert site.rows("SELECT layout, origin FROM series_conversion WHERE series_id = %s", sid) == [
+        ("strip", "override")
+    ], "override layout applied even when only waiting junk + convert chapters existed"
+    scans = site.rows(
+        "SELECT c.number, COALESCE(js.scan, ce.scan) FROM chapter c "
+        "LEFT JOIN junk_scan js ON js.chapter_id = c.id "
+        "LEFT JOIN chapter_edit ce ON ce.chapter_id = c.id "
+        "WHERE c.series_id = %s ORDER BY c.number",
+        sid,
+    )
+    assert len(scans) == 2
+    for num, raw in scans:
+        assert raw is not None, f"Ch {num} missing scan"
+        assert json.loads(raw)["layout"] == "strip", f"Ch {num} was not re-scanned under strip"
+
+
+@budget(load="db", seconds=15)
+def test_override_layout_invalid_yaml_marks_needs_human_in_junk_run_and_decision_over(site):
+    """M1: malformed override YAML marks the chapter needs_human in both junk.run and junk_decision_over."""
+    # Case 1: junk.run path (fresh chapter at junk).
+    site.download("BadRun", 1, cbz(seed="bad-run", credit=False))
+    run_part(site.cfg, intake)
+    ((sid1, rk1),) = site.rows("SELECT id, rules_key FROM series WHERE name = 'BadRun'")
+    overrides = config.abs_path(site.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    (overrides / f"{rk1}.yaml").write_text("layout: bogus\n", encoding="utf-8")
+    run_part(site.cfg, process)
+    status1 = site.rows("SELECT status, last_error FROM chapter WHERE series_id = %s", sid1)
+    assert status1[0][0] == "needs_human", status1
+    assert "layout" in (status1[0][1] or ""), status1
+
+    # Case 2: junk_decision_over path (waiting chapter at junk).
+    site.download("BadWait", 1, cbz(seed="bad-wait", credit=True))
+    site.parts()
+    ((sid2, rk2),) = site.rows("SELECT id, rules_key FROM series WHERE name = 'BadWait'")
+    assert site.rows("SELECT status, waiting_on FROM chapter WHERE series_id = %s", sid2) == [
+        ("waiting", "junk_decision")
+    ]
+    (overrides / f"{rk2}.yaml").write_text("layout: bogus\n", encoding="utf-8")
+    run_part(site.cfg, process)
+    status2 = site.rows("SELECT status, last_error FROM chapter WHERE series_id = %s", sid2)
+    assert status2[0][0] == "needs_human", status2
+    assert "layout" in (status2[0][1] or ""), status2
+
+
+@budget(load="pure")
+def test_agreed_strip_logs_kept_probes_and_kept_remainders_without_duplicate_block_probe():
+    """Minor #16: agreed_units logs kept probes and kept remainders via their own kinds without duplicating."""
+    sc: chapter_scan.StoredStripScan = {
+        "layout": "strip",
+        "width": 800,
+        "height": 2000,
+        "gaps": [],
+        "spans": [],
+        "measured": {},
+        "middle": [],
+        "marks": [],
+        "blocks": [
+            {
+                "where": "head",
+                "start": 0,
+                "end": 500,
+                "sig": "blk-kept-probe",
+                "joins": [
+                    {
+                        "start": 0,
+                        "end": 120,
+                        "sig": "shared-sig",
+                        "uniform": False,
+                        "rest": {"start": 120, "end": 500, "sig": "rest-1"},
+                    }
+                ],
+            },
+            {
+                "where": "tail",
+                "start": 1400,
+                "end": 2000,
+                "sig": "blk-removed-probe",
+                "joins": [
+                    {
+                        "start": 1800,
+                        "end": 2000,
+                        "sig": "probe-rm",
+                        "uniform": False,
+                        "rest": {"start": 1400, "end": 1800, "sig": "rest-kept"},
+                    }
+                ],
+            },
+        ],
+    }
+    agreed_keep = db.row(id=10, verdict="keep", decider=store.AGREEMENT, agreeing=(1, 2))
+    agreed_rm = db.row(id=99, verdict="junk", decider=store.AGREEMENT, agreeing=(3, 4))
+    memo: junk_stage.Memo = {
+        ("probe", "shared-sig"): agreed_keep,
+        ("block", "shared-sig"): agreed_keep,  # must NOT cause a duplicate entry for the probe
+        ("probe", "probe-rm"): agreed_rm,
+        ("block", "rest-kept"): agreed_keep,
+    }
+    edit: plan.ChapterEdit = {
+        "drop_pages": [],
+        "bands": [],
+        "strip_removed": [{"start": 1800, "end": 2000, "why": "probe", "hash": "probe-rm", "decision": 99}],
+        "split": False,
+        "split_pages": None,
+        "join": [],
+        "blank": [],
+    }
+    applied = chapter_scan.Applied(edit=edit, undecided=[], watermarks=[], problem=None, rest=[])
+    lines = junk_stage.agreed_units(sc, applied, memo)
+    probe_lines = [x for x in lines if "rows 0-120" in x]
+    assert len(probe_lines) == 1, lines
+    assert probe_lines[0].startswith("probe rows 0-120"), lines
+    assert any(x.startswith("block rows 1400-1800") for x in lines), f"kept remainder missing: {lines}"
+    assert any(x.startswith("probe rows 1800-2000") for x in lines), f"removed probe missing: {lines}"
+
+
+@budget(load="db", seconds=5)
+def test_clean_staging_propagates_share_oserror(site, monkeypatch):
+    """Minor #16: process.clean_staging uses iterdir() so share OSErrors propagate instead of being swallowed."""
+    staging = config.abs_path(site.cfg["paths"]["staging"])
+    real_iterdir = Path.iterdir
+
+    def boom(self):
+        if self == staging:
+            raise OSError(5, "Input/output error")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", boom)
+    with closing(db.connect(site.cfg)) as conn, pytest.raises(OSError, match="Input/output error"):
+        process.clean_staging(site.world.context(conn, "process"))
