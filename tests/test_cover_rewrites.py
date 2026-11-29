@@ -9,6 +9,7 @@ import io
 import json
 import zipfile
 from contextlib import closing
+from pathlib import PurePosixPath
 
 import pytest
 from PIL import Image
@@ -35,7 +36,7 @@ from tests.builders import claimed, one
 from tests.pages import solid_png
 from tests.test_rewrites import SERIES, files, override, progress, read, scan
 from tests.timing import budget
-from tests.world import World, bulk_record, cbz, comicinfo
+from tests.world import World, cbz, comicinfo
 
 
 @pytest.fixture
@@ -96,12 +97,16 @@ def library(world, cover=(), mixed=()):
 
 
 def recorded_covers(world, kid, covers):
-    """Make the series' record list covers {volume: output}; the files' covers are read again."""
-    bulk = (("Vol.1 Ch.1.cbz", "Grp_Chapter 1", "1", "1"), ("Vol.1 Ch.2.cbz", "Grp_Chapter 2", "2", "1"))
-    chapters = [(o, f"{s}.cbz", n, (world.library / SERIES / o).read_bytes(), v) for o, s, n, v in bulk]
-    record = bulk_record(SERIES, kid, chapters, basis="filename", covers=covers)
-    (world.library / SERIES / ".optimizer.json").write_text(json.dumps(record), encoding="utf-8")
-    world.rows("UPDATE published_file SET cover_state = NULL RETURNING id")
+    """Set the series' bulk files' cover_state from covers {volume: output}, matching baseline/backfill."""
+    by_output = {name: f"volume:{names.fmt_num(names.to_volume(str(v)))}" for v, name in covers.items()}
+    rows = world.rows(
+        "SELECT f.id, f.library_path FROM published_file f JOIN series s ON s.id = f.series_id"
+        " WHERE s.kavita_series_id = %s AND f.origin = 'bulk'",
+        kid,
+    )
+    for fid, path in rows:
+        state = by_output.get(PurePosixPath(path).name, rewrite_covers.NONE)
+        world.rows("UPDATE published_file SET cover_state = %s WHERE id = %s RETURNING id", state, fid)
 
 
 def store_image(world, volume, data):
@@ -314,11 +319,11 @@ def test_a_wanted_cover_failing_to_the_limit_is_listed_and_no_longer_fetched(wor
 
 
 @budget(load="db", seconds=60)
-def test_a_record_that_cannot_be_read_skips_its_series_and_the_run_goes_on(world):
+def test_a_file_that_cannot_be_read_skips_its_series_and_the_run_goes_on(world):
     library(world)
     world.rows("UPDATE published_file SET cover_state = NULL RETURNING id")
     world.rows("DELETE FROM series_naming RETURNING series_id")
-    (world.library / SERIES / ".optimizer.json").write_text("{not json", encoding="utf-8")
+    (world.library / SERIES / "Vol.1 Ch.1.cbz").write_bytes(b"not a zip")
     override(world, {1: "1-2", 2: "3-"})
     world.run(export)
     assert rewrites(world) == [], "not compared: its covers are unknown"
@@ -433,8 +438,8 @@ def test_validate_gives_no_second_cover_to_a_volume_a_published_file_is_queued_t
 
 @budget(load="db", seconds=60)
 def test_comicinfo_run_again_after_convert_shifts_the_page_entries_once(world):
-    library(world, cover=("Vol.1 Ch.2.cbz",))
-    recorded_covers(world, 1, {1: "Vol.1 Ch.2.cbz"})
+    kid = library(world, cover=("Vol.1 Ch.2.cbz",))
+    recorded_covers(world, kid, {1: "Vol.1 Ch.2.cbz"})
     world.run(export)
     override(world, {1: "1", 2: "2-"})
     world.run(export)
@@ -551,6 +556,18 @@ def test_a_pipeline_files_unknown_cover_state_is_read_from_its_member_list(world
         series = db.one_row(conn, "SELECT * FROM series WHERE origin = 'kavita'")
         assert rewrite_covers.fill_states(world.context(conn, "export"), series), "every state known"
     assert states(world)[f"library/{SERIES}/Ch.3.cbz"] == "volume:2", "its 000_cover page is its volume's cover"
+
+
+@budget(load="db", seconds=60)
+def test_a_bulk_files_unknown_cover_state_is_read_from_its_member_list_without_record(world):
+    library(world, cover=("Vol.1 Ch.1.cbz",))
+    (world.library / SERIES / ".optimizer.json").unlink()
+    world.rows("UPDATE published_file SET cover_state = NULL WHERE origin = 'bulk' RETURNING id")
+    with closing(db.connect(world.cfg)) as conn:
+        series = db.one_row(conn, "SELECT * FROM series WHERE origin = 'kavita'")
+        assert rewrite_covers.fill_states(world.context(conn, "export"), series), "every state known without record"
+    assert states(world)[f"library/{SERIES}/Vol.1 Ch.1.cbz"] == "volume:1"
+    assert states(world)[f"library/{SERIES}/Vol.1 Ch.2.cbz"] == "none"
 
 
 @budget(load="db", seconds=60)
