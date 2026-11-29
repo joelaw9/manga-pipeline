@@ -74,18 +74,37 @@ class _State(TypedDict):
     cover: str | None  # sha256
 
 
+MIN_DUPLICATE_GROUP = 2
+
+
+def _exempt_duplicates(ctx: workflow.Context, candidates: set[int], rules_keys: dict[int, str]) -> set[int]:
+    """Return the subset of candidate series ids marked not_duplicates: true in their override file."""
+    overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
+    exempt: set[int] = set()
+    for sid in candidates:
+        if (rk := rules_keys.get(sid)) is None:
+            continue
+        try:
+            if volumes.not_duplicates(overrides, rk):
+                exempt.add(sid)
+        except volumes.OverrideError as e:
+            log.warning("series %s: ignoring malformed override file for not_duplicates: %s", sid, e)
+    return exempt
+
+
 def duplicate_series(ctx: workflow.Context) -> set[int]:
     """Return the ids of live Kavita-held series currently in a duplicate group (merge.find_duplicates)."""
     lib_id = ctx.cfg["kavita"]["library_id"]
-    live = {s["id"]: s for s in ctx.kavita.series_in_library(lib_id)}
-    if not live:
-        return set()
     rows = ctx.conn.execute(
         """SELECT id, kavita_series_id, kavita_library_id, name, rules_key FROM series
-        WHERE kavita_library_id = %s AND kavita_series_id = ANY(%s)""",
-        (lib_id, sorted(live)),
+        WHERE kavita_library_id = %s AND kavita_series_id IS NOT NULL""",
+        (lib_id,),
     ).fetchall()
-    if not rows:
+    if len(rows) < MIN_DUPLICATE_GROUP:
+        return set()
+    live = {s["id"]: s for s in ctx.kavita.series_in_library(lib_id)}
+    rows = [r for r in rows if r["kavita_series_id"] in live]
+    if len(rows) < MIN_DUPLICATE_GROUP:
         return set()
     by_series: dict[int, list[tuple[str, str, str]]] = {}
     for r in ctx.conn.execute(
@@ -94,17 +113,12 @@ def duplicate_series(ctx: workflow.Context) -> set[int]:
         (list(merge.DUPLICATE_SOURCES),),
     ):
         by_series.setdefault(r["series_id"], []).append((r["source"], r["origin"], r["source_id"]))
-    overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
-    exempt: set[int] = set()
     entries: list[merge.DuplicateEntry] = []
+    rules_keys: dict[int, str] = {}
     for r in rows:
         sid = r["id"]
         if r["rules_key"]:
-            try:
-                if volumes.not_duplicates(overrides, r["rules_key"]):
-                    exempt.add(sid)
-            except volumes.OverrideError as e:
-                log.warning("series %s: ignoring malformed override file for not_duplicates: %s", sid, e)
+            rules_keys[sid] = r["rules_key"]
         agreed, _ = ids.resolve(by_series.get(sid, ()))
         entries.append(
             {
@@ -114,7 +128,11 @@ def duplicate_series(ctx: workflow.Context) -> set[int]:
                 "ids": agreed,
             }
         )
-    return merge.find_duplicates(entries, exempt)
+    candidates = merge.find_duplicates(entries)
+    if not candidates:
+        return set()
+    exempt = _exempt_duplicates(ctx, candidates, rules_keys)
+    return merge.find_duplicates(entries, exempt) if exempt else candidates
 
 
 def inputs(version: int, rules: tags.Rules, *, duplicate: bool = False) -> str:
