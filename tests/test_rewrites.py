@@ -779,3 +779,116 @@ def test_metadata_rewrite_with_missing_staged_file_is_cleared_and_recompared(wor
     assert world.rows("SELECT comicinfo_title FROM published_file WHERE id = %s", file_id) == [("Renamed",)], (
         "the next export re-compares and completes the metadata rewrite"
     )
+
+
+@budget(load="db", seconds=15)
+def test_publish_refuses_to_reuse_a_gone_files_busy_row(world):
+    """publish.run returns NeedsHuman without moving staged when a gone file's row is FILE_BUSY."""
+    library(world)
+    ((sid, fid),) = world.rows(
+        "SELECT series_id, id FROM published_file WHERE library_path = %s", f"library/{SERIES}/Ch.3.cbz"
+    )
+    target = world.library / SERIES / "Ch.3.cbz"
+    target.unlink()
+    stale_staged = config.abs_path(world.cfg["paths"]["staging"]) / "stale-rewrite.cbz"
+    stale_staged.write_bytes(cbz(pages=4, seed="stale"))
+    world.rows(
+        """UPDATE published_file
+        SET pending_path = %s, pending_staged = 'staging/stale-rewrite.cbz', pending_size = %s, pending_step = 0
+        WHERE id = %s RETURNING id""",
+        f"library/{SERIES}/Vol.2 Ch.3.cbz",
+        stale_staged.stat().st_size,
+        fid,
+    )
+    new_staged = config.abs_path(world.cfg["paths"]["staging"]) / "new-ch3.cbz"
+    new_staged.write_bytes(cbz(pages=4, seed="new3"))
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
+            naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,3,""]', 3, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.3.cbz',
+            'digest3', 'staging/new-ch3.cbz', %s, %s, %s, '3', 'main', 'none', '{"cover":null}',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        new_staged.stat().st_size,
+        f"library/{SERIES}/Ch.3.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        outcome = publish.run(ctx, chapter)
+    assert isinstance(outcome, workflow.NeedsHuman), f"expected NeedsHuman on busy gone row, got {outcome!r}"
+    assert "open work" in outcome.reason
+    assert new_staged.exists(), "staged file is untouched when publish refuses"
+    assert not target.exists(), "library target is not written when publish refuses"
+
+
+@budget(load="db", seconds=15)
+def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(world):
+    """publish.run reusing a gone file's idle row resets every non-PK column cleanly."""
+    library(world)
+    ((sid, fid),) = world.rows(
+        "SELECT series_id, id FROM published_file WHERE library_path = %s", f"library/{SERIES}/Ch.3.cbz"
+    )
+    target = world.library / SERIES / "Ch.3.cbz"
+    target.unlink()
+    world.rows(
+        """UPDATE published_file
+        SET joined_parts = 3, wait_charges = 2, pending_attempts = 4,
+            carry_pages_read = 5, carry_old_pages = 10, carry_new_pages = 10,
+            carry_page_shift = 1, carry_kavita_modified = '2026-01-01T00:00:00',
+            original = 'retention/Src/S/old.cbz', previous = 'retention/library-files/S/prev.cbz',
+            previous_values = '{"before": {}}'::jsonb
+        WHERE id = %s RETURNING id""",
+        fid,
+    )
+    new_staged = config.abs_path(world.cfg["paths"]["staging"]) / "fresh-ch3.cbz"
+    new_staged.write_bytes(cbz(pages=4, seed="fresh3"))
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
+            naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,3,""]', 3, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.3.cbz',
+            'digest-fresh3', 'staging/fresh-ch3.cbz', %s, %s, %s, '3', 'main', 'none', '{"cover":null}',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        new_staged.stat().st_size,
+        f"library/{SERIES}/Ch.3.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        outcome = publish.run(ctx, chapter)
+        assert isinstance(outcome, workflow.Done), f"expected Done, got {outcome!r}"
+        with db.transaction(conn):
+            assert outcome.record is not None
+            outcome.record(conn)
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        all_cols = {
+            r[0]
+            for r in conn.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'published_file'"
+            ).fetchall()
+        }
+    assert set(row.keys()) == all_cols
+    reset_to_none = (
+        "joined_parts",
+        "indexed_since",
+        "pending_error",
+        "original",
+        "previous",
+        "previous_values",
+        "unedited",
+        *rewrite.PENDING,
+        *rewrite.CARRY,
+    )
+    for col in reset_to_none:
+        assert row[col] is None, f"published_file.{col} was not reset: {row[col]!r}"
+    assert row["wait_charges"] == 0, f"wait_charges was not reset: {row['wait_charges']!r}"
+    assert row["pending_attempts"] == 0, f"pending_attempts was not reset: {row['pending_attempts']!r}"
+    assert row["state"] == "unconfirmed"
+    assert row["junk_chapter"] == cid

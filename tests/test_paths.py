@@ -143,3 +143,19 @@ def test_no_stored_path_is_absolute_after_a_full_run(tmp_path, monkeypatch):
     assert any(p.startswith("library/") for p in found)
     assert all(is_stored_form(p) for p in found), [p for p in found if not is_stored_form(p)]
     assert json.dumps(found)  # all text
+
+
+@budget(load="fs")
+def test_to_local_rejects_empty_dot_and_windows_drive_segments_while_keeping_mid_colon(tmp_path):
+    r"""config.to_local rejects empty, '.', '..', '\', and Windows drive segments while keeping mid-segment colons."""
+    cfg = share_paths(config.cached(), tmp_path / "share")
+    assert config.to_local(cfg, "library/Re:Zero/Ch.1.cbz") == tmp_path / "share" / "library" / "Re:Zero" / "Ch.1.cbz"
+    for bad in ("library/S/./Ch.1.cbz", "library/S//Ch.1.cbz", "library/S/"):
+        with pytest.raises(config.PathError):
+            config.to_local(cfg, bad)
+    if (tmp_path / "share").drive:
+        drive = (tmp_path / "share").drive[0]
+        other = "C" if drive.upper() != "C" else "D"
+        for seg in (f"library/{other}: The Money/Ch.1.cbz", f"library/{drive}: The Money/Ch.1.cbz"):
+            with pytest.raises(config.PathError):
+                config.to_local(cfg, seg)

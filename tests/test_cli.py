@@ -8,6 +8,8 @@ import dataclasses
 import errno
 import io
 import logging
+import os
+import re
 import signal
 import subprocess
 import sys
@@ -544,3 +546,46 @@ def test_sigterm_during_run_part_skips_finally_db_writes(tmp_path):
         assert conn.execute("SELECT value FROM meta WHERE key = 'intake.last_end'").fetchone() is None, (
             "SIGTERM skips finally DB writes so connection closes immediately"
         )
+
+
+@budget(load="db", seconds=5)
+def test_state_doctor_warns_and_skips_windows_unusable_paths(tmp_path, monkeypatch, capsys):
+    """On Windows, state doctor warns on and skips workflow.unusable_here library and protected retention paths."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    lib_root = config.abs_path(cfg["paths"]["library"])
+    suw = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]) / "mangas")
+    kav = FakeKavita({cfg["kavita"]["library_id"]: "/kavita"}, {"/kavita": str(lib_root)})
+    monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: suw)
+    monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: kav)
+    if os.name != "nt":
+        monkeypatch.setattr(workflow, "unusable_here", lambda s: re.search(workflow.WINDOWS_UNUSABLE, s) is not None)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/C: The Money/c1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline')""",
+                (sid,),
+            )
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, original)
+                VALUES ('library/Re:Zero/c1.cbz', %s, '["",null,null,2,""]', 'confirmed', 'pipeline',
+                    'retention/library-files/C: The Money/c1.cbz') RETURNING id""",
+                (sid,),
+            )[0]
+        cid = add_chapter(conn, sid, "c2", "discover", number=2)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE chapter SET published_file_id = %s, download_path = 'staging/adopted/2/c1.cbz' WHERE id = %s",
+                (fid, cid),
+            )
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "warning:" in out
+    assert "library/C: The Money/c1.cbz" in out
+    assert "library/Re:Zero/c1.cbz" in out
+    assert "retention/library-files/C: The Money/c1.cbz" in out
+    assert "doctor: ok" in out

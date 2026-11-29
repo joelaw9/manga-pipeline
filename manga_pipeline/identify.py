@@ -369,7 +369,7 @@ def _folder(ctx: workflow.Context, kavita_series_id: int) -> tuple[str, None] | 
     """Return (the series folder in stored form, None) or (None, why it has none)."""
     try:
         return kavita_link.library_folder(ctx.cfg, ctx.kavita.series_folder(kavita_series_id)), None
-    except (kavita_client.FolderError, config.PathError) as e:
+    except (kavita_client.FolderError, config.PathError, ValueError) as e:
         return None, str(e)
 
 
@@ -471,7 +471,7 @@ def link(
     found = _kavita_series(cfg, kavita, kavita_series_id)
     try:
         series_dir = kavita_link.library_folder(cfg, kavita.series_folder(kavita_series_id))
-    except (kavita_client.FolderError, config.PathError) as e:
+    except (kavita_client.FolderError, config.PathError, ValueError) as e:
         raise workflow.Refused(str(e)) from None
     with db.transaction(conn):
         series_id = _link_row(conn, subject, kavita_series_id)

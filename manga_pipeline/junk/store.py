@@ -157,7 +157,7 @@ def in_lookup_order(rows: Iterable[db.Row]) -> list[db.Row]:
 
 
 type Keyed = tuple[db.Row, ParsedKey]  # a decision row and its key parsed (parse_key)
-type Version = tuple[str, int | None, int | None]  # the store's version: database id, largest decision id, act id
+type Version = tuple[str, int | None, int | None, str]  # database id, max decision id, max act id, unsure candidate ids
 
 
 class _Binned(NamedTuple):
@@ -187,13 +187,14 @@ class Index:
     row by kind, for agreement.
     """
 
-    def __init__(self, rows: Iterable[db.Row]) -> None:
-        """File active decision rows, each key parsed (ValueError, or OSError for a logo's, for one that does not)."""
+    def __init__(self, rows: Iterable[db.Row], unsure: Iterable[db.Row] = ()) -> None:
+        """File active decision rows and unsure candidates, each key parsed."""
         self._own: dict[str, list[Keyed]] = {}
         self._cuts: dict[str, list[db.Row]] = {}
         self._bins: dict[tuple[str, int, int], list[_Binned]] = {}
         self._ordered: dict[str, list[Keyed]] = {}
         self._plain: dict[str, list[Keyed]] = {}
+        self._unsure: dict[str, list[tuple[str, ParsedKey]]] = {}
         for row in sorted(rows, key=lambda r: r["id"], reverse=True):  # newest id first: lookup order's tie order
             key = parse_key(row["kind"], row["key"])
             if row["kind"] == "cut":
@@ -208,6 +209,12 @@ class Index:
                 self._plain.setdefault(row["kind"], []).append((row, key))
         for cut_rows in self._cuts.values():
             cut_rows.sort(key=lambda r: (r["decided_at"], r["id"]))
+        for row in unsure:
+            self._unsure.setdefault(row["series_key"], []).append((row["kind"], parse_key(row["kind"], row["key"])))
+
+    def unsure(self, key: str) -> list[tuple[str, ParsedKey]]:
+        """Return (kind, parsed key) of unsure candidates in series key `key`."""
+        return self._unsure.get(key, [])
 
     def ordered(self, key: str) -> list[Keyed]:
         """Return the rows but cuts of series key `key` alone, in lookup order (built once per key).
@@ -236,24 +243,26 @@ class Index:
         return [row for kind in kinds for row, stored in self._plain.get(kind, []) if matches(stored, key)]
 
 
-def index_of(rows: Iterable[db.Row]) -> Index:
-    """Return the index of active decision rows, a pure function of them (Index's errors for a key that does not parse).
+def index_of(rows: Iterable[db.Row], unsure: Iterable[db.Row] = ()) -> Index:
+    """Return the index of active decision rows (and unsure candidates), a pure function of them.
 
     The name the plan's oracle replay builds 1 index per series with (plan phase-10-6, step 2).
     """
-    return Index(rows)
+    return Index(rows, unsure)
 
 
 VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'), (SELECT max(id) FROM junk_decision),
-    (SELECT max(id) FROM junk_act)""")
+    (SELECT max(id) FROM junk_act),
+    (SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM junk_candidate
+        WHERE verdict = 'unsure' AND closed_at IS NULL)""")
 _cached: list[tuple[Version, Index]] = []  # the process's store index under its version (index), at most 1: read
 # outside any transaction, so it names committed rows only
 
 
 def version(conn: db.Connection) -> Version:
-    """Return the store's version: the database id, the largest decision id and the largest act id (None: none)."""
-    db_id, decision, act = db.one_row(conn, VERSION)
-    return db_id, decision, act
+    """Return the store's version: database id, largest decision id, largest act id, and sorted unsure candidate ids."""
+    db_id, decision, act, unsure = db.one_row(conn, VERSION)
+    return db_id, decision, act, unsure
 
 
 def index(conn: db.Connection) -> Index:
@@ -278,7 +287,12 @@ def _read(conn: db.Connection, *, keep: bool) -> Index:
     now = version(conn)
     if _cached and _cached[0][0] == now:
         return _cached[0][1]
-    built = index_of(conn.execute(sql.SQL("SELECT * FROM junk_decision WHERE {}").format(ACTIVE)).fetchall())
+    built = index_of(
+        conn.execute(sql.SQL("SELECT * FROM junk_decision WHERE {}").format(ACTIVE)).fetchall(),
+        conn.execute(
+            "SELECT series_key, kind, key FROM junk_candidate WHERE verdict = 'unsure' AND closed_at IS NULL"
+        ).fetchall(),
+    )
     if keep:
         _cached[:] = [(now, built)]
     return built
@@ -390,6 +404,11 @@ class Decisions:
         real decision) with decider AGREEMENT, no chain (it acts plain: D10) and `agreeing`, every agreeing id sorted.
         """
         if kind in NEVER_AGREED:
+            return None
+        if any(
+            cand_kind in DECIDING[kind] and matches(cand_key, key)
+            for cand_kind, cand_key in self._index.unsure(self.series_key)
+        ):
             return None
         found = self._index.matching(DECIDING[kind], key)
         hits = [r for r in found if r["series_key"] not in (self.series_key, GLOBAL)]

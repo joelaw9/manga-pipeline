@@ -371,7 +371,7 @@ class Kavita:
         """
         for prefix, local in self._path_map:
             if kavita_path == prefix or kavita_path.startswith(prefix + "/"):
-                return Path(local, *kavita_path[len(prefix) :].split("/"))
+                return config.join_below(Path(local), kavita_path[len(prefix) :].removeprefix("/"))
         msg = f"Kavita path {kavita_path} is under no prefix of paths.kavita_path_map"
         raise ValueError(msg)
 

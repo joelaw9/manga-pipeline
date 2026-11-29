@@ -118,6 +118,22 @@ def path_clash(
     return None
 
 
+def _row_busy(conn: db.Connection, library_path: str, chapter_id: int) -> bool:
+    """Return whether an existing published_file at library_path is busy or another open chapter targets it."""
+    return (
+        conn.execute(
+            sql.SQL(
+                """SELECT 1 FROM published_file p WHERE p.library_path = %s AND {busy}
+                UNION ALL
+                SELECT 1 FROM chapter c WHERE c.library_path = %s AND c.id <> %s AND c.status <> 'done'
+                LIMIT 1"""
+            ).format(busy=workflow.FILE_BUSY.format(p=sql.Identifier("p"))),
+            (library_path, library_path, chapter_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     """Rename the staged CBZ into the series' folder as it is now, never over a library file, and record the result.
 
@@ -136,6 +152,8 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         raise FileNotFoundError(msg)
     if queued(ctx.conn, chapter["series_id"], library_path):
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
+    if _row_busy(ctx.conn, library_path, chapter["id"]):
+        return workflow.NeedsHuman(f"{target} has open work on its gone file's row; settle it first")
     if errors.exists(staged):
         if errors.exists(target):
             return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
@@ -150,10 +168,25 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     # else: the rename happened before a crash; carry on
 
     def record(conn: db.Connection) -> None:
-        values: dict[str, object] = {"library_path": library_path, "state": "unconfirmed", **row_values(conn, chapter)}
-        # a reused row's are a gone file's
-        values |= {"original": None, "previous": None, "previous_values": None, "pending_previous": None}
-        values["unedited"] = None if chapter["naming_unedited"] is None else json.dumps(chapter["naming_unedited"])
+        if _row_busy(conn, library_path, chapter["id"]):
+            msg = f"{target} gained open work on its gone file's row during publish"
+            raise RuntimeError(msg)
+        values: dict[str, object] = {
+            "library_path": library_path,
+            "state": "unconfirmed",
+            **row_values(conn, chapter),
+            # a reused row's are a gone file's: reset every non-PK column cleanly
+            "original": None,
+            "previous": None,
+            "previous_values": None,
+            "joined_parts": None,
+            "indexed_since": None,
+            "wait_charges": 0,
+            "pending_error": None,
+            "pending_attempts": 0,
+            **dict.fromkeys((*workflow.FILE_PENDING, *workflow.FILE_CARRY)),
+            "unedited": None if chapter["naming_unedited"] is None else json.dumps(chapter["naming_unedited"]),
+        }
         # A row already at the target describes a file that is gone (the target was free): the new file replaces it.
         conn.execute(
             sql.SQL("""INSERT INTO published_file ({columns}) VALUES ({places})

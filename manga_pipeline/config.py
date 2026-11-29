@@ -328,17 +328,40 @@ def to_stored(cfg: Config, path: str | Path) -> str:
     raise PathError(msg)
 
 
+def join_below(base: Path, rel: str) -> Path:
+    """Join a POSIX relative path onto base, refusing backslashes, empty/'.'/'..' segments, or drive/root escapes."""
+    if "\\" in rel:
+        msg = f"invalid relative path {rel!r}: must use '/' separators"
+        raise PathError(msg)
+    if not rel:
+        return base
+    parts = rel.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            msg = f"invalid relative path {rel!r}: disallowed segment {part!r}"
+            raise PathError(msg)
+    out = base.joinpath(*parts)
+    if not out.is_relative_to(base) or out.relative_to(base).as_posix() != "/".join(parts):
+        msg = f"invalid relative path {rel!r}: escapes or alters {base}"
+        raise PathError(msg)
+    return out
+
+
 def to_local(cfg: Config, stored: str) -> Path:
     """Return this machine's path for a stored path (to_stored's form).
 
-    PathError for a text that names no share root.
+    PathError for a text that names no share root or holds an invalid relative path.
     """
-    root, _, below = stored.partition("/")
-    if root not in SHARE_ROOTS or "\\" in stored or ".." in below.split("/"):
+    root, sep, below = stored.partition("/")
+    if root not in SHARE_ROOTS or "\\" in stored or (sep and not below):
         msg = f"stored path {stored!r} is not <share root>/<path>"
         raise PathError(msg)
     base = abs_path(cfg["paths"][root])
-    return base.joinpath(*below.split("/")) if below else base
+    try:
+        return join_below(base, below)
+    except PathError as e:
+        msg = f"stored path {stored!r} is not <share root>/<path>: {e}"
+        raise PathError(msg) from None
 
 
 def _read(path: Path, *, allow_empty: bool = False) -> dict[YamlKey, Yaml]:

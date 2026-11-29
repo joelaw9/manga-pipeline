@@ -75,6 +75,21 @@ RETRY_PAUSE = timedelta(minutes=5)
 NOT_PAUSED = sql.SQL("({c}.retry_after IS NULL OR {c}.retry_after <= %(now)s)")
 # A stored path holding a name Windows cannot use over the share (SPEC "Parts"): a Windows machine skips it.
 WINDOWS_UNUSABLE = r"""([<>:"|?*]|[. ](/|$))"""
+# Columns of a queued rewrite on its published_file row, cleared together (aliased by rewrite.py).
+FILE_PENDING = ("pending_path", "pending_staged", "pending_size", "pending_volume", "pending_volume_source",
+                "pending_step", "pending_cover", "pending_copy", "pending_title", "pending_unedited",
+                "pending_parts", "pending_previous")  # fmt: skip
+FILE_CARRY = ("carry_pages_read", "carry_old_pages", "carry_new_pages", "carry_page_shift",
+              "carry_kavita_modified", "carry_cover")  # fmt: skip
+# A published file busy with a change, {p} its alias (fill it with sql.Identifier(alias)): an open chapter names it (a
+# rewrite or a copy) or joins it, a queued rewrite or a queued join holds it, a wait for Kavita, a cover refresh due, or
+# a failed rewrite. No new rewrite, copy, join or gone-row reuse takes it meanwhile.
+FILE_BUSY = sql.SQL("""({p}.pending_path IS NOT NULL OR {p}.indexed_since IS NOT NULL OR {p}.pending_error IS NOT NULL
+    OR {p}.carry_cover IS TRUE OR EXISTS (
+        SELECT 1 FROM chapter b WHERE b.published_file_id = {p}.id AND b.status <> 'done')
+    OR EXISTS (SELECT 1 FROM chapter j WHERE j.join_parts IS NOT NULL AND j.status <> 'done'
+        AND {p}.id = ANY(j.join_parts))
+    OR EXISTS (SELECT 1 FROM published_file q WHERE q.pending_parts IS NOT NULL AND {p}.id = ANY(q.pending_parts)))""")
 
 
 def unusable_here(stored: str) -> bool:

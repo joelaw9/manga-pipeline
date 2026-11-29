@@ -441,3 +441,32 @@ def test_decide_batch_refuses_conflicting_verdicts_on_matching_candidates(site):
     with pytest.raises(review.Refused, match="conflicts with another verdict"):
         review.decide_batch(conn, [(c1, "junk"), (c2, "keep")], "r1", AT)
     assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "entire batch rolled back"
+
+
+@budget(load="db")
+def test_decide_batch_allows_keep_and_unsure_when_two_other_series_in_batch_get_junk(site):
+    """2 series getting junk in 1 --batch do not block a 3rd series' keep or unsure on a matching key."""
+    cfg, conn = site
+    c1 = Series(cfg, conn, "A").candidate(FAR[0])
+    c2 = Series(cfg, conn, "B").candidate(FAR[0])
+    c3 = Series(cfg, conn, "C").candidate(FAR[0])
+    c4 = Series(cfg, conn, "D").candidate(FAR[0])
+    review.listing(conn, cfg, "r1")
+    overrides = review.decide_batch(conn, [(c1, "junk"), (c2, "junk"), (c3, "keep"), (c4, "unsure")], "r1", AT)
+    assert overrides == []
+    decisions = dict(conn.execute("SELECT series_key, verdict FROM junk_decision ORDER BY id").fetchall())
+    assert decisions == {"A": "junk", "B": "junk", "C": "keep"}
+    assert one(conn, "SELECT verdict FROM junk_candidate WHERE id = %s", (c4,)) == "unsure"
+
+
+@budget(load="db")
+def test_decide_batch_refuses_conflicting_verdicts_in_reverse_block_probe_direction(site):
+    """Conflicting [(block, 'keep'), (probe, 'junk')] in 1 series rolls back atomically."""
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    c1 = a.candidate(FAR[0], kind="block")
+    c2 = a.candidate(FAR[0] ^ 1, kind="probe")
+    review.listing(conn, cfg, "r1")
+    with pytest.raises(review.Refused, match="conflicts with another verdict"):
+        review.decide_batch(conn, [(c1, "keep"), (c2, "junk")], "r1", AT)
+    assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "entire batch rolled back"

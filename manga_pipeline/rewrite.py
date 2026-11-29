@@ -52,25 +52,16 @@ CODE = hashlib.sha256(b"".join((Path(__file__).parent / m).read_bytes() for m in
 # own chapter's and is kept, Notes, PageCount and BlackAndWhite included (SPEC "Retroactive updates").
 SERIES_LEVEL = (comicinfo_stage.OWN - {"Notes", "PageCount", "BlackAndWhite"}) | {"Series", "LocalizedSeries", "Volume"}
 # Columns of a queued rewrite on its published_file row, cleared together.
-PENDING = ("pending_path", "pending_staged", "pending_size", "pending_volume", "pending_volume_source", "pending_step",
-           "pending_cover", "pending_copy", "pending_title", "pending_unedited", "pending_parts",
-           "pending_previous")  # fmt: skip
-PROGRESS = ("carry_pages_read", "carry_old_pages", "carry_new_pages", "carry_page_shift", "carry_kavita_modified")
-CARRY = (*PROGRESS, "carry_cover")
+PENDING = workflow.FILE_PENDING
+CARRY = workflow.FILE_CARRY
+PROGRESS = CARRY[:-1]
 # Open rewrite chapters and better copies (both name their file): the cap export.rewrites_open counts them. A chapter
 # that replaces an adopted file is counted apart, with the adopted files' conversions (SPEC "State").
 OPEN_REWRITES = sql.SQL("published_file_id IS NOT NULL AND status NOT IN ('done', 'needs_human') AND NOT {}").format(
     workflow.REPLACES_ADOPTED.format(c=sql.Identifier("chapter"))
 )
-# A published file busy with a change, {p} its alias (fill it with sql.Identifier(alias)): an open chapter names it (a
-# rewrite or a copy) or joins it, a queued rewrite or a queued join holds it, a wait for Kavita, a cover refresh due, or
-# a failed rewrite. No new rewrite, copy or join takes it meanwhile.
-BUSY = sql.SQL("""({p}.pending_path IS NOT NULL OR {p}.indexed_since IS NOT NULL OR {p}.pending_error IS NOT NULL
-    OR {p}.carry_cover IS TRUE OR EXISTS (
-        SELECT 1 FROM chapter b WHERE b.published_file_id = {p}.id AND b.status <> 'done')
-    OR EXISTS (SELECT 1 FROM chapter j WHERE j.join_parts IS NOT NULL AND j.status <> 'done'
-        AND {p}.id = ANY(j.join_parts))
-    OR EXISTS (SELECT 1 FROM published_file q WHERE q.pending_parts IS NOT NULL AND {p}.id = ANY(q.pending_parts)))""")
+# A published file busy with a change, {p} its alias (fill it with sql.Identifier(alias)).
+BUSY = workflow.FILE_BUSY
 # A series a rename must leave alone, {s} its alias (SPEC "Retroactive updates", Series names): a file with a rewrite
 # or copy queued, a wait for Kavita, a cover refresh due or a failed rewrite (BUSY's file part), or a chapter claimed or
 # at publish or confirm not done. An open conversion or rewrite chapter before publish does not count: its
@@ -579,13 +570,13 @@ def page_count(cbz: Path) -> int:
 
 
 def copy_replacing(source: Path, dest: Path, name: str, data: bytes) -> int:
-    """Write dest: source's members in order, member `name` (compared without case) replaced by data.
+    """Write dest: source's members in order, members matching archive.same_member(..., name) replaced by data.
 
-    data is stored last when the source had none; every other member's bytes copied unchanged, checked by CRC against
-    the source. Returns dest's size.
+    For ComicInfo.xml this strips any non-junk ComicInfo.xml at any depth; data is stored last. Every other member's
+    bytes are copied unchanged, checked by CRC against the source. Returns dest's size.
     """
     with zipfile.ZipFile(source) as z:
-        members = [(i.filename, z.read(i), i.CRC) for i in z.infolist() if i.filename.lower() != name.lower()]
+        members = [(i.filename, z.read(i), i.CRC) for i in z.infolist() if not archive.same_member(i.filename, name)]
     size = archive.write(dest, [*((n, d) for n, d, _ in members), (name, data)])
     try:
         archive.verify_crcs(

@@ -101,8 +101,8 @@ def put_library(cfg: config.Config, file: Path) -> Path | None:
     return target
 
 
-def protected_paths(cfg: config.Config, conn: db.Connection) -> set[Path]:
-    """Return retention paths still referenced by open rebuilds, queued restores, or pending rewrites."""
+def protected_stored(conn: db.Connection) -> set[str]:
+    """Return stored retention paths still referenced by open rebuilds, queued restores, or pending rewrites."""
     rows = conn.execute(
         """SELECT f.original FROM chapter c JOIN published_file f ON f.id = c.published_file_id
         WHERE c.status <> 'done' AND f.original IS NOT NULL
@@ -115,7 +115,12 @@ def protected_paths(cfg: config.Config, conn: db.Connection) -> set[Path]:
         WHERE pending_path IS NOT NULL AND pending_previous IS NOT NULL""",
         (f"staging/{config.LINK_FOLDER}/",),
     ).fetchall()
-    return {config.to_local(cfg, row[0]) for row in rows}
+    return {str(row[0]) for row in rows}
+
+
+def protected_paths(cfg: config.Config, conn: db.Connection) -> set[Path]:
+    """Return local retention paths still referenced by open rebuilds, queued restores, or pending rewrites."""
+    return {config.to_local(cfg, stored) for stored in protected_stored(conn)}
 
 
 def purge(cfg: config.Config, now: float | None = None, *, protected: Collection[Path] = ()) -> int:

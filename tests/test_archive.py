@@ -446,3 +446,29 @@ def test_append_member_handles_zip64_and_crash_after_complete_append(tmp_path, m
     assert size == oracle.stat().st_size
     assert cbz.read_bytes() == oracle.read_bytes(), "ZIP64 crash recovery after complete append stays byte-identical"
     assert not bak.exists()
+
+
+@budget(load="fs")
+def test_replace_and_append_comicinfo_remove_subfolder_comicinfo(tmp_path):
+    """replace_member and append_member remove subfolder ComicInfo.xml copies when writing root ComicInfo.xml."""
+    old_xml = b"<ComicInfo><Series>Old</Series></ComicInfo>"
+    new_xml = b"<ComicInfo><Series>New</Series></ComicInfo>"
+    for mode in ("replace", "append"):
+        cbz = tmp_path / f"{mode}.cbz"
+        archive.write(
+            cbz,
+            [
+                ("Chapter 1/ComicInfo.xml", old_xml),
+                ("Chapter 1/001.jpg", MEMBERS[0][1]),
+                ("__MACOSX/._ComicInfo.xml", b"junk"),
+            ],
+        )
+        if mode == "replace":
+            archive.replace_member(cbz, archive.COMICINFO, new_xml)
+        else:
+            archive.append_member(cbz, archive.COMICINFO, new_xml)
+        with zipfile.ZipFile(cbz, "r") as z:
+            ci_members = [n for n in z.namelist() if n.lower().endswith("comicinfo.xml") and not archive.is_junk(n)]
+            assert ci_members == [archive.COMICINFO], f"{mode}: leftover subfolder ComicInfo.xml: {ci_members}"
+            assert z.read(archive.COMICINFO) == new_xml
+            assert "__MACOSX/._ComicInfo.xml" in z.namelist(), "junk member is untouched"
