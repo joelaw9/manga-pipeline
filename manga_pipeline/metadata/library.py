@@ -19,7 +19,7 @@ def sync(ctx: workflow.Context, listing: Sequence[Series]) -> None:
     """Store each listed series (the library's listing, `Kavita.series_in_library`) the database does not hold.
 
     A listed series no row holds the id of takes the row of a series Kavita no longer lists whose names match and whose
-    folder is the listed one's (Kavita recreated the series: what `metadata import` recorded for it is dropped); else
+    folder is the listed one's (Kavita recreated the series: what series_import recorded for it is dropped); else
     it is a new row, its folder fetched when first needed. Every row of a listed series then takes the names Kavita
     lists for it.
     """

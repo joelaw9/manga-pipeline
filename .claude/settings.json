@@ -11,8 +11,6 @@
       "Bash(python -m manga_pipeline.cli smoke)",
       "Bash(python -m manga_pipeline.cli naming diff)",
       "Bash(python -m manga_pipeline.cli naming diff *)",
-      "Bash(python -m manga_pipeline.cli metadata audit)",
-      "Bash(python -m manga_pipeline.cli metadata audit *)",
       "Bash(python -m manga_pipeline.cli source survey)",
       "Bash(python -m manga_pipeline.cli source measure *)"
     ]

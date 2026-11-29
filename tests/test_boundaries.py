@@ -58,8 +58,6 @@ READERS = {
     ("junk/candidates.py", "read_info"),
     ("junk/chains.py", "parse"),
     ("junk/review_run.py", "_reply"),
-    ("metadata/importer.py", "read_overrides"),
-    ("metadata/importer.py", "read_state"),
     ("metadata/sources.py", "_anilist_media"),
     ("metadata/sources.py", "_anilist_search"),
     ("metadata/sources.py", "_mangabaka_search"),

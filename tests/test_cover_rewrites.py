@@ -141,7 +141,11 @@ def refreshes(world):
 
 
 def rewrites(world):
-    return world.rows("SELECT stage, status, drop_cover FROM chapter WHERE kind = 'rewrite' ORDER BY id")
+    return world.rows(
+        "SELECT stage, status, ((stage = 'convert' OR convert_result IS NOT NULL)"
+        " AND NOT EXISTS (SELECT 1 FROM volume_cover v WHERE v.chapter_id = chapter.id))"
+        " FROM chapter WHERE kind = 'rewrite' ORDER BY id"
+    )
 
 
 @budget(load="db", seconds=60)
@@ -437,7 +441,15 @@ def test_comicinfo_run_again_after_convert_shifts_the_page_entries_once(world):
     world.run(process)
     with closing(db.connect(world.cfg)) as conn:  # comicinfo twice, as after a crash before its outcome
         ctx = world.context(conn, "export")
-        chapter = claimed(conn, ctx, one(conn, "SELECT id FROM chapter WHERE drop_cover"))
+        chapter = claimed(
+            conn,
+            ctx,
+            one(
+                conn,
+                "SELECT id FROM chapter WHERE kind = 'rewrite' AND convert_result IS NOT NULL"
+                " AND NOT EXISTS (SELECT 1 FROM volume_cover v WHERE v.chapter_id = chapter.id)",
+            ),
+        )
         for _ in range(2):
             assert isinstance(rewrite.comicinfo_run(ctx, chapter), workflow.Done)
         staged = config.to_local(world.cfg, chapter["staged_path"])

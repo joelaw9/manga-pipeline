@@ -20,7 +20,7 @@ import psycopg
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db
+from manga_pipeline import cli, config, db, rewrite, workflow
 
 from tests import pg
 from tests.builders import add_chapter, add_series, one, present, site_cfg
@@ -876,3 +876,87 @@ def test_open_connection_sets_keepalives_and_idle_in_transaction_timeout(tmp_pat
     assert f"tcp_keepalives_interval={db.KEEPALIVES_INTERVAL_S}" in seen[0]["options"]
     assert f"tcp_keepalives_count={db.KEEPALIVES_COUNT}" in seen[0]["options"]
     assert idle_timeout == "5min"
+
+
+def _columns(conn, table):
+    return {
+        r[0]
+        for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = %s",
+            (table,),
+        )
+    }
+
+
+@budget(load="db")
+def test_step_0088_fresh_build_omits_dropped_columns(tmp_path):
+    with closing(db.connect(db_cfg(tmp_path))) as conn:
+        assert "parse_fields" not in _columns(conn, "published_file")
+        assert "drop_cover" not in _columns(conn, "chapter")
+
+
+@budget(BUILD, load="db")
+def test_step_0088_upgrade_strips_parse_fields_and_settle_succeeds(tmp_path, monkeypatch):
+    older = tmp_path / "schema"
+    older.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0088":
+            shutil.copy(step, older)
+    cfg = db_cfg(tmp_path, built=False)
+    monkeypatch.setattr(db, "SCHEMA", older)
+    pending_copy = {
+        "values": {
+            "series_id": 1,
+            "identity": '["", null, "", "1", ""]',
+            "source": "s",
+            "size": 10,
+            "median_page_width": 800,
+            "strip_length": None,
+            "page_phashes": None,
+            "pages_in": 4,
+            "bpp": 0.5,
+            "junk": 0.0,
+            "pages_out": None,
+            "parse_fields": None,
+            "comicinfo_series": "S",
+            "comicinfo_volume": None,
+            "comicinfo_number": "1",
+            "comicinfo_title": None,
+            "comicinfo_date": None,
+            "origin": "pipeline",
+            "source_name": "Ch.1",
+            "kind": "main",
+            "volume_source": "none",
+            "cover_state": "none",
+            "junk_chapter": 1,
+        },
+        "digest": "d",
+        "original": None,
+    }
+    previous_values = {"before": {"parse_fields": None, "size": 5}, "after": {}}
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
+        conn.execute(
+            """INSERT INTO published_file (
+                series_id, identity, library_path, state, size, origin, kind, cover_state, volume_source,
+                comicinfo_series, comicinfo_number,
+                pending_staged, pending_path, pending_size, pending_cover, pending_volume_source,
+                pending_step, pending_copy, previous_values
+            ) VALUES (
+                1, '["", null, "", "1", ""]', 'library/S/Ch.1.cbz', 'confirmed', 5, 'pipeline', 'main', 'none',
+                'none', 'S', '1',
+                'staging/s.cbz', 'library/S/Ch.1.cbz', 10, 'none', 'none',
+                %s, %s::jsonb, %s::jsonb
+            )""",
+            (rewrite.STEP_OLD_REMOVED, json.dumps(pending_copy), json.dumps(previous_values)),
+        )
+    monkeypatch.undo()
+    with closing(db.connect(cfg)) as conn:
+        assert "parse_fields" not in _columns(conn, "published_file")
+        assert "drop_cover" not in _columns(conn, "chapter")
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = 1")
+        assert "parse_fields" not in row["pending_copy"]["values"]
+        assert "parse_fields" not in row["previous_values"]["before"]
+        rewrite.finish(workflow.context(cfg, conn, "export"), row)
+        settled = db.one_row(conn, "SELECT size, pending_copy FROM published_file WHERE id = 1")
+        assert (settled["size"], settled["pending_copy"]) == (10, None)
