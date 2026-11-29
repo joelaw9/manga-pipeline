@@ -235,7 +235,7 @@ def scan_awaited(ctx: workflow.Context) -> str | None:
 def _waiting(ctx: workflow.Context) -> int:
     """Chapters waiting on kavita_scan, and rewritten files waiting for Kavita to re-read them."""
     return (
-        rewrite.waiting(ctx.conn)
+        rewrite.waiting(ctx)
         + db.one_row(
             ctx.conn,
             sql.SQL("""SELECT COUNT(*) FROM chapter c JOIN series s ON s.id = c.series_id
@@ -261,7 +261,11 @@ def request_scan(ctx: workflow.Context) -> None:
     if _is_awaited(ctx, previous, waiting):
         log.info("%s: library scan requested at %s still awaited (%d chapter(s) wait)", ctx.part, previous, waiting)
         return
-    due = db.one_row(ctx.conn, "SELECT EXISTS (SELECT 1 FROM series WHERE scan_due = 1)")[0]
+    due = db.one_row(
+        ctx.conn,
+        sql.SQL("SELECT EXISTS (SELECT 1 FROM series s WHERE s.scan_due = 1 AND {scope})").format(scope=workflow.SCOPE),
+        workflow.scope_params(ctx.cfg),
+    )[0]
     if not (due or waiting):
         return
     try:
@@ -272,7 +276,10 @@ def request_scan(ctx: workflow.Context) -> None:
         raise workflow.Unreachable(service, reason) from e
     requested = workflow.now(ctx.conn)  # 1 stamp: a charged chapter must not count as waiting since after the request
     with db.transaction(ctx.conn):
-        ctx.conn.execute("UPDATE series SET scan_due = 0 WHERE scan_due = 1")
+        ctx.conn.execute(
+            sql.SQL("UPDATE series s SET scan_due = 0 WHERE s.scan_due = 1 AND {scope}").format(scope=workflow.SCOPE),
+            workflow.scope_params(ctx.cfg),
+        )
         workflow.set_meta(ctx.conn, REQUESTED_AT, requested)
         charged = 0
         if previous is not None:

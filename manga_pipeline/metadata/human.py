@@ -57,6 +57,10 @@ def refetch_covers(conn: db.Connection, series_id: int) -> None:
             "UPDATE volume_cover_wanted SET attempts = 0, last_error = NULL WHERE series_id = %s",
             (series_id,),
         )
+        conn.execute(
+            "UPDATE series_naming SET naming_hash = '', dirty = true, dirty_seq = dirty_seq + 1 WHERE series_id = %s",
+            (series_id,),
+        )
         check.make_urgent(conn, series_id)
 
 

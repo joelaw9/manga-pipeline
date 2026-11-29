@@ -379,9 +379,9 @@ def _hash(ctx: workflow.Context, series: db.Row) -> str:
         (sid, platforms.KIND),
     ).fetchall()
     files = conn.execute(
-        """SELECT id, library_path, state, comicinfo_volume, comicinfo_number, comicinfo_title, kind, volume_source,
-            source_name, pending_path, indexed_since, pending_error, cover_state, pending_cover, carry_cover, unedited,
-            origin
+        """SELECT id, identity, library_path, state, comicinfo_volume, comicinfo_number, comicinfo_title,
+            comicinfo_date, kind, volume_source, source_name, pending_path, indexed_since, pending_error, cover_state,
+            pending_cover, carry_cover, unedited, origin
         FROM published_file
         WHERE series_id = %s
         ORDER BY id""",
@@ -389,7 +389,9 @@ def _hash(ctx: workflow.Context, series: db.Row) -> str:
     ).fetchall()
     downloads = conn.execute(  # the rows chapter_names reads: claims coming and going change nothing
         sql.SQL(
-            """SELECT id, download_path, naming_kind, comicinfo_number, comicinfo_volume FROM chapter
+            """SELECT id, identity, number, download_path, download_comicinfo, redownload, naming_kind,
+                comicinfo_number, comicinfo_volume, comicinfo_title, comicinfo_date, naming_volume_source
+            FROM chapter
             WHERE {open} ORDER BY id"""
         ).format(open=chapter_names.OPEN_WHERE),
         {"series": sid, "open": list(chapter_names.OPEN)},
@@ -401,6 +403,10 @@ def _hash(ctx: workflow.Context, series: db.Row) -> str:
     ).fetchall()
     images = conn.execute(
         "SELECT volume, sha256 FROM series_volume_cover WHERE series_id = %s ORDER BY volume", (sid,)
+    ).fetchall()
+    wanted = conn.execute(
+        "SELECT volume, attempts >= %s FROM volume_cover_wanted WHERE series_id = %s ORDER BY volume",
+        (ctx.cfg["workflow"]["attempt_limit"], sid),
     ).fetchall()
     taken = conn.execute(
         """SELECT v.volume FROM volume_cover v JOIN chapter c ON c.id = v.chapter_id
@@ -414,7 +420,12 @@ def _hash(ctx: workflow.Context, series: db.Row) -> str:
         " number",
         (sid,),
     ).fetchall()
-    inputs += [[tuple(r) for r in images], [tuple(r) for r in taken], [tuple(r) for r in edits]]
+    inputs += [
+        [tuple(r) for r in images],
+        [tuple(r) for r in wanted],
+        [tuple(r) for r in taken],
+        [tuple(r) for r in edits],
+    ]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -741,8 +752,11 @@ def finish_all(ctx: workflow.Context) -> set[int]:
     Returns the published_file ids finished in this run.
     """
     rows = ctx.conn.execute(
-        "SELECT * FROM published_file WHERE pending_path IS NOT NULL AND pending_attempts < %s ORDER BY id",
-        (ctx.cfg["workflow"]["attempt_limit"],),
+        sql.SQL("""SELECT p.* FROM published_file p JOIN series s ON s.id = p.series_id
+        WHERE p.pending_path IS NOT NULL AND p.pending_attempts < %(limit)s AND {scope} ORDER BY p.id""").format(
+            scope=workflow.SCOPE
+        ),
+        {**workflow.scope_params(ctx.cfg), "limit": ctx.cfg["workflow"]["attempt_limit"]},
     ).fetchall()
     finished: set[int] = set()
     for row in rows:
@@ -837,7 +851,7 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
             return record_step(conn, row["id"], STEP_RENAMED)
         _link_previous(cfg, row["pending_copy"]["previous"], staged)
         return step
-    if _renamed(row, target, old):
+    if step >= STEP_RETAINED and _renamed(cfg, row, target, old):
         return record_step(conn, row["id"], STEP_RENAMED)
     if row["pending_copy"] is not None:
         msg = f"staged file {row['pending_staged']} is gone"
@@ -847,13 +861,18 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
     return None
 
 
-def _renamed(row: db.Row, target: Path, old: Path) -> bool:
+def _renamed(cfg: config.Config, row: db.Row, target: Path, old: Path) -> bool:
     """Return whether a queued rewrite whose staged file is gone was renamed over its target before a crash recorded it.
 
-    It was when a new name holds a file of the queued size, or the same name holds the rewritten file (is_new).
+    It was when a new name holds a file of the queued size, or the same name holds the rewritten file (is_new) and is
+    not still the hard-linked previous version (pending_previous).
     """
     if target != old:
         return errors.exists(target) and target.stat().st_size == row["pending_size"]
+    if row["pending_previous"] is not None:
+        kept = config.to_local(cfg, row["pending_previous"])
+        if errors.exists(kept) and errors.exists(target) and target.samefile(kept):
+            return False
     return is_new(target, row)
 
 
@@ -865,7 +884,7 @@ def _restore_renamed(cfg: config.Config, row: db.Row, target: Path, old: Path) -
     size; RuntimeError when that link is unknown or gone: a person must look.
     """
     if target != old:
-        return _renamed(row, target, old)
+        return _renamed(cfg, row, target, old)
     if not errors.exists(target):
         return False
     kept = None if row["pending_previous"] is None else config.to_local(cfg, row["pending_previous"])
@@ -1128,9 +1147,10 @@ def restore_all(ctx: workflow.Context, *, skip: Collection[int] = ()) -> None:
     where Kavita lost it. `skip`: published_file ids finished in this run (before the run's scan request).
     """
     rows = ctx.conn.execute(
-        """SELECT p.*, s.kavita_series_id AS kid FROM published_file p JOIN series s ON s.id = p.series_id
-        WHERE p.indexed_since IS NOT NULL AND p.pending_error IS NULL AND s.kavita_series_id IS NOT NULL
-        ORDER BY p.id"""
+        sql.SQL("""SELECT p.*, s.kavita_series_id AS kid FROM published_file p JOIN series s ON s.id = p.series_id
+        WHERE p.indexed_since IS NOT NULL AND p.pending_error IS NULL AND s.kavita_series_id IS NOT NULL AND {scope}
+        ORDER BY p.id""").format(scope=workflow.SCOPE),
+        workflow.scope_params(ctx.cfg),
     ).fetchall()
     listed: dict[int, dict[Path, kavita_client.SeriesFile]] = {}
     for row in rows:
@@ -1170,10 +1190,12 @@ def refresh_covers(ctx: workflow.Context) -> None:
     asked again by the next run.
     """
     rows = ctx.conn.execute(
-        """SELECT s.kavita_series_id AS kid, array_agg(p.id) AS ids FROM published_file p
+        sql.SQL("""SELECT s.kavita_series_id AS kid, array_agg(p.id) AS ids FROM published_file p
         JOIN series s ON s.id = p.series_id
         WHERE p.carry_cover AND p.indexed_since IS NULL AND p.pending_path IS NULL AND s.kavita_series_id IS NOT NULL
-        GROUP BY s.kavita_series_id ORDER BY s.kavita_series_id"""
+            AND {scope}
+        GROUP BY s.kavita_series_id ORDER BY s.kavita_series_id""").format(scope=workflow.SCOPE),
+        workflow.scope_params(ctx.cfg),
     ).fetchall()
     for row in rows:
         try:
@@ -1214,7 +1236,7 @@ def _restore(ctx: workflow.Context, row: db.Row, seen: kavita_client.SeriesFile)
 
 
 def charge_waits(ctx: workflow.Context, waited_since: str, at: str) -> int:
-    """Add 1 charge to each rewritten file still not re-read whose wait began at or before waited_since.
+    """Add 1 charge to each in-scope rewritten file still not re-read whose wait began at or before waited_since.
 
     A charge is a repeated library scan request; at workflow.attempt_limit charges its row records the error. Inside
     the caller's transaction; returns how many were charged.
@@ -1222,17 +1244,22 @@ def charge_waits(ctx: workflow.Context, waited_since: str, at: str) -> int:
     limit = ctx.cfg["workflow"]["attempt_limit"]
     error = f"not re-read by Kavita after {limit} library scan requests (at {at})"
     return ctx.conn.execute(
-        """UPDATE published_file SET wait_charges = wait_charges + 1,
-            pending_error = CASE WHEN wait_charges + 1 >= %s THEN %s ELSE pending_error END
-        WHERE indexed_since IS NOT NULL AND pending_error IS NULL AND indexed_since <= %s""",
-        (limit, error, waited_since),
+        sql.SQL("""UPDATE published_file p SET wait_charges = p.wait_charges + 1,
+            pending_error = CASE WHEN p.wait_charges + 1 >= %(limit)s THEN %(error)s ELSE p.pending_error END
+        FROM series s
+        WHERE s.id = p.series_id AND p.indexed_since IS NOT NULL AND p.pending_error IS NULL
+            AND p.indexed_since <= %(since)s AND {scope}""").format(scope=workflow.SCOPE),
+        {**workflow.scope_params(ctx.cfg), "limit": limit, "error": error, "since": waited_since},
     ).rowcount
 
 
-def waiting(conn: db.Connection) -> int:
-    """How many rewritten files wait for Kavita to re-read them."""
+def waiting(ctx: workflow.Context) -> int:
+    """How many in-scope rewritten files wait for Kavita to re-read them."""
     return db.one_row(
-        conn, "SELECT count(*) FROM published_file WHERE indexed_since IS NOT NULL AND pending_error IS NULL"
+        ctx.conn,
+        sql.SQL("""SELECT count(*) FROM published_file p JOIN series s ON s.id = p.series_id
+        WHERE p.indexed_since IS NOT NULL AND p.pending_error IS NULL AND {scope}""").format(scope=workflow.SCOPE),
+        workflow.scope_params(ctx.cfg),
     )[0]
 
 

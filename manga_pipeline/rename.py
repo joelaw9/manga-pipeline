@@ -336,7 +336,14 @@ def _folders(cfg: config.Config, one: Planned) -> Planned:
     """
     stored = one.series["folder"]
     parent = PurePosixPath(stored).parent
-    target = str(parent / names.folder_name(one.chosen.name)) if one.due.folder else stored
+    if one.due.folder:
+        safe = names.folder_name(one.chosen.name)
+        if not safe:
+            msg = "its name leaves no folder name once made safe"
+            raise _LeftError(msg)
+        target = str(parent / safe)
+    else:
+        target = stored
     old, new = config.to_local(cfg, stored), config.to_local(cfg, target)
     if not errors.exists(old.parent):
         msg = f"its parent folder {parent} is missing"
@@ -489,7 +496,7 @@ def _rename(ctx: workflow.Context, one: Planned, outcome: Outcome) -> None:
             _rewrite_file(cfg, path, one.chosen)
         if one.folder != one.target:
             _rename_folder(config.to_local(cfg, one.folder), config.to_local(cfg, one.target))
-        moved = one.series["folder"] != one.target
+        moved = one.series["folder"] != one.target or not _followed(ctx, one)
         if one.due.files and not moved:
             _kavita_names(kavita, one, name, localized)
     except (*KAVITA_ERRORS, _LeftError) as e:
@@ -671,6 +678,6 @@ def finish_names(ctx: workflow.Context, outcome: Outcome, behind: Sequence[Plann
 def _followed(ctx: workflow.Context, one: Planned) -> bool:
     try:
         folder = ctx.kavita.series_folder(one.series["kavita_series_id"])
-    except FolderError:
+    except (FolderError, config.PathError, ValueError):
         return False
     return folder == config.to_local(ctx.cfg, one.target)

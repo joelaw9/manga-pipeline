@@ -388,3 +388,44 @@ def test_an_edit_of_an_adopted_file_is_refused_and_a_null_is_accepted(world):
     assert edit(world, {"3": {"title": None}}) == [f"series 1 ({SERIES}): 3: unchanged"], (
         "a null removes an edit: accepted"
     )
+
+
+@budget(load="db", seconds=30)
+def test_removing_edit_with_null_validates_against_restored_unedited_values(world):
+    """M8: removing an edit with null validates clashes and volume order against restored unedited values."""
+    library(world)
+    # Give Ch 1 title "Intro" and Ch 2 title "Next" on disk + DB, both vol 1, Ch 3 vol 2.
+    world.rows(
+        "UPDATE published_file SET comicinfo_title = 'Intro', comicinfo_volume = '1' "
+        "WHERE library_path LIKE %s RETURNING id",
+        "%Ch.1.cbz",
+    )
+    world.rows(
+        "UPDATE published_file SET comicinfo_title = 'Next', comicinfo_volume = '1' "
+        "WHERE library_path LIKE %s RETURNING id",
+        "%Ch.2.cbz",
+    )
+    world.rows(
+        "UPDATE published_file SET comicinfo_volume = '2' WHERE library_path LIKE %s RETURNING id",
+        "%Ch.3.cbz",
+    )
+    # Simulate Ch 2 having been edited to volume 2 (with unedited storing original volume 1)
+    # and Ch 1 having been edited to title "Custom" (with unedited storing original title "Intro").
+    edit(world, {"1": {"title": "Custom"}, "2": {"volume": 2}})
+    world.rows(
+        """UPDATE published_file
+        SET comicinfo_title = 'Custom', unedited = '{"title": "Intro"}'::jsonb
+        WHERE library_path LIKE %s RETURNING id""",
+        "%Ch.1.cbz",
+    )
+    world.rows(
+        """UPDATE published_file
+        SET comicinfo_volume = '2', volume_source = 'edit',
+            unedited = '{"volume": "1", "volume_source": "filename"}'::jsonb
+        WHERE library_path LIKE %s RETURNING id""",
+        "%Ch.2.cbz",
+    )
+    # Removing Ch 2's volume edit restores Ch 2 to volume 1; setting Ch 1 to volume 2 in the same edit
+    # creates a volume-order inversion (Ch 1 vol 2 before restored Ch 2 vol 1) that must be refused.
+    with pytest.raises(workflow.Refused, match="volume"):
+        edit(world, {"1": {"volume": 2}, "2": {"volume": None}})

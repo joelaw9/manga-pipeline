@@ -666,3 +666,54 @@ def test_series_rename_rewrites_subfolder_comicinfo_without_recreating_kavita_se
     world.kavita.scan_library(4)
     world.kavita.run_scans()
     assert kid in world.kavita.series_rows, "Kavita kept the same series id after scanning renamed files"
+
+
+@budget(load="db", seconds=15)
+def test_rename_rerun_after_wait_0_waits_for_kavita_before_dropping_localized_name(world, tmp_path, monkeypatch):
+    """M3: rerun after --wait 0 moved the folder waits for Kavita to follow before dropping localizedName."""
+    sid = checked(world, "Solo Leveling", romaji="Ore Dake Level Up")
+    kid, _ = kavita(world, sid)
+    # Give originalName != old_name ("Ore Dake") so Kavita would fail if localizedName dropped prematurely.
+    world.kavita.series_rows[kid]["originalName"] = "Na Honjaman"
+    monkeypatch.setattr(workflow, "context", lambda _cfg, conn, part: world.context(conn, part))
+    cfg_path = str(config_file(tmp_path, world.cfg))
+
+    # Run 1: --wait 0 moves the folder and leaves localizedName = "Ore Dake" while Kavita hasn't scanned.
+    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "0", str(sid)]) == 1
+    assert (world.library / "Solo Leveling").is_dir()
+    assert world.kavita.series_rows[kid]["localizedName"] == "Ore Dake"
+    assert world.rows("SELECT folder, comicinfo_series FROM series WHERE id = %s", sid) == [
+        ("library/Solo Leveling", "Ore Dake")
+    ]
+
+    # Run 2 (still --wait 0, Kavita still sees old folder): must NOT prematurely drop localizedName.
+    scans_before = len([w for w in world.kavita.writes if w[0] == "scan_library"])
+    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "0", str(sid)]) == 1
+    assert world.kavita.series_rows[kid]["localizedName"] == "Ore Dake", (
+        "localizedName must stay old name until Kavita follows the moved folder"
+    )
+    assert len([w for w in world.kavita.writes if w[0] == "scan_library"]) > scans_before
+
+    # Now Kavita scans and follows the moved folder; Run 3 completes localizedName + comicinfo_series.
+    world.kavita.run_scans()
+    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "1", str(sid)]) == 0
+    assert world.kavita.series_rows[kid]["localizedName"] == "Ore Dake Level Up"
+    assert world.rows("SELECT comicinfo_series FROM series WHERE id = %s", sid) == [("Solo Leveling",)]
+
+
+@budget(load="db", seconds=10)
+def test_rename_leaves_series_when_chosen_name_leaves_no_safe_folder_name(world):
+    """Minor #17c: rename.check leaves a series whose chosen name strips to an empty folder name."""
+    sid = checked(world, "Solo Leveling")
+    kid, _ = kavita(world, sid)
+    # Series already holds name "..." so name_changes is False and only the folder rename is due.
+    world.kavita.series_rows[kid]["name"] = "..."
+    world.rows("UPDATE series SET name = '...', comicinfo_series = '...' WHERE id = %s RETURNING id", sid)
+    overrides = config.abs_path(world.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    ((rk,),) = world.rows("SELECT rules_key FROM series WHERE id = %s", sid)
+    (overrides / f"{rk}.yaml").write_text('name: "..."\n', encoding="utf-8")
+    with closing(db.connect(world.cfg)) as conn:
+        planned = rename.check(world.context(conn, "export"), rename.read_db(world.cfg, conn, [sid]))
+    assert len(planned) == 1
+    assert planned[0].problem == "its name leaves no folder name once made safe"

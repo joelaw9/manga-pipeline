@@ -30,7 +30,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import covers as cover_images
-from manga_pipeline.metadata import naming, rewrite_plan
+from manga_pipeline.metadata import human, naming, rewrite_plan
 
 from tests.builders import claimed, one
 from tests.pages import solid_png
@@ -585,3 +585,15 @@ def test_an_adopted_file_heading_a_covered_volume_is_not_given_its_cover(world):
         WHERE c.kind = 'rewrite' AND p.origin = 'library'"""
     ) == [(0,)], "the adopted Vol.1 Ch.1 heads covered volume 1: no cover is inserted into it"
     assert states(world)[f"library/{SERIES}/Vol.1 Ch.1.cbz"] == "none", "it holds what it held"
+
+
+@budget(load="db", seconds=15)
+def test_refetch_covers_resets_series_naming_hash_and_marks_dirty(world):
+    """M9: human.refetch_covers clears series_naming.naming_hash and marks dirty so export re-compares."""
+    library(world)
+    world.run(export)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    assert world.rows("SELECT naming_hash != '', dirty FROM series_naming WHERE series_id = %s", sid) == [(True, False)]
+    with closing(db.connect(world.cfg)) as conn:
+        human.refetch_covers(conn, sid)
+    assert world.rows("SELECT naming_hash, dirty FROM series_naming WHERE series_id = %s", sid) == [("", True)]
