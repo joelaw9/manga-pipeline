@@ -82,7 +82,7 @@ reportExplicitAny = "error"
 # ignore_imports entry needs the user's approval, as a noqa does. The ignore_imports of C3 and C4 name the 1 module each
 # rule allows, so they are the rule itself.
 [tool.importlinter]
-root_packages = ["manga_pipeline", "tests"]
+root_packages = ["manga_pipeline", "scripts", "tests"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
@@ -115,7 +115,7 @@ allow_indirect_imports = true
 [[tool.importlinter.contracts]]
 name = "C3: only db imports psycopg"
 type = "forbidden"
-source_modules = ["manga_pipeline"]
+source_modules = ["manga_pipeline", "scripts"]
 forbidden_modules = ["psycopg"]
 ignore_imports = ["manga_pipeline.db -> psycopg"]
 
@@ -163,7 +163,9 @@ type = "forbidden"
 source_modules = [
     "manga_pipeline.metadata.ids",
     "manga_pipeline.metadata.episodes",
+    "manga_pipeline.metadata.parts",
     "manga_pipeline.metadata.platforms",
+    "manga_pipeline.metadata.series_name",
     "manga_pipeline.metadata.tags",
     "manga_pipeline.metadata.rewrite_plan",
 ]
@@ -174,6 +176,19 @@ forbidden_modules = [
     "manga_pipeline.metadata.sources",
     "psycopg",
 ]
+ignore_imports = ["manga_pipeline.metadata.series_name -> manga_pipeline.clients.kavita_match"]
+
+[[tool.importlinter.contracts]]
+name = "C10: the program never imports scripts"
+type = "forbidden"
+source_modules = ["manga_pipeline"]
+forbidden_modules = ["scripts"]
+
+[[tool.importlinter.contracts]]
+name = "C11: service reply types import nothing of the program but themselves"
+type = "forbidden"
+source_modules = ["manga_pipeline.replies"]
+forbidden_modules = ["manga_pipeline.*"]
 
 # Dead code (python scripts/vulture_check.py): program code must be used by the program, so tests are not scanned.
 # Unused names are 60% findings; a higher threshold keeps only kinds ruff's F401 and ARG already check. Each

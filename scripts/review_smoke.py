@@ -164,7 +164,8 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
             d = candidates.covering(decisions, row)
             verdicts[which].append(d["verdict"] if d is not None else row["verdict"] or "undecided")
     line = result["value"] if result is not None else "no review ran"
-    counts = {name: int(n) for name, _, n in (p.partition(" ") for p in line.split(", ")) if name in ("reads", "shown")}
+    head = line.partition("; stderr:")[0]
+    counts = {name: int(n) for name, _, n in (p.partition(" ") for p in head.split(", ")) if name in ("reads", "shown")}
     lines = [
         f"chapters: {', '.join('/'.join(str(v) for v in c) for c in waiting)}",
         f"review: {line}",

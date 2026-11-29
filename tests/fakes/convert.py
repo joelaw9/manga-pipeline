@@ -22,8 +22,8 @@ from typing import ClassVar
 
 from PIL import Image
 
-from manga_pipeline import config, fleet
-from manga_pipeline.convert import image, tools, vship
+from manga_pipeline import config, fleet, images
+from manga_pipeline.convert import image, pages, tools, vship
 
 REAL_RUN = tools.run  # taken at import, before install replaces it
 REAL_SCORER = vship.Scorer  # taken at import, before install replaces it
@@ -55,13 +55,33 @@ def fake_run(*args, timeout=None):
     if name == "avifenc":
         feed, out = rest[-2], rest[-1]
         q = int(_after(rest, "-q"))
+        yuv = _after(rest, "--yuv")
+        if yuv not in ("400", "420", "422", "444"):
+            msg = f"fake avifenc: invalid --yuv {yuv!r}"
+            raise ValueError(msg)
         QUALITIES[Path(out)] = q
         with Image.open(feed) as src:
-            im = src.convert("L" if _after(rest, "--yuv") == "400" else "RGB")
+            if src.mode == "CMYK":
+                msg = "fake avifenc: CMYK input is not supported"
+                raise ValueError(msg)
+            has_alpha = "A" in src.getbands() or src.has_transparency_data
+            mode = ("LA" if has_alpha else "L") if yuv == "400" else ("RGBA" if has_alpha else "RGB")
+            im = src.convert(mode)
             im.save(out, "AVIF", quality=q, speed=10)
     elif name == "jpegtran":
+        data = Path(rest[-1]).read_bytes()
+        if images.detect(data) != images.JPEG:
+            msg = f"fake jpegtran: not a JPEG file: {rest[-1]}"
+            raise ValueError(msg)
+        if "-grayscale" in rest and not pages.jpeg_gray(data):
+            msg = f"fake jpegtran: -grayscale refused non-YCbCr/gray JPEG: {rest[-1]}"
+            raise ValueError(msg)
         shutil.copyfile(rest[-1], _after(rest, "-outfile"))
     elif name == "oxipng":
+        data = Path(rest[-1]).read_bytes()
+        if images.detect(data) != images.PNG:
+            msg = f"fake oxipng: not a PNG file: {rest[-1]}"
+            raise ValueError(msg)
         shutil.copyfile(rest[-1], _after(rest, "--out"))
     else:
         msg = f"fake_run: no fake for tool {args[0]}"
@@ -77,7 +97,14 @@ class FakeScorer:
         self.threads = ThreadPoolExecutor(vship.SCORE_THREADS, thread_name_prefix="fake-vship")
 
     def score_files(self, reference, distorted):
-        return SCORE[0](Path(reference), Path(distorted))
+        ref_path, dist_path = Path(reference), Path(distorted)
+        with Image.open(ref_path) as ref_im, Image.open(dist_path) as dist_im:
+            ref_im.load()
+            dist_im.load()
+            if ref_im.size != dist_im.size:
+                msg = f"fake scorer: size mismatch {ref_im.size} vs {dist_im.size}"
+                raise ValueError(msg)
+        return SCORE[0](ref_path, dist_path)
 
 
 # What fleet.tool_versions reports for the fake tools (SPEC "State": the tools' versions enter the fleet digest).

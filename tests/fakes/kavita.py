@@ -26,16 +26,38 @@ its folder's name (Kavita parses the file name first).
 import copy
 import os
 import posixpath
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 
-from manga_pipeline import archive as cbz_archive
 from manga_pipeline.clients import http, kavita
-from manga_pipeline.clients.kavita_match import normalize, series_names
 
 from tests.fakes.http import NoNetwork
 
 IMAGES = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif")
+_NORMALIZE_KEEP = frozenset("0123456789+!\uff0a\uff01\uff0b")
+
+
+def _normalize(text: str) -> str:
+    """Independent test oracle for Kavita's series-name normalization (BMP Unicode L* + 0-9, +, !, fullwidth)."""
+    return "".join(
+        c for c in text if ord(c) <= 0xFFFF and (unicodedata.category(c).startswith("L") or c in _NORMALIZE_KEEP)
+    ).lower()
+
+
+def _series_names(row: dict) -> list[str]:
+    """Independent test oracle for a Kavita series DTO's searchable names."""
+    return [row[k] for k in ("name", "localizedName", "originalName") if row.get(k)]
+
+
+def _is_comicinfo(member: str) -> bool:
+    """Independent test oracle for Kavita's ComicInfo.xml archive entry filter."""
+    if not member or member.endswith("/"):
+        return False
+    parts = member.replace("\\", "/").split("/")
+    if parts[0] == "__MACOSX" or any(p.startswith(".") for p in parts):
+        return False
+    return parts[-1].lower() == "comicinfo.xml"
 
 
 class FakeKavita(kavita.Kavita):
@@ -89,7 +111,9 @@ class FakeKavita(kavita.Kavita):
 
     def collection_series(self, collection_id):
         self._asked("collection_series")
-        return copy.deepcopy([self.series_rows[i] for i in self.collection_rows[collection_id]["series"]])
+        return copy.deepcopy(
+            [self.series_rows[i] for i in self.collection_rows[collection_id]["series"] if i in self.series_rows]
+        )
 
     def series(self, series_id):
         self._asked("series")
@@ -117,6 +141,10 @@ class FakeKavita(kavita.Kavita):
         of the series' files and the series' other stored names (name or localized, and original) do not hold it.
         """
         self._asked("update_series")
+        missing = [f for f in kavita.UPDATE_SERIES_FIELDS if f not in series]
+        if missing:
+            msg = f"series reply lacks required field(s): {', '.join(missing)}"
+            raise kavita.ReplyError(msg)
         row = self.series_rows[series["id"]]
         for field, other, text in (
             (
@@ -138,13 +166,13 @@ class FakeKavita(kavita.Kavita):
         self.series_rows[series["id"]].update(changes)
 
     def _orphans(self, series_id, dropped, proposed, other, row):
-        dropped = normalize(dropped or "")
-        if not dropped or dropped == normalize(proposed or ""):
+        dropped = _normalize(dropped or "")
+        if not dropped or dropped == _normalize(proposed or ""):
             return False
-        if dropped in (normalize(other or ""), normalize(row.get("originalName") or "")):
+        if dropped in (_normalize(other or ""), _normalize(row.get("originalName") or "")):
             return False
         segments = {s for path, f in self.files.items() if f["series"] == series_id for s in path.split("/")[:-1]}
-        return any(normalize(s) == dropped for s in segments)
+        return any(_normalize(s) == dropped for s in segments)
 
     def upload_cover(self, series_id, image):
         self._asked("upload_cover")
@@ -186,17 +214,27 @@ class FakeKavita(kavita.Kavita):
         self.writes.append(("scan_library", library_id))
         self.pending.append(library_id)
 
-    def save_progress(self, _series_id, _volume_id, chapter_id, page):
+    def save_progress(self, series_id, volume_id, chapter_id, page):
         self._asked("save_progress")
+        if series_id not in self.series_rows or volume_id != series_id * 10:
+            msg = f"FakeKavita.save_progress: invalid series_id={series_id!r} / volume_id={volume_id!r}"
+            raise ValueError(msg)
+        file = next((f for f in self.files.values() if f["chapter"] == chapter_id and f["series"] == series_id), None)
+        if file is None:
+            msg = f"FakeKavita.save_progress: chapter {chapter_id!r} not in series {series_id!r}"
+            raise ValueError(msg)
         self.writes.append(("progress", chapter_id, page))
-        file = next(f for f in self.files.values() if f["chapter"] == chapter_id)
         file["pagesRead"] = min(page, file["pages"])
 
-    def mark_read(self, _series_id, chapter_ids):
+    def mark_read(self, series_id, chapter_ids):
         self._asked("mark_read")
-        self.writes.append(("read", tuple(chapter_ids)))
+        if series_id not in self.series_rows:
+            msg = f"FakeKavita.mark_read: unknown series_id={series_id!r}"
+            raise ValueError(msg)
+        ids = tuple(chapter_ids)
+        self.writes.append(("read", ids))
         for file in self.files.values():
-            if file["chapter"] in chapter_ids:
+            if file["series"] == series_id and file["chapter"] in ids:
                 file["pagesRead"] = file["pages"]
 
     def refresh_covers(self, library_id, series_id):
@@ -255,9 +293,9 @@ class FakeKavita(kavita.Kavita):
                 self.series_rows[series_id].update(self._folder_fields(library_id, lowest))
 
     def _series_named(self, library_id, name, localized):
-        wanted = {normalize(n) for n in (name, localized) if n}
+        wanted = {_normalize(n) for n in (name, localized) if n}
         for series_id, row in self.series_rows.items():
-            if row["libraryId"] == library_id and wanted & {normalize(n) for n in series_names(row)}:
+            if row["libraryId"] == library_id and wanted & {_normalize(n) for n in _series_names(row)}:
                 return series_id
         return None
 
@@ -296,9 +334,21 @@ class FakeKavita(kavita.Kavita):
         self.series_rows[series_id] = {
             "id": series_id,
             "name": name,
+            "nameLocked": False,
             "localizedName": localized,
+            "localizedNameLocked": False,
             "originalName": original or name,
             "sortName": name,
+            "sortNameLocked": False,
+            "coverImageLocked": False,
+            "aniListId": 0,
+            "malId": 0,
+            "mangaBakaId": 0,
+            "cbrId": 0,
+            "comicVineId": 0,
+            "hardcoverId": 0,
+            "metronId": 0,
+            "metadataProviderOverride": 0,
             "libraryId": library_id,
             **self._folder_fields(library_id, folder),
         }
@@ -339,7 +389,7 @@ class FakeKavita(kavita.Kavita):
 
 def _first_comicinfo(z: zipfile.ZipFile) -> bytes | None:
     """Return the first ComicInfo.xml member in archive entry order (matching Kavita's FirstOrDefault scan)."""
-    member = next((n for n in z.namelist() if cbz_archive.is_comicinfo(n)), None)
+    member = next((n for n in z.namelist() if _is_comicinfo(n)), None)
     return None if member is None else z.read(member)
 
 

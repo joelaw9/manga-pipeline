@@ -140,3 +140,12 @@ def test_a_scheduled_run_queues_nothing_while_paused_and_a_run_by_hand_does(worl
     assert queued(world) == {}, "the intake drop-in's run does nothing while the automation is paused"
     assert queue_first.main(["--config", path]) == 0
     assert queued(world) == {"C": 2, "B": 1}, "a run by hand works during a pause"
+
+
+@budget(load="db", seconds=5)
+def test_queue_first_exits_2_when_no_database_is_built(world, tmp_path, capsys):
+    """M30: queue_first uses open_database(builds=False) and exits 2 on NoDatabaseError."""
+    cfg = {**world.cfg, "database": {**world.cfg["database"], "name": f"{world.cfg['database']['name']}_missing"}}
+    path = str(config_file(tmp_path, cfg))
+    assert queue_first.main(["--config", path]) == 2
+    assert "built yet" in capsys.readouterr().err

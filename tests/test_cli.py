@@ -45,7 +45,37 @@ ARGV = {
     "smoke": ["smoke"],
     "watch": ["watch"],
     "series link": ["series", "link", "1", "2"],
+    "series set-id": ["series", "set-id", "1", "anilist", "2"],
+    "series new": ["series", "new", "1"],
+    "series refetch-covers": ["series", "refetch-covers", "1"],
+    "series edit": ["series", "edit", "edits.json"],
+    "series names": ["series", "names"],
+    "series rename": ["series", "rename", "1"],
+    "naming diff": ["naming", "diff"],
+    "rewrite drop": ["rewrite", "drop", "1"],
+    "rewrite retry": ["rewrite", "retry", "1"],
+    "rewrite rebuild": ["rewrite", "rebuild", "1"],
+    "rewrite restore": ["rewrite", "restore", "1"],
+    "junk list": ["junk", "list"],
+    "junk show": ["junk", "show", "1"],
+    "junk decide": ["junk", "decide", "1", "keep"],
+    "junk rows": ["junk", "rows"],
+    "junk row": ["junk", "row", "1"],
+    "junk redecide": ["junk", "redecide", "1", "keep"],
+    "junk undo": ["junk", "undo", "1"],
+    "junk backup": ["junk", "backup", "bak"],
     "junk cut": ["junk", "cut", "--spans", "1"],
+    "junk inspect": ["junk", "inspect", "1"],
+    "junk late": ["junk", "late"],
+    "junk restore": ["junk", "restore", "bak"],
+    "junk review": ["junk", "review"],
+    "source survey": ["source", "survey"],
+    "source measure": ["source", "measure", "1"],
+    "source search": ["source", "search", "1"],
+    "source sample": ["source", "sample", "1", "2"],
+    "source switch": ["source", "switch", "1", "2", "--yes"],
+    "source replace": ["source", "replace", "1", "2", "--all", "--yes"],
+    "source retire": ["source", "retire", "1", "2", "--yes"],
     "state reset": ["state", "reset", "--yes"],
     "state adopt": ["state", "adopt", "--yes"],
     "state version": ["state", "version", "--yes"],
@@ -54,9 +84,10 @@ ARGV = {
     "state retire-owner": ["state", "retire-owner", "process@old", "--yes"],
     "state doctor": ["state", "doctor"],
 }
-PARTS = ("intake", "process", "export", "junk-review")
+PARTS = ("intake", "process", "export", "junk-review", "source")
 LOCKED = ["runtime version", "free disk space", "folder layout", "share folders"]
 PART_CHECKS = [*LOCKED, "share free space", "workflow settings", "share ownership", "fleet version"]
+SOURCE_WRITE_CHECKS = [*PART_CHECKS, "service settings", "naming overrides"]
 # SPEC "Run lock", "Logging", "Preflight": (locks held, log file, checks run) per command. "idle": the idle lock held
 # (shared or exclusive); "idle exclusive": held exclusive.
 SPEC = {
@@ -88,7 +119,57 @@ SPEC = {
     "smoke": (set(), None, ["workflow settings", "service settings"]),
     "watch": (set(), None, ["runtime version", "discord settings", "discord webhook"]),
     "series link": (set(), None, ["workflow settings", "service settings"]),
+    "series set-id": (set(), None, []),
+    "series new": (set(), None, []),
+    "series refetch-covers": (set(), None, []),
+    "series edit": (set(), None, ["workflow settings", "share folders", "naming overrides"]),
+    "series names": (set(), None, ["workflow settings", "share folders", "naming overrides", "service settings"]),
+    "series rename": (
+        {"idle", "idle exclusive"},
+        "rename.log",
+        [*LOCKED, "share ownership", "workflow settings", "naming overrides", "service settings"],
+    ),
+    "naming diff": (set(), None, []),
+    "rewrite drop": (set(), None, []),
+    "rewrite retry": (set(), None, []),
+    "rewrite rebuild": (set(), None, ["workflow settings", "share folders", "share free space"]),
+    "rewrite restore": (set(), None, ["workflow settings", "share folders", "share free space", "service settings"]),
+    "junk list": (set(), None, []),
+    "junk show": (set(), None, []),
+    "junk decide": (set(), None, []),
+    "junk rows": (set(), None, []),
+    "junk row": (set(), None, []),
+    "junk redecide": (set(), None, []),
+    "junk undo": (set(), None, []),
+    "junk backup": (set(), None, []),
     "junk cut": ({"idle"}, None, [*LOCKED, "scratch space", "OCR device"]),
+    "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
+    "junk late": (set(), None, ["workflow settings", "share folders", "scratch space"]),
+    "junk restore": ({"idle", "idle exclusive"}, None, []),
+    "junk review": (
+        {"junk-review", "idle"},
+        "junk-review.log",
+        [*LOCKED, "workflow settings", "share ownership", "fleet version", "Claude settings"],
+    ),
+    "source survey": (set(), None, ["workflow settings", "service settings", "share folders"]),
+    "source measure": (set(), None, ["workflow settings", "service settings", "share folders"]),
+    "source search": (set(), None, ["workflow settings", "service settings"]),
+    "source sample": (
+        {"source", "idle"},
+        "source.log",
+        [
+            *LOCKED,
+            "workflow settings",
+            "fleet version",
+            "service settings",
+            "OCR device",
+            "junk word lists",
+            "scratch space",
+        ],
+    ),
+    "source switch": ({"intake", "source", "idle"}, "source.log", SOURCE_WRITE_CHECKS),
+    "source replace": ({"intake", "source", "idle"}, "source.log", SOURCE_WRITE_CHECKS),
+    "source retire": ({"intake", "source", "idle"}, "source.log", SOURCE_WRITE_CHECKS),
     "state reset": ({"idle", "idle exclusive"}, None, [*LOCKED, "share ownership"]),
     "state adopt": ({"idle", "idle exclusive"}, None, [*LOCKED, "staging folder"]),
     "state version": (
@@ -101,6 +182,12 @@ SPEC = {
     "state retire-owner": (set(), None, ["runtime version"]),
     "state doctor": (set(), None, ["workflow settings", "service settings", "share folders", "naming overrides"]),
 }
+
+
+@budget(load="pure")
+def test_command_spec_covers_all_commands():
+    """Minor #22: ARGV and SPEC cover every entry in cli.COMMANDS."""
+    assert set(ARGV) == set(SPEC) == set(cli.COMMANDS)
 
 
 @pytest.fixture
@@ -322,12 +409,20 @@ def test_crash_inside_a_part_exits_1_with_1_traceback_in_its_log(site, monkeypat
         raise PermissionError(errno.EACCES, "Permission denied", "downloads")
 
     adopt(site)
+    cfg = site_cfg(site)
+    suw = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]) / "mangas")
+    kav = FakeKavita(
+        {cfg["kavita"]["library_id"]: "/kavita"}, {"/kavita": str(config.abs_path(cfg["paths"]["library"]))}
+    )
+    monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: suw)
+    monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: kav)
+    monkeypatch.setattr(sources, "new_sources", fake_sources)
     monkeypatch.setattr(discovery, "scan", unreadable)
     assert run(site, "intake") == 1, "SPEC 'CLI': an unexpected error exits 1"
-    text = (config.abs_path(site_cfg(site)["logging"]["dir"]) / "intake.log").read_text(encoding="utf-8")
+    text = (config.abs_path(cfg["logging"]["dir"]) / "intake.log").read_text(encoding="utf-8")
     assert text.count("Traceback") == 1, "logged with its traceback, once"
     assert "PermissionError" in text, "logged with its traceback, once"
-    with closing(db.connect(site_cfg(site))) as conn:
+    with closing(db.connect(cfg)) as conn:
         result = one(conn, "SELECT value FROM meta WHERE key = 'intake.last_result'")
     assert result == "error"
 
@@ -495,7 +590,8 @@ def test_state_doctor_reports_drift_ignores_purged_originals_and_skips_unreachab
     monkeypatch.setattr(kav, "series_in_library", down)
     assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
     out2 = capsys.readouterr().out
-    assert "warning:" in out2
+    assert "warning: suwayomi unreachable" in out2
+    assert "warning: kavita unreachable" in out2
     assert "777" not in out2
     assert "999" not in out2
 

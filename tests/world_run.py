@@ -9,17 +9,20 @@ import sys
 from pathlib import Path
 
 from manga_pipeline import cli
-from manga_pipeline.clients import kavita, suwayomi
+from manga_pipeline.clients import discord, kavita, suwayomi
 from manga_pipeline.metadata import sources as metadata_sources
 
+from tests.conftest import block_network
 from tests.fakes import convert as fake_convert
 from tests.fakes.sources import fake_sources
 from tests.world import fakes_from
 
 if __name__ == "__main__":
+    block_network(setattr)
     fake_suwayomi, fake_kavita = fakes_from(Path(sys.argv[1]))
     suwayomi.from_config = lambda _cfg: fake_suwayomi
     kavita.from_config = lambda _cfg: fake_kavita
+    discord.from_config = lambda _cfg: None
     fakes = fake_sources()
     metadata_sources.new_sources = lambda: fakes
     fake_convert.install(setattr)

@@ -3,6 +3,7 @@
 A source holds nothing until a test adds it; every call is recorded in `calls`.
 """
 
+import copy
 from dataclasses import dataclass
 
 from manga_pipeline.metadata import sources
@@ -17,11 +18,11 @@ class _Fake:
 
     def _fake_get(self, kind, key):
         self._calls.append((type(self).__name__, kind, key))
-        return self.records.get((kind, str(key)))
+        return copy.deepcopy(self.records.get((kind, str(key))))
 
     def search(self, name):
         self._calls.append((type(self).__name__, "search", name))
-        return list(self.results.get(name, []))
+        return copy.deepcopy(list(self.results.get(name, [])))
 
 
 class FakeMangaBaka(_Fake, sources.MangaBaka):
@@ -54,14 +55,17 @@ class FakeMangaDex(_Fake, sources.MangaDex):
         return self._fake_get("chapters", md_id) or []
 
     def cover_image(self, md_id, file_name):
+        self._calls.append((type(self).__name__, "cover_image", (md_id, file_name)))
         return self.images[(md_id, file_name)]
 
 
 class FakeAniList(_Fake, sources.AniList):
     def media(self, al_id):
+        int(al_id)
         return self._fake_get("media", al_id)
 
     def cover_image(self, url):
+        self._calls.append((type(self).__name__, "cover_image", url))
         return self.images[url]
 
 
@@ -79,10 +83,13 @@ class FakeWebtoons(_Fake, sources.Webtoons):
     """records: ("episodes", ref) -> items; ("app_only", ref) -> True, False or None (unread)."""
 
     def episodes(self, ref):
+        _, _ = ref.split(":")
         return self._fake_get("episodes", ref)
 
     def app_only(self, ref):
-        return self.records.get(("app_only", ref), False)
+        _, _ = ref.split(":")
+        self._calls.append((type(self).__name__, "app_only", ref))
+        return copy.deepcopy(self.records.get(("app_only", ref), False))
 
 
 @dataclass
