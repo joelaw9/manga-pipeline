@@ -6,6 +6,7 @@ Series names; read after the rest, in a snapshot of its own), and the Discord re
 Read-only: it never creates, migrates or writes the database.
 """
 
+import math
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -14,6 +15,7 @@ from manga_pipeline import (
     conversions,
     db,
     kavita_link,
+    names,
     notify,
     pause,
     rename,
@@ -24,7 +26,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates
-from manga_pipeline.metadata import merge, tags
+from manga_pipeline.metadata import merge, naming, tags
 
 TITLES_SHOWN_DAYS = 30  # status lists the series titles changed at the sources this many days back
 REFILL_DAYS = 7  # status reports the junk refill over this many days back
@@ -86,6 +88,7 @@ def _report(conn: db.Connection) -> list[str]:
         *_redownloads(conn),
         *_notes(conn),
         *_series_notes(conn),
+        *_numbering_gaps(conn),
         *_not_taken(conn),
         *_unconfirmed(conn),
     ]
@@ -397,6 +400,62 @@ def _series_notes(conn: db.Connection) -> list[str]:
         WHERE c.origin = 'computed' AND c.fixed = 0 ORDER BY s.id, c.grp"""
     ).fetchall()
     lines += [f"  series {g['id']} ({g['name']}): {g['grp']} calibration open at q80 ({g['why']})" for g in groups]
+    if len(lines) == 1:
+        lines.append("  none")
+    return lines
+
+
+def _gap_chapters(conn: db.Connection) -> dict[int, list[naming.GapChapter]]:
+    """Return {series_id: [GapChapter]} for confirmed published main chapters."""
+    by_series: dict[int, list[naming.GapChapter]] = {}
+    for r in conn.execute(
+        """SELECT series_id, comicinfo_number, comicinfo_volume, kind, source_name, comicinfo_title, identity
+        FROM published_file
+        WHERE state = 'confirmed' AND comicinfo_number IS NOT NULL AND (kind = 'main' OR kind IS NULL)"""
+    ):
+        _, season_str, side_label, _, _ = names.read_identity(r["identity"])
+        if r["kind"] is None and side_label:
+            continue
+        try:
+            num = float(r["comicinfo_number"])
+        except ValueError:
+            continue
+        if not math.isfinite(num) or num < 0:
+            continue
+        season = int(season_str) if season_str and season_str.isdigit() else None
+        by_series.setdefault(r["series_id"], []).append(
+            {
+                "number": num,
+                "volume": names.to_volume(r["comicinfo_volume"]),
+                "marker_title": f"{r['source_name'] or ''} {r['comicinfo_title'] or ''}".strip(),
+                "season": season,
+            }
+        )
+    return by_series
+
+
+def _numbering_gaps(conn: db.Connection) -> list[str]:
+    """Return A5 volume and numbering gaps across confirmed published main chapters of ok series."""
+    lines = ["Numbering and volume gaps:"]
+    series_rows = conn.execute("SELECT id, name FROM series WHERE status = 'ok' ORDER BY id").fetchall()
+    if not series_rows:
+        return [*lines, "  none"]
+    by_series = _gap_chapters(conn)
+    md_agg: dict[int, dict[str, float]] = {}
+    for r in conn.execute("SELECT series_id, payload FROM fetched WHERE source = 'mangadex' AND kind = 'aggregate'"):
+        if isinstance(r["payload"], dict):
+            md_agg[r["series_id"]] = {
+                ch: vol
+                for ch, raw in naming.mangadex_volumes(r["payload"]).items()
+                if (vol := names.to_volume(raw)) is not None
+            }
+    for s in series_rows:
+        chapters = by_series.get(s["id"])
+        if not chapters:
+            continue
+        gaps = naming.series_gaps(chapters, md_agg.get(s["id"]))
+        if gaps:
+            lines.append(f"  series {s['id']} ({s['name']}): {'; '.join(gaps)}")
     if len(lines) == 1:
         lines.append("  none")
     return lines

@@ -11,10 +11,12 @@ file (conversions.link), and is never put aside as a handled chapter: its pages 
 """
 
 import json
+import math
 from pathlib import Path
 
 from manga_pipeline import (
     archive,
+    baseline,
     comicinfo,
     config,
     conversions,
@@ -39,6 +41,76 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     return _settle(ctx, chapter)
 
 
+def _existing_dated(conn: db.Connection, series_id: int, exclude_chapter_id: int) -> list[tuple[float, str | None]]:
+    """Return [(chapter number, ISO date or None)] of a series' published and open main chapters (for R8 placement)."""
+    out: list[tuple[float, str | None]] = []
+    for r in conn.execute(
+        """SELECT comicinfo_number, comicinfo_date, kind, identity FROM published_file
+        WHERE series_id = %s AND comicinfo_number IS NOT NULL AND (kind = 'main' OR kind IS NULL)""",
+        (series_id,),
+    ):
+        if r["kind"] is None and names.read_identity(r["identity"])[2]:
+            continue
+        try:
+            num = float(r["comicinfo_number"])
+        except ValueError:
+            continue
+        if math.isfinite(num) and num >= 0:
+            out.append((num, r["comicinfo_date"] or None))
+    for r in conn.execute(
+        """SELECT number, download_comicinfo, identity FROM chapter
+        WHERE series_id = %s AND id <> %s AND kind = 'download' AND status <> 'done'
+            AND published_file_id IS NULL AND number IS NOT NULL
+            AND (naming_kind IS NULL OR naming_kind <> 'side')""",
+        (series_id, exclude_chapter_id),
+    ):
+        if names.read_identity(r["identity"])[2]:
+            continue
+        ci = r["download_comicinfo"] if isinstance(r["download_comicinfo"], dict) else None
+        out.append((float(r["number"]), names.ci_date(ci)))
+    return out
+
+
+def _wait_for_r8_context(ctx: workflow.Context, chapter: db.Row) -> workflow.Waiting | None:
+    """Wait if baseline or sibling discover chapters are not yet ready for R8 date placement."""
+    series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
+    if baseline.needed(series):
+        why = baseline.take(ctx, series)
+        if why:
+            return workflow.Waiting("bulk_conversion", {"why": why})
+    sibling = ctx.conn.execute(
+        """SELECT 1 FROM chapter
+        WHERE series_id = %s AND id <> %s AND stage = 'discover' AND status IN ('ready', 'claimed')
+        LIMIT 1""",
+        (chapter["series_id"], chapter["id"]),
+    ).fetchone()
+    if sibling is not None:
+        return workflow.Waiting("bulk_conversion", {"why": "waiting for sibling chapters to finish discover"})
+    return None
+
+
+def _place_unnumbered(
+    ctx: workflow.Context, chapter: db.Row, item: names.Item, fields: dict[str, str], problem: str | None
+) -> workflow.Waiting | workflow.NeedsHuman | tuple[str, str]:
+    """Place an unnumbered story download by its ComicInfo date (R8), returning (number, note) or a stop outcome."""
+    date = names.ci_date(fields)
+    if date is not None:
+        wait = _wait_for_r8_context(ctx, chapter)
+        if wait is not None:
+            return wait
+        placed = names.place_by_date(_existing_dated(ctx.conn, chapter["series_id"], chapter["id"]), date)
+    else:
+        placed = None
+    if placed is None:
+        why = f"; {problem}" if problem else ""
+        name = Path(chapter["download_path"]).name
+        return workflow.NeedsHuman(f"{name}: no chapter number in its name or its ComicInfo Number{why}")
+    item.number = placed
+    item.kind = names.MAIN
+    item.label = ""
+    return placed, f"{names.PLACED_NOTE}as chapter {placed} by ComicInfo date {date}"
+
+
 def _settle(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     download = config.to_local(ctx.cfg, chapter["download_path"])
     if not errors.exists(download):
@@ -51,10 +123,14 @@ def _settle(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     if title.kind == names.NON_CHAPTER and title.number is None:
         return notices.drop(ctx, chapter, download, digest=digest)
     item = names.parse(download.stem, number)
-    if item.number is None:
-        why = f"; {problem}" if problem else ""
-        return workflow.NeedsHuman(f"{download.name}: no chapter number in its name or its ComicInfo Number{why}")
-    chapter_number = float(item.number)
+    placed_note: str | None = None
+    item_num = item.number
+    if item_num is None:
+        outcome = _place_unnumbered(ctx, chapter, item, fields, problem)
+        if not isinstance(outcome, tuple):
+            return outcome
+        item_num, placed_note = outcome
+    chapter_number = float(item_num)
     why = digest and chapter["published_file_id"] is None and handled.put_aside(ctx, chapter, digest)
     if why:
         return workflow.Dropped(why)
@@ -63,9 +139,15 @@ def _settle(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         return stop
 
     def record(conn: db.Connection) -> None:
+        notes = workflow.read_notes(chapter["notes"] or "[]")
+        if placed_note is not None and placed_note not in notes:
+            notes = [*notes, placed_note]
+        stored_notes = json.dumps(notes) if notes else None
         conn.execute(
-            "UPDATE chapter SET identity = %s, number = %s, content_digest = %s, download_comicinfo = %s WHERE id = %s",
-            (names.identity(item), chapter_number, digest, json.dumps(fields), chapter["id"]),
+            """UPDATE chapter
+            SET identity = %s, number = %s, content_digest = %s, download_comicinfo = %s, notes = %s
+            WHERE id = %s""",
+            (names.identity(item), chapter_number, digest, json.dumps(fields), stored_notes, chapter["id"]),
         )
 
     return workflow.Done(record)

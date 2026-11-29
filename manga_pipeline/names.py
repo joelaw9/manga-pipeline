@@ -11,7 +11,7 @@ import json
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import PurePosixPath
@@ -80,6 +80,8 @@ MONTHS = {
     m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)
 }
 ADULT_AGE = 18  # a rating tag from this age up is uncensored
+DATE_STEPS = (0.5, 0.25, 0.1, 0.05, 0.01)  # decimal slots tried for an unnumbered chapter placed by date (R8)
+PLACED_NOTE = "unnumbered download placed "  # prefix of R8 placement note on chapter.notes
 # A name body's match (_match): its season tag, the other leading tags, the shape matched and the match.
 type NameMatch = tuple[str | None, str, str, re.Match[str]]
 
@@ -342,6 +344,50 @@ def ci_date_parts(ci: Mapping[str, str | int] | None) -> tuple[dict[str, int | N
                 v = None
         parts[name] = v
     return parts, bad
+
+
+def _date_slot(lo: float | None, hi: float | None, used: set[float], *, open_end: bool) -> float | None:
+    """Return a free chapter number after lo and before hi (None = unbounded), or None if no decimal fits."""
+    if lo is None and hi is None:
+        lo, open_end = 0.0, True
+    if open_end:
+        n = int(lo or 0) + 1
+        while float(n) in used:
+            n += 1
+        return float(n)
+    cands = (
+        [round(lo + s, 2) for s in DATE_STEPS] if lo is not None else [round((hi or 0.0) - s, 2) for s in DATE_STEPS]
+    )
+    for c in cands:
+        if (hi is None or c < hi) and (lo is None or c > lo) and c >= 0 and c not in used:
+            return c
+    return None
+
+
+def place_by_date(existing: Sequence[tuple[float, str | None]], date: str) -> str | None:
+    """Return a free chapter number for an unnumbered story chapter by its ComicInfo ISO date (SPEC "Validation", R8).
+
+    existing: [(chapter number, ISO date or None)] of the series' main chapters. Placed after the last chapter dated
+    on or before `date`, before the first dated chapter when older than all, or at the next integer after the last
+    chapter when no decimal slot is free. Returns None when `existing` has no dated chapters.
+    """
+    order = sorted(existing, key=lambda pair: pair[0])
+    dated = [k for k, (_, d) in enumerate(order) if d]
+    if not dated:
+        return None
+    before = [k for k in dated if (order[k][1] or "") <= date]
+    k = before[-1] if before else dated[0] - 1
+    lo = order[k][0] if k >= 0 else None
+    hi = (
+        next((n for n, _ in order[k + 1 :] if n > lo), None)
+        if lo is not None
+        else (order[k + 1][0] if k + 1 < len(order) else None)
+    )
+    used = {n for n, _ in order}
+    num = _date_slot(lo, hi, used, open_end=hi is None)
+    if num is None:
+        num = _date_slot(order[-1][0], None, used, open_end=True)
+    return fmt_num(num)
 
 
 def ci_date(ci: Mapping[str, str | int] | None) -> str | None:
