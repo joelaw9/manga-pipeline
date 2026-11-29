@@ -769,3 +769,18 @@ def test_free_dead_claims_without_part_frees_only_dead_owners(ctx):
     assert (chapter(ctx.conn, live)["status"], chapter(ctx.conn, live)["claimed_by"]) == ("claimed", "intake"), (
         "a live locked owner's claim stays intact"
     )
+
+
+@budget(load="db")
+def test_retry_series_and_reset_clear_baseline_pass_at(ctx):
+    """M29: both retry_series and reset delete intake.baseline_pass_at from meta."""
+    sid = add_series(ctx.conn, "S")
+    with db.transaction(ctx.conn):
+        workflow.needs_human(ctx.conn, "series", sid, "bad baseline")
+        workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
+    workflow.retry_series(ctx.conn, sid)
+    assert workflow.get_meta(ctx.conn, "intake.baseline_pass_at") is None
+    with db.transaction(ctx.conn):
+        workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
+    workflow.reset(ctx.conn)
+    assert workflow.get_meta(ctx.conn, "intake.baseline_pass_at") is None

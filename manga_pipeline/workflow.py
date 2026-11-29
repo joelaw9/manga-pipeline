@@ -724,7 +724,7 @@ def needs_human(conn: db.Connection, kind: Literal["chapter", "series"], item_id
             """UPDATE chapter c SET status = 'needs_human', claimed_by = NULL, waiting_on = NULL, wait_data = NULL,
                 last_error = %s, updated_at = %s
             FROM series s WHERE c.id = %s AND s.id = c.series_id
-            RETURNING c.id, c.identity, c.stage, s.name""",
+            RETURNING c.id, c.identity, c.stage, c.published_file_id, s.name""",
             (reason, now(conn), item_id),
         )
     else:
@@ -742,14 +742,15 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
     """Return how a needs_human chapter or series is reported (SPEC "Needs human"): (what and why, the fix).
 
     The fix is the command that clears it, and the others that settle a chapter at its stage (SPEC "Bad downloads");
-    empty for a new series whose reason already names it. row: a chapter's id, identity, stage and series name, or a
-    series' id, name, origin and admitted_at.
+    empty for a new series whose reason already names it. row: a chapter's id, identity, stage, optional
+    published_file_id and series name, or a series' id, name, origin and admitted_at.
     """
     if kind == "chapter":
         fix = f"retry {row['id']}"
         if row["stage"] == "validate":
             fix += f", chapter use {row['id']} SUWAYOMI_CHAPTER_ID"
-        if row["stage"] in DROPPABLE:
+        cols = row.keys()
+        if row["stage"] in DROPPABLE or ("published_file_id" in cols and row["published_file_id"] is not None):
             fix += f", chapter drop {row['id']}"
         return f"chapter {row['id']} ({row['name']} / {row['identity']}, at {row['stage']}): {reason}", fix
     fix = f"retry --series {row['id']}"
@@ -797,6 +798,7 @@ def retry_series(conn: db.Connection, series_id: int) -> None:
             msg = f"series {series_id} is {row['status']} and has no needs_human chapter"
             raise Refused(msg)
         conn.execute("UPDATE series SET status = 'ok', status_reason = NULL WHERE id = %s", (series_id,))
+        conn.execute("DELETE FROM meta WHERE key = 'intake.baseline_pass_at'")
 
 
 def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None:
@@ -865,7 +867,9 @@ def reset(conn: db.Connection) -> None:
     with db.transaction(conn):
         for table in db.WORKFLOW_TABLES:
             conn.execute(sql.SQL("DELETE FROM {}").format(sql.Identifier(table)))
-        conn.execute("DELETE FROM meta WHERE key IN ('naming_code', 'naming_overrides_stat')")
+        conn.execute(
+            "DELETE FROM meta WHERE key IN ('naming_code', 'naming_overrides_stat', 'intake.baseline_pass_at')"
+        )
         conn.execute(
             """UPDATE series SET status = 'ok', status_reason = NULL
             WHERE folder IS NOT NULL AND (kavita_series_id IS NOT NULL OR admitted_at IS NOT NULL)"""

@@ -62,7 +62,11 @@ def held(
         for name, shared in reversed(taken):
             if not conn.closed:
                 fn = "pg_advisory_unlock_shared" if shared else "pg_advisory_unlock"
-                conn.execute(f"SELECT {fn}(%s, hashtext(%s))", (NAMESPACE, name))
+                try:
+                    conn.execute(f"SELECT {fn}(%s, hashtext(%s))", (NAMESPACE, name))
+                except db.Error:
+                    conn.close()
+                    break
 
 
 def held_sql(name: sql.Composable) -> sql.Composed:

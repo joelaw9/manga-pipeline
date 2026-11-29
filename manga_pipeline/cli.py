@@ -193,6 +193,13 @@ def _no_database(cfg: config.Config, what: str) -> workflow.Refused:
     return workflow.Refused(f"no database {cfg['database']['name']} built yet: nothing to {what}")
 
 
+def _read_only(cfg: config.Config, what: str) -> closing[db.Connection]:
+    """Return a read-only connection to the built database; Refused (exit 2) when none is built."""
+    if not db.built(cfg):
+        raise _no_database(cfg, what)
+    return closing(db.read_only(cfg))
+
+
 PAUSE_POLL = 10  # seconds between state pause's looks at the scheduled runs still running
 PAUSE_REPORT = 6  # looks between 2 of its progress lines (1 a minute)
 
@@ -336,7 +343,7 @@ def series_names(cfg: config.Config, args: argparse.Namespace) -> None:
 
     The database is read in 1 snapshot, ended before Kavita and the files are read.
     """
-    with closing(db.read_only(cfg)) as conn:
+    with _read_only(cfg, "list") as conn:
         with conn.transaction():
             run = rename.read_db(cfg, conn, args.series_ids or None)
         planned = rename.check(workflow.context(cfg, conn, "export"), run)
@@ -380,7 +387,7 @@ def naming_diff(cfg: config.Config, args: argparse.Namespace) -> None:
 
     Read-only.
     """
-    with db.read_only(cfg) as conn:
+    with _read_only(cfg, "diff") as conn:
         ctx = workflow.context(cfg, conn, "export")
         where = sql.SQL("s.id = %(series)s") if args.series_id else sql.SQL("s.kavita_series_id IS NOT NULL")
         series_rows = conn.execute(
@@ -464,19 +471,19 @@ def _lines(lines: Iterable[str]) -> None:
 
 def source_survey(cfg: config.Config, _args: argparse.Namespace) -> None:
     """Print every series in scope with its combined measures and the triggers it crosses (`source survey`)."""
-    with db.read_only(cfg) as conn:
+    with _read_only(cfg, "survey") as conn:
         _lines(source_review.survey(workflow.context(cfg, conn, "source")))
 
 
 def source_measure(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print a series' published files' measures and its linked manga (`source measure`)."""
-    with db.read_only(cfg) as conn:
+    with _read_only(cfg, "measure") as conn:
         _lines(source_review.measure(workflow.context(cfg, conn, "source"), args.series_id))
 
 
 def source_search(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print what each source's search finds for a series (`source search`)."""
-    with db.read_only(cfg) as conn:
+    with _read_only(cfg, "search") as conn:
         _lines(source_review.search(workflow.context(cfg, conn, "source"), args.series_id, args.source))
 
 
@@ -513,9 +520,7 @@ def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
 
     late.LateError (exit 1) for a kept scan the decide cannot read.
     """
-    if not db.built(cfg):
-        raise _no_database(cfg, "list")
-    with closing(db.read_only(cfg)) as conn:
+    with _read_only(cfg, "list") as conn:
         _lines(late.run(cfg, conn))
 
 
@@ -845,7 +850,7 @@ COMMANDS = {
     ),
     "retry": Command((), None, None, (), _unlocked(retry)),
     "chapter use": Command((), None, None, (), _unlocked(chapter_use)),
-    "chapter drop": Command((), None, None, (), _unlocked(chapter_drop)),
+    "chapter drop": Command((), None, None, (preflight.SHARE_FOLDERS_PRESENT,), _unlocked(chapter_drop)),
     "smoke": Command(
         (), None, None, SMOKE_CHECKS, _unlocked(lambda cfg, args: _lines(smoke.run(cfg, all_checks=args.all)))
     ),

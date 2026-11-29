@@ -16,8 +16,6 @@ from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 
-SERVICE_ERRORS = (workflow.Unreachable, http.HttpError, http.HttpTimeoutError, suwayomi_client.GraphQLError)
-
 
 class DoctorError(Exception):
     """`state doctor` found 1 or more drift/health problems (exit 1)."""
@@ -109,14 +107,17 @@ def _check_suwayomi(cfg: config.Config, links: list[tuple[int, int, str]]) -> tu
     if not links:
         return [], []
     client = suwayomi_client.from_config(cfg)
+    problems: list[str] = []
     try:
         library_ids = {m["id"] for m in client.library_manga()}
-        problems: list[str] = []
         for manga_id, series_id, name in links:
             if manga_id not in library_ids and client.manga(manga_id) is None:
                 problems.append(f"dead suwayomi_manga {manga_id} on series {series_id} ({name})")
-    except SERVICE_ERRORS as e:
-        return [], [f"warning: suwayomi unreachable, skipped link check: {e}"]
+    except (http.HttpError, suwayomi_client.GraphQLError) as e:
+        problems.append(f"suwayomi error: {e}")
+        return problems, []
+    except (workflow.Unreachable, http.HttpTimeoutError) as e:
+        return problems, [f"warning: suwayomi unreachable, skipped link check: {e}"]
     return problems, []
 
 
@@ -126,7 +127,11 @@ def _check_kavita(cfg: config.Config, links: list[tuple[int, str, int]]) -> tupl
     client = kavita_client.from_config(cfg)
     try:
         kavita_ids = {s["id"] for s in client.series_in_library(cfg["kavita"]["library_id"])}
-    except SERVICE_ERRORS as e:
+    except http.HttpError as e:
+        return [f"kavita error: {e}"], []
+    except (workflow.Unreachable, http.HttpTimeoutError) as e:
+        if client.refused is not None:
+            return [f"kavita refused API key: {client.refused}"], []
         return [], [f"warning: kavita unreachable, skipped series check: {e}"]
     problems = [
         f"missing Kavita series {kid} on series {sid} ({name})" for sid, name, kid in links if kid not in kavita_ids

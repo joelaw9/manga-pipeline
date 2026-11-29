@@ -960,3 +960,15 @@ def test_step_0088_upgrade_strips_parse_fields_and_settle_succeeds(tmp_path, mon
         rewrite.finish(workflow.context(cfg, conn, "export"), row)
         settled = db.one_row(conn, "SELECT size, pending_copy FROM published_file WHERE id = 1")
         assert (settled["size"], settled["pending_copy"]) == (10, None)
+
+
+@budget(load="db")
+def test_chapter_published_file_index_exists(tmp_path):
+    """Minor #2: schema step 0090 creates chapter_published_file index on chapter(published_file_id, id DESC)."""
+    with closing(db.connect(db_cfg(tmp_path))) as conn:
+        rows = conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'chapter' AND indexname = 'chapter_published_file'"
+        ).fetchall()
+    assert len(rows) == 1
+    assert "published_file_id" in rows[0][0]
+    assert "id DESC" in rows[0][0]

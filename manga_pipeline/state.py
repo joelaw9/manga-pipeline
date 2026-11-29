@@ -62,8 +62,9 @@ def version(cfg: config.Config, conn: db.Connection) -> None:
 
     Run once per deploy or change of a shared setting, while nothing else runs (the exclusive lock).
     """
+    built = fleet.digest(cfg)
     with db.transaction(conn):
-        fleet.store(conn, cfg)
+        fleet.store(conn, cfg, built)
     log.info("this machine's program, shared settings, packages and tools are now the fleet's version")
 
 
