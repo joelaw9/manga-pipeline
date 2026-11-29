@@ -39,6 +39,7 @@ from manga_pipeline import (
     preflight,
     process,
     rename,
+    report,
     restore,
     retention,
     rewrite,
@@ -827,6 +828,21 @@ COMMANDS = {
         automated=True,
     ),
     "status": Command((), None, None, (), _unlocked(lambda cfg, _args: _lines(status.run(cfg)))),
+    "report": Command(
+        (),
+        None,
+        None,
+        (),
+        _unlocked(
+            lambda cfg, args: _lines(
+                report.run(
+                    cfg,
+                    before=None if args.before is None else Path(args.before),
+                    after=None if args.after is None else Path(args.after),
+                )
+            )
+        ),
+    ),
     "retry": Command((), None, None, (), _unlocked(retry)),
     "chapter use": Command((), None, None, (), _unlocked(chapter_use)),
     "chapter drop": Command((), None, None, (), _unlocked(chapter_drop)),
@@ -913,6 +929,9 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("process", help="junk removal and conversion")
     commands.add_parser("export", help="ComicInfo.xml, publish into the library, confirm")
     commands.add_parser("status", help="what is waiting, on what, and what needs a human")
+    report_cmd = commands.add_parser("report", help="savings, conversion flags, worklist, and library format stats")
+    report_cmd.add_argument("--before", help="before snapshot JSON (from scripts/library_snapshot.py)")
+    report_cmd.add_argument("--after", help="after snapshot JSON (from scripts/library_snapshot.py)")
     smoke_cmd = commands.add_parser("smoke", help="check Suwayomi and Kavita with reads only")
     smoke_cmd.add_argument(
         "--all", action="store_true", help="also check metadata sources and claude --version (if installed)"
