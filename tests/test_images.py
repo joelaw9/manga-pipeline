@@ -701,3 +701,34 @@ def test_a_jxl_page_is_measured(tmp_path):
     data = fx.jxl_of_jpeg(fx.jpeg(fx.manga_page((90, 130), seed=6).convert("RGB")))
     (page,) = images.measure_pages(fx.cbz(tmp_path / "c.cbz", {"001.jxl": data}))
     assert (page["format"], page["width"], page["height"], page["chroma"]) == (images.JXL, 90, 130, "444")
+
+
+@budget(load="fs")
+def test_from_loaded_and_to_gray_tolerate_malformed_icc_profiles():
+    """M15: corrupt ICC profile bytes do not crash from_loaded or to_gray."""
+    src = fx.manga_page((40, 40)).convert("RGB")
+    data_no_srgb = fx.encode(src, "PNG", icc_profile=b"corrupt-icc-header")
+    im, alpha = images.open_image(data_no_srgb)
+    assert (im.mode, alpha) == ("RGB", False)
+
+    data_fake_srgb = fx.encode(src, "PNG", icc_profile=b"corrupt-sRGB-header")
+    im2, alpha2 = images.open_image(data_fake_srgb)
+    gray = images.to_gray(im2, alpha=alpha2)
+    assert gray.mode == "L"
+    assert "icc_profile" not in gray.info
+
+
+@budget(load="fs")
+def test_measure_pages_rejects_mismatched_known_page_count(tmp_path):
+    """M18: measure_pages raises ValueError when known page indexes do not match archive page count."""
+    p1 = fx.jpeg(fx.manga_page((60, 80), seed=1))
+    p2 = fx.jpeg(fx.manga_page((60, 80), seed=2))
+    cbz2 = fx.cbz(tmp_path / "two.cbz", {"001.jpg": p1, "002.jpg": p2})
+    measured2 = images.measure_pages(cbz2)
+    known2 = {m["index"]: m for m in measured2}
+    cbz1 = fx.cbz(tmp_path / "one.cbz", {"001.jpg": p1})
+    with pytest.raises(ValueError, match="known page indexes"):
+        images.measure_pages(cbz1, known=known2)
+    known1 = {0: measured2[0]}
+    with pytest.raises(ValueError, match="known page indexes"):
+        images.measure_pages(cbz2, known=known1)

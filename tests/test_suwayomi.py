@@ -362,7 +362,7 @@ def test_a_source_call_that_times_out_while_suwayomi_answers_means_the_source_is
     with pytest.raises(suwayomi.SourceUnavailableError, match="timed out"):
         s.search_source("7", "T")
     assert "totalCount" in sent_query(service)[0], "SPEC 'Services': Suwayomi is asked a query reading its database"
-    assert service.options[-1] == (60, True), "the ping is retried like any request"
+    assert service.options[-1] == (60, True), "the ping uses the default timeout with 0 retries (waits=())"
 
 
 @budget(load="pure")
@@ -568,3 +568,17 @@ def test_read_caches_handle_negative_manga_and_queue_write_invalidations():
     s.start_downloader()
     assert s.download_queue()["state"] == "STARTED"
     assert len(service.sent) == 8, "each queue-mutating write invalidates cached download_queue"
+
+
+@budget(load="pure")
+def test_ping_uses_zero_retries_and_marks_unreachable_immediately(monkeypatch):
+    """M13: ping() uses waits=() so 1 timeout/500 immediately marks Suwayomi Unreachable with 0 sleeps."""
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    transport = Transport(TimeoutError("pool starved"), Reply(PING))
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    s = suwayomi.Suwayomi("http://suwayomi.invalid")
+    with pytest.raises(Unreachable, match="suwayomi"):
+        s.ping()
+    assert len(transport.requests) == 1, "ping does not retry"
+    assert clock.sleeps == [], "ping never sleeps"

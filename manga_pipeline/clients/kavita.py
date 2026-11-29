@@ -13,11 +13,12 @@ import logging
 import urllib.parse
 from collections.abc import Iterable, Mapping
 from http import HTTPStatus
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, TypedDict
 
 from manga_pipeline import config
 from manga_pipeline.clients import http
+from manga_pipeline.clients.kavita_match import normalize
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.replies.kavita import Collection, Library, Series, SeriesMetadata, Volume
 
@@ -190,23 +191,52 @@ class Kavita:
         self._metadata_cache.pop(metadata["seriesId"], None)
         self._call("POST", "/api/Series/metadata", {"seriesMetadata": metadata})
 
+    def _folder_holds_name(self, series_id: int, target: str) -> bool:
+        wanted = normalize(target)
+        return any(
+            normalize(part) == wanted
+            for volume in self.volumes(series_id)
+            for chapter in volume["chapters"]
+            for file in chapter["files"]
+            for part in PurePosixPath(file["filePath"]).parent.parts
+        )
+
     def rename_series(self, series_id: int, name: str, localized: str) -> Series | None:
         """Give the series name and localized name, both locked, and return it read back (None: Kavita lost it).
 
-        The localized name is written first, then the name: Kavita refuses to drop a name that names a folder of the
-        series unless its stored localized or original name holds it, so a rename keeping the old name as the
-        localized name passes only in that order. Each write reads the series just before and resends it whole
-        (update_series), only those fields changed: its sort name and every other field as read.
+        Usually writes localizedName first, then name, so Kavita keeps any folder-matching name held. When Kavita's
+        current localizedName already equals `name` (normalized) while `series["name"]` does not, writes `name` first
+        unless this is a swap keeping `series["name"]` as `localized` while `series["name"]` is not `originalName` and
+        matches a folder segment of the series' files.
         """
         series = self.series(series_id)
         if series is None:
             return None
-        if (series.get("localizedName") or "") != localized:
+        cur_name = series["name"]
+        cur_loc = series.get("localizedName") or ""
+        cur_orig = series.get("originalName") or ""
+        name_first = normalize(cur_loc) == normalize(name) and normalize(cur_name) != normalize(name)
+        if (
+            name_first
+            and normalize(localized) == normalize(cur_name)
+            and normalize(cur_orig) != normalize(cur_name)
+            and self._folder_holds_name(series_id, cur_name)
+        ):
+            name_first = False
+        if name_first:
+            self.update_series(series, name=name, nameLocked=True)
+            series = self.series(series_id)
+        elif cur_loc != localized:
             self.update_series(series, localizedName=localized, localizedNameLocked=True)
             series = self.series(series_id)
-            if series is None:
-                return None
-        if series["name"] != name or not series.get("nameLocked") or not series.get("localizedNameLocked"):
+        if series is None:
+            return None
+        if (
+            series["name"] != name
+            or (series.get("localizedName") or "") != localized
+            or not series.get("nameLocked")
+            or not series.get("localizedNameLocked")
+        ):
             self.update_series(series, name=name, nameLocked=True, localizedName=localized, localizedNameLocked=True)
             return self.series(series_id)
         return series

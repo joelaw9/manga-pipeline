@@ -1161,3 +1161,12 @@ def test_ensure_series_layout_keeps_a_stored_layout_and_stores_a_computed_one(tm
         assert strip.ensure_series_layout(conn, fresh, []) == "pages"
         rows = conn.execute("SELECT layout, origin FROM series_conversion WHERE series_id = %s", (fresh,)).fetchall()
         assert [tuple(r) for r in rows] == [("pages", "computed")], "computed once, then stored"
+
+
+@budget(load="pure")
+def test_strip_layout_and_find_gaps_handle_empty_page_list():
+    """Minor #19: strip_layout([]) and find_gaps on an empty strip return empty results cleanly."""
+    assert strip.strip_layout([]) == (0, [], 0)
+    assert strip.strip_layout([], width=800) == (800, [], 0)
+    empty = strip.make_strip([], [], [])
+    assert strip.find_gaps(empty) == []

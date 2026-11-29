@@ -194,7 +194,7 @@ def target_names(names_formats: Sequence[tuple[str, str]]) -> list[str]:
         return out
 
     plain = names(prefix=False)
-    return plain if _order_kept(plain) else names(prefix=True)
+    return plain if _order_kept(plain) and sorted(plain) == plain else names(prefix=True)
 
 
 def _order_kept(names: list[str]) -> bool:

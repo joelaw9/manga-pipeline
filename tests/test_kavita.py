@@ -526,3 +526,58 @@ def test_series_cover_and_has_uploaded_cover_handle_empty_404_and_500():
     kv_500, _ = client({"/api/Image/series-cover": http.HttpError(500, "http://k/api/Image/series-cover", b"err")})
     with pytest.raises(http.HttpError):
         kv_500.series_cover(7)
+
+
+@budget(load="pure")
+def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap_folder_is_name():
+    """M4/D3: write name first when localizedName holds target name, unless swapping off a folder-matching name."""
+    # Case 1: folder is "Solo Leveling" (currently in localizedName), renaming to name="Solo Leveling", localized=""
+    s1_start = {**kavita_series(7, "Na Honjaman"), "localizedName": "Solo Leveling", "originalName": "Na Honjaman"}
+    s1_mid = {**s1_start, "name": "Solo Leveling", "nameLocked": True}
+    s1_end = {**s1_mid, "localizedName": "", "localizedNameLocked": True}
+    kv1, svc1 = client(
+        {
+            "/api/Series/7": Each([s1_start, s1_mid, s1_end]),
+            "/api/Series/update": {},
+        }
+    )
+    kv1.rename_series(7, "Solo Leveling", "")
+    updates1 = [body for _, p, body in svc1.sent if p == "/api/Series/update"]
+    assert len(updates1) == 2
+    assert updates1[0]["name"] == "Solo Leveling", "name written first while localizedName still holds target"
+    assert updates1[0]["localizedName"] == "Solo Leveling"
+    assert updates1[1]["localizedName"] == ""
+
+    # Case 2: swap where current name matches a folder segment and != originalName -> localizedName first
+    s2_start = {**kavita_series(8, "Na Honjaman"), "localizedName": "Solo Leveling", "originalName": "Other"}
+    s2_mid = {**s2_start, "localizedName": "Na Honjaman", "localizedNameLocked": True}
+    s2_end = {**s2_mid, "name": "Solo Leveling", "nameLocked": True}
+    kv2, svc2 = client(
+        {
+            "/api/Series/8": Each([s2_start, s2_mid, s2_end]),
+            "/api/Series/volumes": volumes(f"{ROOT}/Na Honjaman/Ch.1.cbz"),
+            "/api/Series/update": {},
+        }
+    )
+    kv2.rename_series(8, "Solo Leveling", "Na Honjaman")
+    updates2 = [body for _, p, body in svc2.sent if p == "/api/Series/update"]
+    assert len(updates2) == 2
+    assert updates2[0]["localizedName"] == "Na Honjaman", "localizedName written first to keep folder name held"
+    assert updates2[0]["name"] == "Na Honjaman"
+    assert updates2[1]["name"] == "Solo Leveling"
+
+    # Case 3: swap where originalName holds current name -> name written first
+    s3_start = {**kavita_series(9, "Na Honjaman"), "localizedName": "Solo Leveling", "originalName": "Na Honjaman"}
+    s3_mid = {**s3_start, "name": "Solo Leveling", "nameLocked": True}
+    s3_end = {**s3_mid, "localizedName": "Na Honjaman", "localizedNameLocked": True}
+    kv3, svc3 = client(
+        {
+            "/api/Series/9": Each([s3_start, s3_mid, s3_end]),
+            "/api/Series/update": {},
+        }
+    )
+    kv3.rename_series(9, "Solo Leveling", "Na Honjaman")
+    updates3 = [body for _, p, body in svc3.sent if p == "/api/Series/update"]
+    assert len(updates3) == 2
+    assert updates3[0]["name"] == "Solo Leveling", "name written first when originalName holds cur_name"
+    assert updates3[1]["localizedName"] == "Na Honjaman"

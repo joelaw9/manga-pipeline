@@ -341,6 +341,8 @@ def strip_layout(sizes: Sequence[Size], width: int | None = None) -> tuple[int, 
     The target width is the chapter's most common page width unless given: th = page height at that width, top = its
     offset. Sizes only, no decode.
     """
+    if not sizes:
+        return (width or 0), [], 0
     width = width or Counter(w for w, _ in sizes).most_common(1)[0][0]
     pages: list[LaidPage]
     pages, top = [], 0
@@ -421,6 +423,8 @@ def walkable_runs(strip: Strip) -> list[Rows]:
 
 def find_gaps(strip: Strip, cfg: Restitch = RESTITCH) -> list[Rows]:
     """[(start, end)] in target px of the walkable runs at least gap_min_rows (at 1000 px width) tall."""
+    if strip.height == 0 or strip.row_px <= 0:
+        return []
     need = max(1, round(cfg["gap_min_rows"] * strip.width / 1000 / strip.row_px))
     return [_px(strip, i, j) for i, j in _blank_runs(strip) if j - i >= need]
 

@@ -173,13 +173,21 @@ def open_image(src: bytes | str | Path) -> tuple[Image.Image, bool]:
         return from_loaded(im)
 
 
+def _profile(icc: bytes) -> CmsProfile | None:
+    """Parse ICC profile bytes, returning None when the profile header is malformed."""
+    try:
+        return ImageCms.core.profile_frombytes(icc)
+    except (OSError, ImageCms.PyCMSError):
+        return None
+
+
 def from_loaded(im: Image.Image) -> tuple[Image.Image, bool]:
     """Return open_image's result for a page Pillow has opened and loaded already.
 
     A check that decoded it reuses that decode; im is left as it is. Returns (image, has_alpha).
     """
     icc = im.info.get("icc_profile")
-    profile = None if not icc or is_srgb(icc) else ImageCms.core.profile_frombytes(icc)
+    profile = None if not icc or is_srgb(icc) else _profile(icc)
     space = profile.xcolor_space.strip() if profile else None
     if im.mode == "CMYK" and profile is not None and space == "CMYK":
         im = _to_srgb(im, profile)
@@ -241,8 +249,10 @@ def to_gray(im: Image.Image, *, alpha: bool) -> Image.Image:
     """
     g = im.convert("LA" if alpha else "L")
     icc = g.info.get("icc_profile")
-    if icc and ImageCms.core.profile_frombytes(icc).xcolor_space.strip() != "GRAY":
-        del g.info["icc_profile"]
+    if icc:
+        profile = _profile(icc)
+        if profile is None or profile.xcolor_space.strip() != "GRAY":
+            del g.info["icc_profile"]
     return g
 
 
@@ -633,12 +643,17 @@ def measure_pages(
     known = known or {}
     out: list[MeasuredPage] = []
     page_members = archive.pages(cbz) if members is None else members
-    for index, (name, data) in enumerate(page_members):
+    digests = [archive.sha1(data) for _, data in page_members]
+    for index, ((name, _data), digest) in enumerate(zip(page_members, digests, strict=True)):
         page = known.get(index, {})
-        digest = archive.sha1(data)
         if page.get("sha1", digest) != digest:
             msg = f"{cbz}: page {index} ({name}) known sha1 {page.get('sha1')} is not its bytes' {digest}"
             raise ValueError(msg)
+    if known and set(known) != set(range(len(page_members))):
+        msg = f"{cbz}: known page indexes {sorted(known)} do not match archive's {len(page_members)} page(s)"
+        raise ValueError(msg)
+    for index, ((name, data), digest) in enumerate(zip(page_members, digests, strict=True)):
+        page = known.get(index, {})
         try:
             fmt = page["format"] if "format" in page else detect(data)
             colour = page["chroma"] if "chroma" in page else chroma(data, fmt)

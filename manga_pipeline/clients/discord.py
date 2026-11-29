@@ -29,7 +29,8 @@ class Discord:
     def post(self, text: str) -> None:
         """Post 1 message; any 2xx reply is success.
 
-        Unreachable (not reached, 429, 5xx: the run asks no more) or HttpError (Discord refused the post).
+        Unreachable (not reached, 429, 502, 503, 504: the run asks no more) or HttpError (Discord refused the post or
+        returned another 4xx/5xx such as 500/501).
         """
         self._service.request(
             "POST",

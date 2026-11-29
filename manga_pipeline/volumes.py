@@ -8,6 +8,7 @@ The volume bases' names. Volumes themselves are resolved by metadata/naming.py.
 
 import copy
 import itertools
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TypedDict
@@ -334,9 +335,22 @@ def override_volume(overrides: Overrides, num: float) -> int | float | None:
     return found
 
 
+_RANGE_NUM = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
+
+
 def _range(rng: Yaml) -> tuple[float, float]:
     """Parse an overrides range into (lo, hi): "1-53", "54" (one chapter), "94-" (open end), "-53" (open start)."""
-    lo, sep, hi = str(rng).strip().partition("-")
-    lo = float(lo) if lo.strip() else float("-inf")
-    hi = float(hi) if hi.strip() else (float("inf") if sep else lo)
+    if isinstance(rng, bool) or rng is None:
+        msg = f"invalid chapter range {rng!r}"
+        raise ValueError(msg)
+    lo_s, sep, hi_s = str(rng).strip().partition("-")
+    lo_s, hi_s = lo_s.strip(), hi_s.strip()
+    if not lo_s and not hi_s:
+        msg = f"invalid chapter range {rng!r}"
+        raise ValueError(msg)
+    if (lo_s and not _RANGE_NUM.fullmatch(lo_s)) or (hi_s and not _RANGE_NUM.fullmatch(hi_s)):
+        msg = f"invalid chapter range {rng!r}"
+        raise ValueError(msg)
+    lo = float(lo_s) if lo_s else float("-inf")
+    hi = float(hi_s) if hi_s else (float("inf") if sep else lo)
     return lo, hi
