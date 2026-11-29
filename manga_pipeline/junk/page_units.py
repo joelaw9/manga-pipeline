@@ -598,31 +598,27 @@ def page_decision(unit: EdgeUnit, decide_unit: store.DecideUnit) -> db.Row | Non
 class _EdgePass(NamedTuple):
     """What decisions make of the edge pages.
 
-    The pages dropped as junk, the pages a frame decision covers, and {page: (kind, key text)} of the signed ones no
-    decision covers: by their frame when it has one, else by their signature.
+    The pages dropped as junk, and {page: (kind, key text)} of the signed ones no decision covers: by their frame when
+    it has one, else by their signature.
     """
 
     drops: set[int]
-    framed: set[int]
     undecided: dict[int, tuple[Literal["page", "frame"], str]]
 
 
 def _edge_pass(edges: Iterable[EdgeUnit], decide_unit: store.DecideUnit) -> _EdgePass:
     """Apply the page and frame decisions to the edge pages (page_decision)."""
     drops: set[int]
-    framed: set[int]
     undecided: dict[int, tuple[Literal["page", "frame"], str]]
-    drops, framed, undecided = set(), set(), {}
+    drops, undecided = set(), {}
     for u in edges:
         row = page_decision(u, decide_unit)
-        if u["frame"] and decide_unit("frame", u["frame"]) is not None:
-            framed.add(u["page"])
         if row is None:
             if u["sig"] is not None:
                 undecided[u["page"]] = ("frame", u["frame"]) if u["frame"] else ("page", u["sig"])
         elif row["verdict"] == "junk":
             drops.add(u["page"])
-    return _EdgePass(drops, framed, undecided)
+    return _EdgePass(drops, undecided)
 
 
 def _white_ends(rest: Sequence[int], white: Container[int]) -> set[int]:
@@ -664,7 +660,7 @@ def _band_pass(
     skip: Container[int],
     decide_unit: store.DecideUnit,
 ) -> _BandPass:
-    """Apply the band decisions to the band pages (scan "bands") but those in `skip` (dropped or framed).
+    """Apply the band decisions to the band pages (scan "bands") but those in `skip` (dropped).
 
     An unsignable band is no band (no decision could be written on it): the page is judged as a page.
     """
@@ -752,7 +748,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     content, sizes = sc["content"], [(w, h) for w, h in sc["sizes"]]
     edge = _edge_pass(sc["edges"], decide_unit)
     drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
-    band = _band_pass(sc["bands"], sizes, drops | edge.framed, decide_unit)
+    band = _band_pass(sc["bands"], sizes, drops, decide_unit)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
     joined = {i for pair in joins for i in pair}
     reasons = _reasons(sc, band.banded, joined)

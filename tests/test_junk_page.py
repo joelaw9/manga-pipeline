@@ -919,3 +919,80 @@ def test_the_log_names_an_agreed_band_and_logo_and_no_band_left_uncropped(tmp_pa
     assert junk_stage.agreed_units(sc, uncropped, memo) == ["logo on page 3 junk by decisions 3 4"], (
         "a band its page keeps whole is not named as cropped"
     )
+
+
+@budget(3.0, load="fs")
+def test_a_frame_keep_does_not_suppress_band_cropping(tmp_path):
+    """Keeping an edge page by its frame (or page keep beating frame junk) still applies its junk bands (10.30)."""
+    sc = banded_chapter(tmp_path, 0)
+    (b,) = sc["bands"]["0"]
+    edge0 = next(u for u in sc["edges"] if u["page"] == 0)
+    assert edge0["frame"] is not None, "banded edge page carries a frame"
+    assert edge0["sig"] is not None
+    out = page_units.decide(
+        sc,
+        decider({("frame", edge0["frame"]): row(1, "keep"), ("band", b["sig"]): row(2, "junk")}),
+    )
+    assert out["edit"]["drop_pages"] == [], "frame keep does not drop the page"
+    assert out["edit"]["bands"] == [{"page": 0, "box": [0, b["cut"], sc["sizes"][0][0], sc["sizes"][0][1]]}], (
+        "junk band is cropped off a page kept by its frame"
+    )
+    assert [u for u in out["undecided"] if u["page"] == 0] == [], (
+        "decided frame and band leave page 0 with no undecided"
+    )
+
+    # A frame keep with an undecided band still offers the band unit.
+    pending = page_units.decide(sc, decider({("frame", edge0["frame"]): row(1, "keep")}))
+    assert [(u["kind"], u["page"], u["reasons"]) for u in pending["undecided"] if u["page"] == 0] == [
+        ("band", 0, ["band"])
+    ], "undecided band on a frame-kept page is still offered as a band candidate"
+
+    # A page keep beating a frame junk likewise keeps the page and crops its junk band.
+    beaten = page_units.decide(
+        sc,
+        decider(
+            {
+                ("page", edge0["sig"]): row(3, "keep"),
+                ("frame", edge0["frame"]): row(4, "junk"),
+                ("band", b["sig"]): row(2, "junk"),
+            }
+        ),
+    )
+    assert beaten["edit"]["drop_pages"] == [], "page keep beating frame junk keeps the page"
+    assert beaten["edit"]["bands"] == [{"page": 0, "box": [0, b["cut"], sc["sizes"][0][0], sc["sizes"][0][1]]}], (
+        "junk band is cropped when page keep beats frame junk"
+    )
+
+    # A frame junk that drops the page still skips bands on that page.
+    dropped = page_units.decide(
+        sc,
+        decider({("frame", edge0["frame"]): row(5, "junk"), ("band", b["sig"]): row(2, "junk")}),
+    )
+    assert dropped["edit"]["drop_pages"] == [0], "frame junk drops the page"
+    assert dropped["edit"]["bands"] == [], "bands on a dropped page are skipped"
+
+    # Agreement logging reports agreed bands on pages kept by a frame (or page keep beating frame junk).
+    agreed_rows = [
+        db_row(
+            id=i,
+            series_key=s,
+            kind=k,
+            key=key,
+            verdict=v,
+            decider="human" if s == "S" else "import",
+            decided_at="2026-01-01T00:00:00+00:00",
+            chain=None,
+            bundle=False,
+        )
+        for i, s, k, key, v in (
+            (1, "S", "frame", edge0["frame"], "keep"),
+            (2, "A", "band", b["sig"], "junk"),
+            (3, "B", "band", b["sig"], "junk"),
+        )
+    ]
+    decide_unit, memo = lookup(agreed_rows)
+    applied = chapter_scan.apply(sc, decide_unit, [])
+    assert memo[("frame", edge0["frame"])] is not None, "series frame keep matched page 0"
+    assert junk_stage.agreed_units(sc, applied, memo) == ["band on page 0 junk by decisions 2 3"], (
+        "agreed band cropped off a frame-kept page is logged"
+    )
