@@ -39,7 +39,8 @@ class Overrides(TypedDict, total=False):
     series_group a name or a non-empty list of names; layout "strip" or "pages" in any case and spacing, or null; name
     the series' name, a non-empty text (SPEC "Retroactive updates", Series names); join_parts true or false (SPEC
     "Retroactive updates", Split chapters); source_titles true or false (SPEC "Publishing": false, its chapters take
-    no title from its platform list or MangaDex). list_titles, its former name, is refused.
+    no title from its platform list or MangaDex); not_duplicates true or false (SPEC "Metadata": true, exempts the
+    series from the Duplicate Kavita tag). list_titles, its former name, is refused.
     """
 
     volumes: dict[int | str, str | int | float] | None
@@ -49,6 +50,7 @@ class Overrides(TypedDict, total=False):
     name: str
     join_parts: bool
     source_titles: bool
+    not_duplicates: bool
 
 
 def layout(data: Overrides) -> str | None:
@@ -98,6 +100,14 @@ def join_parts(overrides: Path, folder_name: str) -> bool:
     OverrideError when the file is malformed.
     """
     return (override_file(overrides, folder_name) or {}).get("join_parts", True)
+
+
+def not_duplicates(overrides: Path, folder_name: str) -> bool:
+    """Return whether the series is exempt from the Duplicate Kavita tag: its override file's not_duplicates.
+
+    False without the file or the key. OverrideError when the file is malformed.
+    """
+    return (override_file(overrides, folder_name) or {}).get("not_duplicates", False)
 
 
 def _check_bool(key: str, value: Yaml) -> None:
@@ -194,7 +204,7 @@ def override_file(overrides: Path, folder_name: str) -> Overrides | None:
         if "name" in data:
             _check_name(data["name"])
         _no_old_keys(data)
-        for field_name in ("join_parts", "source_titles"):
+        for field_name in ("join_parts", "source_titles", "not_duplicates"):
             if field_name in data:
                 _check_bool(field_name, data[field_name])
         layout(data)
