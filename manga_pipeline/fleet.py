@@ -13,9 +13,9 @@ import ctypes
 import hashlib
 import json
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from importlib import metadata
-from typing import Literal
+from typing import Literal, TypeIs
 
 from manga_pipeline import config, db
 from manga_pipeline.convert import tools
@@ -82,16 +82,20 @@ def _parts(cfg: config.Config) -> Iterator[tuple[str, object]]:
     yield "tools", tool_versions(cfg)
 
 
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
+    return isinstance(value, Mapping)
+
+
 def shared_settings(cfg: config.Config) -> dict[str, dict[str, object]]:
     """Return the config's shared keys and values: {section: {key: value}}."""
     left_out = set(MACHINE_LOCAL_KEYS) | set(config.secret_keys())
     out: dict[str, dict[str, object]] = {}
     for section, values in cfg.items():
-        if section in MACHINE_LOCAL_SECTIONS:
+        if section in MACHINE_LOCAL_SECTIONS or not _is_mapping(values):
             continue
-        # Every section is a mapping once config.load has checked it, but a TypedDict is never assignable to
-        # Mapping[str, Mapping[str, object]]: to the checker each section is an object.
-        kept = {k: v for k, v in values.items() if (section, k) not in left_out}  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        kept: dict[str, object] = {
+            k: v for k, v in values.items() if isinstance(k, str) and (section, k) not in left_out
+        }
         if kept:
             out[section] = kept
     return out

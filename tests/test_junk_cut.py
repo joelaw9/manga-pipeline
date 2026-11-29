@@ -1048,7 +1048,7 @@ def test_propose_prints_miss_context_for_up_to_limit_and_omits_above_limit(monke
         "source": "cut",
     }
     plan = cut.Plan(
-        inputs=None,  # type: ignore[arg-type]
+        inputs=cut.Inputs(db.row(id=1, name="s"), "s", store.Index([]), [], [], {}, [], [], {}),
         args=[],
         decision=decision,
         hand=[],
