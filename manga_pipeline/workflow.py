@@ -55,7 +55,7 @@ SCANNED = sql.SQL("""EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELE
     WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
     AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout)""")
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
-LINK_FOLDER = "adopted"
+LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no
 # download (a rewrite, a join) is not one: false, never null.
 _LINKED = f"starts_with(coalesce({{c}}.download_path, ''), 'staging/{LINK_FOLDER}/')"
@@ -430,18 +430,47 @@ def _free_dead_claims(ctx: Context) -> None:
 
     They go back to ready, attempts unchanged. None with lock.enabled false: no run holds a lock then (SPEC "State").
     """
-    if not ctx.cfg["lock"]["enabled"]:
-        return
-    freed = ctx.conn.execute(
+    free_dead_claims(ctx.conn, ctx.cfg, part=ctx.part, owner=ctx.owner)
+
+
+def free_dead_claims(
+    conn: db.Connection, cfg: config.Config, *, part: str | None = None, owner: str | None = None
+) -> int:
+    """Free claims whose owner holds no run lock; return how many were freed.
+
+    With part set, restricts to that part's owners; with owner set, skips that owner. Safe inside or outside a
+    transaction; none with lock.enabled false (SPEC "State").
+    """
+    if not cfg["lock"]["enabled"]:
+        return 0
+    if db.in_transaction(conn):
+        return _free_dead_claims_tx(conn, part=part, owner=owner)
+    with db.transaction(conn):
+        return _free_dead_claims_tx(conn, part=part, owner=owner)
+
+
+def _free_dead_claims_tx(conn: db.Connection, *, part: str | None, owner: str | None) -> int:
+    clauses = [
+        sql.SQL("c.status = 'claimed'"),
+        sql.SQL("NOT {}").format(lock.held_sql(sql.Identifier("c", "claimed_by"))),
+    ]
+    params: dict[str, object] = {"now": now(conn)}
+    if owner is not None:
+        clauses.append(sql.SQL("c.claimed_by <> %(owner)s"))
+        params["owner"] = owner
+    if part is not None:
+        clauses.append(sql.SQL("(c.claimed_by = %(part)s OR starts_with(c.claimed_by, %(part)s || '@'))"))
+        params["part"] = part
+    freed = conn.execute(
         sql.SQL("""UPDATE chapter c SET status = 'ready', claimed_by = NULL, updated_at = %(now)s
-        WHERE c.status = 'claimed' AND c.claimed_by <> %(owner)s
-            AND (c.claimed_by = %(part)s OR starts_with(c.claimed_by, %(part)s || '@'))
-            AND NOT {held}
-        RETURNING c.id, c.claimed_by""").format(held=lock.held_sql(sql.Identifier("c", "claimed_by"))),
-        _params(ctx),
+        WHERE {where}
+        RETURNING c.id, c.claimed_by""").format(where=sql.SQL(" AND ").join(clauses)),
+        params,
     ).fetchall()
+    who = owner or "pipeline"
     for row in freed:
-        log.info("%s: freed chapter %s: its owner %s holds no run lock", ctx.owner, row["id"], row["claimed_by"])
+        log.info("%s: freed chapter %s: its owner %s holds no run lock", who, row["id"], row["claimed_by"])
+    return len(freed)
 
 
 def series_with_ready(ctx: Context, stages: Iterable[str]) -> list[int]:
@@ -557,11 +586,12 @@ def drain(ctx: Context, stages: Mapping[str, Stage], series_id: int | None = Non
     return done
 
 
-def end_waits(ctx: Context, on: str, holds: WaitCheck) -> None:
+def end_waits(ctx: Context, on: str, holds: WaitCheck, *, transient: tuple[type[BaseException], ...] = ()) -> None:
     """Make every in-scope chapter waiting on `on` ready again at its stage when holds(ctx, chapter) is true.
 
-    Or needs_human when it returns a NeedsHuman (no further wait can help). The chapters of a needs_human series keep
-    waiting.
+    Or needs_human when it returns a NeedsHuman (no further wait can help). Transient errors and Unreachable
+    propagate without charging an attempt; any other exception records 1 attempt and escalates to needs_human at
+    workflow.attempt_limit. The chapters of a needs_human series keep waiting.
     """
     rows = ctx.conn.execute(
         sql.SQL("""SELECT c.* FROM chapter c JOIN series s ON s.id = c.series_id
@@ -570,14 +600,24 @@ def end_waits(ctx: Context, on: str, holds: WaitCheck) -> None:
         ),
         _params(ctx, on=on),
     ).fetchall()
+    limit = ctx.cfg["workflow"]["attempt_limit"]
     for chapter in rows:
         try:
             with share_errors():
                 ended = holds(ctx, chapter)
-        except Unreachable:
+        except (Unreachable, db.Error, *transient):
             raise
-        except Exception:
+        except Exception as e:
             log.exception("%s: checking the %s wait of %s failed", ctx.part, on, _name(chapter))
+            error = f"{type(e).__name__}: {e}"
+            with db.transaction(ctx.conn):
+                updated = ctx.conn.execute(
+                    """UPDATE chapter SET attempts = attempts + 1, last_error = %s, updated_at = %s
+                    WHERE id = %s AND status = 'waiting' AND waiting_on = %s RETURNING attempts""",
+                    (error, now(ctx.conn), chapter["id"], on),
+                ).fetchone()
+                if updated is not None and updated["attempts"] >= limit:
+                    needs_human(ctx.conn, "chapter", chapter["id"], f"{error} (after {limit} attempts)")
             continue
         if isinstance(ended, NeedsHuman):
             with db.transaction(ctx.conn):

@@ -585,8 +585,12 @@ def queued_on_its_row(world, monkeypatch):
 @budget(load="db", seconds=30)
 def test_a_given_up_replacement_is_listed_as_given_up_and_reset_queues_it_again(world, monkeypatch):
     file_id, staged = queued_on_its_row(world, monkeypatch)
-    config.to_local(world.cfg, staged).unlink()  # its staged file gone: export gives the replacement up
-    world.run(export)
+    config.to_local(world.cfg, staged).unlink()
+    limit = world.cfg["workflow"]["attempt_limit"]
+    for _ in range(limit):
+        world.run(export)
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.drop(conn, file_id, limit)
     assert world.rows("SELECT origin, pending_path FROM published_file") == [("library", None)], "given up"
     ((chapter_id,),) = world.rows("SELECT id FROM chapter")
     assert (
@@ -597,6 +601,22 @@ def test_a_given_up_replacement_is_listed_as_given_up_and_reset_queues_it_again(
         state.reset(world.cfg, conn)
     world.run(intake)
     assert converting(world) == [("Ch.1.cbz", "junk", "ready")], "reset queues it again"
+
+
+@budget(load="db", seconds=30)
+def test_a_better_copy_with_missing_staged_file_records_error_without_dropping_handled_chapter(world, monkeypatch):
+    file_id, staged = queued_on_its_row(world, monkeypatch)
+    config.to_local(world.cfg, staged).unlink()
+    world.run(export)
+    ((pending_path, attempts, error),) = world.rows(
+        "SELECT pending_path, pending_attempts, pending_error FROM published_file WHERE id = %s", file_id
+    )
+    assert pending_path is not None, "a missing staged file on a better copy is not silently cleared"
+    assert attempts == 1
+    assert "FileNotFoundError" in error
+    assert world.rows("SELECT outcome FROM handled_chapter") == [("published",)], (
+        "handled_chapter outcome stays published until explicit rewrite drop"
+    )
 
 
 @budget(load="db", seconds=30)

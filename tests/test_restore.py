@@ -3,6 +3,8 @@
 Each test starts from a real replace through the parts (a conversion, a better copy, a rebuild), then restores it.
 """
 
+import os
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -559,3 +561,20 @@ def test_rewrite_restore_lists_and_exits_1_and_is_refused_at_retention_0(world, 
     world.cfg = {**world.cfg, "export": {**world.cfg["export"], "retention_days": 0}}
     path = str(config_file(tmp_path, world.cfg))
     assert cli.main(["--config", path, "rewrite", "restore", str(file_id)]) == 2, "the undone version would be lost"
+
+
+@budget(load="db", seconds=40)
+def test_restore_touches_previous_and_export_purge_protects_it_while_queued(world, monkeypatch):
+    _kid, adopted, _ = converted(world)
+    file_id = adopted["Ch.1.cbz"]["id"]
+    previous = config.to_local(world.cfg, file_row(world, file_id)["previous"])
+    old = time.time() - 30 * 86400
+    os.utime(previous, (old, old))
+    assert restore(world, file_id) == (1, [])
+    assert previous.stat().st_mtime > time.time() - 60, "queuing a restore refreshes its previous version's mtime"
+    os.utime(previous, (old, old))
+    monkeypatch.setattr(export.rewrite, "finish_all", lambda _ctx: set())
+    world.run(export)
+    assert previous.exists(), (
+        "export's retention purge protects a queued restore's previous version past retention_days"
+    )

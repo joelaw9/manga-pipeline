@@ -5,7 +5,7 @@ and the published file is confirmed. Until then the chapter waits on kavita_scan
 needs_human.
 """
 
-from manga_pipeline import config, db, kavita_link, retention, workflow
+from manga_pipeline import config, db, errors, kavita_link, retention, workflow
 
 
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
@@ -25,7 +25,10 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
                 f"Kavita no longer holds series {series['kavita_series_id']} -> series link MANGA_ID KAVITA_SERIES_ID",
             )
         return workflow.Waiting("kavita_scan", {"why": "series gone from Kavita"})
-    if not _indexed(ctx, series, chapter):
+    indexed = _indexed(ctx, series, chapter)
+    if isinstance(indexed, workflow.NeedsHuman):
+        return indexed
+    if not indexed:
         return workflow.Waiting("kavita_scan")
     workflow.holds_claim(ctx, chapter)
     kept = retention.kept(ctx.cfg, config.to_local(ctx.cfg, chapter["download_path"]), chapter["content_digest"])
@@ -41,15 +44,18 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     return workflow.Done(record)
 
 
-def wait_over(ctx: workflow.Context, chapter: db.Row) -> bool:
+def wait_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflow.NeedsHuman:
     """Return whether the kavita_scan wait ends: the file is indexed, or Kavita no longer holds the series.
 
-    In the second case confirm says so.
+    In the second case confirm says so. Returns NeedsHuman if the published file is missing while the library root is
+    mounted.
     """
     series = _series(ctx, chapter)
     if series["kavita_series_id"] is None:
         return False
-    return ctx.kavita.series(series["kavita_series_id"]) is None or _indexed(ctx, series, chapter)
+    if ctx.kavita.series(series["kavita_series_id"]) is None:
+        return True
+    return _indexed(ctx, series, chapter)
 
 
 def _series(ctx: workflow.Context, chapter: db.Row) -> db.Row:
@@ -65,8 +71,16 @@ def _series(ctx: workflow.Context, chapter: db.Row) -> db.Row:
     return db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
 
 
-def _indexed(ctx: workflow.Context, series: db.Row, chapter: db.Row) -> bool:
+def _indexed(ctx: workflow.Context, series: db.Row, chapter: db.Row) -> bool | workflow.NeedsHuman:
     """Kavita lists the published file in the series with the size it has on disk (a scan can keep a stale size)."""
     target = config.to_local(ctx.cfg, chapter["library_path"])
-    size = target.stat().st_size
+    try:
+        size = target.stat().st_size
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        library = config.abs_path(ctx.cfg["paths"]["library"])
+        if not errors.exists(library):
+            raise workflow.Unreachable(workflow.SHARE, f"library folder {library} missing") from None
+        return workflow.NeedsHuman(f"published file {chapter['library_path']} is missing from disk")
     return any(f["path"] == target and f["bytes"] == size for f in ctx.kavita.series_files(series["kavita_series_id"]))

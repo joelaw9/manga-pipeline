@@ -2,7 +2,7 @@
 
 Each is queued as a report of kind `incident` (notify), whose text names the incident's start where it has one, so the
 queue's unique key sends it once while it lasts. `watch` finds the first 2 every hour and sends what is queued; intake
-queues the key incident and its metadata step removes it, once sent, when Kavita answers.
+and export queue the key incident and intake's metadata step removes it, once sent, when Kavita answers.
 """
 
 import logging
@@ -11,6 +11,7 @@ from pathlib import PurePosixPath
 
 from manga_pipeline import config, db, notify
 from manga_pipeline.clients import discord as discord_client
+from manga_pipeline.clients import kavita as kavita_client
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ KEY_FIX = (
 def watch(cfg: config.Config, conn: db.Connection) -> None:
     """Queue the stalled parts and the folders of downloads not taken, then send what is queued (`watch`).
 
-    Each open incident is logged, the key incident (queued by intake) included.
+    Each open incident is logged, the key incident (queued by intake or export) included.
     """
     found = queue_stalls(conn) + queue_downloads(conn) + _key_open(conn)
     for text in found:
@@ -86,6 +87,12 @@ def queue_key_refused(conn: db.Connection) -> None:
     """Queue the key incident: 1 row while it is open (its text is fixed)."""
     with db.transaction(conn):
         notify.queue(conn, "incident", 0, KEY_REFUSED, KEY_FIX)
+
+
+def check_key_refused(conn: db.Connection, kavita: kavita_client.Kavita) -> None:
+    """Queue the key incident when Kavita refused the API key in this run."""
+    if kavita.refused is not None:
+        queue_key_refused(conn)
 
 
 def clear_key_refused(conn: db.Connection) -> None:

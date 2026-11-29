@@ -15,7 +15,7 @@ from manga_pipeline.db import sql
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.workflow import Done, Dropped, Failed, NeedsHuman, Waiting
 
-from tests.builders import WinOSError, add_chapter, add_series, chapter, one, present, scope_cfg, site_cfg
+from tests.builders import WinOSError, add_chapter, add_series, chapter, one, present, running, scope_cfg, site_cfg
 from tests.timing import budget
 
 
@@ -714,3 +714,58 @@ def test_a_new_series_without_a_layout_waits_at_junk_for_3_chapters_or_an_empty_
     with db.transaction(ctx.conn):
         ctx.conn.execute("UPDATE chapter SET status = 'needs_human' WHERE id = %s", (held,))
     assert present(workflow.claim(ctx, ("junk",)))["id"] == first, "nothing ready at discover or validate: it goes on"
+
+
+@budget(load="db")
+def test_end_waits_counts_attempts_to_needs_human_on_persistent_error(ctx):
+    row = claimed(ctx)
+    workflow.work(ctx, row, returns(Waiting("junk_decision")))
+    limit = ctx.cfg["workflow"]["attempt_limit"]
+
+    def broken(_ctx, _chapter):
+        msg = "corrupt candidate"
+        raise ValueError(msg)
+
+    for expected in range(1, limit):
+        workflow.end_waits(ctx, "junk_decision", broken)
+        cur = chapter(ctx.conn, row["id"])
+        assert (cur["status"], cur["attempts"]) == ("waiting", expected)
+        assert "ValueError: corrupt candidate" in cur["last_error"]
+    workflow.end_waits(ctx, "junk_decision", broken)
+    final = chapter(ctx.conn, row["id"])
+    assert (final["status"], final["attempts"], final["waiting_on"]) == ("needs_human", limit, None)
+    assert f"(after {limit} attempts)" in final["last_error"]
+
+
+@budget(load="db")
+def test_end_waits_propagates_transient_errors_without_charging_attempts(ctx):
+    row = claimed(ctx)
+    workflow.work(ctx, row, returns(Waiting("kavita_scan")))
+
+    def flaky(_ctx, _chapter):
+        msg = "temporary 503"
+        raise TimeoutError(msg)
+
+    with pytest.raises(TimeoutError, match="temporary 503"):
+        workflow.end_waits(ctx, "kavita_scan", flaky, transient=(TimeoutError,))
+    cur = chapter(ctx.conn, row["id"])
+    assert (cur["status"], cur["attempts"], cur["last_error"]) == ("waiting", 0, None)
+
+
+@budget(load="db")
+def test_free_dead_claims_without_part_frees_only_dead_owners(ctx):
+    series = add_series(ctx.conn, "S")
+    dead = add_chapter(ctx.conn, series, "c1", "junk", number=1)
+    live = add_chapter(ctx.conn, series, "c2", "validate", number=2)
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE chapter SET status = 'claimed', claimed_by = 'process@dead-host' WHERE id = %s", (dead,)
+        )
+        ctx.conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = 'intake' WHERE id = %s", (live,))
+    with running(ctx.cfg, "intake"):
+        freed = workflow.free_dead_claims(ctx.conn, ctx.cfg)
+    assert freed == 1
+    assert (chapter(ctx.conn, dead)["status"], chapter(ctx.conn, dead)["claimed_by"]) == ("ready", None)
+    assert (chapter(ctx.conn, live)["status"], chapter(ctx.conn, live)["claimed_by"]) == ("claimed", "intake"), (
+        "a live locked owner's claim stays intact"
+    )

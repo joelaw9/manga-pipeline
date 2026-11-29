@@ -10,7 +10,7 @@ import logging
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
 
-from manga_pipeline import config, db, errors, joins, kavita_link, notify, retention, rewrite, workflow
+from manga_pipeline import config, db, errors, incidents, joins, kavita_link, notify, retention, rewrite, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.db import sql
@@ -35,13 +35,15 @@ def work(ctx: workflow.Context) -> None:
     try:
         _work(ctx)
     finally:
+        incidents.check_key_refused(ctx.conn, ctx.kavita)
         notify.send(ctx.conn, ctx.discord)
 
 
 def _work(ctx: workflow.Context) -> None:
     """Do the run's work; the retroactive rewrites run in it too (SPEC "Retroactive updates")."""
+    workflow.free_dead_claims(ctx.conn, ctx.cfg)
     with workflow.share_errors():
-        retention.purge(ctx.cfg)
+        retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
     clear_kept_scans(ctx)
     # The comparison (SPEC "Retroactive updates"): rewrite chapters for comicinfo and publish below
     rewrite.compare(ctx)
@@ -55,7 +57,7 @@ def _work(ctx: workflow.Context) -> None:
     # Every queued rewrite, this run's and what a crash or a reset left: 1 try a run
     finished = rewrite.finish_all(ctx)
     # Kavita unreachable here ends the run: what is left all needs Kavita.
-    workflow.end_waits(ctx, "kavita_scan", confirm.wait_over)
+    workflow.end_waits(ctx, "kavita_scan", confirm.wait_over, transient=(http.HttpError, http.HttpTimeoutError))
     # Confirm before the new series and the request: every chapter a run published before is then indexed or waiting
     # on kavita_scan, so the awaited test sees it.
     workflow.drain(ctx, {"confirm": confirm.run})
@@ -259,9 +261,10 @@ def request_scan(ctx: workflow.Context) -> None:
         return
     try:
         ctx.kavita.scan_library(ctx.cfg["kavita"]["library_id"])
-    except http.HttpError:
+    except http.HttpError as e:
         log.exception("%s: library scan request failed", ctx.part)
-        return
+        service, reason = "kavita", f"library scan request failed: {e}"
+        raise workflow.Unreachable(service, reason) from e
     requested = workflow.now(ctx.conn)  # 1 stamp: a charged chapter must not count as waiting since after the request
     with db.transaction(ctx.conn):
         ctx.conn.execute("UPDATE series SET scan_due = 0 WHERE scan_due = 1")

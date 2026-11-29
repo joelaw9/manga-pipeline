@@ -616,3 +616,26 @@ def test_wait_for_kavita_invalidates_cached_volumes_between_polls(world):
     assert behind == [], "poll 2 sees the moved folder because wait_for_kavita invalidates the volumes cache"
     vol_calls = [p for _, p, _ in service.sent if p.startswith(f"/api/Series/volumes?seriesId={kid}")]
     assert len(vol_calls) == 2
+
+
+@budget(load="db", seconds=10)
+def test_series_rename_frees_dead_claims_while_series_names_stays_read_only(world, tmp_path, monkeypatch):
+    sid = checked(world, "Solo Leveling")
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, discovered_at,
+            updated_at)
+        VALUES (%s, 'download', '1', 1, 'junk', 'claimed', 'process@dead-host', '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+    )
+    monkeypatch.setattr(workflow, "context", lambda _cfg, conn, part: world.context(conn, part))
+    monkeypatch.setattr(rename, "wait_for_kavita", lambda *_args, **_kwargs: [])
+    path = str(config_file(tmp_path, world.cfg))
+    assert cli.main(["--config", path, "series", "names", str(sid)]) == 0
+    assert world.rows("SELECT status, claimed_by FROM chapter WHERE id = %s", cid) == [
+        ("claimed", "process@dead-host")
+    ], "series names is read-only and leaves dead claims untouched"
+    assert cli.main(["--config", path, "series", "rename", str(sid)]) == 0
+    assert world.rows("SELECT status, claimed_by FROM chapter WHERE id = %s", cid) == [("ready", None)], (
+        "series rename frees dead claims before checking"
+    )

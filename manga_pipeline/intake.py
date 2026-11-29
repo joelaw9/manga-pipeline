@@ -4,10 +4,13 @@ It takes the chapters through discover and validate, picked by priority as proce
 download before any conversion (SPEC "State").
 """
 
+import logging
+
 from manga_pipeline import config, conversions, db, discovery, incidents, redownload, workflow
 from manga_pipeline.metadata import check, step
 from manga_pipeline.stages import discover, validate
 
+log = logging.getLogger(__name__)
 STAGES = {"discover": discover.run, "validate": validate.run}
 
 
@@ -25,7 +28,12 @@ def work(ctx: workflow.Context) -> None:
     """
     try:
         # Before discovery, so a re-download that ended is judged by validate, not listed as a new download.
-        workflow.end_waits(ctx, "suwayomi_download", redownload.wait_over)
+        try:
+            workflow.end_waits(ctx, "suwayomi_download", redownload.wait_over, transient=step.CHECK_FAILURES)
+        except workflow.Unreachable:
+            raise
+        except step.CHECK_FAILURES as e:
+            log.warning("%s: suwayomi_download wait check skipped: %s", ctx.part, e)
         with workflow.share_errors():
             synced = step.sync_and_sweep(ctx)
             pending_new = discovery.scan(ctx)
@@ -39,5 +47,4 @@ def work(ctx: workflow.Context) -> None:
         conversions.queue(ctx.cfg, ctx.conn)
         workflow.drain(ctx, STAGES)
     finally:
-        if ctx.kavita.refused is not None:
-            incidents.queue_key_refused(ctx.conn)
+        incidents.check_key_refused(ctx.conn, ctx.kavita)

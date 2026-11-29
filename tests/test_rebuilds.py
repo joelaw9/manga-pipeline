@@ -1,6 +1,8 @@
 """Rebuilds (SPEC "Retroactive updates"; plan phase-10-9d): a pipeline file rebuilt from its original in retention."""
 
+import os
 import shutil
+import time
 import zipfile
 from contextlib import closing
 
@@ -353,3 +355,16 @@ def test_a_rebuild_downloaded_again_at_validate_tries_its_own_suwayomi_chapter_a
         chapter_id,
     )
     assert rows == [(False, False)], "its new download makes it a better copy: no longer a rebuild"
+
+
+@budget(load="db", seconds=30)
+def test_rebuild_touches_original_and_export_purge_protects_it_while_open(world):
+    row = published(world)
+    original = config.to_local(world.cfg, row["original"])
+    old = time.time() - 30 * 86400
+    os.utime(original, (old, old))
+    assert rebuild(world, row["id"]) == (1, [])
+    assert original.stat().st_mtime > time.time() - 60, "queuing a rebuild refreshes its original's mtime"
+    os.utime(original, (old, old))
+    world.run(export)
+    assert original.exists(), "export's retention purge protects an open rebuild's original even past retention_days"
