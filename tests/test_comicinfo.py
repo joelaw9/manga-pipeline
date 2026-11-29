@@ -325,3 +325,23 @@ def test_a_comicinfo_that_does_not_parse_gives_no_number_and_no_fields(tmp_path)
     assert comicinfo.read_download(bogus)[0] == {}, (
         "a bogus encoding (LookupError) is read as missing too: naming reads every sibling through this"
     )
+
+
+@budget(load="pure")
+def test_build_strips_xml_control_chars_and_enforces_int32_int64_and_rating_bounds():
+    """M14: build strips XML 1.0 illegal control chars; field_ok enforces ASCII int32/int64 and 1-decimal rating."""
+    xml = comicinfo.build({"Series": "Alpha\x0bBeta\x01", "Summary": "Line1\x0cLine2", "Number": "1"})
+    assert comicinfo.read_fields(xml, ("Series", "Summary")) == {"Series": "AlphaBeta", "Summary": "Line1Line2"}
+    assert not comicinfo.field_ok("Year", "1700000000000"), "Year is 32-bit xs:int"
+    assert not comicinfo.field_ok("Year", "\uff11"), "fullwidth digits rejected"
+    assert comicinfo.field_ok("Year", "2026")
+    assert not comicinfo.field_ok("CommunityRating", "5e-1"), "scientific notation rejected"
+    assert not comicinfo.field_ok("CommunityRating", "4.25"), "more than 1 fraction digit rejected"
+    assert not comicinfo.field_ok("CommunityRating", "5.1"), "above 5 rejected"
+    assert comicinfo.field_ok("CommunityRating", "4.5")
+    assert comicinfo.field_ok("CommunityRating", "5")
+    # Page/@ImageSize is xs:long (64-bit) while Page/@ImageWidth is xs:int (32-bit)
+    big = str(2**40)
+    assert comicinfo.validate(comicinfo.build({"Series": "S"}, pages=[{"Image": 0, "ImageSize": big}])) == []
+    with pytest.raises(ValueError, match="not a valid xs:int"):
+        comicinfo.build({"Series": "S"}, pages=[{"Image": 0, "ImageWidth": big}])

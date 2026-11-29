@@ -1,5 +1,6 @@
 """The `smoke` command (SPEC "Services"): check Suwayomi and Kavita with reads only, report what they answer."""
 
+import os
 import shutil
 import subprocess
 from collections.abc import Callable, Iterator
@@ -11,6 +12,8 @@ from manga_pipeline.metadata import sources
 
 SHOWN = 3  # chapter names and files reported
 CLAUDE_VERSION_TIMEOUT_S = 10
+_OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
+_WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
 
 
 class SmokeError(Exception):
@@ -55,6 +58,11 @@ def _meta_source(
     yield f"{name}: ok ({len(hits)} hit(s))"
 
 
+def _scrubbed_env() -> dict[str, str]:
+    wanted = _OS_VARIABLES + (_WINDOWS_VARIABLES if os.name == "nt" else ())
+    return {k: v for k, v in os.environ.items() if k in wanted}
+
+
 def _claude(cfg: config.Config) -> Iterator[str]:
     configured = cfg["junk"]["claude_path"]
     exe = shutil.which(configured) or (configured if Path(configured).is_file() else None)
@@ -62,7 +70,12 @@ def _claude(cfg: config.Config) -> Iterator[str]:
         yield f"claude: skipped ({configured!r} not installed on this host)"
         return
     done = subprocess.run(
-        [str(exe), "--version"], capture_output=True, text=True, timeout=CLAUDE_VERSION_TIMEOUT_S, check=False
+        [str(exe), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=CLAUDE_VERSION_TIMEOUT_S,
+        check=False,
+        env=_scrubbed_env(),
     )
     if done.returncode != 0:
         msg = f"claude --version exited {done.returncode}: {(done.stderr or done.stdout).strip()}"

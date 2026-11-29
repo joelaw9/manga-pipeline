@@ -22,6 +22,7 @@ from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, page_store, process, status, strip, workflow
 from manga_pipeline.convert import calibrate, check, covers, image, record_reader
+from manga_pipeline.convert import pages as convert_pages
 from manga_pipeline.stages import convert
 
 from tests import pages as fx
@@ -1531,3 +1532,12 @@ def test_convert_opens_download_once_and_never_zip_opens_staged_file(site, monke
     assert isinstance(site.run(chapter_id), workflow.Done)
     assert dl_opens == 1, "convert opens the download CBZ once (extract_members feeds measure_pages)"
     assert staged_zip_opens == 0, "post-check runs in local scratch; staged CBZ is verified by size + SHA-256"
+
+
+@budget(load="pure")
+def test_target_names_prefixes_leading_zero_cover_when_plain_order_differs_from_natural():
+    """M12: 00_cover.jpg / 0_cover.jpg gets 000- prefix so plain and natural orders agree."""
+    for cover_name in ("00_cover.jpg", "0_cover.jpg"):
+        got = convert_pages.target_names([(cover_name, images.JPEG), ("01.jpg", images.JPEG)])
+        assert convert_pages.name_problems(got) == [], f"{cover_name}: {got}"
+        assert got[0].startswith("000-"), got

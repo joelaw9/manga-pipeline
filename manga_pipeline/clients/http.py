@@ -7,6 +7,8 @@ A client owns 1 Service per run. The Service remembers that it was found unreach
 
 import json as jsonlib
 import logging
+import math
+import re
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
@@ -58,6 +60,16 @@ class NotJsonError(HttpError):
         Exception.__init__(self, f"{service}: HTTP {status} reply is not JSON (Content-Type {content_type})")
         self.status = status
         self.body = body
+
+
+class InvalidRedirectError(HttpError):
+    """A remote redirect Location header could not be parsed by urllib3."""
+
+    def __init__(self, service: str, url: str, error_type: str) -> None:
+        """Store status 0 and empty body; the message names the service, redacted URL and error type."""
+        Exception.__init__(self, f"{service}: invalid URL from {url} ({error_type})")
+        self.status = 0
+        self.body = b""
 
 
 @dataclass(frozen=True)
@@ -164,8 +176,7 @@ class Service:
             try:
                 reply = self._send(prepared, timeout)
             except urllib3.exceptions.LocationValueError as e:
-                msg = f"{self.name}: invalid URL from {prepared.shown} ({type(e).__name__})"
-                raise ValueError(msg) from None
+                raise InvalidRedirectError(self.name, prepared.shown, type(e).__name__) from None
             except (OSError, urllib3.exceptions.HTTPError) as e:
                 problem = _network_problem(e, f"{method} {prepared.shown}", timeout, retry_timeout=retry_timeout)
             else:
@@ -271,7 +282,13 @@ def _network_problem(
     return f"{type(detail).__name__}: {detail}"
 
 
+_RETRY_AFTER_RE = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
+
+
 def _retry_after(headers: urllib3.HTTPHeaderDict | None) -> int | None:
-    """Return the seconds a Retry-After header names; None when it is absent or a date."""
+    """Return the seconds a Retry-After header names (rounded up); None when absent, a date, or invalid."""
     value = (headers.get("Retry-After") or "").strip() if headers is not None else ""
-    return int(value) if value.isdigit() else None
+    if not _RETRY_AFTER_RE.fullmatch(value):
+        return None
+    parsed = float(value)
+    return math.ceil(parsed) if math.isfinite(parsed) else None

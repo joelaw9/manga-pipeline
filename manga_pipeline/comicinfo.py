@@ -17,7 +17,15 @@ XSD = Path(__file__).with_name("ComicInfo-v2.1.xsd")
 # what ComicInfo XML that does not parse raises (LookupError, ValueError: an encoding Python or expat does not read)
 UNPARSEABLE = (ET.ParseError, ValueError, LookupError)
 XS = "{http://www.w3.org/2001/XMLSchema}"
-INT = re.compile(r"^-?\d+$")
+INT = re.compile(r"-?\d+", re.ASCII)
+_INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+RATING_RE = re.compile(r"\d(?:\.\d)?", re.ASCII)
+XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _clean_xml(text: str) -> str:
+    return XML_ILLEGAL.sub("", text)
 
 
 @lru_cache(maxsize=1)
@@ -40,8 +48,12 @@ def schema() -> tuple[list[tuple[str, str | None]], dict[str | None, set[str | N
     return elements, enums, page_attrs
 
 
-def _is_int(value: str) -> bool:
-    return bool(INT.match(value))
+def _is_int32(value: str) -> bool:
+    return bool(INT.fullmatch(value)) and _INT32_MIN <= int(value) <= _INT32_MAX
+
+
+def _is_int64(value: str) -> bool:
+    return bool(INT.fullmatch(value)) and _INT64_MIN <= int(value) <= _INT64_MAX
 
 
 def _is_boolean(value: str) -> bool:
@@ -49,13 +61,15 @@ def _is_boolean(value: str) -> bool:
 
 
 def _is_rating(value: str) -> bool:
+    if not RATING_RE.fullmatch(value):
+        return False
     try:
         return Decimal(0) <= Decimal(value) <= Decimal(5)
     except InvalidOperation:
         return False
 
 
-VALUE_CHECKS = {"xs:int": _is_int, "xs:long": _is_int, "xs:boolean": _is_boolean, "Rating": _is_rating}
+VALUE_CHECKS = {"xs:int": _is_int32, "xs:long": _is_int64, "xs:boolean": _is_boolean, "Rating": _is_rating}
 LIST_TYPES = {"ComicPageType"}  # a space-separated list of its enumeration's values
 
 
@@ -142,7 +156,7 @@ def read_fields(
 ) -> dict[str, str]:
     """Return {name: text} of the named top-level elements, stripped; '' for one that is absent or empty."""
     root = ET.fromstring(xml_bytes)
-    return {n: (root.findtext(n) or "").strip() for n in names}
+    return {n: _clean_xml((root.findtext(n) or "").strip()) for n in names}
 
 
 def read_all(xml_bytes: bytes) -> dict[str, str]:
@@ -185,12 +199,15 @@ def build(fields: Mapping[str, str | int | None], pages: Sequence[Mapping[str, s
             if pages:
                 el = ET.SubElement(root, "Pages")
                 for pg in pages:
-                    ET.SubElement(el, "Page", {k: str(v) for k, v in pg.items()})
+                    ET.SubElement(el, "Page", {k: _clean_xml(str(v)) for k, v in pg.items()})
             continue
         value = fields.get(name)
         if value is None or value == "":
             continue
-        ET.SubElement(root, name).text = str(value)
+        cleaned = _clean_xml(str(value))
+        if not cleaned:
+            continue
+        ET.SubElement(root, name).text = cleaned
     ET.indent(root)
     xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     errors = validate(xml)

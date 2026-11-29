@@ -174,20 +174,25 @@ class Suwayomi:
         self._queue_cache: DownloadStatus | None = None
 
     def graphql[T](
-        self, query: str, read: Callable[[bytes], Reply[T]], variables: Mapping[str, object] | None = None
+        self,
+        query: str,
+        read: Callable[[bytes], Reply[T]],
+        variables: Mapping[str, object] | None = None,
+        *,
+        waits: tuple[int, ...] = WAITS,
     ) -> T:
         """Return the `data` of 1 query or mutation, its reply read by `read`. GraphQLError when it carries errors."""
-        reply = self._service.request("POST", f"{self.base}/api/graphql", json=_body(query, variables), waits=WAITS)
+        reply = self._service.request("POST", f"{self.base}/api/graphql", json=_body(query, variables), waits=waits)
         return _data(reply, read)
 
     # --- reads
 
     def ping(self) -> None:
-        """Send a query that reads Suwayomi's database: Unreachable when Suwayomi does not answer.
+        """Send a query that reads Suwayomi's database with no retries: Unreachable when Suwayomi does not answer.
 
         A trivial query ({ __typename }) is answered while the database pool is starved; this one is not.
         """
-        self.library_size()
+        self.graphql("{ mangas(condition: {inLibrary: true}) { totalCount } }", _library_size, waits=())
 
     def library_size(self) -> int:
         """Return how many manga the library holds."""

@@ -1,5 +1,8 @@
 """The smoke command: reads only, both services tried, a failed check exits 1 (SPEC "Services", "CLI")."""
 
+import os
+import sys
+
 import pytest
 
 from manga_pipeline import cli, config, smoke
@@ -155,3 +158,32 @@ def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, mo
     monkeypatch.setattr(metadata_sources, "new_sources", broken_sources)
     assert cli.main(["--set", f"junk.claude_path={tmp_path / 'no-claude'}", "smoke", "--all"]) == 1
     assert "mangabaka: FAILED" in capsys.readouterr().out
+
+
+@budget(load="subprocess", seconds=10)
+@pytest.mark.usefixtures("services")
+def test_smoke_claude_scrubs_pipeline_secrets_from_subprocess_env(tmp_path, monkeypatch):
+    """Minor #9: smoke._claude runs claude --version with MANGA_PIPELINE_* secrets scrubbed from env."""
+    monkeypatch.setattr(metadata_sources, "new_sources", fake_sources)
+    monkeypatch.setenv("MANGA_PIPELINE_KAVITA_API_KEY", "secret-key-123")
+    monkeypatch.setenv("MANGA_PIPELINE_JUNK_CLAUDE_TOKEN", "secret-tok-456")
+    dump = tmp_path / "env.txt"
+    script = tmp_path / "fake_claude.py"
+    script.write_text(
+        f"import os, pathlib\n"
+        f"pathlib.Path({str(dump)!r}).write_text('\\n'.join(sorted(os.environ)))\n"
+        f"print('claude 1.0')\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        exe = tmp_path / "fake_claude.cmd"
+        exe.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+    else:
+        exe = tmp_path / "fake_claude.sh"
+        exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+        exe.chmod(0o755)
+    cfg: config.Config = {**config.cached(), "junk": {**config.cached()["junk"], "claude_path": str(exe)}}
+    out = "\n".join(smoke.run(cfg, all_checks=True))
+    assert "claude: claude 1.0" in out
+    seen_vars = set(dump.read_text(encoding="utf-8").splitlines())
+    assert not any(v.startswith("MANGA_PIPELINE_") for v in seen_vars), f"leaked env vars: {seen_vars}"

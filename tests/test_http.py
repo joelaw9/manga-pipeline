@@ -466,7 +466,7 @@ def test_malformed_url_and_request_errors_never_leak_secrets(monkeypatch, caplog
 
     secret_url = URL + "?apiKey=hunter2"
     scripted(monkeypatch, urllib3.exceptions.LocationParseError(secret_url))
-    with pytest.raises(ValueError, match="invalid URL") as redir:
+    with pytest.raises(http.InvalidRedirectError, match="invalid URL") as redir:
         http.Service("svc").request("GET", secret_url)
     assert "hunter2" not in str(redir.value)
 
@@ -475,3 +475,33 @@ def test_malformed_url_and_request_errors_never_leak_secrets(monkeypatch, caplog
         http.Service("svc").request("GET", secret_url)
     assert "hunter2" not in str(down.value)
     assert "hunter2" not in caplog.text
+
+
+@budget(load="pure")
+@pytest.mark.usefixtures("clock")
+def test_invalid_redirect_raises_invalid_redirect_http_error(monkeypatch):
+    """M17: urllib3 LocationValueError from _send raises InvalidRedirectError (an HttpError subclass, status=0)."""
+    scripted(monkeypatch, urllib3.exceptions.LocationParseError("linewebtoon://episode"))
+    with pytest.raises(http.InvalidRedirectError) as err:
+        http.Service("svc").request("GET", URL)
+    assert isinstance(err.value, http.HttpError)
+    assert err.value.status == 0
+    assert err.value.body == b""
+
+
+@budget(load="pure")
+def test_retry_after_parses_fractional_ascii_and_rejects_invalid_values(monkeypatch, clock):
+    """Minor #19: Retry-After parses fractional ASCII seconds via ceil and ignores invalid values."""
+    scripted(monkeypatch, Reply(b"", status=429, header_values={"Retry-After": "3.5"}), Reply())
+    http.Service("svc").request("GET", URL, waits=(2,))
+    assert clock.sleeps == [4], "fractional Retry-After rounds up via ceil"
+
+    scripted(monkeypatch, Reply(b"", status=429, header_values={"Retry-After": "65.2"}))
+    with pytest.raises(Unreachable, match="Retry-After 66 s"):
+        http.Service("svc").request("GET", URL, waits=(2,))
+
+    for bad in ("-5", "nan", "inf", "\uff11\uff10", "Wed, 21 Oct 2026 07:28:00 GMT"):
+        clock.sleeps.clear()
+        scripted(monkeypatch, Reply(b"", status=429, header_values={"Retry-After": bad}), Reply())
+        http.Service("svc").request("GET", URL, waits=(2,))
+        assert clock.sleeps == [2], f"invalid Retry-After={bad!r} falls back to default wait"
