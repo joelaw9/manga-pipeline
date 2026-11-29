@@ -61,6 +61,7 @@ def _existing_dated(conn: db.Connection, series_id: int, exclude_chapter_id: int
         """SELECT number, download_comicinfo, identity FROM chapter
         WHERE series_id = %s AND id <> %s AND kind = 'download' AND status <> 'done'
             AND published_file_id IS NULL AND number IS NOT NULL
+            AND (redownload IS NULL OR NOT (redownload::jsonb ? 'original'))
             AND (naming_kind IS NULL OR naming_kind <> 'side')""",
         (series_id, exclude_chapter_id),
     ):
@@ -117,6 +118,9 @@ def _settle(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         # Moved away after discovery listed it, or put aside by a run that crashed before its outcome.
         return workflow.Dropped("the download is gone")
     digest, ci_bytes, ci_error = archive.inspect_discover(download)
+    why = digest and chapter["published_file_id"] is None and handled.put_aside(ctx, chapter, digest)
+    if why:
+        return workflow.Dropped(why)
     fields, problem = comicinfo.parse_download_xml(ci_bytes, ci_error)
     number = fields.get("Number", "")
     title = notices.title(ctx.cfg, download, number)
@@ -131,9 +135,6 @@ def _settle(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
             return outcome
         item_num, placed_note = outcome
     chapter_number = float(item_num)
-    why = digest and chapter["published_file_id"] is None and handled.put_aside(ctx, chapter, digest)
-    if why:
-        return workflow.Dropped(why)
     stop = _stop(ctx, chapter, item, digest, fields)
     if stop is not None:
         return stop

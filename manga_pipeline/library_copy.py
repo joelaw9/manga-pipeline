@@ -11,7 +11,7 @@ import functools
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from manga_pipeline import (
     archive,
@@ -25,7 +25,6 @@ from manga_pipeline import (
     names,
     page_store,
     retention,
-    rewrite,
     rewrite_covers,
     validation,
     volumes,
@@ -41,6 +40,22 @@ BPP_BETTER = 1.2  # bits per pixel this many times the published copy's: better
 JUNK_ROWS = 500  # strip junk (rows per 1000 px of width) differing by more than this: more or less junk
 # edition ratings (names.rating), higher is better
 RATINGS: dict[str | None, int] = {"censored": 0, None: 1, "uncensored": 2}
+
+
+@dataclass(frozen=True)
+class Take:
+    """Record hook returned by after_junk when a better copy takes a published file inside Done.record."""
+
+    record: Callable[[db.Connection], None]
+
+
+def _file_path(cfg: config.Config, published: db.Row) -> Path:
+    """Return the existing local path of a confirmed published file, falling back to pending_path past rename."""
+    primary = config.to_local(cfg, published["library_path"])
+    if errors.exists(primary) or not published["pending_path"]:
+        return primary
+    pending = config.to_local(cfg, published["pending_path"])
+    return pending if errors.exists(pending) else primary
 
 
 def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow.NeedsHuman | None:
@@ -60,7 +75,7 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow
     if published is None or isinstance(published, workflow.NeedsHuman):
         return published
     # only a file measured from the library gives its pages' digest (a stored original's file was re-encoded)
-    path = config.to_local(ctx.cfg, published["library_path"])
+    path = _file_path(ctx.cfg, published)
     if published["pages_in"] is None and archive.pages_digest(path) == chapter["content_digest"]:
         return _duplicate(ctx, chapter, published, "the same pages")
     return None
@@ -68,12 +83,13 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow
 
 def after_junk(
     ctx: workflow.Context, chapter: db.Row, edit: measures.JunkEdit
-) -> workflow.Dropped | workflow.NeedsHuman | None:
+) -> workflow.Dropped | workflow.NeedsHuman | Take | None:
     """Apply the better-copy rule once junk has decided the chapter (SPEC "Library copies").
 
-    edit: its chapter_edit. None when it is no copy (or names its file), or a better copy, which then takes its file;
-    else the outcome: a duplicate's Dropped, or NeedsHuman (2 files, a volume that cannot be read, not the same
-    chapter, or a better copy of a busy file).
+    edit: its chapter_edit. None when it is no copy (or names its file), Take when it is a better copy (whose record
+    hook writes published_file_id, took_file, and volume_cover inside Done.record's transaction); else the outcome: a
+    duplicate's Dropped, or NeedsHuman (2 files, a volume that cannot be read, not the same chapter, or a better copy
+    of a busy file).
     """
     if chapter["published_file_id"] is not None:
         return None
@@ -209,7 +225,7 @@ def decide(ours: Copy[float], theirs: PublishedCopy, layout: str) -> Better | Du
 
 def _outcome(
     ctx: workflow.Context, chapter: db.Row, published: db.Row, verdict: Better | Duplicate | NotSameChapter
-) -> workflow.Dropped | workflow.NeedsHuman | None:
+) -> workflow.Dropped | workflow.NeedsHuman | Take:
     """Act on decide's verdict: a better copy takes its file, a duplicate is dropped, another chapter is held."""
     match verdict:
         case Better():
@@ -409,7 +425,7 @@ def original(ctx: workflow.Context, published: db.Row) -> Measures[float | None]
         return measured(published["library_path"], published, published["bpp"])
     sizes: list[tuple[int, int] | None] = []
     lengths: list[int] = []
-    with zipfile.ZipFile(config.to_local(ctx.cfg, published["library_path"])) as z:
+    with zipfile.ZipFile(_file_path(ctx.cfg, published)) as z:
         for n in archive.archive_pages(z.namelist()):  # 1 page in memory at a time
             data = z.read(n)
             if not rewrite_covers.is_cover(n):
@@ -428,34 +444,48 @@ def original(ctx: workflow.Context, published: db.Row) -> Measures[float | None]
     return measured(published["library_path"], measures.summary(pages), bpp)
 
 
-def _take(ctx: workflow.Context, chapter: db.Row, published: db.Row) -> workflow.NeedsHuman | None:
-    """Make the better copy name its file (its 1 open chapter) and take the file's volume cover.
-
-    The cover is the one the file holds (rewrite_covers.held_cover). Returns None (the copy goes on), or NeedsHuman for
-    a busy file.
-    """
-    cover = rewrite_covers.held_cover(ctx, published)
-    with db.transaction(ctx.conn):
-        workflow.holds_claim(ctx, chapter)
-        free = ctx.conn.execute(
+def _file_free(conn: db.Connection, file_id: int) -> bool:
+    return (
+        conn.execute(
             sql.SQL("SELECT 1 FROM published_file p WHERE p.id = %s AND NOT {}").format(
-                rewrite.BUSY.format(p=sql.Identifier("p"))
+                workflow.FILE_BUSY.format(p=sql.Identifier("p"))
             ),
-            (published["id"],),
+            (file_id,),
         ).fetchone()
-        if free is None:
-            return workflow.NeedsHuman(
-                f"a better copy of the published {published['library_path']}, which is busy with a change (status "
-                "lists it): retry once its rewrite has finished"
-            )
-        ctx.conn.execute("UPDATE chapter SET published_file_id = %s WHERE id = %s", (published["id"], chapter["id"]))
+        is not None
+    )
+
+
+def _take(ctx: workflow.Context, chapter: db.Row, published: db.Row) -> Take | workflow.NeedsHuman:
+    """Prepare the better copy to take its file (its 1 open chapter) and the file's volume cover inside Done.record.
+
+    Checks NOT FILE_BUSY before reading the cover, returning NeedsHuman immediately for a busy file, and re-checks
+    NOT FILE_BUSY inside Done.record's transaction so published_file_id, took_file, volume_cover, and stage='convert'
+    commit atomically.
+    """
+    if not _file_free(ctx.conn, published["id"]):
+        return workflow.NeedsHuman(
+            f"a better copy of the published {published['library_path']}, which is busy with a change (status "
+            "lists it): retry once its rewrite has finished"
+        )
+    cover = rewrite_covers.held_cover(ctx, published)
+
+    def record(conn: db.Connection) -> None:
+        if not _file_free(conn, published["id"]):
+            msg = f"published file {published['id']} ({published['library_path']}) became busy before junk finished"
+            raise RuntimeError(msg)
+        conn.execute(
+            "UPDATE chapter SET published_file_id = %s, took_file = true WHERE id = %s",
+            (published["id"], chapter["id"]),
+        )
         if cover is None:
-            ctx.conn.execute("DELETE FROM volume_cover WHERE chapter_id = %s", (chapter["id"],))
+            conn.execute("DELETE FROM volume_cover WHERE chapter_id = %s", (chapter["id"],))
         else:
-            ctx.conn.execute(
+            conn.execute(
                 """INSERT INTO volume_cover (chapter_id, path, sha256, volume) VALUES (%s, %s, %s, %s)
                 ON CONFLICT (chapter_id) DO UPDATE SET path = excluded.path, sha256 = excluded.sha256,
                     volume = excluded.volume""",
                 (chapter["id"], *cover),
             )
-    return None
+
+    return Take(record=record)

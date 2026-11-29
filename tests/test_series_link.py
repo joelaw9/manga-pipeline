@@ -173,3 +173,45 @@ def test_merged_chapters_past_junk_go_back_to_junk(world):
     assert world.rows("SELECT stage, status, attempts FROM chapter WHERE id = 2") == [("junk", "ready", 0)], (
         "the series' baseline and handled digests apply to a merged chapter"
     )
+
+
+@budget(load="db")
+def test_link_converting_held_new_clears_admit_name_and_calibration_while_existing_kavita_keeps_calibration(world):
+    """M23: converting a held new series clears admit_name and stale calibration; linking a 2nd manga keeps it."""
+    # Case 1: held new series with admit_name and calibration converted in place to a Kavita series
+    kid = world.kavita_series("Solo Leveling")
+    manga = world.manga("Solo Leveling Alt")
+    world.download(manga, "Chapter 1")
+    scan(world)
+    ((held_sid,),) = world.rows("SELECT id FROM series WHERE origin = 'new'")
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE series SET admit_name = 'Wrong Name', admit_confirmed = true WHERE id = %s", (held_sid,))
+        conn.execute(
+            "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'computed')", (held_sid,)
+        )
+        conn.execute(
+            """INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why)
+            VALUES (%s, 'colour', 30, 1, 'computed', 'test')""",
+            (held_sid,),
+        )
+    link(world, manga, kid)
+    assert world.rows("SELECT origin, admit_name, admit_confirmed FROM series WHERE id = %s", held_sid) == [
+        ("kavita", None, False)
+    ]
+    assert world.rows("SELECT count(*) FROM series_conversion WHERE series_id = %s", held_sid) == [(0,)]
+    assert world.rows("SELECT count(*) FROM series_calibration WHERE series_id = %s", held_sid) == [(0,)]
+
+    # Case 2: linking a 2nd manga to an existing calibrated origin='kavita' series preserves calibration
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (held_sid,)
+        )
+        conn.execute(
+            """INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why)
+            VALUES (%s, 'colour', 28, 1, 'computed', 'test')""",
+            (held_sid,),
+        )
+    second = world.manga("Solo Leveling Second")
+    link(world, second, kid)
+    assert world.rows("SELECT layout FROM series_conversion WHERE series_id = %s", held_sid) == [("pages",)]
+    assert world.rows("SELECT q FROM series_calibration WHERE series_id = %s", held_sid) == [(28,)]

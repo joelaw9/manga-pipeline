@@ -389,3 +389,20 @@ def test_every_locked_source_command_holds_the_idle_lock_shared_so_state_reset_w
     assert set(locked) == {"source sample", "source switch", "source replace", "source retire"}, locked
     assert all(c.idle == lock.SHARED for c in locked.values()), {n: c.idle for n, c in locked.items()}
     assert cli.COMMANDS["state reset"].idle == lock.EXCLUSIVE, "state reset waits for every holder of the idle lock"
+
+
+@budget(load="db", seconds=4)
+def test_source_search_disambiguates_exact_title_ties_by_chapter_numbering(world, capsys):
+    """M24: source search breaks exact-title ties using chapter numbering over sample files."""
+    src_id = world.suwayomi.add_source("TiedSrc")
+    world.cfg["sources"]["ranking"] = ["TiedSrc (EN)"]
+    good = world.suwayomi.add_manga(SERIES, src_id, in_library=False)
+    wrong = world.suwayomi.add_manga(SERIES.upper(), src_id, in_library=False)
+    for n in range(1, 10):
+        world.suwayomi.add_chapter(good, f"Chapter {n}")
+    for n in range(100, 110):
+        world.suwayomi.add_chapter(wrong, f"Chapter {n}")
+    code, lines, _ = main(world, capsys, "source", "search", "1")
+    assert code == 0, lines
+    out = "\n".join(lines)
+    assert f"manga {good} {SERIES}" in out, f"expected disambiguated match for manga {good}, got:\n{out}"

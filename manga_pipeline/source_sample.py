@@ -29,18 +29,6 @@ from manga_pipeline.stages import junk as junk_stage
 
 log = logging.getLogger(__name__)
 FOLDER = "source"  # below paths.scratch: every sample's folder
-# a page's file name extension by its format; an unknown format keeps an image name, so validation reports it
-EXTENSIONS = {
-    images.JPEG: ".jpg",
-    images.PNG: ".png",
-    images.GIF: ".gif",
-    images.BMP: ".bmp",
-    images.WEBP_LOSSY: ".webp",
-    images.WEBP_LOSSLESS: ".webp",
-    images.WEBP_ANIMATED: ".webp",
-    images.AVIF: ".avif",
-    images.JXL: ".jxl",
-}
 
 
 @dataclass(frozen=True)
@@ -163,7 +151,7 @@ def _fetch(s: Sampling, file_id: int, chapter_id: int) -> tuple[Path, list[Path]
     paths: list[Path] = []
     for i, url in enumerate(s.ctx.suwayomi.chapter_pages(chapter_id)):
         data = s.ctx.suwayomi.page(url)
-        path = work / f"{i + 1:04d}{EXTENSIONS.get(images.detect(data), '.jpg')}"
+        path = work / f"{i + 1:04d}{images.EXTENSION.get(images.detect(data), '.jpg')}"
         path.write_bytes(data)
         paths.append(path)
     cbz = s.folder / f"{file_id}.cbz"

@@ -69,16 +69,38 @@ def save_in(ctx: workflow.Context, chapter: db.Row, state: workflow.Redownload |
         raise RuntimeError(msg)
 
 
+def _original_manga_id(ctx: workflow.Context, chapter: db.Row) -> int | None:
+    """Resolve the original manga_id when target() returned None (chapter deleted or source uninstalled)."""
+    cid = chapter["suwayomi_chapter_id"]
+    if cid is not None:
+        row = ctx.suwayomi.chapter(cid)
+        if row is not None:
+            return row["mangaId"]
+    source_name = chapter["source"]
+    if not source_name:
+        return None
+    linked = ctx.conn.execute(
+        "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s ORDER BY manga_id", (chapter["series_id"],)
+    ).fetchall()
+    matches: list[int] = []
+    for (mid,) in linked:
+        manga = ctx.suwayomi.manga(mid)
+        if manga is not None and manga["source"] is not None and manga["source"]["displayName"] == source_name:
+            matches.append(mid)
+    return matches[0] if len(matches) == 1 else None
+
+
 def new_state(ctx: workflow.Context, chapter: db.Row, chosen: int | None) -> workflow.Redownload:
     """Return the state of a chapter rejected for the first time (chosen: the replacement a person chose, or None).
 
     A hand-placed chapter (no Suwayomi chapter) has no original source.
     """
     found = None if chapter["suwayomi_chapter_id"] is None else target(ctx, chapter["suwayomi_chapter_id"])
+    manga_id = _original_manga_id(ctx, chapter) if found is None else found["manga_id"]
     original: workflow.Original = {
         # by Suwayomi's display name, which sources.ranking uses (chapter.source may hold a source id)
         "source": chapter["source"] if found is None else found["source"],
-        "manga_id": None if found is None else found["manga_id"],
+        "manga_id": manga_id,
         "chapter_id": chapter["suwayomi_chapter_id"],
     }
     return {
@@ -161,11 +183,15 @@ def pick(
     ):
         return found_same
     reference = reference_manga(ctx, chapter["series_id"]) if hand_placed else original["manga_id"]
-    if hand_placed and reference is None:
+    known, ours = _reference_inputs(ctx, series, reference)
+    if not ours and not hand_placed:
+        alt = reference_manga(ctx, chapter["series_id"])
+        if alt is not None and alt != reference:
+            known, ours = _reference_inputs(ctx, series, alt)
+    if not ours:
         return workflow.NeedsHuman("the series has no Suwayomi manga to check numbering against; no source tried")
     candidates = _candidate_sources(ctx, state, original)
     if candidates:
-        known, ours = _reference_inputs(ctx, series, reference)
         for name, source_id in candidates:
             try:
                 found = _match(ctx, chapter, known, ours, source_id)
@@ -189,8 +215,17 @@ def held_elsewhere(ctx: workflow.Context, chapter: db.Row, found: workflow.Targe
     """Whether another open chapter holds the target's Suwayomi chapter or file: its download, not this one's."""
     return (
         ctx.conn.execute(
-            """SELECT 1 FROM chapter WHERE id != %(id)s AND status != 'done' AND (suwayomi_chapter_id = %(chapter)s
-                OR download_path = %(path)s OR redownload::jsonb #>> '{expected,path}' = %(path)s)""",
+            """SELECT 1 FROM chapter WHERE id != %(id)s AND status != 'done' AND (
+                suwayomi_chapter_id = %(chapter)s
+                OR download_path = %(path)s
+                OR redownload::jsonb #>> '{expected,path}' = %(path)s
+                OR (redownload::jsonb #>> '{expected,chapter_id}')::bigint = %(chapter)s
+                OR (redownload::jsonb ->> 'chosen')::bigint = %(chapter)s
+                OR EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(coalesce(redownload::jsonb -> 'remove', '[]'::jsonb)) elem
+                    WHERE elem ->> 'path' = %(path)s OR (elem ->> 'chapter_id')::bigint = %(chapter)s
+                )
+            )""",
             {"id": chapter["id"], "chapter": found["chapter_id"], "path": found["path"]},
         ).fetchone()
         is not None
@@ -339,7 +374,10 @@ def _pick_from_hit(
 ) -> suwayomi_replies.Chapter | None:
     fetched = ctx.suwayomi_cache.fetched_chapters
     if hit["id"] not in fetched:
-        fetched[hit["id"]] = ctx.suwayomi.fetch_manga_and_chapters(hit["id"])["chapters"]
+        if hit.get("inLibrary") and hit.get("status") == "COMPLETED":
+            fetched[hit["id"]] = ctx.suwayomi.chapters(hit["id"])
+        else:
+            fetched[hit["id"]] = ctx.suwayomi.fetch_manga_and_chapters(hit["id"])["chapters"]
     return pick_chapter(chapter["identity"], chapter["number"], ours, fetched[hit["id"]])
 
 
@@ -367,7 +405,7 @@ def _match(
     if found is not None:
         row = _pick_from_hit(ctx, chapter, ours, found)
         return None if row is None else target(ctx, row["id"])
-    keys = {names.key(n) for n in known}
+    keys = {k for n in known if (k := names.key(n))}
     exact = [h for h in hit_list if names.key(h["title"]) in keys]
     if len(exact) <= 1:
         return None
@@ -385,7 +423,9 @@ def pick_manga(hits: Sequence[suwayomi_replies.Manga], known: Iterable[str]) -> 
     It is the only one whose title equals a known name by names.key, else the only one at a fuzzy ratio of
     EXACT_TITLE_MIN or more with every other hit TITLE_MARGIN below it.
     """
-    keys = {names.key(n) for n in known}
+    keys = {k for n in known if (k := names.key(n))}
+    if not keys:
+        return None
     exact = [h for h in hits if names.key(h["title"]) in keys]
     if exact:
         return exact[0] if len(exact) == 1 else None

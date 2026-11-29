@@ -228,6 +228,8 @@ def plan(path: str, members: list[str], xml: bytes | None) -> File | Problem:
     if not content:
         return Problem("no pages", f"{name}: no pages")
     own = names.to_volume(item.volume if item.volume is not None else fields.get("Volume"))
+    if own is not None and own != int(own):
+        return Problem("volume", f"{name}: volume {names.fmt_num(own)} is not a whole number")
     volume = None if own is None else names.fmt_num(own)
     return File(
         library_path=path,
