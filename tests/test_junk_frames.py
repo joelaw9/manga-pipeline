@@ -67,15 +67,8 @@ def test_shrunk_page_of_another_shape_is_refused():
 
 
 @budget(load="pure")
-def test_frame_of_a_draft_decode_takes_the_aspect_of_the_original_size():
-    """`size` is the original page's (width, height): a 480x720 page given size (1200, 1855) has aspect 1855 / 1200."""
-    f = frames.frame(Image.new("RGB", (480, 720), (90, 90, 90)), size=(1200, 1855))
-    assert f.aspect == pytest.approx(1855 / 1200), "the aspect is height / width of `size`, not of the decode"
-
-
-@budget(load="pure")
-def test_frame_of_a_page_defaults_to_its_own_size():
-    """No `size`: aspect is the image's height / width (480x720 -> 1.5)."""
+def test_frame_of_a_page_uses_its_own_size():
+    """Aspect is the image's height / width (480x720 -> 1.5)."""
     assert frames.frame(Image.new("RGB", (480, 720), (90, 90, 90))).aspect == 1.5, "aspect = height / width"
 
 

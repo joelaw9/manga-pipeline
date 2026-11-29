@@ -74,7 +74,7 @@ def scan_strip(pages: Extracted, decisions: store.Decisions, device: str, worker
     units = strip_units.scan(
         st,
         lambda ims: ocr.texts(ims, device, workers),
-        lambda sig: decisions.decide("block", sig) is None,
+        lambda sig: (row := decisions.decide("block", sig)) is None or bool(store.agreeing(row)),
     )
     return {**units, "marks": marks}
 

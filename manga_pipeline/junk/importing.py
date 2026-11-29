@@ -5,7 +5,9 @@ never written. The bulk converter's store was imported once and is read no more.
 """
 
 import base64
+import math
 from collections.abc import Iterable, Sequence
+from datetime import datetime
 
 from manga_pipeline import images
 from manga_pipeline.convert import record_reader
@@ -22,7 +24,9 @@ class SourceError(ValueError):
 
 def bulk_time(added: str) -> str:
     """Return the bulk converter's `added` (SQLite CURRENT_TIMESTAMP, UTC) as our time text (workflow.now's format)."""
-    return added.replace(" ", "T") + "+00:00"
+    out = added.replace(" ", "T") + "+00:00"
+    datetime.fromisoformat(out)
+    return out
 
 
 def winners(rows: Iterable[store.Decision]) -> list[store.Decision]:
@@ -95,13 +99,21 @@ def record_rows(record: record_reader.Record) -> list[store.Decision]:
                 msg = f"origin {r['origin']!r}"
                 raise SourceError(msg)
             tiles, aspect = r["key"]
-            sig = images.sig_to_str((tuple(int(t, 16) for t in tiles.split(":")), float(aspect)))
+            aspect_f = float(aspect)
+            if not (math.isfinite(aspect_f) and aspect_f > 0):
+                msg = f"non-positive or non-finite aspect {aspect!r}"
+                raise SourceError(msg)
+            sig = images.sig_to_str((tuple(int(t, 16) for t in tiles.split(":")), aspect_f))
             row = _row(r["series"], r["origin"], sig, r, f"record junk row {r['row']}")
             row["bundle"] = r["review_id"] is not None and r["review_id"].startswith(BUNDLE_PREFIX)
             out.append(row)
         for r in frame_rows:
             vec, aspect = r["key"]
-            key = frames.key_text(frames.from_bytes(base64.b64decode(vec["b64"]), aspect))
+            aspect_f = float(aspect)
+            if not (math.isfinite(aspect_f) and aspect_f > 0):
+                msg = f"non-positive or non-finite frame aspect {aspect!r}"
+                raise SourceError(msg)
+            key = frames.key_text(frames.from_bytes(base64.b64decode(vec["b64"], validate=True), aspect_f))
             out.append(_row(r["series"], "frame", key, r, f"record frames row {r['row']}"))
         for r in block["rows"]["marks"]:
             tpl, w, h = r["key"]

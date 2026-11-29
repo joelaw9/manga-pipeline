@@ -18,7 +18,7 @@ import zipfile
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from pathlib import Path
 
-from PIL import Image, ImageCms, ImageDraw, ImageFont
+from PIL import Image, ImageCms
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
 from manga_pipeline.junk import candidates, chapter_scan, groups, review, store
@@ -118,45 +118,14 @@ def _contact_sheets(
     by_page: Mapping[int, Sequence[int]],
 ) -> list[Path]:
     """Tile `selected` pages into contact sheet PNGs within groups.SHEET_LONG_EDGE x groups.SHEET_PIXELS."""
-    cols = min(groups.PER_ROW, len(selected))
-    cell_w = groups.SHEET_LONG_EDGE // groups.PER_ROW
-    sheet_w = cols * cell_w
-    max_h = min(groups.SHEET_LONG_EDGE, groups.SHEET_PIXELS // sheet_w)
-    cell_h = max_h - groups.LABEL_PX
-    cells: list[Image.Image] = []
-    for i in selected:
-        im = decoded[i]
-        scale = min(cell_w / im.width, cell_h / im.height, 1.0)
-        cells.append(im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale)))))
-    rows = [list(range(k, min(k + cols, len(selected)))) for k in range(0, len(selected), cols)]
-    pages: list[list[list[int]]] = [[]]
-    used = 0
-    for row in rows:
-        h = max(cells[k].height for k in row) + groups.LABEL_PX
-        if pages[-1] and used + h > max_h:
-            pages.append([])
-            used = 0
-        pages[-1].append(row)
-        used += h
-    font = ImageFont.load_default(size=groups.LABEL_PX - 8)
-    out: list[Path] = []
-    for m, page_rows in enumerate(pages, 1):
-        heights = [max(cells[k].height for k in row) + groups.LABEL_PX for row in page_rows]
-        sheet = Image.new("RGB", (sheet_w, sum(heights)), "white")
-        draw = ImageDraw.Draw(sheet)
-        top = 0
-        for row, h in zip(page_rows, heights, strict=True):
-            for col, k in enumerate(row):
-                sheet.paste(cells[k], (col * cell_w, top))
-                idx = selected[k]
-                cids = by_page.get(idx)
-                label = f"p{idx} " + ",".join(f"#{c}" for c in cids) if cids else f"p{idx}"
-                draw.text((col * cell_w + 4, top + h - groups.LABEL_PX + 4), label, fill="red", font=font)
-            top += h
-        path = dest / f"inspect-{chapter_id}-{m}.png"
-        images.save_png(sheet, path)
-        out.append(path)
-    return out
+    items = [
+        (
+            decoded[idx],
+            f"p{idx} " + ",".join(f"#{c}" for c in by_page[idx]) if idx in by_page else f"p{idx}",
+        )
+        for idx in selected
+    ]
+    return groups.tile_sheets(items, dest, f"inspect-{chapter_id}")
 
 
 def _page_line(index: int, size: tuple[int, int], by_page: Mapping[int, Sequence[int]]) -> str:

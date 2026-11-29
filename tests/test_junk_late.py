@@ -6,7 +6,9 @@ a replace's settle, a restore, a join) too.
 """
 
 import errno
+import io
 import json
+import zipfile
 from contextlib import closing
 
 import numpy as np
@@ -688,3 +690,29 @@ def test_after_state_reset_a_queued_replace_settles_and_an_older_version_is_rest
     world.run(export)
     after = file_row(world, first["id"])
     assert (after["junk_chapter"], after["pending_path"]) == (first["junk_chapter"], None), "restored"
+
+
+@budget(load="pool", seconds=90)
+def test_late_original_with_zero_content_pages_is_listed_as_unreadable(site, monkeypatch):
+    """Nit #4: a retention original with 0 content pages (cover-only) is reported unreadable instead of IndexError."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    file = marked(site, ["a4", "b4", "c4", "d4", "mark", "f4"])
+    ((key,),) = site.rows("SELECT key FROM junk_decision WHERE decider = 'import'")
+    site.rows("INSERT INTO junk_watermark (series_key, key) VALUES ('Long', %s) RETURNING key", key)
+    ((original, jch),) = site.rows("SELECT original, junk_chapter FROM published_file WHERE id = %s", file)
+    site.rows("DELETE FROM page WHERE chapter_id = %s RETURNING 1", jch)
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), "white").save(buf, "PNG")
+    with zipfile.ZipFile(config.to_local(site.cfg, original), "w") as z:
+        z.writestr("000_cover.png", buf.getvalue())
+    real, calls = chapter_scan.apply, []
+
+    def apply(sc, decide_unit, watermarks, cuts=(), render=None):
+        calls.append(watermarks)
+        if len(calls) == 2 and render is not None:
+            render(0, 10)
+        return real(sc, decide_unit, watermarks, cuts, render)
+
+    monkeypatch.setattr(chapter_scan, "apply", apply)
+    (line,) = listed(site)
+    assert "has no content pages" in line, line

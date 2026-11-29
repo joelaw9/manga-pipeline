@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 from PIL import Image
 
-from manga_pipeline import archive, config, conversions, db, errors, images, page_store, workflow
+from manga_pipeline import archive, config, conversions, db, errors, images, page_store, strip, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import anchored, chapter_scan, store
@@ -213,6 +213,9 @@ class _Original:
         except (OSError, *archive.UNREADABLE) as e:
             msg = f"its original {self._kept.original} cannot be read: {e}"
             raise _UnreadableError(msg) from e
+        if not strip.content_indexes(names):
+            msg = f"its original {self._kept.original} has no content pages"
+            raise _UnreadableError(msg)
         return chapter_scan.Extracted(paths, names, sizes)
 
     def remove(self) -> None:

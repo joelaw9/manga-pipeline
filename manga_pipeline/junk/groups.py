@@ -54,28 +54,24 @@ def folder(cfg: config.Config, review_id: str) -> Path:
     return config.abs_path(cfg["paths"]["candidates"]) / f"{FOLDER_PREFIX}{review_id}"
 
 
-def _cell(cfg: config.Config, row: db.Row, width: int, height: int, image: str = "unit.png") -> Image.Image:
-    """Return a member's image (`unit.png` or `context.png`) scaled to fit width x height (never enlarged)."""
+def _cell(cfg: config.Config, row: db.Row, image: str = "unit.png") -> Image.Image:
+    """Return a member's image (`unit.png` or `context.png`) in RGB."""
     with Image.open(candidates.folder(cfg, row["folder"]) / image) as im:
-        unit = im.convert("RGB")
-    scale = min(width / unit.width, height / unit.height, 1.0)
-    return unit.resize((max(1, round(unit.width * scale)), max(1, round(unit.height * scale))))
+        return im.convert("RGB")
 
 
-def sheets(
-    cfg: config.Config, review_id: str, name: str, members: Sequence[db.Row], image: str = "unit.png"
-) -> list[Path]:
-    """Write the sheets of members named `name` (group-<n>, bundle-<n>), <name>-<m>.png; return their paths in order.
-
-    Each sheet holds up to PER_ROW members a row, each under SHEET_LONG_EDGE / PER_ROW px wide and labelled with its
-    id; a new sheet starts when the next row would pass SHEET_LONG_EDGE or SHEET_PIXELS.
-    """
-    cols = min(PER_ROW, len(members))
+def tile_sheets(items: Sequence[tuple[Image.Image, str]], dest: Path, prefix: str) -> list[Path]:
+    """Tile `(image, label)` pairs into contact sheet PNGs (`<prefix>-<m>.png`) within SHEET_LONG_EDGE/SHEET_PIXELS."""
+    cols = min(PER_ROW, len(items))
     cell_w = SHEET_LONG_EDGE // PER_ROW
     sheet_w = cols * cell_w
     max_h = min(SHEET_LONG_EDGE, SHEET_PIXELS // sheet_w)
-    cells = [_cell(cfg, r, cell_w, max_h - LABEL_PX, image) for r in members]
-    rows = [list(range(i, min(i + cols, len(members)))) for i in range(0, len(members), cols)]
+    cell_h = max_h - LABEL_PX
+    cells: list[Image.Image] = []
+    for im, _ in items:
+        scale = min(cell_w / im.width, cell_h / im.height, 1.0)
+        cells.append(im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale)))))
+    rows = [list(range(i, min(i + cols, len(items)))) for i in range(0, len(items), cols)]
     pages: list[list[list[int]]] = [[]]
     used = 0
     for row in rows:
@@ -86,7 +82,6 @@ def sheets(
         pages[-1].append(row)
         used += h
     font = ImageFont.load_default(size=LABEL_PX - 8)
-    dest = folder(cfg, review_id)
     dest.mkdir(parents=True, exist_ok=True)
     out: list[Path] = []
     for m, page in enumerate(pages, 1):
@@ -97,12 +92,24 @@ def sheets(
         for row, h in zip(page, heights, strict=True):
             for col, i in enumerate(row):
                 sheet.paste(cells[i], (col * cell_w, top))
-                draw.text((col * cell_w + 4, top + h - LABEL_PX + 4), f"id {members[i]['id']}", fill="red", font=font)
+                draw.text((col * cell_w + 4, top + h - LABEL_PX + 4), items[i][1], fill="red", font=font)
             top += h
-        path = dest / f"{name}-{m}.png"
+        path = dest / f"{prefix}-{m}.png"
         images.save_png(sheet, path)
         out.append(path)
     return out
+
+
+def sheets(
+    cfg: config.Config, review_id: str, name: str, members: Sequence[db.Row], image: str = "unit.png"
+) -> list[Path]:
+    """Write the sheets of members named `name` (group-<n>, bundle-<n>), <name>-<m>.png; return their paths in order.
+
+    Each sheet holds up to PER_ROW members a row, each under SHEET_LONG_EDGE / PER_ROW px wide and labelled with its
+    id; a new sheet starts when the next row would pass SHEET_LONG_EDGE or SHEET_PIXELS.
+    """
+    items = [(_cell(cfg, r, image), f"id {r['id']}") for r in members]
+    return tile_sheets(items, folder(cfg, review_id), name)
 
 
 def write_sheets(

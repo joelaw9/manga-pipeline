@@ -81,13 +81,9 @@ def clean_staging(ctx: workflow.Context) -> None:
         row[0] for row in ctx.conn.execute("SELECT pending_staged FROM published_file WHERE pending_path IS NOT NULL")
     }
     cutoff = time.time() - STAGED_KEEP_S
-    for entry in [
-        *root.glob("*.cbz"),
-        *root.glob("*.cbz.part"),
-        *root.glob("*.cbz.cd.bak"),
-        *root.glob("*.cbz.cd.bak.part"),
-    ]:
-        if _keep_staging_entry(ctx.cfg, entry, named):
+    suffixes = (".cbz", ".cbz.part", ".cbz.cd.bak", ".cbz.cd.bak.part")
+    for entry in root.iterdir():
+        if not entry.name.endswith(suffixes) or _keep_staging_entry(ctx.cfg, entry, named):
             continue
         try:
             if entry.stat().st_mtime >= cutoff:

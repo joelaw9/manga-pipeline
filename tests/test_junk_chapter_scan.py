@@ -96,3 +96,57 @@ def test_the_word_lists_are_config_junk_s_4_lists():
     lists = ("keywords", "weak", "paired", "suppress")
     assert set(junk) > set(lists), "config junk holds more than the word lists"
     assert ocr.word_lists(junk) == {k: junk[k] for k in lists}, "only the keyword test's lists"
+
+
+@budget(load="db", seconds=5)
+def test_scan_strip_runs_ocr_on_edge_blocks_covered_by_two_series_agreement(tmp_path, monkeypatch):
+    """Minor #16: scan_strip runs OCR on edge blocks whose only match is a 2-series agreement (not own-series)."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "read at more scans")
+    cfg = site_cfg(tmp_path)
+    pages = extracted(tmp_path, strip_cbz("s-agree"))
+    with closing(db.connect(cfg)) as conn:
+        # First scan with no decisions to learn the real edge block signature.
+        baseline = chapter_scan.scan_strip(pages, store.Decisions(conn, "Target"), "cpu", 2)
+        assert baseline["blocks"], "strip_cbz must produce at least 1 edge block"
+        sig = baseline["blocks"][0]["sig"]
+
+        # Store 2 other series agreeing on `block` `sig` -> agreement covers Target, NOT Target's own decision.
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": other,
+                        "kind": "block",
+                        "key": sig,
+                        "verdict": "keep",
+                        "decider": "human",
+                        "decided_at": "2026-01-01T00:00:00Z",
+                        "source": "review",
+                    }
+                    for other in ("OtherA", "OtherB")
+                ],
+            )
+        agreed = chapter_scan.scan_strip(pages, store.Decisions(conn, "Target"), "cpu", 2)
+        assert agreed["blocks"][0].get("text") == "read at more scans", (
+            "agreement-covered block must still receive OCR text at scan time"
+        )
+
+        # Contrast: once Target itself owns the decision, scan_strip skips OCR on that block.
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "Target",
+                        "kind": "block",
+                        "key": sig,
+                        "verdict": "keep",
+                        "decider": "human",
+                        "decided_at": "2026-01-01T00:00:00Z",
+                        "source": "review",
+                    }
+                ],
+            )
+        owned = chapter_scan.scan_strip(pages, store.Decisions(conn, "Target"), "cpu", 2)
+        assert "text" not in owned["blocks"][0], "own-series decided block skips OCR at scan time"
