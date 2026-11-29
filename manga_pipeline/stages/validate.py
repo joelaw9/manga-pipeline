@@ -82,7 +82,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         return waits
     state = redownload.load(chapter)
     if state is None:
-        verdict = _check(ctx, chapter, chapter["download_path"])
+        verdict = _check(ctx, chapter, chapter["download_path"], allow_date_placed=True)
         if verdict.kind == "ok":
             return _done(ctx, chapter, verdict)
         if verdict.kind == "human":
@@ -238,7 +238,7 @@ def _fill_published_measures(ctx: workflow.Context, rows: Sequence[db.Row]) -> d
     return filled
 
 
-def _check(ctx: workflow.Context, chapter: db.Row, path: str) -> validation.Verdict:
+def _check(ctx: workflow.Context, chapter: db.Row, path: str, *, allow_date_placed: bool = False) -> validation.Verdict:
     rows = ctx.conn.execute(
         """SELECT id, library_path, pending_path, identity, page_phashes, strip_length, comicinfo_volume, volume_source
         FROM published_file
@@ -276,7 +276,10 @@ def _check(ctx: workflow.Context, chapter: db.Row, path: str) -> validation.Verd
     )
     if verdict.kind != "bad":
         theirs = _file_key(local, verdict.comicinfo_fields)
-        if theirs != ours:
+        date_placed = allow_date_placed and any(
+            n.startswith(names.PLACED_NOTE) for n in workflow.read_notes(chapter["notes"] or "[]")
+        )
+        if theirs != ours and not (date_placed and theirs[:2] == ours[:2] and theirs[2] is None):
             # A file numbered otherwise (only a person's choice can bring one) would be published under its own number
             # (comicinfo reads the file's name) while the chapter's identity and records say ours. Checked on every
             # look, so a retry of such a chapter is held again.
@@ -360,7 +363,7 @@ def _candidate(
     if verdict.kind == "human":
         # The replacement becomes the chapter's own download: chapter drop removes it, retry judges it again.
         with db.transaction(ctx.conn):
-            redownload.save_in(ctx, chapter, None, **adopted)
+            redownload.save_in(ctx, chapter, None, notes=None, **adopted)
         return workflow.NeedsHuman(f"the re-download from {expected['source']}: {verdict.reason}")
     return _done(ctx, chapter, verdict, adopted)
 
@@ -382,11 +385,17 @@ def _done(
     except volumes.VolumeError as e:
         if adopted:  # the replacement becomes the chapter's own download, as for a held verdict
             with db.transaction(ctx.conn):
-                redownload.save_in(ctx, chapter, None, **adopted)
+                redownload.save_in(ctx, chapter, None, notes=None, **adopted)
         return workflow.NeedsHuman(str(e))
 
     def record(conn: db.Connection) -> None:
-        notes = json.dumps(verdict.notes) if verdict.notes else None
+        kept = (
+            [n for n in workflow.read_notes(chapter["notes"] or "[]") if n.startswith(names.PLACED_NOTE)]
+            if adopted is None
+            else []
+        )
+        merged = [*kept, *verdict.notes]
+        notes = json.dumps(merged) if merged else None
         columns: dict[str, object] = (
             {"notes": notes} if adopted is None else {**adopted, "notes": notes, "redownload": None}
         )
@@ -414,7 +423,17 @@ def bulk_conversion_over(ctx: workflow.Context, chapter: db.Row) -> bool:
     version, goes on with one.
     """
     series = _series(ctx, chapter)
-    return not baseline.needed(series) or baseline.take(ctx, series) is None
+    if baseline.needed(series) and baseline.take(ctx, series) is not None:
+        return False
+    if chapter["stage"] == "discover":
+        sibling = ctx.conn.execute(
+            """SELECT 1 FROM chapter
+            WHERE series_id = %s AND id <> %s AND stage = 'discover' AND status IN ('ready', 'claimed')
+            LIMIT 1""",
+            (chapter["series_id"], chapter["id"]),
+        ).fetchone()
+        return sibling is None
+    return True
 
 
 def _volume_cover(

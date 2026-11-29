@@ -12,6 +12,7 @@ chapter gets the volume the converter would give it (flat text heuristics, not a
 
 import dataclasses
 import itertools
+import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -749,4 +750,137 @@ def _side_stories[K: Hashable](
         out[rows[i].key] = Naming(
             names.SIDE, side_volume, float(n), f"{base}: {t}" if t else base, source, opens_covered_volume=False
         )
+    return out
+
+
+# --- numbering and volume gaps (A5)
+
+MAX_GAP_SHOWN = 15
+MAX_MD_ORDER_SHOWN = 3
+
+
+class GapChapter(TypedDict):
+    """What series_gaps reads of 1 confirmed published main chapter of a series."""
+
+    number: float
+    volume: float | None
+    marker_title: str
+    season: int | None
+
+
+def _compact_nums(nums: Sequence[float], *, limit: int = MAX_GAP_SHOWN) -> str:
+    """Format sorted chapter numbers as compact spans ('1-3, 5, 7-9'), capped at limit items."""
+    if not nums:
+        return ""
+    spans: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == int(n) and prev == int(prev) and int(n) == int(prev) + 1:
+            prev = n
+        else:
+            spans.append(names.fmt_num(start) if start == prev else f"{names.fmt_num(start)}-{names.fmt_num(prev)}")
+            start = prev = n
+    spans.append(names.fmt_num(start) if start == prev else f"{names.fmt_num(start)}-{names.fmt_num(prev)}")
+    shown = ", ".join(spans[:limit])
+    return f"{shown}, ..." if len(spans) > limit else shown
+
+
+def _md_out_of_order(md_volumes: Mapping[str, float]) -> list[str]:
+    """Return MangaDex volume-order anomalies (volumes decreasing as chapter numbers rise)."""
+    ordered: list[tuple[float, float]] = []
+    for num_text, vol in md_volumes.items():
+        try:
+            ch = float(num_text)
+        except ValueError:
+            continue
+        if math.isfinite(ch) and ch >= 0 and math.isfinite(vol) and vol >= 0:
+            ordered.append((ch, vol))
+    ordered.sort(key=lambda pair: pair[0])
+    bad: list[str] = []
+    high_vol = -1.0
+    high_ch = 0.0
+    for ch, vol in ordered:
+        if vol < high_vol:
+            bad.append(
+                f"ch {names.fmt_num(ch)} (vol {names.fmt_num(vol)})"
+                f" after ch {names.fmt_num(high_ch)} (vol {names.fmt_num(high_vol)})"
+            )
+        else:
+            high_vol, high_ch = vol, ch
+    return bad
+
+
+def _missing_seasons(chapters: Sequence[GapChapter]) -> list[int]:
+    """Return season numbers 1..max-1 that have no marker or season tag when a higher season does."""
+    seen: set[int] = set()
+    for c in chapters:
+        if c["season"] is not None:
+            seen.add(c["season"])
+        for _, season in episodes.read_markers(c["marker_title"]):
+            if season is not None:
+                seen.add(season)
+    if not seen:
+        return []
+    top = max(seen)
+    return [s for s in range(1, top) if s not in seen]
+
+
+def _missing_main(chapters: Sequence[GapChapter], *, max_gaps: int) -> str | None:
+    """Return missing integer main chapter numbers (per (season, volume) group when numbering restarts)."""
+    restarts = len({c["number"] for c in chapters}) < len(chapters)
+    groups: dict[tuple[int | None, float | None], list[int]] = {}
+    for c in chapters:
+        if c["number"] != int(c["number"]) or c["number"] < 1:
+            continue
+        group_key = (c["season"], c["volume"]) if restarts else (None, None)
+        groups.setdefault(group_key, []).append(int(c["number"]))
+    parts: list[str] = []
+    for (season, vol), raw in sorted(
+        groups.items(), key=lambda kv: (-1 if kv[0][0] is None else kv[0][0], -1.0 if kv[0][1] is None else kv[0][1])
+    ):
+        ints = sorted(set(raw))
+        missing = [float(n) for n in range(ints[0], ints[-1] + 1) if n not in set(ints)]
+        if not missing:
+            continue
+        prefix = ""
+        if restarts:
+            tags_ = [
+                *([f"S{season}"] if season is not None else []),
+                *([f"Vol.{names.fmt_num(vol)}"] if vol is not None else []),
+            ]
+            if tags_:
+                prefix = f"{' '.join(tags_)} "
+        parts.append(f"{prefix}{_compact_nums(missing, limit=max_gaps)}")
+    return "; ".join(parts) if parts else None
+
+
+def series_gaps(
+    chapters: Sequence[GapChapter],
+    md_volumes: Mapping[str, float] | None = None,
+    *,
+    max_gaps: int = MAX_GAP_SHOWN,
+) -> list[str]:
+    """Return A5 volume and numbering gaps for 1 series' confirmed published main chapters.
+
+    Checks: (1) unvolumed chapters among volumed ones, (2) MangaDex volumes out of order, (3) earlier seasons without
+    a marker, (4) missing integer main chapter numbers (grouped by (season, volume) when numbering restarts).
+    """
+    if not chapters:
+        return []
+    out: list[str] = []
+    volumed = [c for c in chapters if c["volume"] is not None]
+    unvolumed = sorted({c["number"] for c in chapters if c["volume"] is None})
+    if volumed and unvolumed:
+        out.append(f"chapters without volume: {_compact_nums(unvolumed, limit=max_gaps)}")
+    if md_volumes:
+        bad = _md_out_of_order(md_volumes)
+        if bad:
+            shown = ", ".join(bad[:MAX_MD_ORDER_SHOWN])
+            out.append(f"mangadex volumes out of order: {shown}{' ...' if len(bad) > MAX_MD_ORDER_SHOWN else ''}")
+    missing_seasons = _missing_seasons(chapters)
+    if missing_seasons:
+        out.append(f"season without marker: {', '.join(f'S{s}' for s in missing_seasons)}")
+    missing_main = _missing_main(chapters, max_gaps=max_gaps)
+    if missing_main:
+        out.append(f"missing main chapters: {missing_main}")
     return out

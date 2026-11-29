@@ -6,6 +6,7 @@ Every caller that needs a new chapter's volume goes through here: comicinfo, the
 mislabel check and the volume-cover supply (D7.21).
 """
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -182,14 +183,17 @@ def _open(
             )
             continue
         fields, item = _open_download(ctx.cfg, c, downloads)
-        number = item.num
-        if item.kind not in (names.MAIN, names.SIDE) or number is None:
+        kind, number = item.kind, item.num
+        if kind == names.UNNUMBERED and c["number"] is not None:
+            kind, number = names.MAIN, float(c["number"])
+            item = dataclasses.replace(item, kind=kind, number=names.fmt_num(number))
+        if kind not in (names.MAIN, names.SIDE) or number is None:
             continue
         out.append(
             naming.Row(
                 key=c["id"],
                 settled=False,
-                kind=item.kind,
+                kind=kind,
                 number=number,
                 season=int(item.season) if item.season else None,
                 src_volume=item.volume if item.volume is not None else fields.get("Volume"),
