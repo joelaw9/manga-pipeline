@@ -8,6 +8,8 @@ import dataclasses
 import errno
 import io
 import logging
+import os
+import re
 import signal
 import subprocess
 import sys
@@ -556,7 +558,8 @@ def test_state_doctor_warns_and_skips_windows_unusable_paths(tmp_path, monkeypat
     kav = FakeKavita({cfg["kavita"]["library_id"]: "/kavita"}, {"/kavita": str(lib_root)})
     monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: suw)
     monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: kav)
-    monkeypatch.setattr(workflow.os, "name", "nt")
+    if os.name != "nt":
+        monkeypatch.setattr(workflow, "unusable_here", lambda s: re.search(workflow.WINDOWS_UNUSABLE, s) is not None)
     with closing(db.connect(cfg)) as conn:
         sid = add_series(conn, "Alpha")
         with db.transaction(conn):
