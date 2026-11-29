@@ -243,7 +243,7 @@ def test_the_review_counts_images_read_candidates_shown_and_unsure_verdicts(worl
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):  # an earlier review's unsure mark
         conn.execute(
             """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, review_id, verdict, created_at)
-            SELECT series_key, kind, key || 'x', reason, folder || 'x', 'earlier', 'unsure', created_at
+            SELECT series_key, kind, key || '9', reason, folder || 'x', 'earlier', 'unsure', created_at
             FROM junk_candidate"""
         )
     actions = ["list", "read:a/unit.png,a/context.png", "read:b/unit.png", "read:a/info.json", "show", "decide:unsure"]

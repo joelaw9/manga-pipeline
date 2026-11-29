@@ -523,6 +523,26 @@ def test_series_cover_and_has_uploaded_cover_handle_empty_404_and_500():
     assert kv_empty.series_cover(7) is None, "empty body returns None"
     assert kv_empty.has_uploaded_cover(7) is False, "empty body means no uploaded cover"
 
+
+@budget(load="pure")
+def test_local_path_rejects_dotdot_backslash_and_windows_drive_segments_while_keeping_mid_colon():
+    """Kavita.local_path rejects traversal, backslashes, empty/dot segments, and Windows drive prefixes."""
+    k, _ = client({}, path_map={ROOT: "F:/share/library"})
+    assert k.local_path(f"{ROOT}/Re:Zero/Ch.1.cbz") == Path("F:/share/library") / "Re:Zero" / "Ch.1.cbz"
+    for bad in (
+        f"{ROOT}/../etc/passwd",
+        f"{ROOT}/S/../Ch.1.cbz",
+        f"{ROOT}/S/./Ch.1.cbz",
+        f"{ROOT}/S//Ch.1.cbz",
+        f"{ROOT}/S\\Ch.1.cbz",
+    ):
+        with pytest.raises(ValueError, match="invalid"):
+            k.local_path(bad)
+    if Path("F:/share/library").drive:
+        for drive_seg in (f"{ROOT}/C: The Money/Ch.1.cbz", f"{ROOT}/F: The Money/Ch.1.cbz"):
+            with pytest.raises(ValueError, match="invalid"):
+                k.local_path(drive_seg)
+
     kv_500, _ = client({"/api/Image/series-cover": http.HttpError(500, "http://k/api/Image/series-cover", b"err")})
     with pytest.raises(http.HttpError):
         kv_500.series_cover(7)

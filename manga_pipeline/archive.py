@@ -80,12 +80,25 @@ def archive_pages(names: Iterable[str]) -> list[str]:
     return sorted(pages, key=lambda n: natural_key(_posix(n)))
 
 
+def is_comicinfo(name: str) -> bool:
+    """Return whether an archive member is ComicInfo.xml (exact basename, any case, not junk or a directory)."""
+    posix = _posix(name)
+    return not posix.endswith("/") and PurePosixPath(posix).name.lower() == COMICINFO.lower() and not is_junk(name)
+
+
+def same_member(member: str, name: str) -> bool:
+    """Return whether member matches name: any non-junk ComicInfo.xml for ComicInfo.xml, else case-insensitive."""
+    if name.lower() == COMICINFO.lower():
+        return is_comicinfo(member)
+    return member.lower() == name.lower()
+
+
 def comicinfo_member(names: Iterable[str]) -> str | None:
     """Return the archive's ComicInfo.xml member (exact basename, any case, not under junk like __MACOSX/).
 
     Prefers one at the root; None if absent.
     """
-    hits = [n for n in names if PurePosixPath(_posix(n)).name.lower() == "comicinfo.xml" and not is_junk(n)]
+    hits = [n for n in names if is_comicinfo(n)]
     return next((n for n in hits if "/" not in _posix(n)), hits[0] if hits else None)
 
 
@@ -277,13 +290,14 @@ def inspect_discover(cbz: Path) -> tuple[str | None, bytes | None, str | None]:
 
 
 def replace_member(cbz: Path, name: str, data: bytes) -> int:
-    """Rewrite cbz with member `name` (compared without case) stored last with data; return the new size.
+    """Rewrite cbz with member `name` stored last with data; return the new size.
 
-    Replaces any member of that name; every other member keeps its bytes and order. Through write, so a crash leaves the
-    old archive whole.
+    Replaces any member matching same_member (for ComicInfo.xml, any non-junk ComicInfo.xml at any depth; otherwise
+    case-insensitive full path); every other member keeps its bytes and order. Through write, so a crash leaves the old
+    archive whole.
     """
     with zipfile.ZipFile(cbz) as z:
-        members = [(n, z.read(n)) for n in z.namelist() if n.lower() != name.lower()]
+        members = [(n, z.read(n)) for n in z.namelist() if not same_member(n, name)]
     return write(cbz, [*members, (name, data)])
 
 
@@ -313,9 +327,10 @@ def _recover_append(cbz: Path, bak: Path, bak_part: Path) -> None:
 def append_member(cbz: Path, name: str, data: bytes) -> int:
     """Append store-mode member `name` to cbz in place with crash-safe Central Directory backup; return new size.
 
-    Produces a byte-identical archive to write([*existing, (name, data)]). If `name` (case-insensitive) already exists,
-    falls back to replace_member. A crash mid-append leaves <cbz>.cd.bak so the next call restores the original tail
-    before appending again.
+    Produces a byte-identical archive to write([*existing, (name, data)]). If any member matches same_member (for
+    ComicInfo.xml, any non-junk ComicInfo.xml at any depth; otherwise case-insensitive full path), falls back to
+    replace_member. A crash mid-append leaves <cbz>.cd.bak so the next call restores the original tail before
+    appending again.
     """
     cbz = Path(cbz)
     bak = cbz.with_name(cbz.name + ".cd.bak")
@@ -324,7 +339,7 @@ def append_member(cbz: Path, name: str, data: bytes) -> int:
     tail = b""
     with cbz.open("rb") as f:
         with zipfile.ZipFile(f, "r") as z:
-            exists = any(n.lower() == name.lower() for n in z.namelist())
+            exists = any(same_member(n, name) for n in z.namelist())
             old_cd_offset = z.start_dir
         if not exists:
             f.seek(old_cd_offset)

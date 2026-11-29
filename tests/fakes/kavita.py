@@ -29,6 +29,7 @@ import posixpath
 import xml.etree.ElementTree as ET
 import zipfile
 
+from manga_pipeline import archive as cbz_archive
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.clients.kavita_match import normalize, series_names
 
@@ -238,7 +239,7 @@ class FakeKavita(kavita.Kavita):
                 }
             )
             for path in self._cbz_in(folder):
-                name, localized = _names_in(self.local_path(path), folder.rpartition("/")[2])
+                name, localized = _names_in(self._server_path(path), folder.rpartition("/")[2])
                 series_id = self._series_named(library_id, name, localized)
                 if series_id is None:
                     series_id = self._add(library_id, name, folder, localized or "", None)
@@ -266,7 +267,7 @@ class FakeKavita(kavita.Kavita):
         A file the series held before the scan under the same volume keeps its ids and reading progress, and with
         stale_sizes its old size; a re-read file's chapter gets a later lastModifiedUtc.
         """
-        local = self.local_path(path)
+        local = self._server_path(path)
         try:
             with zipfile.ZipFile(local) as archive:
                 pages = sum(name.lower().endswith(IMAGES) for name in archive.namelist())
@@ -309,12 +310,19 @@ class FakeKavita(kavita.Kavita):
         top = lowest[len(root) + 1 :].split("/")[0]
         return {"folderPath": f"{root}/{top}" if top else root, "lowestFolderPath": lowest}
 
+    def _server_path(self, kavita_path):
+        """Map a Kavita path to the fake server's local directory without client-side path validation."""
+        for prefix, local in self._path_map:
+            if kavita_path == prefix or kavita_path.startswith(prefix + "/"):
+                return kavita.Path(local, *kavita_path[len(prefix) :].split("/"))
+        return self.local_path(kavita_path)
+
     def _cbz_in(self, folder):
         """Kavita paths of the CBZ files directly in a Kavita folder, sorted; none when the folder is missing."""
-        local = self.local_path(folder)
-        if not local.is_dir():
+        local_dir = self._server_path(folder)
+        if not local_dir.is_dir():
             return []
-        return sorted(f"{folder}/{e.name}" for e in os.scandir(local) if e.is_file() and e.name.endswith(".cbz"))
+        return sorted(f"{folder}/{e.name}" for e in os.scandir(local_dir) if e.is_file() and e.name.endswith(".cbz"))
 
     def _kavita_path(self, local):
         """Return a local folder as Kavita sees it (the reverse of local_path, for folders under a library root)."""
@@ -336,11 +344,20 @@ class FakeKavita(kavita.Kavita):
         return self.next_id
 
 
+def _first_comicinfo(z: zipfile.ZipFile) -> bytes | None:
+    """Return the first ComicInfo.xml member in archive entry order (matching Kavita's FirstOrDefault scan)."""
+    member = next((n for n in z.namelist() if cbz_archive.is_comicinfo(n)), None)
+    return None if member is None else z.read(member)
+
+
 def _volume_in(local):
     """Return the ComicInfo Volume a scan reads from a CBZ, or None."""
     try:
         with zipfile.ZipFile(local) as archive:
-            return (ET.fromstring(archive.read("ComicInfo.xml")).findtext("Volume") or "").strip() or None  # noqa: S314  # test data: a ComicInfo.xml a test or the program under test wrote
+            raw = _first_comicinfo(archive)
+            if raw is None:
+                return None
+            return (ET.fromstring(raw).findtext("Volume") or "").strip() or None  # noqa: S314  # test data: a ComicInfo.xml a test or the program under test wrote
     except (KeyError, zipfile.BadZipFile, ET.ParseError):
         return None
 
@@ -352,7 +369,10 @@ def _names_in(local, folder_name):
     """
     try:
         with zipfile.ZipFile(local) as archive:
-            root = ET.fromstring(archive.read("ComicInfo.xml"))  # noqa: S314  # test data: a ComicInfo.xml a test or the program under test wrote
+            raw = _first_comicinfo(archive)
+            if raw is None:
+                return folder_name, None
+            root = ET.fromstring(raw)  # noqa: S314  # test data: a ComicInfo.xml a test or the program under test wrote
     except (KeyError, zipfile.BadZipFile, ET.ParseError):
         return folder_name, None
     return (root.findtext("Series") or "").strip() or folder_name, (root.findtext("LocalizedSeries") or "").strip()

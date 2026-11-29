@@ -367,6 +367,29 @@ def parse_batch_item(token: str) -> tuple[int, str]:
     return int(id_s), verdict
 
 
+def _check_batch_conflicts(
+    rows: Sequence[db.Row], items: Sequence[tuple[int, str]], new_rows: Sequence[db.Row]
+) -> None:
+    """Refuse when any candidate in a batch is covered by a different verdict written for the same series."""
+    lookups: dict[tuple[str, str], store.Decisions | None] = {}
+    for row, (_, verdict) in zip(rows, items, strict=True):
+        key = (row["series_key"], verdict)
+        if key not in lookups:
+            other_rows = [nr for nr in new_rows if nr["series_key"] == row["series_key"] and nr["verdict"] != verdict]
+            lookups[key] = (
+                store.Decisions.of_rows(store.index_of(other_rows), row["series_key"], []) if other_rows else None
+            )
+        decisions = lookups[key]
+        if decisions is None:
+            continue
+        if (cov := candidates.covering(lambda _k, d=decisions: d, row)) is not None:
+            msg = (
+                f"junk candidate {row['id']} conflicts with another verdict in this batch:"
+                f" {_covered(cov, row['series_key'])}"
+            )
+            raise Refused(msg)
+
+
 def decide_batch(
     conn: db.Connection, items: Sequence[tuple[int, str]], review_id: str | None, at: str
 ) -> list[Override]:
@@ -383,21 +406,28 @@ def decide_batch(
         by_verdict: dict[str, list[db.Row]] = {v: [] for v in VERDICTS}
         for row, (_, verdict) in zip(rows, items, strict=True):
             by_verdict[verdict].append(row)
+        series_keys = sorted({r["series_key"] for r in rows})
+        before_ids = {
+            int(r[0])
+            for r in conn.execute(
+                sql.SQL("SELECT id FROM junk_decision WHERE series_key = ANY(%s) AND {}").format(store.ACTIVE),
+                (series_keys,),
+            ).fetchall()
+        }
         written: list[store.Decision] = []
         for verdict in VERDICTS:
             group = by_verdict[verdict]
-            if not group:
-                continue
-            if written:
-                lookup = store.by_series(conn)
-                for r in group:
-                    if (cov := candidates.covering(lookup, r)) is not None:
-                        msg = (
-                            f"junk candidate {r['id']} conflicts with another verdict in this batch:"
-                            f" {_covered(cov, r['series_key'])}"
-                        )
-                        raise Refused(msg)
-            written.extend(_record(conn, group, verdict, review_id, at))
+            if group:
+                written.extend(_record(conn, group, verdict, review_id, at))
+        new_rows = [
+            r
+            for r in conn.execute(
+                sql.SQL("SELECT * FROM junk_decision WHERE series_key = ANY(%s) AND {}").format(store.ACTIVE),
+                (series_keys,),
+            ).fetchall()
+            if r["id"] not in before_ids
+        ]
+        _check_batch_conflicts(rows, items, new_rows)
     return overrides_of(conn, written)
 
 

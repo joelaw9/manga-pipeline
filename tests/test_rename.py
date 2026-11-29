@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import errno
 import sys
+import zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -639,3 +640,23 @@ def test_series_rename_frees_dead_claims_while_series_names_stays_read_only(worl
     assert world.rows("SELECT status, claimed_by FROM chapter WHERE id = %s", cid) == [("ready", None)], (
         "series rename frees dead claims before checking"
     )
+
+
+@budget(load="db", seconds=10)
+def test_series_rename_rewrites_subfolder_comicinfo_without_recreating_kavita_series(world):
+    """Series rename removes subfolder ComicInfo.xml so Kavita's entry-order scan keeps the series id."""
+    sid = checked(world, "Solo Leveling", romaji="Ore Dake Level Up")
+    kid, _ = kavita(world, sid)
+    for n, f in enumerate(sorted((world.library / "Ore Dake").glob("*.cbz")), 1):
+        pages = archive.pages(f)
+        archive.write(f, [("Chapter 1/ComicInfo.xml", comicinfo_xml(Series="Ore Dake", Number=n).encode()), *pages])
+    done, left = renamed(world)
+    assert left == [], f"unexpected left: {left}"
+    assert [p.series["id"] for p in done] == [sid]
+    for f in sorted((world.library / "Solo Leveling").glob("*.cbz")):
+        with zipfile.ZipFile(f) as z:
+            ci = [n for n in z.namelist() if n.lower().endswith("comicinfo.xml") and not archive.is_junk(n)]
+            assert ci == [archive.COMICINFO], f"{f.name} still holds subfolder ComicInfo.xml: {ci}"
+    world.kavita.scan_library(4)
+    world.kavita.run_scans()
+    assert kid in world.kavita.series_rows, "Kavita kept the same series id after scanning renamed files"

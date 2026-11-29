@@ -1977,3 +1977,30 @@ def test_extract_opens_the_cbz_once(tmp_path, monkeypatch):
     assert len(opens) == 1, f"extract with known pages should still open the CBZ once, opened {len(opens)} times"
     assert (names2, sizes2, measured2) == (names, sizes, measured)
     assert len(paths2) == len(paths)
+
+
+@budget(load="db", seconds=8)
+def test_unsure_candidate_is_held_for_human_despite_other_series_agreement(site):
+    """An unsure candidate blocks cross-series agreement so its chapter enters needs_human and stays open."""
+    data = cbz(seed="same-credit", credit=True)
+    for s in ("Series A", "Series B", "Series C"):
+        site.download(s, 1, data)
+    site.parts()
+    with closing(db.connect(site.cfg)) as conn:
+        by_series = dict(conn.execute("SELECT series_key, id FROM junk_candidate ORDER BY id").fetchall())
+        c1, c2, c3 = by_series["Series A"], by_series["Series B"], by_series["Series C"]
+        review.listing(conn, site.cfg, "r1")
+        review.decide_batch(conn, [(c1, "junk"), (c2, "junk"), (c3, "unsure")], "r1", "2026-01-01T00:00:00Z")
+    run_part(site.cfg, process)
+    with closing(db.connect(site.cfg)) as conn:
+        c_row = db.one_row(
+            conn,
+            """SELECT c.stage, c.status, c.waiting_on FROM chapter c
+            JOIN series s ON s.id = c.series_id WHERE s.name = %s""",
+            ("Series C",),
+        )
+        assert (c_row["stage"], c_row["status"]) == ("junk", "needs_human"), (
+            f"Series C chapter should be held needs_human, got {dict(c_row)}"
+        )
+        assert c3 in {r["id"] for r in candidates.open_rows(conn)}, "unsure candidate c3 remains open"
+        review.decide(conn, [c3], "keep", None, "2026-01-01T00:01:00Z")

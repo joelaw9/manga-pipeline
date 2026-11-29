@@ -10,7 +10,6 @@ Reads 1 consistent read-only DB snapshot, closes it before any share or service 
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
 
 from manga_pipeline import config, db, errors, retention, volumes, workflow
 from manga_pipeline.clients import http
@@ -27,7 +26,7 @@ class DoctorError(Exception):
 @dataclass(frozen=True)
 class _Snapshot:
     published: list[tuple[int, str]]
-    protected: set[Path]
+    protected: set[str]
     rules_keys: set[str]
     suwayomi_links: list[tuple[int, int, str]]
     kavita_links: list[tuple[int, str, int]]
@@ -40,7 +39,7 @@ def _read_snapshot(cfg: config.Config) -> _Snapshot:
             (int(r[0]), str(r[1]))
             for r in conn.execute("SELECT id, library_path FROM published_file ORDER BY id").fetchall()
         ]
-        protected = retention.protected_paths(cfg, conn)
+        protected = retention.protected_stored(conn)
         rules_keys = {
             str(r[0]) for r in conn.execute("SELECT DISTINCT rules_key FROM series WHERE rules_key IS NOT NULL")
         }
@@ -63,23 +62,31 @@ def _read_snapshot(cfg: config.Config) -> _Snapshot:
     return _Snapshot(published, protected, rules_keys, suwayomi_links, kavita_links)
 
 
-def _check_library(cfg: config.Config, published: list[tuple[int, str]]) -> list[str]:
+def _check_library(cfg: config.Config, published: list[tuple[int, str]]) -> tuple[list[str], list[str]]:
     library_root = config.abs_path(cfg["paths"]["library"])
     if not errors.exists(library_root):
-        return [f"library root {library_root} is missing"]
-    return [
-        f"missing library file (published_file {fid}): {stored}"
-        for fid, stored in published
-        if not errors.exists(config.to_local(cfg, stored))
-    ]
+        return [f"library root {library_root} is missing"], []
+    problems: list[str] = []
+    warnings: list[str] = []
+    for fid, stored in published:
+        if workflow.unusable_here(stored):
+            warnings.append(f"warning: skipped Windows-unusable library path (published_file {fid}): {stored}")
+            continue
+        if not errors.exists(config.to_local(cfg, stored)):
+            problems.append(f"missing library file (published_file {fid}): {stored}")
+    return problems, warnings
 
 
-def _check_protected_retention(cfg: config.Config, protected: set[Path]) -> list[str]:
-    return [
-        f"missing protected retention file: {config.to_stored(cfg, path)}"
-        for path in sorted(protected)
-        if not errors.exists(path)
-    ]
+def _check_protected_retention(cfg: config.Config, protected: set[str]) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    warnings: list[str] = []
+    for stored in sorted(protected):
+        if workflow.unusable_here(stored):
+            warnings.append(f"warning: skipped Windows-unusable protected retention path: {stored}")
+            continue
+        if not errors.exists(config.to_local(cfg, stored)):
+            problems.append(f"missing protected retention file: {stored}")
+    return problems, warnings
 
 
 def _check_overrides(cfg: config.Config, rules_keys: set[str]) -> list[str]:
@@ -130,16 +137,14 @@ def _check_kavita(cfg: config.Config, links: list[tuple[int, str, int]]) -> tupl
 def run(cfg: config.Config) -> Iterator[str]:
     """Run all read-only drift checks, yielding warnings and problem lines; raises DoctorError if any problem found."""
     snap = _read_snapshot(cfg)
-    problems = (
-        _check_library(cfg, snap.published)
-        + _check_protected_retention(cfg, snap.protected)
-        + _check_overrides(cfg, snap.rules_keys)
-    )
+    lib_problems, lib_warnings = _check_library(cfg, snap.published)
+    ret_problems, ret_warnings = _check_protected_retention(cfg, snap.protected)
+    problems = lib_problems + ret_problems + _check_overrides(cfg, snap.rules_keys)
     suw_problems, suw_warnings = _check_suwayomi(cfg, snap.suwayomi_links)
     kav_problems, kav_warnings = _check_kavita(cfg, snap.kavita_links)
     problems.extend(suw_problems)
     problems.extend(kav_problems)
-    yield from (*suw_warnings, *kav_warnings)
+    yield from (*lib_warnings, *ret_warnings, *suw_warnings, *kav_warnings)
     for problem in problems:
         yield f"problem: {problem}"
     if problems:
