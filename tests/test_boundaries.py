@@ -74,6 +74,7 @@ READERS = {
     ("metadata/sources.py", "_webtoons_page"),
     ("metadata/tags.py", "load"),
     ("names.py", "read_identity"),
+    ("report.py", "load_snapshot"),
     ("rewrite_covers.py", "read_result"),
     ("stages/convert.py", "read_output_pages"),
     ("stages/convert.py", "read_result"),

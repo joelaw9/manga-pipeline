@@ -309,10 +309,10 @@ def test_override_file_caches_until_modified_or_deleted(tmp_path, monkeypatch):
 @budget(load="fs")
 def test_not_duplicates_override_accepts_booleans_and_rejects_other_values(tmp_path):
     assert volumes.not_duplicates(tmp_path, "Missing") is False, "missing override defaults to False"
-    write_override(tmp_path, "Series A", "not_duplicates: true\n")
-    assert volumes.not_duplicates(tmp_path, "Series A") is True, "not_duplicates: true is accepted"
-    write_override(tmp_path, "Series A", "not_duplicates: false\n")
-    assert volumes.not_duplicates(tmp_path, "Series A") is False, "not_duplicates: false is accepted"
-    write_override(tmp_path, "Series A", "not_duplicates: 'yes'\n")
+    write_override(tmp_path, "Series True", "not_duplicates: true\n")
+    assert volumes.not_duplicates(tmp_path, "Series True") is True, "not_duplicates: true is accepted"
+    write_override(tmp_path, "Series False", "not_duplicates: false\n")
+    assert volumes.not_duplicates(tmp_path, "Series False") is False, "not_duplicates: false is accepted"
+    write_override(tmp_path, "Series Bad", "not_duplicates: 'yes'\n")
     with pytest.raises(volumes.OverrideError, match="not_duplicates"):
-        volumes.not_duplicates(tmp_path, "Series A")
+        volumes.not_duplicates(tmp_path, "Series Bad")
