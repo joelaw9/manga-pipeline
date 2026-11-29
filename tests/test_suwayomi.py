@@ -19,7 +19,7 @@ from manga_pipeline.clients import http, suwayomi
 from manga_pipeline.errors import Unreachable
 
 from tests.builders import present
-from tests.fakes.http import CannedService, Clock, Each, Reply, Urlopen, http_error
+from tests.fakes.http import CannedService, Clock, Each, Reply, Transport, http_error
 from tests.timing import budget
 
 FIXTURES = Path(__file__).with_name("fixtures_api")
@@ -41,10 +41,10 @@ def client(*answers):
 
 
 def scripted_500s(monkeypatch, count):
-    """Answer the next `count` requests with HTTP 500; return the Urlopen."""
-    urlopen = Urlopen(*[http_error(500) for _ in range(count)])
-    monkeypatch.setattr(http.urllib.request, "urlopen", urlopen)
-    return urlopen
+    """Answer the next `count` requests with HTTP 500; return the Transport."""
+    transport = Transport(*[http_error(500) for _ in range(count)])
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    return transport
 
 
 def sent_query(service, index=-1):
@@ -77,12 +77,12 @@ def test_a_reply_with_errors_is_a_failure_though_its_status_is_200(name):
 def test_a_timed_out_query_is_sent_again(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(http, "time", clock)
-    urlopen = Urlopen(TimeoutError("timed out"), Reply({"data": {"mangas": {"totalCount": 758}}}))
-    monkeypatch.setattr(http.urllib.request, "urlopen", urlopen)
+    transport = Transport(TimeoutError("timed out"), Reply({"data": {"mangas": {"totalCount": 758}}}))
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
     assert suwayomi.Suwayomi("http://suwayomi.invalid").library_size() == 758, "SPEC 'Services': a timeout is retried"
-    assert len(urlopen.requests) == 2
+    assert len(transport.requests) == 2
     assert clock.sleeps == [10], "SPEC 'Services': Suwayomi's own calls wait 10, 20, 60, 180, 300 s"
-    assert urlopen.requests[0].full_url == "http://suwayomi.invalid/api/graphql"
+    assert transport.requests[0].full_url == "http://suwayomi.invalid/api/graphql"
 
 
 @budget(load="pure")
@@ -395,7 +395,7 @@ def test_a_source_call_that_times_out_while_the_ping_fails_is_unreachable(ping):
 def test_suwayomi_waits_through_a_starved_pool_then_is_unreachable(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(http, "time", clock)
-    monkeypatch.setattr(http.urllib.request, "urlopen", Urlopen(*[TimeoutError("timed out")] * 6))
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", Transport(*[TimeoutError("timed out")] * 6))
     with pytest.raises(Unreachable):
         suwayomi.Suwayomi("http://suwayomi.invalid").library_size()
     assert clock.sleeps == [10, 20, 60, 180, 300], "SPEC 'Services': Suwayomi's own calls wait 9.5 minutes"

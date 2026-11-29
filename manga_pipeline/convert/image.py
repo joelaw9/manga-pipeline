@@ -71,7 +71,7 @@ class EncodeTask(PageTask):
 
 
 class Encoded(TypedDict):
-    """1 encode's worker result: its score reference and AVIF decode (paths), the AVIF's bytes, its seconds."""
+    """1 encode's worker result: its score reference PNG and encoded AVIF (paths), the AVIF's bytes, its seconds."""
 
     ref: str
     dec: str
@@ -200,10 +200,10 @@ def _tmp(tmp: str | Path, src: str | Path, tag: str, ext: str = "png") -> Path:
 def encode_page(job: tuple[EncodeTask, int]) -> Encoded:
     """Run the worker half of 1 AVIF page attempt (job: (task, q)).
 
-    Decode the page, write its score reference, encode at q at the planned chroma, decode the AVIF with avifdec. The
-    reference is our decode (images.open_image), as a gray version for a 4:0:0 encode, written into task["ref_dir"]
-    when given (reused if already present) else task["tmp"]. jpeg_feed: avifenc reads the JPEG page itself, else the
-    reference PNG. Returns {"ref", "dec", "bytes_out", "sec"}.
+    Decode the page, write its score reference, encode at q at the planned chroma. The reference is our decode
+    (images.open_image), as a gray version for a 4:0:0 encode, written into task["ref_dir"] when given (reused if
+    already present) else task["tmp"]. jpeg_feed: avifenc reads the JPEG page itself, else the reference PNG. The
+    encoded AVIF is decoded directly by Pillow in vship.Scorer.score_files. Returns {"ref", "dec", "bytes_out", "sec"}.
     """
     task, q = job
     src, out, tmp = Path(task["src"]), Path(task["out"]), Path(task["tmp"])
@@ -222,15 +222,13 @@ def encode_page(job: tuple[EncodeTask, int]) -> Encoded:
     feed, extra = (src, ("--ignore-exif", "--ignore-xmp")) if task["jpeg_feed"] else (ref, ())
     t = task["tools"]
     tools.run(t["avifenc"], "-q", q, "-s", SPEED, "-j", 1, "--yuv", task["yuv"], *extra, feed, out)
-    dec = _tmp(tmp, src, f"q{q}")
-    tools.run(t["avifdec"], "-j", 1, "--png-compress", 0, out, dec)
-    return {"ref": str(ref), "dec": str(dec), "bytes_out": out.stat().st_size, "sec": time.perf_counter() - t0}
+    return {"ref": str(ref), "dec": str(out), "bytes_out": out.stat().st_size, "sec": time.perf_counter() - t0}
 
 
-def _cleanup(task: PageTask, qs: list[int]) -> None:
+def _cleanup(task: PageTask) -> None:
     """Remove a page's work files in task["tmp"] (the .avif is the output; a shared ref_dir is kept for the caller)."""
     src, tmp = Path(task["src"]), Path(task["tmp"])
-    for tag in ("ref", "gray", *(f"q{q}" for q in qs)):
+    for tag in ("ref", "gray"):
         _tmp(tmp, src, tag).unlink(missing_ok=True)
 
 
@@ -318,7 +316,7 @@ class Encoder:
     ) -> tuple[list[AvifPage], AvifPage | None]:
         """Encode and score AVIF pages.
 
-        Workers in the pool encode and decode each page (encode_page); scorer threads in this process score each decode
+        Workers in the pool encode each page (encode_page); scorer threads in this process decode and score each AVIF
         against its reference (scorer.score_files); a page under SCORE_FLOOR (its score rounded to 2 decimals) is
         encoded once more at task["retry_q"] (None: no retry, a calibration probe). With stop_on_fail, once a page fails
         after its retry the queued work is cancelled and the running work waited for.
@@ -366,9 +364,9 @@ class Encoder:
                         if failed is None:
                             encode(i, retry)
                         else:
-                            _cleanup(task, qs[i])
+                            _cleanup(task)
                         continue
-                    _cleanup(task, qs[i])
+                    _cleanup(task)
                     recs[i] = _page_record(task, qs[i], s, work.encoded["bytes_out"], secs[i])
                     if stop_on_fail and failed is None and not recs[i]["ok"]:
                         failed = recs[i]

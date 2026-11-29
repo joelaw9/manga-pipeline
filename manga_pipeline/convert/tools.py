@@ -11,7 +11,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-NAMES = ("avifenc", "avifdec", "jpegtran", "oxipng")  # the executables; tools.vship is a library (convert.vship)
+NAMES = ("avifenc", "jpegtran", "oxipng")  # the executables; tools.vship is a library (convert.vship)
 DEFAULT_TIMEOUT_S = 300  # seconds per external tool invocation; prevents a wedged encoder from hanging a worker
 TIMEOUT_EXIT = 124  # positive sentinel so CalledProcessError.__str__ never formats a fake POSIX signal
 

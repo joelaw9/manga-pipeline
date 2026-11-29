@@ -505,7 +505,6 @@ def with_tools(folder, **paths) -> config.Config:
         **config.cached(),
         "tools": {
             "avifenc": path("avifenc"),
-            "avifdec": path("avifdec"),
             "jpegtran": path("jpegtran"),
             "oxipng": path("oxipng"),
             "vship": path("vship"),
@@ -514,14 +513,16 @@ def with_tools(folder, **paths) -> config.Config:
 
 
 @budget(load="fs")
-def test_image_tools_names_every_missing_tool(tmp_path):
-    for name in ("avifenc", "avifdec", "jpegtran", "oxipng", "vship"):
+def test_image_tools_names_every_missing_tool(tmp_path, monkeypatch):
+    for name in ("avifenc", "jpegtran", "oxipng", "vship"):
         (tmp_path / name).touch()
     assert preflight.image_tools(with_tools(tmp_path)) is None
     problem = preflight.image_tools(with_tools(tmp_path, oxipng=tmp_path / "gone", vship=tmp_path))
     assert "tools.oxipng" in problem_text(problem), "a missing file and a folder are both problems"
     assert "tools.vship" in problem_text(problem), "a missing file and a folder are both problems"
     assert "tools.avifenc" not in problem_text(problem), "a present tool is not named"
+    monkeypatch.setattr(preflight.pil_features, "check", lambda name: name != "avif")
+    assert "Pillow lacks AVIF support" in problem_text(preflight.image_tools(with_tools(tmp_path)))
 
 
 @budget(load="fs")

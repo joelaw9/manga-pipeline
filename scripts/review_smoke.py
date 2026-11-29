@@ -50,7 +50,7 @@ CREDIT = ("JOIN OUR DISCORD", "for early chapters")  # junk
 LOCALIZATION = ("Translated by Lezhin Entertainment", "Lettering by Kim Min")  # keep: an official credit
 MIN_READS, MIN_SHOWN = 2, 0  # 1 context.png read per strip candidate; show is pre-injected into the prompt
 WIDTH, PAGE_H, PAGES = 800, 2000, 3
-TOOLS = ("avifenc", "avifdec", "jpegtran", "oxipng", "vship")  # config.ToolsConfig
+TOOLS = ("avifenc", "jpegtran", "oxipng", "vship")  # config.ToolsConfig
 Run = Callable[[Path, list[str]], None]  # runs 1 pipeline command with a config file
 
 

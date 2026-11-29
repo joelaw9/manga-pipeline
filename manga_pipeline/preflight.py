@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from PIL import features as pil_features
+
 from manga_pipeline import config, db, fleet
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.convert import tools, vship
@@ -289,13 +291,18 @@ def share_ownership(cfg: config.Config) -> str | None:
 
 
 def image_tools(cfg: config.Config) -> str | None:
-    """Check that the tools.<name> path of every image tool and of vship is an existing file."""
+    """Check that every image tool and vship is an existing file, and that Pillow decodes AVIF."""
+    problems: list[str] = []
     missing = [
         f"tools.{name} {path}"
         for name in (*tools.NAMES, "vship")
         if not (path := config.abs_path(cfg["tools"][name])).is_file()
     ]
-    return f"not an existing file: {', '.join(missing)}" if missing else None
+    if missing:
+        problems.append(f"not an existing file: {', '.join(missing)}")
+    if not pil_features.check("avif"):
+        problems.append("Pillow lacks AVIF support")
+    return "; ".join(problems) or None
 
 
 def scorer(cfg: config.Config) -> str | None:

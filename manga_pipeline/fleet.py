@@ -6,7 +6,7 @@ that finds none stored, does not run.
 
 Shared settings are every config key but the machine-local ones (MACHINE_LOCAL_*) and the secrets. Packages are the
 runtime dependency group of pyproject.toml at their installed versions (onnxruntime is per machine: SPEC "Config",
-junk.ocr_device). Tools are the version lines of the 4 image tools and the scorer library's version.
+junk.ocr_device). Tools are the version lines of the 3 image tools and the scorer library's version.
 """
 
 import ctypes
@@ -129,9 +129,8 @@ def tool_versions(cfg: config.Config) -> dict[str, str]:
     and backend.
     """
     out: dict[str, str] = {}
-    flags: tuple[tuple[Literal["avifenc", "avifdec", "jpegtran", "oxipng"], str], ...] = (
+    flags: tuple[tuple[Literal["avifenc", "jpegtran", "oxipng"], str], ...] = (
         ("avifenc", "--version"),
-        ("avifdec", "--version"),
         ("jpegtran", "-version"),
         ("oxipng", "--version"),
     )

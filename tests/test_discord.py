@@ -9,17 +9,17 @@ from manga_pipeline import config
 from manga_pipeline.clients import discord, http
 from manga_pipeline.errors import Unreachable
 
-from tests.fakes.http import Clock, Reply, Urlopen, http_error
+from tests.fakes.http import Clock, Reply, Transport, http_error
 from tests.timing import budget
 
 WEBHOOK = "https://discord.invalid/api/webhooks/123/secret-token"
 
 
 @pytest.fixture
-def urlopen(monkeypatch):
+def transport(monkeypatch):
     def script(*items):
-        opener = Urlopen(*items)
-        monkeypatch.setattr(http.urllib.request, "urlopen", opener)
+        opener = Transport(*items)
+        monkeypatch.setattr(http.urllib3.PoolManager, "request", opener)
         return opener
 
     monkeypatch.setattr(http, "time", Clock())
@@ -27,8 +27,8 @@ def urlopen(monkeypatch):
 
 
 @budget(load="pure")
-def test_a_post_sends_plain_text_that_pings_no_one_and_embeds_no_link(urlopen):
-    sent = urlopen(Reply(b"", status=204))
+def test_a_post_sends_plain_text_that_pings_no_one_and_embeds_no_link(transport):
+    sent = transport(Reply(b"", status=204))
     discord.Discord(WEBHOOK).post("series 5 (Name): reason -> retry --series 5")
     request = sent.requests[0]
     assert request.get_method() == "POST"
@@ -44,8 +44,8 @@ def test_a_post_sends_plain_text_that_pings_no_one_and_embeds_no_link(urlopen):
 
 
 @budget(load="pure")
-def test_a_refused_post_never_shows_the_webhook(urlopen, caplog):
-    urlopen(http_error(503), http_error(404, b'{"message": "Unknown Webhook"}'))
+def test_a_refused_post_never_shows_the_webhook(transport, caplog):
+    transport(http_error(503), http_error(404, b'{"message": "Unknown Webhook"}'))
     with caplog.at_level(logging.DEBUG, logger="manga_pipeline"), pytest.raises(http.HttpError) as refused:
         discord.Discord(WEBHOOK).post("text")
     assert "secret-token" not in str(refused.value), "SPEC 'Services': the webhook URL is a secret whole"
@@ -56,8 +56,8 @@ def test_a_refused_post_never_shows_the_webhook(urlopen, caplog):
 
 
 @budget(load="pure")
-def test_an_unreachable_discord_never_shows_the_webhook(urlopen, caplog):
-    urlopen(http_error(503), http_error(503))
+def test_an_unreachable_discord_never_shows_the_webhook(transport, caplog):
+    transport(http_error(503), http_error(503))
     with caplog.at_level(logging.DEBUG, logger="manga_pipeline"), pytest.raises(Unreachable) as down:
         discord.Discord(WEBHOOK).post("text")
     assert "secret-token" not in str(down.value)
