@@ -6,9 +6,10 @@ Claude's environment is built from nothing: the OS variables a program needs, th
 CLAUDE_CODE_OAUTH_TOKEN, and this review's id as review.REVIEW_ID_VARIABLE; no MANGA_PIPELINE_ variable and no API
 key. Claude's `junk` commands read a copy of this run's resolved config with every secret set to null and every path
 absolute, written to <paths.scratch>/junk-review/<id>.yaml for the review's length. Claude may read the candidates
-folder and run the 5 junk commands, nothing else; a run with a refused tool call fails. When Claude has ended, each
-candidate this review listed counts 1 review, whatever the result (a refused run too: junk.review_limit still stops a
-candidate that keeps leading Claude into a refused call).
+folder and run the 5 junk commands, nothing else; a run with a refused tool call fails. When Claude has ended cleanly
+(`ok`) or on `permission_denials`, each candidate this review listed counts 1 review (so `junk.review_limit` still
+stops a candidate that keeps leading Claude into a refused call); infrastructure errors clear `review_open` without
+incrementing `reviews`.
 """
 
 import copy
@@ -32,6 +33,7 @@ from manga_pipeline.junk import candidates, groups, review, show
 log = logging.getLogger(__name__)
 
 TIMEOUT_S = 15 * 60  # the Claude process is killed after this
+STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
 PROMPT = Path(__file__).with_name("review_prompt.md")
 OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
 WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
@@ -181,13 +183,26 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
     return argv
 
 
-def _meta(conn: db.Connection, values: Iterable[tuple[str, str]]) -> None:
+def _meta(
+    conn: db.Connection,
+    values: Iterable[tuple[str, str]],
+    *,
+    first_start: str | None = None,
+    clear_first_start: bool = False,
+) -> None:
     with db.transaction(conn):
         db.executemany(
             conn,
             "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             [(f"junk-review.{k}", v) for k, v in values],
         )
+        if first_start is not None:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('junk-review.first_start', %s) ON CONFLICT (key) DO NOTHING",
+                (first_start,),
+            )
+        if clear_first_start:
+            conn.execute("DELETE FROM meta WHERE key = 'junk-review.first_start'")
 
 
 class _ClaudeCall(NamedTuple):
@@ -209,7 +224,7 @@ def _build_manifest(cfg: config.Config, conn: db.Connection, rows: Sequence[db.R
 
 
 def _finish_candidates(conn: db.Connection, review_id: str, *, ran: bool) -> tuple[int, int]:
-    """Close `review_open` for `review_id`; increment `reviews` only when Claude emitted >= 1 JSON line."""
+    """Close `review_open` for `review_id`; increment `reviews` only when `ran` is True (ok or permission denials)."""
     with db.transaction(conn):
         if ran:
             reviewed = conn.execute(
@@ -250,8 +265,9 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:
-    """Run 1 review. Raises ReviewError when Claude's run failed; the reviews are counted once Claude runs."""
-    _meta(conn, [("last_start", workflow.now(conn))])
+    """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
+    start = workflow.now(conn)
+    _meta(conn, [("last_start", start)], first_start=start)
     with db.transaction(conn):
         conn.execute("UPDATE junk_candidate SET review_open = 0 WHERE review_open = 1")  # left by a killed review
     try:
@@ -269,40 +285,64 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     if not review.listable(conn, cfg):
         log.info("junk review: no candidate to review")
         end = workflow.now(conn)
-        _meta(conn, [("last_end", end), ("last_result", "ok: nothing to review"), ("last_success", end)])
+        _meta(
+            conn,
+            [("last_end", end), ("last_result", "ok: nothing to review"), ("last_success", end)],
+            clear_first_start=True,
+        )
         return
     review_id = uuid.uuid4().hex
-    result, ran, unreachable = "error: not run", False, False
+    result, ran, unreachable, terminated, ok = "error: not run", False, False, False, False
     try:
         result, ran, unreachable = _run_session(cfg, conn, folder, review_id)
+    except SystemExit:
+        terminated = True
+        raise
     finally:
-        counted, unsure = _finish_candidates(conn, review_id, ran=ran)
         shutil.rmtree(folder, ignore_errors=True)
         groups.remove_all(cfg)
-        end = workflow.now(conn)
-        ok = result.startswith("ok")
-        _meta(conn, [("last_end", end), ("last_result", result)] + ([("last_success", end)] if ok else []))
-        log.info("junk review %s: %s; %d candidate(s) reviewed, %d unsure", review_id, result, counted, unsure)
+        if not terminated:
+            counted, unsure = _finish_candidates(conn, review_id, ran=ran)
+            end = workflow.now(conn)
+            ok = result.startswith("ok")
+            _meta(
+                conn,
+                [("last_end", end), ("last_result", result)] + ([("last_success", end)] if ok else []),
+                clear_first_start=ok,
+            )
+            log.info("junk review %s: %s; %d candidate(s) reviewed, %d unsure", review_id, result, counted, unsure)
     if not unreachable and not ok:
         raise ReviewError(result)
 
 
+def _stderr_tail(path: Path) -> str:
+    """Return the last STDERR_TAIL characters of Claude's stderr file (trimmed), or empty string."""
+    if not path.is_file():
+        return ""
+    text = path.read_bytes().decode("utf-8", errors="replace").strip()
+    if len(text) > STDERR_TAIL:
+        text = text[-STDERR_TAIL:]
+    return " ".join(text.splitlines())
+
+
 def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
-    """Run Claude; returns `("ok: ..." | "error: ...", ran)` where `ran` is True when Claude emitted >= 1 JSON line."""
+    """Run Claude; returns `("ok: ..." | "error: ...", ran)` where `ran` is True on ok or permission denials only."""
     prompt = PROMPT.read_text(encoding="utf-8").replace("{prefix}", call.prefix)
     if call.manifest:
         prompt = f"{prompt}\n\n{call.manifest}\n"
     cwd = config.abs_path(cfg["paths"]["candidates"])
     cwd.mkdir(parents=True, exist_ok=True)
     # stdout to a file in the review's scratch: stream-json repeats every image read, too much to hold in memory
-    out = config.abs_path(cfg["paths"]["scratch"]) / "junk-review" / f"{call.review_id}.jsonl"
+    review_dir = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
+    out = review_dir / f"{call.review_id}.jsonl"
+    err = review_dir / f"{call.review_id}.stderr"
     try:
-        with out.open("wb") as stdout:
+        with out.open("wb") as stdout, err.open("wb") as stderr:
             done = subprocess.run(
                 call.cmd,
                 input=prompt.encode("utf-8"),
                 stdout=stdout,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr,
                 env=call.env,
                 cwd=cwd,
                 timeout=TIMEOUT_S,
@@ -310,27 +350,30 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
             )
     except subprocess.TimeoutExpired:
         lines = _reply(out)
+        tail = _stderr_tail(err)
+        suffix = f"; stderr: {tail}" if tail else ""
         return (
-            f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}",
-            bool(lines),
+            f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}",
+            False,
         )
     lines = _reply(out)
-    ran = bool(lines)
     seen = acts(lines, call.prefix)
+    tail = _stderr_tail(err)
+    suffix = f"; stderr: {tail}" if tail else ""
     results = [line for line in lines if line.get("type") == "result"]
     reply = results[-1] if results else None
     if reply is None:
         why = f"claude exited {done.returncode}" if done.returncode else "claude printed no JSON result"
-        return f"error: {why}; {contexts(lines)}, {seen}", ran
+        return f"error: {why}; {contexts(lines)}, {seen}{suffix}", False
     used = f"{usage(lines, reply)}, {seen}"
     if denials := reply.get("permission_denials"):
         log.warning("junk review %s: claude was refused %s", call.review_id, denials)
-        return f"error: claude was refused {len(denials)} tool call(s); {used}", ran
+        return f"error: claude was refused {len(denials)} tool call(s); {used}", True
     if done.returncode != 0:
-        return f"error: claude exited {done.returncode}; {used}", ran
+        return f"error: claude exited {done.returncode}; {used}{suffix}", False
     if reply.get("is_error"):
-        return f"error: claude reported an error ({reply.get('subtype')}); {used}", ran
-    return f"ok: {reply.get('num_turns')} turn(s), {used}", ran
+        return f"error: claude reported an error ({reply.get('subtype')}); {used}{suffix}", False
+    return f"ok: {reply.get('num_turns')} turn(s), {used}", True
 
 
 def context(u: Usage) -> int:

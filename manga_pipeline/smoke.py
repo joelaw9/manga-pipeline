@@ -1,24 +1,44 @@
 """The `smoke` command (SPEC "Services"): check Suwayomi and Kavita with reads only, report what they answer."""
 
-from collections.abc import Iterator
+import shutil
+import subprocess
+from collections.abc import Callable, Iterator
+from pathlib import Path
 
 from manga_pipeline import config
 from manga_pipeline.clients import kavita, suwayomi
+from manga_pipeline.metadata import sources
 
 SHOWN = 3  # chapter names and files reported
+CLAUDE_VERSION_TIMEOUT_S = 10
 
 
 class SmokeError(Exception):
     """A smoke check failed; the entry point exits 1."""
 
 
-def run(cfg: config.Config) -> Iterator[str]:
-    """Check both services, whatever the first one answers, yielding each line of the report as it is known.
+def run(cfg: config.Config, *, all_checks: bool = False) -> Iterator[str]:
+    """Check Suwayomi and Kavita (and metadata sources + claude with all_checks=True), yielding each line as known.
 
-    Raises SmokeError naming every problem once both are checked.
+    Raises SmokeError naming every problem once every check has run.
     """
+    checks: list[tuple[str, Callable[[config.Config], Iterator[str]]]] = [
+        ("suwayomi", _suwayomi),
+        ("kavita", _kavita),
+    ]
+    if all_checks:
+        clients = sources.new_sources()
+        checks.extend(
+            [
+                ("mangabaka", lambda _cfg, c=clients.mangabaka: _meta_source("mangabaka", c)),
+                ("mangaupdates", lambda _cfg, c=clients.mangaupdates: _meta_source("mangaupdates", c)),
+                ("mangadex", lambda _cfg, c=clients.mangadex: _meta_source("mangadex", c)),
+                ("anilist", lambda _cfg, c=clients.anilist: _meta_source("anilist", c)),
+                ("claude", _claude),
+            ]
+        )
     problems: list[str] = []
-    for name, check in (("suwayomi", _suwayomi), ("kavita", _kavita)):
+    for name, check in checks:
         try:
             yield from check(cfg)
         except Exception as e:  # noqa: BLE001  # the command's edge: whatever stops a check is that check's problem
@@ -26,6 +46,28 @@ def run(cfg: config.Config) -> Iterator[str]:
             yield f"{name}: FAILED: {type(e).__name__}: {e}"
     if problems:
         raise SmokeError("; ".join(problems))
+
+
+def _meta_source(
+    name: str, client: sources.MangaBaka | sources.MangaUpdates | sources.MangaDex | sources.AniList
+) -> Iterator[str]:
+    hits = client.search("Solo Leveling")
+    yield f"{name}: ok ({len(hits)} hit(s))"
+
+
+def _claude(cfg: config.Config) -> Iterator[str]:
+    configured = cfg["junk"]["claude_path"]
+    exe = shutil.which(configured) or (configured if Path(configured).is_file() else None)
+    if exe is None:
+        yield f"claude: skipped ({configured!r} not installed on this host)"
+        return
+    done = subprocess.run(
+        [str(exe), "--version"], capture_output=True, text=True, timeout=CLAUDE_VERSION_TIMEOUT_S, check=False
+    )
+    if done.returncode != 0:
+        msg = f"claude --version exited {done.returncode}: {(done.stderr or done.stdout).strip()}"
+        raise RuntimeError(msg)
+    yield f"claude: {(done.stdout or done.stderr).strip() or 'ok'}"
 
 
 def _suwayomi(cfg: config.Config) -> Iterator[str]:

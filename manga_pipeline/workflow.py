@@ -1070,9 +1070,16 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
     ok. Unreachable raised outside a stage (discovery, a wait check) ends the run; either way the exit code stays 0.
     Any other exception is recorded as "error" and left to the caller, unlogged.
     """
-    _set_meta(ctx, "last_start", now(ctx.conn))
+    start = now(ctx.conn)
+    with db.transaction(ctx.conn):
+        set_meta(ctx.conn, f"{ctx.owner}.last_start", start)
+        ctx.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
+            (f"{ctx.owner}.first_start", start),
+        )
     result = "error"
     services: set[str] = set()
+    terminated = False
     try:
         release_own_claims(ctx)
         body(ctx)
@@ -1080,21 +1087,26 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
         services.add(e.service)
         log.warning("%s: unreachable (%s), run ended", ctx.owner, e)
         result = "unreachable"
+    except SystemExit:
+        terminated = True
+        raise
     else:
         result = "ok"
     finally:
-        if result != "error":
-            services |= set(ctx.unreachable.values())
-            if services:
-                result = f"unreachable: {', '.join(sorted(services))}"
-        with db.transaction(ctx.conn):
-            end = now(ctx.conn)
-            set_meta(ctx.conn, f"{ctx.owner}.last_end", end)
-            set_meta(ctx.conn, f"{ctx.owner}.last_result", result)
-            if result == "ok":
-                set_meta(ctx.conn, f"{ctx.owner}.last_success", end)
-        counts = ", ".join(f"{ctx.counts[kind]} {kind}" for kind in ("done", "waiting", "failed"))
-        log.info("%s: run ended: %s (%s)", ctx.owner, result, counts)
+        if not terminated:
+            if result != "error":
+                services |= set(ctx.unreachable.values())
+                if services:
+                    result = f"unreachable: {', '.join(sorted(services))}"
+            with db.transaction(ctx.conn):
+                end = now(ctx.conn)
+                set_meta(ctx.conn, f"{ctx.owner}.last_end", end)
+                set_meta(ctx.conn, f"{ctx.owner}.last_result", result)
+                if result == "ok":
+                    set_meta(ctx.conn, f"{ctx.owner}.last_success", end)
+                    ctx.conn.execute("DELETE FROM meta WHERE key = %s", (f"{ctx.owner}.first_start",))
+            counts = ", ".join(f"{ctx.counts[kind]} {kind}" for kind in ("done", "waiting", "failed"))
+            log.info("%s: run ended: %s (%s)", ctx.owner, result, counts)
 
 
 def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> bool:
@@ -1184,11 +1196,6 @@ def share_errors() -> Generator[None]:
 
 def _params(ctx: Context, **extra: object) -> dict[str, object]:
     return {"part": ctx.part, "owner": ctx.owner, "now": now(ctx.conn), **scope_params(ctx.cfg), **extra}
-
-
-def _set_meta(ctx: Context, name: str, value: str) -> None:
-    with db.transaction(ctx.conn):
-        set_meta(ctx.conn, f"{ctx.owner}.{name}", value)  # 1 set of run records per part and machine
 
 
 def set_meta(conn: db.Connection, key: str, value: str) -> None:

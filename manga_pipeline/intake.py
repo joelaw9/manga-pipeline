@@ -26,6 +26,7 @@ def work(ctx: workflow.Context) -> None:
     chapter uses are removed before the queue; the chapters go through discover and validate by priority. Kavita
     refusing the API key anywhere in the run queues the key incident at its end (SPEC "Needs human").
     """
+    terminated = False
     try:
         # Before discovery, so a re-download that ended is judged by validate, not listed as a new download.
         try:
@@ -46,5 +47,9 @@ def work(ctx: workflow.Context) -> None:
         conversions.clean_links(ctx.cfg, ctx.conn)
         conversions.queue(ctx.cfg, ctx.conn)
         workflow.drain(ctx, STAGES)
+    except SystemExit:
+        terminated = True
+        raise
     finally:
-        incidents.check_key_refused(ctx.conn, ctx.kavita)
+        if not terminated:
+            incidents.check_key_refused(ctx.conn, ctx.kavita)

@@ -8,6 +8,7 @@ import dataclasses
 import errno
 import io
 import logging
+import signal
 import subprocess
 import sys
 from contextlib import closing
@@ -18,10 +19,11 @@ import yaml
 from manga_pipeline import cli, config, db, discovery, fleet, lock, preflight, status, workflow
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
+from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources
 
 from tests import pg
-from tests.builders import config_file, one, running
+from tests.builders import add_chapter, add_series, config_file, one, running
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.sources import fake_sources
 from tests.fakes.suwayomi import FakeSuwayomi
@@ -47,6 +49,8 @@ ARGV = {
     "state version": ["state", "version", "--yes"],
     "state pause": ["state", "pause"],
     "state resume": ["state", "resume"],
+    "state retire-owner": ["state", "retire-owner", "process@old", "--yes"],
+    "state doctor": ["state", "doctor"],
 }
 PARTS = ("intake", "process", "export", "junk-review")
 LOCKED = ["runtime version", "free disk space", "folder layout", "share folders"]
@@ -91,6 +95,8 @@ SPEC = {
     ),
     "state pause": (set(), None, []),
     "state resume": (set(), None, []),
+    "state retire-owner": (set(), None, ["runtime version"]),
+    "state doctor": (set(), None, ["workflow settings", "service settings", "share folders", "naming overrides"]),
 }
 
 
@@ -386,3 +392,145 @@ def test_stored_text_prints_on_a_console_of_another_encoding(tmp_path, monkeypat
     assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "show", str(cid)]) == 0
     sys.stdout.flush()
     assert "丘" in out.getvalue().decode("utf-8"), "the reason is printed whole, as UTF-8"
+
+
+@budget(load="pure")
+def test_sigterm_handler_exits_143_and_restores_previous_handler(monkeypatch):
+    prior = signal.getsignal(signal.SIGTERM)
+    installed: list[object] = []
+
+    def fake_handler(_cfg, _args, _conn):
+        installed.append(signal.getsignal(signal.SIGTERM))
+        fn = signal.getsignal(signal.SIGTERM)
+        assert callable(fn)
+        fn(signal.SIGTERM, None)
+
+    monkeypatch.setitem(
+        cli.COMMANDS,
+        "status",
+        dataclasses.replace(cli.COMMANDS["status"], handler=fake_handler),
+    )
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["status"])
+    assert exit_.value.code == 143
+    assert installed
+    assert installed[0] is not prior
+    assert signal.getsignal(signal.SIGTERM) is prior, "previous SIGTERM handler is restored in finally"
+
+
+@budget(load="db", seconds=5)
+def test_state_doctor_reports_drift_ignores_purged_originals_and_skips_unreachable_services(
+    tmp_path, monkeypatch, capsys
+):
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    lib_root = config.abs_path(cfg["paths"]["library"])
+    overrides = config.abs_path(cfg["paths"]["naming_overrides"])
+    (overrides / "bad.yaml").write_text("volumes: [not, a, mapping]\n", encoding="utf-8")
+    (overrides / "orphan.yaml").write_text("layout: strip\n", encoding="utf-8")
+    suw = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]) / "mangas")
+    kav = FakeKavita({cfg["kavita"]["library_id"]: "/kavita"}, {"/kavita": str(lib_root)})
+    monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: suw)
+    monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: kav)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 999, rules_key = 'alpha' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) VALUES (777, '1', 'Alpha', %s)",
+                (sid,),
+            )
+            # Missing library file + normally purged old original (not protected)
+            conn.execute(
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, original)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline',
+                    'retention/Src/Alpha/old.cbz')""",
+                (sid,),
+            )
+            # Present library file + missing protected rebuild original
+            present_file = lib_root / "Alpha" / "Ch.2.cbz"
+            present_file.parent.mkdir(parents=True, exist_ok=True)
+            present_file.write_bytes(b"ok")
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, original)
+                VALUES ('library/Alpha/Ch.2.cbz', %s, '["",null,null,2,""]', 'confirmed', 'pipeline',
+                    'retention/Src/Alpha/needed.cbz') RETURNING id""",
+                (sid,),
+            )[0]
+        cid = add_chapter(conn, sid, "c2", "discover", number=2)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE chapter SET published_file_id = %s, download_path = 'staging/adopted/2/Ch.2.cbz' WHERE id = %s",
+                (fid, cid),
+            )
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "library/Alpha/Ch.1.cbz" in out
+    assert "retention/Src/Alpha/old.cbz" not in out, "normally purged originals are ignored"
+    assert "retention/Src/Alpha/needed.cbz" in out, "missing protected retention paths are reported"
+    assert "bad.yaml" in out
+    assert "orphan.yaml" in out
+    assert "777" in out
+    assert "999" in out
+
+    # Unreachable services print warning and skip cleanly (still exits 1 only for local problems)
+    def down(*_args, **_kwargs):
+        msg = "suwayomi"
+        raise Unreachable(msg)
+
+    monkeypatch.setattr(suw, "library_manga", down)
+    monkeypatch.setattr(kav, "series_in_library", down)
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out2 = capsys.readouterr().out
+    assert "warning:" in out2
+    assert "777" not in out2
+    assert "999" not in out2
+
+
+@budget(load="db", seconds=5)
+def test_state_doctor_exits_0_when_clean_and_2_when_no_database(tmp_path, monkeypatch, capsys):
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    suw = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]) / "mangas")
+    non_lib = suw.add_manga("Alpha", suw.add_source("Src"), in_library=False)
+    kav = FakeKavita(
+        {cfg["kavita"]["library_id"]: "/kavita"}, {"/kavita": str(config.abs_path(cfg["paths"]["library"]))}
+    )
+    monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: suw)
+    monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: kav)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) VALUES (%s, '1', 'Alpha', %s)",
+                (non_lib, sid),
+            )
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 0
+    assert "doctor: ok" in capsys.readouterr().out
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    unbuilt = {**cfg, "database": {**cfg["database"], "name": pg.current().database(empty_dir, built=False)}}
+    assert cli.main(["--config", str(config_file(empty_dir, unbuilt)), "state", "doctor"]) == 2
+
+
+@budget(load="db", seconds=3)
+def test_sigterm_during_run_part_skips_finally_db_writes(tmp_path):
+    cfg: config.Config = {
+        **config.cached(),
+        "database": {**config.cached()["database"], "name": pg.current().database(tmp_path, built=True)},
+    }
+    with closing(db.connect(cfg)) as conn:
+        ctx = workflow.context(cfg, conn, "intake")
+
+        def die(_ctx):
+            raise SystemExit(143)
+
+        with pytest.raises(SystemExit) as exit_:
+            workflow.run_part(ctx, die)
+        assert exit_.value.code == 143
+        assert conn.execute("SELECT value FROM meta WHERE key = 'intake.last_end'").fetchone() is None, (
+            "SIGTERM skips finally DB writes so connection closes immediately"
+        )

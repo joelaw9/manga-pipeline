@@ -218,7 +218,19 @@ def gather(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> G
     kavita_series = ctx.kavita.series(series["kavita_series_id"]) if in_kavita else None
     if in_kavita and kavita_series is None:
         return None
-    manga_rows = [m for m in (ctx.suwayomi.manga(row["manga_id"]) for row in mangas) if m is not None]
+    manga_rows: list[Manga] = []
+    for row in mangas:
+        found = ctx.suwayomi.manga(row["manga_id"])
+        if found is None:
+            log.warning(
+                "series %s (%s): linked Suwayomi manga %s (%s) no longer exists",
+                series_id,
+                series["name"],
+                row["manga_id"],
+                row["title"],
+            )
+        else:
+            manga_rows.append(found)
     kavita_meta = None
     kavita_ids: list[ids.Pair] = []
     if kavita_series is not None:  # a new series Kavita does not hold yet has no Kavita record or ids
@@ -251,7 +263,7 @@ def _put_off(ctx: workflow.Context, series_id: int) -> None:
             ON CONFLICT (series_id) DO UPDATE SET next_check_at = excluded.next_check_at, urgent = false""",
             (series["id"], later),
         )
-    log.info(
+    log.warning(
         "series %s (%s): not checked: Kavita no longer holds series %s",
         series["id"],
         series["name"],

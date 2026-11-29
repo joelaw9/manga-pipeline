@@ -5,8 +5,10 @@ import pytest
 from manga_pipeline import cli, config, smoke
 from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.errors import Unreachable
+from manga_pipeline.metadata import sources as metadata_sources
 
 from tests.fakes.kavita import FakeKavita
+from tests.fakes.sources import fake_sources
 from tests.fakes.suwayomi import FakeSuwayomi, cbz
 from tests.timing import budget
 
@@ -126,3 +128,30 @@ def test_cli_exit_codes(services, capsys, monkeypatch):
 def test_cli_refuses_smoke_without_an_api_key(capsys):
     assert cli.main(["--set", "kavita.api_key=", "smoke"]) == 4, "SPEC 'Preflight': service settings are hard"
     assert "kavita.api_key is not set" in capsys.readouterr().err
+
+
+@budget(load="fs")
+@pytest.mark.usefixtures("services")
+def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(metadata_sources, "new_sources", fake_sources)
+    cfg: config.Config = {
+        **config.cached(),
+        "junk": {**config.cached()["junk"], "claude_path": str(tmp_path / "no-claude")},
+    }
+    out = "\n".join(smoke.run(cfg, all_checks=True))
+    assert "mangabaka: ok" in out
+    assert "mangaupdates: ok" in out
+    assert "mangadex: ok" in out
+    assert "anilist: ok" in out
+    assert "claude: skipped" in out
+    assert cli.main(["--set", f"junk.claude_path={tmp_path / 'no-claude'}", "smoke", "--all"]) == 0
+    assert "mangabaka: ok" in capsys.readouterr().out
+
+    def broken_sources():
+        s = fake_sources()
+        monkeypatch.setattr(s.mangabaka, "search", lambda _q: (_ for _ in ()).throw(Unreachable("mangabaka")))
+        return s
+
+    monkeypatch.setattr(metadata_sources, "new_sources", broken_sources)
+    assert cli.main(["--set", f"junk.claude_path={tmp_path / 'no-claude'}", "smoke", "--all"]) == 1
+    assert "mangabaka: FAILED" in capsys.readouterr().out

@@ -11,9 +11,11 @@ import contextlib
 import io
 import logging
 import os
+import signal
 import sys
+import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +25,7 @@ from manga_pipeline import (
     config,
     conversions,
     db,
+    doctor,
     errors,
     export,
     hand_edits,
@@ -120,6 +123,7 @@ VERSION_CHECKS = (preflight.PYTHON_VERSION, preflight.FREE_SPACE, preflight.IMAG
 WATCH_CHECKS = (preflight.PYTHON_VERSION, preflight.DISCORD_SETTINGS, preflight.DISCORD_WEBHOOK)
 # smoke takes no lock and touches no folder: it needs only what the clients and scope read.
 SMOKE_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SERVICE_SETTINGS)
+DOCTOR_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT, preflight.NAMING_OVERRIDES)
 # series link reads both services and writes 1 series' link: what the clients and scope read.
 LINK_CHECKS = SMOKE_CHECKS
 # metadata import writes series rows and ids under intake's lock, reading both services.
@@ -225,6 +229,20 @@ def state_resume(cfg: config.Config, _args: argparse.Namespace) -> None:
             msg = "the automation is not paused"
             raise workflow.Refused(msg)
     print("automation resumed")
+
+
+def state_retire_owner(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Remove a retired machine/part owner's run records from `meta` (`state retire-owner`)."""
+    with _database(cfg, "retire an owner") as conn:
+        deleted = state.retire_owner(conn, args.owner)
+    print(f"retired {args.owner}: {deleted} key(s) removed")
+
+
+def state_doctor(cfg: config.Config, _args: argparse.Namespace) -> None:
+    """Run read-only drift and health checks (`state doctor`)."""
+    if not db.built(cfg):
+        raise _no_database(cfg, "check")
+    _lines(doctor.run(cfg))
 
 
 def watch(cfg: config.Config, _args: argparse.Namespace) -> None:
@@ -830,7 +848,9 @@ COMMANDS = {
     "retry": Command((), None, None, (), _unlocked(retry)),
     "chapter use": Command((), None, None, (), _unlocked(chapter_use)),
     "chapter drop": Command((), None, None, (), _unlocked(chapter_drop)),
-    "smoke": Command((), None, None, SMOKE_CHECKS, _unlocked(lambda cfg, _args: _lines(smoke.run(cfg)))),
+    "smoke": Command(
+        (), None, None, SMOKE_CHECKS, _unlocked(lambda cfg, args: _lines(smoke.run(cfg, all_checks=args.all)))
+    ),
     "watch": Command((), None, None, WATCH_CHECKS, _unlocked(watch), automated=True),
     "series link": Command((), None, None, LINK_CHECKS, _unlocked(series_link)),
     "series set-id": Command((), None, None, (), _unlocked(series_set_id)),
@@ -886,6 +906,8 @@ COMMANDS = {
     ),
     "state pause": Command((), None, None, (), _unlocked(state_pause)),
     "state resume": Command((), None, None, (), _unlocked(state_resume)),
+    "state retire-owner": Command((), None, None, (preflight.PYTHON_VERSION,), _unlocked(state_retire_owner)),
+    "state doctor": Command((), None, None, DOCTOR_CHECKS, _unlocked(state_doctor)),
 }
 
 
@@ -911,7 +933,10 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("process", help="junk removal and conversion")
     commands.add_parser("export", help="ComicInfo.xml, publish into the library, confirm")
     commands.add_parser("status", help="what is waiting, on what, and what needs a human")
-    commands.add_parser("smoke", help="check Suwayomi and Kavita with reads only")
+    smoke_cmd = commands.add_parser("smoke", help="check Suwayomi and Kavita with reads only")
+    smoke_cmd.add_argument(
+        "--all", action="store_true", help="also check metadata sources and claude --version (if installed)"
+    )
     commands.add_parser("watch", help="report stalled parts and downloads not taken, and send the queued reports")
     _retry_command(commands.add_parser("retry", help="make a needs_human chapter or series ready again"))
     _series_commands(commands.add_parser("series", help="series identification"))
@@ -1151,15 +1176,40 @@ def _state_commands(command: argparse.ArgumentParser) -> None:
         command="state pause"
     )
     state.add_parser("resume", help="end the pause").set_defaults(command="state resume")
+    retire = state.add_parser("retire-owner", help="remove a retired host/part owner's run records from meta")
+    retire.add_argument("owner", help="owner name (e.g. process@old-host)")
+    retire.add_argument("--yes", action="store_true", required=True, help="confirm")
+    retire.set_defaults(command="state retire-owner")
+    state.add_parser("doctor", help="read-only drift and health check across DB, share, and services").set_defaults(
+        command="state doctor"
+    )
+
+
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise SystemExit(143)
+
+
+@contextlib.contextmanager
+def _sigterm_guard() -> Generator[None]:
+    """Install the SIGTERM handler on the main thread and restore the previous handler on exit."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prior = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prior)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line's command; return its exit code.
 
-    Exit code: 0 done, 1 an unexpected error (logged with its traceback), a failed smoke check or a failed junk review,
-    2 usage or config error or a refused command, 3 another run holds a lock the command takes, 4 a hard preflight
-    check failed, the database server cannot be used, a command with locks finds no database, or the database is not
-    one this version can use.
+    Exit code: 0 done, 1 an unexpected error (logged with its traceback), a failed smoke/doctor check or a failed junk
+    review, 2 usage or config error or a refused command, 3 another run holds a lock the command takes, 4 a hard
+    preflight check failed, the database server cannot be used, a command with locks finds no database, or the database
+    is not one this version can use, 143 terminated by SIGTERM.
     """
     for stream in (sys.stdout, sys.stderr):  # stored text (CJK OCR) prints on any console, redirected or not
         if isinstance(stream, io.TextIOWrapper):
@@ -1174,26 +1224,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     except config.ConfigError as e:
         p.error(str(e))
     conns: list[db.Connection] = []
-    try:
+    with _sigterm_guard():
         try:
-            conn = _open(cfg, command) if command.locked else None
-            conns.extend([conn] if conn is not None else [])
-            pause_conn = None
-            if args.scheduled:  # the connection holding lock.AUTOMATION: watch, unlocked, gets one of its own
-                pause_conn = conn if conn is not None else db.open_database(cfg, builds=False)
-                conns.append(pause_conn)
-        except (db.CannotConnectError, db.NoDatabaseError) as e:
-            # Not logged: the log file is opened only under the run's locks.
-            print(f"error: {e}", file=sys.stderr)
-            return 4
-        except config.ConfigError as e:
-            p.error(str(e))
-        if pause_conn is None:
-            return _under_locks(p, cfg, command, args, conn)
-        return _scheduled(p, cfg, command, args, (conn, pause_conn))
-    finally:
-        for opened in dict.fromkeys(conns):
-            opened.close()
+            try:
+                conn = _open(cfg, command) if command.locked else None
+                conns.extend([conn] if conn is not None else [])
+                pause_conn = None
+                if args.scheduled:  # the connection holding lock.AUTOMATION: watch, unlocked, gets one of its own
+                    pause_conn = conn if conn is not None else db.open_database(cfg, builds=False)
+                    conns.append(pause_conn)
+            except (db.CannotConnectError, db.NoDatabaseError) as e:
+                # Not logged: the log file is opened only under the run's locks.
+                print(f"error: {e}", file=sys.stderr)
+                return 4
+            except config.ConfigError as e:
+                p.error(str(e))
+            if pause_conn is None:
+                return _under_locks(p, cfg, command, args, conn)
+            return _scheduled(p, cfg, command, args, (conn, pause_conn))
+        finally:
+            for opened in dict.fromkeys(conns):
+                opened.close()
 
 
 def _scheduled(
@@ -1213,6 +1264,8 @@ def _scheduled(
         since = pause.paused(pause_conn)
         if since is not None:
             print(f"automation paused since {since}: nothing run")
+            if args.command == "watch":
+                incidents.watch_paused(cfg, pause_conn)
             return 0
         return _under_locks(p, cfg, command, args, conn)
 
@@ -1268,6 +1321,7 @@ def _run(
         p.error(str(e))
     except (
         smoke.SmokeError,
+        doctor.DoctorError,
         review_run.ReviewError,
         rename.RenameError,
         conversions.NotQueuedError,

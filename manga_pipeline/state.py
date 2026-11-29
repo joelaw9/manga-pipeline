@@ -1,16 +1,19 @@
-"""The state commands (SPEC "State"): `state reset`, `state adopt` and `state version`.
+"""The state commands (SPEC "State"): `state reset`, `state adopt`, `state version`, and `state retire-owner`.
 
-`state reset` clears the workflow state, `state adopt` makes this database the share's owner. All 3 run under every
-part's lock (cli command table).
+`state reset` clears the workflow state, `state adopt` makes this database the share's owner, `state version` records
+the fleet digest (those 3 run under every part's lock in cli's command table), and `state retire-owner` removes a
+retired host/part owner's run records from `meta`.
 """
 
 import logging
 import shutil
 
-from manga_pipeline import config, db, fleet, preflight, workflow
+from manga_pipeline import config, db, fleet, lock, preflight, workflow
+from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates
 
 log = logging.getLogger(__name__)
+OWNER_KEYS = ("last_start", "last_end", "last_result", "last_success", "first_start")
 
 
 def reset(cfg: config.Config, conn: db.Connection) -> None:
@@ -62,3 +65,33 @@ def version(cfg: config.Config, conn: db.Connection) -> None:
     with db.transaction(conn):
         fleet.store(conn, cfg)
     log.info("this machine's program, shared settings, packages and tools are now the fleet's version")
+
+
+def retire_owner(conn: db.Connection, owner: str) -> int:
+    """Remove a retired machine/part owner's run-record keys from `meta`; return how many rows were deleted.
+
+    Refuses (workflow.Refused) if `owner` has no run records, currently holds a run lock, holds active chapter claims,
+    or (for junk-review) has an open review.
+    """
+    keys = [f"{owner}.{suffix}" for suffix in OWNER_KEYS]
+    with db.transaction(conn):
+        if db.one_row(conn, sql.SQL("SELECT {}").format(lock.held_sql(sql.Literal(owner))))[0]:
+            msg = f"owner {owner!r} currently holds a run lock"
+            raise workflow.Refused(msg)
+        if conn.execute(
+            "SELECT 1 FROM chapter WHERE status = 'claimed' AND claimed_by = %s LIMIT 1", (owner,)
+        ).fetchone():
+            msg = f"owner {owner!r} still holds active chapter claims"
+            raise workflow.Refused(msg)
+        if (
+            owner == "junk-review"
+            and conn.execute("SELECT 1 FROM junk_candidate WHERE review_open = 1 LIMIT 1").fetchone()
+        ):
+            msg = "junk-review has an open review"
+            raise workflow.Refused(msg)
+        deleted = conn.execute("DELETE FROM meta WHERE key = ANY(%s)", (keys,)).rowcount
+        if not deleted:
+            msg = f"no run records for owner {owner!r}"
+            raise workflow.Refused(msg)
+    log.info("retired owner %s (%d meta key(s) removed)", owner, deleted)
+    return deleted
