@@ -19,7 +19,6 @@ from manga_pipeline import adoption, archive, baseline, config, db, export, inta
 from manga_pipeline import comicinfo as comicinfo_xml
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import naming, step
-from manga_pipeline.stages import comicinfo as comicinfo_stage
 from manga_pipeline.stages import validate
 
 from tests import builders
@@ -385,7 +384,7 @@ def test_a_record_written_after_adoption_is_ignored(world):
 
 
 @budget(load="db", seconds=3)
-@pytest.mark.parametrize("caller", ["validate", "bulk_conversion_over", "comicinfo"])
+@pytest.mark.parametrize("caller", ["validate", "bulk_conversion_over"])
 @pytest.mark.parametrize("wait", ["check", "discover"])
 def test_adoption_waits_for_a_completed_check_and_no_chapter_at_discover_reading_no_file(
     world, monkeypatch, caller, wait
@@ -398,7 +397,6 @@ def test_adoption_waits_for_a_completed_check_and_no_chapter_at_discover_reading
 
     monkeypatch.setattr(adoption, "prepare", no_read)
     with closing(db.connect(world.cfg)) as conn:
-        conn.execute("UPDATE series SET comicinfo_series = name")  # as an older version left it
         series_id = series_row(conn)["id"]
         if wait == "discover":
             checked(conn)
@@ -411,7 +409,7 @@ def test_adoption_waits_for_a_completed_check_and_no_chapter_at_discover_reading
         if caller == "bulk_conversion_over":
             assert not validate.bulk_conversion_over(ctx, row), "the wait goes on"
         else:
-            outcome = (validate.run if caller == "validate" else comicinfo_stage.run)(ctx, row)
+            outcome = validate.run(ctx, row)
             assert isinstance(outcome, workflow.Waiting), "the chapter waits"
             assert outcome.on == "bulk_conversion"
             assert ("metadata check" if wait == "check" else "discover") in str(outcome.data["why"]), "it says why"
@@ -667,21 +665,15 @@ def test_2_runs_adopting_at_once_record_once(world, monkeypatch):
 
 
 @budget(load="db", seconds=3)
-def test_a_series_with_a_baseline_and_old_bulk_rows_reads_no_library_file(world, monkeypatch):
+def test_baseline_take_returns_none_without_reading_record_when_baseline_at_is_set(world, monkeypatch):
     library_series(world, THREE)
     checks_down(world, monkeypatch)
     monkeypatch.setattr(adoption, "prepare", None)  # never adopted
+    monkeypatch.setattr(baseline, "with_folder", None)  # never touches Kavita or the share
+    monkeypatch.setattr(baseline, "has_record", None)  # never touches .optimizer.json
     with closing(db.connect(world.cfg)) as conn:
-        checked(conn)
         conn.execute("UPDATE series SET baseline_at = '2026-01-01T00:00:00+00:00'")
-        conn.execute(
-            """INSERT INTO published_file (library_path, series_id, identity, state, origin)
-            VALUES ('library/Solo Leveling/Ch.1.cbz', (SELECT id FROM series), '["", null, "", "1", ""]',
-            'confirmed', 'bulk')"""
-        )
-        why = baseline.take(world.context(conn, "intake"), series_row(conn))
-    assert why is not None, "its record is what it waits for"
-    assert ".optimizer.json" in why
+        assert baseline.take(world.context(conn, "intake"), series_row(conn)) is None
 
 
 @budget(load="db", seconds=3)

@@ -13,7 +13,7 @@ Number, Title, Volume and the file name are the bulk converter's, resolved with 
 import json
 from collections.abc import Collection, Mapping, Sequence
 
-from manga_pipeline import archive, baseline, chapter_names, comicinfo, config, db, names, volumes, workflow
+from manga_pipeline import archive, chapter_names, comicinfo, config, db, names, volumes, workflow
 from manga_pipeline.metadata import merge, naming, tags
 from manga_pipeline.metadata.records import STORED
 from manga_pipeline.stages import convert
@@ -42,18 +42,13 @@ LEFT_TO_RIGHT = {"manhwa", "manhua", "korean", "chinese", "webtoon", "long strip
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     """Write the staged CBZ's ComicInfo.xml and settle its library path; record both with the chapter's naming.
 
-    Waits on bulk_conversion when a baseline the series needs cannot be taken yet; a VolumeError from naming is
-    needs_human. A better copy is named from its file (_copy_name), in its file's folder. ValueError when the series
-    has no ComicInfo Series name.
+    A VolumeError from naming is needs_human. A better copy is named from its file (_copy_name), in its file's folder.
+    ValueError when the series has no ComicInfo Series name.
     """
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
     if not series["comicinfo_series"]:
         msg = f"series {series['id']} has no ComicInfo Series name (no baseline)"
         raise ValueError(msg)
-    if baseline.needed(ctx.conn, series):  # a chapter past validate when the baseline's naming fields were added
-        why = baseline.take(ctx, series)
-        if why:
-            return workflow.Waiting("bulk_conversion", {"why": why})
     read, _ = comicinfo.read_stored(chapter["download_comicinfo"], config.to_local(ctx.cfg, chapter["download_path"]))
     fields: dict[str, str | int | None] = {k: v for k, v in read.items() if k not in OWN}
     try:

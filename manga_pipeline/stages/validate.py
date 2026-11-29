@@ -98,7 +98,7 @@ def _prerequisites(ctx: workflow.Context, chapter: db.Row) -> workflow.Waiting |
     The baseline of a series Kavita holds (bulk_conversion until it has one), then a completed metadata check.
     """
     series = _series(ctx, chapter)
-    if baseline.needed(ctx.conn, series):
+    if baseline.needed(series):
         why = baseline.take(ctx, series)
         if why:
             return workflow.Waiting("bulk_conversion", {"why": why})
@@ -266,7 +266,7 @@ def _candidate(
         "download_path": expected["path"],
         "suwayomi_chapter_id": expected["chapter_id"],
         "source": expected["source"],
-        "source_url": expected.get("url"),  # a re-download queued before schema step 0053 recorded none
+        "source_url": expected["url"],
         "content_digest": digest,
         "download_comicinfo": json.dumps(verdict.comicinfo_fields),
     }
@@ -327,7 +327,7 @@ def bulk_conversion_over(ctx: workflow.Context, chapter: db.Row) -> bool:
     version, goes on with one.
     """
     series = _series(ctx, chapter)
-    return not baseline.needed(ctx.conn, series) or baseline.take(ctx, series) is None
+    return not baseline.needed(series) or baseline.take(ctx, series) is None
 
 
 def _volume_cover(

@@ -17,7 +17,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal, NotRequired, TypedDict, final
+from typing import Literal, TypedDict, final
 
 from manga_pipeline import config, db, lock, notify, strip
 from manga_pipeline.clients import discord as discord_client
@@ -910,13 +910,13 @@ class Chosen(Target):
 
 
 class Expected(TypedDict):
-    """The download a re-download waits on: its target and when it was queued (url: none before schema step 0053)."""
+    """The download a re-download waits on: its target and when it was queued."""
 
     source: str
     manga_id: int
     chapter_id: int
     path: str
-    url: NotRequired[str | None]
+    url: str | None
     enqueued_at: str
 
 

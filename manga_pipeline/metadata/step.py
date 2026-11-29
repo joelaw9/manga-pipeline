@@ -83,8 +83,8 @@ def _tried(ctx: workflow.Context, what: str, work: Callable[[], None]) -> None:
 def baseline_pass(ctx: workflow.Context, listed_series: Sequence[kavita_replies.Series]) -> None:
     """Take, once a day, the baseline of the library's series that have none.
 
-    Those are every in-scope ok series Kavita holds (listed_series: the step's listing) that has none (or lacks its
-    naming fields): from its record when its folder holds one, else adopted once nothing holds its adoption back
+    Those are every in-scope ok series Kavita holds (listed_series: the step's listing) that has none: from its record
+    when its folder holds one, else adopted once nothing holds its adoption back
     (adoption.waiting), so a series no download reaches has published files to compare. A series whose folder Kavita
     gives no usable form is, when it is adoptable (no baseline, a completed check, no chapter at discover), adopted
     through baseline.take all the same, which holds it (needs_human); else it is left as it is, as is one that is not
@@ -103,9 +103,9 @@ def baseline_pass(ctx: workflow.Context, listed_series: Sequence[kavita_replies.
     ).fetchall()
     taken = 0
     for listed in rows:
-        if not baseline.needed(conn, listed):
+        if not baseline.needed(listed):
             continue
-        if listed["baseline_at"] is None and adoption.waiting(conn, listed["id"]) is None:
+        if adoption.waiting(conn, listed["id"]) is None:
             series = listed  # take reads its folder (once), then takes its record or adopts it
         else:  # not adoptable: only a record is taken
             series = _with_folder(ctx, listed)

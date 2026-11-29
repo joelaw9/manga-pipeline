@@ -129,12 +129,16 @@ def _published(conn: db.Connection, series_id: int) -> list[naming.Row[naming.Ro
     for r in conn.execute("SELECT * FROM published_file WHERE series_id = %s ORDER BY id", (series_id,)):
         if r["comicinfo_number"] is None:
             continue
-        _, season, side, _, _ = names.read_identity(r["identity"])
+        _, season, _, _, _ = names.read_identity(r["identity"])
+        kind = r["kind"]
+        if kind is None:
+            msg = f"published file {r['id']} has no kind"
+            raise ValueError(msg)
         out.append(
             naming.Row(
                 key=("published", r["id"]),
                 settled=True,
-                kind=r["kind"] or (names.SIDE if side else names.MAIN),  # a pipeline row from before step 0054
+                kind=kind,
                 number=float(r["comicinfo_number"]),
                 season=None if season is None else int(float(season)),
                 src_volume=None,
