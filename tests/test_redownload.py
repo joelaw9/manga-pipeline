@@ -666,3 +666,170 @@ def test_rejected_chapter_waiting_for_redownload_ignores_stale_download_comicinf
         rows, _, _, _ = chapter_names.inputs(ctx, series)
     open_row = next(r for r in rows if r.key == 1)
     assert open_row.title == "", "waiting re-download uses path.stem, never the rejected download's download_comicinfo"
+
+
+@budget(load="db", seconds=2)
+def test_same_source_refreshes_original_manga_when_original_chapter_id_disappeared(world):
+    old_id = exhausted(world)
+    del world.suwayomi.chapter_rows[old_id]
+    new_id = world.suwayomi.add_chapter(world.manga_id, "Chapter 12", listed=False)
+    command(cli.retry, world, chapter=1, series=None)
+    world.run(intake)
+    assert state(world)["same_source_done"] is True
+    assert state(world)["expected"]["chapter_id"] == new_id, "refreshing the original manga recovers the new chapter id"
+
+
+@budget(load="db")
+def test_same_source_refresh_filters_multi_group_ties_by_scanlator(world):
+    old_id, _ = world.download(world.manga_id, "Chapter 12", scanlator="AlphaScans", data=BAD)
+    world.run(intake)
+    world.suwayomi.chapter_rows.pop(world.other_chapters[12])
+    world.suwayomi.fail_download(old_id)
+    world.run(intake)
+    del world.suwayomi.chapter_rows[old_id]
+    world.suwayomi.add_chapter(world.manga_id, "Chapter 12", scanlator="OtherGroup", listed=False)
+    want_id = world.suwayomi.add_chapter(world.manga_id, "Chapter 12", scanlator="AlphaScans", listed=False)
+    command(cli.retry, world, chapter=1, series=None)
+    world.run(intake)
+    assert state(world)["expected"]["chapter_id"] == want_id, "multi-group tie picks the original scanlator"
+
+
+@budget(load="db")
+def test_same_source_refresh_source_unavailable_stays_retryable_and_fails(world):
+    old_id = exhausted(world)
+    del world.suwayomi.chapter_rows[old_id]
+    orig_source = world.suwayomi.manga_rows[world.manga_id]["sourceId"]
+    world.suwayomi.unavailable.add(orig_source)
+    command(cli.retry, world, chapter=1, series=None)
+    world.run(intake)
+    ((status_, attempts, error),) = world.rows("SELECT status, attempts, last_error FROM chapter")
+    assert (status_, attempts) == ("ready", 1), "transient same-source outage fails at 1 attempt instead of needs_human"
+    assert "Src (EN)" in error
+    assert state(world)["same_source_done"] is False, "same_source stays retryable after transient outage"
+
+
+@budget(load="db")
+def test_same_source_refresh_skips_uninstalled_source_cleanly(world, monkeypatch):
+    old_id = exhausted(world)
+    del world.suwayomi.chapter_rows[old_id]
+    world.suwayomi.manga_rows[world.manga_id]["sourceId"] = "999999"
+    fallback_id = world.suwayomi.add_chapter(world.other, "Ch. 12")
+    command(cli.retry, world, chapter=1, series=None)
+    fetched: list[int] = []
+    real_fetch = world.suwayomi.fetch_manga_and_chapters
+
+    def spy_fetch(manga_id):
+        fetched.append(manga_id)
+        return real_fetch(manga_id)
+
+    monkeypatch.setattr(world.suwayomi, "fetch_manga_and_chapters", spy_fetch)
+    world.run(intake)
+    assert world.manga_id not in fetched, "uninstalled source is never refreshed"
+    assert state(world)["same_source_done"] is True
+    assert state(world)["expected"]["chapter_id"] == fallback_id, "falls through to ranked fallback source"
+
+
+@budget(load="db")
+def test_fallback_search_uses_alt_name_and_fetched_synonyms_capped_at_4_queries(world, monkeypatch):
+    bad_download(world)
+    world.suwayomi.manga_rows[world.other]["title"] = "Only I Level Up"
+    world.rows(
+        """UPDATE series SET alt_name = 'Only I Level Up', localized_name = 'Ore Dake Level Up',
+            original_name = '나 혼자만 레벨업', comicinfo_series = 'Solo Leveling Official'
+        WHERE id = 1 RETURNING id"""
+    )
+    world.rows(
+        """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
+        VALUES (1, 'anilist', 'media', %s, 'h', '2026-01-01T00:00:00+00:00')
+        ON CONFLICT (series_id, source, kind) DO UPDATE SET payload = EXCLUDED.payload
+        RETURNING series_id""",
+        json.dumps({"id": 105398, "title": {"english": "I Level Up Alone", "romaji": "Ore Dake"}}),
+    )
+    queries: list[str] = []
+    real_search = world.suwayomi.search_source
+
+    def spy_search(source_id, query):
+        queries.append(query)
+        return real_search(source_id, query)
+
+    monkeypatch.setattr(world.suwayomi, "search_source", spy_search)
+    world.suwayomi.finish_downloads(BAD)
+    world.run(intake)
+    assert len(queries) == redownload.MAX_SEARCH_NAMES, "search queries are capped to prevent scraper explosion"
+    assert "나 혼자만 레벨업" not in queries, "non-Latin original_name does not displace Latin titles in top 4 queries"
+    assert "Only I Level Up" in queries
+    assert state(world)["expected"]["chapter_id"] == world.other_chapters[12]
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("source", "kind", "payload", "expected_title"),
+    [
+        (
+            "mangabaka",
+            "series",
+            {"id": 5, "secondary_titles": {"unknown": [{"title": "MB Alt Title"}]}},
+            "MB Alt Title",
+        ),
+        (
+            "anilist",
+            "media",
+            {"id": 105398, "title": {"english": "AL English Title", "romaji": None}},
+            "AL English Title",
+        ),
+        (
+            "mangadex",
+            "manga",
+            {"id": "uuid", "attributes": {"title": {"en": "MD English Title"}}},
+            "MD English Title",
+        ),
+        (
+            "mangaupdates",
+            "series",
+            {"title": "MU Main Title"},
+            "MU Main Title",
+        ),
+    ],
+    ids=["mangabaka", "anilist", "mangadex", "mangaupdates"],
+)
+def test_fallback_search_matches_fetched_titles_from_each_source(world, source, kind, payload, expected_title):
+    bad_download(world)
+    world.suwayomi.manga_rows[world.other]["title"] = expected_title
+    world.rows(
+        """UPDATE series SET alt_name = NULL, localized_name = NULL, original_name = NULL, comicinfo_series = NULL
+        WHERE id = 1 RETURNING id"""
+    )
+    world.rows("DELETE FROM fetched WHERE series_id = 1 RETURNING series_id")
+    world.rows(
+        """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
+        VALUES (1, %s, %s, %s, 'h', '2026-01-01T00:00:00+00:00') RETURNING series_id""",
+        source,
+        kind,
+        json.dumps(payload),
+    )
+    world.suwayomi.finish_downloads(BAD)
+    world.run(intake)
+    assert state(world)["expected"]["chapter_id"] == world.other_chapters[12], (
+        f"fallback search queries and matches {source} fetched title"
+    )
+
+
+@budget(load="db")
+@pytest.mark.parametrize("both_match", [False, True], ids=["unique-neighbour-match", "ambiguous-both-match"])
+def test_exact_title_ties_are_disambiguated_by_chapter_neighbours(world, both_match):
+    second_hit = world.suwayomi.add_manga("SOLO LEVELING", world.other_source, in_library=False)
+    if both_match:
+        for n in range(1, 21):
+            world.suwayomi.add_chapter(second_hit, f"Ch. {n}")
+    else:
+        for n in range(100, 120):
+            world.suwayomi.add_chapter(second_hit, f"Ch. {n}")
+    bad_download(world)
+    world.suwayomi.finish_downloads(BAD)
+    world.run(intake)
+    if both_match:
+        assert chapter(world)[:2] == ("validate", "needs_human"), "2 tied hits matching neighbours stays ambiguous"
+    else:
+        assert state(world)["expected"]["chapter_id"] == world.other_chapters[12], (
+            "1 tied hit matching chapter neighbours wins disambiguation"
+        )

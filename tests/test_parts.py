@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import cli, config, db, export, intake, process, workflow
+from manga_pipeline import cli, config, db, export, intake, process, redownload, workflow
+from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.metadata import sources
@@ -374,3 +375,87 @@ def test_clean_staging_removes_day_old_cd_bak_and_part_files(site):
     assert not old_bak.exists(), "day-old abandoned .cbz.cd.bak is removed"
     assert not old_part.exists(), "day-old abandoned .cbz.cd.bak.part is removed"
     assert fresh_bak.exists(), "fresh .cbz.cd.bak is kept"
+
+
+@budget(load="db", seconds=3)
+@pytest.mark.parametrize(
+    "error",
+    [
+        workflow.Unreachable("suwayomi"),
+        http.HttpError(500, "http://suwayomi/api/graphql", b""),
+        http.HttpTimeoutError("timed out"),
+        suwayomi_client.GraphQLError([{"message": "boom"}]),
+    ],
+    ids=["unreachable", "http", "timeout", "graphql"],
+)
+def test_suwayomi_failure_in_redownload_wait_check_does_not_abort_intake(site, monkeypatch, error):
+    site.download("Alpha", 2)
+    run_part(site.cfg, intake)
+    site.download("Alpha", 3)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET stage = 'validate', status = 'waiting', waiting_on = 'suwayomi_download'")
+
+    called: list[str] = []
+    real_bulk = intake.validate.bulk_conversion_over
+    real_check = intake.check.completed
+    real_queue = intake.conversions.queue
+
+    def boom(_ctx, _chapter):
+        raise error
+
+    def spy_bulk(ctx, chapter):
+        called.append("bulk_conversion")
+        return real_bulk(ctx, chapter)
+
+    def spy_check(ctx, chapter):
+        called.append("metadata_check")
+        return real_check(ctx, chapter)
+
+    def spy_queue(cfg, conn):
+        called.append("conversions.queue")
+        return real_queue(cfg, conn)
+
+    monkeypatch.setattr(redownload, "wait_over", boom)
+    monkeypatch.setattr(intake.validate, "bulk_conversion_over", spy_bulk)
+    monkeypatch.setattr(intake.check, "completed", spy_check)
+    monkeypatch.setattr(intake.conversions, "queue", spy_queue)
+    with closing(db.connect(site.cfg)) as conn:
+        sid = add_series(conn, "Beta")
+        c_bulk = add_chapter(conn, sid, "b1", "validate", number=1)
+        c_meta = add_chapter(conn, sid, "b2", "validate", number=2)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE chapter SET status = 'waiting', waiting_on = 'bulk_conversion' WHERE id = %s", (c_bulk,)
+            )
+            conn.execute(
+                "UPDATE chapter SET status = 'waiting', waiting_on = 'metadata_check' WHERE id = %s", (c_meta,)
+            )
+    run_part(site.cfg, intake)
+    got = meta(site.cfg, "intake")
+    assert got["intake.last_result"] == "ok", "Suwayomi failure in suwayomi_download wait skips only that wait check"
+    assert {"bulk_conversion", "metadata_check", "conversions.queue"} <= set(called), (
+        "downstream intake steps still run when suwayomi_download wait check fails"
+    )
+    assert rows(
+        site.cfg,
+        "SELECT c.number, c.stage, c.status, c.attempts FROM chapter c JOIN series s ON s.id = c.series_id "
+        "WHERE s.name = 'Alpha' ORDER BY c.number",
+    ) == [
+        (2.0, "validate", "waiting", 0),
+        (3.0, "junk", "ready", 0),
+    ], "other chapters still discover and validate while waiting re-download burns 0 attempts"
+
+
+@budget(load="db", seconds=3)
+def test_share_unreachable_in_redownload_wait_check_still_ends_intake(site, monkeypatch):
+    site.download("Alpha", 2)
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET stage = 'validate', status = 'waiting', waiting_on = 'suwayomi_download'")
+
+    def boom(_ctx, _chapter):
+        raise workflow.Unreachable(workflow.SHARE)
+
+    monkeypatch.setattr(redownload, "wait_over", boom)
+    run_part(site.cfg, intake)
+    assert meta(site.cfg, "intake")["intake.last_result"] == "unreachable: share"

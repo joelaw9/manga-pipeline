@@ -87,3 +87,54 @@ def test_a_markdown_summary_loses_its_closing_source_note(rules):
 @budget()
 def test_no_mangabaka_link_without_a_url_or_an_agreed_id(rules):
     assert merge.fields(series_records(mangabaka={"id": 5, "status": "completed"}), {}, rules).links == ()
+
+
+@budget()
+@pytest.mark.parametrize(
+    ("al_status", "expected"),
+    [("RELEASING", 0), ("NOT_YET_RELEASED", 0), ("HIATUS", 1), ("FINISHED", 2), ("CANCELLED", 3)],
+)
+def test_status_falls_back_to_anilist_when_mangabaka_lacks_it(rules, al_status, expected):
+    records = series_records(anilist=anilist_media(status=al_status))
+    assert merge.fields(records, {}, rules).status == expected
+
+
+@budget()
+@pytest.mark.parametrize(
+    ("md_status", "expected"),
+    [("ongoing", 0), ("hiatus", 1), ("completed", 2), ("cancelled", 3)],
+)
+def test_status_falls_back_to_mangadex_when_mangabaka_and_anilist_lack_it(rules, md_status, expected):
+    records = series_records(
+        anilist=anilist_media(status=None),
+        mangadex={"id": "uuid", "attributes": {"status": md_status}},
+    )
+    assert merge.fields(records, {}, rules).status == expected
+
+
+@budget()
+def test_mangabaka_status_and_age_rating_win_over_fallbacks(rules):
+    records = series_records(
+        mangabaka={"id": 5, "status": "hiatus", "content_rating": "safe"},
+        anilist=anilist_media(status="FINISHED"),
+        mangadex={"id": "uuid", "attributes": {"status": "completed", "contentRating": "erotica"}},
+    )
+    got = merge.fields(records, {}, rules)
+    assert got.status == 1
+    assert (got.age_rating, got.age_rating_kavita) == ("Everyone", 3)
+
+
+@budget()
+@pytest.mark.parametrize(
+    ("rating", "comicinfo", "kavita"),
+    [
+        ("safe", "Everyone", 3),
+        ("suggestive", "Teen", 8),
+        ("erotica", "Mature 17+", 10),
+        ("pornographic", "Adults Only 18+", 13),
+    ],
+)
+def test_age_rating_falls_back_to_mangadex_content_rating(rules, rating, comicinfo, kavita):
+    records = series_records(mangadex={"id": "uuid", "attributes": {"contentRating": rating}})
+    got = merge.fields(records, {}, rules)
+    assert (got.age_rating, got.age_rating_kavita) == (comicinfo, kavita)

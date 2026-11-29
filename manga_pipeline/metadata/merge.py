@@ -4,7 +4,8 @@ What goes to Kavita through its API and into every `ComicInfo.xml` written. `fie
 and rules give the same fields; `stored` reads them from the database.
 
 From the old metadata tool's build_metadata (summary order, links, status), with the fields it never wrote (decision
-D7.11): age rating from MangaBaka, language from MangaDex, writers and pencillers from AniList's staff.
+D7.11): status from MangaBaka (else AniList, else MangaDex), age rating from MangaBaka (else MangaDex contentRating),
+language from MangaDex, writers and pencillers from AniList's staff.
 """
 
 import html.parser
@@ -26,9 +27,11 @@ from manga_pipeline.replies.sources import (
     MangaUpdatesSeries,
 )
 
-# MangaBaka status -> Kavita's publication status (0 Ongoing, 1 Hiatus, 2 Completed, 3 Cancelled; Ended is never set)
+# Publication status -> Kavita's publication status (0 Ongoing, 1 Hiatus, 2 Completed, 3 Cancelled; Ended is never set)
 KAVITA_STATUS = {"releasing": 0, "upcoming": 0, "hiatus": 1, "completed": 2, "cancelled": 3}
-# MangaBaka content rating -> (ComicInfo AgeRating, Kavita's age rating value)
+AL_STATUS = {"RELEASING": 0, "NOT_YET_RELEASED": 0, "HIATUS": 1, "FINISHED": 2, "CANCELLED": 3}
+MD_STATUS = {"ongoing": 0, "hiatus": 1, "completed": 2, "cancelled": 3}
+# MangaBaka / MangaDex content rating -> (ComicInfo AgeRating, Kavita's age rating value)
 AGE_RATING = {
     "safe": ("Everyone", 3),
     "suggestive": ("Teen", 8),
@@ -63,13 +66,13 @@ def fields(records: SeriesRecords, agreed: Mapping[str, str], rules: tags.Rules)
     md, al = records["mangadex"], records["anilist"]
     md_attr = (md or {}).get("attributes") or {}
     genres, tag_list = tags.compute(records, rules)
-    rating = AGE_RATING.get(((mb or {}).get("content_rating") or "").lower())
+    rating = _age_rating(mb, md_attr)
     staff = [(e.get("role") or "", ((e.get("node") or {}).get("name") or {}).get("full")) for e in _edges(al)]
     return SeriesFields(
         summary=_summary(al, md_attr, mb, mu),
         genres=tuple(genres),
         tags=tuple(tag_list),
-        status=KAVITA_STATUS.get(((mb or {}).get("status") or "").lower()),
+        status=_status(mb, al, md_attr),
         age_rating=rating[0] if rating else None,
         age_rating_kavita=rating[1] if rating else None,
         language=md_attr.get("originalLanguage") or None,
@@ -118,6 +121,25 @@ def stored(conn: db.Connection, series_id: int, rules: tags.Rules) -> SeriesFiel
     ).fetchall()
     agreed, _ = ids.resolve([tuple(r) for r in known])
     return fields(records, agreed, rules)
+
+
+def _status(mb: MangaBakaSeries | None, al: AniListMedia | None, md_attr: MangaDexAttributes) -> int | None:
+    """Return Kavita publication status: MangaBaka, else AniList, else MangaDex."""
+    for found in (
+        KAVITA_STATUS.get(((mb or {}).get("status") or "").lower()),
+        AL_STATUS.get(((al or {}).get("status") or "").upper()),
+        MD_STATUS.get((md_attr.get("status") or "").lower()),
+    ):
+        if found is not None:
+            return found
+    return None
+
+
+def _age_rating(mb: MangaBakaSeries | None, md_attr: MangaDexAttributes) -> tuple[str, int] | None:
+    """Return (ComicInfo AgeRating, Kavita age rating): MangaBaka content_rating, else MangaDex contentRating."""
+    return AGE_RATING.get(((mb or {}).get("content_rating") or "").lower()) or AGE_RATING.get(
+        (md_attr.get("contentRating") or "").lower()
+    )
 
 
 def _edges(al: AniListMedia | None) -> list[AniListStaffEdge]:
