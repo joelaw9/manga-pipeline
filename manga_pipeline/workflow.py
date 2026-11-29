@@ -525,12 +525,18 @@ def work(ctx: Context, chapter: db.Row, stage: Stage) -> OUTCOMES | ClaimLost | 
         return e
     except Exception as e:  # noqa: BLE001  # the stage boundary: whatever a stage raises is its chapter's failure
         outcome = Failed(f"{type(e).__name__}: {e}")
+    checked = _checked_outcome(outcome, stage)
+    outcome, recorded = _record_outcome(ctx, chapter, checked)
+    if recorded:  # else _finish logged that it was dropped
+        _count(ctx, chapter, outcome)
+    return outcome
+
+
+def _checked_outcome(outcome: object, stage: Stage) -> OUTCOMES:
+    """Validate a stage's return value at runtime (untyped callers or tests may return non-outcomes)."""
     if not isinstance(outcome, OUTCOMES):
         msg = f"stage {stage.__module__}.{stage.__name__} returned {outcome!r}, not an outcome"
         raise TypeError(msg)
-    outcome, recorded = _record_outcome(ctx, chapter, outcome)
-    if recorded:  # else _finish logged that it was dropped
-        _count(ctx, chapter, outcome)
     return outcome
 
 

@@ -215,16 +215,20 @@ def workflow_settings(cfg: config.Config) -> str | None:
     metadata = cfg["metadata"]
     if metadata["complete_months"] <= metadata["recent_months"]:
         problems.append("metadata.complete_months must be above metadata.recent_months")
-    if not all(isinstance(name, str) for name in cfg["series"]["only"]):  # scope compares names as text
+    if not all(_is_str(name) for name in cfg["series"]["only"]):  # scope compares names as text
         problems.append(f"series.only must list series names as text, got {cfg['series']['only']!r}")
     return "; ".join(problems) or None
+
+
+def _is_str(value: object) -> bool:
+    return isinstance(value, str)
 
 
 def service_settings(cfg: config.Config) -> str | None:
     """Check what the Suwayomi and Kavita clients need (SPEC "Services"). A value is never shown: one is a secret."""
     problems: list[str] = []
     for key, value in (("suwayomi.url", cfg["suwayomi"]["url"]), ("kavita.url", cfg["kavita"]["url"])):
-        parts = urllib.parse.urlsplit(value) if isinstance(value, str) else None
+        parts = urllib.parse.urlsplit(value) if _is_str(value) else None
         if parts is None or parts.scheme not in ("http", "https") or not parts.netloc:
             problems.append(f"{key} must be an http or https URL")
     key = cfg["kavita"]["api_key"]
@@ -233,7 +237,7 @@ def service_settings(cfg: config.Config) -> str | None:
     path_map = cfg["paths"]["kavita_path_map"]
     if not path_map:
         problems.append("paths.kavita_path_map is empty: it maps each Kavita path prefix to its local prefix")
-    elif not all(isinstance(text, str) and text for entry in path_map.items() for text in entry):
+    elif not all(_is_str(text) and text for entry in path_map.items() for text in entry):
         problems.append("paths.kavita_path_map must map non-empty strings to non-empty strings")
     elif len({prefix.rstrip("/") for prefix in path_map}) < len(path_map):
         problems.append("paths.kavita_path_map has 2 keys that are the same prefix but for a trailing /")
@@ -248,7 +252,7 @@ def discord_settings(cfg: config.Config) -> str | None:
     url = cfg["notify"]["discord_webhook"]
     if url is None:
         return None
-    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    parts = urllib.parse.urlsplit(url) if _is_str(url) else None
     if (
         parts is None
         or parts.scheme != "https"

@@ -24,7 +24,7 @@ dev = [
     "coverage>=7.10",  # [tool.coverage.run] patch = ["subprocess"]
     # Exact pins: select = ["ALL"] takes in every rule a new ruff release adds; upgrading is a deliberate change.
     "ruff==0.17.3",
-    # A bump compares [tool.basedpyright]'s second environment with the new version's strict set (its list mirrors 1.40.2's).
+    # Exact pin, as ruff's: a new release can add strict findings.
     "basedpyright==1.40.2",
     # Exact pins, as ruff's: a new release can add findings.
     "import-linter==2.16",
@@ -63,19 +63,12 @@ known-local-folder = ["tests"]
 typeCheckingMode = "basic"
 pythonVersion = "3.13"
 pythonPlatform = "Windows"  # CI's platform; CI and the merge hook also run --pythonplatform Linux (the LXC)
-include = ["manga_pipeline", "tests", "scripts"]
+include = ["manga_pipeline", "tests", "scripts", "typings"]
+strict = ["manga_pipeline", "scripts", "typings"]
 
-# The program and scripts/ are held to strict mode's settings but 2 (AGENTS.md, Types); tests stay basic. The first
-# root that holds a file decides its rules, so tests comes first and "." takes the rest; each environment needs
-# extraPaths to import the package. An environment cannot set typeCheckingMode, and a `strict` path cannot relax a
-# rule, so the second environment lists every setting basedpyright 1.40.2's strict mode changes from basic, less:
-# - reportUnnecessaryIsInstance (10 hits): 4 are the only type check of a config value config.load does not check
-#   (database.password and notify.discord_webhook, whose example is null; the items of series.only and
-#   paths.kavita_path_map, whose example is empty). Reopened by the next change to config._check, the Config types
-#   or the stage-outcome guard in workflow.work.
-# - reportMissingTypeStubs (2 hits): onnxruntime ships no stubs. Reopened by the next change of the onnxruntime or
-#   basedpyright pin.
-# reportExplicitAny is basedpyright's own, not part of strict.
+# The program, scripts/, and typings/ run in full strict mode plus reportExplicitAny (basedpyright's own, not part of
+# strict); tests stay basic. The first execution environment that holds a file decides its extra rules, so tests comes
+# first and "." takes the rest; each environment needs extraPaths to import the package.
 [[tool.basedpyright.executionEnvironments]]
 root = "tests"
 extraPaths = ["."]
@@ -83,48 +76,6 @@ extraPaths = ["."]
 [[tool.basedpyright.executionEnvironments]]
 root = "."
 extraPaths = ["."]
-strictListInference = true
-strictSetInference = true
-strictDictionaryInference = true
-reportAssertAlwaysTrue = "error"
-reportConstantRedefinition = "error"
-reportDeprecated = "error"
-reportDuplicateImport = "error"
-reportFunctionMemberAccess = "error"
-reportIncompatibleMethodOverride = "error"
-reportIncompatibleVariableOverride = "error"
-reportIncompleteStub = "error"
-reportInconsistentConstructor = "error"
-reportInvalidStringEscapeSequence = "error"
-reportInvalidStubStatement = "error"
-reportInvalidTypeVarUse = "error"
-reportMatchNotExhaustive = "error"
-reportMissingParameterType = "error"
-reportMissingTypeArgument = "error"
-reportOverlappingOverload = "error"
-reportPossiblyUnboundVariable = "error"
-reportPrivateUsage = "error"
-reportSelfClsParameterName = "error"
-reportTypeCommentUsage = "error"
-reportUnknownArgumentType = "error"
-reportUnknownLambdaType = "error"
-reportUnknownMemberType = "error"
-reportUnknownParameterType = "error"
-reportUnknownVariableType = "error"
-reportUnnecessaryCast = "error"
-reportUnnecessaryComparison = "error"
-reportUnnecessaryContains = "error"
-reportUnsupportedDunderAll = "error"
-reportUntypedBaseClass = "error"
-reportUntypedClassDecorator = "error"
-reportUntypedFunctionDecorator = "error"
-reportUntypedNamedTuple = "error"
-reportUnusedClass = "error"
-reportUnusedExpression = "error"
-reportUnusedFunction = "error"
-reportUnusedImport = "error"
-reportUnusedVariable = "error"
-reportWildcardImportFromLibrary = "error"
 reportExplicitAny = "error"
 
 # Import rules (lint-imports --no-cache): each contract encodes a rule AGENTS.md or SPEC states. A new contract or

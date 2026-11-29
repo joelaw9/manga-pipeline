@@ -58,18 +58,6 @@ class RecordCalibration(TypedDict):
     groups: NotRequired[dict[str, CalibrationGroup]]
 
 
-class CoverRef(TypedDict):
-    """A volume cover's place: the output holding it (not checked)."""
-
-    chapter: str
-
-
-class RecordCovers(TypedDict):
-    """series.covers: {volume: its cover's place} (not checked)."""
-
-    volumes: dict[str, CoverRef]
-
-
 class RecordDecisionRow(TypedDict):
     """A junk decision row a run used: its row number, series (None: global), decision, the time it was added.
 
@@ -141,7 +129,7 @@ class RecordSeries(TypedDict):
     layout: RecordLayout
     naming: RecordNaming
     calibration: RecordCalibration
-    covers: RecordCovers
+    covers: Json
     decisions: object
 
 
