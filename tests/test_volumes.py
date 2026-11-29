@@ -319,7 +319,7 @@ def test_not_duplicates_override_accepts_booleans_and_rejects_other_values(tmp_p
 
 
 @budget(load="fs")
-@pytest.mark.parametrize("bad", ["''", "'-'", "'--5'", "'nan'", "'inf'", "'1e2'", "true"])
+@pytest.mark.parametrize("bad", ["''", "'-'", "'--5'", "'nan'", "'inf'", "'1e2'", "'\uff11-\uff15'", "true"])
 def test_override_range_rejects_empty_dash_and_non_decimal_values(tmp_path, bad):
     """Minor #19: volumes._range rejects empty, '-', '--5', nan, inf, scientific notation, and booleans."""
     write_override(tmp_path, "BadRange", f"volumes:\n  1: {bad}\n")

@@ -4,6 +4,7 @@ SPEC "Services".
 """
 
 import logging
+import os
 from pathlib import Path
 
 import pytest
@@ -523,10 +524,21 @@ def test_series_cover_and_has_uploaded_cover_handle_empty_404_and_500():
     assert kv_empty.series_cover(7) is None, "empty body returns None"
     assert kv_empty.has_uploaded_cover(7) is False, "empty body means no uploaded cover"
 
+    kv_500, _ = client(
+        {
+            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
+            "/api/Image/series-cover": http.HttpError(500, "http://k/api/Image/series-cover", b"err"),
+        }
+    )
+    with pytest.raises(http.HttpError, match="HTTP 500"):
+        kv_500.series_cover(7)
+    with pytest.raises(http.HttpError, match="HTTP 500"):
+        kv_500.has_uploaded_cover(7)
+
 
 @budget(load="pure")
-def test_local_path_rejects_dotdot_backslash_and_windows_drive_segments_while_keeping_mid_colon():
-    """Kavita.local_path rejects traversal, backslashes, empty/dot segments, and Windows drive prefixes."""
+def test_local_path_rejects_dotdot_backslash_and_empty_segments_while_keeping_mid_colon():
+    """Kavita.local_path rejects traversal, backslashes, and empty/dot segments while keeping mid-segment colons."""
     k, _ = client({}, path_map={ROOT: "F:/share/library"})
     assert k.local_path(f"{ROOT}/Re:Zero/Ch.1.cbz") == Path("F:/share/library") / "Re:Zero" / "Ch.1.cbz"
     for bad in (
@@ -538,19 +550,21 @@ def test_local_path_rejects_dotdot_backslash_and_windows_drive_segments_while_ke
     ):
         with pytest.raises(ValueError, match="invalid"):
             k.local_path(bad)
-    if Path("F:/share/library").drive:
-        for drive_seg in (f"{ROOT}/C: The Money/Ch.1.cbz", f"{ROOT}/F: The Money/Ch.1.cbz"):
-            with pytest.raises(ValueError, match="invalid"):
-                k.local_path(drive_seg)
 
-    kv_500, _ = client({"/api/Image/series-cover": http.HttpError(500, "http://k/api/Image/series-cover", b"err")})
-    with pytest.raises(http.HttpError):
-        kv_500.series_cover(7)
+
+@budget(load="pure")
+@pytest.mark.skipif(os.name != "nt", reason="WindowsPath parses leading '<Drive>:' segments as drive prefixes")
+def test_local_path_rejects_windows_drive_segments_on_windows():
+    """R3: Kavita.local_path rejects leading Windows drive prefixes on Windows host Paths."""
+    k, _ = client({}, path_map={ROOT: "F:/share/library"})
+    for drive_seg in (f"{ROOT}/C: The Money/Ch.1.cbz", f"{ROOT}/F: The Money/Ch.1.cbz"):
+        with pytest.raises(ValueError, match="invalid"):
+            k.local_path(drive_seg)
 
 
 @budget(load="pure")
 def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap_folder_is_name():
-    """M4/D3: write name first when localizedName holds target name, unless swapping off a folder-matching name."""
+    """M4/D3/R5: write name first when localizedName holds target name, unless swapping off a folder-matching name."""
     # Case 1: folder is "Solo Leveling" (currently in localizedName), renaming to name="Solo Leveling", localized=""
     s1_start = {**kavita_series(7, "Na Honjaman"), "localizedName": "Solo Leveling", "originalName": "Na Honjaman"}
     s1_mid = {**s1_start, "name": "Solo Leveling", "nameLocked": True}
@@ -561,7 +575,7 @@ def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap
             "/api/Series/update": {},
         }
     )
-    kv1.rename_series(7, "Solo Leveling", "")
+    assert kv1.rename_series(7, "Solo Leveling", "") == s1_end
     updates1 = [body for _, p, body in svc1.sent if p == "/api/Series/update"]
     assert len(updates1) == 2
     assert updates1[0]["name"] == "Solo Leveling", "name written first while localizedName still holds target"
@@ -579,7 +593,7 @@ def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap
             "/api/Series/update": {},
         }
     )
-    kv2.rename_series(8, "Solo Leveling", "Na Honjaman")
+    assert kv2.rename_series(8, "Solo Leveling", "Na Honjaman") == s2_end
     updates2 = [body for _, p, body in svc2.sent if p == "/api/Series/update"]
     assert len(updates2) == 2
     assert updates2[0]["localizedName"] == "Na Honjaman", "localizedName written first to keep folder name held"
@@ -596,11 +610,28 @@ def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap
             "/api/Series/update": {},
         }
     )
-    kv3.rename_series(9, "Solo Leveling", "Na Honjaman")
+    assert kv3.rename_series(9, "Solo Leveling", "Na Honjaman") == s3_end
     updates3 = [body for _, p, body in svc3.sent if p == "/api/Series/update"]
     assert len(updates3) == 2
     assert updates3[0]["name"] == "Solo Leveling", "name written first when originalName holds cur_name"
     assert updates3[1]["localizedName"] == "Na Honjaman"
+
+    # Case 4: swap where folder is already Solo Leveling (only filename matches cur_name) -> name written first
+    s4_start = {**kavita_series(10, "Na Honjaman"), "localizedName": "Solo Leveling", "originalName": "Other"}
+    s4_mid = {**s4_start, "name": "Solo Leveling", "nameLocked": True}
+    s4_end = {**s4_mid, "localizedName": "Na Honjaman", "localizedNameLocked": True}
+    kv4, svc4 = client(
+        {
+            "/api/Series/10": Each([s4_start, s4_mid, s4_end]),
+            "/api/Series/volumes": volumes(f"{ROOT}/Solo Leveling/Na Honjaman.cbz"),
+            "/api/Series/update": {},
+        }
+    )
+    assert kv4.rename_series(10, "Solo Leveling", "Na Honjaman") == s4_end
+    updates4 = [body for _, p, body in svc4.sent if p == "/api/Series/update"]
+    assert len(updates4) == 2
+    assert updates4[0]["name"] == "Solo Leveling", "filename matching cur_name does not count as folder segment"
+    assert updates4[1]["localizedName"] == "Na Honjaman"
 
 
 @budget(load="pure")

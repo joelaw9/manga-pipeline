@@ -6,9 +6,10 @@ roots otherwise.
 """
 
 import json
+import os
 import sys
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import LiteralString
 
 import pytest
@@ -145,20 +146,42 @@ def test_no_stored_path_is_absolute_after_a_full_run(tmp_path, monkeypatch):
     assert json.dumps(found)  # all text
 
 
+@budget(load="pure")
+def test_join_below_rejects_windows_drive_escapes_via_pure_windows_path():
+    """R3: PureWindowsPath tests config.join_below drive-escape check unconditionally on every OS."""
+    base = PureWindowsPath("F:/share/library")
+    assert config.join_below(base, "Re:Zero/Ch.1.cbz") == PureWindowsPath("F:/share/library/Re:Zero/Ch.1.cbz")
+    for seg in ("C: The Money/Ch.1.cbz", "F: The Money/Ch.1.cbz"):
+        with pytest.raises(config.PathError, match="escapes or alters"):
+            config.join_below(base, seg)
+
+
 @budget(load="fs")
-def test_to_local_rejects_empty_dot_and_windows_drive_segments_while_keeping_mid_colon(tmp_path):
-    r"""config.to_local rejects empty, '.', '..', '\', and Windows drive segments while keeping mid-segment colons."""
+def test_to_local_rejects_empty_dot_dotdot_and_backslash_segments_while_keeping_mid_colon(tmp_path):
+    r"""config.to_local rejects empty, '.', '..', and '\' segments while keeping mid-segment colons."""
     cfg = share_paths(config.cached(), tmp_path / "share")
     assert config.to_local(cfg, "library/Re:Zero/Ch.1.cbz") == tmp_path / "share" / "library" / "Re:Zero" / "Ch.1.cbz"
-    for bad in ("library/S/./Ch.1.cbz", "library/S//Ch.1.cbz", "library/S/"):
-        with pytest.raises(config.PathError):
+    for bad in (
+        "library/S/./Ch.1.cbz",
+        "library/S//Ch.1.cbz",
+        "library/S/",
+        "library/S/../Ch.1.cbz",
+        "library/S\\c.cbz",
+    ):
+        with pytest.raises(config.PathError, match="not <share root>/<path>"):
             config.to_local(cfg, bad)
-    if (tmp_path / "share").drive:
-        drive = (tmp_path / "share").drive[0]
-        other = "C" if drive.upper() != "C" else "D"
-        for seg in (f"library/{other}: The Money/Ch.1.cbz", f"library/{drive}: The Money/Ch.1.cbz"):
-            with pytest.raises(config.PathError):
-                config.to_local(cfg, seg)
+
+
+@budget(load="fs")
+@pytest.mark.skipif(os.name != "nt", reason="WindowsPath parses leading '<Drive>:' segments as drive prefixes")
+def test_to_local_rejects_windows_drive_segments_on_windows(tmp_path):
+    """R3: config.to_local rejects leading Windows drive segments on Windows host Paths."""
+    cfg = share_paths(config.cached(), tmp_path / "share")
+    drive = (tmp_path / "share").drive[0]
+    other = "C" if drive.upper() != "C" else "D"
+    for seg in (f"library/{other}: The Money/Ch.1.cbz", f"library/{drive}: The Money/Ch.1.cbz"):
+        with pytest.raises(config.PathError, match="escapes or alters"):
+            config.to_local(cfg, seg)
 
 
 @budget(load="fs")

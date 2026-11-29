@@ -500,7 +500,7 @@ def test_retry_after_parses_fractional_ascii_and_rejects_invalid_values(monkeypa
     with pytest.raises(Unreachable, match="Retry-After 66 s"):
         http.Service("svc").request("GET", URL, waits=(2,))
 
-    for bad in ("-5", "nan", "inf", "\uff11\uff10", "Wed, 21 Oct 2026 07:28:00 GMT"):
+    for bad in ("-5", "nan", "inf", "9" * 400, "\uff11\uff10", "Wed, 21 Oct 2026 07:28:00 GMT"):
         clock.sleeps.clear()
         scripted(monkeypatch, Reply(b"", status=429, header_values={"Retry-After": bad}), Reply())
         http.Service("svc").request("GET", URL, waits=(2,))

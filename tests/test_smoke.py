@@ -167,6 +167,8 @@ def test_smoke_claude_scrubs_pipeline_secrets_from_subprocess_env(tmp_path, monk
     monkeypatch.setattr(metadata_sources, "new_sources", fake_sources)
     monkeypatch.setenv("MANGA_PIPELINE_KAVITA_API_KEY", "secret-key-123")
     monkeypatch.setenv("MANGA_PIPELINE_JUNK_CLAUDE_TOKEN", "secret-tok-456")
+    monkeypatch.setenv("PGPASSWORD", "dummy")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy")
     dump = tmp_path / "env.txt"
     script = tmp_path / "fake_claude.py"
     script.write_text(
@@ -186,4 +188,7 @@ def test_smoke_claude_scrubs_pipeline_secrets_from_subprocess_env(tmp_path, monk
     out = "\n".join(smoke.run(cfg, all_checks=True))
     assert "claude: claude 1.0" in out
     seen_vars = set(dump.read_text(encoding="utf-8").splitlines())
+    assert "PATH" in seen_vars, "allowlist preserves PATH"
     assert not any(v.startswith("MANGA_PIPELINE_") for v in seen_vars), f"leaked env vars: {seen_vars}"
+    assert "PGPASSWORD" not in seen_vars, "non-MANGA_PIPELINE secret PGPASSWORD scrubbed"
+    assert "ANTHROPIC_API_KEY" not in seen_vars, "non-MANGA_PIPELINE secret ANTHROPIC_API_KEY scrubbed"

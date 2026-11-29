@@ -581,9 +581,49 @@ def test_state_doctor_warns_and_skips_windows_unusable_paths(tmp_path, monkeypat
             )
     cfg_path = str(config_file(tmp_path, cfg))
     assert cli.main(["--config", cfg_path, "state", "doctor"]) == 0
-    out = capsys.readouterr().out
-    assert "warning:" in out
-    assert "library/C: The Money/c1.cbz" in out
-    assert "library/Re:Zero/c1.cbz" in out
-    assert "retention/library-files/C: The Money/c1.cbz" in out
-    assert "doctor: ok" in out
+    lines = capsys.readouterr().out.splitlines()
+    assert (
+        f"warning: skipped Windows-unusable library path (published_file {fid - 1}): library/C: The Money/c1.cbz"
+        in lines
+    )
+    assert f"warning: skipped Windows-unusable library path (published_file {fid}): library/Re:Zero/c1.cbz" in lines
+    assert (
+        "warning: skipped Windows-unusable protected retention path: retention/library-files/C: The Money/c1.cbz"
+        in lines
+    )
+    assert "doctor: ok" in lines
+
+
+@budget(load="db", seconds=5)
+@pytest.mark.skipif(os.name == "nt", reason="POSIX accepts colons in filenames")
+def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys):
+    """R1: on POSIX, state doctor checks colon paths instead of skipping them (exit 1 missing, exit 0 present)."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    lib_root = config.abs_path(cfg["paths"]["library"])
+    suw = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]) / "mangas")
+    kav = FakeKavita({cfg["kavita"]["library_id"]: "/kavita"}, {"/kavita": str(lib_root)})
+    monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: suw)
+    monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: kav)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/Re:Zero/c1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline')""",
+                (sid,),
+            )
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out_missing = capsys.readouterr().out
+    assert "missing library file" in out_missing
+    assert "library/Re:Zero/c1.cbz" in out_missing
+    assert "warning:" not in out_missing
+
+    target = lib_root / "Re:Zero" / "c1.cbz"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"ok")
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 0
+    out_present = capsys.readouterr().out
+    assert "warning:" not in out_present
+    assert "doctor: ok" in out_present

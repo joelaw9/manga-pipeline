@@ -330,8 +330,15 @@ def test_a_comicinfo_that_does_not_parse_gives_no_number_and_no_fields(tmp_path)
 @budget(load="pure")
 def test_build_strips_xml_control_chars_and_enforces_int32_int64_and_rating_bounds():
     """M14: build strips XML 1.0 illegal control chars; field_ok enforces ASCII int32/int64 and 1-decimal rating."""
-    xml = comicinfo.build({"Series": "Alpha\x0bBeta\x01", "Summary": "Line1\x0cLine2", "Number": "1"})
-    assert comicinfo.read_fields(xml, ("Series", "Summary")) == {"Series": "AlphaBeta", "Summary": "Line1Line2"}
+    xml = comicinfo.build({"Series": "Alpha\x0bBeta\x01", "Title": "\x0b", "Summary": "Line1\x0cLine2", "Number": "1"})
+    assert comicinfo.read_fields(xml, ("Series", "Title", "Summary")) == {
+        "Series": "AlphaBeta",
+        "Title": "",
+        "Summary": "Line1Line2",
+    }
+    assert b"<Title" not in xml, "control-char-only field is omitted after stripping"
+    page_xml = comicinfo.build({"Series": "S"}, pages=[{"Image": 0, "Key": "pg\x0b1"}])
+    assert b'Key="pg1"' in page_xml, "Page attribute values have XML control chars stripped"
     assert not comicinfo.field_ok("Year", "1700000000000"), "Year is 32-bit xs:int"
     assert not comicinfo.field_ok("Year", "\uff11"), "fullwidth digits rejected"
     assert comicinfo.field_ok("Year", "2026")

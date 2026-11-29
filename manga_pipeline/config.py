@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TypedDict, overload
 
 import yaml
@@ -328,7 +328,7 @@ def to_stored(cfg: Config, path: str | Path) -> str:
     raise PathError(msg)
 
 
-def join_below(base: Path, rel: str) -> Path:
+def join_below[P: PurePath](base: P, rel: str) -> P:
     """Join a POSIX relative path onto base, refusing backslashes, empty/'.'/'..' segments, or drive/root escapes."""
     if "\\" in rel:
         msg = f"invalid relative path {rel!r}: must use '/' separators"
