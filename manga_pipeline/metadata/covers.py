@@ -53,9 +53,18 @@ def pick(
     manga_rows: Sequence[Manga],
     records: Records,
     *,
-    series_id: int | None = None,
+    series: db.Row | None = None,
 ) -> Cover | None:
-    """Return the series' cover, written under paths.covers, or None when no source has one."""
+    """Return the series' cover, written under paths.covers, or None when no source beats Kavita's current cover.
+
+    Rule (SPEC "Metadata checks", Covers, A3):
+    1. A Suwayomi thumbnail at least WIDE_ENOUGH (1500 px) wide wins immediately.
+    2. Else MangaDex's chosen cover wins when at least as wide as Suwayomi's widest thumbnail.
+    3. Else the widest of AniList and Suwayomi wins only when strictly wider than Kavita's current uploaded cover
+       (0 when the series is not in Kavita yet or Kavita holds only a scan-generated cover).
+    """
+    series_id = None if series is None else series["id"]
+    kavita_series_id = None if series is None else series["kavita_series_id"]
     stored = _stored_cover(ctx.conn, series_id)
     thumbnails: list[Candidate] = []
     for m in manga_rows:
@@ -64,18 +73,22 @@ def pick(
             thumbnails.append(found)
             if found[2][0] >= WIDE_ENOUGH:
                 return _write(ctx.cfg, *found)
-    if (md_cover := _mangadex_cover(ctx, clients, stored, records)) is not None:
+    sw_width = max((t[2][0] for t in thumbnails), default=0)
+    if (md_cover := _mangadex_cover(ctx, clients, stored, records, min_width=sw_width)) is not None:
         return md_cover
     choices = list(thumbnails)
     if (al_choice := _anilist_candidate(ctx, clients, stored, records)) is not None:
         choices.append(al_choice)
     if not choices:
         return None
-    return _write(ctx.cfg, *max(choices, key=lambda c: c[2][0]))
+    best = max(choices, key=lambda c: c[2][0])
+    if best[2][0] <= _kavita_cover_width(ctx, series_id, kavita_series_id, stored):
+        return None
+    return _write(ctx.cfg, *best)
 
 
 def _mangadex_cover(
-    ctx: workflow.Context, clients: sources.Sources, stored: db.Row | None, records: Records
+    ctx: workflow.Context, clients: sources.Sources, stored: db.Row | None, records: Records, *, min_width: int
 ) -> Cover | None:
     manga = records["mangadex"]
     if manga is None:
@@ -84,10 +97,14 @@ def _mangadex_cover(
     if not md_file:
         return None
     md_url = f"mangadex:{manga['id']}/{md_file}"
-    if (cached := _cached_cover(ctx.cfg, stored, md_url)) is not None:
-        return cached
+    if (cached := _cached_candidate(ctx.cfg, stored, md_url)) is not None:
+        if cached[2][0] >= min_width and stored is not None:
+            return Cover(stored["source_url"], stored["path"], stored["sha256"])
+        return None
     found = _image(md_url, sources.gone(lambda: clients.mangadex.cover_image(manga["id"], md_file)))
-    return None if found is None else _write(ctx.cfg, *found)
+    if found is None or found[2][0] < min_width:
+        return None
+    return _write(ctx.cfg, *found)
 
 
 def _anilist_candidate(
@@ -109,13 +126,56 @@ def _stored_cover(conn: db.Connection, series_id: int | None) -> db.Row | None:
     ).fetchone()
 
 
-def _cached_cover(cfg: config.Config, stored: db.Row | None, expected_url: str) -> Cover | None:
-    if stored is None or stored["source_url"] != expected_url:
+def _stored_width(cfg: config.Config, stored: db.Row | None) -> int | None:
+    """Return the pre-upscale width of our stored cover file on disk, or None if missing/unreadable."""
+    if stored is None:
         return None
-    local = config.to_local(cfg, stored["path"])
-    if not _holds(local, stored["sha256"]):
-        return None
-    return Cover(stored["source_url"], stored["path"], stored["sha256"])
+    cached = _cached_candidate(cfg, stored, stored["source_url"])
+    return None if cached is None else cached[2][0]
+
+
+def _pipeline_uploaded(
+    conn: db.Connection, series_id: int | None, kavita_series_id: int, stored: db.Row | None
+) -> bool:
+    """Return whether series_written confirms stored is the current pipeline upload for kavita_series_id."""
+    if series_id is None or stored is None:
+        return False
+    written = conn.execute(
+        "SELECT kavita_series_id, inputs, cover_sha256, kept FROM series_written WHERE series_id = %s",
+        (series_id,),
+    ).fetchone()
+    return (
+        written is not None
+        and written["kavita_series_id"] == kavita_series_id
+        and written["inputs"] != ""
+        and written["cover_sha256"] == stored["sha256"]
+        and "cover" not in (written["kept"] or ())
+    )
+
+
+def _kavita_cover_width(
+    ctx: workflow.Context, series_id: int | None, kavita_series_id: int | None, stored: db.Row | None
+) -> int:
+    """Return the width of Kavita's current uploaded cover, or 0 when none / scan-generated.
+
+    Uses our stored cover's pre-upscale width only when series_written confirms it is the current pipeline upload
+    (Kavita upscales uploaded covers to its Cover Image Size), otherwise measures Kavita's served cover image once.
+    """
+    if kavita_series_id is None:
+        return 0
+    kseries = ctx.kavita.series(kavita_series_id) or {}
+    if not (kseries.get("coverImage") or "").startswith(f"series{int(kavita_series_id)}."):
+        return 0
+    raw = ctx.kavita.series_cover(kavita_series_id)
+    if raw is None:
+        return 0
+    if (
+        _pipeline_uploaded(ctx.conn, series_id, kavita_series_id, stored)
+        and (width := _stored_width(ctx.cfg, stored)) is not None
+    ):
+        return width
+    found = _image(f"kavita:series/{kavita_series_id}/cover", raw)
+    return 0 if found is None else found[2][0]
 
 
 def _cached_candidate(cfg: config.Config, stored: db.Row | None, expected_url: str) -> Candidate | None:

@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from manga_pipeline import db, intake
+from manga_pipeline import db, export, intake
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import check, human, ids, records, search
 
@@ -957,3 +957,180 @@ def test_completed_refresh_chapters_are_reused_by_last_update_without_second_cha
         check.run(world.context(conn, "intake"), world.sources, sid)
     assert fetched, "completed manga was refreshed"
     assert calls_after_fetch == 0, "_last_update reuses the refreshed chapters without calling suwayomi.chapters again"
+
+
+# ---------------------------------------------------------------- Phase 10.13 (A2 lost-cover, A3 cover width rules)
+
+
+@budget(5.0, load="db")
+def test_a_lost_kavita_cover_clears_stored_hash_and_reuploads_without_touching_manual_covers(world):
+    kid = world.kavita_series("Solo Leveling")
+    manga = world.manga("Solo Leveling")
+    world.suwayomi.thumbnails[manga] = png(1600)
+    world.run(intake)
+    world.run(export)
+    sid = series_id(world, kid)
+    ((stored_sha,),) = world.rows("SELECT sha256 FROM series_cover WHERE series_id = %s", sid)
+    assert world.rows("SELECT cover_sha256 FROM series_written WHERE series_id = %s", sid) == [(stored_sha,)], (
+        "cover hash recorded after upload"
+    )
+    assert world.kavita.has_uploaded_cover(kid), "Kavita holds the uploaded cover"
+
+    # Force Kavita to lose the uploaded cover (reverted to a scan-generated volume cover).
+    world.kavita.series_rows[kid]["coverImage"] = "volume_1.png"
+    world.kavita.covers.pop(kid, None)
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert world.rows("SELECT cover_sha256 FROM series_written WHERE series_id = %s", sid) == [(None,)], (
+        "check clears series_written.cover_sha256 when Kavita lost its uploaded cover"
+    )
+    world.run(export)
+    assert world.kavita.has_uploaded_cover(kid), "next export re-uploads the lost cover"
+    assert world.rows("SELECT cover_sha256 FROM series_written WHERE series_id = %s", sid) == [(stored_sha,)], (
+        "stored cover hash restored after re-upload"
+    )
+
+    # A manual cover uploaded by a person on another series is kept while Kavita still serves it.
+    kid_manual = world.kavita_series("Manual Cover Series")
+    manga_manual = world.manga("Manual Cover Series")
+    manual_bytes = png(1200)
+    world.kavita.series_rows[kid_manual]["coverImage"] = f"series{kid_manual}.png"
+    world.kavita.covers[kid_manual] = manual_bytes
+    world.suwayomi.thumbnails[manga_manual] = png(1600)
+    world.run(intake)
+    world.run(export)
+    assert world.kavita.covers[kid_manual] == manual_bytes, "person's manual cover is not overwritten"
+
+
+@budget(5.0, load="db")
+def test_mangadex_cover_wins_only_when_at_least_as_wide_as_suwayomi_thumbnail(world):
+    kid = world.kavita_series("Solo Leveling")
+    manga = world.manga("Solo Leveling")
+    world.kavita.metadata_rows[kid] = {"webLinks": f"https://mangadex.org/title/{MD}"}
+    world.sources.mangadex.records[("manga", MD)] = {"id": MD, "attributes": {"originalLanguage": "ja"}}
+    world.sources.mangadex.records[("covers", MD)] = [{"volume": "1", "locale": "en", "fileName": "v1.png"}]
+    world.suwayomi.thumbnails[manga] = png(1000)
+    world.sources.mangadex.images[(MD, "v1.png")] = png(800)  # narrower than Suwayomi 1000
+    world.run(intake)
+    sid = series_id(world, kid)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid) == [
+        (f"suwayomi:manga/{manga}/thumbnail",)
+    ], "narrower MangaDex cover (800px) loses to wider Suwayomi thumbnail (1000px)"
+
+    # On a tie (1000px vs 1000px), MangaDex's chosen volume cover wins.
+    world.sources.mangadex.images[(MD, "v1.png")] = png(1000)
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid) == [
+        (f"mangadex:{MD}/v1.png",)
+    ], "MangaDex cover wins on a width tie with Suwayomi"
+
+
+@budget(5.0, load="db")
+def test_fallback_cover_is_uploaded_only_when_wider_than_kavitas_uploaded_cover(world):
+    kid = world.kavita_series("Fallback Series")
+    manga = world.manga("Fallback Series")
+    world.kavita.series_rows[kid]["coverImage"] = f"series{kid}.png"
+    world.kavita.covers[kid] = png(1000)
+    world.kavita.metadata_rows[kid] = {"webLinks": "https://anilist.co/manga/77"}
+    world.sources.anilist.records[("media", "77")] = {
+        "id": 77,
+        "format": "MANGA",
+        "coverImage": {"extraLarge": "https://al.invalid/77.png"},
+    }
+    world.sources.anilist.images["https://al.invalid/77.png"] = png(800)
+    world.suwayomi.thumbnails[manga] = png(700)
+    world.run(intake)
+    sid = series_id(world, kid)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid) == [], (
+        "fallback covers narrower than Kavita's current 1000px uploaded cover are skipped"
+    )
+
+    # A fallback strictly wider than Kavita's current 1000px cover is picked.
+    world.sources.anilist.images["https://al.invalid/77.png"] = png(1200)
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid) == [
+        ("https://al.invalid/77.png",)
+    ], "fallback cover wider than Kavita's uploaded cover (1200px > 1000px) is picked"
+
+    # A scan-generated Kavita cover counts as 0px, so even a 600px fallback is picked.
+    kid2 = world.kavita_series("Generated Cover Series")
+    world.kavita.series_rows[kid2]["coverImage"] = "volume_1.png"
+    world.kavita.metadata_rows[kid2] = {"webLinks": "https://anilist.co/manga/78"}
+    world.sources.anilist.records[("media", "78")] = {
+        "id": 78,
+        "format": "MANGA",
+        "coverImage": {"extraLarge": "https://al.invalid/78.png"},
+    }
+    world.sources.anilist.images["https://al.invalid/78.png"] = png(600)
+    world.run(intake)
+    sid2 = series_id(world, kid2)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid2) == [
+        ("https://al.invalid/78.png",)
+    ], "scan-generated Kavita cover counts as 0px so fallback is picked"
+
+
+@budget(5.0, load="db")
+def test_fallback_uses_pre_upscale_stored_width_only_when_pipeline_uploaded_and_skips_ties(world):
+    # Pipeline uploads an 800px AniList cover, then Kavita upscales its served copy to 1500px.
+    kid = world.kavita_series("Upscaled Series")
+    manga = world.manga("Upscaled Series")
+    world.kavita.metadata_rows[kid] = {"webLinks": "https://anilist.co/manga/80"}
+    world.sources.anilist.records[("media", "80")] = {
+        "id": 80,
+        "format": "MANGA",
+        "coverImage": {"extraLarge": "https://al.invalid/80.png"},
+    }
+    world.sources.anilist.images["https://al.invalid/80.png"] = png(800)
+    world.run(intake)
+    world.run(export)
+    sid = series_id(world, kid)
+    world.kavita.covers[kid] = png(1500)  # simulate Kavita upscaling our 800px upload
+
+    # Exact-width tie (800px Suwayomi vs 800px stored pre-upscale) is skipped: AniList stays in series_cover.
+    world.suwayomi.thumbnails[manga] = png(800)
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid) == [
+        ("https://al.invalid/80.png",)
+    ], "exact width tie (800px == 800px) does not replace the stored cover"
+
+    # Wider Suwayomi (900px) beats our pre-upscale 800px upload even though Kavita serves 1500px.
+    world.suwayomi.thumbnails[manga] = png(900)
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid) == [
+        (f"suwayomi:manga/{manga}/thumbnail",)
+    ], "900px fallback beats pre-upscale 800px pipeline upload despite Kavita serving 1500px"
+
+    # Un-exported series_cover does NOT replace Kavita's wider manual cover:
+    # Kavita holds a 1200px manual cover, series_cover holds a 600px un-exported pick, fallback is 900px.
+    kid_m = world.kavita_series("Manual Kept Series")
+    manga_m = world.manga("Manual Kept Series")
+    world.kavita.series_rows[kid_m]["coverImage"] = f"series{kid_m}.png"
+    world.kavita.covers[kid_m] = png(1200)
+    world.kavita.metadata_rows[kid_m] = {"seriesId": kid_m, "webLinks": f"https://mangadex.org/title/{MD}"}
+    world.sources.mangadex.records[("manga", MD)] = {"id": MD, "attributes": {"originalLanguage": "ja"}}
+    world.sources.mangadex.records[("covers", MD)] = [{"volume": "1", "locale": "en", "fileName": "small.png"}]
+    world.sources.mangadex.images[(MD, "small.png")] = png(600)
+    world.run(intake)
+    world.run(export)  # keeps manual 1200px cover ("cover" in kept)
+    sid_m = series_id(world, kid_m)
+    world.sources.mangadex.records[("covers", MD)] = []  # MangaDex cover gone -> falls back to Step 3
+    world.suwayomi.thumbnails[manga_m] = png(900)  # wider than 600px stored, narrower than 1200px manual
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    ((next_at,),) = world.rows("SELECT next_check_at FROM series_check WHERE series_id = %s", sid_m)
+    assert next_at > "2001", "metadata check completed without error"
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid_m) == [
+        (f"mangadex:{MD}/small.png",)
+    ], "kept manual cover compares against Kavita's 1200px cover, not the un-uploaded 600px series_cover"
+
+    # A fallback wider than Kavita's 1200px manual cover (1300px) IS picked.
+    world.suwayomi.thumbnails[manga_m] = png(1300)
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid_m) == [
+        (f"suwayomi:manga/{manga_m}/thumbnail",)
+    ], "1300px fallback beats Kavita's 1200px manual cover"

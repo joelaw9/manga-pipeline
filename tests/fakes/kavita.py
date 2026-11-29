@@ -151,9 +151,15 @@ class FakeKavita(kavita.Kavita):
         self.series_rows[series_id]["coverImage"] = f"series{series_id}.png"
         self.covers[series_id] = image
 
+    def series_cover(self, series_id):
+        self._asked("series_cover")
+        return self.covers.get(series_id)
+
     def has_uploaded_cover(self, series_id):
         self._asked("has_uploaded_cover")
-        return self.series_rows[series_id].get("coverImage", "").startswith(f"series{series_id}.")
+        return self.series_rows[series_id].get("coverImage", "").startswith(f"series{series_id}.") and bool(
+            self.covers.get(series_id)
+        )
 
     def volumes(self, series_id):
         self._asked("volumes")

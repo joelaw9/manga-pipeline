@@ -213,6 +213,7 @@ def test_a_cover_a_person_uploaded_is_kept(world):
     execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
     world.run(intake)
     world.kavita.series_rows[kavita_id]["coverImage"] = f"series{kavita_id}.jpg"  # uploaded in Kavita's UI
+    world.kavita.covers[kavita_id] = b"manual-cover"
     world.run(export)
     world.run(export)
     assert [w for w in world.kavita.writes if w[0] == "cover"] == [], "never replaced"
