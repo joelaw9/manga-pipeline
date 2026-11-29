@@ -601,3 +601,28 @@ def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap
     assert len(updates3) == 2
     assert updates3[0]["name"] == "Solo Leveling", "name written first when originalName holds cur_name"
     assert updates3[1]["localizedName"] == "Na Honjaman"
+
+
+@budget(load="pure")
+def test_series_cover_caches_and_invalidates_on_upload_refresh_and_scan():
+    """Minor #6: series_cover caches per series_id and invalidates on upload_cover, refresh_covers, scan_library."""
+    kv, svc = client(
+        {
+            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
+            "/api/Image/series-cover": Each([b"img1", b"img2", b"img3", b"img4"]),
+            "/api/Upload/series": {},
+            "/api/Series/refresh-metadata": {},
+            "/api/Library/scan": {},
+        }
+    )
+    assert kv.has_uploaded_cover(7) is True
+    assert kv.series_cover(7) == b"img1"
+    cover_gets = [p for _, p, _ in svc.sent if p.startswith("/api/Image/series-cover")]
+    assert len(cover_gets) == 1, "has_uploaded_cover + series_cover should issue only 1 GET"
+
+    kv.upload_cover(7, b"new")
+    assert kv.series_cover(7) == b"img2", "upload_cover invalidates _cover_cache before verifying"
+    kv.refresh_covers(1, 7)
+    assert kv.series_cover(7) == b"img3", "refresh_covers invalidates _cover_cache"
+    kv.scan_library(1)
+    assert kv.series_cover(7) == b"img4", "scan_library clears _cover_cache"

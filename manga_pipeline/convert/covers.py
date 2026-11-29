@@ -45,12 +45,11 @@ def load(cfg: config.Config, row: db.Row) -> bytes:
     Checked: its path relative to paths.covers and inside it, the file there, its sha256 the row's. Raises CoverError
     naming the path; a dropped share's FileNotFoundError (errors.dropped_share) is raised as it is.
     """
-    rel = Path(row["path"])
-    root = config.abs_path(cfg["paths"]["covers"]).resolve()
-    path = (root / rel).resolve()
-    if rel.is_absolute() or rel.drive or not path.is_relative_to(root):
+    try:
+        path = config.confined_below(config.abs_path(cfg["paths"]["covers"]), row["path"])
+    except config.PathError as e:
         msg = f"volume cover path {row['path']!r} is not inside paths.covers"
-        raise CoverError(msg)
+        raise CoverError(msg) from e
     try:
         data = path.read_bytes()
     except FileNotFoundError as e:

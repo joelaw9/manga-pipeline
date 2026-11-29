@@ -159,3 +159,39 @@ def test_to_local_rejects_empty_dot_and_windows_drive_segments_while_keeping_mid
         for seg in (f"library/{other}: The Money/Ch.1.cbz", f"library/{drive}: The Money/Ch.1.cbz"):
             with pytest.raises(config.PathError):
                 config.to_local(cfg, seg)
+
+
+@budget(load="fs")
+def test_confined_below_and_confined_stored_reject_escapes(tmp_path):
+    """Minor #8: config.confined_below and config.confined_stored confine paths inside the target root."""
+    cfg = share_paths(config.cached(), tmp_path / "share")
+    covers = config.abs_path(cfg["paths"]["covers"])
+    (covers / "series").mkdir(parents=True)
+    (covers / "series" / "a.jpg").write_bytes(b"img")
+    assert config.confined_below(covers, "series/a.jpg") == covers / "series" / "a.jpg"
+    assert config.confined_stored(cfg, "covers", "covers/series/a.jpg") == covers / "series" / "a.jpg"
+    for bad in ("", "../outside.jpg", "series/../../outside.jpg", "series\\a.jpg"):
+        with pytest.raises(config.PathError):
+            config.confined_below(covers, bad)
+    for bad_stored in ("library/series/a.jpg", "covers", "covers/", "covers/../outside.jpg"):
+        with pytest.raises(config.PathError):
+            config.confined_stored(cfg, "covers", bad_stored)
+
+
+@budget(load="fs")
+def test_confined_below_and_confined_stored_reject_escaping_symlinks(tmp_path):
+    """Minor #8: symlink escaping paths.covers is rejected by resolve().is_relative_to()."""
+    cfg = share_paths(config.cached(), tmp_path / "share")
+    covers = config.abs_path(cfg["paths"]["covers"])
+    (covers / "series").mkdir(parents=True)
+    outside = tmp_path / "outside.jpg"
+    outside.write_bytes(b"secret")
+    link = covers / "series" / "escape.jpg"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+    with pytest.raises(config.PathError, match="escapes"):
+        config.confined_below(covers, "series/escape.jpg")
+    with pytest.raises(config.PathError, match="escapes"):
+        config.confined_stored(cfg, "covers", "covers/series/escape.jpg")

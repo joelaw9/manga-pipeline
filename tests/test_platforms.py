@@ -481,3 +481,17 @@ def test_a_side_story_takes_no_mangadex_title():
     side = dataclasses.replace(_open_row(1.0), kind=names.SIDE)
     got = naming.resolve(None, [side], None, naming.MangaDex({}, {"1": "MangaDex Title"}), None)
     assert got[1.0].title == "Side Story 1", "MangaDex titles main chapters only"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("stored", "chapter", "want"),
+    [
+        ("(S2) The Awakening", "63", "The Awakening"),
+        ("(S2) Episode 7 Begins", "2", "Episode 7 Begins"),
+        ("(S2)", "63", ""),
+    ],
+)
+def test_entry_title_strips_season_tag_even_without_matching_episode_label(stored, chapter, want):
+    """M7: entry_title passes stripped rest to clean_marker_title even when no own-number label matches."""
+    assert platforms.entry_title(stored, chapter) == want

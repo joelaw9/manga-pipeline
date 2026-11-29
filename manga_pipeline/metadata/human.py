@@ -36,6 +36,8 @@ def set_id(conn: db.Connection, series_id: int, source: str, value: str) -> str:
             "INSERT INTO series_source_id (series_id, source, origin, source_id) VALUES (%s, %s, 'human', %s)",
             (series_id, source, found),
         )
+        conn.execute("DELETE FROM fetched WHERE series_id = %s AND source = %s", (series_id, source))
+        conn.execute("UPDATE series_written SET inputs = '' WHERE series_id = %s", (series_id,))
         check.make_urgent(conn, series_id)
     return found
 

@@ -347,6 +347,27 @@ def join_below(base: Path, rel: str) -> Path:
     return out
 
 
+def confined_below(base: Path, rel: str) -> Path:
+    """Return base / rel confined inside base (after resolving symlinks); PathError if empty or escaping."""
+    if not rel:
+        msg = f"invalid relative path {rel!r}: empty path"
+        raise PathError(msg)
+    path = join_below(base, rel)
+    if not path.resolve().is_relative_to(base.resolve()):
+        msg = f"path {rel!r} escapes {base}"
+        raise PathError(msg)
+    return path
+
+
+def confined_stored(cfg: Config, root: str, stored: str) -> Path:
+    """Return the local path for a stored path under share root `root`, verified inside it after resolving links."""
+    head, sep, below = stored.partition("/")
+    if root not in SHARE_ROOTS or head != root or not sep or not below:
+        msg = f"stored path {stored!r} is not under {root}/"
+        raise PathError(msg)
+    return confined_below(abs_path(cfg["paths"][root]), below)
+
+
 def to_local(cfg: Config, stored: str) -> Path:
     """Return this machine's path for a stored path (to_stored's form).
 

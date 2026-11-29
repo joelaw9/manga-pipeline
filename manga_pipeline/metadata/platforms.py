@@ -218,8 +218,8 @@ def entry_title(stored: str, chapter: str) -> str:
         if not rest[label.end() :].strip():
             return ""
         if float(label.group(1) or label.group(2)) == float(chapter):
-            stored = rest[label.end() :]
-    return names.clean_marker_title(stored)
+            rest = rest[label.end() :]
+    return names.clean_marker_title(rest)
 
 
 def side_titles(platform: PlatformList | None, side_count: int) -> dict[int, str]:
