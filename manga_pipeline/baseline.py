@@ -9,7 +9,7 @@ import json
 import logging
 import zipfile
 from collections.abc import Mapping
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import NamedTuple
 
 from manga_pipeline import (
@@ -42,21 +42,9 @@ OUTCOME = {
 LAYOUTS = ("strip", "pages")
 
 
-def needed(conn: db.Connection, series: db.Row) -> bool:
-    """Return whether the series must have a baseline before its chapters go on.
-
-    True for a series Kavita holds that has none, or whose bulk rows were recorded before their source name, kind and
-    volume source were kept (schema step 0054).
-    """
-    if series["origin"] != "kavita":
-        return False
-    if series["baseline_at"] is None:
-        return True
-    return db.one_row(
-        conn,
-        "SELECT EXISTS (SELECT 1 FROM published_file WHERE series_id = %s AND origin = 'bulk' AND kind IS NULL)",
-        (series["id"],),
-    )[0]
+def needed(series: db.Row) -> bool:
+    """Return whether the series must have a baseline before its chapters go on (a Kavita series with none)."""
+    return bool(series["origin"] == "kavita" and series["baseline_at"] is None)
 
 
 def has_record(cfg: config.Config, folder: str) -> bool:
@@ -108,27 +96,27 @@ def take(ctx: workflow.Context, series: db.Row) -> str | None:
     series name is not one of the series' Kavita names, or files that cannot be adopted, record nothing and make the
     series needs_human.
     """
-    if series["baseline_at"] is None:
-        try:  # the folder first: a record in it is the series' baseline, whatever its stored row lacked
-            found = with_folder(ctx, series)
-        except http.HttpError as e:
-            return _kavita_failed(ctx, series, e)
-        if isinstance(found, adoption.Problem):
-            return _adopt(ctx, series, found)
-        if not has_record(ctx.cfg, found["folder"]):
-            return _adopt(ctx, found, found["folder"])
-        series = found
-    return _from_record(ctx, series)
+    if series["baseline_at"] is not None:
+        return None
+    try:  # the folder first: a record in it is the series' baseline, whatever its stored row lacked
+        found = with_folder(ctx, series)
+    except http.HttpError as e:
+        return _kavita_failed(ctx, series, e)
+    if isinstance(found, adoption.Problem):
+        return _adopt(ctx, series, found)
+    if not has_record(ctx.cfg, found["folder"]):
+        return _adopt(ctx, found, found["folder"])
+    return _from_record(ctx, found)
 
 
 def _from_record(ctx: workflow.Context, series: db.Row) -> str | None:
-    """Take the series' baseline from its record (take's), or fill its bulk rows' naming fields.
+    """Take the series' baseline from its record (take's).
 
-    A record that exists but does not parse, or an older baseline's record that is gone, makes the series needs_human
-    (SPEC "State"): nothing writes a record any more, so no wait would end.
+    A record that exists but does not parse makes the series needs_human (SPEC "State"): nothing writes a record any
+    more, so no wait would end.
     """
     problem = record_problem(ctx.cfg, series)
-    if problem and (series["baseline_at"] is not None or has_record(ctx.cfg, series["folder"])):
+    if problem and has_record(ctx.cfg, series["folder"]):
         reason = f"{problem} -> fix or remove the record, then retry --series"
         with db.transaction(ctx.conn):
             workflow.needs_human(ctx.conn, "series", series["id"], reason)
@@ -136,10 +124,6 @@ def _from_record(ctx: workflow.Context, series: db.Row) -> str | None:
     if problem:
         return problem
     record = _load(ctx.cfg, series)
-    if series["baseline_at"] is not None:  # taken before step 0054: only its rows' naming fields are filled
-        with db.transaction(ctx.conn):
-            _fill_naming(ctx.conn, series, record)
-        return None
     name = record["series"]["naming"]["series_name"]
     why = adoption.unlike_kavita(name, series)
     if why is not None:
@@ -249,33 +233,6 @@ def _write_adopted(conn: db.Connection, series: db.Row, found: adoption.Prepared
 
 def _load(cfg: config.Config, series: db.Row) -> record_reader.Record:
     return record_reader.load(config.to_local(cfg, series["folder"]))
-
-
-def _fill_naming(conn: db.Connection, series: db.Row, record: record_reader.Record) -> None:
-    """Fill in the source name, kind and volume source of the series' bulk rows that lack them, from the record.
-
-    Rows are matched by output file name (the series' folder may have moved since); a row the record no longer lists
-    gets its kind from its identity's side label and no source name or volume source.
-    """
-    chapters = {c["output"]: c for c in record["chapters"]}
-    rows = conn.execute(
-        "SELECT id, library_path, identity FROM published_file WHERE series_id = %s AND origin = 'bulk'"
-        " AND kind IS NULL",
-        (series["id"],),
-    ).fetchall()
-    updates: list[tuple[str | None, str, str | None, int]] = []
-    for r in rows:
-        c = chapters.get(PurePosixPath(r["library_path"]).name)
-        values: tuple[str | None, str, str | None]
-        if c is None:
-            side = names.read_identity(r["identity"])[2]
-            values = (None, names.SIDE if side else names.MAIN, None)
-        else:
-            values = (Path(c["file"]).stem, c["kind"], c["volume_source"])
-        updates.append((values[0], values[1], values[2], r["id"]))
-    db.executemany(
-        conn, "UPDATE published_file SET source_name = %s, kind = %s, volume_source = %s WHERE id = %s", updates
-    )
 
 
 def record_covers(record: record_reader.Record) -> dict[str, str]:

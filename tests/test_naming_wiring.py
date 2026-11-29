@@ -1,8 +1,7 @@
 """The naming resolver's wiring.
 
 SPEC "Publishing", "State", "Metadata" Volume covers, "Library copies", "Bad downloads": which chapters count when
-naming, the baseline's naming fields on an older baseline, the volume-cover supply and the copy check's volume rule
-(D7.21).
+naming, the volume-cover supply and the copy check's volume rule (D7.21).
 """
 
 import hashlib
@@ -11,7 +10,7 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import baseline, chapter_names, config, db, export, intake, names, process, workflow
+from manga_pipeline import baseline, chapter_names, config, db, export, intake, process, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import covers, episodes, platforms
 from manga_pipeline.stages import publish
@@ -50,18 +49,6 @@ def mangadex_series(world):
     md.records[("covers", MD)] = [{"volume": "2", "locale": "en", "fileName": "v2.png"}]
     md.images[(MD, "v2.png")] = png(900)
     return world.manga("Solo Leveling")
-
-
-def bulk_naming(world):
-    return world.rows(
-        "SELECT library_path, source_name, kind, volume_source FROM published_file WHERE origin = 'bulk' ORDER BY 1"
-    )
-
-
-def forget_bulk_naming(world):
-    """Leave the bulk rows as a baseline taken before schema step 0054 left them."""
-    with closing(db.connect(world.cfg)) as conn:
-        conn.execute("UPDATE published_file SET source_name = NULL, kind = NULL, volume_source = NULL")
 
 
 @budget(load="db", seconds=8)
@@ -106,55 +93,16 @@ def test_a_side_story_published_and_waiting_to_be_confirmed_counts_once(world):
     assert got[new].title == "Side Story 2: Snow Day", "2 side stories, 2 specials: the second special's title"
 
 
-@budget(load="db", seconds=3)
-def test_an_older_baseline_gets_its_naming_fields_at_the_next_validate(world):
-    world.kavita_series("Solo Leveling")
-    manga = world.manga("Solo Leveling")
-    world.download(manga, "Chapter 2", scanlator="Grp")
-    world.run(intake)
-    forget_bulk_naming(world)
-    folder = world.library / "Solo Leveling"
-    gone = config.to_stored(world.cfg, folder / "Side Story 1.cbz")  # a bulk file the record no longer lists
-    with closing(db.connect(world.cfg)) as conn:
-        conn.execute(
-            """INSERT INTO published_file (library_path, series_id, identity, state, origin)
-            VALUES (%s, %s, %s, 'confirmed', 'bulk')""",
-            (gone, 1, names.identity(names.parse("Grp_Side Story 1"))),
-        )
-    record = json.loads((folder / ".optimizer.json").read_bytes())
-    record["series"]["naming"]["series_name"] = "Another Name"  # a fresh baseline would hold the series for this
-    (folder / ".optimizer.json").write_bytes(json.dumps(record).encode())
-    world.download(manga, "Chapter 3", scanlator="Grp")
-    world.run(intake)
-    assert bulk_naming(world) == [
-        (config.to_stored(world.cfg, folder / "Ch.1.cbz"), "Grp_Chapter 1", "main", "none"),
-        (gone, None, "side", None),
-    ], "filled from the record by output file name; an unlisted row's kind from its identity's side label"
-    assert world.rows("SELECT status FROM series") == [("ok",)], (
-        "filling an existing baseline never checks the record's series name"
-    )
-    assert world.rows("SELECT stage, status FROM chapter ORDER BY id") == [("junk", "ready"), ("junk", "ready")]
-
-
-@budget(load="db", seconds=4)
-@pytest.mark.parametrize("readable", [True, False], ids=["record", "no-record"])
-def test_comicinfo_fills_the_bulk_rows_naming_fields_or_holds_the_series_without_the_record(world, readable):
+@budget(load="db")
+def test_published_file_without_kind_fails_fast_when_naming(world):
     world.kavita_series("Solo Leveling")
     world.download(world.manga("Solo Leveling"), "Chapter 2", scanlator="Grp")
     world.run(intake)
-    world.run(process)
-    forget_bulk_naming(world)
-    if not readable:
-        (world.library / "Solo Leveling" / ".optimizer.json").unlink()
-    world.run(export)
-    (row,) = world.rows("SELECT stage, status, waiting_on FROM chapter")
-    if readable:
-        assert bulk_naming(world)[0][1:] == ("Grp_Chapter 1", "main", "none"), "filled from the record"
-        assert row[0] != "comicinfo", "the chapter goes on to publish"
-    else:
-        assert row == ("comicinfo", "waiting", "bulk_conversion"), "no record: the chapter goes no further"
-        assert world.rows("SELECT status FROM series") == [("needs_human",)], "nothing writes a record: no wait ends"
-        assert bulk_naming(world)[0][1:] == (None, None, None)
+    with closing(db.connect(world.cfg)) as conn:
+        conn.execute("UPDATE published_file SET kind = NULL")
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = 1")
+        with pytest.raises(ValueError, match="has no kind"):
+            chapter_names.resolve(world.context(conn, "process"), series)
 
 
 @budget(load="db", seconds=3)

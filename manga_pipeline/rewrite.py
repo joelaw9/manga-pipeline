@@ -175,7 +175,7 @@ def compare(ctx: workflow.Context) -> None:
     ).fetchall()
     room = cap - open_count(conn)
     for series in candidates:
-        if baseline.needed(conn, series):
+        if baseline.needed(series):
             continue
         if room <= 0:
             log.info("%s: %d rewrites open (export.rewrites_open): the comparison waits", ctx.part, cap)
