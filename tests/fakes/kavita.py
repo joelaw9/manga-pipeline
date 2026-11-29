@@ -239,7 +239,7 @@ class FakeKavita(kavita.Kavita):
                 }
             )
             for path in self._cbz_in(folder):
-                name, localized = _names_in(self._server_path(path), folder.rpartition("/")[2])
+                name, localized = _names_in(self.local_path(path), folder.rpartition("/")[2])
                 series_id = self._series_named(library_id, name, localized)
                 if series_id is None:
                     series_id = self._add(library_id, name, folder, localized or "", None)
@@ -267,7 +267,7 @@ class FakeKavita(kavita.Kavita):
         A file the series held before the scan under the same volume keeps its ids and reading progress, and with
         stale_sizes its old size; a re-read file's chapter gets a later lastModifiedUtc.
         """
-        local = self._server_path(path)
+        local = self.local_path(path)
         try:
             with zipfile.ZipFile(local) as archive:
                 pages = sum(name.lower().endswith(IMAGES) for name in archive.namelist())
@@ -310,16 +310,9 @@ class FakeKavita(kavita.Kavita):
         top = lowest[len(root) + 1 :].split("/")[0]
         return {"folderPath": f"{root}/{top}" if top else root, "lowestFolderPath": lowest}
 
-    def _server_path(self, kavita_path):
-        """Map a Kavita path to the fake server's local directory without client-side path validation."""
-        for prefix, local in self._path_map:
-            if kavita_path == prefix or kavita_path.startswith(prefix + "/"):
-                return kavita.Path(local, *kavita_path[len(prefix) :].split("/"))
-        return self.local_path(kavita_path)
-
     def _cbz_in(self, folder):
         """Kavita paths of the CBZ files directly in a Kavita folder, sorted; none when the folder is missing."""
-        local_dir = self._server_path(folder)
+        local_dir = self.local_path(folder)
         if not local_dir.is_dir():
             return []
         return sorted(f"{folder}/{e.name}" for e in os.scandir(local_dir) if e.is_file() and e.name.endswith(".cbz"))

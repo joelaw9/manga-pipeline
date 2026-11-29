@@ -38,15 +38,21 @@ def test_a_database_holding_old_absolute_paths_is_refused(tmp_path, monkeypatch)
 
 @budget(load="db", seconds=3)
 def test_a_series_folder_outside_the_library_needs_a_human(tmp_path):
+    """R2: a Kavita series under a non-library share root (/kavita/staging) hits kavita_link.library_folder."""
     world = World(tmp_path)
-    world.kavita_series("Elsewhere", folder="../elsewhere/Elsewhere")
+    lib_id = world.cfg["kavita"]["library_id"]
+    world.kavita.library_folders[lib_id] = "/kavita/staging"
+    outside = config.abs_path(world.cfg["paths"]["staging"]) / "Elsewhere"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "Ch.1.cbz").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    world.kavita.add_series("Elsewhere", "Elsewhere", library_id=lib_id)
     world.download(world.manga("Elsewhere"), "Chapter 2")
     with closing(db.connect(world.cfg)) as conn:
         discovery.scan(world.context(conn, "intake"))
     ((status, reason, folder),) = world.rows("SELECT status, status_reason, folder FROM series")
     assert status == "needs_human", "held with the folder named"
     assert folder is None, "held with the folder named"
-    assert "'..'" in reason, "held with the folder named"
+    assert "not under paths.library" in reason, f"expected kavita_link.library_folder rejection, got: {reason!r}"
 
 
 @budget(load="db")
