@@ -1,6 +1,12 @@
 #!/bin/sh
-# A commit that concludes a merge (after conflicts, or after pre-merge-commit refused it) or a squash runs the full
-# test suite first: git runs this hook then, not pre-merge-commit. Every other commit runs nothing.
+# Every commit scans staged changes for secrets with gitleaks.
+# A commit that concludes a merge (after conflicts, or after pre-merge-commit refused it) or a squash also runs the full
+# test suite first: git runs this hook then, not pre-merge-commit.
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks not found on PATH (install it: winget install Gitleaks.Gitleaks)" >&2
+  exit 1
+fi
+gitleaks git --staged --redact --no-banner || exit 1
 if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
   exec "$(dirname "$0")/full-suite"
 fi

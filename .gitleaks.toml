@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Recorded public platform HTML fixtures contain public client-side analytics keys"
+paths = ['''^tests/fixtures_api/platforms/.*\.html$''']
