@@ -239,6 +239,16 @@ class Kavita:
             msg = f"Kavita accepted the cover of series {series_id} but does not serve it"
             raise CoverError(msg)
 
+    def series_cover(self, series_id: int) -> bytes | None:
+        """Return the bytes of the series' current cover in Kavita, or None when Kavita serves none (404)."""
+        try:
+            body = self._call("GET", f"/api/Image/series-cover?seriesId={int(series_id)}").body
+        except http.HttpError as e:
+            if e.status == HTTPStatus.NOT_FOUND:
+                return None
+            raise
+        return body or None
+
     def has_uploaded_cover(self, series_id: int) -> bool:
         """Return whether the series' cover is one uploaded through the API.
 
@@ -247,12 +257,7 @@ class Kavita:
         series = self.series(series_id) or {}
         if not (series.get("coverImage") or "").startswith(f"series{int(series_id)}."):
             return False
-        try:
-            return bool(self._call("GET", f"/api/Image/series-cover?seriesId={int(series_id)}").body)
-        except http.HttpError as e:
-            if e.status == HTTPStatus.NOT_FOUND:
-                return False
-            raise
+        return bool(self.series_cover(series_id))
 
     def invalidate_volumes(self, series_id: int | None = None) -> None:
         """Drop cached volume listings (1 series, or all when series_id is None) before polling after a scan."""

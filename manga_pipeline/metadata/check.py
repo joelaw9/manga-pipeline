@@ -143,7 +143,23 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
     complete = any(m["status"] == refresh.COMPLETED for m in manga_rows) or (
         (records["mangabaka"] or {}).get("status") == MANGABAKA_COMPLETE
     )
-    cover = covers.pick(ctx, clients, manga_rows, records, series_id=series_id)
+    kid = series["kavita_series_id"]
+    written_cover = conn.execute(
+        "SELECT kavita_series_id, inputs, cover_sha256 FROM series_written WHERE series_id = %s", (series_id,)
+    ).fetchone()
+    written_sha = (
+        written_cover["cover_sha256"]
+        if (
+            kid is not None
+            and written_cover is not None
+            and written_cover["kavita_series_id"] == kid
+            and written_cover["inputs"] != ""
+            and written_cover["cover_sha256"] is not None
+        )
+        else None
+    )
+    lost_cover = kid is not None and written_sha is not None and not ctx.kavita.has_uploaded_cover(kid)
+    cover = covers.pick(ctx, clients, manga_rows, records, series=series)
     now = workflow.now(conn)
     with db.transaction(conn):
         if _ids_changed(conn, series, stored):
@@ -152,6 +168,12 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
         changed = _store(conn, series_id, known, records, now)
         _store_platform(conn, series_id, platform, now)
         store_mangadex_list(conn, series_id, md_list, now)
+        if lost_cover:
+            conn.execute(
+                """UPDATE series_written SET cover_sha256 = NULL
+                WHERE series_id = %s AND kavita_series_id = %s AND cover_sha256 = %s""",
+                (series_id, kid, written_sha),
+            )
         if cover is not None:
             covers.store(conn, series_id, cover)
         version = db.one_row(
@@ -170,6 +192,10 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
                 "changed": changed,
             },
         )[0]
+    if lost_cover:
+        log.warning(
+            "series %s (%s): Kavita lost its uploaded cover: stored cover hash cleared", series_id, series["name"]
+        )
     if retitled is not None:  # logged once its report is stored, before anything else can fail
         log.warning("%s (not applied)", retitled)
     covers.refresh_volumes(ctx, series_id)  # the cover list just stored may choose another file for a volume

@@ -501,3 +501,28 @@ def test_read_caches_handle_negative_lookups_and_progress_invalidations():
     assert kv.metadata(7).get("summary") == "a"
     kv.scan_library(1)
     assert kv.metadata(7).get("summary") == "b", "scan_library invalidates cached metadata"
+
+
+@budget(load="pure")
+def test_series_cover_and_has_uploaded_cover_handle_empty_404_and_500():
+    kv_404, _ = client(
+        {
+            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
+            "/api/Image/series-cover": http.HttpError(404, "http://k/api/Image/series-cover", b""),
+        }
+    )
+    assert kv_404.series_cover(7) is None, "404 returns None"
+    assert kv_404.has_uploaded_cover(7) is False, "missing file on 404 means no uploaded cover"
+
+    kv_empty, _ = client(
+        {
+            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
+            "/api/Image/series-cover": b"",
+        }
+    )
+    assert kv_empty.series_cover(7) is None, "empty body returns None"
+    assert kv_empty.has_uploaded_cover(7) is False, "empty body means no uploaded cover"
+
+    kv_500, _ = client({"/api/Image/series-cover": http.HttpError(500, "http://k/api/Image/series-cover", b"err")})
+    with pytest.raises(http.HttpError):
+        kv_500.series_cover(7)
