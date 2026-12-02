@@ -328,8 +328,7 @@ def _disambiguate_exact(
     ref: Sequence[tuple[str, float | None]],
     picked: Sequence[db.Row],
 ) -> tuple[suwayomi_replies.Manga, list[suwayomi_replies.Chapter], int] | str | None:
-    keys = {k for n in known if (k := names.key(n))}
-    exact = [h for h in hit_list if names.key(h["title"]) in keys]
+    exact = redownload.exact_hits(hit_list, known)
     if len(exact) <= 1:
         return None
     matched: list[tuple[suwayomi_replies.Manga, list[suwayomi_replies.Chapter], int]] = []

@@ -972,3 +972,16 @@ def test_chapter_published_file_index_exists(tmp_path):
     assert len(rows) == 1
     assert "published_file_id" in rows[0][0]
     assert "id DESC" in rows[0][0]
+
+
+@budget(load="db")
+def test_a_read_only_snapshot_reads_1_snapshot_and_is_closed_after(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        with db.read_only_snapshot(cfg) as snap:
+            before = one(snap, "SELECT count(*) FROM chapter WHERE series_id = %s", (sid,))
+            add_chapter(conn, sid, '["",null,null,1,""]')
+            after = one(snap, "SELECT count(*) FROM chapter WHERE series_id = %s", (sid,))
+    assert before == after == 0, "a write committed meanwhile is not seen: 1 snapshot"
+    assert snap.closed, "the connection is closed at the end"

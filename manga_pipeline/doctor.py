@@ -32,7 +32,7 @@ class _Snapshot:
 
 def _read_snapshot(cfg: config.Config) -> _Snapshot:
     library_id = cfg["kavita"]["library_id"]
-    with db.read_only(cfg) as conn, conn.transaction():
+    with db.read_only_snapshot(cfg) as conn:
         published = [
             (int(r[0]), str(r[1]))
             for r in conn.execute("SELECT id, library_path FROM published_file ORDER BY id").fetchall()

@@ -28,6 +28,7 @@ from manga_pipeline import (
     notices,
     workflow,
 )
+from manga_pipeline.db import sql
 
 
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
@@ -79,15 +80,18 @@ def _wait_for_r8_context(ctx: workflow.Context, chapter: db.Row) -> workflow.Wai
         why = baseline.take(ctx, series)
         if why:
             return workflow.Waiting("bulk_conversion", {"why": why})
-    sibling = ctx.conn.execute(
-        """SELECT 1 FROM chapter
-        WHERE series_id = %s AND id <> %s AND stage = 'discover' AND status IN ('ready', 'claimed')
-        LIMIT 1""",
-        (chapter["series_id"], chapter["id"]),
-    ).fetchone()
-    if sibling is not None:
+    if sibling_at_discover(ctx.conn, chapter["series_id"], chapter["id"]):
         return workflow.Waiting("bulk_conversion", {"why": "waiting for sibling chapters to finish discover"})
     return None
+
+
+def sibling_at_discover(conn: db.Connection, series_id: int, chapter_id: int) -> bool:
+    """Return whether another chapter of the series is still to finish discover (ready or claimed there)."""
+    query = sql.SQL("SELECT 1 FROM chapter WHERE series_id = %s AND id <> %s AND {} LIMIT 1").format(
+        workflow.AT_DISCOVER.format(c=sql.Identifier("chapter"))
+    )
+    sibling = conn.execute(query, (series_id, chapter_id)).fetchone()
+    return sibling is not None
 
 
 def _place_unnumbered(

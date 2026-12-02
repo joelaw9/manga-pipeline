@@ -12,7 +12,7 @@ import pytest
 from manga_pipeline import archive, config, db, discovery, intake, workflow
 from manga_pipeline.stages import discover
 
-from tests.builders import present, settle
+from tests.builders import add_chapter, add_series, present, settle, site_cfg
 from tests.timing import budget
 from tests.world import World, cbz, comicinfo
 
@@ -540,3 +540,26 @@ def test_existing_dated_excludes_redownloading_chapters_with_original(world):
     assert isinstance(outcome, workflow.Done), f"expected Done, got {outcome!r}"
     ((placed,),) = world.rows("SELECT number FROM chapter WHERE id = %s", chapter_id)
     assert placed == 1.5, f"expected placement between Ch.1 and Ch.6 (1.5), not after redownloading Ch.5: {placed}"
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("stage", "columns", "want"),
+    [
+        ("discover", {}, True),
+        ("discover", {"status": "claimed", "claimed_by": "process@x"}, True),
+        ("discover", {"status": "waiting", "waiting_on": "bulk_conversion"}, False),
+        ("discover", {"status": "needs_human"}, False),
+        ("validate", {}, False),
+    ],
+    ids=["ready", "claimed", "waiting", "needs-human", "past-discover"],
+)
+def test_sibling_at_discover_is_another_chapter_still_to_finish_discover(tmp_path, stage, columns, want):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        own = add_chapter(conn, sid, '["",null,null,1,""]')
+        add_chapter(conn, sid, '["",null,null,2,""]', stage=stage, **columns)
+        add_chapter(conn, add_series(conn, name="Beta"), '["",null,null,1,""]')
+        got = discover.sibling_at_discover(conn, sid, own)
+    assert got is want, "a ready or claimed chapter of the series at discover; not itself, not another series'"

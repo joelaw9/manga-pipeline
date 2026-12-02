@@ -834,3 +834,34 @@ def test_retry_series_and_reset_clear_baseline_pass_at(ctx):
         workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
     workflow.reset(ctx.conn)
     assert workflow.get_meta(ctx.conn, "intake.baseline_pass_at") is None
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("last_error", "dropped"),
+    [
+        (None, False),
+        (workflow.DROPPED_BY_PERSON, True),
+        ("dropped: the download is gone", True),
+        ("failed: no pages", False),
+        ("dropped", False),
+    ],
+    ids=["none", "by-a-person", "by-a-stage", "failed", "bare-word"],
+)
+def test_is_dropped_and_not_dropped_agree(tmp_path, last_error, dropped):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        cid = add_chapter(conn, add_series(conn, name="Alpha"), '["",null,null,1,""]', last_error=last_error)
+        kept = one(conn, sql.SQL("SELECT {} FROM chapter WHERE id = %s").format(workflow.NOT_DROPPED), (cid,))
+    assert workflow.is_dropped(last_error) is dropped, "only the 2 forms the writers write are dropped"
+    assert kept is (not dropped), "NOT_DROPPED is is_dropped's rule in SQL"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("stage", "file_id", "want"),
+    [("junk", None, True), ("convert", None, False), ("convert", 7, True), ("confirm", 7, True)],
+    ids=["droppable-stage", "later-stage", "names-its-file", "names-its-file-at-confirm"],
+)
+def test_may_drop_at_a_droppable_stage_or_any_stage_naming_its_file(stage, file_id, want):
+    assert workflow.may_drop(stage, file_id) is want, "DROPPABLE stages, and every stage for a chapter naming its file"
