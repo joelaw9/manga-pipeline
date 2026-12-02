@@ -71,6 +71,13 @@ def edit_changes(
     return out
 
 
+def restore_unedited(row: naming.Row[naming.RowKey], was: naming.Unedited) -> naming.Row[naming.RowKey]:
+    """Return a published row with the values its hand edits replaced put back (was: the file's unedited values)."""
+    left = was.copy()
+    volume, source = _edited_volume(row, None, left)
+    return dataclasses.replace(row, volume=volume, volume_source=source, title=_edited_title(row, None, left))
+
+
 def _edited_volume(
     row: naming.Row[naming.RowKey], edit: float | None, was: naming.Unedited
 ) -> tuple[float | None, str | None]:

@@ -30,7 +30,7 @@ from manga_pipeline import comicinfo as comicinfo_xml
 from manga_pipeline.metadata import naming
 from manga_pipeline.stages import publish
 
-from tests.builders import add_series, one, site_cfg
+from tests.builders import add_series, one, present, site_cfg
 from tests.timing import budget
 from tests.world import World, cbz, comicinfo
 
@@ -140,6 +140,17 @@ def test_a_rewrite_keeps_the_old_files_own_fields_and_pages_and_carries_the_seri
     assert fields["Series"] == SERIES, "the series-level fields now"
 
 
+@budget(load="db", seconds=30)
+def test_a_rewrite_keeps_the_last_valid_copy_of_a_repeated_element(world):
+    """A rewrite reads the old file's own fields as every other reader does (comicinfo.valid_fields)."""
+    library(world)
+    old = b"<ComicInfo><Number>2</Number><Year>2020</Year><Year>abc</Year></ComicInfo>"
+    with closing(db.connect(world.cfg)) as conn:
+        series = present(conn.execute("SELECT * FROM series").fetchone())
+        fields = rewrite.file_fields(world.context(conn, "export"), series, old, "1")
+    assert fields.get("Year") == "2020", "Year abc is invalid: the valid Year 2020 is kept"
+
+
 def crash_after(monkeypatch, step, name):
     """Arrange a crash (the process killed) right after finish's act `step` on the file named `name`.
 
@@ -177,7 +188,7 @@ def test_a_crash_after_each_act_of_a_rewrite_recovers_on_the_next_export(world, 
         (f"library/{SERIES}/Vol.2 Ch.3.cbz", "2", None),
     ], "finished from its recorded step"
     with zipfile.ZipFile(world.library / SERIES / "Vol.1 Ch.2.cbz") as z:
-        assert comicinfo_xml.read_fields(z.read("ComicInfo.xml"))["Volume"] == "2", "the new file is in place"
+        assert comicinfo_xml.read_all(z.read("ComicInfo.xml"))["Volume"] == "2", "the new file is in place"
     kept = config.abs_path(world.cfg["paths"]["retention"]) / "library-files" / SERIES
     assert (kept / name).stat().st_mtime > started, "the old file kept, with its retention period from now"
     scan(world)
