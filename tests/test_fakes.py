@@ -390,3 +390,16 @@ def test_series_with_files_in_2_folders_has_no_usable_folder(kav, tmp_path):
 def test_a_kavita_call_the_fake_does_not_answer_fails_loudly(kav):
     with pytest.raises(AssertionError, match="unexpected request"):
         kavita.Kavita.metadata(kav, 1)  # the real client's request: every public method the fake has answers it
+
+
+@pytest.mark.parametrize(
+    ("cover_image", "body", "expected"),
+    [("series7.png", b"img", b"img"), ("series7.png", b"", None), ("volume_1.png", b"img", None), (None, None, None)],
+)
+@budget(load="pure")
+def test_uploaded_cover_answers_as_the_client_does(kav, cover_image, body, expected):
+    if cover_image is not None:
+        kav.series_rows[7] = {"id": 7, "coverImage": cover_image}
+        kav.covers[7] = body
+    assert kav.uploaded_cover(7) == expected, "the client's rule: named series<id>.<ext>, served non-empty"
+    assert kav.has_uploaded_cover(7) is (expected is not None), "has_uploaded_cover is uploaded_cover's answer"

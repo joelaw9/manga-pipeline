@@ -55,7 +55,8 @@ def series_id(world, kavita_id):
 def due(world):
     """Return the Kavita ids of the series export would write now."""
     with closing(db.connect(world.cfg)) as conn:
-        ids = kavita_write.due(world.context(conn, "export"), kavita_write.tags.load())
+        ctx = world.context(conn, "export")
+        ids = kavita_write.due(ctx, kavita_write.tags.load(), duplicates=kavita_write.duplicate_series(ctx))
     return [world.rows("SELECT kavita_series_id FROM series WHERE id = %s", i)[0][0] for i in ids]
 
 
@@ -168,7 +169,9 @@ def test_the_cover_is_uploaded_once(world):
 def test_a_series_never_checked_gets_no_write(world):
     world.kavita_series("Solo Leveling")
     with closing(db.connect(world.cfg)) as conn:
-        assert kavita_write.due(world.context(conn, "export"), kavita_write.tags.load()) == [], "no data, no write"
+        ctx = world.context(conn, "export")
+        rules = kavita_write.tags.load()
+        assert kavita_write.due(ctx, rules, duplicates=kavita_write.duplicate_series(ctx)) == [], "no data, no write"
 
 
 @budget(load="db")
@@ -558,25 +561,20 @@ def test_find_duplicates_matches_ids_and_bracket_stripped_names_and_skips_parts_
     )
     assert merge.find_duplicates(entries, exempt={4}) == {1, 2, 8}, "exempting 1 member of a pair clears both members"
 
-    base = merge.SeriesFields(
-        summary=None,
-        genres=(),
-        tags=("Action",),
-        status=None,
-        age_rating=None,
-        age_rating_kavita=None,
-        language=None,
-        writers=(),
-        pencillers=(),
-        links=(),
-        kavita_ids={},
-    )
-    tagged = merge.with_duplicate(base, duplicate=True)
-    assert tagged.tags == ("Action", "Duplicate"), "Duplicate tag appended when duplicate=True"
-    assert merge.with_duplicate(tagged, duplicate=True).tags == ("Action", "Duplicate"), (
-        "Duplicate tag is not added twice"
-    )
-    assert merge.with_duplicate(base, duplicate=False).tags == ("Action",), "unchanged when duplicate=False"
+
+@budget(load="db")
+def test_a_duplicate_series_write_adds_the_duplicate_tag_to_its_stored_tags(world):
+    kavita_id = checked(world, tags_v2=[{"name": "Nobility", "weight": "core"}])
+    sid = series_id(world, kavita_id)
+    with closing(db.connect(world.cfg)) as conn:
+        rules = kavita_write.tags.load()
+        ctx = world.context(conn, "export")
+        stored = merge.stored(conn, sid, rules).tags
+        assert stored, "the stored fields hold tags"
+        assert "Duplicate" not in stored, "the stored fields know nothing of duplicates"
+        kavita_write.write(ctx, sid, rules, duplicate=True)
+    sent = [t["title"] for t in meta(world, kavita_id).get("tags", [])]
+    assert sent == [*stored, "Duplicate"], "a duplicate series' tags are its stored tags and Duplicate"
 
 
 @budget(5.0, load="db")

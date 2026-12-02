@@ -756,6 +756,52 @@ def test_end_waits_propagates_transient_errors_without_charging_attempts(ctx):
     assert (cur["status"], cur["attempts"], cur["last_error"]) == ("waiting", 0, None)
 
 
+def two_waiting(ctx, on):
+    """Add 1 series' 2 chapters waiting on `on`; return their ids in id order."""
+    series = add_series(ctx.conn, "S")
+    ids = [add_chapter(ctx.conn, series, f"c{n}", "confirm", number=n) for n in (1, 2)]
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'waiting', waiting_on = %s WHERE id = ANY(%s)", (on, ids))
+    return ids
+
+
+def first_broken(broken_id):
+    """Return a wait check raising ValueError for broken_id and holding for the others, and the ids it saw."""
+    seen = []
+
+    def check(_ctx, row):
+        seen.append(row["id"])
+        if row["id"] == broken_id:
+            msg = "500 from Kavita"
+            raise ValueError(msg)
+        return True
+
+    return check, seen
+
+
+@budget(load="db")
+def test_end_waits_charges_an_error_and_goes_on_to_the_next_chapter_without_stop_on(ctx):
+    first, second = two_waiting(ctx, "kavita_scan")
+    check, seen = first_broken(first)
+    workflow.end_waits(ctx, "kavita_scan", check)
+    assert seen == [first, second], "without stop_on an error ends no check"
+    assert (chapter(ctx.conn, first)["status"], chapter(ctx.conn, first)["attempts"]) == ("waiting", 1)
+    assert chapter(ctx.conn, second)["status"] == "ready", "the next chapter is still checked"
+
+
+@budget(load="db")
+def test_end_waits_charges_a_stop_on_error_then_ends_the_check_for_the_run(ctx):
+    first, second = two_waiting(ctx, "kavita_scan")
+    check, seen = first_broken(first)
+    workflow.end_waits(ctx, "kavita_scan", check, stop_on=(ValueError,))
+    assert seen == [first], "SPEC 'Pipeline': a stop_on error ends the check for the run"
+    cur = chapter(ctx.conn, first)
+    assert (cur["status"], cur["attempts"]) == ("waiting", 1), "the chapter that raised is charged 1 attempt"
+    assert "ValueError: 500 from Kavita" in cur["last_error"]
+    later = chapter(ctx.conn, second)
+    assert (later["status"], later["attempts"]) == ("waiting", 0), "a chapter after it is not checked this run"
+
+
 @budget(load="db")
 def test_free_dead_claims_without_part_frees_only_dead_owners(ctx):
     series = add_series(ctx.conn, "S")

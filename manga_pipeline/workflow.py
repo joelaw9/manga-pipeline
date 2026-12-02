@@ -612,12 +612,20 @@ def drain(ctx: Context, stages: Mapping[str, Stage], series_id: int | None = Non
     return done
 
 
-def end_waits(ctx: Context, on: str, holds: WaitCheck, *, transient: tuple[type[BaseException], ...] = ()) -> None:
+def end_waits(
+    ctx: Context,
+    on: str,
+    holds: WaitCheck,
+    *,
+    transient: tuple[type[BaseException], ...] = (),
+    stop_on: tuple[type[BaseException], ...] = (),
+) -> None:
     """Make every in-scope chapter waiting on `on` ready again at its stage when holds(ctx, chapter) is true.
 
     Or needs_human when it returns a NeedsHuman (no further wait can help). Transient errors and Unreachable
     propagate without charging an attempt; any other exception records 1 attempt and escalates to needs_human at
-    workflow.attempt_limit. The chapters of a needs_human series keep waiting.
+    workflow.attempt_limit. An exception of a `stop_on` type is charged so too, then ends the check for this run. The
+    chapters of a needs_human series keep waiting.
     """
     rows = ctx.conn.execute(
         sql.SQL("""SELECT c.* FROM chapter c JOIN series s ON s.id = c.series_id
@@ -644,6 +652,8 @@ def end_waits(ctx: Context, on: str, holds: WaitCheck, *, transient: tuple[type[
                 ).fetchone()
                 if updated is not None and updated["attempts"] >= limit:
                     needs_human(ctx.conn, "chapter", chapter["id"], f"{error} (after {limit} attempts)")
+            if isinstance(e, stop_on):
+                return
             continue
         if isinstance(ended, NeedsHuman):
             with db.transaction(ctx.conn):

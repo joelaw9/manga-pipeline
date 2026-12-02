@@ -133,13 +133,12 @@ def inputs(version: int, rules: tags.Rules, *, duplicate: bool = False) -> str:
     return f"{version}:{int(duplicate)}:{rules.fingerprint}:{CODE}"
 
 
-def due(ctx: workflow.Context, rules: tags.Rules, *, duplicates: set[int] | None = None) -> list[int]:
+def due(ctx: workflow.Context, rules: tags.Rules, *, duplicates: set[int]) -> list[int]:
     """Return the ids of the in-scope Kavita series with a completed check whose fields or cover need writing.
 
     Their written fields, duplicate status or cover are out of date, or written to another Kavita series (Kavita
     recreated it).
     """
-    dups = duplicate_series(ctx) if duplicates is None else duplicates
     rows = ctx.conn.execute(
         sql.SQL("""SELECT s.id FROM series s JOIN series_check k ON k.series_id = s.id
         LEFT JOIN series_written w ON w.series_id = s.id LEFT JOIN series_cover c ON c.series_id = s.id
@@ -149,7 +148,7 @@ def due(ctx: workflow.Context, rules: tags.Rules, *, duplicates: set[int] | None
                     || ':' || %(tags)s || ':' || %(merge)s
                 OR w.kavita_series_id <> s.kavita_series_id OR c.sha256 IS DISTINCT FROM w.cover_sha256)
         ORDER BY s.id""").format(scope=workflow.SCOPE),
-        {**workflow.scope_params(ctx.cfg), "dups": sorted(dups), "tags": rules.fingerprint, "merge": CODE},
+        {**workflow.scope_params(ctx.cfg), "dups": sorted(duplicates), "tags": rules.fingerprint, "merge": CODE},
     ).fetchall()
     return [r[0] for r in rows]
 
@@ -176,7 +175,7 @@ def run(ctx: workflow.Context) -> None:
             log.warning("series %s: fields not written: %s", series_id, e)
 
 
-def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate: bool | None = None) -> None:
+def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate: bool) -> None:
     """Write 1 series' fields to its Kavita series: scalars, lists, people, links and ids, then its cover.
 
     Nothing is written when Kavita no longer holds the series: its inputs and current cover are recorded, so it is due
@@ -186,7 +185,6 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate
     conn, kv = ctx.conn, ctx.kavita
     series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (series_id,))
     kid = series["kavita_series_id"]
-    is_dup = series_id in duplicate_series(ctx) if duplicate is None else duplicate
     # The version first: a check that commits before the fields are read only makes them newer than it says
     version = db.one_row(conn, "SELECT data_version FROM series_check WHERE series_id = %s", (series_id,))[0]
     state = _state(conn, series_id, kid)
@@ -194,21 +192,20 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate
         log.info("series %s (%s): not written: Kavita no longer holds series %s", series_id, series["name"], kid)
         cover = conn.execute("SELECT sha256 FROM series_cover WHERE series_id = %s", (series_id,)).fetchone()
         state["cover"] = cover[0] if cover else None
-        _record(conn, series_id, kid, inputs(version, rules, duplicate=is_dup), state)
+        _record(conn, series_id, kid, inputs(version, rules, duplicate=duplicate), state)
         return
-    raw_fields = merge.stored(conn, series_id, rules)
-    fields = merge.with_duplicate(raw_fields, duplicate=is_dup)
+    fields = merge.stored(conn, series_id, rules)
     imported = conn.execute("SELECT * FROM series_import WHERE series_id = %s", (series_id,)).fetchone()
 
     def record(*, final: bool = False) -> None:
-        _record(conn, series_id, kid, inputs(version, rules, duplicate=is_dup) if final else INCOMPLETE, state)
+        _record(conn, series_id, kid, inputs(version, rules, duplicate=duplicate) if final else INCOMPLETE, state)
 
     guard = _Guard(series, state, imported)
     _write_scalars(kv, kid, fields, guard)
     record()
     list_values: dict[str, tuple[str, ...] | None] = {
         "genres": fields.genres or None,
-        "tags": _tag_values(kv, kid, raw_fields.tags, duplicate=is_dup),
+        "tags": _tag_values(kv, kid, fields.tags, duplicate=duplicate),
     }
     _write_lists(kv, kid, list_values, guard, record)
     for key, lock, names_of in PEOPLE:
