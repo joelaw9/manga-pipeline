@@ -242,7 +242,7 @@ def _rewrite_file(r: db.Row, limit: int) -> str:
         return f"  file {r['id']} ({r['library_path']}): {r['pending_error']} (tried again by export)"
     if r["pending_error"]:
         fix = f"rewrite retry {r['id']}"
-        if r["pending_path"] is None or r["pending_step"] < rewrite.STEP_RENAMED:
+        if not rewrite.past_rename(r["pending_path"], r["pending_step"]):
             fix += f", or rewrite drop {r['id']}"
         return f"  file {r['id']} ({r['library_path']}): {r['pending_error']} -> {fix}"
     if r["pending_path"]:

@@ -8,7 +8,6 @@ D7.11): status from MangaBaka (else AniList, else MangaDex), age rating from Man
 language from MangaDex, writers and pencillers from AniList's staff.
 """
 
-import dataclasses
 import html.parser
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -107,13 +106,6 @@ class SeriesFields:
     links: tuple[str, ...]  # series page URLs, 1 per source
     # {"aniListId", "malId", "mangaBakaId"}: ints, None when unknown; aniListId 0 when the AniList id has no record
     kavita_ids: dict[str, int | None]
-
-
-def with_duplicate(series_fields: SeriesFields, *, duplicate: bool) -> SeriesFields:
-    """Return series_fields with DUPLICATE_TAG appended to tags when duplicate is True (and not already present)."""
-    if not duplicate or any(normalize(t) == normalize(DUPLICATE_TAG) for t in series_fields.tags):
-        return series_fields
-    return dataclasses.replace(series_fields, tags=(*series_fields.tags, DUPLICATE_TAG))
 
 
 def fields(records: SeriesRecords, agreed: Mapping[str, str], rules: tags.Rules) -> SeriesFields:

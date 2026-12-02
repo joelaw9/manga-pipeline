@@ -657,3 +657,16 @@ def test_series_cover_caches_and_invalidates_on_upload_refresh_and_scan():
     assert kv.series_cover(7) == b"img3", "refresh_covers invalidates _cover_cache"
     kv.scan_library(1)
     assert kv.series_cover(7) == b"img4", "scan_library clears _cover_cache"
+
+
+@pytest.mark.parametrize(
+    ("cover_image", "body", "expected"),
+    [("series7.png", b"img", b"img"), ("series7.png", b"", None), ("volume_1.png", b"img", None)],
+)
+@budget(load="pure")
+def test_uploaded_cover_is_the_served_image_of_a_cover_named_series_id(cover_image, body, expected):
+    kv, _ = client(
+        {"/api/Series/7": {**kavita_series(7, "N"), "coverImage": cover_image}, "/api/Image/series-cover": body}
+    )
+    assert kv.uploaded_cover(7) == expected, "uploaded: named series<id>.<ext> by Kavita and served non-empty"
+    assert kv.has_uploaded_cover(7) is (expected is not None), "has_uploaded_cover is uploaded_cover's answer"
