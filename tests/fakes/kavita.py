@@ -181,17 +181,9 @@ class FakeKavita(kavita.Kavita):
         self.covers[series_id] = image
 
     def series_cover(self, series_id):
+        """As Kavita: an empty image is no cover. uploaded_cover and has_uploaded_cover are the client's own."""
         self._asked("series_cover")
-        return self.covers.get(series_id)
-
-    def uploaded_cover(self, series_id):
-        self._asked("uploaded_cover")
-        if not (self.series_rows.get(series_id, {}).get("coverImage") or "").startswith(f"series{series_id}."):
-            return None
         return self.covers.get(series_id) or None
-
-    def has_uploaded_cover(self, series_id):
-        return self.uploaded_cover(series_id) is not None
 
     def volumes(self, series_id):
         self._asked("volumes")
