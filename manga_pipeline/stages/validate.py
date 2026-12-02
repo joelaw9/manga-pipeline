@@ -36,6 +36,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import check, covers
+from manga_pipeline.stages import discover
 
 log = logging.getLogger(__name__)
 MEASURE_BATCH = 25  # published files persisted per DB transaction during R13 backfill
@@ -426,13 +427,7 @@ def bulk_conversion_over(ctx: workflow.Context, chapter: db.Row) -> bool:
     if baseline.needed(series) and baseline.take(ctx, series) is not None:
         return False
     if chapter["stage"] == "discover":
-        sibling = ctx.conn.execute(
-            """SELECT 1 FROM chapter
-            WHERE series_id = %s AND id <> %s AND stage = 'discover' AND status IN ('ready', 'claimed')
-            LIMIT 1""",
-            (chapter["series_id"], chapter["id"]),
-        ).fetchone()
-        return sibling is None
+        return not discover.sibling_at_discover(ctx.conn, chapter["series_id"], chapter["id"])
     return True
 
 

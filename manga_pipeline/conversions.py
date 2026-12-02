@@ -192,13 +192,13 @@ class NotQueuedError(Exception):
 
 def download_chapters(conn: db.Connection, series_id: int) -> dict[str, list[db.Row]]:
     """Return the series' done download chapters, not dropped, by their download's stem, newest first."""
-    rows = conn.execute(
+    query = sql.SQL(
         """SELECT id, download_path, content_digest, source, source_url, suwayomi_chapter_id FROM chapter
         WHERE series_id = %s AND kind = 'download' AND status = 'done' AND download_path IS NOT NULL
-            AND content_digest IS NOT NULL AND coalesce(last_error, '') NOT LIKE 'dropped%%'
-        ORDER BY id DESC""",
-        (series_id,),
-    ).fetchall()
+            AND content_digest IS NOT NULL AND {not_dropped}
+        ORDER BY id DESC"""
+    ).format(not_dropped=workflow.NOT_DROPPED)
+    rows = conn.execute(query, (series_id,)).fetchall()
     by_stem: dict[str, list[db.Row]] = {}
     for r in rows:
         by_stem.setdefault(PurePosixPath(r["download_path"]).stem, []).append(r)

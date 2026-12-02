@@ -10,12 +10,8 @@ Database reads finish in 1 read-only snapshot before any share or archive I/O. I
 `<paths.scratch>/junk-inspect/<pid>/` (folders older than 1 day removed by a later call).
 """
 
-import contextlib
-import os
-import shutil
-import time
 import zipfile
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
 from PIL import Image, ImageCms
@@ -25,20 +21,8 @@ from manga_pipeline.junk import candidates, chapter_scan, groups, review, store
 from manga_pipeline.stages import junk as junk_stage
 
 SCRATCH = "junk-inspect"
-SCRATCH_AGE = 86400  # s: an earlier manual call's scratch folder older than this is removed at the next call
 PAGE_KINDS = ("page", "frame", "band", "logo")
 DECODE_ERRORS = (*archive.UNREADABLE, SyntaxError, ImageCms.PyCMSError, OSError)
-
-
-@contextlib.contextmanager
-def _snapshot(cfg: config.Config) -> Generator[db.Connection]:
-    """Yield a connection inside 1 read-only, repeatable-read transaction."""
-    conn = db.read_only(cfg)
-    try:
-        with conn.transaction():
-            yield conn
-    finally:
-        conn.close()
 
 
 def _scan_units(sc: chapter_scan.Scan) -> Iterator[tuple[int, str, str]]:
@@ -93,21 +77,12 @@ def _find_cbz(cfg: config.Config, row: db.Row) -> Path | None:
 
 
 def _dest_dir(cfg: config.Config, review_id: str | None) -> Path:
-    """Return the sheet output folder, creating it; outside a review, sweep folders older than SCRATCH_AGE."""
+    """Return the sheet output folder, creating it: the review's, else this call's scratch folder."""
     if review_id:
         dest = groups.folder(cfg, f"{review_id}-inspect")
         dest.mkdir(parents=True, exist_ok=True)
         return dest
-    root = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
-    if root.exists():
-        cutoff = time.time() - SCRATCH_AGE
-        for child in root.iterdir():
-            with contextlib.suppress(OSError):
-                if child.is_dir() and child.stat().st_mtime < cutoff:
-                    shutil.rmtree(child, ignore_errors=True)
-    dest = root / str(os.getpid())
-    dest.mkdir(parents=True, exist_ok=True)
-    return dest
+    return groups.scratch_folder(cfg, SCRATCH)
 
 
 def _contact_sheets(
@@ -192,7 +167,7 @@ def _read_single_page(cbz: Path, chapter_id: int, page: int) -> tuple[int, tuple
 
 def inspect_chapter(cfg: config.Config, chapter_id: int, page: int | None, review_id: str | None = None) -> list[str]:
     """Render edge + open-candidate pages (or 1 page with neighbours) of `chapter_id`; return summary lines."""
-    with _snapshot(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
         if chapter is None:
             msg = f"no chapter {chapter_id}"

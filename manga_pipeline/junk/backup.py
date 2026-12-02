@@ -36,7 +36,7 @@ def backup(cfg: config.Config, parent: Path) -> Path:
     if not db.built(cfg):
         msg = f"no database {cfg['database']['name']} built yet: nothing to back up"
         raise Refused(msg)
-    with db.read_only(cfg) as conn, conn.transaction():  # repeatable read: 1 snapshot for every table
+    with db.read_only_snapshot(cfg) as conn:  # 1 snapshot for every table
         stamp = db.now(conn)[:19].replace("-", "").replace(":", "").replace("T", "-")  # the server's clock
         folder = parent / f"junk-{stamp}"
         if folder.exists():

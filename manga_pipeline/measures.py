@@ -86,5 +86,9 @@ def junk(edit: JunkEdit, layout: str, width: int) -> float:
     """
     if layout == "pages":
         return len(edit["drop_pages"])
-    rows = sum(r["end"] - r["start"] for r in edit["strip_removed"] if r["why"] != "join")
-    return rows * 1000 / width if width else 0.0
+    return removed_rows(edit["strip_removed"]) * 1000 / width if width else 0.0
+
+
+def removed_rows(ranges: Iterable[RemovedRows]) -> int:
+    """Return the strip rows the ranges remove, the gutter rule's join rows left out."""
+    return sum(r["end"] - r["start"] for r in ranges if r["why"] != "join")

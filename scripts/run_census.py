@@ -13,7 +13,6 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import closing
 from typing import TypedDict
 
 from manga_pipeline import config, db, joins, names
@@ -70,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", help="config file (default: config.yaml)")
     args = parser.parse_args(argv)
     cfg = config.init(args.config)
-    with closing(db.read_only(cfg)) as conn, conn.transaction():
+    with db.read_only_snapshot(cfg) as conn:
         report = census(joins.published(conn, None))
     sys.stdout.write(json.dumps(report) + "\n")
     return 0

@@ -10,7 +10,7 @@ remove: [{path, chapter_id, dequeue}]}; a target is {source, manga_id, chapter_i
 
 import json
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -405,8 +405,7 @@ def _match(
     if found is not None:
         row = _pick_from_hit(ctx, chapter, ours, found)
         return None if row is None else target(ctx, row["id"])
-    keys = {k for n in known if (k := names.key(n))}
-    exact = [h for h in hit_list if names.key(h["title"]) in keys]
+    exact = exact_hits(hit_list, known)
     if len(exact) <= 1:
         return None
     matched: list[suwayomi_replies.Chapter] = []
@@ -417,7 +416,13 @@ def _match(
     return target(ctx, matched[0]["id"]) if len(matched) == 1 else None
 
 
-def pick_manga(hits: Sequence[suwayomi_replies.Manga], known: Iterable[str]) -> suwayomi_replies.Manga | None:
+def exact_hits(hits: Sequence[suwayomi_replies.Manga], known: Sequence[str]) -> list[suwayomi_replies.Manga]:
+    """Return the search hits whose title equals a known name by names.key, in their order."""
+    keys = {k for n in known if (k := names.key(n))}
+    return [h for h in hits if names.key(h["title"]) in keys]
+
+
+def pick_manga(hits: Sequence[suwayomi_replies.Manga], known: Sequence[str]) -> suwayomi_replies.Manga | None:
     """Return the 1 search hit that is the series, or None.
 
     It is the only one whose title equals a known name by names.key, else the only one at a fuzzy ratio of
@@ -426,7 +431,7 @@ def pick_manga(hits: Sequence[suwayomi_replies.Manga], known: Iterable[str]) -> 
     keys = {k for n in known if (k := names.key(n))}
     if not keys:
         return None
-    exact = [h for h in hits if names.key(h["title"]) in keys]
+    exact = exact_hits(hits, known)
     if exact:
         return exact[0] if len(exact) == 1 else None
     scored = sorted(((max(fuzz.ratio(names.key(h["title"]), k) for k in keys), h["id"], h) for h in hits), reverse=True)

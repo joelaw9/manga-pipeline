@@ -66,6 +66,9 @@ _ADOPTED_FILE = """EXISTS (SELECT 1 FROM published_file adopted_file
 # after every other chapter; it holds back only other such chapters in the claim gates. Fill {c} with
 # sql.Identifier(alias).
 REPLACES_ADOPTED = sql.SQL(f"({_ADOPTED_FILE} OR {_LINKED})")
+# A chapter {c} still to finish discover: ready or claimed there (a waiting one has stopped to wait). Fill {c} with
+# sql.Identifier(alias).
+AT_DISCOVER = sql.SQL("({c}.stage = 'discover' AND {c}.status IN ('ready', 'claimed'))")
 # A rebuild {c} (SPEC "Retroactive updates"): its download is a link of a file not of origin library. A done
 # conversion matches too (its file is of origin pipeline once replaced): read it with an open-chapter filter.
 REBUILD = sql.SQL(f"({_LINKED} AND NOT {_ADOPTED_FILE})")
@@ -415,8 +418,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
                     AND NOT (c.stage = 'junk' AND {c_scanned} AND EXISTS (
                         SELECT 1 FROM unscanned x WHERE x.series_id = c.series_id AND ({c_adopted} OR x.plain)))
                 AND NOT (c.stage = 'validate' AND s.origin = 'new' AND s.naming_basis IS NULL AND EXISTS (
-                    SELECT 1 FROM chapter d WHERE d.series_id = c.series_id AND d.stage = 'discover'
-                        AND d.status IN ('ready', 'claimed')))
+                    SELECT 1 FROM chapter d WHERE d.series_id = c.series_id AND {d_at_discover}))
                 AND NOT (c.stage = 'junk' AND s.origin = 'new'
                     AND NOT EXISTS (SELECT 1 FROM series_conversion sc WHERE sc.series_id = s.id)
                     AND (SELECT count(*) FROM chapter p
@@ -437,6 +439,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
                 admitted=ADMITTED,
                 c_not_paused=NOT_PAUSED.format(c=sql.Identifier("c")),
                 j_not_paused=NOT_PAUSED.format(c=sql.Identifier("j")),
+                d_at_discover=AT_DISCOVER.format(c=sql.Identifier("d")),
                 u_not_paused=NOT_PAUSED.format(c=sql.Identifier("u")),
                 c_scanned=SCANNED.format(c=sql.Identifier("c")),
                 u_scanned=SCANNED.format(c=sql.Identifier("u")),
@@ -765,7 +768,7 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
         if row["stage"] == "validate":
             fix += f", chapter use {row['id']} SUWAYOMI_CHAPTER_ID"
         cols = row.keys()
-        if row["stage"] in DROPPABLE or ("published_file_id" in cols and row["published_file_id"] is not None):
+        if may_drop(row["stage"], row["published_file_id"] if "published_file_id" in cols else None):
             fix += f", chapter drop {row['id']}"
         return f"chapter {row['id']} ({row['name']} / {row['identity']}, at {row['stage']}): {reason}", fix
     fix = f"retry --series {row['id']}"
@@ -1018,6 +1021,16 @@ def replace_notes(conn: db.Connection, chapter_id: int, prefix: str, notes: Iter
 
 
 DROPPED_BY_PERSON = "dropped by a person"  # the last_error of a chapter `chapter drop` ended
+DROPPED_PREFIX = "dropped: "  # the last_error of a chapter a stage dropped, before the stage's reason
+# A chapter row (its last_error) that is not dropped; NULL is not dropped.
+NOT_DROPPED = sql.SQL("(last_error IS NULL OR (last_error <> {} AND NOT starts_with(last_error, {})))").format(
+    sql.Literal(DROPPED_BY_PERSON), sql.Literal(DROPPED_PREFIX)
+)
+
+
+def is_dropped(last_error: str | None) -> bool:
+    """Return whether a chapter's last_error says it was dropped, by a person or by a stage (NOT_DROPPED's rule)."""
+    return last_error is not None and (last_error == DROPPED_BY_PERSON or last_error.startswith(DROPPED_PREFIX))
 
 
 def live_page_sizes(conn: db.Connection, series_id: int) -> list[tuple[int, int]]:
@@ -1094,14 +1107,20 @@ def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Conn
         record(conn)
 
 
-def _droppable_stages(conn: db.Connection, chapter_id: int) -> tuple[str, ...]:
-    """Return DROPPABLE, or every stage for a chapter naming its file.
+def may_drop(stage: str, published_file_id: int | None) -> bool:
+    """Return whether `chapter drop` may drop a needs_human chapter at stage.
 
-    A chapter naming its file is a rewrite, or a better copy (SPEC "Retroactive updates"): it holds the file's 1
-    open-chapter place.
+    It may at a DROPPABLE stage, and at any stage when it names its file: a chapter naming its file is a rewrite, or a
+    better copy (SPEC "Retroactive updates"), and holds the file's 1 open-chapter place.
     """
+    return stage in DROPPABLE or published_file_id is not None
+
+
+def _droppable_stages(conn: db.Connection, chapter_id: int) -> tuple[str, ...]:
+    """Return the stages at which the chapter may be dropped (may_drop)."""
     row = conn.execute("SELECT published_file_id FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
-    return STAGES if row is not None and row["published_file_id"] is not None else DROPPABLE
+    file_id = None if row is None else row["published_file_id"]
+    return tuple(s for s in STAGES if may_drop(s, file_id))
 
 
 def _refuse_unless_human(conn: db.Connection, chapter_id: int, stages: Collection[str]) -> db.Row:
@@ -1222,7 +1241,7 @@ def _outcome_columns(
             (outcome.on, json.dumps(outcome.data)),
         )
     elif isinstance(outcome, Dropped):  # not listed
-        set_, values = sql.SQL("status = 'done', last_error = %s, notes = NULL"), (f"dropped: {outcome.reason}",)
+        set_, values = sql.SQL("status = 'done', last_error = %s, notes = NULL"), (f"{DROPPED_PREFIX}{outcome.reason}",)
     else:  # Unreachable: no attempt; NeedsHuman: needs_human sets the status
         set_, values = sql.SQL("status = 'ready'"), ()
     return set_ + sql.SQL(", retry_after = NULL"), values, None

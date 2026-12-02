@@ -15,7 +15,7 @@ from PIL import Image
 from manga_pipeline import cli, config, db, retention
 from manga_pipeline.junk import candidates, groups, inspect_pages, review, sheet_draw
 
-from tests.builders import config_file
+from tests.builders import config_file, site_cfg
 from tests.test_junk_stage import Site, band_cbz, open_candidates
 from tests.timing import budget
 from tests.world import cbz, logo_cbz
@@ -39,7 +39,7 @@ def test_inspect_chapter_renders_edge_and_middle_candidate_pages_and_marks_open_
     (cand,) = open_candidates(site)
     stale_dir = config.abs_path(site.cfg["paths"]["scratch"]) / inspect_pages.SCRATCH / "old-pid"
     stale_dir.mkdir(parents=True)
-    old_time = time.time() - inspect_pages.SCRATCH_AGE - 60
+    old_time = time.time() - groups.SCRATCH_AGE - 60
     os.utime(stale_dir, (old_time, old_time))
 
     cfg_path = str(config_file(tmp_path, site.cfg))
@@ -271,3 +271,23 @@ def test_inspect_handles_logo_split_strip_and_stale_scans_and_reraises_share_err
     monkeypatch.setattr(inspect_pages.zipfile, "ZipFile", raise_share)
     with pytest.raises(OSError, match="share dropped"):
         inspect_pages.inspect_chapter(site.cfg, ch_id, None)
+
+
+@budget(load="fs")
+def test_a_scratch_folder_sweeps_other_calls_old_folders_only(tmp_path):
+    cfg = site_cfg(tmp_path, built=False)
+    root = config.abs_path(cfg["paths"]["scratch"]) / "some-command"
+    own, old, young = root / str(os.getpid()), root / "1", root / "2"
+    stray = root / "note.txt"
+    for d in (own, old, young):
+        d.mkdir(parents=True)
+    stray.write_bytes(b"")
+    aged = time.time() - groups.SCRATCH_AGE - 60
+    for p in (own, old, stray):
+        os.utime(p, (aged, aged))
+    got = groups.scratch_folder(cfg, "some-command")
+    assert got == own, "this process's folder, <scratch>/<name>/<pid>"
+    assert own.is_dir(), "its own folder is kept, however old"
+    assert not old.exists(), "another call's folder over SCRATCH_AGE is removed"
+    assert young.is_dir(), "a younger one is kept"
+    assert stray.exists(), "only folders are swept"

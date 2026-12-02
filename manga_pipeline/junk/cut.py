@@ -17,10 +17,8 @@ the arguments and the decision built) is unchanged.
 import contextlib
 import hashlib
 import itertools
-import os
 import re
 import shutil
-import time
 from collections.abc import Collection, Generator, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple
@@ -54,7 +52,6 @@ GREEN, BLUE, ORANGE = (0, 170, 0), (0, 90, 255), (255, 140, 0)
 COLOUR: dict[Kind, Colour] = {"cut": GREEN, "keep": BLUE}
 DIGEST_HEX = 16  # hex digits of a digest
 SCRATCH = "junk-cut"  # <paths.scratch>/junk-cut/<pid>/: a call's sheets (outside a review) and its pages (x/)
-SCRATCH_AGE = 86400  # s: an earlier call's scratch folder older than this is removed at the next call
 RULER_W = 64  # span sheet: the row ruler's column (px), a row number every RULER_STEP rows
 RULER_STEP = 100
 MARK_W = 5  # span sheet: a marked unit's green bar in the ruler (px)
@@ -151,17 +148,6 @@ class Inputs(NamedTuple):
     state: Json
 
 
-@contextlib.contextmanager
-def _snapshot(cfg: config.Config) -> Generator[db.Connection]:
-    """Yield a connection inside 1 read-only, repeatable-read transaction: every read of 1 proposal (db.read_only)."""
-    conn = db.read_only(cfg)
-    try:
-        with conn.transaction():
-            yield conn
-    finally:
-        conn.close()
-
-
 def checked_others(scanned: Sequence[int], hand: Collection[int], cap: int) -> tuple[list[int], int]:
     """Return the scanned chapters checked besides those in hand, the cap newest by id, and how many are left over.
 
@@ -229,10 +215,11 @@ def _inputs(conn: db.Connection, series: db.Row, named: Sequence[int], candidate
     key = store.series_key(series)
     known = [r[0] for r in conn.execute("SELECT key FROM junk_watermark WHERE series_key = %s ORDER BY key", (key,))]
     rows = conn.execute(
-        sql.SQL("""SELECT c.id, c.stage = 'junk' AND c.status <> 'done'
-                AND s.candidates::jsonb @> to_jsonb(%s::bigint) AS waits
+        sql.SQL("""SELECT c.id, {waiting} AND s.candidates::jsonb @> to_jsonb(%s::bigint) AS waits
             FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id
-            WHERE c.series_id = %s AND {} ORDER BY c.id""").format(_scanned()),
+            WHERE c.series_id = %s AND {scanned} ORDER BY c.id""").format(
+            waiting=candidates.WAITING.format(c=sql.Identifier("c")), scanned=_scanned()
+        ),
         (candidate, series["id"]),
     ).fetchall()
     scanned = [r["id"] for r in rows]
@@ -426,18 +413,8 @@ def _waiting_strips(cfg: config.Config, inp: Inputs, work: Path) -> Generator[St
 
 @contextlib.contextmanager
 def _workspace(cfg: config.Config) -> Generator[Path]:
-    """Yield this call's scratch folder; earlier calls' over SCRATCH_AGE old go first, its pages (x/) at its end."""
-    root = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
-    own = root / str(os.getpid())
-    if root.exists():
-        for old in root.iterdir():
-            try:
-                aged = old != own and time.time() - old.stat().st_mtime > SCRATCH_AGE
-            except OSError:  # another junk cut removed it meanwhile (Windows: PermissionError while delete-pending)
-                continue
-            if aged:
-                shutil.rmtree(old, ignore_errors=True)
-    own.mkdir(parents=True, exist_ok=True)
+    """Yield this call's scratch folder (groups.scratch_folder); its pages (x/) are removed at its end."""
+    own = groups.scratch_folder(cfg, SCRATCH)
     try:
         yield own
     finally:
@@ -776,7 +753,7 @@ def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Pa
         msg = "a cut names at least 1 cut range (CHAPTER:START:END without :keep)"
         raise workflow.Refused(msg)
     by = _by_chapter(args.ranges)
-    with _snapshot(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id), list(by))
     hand = [_hand(_named_strip(cfg, inp, c, work), inp) for c in by]
     versions = [_version(h, by[h.strip.row["id"]], inp.key, inside=args.inside) for h in hand]
@@ -824,7 +801,7 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
     From the lowest-id chapter waiting on the candidate (current strip scan, content digest, usable download) where
     the side removes rows; its refs the units there in the half toward that edge. Refused when none.
     """
-    with _snapshot(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         cand = _open_candidate(conn, args.candidate, review_id)
         inp = _inputs(conn, _candidate_series(conn, cand), [], args.candidate)
     decider, why = _decider(review_id), list[str]()
@@ -1242,7 +1219,7 @@ def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, 
     In the lowest-id chapter waiting on it (at junk, not done, current strip scan, content digest, usable download);
     its nearest seeds above and below are named, even outside the window. Refused when no unit there matches.
     """
-    with _snapshot(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         cand = _open_candidate(conn, candidate, review_id)
         inp = _inputs(conn, _candidate_series(conn, cand), [], candidate)
         open_units = _open_units(conn, inp.key)
@@ -1287,7 +1264,7 @@ def _window_spans(cfg: config.Config, chapter: int, rows: strip.Rows, review_id:
     if rows[1] - rows[0] > strip_units.EDGE_PX:
         msg = f"--spans {chapter} {rows[0]}:{rows[1]}: at most {strip_units.EDGE_PX} rows at a time"
         raise workflow.Refused(msg)
-    with _snapshot(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         series = _in_review_scope(conn, _series_of(conn, [chapter]), [chapter], review_id)
         inp = _inputs(conn, series, [chapter])
         open_units = _open_units(conn, inp.key)
@@ -1311,7 +1288,7 @@ def _window_spans(cfg: config.Config, chapter: int, rows: strip.Rows, review_id:
 
 def _region_spans(cfg: config.Config, chapter: int, region: str, review_id: str | None, work: Path) -> list[str]:
     """Draw a chapter's first or last EDGE_PX rows (an.region_bounds), its seeds and open candidates marked."""
-    with _snapshot(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         series = _in_review_scope(conn, _series_of(conn, [chapter]), [chapter], review_id)
         inp = _inputs(conn, series, [chapter])
         open_units = _open_units(conn, inp.key)

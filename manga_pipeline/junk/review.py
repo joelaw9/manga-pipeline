@@ -133,7 +133,7 @@ def format_listing(
     for n, members in enumerate(bundled, 1):
         for r in members:
             labels.setdefault(r["id"], []).append(f"bundle {n}")
-    counts = _waiting_counts(conn, [int(r["id"]) for r in rows])
+    counts = waiting_counts(conn, [int(r["id"]) for r in rows])
     out: list[str] = []
     for r in rows:
         folder = candidates.folder(cfg, r["folder"])
@@ -153,24 +153,18 @@ def format_listing(
     return out
 
 
-def _waiting_counts(conn: db.Connection, candidate_ids: Sequence[int]) -> dict[int, int]:
+def waiting_counts(conn: db.Connection, candidate_ids: Sequence[int]) -> dict[int, int]:
     """Return {candidate_id: waiting chapter count} for all candidate_ids in 1 query."""
     if not candidate_ids:
         return {}
-    rows = conn.execute(
-        """SELECT cid::bigint, count(DISTINCT c.id) FROM junk_scan js
-        JOIN chapter c ON c.id = js.chapter_id
-        CROSS JOIN LATERAL jsonb_array_elements_text(js.candidates::jsonb) AS cid
-        WHERE c.stage = 'junk' AND c.status != 'done' AND cid::bigint = ANY(%s)
-        GROUP BY cid::bigint""",
-        (list(candidate_ids),),
-    ).fetchall()
+    query = sql.SQL(
+        """SELECT cid::bigint, count(DISTINCT w.chapter_id) FROM (SELECT js.chapter_id, js.candidates FROM {}) w
+        CROSS JOIN LATERAL jsonb_array_elements_text(w.candidates::jsonb) AS cid
+        WHERE cid::bigint = ANY(%s)
+        GROUP BY cid::bigint"""
+    ).format(candidates.WAITING_SCANS)
+    rows = conn.execute(query, (list(candidate_ids),)).fetchall()
     return {int(cid): int(n) for cid, n in rows}
-
-
-def chapters(conn: db.Connection, candidate_id: int) -> int:
-    """How many chapters wait on a candidate."""
-    return db.one_row(conn, sql.SQL("SELECT count(*) FROM {}").format(candidates.WAITING_FOR), (candidate_id,))[0]
 
 
 def get_open(conn: db.Connection, candidate_id: int, review_id: str | None) -> db.Row:

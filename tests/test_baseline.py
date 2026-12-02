@@ -15,7 +15,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from manga_pipeline import adoption, archive, baseline, config, db, export, intake, preflight, process, state, workflow
+from manga_pipeline import (
+    adoption,
+    archive,
+    baseline,
+    config,
+    db,
+    export,
+    intake,
+    measures,
+    preflight,
+    process,
+    state,
+    workflow,
+)
 from manga_pipeline import comicinfo as comicinfo_xml
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import naming, step
@@ -948,3 +961,13 @@ def test_adoption_plan_rejects_fractional_volume_as_problem():
     assert isinstance(found, adoption.Problem), f"expected Problem, got {found!r}"
     assert found.kind == "volume"
     assert "not a whole number" in found.text
+
+
+@budget(load="pure")
+def test_removed_rows_leave_out_the_gutter_rule_s_join_rows():
+    ranges: list[measures.RemovedRows] = [
+        {"start": 0, "end": 10, "why": "junk"},
+        {"start": 20, "end": 25, "why": "join"},
+        {"start": 30, "end": 33, "why": "credit"},
+    ]
+    assert measures.removed_rows(ranges) == 13, "every removed range counts but a join range"

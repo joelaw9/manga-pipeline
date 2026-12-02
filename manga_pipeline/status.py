@@ -229,7 +229,7 @@ def _conversions(conn: db.Connection) -> list[str]:
     if restored:
         lines.append(f"  {restored} restored adopted file(s), not converted again until a person acts")
     for r in rows:
-        dropped = (r["last_error"] or "").startswith("dropped")
+        dropped = workflow.is_dropped(r["last_error"])
         why = "replacement given up" if r["stage"] == "publish" and not dropped else r["last_error"]
         lines.append(f"  file {r['id']} ({r['library_path']}) left as it is: chapter {r['chapter_id']}, {why}")
     return lines if len(lines) > 1 else [*lines, "  none"]
