@@ -143,7 +143,10 @@ _OVERRIDE_CACHE: dict[Path, tuple[int, int, int, Overrides]] = {}
 
 
 def _read_override(path: Path) -> tuple[str, tuple[int, int, int] | None] | None:
-    """Read raw override YAML text and its stable (mtime_ns, ctime_ns, size) key, or None if missing."""
+    """Read raw override YAML text and its stable (mtime_ns, ctime_ns, size) key, or None if missing.
+
+    OverrideError when the file is not UTF-8.
+    """
     try:
         before = path.stat()
         raw = path.read_text(encoding="utf-8")
@@ -153,6 +156,9 @@ def _read_override(path: Path) -> tuple[str, tuple[int, int, int] | None] | None
             raise
         _OVERRIDE_CACHE.pop(path, None)
         return None
+    except UnicodeDecodeError as e:
+        msg = f"{path}: not UTF-8 text: {e}"
+        raise OverrideError(msg) from None
     key_before = (before.st_mtime_ns, before.st_ctime_ns, before.st_size)
     key_after = (after.st_mtime_ns, after.st_ctime_ns, after.st_size)
     return raw, (key_before if key_before == key_after else None)

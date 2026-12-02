@@ -135,6 +135,15 @@ def test_a_malformed_override_is_an_override_error(tmp_path, text, match):
 
 
 @budget(load="fs")
+def test_an_override_file_not_in_utf8_is_an_override_error_naming_it(tmp_path):
+    """A hand-saved Windows-1252 file is refused as malformed (a person fixes it), not an uncaught decode error."""
+    path = tmp_path / "Solo Leveling.yaml"
+    path.write_bytes("name: Café\n".encode("cp1252"))
+    with pytest.raises(volumes.OverrideError, match=r"Solo Leveling\.yaml: not UTF-8"):
+        volumes.override_file(tmp_path, "Solo Leveling")
+
+
+@budget(load="fs")
 def test_a_series_without_an_override_file_has_none(tmp_path):
     assert volumes.override_file(tmp_path, "Solo Leveling") is None, "only an override basis needs the file"
 

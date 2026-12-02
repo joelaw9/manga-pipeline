@@ -214,7 +214,7 @@ def plan(path: str, members: list[str], xml: bytes | None) -> File | Problem:
     """
     name = PurePosixPath(path).name
     try:
-        fields = {k: v for k, v in comicinfo.read_all(xml).items() if comicinfo.field_ok(k, v)} if xml else {}
+        fields = comicinfo.valid_fields(xml) if xml else {}
     except comicinfo.UNPARSEABLE:
         fields = {}
     item = names.parse(PurePosixPath(path).stem, fields.get("Number", ""))

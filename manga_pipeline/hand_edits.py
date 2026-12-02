@@ -7,13 +7,12 @@ chapters are named with them (metadata/naming.py).
 
 import json
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
 from manga_pipeline import chapter_names, db, names, volumes, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import naming
+from manga_pipeline.metadata import naming, rewrite_plan
 from manga_pipeline.replies import Json
 
 FIELDS = ("title", "volume")
@@ -295,10 +294,7 @@ def _chapters(
         was: naming.Unedited | None = None if file is None else file["unedited"]
         row = r
         if r.settled and was:
-            volume = names.to_volume(was["volume"]) if "volume" in was else r.volume
-            vsource = was.get("volume_source", r.volume_source)
-            title = (was["title"] or "") if "title" in was else r.title
-            row = replace(r, volume=volume, volume_source=vsource, title=title)
+            row = rewrite_plan.restore_unedited(r, was)
         restored.append(row)
     named = naming.resolve(series["naming_basis"], restored, overrides, mangadex, platform, edits=edits)
     out: list[NamedChapter] = []

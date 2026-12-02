@@ -436,7 +436,7 @@ def new_xml(stored: str, xml: bytes, chosen: series_name.Chosen) -> bytes:
     """
     try:
         fields: dict[str, str | int | None] = {
-            k: v for k, v in comicinfo.read_all(xml).items() if comicinfo.field_ok(k, v) and k != "LocalizedSeries"
+            k: v for k, v in comicinfo.valid_fields(xml).items() if k != "LocalizedSeries"
         }
         fields["Series"] = chosen.name
         if chosen.romaji:

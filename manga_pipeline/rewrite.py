@@ -558,8 +558,8 @@ def file_fields(ctx: workflow.Context, series: db.Row, old: bytes, volume: str |
     The series-level fields now, the old file's own fields, its links after the series' links, the series' name and
     localized name, and volume. VolumeError from the series' override file.
     """
-    own = comicinfo.read_all(old)
-    kept = {k: v for k, v in own.items() if k not in SERIES_LEVEL and comicinfo.field_ok(k, v)}
+    own = comicinfo.valid_fields(old)
+    kept = {k: v for k, v in own.items() if k not in SERIES_LEVEL}
     elements = comicinfo_stage.series_fields(ctx, series, None, None, own)
     old_links = (own.get("Web") or "").split()
     links = (elements["Web"] or "").split()

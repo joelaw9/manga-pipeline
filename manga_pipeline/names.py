@@ -42,23 +42,23 @@ MAIN_LABELS = ["chapter", "chap", "episode", "ch", "ep", "rem", "prologue", "sto
 NUMBER_ONLY_LABELS = {"story", "day", "page", "#"}
 _LABEL = "|".join(re.escape(label).replace(r"\ ", r"\s+") for label in SIDE_LABELS + MAIN_LABELS)
 # "Chapter 45-1" / "Episode 15-2" / "Chapter 172-5": hyphen part = decimal part (ComicInfo Number says 45.1)
-_NUM = r"\d+(?:\.\d+)?(?:-\d+(?![\d.]))?"
+_NUM = r"[0-9]+(?:\.[0-9]+)?(?:-[0-9]+(?![0-9.]))?"
 NAME_RE = re.compile(
-    rf"^(?:vol(?:ume)?\.?\s*(?P<vol>\d+(?:\.\d+)?)\s*[,.]?\s*)?(?P<label>{_LABEL})(?![a-z])\.?\s*#?\s*(?P<num>{_NUM})?"
+    rf"^(?:vol(?:ume)?\.?\s*(?P<vol>[0-9]+(?:\.[0-9]+)?)\s*[,.]?\s*)?(?P<label>{_LABEL})(?![a-z])\.?\s*#?\s*(?P<num>{_NUM})?"
     rf"(?P<rest>.*)$",
-    re.IGNORECASE | re.ASCII,
+    re.IGNORECASE,
 )
 VOLUME_ONLY = re.compile(
-    r"^vol(?:ume)?\.?\s*(?P<vol>\d+(?:\.\d+)?)(?P<rest>(?:\s*[-_:].*)?)$", re.IGNORECASE | re.ASCII
+    r"^vol(?:ume)?\.?\s*(?P<vol>[0-9]+(?:\.[0-9]+)?)(?P<rest>(?:\s*[-_:].*)?)$", re.IGNORECASE
 )  # "Volume 1"
-CI_NUMBER = re.compile(r"\d+(?:\.\d+)?", re.ASCII)  # ComicInfo Number
-NUM_DOT = re.compile(r"^(?P<num>\d+(?:\.\d+)?)\.\s+(?P<rest>\S.*)$", re.ASCII)  # "64. Title"
+CI_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")  # ComicInfo Number
+NUM_DOT = re.compile(r"^(?P<num>[0-9]+(?:\.[0-9]+)?)\.\s+(?P<rest>\S.*)$")  # "64. Title"
 # leading season tags: "S1 - Chapter 1", "S1 Episode 29", "(S2) Episode 100", "[Season 2] Chapter 2"; a "_" before
 # the space is Suwayomi's ":" ("Season 2_ Chapter 3")
 SEASON_TAG = re.compile(
-    r"^\s*(?:\[\s*season\s*(\d+)\s*\]|\(\s*s(?:eason)?\s*(\d+)\s*\)|s(\d+)(?:\s*[-_])?(?=\s)|"
-    r"season\s*(\d+)\s*[-:_]?(?=\s))\s*",
-    re.IGNORECASE | re.ASCII,
+    r"^\s*(?:\[\s*season\s*([0-9]+)\s*\]|\(\s*s(?:eason)?\s*([0-9]+)\s*\)|s([0-9]+)(?:\s*[-_])?(?=\s)|"
+    r"season\s*([0-9]+)\s*[-:_]?(?=\s))\s*",
+    re.IGNORECASE,
 )
 LEAD_TAG = re.compile(r"^\s*[\[({〖【][^\])}〗】]*[\])}〗】]\s*")
 TITLE_SEP = re.compile(r"^\s*(?:[-_:]+\s*)+|\s*[-_:]+\s*$")
@@ -67,15 +67,15 @@ BRACKETS = re.compile(r"[\[({〖【][^\])}〗】]*[\])}〗】]")
 # (optionally numbered). "[Epilogue End]" is an end marker on a main chapter, not a side tag.
 SIDE_MARKER = re.compile(
     r"^\s*[\[({〖【]\s*(?P<side>"
-    + "|".join(re.escape(label) for label in SIDE_LABELS)
-    + r")(?:\s*\d+(?:\.\d+)?)?\s*[\])}〗】]",
-    re.IGNORECASE | re.ASCII,
+    + "|".join(re.escape(label).replace(r"\ ", r"\s+") for label in SIDE_LABELS)
+    + r")(?:\s*[0-9]+(?:\.[0-9]+)?)?\s*[\])}〗】]",
+    re.IGNORECASE,
 )
 # rated editions: "[R15]" (censored), "[R19]", "[R19 version]", "[🔞]" (uncensored)
-RATING = re.compile(r"[\[(]\s*(?:R-?(?P<age>\d{2})\+?(?:\s*version)?|(?P<adult>🔞))\s*[\])]", re.IGNORECASE | re.ASCII)
+RATING = re.compile(r"[\[(]\s*(?:R-?(?P<age>[0-9]{2})\+?(?:\s*version)?|(?P<adult>🔞))\s*[\])]", re.IGNORECASE)
 END_MARKER = re.compile(r"[\[({〖【][^\])}〗】]*\b(?:end|finale)\b[^\])}〗】]*[\])}〗】]", re.IGNORECASE)
 # a bare chapter label ("Chapter 18", "Ep. 3"): as a whole title it only repeats the number (naming, episodes)
-BARE_LABEL = re.compile(r"(?:chapter|ch\.?|episode|ep\.?)\s*\d+(?:\.\d+)?", re.IGNORECASE | re.ASCII)
+BARE_LABEL = re.compile(r"(?:chapter|ch\.?|episode|ep\.?)\s*[0-9]+(?:\.[0-9]+)?", re.IGNORECASE)
 MONTHS = {
     m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)
 }
@@ -173,6 +173,11 @@ def _peel(body: str) -> tuple[str | None, str, str]:
         return season, tags.strip(), body
 
 
+def _phrase(text: str) -> str:
+    """Return a matched label or side tag lower-cased, its words separated by 1 space whatever white space they had."""
+    return re.sub(r"\s+", " ", text.lower())
+
+
 def _match(body: str) -> NameMatch | None:
     """Return (season, tags, kind of match, regex match) for a name body, or None.
 
@@ -183,11 +188,7 @@ def _match(body: str) -> NameMatch | None:
         m = rx.match(rest)
         if not m:
             continue
-        if (
-            shape == "label"
-            and m.group("num") is None
-            and re.sub(r"\s+", " ", m.group("label").lower()) in NUMBER_ONLY_LABELS
-        ):
+        if shape == "label" and m.group("num") is None and _phrase(m.group("label")) in NUMBER_ONLY_LABELS:
             continue
         return season, tags, shape, m
     return None
@@ -209,7 +210,7 @@ def split_group(stem: str) -> tuple[str, str]:
     for k, ch in enumerate(stem):
         if ch == "_" and _numbered(stem[k + 1 :]):
             return stem[:k], stem[k + 1 :]
-    m = re.match(rf"^(?P<group>.+?)_(?=(?:vol(?:ume)?\.?\s*\d|(?:{_LABEL})(?![a-z])))", stem, re.IGNORECASE | re.ASCII)
+    m = re.match(rf"^(?P<group>.+?)_(?=(?:vol(?:ume)?\.?\s*[0-9]|(?:{_LABEL})(?![a-z])))", stem, re.IGNORECASE)
     if m and not _match(stem):
         return m.group("group"), stem[m.end() :]
     m = re.match(r"^(?P<group>[^_]+)_(?P<rest>.+)$", stem)
@@ -251,7 +252,7 @@ def _read_shape(item: Item, stem: str, hit: NameMatch) -> None:
     season, tags, shape, m = hit
     item.season = season
     if shape == "label":
-        label = re.sub(r"\s+", " ", m.group("label").lower())
+        label = _phrase(m.group("label"))
         item.label, item.volume, item.number = label, m.group("vol"), _hyphen_part(m.group("num"))
     elif shape == "volume":
         item.label, item.volume = "volume", m.group("vol")
@@ -306,10 +307,9 @@ def _kind(item: Item, texts: list[str], non_chapter_names: Iterable[str]) -> str
 
 def side_label(item: Item) -> str:
     """Return the side-story series an item belongs to: its own label, or the side tag's ("[Side Story] Chapter 1")."""
-    if item.label in SIDE_LABELS:
-        return item.label.replace("spin off", "spin-off")
-    m = SIDE_MARKER.match(item.title)
-    return m.group("side").lower() if m else ""
+    m = None if item.label in SIDE_LABELS else SIDE_MARKER.match(item.title)
+    label = item.label if m is None else _phrase(m.group("side"))
+    return label.replace("spin off", "spin-off") if label in SIDE_LABELS else ""
 
 
 def rating(title: str | None) -> str | None:
@@ -372,15 +372,19 @@ def _date_slot(lo: float | None, hi: float | None, used: set[float], *, open_end
 def place_by_date(existing: Sequence[tuple[float, str | None]], date: str) -> str | None:
     """Return a free chapter number for an unnumbered story chapter by its ComicInfo ISO date (SPEC "Validation", R8).
 
-    existing: [(chapter number, ISO date or None)] of the series' main chapters. Placed after the last chapter dated
-    on or before `date`, before the first dated chapter when older than all, or at the next integer after the last
-    chapter when no decimal slot is free. Returns None when `existing` has no dated chapters.
+    existing: [(chapter number, ISO date or None)] of the series' main chapters. Placed at the next integer after the
+    last chapter when dated after every dated chapter; else after the last chapter dated on or before `date`,
+    before the first dated chapter when older than all, or at the next integer after the last chapter when no decimal
+    slot is free. Returns None when `existing` has no dated chapters.
     """
     order = sorted(existing, key=lambda pair: pair[0])
     dated = [k for k, (_, d) in enumerate(order) if d]
     if not dated:
         return None
     before = [k for k in dated if (order[k][1] or "") <= date]
+    used = {n for n, _ in order}
+    if all((order[k][1] or "") < date for k in dated):
+        return fmt_num(_date_slot(order[-1][0], None, used, open_end=True))
     k = before[-1] if before else dated[0] - 1
     lo = order[k][0] if k >= 0 else None
     hi = (
@@ -388,7 +392,6 @@ def place_by_date(existing: Sequence[tuple[float, str | None]], date: str) -> st
         if lo is not None
         else (order[k + 1][0] if k + 1 < len(order) else None)
     )
-    used = {n for n, _ in order}
     num = _date_slot(lo, hi, used, open_end=hi is None)
     if num is None:
         num = _date_slot(order[-1][0], None, used, open_end=True)
@@ -460,10 +463,10 @@ def read_identity(text: str) -> list[str | None]:
 # STATUS_MARKERS ("(END)", "{END}", "[End of Season 1]", "(Season 2 Finale)").
 TITLE_MARKERS = (
     r"\[END\]",
-    r"\[End of Main Story\]",
-    r"[\(\{\[]\s*S(?:eason)?\s*\d+\s*-?\s*(?:END|START|Finale)\s*[\)\}\]]",
-    r"\[Season \d+\]",
-    r"[\(\[\{]\s*(?:END|End of Main Story|End of Season\s*\d+|Season\s*\d+\s*(?:END|Finale))\s*[\)\]\}]",
+    r"\[End\s+of\s+Main\s+Story\]",
+    r"[\(\{\[]\s*S(?:eason)?\s*[0-9]+\s*-?\s*(?:END|START|Finale)\s*[\)\}\]]",
+    r"\[Season\s+[0-9]+\]",
+    r"[\(\[\{]\s*(?:END|End\s+of\s+Main\s+Story|End\s+of\s+Season\s*[0-9]+|Season\s*[0-9]+\s*(?:END|Finale))\s*[\)\]\}]",
 )
 ILLEGAL = re.compile(r'[\\/:*?"<>|]')
 MAX_TITLE = 80
@@ -504,7 +507,7 @@ def clean_marker_title(title: str) -> str:
     〖Main Story Finale〗 -> Main Story Finale. Separators: " _ " was ":" before Suwayomi.
     """
     for m in TITLE_MARKERS:
-        title = re.sub(m, " ", title, flags=re.IGNORECASE | re.ASCII)
+        title = re.sub(m, " ", title, flags=re.IGNORECASE)
     title = re.sub(r"[〖【]\s*([^〗】]*?)\s*[〗】]", r"\1", title)
     title = re.sub(r"\s+_\s+|\s+:\s*", ": ", title)
     title = re.sub(r"\s+", " ", title)
