@@ -415,21 +415,43 @@ def test_confirm_treats_missing_library_root_as_unreachable_share(world, solo, m
     assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: share",)]
 
 
-@budget(load="db", seconds=3)
-def test_export_confirm_wait_propagates_kavita_http_error_without_charging_attempts(world, solo, monkeypatch):
-    _, manga = solo
-    world.download(manga, "Chapter 2")
+@budget(load="db", seconds=5)
+def test_export_kavita_error_in_the_scan_wait_charges_that_chapter_and_ends_the_check(world, monkeypatch):
+    broken = world.kavita_series("Alpha")
+    world.kavita_series("Beta")
+    for name in ("Alpha", "Beta"):
+        world.download(world.manga(name), "Chapter 2")
     through(world)
+    assert world.rows("SELECT status, waiting_on FROM chapter ORDER BY id") == [("waiting", "kavita_scan")] * 2
     world.rows("DELETE FROM meta WHERE key = 'export.last_success' RETURNING key")
+    real_series = world.kavita.series
+    asked = []
 
-    def boom(_series_id):
-        raise http.HttpError(500, "http://kavita/api/Series/volumes", b"")
+    def series(series_id):
+        asked.append(series_id)
+        if series_id == broken:
+            raise http.HttpError(500, f"http://kavita/api/Series/{series_id}", b"")
+        return real_series(series_id)
 
-    monkeypatch.setattr(world.kavita, "series_files", boom)
-    with pytest.raises(http.HttpError):
-        world.run(export)
-    assert world.rows("SELECT stage, status, attempts FROM chapter") == [("confirm", "waiting", 0)]
-    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_success'") == []
+    real_request = export.request_scan
+    requested = []
+
+    def request_scan(ctx):
+        requested.append(True)
+        real_request(ctx)
+
+    monkeypatch.setattr(world.kavita, "series", series)
+    monkeypatch.setattr(export, "request_scan", request_scan)
+    world.run(export)
+    assert asked == [broken], "SPEC 'Pipeline': a Kavita error reply ends the kavita_scan check for the run"
+    rows = world.rows("SELECT status, attempts, last_error FROM chapter ORDER BY id")
+    assert [(status, attempts) for status, attempts, _ in rows] == [("waiting", 1), ("waiting", 0)], (
+        "the chapter that raised is charged 1 attempt; the one after it is not checked"
+    )
+    assert "HttpError" in rows[0][2]
+    assert requested == [True], "the rest of the run goes on to the scan request"
+    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("ok",)]
+    assert world.rows("SELECT COUNT(*) FROM meta WHERE key = 'export.last_success'") == [(1,)]
 
 
 @budget(load="db", seconds=3)

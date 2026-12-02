@@ -10,7 +10,7 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 
-from manga_pipeline import config, db, notify, pause, preflight
+from manga_pipeline import config, db, notify, pause, preflight, rewrite
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
 
@@ -89,7 +89,6 @@ def queue_stalls(conn: db.Connection) -> list[str]:
 
 def queue_stuck_rewrites(conn: db.Connection, limit: int) -> list[str]:
     """Queue 1 incident per stuck published_file rewrite (attempts >= limit or failed Kavita re-read wait)."""
-    step_renamed = 3  # rewrite.STEP_RENAMED: past rename, `rewrite drop` is refused
     found: list[str] = []
     with db.transaction(conn):
         rows = conn.execute(
@@ -104,7 +103,7 @@ def queue_stuck_rewrites(conn: db.Connection, limit: int) -> list[str]:
             text = f"rewrite stuck for file {row['id']} ({row['library_path']}): {error}"
             fix = (
                 f"rewrite retry {row['id']}"
-                if row["pending_path"] is not None and row["pending_step"] >= step_renamed
+                if rewrite.past_rename(row["pending_path"], row["pending_step"])
                 else f"rewrite retry {row['id']} or rewrite drop {row['id']}"
             )
             notify.queue(conn, "incident", row["id"], text, fix)

@@ -287,15 +287,19 @@ class Kavita:
         self._cover_cache[sid] = result
         return result
 
-    def has_uploaded_cover(self, series_id: int) -> bool:
-        """Return whether the series' cover is one uploaded through the API.
+    def uploaded_cover(self, series_id: int) -> bytes | None:
+        """Return the image of the series' cover when it is one uploaded through the API, else None.
 
         Kavita names those series<id>.<ext> (a scan names its own after a volume), and serves its image.
         """
         series = self.series(series_id) or {}
         if not (series.get("coverImage") or "").startswith(f"series{int(series_id)}."):
-            return False
-        return bool(self.series_cover(series_id))
+            return None
+        return self.series_cover(series_id)
+
+    def has_uploaded_cover(self, series_id: int) -> bool:
+        """Return whether the series' cover is one uploaded through the API (`uploaded_cover`)."""
+        return self.uploaded_cover(series_id) is not None
 
     def invalidate_volumes(self, series_id: int | None = None) -> None:
         """Drop cached volume listings (1 series, or all when series_id is None) before polling after a scan."""

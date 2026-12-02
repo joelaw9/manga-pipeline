@@ -1162,3 +1162,23 @@ def test_set_id_deletes_only_overridden_source_fetched_and_leaves_unchecked_data
     assert world.rows("SELECT data_version, urgent FROM series_check WHERE series_id = %s", unchecked_sid) == [
         (0, True)
     ], "human.set_id on an unchecked series leaves data_version = 0 and sets urgent = true"
+
+
+@budget(load="db")
+def test_the_fallback_cover_compares_with_the_cover_the_client_calls_uploaded(world, monkeypatch):
+    kid = world.kavita_series("Fallback Series")
+    manga = world.manga("Fallback Series")
+    world.kavita.series_rows[kid]["coverImage"] = "volume_1.png"
+    monkeypatch.setattr(world.kavita, "uploaded_cover", lambda series_id: png(1000) if series_id == kid else None)
+    world.kavita.metadata_rows[kid] = {"webLinks": "https://anilist.co/manga/77"}
+    world.sources.anilist.records[("media", "77")] = {
+        "id": 77,
+        "format": "MANGA",
+        "coverImage": {"extraLarge": "https://al.invalid/77.png"},
+    }
+    world.sources.anilist.images["https://al.invalid/77.png"] = png(800)
+    world.suwayomi.thumbnails[manga] = png(700)
+    world.run(intake)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", series_id(world, kid)) == [], (
+        "Kavita's uploaded cover is what the client's uploaded_cover returns: an 800px fallback loses to its 1000px"
+    )
