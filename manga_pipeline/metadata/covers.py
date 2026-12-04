@@ -163,10 +163,7 @@ def _kavita_cover_width(
     """
     if kavita_series_id is None:
         return 0
-    kseries = ctx.kavita.series(kavita_series_id) or {}
-    if not (kseries.get("coverImage") or "").startswith(f"series{int(kavita_series_id)}."):
-        return 0
-    raw = ctx.kavita.series_cover(kavita_series_id)
+    raw = ctx.kavita.uploaded_cover(kavita_series_id)
     if raw is None:
         return 0
     if (

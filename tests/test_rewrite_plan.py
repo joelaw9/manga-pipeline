@@ -135,3 +135,24 @@ def test_open_chapters_and_side_stories_are_not_rewritten():
     rows = [pub(1, 1, None, "none"), pub(2, 1, None, "side", kind=SIDE), new(9, 2, src_volume="1")]
     got = rewrite_plan.changes("filename", rows, {"volumes": {1: "1-2"}}, naming.MangaDex({}))
     assert got == {1: (1, "override")}, "only published main chapters change"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("was", "want"),
+    [
+        ({"volume": "2", "volume_source": "mangadex", "title": "Orig"}, (2, "mangadex", "Orig")),
+        ({"title": None}, (5, "edit", "")),
+        ({"volume": "2", "volume_source": "mangadex"}, (2, "mangadex", "Edited")),
+    ],
+    ids=["volume-and-title", "title-only", "volume-only"],
+)
+def test_restore_unedited_puts_back_what_the_edits_replaced(was, want):
+    """1 rule for a file's unedited values: hand_edits' preview and edit_changes' restore read them alike."""
+    row = dataclasses.replace(pub(1, 3, 5, "edit"), title="Edited")
+    kept = dict(was)
+    got = rewrite_plan.restore_unedited(row, was)
+    assert (got.volume, got.volume_source, got.title) == want, got
+    assert was == kept, "the file's unedited values are read, not consumed"
+    changed = rewrite_plan.edit_changes([row], {}, {1: was})
+    assert changed[1][:3] == want, "a removed edit restores the same values"

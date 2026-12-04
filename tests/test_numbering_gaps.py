@@ -35,6 +35,26 @@ def test_place_by_date_slots_between_neighbours_before_first_and_after_last():
     assert names.place_by_date([(1.0, None), (2.0, None)], "2024-01-10") is None, "no dated chapters -> None"
 
 
+@budget(load="pure")
+@pytest.mark.parametrize(
+    "existing",
+    [
+        [(1.0, "2020-01-01"), (2.0, None), (3.0, None)],  # the newest chapters are undated
+        [(1.0, "2022-01-01"), (2.0, "2020-01-01"), (3.0, None)],  # dates out of number order
+    ],
+)
+def test_place_by_date_after_every_dated_chapter_is_the_next_integer(existing):
+    """SPEC "Validation": dated after all dated chapters -> the next integer after the last chapter, dated or not."""
+    assert names.place_by_date(existing, "2023-01-01") == "4", "after every dated chapter -> next integer after 3"
+
+
+@budget(load="pure")
+def test_place_by_date_on_the_newest_dated_chapter_s_day_is_after_it_not_after_all():
+    """Dated the same day as the newest dated chapter is not after it: placed after it, before the undated ones."""
+    existing = [(1.0, "2020-01-01"), (2.0, "2021-01-01"), (3.0, None)]
+    assert names.place_by_date(existing, "2021-01-01") == "2.5", "a tie is placed after its same-day neighbour"
+
+
 @budget(5.0, load="db")
 def test_unnumbered_download_with_comicinfo_date_places_between_neighbours_and_resolves(world):
     """Charlotte's 'Main Story Finale' (unnumbered, dated) places at a decimal between neighbours."""

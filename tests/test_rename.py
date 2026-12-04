@@ -251,6 +251,14 @@ def test_a_file_with_an_element_the_schema_does_not_take_rebuilds_without_it():
     assert got == {"Series": "New", "Number": "3"}, "Series the name, no stale LocalizedSeries, unknown element dropped"
 
 
+@budget(load="pure")
+def test_a_rebuilt_file_keeps_the_last_valid_copy_of_a_repeated_element():
+    """`series rename` reads a file's fields as every other reader does (comicinfo.valid_fields)."""
+    xml = b"<ComicInfo><Series>Old</Series><Number>3</Number><Volume>2</Volume><Volume>x</Volume></ComicInfo>"
+    got = comicinfo.read_all(rename.new_xml("f.cbz", xml, series_name.Chosen("New", "", "anilist")))
+    assert got.get("Volume") == "2", "Volume x is invalid: the valid Volume 2 is kept"
+
+
 def raising(error, real, on_kid):
     """Return a rename_series that raises error for on_kid and calls real for the others."""
 

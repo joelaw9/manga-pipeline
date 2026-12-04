@@ -12,7 +12,7 @@ import pytest
 from manga_pipeline import archive, config, db, discovery, intake, workflow
 from manga_pipeline.stages import discover
 
-from tests.builders import present, settle
+from tests.builders import add_chapter, add_series, present, settle, site_cfg
 from tests.timing import budget
 from tests.world import World, cbz, comicinfo
 
@@ -608,3 +608,26 @@ def test_discover_unnumbered_notice_records_content_digest_in_handled(tmp_path):
     assert isinstance(outcome_notice, workflow.Dropped)
     ((stored_digest,),) = world.rows("SELECT content_digest FROM handled_chapter WHERE outcome = 'dropped'")
     assert stored_digest == expected_digest
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("stage", "columns", "want"),
+    [
+        ("discover", {}, True),
+        ("discover", {"status": "claimed", "claimed_by": "process@x"}, True),
+        ("discover", {"status": "waiting", "waiting_on": "bulk_conversion"}, False),
+        ("discover", {"status": "needs_human"}, False),
+        ("validate", {}, False),
+    ],
+    ids=["ready", "claimed", "waiting", "needs-human", "past-discover"],
+)
+def test_sibling_at_discover_is_another_chapter_still_to_finish_discover(tmp_path, stage, columns, want):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        own = add_chapter(conn, sid, '["",null,null,1,""]')
+        add_chapter(conn, sid, '["",null,null,2,""]', stage=stage, **columns)
+        add_chapter(conn, add_series(conn, name="Beta"), '["",null,null,1,""]')
+        got = discover.sibling_at_discover(conn, sid, own)
+    assert got is want, "a ready or claimed chapter of the series at discover; not itself, not another series'"

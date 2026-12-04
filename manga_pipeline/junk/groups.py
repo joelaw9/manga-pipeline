@@ -5,9 +5,12 @@ GROUP_ASPECT) are linked, and the chains form groups (single link). A group of 2
 its members' unit images, each labelled with its candidate id, every sheet within the model's image bounds
 (SHEET_LONG_EDGE, SHEET_PIXELS) so it is read without being scaled down. Frames and logos are never grouped. A
 rest-of-card bundle's listed members (review.listed_bundles) are shown on sheets the same way, written with the groups'.
+Also the junk commands' scratch folders (scratch_folder): 1 per process, swept once SCRATCH_AGE old.
 """
 
+import os
 import shutil
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -22,6 +25,7 @@ SHEET_LONG_EDGE = 1568  # px: the model reads an image this long on its long edg
 SHEET_PIXELS = 1_150_000  # nor one of more pixels than this
 PER_ROW = 4  # members side by side on a sheet
 LABEL_PX = 28  # px of the label row under each member
+SCRATCH_AGE = 86400  # s: an earlier call's scratch folder older than this is removed at the next call
 FOLDER_PREFIX = "review-"  # a review's sheets folder: <paths.candidates>/review-<review id>
 
 
@@ -127,3 +131,23 @@ def remove_all(cfg: config.Config) -> None:
     """Remove every review's sheets: junk review runs it at its start and end (1 review in the fleet at a time)."""
     for sheets_folder in config.abs_path(cfg["paths"]["candidates"]).glob(f"{FOLDER_PREFIX}*"):
         shutil.rmtree(sheets_folder, ignore_errors=True)
+
+
+def scratch_folder(cfg: config.Config, name: str) -> Path:
+    """Return this process's scratch folder <paths.scratch>/<name>/<pid>, created.
+
+    Other calls' folders there older than SCRATCH_AGE are removed first; a folder another call removes meanwhile is
+    passed over (Windows: PermissionError while delete-pending).
+    """
+    root = config.abs_path(cfg["paths"]["scratch"]) / name
+    own = root / str(os.getpid())
+    if root.exists():
+        for old in root.iterdir():
+            try:
+                aged = old != own and old.is_dir() and time.time() - old.stat().st_mtime > SCRATCH_AGE
+            except OSError:
+                continue
+            if aged:
+                shutil.rmtree(old, ignore_errors=True)
+    own.mkdir(parents=True, exist_ok=True)
+    return own

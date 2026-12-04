@@ -793,3 +793,16 @@ def test_kavita_caches_return_deepcopies_and_scan_invalidates_only_target_librar
     vols1 = kv.volumes(1)
     vols1[0]["chapters"].clear()
     assert len(kv.volumes(1)[0]["chapters"]) == 1, "volumes cache returns deep copies"
+
+
+@pytest.mark.parametrize(
+    ("cover_image", "body", "expected"),
+    [("series7.png", b"img", b"img"), ("series7.png", b"", None), ("volume_1.png", b"img", None)],
+)
+@budget(load="pure")
+def test_uploaded_cover_is_the_served_image_of_a_cover_named_series_id(cover_image, body, expected):
+    kv, _ = client(
+        {"/api/Series/7": {**kavita_series(7, "N"), "coverImage": cover_image}, "/api/Image/series-cover": body}
+    )
+    assert kv.uploaded_cover(7) == expected, "uploaded: named series<id>.<ext> by Kavita and served non-empty"
+    assert kv.has_uploaded_cover(7) is (expected is not None), "has_uploaded_cover is uploaded_cover's answer"

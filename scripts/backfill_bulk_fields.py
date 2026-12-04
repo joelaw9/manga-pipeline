@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 
 from PIL import Image
 
-from manga_pipeline import archive, baseline, config, db, errors, rewrite_covers, workflow
+from manga_pipeline import archive, baseline, config, db, errors, measures, rewrite_covers, workflow
 from manga_pipeline.convert import record_reader
 from scripts import _common
 
@@ -64,7 +64,7 @@ def _strip_removed_rows(chapter: record_reader.RecordChapter) -> int:
     if not isinstance(edits, dict):
         return 0
     removed = (edits.get("reshape") or {}).get("removed") or []
-    return sum(r["end"] - r["start"] for r in removed if r["why"] != "join")
+    return measures.removed_rows(removed)
 
 
 def _compute_series_junk(

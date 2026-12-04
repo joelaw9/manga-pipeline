@@ -395,9 +395,10 @@ def test_ci_date_parts_names_the_unusable_values():
         ("Emile's Lovers_Special Episode 1", "special episode"),
         ("Spin off 2", "spin-off"),
         ("Easy Going Scans_Vol.2.5 Ch.56 - [Side Story] Chapter 1", "side story"),
+        ("[Spin off] Chapter 1", "spin-off"),
         ("Chapter 3", ""),
     ],
-    ids=["own-label", "spin-off-spelling", "side-tag", "main"],
+    ids=["own-label", "spin-off-spelling", "side-tag", "spin-off-tag-spelling", "main"],
 )
 def test_side_label(stem, want):
     assert names.side_label(p(stem)) == want, "its own label (spin off = spin-off), or its side tag's"
@@ -554,7 +555,49 @@ def test_parse_handles_non_decimal_comicinfo_number_on_hyphen_chapter_and_ignore
     # R6: fullwidth digits must not match CI_NUMBER, NUM_DOT, VOLUME_ONLY, SEASON_TAG, or RATING.
     ci_fw = names.parse("Teaser", "\uff12\uff16.\uff11\uff10")
     assert ci_fw.number is None, f"CI_NUMBER must reject fullwidth digits: {ci_fw}"
-    assert names.NUM_DOT.search("Ch.\uff11\uff10") is None
+    assert names.NUM_DOT.match("64. Title") is not None, "control: an ASCII number before the dot matches"
+    assert names.NUM_DOT.match("\uff16\uff14. Title") is None, "fullwidth digits before the dot do not"
     assert names.VOLUME_ONLY.fullmatch("Vol.\uff12") is None
     assert names.SEASON_TAG.search("(S\uff12)") is None
     assert names.RATING.search("[R\uff11\uff19]") is None
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("stem", "volume", "number"),
+    [
+        ("Grp_Chapter\u00a012", None, "12"),  # no-break space
+        ("Grp_Vol.1\u3000Chapter 3", "1", "3"),  # ideographic space
+        ("Grp_Ch.\u20097", None, "7"),  # thin space
+    ],
+)
+def test_any_unicode_white_space_separates_a_name_s_words(stem, volume, number):
+    """Numbers are ASCII digits only, but any Unicode white space separates words (SPEC "Library copies")."""
+    item = names.parse(stem)
+    assert (item.kind, item.volume, item.number) == (MAIN, volume, number), (
+        f"{stem!r} is volume {volume} chapter {number}, got {item}"
+    )
+
+
+@budget(load="pure")
+@pytest.mark.parametrize("stem", ["[Side\u00a0Story] Chapter 1", "[Side  Story] Chapter 1"], ids=["nbsp", "2-spaces"])
+def test_a_side_tag_s_white_space_does_not_change_the_chapter_s_identity(stem):
+    """The side tag's words read as the label's do: 1 identity for 1 side chapter, whatever its spaces."""
+    assert names.identity(names.parse(stem)) == names.identity(names.parse("[Side Story] Chapter 1")), stem
+
+
+@budget(load="pure")
+def test_a_title_marker_with_a_no_break_space_is_still_stripped():
+    assert names.clean_marker_title("Foo [End\u00a0of Main Story]") == "Foo", "a status marker whatever its spaces"
+
+
+@budget(load="pure")
+def test_a_bare_label_with_a_no_break_space_is_still_bare():
+    assert names.BARE_LABEL.fullmatch("Episode\u00a012"), "a bare label repeats the number whatever the space"
+
+
+@budget(load="pure")
+def test_a_hyphen_part_followed_by_a_decimal_is_not_the_chapter_s_part():
+    """The hyphen-part look-ahead refuses a digit or a dot after the part: "172-5.5" is chapter 172, title "5.5"."""
+    item = names.parse("Chapter 172-5.5")
+    assert (item.number, item.title) == ("172", "5.5"), item

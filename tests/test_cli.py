@@ -579,8 +579,8 @@ def test_state_doctor_reports_drift_ignores_purged_originals_and_skips_unreachab
     assert "retention/Src/Alpha/needed.cbz" in out, "missing protected retention paths are reported"
     assert "bad.yaml" in out
     assert "orphan.yaml" in out
-    assert "777" in out
-    assert "999" in out
+    assert "dead suwayomi_manga 777 " in out
+    assert "missing Kavita series 999 " in out
 
     # Unreachable services print warning and skip cleanly (still exits 1 only for local problems)
     def down(*_args, **_kwargs):
@@ -593,8 +593,8 @@ def test_state_doctor_reports_drift_ignores_purged_originals_and_skips_unreachab
     out2 = capsys.readouterr().out
     assert "warning: suwayomi unreachable" in out2
     assert "warning: kavita unreachable" in out2
-    assert "777" not in out2
-    assert "999" not in out2
+    assert "dead suwayomi_manga" not in out2, "an unreachable Suwayomi skips the link check"
+    assert "missing Kavita series" not in out2, "an unreachable Kavita skips the series check"
 
 
 @budget(load="db", seconds=5)

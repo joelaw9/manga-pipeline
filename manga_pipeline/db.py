@@ -266,6 +266,13 @@ def read_only(cfg: config.Config) -> Connection:
     return conn
 
 
+@contextmanager
+def read_only_snapshot(cfg: config.Config) -> Generator[Connection]:
+    """Yield a read_only connection inside 1 transaction (1 snapshot for every read); closed at the end."""
+    with closing(read_only(cfg)) as conn, conn.transaction():
+        yield conn
+
+
 def _check_exact_steps(conn: Connection) -> None:
     """SchemaError unless the database holds a schema record with exactly this program's steps."""
     if not _has_record(conn):

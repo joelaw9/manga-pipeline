@@ -333,9 +333,12 @@ def stuck(row: db.Row, limit: int) -> bool:
     return row["verdict"] is None and row["reviews"] >= limit
 
 
-# The scans of the not-done junk-stage chapters: a candidate one of them waits on is waited on.
-WAITING_SCANS = sql.SQL(
-    "junk_scan js JOIN chapter c ON c.id = js.chapter_id WHERE c.stage = 'junk' AND c.status != 'done'"
+# A not-done junk-stage chapter {c} (needs_human ones included): the chapters that wait on their scans' candidates.
+# Fill {c} with sql.Identifier(alias).
+WAITING = sql.SQL("({c}.stage = 'junk' AND {c}.status <> 'done')")
+# The scans of the WAITING chapters: a candidate one of them waits on is waited on.
+WAITING_SCANS = sql.SQL("junk_scan js JOIN chapter c ON c.id = js.chapter_id WHERE {}").format(
+    WAITING.format(c=sql.Identifier("c"))
 )
 WAITING_FOR = sql.SQL("{} AND js.candidates::jsonb @> to_jsonb(%s::bigint)").format(WAITING_SCANS)
 
@@ -415,15 +418,14 @@ def open_rows(conn: db.Connection) -> list[db.Row]:
     """
     waiting = conn.execute(
         sql.SQL("""WITH waited AS (
-            SELECT e.val::bigint AS cid, bool_or(NOT {adopted}) AS non_adopted
-            FROM junk_scan js JOIN chapter c ON c.id = js.chapter_id
-            CROSS JOIN LATERAL jsonb_array_elements_text(js.candidates::jsonb) AS e(val)
-            WHERE c.stage = 'junk' AND c.status != 'done'
+            SELECT e.val::bigint AS cid, bool_or(NOT s.adopted) AS non_adopted
+            FROM (SELECT js.candidates, {adopted} AS adopted FROM {scans}) s
+            CROSS JOIN LATERAL jsonb_array_elements_text(s.candidates::jsonb) AS e(val)
             GROUP BY e.val::bigint
         )
         SELECT k.* FROM junk_candidate k JOIN waited w ON w.cid = k.id
         ORDER BY k.reviews, NOT w.non_adopted, k.id""").format(
-            adopted=workflow.REPLACES_ADOPTED.format(c=sql.Identifier("c"))
+            adopted=workflow.REPLACES_ADOPTED.format(c=sql.Identifier("c")), scans=WAITING_SCANS
         )
     ).fetchall()
     decisions = store.decisions_of(conn, {r["series_key"] for r in waiting})

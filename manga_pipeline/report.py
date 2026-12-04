@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from manga_pipeline import config, db, workflow
+from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
 
 GIB = 1024**3
@@ -334,15 +335,16 @@ def _tally_convert(
 
 
 def _convert_lines(conn: db.Connection) -> list[str]:
-    rows = conn.execute(
+    query = sql.SQL(
         """SELECT convert_result FROM chapter
         WHERE kind = 'download'
           AND status = 'done'
           AND stage IN ('publish', 'confirm')
           AND convert_result IS NOT NULL
-          AND (last_error IS NULL OR (last_error <> 'dropped by a person' AND NOT starts_with(last_error, 'dropped: ')))
+          AND {not_dropped}
         """
-    ).fetchall()
+    ).format(not_dropped=workflow.NOT_DROPPED)
+    rows = conn.execute(query).fetchall()
     lines = ["Conversions (done chapters):"]
     if not rows:
         return [*lines, "  none"]

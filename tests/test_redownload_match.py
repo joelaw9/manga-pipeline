@@ -3,6 +3,8 @@
 Which search hit is the series and which chapter of another source is ours, over hand-built Suwayomi replies.
 """
 
+import pytest
+
 from manga_pipeline import names, redownload
 from manga_pipeline.replies import suwayomi
 
@@ -149,3 +151,15 @@ def test_an_aggregator_row_per_group_picks_our_scanlator_or_none():
     assert redownload.pick_chapter(*chapter_of("Other_Chapter 12"), reference(ORIGINAL), other) is None, (
         "2 groups, neither ours"
     )
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("titles", "want"),
+    [(["Alpha", "alpha!", "Beta", "!!"], [1, 2]), (["Beta", "Gamma"], [])],
+    ids=["key-equal-in-order", "none"],
+)
+def test_exact_hits_are_the_hits_whose_title_keys_to_a_known_name(titles, want):
+    hits = [hit(i + 1, t) for i, t in enumerate(titles)]
+    got = [h["id"] for h in redownload.exact_hits(hits, ["Alpha", "!"])]
+    assert got == want, "a title equal to a known name by names.key, in the hits' order; an empty key matches nothing"

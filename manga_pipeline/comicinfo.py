@@ -6,7 +6,7 @@ converter's optimizer/comicinfo.py; `from_kavita` comes with Phase 7c.
 
 import re
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
@@ -151,14 +151,6 @@ def _page_errors(
     return errors
 
 
-def read_fields(
-    xml_bytes: bytes, names: Iterable[str] = ("Series", "Title", "Number", "Volume", "Count")
-) -> dict[str, str]:
-    """Return {name: text} of the named top-level elements, stripped; '' for one that is absent or empty."""
-    root = ET.fromstring(xml_bytes)
-    return {n: (root.findtext(n) or "").strip() for n in names}
-
-
 def read_all(xml_bytes: bytes) -> dict[str, str]:
     """Return {element: text} of every non-empty top-level element but Pages, as written (unknown elements included).
 
@@ -217,6 +209,20 @@ def build(fields: Mapping[str, str | int | None], pages: Sequence[Mapping[str, s
     return xml
 
 
+def valid_fields(xml_bytes: bytes) -> dict[str, str]:
+    """Return {element: text} of the top-level elements but Pages whose text is valid for the schema (field_ok).
+
+    Stripped, empty ones left out; of a repeated element the last valid copy. ET.ParseError (UNPARSEABLE) for XML
+    that does not parse.
+    """
+    root = ET.fromstring(xml_bytes)
+    return {
+        child.tag: text
+        for child in root
+        if child.tag != "Pages" and (text := (child.text or "").strip()) and field_ok(child.tag, text)
+    }
+
+
 def parse_download_xml(xml: bytes | None, read_error: str | None = None) -> tuple[dict[str, str], str | None]:
     """Parse raw download ComicInfo.xml bytes into (schema-valid fields, problem or None).
 
@@ -228,15 +234,9 @@ def parse_download_xml(xml: bytes | None, read_error: str | None = None) -> tupl
     if xml is None:
         return {}, None
     try:
-        root = ET.fromstring(xml)
+        return valid_fields(xml), None
     except UNPARSEABLE as e:
         return {}, f"ComicInfo.xml does not parse: {type(e).__name__}: {e}"
-    fields = {
-        child.tag: text
-        for child in root
-        if child.tag != "Pages" and (text := (child.text or "").strip()) and field_ok(child.tag, text)
-    }
-    return fields, None
 
 
 def read_stored(stored: Mapping[str, str] | None, path: Path) -> tuple[dict[str, str], names.Item]:
@@ -268,9 +268,11 @@ def download_xml(path: Path) -> tuple[bytes | None, str | None]:
 
 
 def download_number(path: Path) -> str:
-    """Return a download's ComicInfo Number: '' without one, or for a ComicInfo.xml that is not used (download_xml)."""
-    xml, _ = download_xml(path)
-    return "" if xml is None else read_fields(xml, ("Number",))["Number"]
+    """Return a download's ComicInfo Number as read_download reads it.
+
+    '' without one, or for a ComicInfo.xml that is not used (download_xml).
+    """
+    return read_download(path)[0].get("Number", "")
 
 
 def read_download(path: Path) -> tuple[dict[str, str], names.Item]:
@@ -281,5 +283,5 @@ def read_download(path: Path) -> tuple[dict[str, str], names.Item]:
     """
     path = Path(path)
     xml, _ = download_xml(path)
-    fields = {} if xml is None else {k: v for k, v in read_all(xml).items() if field_ok(k, v)}
+    fields = {} if xml is None else valid_fields(xml)
     return fields, names.parse(path.stem, fields.get("Number", ""))

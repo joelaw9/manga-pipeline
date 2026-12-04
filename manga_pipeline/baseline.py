@@ -262,8 +262,7 @@ def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str
     edit: measures.JunkEdit = {"drop_pages": edits.get("drops") or [], "strip_removed": removed}
     if layout == "pages":
         return measures.junk(edit, layout, 0)
-    rows = sum(r["end"] - r["start"] for r in edit["strip_removed"] if r["why"] != "join")
-    if rows == 0:
+    if measures.removed_rows(edit["strip_removed"]) == 0:
         return 0.0
     path = folder / chapter["output"]
     try:

@@ -29,7 +29,7 @@ from tests.world import LIBRARY_ID, World, cbz
 
 
 @budget(load="db")
-def test_review_chapters_counts_only_waiting_junk_scans(tmp_path):
+def test_review_waiting_counts_count_only_waiting_junk_scans(tmp_path):
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
         sid = add_series(conn, name="Alpha")
@@ -38,6 +38,7 @@ def test_review_chapters_counts_only_waiting_junk_scans(tmp_path):
         )
         c_convert = add_chapter(conn, sid, identity='["",null,null,2,""]', stage="convert", status="ready")
         c_done = add_chapter(conn, sid, identity='["",null,null,3,""]', stage="junk", status="done")
+        c_human = add_chapter(conn, sid, identity='["",null,null,4,""]', stage="junk", status="needs_human")
         with db.transaction(conn):
             now = db.now(conn)
             cid = db.one_row(
@@ -46,13 +47,14 @@ def test_review_chapters_counts_only_waiting_junk_scans(tmp_path):
                 VALUES ('Alpha', 'page', 'k1', 'r', 'f1', %s) RETURNING id""",
                 (now,),
             )[0]
-            for ch in (c_waiting, c_convert, c_done):
+            for ch in (c_waiting, c_convert, c_done, c_human):
                 conn.execute(
                     """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
                     VALUES (%s, %s, 'd', '{}', %s, %s)""",
                     (ch, sid, now, json.dumps([cid])),
                 )
-        assert review.chapters(conn, cid) == 1, "only not-done junk-stage chapters are counted"
+        got = review.waiting_counts(conn, [cid, cid + 1])
+        assert got == {cid: 2}, "only not-done junk-stage chapters are counted, needs_human ones included"
 
 
 @budget(load="db")

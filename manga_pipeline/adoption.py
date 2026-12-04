@@ -34,6 +34,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients.kavita_match import normalize
+from manga_pipeline.db import sql
 from manga_pipeline.metadata import naming
 
 SCRATCH_PREFIX = "adopt-"  # <paths.scratch>/adopt-<series id>-<pid>/: the layout sample
@@ -123,10 +124,10 @@ def waiting(conn: db.Connection, series_id: int) -> str | None:
         "SELECT 1 FROM series_check WHERE series_id = %s AND data_version > 0", (series_id,)
     ).fetchone():
         return CHECK_WAIT
-    if conn.execute(
-        "SELECT 1 FROM chapter WHERE series_id = %s AND stage = 'discover' AND status IN ('ready', 'claimed') LIMIT 1",
-        (series_id,),
-    ).fetchone():
+    at_discover = sql.SQL("SELECT 1 FROM chapter WHERE series_id = %s AND {} LIMIT 1").format(
+        workflow.AT_DISCOVER.format(c=sql.Identifier("chapter"))
+    )
+    if conn.execute(at_discover, (series_id,)).fetchone():
         return DISCOVER_WAIT
     return None
 
@@ -214,7 +215,7 @@ def plan(path: str, members: list[str], xml: bytes | None) -> File | Problem:
     """
     name = PurePosixPath(path).name
     try:
-        fields = {k: v for k, v in comicinfo.read_all(xml).items() if comicinfo.field_ok(k, v)} if xml else {}
+        fields = comicinfo.valid_fields(xml) if xml else {}
     except comicinfo.UNPARSEABLE:
         fields = {}
     item = names.parse(PurePosixPath(path).stem, fields.get("Number", ""))

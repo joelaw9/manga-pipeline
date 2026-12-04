@@ -941,7 +941,7 @@ def test_a_call_leaves_no_pages_and_removes_an_old_scratch_folder(site, run):
     root = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH
     old = root / "999999"
     old.mkdir(parents=True)
-    stamp = time.time() - cut.SCRATCH_AGE - 60
+    stamp = time.time() - groups.SCRATCH_AGE - 60
     os.utime(old, (stamp, stamp))
     code, out, err = run("junk", "cut", *oracle(chapter))
     assert code == 0, err

@@ -83,6 +83,11 @@ VERSION = tuple(
 COMPARED = ("comicinfo_series", "comicinfo_title", "comicinfo_volume", "cover_volume", "joined_parts")
 
 
+def past_rename(pending_path: str | None, pending_step: int | None) -> bool:
+    """Whether a queued rewrite has renamed its file in: `rewrite drop` is refused, `rewrite retry` finishes it."""
+    return pending_path is not None and pending_step is not None and pending_step >= STEP_RENAMED
+
+
 def _set_null(columns: Iterable[str]) -> sql.Composed:
     """`column = NULL, ...` of columns, an SQL SET list."""
     return sql.SQL(", ").join(sql.SQL("{} = NULL").format(sql.Identifier(c)) for c in columns)
@@ -558,8 +563,8 @@ def file_fields(ctx: workflow.Context, series: db.Row, old: bytes, volume: str |
     The series-level fields now, the old file's own fields, its links after the series' links, the series' name and
     localized name, and volume. VolumeError from the series' override file.
     """
-    own = comicinfo.read_all(old)
-    kept = {k: v for k, v in own.items() if k not in SERIES_LEVEL and comicinfo.field_ok(k, v)}
+    own = comicinfo.valid_fields(old)
+    kept = {k: v for k, v in own.items() if k not in SERIES_LEVEL}
     elements = comicinfo_stage.series_fields(ctx, series, None, None, own)
     old_links = (own.get("Web") or "").split()
     links = (elements["Web"] or "").split()
@@ -1106,7 +1111,7 @@ def drop(conn: db.Connection, file_id: int, limit: int) -> db.Row:
         ):
             msg = f"published file {file_id} has no stuck rewrite"
             raise workflow.Refused(msg)
-        if row["pending_path"] is not None and row["pending_step"] >= STEP_RENAMED:
+        if past_rename(row["pending_path"], row["pending_step"]):
             msg = f"published file {file_id}'s rewrite has renamed its file in: rewrite retry {file_id} finishes it"
             raise workflow.Refused(msg)
         _give_up_copy(conn, row)

@@ -1,14 +1,14 @@
 """ComicInfo v2.1 (comicinfo; SPEC "Metadata", "Publishing").
 
 What Suwayomi writes vs what the metadata stage writes, every violation kind the validator reports, the value types,
-`field_ok`, `read_fields`, `read_all` and `build`. Ported from the bulk converter's tests/test_comicinfo.py.
+`field_ok`, `valid_fields`, `read_all` and `build`. Ported from the bulk converter's tests/test_comicinfo.py.
 """
 
 import xml.etree.ElementTree as ET
 
 import pytest
 
-from manga_pipeline import comicinfo
+from manga_pipeline import adoption, comicinfo
 
 from tests import pages as fx
 from tests.builders import present
@@ -220,12 +220,7 @@ def test_black_and_white_must_be_yes_no(part_one):
 @budget(load="pure")
 def test_build_skips_empty_fields():
     xml = comicinfo.build({"Series": "S", "Title": "", "Volume": None, "Number": 3})
-    assert comicinfo.read_fields(xml, ("Series", "Title", "Volume", "Number")) == {
-        "Series": "S",
-        "Title": "",
-        "Volume": "",
-        "Number": "3",
-    }, "the given values are written"
+    assert comicinfo.read_all(xml) == {"Series": "S", "Number": "3"}, "the given values are written"
     assert (b"<Title" in xml, b"<Volume" in xml, b"<Pages" in xml) == (False, False, False), (
         "empty fields and absent pages leave no element"
     )
@@ -243,18 +238,14 @@ def test_build_refuses_an_invalid_value():
         comicinfo.build({"Series": "S", "Volume": "1.5"})
 
 
-# read_fields, read_all
+# valid_fields, read_all
 
 
 @budget(load="pure")
-def test_read_fields_of_a_suwayomi_file():
-    assert comicinfo.read_fields(fx.suwayomi_comicinfo(title="Chapter 4 : Where Is She?", number="4")) == {
-        "Series": "Some Series",
-        "Title": "Chapter 4 : Where Is She?",
-        "Number": "4",
-        "Volume": "",
-        "Count": "",
-    }, "the default fields; absent ones are empty strings"
+def test_valid_fields_of_a_suwayomi_file():
+    got = comicinfo.valid_fields(fx.suwayomi_comicinfo(title="Chapter 4 : Where Is She?", number="4"))
+    assert (got["Series"], got["Title"], got["Number"]) == ("Some Series", "Chapter 4 : Where Is She?", "4")
+    assert "Volume" not in got, "an absent element is left out"
 
 
 @budget(load="pure")
@@ -298,6 +289,24 @@ def test_read_all_refuses_xml_that_does_not_parse():
 
 
 @budget(load="fs")
+def test_every_download_reader_takes_the_last_valid_copy_of_a_repeated_element(tmp_path):
+    """1 rule for a download's ComicInfo fields (valid_fields): of a repeated element, its last valid copy."""
+    page = {"001.jpg": fx.jpeg(fx.manga_page(seed=1))}
+    xml = b"<ComicInfo><Number>3</Number><Number>4</Number><Volume>2</Volume><Volume>x</Volume></ComicInfo>"
+    path = fx.cbz(tmp_path / "Teaser.cbz", page, comicinfo=xml)
+    want = {"Number": "4", "Volume": "2"}
+    assert comicinfo.parse_download_xml(xml) == (want, None), "discover's and validation's read"
+    assert comicinfo.read_download(path)[0] == want, "the comicinfo stage's read: Volume x is invalid, Volume 2 kept"
+    assert comicinfo.download_number(path) == "4", "the Number conversions and notices read is the same copy"
+    found = adoption.plan("library/S/Teaser.cbz", ["001.jpg"], xml)
+    assert isinstance(found, adoption.File), found
+    assert (found.number, found.volume) == ("4", "2"), "an adopted file's fields are read as a download's"
+    seven = b"<ComicInfo><Number/><Number>7</Number></ComicInfo>"
+    empty_first = fx.cbz(tmp_path / "Teaser 2.cbz", page, comicinfo=seven)
+    assert comicinfo.download_number(empty_first) == "7", "an empty first Number is no Number: the next one is read"
+
+
+@budget(load="fs")
 def test_download_xml_gives_the_xml_or_why_it_is_not_used(tmp_path):
     page = {"001.jpg": fx.jpeg(fx.manga_page(seed=1))}
     good = b"<ComicInfo><Number>5</Number></ComicInfo>"
@@ -331,11 +340,7 @@ def test_a_comicinfo_that_does_not_parse_gives_no_number_and_no_fields(tmp_path)
 def test_build_strips_xml_control_chars_and_enforces_int32_int64_and_rating_bounds():
     """M14: build strips XML 1.0 illegal control chars; field_ok enforces ASCII int32/int64 and 1-decimal rating."""
     xml = comicinfo.build({"Series": "Alpha\x0bBeta\x01", "Title": "\x0b", "Summary": "Line1\x0cLine2", "Number": "1"})
-    assert comicinfo.read_fields(xml, ("Series", "Title", "Summary")) == {
-        "Series": "AlphaBeta",
-        "Title": "",
-        "Summary": "Line1Line2",
-    }
+    assert comicinfo.read_all(xml) == {"Series": "AlphaBeta", "Summary": "Line1Line2", "Number": "1"}
     assert b"<Title" not in xml, "control-char-only field is omitted after stripping"
     page_xml = comicinfo.build({"Series": "S"}, pages=[{"Image": 0, "Key": "pg\x0b1"}])
     assert b'Key="pg1"' in page_xml, "Page attribute values have XML control chars stripped"

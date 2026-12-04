@@ -758,6 +758,52 @@ def test_end_waits_propagates_transient_errors_without_charging_attempts(ctx):
     assert (cur["status"], cur["attempts"], cur["last_error"]) == ("waiting", 0, None)
 
 
+def two_waiting(ctx, on):
+    """Add 1 series' 2 chapters waiting on `on`; return their ids in id order."""
+    series = add_series(ctx.conn, "S")
+    ids = [add_chapter(ctx.conn, series, f"c{n}", "confirm", number=n) for n in (1, 2)]
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'waiting', waiting_on = %s WHERE id = ANY(%s)", (on, ids))
+    return ids
+
+
+def first_broken(broken_id):
+    """Return a wait check raising ValueError for broken_id and holding for the others, and the ids it saw."""
+    seen = []
+
+    def check(_ctx, row):
+        seen.append(row["id"])
+        if row["id"] == broken_id:
+            msg = "500 from Kavita"
+            raise ValueError(msg)
+        return True
+
+    return check, seen
+
+
+@budget(load="db")
+def test_end_waits_charges_an_error_and_goes_on_to_the_next_chapter_without_stop_on(ctx):
+    first, second = two_waiting(ctx, "kavita_scan")
+    check, seen = first_broken(first)
+    workflow.end_waits(ctx, "kavita_scan", check)
+    assert seen == [first, second], "without stop_on an error ends no check"
+    assert (chapter(ctx.conn, first)["status"], chapter(ctx.conn, first)["attempts"]) == ("waiting", 1)
+    assert chapter(ctx.conn, second)["status"] == "ready", "the next chapter is still checked"
+
+
+@budget(load="db")
+def test_end_waits_charges_a_stop_on_error_then_ends_the_check_for_the_run(ctx):
+    first, second = two_waiting(ctx, "kavita_scan")
+    check, seen = first_broken(first)
+    workflow.end_waits(ctx, "kavita_scan", check, stop_on=(ValueError,))
+    assert seen == [first], "SPEC 'Pipeline': a stop_on error ends the check for the run"
+    cur = chapter(ctx.conn, first)
+    assert (cur["status"], cur["attempts"]) == ("waiting", 1), "the chapter that raised is charged 1 attempt"
+    assert "ValueError: 500 from Kavita" in cur["last_error"]
+    later = chapter(ctx.conn, second)
+    assert (later["status"], later["attempts"]) == ("waiting", 0), "a chapter after it is not checked this run"
+
+
 @budget(load="db")
 def test_free_dead_claims_without_part_frees_only_dead_owners(ctx):
     series = add_series(ctx.conn, "S")
@@ -856,3 +902,34 @@ def test_workflow_pure_helpers_after_claim_owner_scope_unusable_and_human_line(m
     assert fix_admitted == "retry --series 8"
     _, fix_kavita = workflow.human_line("series", db.row(id=8, name="S", origin="kavita", admitted_at=None), "err")
     assert fix_kavita == "retry --series 8"
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("last_error", "dropped"),
+    [
+        (None, False),
+        (workflow.DROPPED_BY_PERSON, True),
+        ("dropped: the download is gone", True),
+        ("failed: no pages", False),
+        ("dropped", False),
+    ],
+    ids=["none", "by-a-person", "by-a-stage", "failed", "bare-word"],
+)
+def test_is_dropped_and_not_dropped_agree(tmp_path, last_error, dropped):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        cid = add_chapter(conn, add_series(conn, name="Alpha"), '["",null,null,1,""]', last_error=last_error)
+        kept = one(conn, sql.SQL("SELECT {} FROM chapter WHERE id = %s").format(workflow.NOT_DROPPED), (cid,))
+    assert workflow.is_dropped(last_error) is dropped, "only the 2 forms the writers write are dropped"
+    assert kept is (not dropped), "NOT_DROPPED is is_dropped's rule in SQL"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("stage", "file_id", "want"),
+    [("junk", None, True), ("convert", None, False), ("convert", 7, True), ("confirm", 7, True)],
+    ids=["droppable-stage", "later-stage", "names-its-file", "names-its-file-at-confirm"],
+)
+def test_may_drop_at_a_droppable_stage_or_any_stage_naming_its_file(stage, file_id, want):
+    assert workflow.may_drop(stage, file_id) is want, "DROPPABLE stages, and every stage for a chapter naming its file"

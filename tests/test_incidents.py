@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from manga_pipeline import cli, db, export, incidents, intake, notify, pause, process, state, workflow
+from manga_pipeline import cli, db, export, incidents, intake, notify, pause, process, rewrite, state, status, workflow
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.errors import Unreachable
 
@@ -497,3 +497,39 @@ def test_watch_paused_skips_discord_send_when_webhook_invalid(cfg, caplog):
         ).fetchall()
         assert len(rows) == 1
         assert (rows[0]["sent_at"], rows[0]["failed"]) == (None, None), "notification row not claimed or failed"
+
+
+@pytest.mark.parametrize(
+    ("pending_path", "pending_step"), [(None, None), ("library/Alpha/Ch.1.cbz", 2), ("library/Alpha/Ch.1.cbz", 3)]
+)
+@budget(load="db")
+def test_incidents_status_and_drop_agree_on_a_rewrite_past_its_rename(cfg, pending_path, pending_step):
+    limit = cfg["workflow"]["attempt_limit"]
+    past = rewrite.past_rename(pending_path, pending_step)
+    assert past == (pending_step == rewrite.STEP_RENAMED), "past its rename: a queued rewrite at STEP_RENAMED or later"
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (
+                    series_id, library_path, identity, origin, state, indexed_since,
+                    pending_path, pending_staged, pending_attempts, pending_step, pending_error
+                ) VALUES (
+                    %s, 'library/Alpha/Ch.1.cbz', '["",null,null,1,""]', 'pipeline', 'confirmed',
+                    CASE WHEN %s::text IS NULL THEN '2026-01-01T00:00:00+00:00' END,
+                    %s, CASE WHEN %s::text IS NOT NULL THEN 'staging/r1.cbz' END, %s, %s, 'rename failed'
+                ) RETURNING id""",
+                (sid, pending_path, pending_path, pending_path, limit, pending_step),
+            )[0]
+        incidents.queue_stuck_rewrites(conn, limit)
+        fix = db.one_row(conn, "SELECT fix FROM notification WHERE kind = 'incident' AND item_id = %s", (fid,))["fix"]
+    assert (f"rewrite drop {fid}" not in fix) == past, "incidents offers rewrite drop only before the rename"
+    (line,) = [line for line in status.run(cfg) if f"file {fid} (" in line]
+    assert (f"rewrite drop {fid}" not in line) == past, "status offers rewrite drop only before the rename"
+    with closing(db.connect(cfg)) as conn:
+        if past:
+            with pytest.raises(workflow.Refused, match="renamed its file in"):
+                rewrite.drop(conn, fid, limit)
+        else:
+            rewrite.drop(conn, fid, limit)
