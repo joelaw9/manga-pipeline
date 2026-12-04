@@ -5,11 +5,15 @@ import os
 import time
 import zipfile
 from contextlib import closing
+from pathlib import Path
+
+import pytest
 
 from manga_pipeline import archive, config, db, retention
 
 from tests.builders import add_series, site_cfg
 from tests.timing import budget
+from tests.world import cbz
 
 
 def a_download(cfg, source="Src (EN)", title="Title", name="ch1.cbz"):
@@ -177,3 +181,86 @@ def test_protected_paths_includes_pending_previous_and_purge_preserves_it(tmp_pa
         assert kept in protected
         assert retention.purge(cfg, protected=protected) == 0
     assert kept.exists(), "pending_previous is preserved past retention_days until finish settles"
+
+
+@budget(load="fs")
+def test_kept_moves_or_finds_on_retry_and_returns_none_at_zero_days(tmp_path):
+    """Checks retention.kept moves a download, finds it on retry at retention_days=1, and returns None at 0."""
+    cfg1 = with_days(site_cfg(tmp_path), 1)
+    dl = a_download(cfg1, name="ch1.cbz")
+    dl.write_bytes(cbz(pages=2, seed="kept-test"))
+    digest = archive.digest_or_none(dl)
+    assert digest is not None
+
+    moved = retention.kept(cfg1, dl, digest)
+    assert moved is not None
+    assert moved.exists()
+    assert not dl.exists()
+
+    # Retry after crash (download already gone) still finds the retained file at retention_days=1
+    assert retention.kept(cfg1, dl, digest) == moved
+
+    # At retention_days=0, kept returns None even when a matching file is in retention
+    cfg0 = with_days(cfg1, 0)
+    assert retention.kept(cfg0, dl, digest) is None
+
+
+@budget(load="fs")
+def test_purge_uses_now_exact_cutoff_removes_nested_dirs_counts_all_and_keeps_root(tmp_path):
+    """Verifies purge honors now and exact cutoff, removes nested empty dirs, counts deletions, and keeps root."""
+    cfg = with_days(site_cfg(tmp_path), 2)
+    root = config.abs_path(cfg["paths"]["retention"])
+    now = 1_700_000_000.0
+    cutoff = now - 2 * retention.DAY
+
+    nested = root / "src" / "title"
+    nested.mkdir(parents=True, exist_ok=True)
+    f1, f2 = nested / "a.cbz", nested / "b.cbz"
+    f1.write_bytes(b"1")
+    f2.write_bytes(b"2")
+    os.utime(f1, (cutoff - 1, cutoff - 1))
+    os.utime(f2, (cutoff - 1, cutoff - 1))
+
+    keep_dir = root / "src" / "keep"
+    keep_dir.mkdir(parents=True, exist_ok=True)
+    exact = keep_dir / "exact.cbz"
+    exact.write_bytes(b"e")
+    os.utime(exact, (cutoff, cutoff))
+
+    # Mix protected and expired files in the same folder so protected skip must continue, not break
+    mix_dir = root / "mix"
+    mix_dir.mkdir(parents=True, exist_ok=True)
+    prot_a, exp_m, prot_z = mix_dir / "a_prot.cbz", mix_dir / "m_exp.cbz", mix_dir / "z_prot.cbz"
+    for p in (prot_a, exp_m, prot_z):
+        p.write_bytes(b"x")
+        os.utime(p, (cutoff - 10, cutoff - 10))
+
+    deleted = retention.purge(cfg, now=now, protected={prot_a, prot_z})
+    assert deleted == 3
+    assert not nested.exists(), "nested empty directory removed bottom-up"
+    assert exact.exists(), "file at exact cutoff mtime is kept"
+    assert prot_a.exists()
+    assert prot_z.exists()
+    assert not exp_m.exists(), "unprotected expired file after protected file is still deleted"
+
+    # Purging remaining files leaves root itself intact and removes all empty parents
+    os.utime(exact, (cutoff - 1, cutoff - 1))
+    assert retention.purge(cfg, now=now) == 3
+    assert root.exists(), "retention root directory itself is never removed"
+    assert list(root.iterdir()) == []
+
+
+@budget(load="fs")
+def test_purge_propagates_walk_oserror(tmp_path, monkeypatch):
+    """Ensures retention.purge passes on_error=_raise to Path.walk so unreadable folders raise."""
+    cfg = with_days(site_cfg(tmp_path), 7)
+    config.abs_path(cfg["paths"]["retention"]).mkdir(parents=True, exist_ok=True)
+
+    def failing_walk(_self, *, on_error=None, **_kwargs):
+        if on_error is not None:
+            on_error(PermissionError("denied"))
+        return iter(())
+
+    monkeypatch.setattr(Path, "walk", failing_walk)
+    with pytest.raises(PermissionError, match="denied"):
+        retention.purge(cfg)

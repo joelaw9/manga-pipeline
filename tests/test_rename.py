@@ -725,3 +725,61 @@ def test_rename_leaves_series_when_chosen_name_leaves_no_safe_folder_name(world)
         planned = rename.check(world.context(conn, "export"), rename.read_db(world.cfg, conn, [sid]))
     assert len(planned) == 1
     assert planned[0].problem == "its name leaves no folder name once made safe"
+
+
+@budget(load="db", seconds=15)
+def test_check_detects_in_run_name_clash_between_two_series(world):
+    """Ensures rename.check flags the second series as a clash when two series in one run choose the same name."""
+    sid1 = checked(world, "Shared Title", name="Series Alpha", al_id="200001")
+    sid2 = checked(world, "Shared Title", name="Series Beta", al_id="200002")
+    with closing(db.connect(world.cfg)) as conn:
+        planned = rename.check(world.context(conn, "export"), rename.read_db(world.cfg, conn, [sid1, sid2]))
+    assert planned[0].problem is None
+    assert planned[1].clash is True
+    assert planned[1].problem is not None
+    assert f"series {sid1} of this run gets that name" in planned[1].problem
+
+
+@budget(load="db", seconds=15)
+def test_finish_names_continues_past_behind_and_failing_series(world, monkeypatch):
+    """Checks finish_names skips series Kavita has not followed and continues past a Kavita write failure."""
+    sid1 = checked(world, "First New", "First Romaji", name="First Moved", al_id="200011")
+    sid2 = checked(world, "Second New", "Second Romaji", name="Second Moved", al_id="200012")
+    sid3 = checked(world, "Third New", "Third Romaji", name="Third Moved", al_id="200013")
+    kid2, _ = kavita(world, sid2)
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        planned = rename.check(ctx, rename.read_db(world.cfg, conn, [sid1, sid2, sid3]))
+        outcome = rename.Outcome()
+        rename.apply(ctx, planned, outcome)
+        assert len(outcome.localized) == 3
+
+        real_rename = world.kavita.rename_series
+
+        def flaky_rename(series_id, name, localized):
+            if series_id == kid2:
+                raise rename.http.HttpError(500, "http://kavita/rename", b"boom")
+            return real_rename(series_id, name, localized)
+
+        monkeypatch.setattr(world.kavita, "rename_series", flaky_rename)
+        rename.finish_names(ctx, outcome, behind=[outcome.localized[0]])
+    assert world.rows("SELECT comicinfo_series, localized_name FROM series WHERE id = %s", sid1) == [
+        ("First Moved", "First Moved")
+    ]
+    assert world.rows("SELECT comicinfo_series, localized_name FROM series WHERE id = %s", sid2) == [
+        ("Second Moved", "Second Moved")
+    ]
+    assert world.rows("SELECT comicinfo_series, localized_name FROM series WHERE id = %s", sid3) == [
+        ("Third New", "Third Romaji")
+    ]
+    assert any(f"series {sid2}: localized name not set:" in line for line in outcome.left)
+
+
+@budget(load="db", seconds=10)
+def test_waiting_reports_localized_name_when_localized_is_due(world):
+    """Verifies rename.waiting includes 'localized name' in status output when only localized name is due."""
+    sid = checked(world, "Solo Leveling", "Ore Dake", name="Solo Leveling", al_id="200021")
+    world.rows("UPDATE series SET localized_name = 'Wrong' WHERE id = %s RETURNING id", sid)
+    with closing(db.connect(world.cfg)) as conn:
+        lines = rename.waiting(world.cfg, rename.read_db(world.cfg, conn, None, for_status=True))
+    assert any(line.endswith(": localized name") for line in lines)
