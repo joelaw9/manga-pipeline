@@ -34,7 +34,7 @@ MACHINE_LOCAL_KEYS = (
     ("suwayomi", "url"),
     ("kavita", "url"),
 )
-COMPILED = (".pyc", ".pyo")  # left out of the program digest: made by each machine
+COMPILED = (".pyc", ".pyo", ".meta")  # left out of the program digest: compiled bytecode and mutmut metadata
 PART_NAMES = ("program", "shared settings", "runtime packages", "tools")
 
 

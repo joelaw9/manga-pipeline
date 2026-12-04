@@ -543,6 +543,74 @@ def test_existing_dated_excludes_redownloading_chapters_with_original(world):
 
 
 @budget(load="db")
+def test_r8_placement_uses_published_files_waits_for_sibling_and_records_note(world):
+    """Checks R8 placement with published_file rows (0, kind=None main/side, nan), sibling wait, and placed note."""
+    chapter_id, _ = discovered(world, "Oneshot", data=cbz(comicinfo=comicinfo(Year="2024", Month="3", Day="1")))
+    ((sid,),) = world.rows("SELECT series_id FROM chapter WHERE id = %s", chapter_id)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE series SET baseline_at = '2026-01-01' WHERE id = %s", (sid,))
+        conn.execute(
+            """INSERT INTO published_file
+                (library_path, series_id, identity, state, origin, kind, comicinfo_number, comicinfo_date)
+            VALUES
+                ('library/S/Ch.0.cbz', %s, '["",null,null,0,""]', 'confirmed', 'pipeline', 'main', '0', '2024-01-01'),
+                ('library/S/Ch.2.cbz', %s, '["",null,null,2,""]', 'confirmed', 'pipeline', NULL, '2', '2024-06-01'),
+                ('library/S/Side.cbz', %s, '["",null,"side",1,""]', 'confirmed', 'pipeline', NULL, '1', '2024-02-01'),
+                ('library/S/Bad.cbz', %s, '["",null,null,9,""]', 'confirmed', 'pipeline', 'main', 'nan', '2024-02-15')
+            """,
+            (sid, sid, sid, sid),
+        )
+        conn.execute(
+            """INSERT INTO chapter
+                (series_id, kind, identity, stage, status, download_path, discovered_at, updated_at)
+            VALUES (
+                %s, 'download', '["",null,null,null,"sib"]', 'discover', 'ready',
+                'downloads/Src/S/Sib.cbz', '2099-01-01', '2099-01-01'
+            )""",
+            (sid,),
+        )
+    # Sibling still at discover -> Waiting
+    waiting = run_stage(world, chapter_id)
+    assert isinstance(waiting, workflow.Waiting)
+    assert waiting.on == "bulk_conversion"
+
+    # Once sibling leaves discover, R8 places between published 0 and 2 -> 0.5 and stores placed note
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "UPDATE chapter SET stage = 'validate', number = 99 WHERE download_path = 'downloads/Src/S/Sib.cbz'"
+        )
+        conn.execute("UPDATE chapter SET status = 'ready', waiting_on = NULL WHERE id = %s", (chapter_id,))
+    outcome = run_stage(world, chapter_id)
+    assert isinstance(outcome, workflow.Done)
+    ((placed, notes_raw),) = world.rows("SELECT number, notes FROM chapter WHERE id = %s", chapter_id)
+    assert placed == 0.5
+    assert notes_raw is not None
+    assert "placed as chapter 0.5 by ComicInfo date 2024-03-01" in notes_raw
+
+
+@budget(load="db")
+def test_discover_gone_download_reason_and_unnumbered_notice_digest(world):
+    """Checks exact Dropped reason for missing file and handled_chapter digest for unnumbered notice."""
+    cid_gone, path_gone = discovered(world, "Chapter 1", data=cbz(seed="gone"))
+    path_gone.unlink()
+    outcome_gone = run_stage(world, cid_gone)
+    assert isinstance(outcome_gone, workflow.Dropped)
+    assert outcome_gone.reason == "the download is gone"
+
+
+@budget(load="db")
+def test_discover_unnumbered_notice_records_content_digest_in_handled(tmp_path):
+    """Checks unnumbered notice drop records content_digest in handled_chapter."""
+    world = World(tmp_path, validate={"non_chapter_names": ["Hiatus Notice"]})
+    cid_notice, path_notice = discovered(world, "Hiatus Notice", data=cbz(seed="notice-digest"))
+    expected_digest = archive.pages_digest(path_notice)
+    outcome_notice = run_stage(world, cid_notice)
+    assert isinstance(outcome_notice, workflow.Dropped)
+    ((stored_digest,),) = world.rows("SELECT content_digest FROM handled_chapter WHERE outcome = 'dropped'")
+    assert stored_digest == expected_digest
+
+
+@budget(load="db")
 @pytest.mark.parametrize(
     ("stage", "columns", "want"),
     [

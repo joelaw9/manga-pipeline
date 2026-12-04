@@ -5,7 +5,9 @@ Ported from the bulk converter's tests/test_vship.py.
 """
 
 import ctypes
+import dataclasses
 import io
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -190,3 +192,152 @@ def test_score_files_decodes_avif_directly_with_pillow(tmp_path):
     assert np.array_equal(got_ref, np.asarray(page.convert("RGB")))
     assert np.array_equal(got_dist, np.asarray(Image.open(avif).convert("RGB")))
     assert not np.array_equal(got_ref, got_dist), "lossy AVIF pixels differ from lossless reference PNG"
+
+
+@dataclasses.dataclass
+class _StubState:
+    gpu: int | None = None
+    init_code: int = 0
+    freed: int = 0
+    err_detail: bytes = b"bad\xff detail"
+
+
+def _stub_vship_lib(state: _StubState) -> ctypes.CDLL:
+    """Build a stub ctypes.CDLL subclass recording Vship C-API calls into `state`."""
+
+    def gpu_check(gpu):
+        state.gpu = gpu
+        return 0 if gpu == 0 else 7
+
+    def init_handler(ptr_ref, init_ref):
+        assert ptr_ref is not None
+        assert init_ref is not None
+        ctypes.cast(ptr_ref, ctypes.POINTER(ctypes.c_void_p))[0] = 1234
+        return state.init_code
+
+    def compute_handler(*args):
+        ptr, out_ref, pa, pb, sa, sb = args
+        assert ptr is not None
+        assert out_ref is not None
+        assert pa is not None
+        assert pb is not None
+        assert list(sa) == [10, 10, 10]
+        assert list(sb) == [10, 10, 10]
+        assert all(p != 0 for p in pa)
+        assert all(p != 0 for p in pb)
+        out_addr = ctypes.cast(out_ref, ctypes.c_void_p).value
+        assert out_addr is not None
+        ctypes.memmove(out_addr + 8, ctypes.byref(ctypes.c_double(88.5)), ctypes.sizeof(ctypes.c_double))
+        return 0
+
+    def free_handler(ptr):
+        assert ptr is not None
+        state.freed += 1
+        return 0
+
+    def get_err(buf, size):
+        assert buf is not None
+        assert size == 1024
+        if state.err_detail:
+            ctypes.memmove(buf, state.err_detail, len(state.err_detail))
+        return 0
+
+    lib_class: type[ctypes.CDLL] = type(
+        "StubVshipLib",
+        (ctypes.CDLL,),
+        {
+            "Vship_GPUFullCheck": staticmethod(gpu_check),
+            "Vship_InitHandler": staticmethod(init_handler),
+            "Vship_ComputeHandler": staticmethod(compute_handler),
+            "Vship_FreeHandler": staticmethod(free_handler),
+            "Vship_GetDetailedLastError": staticmethod(get_err),
+        },
+    )
+    return object.__new__(lib_class)
+
+
+@budget(load="pure")
+def test_vship_scorer_stubbed_c_api_validation_errors_and_thread_pool():
+    """Checks Scorer C-API arguments, error formatting, array validation, and thread pool naming."""
+    state = _StubState()
+    lib = _stub_vship_lib(state)
+
+    with pytest.raises(vship.VshipError, match="GPU 2 unusable for Vship: Vship error 7: bad\ufffd detail"):
+        vship.check_gpu(lib, 2)
+    state.err_detail = b""
+    with pytest.raises(vship.VshipError, match=r"GPU 2 unusable for Vship: Vship error 7: \(no detail\)"):
+        vship.check_gpu(lib, 2)
+
+    loaded_paths: list[object] = []
+
+    def loader(p):
+        loaded_paths.append(p)
+        return lib
+
+    scorer = fake_convert.REAL_SCORER("stub.so", loader=loader)
+    assert loaded_paths == ["stub.so"]
+    assert state.gpu == 0
+    assert scorer.threads.submit(lambda: threading.current_thread().name).result().startswith("vship")
+
+    a = np.zeros((8, 10, 3), np.uint8)
+    assert scorer.score(a, a) == 88.5
+    b = np.zeros((10, 10, 3), np.uint8)
+    assert scorer.score(b, b) == 88.5
+    assert state.freed == 1
+
+    for ref, dist in [
+        (np.zeros((10, 10), np.uint8), np.zeros((10, 10), np.uint8)),
+        (np.zeros((10, 10, 4), np.uint8), np.zeros((10, 10, 4), np.uint8)),
+        (np.zeros((10, 10, 3), np.uint16), np.zeros((10, 10, 3), np.uint8)),
+        (np.zeros((10, 10, 3), np.uint8), np.zeros((10, 10, 3), np.uint16)),
+    ]:
+        with pytest.raises(ValueError, match="2 HxWx3 uint8 arrays of 1 size"):
+            scorer.score(ref, dist)
+
+    state.init_code = 9
+    with pytest.raises(vship.VshipError, match=r"handle 12x12: Vship error 9: \(no detail\)"):
+        scorer.score(np.zeros((12, 12, 3), np.uint8), np.zeros((12, 12, 3), np.uint8))
+
+
+@budget(load="fs")
+def test_score_files_alpha_modes_gray_and_size_mismatch(tmp_path):
+    """Checks score_files alpha detection (RGBA, LA, palette transparency), gray->RGB, and size mismatch."""
+    seen: list[tuple[np.ndarray, np.ndarray]] = []
+    scorer = object.__new__(fake_convert.REAL_SCORER)
+
+    def record(ref, dist):
+        seen.append((ref.copy(), dist.copy()))
+        return 90.0 - len(seen)
+
+    scorer.score = record
+
+    rgb_path = tmp_path / "rgb.png"
+    Image.new("RGB", (16, 16), (10, 20, 30)).save(rgb_path)
+    big_path = tmp_path / "big.png"
+    Image.new("RGB", (20, 16), (10, 20, 30)).save(big_path)
+    with pytest.raises(ValueError, match="vship:"):
+        scorer.score_files(rgb_path, big_path)
+
+    # Gray L + RGB -> 1 call, both converted to 3-channel RGB
+    gray_path = tmp_path / "gray.png"
+    Image.new("L", (16, 16), 128).save(gray_path)
+    seen.clear()
+    scorer.score_files(gray_path, rgb_path)
+    assert len(seen) == 1
+    assert seen[0][0].shape == (16, 16, 3)
+    assert seen[0][1].shape == (16, 16, 3)
+
+    # One side RGBA, LA, or P-with-transparency -> 2 calls (dark & light backdrops), returns min
+    rgba_path = tmp_path / "rgba.png"
+    Image.new("RGBA", (16, 16), (10, 20, 30, 128)).save(rgba_path)
+    la_path = tmp_path / "la.png"
+    Image.new("LA", (16, 16), (100, 128)).save(la_path)
+    pal_path = tmp_path / "pal.png"
+    pal = Image.new("P", (16, 16), 0)
+    pal.save(pal_path, transparency=0)
+
+    for alpha_path in (rgba_path, la_path, pal_path):
+        seen.clear()
+        got = scorer.score_files(rgb_path, alpha_path)
+        assert len(seen) == 2
+        assert got == 88.0

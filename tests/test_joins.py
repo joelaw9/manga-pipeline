@@ -1,5 +1,6 @@
 """Split chapters' joins (SPEC "Retroactive updates", Split chapters): a run of published parts becomes chapter N."""
 
+import io
 import zipfile
 from contextlib import closing
 
@@ -8,8 +9,10 @@ import pytest
 from manga_pipeline import archive, comicinfo, config, db, export, intake, joins, process, rewrite, state, workflow
 from manga_pipeline.db import sql
 
+from tests.builders import add_series
 from tests.timing import budget
 from tests.world import World, cbz
+from tests.world import comicinfo as comicinfo_xml
 
 SERIES = "Solo Leveling"
 
@@ -367,3 +370,245 @@ def test_deferred_join_queues_on_next_export_when_series_naming_is_clean(world):
     world.cfg["export"]["rewrites_open"] = 10
     world.run(export)
     assert (world.library / SERIES / "Ch.3.cbz").exists(), "deferred join queues on next export even with dirty=false"
+
+
+def _add_part(conn, series_id, path, number, *, title=None):
+    return db.one_row(
+        conn,
+        """INSERT INTO published_file (series_id, library_path, identity, state, size, origin,
+            comicinfo_series, comicinfo_number, comicinfo_title)
+        VALUES (%s, %s, %s, 'confirmed', 100, 'pipeline', 'S', %s, %s)
+        RETURNING id""",
+        (series_id, path, f'["", null, "", "{number}", ""]', number, title),
+    )[0]
+
+
+@budget(load="db")
+def test_published_returns_all_series_when_series_ids_is_none(world):
+    """Checks joins.published(conn, None) returns files across all series with confirmed and joined flags."""
+    with closing(db.connect(world.cfg)) as conn:
+        sid1 = add_series(conn, "Alpha", status="ok")
+        sid2 = add_series(conn, "Beta", status="ok")
+        with db.transaction(conn):
+            _add_part(conn, sid1, "library/Alpha/Ch.1.1.cbz", "1.1")
+            fid2 = _add_part(conn, sid2, "library/Beta/Ch.2.cbz", "2")
+            conn.execute("UPDATE published_file SET state = 'unconfirmed', joined_parts = 2 WHERE id = %s", (fid2,))
+        got = joins.published(conn, None)
+    assert set(got) == {sid1, sid2}
+    assert got[sid1][0].confirmed is True
+    assert got[sid2][0].confirmed is False
+    assert got[sid2][0].joined == 2
+
+
+@budget(load="db")
+def test_queue_skips_malformed_override_and_stops_mid_loop_when_cap_fills(world):
+    """Ensures joins.queue skips a series with a malformed override and stops when cap fills mid-series."""
+    with closing(db.connect(world.cfg)) as conn:
+        sid_no_run = add_series(conn, "NoRun", status="ok")
+        sid_off = add_series(conn, "JoinOff", status="ok")
+        sid_bad = add_series(conn, "BadOverride", status="ok")
+        sid_ok = add_series(conn, "GoodSeries", status="ok")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = name")
+        overrides = config.abs_path(world.cfg["paths"]["naming_overrides"])
+        overrides.mkdir(parents=True, exist_ok=True)
+        (overrides / "JoinOff.yaml").write_text("join_parts: false\n", encoding="utf-8")
+        (overrides / "BadOverride.yaml").write_text("volumes: [unclosed\n", encoding="utf-8")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 101 WHERE id = %s", (sid_no_run,))
+            conn.execute("UPDATE series SET kavita_series_id = 100 WHERE id = %s", (sid_off,))
+            conn.execute("UPDATE series SET kavita_series_id = 102 WHERE id = %s", (sid_bad,))
+            conn.execute("UPDATE series SET kavita_series_id = 103 WHERE id = %s", (sid_ok,))
+            _add_part(conn, sid_no_run, "library/NoRun/Ch.1.1.cbz", "1.1")
+            _add_part(conn, sid_off, "library/JoinOff/Ch.1.1.cbz", "1.1")
+            _add_part(conn, sid_off, "library/JoinOff/Ch.1.2.cbz", "1.2")
+            _add_part(conn, sid_bad, "library/BadOverride/Ch.1.1.cbz", "1.1")
+            _add_part(conn, sid_bad, "library/BadOverride/Ch.1.2.cbz", "1.2")
+            _add_part(conn, sid_ok, "library/GoodSeries/Ch.1.1.cbz", "1.1")
+            _add_part(conn, sid_ok, "library/GoodSeries/Ch.1.2.cbz", "1.2")
+            _add_part(conn, sid_ok, "library/GoodSeries/Ch.2.1.cbz", "2.1")
+            _add_part(conn, sid_ok, "library/GoodSeries/Ch.2.2.cbz", "2.2")
+        world.cfg["export"]["rewrites_open"] = 1
+        joins.queue(world.context(conn, "export"))
+        queued = conn.execute("SELECT series_id, comicinfo_number FROM chapter WHERE join_parts IS NOT NULL").fetchall()
+    assert [(r["series_id"], r["comicinfo_number"]) for r in queued] == [(sid_ok, "1")]
+
+
+@budget(load="db")
+def test_queue_holds_join_when_download_is_at_discover_or_matches_whole_chapter(world):
+    """Checks joins.queue defers a run when a download is at discover or matches the whole chapter number."""
+    with closing(db.connect(world.cfg)) as conn:
+        sid = add_series(conn, "HeldSeries", status="ok")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 104 WHERE id = %s", (sid,))
+            _add_part(conn, sid, "library/HeldSeries/Ch.3.1.cbz", "3.1")
+            _add_part(conn, sid, "library/HeldSeries/Ch.3.2.cbz", "3.2")
+            cid = db.one_row(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, source, stage, status, discovered_at, updated_at)
+                VALUES (%s, 'download', '["", null, "", "99", ""]', 'S', 'discover', 'ready',
+                    '2026-01-01', '2026-01-01') RETURNING id""",
+                (sid,),
+            )[0]
+        ctx = world.context(conn, "export")
+        joins.queue(ctx)
+        assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE join_parts IS NOT NULL")[0] == 0
+
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE chapter SET stage = 'junk', number = 3, identity = '["", null, "", "3", ""]' WHERE id = %s""",
+                (cid,),
+            )
+        joins.queue(ctx)
+        assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE join_parts IS NOT NULL")[0] == 0
+
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET status = 'done' WHERE id = %s", (cid,))
+        joins.queue(ctx)
+        assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE join_parts IS NOT NULL")[0] == 1
+
+
+@budget(load="db")
+def test_join_inherits_first_non_empty_title_and_keeps_first_files_volume_cover(world):
+    """Verifies join inherits title from a later part, keeps part 1's cover, and zero-pads >=10 pages."""
+    folder = world.library / "Titled"
+    folder.mkdir(parents=True, exist_ok=True)
+    p1 = folder / "Ch.3.1.cbz"
+    p2 = folder / "Ch.3.2.cbz"
+    raw1 = cbz(pages=6, seed="p1", comicinfo=comicinfo_xml(Series="Titled", Number=3.1))
+    with zipfile.ZipFile(p1, "w") as z_out, zipfile.ZipFile(io.BytesIO(raw1)) as z_in:
+        names_in = archive.archive_pages(z_in.namelist())
+        z_out.writestr("000_cover.png", z_in.read(names_in[0]))
+        for n in names_in:
+            z_out.writestr(n, z_in.read(n))
+        z_out.writestr(archive.COMICINFO, z_in.read(archive.COMICINFO))
+    p2.write_bytes(cbz(pages=5, seed="p2", comicinfo=comicinfo_xml(Series="Titled", Number=3.2, Title="The Awakening")))
+    with closing(db.connect(world.cfg)) as conn:
+        sid = add_series(conn, "Titled", status="ok")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 105 WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'record')",
+                (sid,),
+            )
+            _add_part(conn, sid, "library/Titled/Ch.3.1.cbz", "3.1", title=None)
+            _add_part(conn, sid, "library/Titled/Ch.3.2.cbz", "3.2", title="The Awakening")
+        ctx = world.context(conn, "export")
+        joins.queue(ctx)
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE join_parts IS NOT NULL")
+        assert ch["library_path"] == "library/Titled/Ch.3 - The Awakening.cbz"
+        workflow.drain(ctx, {"comicinfo": joins.comicinfo_run})
+        staged = config.to_local(
+            world.cfg, db.one_row(conn, "SELECT staged_path FROM chapter WHERE id = %s", (ch["id"],))[0]
+        )
+    with zipfile.ZipFile(staged) as z:
+        page_names = archive.archive_pages(z.namelist())
+        fields = comicinfo.read_all(z.read(archive.COMICINFO))
+    assert page_names[0] == "000_cover.png", "first file's leading cover keeps its name"
+    assert page_names[1] == "01.png"
+    assert page_names[-1] == "11.png"
+    assert len(page_names) == 12
+    assert fields["Title"] == "The Awakening"
+    assert fields["PageCount"] == "12"
+
+
+@budget(load="db")
+def test_comicinfo_run_holds_for_human_on_missing_row_empty_cbz_missing_xml_or_bad_xml(world):
+    """Checks joins.comicinfo_run returns NeedsHuman for gone row, empty CBZ, missing XML, and corrupt XML."""
+    folder = world.library / "Errors"
+    folder.mkdir(parents=True, exist_ok=True)
+    p1, p2 = folder / "Ch.1.1.cbz", folder / "Ch.1.2.cbz"
+    with closing(db.connect(world.cfg)) as conn:
+        sid = add_series(conn, "Errors", status="ok")
+        with db.transaction(conn):
+            fid1 = _add_part(conn, sid, "library/Errors/Ch.1.1.cbz", "1.1")
+            fid2 = _add_part(conn, sid, "library/Errors/Ch.1.2.cbz", "1.2")
+        ctx = world.context(conn, "export")
+        ch_missing_row = db.row(
+            id=1,
+            series_id=sid,
+            published_file_id=fid1,
+            join_parts=[999999],
+            comicinfo_volume=None,
+            comicinfo_number="1",
+            comicinfo_title=None,
+            claim_count=0,
+        )
+        res = joins.comicinfo_run(ctx, ch_missing_row)
+        assert isinstance(res, workflow.NeedsHuman)
+        assert "is gone" in res.reason
+
+        # Empty CBZ (no page members)
+        archive.write(p1, [(archive.COMICINFO, comicinfo_xml(Series="Errors", Number=1.1).encode("utf-8"))])
+        p2.write_bytes(cbz(pages=2, seed="e2", comicinfo=comicinfo_xml(Series="Errors", Number=1.2)))
+        ch = db.row(
+            id=1,
+            series_id=sid,
+            published_file_id=fid1,
+            join_parts=[fid2],
+            comicinfo_volume=None,
+            comicinfo_number="1",
+            comicinfo_title=None,
+            claim_count=0,
+        )
+        res_empty = joins.comicinfo_run(ctx, ch)
+        assert isinstance(res_empty, workflow.NeedsHuman)
+        assert "holds no page" in res_empty.reason
+
+        # Missing ComicInfo.xml in first file
+        p1.write_bytes(cbz(pages=2, seed="e1"))
+        res_no_xml = joins.comicinfo_run(ctx, ch)
+        assert isinstance(res_no_xml, workflow.NeedsHuman)
+        assert "holds no ComicInfo.xml" in res_no_xml.reason
+
+        # Unparseable ComicInfo.xml in second file
+        p1.write_bytes(cbz(pages=2, seed="e1", comicinfo=comicinfo_xml(Series="Errors", Number=1.1)))
+        with zipfile.ZipFile(p2, "w") as z:
+            z.writestr("01.png", b"img")
+            z.writestr(archive.COMICINFO, b"<ComicInfo><broken")
+        res_bad_xml = joins.comicinfo_run(ctx, ch)
+        assert isinstance(res_bad_xml, workflow.NeedsHuman)
+        assert "cannot be read" in res_bad_xml.reason
+
+
+@budget(load="db")
+def test_comicinfo_run_omits_page_entries_when_any_part_lacks_or_has_incomplete_pages(world):
+    """Ensures joined ComicInfo omits Page entries when any part lacks Pages or misses a page index."""
+    folder = world.library / "NoPages"
+    folder.mkdir(parents=True, exist_ok=True)
+    p1, p2 = folder / "Ch.1.1.cbz", folder / "Ch.1.2.cbz"
+    xml_with_pages = comicinfo.build({"Series": "NoPages", "Number": "1.1"}, [{"Image": "0"}, {"Image": "1"}])
+    xml_no_pages = comicinfo.build({"Series": "NoPages", "Number": "1.2"}, [])
+    xml_incomplete = comicinfo.build({"Series": "NoPages", "Number": "1.2"}, [{"Image": "0"}])
+    p1.write_bytes(cbz(pages=2, seed="np1", comicinfo=xml_with_pages.decode("utf-8")))
+    p2.write_bytes(cbz(pages=2, seed="np2", comicinfo=xml_no_pages.decode("utf-8")))
+    with closing(db.connect(world.cfg)) as conn:
+        sid = add_series(conn, "NoPages", status="ok")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 106 WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'record')",
+                (sid,),
+            )
+            _add_part(conn, sid, "library/NoPages/Ch.1.1.cbz", "1.1")
+            _add_part(conn, sid, "library/NoPages/Ch.1.2.cbz", "1.2")
+        ctx = world.context(conn, "export")
+        joins.queue(ctx)
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE join_parts IS NOT NULL")
+        workflow.drain(ctx, {"comicinfo": joins.comicinfo_run})
+        staged1 = config.to_local(
+            world.cfg, db.one_row(conn, "SELECT staged_path FROM chapter WHERE id = %s", (ch["id"],))[0]
+        )
+        with zipfile.ZipFile(staged1) as z:
+            assert comicinfo.read_pages(z.read(archive.COMICINFO)) == []
+
+        # Incomplete Page entries (only Image="0" for a 2-page file) also yields []
+        p2.write_bytes(cbz(pages=2, seed="np2", comicinfo=xml_incomplete.decode("utf-8")))
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET stage = 'comicinfo', status = 'ready' WHERE id = %s", (ch["id"],))
+        workflow.drain(ctx, {"comicinfo": joins.comicinfo_run})
+        staged2 = config.to_local(
+            world.cfg, db.one_row(conn, "SELECT staged_path FROM chapter WHERE id = %s", (ch["id"],))[0]
+        )
+        with zipfile.ZipFile(staged2) as z:
+            assert comicinfo.read_pages(z.read(archive.COMICINFO)) == []

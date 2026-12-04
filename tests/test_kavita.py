@@ -659,6 +659,142 @@ def test_series_cover_caches_and_invalidates_on_upload_refresh_and_scan():
     assert kv.series_cover(7) == b"img4", "scan_library clears _cover_cache"
 
 
+@budget(load="pure")
+def test_kavita_write_endpoints_send_exact_methods_paths_and_payloads():
+    """Checks refresh_covers, save_progress, update_metadata, and upload_cover HTTP requests and CoverError."""
+    kv, svc = client(
+        {
+            "/api/Series/7": {**kavita_series(7, "Solo"), "libraryId": 4, "coverImage": "series7.png"},
+            "/api/Series/8": {**kavita_series(8, "Missing"), "libraryId": 4, "coverImage": "other.png"},
+            "/api/Series/refresh-metadata": {},
+            "/api/reader/progress": {},
+            "/api/Series/metadata": {},
+            "/api/Upload/series": {},
+            "/api/Image/series-cover": b"img",
+        }
+    )
+    kv.refresh_covers(4, 7)
+    assert svc.sent[-1] == (
+        "POST",
+        "/api/Series/refresh-metadata",
+        {"libraryId": 4, "seriesId": 7, "forceUpdate": True},
+    )
+
+    kv.save_progress(7, 10, 20, 3)
+    assert svc.sent[-1] == (
+        "POST",
+        "/api/reader/progress",
+        {"volumeId": 10, "chapterId": 20, "pageNum": 3, "seriesId": 7, "libraryId": 4, "bookScrollId": None},
+    )
+
+    kv.update_metadata({"seriesId": 7, "summary": "Hello"})
+    assert svc.sent[-1] == ("POST", "/api/Series/metadata", {"seriesMetadata": {"seriesId": 7, "summary": "Hello"}})
+
+    kv.upload_cover(7, b"abc")
+    upload_call = next(c for c in svc.sent if c[1] == "/api/Upload/series")
+    assert upload_call == ("POST", "/api/Upload/series", {"id": 7, "url": "YWJj"})
+
+    with pytest.raises(kavita.CoverError, match="series 8"):
+        kv.upload_cover(8, b"abc")
+
+
+@budget(load="pure")
+def test_rename_series_skips_when_already_locked_and_updates_when_unlocked_or_changed():
+    """Verifies rename_series skips already-locked matching names and enforces both lock flags on update."""
+    already = {
+        **kavita_series(7, "Solo"),
+        "localizedName": "Ore",
+        "nameLocked": True,
+        "localizedNameLocked": True,
+    }
+    kv_noop, svc_noop = client({"/api/Series/7": already, "/api/Series/update": {}})
+    assert kv_noop.rename_series(7, "Solo", "Ore") == already
+    assert [c for c in svc_noop.sent if c[1] == "/api/Series/update"] == []
+
+    # Only nameLocked is False -> 1 update setting both locks True
+    unlocked_name = {**already, "nameLocked": False}
+    kv_un, svc_un = client({"/api/Series/7": Each([unlocked_name, already]), "/api/Series/update": {}})
+    kv_un.rename_series(7, "Solo", "Ore")
+    upd_un = [body for _, p, body in svc_un.sent if p == "/api/Series/update"]
+    assert len(upd_un) == 1
+    assert (upd_un[0]["nameLocked"], upd_un[0]["localizedNameLocked"]) == (True, True)
+
+    # Only localizedNameLocked is False -> 1 update setting both locks True
+    unlocked_loc = {**already, "localizedNameLocked": False}
+    kv_ul, svc_ul = client({"/api/Series/7": Each([unlocked_loc, already]), "/api/Series/update": {}})
+    kv_ul.rename_series(7, "Solo", "Ore")
+    upd_ul = [body for _, p, body in svc_ul.sent if p == "/api/Series/update"]
+    assert len(upd_ul) == 1
+    assert (upd_ul[0]["nameLocked"], upd_ul[0]["localizedNameLocked"]) == (True, True)
+
+    # localizedName is None and target localized is "" with name already matching -> no name_first
+    null_loc = {**kavita_series(7, "Solo"), "localizedName": None, "nameLocked": True, "localizedNameLocked": True}
+    kv_nl, svc_nl = client({"/api/Series/7": null_loc, "/api/Series/update": {}})
+    assert kv_nl.rename_series(7, "Solo", "") == null_loc
+    assert [c for c in svc_nl.sent if c[1] == "/api/Series/update"] == []
+
+
+@budget(load="pure")
+def test_series_folder_error_messages_and_trailing_slash_library_folder():
+    """Checks series_folder error formatting for 0 or 2 folders and trailing-slash library folder matching."""
+    kv_empty, _ = client({"/api/Series/volumes": []})
+    with pytest.raises(kavita.FolderError, match=r"\(none\)"):
+        kv_empty.series_folder(1)
+
+    kv_two, _ = client({"/api/Series/volumes": volumes(f"{ROOT}/A/1.cbz", f"{ROOT}/B/2.cbz")})
+    with pytest.raises(kavita.FolderError, match=f"{ROOT}/A, {ROOT}/B"):
+        kv_two.series_folder(1)
+
+    kv_root, _ = client(
+        {
+            "/api/Series/volumes": volumes(f"{ROOT}/1.cbz"),
+            "/api/Library/libraries": [{"id": 1, "name": "Manga", "folders": [f"{ROOT}/"]}],
+        }
+    )
+    with pytest.raises(kavita.FolderError, match="directly in"):
+        kv_root.series_folder(1)
+
+
+@budget(load="pure")
+def test_kavita_caches_return_deepcopies_and_scan_invalidates_only_target_library():
+    """Checks series_cover 404 caching, per-library cache isolation on scan, and deepcopy on cached reads."""
+    s4 = {**kavita_series(1, "Alpha"), "extra": ["x"]}
+    s5 = {**kavita_series(2, "Beta"), "extra": ["y"]}
+    kv, svc = client(
+        {
+            "/api/Image/series-cover": http.HttpError(404, "http://kavita/cover", b""),
+            "/api/Series/all-v2": lambda _m, _p, body: [s4] if body["statements"][0]["value"] == "4" else [s5],
+            "/api/Series/volumes": volumes(f"{ROOT}/Alpha/1.cbz"),
+            "/api/Library/scan": {},
+        }
+    )
+    assert kv.series_cover(7) is None
+    assert kv.series_cover(7) is None
+    cover_calls = [c for c in svc.sent if c[1].startswith("/api/Image/series-cover")]
+    assert len(cover_calls) == 1
+    assert cover_calls[0][0] == "GET"
+
+    lib4 = kv.series_in_library(4)
+    lib5 = kv.series_in_library(5)
+    assert lib4[0]["id"] == 1
+    assert lib5[0]["id"] == 2
+    lib4[0]["name"] = "Mutated"
+    assert kv.series_in_library(4)[0]["name"] == "Alpha"
+
+    kv.scan_library(4)
+    all_v2_before = len([c for c in svc.sent if c[1].startswith("/api/Series/all-v2")])
+    assert kv.series_in_library(5)[0]["id"] == 2
+    assert len([c for c in svc.sent if c[1].startswith("/api/Series/all-v2")]) == all_v2_before, (
+        "scan_library(4) must not evict library 5's cache"
+    )
+    assert kv.series_in_library(4)[0]["id"] == 1
+    assert len([c for c in svc.sent if c[1].startswith("/api/Series/all-v2")]) == all_v2_before + 1
+
+    vols1 = kv.volumes(1)
+    vols1[0]["chapters"].clear()
+    assert len(kv.volumes(1)[0]["chapters"]) == 1, "volumes cache returns deep copies"
+
+
 @pytest.mark.parametrize(
     ("cover_image", "body", "expected"),
     [("series7.png", b"img", b"img"), ("series7.png", b"", None), ("volume_1.png", b"img", None)],

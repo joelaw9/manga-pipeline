@@ -1012,3 +1012,118 @@ def test_encode_page_reuses_existing_shared_ref_png(tmp_path, monkeypatch):
         got = image.encode_page((task, q))
         assert Path(got["ref"]) == ref_dir / "001.ref.png"
     assert saved == [ref_dir / "001.ref.png"], "ref.png written once and reused across qualities"
+
+
+@budget(load="pure")
+def test_pixels_match_exact_vs_luma_and_ycbcr_native_luma_and_page_reuse():
+    """Checks pixels_match exact tolerance=0, luma vs exact mode, YCbCr native luma, and Page reuse."""
+    base = Image.new("RGB", (8, 8), (100, 100, 100))
+    plus1 = Image.new("RGB", (8, 8), (101, 101, 101))
+    tinted = Image.new("RGB", (8, 8), (110, 96, 96))  # same luma ~100, different RGB chroma
+    p_base, p_plus1, p_tinted = pages.Page(png(base)), pages.Page(png(plus1)), pages.Page(png(tinted))
+
+    assert pages.pixels_match(p_base, p_plus1, "exact") == (False, 1), "exact mode rejects diff=1"
+    assert pages.pixels_match(p_base, p_plus1, "luma") == (True, 1), "luma mode allows diff <= LUMA_TOLERANCE"
+    ok_exact, diff_exact = pages.pixels_match(p_base, p_tinted, "exact")
+    assert ok_exact is False
+    assert diff_exact is not None
+    assert diff_exact >= 10
+    ok_luma, diff_luma = pages.pixels_match(p_base, p_tinted, "luma")
+    assert ok_luma is True
+    assert diff_luma is not None
+    assert diff_luma <= pages.LUMA_TOLERANCE
+
+    # YCbCr JPEG original vs grayscale JPEG (exact stored Y plane) vs PNG (falls back to LUMA_TOLERANCE)
+    ycc_jpg = fx.jpeg(base)
+    gray_jpg = fx.jpeg(base.convert("L"))
+    assert pages.pixels_match(ycc_jpg, gray_jpg, "luma")[0] is True
+    assert pages.pixels_match(ycc_jpg, png(plus1), "luma")[0] is True
+
+
+@budget(load="pure")
+def test_has_colour_distinguishes_colour_gray_and_transparent_rgba():
+    """Verifies has_colour returns True for colour pages and False for gray or transparent-colour-on-white."""
+    assert pages.has_colour(pages.Page(png(colour(seed=1)))) is True
+    assert pages.has_colour(pages.Page(png(Image.new("L", (32, 32), 128)))) is False
+    # Transparent red pixels composited onto white (alpha=0) become white (gray), not colour
+    trans = Image.new("RGBA", (32, 32), (255, 0, 0, 0))
+    assert pages.has_colour(pages.Page(png(trans))) is False
+
+
+@budget(load="fs")
+def test_target_names_name_problems_and_extract_members_edge_cases(tmp_path):
+    """Checks backslash stems, cover prefixing, unknown ext, 5-dup cap, and nested/existing extract_members."""
+    assert pages.target_names([("dir\\000_cover.jpg", images.JPEG), ("1.jpg", images.JPEG)]) == [
+        "000_cover.jpg",
+        "001.jpg",
+    ]
+    assert pages.target_names([("000a_cover.jpg", images.JPEG), ("1.jpg", images.JPEG)]) == [
+        "000a_cover.jpg",
+        "001.jpg",
+    ]
+    assert pages.target_names([("Ch1_cover.jpg", images.JPEG), ("1.jpg", images.JPEG)]) == [
+        "000-Ch1_cover.jpg",
+        "001.jpg",
+    ]
+    assert pages.target_names([("1.weird", images.UNKNOWN), ("2.png", images.JPEG)]) == [
+        "001.weird",
+        "002.jpg",
+    ]
+
+    dups = [f"dup.{ext}" for ext in ("a", "b", "c", "d", "e", "f")]
+    probs = pages.name_problems(dups)
+    assert probs == ["2 pages share a name stem: dup.a, dup.b, dup.c, dup.d, dup.e"]
+
+    cbz_path = fx.cbz(tmp_path / "in.cbz", {"001.png": png(Image.new("L", (4, 4), 100))})
+    nested = tmp_path / "a" / "b"
+    paths1, _members1, probs1 = pages.extract_members(cbz_path, nested)
+    assert probs1 == []
+    assert [p.name for p in paths1] == ["001.png"]
+    # Calling again on existing x_dir succeeds (exist_ok=True)
+    paths2, _members2, probs2 = pages.extract_members(cbz_path, nested)
+    assert probs2 == []
+    assert paths2 == paths1
+
+
+@budget(load="pure")
+def test_tools_run_and_tool_error_formatting_and_timeout(monkeypatch):
+    """Checks ToolError.__str__ (bytes/str/None) and tools.run subprocess args, exit, and TimeoutExpired."""
+    assert "bad\ufffd" in str(tools.ToolError(1, ["x"], b"", b"bad\xff"))
+    assert "stderr: oops" in str(tools.ToolError(1, ["x"], "", "oops"))
+    assert "stderr: (empty)" in str(tools.ToolError(1, ["x"], None, None))
+
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def ok_run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, b"ok", b"")
+
+    monkeypatch.setattr(subprocess, "run", ok_run)
+    res = fake.REAL_RUN(Path("bin"), 42, timeout=12)
+    assert res.stdout == b"ok"
+    assert seen == [(["bin", "42"], {"capture_output": True, "check": False, "timeout": 12})]
+
+    # Non-zero exit raises ToolError
+    monkeypatch.setattr(subprocess, "run", lambda argv, **_kw: subprocess.CompletedProcess(argv, 3, b"o", b"boom"))
+    with pytest.raises(tools.ToolError, match="stderr: boom") as exit_exc:
+        fake.REAL_RUN("bin")
+    assert exit_exc.value.returncode == 3
+
+    # Timeout with bytes stderr (invalid UTF-8), str stderr, and None stderr
+    for stderr_val, expected_tail in [
+        (b"partial\xff", "timed out after 5 s; partial\ufffd"),
+        ("str-err", "timed out after 5 s; str-err"),
+        (None, "timed out after 5 s"),
+    ]:
+
+        def raise_timeout(argv, *, _err=stderr_val, **_kwargs):
+            raise subprocess.TimeoutExpired(argv, 5, output=b"out", stderr=_err)
+
+        monkeypatch.setattr(subprocess, "run", raise_timeout)
+        with pytest.raises(tools.ToolError) as exc_info:
+            fake.REAL_RUN("bin", timeout=5)
+        err = exc_info.value
+        assert err.returncode == tools.TIMEOUT_EXIT
+        assert err.cmd == ["bin"]
+        assert err.output == b"out"
+        assert str(err).endswith(f"stderr: {expected_tail}")

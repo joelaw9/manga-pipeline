@@ -215,3 +215,47 @@ def test_a_twin_path_windows_cannot_open_is_skipped_there(site):
     path = Path(cfg["paths"]["downloads"]) / "mangas" / "Src (EN)" / "T" / "admins_Chapter 5?.cbz"
     update(conn, twin, download_path=config.to_stored(cfg, path))
     assert renamed(site, stranded) is None, "a path Windows cannot open is not checked there"
+
+
+@budget(load="db")
+def test_record_requires_transaction_and_put_aside_moves_matching_download(site):
+    """Checks handled.record requires a transaction, inserts handled_at, and put_aside moves a matching download."""
+    cfg, conn, series, _stranded, twin = site
+    with pytest.raises(RuntimeError, match="record"):
+        handled.record(conn, series, '["", null, "", "5", ""]', "published", "abc")
+
+    twin_row = chapter(conn, twin)
+    with db.transaction(conn):
+        handled.record(conn, series, twin_row["identity"], "published", twin_row["content_digest"])
+    saved = db.one_row(conn, "SELECT outcome, handled_at FROM handled_chapter WHERE series_id = %s", (series,))
+    assert saved["outcome"] == "published"
+    assert saved["handled_at"] is not None
+
+    ctx = workflow.context(cfg, conn, "intake")
+    with db.transaction(conn):
+        conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = %s WHERE id = %s", (ctx.owner, twin))
+    claimed = chapter(conn, twin)
+    reason = handled.put_aside(ctx, claimed, twin_row["content_digest"])
+    assert reason is not None
+    assert "published" in reason
+    assert not config.to_local(cfg, claimed["download_path"]).exists()
+
+
+@budget(load="db")
+def test_renamed_continues_past_non_matching_twin_to_find_matching_twin(site):
+    """Ensures handled.renamed continues past a same-digest twin with another chapter key."""
+    cfg, conn, series, stranded, twin = site
+    # Make existing twin (lower id) have a different chapter key, and add a second twin (higher id) that matches
+    update(conn, twin, identity=identity("admins_Chapter 6"))
+    twin2_path = download(cfg, "admins_Chapter 5_alt")
+    twin_row = chapter(conn, twin)
+    with db.transaction(conn):
+        twin2 = db.one_row(
+            conn,
+            """INSERT INTO chapter (series_id, kind, identity, number, source, stage, status,
+                download_path, content_digest, discovered_at, updated_at)
+            VALUES (%s, 'download', %s, 5, 'Src', 'junk', 'ready', %s, %s, '2026-01-01', '2026-01-01')
+            RETURNING id""",
+            (series, identity("admins_Chapter 5"), twin2_path, twin_row["content_digest"]),
+        )[0]
+    assert renamed(site, stranded) == f"download renamed: chapter {twin2} has its pages at admins_Chapter 5_alt.cbz"

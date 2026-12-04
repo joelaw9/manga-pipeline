@@ -10,12 +10,12 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import baseline, chapter_names, config, db, export, intake, process, workflow
+from manga_pipeline import baseline, chapter_names, config, db, export, intake, names, process, workflow
 from manga_pipeline.clients import http
-from manga_pipeline.metadata import covers, episodes, platforms
+from manga_pipeline.metadata import covers, episodes, naming, platforms
 from manga_pipeline.stages import publish
 
-from tests.builders import episode_record, platform_list
+from tests.builders import add_series, episode_record, platform_list
 from tests.pages import solid_png
 from tests.timing import budget
 from tests.world import World, bulk_record, cbz
@@ -231,3 +231,119 @@ def test_a_new_untitled_chapter_takes_its_mangadex_title(world):
         new = db.one_row(conn, "SELECT id FROM chapter WHERE stage <> 'confirm'")[0]
         got = chapter_names.resolve(world.context(conn, "process"), series)
     assert got[new].title == "The Third", "SPEC 'Publishing': an untitled chapter takes MangaDex's title"
+
+
+@budget(load="pure")
+def test_same_chapter_splits_only_on_differing_filename_volumes():
+    """Checks same_chapter compares volumes only when theirs_source is filename and lazily invokes ours()."""
+    called = False
+
+    def fail_if_called():
+        nonlocal called
+        called = True
+        return 2.0
+
+    assert chapter_names.same_chapter(fail_if_called, None, naming.FILENAME) is True
+    assert chapter_names.same_chapter(fail_if_called, "1", "mangadex") is True
+    assert called is False
+    assert chapter_names.same_chapter(lambda: None, "1", naming.FILENAME) is True
+    assert chapter_names.same_chapter(lambda: 1.0, "1", naming.FILENAME) is True
+    assert chapter_names.same_chapter(lambda: 2.0, "1", naming.FILENAME) is False
+
+
+@budget(load="db")
+def test_edits_loads_main_and_side_hand_edits(world):
+    """Verifies chapter_names.edits loads main and side naming_edit rows keyed by edit_key."""
+    with closing(db.connect(world.cfg)) as conn:
+        sid = add_series(conn, "EditsSeries", status="ok")
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO naming_edit (series_id, season, side, number, title, volume, edited_at) VALUES
+                (%s, 2, false, 5, 'Main Title', 3, '2026-01-01'),
+                (%s, NULL, true, 1, 'Side Title', NULL, '2026-01-01')""",
+                (sid, sid),
+            )
+        got = chapter_names.edits(conn, sid)
+    assert got == {
+        naming.edit_key(names.MAIN, 2, 5.0): naming.Edit("Main Title", 3.0),
+        naming.edit_key(names.SIDE, None, 1.0): naming.Edit("Side Title", None),
+    }
+
+
+@budget(load="db")
+def test_choose_basis_stores_once_and_passes_downloads_overrides_and_mangadex(world):
+    """Checks choose_basis chooses and persists naming_basis from inputs/downloads and keeps existing basis."""
+    with closing(db.connect(world.cfg)) as conn:
+        sid = add_series(conn, "BasisSeries", status="ok")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET naming_basis = NULL, rules_key = 'BasisSeries' WHERE id = %s", (sid,))
+            cid = db.one_row(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, number, source, stage, status, download_path,
+                    discovered_at, updated_at)
+                VALUES (%s, 'download', '["", null, "", "1", ""]', 1, 'S', 'junk', 'ready',
+                    'downloads/S/BasisSeries/Ch.1.cbz', '2026-01-01', '2026-01-01')
+                RETURNING id""",
+                (sid,),
+            )[0]
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (sid,))
+        ctx = world.context(conn, "process")
+        basis = chapter_names.choose_basis(ctx, series, downloads={cid: ("downloads/S/BasisSeries/Vol.1 Ch.1.cbz", {})})
+        assert basis == naming.FILENAME
+        assert db.one_row(conn, "SELECT naming_basis FROM series WHERE id = %s", (sid,))[0] == naming.FILENAME
+
+        # Calling again when naming_basis is already stored keeps the stored value
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET naming_basis = 'mangadex' WHERE id = %s", (sid,))
+        assert chapter_names.choose_basis(ctx, series) == "mangadex"
+
+
+@budget(load="db")
+def test_inputs_maps_published_file_fields_and_skips_unnumbered_rows(world):
+    """Checks chapter_names.inputs skips unnumbered published_file rows and maps every naming.Row field."""
+    with closing(db.connect(world.cfg)) as conn:
+        sid = add_series(conn, "PubSeries", status="ok")
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO published_file (series_id, library_path, identity, state, size, origin,
+                    comicinfo_series, comicinfo_number, kind)
+                VALUES (%s, 'library/PubSeries/Unnumbered.cbz', '["", null, "", "", ""]', 'confirmed', 100, 'pipeline',
+                    'PubSeries', NULL, 'main')""",
+                (sid,),
+            )
+            fid1 = db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, state, size, origin,
+                    comicinfo_series, comicinfo_number, comicinfo_volume, volume_source, source_name,
+                    comicinfo_title, comicinfo_date, kind)
+                VALUES (%s, 'library/PubSeries/Vol.3 Ch.5.cbz', '["", "2", "", "5", ""]', 'confirmed', 100, 'pipeline',
+                    'PubSeries', '5', '3', 'filename', 'Vol.3 Ch.5', 'Awakening', '2026-01-01', 'main')
+                RETURNING id""",
+                (sid,),
+            )[0]
+            fid2 = db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, state, size, origin,
+                    comicinfo_series, comicinfo_number, source_name, comicinfo_title, kind)
+                VALUES (%s, 'library/PubSeries/Ch.6.cbz', '["", null, "", "6", ""]', 'confirmed', 100, 'pipeline',
+                    'PubSeries', '6', NULL, NULL, 'main')
+                RETURNING id""",
+                (sid,),
+            )[0]
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (sid,))
+        rows, _overrides, mangadex, _platform = chapter_names.inputs(world.context(conn, "process"), series)
+    assert mangadex == naming.MangaDex({}, {})
+    assert len(rows) == 2
+    r1, r2 = rows
+    assert r1.key == ("published", fid1)
+    assert r1.settled is True
+    assert r1.season == 2
+    assert r1.volume == 3.0
+    assert r1.volume_source == "filename"
+    assert r1.marker_title == "Vol.3 Ch.5"
+    assert r1.title == "Awakening"
+    assert r1.date == "2026-01-01"
+    assert r2.key == ("published", fid2)
+    assert r2.season is None
+    assert r2.marker_title == ""
+    assert r2.title == ""

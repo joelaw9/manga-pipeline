@@ -259,3 +259,255 @@ def test_mangadex_and_anilist_cache_records_by_id():
     assert got_al3 is not None
     assert got_al3.get("format") == "MANGA"
     assert len(al_svc.sent) == 1
+
+
+@budget(load="pure")
+def test_new_sources_builds_all_six_clients():
+    """Verifies new_sources returns a Sources bundle with all 6 concrete client instances."""
+    bundle = sources.new_sources()
+    assert isinstance(bundle.mangabaka, sources.MangaBaka)
+    assert isinstance(bundle.mangaupdates, sources.MangaUpdates)
+    assert isinstance(bundle.mangadex, sources.MangaDex)
+    assert isinstance(bundle.anilist, sources.AniList)
+    assert isinstance(bundle.tapas, sources.Tapas)
+    assert isinstance(bundle.webtoons, sources.Webtoons)
+
+
+@budget(load="pure")
+def test_mangabaka_series_search_query_gap_state_filter_and_deepcopy():
+    """Checks MangaBaka series GET + deepcopy and search q param, gap, active filter, and deepcopy."""
+    rec = {"id": 77, "state": "active", "title": "Yona", "genres": ["fantasy"]}
+    default_active = {"id": 78, "title": "Implicit Active", "genres": ["action"]}
+    merged = {"id": 79, "state": "merged", "title": "Old"}
+    svc = CannedService(
+        "mangabaka",
+        {
+            "/v1/series/77": {"data": rec},
+            "/v1/series/search?": {"data": [default_active, merged]},
+        },
+    )
+    client = sources.MangaBaka(svc)
+    got1 = client.series("77")
+    assert got1 == rec
+    assert got1 is not None
+    genres1 = got1.get("genres")
+    assert genres1 is not None
+    genres1.append("mutated")
+    got2 = client.series("77")
+    assert got2 is not None
+    assert got2.get("genres") == ["fantasy"], "series cache returns deep copies of nested structures"
+
+    found = client.search("Yona Dawn")
+    assert [r["id"] for r in found] == [78], "search keeps missing-state entries and drops non-active ones"
+    assert svc.sent[1] == ("GET", "/v1/series/search?q=Yona+Dawn", None)
+    assert svc.min_gaps[1] == sources.MANGABAKA_SEARCH_GAP
+    found_genres = found[0].get("genres")
+    assert found_genres is not None
+    found_genres.append("mutated")
+    cached = client.series("78")
+    assert cached is not None
+    assert cached.get("genres") == ["action"], "search seeds series cache with deep copies"
+
+
+@budget(load="pure")
+def test_mangaupdates_series_uses_get_and_deepcopies_nested_fields():
+    """Verifies MangaUpdates.series sends GET and isolates nested structures across cache hits."""
+    rec = {"series_id": MU_ID, "title": "Yona", "genres": [{"genre": "Fantasy"}]}
+    svc = CannedService("mangaupdates", {f"/v1/series/{MU_ID}": rec})
+    client = sources.MangaUpdates(svc)
+    got1 = client.series(MU_ID)
+    assert got1 == rec
+    assert svc.sent == [("GET", f"/v1/series/{MU_ID}", None)]
+    assert got1 is not None
+    genres1 = got1.get("genres")
+    assert genres1 is not None
+    genres1.append({"genre": "Mutated"})
+    got2 = client.series(MU_ID)
+    assert got2 is not None
+    assert got2.get("genres") == [{"genre": "Fantasy"}]
+
+
+@budget(load="pure")
+def test_mangadex_manga_search_covers_chapter_list_and_cover_image_requests():
+    """Checks MangaDex query params, nested deepcopy, missing total handling, and cover_image request."""
+    rec = {"id": MD_ID, "type": "manga", "attributes": {"links": {"mu": "04gtb06"}}}
+    svc = CannedService(
+        "mangadex",
+        {
+            f"/manga/{MD_ID}?": {"data": rec},
+            "/manga?": {"data": [rec]},
+            "/cover?": {"data": [{"attributes": {"volume": "1", "locale": "ja", "fileName": "1.jpg"}}], "total": 1},
+            f"/manga/{MD_ID}/feed?": {
+                "data": [
+                    {"attributes": {"publishAt": "x", "chapter": None, "title": "No Num"}},
+                    {"attributes": {"publishAt": "x", "chapter": "2", "title": "Two"}},
+                ]
+            },
+            f"/covers/{MD_ID}/": b"IMGDATA",
+        },
+    )
+    client = sources.MangaDex(svc)
+    got1 = client.manga(MD_ID)
+    assert got1 == rec
+    assert svc.sent[0] == ("GET", f"/manga/{MD_ID}?includes%5B%5D=cover_art", None)
+    assert got1 is not None
+    links1 = (got1.get("attributes") or {}).get("links")
+    assert links1 is not None
+    links1["mu"] = "mutated"
+    got2 = client.manga(MD_ID)
+    assert got2 is not None
+    assert ((got2.get("attributes") or {}).get("links") or {}).get("mu") == "04gtb06"
+
+    searched = client.search("Yona")
+    assert "title=Yona" in svc.sent[1][1]
+    assert f"limit={sources.SEARCH_RESULTS}" in svc.sent[1][1]
+    assert "includes%5B%5D=cover_art" in svc.sent[1][1]
+    s_links = (searched[0].get("attributes") or {}).get("links")
+    assert s_links is not None
+    s_links["mu"] = "mutated2"
+    got3 = client.manga(MD_ID)
+    assert got3 is not None
+    assert ((got3.get("attributes") or {}).get("links") or {}).get("mu") == "04gtb06"
+
+    client.covers(MD_ID)
+    covers_path = svc.sent[2][1]
+    assert f"manga%5B%5D={MD_ID}" in covers_path
+    assert "order%5Bvolume%5D=asc" in covers_path
+    assert f"limit={sources.COVER_PAGE}" in covers_path
+
+    chapters = client.chapter_list(MD_ID)
+    assert chapters == [["2", "Two"]], "chapter=None skipped and missing total stops after 1 page"
+    feed_path = svc.sent[3][1]
+    assert f"limit={sources.FEED_PAGE}" in feed_path
+    assert "includeFuturePublishAt=0" in feed_path
+
+    img = client.cover_image(MD_ID, "vol 1.jpg")
+    assert img == b"IMGDATA"
+    assert svc.sent[4] == ("GET", f"/covers/{MD_ID}/vol%201.jpg", None)
+    assert svc.headers == {"Accept": "image/*"}
+    assert svc.options[4][0] == sources.IMAGE_TIMEOUT
+
+
+@budget(load="pure")
+def test_anilist_media_posts_query_variables_and_deepcopies_nested_fields():
+    """Checks AniList.media posts ANILIST_MEDIA + id variable, keys cache by id, and deepcopies."""
+    rec10 = {"id": 10, "title": {"romaji": "Ten"}}
+    rec20 = {"id": 20, "title": {"romaji": "Twenty"}}
+    svc = CannedService(
+        "anilist",
+        {"": Each([{"data": {"Media": rec10}}, {"data": {"Media": rec20}}])},
+    )
+    client = sources.AniList(svc)
+    got10 = client.media("10")
+    assert got10 == rec10
+    assert svc.sent[0] == ("POST", "", {"query": sources.ANILIST_MEDIA, "variables": {"id": 10}})
+    assert got10 is not None
+    title10 = got10.get("title")
+    assert title10 is not None
+    title10["romaji"] = "mutated"
+    got10_again = client.media(10)
+    assert got10_again is not None
+    assert (got10_again.get("title") or {}).get("romaji") == "Ten"
+    assert client.media(20) == rec20
+
+
+@budget(load="pure")
+def test_tapas_series_id_decodes_bad_utf8_and_rejects_non_numeric():
+    """Verifies Tapas.series_id handles invalid UTF-8 bytes and returns None for non-numeric or missing meta."""
+    html_ok = b'\xff<meta content="tapastic://series/12345/info">'
+    html_bad = b'<meta content="tapastic://series/abc/info">'
+    html_none = b"<html><body>nothing</body></html>"
+    svc = CannedService(
+        "tapas",
+        {
+            "/series/good/info": html_ok,
+            "/series/bad/info": html_bad,
+            "/series/none/info": html_none,
+        },
+    )
+    client = sources.Tapas(svc)
+    assert client.series_id("good") == "12345"
+    assert client.series_id("bad") is None
+    assert client.series_id("none") is None
+
+
+@budget(load="pure")
+def test_tapas_episodes_deduplicates_truncates_date_handles_empty_and_stops_on_stalled_page():
+    """Checks Tapas.episodes date slicing, dedup by id, empty total=0, page 1 404, and stalled pagination."""
+    page1 = {
+        "data": {
+            "episodes": [
+                {"id": 1, "scene": 1, "title": "Ep 1", "publish_date": "2026-01-02T12:34:56Z"},
+                {"id": 2, "scene": 2, "title": "Ep 2", "publish_date": None},
+            ],
+            "pagination": {"has_next": True, "page": 2, "total": 2},
+        }
+    }
+    page2_stalled = {
+        "data": {
+            "episodes": [{"id": 2, "scene": 2, "title": "Ep 2 dup", "publish_date": ""}],
+            "pagination": {"has_next": True, "page": 2, "total": 2},
+        }
+    }
+    empty_page = {"data": {"episodes": [], "pagination": {"has_next": True, "page": 2, "total": None}}}
+    svc = CannedService(
+        "tapas",
+        {
+            "/series/10/episodes": Each([page1, page2_stalled]),
+            "/series/20/episodes": empty_page,
+            "/series/404/episodes": gone("/series/404/episodes"),
+        },
+    )
+    client = sources.Tapas(svc)
+    items, total = client.episodes("10") or ([], -1)
+    assert items == [(1, "Ep 1", "2026-01-02", 1), (2, "Ep 2", None, 2)]
+    assert total == 2
+    assert svc.sent[0][0] == "GET"
+
+    assert client.episodes("20") == ([], 0)
+    assert client.episodes("404") is None
+
+
+@budget(load="pure")
+def test_webtoons_episodes_and_app_only_handle_pagination_utc_dates_canvas_and_missing_marker():
+    """Checks Webtoons cursor pagination, UTC date conversion, page>1 404 raising, and app_only paths/markers."""
+    # 2024-01-01T00:30:00Z = 1704069000000 ms (UTC date is 2024-01-01; local US time would be 2023-12-31)
+    p1 = {
+        "success": True,
+        "result": {
+            "episodeList": [{"episodeNo": 1, "episodeTitle": "One", "exposureDateMillis": 1704069000000}],
+            "nextCursor": 2,
+        },
+    }
+    p2 = {
+        "success": True,
+        "result": {
+            "episodeList": [{"episodeNo": 2, "episodeTitle": "Two", "exposureDateMillis": None}],
+            "nextCursor": None,
+        },
+    }
+    p_empty_next = {"success": True, "result": {"episodeList": [], "nextCursor": 99}}
+    svc = CannedService(
+        "webtoons",
+        {
+            "/api/v1/webtoon/10/episodes": Each([p1, p2]),
+            "/api/v1/webtoon/20/episodes": p_empty_next,
+            "/api/v1/webtoon/30/episodes": Each([p1, gone("/api/v1/webtoon/30/episodes")]),
+            "/api/v1/webtoon/40/episodes": gone("/api/v1/webtoon/40/episodes"),
+            "/challenge/episodeList?titleNo=123": b'\xff<div class="detail_install_app"></div>',
+            "/episodeList?titleNo=456": b"<html><body>web only</body></html>",
+        },
+    )
+    client = sources.Webtoons(svc)
+    assert client.episodes("webtoon:10") == [(1, "One", "2024-01-01", None), (2, "Two", None, None)]
+    assert svc.sent[0] == ("GET", f"/api/v1/webtoon/10/episodes?pageSize={sources.WEBTOONS_PAGE}", None)
+    assert svc.sent[1] == ("GET", f"/api/v1/webtoon/10/episodes?pageSize={sources.WEBTOONS_PAGE}&cursor=2", None)
+
+    assert client.episodes("webtoon:20") == []
+    assert client.episodes("webtoon:40") is None
+    with pytest.raises(http.HttpError):
+        client.episodes("webtoon:30")
+
+    assert client.app_only("canvas:123") is True
+    assert svc.headers == {"Accept": "text/html"}
+    assert client.app_only("webtoon:456") is False

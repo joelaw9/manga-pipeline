@@ -498,3 +498,148 @@ def test_a_side_story_takes_no_mangadex_title():
 def test_entry_title_strips_season_tag_even_without_matching_episode_label(stored, chapter, want):
     """M7: entry_title passes stripped rest to clean_marker_title even when no own-number label matches."""
     assert platforms.entry_title(stored, chapter) == want
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        (None, None),
+        ("", None),
+        ("None", None),
+        ("01", "1"),
+        ("00", "0"),
+        ("17.50", "17.5"),
+        ("3.0", "3"),
+        ("1.05", "1.05"),
+        ("Prologue", "Prologue"),
+    ],
+)
+def test_episodes_norm_number_handles_zeros_none_and_non_numeric(raw, want):
+    """Checks episodes.norm_number strips leading/trailing zeros, maps empty/None to None, and keeps text."""
+    assert episodes.norm_number(raw) == want
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [
+        (None, (episodes.MAIN, None, "")),
+        ("Special Announcement", (episodes.NON_CHAPTER, None, "Special Announcement")),
+        ("SE 1. Puppy", (episodes.SPECIAL, "1", "Puppy")),
+        ("Bonus: Side", (episodes.SPECIAL, None, "Side")),
+        ("Ep. 3 - Title", (episodes.MAIN, "3", "Title")),
+        ("4. Numbered", (episodes.MAIN, "4", "Numbered")),
+    ],
+)
+def test_episodes_classify_handles_specials_non_chapter_numbered_and_none(raw, want):
+    """Verifies episodes.classify handles None, special+non-chapter overlap, numbered specials, and main labels."""
+    assert episodes.classify(raw) == want
+
+
+@budget(load="pure")
+def test_episodes_gaps_handles_number_and_chapter_keys_empty_fractional_and_specials():
+    """Checks episodes.gaps for empty input, site-number key with non-chapters, and chapter key."""
+    assert episodes.gaps([], "number") == []
+    built = episodes.build(
+        [
+            (2, "Notice: Hiatus", None, None),
+            (4, "Ep. 1 - One", None, None),
+            (5, "Ep. 1.5 - Half", None, None),
+            (6, "SE 2 - Special", None, None),
+            (7, "Ep. 3 - Three", None, None),
+        ]
+    )
+    assert episodes.gaps(built, "number") == [1, 3], "site-number gaps include non-chapters in have"
+    assert episodes.gaps(built, "chapter") == [2], "chapter gaps count whole main chapters only"
+
+
+@budget(load="pure")
+def test_episodes_build_handles_majority_threshold_titles_specials_and_season_line():
+    """Checks 50% numbered threshold, title tidying, unnumbered own-number rejection, specials, and SeasonLine."""
+    # Exact 50% numbered (2 of 4): unnumbered_are_chapters is False -> unnumbered posts become NON_CHAPTER
+    half = episodes.build(
+        [
+            (1, "Ep. 1 -  Double   Space  - ", "2026-01-01", 101),
+            (2, "Ep. 2 - Chapter 2", "2026-01-02", 102),
+            (3, "Unnumbered Interlude", "2026-01-03", 103),
+            (4, None, "2026-01-04", 104),
+        ]
+    )
+    assert [e["kind"] for e in half] == [episodes.MAIN, episodes.MAIN, episodes.NON_CHAPTER, episodes.NON_CHAPTER]
+    assert half[0]["title"] == "Double Space"
+    assert half[0]["raw_title"] == "Ep. 1 -  Double   Space  -"
+    assert half[0]["date"] == "2026-01-01"
+    assert half[0]["id"] == 101
+    assert half[1]["title"] is None, "bare label left over on MAIN carries no title"
+
+    # Unnumbered series (<50% numbered): unnumbered posts are MAIN; bogus label "Episode 7 Begins" keeps raw title
+    unnumbered = episodes.build(
+        [
+            (1, "The Beginning (Season 2 Premiere)", None, None),
+            (2, "Episode 7 Begins", None, None),
+            (3, "Season Finale!", None, None),
+            (4, "SE 02 - Extra", None, None),
+            (5, "Main Story Finale", None, None),
+        ]
+    )
+    assert [e["chapter"] for e in unnumbered[:3]] == ["1", "2", "3"]
+    assert unnumbered[1]["title"] == "Episode 7 Begins", "non-own label stays in title"
+    assert unnumbered[2]["title"] is None, "bare marker leaves no title"
+    assert unnumbered[2]["season_marker"] == {"type": "end", "season": 2}, "bare finale closes started season 2"
+    assert unnumbered[3]["chapter"] == "2"
+    assert unnumbered[4]["season_marker"] == {"type": "main_end", "season": None}
+
+
+@budget(load="pure")
+def test_episodes_season_breaks_handles_ranges_duplicates_main_end_and_side_stories():
+    """Checks season_breaks for start-only markers, non-advancing ends, main_end closing, and side ranges."""
+    assert episodes.read_markers(None) == []
+    assert episodes.season_breaks(episodes.build([(1, "Ep. 1 - Plain", None, None)])) == []
+
+    # Start-only marker produces 1 open range with season 1
+    start_only = episodes.build([(1, "Ep. 1 - Start (Season 1 Premiere)", None, None), (2, "Ep. 2 - Next", None, None)])
+    assert episodes.season_breaks(start_only) == [{"season": 1, "first": "1", "last": None, "side": False}]
+
+    # Duplicate/non-advancing season end is skipped; subsequent seasons advance cleanly
+    dup_ends = episodes.build(
+        [
+            (1, "Ep. 1", None, None),
+            (2, "Ep. 2 (Season 1 Finale)", None, None),
+            (3, "Notice (Season 2 Finale)", None, None),
+            (4, "Ep. 3 (Season 3 Finale)", None, None),
+            (5, "Ep. 4", None, None),
+        ]
+    )
+    assert episodes.season_breaks(dup_ends) == [
+        {"season": 1, "first": "1", "last": "2", "side": False},
+        {"season": 3, "first": "3", "last": "3", "side": False},
+        {"season": 4, "first": "4", "last": None, "side": False},
+    ]
+
+    # Main Story Finale without prior end closes season 1; chapters after it are side=True
+    main_only = episodes.build(
+        [
+            (1, "Ep. 1", None, None),
+            (2, "Ep. 2 (Main Story Finale)", None, None),
+            (3, "Ep. 3 - Aftermath", None, None),
+        ]
+    )
+    assert episodes.season_breaks(main_only) == [
+        {"season": 1, "first": "1", "last": "2", "side": False},
+        {"season": 2, "first": "3", "last": None, "side": True},
+    ]
+
+    # Main Story Finale on same chapter as Season 1 Finale does not add a duplicate season 2 end
+    same_end = episodes.build(
+        [
+            (1, "Ep. 1", None, None),
+            (2, "Ep. 2 (Season 1 Finale)", None, None),
+            (3, "Notice (Main Story Finale)", None, None),
+            (4, "Ep. 3 - Side", None, None),
+        ]
+    )
+    assert episodes.season_breaks(same_end) == [
+        {"season": 1, "first": "1", "last": "2", "side": False},
+        {"season": 2, "first": "3", "last": None, "side": True},
+    ]

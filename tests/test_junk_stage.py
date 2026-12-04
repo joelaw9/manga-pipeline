@@ -2155,3 +2155,47 @@ def test_clean_staging_propagates_share_oserror(site, monkeypatch):
     monkeypatch.setattr(Path, "iterdir", boom)
     with closing(db.connect(site.cfg)) as conn, pytest.raises(OSError, match="Input/output error"):
         process.clean_staging(site.world.context(conn, "process"))
+
+
+@budget(load="pure")
+def test_junk_stage_pure_helpers_held_reason_rest_note_seen_kind_and_removed_label():
+    """Checks held_reason, rest_note, with_rest_note, seen_kind, and removed_label edge cases."""
+    assert junk_stage.seen_kind("probe") == "block"
+    assert junk_stage.seen_kind("block") == "block"
+    assert junk_stage.seen_kind("page") == "page"
+
+    assert junk_stage.removed_label({"start": 10, "end": 20, "why": "keyword", "decision": 7}) == (
+        "removed 10:20 decision 7"
+    )
+    assert junk_stage.removed_label({"start": 10, "end": 20, "why": "keyword"}) == "removed 10:20 keyword"
+
+    assert junk_stage.rest_note([]) is None
+    assert junk_stage.rest_note([{"start": 0, "end": 10, "sig": "", "verdict": None}]) is None
+    assert junk_stage.rest_note([{"start": 0, "end": 10, "sig": "", "verdict": "junk"}]) is None
+    mixed = junk_stage.rest_note(
+        [
+            {"start": 0, "end": 10, "sig": "", "verdict": "junk"},
+            {"start": 10, "end": 20, "sig": "", "verdict": "keep"},
+        ]
+    )
+    assert mixed == f"{junk_stage.MIXED_NOTE} rows 0-10, 10-20"
+    assert junk_stage.with_rest_note(["other", f"{junk_stage.MIXED_NOTE} old"], mixed) == ["other", mixed]
+    assert junk_stage.with_rest_note(["other", f"{junk_stage.MIXED_NOTE} old"], None) == ["other"]
+
+    rows = [
+        db.row(id=1, kind="block", verdict="unsure"),
+        db.row(id=2, kind="piece", verdict=None),
+    ]
+    bundles: list[candidates.Bundle] = [
+        {"ids": [2, 3], "size": 2},
+        {"ids": [1], "size": 1},  # size == 1 ignored
+        {"ids": [9, 10], "size": 2},  # disjoint from held ignored
+    ]
+    reason = junk_stage.held_reason(rows, 3, bundles)
+    assert reason == (
+        "junk candidate 1 (block): Claude was unsure; "
+        "candidate 2 (piece): undecided after 3 reviews; "
+        "rest of card 2 3: judge them together (junk decide 2 3 junk|keep), or for junk among content "
+        "junk cut CHAPTER:A:B --record DIGEST and keep the content members"
+        " -> junk decide ID junk|keep, then retry"
+    )

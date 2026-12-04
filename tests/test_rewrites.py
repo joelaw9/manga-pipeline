@@ -1031,3 +1031,368 @@ def test_rewrite_hash_changes_on_same_path_redownload_and_wanted_cover_limit(wor
         rewrite.compare(ctx)
         h3 = db.one_row(conn, "SELECT naming_hash FROM series_naming WHERE series_id = %s", (sid,))[0]
         assert h3 != h2, "volume_cover_wanted reaching attempt_limit must change naming_hash"
+
+
+@budget(load="pure")
+def test_copy_shift_returns_zero_when_old_pages_is_zero():
+    """Verifies copy_shift guards against zero old_pages and scales non-zero counts."""
+    assert rewrite.copy_shift(5, 0, 10) == 0
+    assert rewrite.copy_shift(4, 8, 12) == 2
+
+
+@budget(load="db", seconds=15)
+def test_restore_all_handles_unread_fully_read_clamping_and_same_name_downshift(world, monkeypatch):
+    """Checks restore_all for unread, already-read, clamped shifts, seen-page fallback, and exact-page downshift."""
+    kid = library(world)
+    ((fid1,), (fid2,), (fid3,)) = world.rows("SELECT id FROM published_file ORDER BY id")
+    by_name = {f["path"].name: f for f in world.kavita.series_files(kid)}
+    for fid, name in ((fid1, "Vol.1 Ch.1.cbz"), (fid2, "Vol.1 Ch.2.cbz"), (fid3, "Ch.3.cbz")):
+        world.rows("UPDATE published_file SET size = %s WHERE id = %s RETURNING id", by_name[name]["bytes"], fid)
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def rec_mark_read(series_id, chapter_ids):
+        calls.append(("mark_read", (series_id, list(chapter_ids))))
+
+    def rec_save(series_id, volume_id, chapter_id, pages):
+        calls.append(("save", (series_id, volume_id, chapter_id, pages)))
+
+    # Case 1: fid1 unread (read=0, old_pages=0), fid2 already fully read in Kavita, fid3 shifted below 1 -> clamped to 1
+    read(world, kid, "Vol.1 Ch.2.cbz", 4)
+    monkeypatch.setattr(world.kavita, "mark_read", rec_mark_read)
+    monkeypatch.setattr(world.kavita, "save_progress", rec_save)
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 0, carry_old_pages = 0,
+            carry_new_pages = 4, carry_page_shift = 1, carry_kavita_modified = NULL
+        WHERE id = %s RETURNING id""",
+        fid1,
+    )
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 4, carry_old_pages = 4,
+            carry_new_pages = 4, carry_page_shift = 0, carry_kavita_modified = '2020-01-01T00:00:00'
+        WHERE id = %s RETURNING id""",
+        fid2,
+    )
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 1, carry_old_pages = 4,
+            carry_new_pages = 4, carry_page_shift = -3, carry_kavita_modified = '2020-01-01T00:00:00'
+        WHERE id = %s RETURNING id""",
+        fid3,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.restore_all(world.context(conn, "export"))
+    ch3 = next(f for f in world.kavita.series_files(kid) if f["path"].name == "Ch.3.cbz")
+    assert calls == [("save", (kid, ch3["volume_id"], ch3["chapter_id"], 1))], (
+        "unread and already-read make no Kavita calls; negative shift clamps to 1"
+    )
+
+    # Case 2: fid1 shift above seen pages with carry_new_pages=None clamps to seen['pages'];
+    # fid2 same-name downshift (read=3, shift=-1 -> want=2) writes when Kavita holds 3, skips when Kavita holds 4
+    monkeypatch.undo()
+    read(world, kid, "Vol.1 Ch.2.cbz", 3)
+    read(world, kid, "Ch.3.cbz", 4)
+    calls.clear()
+    monkeypatch.setattr(world.kavita, "mark_read", rec_mark_read)
+    monkeypatch.setattr(world.kavita, "save_progress", rec_save)
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 3, carry_old_pages = 4,
+            carry_new_pages = NULL, carry_page_shift = 5, carry_kavita_modified = '2020-01-01T00:00:00'
+        WHERE id = %s RETURNING id""",
+        fid1,
+    )
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 3, carry_old_pages = 4,
+            carry_new_pages = 4, carry_page_shift = -1, carry_kavita_modified = '2020-01-01T00:00:00'
+        WHERE id = %s RETURNING id""",
+        fid2,
+    )
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 3, carry_old_pages = 4,
+            carry_new_pages = 4, carry_page_shift = -1, carry_kavita_modified = '2020-01-01T00:00:00'
+        WHERE id = %s RETURNING id""",
+        fid3,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.restore_all(world.context(conn, "export"))
+    ch1 = next(f for f in world.kavita.series_files(kid) if f["path"].name == "Vol.1 Ch.1.cbz")
+    ch2 = next(f for f in world.kavita.series_files(kid) if f["path"].name == "Vol.1 Ch.2.cbz")
+    assert calls == [
+        ("save", (kid, ch1["volume_id"], ch1["chapter_id"], 4)),
+        ("save", (kid, ch2["volume_id"], ch2["chapter_id"], 2)),
+    ], "clamps to seen['pages'] when carry_new_pages is None, and lowers only when Kavita holds exact snapshot page"
+
+
+@budget(load="db", seconds=15)
+def test_file_fields_merges_web_links_pops_volume_when_none_and_drops_invalid_fields(world):
+    """Checks file_fields merges deduplicated Web links, removes Volume when None, and drops bad fields."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
+                VALUES (%s, 'mangabaka', 'series', %s::jsonb, 'h', '2026-01-01')
+                ON CONFLICT (series_id, source, kind) DO UPDATE SET payload = excluded.payload""",
+                (sid, '{"canonical_url": "https://series.example/1"}'),
+            )
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (sid,))
+        old = comicinfo(
+            Series=SERIES,
+            Number=1,
+            Volume=1,
+            Year="not-a-year",
+            Web="https://series.example/1 https://chapter.example/3",
+        ).encode("utf-8")
+        fields = rewrite.file_fields(world.context(conn, "export"), series, old, None)
+    assert fields["Web"] == "https://series.example/1 https://chapter.example/3"
+    assert "Volume" not in fields
+    assert "Year" not in fields
+
+
+@budget(load="db", seconds=15)
+def test_drop_and_retry_refuse_missing_or_non_stuck_rows(world):
+    """Verifies drop and retry raise Refused for missing rows and non-stuck rewrites."""
+    library(world)
+    ((fid,),) = world.rows("SELECT id FROM published_file ORDER BY id LIMIT 1")
+    with closing(db.connect(world.cfg)) as conn:
+        with pytest.raises(workflow.Refused, match="no stuck rewrite"):
+            rewrite.drop(conn, 999999, 3)
+        with pytest.raises(workflow.Refused, match="no failed rewrite"):
+            rewrite.retry(conn, 999999)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE published_file SET pending_path = library_path, pending_staged = 'staging/s.cbz',"
+                " pending_size = 10, pending_step = 0, pending_attempts = 1 WHERE id = %s",
+                (fid,),
+            )
+        with pytest.raises(workflow.Refused, match="no stuck rewrite"):
+            rewrite.drop(conn, fid, 3)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE published_file SET pending_path = NULL, pending_staged = NULL, pending_size = NULL,"
+                " pending_step = NULL, pending_attempts = 0, indexed_since = '2026-01-01' WHERE id = %s",
+                (fid,),
+            )
+        with pytest.raises(workflow.Refused, match="no stuck rewrite"):
+            rewrite.drop(conn, fid, 3)
+
+
+@budget(load="db", seconds=15)
+def test_finish_skips_completed_retention_step_and_handles_zero_retention(world):
+    """Ensures finish does not re-link into retention at STEP_RETAINED and handles retention_days=0."""
+    library(world)
+    ((fid, lib_path),) = world.rows("SELECT id, library_path FROM published_file WHERE library_path LIKE '%Ch.3.cbz'")
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / "step2-test.cbz"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_bytes(cbz(pages=4, seed="step2", comicinfo=comicinfo(Series=SERIES, Number=3, Volume=2)))
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = %s, pending_staged = %s, pending_size = %s,
+                    pending_volume = '2', pending_step = %s
+                WHERE id = %s""",
+                (lib_path, config.to_stored(world.cfg, staged), staged.stat().st_size, rewrite.STEP_RETAINED, fid),
+            )
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        rewrite.finish(world.context(conn, "export"), row)
+    kept_dir = config.abs_path(world.cfg["paths"]["retention"]) / "library-files" / SERIES
+    assert not kept_dir.exists() or list(kept_dir.glob("*.cbz")) == [], "STEP_RETAINED must not re-link into retention"
+
+    world.cfg["export"]["retention_days"] = 0
+    staged2 = config.abs_path(world.cfg["paths"]["staging"]) / "zero-ret.cbz"
+    staged2.write_bytes(cbz(pages=4, seed="zero-ret", comicinfo=comicinfo(Series=SERIES, Number=3, Volume=3)))
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = %s, pending_staged = %s, pending_size = %s,
+                    pending_volume = '3', pending_step = 0, indexed_since = NULL
+                WHERE id = %s""",
+                (lib_path, config.to_stored(world.cfg, staged2), staged2.stat().st_size, fid),
+            )
+        row2 = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        rewrite.finish(world.context(conn, "export"), row2)
+        assert db.one_row(conn, "SELECT comicinfo_volume FROM published_file WHERE id = %s", (fid,))[0] == "3"
+
+
+@budget(load="fs")
+def test_is_new_checks_missing_size_and_title_removal(tmp_path):
+    """Checks is_new returns False for missing or wrong-size targets and verifies removed title fallback."""
+    cfg = site_cfg(tmp_path)
+    lib = config.abs_path(cfg["paths"]["library"]) / SERIES
+    lib.mkdir(parents=True, exist_ok=True)
+    missing = lib / "Missing.cbz"
+    row_missing = db.row(
+        pending_size=10, pending_title=None, comicinfo_title=None, comicinfo_number="3", pending_volume="2"
+    )
+    assert rewrite.is_new(missing, row_missing) is False
+
+    target = lib / "Ch.3.cbz"
+    data = cbz(pages=2, seed="t", comicinfo=comicinfo(Series=SERIES, Number=3, Volume=2, Title="Chapter 3"))
+    target.write_bytes(data)
+    row_untitle = db.row(
+        pending_size=len(data),
+        pending_title=None,
+        comicinfo_title="Old Custom Title",
+        comicinfo_number="3",
+        pending_volume="2",
+    )
+    assert rewrite.is_new(target, row_untitle) is True
+    row_wrong_size = db.row(
+        pending_size=len(data) + 1,
+        pending_title=None,
+        comicinfo_title="Old Custom Title",
+        comicinfo_number="3",
+        pending_volume="2",
+    )
+    assert rewrite.is_new(target, row_wrong_size) is False
+
+
+@budget(load="db", seconds=15)
+def test_restore_all_and_refresh_covers_continue_past_skipped_unready_or_failing_rows(world, monkeypatch):
+    """Ensures restore_all and refresh_covers continue to subsequent rows after skip, equal-time, or failure."""
+    kid = library(world)
+    rows = world.rows("SELECT id, library_path, size FROM published_file ORDER BY id")
+    (fid1, _path1, _), (fid2, _path2, _), (fid3, _path3, _) = rows
+    ch2 = next(f for f in world.kavita.series_files(kid) if f["path"].name == "Vol.1 Ch.2.cbz")
+    # fid1 skipped, fid2 has exact same carry_kavita_modified (not strictly later), fid3 ready to restore
+    world.rows("UPDATE published_file SET size = %s WHERE id = %s RETURNING id", ch2["bytes"], fid2)
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 3, carry_old_pages = 4,
+            carry_new_pages = 4, carry_page_shift = 0, carry_kavita_modified = '2020-01-01T00:00:00'
+        WHERE id = %s RETURNING id""",
+        fid1,
+    )
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 3, carry_old_pages = 4,
+            carry_new_pages = 4, carry_page_shift = 0, carry_kavita_modified = %s
+        WHERE id = %s RETURNING id""",
+        ch2["modified"],
+        fid2,
+    )
+    world.rows(
+        """UPDATE published_file
+        SET indexed_since = '2020-01-01T00:00:00+00:00', carry_pages_read = 3, carry_old_pages = 4,
+            carry_new_pages = 4, carry_page_shift = 0, carry_kavita_modified = '2020-01-01T00:00:00'
+        WHERE id = %s RETURNING id""",
+        fid3,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.restore_all(world.context(conn, "export"), skip={fid1})
+    assert world.rows("SELECT id, indexed_since IS NULL FROM published_file ORDER BY id") == [
+        (fid1, False),
+        (fid2, False),
+        (fid3, True),
+    ]
+
+    # refresh_covers continues past 1 failing series to refresh the second
+    kid2 = kid + 1
+    with closing(db.connect(world.cfg)) as conn:
+        sid2 = add_series(conn, "Second Series", status="ok")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = %s WHERE id = %s", (kid2, sid2))
+            fid_s2 = db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, state, size, origin,
+                    comicinfo_series, comicinfo_number, carry_cover)
+                VALUES (%s, 'library/Second Series/Ch.1.cbz', '["", null, "", "1", ""]', 'confirmed', 100, 'pipeline',
+                    'Second Series', '1', true)
+                RETURNING id""",
+                (sid2,),
+            )[0]
+    world.rows("UPDATE published_file SET carry_cover = true, indexed_since = NULL WHERE id = %s RETURNING id", fid3)
+    refreshed: list[int] = []
+
+    def flaky_refresh(_lib_id, series_id):
+        if series_id == kid:
+            raise rewrite.http.HttpError(500, "http://kavita/refresh", b"boom")
+        refreshed.append(series_id)
+
+    monkeypatch.setattr(world.kavita, "refresh_covers", flaky_refresh)
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.refresh_covers(world.context(conn, "export"))
+    assert refreshed == [kid2]
+    assert world.rows("SELECT id, carry_cover FROM published_file WHERE id IN (%s, %s) ORDER BY id", fid3, fid_s2) == [
+        (fid3, True),
+        (fid_s2, None),
+    ]
+
+
+@budget(load="db", seconds=15)
+def test_compare_clears_dirty_at_exact_cap_and_continues_past_skipped_series(world):
+    """Checks compare clears dirty when todo==room and advances past a series needing baseline."""
+    library(world)
+    ((sid1,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    with closing(db.connect(world.cfg)) as conn:
+        sid_nb = add_series(conn, "Needs Baseline", status="ok")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 999 WHERE id = %s", (sid_nb,))
+    world.cfg["export"]["rewrites_open"] = 2
+    override(world, {1: "1", 2: "2-"})
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        rewrite.compare(ctx)
+        assert db.one_row(conn, "SELECT dirty FROM series_naming WHERE series_id = %s", (sid1,))[0] is False
+        assert rewrite.open_count(conn) == 2
+
+
+@budget(load="db", seconds=15)
+def test_publish_run_is_idempotent_when_already_queued_or_indexed(world):
+    """Verifies publish_run returns Done immediately when its rewrite is already queued or indexed."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    ((fid1, path1),) = world.rows(
+        "SELECT id, library_path FROM published_file WHERE series_id = %s ORDER BY id LIMIT 1", sid
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE published_file SET pending_path = %s, pending_staged = 'staging/s.cbz',"
+                " pending_size = 10, pending_step = 0 WHERE id = %s",
+                (path1, fid1),
+            )
+        ch = db.row(published_file_id=fid1, library_path=path1, staged_path="staging/s.cbz")
+        assert isinstance(rewrite.publish_run(ctx, ch), workflow.Done)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE published_file SET pending_path = NULL, pending_staged = NULL, pending_size = NULL,"
+                " pending_step = NULL, indexed_since = '2026-01-01' WHERE id = %s",
+                (fid1,),
+            )
+        assert isinstance(rewrite.publish_run(ctx, ch), workflow.Done)
+
+
+@budget(load="db", seconds=15)
+def test_diff_orders_hand_edits_and_skips_unconfirmed_or_busy_files(world):
+    """Checks diff sorts hand edits by (side, season, number) and omits busy or unconfirmed files from queued."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    ((_fid1,), (fid2,), (fid3,)) = world.rows("SELECT id FROM published_file ORDER BY id")
+    override(world, {1: "1", 2: "2-"})
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO naming_edit (series_id, season, side, number, title, volume, edited_at) VALUES
+                (%s, NULL, true, 1, 'Side1', NULL, '2026-01-01'),
+                (%s, 2, false, 1, 'S2', NULL, '2026-01-01'),
+                (%s, NULL, false, 2, 'Ch2', NULL, '2026-01-01'),
+                (%s, NULL, false, 1, 'Ch1', NULL, '2026-01-01')""",
+                (sid, sid, sid, sid),
+            )
+            conn.execute("UPDATE published_file SET state = 'unconfirmed' WHERE id = %s", (fid2,))
+            conn.execute("UPDATE published_file SET pending_error = 'boom' WHERE id = %s", (fid3,))
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (sid,))
+        queued, _wants, _unknown, _apart, edits = rewrite.diff(world.context(conn, "export"), series)
+    assert [e[0] for e in edits] == ["1", "2", "S2 1", "side 1"]
+    queued_paths = [q[0] for q in queued]
+    assert f"library/{SERIES}/Vol.1 Ch.2.cbz" not in queued_paths, "unconfirmed file excluded"
+    assert f"library/{SERIES}/Ch.3.cbz" not in queued_paths, "busy file excluded"
