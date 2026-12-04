@@ -505,3 +505,32 @@ def test_retry_after_parses_fractional_ascii_and_rejects_invalid_values(monkeypa
         scripted(monkeypatch, Reply(b"", status=429, header_values={"Retry-After": bad}), Reply())
         http.Service("svc").request("GET", URL, waits=(2,))
         assert clock.sleeps == [2], f"invalid Retry-After={bad!r} falls back to default wait"
+
+
+@budget(load="pure")
+def test_http_error_formatting_bad_utf8_and_not_json_error_attributes(monkeypatch, clock):
+    """Checks HttpError empty/non-UTF-8 body formatting and NotJsonError status/body attributes."""
+    empty_err = http.HttpError(500, "https://example.invalid/p", b"")
+    assert str(empty_err) == "HTTP 500 from https://example.invalid/p"
+
+    bad_utf8 = http.HttpError(502, "https://example.invalid/p", b"\xffbad")
+    assert "\ufffdbad" in str(bad_utf8)
+
+    scripted(monkeypatch, Reply(b"not-json", status=200))
+    resp = http.Service("svc").request("GET", URL)
+    with pytest.raises(http.NotJsonError) as err:
+        resp.parse(json.loads)
+    assert err.value.status == 200
+    assert err.value.body == b"not-json"
+    assert clock.sleeps == []
+
+
+@budget(load="pure")
+def test_service_default_timeout_is_60_and_sub_second_min_gap_sleeps(monkeypatch, clock):
+    """Verifies Service.request defaults timeout to 60s and sleeps for sub-second min_gap (> 0)."""
+    urlopen = scripted(monkeypatch, Reply(), Reply())
+    svc = http.Service("svc", min_gap=0.5)
+    svc.request("GET", URL)
+    svc.request("GET", URL)
+    assert urlopen.timeouts == [60, 60]
+    assert clock.sleeps == [0.5]

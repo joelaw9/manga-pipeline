@@ -348,6 +348,56 @@ def test_build_strips_xml_control_chars_and_enforces_int32_int64_and_rating_boun
     assert comicinfo.field_ok("CommunityRating", "4.5")
     assert comicinfo.field_ok("CommunityRating", "5")
     # Page/@ImageSize is xs:long (64-bit) while Page/@ImageWidth is xs:int (32-bit)
+
+
+@budget(load="pure")
+def test_build_writes_xml_declaration_namespaces_exact_int_and_bool_bounds_and_read_pages():
+    """Checks XML declaration, namespaces, exact int32/int64/boolean bounds, and read_pages."""
+    xml = comicinfo.build(
+        {"Series": "Solo", "Title": "", "Volume": None, "Number": "1", "Year": 2**31 - 1, "Count": -(2**31)},
+        pages=[{"Image": 0, "Type": "FrontCover", "DoublePage": "0", "ImageSize": 2**63 - 1}],
+    )
+    assert xml.startswith(b"<?xml ")
+    assert b'xmlns:xsd="http://www.w3.org/2001/XMLSchema"' in xml
+    assert b'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"' in xml
+    assert b"<Title" not in xml
+    assert b"<Number>1</Number>" in xml
+    assert comicinfo.read_pages(xml) == [
+        {"Image": "0", "Type": "FrontCover", "DoublePage": "0", "ImageSize": str(2**63 - 1)}
+    ]
+    xml_min64 = comicinfo.build({"Series": "S"}, pages=[{"Image": 0, "ImageSize": -(2**63)}])
+    assert comicinfo.read_pages(xml_min64) == [{"Image": "0", "ImageSize": str(-(2**63))}]
+    assert comicinfo.read_pages(comicinfo.build({"Series": "Solo"})) == []
+    with pytest.raises(ValueError, match="ImageSize"):
+        comicinfo.build({"Series": "S"}, pages=[{"Image": 0, "ImageSize": "not-int"}])
+
+
+@budget(load="fs")
+def test_parse_download_xml_download_number_read_download_and_read_stored(tmp_path):
+    """Checks parse_download_xml, download_number, read_download, and read_stored with and without stored dict."""
+    assert comicinfo.parse_download_xml(b"<ComicInfo><Number>5</Number></ComicInfo>", "err") == ({}, "err")
+    xml_bytes = b"<ComicInfo><Number>5</Number><Title/><Year>bad</Year><Pages><Page Image='0'/></Pages></ComicInfo>"
+    assert comicinfo.parse_download_xml(xml_bytes, None) == ({"Number": "5"}, None)
+
+    page = {"001.jpg": fx.jpeg(fx.manga_page(seed=1))}
+    cbz_num = fx.cbz(tmp_path / "Unnumbered.cbz", page, comicinfo=xml_bytes)
+    assert comicinfo.download_number(cbz_num) == "5"
+    fields, item = comicinfo.read_download(cbz_num)
+    assert fields == {"Number": "5"}
+    assert item.number == "5"
+
+    cbz_none = fx.cbz(tmp_path / "Chapter 9.cbz", page)
+    assert comicinfo.download_number(cbz_none) == ""
+    assert comicinfo.read_download(cbz_none)[1].number == "9"
+
+    # read_stored: None falls back to read_download; dict uses stored Number or falls back to stem
+    assert comicinfo.read_stored(None, cbz_num)[0] == {"Number": "5"}
+    stored_fields, stored_item = comicinfo.read_stored({"Number": "12"}, cbz_num)
+    assert stored_fields == {"Number": "12"}
+    assert stored_item.number == "12"
+    empty_fields, empty_item = comicinfo.read_stored({}, cbz_none)
+    assert empty_fields == {}
+    assert empty_item.number == "9"
     big = str(2**40)
     assert comicinfo.validate(comicinfo.build({"Series": "S"}, pages=[{"Image": 0, "ImageSize": big}])) == []
     with pytest.raises(ValueError, match="not a valid xs:int"):
