@@ -162,3 +162,25 @@ def test_fleet_tool_versions_probes_versions_with_short_timeout(monkeypatch):
     got = fake_convert.REAL_FLEET_TOOLS(config.cached())
     assert timeouts == [fleet.VERSION_TIMEOUT_S] * len(tools.NAMES)
     assert got["avifenc"] == "tool 1.0"
+
+
+@budget(load="fs")
+def test_program_digest_ignores_compiled_and_mutmut_meta_files(tmp_path, monkeypatch):
+    pkg = tmp_path / "manga_pipeline"
+    pkg.mkdir()
+    (pkg / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        (config.ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    before = fleet.digest(config.cached())["program"]
+    (pkg / "mod.pyc").write_bytes(b"bytecode")
+    (pkg / "mod.pyo").write_bytes(b"bytecode")
+    (pkg / "mod.py.meta").write_text("{}", encoding="utf-8")
+    cache = pkg / "__pycache__"
+    cache.mkdir()
+    (cache / "mod.cpython-313.pyc").write_bytes(b"bytecode")
+    after = fleet.digest(config.cached())["program"]
+    assert after == before, "compiled and .meta files never enter the program digest"
+    (pkg / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    assert fleet.digest(config.cached())["program"] != before, "a real .py edit changes the program digest"

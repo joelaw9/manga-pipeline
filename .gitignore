@@ -29,6 +29,7 @@ __pycache__/
 .ruff_cache/
 .testmondata*
 .coverage*
+mutants/
 
 # code-review-graph local settings
 .code-review-graphignore

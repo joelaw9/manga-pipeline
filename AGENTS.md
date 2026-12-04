@@ -84,6 +84,16 @@ gitleaks git --staged --redact --no-banner
 gitleaks git --redact --no-banner
 ```
 
+Mutation testing (mutmut 3.8.1, `[tool.mutmut]` in `pyproject.toml`; requires POSIX `os.fork()`, run in WSL Debian on a native ext4 copy with local PostgreSQL 17; `mutants/` is gitignored):
+
+```bash
+mutmut run
+```
+
+```bash
+python scripts/mutation_report.py --mutants mutants --source manga_pipeline --out agent-workspace/mutation-baseline.md
+```
+
 Run:
 
 ```bash
@@ -149,6 +159,7 @@ python -m manga_pipeline.cli --help
 | `tests/fixtures_api/` | Suwayomi replies recorded from the real server by reads only; `search/`: metadata source search replies recorded by reads, 1 case per search recall rule |
 | `tests/timing.py` | `@budget` per-test time budgets (copied from the unit-tests skill; project code now) |
 | `scripts/vulture_check.py` | the dead-code check: vulture over the program, less the findings on TypedDict field declarations (located with ast) |
+| `scripts/mutation_report.py` | renders a deterministic markdown mutation baseline from `mutmut` 3.x `mutants/` `.meta` files cross-checked against `manga_pipeline/`; exits 2 on missing/malformed metadata or incomplete (`not_checked` / `interrupted`) runs |
 | `scripts/queue_first.py` | front-loading (plan phase-9c D-8): the Kavita "Reading" collection's series, then those with an open download, through `conversions.queue(series=...)`; no lock, no share; `--scheduled` (the drop-in) queues nothing while the automation is paused; exit 1 on Kavita unreachable or refusing or no single "Reading" collection, 2 with no database; `python -m scripts.queue_first [--scheduled] [--config PATH]`, also the intake drop-in `deploy/systemd/manga-pipeline-intake.service.d/queue-first.conf` |
 | `scripts/adoption_census.py` | the adoption census (plan step A0): read only, `adoption.prepare` over every in-scope record-less series without a baseline, counts as JSON; `python -m scripts.adoption_census [--config PATH]` |
 | `scripts/id_replay.py` | the id replay (plan phase-10-19 step 3): read only, no lock (`db.open_connection`, session read only: the live schema may be older), `check.gather` over every in-scope `ok` series with a source not found (ids found, by description or title search; new disagreements; drift; cap misses) and, from stored rows and Kavita only, the links and `aniListId` 0 the next write changes (`kavita_write.wrong_links`); JSON to `<paths.scratch>/id-replay/`; `python -m scripts.id_replay [--config PATH]` |
