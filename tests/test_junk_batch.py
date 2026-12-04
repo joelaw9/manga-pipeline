@@ -471,3 +471,81 @@ def test_decide_batch_refuses_conflicting_verdicts_in_reverse_block_probe_direct
     with pytest.raises(review.Refused, match="conflicts with another verdict"):
         review.decide_batch(conn, [(c1, "keep"), (c2, "junk")], "r1", AT)
     assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "entire batch rolled back"
+
+
+@budget(load="pure")
+def test_near_groups_skips_unrelated_between_matches_and_enforces_group_aspect():
+    """Checks near_groups continues past unrelated rows and enforces GROUP_ASPECT (0.10)."""
+    rows = [
+        db_row(id=1, series_key="A", kind="block", key=key(FAR[0], aspect=1.0)),
+        db_row(id=2, series_key="B", kind="block", key=key(FAR[0], aspect=1.0)),
+        db_row(id=3, series_key="A", kind="block", key=key(FAR[0], aspect=1.0)),
+        # Aspect 1.12 is > GROUP_ASPECT (0.10) away from 1.0, even with identical pHash
+        db_row(id=4, series_key="A", kind="block", key=key(FAR[0], aspect=1.12)),
+    ]
+    assert [[r["id"] for r in g] for g in groups.near_groups(rows)] == [[1, 3]]
+
+
+@budget(load="fs")
+def test_tile_sheets_layout_scaling_pagination_and_remove_all(tmp_path):
+    """Verifies tile_sheets scaling, white canvas, paste/label placement, exact page-break math, and remove_all."""
+    # 1. Small images (no upscaling), white background, red labels, 3 rows of 4 for top += h & range(i, ...)
+    colors = [
+        (0, 0, 200),
+        (0, 200, 0),
+        (0, 200, 200),
+        (200, 0, 200),
+        (100, 100, 0),
+        (0, 100, 100),
+        (100, 0, 100),
+        (50, 150, 50),
+        (20, 20, 180),
+        (180, 180, 20),
+        (20, 180, 20),
+        (180, 20, 180),
+    ]
+    items = [(Image.new("RGB", (60, 40), c), f"id {i}") for i, c in enumerate(colors)]
+    dest = tmp_path / "nested" / "sheets"
+    written = groups.tile_sheets(items, dest, "grp")
+    assert [p.name for p in written] == ["grp-1.png"]
+    cell_w = groups.SHEET_LONG_EDGE // groups.PER_ROW
+    row_h = 40 + groups.LABEL_PX
+    with Image.open(written[0]) as im:
+        assert im.size == (groups.PER_ROW * cell_w, 3 * row_h)
+        # White canvas outside image area
+        assert im.getpixel((65, 5)) == (255, 255, 255)
+        # Row 0, 1, 2 top-left pixels match distinct colors (kills top=h, top-=h, range(0,..), range(1,..))
+        assert im.getpixel((0, 0)) == colors[0]
+        assert im.getpixel((cell_w, 0)) == colors[1]
+        assert im.getpixel((0, row_h)) == colors[4]
+        assert im.getpixel((0, 2 * row_h)) == colors[8]
+        # Label band below row 0 contains red text pixels (not all white)
+        raw = im.crop((4, 44, 50, row_h)).tobytes()
+        assert any(raw[i] > 150 and raw[i + 1] < 80 and raw[i + 2] < 80 for i in range(0, len(raw), 3))
+
+    # 2. Wide image downscales to cell_w (kills scale omitting cell_w / im.width)
+    wide = groups.tile_sheets([(Image.new("RGB", (800, 100), (0, 0, 255)), "wide")], tmp_path / "w", "w")
+    with Image.open(wide[0]) as im:
+        assert im.size == (cell_w, round(100 * (cell_w / 800)) + groups.LABEL_PX)
+
+    # 3. Exact page-break boundary: cols=4 -> sheet_w=1568, max_h=733; 339+28 + 338+28 = 733 fits 1 page
+    exact = [(Image.new("RGB", (100, 339), (10, 20, 30)), "a")] * 4 + [
+        (Image.new("RGB", (100, 338), (30, 20, 10)), "b")
+    ] * 4
+    assert [p.name for p in groups.tile_sheets(exact, tmp_path / "eq", "eq")] == ["eq-1.png"]
+    # 4 rows of height 216+28=244: 3*244=732 <= 733, 4*244=976 > 733 -> splits into 2 sheets
+    split = [(Image.new("RGB", (100, 216), (10, 20, 30)), f"i{i}") for i in range(16)]
+    assert [p.name for p in groups.tile_sheets(split, tmp_path / "sp", "sp")] == ["sp-1.png", "sp-2.png"]
+
+    # 4. remove_all deletes review-* folders only
+    cfg = adopted(tmp_path / "site")
+    cands = config.abs_path(cfg["paths"]["candidates"])
+    rev = cands / f"{groups.FOLDER_PREFIX}old"
+    keep = cands / "keep-me"
+    rev.mkdir(parents=True)
+    keep.mkdir(parents=True)
+    (rev / "a.png").write_bytes(b"x")
+    (keep / "b.png").write_bytes(b"y")
+    groups.remove_all(cfg)
+    assert not rev.exists()
+    assert (keep / "b.png").exists()

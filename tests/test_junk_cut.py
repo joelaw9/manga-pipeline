@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageFont
 
-from manga_pipeline import cli, config, db, process, retention
+from manga_pipeline import cli, config, db, process, retention, workflow
 from manga_pipeline.junk import anchored, chains, cut, groups, ocr, review, sheet_draw, store
 
 from tests.builders import config_file, present, run_part
@@ -1168,3 +1168,50 @@ def test_apply_if_clean_refused_with_spans_or_record(run, argv, needle):
     code, _, err = run("junk", "cut", *argv)
     assert code == 2, err
     assert needle in err, err
+
+
+@budget(load="pure")
+def test_cut_pure_parsers_checked_others_digest_lanes_and_command_text():
+    """Checks parse_range, parse_edge, checked_others, digest, lane_widths, and command_text boundaries."""
+    assert cut.parse_range("10:0:50") == cut.Named(10, 0, 50, "cut")
+    assert cut.parse_range("10:0:50:keep") == cut.Named(10, 0, 50, "keep")
+    for bad in ("10:0", "10:0:50:extra", "a:0:50", "10:-1:50"):
+        with pytest.raises(workflow.Refused, match="not CHAPTER:START:END"):
+            cut.parse_range(bad)
+    for bad in ("10:50:50", "10:60:50"):
+        with pytest.raises(workflow.Refused, match="START must be below END"):
+            cut.parse_range(bad)
+
+    assert cut.parse_edge(["5", "above"]) == cut.EdgeArgs(5, "above")
+    assert cut.parse_edge(["5", "below"]) == cut.EdgeArgs(5, "below")
+    for bad in (["x", "above"], ["5", "left"]):
+        with pytest.raises(workflow.Refused, match="not ID above\\|below"):
+            cut.parse_edge(bad)
+
+    assert cut.checked_others([1, 2, 3, 4, 5], {2, 4}, 2) == ([5, 3], 1)
+    assert cut.checked_others([1, 2, 3], {1}, 5) == ([3, 2], 0)
+
+    d1 = cut.digest(["a"], [1], [(2, "b"), (1, "a")])
+    d2 = cut.digest(["a"], [1], [(1, "a"), (2, "b")])
+    assert d1 == d2
+    assert len(d1) == cut.DIGEST_HEX
+    assert d1 != cut.digest(["b"], [1], [(1, "a"), (2, "b")])
+    assert d1 != cut.digest(["a"], [2], [(1, "a"), (2, "b")])
+
+    w_span, w_removed = cut.lane_widths(12345)
+    assert w_span == sheet_draw.lane_width(["12345:12345"])
+    assert w_removed == sheet_draw.lane_width(["removed 12345:12345"])
+    assert w_removed > w_span > 0
+
+    assert cut.command_text(cut.EdgeArgs(7, "below")) == "junk cut --edge 7 below"
+    assert (
+        cut.command_text(
+            cut.CutArgs(
+                [cut.Named(1, 0, 10, "cut"), cut.Named(1, 10, 20, "keep")],
+                credit=True,
+                inside=True,
+            )
+        )
+        == "junk cut 1:0:10 1:10:20:keep --credit --inside"
+    )
+    assert cut.command_text(cut.CutArgs([cut.Named(2, 5, 9, "cut")], credit=False, inside=False)) == "junk cut 2:5:9"

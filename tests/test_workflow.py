@@ -5,7 +5,9 @@ records.
 """
 
 import errno
+import socket
 from contextlib import closing
+from datetime import timedelta
 
 import pytest
 
@@ -788,3 +790,69 @@ def test_retry_series_and_reset_clear_baseline_pass_at(ctx):
         workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
     workflow.reset(ctx.conn)
     assert workflow.get_meta(ctx.conn, "intake.baseline_pass_at") is None
+
+
+@budget(load="pure")
+def test_workflow_pure_helpers_after_claim_owner_scope_unusable_and_human_line(monkeypatch):
+    """Checks after, claim_name, owner, JSON readers, row_names, row_in_scope, unusable_here, and human_line."""
+    assert workflow.after("2026-01-01T00:00:00+00:00", timedelta(hours=2)) == "2026-01-01T02:00:00+00:00"
+    assert workflow.claim_name(db.row(id=7, claim_count=3)) == "7-3"
+    assert workflow.owner("process") == f"process@{socket.gethostname()}"
+    assert workflow.owner("intake") == "intake"
+    assert workflow.read_notes('["n1"]') == ["n1"]
+    assert workflow.read_redownload('{"tried": []}') == {"tried": []}
+
+    srow = db.row(
+        name="Main",
+        alt_name="Alt",
+        comicinfo_series="CI",
+        localized_name="Loc",
+        original_name="Orig",
+        kavita_library_id=4,
+    )
+    assert workflow.row_names(srow) == ["Main", "Alt", "CI", "Loc", "Orig"]
+    assert workflow.row_in_scope(scope_cfg(4, ["Orig"]), srow) is True
+    assert workflow.row_in_scope(scope_cfg(9, ["Orig"]), srow) is False
+    assert workflow.row_in_scope(scope_cfg(4, ["Other"]), srow) is False
+
+    monkeypatch.setattr(workflow, "_is_windows", lambda: True)
+    assert workflow.unusable_here("downloads/Src/A:B/ch1.cbz") is True
+    assert workflow.unusable_here("downloads/Src/AB/ch1.cbz") is False
+    monkeypatch.setattr(workflow, "_is_windows", lambda: False)
+    assert workflow.unusable_here("downloads/Src/A:B/ch1.cbz") is False
+
+    # human_line: chapter validate (droppable + use), convert with published_file_id (droppable), convert plain
+    _, fix_val = workflow.human_line(
+        "chapter",
+        db.row(id=5, name="S", identity="ch1", stage="validate", published_file_id=None),
+        "bad",
+    )
+    assert fix_val == "retry 5, chapter use 5 SUWAYOMI_CHAPTER_ID, chapter drop 5"
+
+    _, fix_conv_pub = workflow.human_line(
+        "chapter",
+        db.row(id=6, name="S", identity="ch2", stage="convert", published_file_id=9),
+        "err",
+    )
+    assert fix_conv_pub == "retry 6, chapter drop 6"
+
+    _, fix_conv_plain = workflow.human_line(
+        "chapter",
+        db.row(id=7, name="S", identity="ch3", stage="convert", published_file_id=None),
+        "err",
+    )
+    assert fix_conv_plain == "retry 7"
+
+    # human_line: series new unadmitted (with/without 'series new' in reason), admitted new, kavita
+    _, fix_new = workflow.human_line("series", db.row(id=8, name="S", origin="new", admitted_at=None), "needs link")
+    assert fix_new == "series link or series new 8"
+    _, fix_new_named = workflow.human_line(
+        "series", db.row(id=8, name="S", origin="new", admitted_at=None), "run series new 8"
+    )
+    assert fix_new_named == ""
+    _, fix_admitted = workflow.human_line(
+        "series", db.row(id=8, name="S", origin="new", admitted_at="2026-01-01"), "err"
+    )
+    assert fix_admitted == "retry --series 8"
+    _, fix_kavita = workflow.human_line("series", db.row(id=8, name="S", origin="kavita", admitted_at=None), "err")
+    assert fix_kavita == "retry --series 8"
