@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from manga_pipeline import config, export, intake, process, workflow
+from manga_pipeline import config, export, intake, preflight, process, workflow
 from manga_pipeline.stages import comicinfo
 
 from tests.timing import budget
@@ -265,3 +265,14 @@ def test_a_missing_library_root_ends_the_export_run_and_holds_no_series(world):
     assert not world.library.exists(), "never made: a library missing is the share's problem"
     assert world.rows("SELECT status FROM series WHERE id = %s", sid) == [("ok",)], "not the series' problem"
     assert stages(world, sid) == [("publish", "ready")] * 3, "published by a run that finds the library"
+
+
+@budget(load="db", seconds=20)
+def test_an_unmounted_share_with_the_library_root_there_ends_the_export_run_and_makes_no_folder(world):
+    """paths.library can be the mount point itself: there while the share is not; the owner file tells them apart."""
+    sid, _ = ready(world)
+    preflight.owner_file(world.cfg).unlink()  # the share is not mounted: its owner file is not there
+    world.run(export)
+    assert list(world.library.iterdir()) == [], "no series folder made on the local disk under the mount point"
+    assert stages(world, sid) == [("publish", "ready")] * 3, "published by a run that finds the share"
+    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: share",)]
