@@ -37,9 +37,8 @@ TILE_PX = 1800  # tile height at WIDTH ...
 TILE_OVERLAP = 150  # ... overlapping so a line cut by one tile is whole in the next
 MAX_WEAK_PX = 800  # a weak keyword counts only on a unit at most this tall (strip px; old junk_ocr.max_weak_px)
 PROVIDERS = {"cpu": "CPUExecutionProvider", "dml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider"}
-THREADS = (
-    1  # explicit thread counts of every session: onnxruntime otherwise logs an affinity error per session in an LXC
-)
+# explicit thread counts of every session: onnxruntime otherwise logs an affinity error per session in an LXC
+THREADS = 1
 _QUIET: dict[str, str | int] = {
     "Global.log_level": "error",
     "EngineConfig.onnxruntime.intra_op_num_threads": THREADS,

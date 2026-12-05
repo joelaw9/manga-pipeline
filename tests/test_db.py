@@ -108,6 +108,7 @@ def test_a_database_that_opens_at_once_needs_no_login_to_postgres(tmp_path, monk
 def test_a_password_file_named_in_the_environment_is_not_read(tmp_path, monkeypatch, capfd):
     passfile = tmp_path / "pgpass"
     passfile.write_text("*:*:*:*:from-the-file\n", encoding="utf-8")
+    passfile.chmod(0o600)  # libpq on POSIX ignores a password file others can read
     monkeypatch.setenv("PGPASSFILE", str(passfile))
     cfg = db_cfg(tmp_path)
     cfg["database"]["password"] = None  # libpq looks for a password file only when the login has no password

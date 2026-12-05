@@ -199,8 +199,8 @@ def test_ocr_device_check_session_sets_both_thread_counts(monkeypatch):
     seen = []
 
     class Recorded:
-        def __init__(self, _model, options, **_kwargs):
-            seen.append(options)
+        def __init__(self, _model, sess_options=None, **_kwargs):
+            seen.append(sess_options)
 
         def get_providers(self):
             return ["CPUExecutionProvider"]
@@ -209,7 +209,7 @@ def test_ocr_device_check_session_sets_both_thread_counts(monkeypatch):
     assert ocr.provider_problem("cpu") is None, "the recorded session ran on the CPU provider"
     (options,) = seen
     threads = (options.intra_op_num_threads, options.inter_op_num_threads)
-    assert threads == (ocr.THREADS, ocr.THREADS), "explicit thread counts: no affinity error per session in an LXC"
+    assert threads == (1, 1), "explicit thread counts of 1: no affinity error per session in an LXC"
 
 
 @budget()
