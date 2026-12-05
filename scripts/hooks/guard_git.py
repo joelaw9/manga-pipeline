@@ -17,15 +17,15 @@ NO_VERIFY = re.compile(r"(?<![\w-])--no-verify(?![\w-])", re.IGNORECASE)
 FAST_FORWARD = re.compile(r"(?<![\w-])--ff(?:-only)?(?![\w-])", re.IGNORECASE)
 
 
-def decide(tool: str, tool_input: Mapping[str, object], _cwd: str) -> str | None:
-    """Return why a shell command is refused, else None."""
+def decide(tool: str, tool_input: Mapping[str, object], _cwd: str) -> _hook.Decision:
+    """Return a refusal of a shell command, else None."""
     if tool not in SHELLS:
         return None
     command = _hook.text_field(tool_input, "command")
     if NO_VERIFY.search(command):
-        return "AGENTS.md, Merging: never skip the hooks with --no-verify; fix the failing check instead."
+        return _hook.Deny("AGENTS.md, Merging: never skip the hooks with --no-verify; fix the failing check instead.")
     if FAST_FORWARD.search(command):
-        return "AGENTS.md, Merging: a fast-forward runs no hook; merge with a plain `git merge BRANCH`."
+        return _hook.Deny("AGENTS.md, Merging: a fast-forward runs no hook; merge with a plain `git merge BRANCH`.")
     return None
 
 
