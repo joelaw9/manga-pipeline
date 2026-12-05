@@ -183,6 +183,7 @@ def compare(ctx: workflow.Context) -> None:
 
 
 class _Snapshot(NamedTuple):
+    series: db.Row
     digest: str
     seq: int | None
     unchanged: bool
@@ -190,25 +191,32 @@ class _Snapshot(NamedTuple):
     wants: set[str]
 
 
-def _snapshot_compare(ctx: workflow.Context, series: db.Row) -> _Snapshot:
-    """Warm overrides outside the DB snapshot, then read dirty_seq, _hash and (if changed) _plan lock-free."""
+def _snapshot_compare(ctx: workflow.Context, series: db.Row) -> _Snapshot | None:
+    """Warm overrides outside the DB snapshot, then read the series, dirty_seq, _hash and (if changed) _plan lock-free.
+
+    None when the series' rules key changed since its override file was read, or it is no longer ok with a Kavita id:
+    it stays dirty, compared next run (or once it is ok again).
+    """
     conn, sid = ctx.conn, series["id"]
     with workflow.share_errors():
         volumes.override_file(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), series["rules_key"])
     with db.snapshot(conn):
+        warmed, series = series["rules_key"], db.one_row(conn, "SELECT * FROM series WHERE id = %s", (sid,))
+        if series["rules_key"] != warmed or series["status"] != "ok" or series["kavita_series_id"] is None:
+            return None
         sn = conn.execute("SELECT naming_hash, dirty_seq FROM series_naming WHERE series_id = %s", (sid,)).fetchone()
         seq = None if sn is None else sn["dirty_seq"]
         stored = None if sn is None else sn["naming_hash"]
         digest = _hash(ctx, series)
         if sn is not None and digest == stored:
-            return _Snapshot(digest, seq, unchanged=True, todo={}, wants=set())
+            return _Snapshot(series, digest, seq, unchanged=True, todo={}, wants=set())
         todo, wants, _, _ = _plan(ctx, series)
-        return _Snapshot(digest, seq, unchanged=False, todo=todo, wants=wants)
+        return _Snapshot(series, digest, seq, unchanged=False, todo=todo, wants=wants)
 
 
-def _commit_compare(ctx: workflow.Context, series: db.Row, snap: _Snapshot, cap: int) -> int:
+def _commit_compare(ctx: workflow.Context, snap: _Snapshot, cap: int) -> int:
     """Commit a snapshot's comparison under WRITE_LOCK, aborting cleanly if concurrently dirtied or out of room."""
-    conn, sid = ctx.conn, series["id"]
+    conn, sid = ctx.conn, snap.series["id"]
     with db.transaction(conn):
         current = conn.execute("SELECT dirty_seq FROM series_naming WHERE series_id = %s", (sid,)).fetchone()
         if (None if current is None else current[0]) != snap.seq:
@@ -225,7 +233,7 @@ def _commit_compare(ctx: workflow.Context, series: db.Row, snap: _Snapshot, cap:
                 SELECT %s, v FROM unnest(%s::bigint[]) AS v ON CONFLICT DO NOTHING""",
                 (sid, [int(v) for v in sorted(snap.wants)]),  # a wanted volume is whole (_plan)
             )
-        made = _queue(ctx, series, snap.todo, room)
+        made = _queue(ctx, snap.series, snap.todo, room)
         if made >= room and len(snap.todo) > room:
             return made  # cut short: dirty stays true so the next run compares again
         conn.execute(
@@ -251,7 +259,12 @@ def _compare_series(ctx: workflow.Context, series: db.Row, cap: int) -> int:
     except volumes.VolumeError as e:  # a download's volume: its chapter is held at comicinfo; compared again
         log.warning("%s: series %s (%s): not compared: %s", ctx.part, series["id"], series["name"], e)
         return 0
-    made = _commit_compare(ctx, series, snap, cap)
+    if snap is None:
+        log.info(
+            "%s: series %s (%s): changed since it was read: compared next run", ctx.part, series["id"], series["name"]
+        )
+        return 0
+    made = _commit_compare(ctx, snap, cap)
     if made:
         log.info("%s: series %s (%s): %d rewrite(s) queued", ctx.part, series["id"], series["name"], made)
     return made
@@ -372,8 +385,8 @@ def _hash(ctx: workflow.Context, series: db.Row) -> str:
     """Return the hash of the series' naming inputs. VolumeError for a malformed override file.
 
     The inputs: its basis, override file, hand edits, stored MangaDex aggregate, cover list and platform list, its
-    stored cover images, the naming code, its published files' rows, its open downloads and the covers they took, and
-    its open rewrites.
+    stored cover images, the cover images wanted and whether each reached workflow.attempt_limit, the naming code, its
+    published files' rows, its open downloads and the covers they took, and its open rewrites.
     """
     conn, sid = ctx.conn, series["id"]
     overrides = volumes.override_file(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), series["rules_key"])

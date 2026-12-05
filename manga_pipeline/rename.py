@@ -496,7 +496,7 @@ def _rename(ctx: workflow.Context, one: Planned, outcome: Outcome) -> None:
             _rewrite_file(cfg, path, one.chosen)
         if one.folder != one.target:
             _rename_folder(config.to_local(cfg, one.folder), config.to_local(cfg, one.target))
-        moved = one.series["folder"] != one.target or not _followed(ctx, one)
+        moved = one.series["folder"] != one.target or (one.due.files and not _followed(ctx, one))
         if one.due.files and not moved:
             _kavita_names(kavita, one, name, localized)
     except (*KAVITA_ERRORS, _LeftError) as e:

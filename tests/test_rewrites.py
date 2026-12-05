@@ -751,6 +751,73 @@ def test_concurrent_dirty_during_snapshot_aborts_commit_without_clearing_dirty(w
     assert world.rows("SELECT count(*) FROM chapter WHERE kind = 'rewrite'") == [(0,)], "no stale rewrites queued"
 
 
+def changed_before_the_snapshot(world, monkeypatch, update, params):
+    """Run update on another connection once compare has read its candidates, before the series' snapshot."""
+    real = rewrite.rewrite_covers.fill_states
+
+    def then_update(ctx, series):
+        known = real(ctx, series)
+        with closing(db.connect(world.cfg)) as other, db.transaction(other):
+            other.execute(update, params)
+        return known
+
+    monkeypatch.setattr(rewrite.rewrite_covers, "fill_states", then_update)
+
+
+@budget(load="db", seconds=30)
+def test_a_basis_changed_after_the_candidates_are_read_is_the_one_compared(world, monkeypatch):
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    world.rows("UPDATE series_naming SET dirty = true WHERE series_id = %s RETURNING series_id", sid)
+    changed_before_the_snapshot(
+        world, monkeypatch, "UPDATE series SET naming_basis = %s WHERE id = %s", (naming.SIDE_DEFAULT, sid)
+    )
+    real_inputs, real_hash, planned, hashed = rewrite.chapter_names.inputs, rewrite.__dict__["_hash"], [], []
+
+    def spy_inputs(ctx, series, *args, **kwargs):
+        planned.append(series["naming_basis"])
+        return real_inputs(ctx, series, *args, **kwargs)
+
+    def spy_hash(ctx, series):
+        hashed.append(series["naming_basis"])
+        return real_hash(ctx, series)
+
+    monkeypatch.setattr(rewrite.chapter_names, "inputs", spy_inputs)
+    monkeypatch.setattr(rewrite, "_hash", spy_hash)
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.compare(world.context(conn, "export"))
+    assert (hashed, planned) == ([naming.SIDE_DEFAULT], [naming.SIDE_DEFAULT]), (
+        "the series is hashed and planned as the snapshot reads it"
+    )
+    assert world.rows("SELECT dirty FROM series_naming WHERE series_id = %s", sid) == [(False,)], "compared whole"
+
+
+@budget(load="db", seconds=30)
+def test_a_rules_key_changed_after_the_override_file_was_read_leaves_the_series_dirty(world, monkeypatch):
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    world.rows("UPDATE series_naming SET dirty = true WHERE series_id = %s RETURNING series_id", sid)
+    changed_before_the_snapshot(world, monkeypatch, "UPDATE series SET rules_key = 'Another Key' WHERE id = %s", (sid,))
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.compare(world.context(conn, "export"))
+    assert world.rows("SELECT dirty FROM series_naming WHERE series_id = %s", sid) == [(True,)], (
+        "compared next run, with the new key's override file"
+    )
+
+
+@budget(load="db", seconds=30)
+def test_a_series_no_longer_ok_when_its_snapshot_starts_is_not_compared(world, monkeypatch):
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    world.rows("UPDATE series_naming SET dirty = true WHERE series_id = %s RETURNING series_id", sid)
+    changed_before_the_snapshot(world, monkeypatch, "UPDATE series SET status = 'needs_human' WHERE id = %s", (sid,))
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.compare(world.context(conn, "export"))
+    assert world.rows("SELECT dirty FROM series_naming WHERE series_id = %s", sid) == [(True,)], (
+        "compared once it is ok again"
+    )
+
+
 @budget(load="db", seconds=30)
 def test_state_reset_clears_naming_meta_and_recompares_all_series(world):
     library(world)
