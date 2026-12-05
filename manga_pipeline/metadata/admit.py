@@ -15,9 +15,8 @@ series is needs_human.
 
 import logging
 from collections.abc import Iterable, Sequence
-from pathlib import Path
 
-from manga_pipeline import config, db, errors, names, workflow
+from manga_pipeline import config, db, errors, names, preflight, workflow
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.clients.kavita_match import series_names
 from manga_pipeline.db import sql
@@ -46,7 +45,7 @@ def run(ctx: workflow.Context, listing: Sequence[Series]) -> set[int]:
     ).fetchall()
     if not pending:
         return set()
-    library = _Library(listing, config.abs_path(cfg["paths"]["library"]))
+    library = _Library(listing, cfg)
     sources = ctx.suwayomi.sources()
     return {series["id"] for series in pending if _admit(ctx, series, library, sources)}
 
@@ -79,13 +78,14 @@ class _Library:
     """The names in the library a new series' name must not clash with.
 
     Its series' names as Kavita normalises them, and the folders in each source folder (each read once per admission
-    run; a source folder the library lacks holds none). A library root that is not there is Unreachable("share").
+    run; a source folder the library lacks holds none). A share not mounted (preflight.share_present: paths.library can
+    be the mount point itself, whose source folders would read empty) is Unreachable("share").
     """
 
-    def __init__(self, listing: Iterable[Series], root: Path) -> None:
-        if not errors.exists(root):
-            raise workflow.Unreachable(workflow.SHARE, f"library folder {root} missing")
-        self.root = root
+    def __init__(self, listing: Iterable[Series], cfg: config.Config) -> None:
+        if not preflight.share_present(cfg):
+            raise workflow.Unreachable(workflow.SHARE, "share not mounted")
+        self.root = config.abs_path(cfg["paths"]["library"])
         self.holders = kavita_index(listing)
         self._on_disk: dict[str, list[str]] = {}
 

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import config, db, discovery, identify, intake, process, workflow
+from manga_pipeline import config, db, discovery, identify, intake, preflight, process, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import human, naming
 
@@ -500,7 +500,17 @@ def test_a_missing_library_root_at_admission_ends_the_run_and_holds_no_series(wo
     world.library.rmdir()  # the share's library folder is not there
     world.run(intake)
     assert series(world)[0][1:] == ("ok", None, None, False), "pending, not held: the share's problem"
-    assert f"library folder {world.library} missing" in caplog.text, "admission ends the run: Unreachable(share)"
+    assert "share not mounted" in caplog.text, "admission ends the run: Unreachable(share)"
+
+
+@budget(load="db", seconds=2)
+def test_an_unmounted_share_with_the_library_root_there_admits_no_series(world, caplog):
+    """paths.library can be the mount point itself: its source folders read empty, so a folder clash would be missed."""
+    world.download(world.manga("Brand New Thing"), "Chapter 1")
+    preflight.owner_file(world.cfg).unlink()  # the share is not mounted: its owner file is not there
+    world.run(intake)
+    assert series(world)[0][1:] == ("ok", None, None, False), "pending, not admitted: the share's problem"
+    assert "share not mounted" in caplog.text, "admission ends the run: Unreachable(share)"
 
 
 @budget(load="db", seconds=3)
