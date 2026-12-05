@@ -368,7 +368,7 @@ def _series_notes(conn: db.Connection) -> list[str]:
     """Return the series notes: a series stored as pages that its genres claim is a long strip, and open calibration.
 
     The genres are the series' own, from its stored records by the tag rules (what Kavita receives); only the claims
-    of strip are compared (SPEC "Runtime", status): a Manga origin says nothing of a vertical Japanese comic.
+    of strip are compared (SPEC "CLI", status): a Manga origin says nothing of a vertical Japanese comic.
     """
     lines = ["Series notes:"]
     rules = tags.load()

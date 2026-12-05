@@ -1,4 +1,4 @@
-"""status's "Series notes" (SPEC "Runtime", status): layout claims of a series' own genres, and open calibration."""
+"""status's "Series notes" (SPEC "CLI", status): layout claims of a series' own genres, and open calibration."""
 
 import json
 from contextlib import closing

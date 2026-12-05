@@ -1,4 +1,4 @@
-"""The report command (SPEC "Runtime", R23): snapshot diffs, DB stats, convert flags, and CLI wiring."""
+"""The report command (SPEC "CLI", R23): snapshot diffs, DB stats, convert flags, and CLI wiring."""
 
 import json
 from contextlib import closing

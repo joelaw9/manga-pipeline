@@ -273,7 +273,7 @@ def as_box(values: Sequence[int]) -> Box:
     return x0, y0, x1, y1
 
 
-GRAY, TINTED, COLOUR, GRAY_MARK = "gray", "tinted", "colour", "gray-mark"  # page classes (SPEC "Page classes")
+GRAY, TINTED, COLOUR, GRAY_MARK = "gray", "tinted", "colour", "gray-mark"  # page classes (SPEC "Conversion")
 MARK_DILATION = 3  # tiles: coloured tiles this close (Manhattan) belong to one mark
 MARK_BLOCK = 8  # px: side of the colour tiles (classify, _mark_box)
 
