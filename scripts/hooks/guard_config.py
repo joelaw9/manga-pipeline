@@ -87,9 +87,10 @@ def _holds_config(folder: Path) -> bool:
 
 def _grep_reads_config(tool_input: Mapping[str, object], cwd: str) -> bool:
     path = _hook.text_field(tool_input, "path") or cwd
-    if _names_config(path):
-        return True
-    if not _glob_takes_config(_hook.text_field(tool_input, "glob")):
+    glob = _hook.text_field(tool_input, "glob")
+    if _names_config(path) or any(_names_config(p) for p in _glob_pieces(glob)):
+        return True  # names the file: refused wherever it searches, whether or not a copy is there
+    if not _glob_takes_config(glob):
         return False
     if _hook.text_field(tool_input, "type") not in {"", "yaml"}:
         return False
