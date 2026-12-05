@@ -45,7 +45,7 @@ Validation reads every page; a bad download is removed and downloaded again thro
 
 ## Suwayomi
 
-Any CBZ under the downloads folder is taken once its modified time has settled, Suwayomi's or placed by hand; a completed series' chapter list is refreshed by `intake` when its check is due, and only chapters it adds are downloaded. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#suwayomi)
+Any CBZ under the downloads folder is taken once its modified time has settled, Suwayomi's or placed by hand; each linked manga Suwayomi marks completed has its chapter list refreshed by `intake` at its series' metadata check, and only chapters it adds are downloaded. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#suwayomi)
 
 ## Series identification
 
@@ -57,7 +57,7 @@ The `source` commands take a library series, step by step, to a better source in
 
 ## Services
 
-Suwayomi and Kavita are reached through 1 HTTP layer: what is retried, when a service counts as unreachable, how Kavita's paths map to local ones, and the read-only `smoke` check. Rules: [docs/spec/services.md](docs/spec/services.md#services)
+Suwayomi, Kavita, the Discord webhook and the metadata sources are reached through 1 HTTP layer: what is retried, when a service counts as unreachable, how Kavita's paths map to local ones, how Discord posts are sent, and the read-only `smoke` check. Rules: [docs/spec/services.md](docs/spec/services.md#services)
 
 ## Junk decisions
 
