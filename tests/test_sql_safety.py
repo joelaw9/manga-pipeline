@@ -7,6 +7,7 @@ from contextlib import closing
 import pytest
 
 from manga_pipeline import (
+    calibration_spread,
     config,
     db,
     handled,
@@ -21,7 +22,6 @@ from manga_pipeline import (
 from manga_pipeline.junk import candidates, review, store
 from manga_pipeline.metadata import admit, check, covers, library
 from manga_pipeline.stages import confirm
-from scripts import calibrate_spread
 
 from tests.builders import add_chapter, add_series, site_cfg
 from tests.timing import budget
@@ -282,10 +282,11 @@ def test_source_review_switch_refuses_manga_linked_to_other_series(tmp_path):
 
 
 @budget(load="db")
-def test_calibrate_spread_files_query_handles_non_numeric_comicinfo_number(tmp_path):
+def test_calibration_spread_files_query_orders_files_and_open_chapters_by_number(tmp_path):
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
         sid = add_series(conn, name="Alpha")
+        ids = {}
         with db.transaction(conn):
             for path, num in (
                 ("library/Alpha/Ch.10.cbz", "10"),
@@ -293,14 +294,37 @@ def test_calibrate_spread_files_query_handles_non_numeric_comicinfo_number(tmp_p
                 ("library/Alpha/Extra.cbz", "Extra"),
                 ("library/Alpha/Null.cbz", None),
             ):
-                conn.execute(
+                ids[path] = db.one_row(
+                    conn,
                     """INSERT INTO published_file (library_path, series_id, identity, state, comicinfo_number, origin)
-                    VALUES (%s, %s, '[]', 'confirmed', %s, 'library')""",
+                    VALUES (%s, %s, '[]', 'confirmed', %s, 'library') RETURNING id""",
                     (path, sid, num),
-                )
-        paths = [r["library_path"] for r in conn.execute(calibrate_spread.FILES, (sid,)).fetchall()]
-        assert paths[:2] == ["library/Alpha/Ch.2.cbz", "library/Alpha/Ch.10.cbz"], "numeric numbers sort numerically"
-        assert set(paths[2:]) == {"library/Alpha/Extra.cbz", "library/Alpha/Null.cbz"}, "non-numeric rows do not crash"
+                )["id"]
+        add_chapter(conn, sid, '["",null,null,2,""]', stage="junk", download_path="downloads/A/2.cbz")
+        add_chapter(conn, sid, '["",null,null,5,""]', stage="convert", download_path="downloads/A/5.cbz")
+        add_chapter(conn, sid, '["",null,null,3,""]', stage="validate", download_path="downloads/A/3.cbz")
+        add_chapter(conn, sid, '["",null,null,4,""]', stage="junk", status="done", download_path="downloads/A/4.cbz")
+        add_chapter(conn, sid, '["",null,null,6,""]', stage="junk")
+        add_chapter(
+            conn,
+            sid,
+            '["",null,null,10,""]',
+            stage="convert",
+            download_path="downloads/A/10.cbz",
+            published_file_id=ids["library/Alpha/Ch.10.cbz"],
+        )
+        paths = [r["path"] for r in conn.execute(calibration_spread.FILES, {"series": sid}).fetchall()]
+        assert paths == [
+            "library/Alpha/Ch.2.cbz",
+            "downloads/A/2.cbz",
+            "downloads/A/5.cbz",
+            "library/Alpha/Ch.10.cbz",
+            "library/Alpha/Extra.cbz",
+            "library/Alpha/Null.cbz",
+        ], (
+            "by number, an adopted file before a chapter of its number, non-numeric last; only open download chapters"
+            " at junk or convert with a download and no published file"
+        )
 
 
 @budget(load="db")
