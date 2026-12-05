@@ -6,7 +6,6 @@ read_only's 1 snapshot, rows that read as sqlite3.Row does (SPEC "State", "Confi
 """
 
 import json
-import os
 import secrets
 import shutil
 import sqlite3
@@ -15,6 +14,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -105,13 +105,20 @@ def test_a_database_that_opens_at_once_needs_no_login_to_postgres(tmp_path, monk
 
 
 @budget(load="db")
-def test_a_password_file_named_in_the_environment_is_not_read(tmp_path, monkeypatch):
+def test_a_password_file_named_in_the_environment_is_not_read(tmp_path, monkeypatch, capfd):
     passfile = tmp_path / "pgpass"
     passfile.write_text("*:*:*:*:from-the-file\n", encoding="utf-8")
     monkeypatch.setenv("PGPASSFILE", str(passfile))
-    with closing(db.connect(db_cfg(tmp_path))) as conn:
+    cfg = db_cfg(tmp_path)
+    cfg["database"]["password"] = None  # libpq looks for a password file only when the login has no password
+    with closing(db.connect(cfg)) as conn:
         used = {o.keyword: o.val for o in conn.pgconn.info}[b"passfile"]
-    assert used == os.devnull.encode(), "the login's password is database.password alone"
+        password = conn.info.password
+    assert used == db.NO_PASSWORD_FILE.encode(), "the login names its own password file, not PGPASSFILE"
+    assert not password, "no password is read from a file: the login's password is database.password alone"
+    assert not Path(db.NO_PASSWORD_FILE).exists(), "the password file the login names cannot exist"
+    # libpq writes to stderr itself; on Linux it warns of a password file that exists but is not a plain file
+    assert "password file" not in capfd.readouterr().err, "the login logs no password-file warning"
 
 
 @budget(load="db")
