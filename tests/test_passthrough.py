@@ -421,7 +421,7 @@ def test_export_kavita_error_in_the_scan_wait_charges_that_chapter_and_ends_the_
     monkeypatch.setattr(world.kavita, "series", series)
     monkeypatch.setattr(export, "request_scan", request_scan)
     world.run(export)
-    assert asked == [broken], "SPEC 'Pipeline': a Kavita error reply ends the kavita_scan check for the run"
+    assert asked == [broken], "SPEC 'Chapter stages': a Kavita error reply ends the kavita_scan check for the run"
     rows = world.rows("SELECT status, attempts, last_error FROM chapter ORDER BY id")
     assert [(status, attempts) for status, attempts, _ in rows] == [("waiting", 1), ("waiting", 0)], (
         "the chapter that raised is charged 1 attempt; the one after it is not checked"

@@ -816,7 +816,7 @@ def test_end_waits_charges_a_stop_on_error_then_ends_the_check_for_the_run(ctx):
     first, second = two_waiting(ctx, "kavita_scan")
     check, seen = first_broken(first)
     workflow.end_waits(ctx, "kavita_scan", check, stop_on=(ValueError,))
-    assert seen == [first], "SPEC 'Pipeline': a stop_on error ends the check for the run"
+    assert seen == [first], "SPEC 'Chapter stages': a stop_on error ends the check for the run"
     cur = chapter(ctx.conn, first)
     assert (cur["status"], cur["attempts"]) == ("waiting", 1), "the chapter that raised is charged 1 attempt"
     assert "ValueError: 500 from Kavita" in cur["last_error"]

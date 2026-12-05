@@ -14,5 +14,18 @@
       "Bash(python -m manga_pipeline.cli source survey)",
       "Bash(python -m manga_pipeline.cli source measure *)"
     ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && python -m scripts.hooks.guard_git || exit 1"
+          }
+        ]
+      }
+    ]
   }
 }
