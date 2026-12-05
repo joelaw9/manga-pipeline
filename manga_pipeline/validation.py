@@ -148,7 +148,7 @@ def _mislabelled[P: Published](
     pages: list[images.MeasuredPage], key: ChapterKey, published: Sequence[P], same: Callable[[P], bool]
 ) -> str | None:
     """Why the pages look like another chapter's, or None."""
-    measured = [(p, phashes) for p in published if (phashes := p["page_phashes"]) is not None]
+    measured = [(p, phashes) for p in published if (phashes := p["page_phashes"])]  # [] for no content page
     if len(measured) < MIN_PUBLISHED:
         return None
     ours = measures.summary(pages)["page_phashes"]
@@ -198,7 +198,7 @@ def _widths(pages: list[images.MeasuredPage]) -> list[str]:
 
 
 def _short(pages: list[images.MeasuredPage], published: Sequence[Published]) -> list[str]:
-    lengths = [length for p in published if (length := p["strip_length"]) is not None]
+    lengths = [length for p in published if (length := p["strip_length"])]  # 0 for no content page
     if len(lengths) < MIN_PUBLISHED:
         return []
     ours, median = measures.strip_length(pages), statistics.median(lengths)

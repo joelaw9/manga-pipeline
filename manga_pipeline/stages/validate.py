@@ -199,7 +199,8 @@ def _fill_published_measures(ctx: workflow.Context, rows: Sequence[db.Row]) -> d
     """Measure any published files lacking page_phashes or strip_length and persist them once (SPEC "Validation").
 
     Reads library CBZs outside any DB transaction and persists in batches of MEASURE_BATCH so progress survives
-    interruption. Missing or unreadable library files are skipped with a warning; share errors propagate.
+    interruption. A file with no content page is stored with none ([], 0). Missing or unreadable library files are
+    skipped with a warning; share errors propagate.
     """
     filled: dict[int, tuple[list[str], int]] = {}
     batch: list[tuple[str, int, int]] = []
@@ -225,10 +226,7 @@ def _fill_published_measures(ctx: workflow.Context, rows: Sequence[db.Row]) -> d
             log.warning("published file %s cannot be read (%s): %s", row["id"], row["library_path"], e)
             continue
         summary = measures.summary(pages)
-        phashes, length = summary["page_phashes"], summary["strip_length"]
-        if phashes is None or length is None:
-            log.warning("published file %s has no content pages (%s): skipped", row["id"], row["library_path"])
-            continue
+        phashes, length = summary["page_phashes"] or [], summary["strip_length"] or 0  # no content page: none
         filled[row["id"]] = (phashes, length)
         batch.append((json.dumps(phashes), length, row["id"]))
         if len(batch) >= MEASURE_BATCH:
@@ -280,7 +278,7 @@ def _check(ctx: workflow.Context, chapter: db.Row, path: str, *, allow_date_plac
         date_placed = allow_date_placed and any(
             n.startswith(names.PLACED_NOTE) for n in workflow.read_notes(chapter["notes"] or "[]")
         )
-        if theirs != ours and not (date_placed and theirs[:2] == ours[:2] and theirs[2] is None):
+        if theirs != ours and not (date_placed and theirs[0] == ours[0] and theirs[2] is None):
             # A file numbered otherwise (only a person's choice can bring one) would be published under its own number
             # (comicinfo reads the file's name) while the chapter's identity and records say ours. Checked on every
             # look, so a retry of such a chapter is held again.

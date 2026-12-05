@@ -232,6 +232,7 @@ def test_attempt_limit_makes_the_chapter_needs_human(ctx, caplog):
     workflow.work(ctx, row, returns(Failed("bad page")))
     after = chapter(ctx.conn, row["id"])
     assert (after["status"], after["attempts"]) == ("needs_human", 3)
+    assert after["last_error"] == "bad page (attempt limit 3 reached)", "the reason states the limit"
     assert "needs human: chapter" in caplog.text, "needs_human is reported in the log"
     assert workflow.claim(ctx, ("junk",)) is None, "a needs_human chapter is left alone"
 
@@ -723,6 +724,25 @@ def test_a_new_series_without_a_layout_waits_at_junk_for_3_chapters_or_an_empty_
 
 
 @budget(load="db")
+def test_stage_failures_and_a_failed_wait_check_share_the_attempt_limit(ctx):
+    row = claimed(ctx)
+    limit = ctx.cfg["workflow"]["attempt_limit"]
+    for _ in range(limit - 1):
+        workflow.work(ctx, row, returns(Failed("bad page")))
+        ctx = workflow.context(ctx.cfg, ctx.conn, ctx.part)  # the next run, once the retry pause is over
+        with db.transaction(ctx.conn):
+            ctx.conn.execute("UPDATE chapter SET retry_after = %s", (workflow.now(ctx.conn),))
+        row = present(workflow.claim(ctx, ("junk",)))
+    workflow.work(ctx, row, returns(Waiting("junk_decision")))
+    workflow.end_waits(ctx, "junk_decision", raises(ValueError("corrupt candidate")))
+    final = chapter(ctx.conn, row["id"])
+    assert (final["status"], final["attempts"]) == ("needs_human", limit), "1 counter for both kinds of failure"
+    assert final["last_error"] == f"ValueError: corrupt candidate (attempt limit {limit} reached)", (
+        "the reason states the limit, not a count of the last kind"
+    )
+
+
+@budget(load="db")
 def test_end_waits_counts_attempts_to_needs_human_on_persistent_error(ctx):
     row = claimed(ctx)
     workflow.work(ctx, row, returns(Waiting("junk_decision")))
@@ -740,7 +760,7 @@ def test_end_waits_counts_attempts_to_needs_human_on_persistent_error(ctx):
     workflow.end_waits(ctx, "junk_decision", broken)
     final = chapter(ctx.conn, row["id"])
     assert (final["status"], final["attempts"], final["waiting_on"]) == ("needs_human", limit, None)
-    assert f"(after {limit} attempts)" in final["last_error"]
+    assert final["last_error"].endswith(f"(attempt limit {limit} reached)"), "the limit, not a count of 1 kind"
 
 
 @budget(load="db")

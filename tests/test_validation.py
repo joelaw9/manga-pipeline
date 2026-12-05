@@ -427,6 +427,39 @@ def test_validate_measures_and_persists_unmeasured_published_files_once(tmp_path
 
 
 @budget(5.0, load="db")
+def test_a_cover_only_published_file_is_measured_once_and_counts_for_nothing(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    bulk = tuple((f"Ch.{i}.cbz", f"Grp_Chapter {i}", str(i)) for i in range(1, 4))
+    world.kavita_series("Solo Leveling", bulk=bulk)
+    manga_id = world.manga("Solo Leveling")
+    folder = world.library / "Solo Leveling"
+    for i, seed in ((1, 100), (2, 200)):
+        cbz(folder / f"Ch.{i}.cbz", pages(n=3, seed=seed))
+    cbz(folder / "Ch.3.cbz", {"000_cover.jpg": jpeg(manga_page(size=(300, 420), seed=300))})
+    calls: list[str] = []
+    real_measure = images.measure_published
+
+    def spy_measure(path, *, skip=lambda _n: False):
+        calls.append(path.name)
+        return real_measure(path, skip=skip)
+
+    monkeypatch.setattr(images, "measure_published", spy_measure)
+    # 2 files with content and 1 cover-only: fewer than validation.MIN_PUBLISHED count, so neither series check runs
+    copy = pages(n=3, seed=200)  # chapter 2's pages: mislabelled, were the check run
+    short = pages(n=1, seed=600)  # a third of the others' length: short, were the check run
+    for n, members in ((4, copy), (5, short)):
+        world.download(manga_id, f"Chapter {n}", data=cbz(tmp_path / f"{n}.cbz", members).read_bytes())
+        world.run(intake)
+    assert calls.count("Ch.3.cbz") == 1, "measured once: stored as none, never read again"
+    assert world.rows(
+        "SELECT page_phashes, strip_length FROM published_file WHERE library_path LIKE %s", "%Ch.3.cbz"
+    ) == [("[]", 0)], "a file with no content page is stored as measured, with none"
+    rows = world.rows("SELECT stage, status, notes FROM chapter ORDER BY id")
+    assert [(stage, status) for stage, status, _ in rows] == [("junk", "ready")] * 2, "not held as mislabelled"
+    assert not any("short" in (notes or "") for _, _, notes in rows), "not noted short"
+
+
+@budget(5.0, load="db")
 def test_validate_persists_completed_batches_before_propagating_share_error(tmp_path, monkeypatch):
     world = World(tmp_path)
     world.kavita_series(
@@ -468,7 +501,7 @@ def test_validate_persists_completed_batches_before_propagating_share_error(tmp_
 
 
 @budget(5.0, load="db")
-def test_validate_skips_missing_corrupt_and_cover_only_published_files(tmp_path):
+def test_validate_skips_missing_and_corrupt_published_files(tmp_path):
     world = World(tmp_path)
     world.kavita_series(
         "Solo Leveling",
@@ -496,7 +529,7 @@ def test_validate_skips_missing_corrupt_and_cover_only_published_files(tmp_path)
         "Ch.1.cbz": (True, True),
         "Ch.2.cbz": (False, False),
         "Ch.3.cbz": (False, False),
-        "Ch.4.cbz": (False, False),
-    }, "valid file is persisted while missing, corrupt, and cover-only files are skipped cleanly"
+        "Ch.4.cbz": (True, True),
+    }, "valid and cover-only files are stored (a cover-only one with none) while missing and corrupt ones are skipped"
     ((stage, status),) = world.rows("SELECT stage, status FROM chapter")
     assert (stage, status) == ("junk", "ready"), "unreadable older library files do not block new downloads"

@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import chapter_names, db, intake, names, status
+from manga_pipeline import chapter_names, config, db, intake, names, status
 from manga_pipeline.metadata import naming
 
 from tests.timing import budget
@@ -53,6 +53,29 @@ def test_place_by_date_on_the_newest_dated_chapter_s_day_is_after_it_not_after_a
     """Dated the same day as the newest dated chapter is not after it: placed after it, before the undated ones."""
     existing = [(1.0, "2020-01-01"), (2.0, "2021-01-01"), (3.0, None)]
     assert names.place_by_date(existing, "2021-01-01") == "2.5", "a tie is placed after its same-day neighbour"
+
+
+@budget(5.0, load="db")
+def test_a_side_labelled_unnumbered_download_placed_by_date_passes_validate(world):
+    world.kavita_series(
+        "Charlotte Has Five Disciples",
+        bulk=(
+            ("Ch.188.cbz", "Grp_Chapter 188", "188"),
+            ("Ch.189.cbz", "Grp_Chapter 189", "189"),
+        ),
+    )
+    manga_id = world.manga("Charlotte Has Five Disciples")
+    world.download(manga_id, "Chapter 190", data=cbz(seed="ch190"))
+    world.run(intake)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE published_file SET comicinfo_date = '2023-08-01' WHERE comicinfo_number = '188'")
+        conn.execute("UPDATE published_file SET comicinfo_date = '2023-08-15' WHERE comicinfo_number = '189'")
+    epilogue_ci = b"<ComicInfo><Title>Epilogue</Title><Year>2023</Year><Month>8</Month><Day>8</Day></ComicInfo>"
+    world.download(manga_id, "Epilogue", data=cbz(seed="epilogue", comicinfo=epilogue_ci))
+    world.run(intake)
+    assert world.rows("SELECT stage, status, number FROM chapter WHERE download_path LIKE '%Epilogue%'") == [
+        ("junk", "ready", 188.5)
+    ], "placed as a main chapter, its file's side label is not a different chapter"
 
 
 @budget(5.0, load="db")
@@ -153,12 +176,12 @@ def test_status_reports_numbering_and_volume_gaps(world):
             "WHERE comicinfo_number = '1'"
         )
         conn.execute("UPDATE published_file SET comicinfo_volume = NULL WHERE comicinfo_number = '4'")
-        # Insert a legacy kind=NULL side story (must be ignored by _numbering_gaps) and an out-of-order MD aggregate.
+        # A side story (left out of the gaps) and an out-of-order MD aggregate.
         conn.execute(
             """INSERT INTO published_file
             (library_path, series_id, identity, state, comicinfo_number, comicinfo_volume, kind, origin)
             VALUES ('library/Gappy Series/Side.cbz', 1, '["", null, "side", "1", ""]',
-                'confirmed', '1', NULL, NULL, 'bulk')"""
+                'confirmed', '1', NULL, 'side', 'bulk')"""
         )
         agg = {
             "volumes": {
@@ -173,11 +196,11 @@ def test_status_reports_numbering_and_volume_gaps(world):
             (json.dumps(agg),),
         )
     with closing(db.connect(world.cfg)) as conn:
-        lines = status.report(conn)
+        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
     idx = lines.index("Numbering and volume gaps:")
     section = lines[idx + 1]
     assert "Gappy Series" in section, f"expected Gappy Series in gaps section, got {section!r}"
-    assert "chapters without volume: 4" in section, "unvolumed chapter reported (legacy side story excluded)"
+    assert "chapters without volume: 4" in section, "unvolumed chapter reported (the side story left out)"
     assert "mangadex volumes out of order: ch 3 (vol 1) after ch 2 (vol 2)" in section, "MD order anomaly reported"
     assert "season without marker" not in section, "source_name (S1 END) marker kept despite non-empty comicinfo_title"
     assert "missing main chapters: 2-3" in section, "missing main chapters 2-3 reported"
