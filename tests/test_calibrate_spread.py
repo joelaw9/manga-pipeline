@@ -7,7 +7,7 @@ are the fakes.
 import errno
 import json
 from concurrent.futures import Future
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -452,7 +452,7 @@ def test_a_listed_series_outside_the_shard_is_named_as_such(site, capsys):
 def test_a_bad_shard_is_refused_with_exit_2(site, bad):
     (series_id,) = strip_series(site, 1)
     with pytest.raises(SystemExit) as exit_info:
-        site.main("--shard", bad)
+        site.main(f"--shard={bad}")  # = form: argparse reads a bare -1/2 as an option, before shard_arg
     assert exit_info.value.code == 2, "argparse refuses a shard that is not K/N with N >= 2 and 0 <= K < N"
     assert site.groups(series_id) == {}
 
@@ -482,6 +482,37 @@ def test_a_pause_ended_between_2_series_stops_the_run_with_exit_2_after_the_firs
     assert site.groups(first), "the series spread before the pause ended is written"
     assert site.groups(second) == {}, "no series is started once the pause has ended"
     assert "pause ended" in capsys.readouterr().out
+
+
+@budget(load="pool", seconds=20)
+def test_a_paused_scheduled_run_starting_between_2_series_does_not_stop_the_run(site, monkeypatch):
+    first, second = strip_series(site, 2)
+    spread_series = calibrate_spread.calibrate_series
+    fired = []
+    with ExitStack() as scheduled:
+
+        def timer_fired_while_spreading(*args):
+            if not fired:
+                fired.append(scheduled.enter_context(holding(site.cfg, automation=True)))  # sees the pause, holds it
+            return spread_series(*args)
+
+        monkeypatch.setattr(calibrate_spread, "calibrate_series", timer_fired_while_spreading)
+        assert site.main() == 0, "a scheduled run that started under the same pause runs nothing: no reason to stop"
+    assert site.groups(first)
+    assert site.groups(second)
+
+
+@budget(load="pool", seconds=20)
+def test_a_dry_run_or_another_shard_leaves_a_writing_run_s_scratch_alone(site):
+    strip_series(site, 1)
+    root = config.abs_path(site.cfg["paths"]["scratch"]) / calibrate_spread.FOLDER
+    writers = [root / "all" / "1" / "page.png", root / "0-of-2" / "1" / "page.png"]
+    for live in writers:
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b"x")
+    assert site.main("--dry-run") == 0
+    assert site.main("--shard", "1/2") == 0
+    assert all(live.exists() for live in writers), "a dry run and shard 1/2 remove no other run's scratch"
 
 
 @budget(load="pool", seconds=20)

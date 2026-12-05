@@ -84,7 +84,7 @@ type Shard = tuple[int, int]  # (K, N): the series whose id mod N is K
 
 
 class PauseEndedError(RuntimeError):
-    """The automation's pause ended, or a scheduled run started, during a writing run: it stopped."""
+    """The automation's pause a writing run started under ended (cleared, or cleared and set again): it stopped."""
 
 
 @dataclass(frozen=True)
@@ -94,6 +94,7 @@ class Take:
     series: Sequence[int] | None = None
     shard: Shard | None = None
     dry_run: bool = False
+    paused_since: str | None = None  # a writing run's pause at its start (pause.paused): each series needs the same
 
 
 @dataclass(frozen=True)
@@ -391,10 +392,19 @@ def _label(shard: Shard | None) -> str:
     return "all" if shard is None else f"{shard[0]}/{shard[1]}"
 
 
-def _scratch(cfg: config.Config, shard: Shard | None) -> Path:
-    """Return this run's scratch folder, its shard's earlier runs' folders removed (1 run per shard on a machine)."""
-    base = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / _label(shard).replace("/", "-of-")
-    shutil.rmtree(base, ignore_errors=True)
+def _scratch(cfg: config.Config, take: Take) -> Path:
+    """Return this run's scratch folder.
+
+    A writing run's is below its shard's folder, whose earlier runs' folders it removes (1 writing run per shard on a
+    machine). A dry run, which takes no lock and so may run beside any other, has its own and removes no other.
+    """
+    root = config.abs_path(cfg["paths"]["scratch"]) / FOLDER
+    if take.dry_run:
+        base = root / "dry-run"
+        shutil.rmtree(base / str(os.getpid()), ignore_errors=True)
+    else:
+        base = root / _label(take.shard).replace("/", "-of-")
+        shutil.rmtree(base, ignore_errors=True)
     mine = base / str(os.getpid())
     mine.mkdir(parents=True)
     return mine
@@ -418,8 +428,9 @@ def not_paused(conn: db.Connection) -> bool:
 def run(cfg: config.Config, conn: db.Connection, encoder: image.Encoder, take: Take) -> Iterator[str]:
     """Spread every series the run takes, yielding 1 line each as it is done, then the summary.
 
-    A writing run checks the pause before each series; when it has ended, the run yields why and its summary, then
-    raises PauseEndedError.
+    Before each series a writing run checks that the automation is still paused by the pause it started under (a
+    scheduled run that starts meanwhile sees that pause and runs nothing: SPEC "Run lock"); when not, the run yields
+    why and its summary, then raises PauseEndedError.
     """
     shard = take.shard
     params = {
@@ -435,13 +446,13 @@ def run(cfg: config.Config, conn: db.Connection, encoder: image.Encoder, take: T
         if series_id not in taken:
             why = f"{not_in}not an adopted series in scope, ok, of layout pages or strip"
             yield f"series {series_id}: not taken ({why})"
-    work = _scratch(cfg, shard)
+    work = _scratch(cfg, take)
     counts = {"spread": 0, "failed": 0, "no usable file": 0}
     stopped = False
     for row in rows:
-        if not take.dry_run and not_paused(conn):
+        if not take.dry_run and pause.paused(conn) != take.paused_since:
             stopped = True
-            yield "the automation's pause ended, or a scheduled run started: stopping"
+            yield "the automation's pause ended: stopping"
             break
         series_work = work / f"s{row['id']}"
         try:
@@ -504,11 +515,12 @@ def main(argv: list[str] | None = None) -> int:
     except preflight.PreflightError as e:
         sys.stderr.write(f"error: {e}\n")
         return 4
-    take = Take(args.series, args.shard, dry_run=args.dry_run)
     with closing(db.open_database(cfg, builds=False)) as conn:
-        if not take.dry_run and not_paused(conn):
+        if not args.dry_run and not_paused(conn):
             sys.stderr.write("error: the automation is not paused, or a scheduled run still runs: run state pause\n")
             return 2
+        since = None if args.dry_run else pause.paused(conn)
+        take = Take(args.series, args.shard, dry_run=args.dry_run, paused_since=since)
         try:
             # a dry run writes nothing: it takes no lock (idle None)
             with lock.held(conn, cfg, (), None if take.dry_run else lock.SHARED), convert.encoder(cfg) as encoder:
