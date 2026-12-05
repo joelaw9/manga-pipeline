@@ -21,7 +21,7 @@ from PIL import Image, UnidentifiedImageError
 from manga_pipeline import config, db, errors, images, names, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import sources
+from manga_pipeline.metadata import kavita_write, sources
 from manga_pipeline.metadata.records import Records
 from manga_pipeline.replies.sources import MangaDexCover, MangaDexManga
 from manga_pipeline.replies.suwayomi import Manga
@@ -53,7 +53,7 @@ def pick(
     manga_rows: Sequence[Manga],
     records: Records,
     *,
-    series: db.Row | None = None,
+    series: db.Row,
 ) -> Cover | None:
     """Return the series' cover, written under paths.covers, or None when no source beats Kavita's current cover.
 
@@ -63,8 +63,7 @@ def pick(
     3. Else the widest of AniList and Suwayomi wins only when strictly wider than Kavita's current uploaded cover
        (0 when the series is not in Kavita yet or Kavita holds only a scan-generated cover).
     """
-    series_id = None if series is None else series["id"]
-    kavita_series_id = None if series is None else series["kavita_series_id"]
+    series_id, kavita_series_id = series["id"], series["kavita_series_id"]
     stored = _stored_cover(ctx.conn, series_id)
     thumbnails: list[Candidate] = []
     for m in manga_rows:
@@ -118,9 +117,7 @@ def _anilist_candidate(
     return cached if cached is not None else _image(url, sources.gone(lambda: clients.anilist.cover_image(url)))
 
 
-def _stored_cover(conn: db.Connection, series_id: int | None) -> db.Row | None:
-    if series_id is None:
-        return None
+def _stored_cover(conn: db.Connection, series_id: int) -> db.Row | None:
     return conn.execute(
         "SELECT source_url, path, sha256 FROM series_cover WHERE series_id = %s", (series_id,)
     ).fetchone()
@@ -134,11 +131,9 @@ def _stored_width(cfg: config.Config, stored: db.Row | None) -> int | None:
     return None if cached is None else cached[2][0]
 
 
-def _pipeline_uploaded(
-    conn: db.Connection, series_id: int | None, kavita_series_id: int, stored: db.Row | None
-) -> bool:
+def _pipeline_uploaded(conn: db.Connection, series_id: int, kavita_series_id: int, stored: db.Row | None) -> bool:
     """Return whether series_written confirms stored is the current pipeline upload for kavita_series_id."""
-    if series_id is None or stored is None:
+    if stored is None:
         return False
     written = conn.execute(
         "SELECT kavita_series_id, inputs, cover_sha256, kept FROM series_written WHERE series_id = %s",
@@ -147,14 +142,14 @@ def _pipeline_uploaded(
     return (
         written is not None
         and written["kavita_series_id"] == kavita_series_id
-        and written["inputs"] != ""
+        and written["inputs"] != kavita_write.INCOMPLETE
         and written["cover_sha256"] == stored["sha256"]
         and "cover" not in (written["kept"] or ())
     )
 
 
 def _kavita_cover_width(
-    ctx: workflow.Context, series_id: int | None, kavita_series_id: int | None, stored: db.Row | None
+    ctx: workflow.Context, series_id: int, kavita_series_id: int | None, stored: db.Row | None
 ) -> int:
     """Return the width of Kavita's current uploaded cover, or 0 when none / scan-generated.
 

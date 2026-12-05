@@ -16,16 +16,15 @@ COMPLETED = "COMPLETED"
 type ChapterKey = tuple[str | None, str | None, str | None]  # (season, side label, number)
 
 
-def completed(ctx: workflow.Context, series_id: int, manga_rows: Iterable[Manga]) -> dict[int, list[Chapter]]:
+def completed(ctx: workflow.Context, series_id: int, manga_rows: Iterable[Manga]) -> None:
     """Refresh the chapter list of each completed Suwayomi manga of the series, and queue the chapters it added.
 
     Only a chapter the refresh added whose key the series does not hold is queued (1 per key), and the downloader
-    started; a manga whose source is unavailable is logged and skipped. Returns {manga_id: refreshed chapters}.
+    started; a manga whose source is unavailable is logged and skipped. The client's chapter lists hold the refresh.
     """
-    refreshed: dict[int, list[Chapter]] = {}
     done = [m for m in manga_rows if m["status"] == COMPLETED]
     if not done:
-        return refreshed
+        return
     held = _held_keys(ctx.conn, series_id)
     for manga in done:
         before = {c["id"] for c in ctx.suwayomi.chapters(manga["id"])}
@@ -34,7 +33,6 @@ def completed(ctx: workflow.Context, series_id: int, manga_rows: Iterable[Manga]
         except suwayomi_client.SourceUnavailableError as e:
             log.warning("series %s: chapter refresh of Suwayomi manga %s: %s", series_id, manga["id"], e)
             continue
-        refreshed[manga["id"]] = after
         # Queued at once, manga by manga: the next refresh counts these chapters as listed before it.
         # ponytail: a failure between the fetch and the enqueue loses them; persist the added ids if that bites.
         queued: list[int] = []
@@ -48,7 +46,6 @@ def completed(ctx: workflow.Context, series_id: int, manga_rows: Iterable[Manga]
             log.info(
                 "series %s: refresh of completed manga %s queued %d new chapter(s)", series_id, manga["id"], len(queued)
             )
-    return refreshed
 
 
 def key(chapter: Chapter) -> ChapterKey:

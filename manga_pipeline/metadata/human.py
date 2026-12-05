@@ -37,7 +37,11 @@ def set_id(conn: db.Connection, series_id: int, source: str, value: str) -> str:
             (series_id, source, found),
         )
         conn.execute("DELETE FROM fetched WHERE series_id = %s AND source = %s", (series_id, source))
-        conn.execute("UPDATE series_written SET inputs = '' WHERE series_id = %s", (series_id,))
+        # The write is due again for every source (myanimelist is never fetched); the written inputs stay as they are
+        conn.execute(
+            "UPDATE series_check SET data_version = data_version + 1 WHERE series_id = %s AND data_version > 0",
+            (series_id,),
+        )
         check.make_urgent(conn, series_id)
     return found
 
