@@ -78,13 +78,12 @@ class _Library:
     """The names in the library a new series' name must not clash with.
 
     Its series' names as Kavita normalises them, and the folders in each source folder (each read once per admission
-    run; a source folder the library lacks holds none). A share not mounted (preflight.share_present: paths.library can
-    be the mount point itself, whose source folders would read empty) is Unreachable("share").
+    run; a source folder the library lacks holds none, unless the share is not mounted: preflight.share_present,
+    paths.library can be the mount point itself; then Unreachable("share")).
     """
 
     def __init__(self, listing: Iterable[Series], cfg: config.Config) -> None:
-        if not preflight.share_present(cfg):
-            raise workflow.Unreachable(workflow.SHARE, "share not mounted")
+        self.cfg = cfg
         self.root = config.abs_path(cfg["paths"]["library"])
         self.holders = kavita_index(listing)
         self._on_disk: dict[str, list[str]] = {}
@@ -93,7 +92,12 @@ class _Library:
         """List the source folder, once: a share read, so made outside any transaction."""
         if source not in self._on_disk:
             parent = self.root / source
-            self._on_disk[source] = [p.name for p in parent.iterdir()] if errors.exists(parent) else []
+            if errors.exists(parent):
+                self._on_disk[source] = [p.name for p in parent.iterdir()]
+            elif preflight.share_present(self.cfg):
+                self._on_disk[source] = []
+            else:  # checked at the miss: the share can drop between 2 series
+                raise workflow.Unreachable(workflow.SHARE, "share not mounted")
 
     def folder_clash(self, source: str, name: str) -> str | None:
         """Why a folder in the source folder (read first) holds the name, or None."""
