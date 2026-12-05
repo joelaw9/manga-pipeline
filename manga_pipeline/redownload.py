@@ -182,13 +182,10 @@ def pick(
         and (found_same := _try_same_source(ctx, chapter, state, original_id, down))
     ):
         return found_same
-    reference = reference_manga(ctx, chapter["series_id"]) if hand_placed else original["manga_id"]
-    known, ours = _reference_inputs(ctx, series, reference)
-    if not ours and not hand_placed:
-        alt = reference_manga(ctx, chapter["series_id"])
-        if alt is not None and alt != reference:
-            known, ours = _reference_inputs(ctx, series, alt)
+    known, ours = _reference(ctx, series, original)
     if not ours:
+        if down:  # the original source could not answer: tried again by a later run
+            return workflow.Failed(f"the original source could not answer: {'; '.join(down)}")
         return workflow.NeedsHuman("the series has no Suwayomi manga to check numbering against; no source tried")
     candidates = _candidate_sources(ctx, state, original)
     if candidates:
@@ -209,6 +206,23 @@ def pick(
     return workflow.NeedsHuman(
         f"no source left to re-download from (tried: {tried})"  # status adds the commands that settle it
     )
+
+
+def _reference(
+    ctx: workflow.Context, series: db.Row, original: workflow.Original
+) -> tuple[list[str], list[tuple[str, float | None]]]:
+    """Return (known names, numbering reference) from the original manga, else from the series' reference manga.
+
+    A hand-placed chapter (no original chapter) takes the reference manga's alone.
+    """
+    hand_placed = original["chapter_id"] is None
+    reference = reference_manga(ctx, series["id"]) if hand_placed else original["manga_id"]
+    known, ours = _reference_inputs(ctx, series, reference)
+    if not ours and not hand_placed:
+        alt = reference_manga(ctx, series["id"])
+        if alt is not None and alt != reference:
+            known, ours = _reference_inputs(ctx, series, alt)
+    return known, ours
 
 
 def held_elsewhere(ctx: workflow.Context, chapter: db.Row, found: workflow.Target) -> bool:
@@ -298,13 +312,8 @@ def _refresh_same_source(ctx: workflow.Context, chapter: db.Row, manga_id: int) 
     fetched = ctx.suwayomi_cache.fetched_chapters
     if manga_id not in fetched:
         fetched[manga_id] = ctx.suwayomi.fetch_manga_and_chapters(manga_id)["chapters"]
-    me = names.read_identity(chapter["identity"])
-    key = tuple(me[1:4])
-    parsed = [(row, *_parsed(row)) for row in fetched[manga_id]]
-    rows = [(row, ident) for row, ident, _ in parsed if tuple(ident[1:4]) == key]
-    if len(rows) > 1:
-        rows = [(row, ident) for row, ident in rows if ident[0] == me[0]]
-    return target(ctx, rows[0][0]["id"]) if len(rows) == 1 else None
+    row = _one_by_key(chapter["identity"], fetched[manga_id])
+    return None if row is None else target(ctx, row["id"])
 
 
 def _fetched_titles(ctx: workflow.Context, series_id: int) -> list[str]:
@@ -372,12 +381,11 @@ def _pick_from_hit(
     ours: Sequence[tuple[str, float | None]],
     hit: suwayomi_replies.Manga,
 ) -> suwayomi_replies.Chapter | None:
+    if hit.get("inLibrary") and hit.get("status") == "COMPLETED":  # Suwayomi's stored list, never a fetch's
+        return pick_chapter(chapter["identity"], chapter["number"], ours, ctx.suwayomi.chapters(hit["id"]))
     fetched = ctx.suwayomi_cache.fetched_chapters
     if hit["id"] not in fetched:
-        if hit.get("inLibrary") and hit.get("status") == "COMPLETED":
-            fetched[hit["id"]] = ctx.suwayomi.chapters(hit["id"])
-        else:
-            fetched[hit["id"]] = ctx.suwayomi.fetch_manga_and_chapters(hit["id"])["chapters"]
+        fetched[hit["id"]] = ctx.suwayomi.fetch_manga_and_chapters(hit["id"])["chapters"]
     return pick_chapter(chapter["identity"], chapter["number"], ours, fetched[hit["id"]])
 
 
@@ -454,6 +462,15 @@ def _parsed(row: suwayomi_replies.Chapter) -> tuple[list[str | None], float | No
     return names.read_identity(identity), number
 
 
+def _one_by_key(identity: str, rows: Sequence[suwayomi_replies.Chapter]) -> suwayomi_replies.Chapter | None:
+    """Return the 1 row whose chapter key is identity's, filtering by its scanlator on ties; None when not 1."""
+    me = names.read_identity(identity)
+    found = [row for row in rows if tuple(_parsed(row)[0][1:4]) == tuple(me[1:4])]
+    if len(found) > 1:
+        found = [row for row in found if _parsed(row)[0][0] == me[0]]
+    return found[0] if len(found) == 1 else None
+
+
 def pick_chapter(
     identity: str,
     number: float,
@@ -466,14 +483,11 @@ def pick_chapter(
     reference: (names.identity JSON, number or None) of each chapter it must agree with (the original source's
     chapters, numbering; or a series' published files).
     """
-    me = names.read_identity(identity)
-    key = tuple(me[1:4])
-    parsed = [(row, *_parsed(row)) for row in other]
-    rows = [row for row, ident, _ in parsed if tuple(ident[1:4]) == key]
-    if len(rows) > 1:
-        rows = [row for row in rows if _parsed(row)[0][0] == me[0]]
-    if len(rows) != 1:
+    mine = _one_by_key(identity, other)
+    if mine is None:
         return None
+    key = tuple(names.read_identity(identity)[1:4])
+    parsed = [(row, *_parsed(row)) for row in other]
     by_key: dict[tuple[str | None, ...], list[str | None]] = {}
     for _, ident, _ in parsed:
         by_key.setdefault(tuple(ident[1:4]), []).append(ident[4])
@@ -486,7 +500,7 @@ def pick_chapter(
     if len(neighbours) < MIN_NEIGHBOURS:
         return None
     agree = sum(_agrees(ident, by_key.get(tuple(ident[1:4]), ())) for ident in neighbours)
-    return rows[0] if agree >= AGREE_SHARE * len(neighbours) else None
+    return mine if agree >= AGREE_SHARE * len(neighbours) else None
 
 
 def _agrees(ident: list[str | None], their_titles: Sequence[str | None]) -> bool:

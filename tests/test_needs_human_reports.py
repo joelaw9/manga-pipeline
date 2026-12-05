@@ -49,7 +49,7 @@ def test_a_needs_human_chapter_and_series_each_give_1_log_line_1_status_entry_an
         chapter = one(conn, "SELECT id FROM chapter WHERE download_path = %s", (config.to_stored(world.cfg, bad),))
         series = one(conn, "SELECT id FROM series WHERE kavita_series_id = %s", (beta,))
         assert one(conn, "SELECT status FROM chapter WHERE id = %s", (chapter,)) == "needs_human"
-        lines = status.report(conn)
+        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
     for kind, item in (("chapter", chapter), ("series", series)):
         assert caplog.text.count(f"needs human: {kind} {item}:") == 1, f"1 log line for the {kind}"
         # the fake pages are blank, so the chapter also has a line of its own among the chapter notes
@@ -85,7 +85,7 @@ def test_needs_human_rewrite_chapter_at_convert_includes_chapter_drop_fix(tmp_pa
             workflow.needs_human(conn, "chapter", cid, "cover missing")
         fix = one(conn, "SELECT fix FROM notification WHERE kind = 'chapter' AND item_id = %s", (cid,))
         assert f"chapter drop {cid}" in fix
-        report_lines = status.report(conn)
+        report_lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
     entries = [line for line in report_lines if line.startswith(f"  chapter {cid} (")]
     assert len(entries) == 1
     assert f"chapter drop {cid}" in entries[0]

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import cli, db, lock, pause, preflight, status
+from manga_pipeline import cli, config, db, lock, pause, preflight, status
 
 from tests import pg
 from tests.builders import running
@@ -242,7 +242,7 @@ def test_pause_and_resume_need_a_built_database(tmp_path, action):
 @budget(load="db")
 def test_status_shows_the_pause(paused):
     with closing(db.open_database(site_cfg(paused), builds=False)) as conn:
-        lines = status.report(conn)
+        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
     assert lines[0].startswith("Automation paused since"), "SPEC 'CLI': status lists the pause first"
 
 

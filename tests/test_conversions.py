@@ -112,7 +112,7 @@ def stage(world, part, chapter_id, run):
 
 def report(world):
     with closing(db.read_only(world.cfg)) as conn:
-        return status.report(conn)
+        return status.report(conn, config.cached()["workflow"]["attempt_limit"])
 
 
 def png(colour, size=(40, 60)):

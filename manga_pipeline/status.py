@@ -46,11 +46,10 @@ def run(cfg: config.Config) -> list[str]:
     return [*lines, "Series names waiting for series rename:", *(names or ["  none"])]
 
 
-def report(conn: db.Connection, attempt_limit: int | None = None) -> list[str]:
+def report(conn: db.Connection, attempt_limit: int) -> list[str]:
     """Return the status report as lines, read in 1 read transaction so its sections agree while a part runs."""
-    limit = config.cached()["workflow"]["attempt_limit"] if attempt_limit is None else attempt_limit
     with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
-        return _report(conn, limit)
+        return _report(conn, attempt_limit)
 
 
 def _pause(conn: db.Connection) -> list[str]:
@@ -412,11 +411,9 @@ def _gap_chapters(conn: db.Connection) -> dict[int, list[naming.GapChapter]]:
     for r in conn.execute(
         """SELECT series_id, comicinfo_number, comicinfo_volume, kind, source_name, comicinfo_title, identity
         FROM published_file
-        WHERE state = 'confirmed' AND comicinfo_number IS NOT NULL AND (kind = 'main' OR kind IS NULL)"""
+        WHERE state = 'confirmed' AND comicinfo_number IS NOT NULL AND kind = 'main'"""
     ):
-        _, season_str, side_label, _, _ = names.read_identity(r["identity"])
-        if r["kind"] is None and side_label:
-            continue
+        _, season_str, _, _, _ = names.read_identity(r["identity"])
         try:
             num = float(r["comicinfo_number"])
         except ValueError:
