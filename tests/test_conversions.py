@@ -34,7 +34,7 @@ from manga_pipeline import (
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.junk import candidates
 from manga_pipeline.metadata import episodes, platforms
-from manga_pipeline.stages import discover, publish, validate
+from manga_pipeline.stages import comicinfo, discover, publish, validate
 
 from tests.builders import add_chapter, add_series, claimed, episode_record, one, platform_list
 from tests.pages import solid_png
@@ -757,13 +757,16 @@ def test_a_conversion_is_named_as_the_pipeline_names_a_file_taking_its_list_titl
     assert {status for _, _, status in converting(world)} == {"done"}, "set up: all 4 converted"
     assert sorted(world.rows("SELECT library_path, comicinfo_title FROM published_file")) == [
         (f"library/{SERIES}/Ch.1 - Side Story 1.cbz", "Side Story 1"),
-        (f"library/{SERIES}/Ch.1 - Start.cbz", "Start"),
-        (f"library/{SERIES}/Ch.2 - Own.cbz", "Own"),
-        (f"library/{SERIES}/Ch.3.cbz", None),
+        (f"library/{SERIES}/Vol.1 Ch.1 - Start.cbz", "Start"),
+        (f"library/{SERIES}/Vol.1 Ch.2 - Own.cbz", "Own"),
+        (f"library/{SERIES}/Vol.2 Ch.3.cbz", None),
     ], "an untitled main file takes its list title, a titled one keeps its own, a seasonal one none, a side one its own"
-    assert library_files(world) == ["Ch.1 - Side Story 1.cbz", "Ch.1 - Start.cbz", "Ch.2 - Own.cbz", "Ch.3.cbz"], (
-        "each file renamed in place, the old names gone"
-    )
+    assert library_files(world) == [
+        "Ch.1 - Side Story 1.cbz",
+        "Vol.1 Ch.1 - Start.cbz",
+        "Vol.1 Ch.2 - Own.cbz",
+        "Vol.2 Ch.3.cbz",
+    ], "each file renamed in place with the volume its series' season markers give it, the old names gone"
 
 
 @budget(load="db", seconds=30)
@@ -783,6 +786,7 @@ def test_source_titles_false_keeps_an_untitled_conversion_untitled(world):
 @budget(load="db", seconds=30)
 def test_2_conversions_naming_1_file_in_1_export_publish_the_first_and_hold_the_second(world):
     adopt(world, {"S1 - Chapter 1.cbz": cbz(seed="s1", pages=4), "S2 - Chapter 1.cbz": cbz(seed="s2", pages=4)})
+    set_basis(world, "none")  # no volume for either: both name Ch.1.cbz
     set_cap(world, 2)
     for part in (intake, process, export):
         world.run(part)
@@ -827,6 +831,120 @@ def test_a_new_chapter_naming_a_file_queued_for_another_is_needs_human(world):
         "SPEC 'Retroactive updates': a name another file's queued rewrite holds is never taken"
     )
     assert not (world.library / SERIES / "Ch.9.cbz").exists()
+
+
+# --- a volumeless file's volume (SPEC "Retroactive updates": the volume the comparison would give it)
+
+
+def set_basis(world, basis):
+    """Set the adopted series' volume basis (adoption chose and stored one)."""
+    world.rows("UPDATE series SET naming_basis = %s RETURNING id", basis)
+
+
+def set_mangadex_volumes(world, volumes):
+    """Store the series' MangaDex aggregate as {chapter number: volume} (the metadata step stored a row)."""
+    payload = {"volumes": {v: {"volume": v, "chapters": {n: {"chapter": n}}} for n, v in volumes.items()}}
+    world.rows(
+        "UPDATE fetched SET payload = %s::jsonb WHERE source = 'mangadex' AND kind = 'aggregate' RETURNING series_id",
+        json.dumps(payload),
+    )
+
+
+def published(world):
+    return sorted(world.rows("SELECT library_path, comicinfo_volume, volume_source FROM published_file"))
+
+
+@budget(load="db", seconds=30)
+def test_a_seasonal_conversion_takes_its_season_as_volume_in_a_season_tags_series(world):
+    adopt(world, {"S1 - Chapter 0.cbz": cbz(seed="s1", pages=4), "S2 - Chapter 0.cbz": cbz(seed="s2", pages=4)})
+    assert world.rows("SELECT naming_basis FROM series") == [("season tags",)], "set up: every file carries a season"
+    set_cap(world, 2)
+    for part in (intake, process, export):
+        world.run(part)
+    assert world.rows("SELECT status FROM chapter WHERE published_file_id IS NOT NULL") == [("done",), ("done",)]
+    assert published(world) == [
+        (f"library/{SERIES}/Vol.1 Ch.0.cbz", "1", "season tags"),
+        (f"library/{SERIES}/Vol.2 Ch.0.cbz", "2", "season tags"),
+    ], "a season's numbers restart: each copy takes its season as its volume, so no 2 copies share a name"
+
+
+@budget(load="db", seconds=30)
+def test_a_volumeless_conversion_takes_mangadexs_volume_in_a_mangadex_series(world):
+    adopt(world, {"Ch.1.cbz": cbz(seed="a", pages=4)})
+    set_mangadex_volumes(world, {"1": "3"})
+    set_basis(world, "mangadex")
+    set_cap(world, 1)
+    for part in (intake, process, export):
+        world.run(part)
+    assert published(world) == [(f"library/{SERIES}/Vol.3 Ch.1.cbz", "3", "mangadex")], (
+        "the copy takes at once the volume the comparison would give the file 1 export later"
+    )
+
+
+@budget(load="db", seconds=30)
+def test_a_volumeless_conversion_its_series_gives_no_volume_keeps_none(world):
+    adopt(world, {"Ch.1.cbz": cbz(seed="a", pages=4)})
+    set_basis(world, "none")
+    set_cap(world, 1)
+    for part in (intake, process, export):
+        world.run(part)
+    assert published(world) == [(f"library/{SERIES}/Ch.1.cbz", None, None)], "a basis giving no volume: none"
+
+
+@budget(load="db", seconds=30)
+def test_a_conversion_keeps_its_files_own_volume_over_the_override(world):
+    adopt(world, {"Vol.2 Ch.1.cbz": cbz(seed="a", pages=4)})
+    (config.abs_path(world.cfg["paths"]["naming_overrides"]) / f"{SERIES}.yaml").write_text(
+        'volumes:\n  3: "1-"\n', encoding="utf-8", newline="\n"
+    )
+    set_cap(world, 1)
+    for part in (intake, process, export):
+        world.run(part)
+    assert published(world) == [(f"library/{SERIES}/Vol.2 Ch.1.cbz", "2", "filename")], (
+        "only a file with no volume takes its series' volume; one with a volume keeps it"
+    )
+
+
+@budget(load="db", seconds=30)
+def test_a_volumeless_conversion_is_named_without_a_volume_while_an_open_download_blocks_the_series(world):
+    adopt(world, {"Ch.1.cbz": cbz(seed="a", pages=4)})
+    set_mangadex_volumes(world, {"1": "3"})
+    set_basis(world, "filename")  # a download's own volume is the basis's, MangaDex's fills a gap
+    set_cap(world, 1)
+    for part in (intake, process):
+        world.run(part)
+    conversion = chapter_of(world, "Ch.1.cbz")
+    assert world.rows("SELECT stage FROM chapter WHERE id = %s", conversion) == [("comicinfo",)], "set up: converted"
+    with closing(db.connect(world.cfg)) as conn:
+        add_chapter(
+            conn,
+            one(conn, "SELECT id FROM series"),
+            '["grp", null, "", "50", ""]',
+            stage="validate",
+            download_path=config.to_stored(world.cfg, world.library / SERIES / "Ch.50.cbz"),
+            download_comicinfo=json.dumps({"Number": "50", "Volume": "2.5"}),
+        )
+    stage(world, "export", conversion, comicinfo.run)
+    assert world.rows("SELECT status, library_path, comicinfo_volume FROM chapter WHERE id = %s", conversion) == [
+        ("ready", f"library/{SERIES}/Ch.1.cbz", None)
+    ], "the comparison skips a series it cannot name: the copy takes no volume and is not held"
+
+
+@budget(load="db", seconds=30)
+def test_a_volumeless_conversion_with_a_malformed_override_file_is_needs_human(world):
+    adopt(world, {"Ch.1 - Own.cbz": cbz(seed="a", pages=4)})
+    set_cap(world, 1)
+    for part in (intake, process):
+        world.run(part)
+    conversion = chapter_of(world, "Ch.1 - Own.cbz")
+    assert world.rows("SELECT stage FROM chapter WHERE id = %s", conversion) == [("comicinfo",)], "set up: converted"
+    (config.abs_path(world.cfg["paths"]["naming_overrides"]) / f"{SERIES}.yaml").write_text(
+        'volumes:\n  1: "1-"\nvolume_starts:\n  1: 0\n', encoding="utf-8", newline="\n"
+    )
+    stage(world, "export", conversion, comicinfo.run)
+    assert world.rows("SELECT status FROM chapter WHERE id = %s", conversion) == [("needs_human",)], (
+        "the series' own override file is malformed: a person fixes it, the copy is never named without it"
+    )
 
 
 def store_mangadex_list(world, chapters):
