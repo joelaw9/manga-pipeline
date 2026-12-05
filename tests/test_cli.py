@@ -17,7 +17,7 @@ from contextlib import closing
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db, discovery, fleet, lock, preflight, status, workflow
+from manga_pipeline import cli, config, db, discovery, errors, fleet, lock, preflight, status, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
@@ -622,6 +622,40 @@ def test_state_doctor_exits_0_when_clean_and_2_when_no_database(tmp_path, monkey
     empty_dir.mkdir()
     unbuilt = {**cfg, "database": {**cfg["database"], "name": pg.current().database(empty_dir, built=False)}}
     assert cli.main(["--config", str(config_file(empty_dir, unbuilt)), "state", "doctor"]) == 2
+
+
+@budget(load="db", seconds=5)
+def test_state_doctor_reports_an_unmappable_path_and_a_dropped_share_as_problems(tmp_path, monkeypatch, capsys):
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            for n, path in enumerate(("nowhere/Alpha/Ch.1.cbz", "library/Alpha/Ch.2.cbz"), start=1):
+                conn.execute(
+                    """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+                    VALUES (%s, %s, %s, 'pipeline', 'confirmed')""",
+                    (sid, path, f'["",null,null,{n},""]'),
+                )
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "problem: unmappable library file (published_file 1): nowhere/Alpha/Ch.1.cbz" in out, (
+        "a path under no share root is a problem line, and the check goes on"
+    )
+    assert "problem: missing library file (published_file 2): library/Alpha/Ch.2.cbz" in out
+
+    real_exists = errors.exists
+
+    def dropped(path):
+        if str(path).endswith(".cbz"):
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return real_exists(path)
+
+    monkeypatch.setattr(errors, "exists", dropped)
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "problem: share unreachable: " in out, "a dropped share is a problem line, not a traceback"
 
 
 @budget(load="db", seconds=3)

@@ -344,13 +344,8 @@ def _raise_if_share(cfg: config.Config, e: OSError, path: str) -> None:
     The share's: a dropped share, an errno or winerror of the share, or a missing file while the share is not mounted
     (Linux: its folders or owner file missing too).
     """
-    if errors.is_share_error(e) or (isinstance(e, FileNotFoundError) and not _share_present(cfg)):
+    if errors.is_share_error(e) or (isinstance(e, FileNotFoundError) and not preflight.share_present(cfg)):
         raise workflow.Unreachable(workflow.SHARE, f"{path}: {e}") from e
-
-
-def _share_present(cfg: config.Config) -> bool:
-    """Return whether the share is mounted: its folders there (preflight's share folders check) and its owner file."""
-    return preflight.share_folders(cfg) is None and errors.exists(preflight.owner_file(cfg))
 
 
 def _same_chapters(files: list[File]) -> list[Problem]:

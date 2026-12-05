@@ -149,3 +149,16 @@ def test_queue_first_exits_2_when_no_database_is_built(world, tmp_path, capsys):
     path = str(config_file(tmp_path, cfg))
     assert queue_first.main(["--config", path]) == 2
     assert "built yet" in capsys.readouterr().err
+
+
+@budget(load="db", seconds=8)
+def test_queue_first_refuses_a_database_with_a_step_this_program_lacks(world, tmp_path, monkeypatch, capsys):
+    """SPEC "State": a program that does not know every applied step writes nothing."""
+    reading(world, "C")
+    cap(world, 3)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("INSERT INTO schema_step (name, applied_at) VALUES ('9999_newer', 'x')")
+    assert main(world, tmp_path, monkeypatch) == 4
+    assert "9999_newer" in capsys.readouterr().err
+    with closing(db.open_connection(world.cfg)) as conn:  # applies nothing: db.connect refuses the step
+        assert db.one_row(conn, "SELECT count(*) FROM chapter", ())[0] == 1, "nothing queued: B's download only"

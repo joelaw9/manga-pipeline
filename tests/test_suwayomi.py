@@ -363,7 +363,7 @@ def test_a_source_call_that_times_out_while_suwayomi_answers_means_the_source_is
         s.search_source("7", "T")
     assert "totalCount" in sent_query(service)[0], "SPEC 'Services': Suwayomi is asked a query reading its database"
     assert service.options[-1] == (60, True), "the ping uses the default timeout"
-    assert service.waits[-1] == (), "the ping uses 0 retries (waits=())"
+    assert service.waits[-1] == (0,), "the ping is sent once more at once (waits=(0,))"
 
 
 @budget(load="pure")
@@ -414,13 +414,42 @@ def test_a_source_call_keeps_the_ordinary_waits(monkeypatch):
 
 
 @budget(load="pure")
-def test_a_thumbnail_is_sent_once(monkeypatch):
+def test_a_thumbnail_is_sent_once_more_at_once(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(http, "time", clock)
-    urlopen = scripted_500s(monkeypatch, 1)
+    urlopen = scripted_500s(monkeypatch, 2)
     assert suwayomi.Suwayomi("http://suwayomi.invalid").thumbnail(9) is None, "a 500 thumbnail is none"
-    assert len(urlopen.requests) == 1, "a thumbnail is sent once"
-    assert clock.sleeps == []
+    assert len(urlopen.requests) == 2, "a thumbnail is sent once more on a failure"
+    assert clock.sleeps == [0], "the 2nd send does not wait"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize("call", ["ping", "thumbnail"])
+def test_a_send_once_call_survives_a_stale_keep_alive_socket(monkeypatch, call):
+    """SPEC "Services": a socket the server closed fails at once; the 2nd send opens a fresh one."""
+    monkeypatch.setattr(http, "time", Clock())
+    stale = http.urllib3.exceptions.ProtocolError("Connection aborted.", ConnectionResetError(104, "reset"))
+    transport = Transport(stale, Reply(PING if call == "ping" else b"image"))
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    s = suwayomi.Suwayomi("http://suwayomi.invalid")
+    if call == "ping":
+        s.ping()
+    else:
+        assert s.thumbnail(9) == b"image", "the 2nd send's image"
+    assert len(transport.requests) == 2, "sent once more"
+
+
+@budget(load="pure")
+def test_deleting_downloads_clears_the_chapter_cache():
+    s, service = client(
+        {"data": {"chapters": {"nodes": [CHAPTER]}}},
+        {"data": {"deleteDownloadedChapters": {"chapters": []}}},
+        {"data": {"chapters": {"nodes": [CHAPTER]}}},
+    )
+    s.chapters(MANGA["id"])
+    s.delete_downloaded([CHAPTER["id"]])
+    s.chapters(MANGA["id"])
+    assert len(service.sent) == 3, "a delete changes chapters' downloaded flags: the list is read again"
 
 
 @budget(load="pure")
@@ -572,25 +601,25 @@ def test_read_caches_handle_negative_manga_and_queue_write_invalidations():
 
 
 @budget(load="pure")
-def test_ping_uses_zero_retries_and_marks_unreachable_immediately(monkeypatch):
-    """M13/R4: ping() uses waits=() (0 sleeps on timeout), and _from_source + ping 500 -> Unreachable."""
+def test_ping_is_sent_once_more_at_once_and_marks_unreachable(monkeypatch):
+    """M13/R4: ping() is resent once with no wait, and _from_source + ping 500 twice -> Unreachable."""
     clock = Clock()
     monkeypatch.setattr(http, "time", clock)
-    transport = Transport(TimeoutError("pool starved"), Reply(PING))
+    transport = Transport(TimeoutError("pool starved"), TimeoutError("pool starved"), Reply(PING))
     monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
     s = suwayomi.Suwayomi("http://suwayomi.invalid")
     with pytest.raises(Unreachable, match="suwayomi"):
         s.ping()
-    assert len(transport.requests) == 1, "ping does not retry"
-    assert clock.sleeps == [], "ping never sleeps"
+    assert len(transport.requests) == 2, "ping is sent once more, no further"
+    assert clock.sleeps == [0], "ping never waits"
 
-    # _from_source timeout followed by ping() HTTP 500 marks Suwayomi Unreachable with 0 sleeps.
+    # _from_source timeout followed by 2 ping HTTP 500s marks Suwayomi Unreachable with no wait.
     clock2 = Clock()
     monkeypatch.setattr(http, "time", clock2)
-    transport2 = Transport(TimeoutError("source hung"), Reply(b"boom", status=500))
+    transport2 = Transport(TimeoutError("source hung"), Reply(b"boom", status=500), Reply(b"boom", status=500))
     monkeypatch.setattr(http.urllib3.PoolManager, "request", transport2)
     s2 = suwayomi.Suwayomi("http://suwayomi.invalid")
     with pytest.raises(Unreachable, match="suwayomi"):
         s2.search_source("7", "T")
-    assert len(transport2.requests) == 2, "1 source timeout + 1 ping (0 retries)"
-    assert clock2.sleeps == [], "neither source timeout nor ping sleeps"
+    assert len(transport2.requests) == 3, "1 source timeout + 2 pings"
+    assert clock2.sleeps == [0], "the source timeout is not retried, the ping's resend does not wait"

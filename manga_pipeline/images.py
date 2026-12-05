@@ -171,7 +171,7 @@ def open_image(src: bytes | str | Path) -> tuple[Image.Image, bool]:
     - Pixels in a non-sRGB ICC profile are converted to sRGB, so everything downstream can drop the profile. A profile
       applies only to pixels of its own colour space: CMYK pixels in a CMYK profile go straight to sRGB; a profile of
       another space (Azumi's colour JPEGs carry a GRAY "Dot Gain 20%" profile from Ch.100 on) describes nothing here
-      and is ignored (the pixels are taken as sRGB).
+      and is ignored (the pixels are taken as sRGB), as is a profile that does not parse.
     Returns (image, has_alpha).
     """
     with Image.open(io.BytesIO(src) if isinstance(src, (bytes, bytearray)) else src) as im:

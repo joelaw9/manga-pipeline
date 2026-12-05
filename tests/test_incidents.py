@@ -533,3 +533,61 @@ def test_incidents_status_and_drop_agree_on_a_rewrite_past_its_rename(cfg, pendi
                 rewrite.drop(conn, fid, limit)
         else:
             rewrite.drop(conn, fid, limit)
+
+
+def stuck_again(cfg, fid, sid, limit):
+    """Make file fid's rewrite and series sid's volume 1 cover fail again, with the texts they failed with first."""
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "UPDATE published_file SET pending_attempts = %s, pending_error = 'rename failed' WHERE id = %s",
+            (limit, fid),
+        )
+        conn.execute(
+            "UPDATE volume_cover_wanted SET attempts = %s, last_error = 'HTTP 404' WHERE series_id = %s", (limit, sid)
+        )
+
+
+@budget(load="db", seconds=5)
+def test_a_retried_item_that_fails_again_is_reported_again(cfg, discord, tmp_path):
+    """SPEC "Needs human": `rewrite retry` and `series refetch-covers` end the item's sent incident."""
+    limit = cfg["workflow"]["attempt_limit"]
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (
+                    series_id, library_path, identity, origin, state,
+                    pending_path, pending_staged, pending_attempts, pending_step, pending_error
+                ) VALUES (
+                    %s, 'library/Alpha/Ch.1.cbz', '["",null,null,1,""]', 'pipeline', 'confirmed',
+                    'library/Alpha/Ch.1.cbz', 'staging/r1.cbz', %s, 0, 'rename failed'
+                ) RETURNING id""",
+                (sid, limit),
+            )[0]
+            conn.execute(
+                """INSERT INTO volume_cover_wanted (series_id, volume, attempts, last_error)
+                VALUES (%s, 1, %s, 'HTTP 404')""",
+                (sid, limit),
+            )
+    assert fid == sid, "set up: the file's id is the series' id, so only the text tells their incidents apart"
+    path = str(config_file(tmp_path, cfg))
+    watch(cfg)
+    assert len(discord.posts) == 2, "set up: both reported"
+
+    assert cli.main(["--config", path, "rewrite", "retry", str(fid)]) == 0
+    stuck_again(cfg, fid, sid, limit)
+    watch(cfg)
+    assert len(discord.posts) == 3, "the rewrite stuck again is reported again; the cover's sent incident stays"
+    assert f"rewrite stuck for file {fid} " in discord.posts[2]
+
+    assert cli.main(["--config", path, "series", "refetch-covers", str(sid)]) == 0
+    stuck_again(cfg, fid, sid, limit)
+    watch(cfg)
+    assert len(discord.posts) == 4, "the cover failed again is reported again; the rewrite's sent incident stays"
+    assert f"volume cover fetch failed for series {sid} " in discord.posts[3]
+
+    assert cli.main(["--config", path, "rewrite", "drop", str(fid)]) == 0
+    assert rows(cfg, "SELECT count(*) FROM notification WHERE starts_with(text, 'rewrite stuck')") == [(0,)], (
+        "`rewrite drop` ends the file's sent incident"
+    )

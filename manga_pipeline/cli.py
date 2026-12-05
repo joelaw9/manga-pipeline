@@ -319,6 +319,7 @@ def series_refetch_covers(cfg: config.Config, args: argparse.Namespace) -> None:
     """Make a series' check due now, so the next intake refreshes its volume covers (`series refetch-covers`)."""
     with _database(cfg, "refetch covers in") as conn:
         human.refetch_covers(conn, args.series_id)
+        incidents.clear_sent(conn, args.series_id, incidents.FAILED_COVER)
     log.info("series %s: its check is due now: the next intake refreshes its volume covers", args.series_id)
 
 
@@ -422,6 +423,7 @@ def rewrite_drop(cfg: config.Config, args: argparse.Namespace) -> None:
     """Give up a stuck rewrite before its rename and delete its staged file (`rewrite drop`)."""
     with _database(cfg, "drop a rewrite in") as conn:
         row = rewrite.drop(conn, args.file_id, cfg["workflow"]["attempt_limit"])
+        incidents.clear_sent(conn, args.file_id, incidents.STUCK_REWRITE)
     if row["pending_staged"]:
         config.to_local(cfg, row["pending_staged"]).unlink(missing_ok=True)
     log.info("published file %s: rewrite dropped", args.file_id)
@@ -461,6 +463,7 @@ def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
     """Have the next export try a failed rewrite again from its next step (`rewrite retry`)."""
     with _database(cfg, "retry a rewrite in") as conn:
         rewrite.retry(conn, args.file_id)
+        incidents.clear_sent(conn, args.file_id, incidents.STUCK_REWRITE)
     log.info("published file %s: rewrite tried again by the next export", args.file_id)
 
 
