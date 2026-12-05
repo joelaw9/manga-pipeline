@@ -14,9 +14,10 @@ install(setattr) puts both in place and makes the tool files the config names, f
 process run as a world (tests/world_run.py).
 """
 
+import pickle
 import shutil
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import ClassVar
 
@@ -111,6 +112,30 @@ class FakeScorer:
 FAKE_TOOL_VERSIONS = {"avifenc": "fake", "jpegtran": "fake", "oxipng": "fake", "vship": "fake"}
 
 
+def _pickled_result(fn, args, kwargs):
+    """Run fn in the worker and pickle its result or its error, as a spawned process sends either back."""
+    try:
+        result = fn(*args, **kwargs)
+    except Exception as e:
+        pickle.dumps(e)
+        raise
+    pickle.dumps(result)
+    return result
+
+
+class PicklingPool(ThreadPoolExecutor):
+    """The page workers as threads (the fake tools reach them) that pickle each job as the real spawn pool does.
+
+    image.pool is a spawn ProcessPoolExecutor: a job's function and arguments, and its result, cross a process boundary
+    by pickle. A lambda or a closure sent to a worker fails there; it fails here too.
+    """
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        """Pickle the job, then run it on a thread and pickle its result."""
+        pickle.dumps((fn, args, kwargs))
+        return super().submit(_pickled_result, fn, args, kwargs)
+
+
 def install(patch):
     """Put the fakes in place and create the tool files the config names.
 
@@ -122,7 +147,7 @@ def install(patch):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     patch(tools, "run", fake_run)
-    patch(image, "pool", ThreadPoolExecutor)  # threads: the fake tools reach the workers
+    patch(image, "pool", PicklingPool)  # threads: the fake tools reach the workers
     patch(vship, "Scorer", FakeScorer)
     patch(fleet, "tool_versions", lambda _cfg: dict(FAKE_TOOL_VERSIONS))  # the fakes have no version to print
     CALLS.clear()

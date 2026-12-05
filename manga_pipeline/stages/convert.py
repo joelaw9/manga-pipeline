@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
-from manga_pipeline import archive, config, db, images, page_store, workflow
+from manga_pipeline import archive, calibration_spread, config, db, images, page_store, preflight, workflow
 from manga_pipeline.convert import calibrate, check, covers, image, notes, pages, plan, tools, vship
 
 log = logging.getLogger(__name__)
@@ -181,6 +181,44 @@ def _calibrate(
         ):
             fixed.append(_fixed_line(group, g))
     return calibrate.quality(stored), fixed
+
+
+def _spread(
+    ctx: workflow.Context, chapter: db.Row, routed: plan.RoutedPlan, enc: image.Encoder, work: Path
+) -> list[str]:
+    """Fix the series' groups from a spread of its files when it is due; return a line per group fixed.
+
+    Due (calibration_spread.due) when the chapter's AVIF outcome has a page that is not cover-named, the series holds no
+    fixed group and no samples, and it has at least 3 files. Its work folder is removed when it ends. No result (fewer
+    than 3 usable files) writes nothing: the chapter samples.
+    """
+    if routed.outcomes.avif is None or all(q["cover"] for q in routed.kept()):
+        return []
+    series_id = chapter["series_id"]
+    series_files = calibration_spread.files(ctx.cfg, ctx.conn, series_id)
+    if not calibration_spread.due(calibrate.rows(ctx.conn, series_id), len(series_files)):
+        return []
+    try:
+        result = calibration_spread.calibrate_series(
+            series_files,
+            _layout(ctx.conn, series_id),
+            enc,
+            work,
+            lambda: preflight.share_present(ctx.cfg),
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    for bad in result.left_out:
+        log.warning("series %s spread: left out %s: %s", series_id, bad.name, bad.why)
+    if not result.picked:
+        log.info("series %s spread: fewer than %d usable files; it samples", series_id, calibration_spread.PICKED)
+        return []
+    lines = calibration_spread.write(
+        ctx.conn, series_id, result, guard=lambda _conn: workflow.holds_claim(ctx, chapter)
+    )
+    for line in lines:
+        log.info("series %s %s", series_id, line)
+    return lines
 
 
 def _settle(ctx: workflow.Context, chapter: db.Row) -> list[str]:
@@ -387,18 +425,20 @@ def _encode(
 
     Return image.process_chapter's record, the volume cover encoded and the lines of the calibration groups it fixed.
 
-    The volume cover's AVIF first, then the route, the pages, the calibration samples and the encode.
+    The volume cover's AVIF first, then the route, the calibration spread when due, the pages, the calibration samples
+    and the encode.
     """
     work = scratch / "work"
     with encoder(ctx.cfg) as enc:
         # before the route: an AVIF cover that passed can make the chapter AVIF
         cover = None if cover_file is None else _cover(enc, cover_file, work / "cover")
         routed = _route(chapter, chapter_plan, None if cover is None else cover.cover)
+        spread = _spread(ctx, chapter, routed, enc, work / "spread")
         settled = _settle(ctx, chapter)
         sampling = _sampling(calibrate.rows(ctx.conn, chapter["series_id"]), routed, chapter["id"])
         prepared = _pages(routed, scratch, sampling=sampling)
         routed.quality, calibrated = _calibrate(ctx, chapter, prepared.units, encoder=enc, work=work)
-        calibrated = list(dict.fromkeys(settled + calibrated))  # a group it settled and last sampled: 1 line
+        calibrated = list(dict.fromkeys(spread + settled + calibrated))  # a group it settled and last sampled: 1 line
         rec = image.process_chapter(
             image.PageFiles.of(scratch / EXTRACTED, prepared.encoded, prepared.blanked),
             scratch / OUTPUT,

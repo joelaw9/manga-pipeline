@@ -22,7 +22,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, page_store, process, status, strip, workflow
-from manga_pipeline.convert import calibrate, check, covers, image, record_reader
+from manga_pipeline.convert import calibrate, check, covers, image, record_reader, vship
 from manga_pipeline.convert import pages as convert_pages
 from manga_pipeline.stages import convert
 
@@ -1592,3 +1592,90 @@ def test_page_size_reads_avif_dimensions_without_full_decode(tmp_path, monkeypat
 
     monkeypatch.setattr(images, "open_image", boom)
     assert images.page_size(avif_path) == (550, 750)
+
+
+# ---------------------------------------------------------------- the calibration spread at a series' first conversion
+
+
+def three_chapters(site, series_id, second=None, third=None):
+    """Add 3 convert-stage chapters of 8 colour JPEG pages each (or the members given); return their ids."""
+    return [
+        site.chapter(series_id, pages(8, seed=1)),
+        site.chapter(series_id, second or pages(8, seed=2)),
+        site.chapter(series_id, third or pages(8, seed=3)),
+    ]
+
+
+@budget(load="pool", seconds=15)
+def test_a_series_with_3_files_is_fixed_by_a_spread_at_its_first_conversion(site):
+    fake.SCORE[0] = q_scores(lambda q: 95 - (80 - q) * 0.5)  # q60 the last to pass
+    series_id = site.series()
+    first, _, _ = three_chapters(site, series_id)
+    lines = converted(site, first)
+    rows = calibration(site, series_id)
+    assert (rows["colour"]["fixed"], rows["colour"]["q"], rows["colour"]["samples"]) == (1, 60, [])
+    assert rows["colour"]["why"] == "spread: q55 fails: mean 82.5 < 85 (24 samples); files Ch 1.cbz, Ch 2.cbz, Ch 3.cbz"
+    assert (rows["gray"]["fixed"], rows["gray"]["q"]) == (1, 80), "every group gets a row"
+    assert json.loads(chapter(site.conn, first)["convert_result"])["quality"]["colour"] == 60, "encoded at the spread q"
+    assert any("calibration: colour fixed at q60 by spread: q55 fails" in line for line in lines), lines
+
+
+@budget(load="pool", seconds=15)
+def test_a_spread_left_with_fewer_than_3_usable_files_writes_nothing_and_the_chapter_samples(site):
+    series_id = site.series()
+    webps = [(f"{i:03d}.webp", webp(colour(seed=50 + i))) for i in range(1, 5)]  # untouched: no AVIF page
+    first, _, _ = three_chapters(site, series_id, second=webps, third=webps)
+    converted(site, first)
+    row = calibration(site, series_id)["colour"]
+    assert (row["fixed"], len(row["samples"])) == (0, 8), "no spread: the chapter's own 8 pages are its samples"
+
+
+@budget(load="pool", seconds=15)
+def test_a_chapter_whose_avif_outcome_is_its_cover_alone_does_not_spread(site):
+    series_id = site.series()
+    cover_only = site.chapter(series_id, [("cover.jpg", jpeg(colour(seed=9)))])
+    site.chapter(series_id, pages(8, seed=2))
+    site.chapter(series_id, pages(8, seed=3))
+    converted(site, cover_only)
+    assert calibration(site, series_id) == {}, "no spread from a cover-only chapter, and a cover is never a sample"
+
+
+@budget(load="pool", seconds=15)
+def test_a_spread_whose_claim_is_lost_before_its_write_writes_nothing(site, monkeypatch):
+    series_id = site.series()
+    first, _, _ = three_chapters(site, series_id)
+
+    def lost(_ctx, _chapter):
+        raise workflow.ClaimLost
+
+    monkeypatch.setattr(workflow, "holds_claim", lost)
+    with pytest.raises(workflow.ClaimLost):
+        site.run(first)
+    assert calibration(site, series_id) == {}
+
+
+@budget(load="pool", seconds=15)
+def test_a_share_error_or_a_scorer_error_in_a_spread_writes_nothing(site, monkeypatch):
+    series_id = site.series()
+    first, _, _ = three_chapters(site, series_id)
+    extract = convert_pages.extract_members
+
+    def sibling_gone(cbz, x_dir):
+        if Path(cbz).name == "Ch 3.cbz":
+            raise OSError(errno.EIO, "share gone")
+        return extract(cbz, x_dir)
+
+    monkeypatch.setattr(convert_pages, "extract_members", sibling_gone)
+    with pytest.raises(workflow.Unreachable, match="share"):
+        site.run(first)
+    assert calibration(site, series_id) == {}
+    monkeypatch.setattr(convert_pages, "extract_members", extract)
+
+    def no_scorer(*_args):
+        msg = "GPU lost"
+        raise vship.VshipError(msg)
+
+    monkeypatch.setattr(calibrate, "probe", no_scorer)
+    with pytest.raises(vship.VshipError):
+        site.run(first)
+    assert calibration(site, series_id) == {}, "the scorer's error fails the attempt, nothing written"
