@@ -10,7 +10,7 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import comicinfo, config, db, errors, export, intake, process, workflow
+from manga_pipeline import comicinfo, config, db, export, intake, preflight, process, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.stages import comicinfo as comicinfo_stage
 
@@ -393,28 +393,6 @@ def test_confirm_marks_chapter_needs_human_when_published_file_is_missing_from_d
     assert "missing from disk" in error
 
 
-@budget(load="db", seconds=3)
-def test_confirm_treats_missing_library_root_as_unreachable_share(world, solo, monkeypatch):
-    _, manga = solo
-    world.download(manga, "Chapter 2")
-    through(world)
-    published(world, "Ch.2.cbz").unlink()
-    real_exists = errors.exists
-    library_root = config.abs_path(world.cfg["paths"]["library"])
-
-    def unmounted(path):
-        if path == library_root:
-            return False
-        return real_exists(path)
-
-    monkeypatch.setattr(errors, "exists", unmounted)
-    world.run(export)
-    assert world.rows("SELECT stage, status FROM chapter") == [("confirm", "waiting")], (
-        "share unmount never marks needs_human"
-    )
-    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: share",)]
-
-
 @budget(load="db", seconds=5)
 def test_export_kavita_error_in_the_scan_wait_charges_that_chapter_and_ends_the_check(world, monkeypatch):
     broken = world.kavita_series("Alpha")
@@ -465,3 +443,18 @@ def test_export_frees_dead_claims_of_other_parts_at_start(world, solo):
     )
     world.run(export)
     assert world.rows("SELECT status, claimed_by FROM chapter WHERE id = %s", cid) == [("ready", None)]
+
+
+@budget(load="db", seconds=3)
+def test_confirm_treats_a_missing_file_with_the_owner_file_gone_as_an_unmounted_share(world, solo):
+    """J1-G-1: paths.library can be the mount point itself; the owner file tells a mounted share apart."""
+    _, manga = solo
+    world.download(manga, "Chapter 2")
+    through(world)
+    published(world, "Ch.2.cbz").unlink()
+    preflight.owner_file(world.cfg).unlink()
+    world.run(export)
+    assert world.rows("SELECT stage, status FROM chapter") == [("confirm", "waiting")], (
+        "share unmount never marks needs_human"
+    )
+    assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: share",)]

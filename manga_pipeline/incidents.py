@@ -26,6 +26,8 @@ DOWNLOADS_FIX = "status (Downloads not taken: each file's reason)"
 REVIEW_FIX = "check junk-review.log on the LXC"
 PAUSE_FIX = "state resume"
 KEY_REFUSED = "Kavita refuses the API key"
+STUCK_REWRITE = "rewrite stuck for file "  # its text's start; the file id follows
+FAILED_COVER = "volume cover fetch failed for series "  # its text's start; the series id follows
 KEY_FIX = (
     f"set kavita.api_key ({config.ENV_PREFIX}_KAVITA_API_KEY in /etc/manga-pipeline/pipeline.env)"
     " to the Kavita user's API key"
@@ -100,7 +102,7 @@ def queue_stuck_rewrites(conn: db.Connection, limit: int) -> list[str]:
         ).fetchall()
         for row in rows:
             error = row["pending_error"] or "attempt limit reached"
-            text = f"rewrite stuck for file {row['id']} ({row['library_path']}): {error}"
+            text = f"{STUCK_REWRITE}{row['id']} ({row['library_path']}): {error}"
             fix = (
                 f"rewrite retry {row['id']}"
                 if rewrite.past_rename(row["pending_path"], row["pending_step"])
@@ -123,9 +125,7 @@ def queue_failed_covers(conn: db.Connection, limit: int) -> list[str]:
         ).fetchall()
         for row in rows:
             error = row["last_error"] or "attempt limit reached"
-            text = (
-                f"volume cover fetch failed for series {row['series_id']} ({row['name']}) vol {row['volume']}: {error}"
-            )
+            text = f"{FAILED_COVER}{row['series_id']} ({row['name']}) vol {row['volume']}: {error}"
             fix = f"series refetch-covers {row['series_id']}"
             notify.queue(conn, "incident", row["series_id"], text, fix)
             found.append(text)
@@ -208,13 +208,19 @@ def check_key_refused(conn: db.Connection, kavita: kavita_client.Kavita) -> None
 
 
 def clear_key_refused(conn: db.Connection) -> None:
-    """End the key incident once sent (or refused by Discord): the next refusal is a new message.
+    """End the key incident once sent (or refused by Discord): the next refusal is a new message."""
+    clear_sent(conn, 0, KEY_REFUSED)
 
-    An unsent row stays, so every refusal is sent at least once.
+
+def clear_sent(conn: db.Connection, item_id: int, prefix: str) -> None:
+    """End the sent (or refused by Discord) incidents of item_id whose text starts with prefix.
+
+    The next time the item fails, its incident is a new message. An unsent row stays, so every incident is sent at
+    least once.
     """
     with db.transaction(conn):
         conn.execute(
-            """DELETE FROM notification WHERE kind = 'incident' AND item_id = 0 AND md5(text) = md5(%(t)s)
-            AND text = %(t)s AND (sent_at IS NOT NULL OR failed IS NOT NULL)""",
-            {"t": KEY_REFUSED},
+            """DELETE FROM notification WHERE kind = 'incident' AND item_id = %s AND starts_with(text, %s)
+            AND (sent_at IS NOT NULL OR failed IS NOT NULL)""",
+            (item_id, prefix),
         )

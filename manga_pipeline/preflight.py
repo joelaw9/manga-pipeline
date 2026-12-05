@@ -17,7 +17,7 @@ from typing import Literal
 
 from PIL import features as pil_features
 
-from manga_pipeline import config, db, fleet
+from manga_pipeline import config, db, errors, fleet
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.convert import tools, vship
 from manga_pipeline.junk import ocr
@@ -52,6 +52,14 @@ class PreflightError(RuntimeError):
 def owner_file(cfg: config.Config) -> Path:
     """Return the share's owner file: it holds the id of the database that owns the share (SPEC "State")."""
     return config.abs_path(cfg["paths"]["staging"]) / OWNER_FILE
+
+
+def share_present(cfg: config.Config) -> bool:
+    """Return whether the share is mounted: its folders there (the share folders check) and its owner file.
+
+    paths.library can be the mount point itself, which is there while the share is not mounted; the owner file is not.
+    """
+    return share_folders(cfg) is None and errors.exists(owner_file(cfg))
 
 
 def python_version(_cfg: config.Config, version: tuple[int | str, ...] = sys.version_info) -> str | None:

@@ -6,10 +6,11 @@ the backfill, fills the room the cap has first with the series of the API key's 
 the program's own queue (conversions.queue). It takes no lock and never touches the share: the queue's transactions
 re-check each file and the cap. With --scheduled (the intake unit's drop-in), it queues nothing while the automation
 is paused (SPEC "Parts"), reading the pause without applying a schema step. It takes no automation lock, so state pause
-does not wait for a run already past that read (SPEC "Run lock").
+does not wait for a run already past that read (SPEC "Run lock"). Then (after the pause read, when --scheduled) it
+applies the schema steps the database lacks, as a command does (SPEC "State").
 
 Exit 1 when Kavita cannot be reached or refuses the key, or when not exactly 1 collection is titled "Reading"; exit 2
-with no database built.
+with no database built; exit 4 when the database's schema steps are not this program's (db.SchemaError).
 
 Usage, from the project root: python -m scripts.queue_first [--scheduled] [--config PATH]
 """
@@ -96,6 +97,11 @@ def main(argv: list[str] | None = None) -> int:
             if since is not None:
                 sys.stdout.write(f"automation paused since {since}: nothing queued\n")
                 return 0
+        try:
+            db.apply_steps(conn)
+        except db.SchemaError as e:
+            sys.stderr.write(f"queue_first: {e}\n")
+            return 4
         try:
             lines = front_load(cfg, conn, kavita_client.from_config(cfg))
         except (Unreachable, ReadingError) as e:

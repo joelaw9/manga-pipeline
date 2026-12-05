@@ -188,11 +188,12 @@ class Suwayomi:
     # --- reads
 
     def ping(self) -> None:
-        """Send a query that reads Suwayomi's database with no retries: Unreachable when Suwayomi does not answer.
+        """Send a query that reads Suwayomi's database, once more at once on a failure: Unreachable when it fails twice.
 
-        A trivial query ({ __typename }) is answered while the database pool is starved; this one is not.
+        A trivial query ({ __typename }) is answered while the database pool is starved; this one is not. The 2nd send
+        opens a fresh connection when the 1st met a keep-alive socket Suwayomi had closed.
         """
-        self.graphql("{ mangas(condition: {inLibrary: true}) { totalCount } }", _library_size, waits=())
+        self.graphql("{ mangas(condition: {inLibrary: true}) { totalCount } }", _library_size, waits=(0,))
 
     def library_size(self) -> int:
         """Return how many manga the library holds."""
@@ -253,7 +254,9 @@ class Suwayomi:
         """Return the manga's thumbnail image, or None when Suwayomi cannot serve it.
 
         It cannot on a 500 (the source's image is gone) or a timeout (Suwayomi fetches it from the source's site, which
-        hangs). Sent once: a retry would wait for the same answer, and a timeout here never marks Suwayomi unreachable.
+        hangs). Sent once more at once on a failure (a keep-alive socket Suwayomi had closed fails the 1st), never
+        after a wait: a later try gets the same answer. A timeout here is not sent again and never marks Suwayomi
+        unreachable.
         """
         try:
             reply = self._service.request(
@@ -262,7 +265,7 @@ class Suwayomi:
                 headers={"Accept": "image/*"},
                 timeout=SOURCE_TIMEOUT,
                 retry_timeout=False,
-                waits=(),
+                waits=(0,),
             )
         except http.HttpTimeoutError:
             return None

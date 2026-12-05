@@ -5,7 +5,7 @@ and the published file is confirmed. Until then the chapter waits on kavita_scan
 needs_human.
 """
 
-from manga_pipeline import config, db, errors, kavita_link, retention, workflow
+from manga_pipeline import config, db, errors, kavita_link, preflight, retention, workflow
 
 
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
@@ -79,8 +79,7 @@ def _indexed(ctx: workflow.Context, series: db.Row, chapter: db.Row) -> bool | w
     except FileNotFoundError as e:
         if errors.dropped_share(e):
             raise
-        library = config.abs_path(ctx.cfg["paths"]["library"])
-        if not errors.exists(library):
-            raise workflow.Unreachable(workflow.SHARE, f"library folder {library} missing") from None
+        if not preflight.share_present(ctx.cfg):
+            raise workflow.Unreachable(workflow.SHARE, "share not mounted") from None
         return workflow.NeedsHuman(f"published file {chapter['library_path']} is missing from disk")
     return any(f["path"] == target and f["bytes"] == size for f in ctx.kavita.series_files(series["kavita_series_id"]))

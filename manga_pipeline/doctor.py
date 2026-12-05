@@ -6,6 +6,7 @@ Reads 1 consistent read-only DB snapshot, closes it before any share or service 
 3. paths.naming_overrides/*.yaml parse cleanly and match at least 1 series.rules_key,
 4. linked suwayomi_manga rows and series.kavita_series_id rows still exist in Suwayomi/Kavita (bulk-checked;
    unreachable services yield a warning and are skipped cleanly).
+In checks 1-2 a stored path under no share root is a problem; a share that drops ends checks 1-3 with 1 problem.
 """
 
 from collections.abc import Iterator
@@ -70,8 +71,8 @@ def _check_library(cfg: config.Config, published: list[tuple[int, str]]) -> tupl
         if workflow.unusable_here(stored):
             warnings.append(f"warning: skipped Windows-unusable library path (published_file {fid}): {stored}")
             continue
-        if not errors.exists(config.to_local(cfg, stored)):
-            problems.append(f"missing library file (published_file {fid}): {stored}")
+        if found := _file_problem(cfg, stored):
+            problems.append(f"{found} library file (published_file {fid}): {stored}")
     return problems, warnings
 
 
@@ -82,9 +83,30 @@ def _check_protected_retention(cfg: config.Config, protected: set[str]) -> tuple
         if workflow.unusable_here(stored):
             warnings.append(f"warning: skipped Windows-unusable protected retention path: {stored}")
             continue
-        if not errors.exists(config.to_local(cfg, stored)):
-            problems.append(f"missing protected retention file: {stored}")
+        if found := _file_problem(cfg, stored):
+            problems.append(f"{found} protected retention file: {stored}")
     return problems, warnings
+
+
+def _file_problem(cfg: config.Config, stored: str) -> str | None:
+    """Return "unmappable" for a stored path under no share root, "missing" for a file not there, else None."""
+    try:
+        local = config.to_local(cfg, stored)
+    except config.PathError:
+        return "unmappable"
+    return None if errors.exists(local) else "missing"
+
+
+def _check_share(cfg: config.Config, snap: _Snapshot) -> tuple[list[str], list[str]]:
+    """Run the share's checks (library, protected retention, overrides); a share that drops is 1 problem."""
+    try:
+        with workflow.share_errors():
+            lib_problems, lib_warnings = _check_library(cfg, snap.published)
+            ret_problems, ret_warnings = _check_protected_retention(cfg, snap.protected)
+            override_problems = _check_overrides(cfg, snap.rules_keys)
+    except workflow.Unreachable as e:
+        return [f"share unreachable: {e.reason}"], []
+    return lib_problems + ret_problems + override_problems, lib_warnings + ret_warnings
 
 
 def _check_overrides(cfg: config.Config, rules_keys: set[str]) -> list[str]:
@@ -142,14 +164,12 @@ def _check_kavita(cfg: config.Config, links: list[tuple[int, str, int]]) -> tupl
 def run(cfg: config.Config) -> Iterator[str]:
     """Run all read-only drift checks, yielding warnings and problem lines; raises DoctorError if any problem found."""
     snap = _read_snapshot(cfg)
-    lib_problems, lib_warnings = _check_library(cfg, snap.published)
-    ret_problems, ret_warnings = _check_protected_retention(cfg, snap.protected)
-    problems = lib_problems + ret_problems + _check_overrides(cfg, snap.rules_keys)
+    problems, share_warnings = _check_share(cfg, snap)
     suw_problems, suw_warnings = _check_suwayomi(cfg, snap.suwayomi_links)
     kav_problems, kav_warnings = _check_kavita(cfg, snap.kavita_links)
     problems.extend(suw_problems)
     problems.extend(kav_problems)
-    yield from (*lib_warnings, *ret_warnings, *suw_warnings, *kav_warnings)
+    yield from (*share_warnings, *suw_warnings, *kav_warnings)
     for problem in problems:
         yield f"problem: {problem}"
     if problems:
