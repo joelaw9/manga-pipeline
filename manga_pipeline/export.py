@@ -74,7 +74,7 @@ def _work(ctx: workflow.Context) -> None:
     # Every queued rewrite, this run's and what a crash or a reset left: 1 try a run
     finished = rewrite.finish_all(ctx)
     # Kavita unreachable here ends the run: what is left all needs Kavita. An error reply charges its chapter and ends
-    # the check for the run (SPEC "Pipeline").
+    # the check for the run (SPEC "Chapter stages").
     workflow.end_waits(ctx, "kavita_scan", confirm.wait_over, stop_on=(http.HttpError,))
     # Confirm before the new series and the request: every chapter a run published before is then indexed or waiting
     # on kavita_scan, so the awaited test sees it.

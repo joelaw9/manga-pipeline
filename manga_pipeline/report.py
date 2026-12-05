@@ -1,4 +1,4 @@
-"""The report command (SPEC "Runtime", R23): library savings, convert stats, flags, and format breakdown.
+"""The report command (SPEC "CLI", R23): library savings, convert stats, flags, and format breakdown.
 
 Reads optional before/after JSON snapshots written by `scripts/library_snapshot.py` and a read-only PostgreSQL
 snapshot. Read-only: takes no lock and never creates, migrates or writes the database.
