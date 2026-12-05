@@ -14,12 +14,15 @@ A file that cannot be read, decoded, planned or rendered is left out; a picked o
 are picked again over the rest. The share failing, a machine error (an OSError with an errno) or an encode error leaves
 the series as it was and the run goes on.
 Series with an open conversion chapter go first. The preflight checks of the share folders, the image tools, scratch
-space and long paths run first. Under lock.IDLE exclusive: no part runs meanwhile. --series takes the listed series that
-pass the rest, whatever their groups; --dry-run writes nothing.
+space and long paths run first. A writing run holds lock.IDLE shared, so several machines run at once, and runs only
+while the automation is paused with no scheduled run left (SPEC "Run lock"): checked at the start and before each
+series. --shard K/N takes the series whose id mod N is K; --series takes the listed series that pass the rest, whatever
+their groups; --dry-run writes nothing, takes no lock and needs no pause.
 
 Usage, from the project root:
-python -m scripts.calibrate_spread [--series ID ...] [--dry-run] [--config PATH]
-Exit 0; 1 when the scorer cannot be loaded; 3 when a part runs; 4 when a preflight check fails.
+python -m scripts.calibrate_spread [--shard K/N] [--series ID ...] [--dry-run] [--config PATH]
+Exit 0; 1 when the scorer cannot be loaded; 2 when the automation is not paused or its pause ends, or a bad argument;
+3 when a running command holds lock.IDLE exclusive; 4 when a preflight check fails.
 """
 
 import argparse
@@ -34,7 +37,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from manga_pipeline import archive, config, conversions, db, images, lock, preflight, strip, workflow
+from manga_pipeline import archive, config, conversions, db, images, lock, pause, preflight, strip, workflow
 from manga_pipeline.convert import calibrate, image, pages, plan, tools, vship
 from manga_pipeline.db import sql
 from manga_pipeline.junk import page_units
@@ -43,7 +46,8 @@ from manga_pipeline.stages import convert
 PICKED = 3  # files picked per series (the bulk converter's calibration_max_chapters)
 PAGES = 40  # sample pages per group, shared among them (its calibration_pages)
 WHY = "spread: "  # the why of every group this script fixes; a series holding one is done
-FOLDER = "calibrate-spread"  # below paths.scratch: 1 folder per run (its pid)
+FOLDER = "calibrate-spread"  # below paths.scratch: 1 folder per shard (all or K-of-N), 1 per run in it (its pid)
+MIN_SHARDS = 2  # N of --shard K/N: 1 shard is no split
 NO_EDIT: plan.ChapterEdit = {
     "split": False,
     "split_pages": None,
@@ -63,6 +67,7 @@ CHECKS = (preflight.SHARE_FOLDERS_PRESENT, preflight.IMAGE_TOOLS, preflight.SCRA
 SERIES = sql.SQL("""SELECT s.id, s.name, c.layout, c.page_aspect FROM series s
     JOIN series_conversion c ON c.series_id = s.id
     WHERE c.layout IN ('pages', 'strip') AND s.status = 'ok' AND {scope}
+        AND (%(shards)s::bigint IS NULL OR s.id %% %(shards)s::bigint = %(shard)s::bigint)
         AND EXISTS (SELECT 1 FROM published_file p WHERE p.series_id = s.id AND p.origin = 'library'
             AND p.state = 'confirmed')
         AND (s.id = ANY(%(series)s::bigint[]) OR (%(series)s::bigint[] IS NULL AND NOT EXISTS (
@@ -75,6 +80,20 @@ FILES = """SELECT id, library_path FROM published_file WHERE series_id = %s AND 
     ORDER BY CASE WHEN comicinfo_number ~ '^[0-9]+(\\.[0-9]+)?$' THEN comicinfo_number::double precision END, id"""
 
 type Units = dict[str, list[calibrate.Unit]]  # a file's units by group
+type Shard = tuple[int, int]  # (K, N): the series whose id mod N is K
+
+
+class PauseEndedError(RuntimeError):
+    """The automation's pause ended, or a scheduled run started, during a writing run: it stopped."""
+
+
+@dataclass(frozen=True)
+class Take:
+    """What a run takes: the listed series or all, 1 shard or all; and whether it writes."""
+
+    series: Sequence[int] | None = None
+    shard: Shard | None = None
+    dry_run: bool = False
 
 
 @dataclass(frozen=True)
@@ -367,9 +386,14 @@ def _line(series: db.Row, result: Result, before: dict[str, calibrate.Group]) ->
     return f"{head}: {groups}; files {', '.join(result.picked)}{left}" + (f"; {old}" if old else "")
 
 
-def _scratch(cfg: config.Config) -> Path:
-    """Return this run's scratch folder, the folders of earlier runs removed (no other run holds the lock)."""
-    base = config.abs_path(cfg["paths"]["scratch"]) / FOLDER
+def _label(shard: Shard | None) -> str:
+    """Return the shard as the summary names it: all, or K/N."""
+    return "all" if shard is None else f"{shard[0]}/{shard[1]}"
+
+
+def _scratch(cfg: config.Config, shard: Shard | None) -> Path:
+    """Return this run's scratch folder, its shard's earlier runs' folders removed (1 run per shard on a machine)."""
+    base = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / _label(shard).replace("/", "-of-")
     shutil.rmtree(base, ignore_errors=True)
     mine = base / str(os.getpid())
     mine.mkdir(parents=True)
@@ -386,19 +410,39 @@ def _stored_aspects(series: db.Row) -> list[float] | None:
     return plan.read_page_aspect(series["id"], series["page_aspect"]) if series["page_aspect"] else None
 
 
-def run(
-    cfg: config.Config, conn: db.Connection, encoder: image.Encoder, series: Sequence[int] | None, *, dry_run: bool
-) -> Iterator[str]:
-    """Spread every series the run takes, yielding 1 line each as it is done, then the summary."""
-    params = {**workflow.scope_params(cfg), "series": None if series is None else list(series)}
+def not_paused(conn: db.Connection) -> bool:
+    """Return whether a writing run must not run: the automation is not paused, or a scheduled run still runs."""
+    return pause.paused(conn) is None or pause.waiting(conn) > 0
+
+
+def run(cfg: config.Config, conn: db.Connection, encoder: image.Encoder, take: Take) -> Iterator[str]:
+    """Spread every series the run takes, yielding 1 line each as it is done, then the summary.
+
+    A writing run checks the pause before each series; when it has ended, the run yields why and its summary, then
+    raises PauseEndedError.
+    """
+    shard = take.shard
+    params = {
+        **workflow.scope_params(cfg),
+        "series": None if take.series is None else list(take.series),
+        "shards": None if shard is None else shard[1],
+        "shard": None if shard is None else shard[0],
+    }
     rows = conn.execute(SERIES, params).fetchall()
     taken = {r["id"] for r in rows}
-    for series_id in series or []:
+    not_in = "" if shard is None else f"not in shard {_label(shard)}, or "
+    for series_id in take.series or []:
         if series_id not in taken:
-            yield f"series {series_id}: not taken (not an adopted series in scope, ok, of layout pages or strip)"
-    work = _scratch(cfg)
+            why = f"{not_in}not an adopted series in scope, ok, of layout pages or strip"
+            yield f"series {series_id}: not taken ({why})"
+    work = _scratch(cfg, shard)
     counts = {"spread": 0, "failed": 0, "no usable file": 0}
+    stopped = False
     for row in rows:
+        if not take.dry_run and not_paused(conn):
+            stopped = True
+            yield "the automation's pause ended, or a scheduled run started: stopping"
+            break
         series_work = work / f"s{row['id']}"
         try:
             result = calibrate_series(
@@ -411,23 +455,39 @@ def run(
         finally:
             shutil.rmtree(series_work, ignore_errors=True)
         before = calibrate.rows(conn, row["id"])
-        if result.picked and not dry_run:
+        if result.picked and not take.dry_run:
             _write(conn, row["id"], result)
         counts["spread" if result.picked else "no usable file"] += 1
         yield _line(row, result, before)
     shutil.rmtree(work, ignore_errors=True)
-    done = "spread (dry run: nothing written)" if dry_run else "spread and written"
+    done = "spread (dry run: nothing written)" if take.dry_run else "spread and written"
     yield (
-        f"series: {len(rows)}; {done}: {counts['spread']}; failed (run again): {counts['failed']}; "
-        f"no usable file: {counts['no usable file']}"
+        f"shard {_label(shard)}; series: {len(rows)}; {done}: {counts['spread']}; "
+        f"failed (run again): {counts['failed']}; no usable file: {counts['no usable file']}"
     )
+    if stopped:
+        raise PauseEndedError
+
+
+def shard_arg(text: str) -> Shard:
+    """Return --shard K/N as (K, N), N >= MIN_SHARDS and 0 <= K < N; argparse refuses anything else (exit 2)."""
+    k, _, n = text.partition("/")
+    try:
+        shard = (int(k), int(n))
+    except ValueError:
+        shard = (-1, 0)
+    if not (shard[1] >= MIN_SHARDS and 0 <= shard[0] < shard[1]):
+        msg = f"{text!r} is not K/N with N >= {MIN_SHARDS} and 0 <= K < N"
+        raise argparse.ArgumentTypeError(msg)
+    return shard
 
 
 def parse(argv: list[str] | None) -> argparse.Namespace:
     """Return the script's arguments."""
     parser = argparse.ArgumentParser(description="Calibrate adopted series from a spread of their files.")
+    parser.add_argument("--shard", type=shard_arg, help="K/N: only the series whose id mod N is K")
     parser.add_argument("--series", type=int, nargs="+", help="only these series, whatever their groups")
-    parser.add_argument("--dry-run", action="store_true", help="compute and print; write nothing")
+    parser.add_argument("--dry-run", action="store_true", help="compute and print; write nothing, take no lock")
     parser.add_argument("--config", help="config file (default: config.yaml)")
     return parser.parse_args(argv)
 
@@ -444,15 +504,23 @@ def main(argv: list[str] | None = None) -> int:
     except preflight.PreflightError as e:
         sys.stderr.write(f"error: {e}\n")
         return 4
+    take = Take(args.series, args.shard, dry_run=args.dry_run)
     with closing(db.open_database(cfg, builds=False)) as conn:
+        if not take.dry_run and not_paused(conn):
+            sys.stderr.write("error: the automation is not paused, or a scheduled run still runs: run state pause\n")
+            return 2
         try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE), convert.encoder(cfg) as encoder:
-                for line in run(cfg, conn, encoder, args.series, dry_run=args.dry_run):
+            # a dry run writes nothing: it takes no lock (idle None)
+            with lock.held(conn, cfg, (), None if take.dry_run else lock.SHARED), convert.encoder(cfg) as encoder:
+                for line in run(cfg, conn, encoder, take):
                     sys.stdout.write(f"{line}\n")
                     sys.stdout.flush()
         except lock.LockHeld as e:
             sys.stderr.write(f"error: {e}\n")
             return 3
+        except PauseEndedError:
+            sys.stderr.write("error: the automation's pause ended: run state pause, then this shard again\n")
+            return 2
         except vship.VshipError as e:
             sys.stderr.write(f"error: the scorer cannot be loaded: {e}\n")
             return 1

@@ -7,19 +7,19 @@ are the fakes.
 import errno
 import json
 from concurrent.futures import Future
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, config, db, images, preflight
+from manga_pipeline import archive, config, db, images, lock, pause, preflight
 from manga_pipeline.convert import calibrate, image, tools, vship
 from manga_pipeline.stages import convert
 from scripts import calibrate_spread
 
-from tests.builders import add_chapter, add_series, adopted, config_file, running
+from tests.builders import add_chapter, add_series, adopted, config_file
 from tests.convert_pages import colour, gray, jpeg, png, webp
 from tests.fakes import convert as fake
 from tests.timing import budget
@@ -37,6 +37,7 @@ def site(tmp_path):
     cfg = adopted(tmp_path)
     fake.SCORE[0] = by_quality
     with closing(db.connect(cfg)) as conn:
+        pause.set_pause(conn)  # a writing run runs only while the automation is paused
         yield Site(cfg, conn, tmp_path)
 
 
@@ -412,12 +413,103 @@ def test_a_failed_preflight_check_exits_4_before_anything(site, tmp_path):
     assert site.groups(series_id) == {}
 
 
+@contextmanager
+def holding(cfg, idle=None, *, automation=False):
+    """Provide another session holding lock.IDLE in mode idle, and lock.AUTOMATION shared when automation."""
+    with closing(db.connect(cfg)) as conn, lock.held(conn, cfg, (), idle, automation=automation):
+        yield
+
+
+def strip_series(site, n):
+    """Add n adopted strip series of 3 files each; return their ids."""
+    ids = [site.series(f"S{i}", layout="strip") for i in range(n)]
+    for series_id in ids:
+        for k in (1, 2, 3):
+            site.file(series_id, k, pages(4, seed=series_id * 10 + k))
+    return ids
+
+
+@budget(load="pool", seconds=20)
+def test_a_shard_takes_only_the_series_whose_id_mod_n_is_k(site, capsys):
+    ids = strip_series(site, 4)
+    assert site.main("--shard", "1/2") == 0
+    assert {i for i in ids if site.groups(i)} == {i for i in ids if i % 2 == 1}, "shard 1/2: the odd ids only"
+    assert "shard 1/2; series: 2;" in capsys.readouterr().out, "the summary names the shard"
+    assert site.main("--shard", "0/2") == 0
+    assert all(site.groups(i) for i in ids), "shard 0/2 takes the even ids: the 2 shards cover every series"
+
+
 @budget(load="pool")
-def test_a_part_running_exits_3_and_a_scorer_that_does_not_load_exits_1_before_any_read(site, monkeypatch):
+def test_a_listed_series_outside_the_shard_is_named_as_such(site, capsys):
+    even = next(i for i in strip_series(site, 2) if i % 2 == 0)
+    assert site.main("--shard", "1/2", "--series", str(even)) == 0
+    assert f"series {even}: not taken (not in shard 1/2, or not an adopted" in capsys.readouterr().out
+    assert site.groups(even) == {}
+
+
+@pytest.mark.parametrize("bad", ["2/2", "0/1", "a/b", "1", "-1/2"])
+@budget(load="pool")
+def test_a_bad_shard_is_refused_with_exit_2(site, bad):
+    (series_id,) = strip_series(site, 1)
+    with pytest.raises(SystemExit) as exit_info:
+        site.main("--shard", bad)
+    assert exit_info.value.code == 2, "argparse refuses a shard that is not K/N with N >= 2 and 0 <= K < N"
+    assert site.groups(series_id) == {}
+
+
+@budget(load="pool")
+def test_a_writing_run_is_refused_with_exit_2_unless_paused_with_no_scheduled_run_left(site, capsys):
+    (series_id,) = strip_series(site, 1)
+    with holding(site.cfg, automation=True):
+        assert site.main() == 2, "a scheduled run still running holds lock.AUTOMATION"
+    pause.clear(site.conn)
+    assert site.main() == 2, "the automation is not paused"
+    assert "run state pause" in capsys.readouterr().err
+    assert site.groups(series_id) == {}
+
+
+@budget(load="pool", seconds=20)
+def test_a_pause_ended_between_2_series_stops_the_run_with_exit_2_after_the_first(site, monkeypatch, capsys):
+    first, second = strip_series(site, 2)
+    spread_series = calibrate_spread.calibrate_series
+
+    def resumed_while_spreading(*args):
+        pause.clear(site.conn)  # state resume, run elsewhere while the 1st series is spread
+        return spread_series(*args)
+
+    monkeypatch.setattr(calibrate_spread, "calibrate_series", resumed_while_spreading)
+    assert site.main() == 2
+    assert site.groups(first), "the series spread before the pause ended is written"
+    assert site.groups(second) == {}, "no series is started once the pause has ended"
+    assert "pause ended" in capsys.readouterr().out
+
+
+@budget(load="pool", seconds=20)
+def test_2_writing_runs_hold_the_idle_lock_shared_and_both_proceed(site):
+    (series_id,) = strip_series(site, 1)
+    with holding(site.cfg, lock.SHARED):
+        assert site.main() == 0, "another shard's run (lock.IDLE shared) does not stop this one"
+    assert site.groups(series_id)
+
+
+@budget(load="pool", seconds=20)
+def test_a_dry_run_takes_no_lock_and_needs_no_pause(site, capsys):
+    (series_id,) = strip_series(site, 1)
+    pause.clear(site.conn)
+    with holding(site.cfg, lock.EXCLUSIVE):
+        assert site.main("--dry-run") == 0, "a dry run runs beside a run holding lock.IDLE exclusive, unpaused"
+    assert site.groups(series_id) == {}, "a dry run writes nothing"
+    assert "spread (dry run: nothing written): 1" in capsys.readouterr().out
+
+
+@budget(load="pool")
+def test_a_command_holding_idle_exclusive_exits_3_and_a_scorer_that_does_not_load_exits_1_before_any_read(
+    site, monkeypatch
+):
     series_id = site.series()
     site.file(series_id, 1, pages(8, seed=1))
-    with running(site.cfg, "process"):
-        assert site.main() == 3
+    with holding(site.cfg, lock.EXCLUSIVE):
+        assert site.main() == 3, "a running state command holds lock.IDLE exclusive"
     read = []
     monkeypatch.setattr(images, "measure_pages", lambda *a, **_k: read.append(a) or [])
 
