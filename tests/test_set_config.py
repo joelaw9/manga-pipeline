@@ -396,6 +396,7 @@ def test_an_absent_key_is_no_edit(cfg_file, key, capsys):
         ("  old: |\n    x", ["--remove", "tools.old"]),  # a block scalar
         ("  old:\n    - a\n    - |\n      x\n  # c", ["--remove", "tools.old"]),  # a block list ending in one
         ("  ? old\n  : 1", ["--remove", "tools.old"]),  # the key does not start its line
+        ("  avifdec: &a x\n  other: *a", ["--remove", "tools.other"]),  # an alias
     ],
     ids=[
         "equals",
@@ -409,6 +410,7 @@ def test_an_absent_key_is_no_edit(cfg_file, key, capsys):
         "block-scalar",
         "list-ending-block-scalar",
         "explicit-key",
+        "alias",
     ],
 )
 @budget(load="fs")
@@ -447,16 +449,14 @@ def test_removing_an_aliased_value_is_refused_by_the_edit_check(cfg_file, capsys
 
 @budget(load="fs")
 def test_a_removal_and_a_set_make_1_checked_write(cfg_file, capsys):
-    full = cfg_file.read_text(encoding="utf-8")
-    model = next(line for line in full.split("\n") if line.startswith("  claude_model:"))
     _, text = with_lines(cfg_file, OLD)
     cfg_file.write_bytes(replace_line(text, "  claude_model:", None).encode())
-    assert run(cfg_file, "--remove", "tools.avifdec", "junk.claude_model=''") == 0, "the whole change passes the check"
+    # --remove after the KEY=VALUE: either order is taken
+    assert run(cfg_file, "junk.claude_model=''", "--remove", "tools.avifdec") == 0, "the whole change passes the check"
     assert capsys.readouterr().out == "removed tools.avifdec\nadded junk.claude_model\n", "removals print first"
     cfg = config.load(cfg_file, env={})
     assert "avifdec" not in cfg["tools"], "the dropped key is gone"
     assert cfg["junk"]["claude_model"] == "", "the new key is added"
-    assert model.startswith("  claude_model:"), "the example holds the key the A0 deploy adds"
 
 
 @budget(load="fs")

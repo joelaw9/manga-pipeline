@@ -1,4 +1,4 @@
-"""Set keys of a machine's config.yaml from the command line, at deploys (SPEC "Config"; deploy/README.md).
+"""Set and remove keys of a machine's config.yaml from the command line, at deploys (SPEC "Config"; deploy/README.md).
 
 Each KEY=VALUE names a key of config.yaml.example by its dotted path (export.rewrites_open) and gives its value as YAML
 text for 1 value, written into the file as given. Only that value's text changes: comments, order and formatting stay.
@@ -9,11 +9,12 @@ no section is ever created, and a key whose value in the file is a mapping or a 
 
 --remove KEY removes a dotted key config.yaml.example does not have, a key the program no longer reads: its text from
 the start of its line to the line break after its value's last line, that break included (a block list's items and a
-comment on the key's line go with it; comment lines around it stay). A key absent from the file, its section included,
-is no edit. Refused: an argument holding `=` (named by its number, never echoed) or an empty key part, a key named
-twice, a key the example has or holds under a value or an empty mapping (`{}` takes any keys, so its entries are
-live), a key whose value in the file is a mapping, a block scalar or a block list ending in one, the only key of its
-section, a key in a flow-mapping section, and a key that does not start its line. Removals apply before the sets.
+comment on the key's line go with it; comment lines before and after it stay). A key absent from the file, its
+section included, is no edit. Refused: an argument holding `=` (named by its number, never echoed) or an empty key
+part, a key named twice, a key the example has or holds under a value or an empty mapping (`{}` takes any keys, so its
+entries are live), a key whose value in the file is a mapping, a block scalar, a block list ending in one or an alias,
+the only key of its section, a key in a flow-mapping section, and a key that does not start its line. Removals apply
+before the sets.
 
 2 checks prove the edited text before it replaces the file, all keys or none. The edit check: the edited file loads as
 the original does with only the removed keys gone and the given keys set to their values, so a duplicate key, an
@@ -52,7 +53,7 @@ LINE_BREAKS = "\r\n\x85\u2028\u2029"  # YAML's line breaks, as PyYAML reads them
 
 
 class RefusedError(Exception):
-    """A KEY=VALUE this script will not apply; the message names the key, never a value."""
+    """A KEY=VALUE or --remove KEY this script will not apply; the message names the key, never a value."""
 
 
 class CheckError(Exception):
@@ -250,6 +251,9 @@ def remove(text: str, key: str, parts: list[str]) -> tuple[str, str]:
     if isinstance(value, yaml.MappingNode) or _block_scalar(last):
         msg = f"{key}: a mapping or a block scalar in the file; edit it by hand"
         raise RefusedError(msg)
+    if value.start_mark.index < key_node.end_mark.index:  # an alias: its node's text lies at the anchor
+        msg = f"{key}: an alias in the file; edit it by hand"
+        raise RefusedError(msg)
     start = key_node.start_mark.index
     line_start = max(text.rfind(c, 0, start) for c in LINE_BREAKS) + 1
     if text[line_start:start].strip(" \t"):
@@ -345,14 +349,14 @@ def writable(path: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Apply every KEY=VALUE to the config file in 1 checked, atomic write; print 1 line per key."""
-    parser = argparse.ArgumentParser(description="Set config.yaml keys, keeping comments and formatting.")
+    """Apply every --remove KEY and KEY=VALUE to the config file in 1 checked, atomic write; print 1 line per key."""
+    parser = argparse.ArgumentParser(description="Set and remove config.yaml keys, keeping comments and formatting.")
     parser.add_argument("--config", type=Path, default=config.DEFAULT, help="config file (default: config.yaml)")
     parser.add_argument(
         "--remove", action="append", default=[], metavar="KEY", help="a dotted key config.yaml.example no longer has"
     )
     parser.add_argument("items", nargs="*", metavar="KEY=VALUE", help="a dotted key and its YAML value")
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)  # --remove before, between or after the KEY=VALUEs
     path: Path = args.config
     raw: list[str] = args.items
     raw_removals: list[str] = args.remove
@@ -382,9 +386,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"set_config: {e}; {path} untouched\n")
         return 2
     try:
-        check_edit(
-            original, text, items, removals
-        )  # every run: an `unchanged` 1st copy of a duplicate key is still refused
+        # every run: an `unchanged` 1st copy of a duplicate key is still refused
+        check_edit(original, text, items, removals)
         if text != original:
             write(path, text)
     except CheckError as e:
