@@ -1206,6 +1206,44 @@ def test_a_layout_change_leaves_a_converted_chapter_as_it_is(site, monkeypatch):
 
 
 @budget(load="db", seconds=20)
+def test_an_applied_override_layout_is_checked_without_a_write_transaction(site, monkeypatch):
+    site.download("Alpha", 2, cbz(seed="t2", credit=True))
+    site.parts()
+    set_override_layout(site, "Alpha", "pages")
+    run_part(site.cfg, process)
+    assert site.rows("SELECT layout, origin FROM series_conversion") == [("pages", "override")], "applied"
+    opened = []
+    real = db.transaction
+
+    def counted(conn):
+        opened.append(conn)
+        return real(conn)
+
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = site.world.context(conn, "process")
+        chapter = present(conn.execute("SELECT * FROM chapter WHERE id = 1").fetchone())
+        monkeypatch.setattr(db, "transaction", counted)
+        assert junk_stage.junk_decision_over(ctx, chapter) is False, "still waiting on its candidate"
+    assert opened == [], "an override already applied takes no write lock"
+
+
+@budget(load="db", seconds=20)
+def test_a_ready_chapter_with_a_current_scan_is_scanned_again_under_a_new_override(site, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # the real engine reads noise for seconds per block
+    site.download("Alpha", 2, cbz(seed="r2", credit=True))
+    site.parts()
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "scanned under pages, held by its credit"
+    site.rows("UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL WHERE id = 1 RETURNING id")
+    set_override_layout(site, "Alpha", "strip")
+    seen = decided_from(monkeypatch)
+    run_part(site.cfg, process)
+    assert site.rows("SELECT layout, origin FROM series_conversion") == [("strip", "override")], "the run applies it"
+    assert [layout for chapter, layout in seen if chapter == 1][:1] == ["strip"], (
+        "its pages scan is stale under the override: never decided from"
+    )
+
+
+@budget(load="db", seconds=20)
 def test_an_override_naming_the_same_layout_resets_no_chapter(site):
     """An override that names the series' own layout changes only its origin: every scan stays current."""
     site.download("Alpha", 2, cbz(seed="s2", credit=True))

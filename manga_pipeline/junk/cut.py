@@ -17,7 +17,6 @@ the arguments and the decision built) is unchanged.
 import contextlib
 import hashlib
 import itertools
-import re
 import shutil
 from collections.abc import Collection, Generator, Sequence
 from pathlib import Path, PurePosixPath
@@ -63,7 +62,6 @@ REGION_ARGS = 2  # --spans CHAPTER head|tail, or CHAPTER A:B
 OCR_SNIPPET_MAX = 120  # max characters of cached OCR text printed per span in `--spans`
 MISS_CONTEXT_MAX = 3  # print compact window/seed context when 1..MISS_CONTEXT_MAX checked chapters miss
 MISS_SPANS_MAX = 12  # max spans listed per miss context window
-_ROW_RANGE_RE = re.compile(r"\b(\d+)[:-](\d+)\b")
 UNIT_KINDS = ("block", "probe")  # the candidates --spans ID and --edge take (strip units with an edge)
 DRAWN = ("cut", "card")  # why a range the proposed decision removes is listed: its cut or its card
 
@@ -859,23 +857,15 @@ class Checked(NamedTuple):
     unchecked: str
 
 
-def _miss_context(
-    p: Plan, s: Strip, before: Decided, misses: Sequence[str], lost: Sequence[strip.Rows]
-) -> tuple[str, ...]:
-    """Return indented window/span/seed/removed context lines for a chapter that missed."""
+def _miss_context(s: Strip, before: Decided, misses: Sequence[an.Miss], lost: Sequence[strip.Rows]) -> tuple[str, ...]:
+    """Return indented window/span/seed/removed context lines for a chapter that missed.
+
+    The windows are around each new miss's rows (its segment for a cap with one, else its unit, as its text names
+    them) and each range lost.
+    """
     height = s.layout.height
-    raw: list[strip.Rows] = list(lost)
-    for text in misses:
-        for lo_s, hi_s in _ROW_RANGE_RE.findall(text):
-            a, b = int(lo_s), int(hi_s)
-            if 0 <= a < b <= height:
-                raw.append((a, b))
-    if raw:
-        windows = an.merged((max(0, a - CONTEXT), min(height, b + CONTEXT)) for a, b in raw)
-    else:
-        chain_text = p.decision.get("chain")
-        region = "head" if chain_text and "below" in chains.parse(chain_text) else "tail"
-        windows = [an.region_bounds(height, region, strip_units.EDGE_PX)]
+    raw = [*lost, *(strip_units.miss_rows(m) for m in misses)]
+    windows = an.merged((max(0, a - CONTEXT), min(height, b + CONTEXT)) for a, b in raw)
     removed = an.merged((r["start"], r["end"]) for r in before["removed"])
     lines: list[str] = []
     for lo, hi in windows:
@@ -903,14 +893,15 @@ def _outcome(p: Plan, s: Strip, before: Decided, after: Decided) -> Outcome:
     if after["removed"] != before["removed"] and after["kept_problem"]:
         msg = f"chapter {chapter}: {after['kept_problem']}"
         raise workflow.Refused(msg)
-    misses = [_shown(t) for t in after["misses"] if t not in before["misses"]]
+    new = [t for t in after["misses"] if t not in before["misses"]]
+    misses = [_shown(t) for t in new]
     lost = _lost(s, before, after)
     if lost:
         rows = ", ".join(f"{a}:{b}" for a, b in lost)
         misses.append(f"no longer removes rows {rows}, removed without it (it beats a chain at its seed)")
     named = [(n.start, n.end) for n in p.pieces if n.chapter == chapter]
     mine = _mine(after)
-    ctx = _miss_context(p, s, before, misses, lost) if misses else ()
+    ctx = _miss_context(s, before, [after["miss_records"][t] for t in new], lost) if misses else ()
     return Outcome(chapter, misses, bool(mine), [r for r in mine if not an.hits(*r, named)], ctx)
 
 

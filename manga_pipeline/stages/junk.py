@@ -194,6 +194,9 @@ def _sync_override_layout(ctx: workflow.Context, series_id: int, rules_key: str 
     wanted = volumes.override_layout(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), rules_key)
     if not wanted:
         return None
+    now = ctx.conn.execute("SELECT layout, origin FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
+    if now is not None and (now["layout"], now["origin"]) == (wanted, "override"):
+        return wanted  # already applied: no write lock
     with db.transaction(ctx.conn):
         before = ctx.conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
         if before is not None and before[0] != wanted:

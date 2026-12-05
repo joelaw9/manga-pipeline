@@ -242,8 +242,8 @@ class StripDecision(TypedDict):
 
     The final removed ranges (after the join rule), the undecided units, why the removal is refused (None: it is not),
     the keys of the decisions that removed a watermark, the texts of the chains that should have matched and did
-    not (each holds the chapter for a person), the strip's seeds as it leaves it (seeds_left: where junk cut
-    anchors a proposal), and its remnant gaps (remnant_gaps: rest_members' input).
+    not (each holds the chapter for a person) and each one's record by its text, the strip's seeds as it leaves it
+    (seeds_left: where junk cut anchors a proposal), and its remnant gaps (remnant_gaps: rest_members' input).
     """
 
     removed: list[plan.RemovedRange]
@@ -251,6 +251,7 @@ class StripDecision(TypedDict):
     kept_problem: str | None
     watermarks: list[str]
     misses: list[str]
+    miss_records: dict[str, an.Miss]
     seeds: list[an.Seed]
     rest: list[RestGap]
 
@@ -900,18 +901,24 @@ def seeds_left(layout: an.Layout, ranges: Iterable[Range], matches: Iterable[an.
     return out
 
 
-def miss_text(m: an.Miss) -> str:
-    """Return the text of a chain that should have matched and did not (SPEC "Junk decisions": chains and cuts)."""
-    what = "card" if m["unit"] is not None else "cut"
+def miss_rows(m: an.Miss) -> strip.Rows:
+    """Return the rows a miss names: a cap's segment when it has one, else its unit. ValueError when it names none."""
     if m["why"] == "cap" and m["segment"] is not None:
-        a, b = m["segment"]
-        return (
-            f"junk decision {m['decision']}'s {what} grows past its segment at rows {a}-{b}: fix or undo the decision"
-        )
+        return m["segment"]
     if m["unit"] is None:
         msg = f"junk decision {m['decision']}: a {m['why']} miss names no unit"
         raise ValueError(msg)
-    a, b = m["unit"]
+    return m["unit"]
+
+
+def miss_text(m: an.Miss) -> str:
+    """Return the text of a chain that should have matched and did not (SPEC "Junk decisions": chains and cuts)."""
+    what = "card" if m["unit"] is not None else "cut"
+    a, b = miss_rows(m)
+    if m["why"] == "cap" and m["segment"] is not None:
+        return (
+            f"junk decision {m['decision']}'s {what} grows past its segment at rows {a}-{b}: fix or undo the decision"
+        )
     return (
         f"junk decision {m['decision']}'s card ({m['side']}) does not match beside rows {a}-{b}: "
         "fix or undo the decision"
@@ -932,7 +939,8 @@ def decide(
     b): the image of strip rows [a, b), called only when a chain or a cut decision is tried (None: none may be).
     Returns {"removed": final ranges (after the join rule), "undecided": [{"kind", "start", "end", "where", "sig",
     "text"?, "probes"?}], "kept_problem": text or None, "watermarks": the keys of the block or probe decisions that
-    removed a watermark here, "misses": the texts of the chains that should have matched and did not, "seeds", "rest":
+    removed a watermark here, "misses": the texts of the chains that should have matched and did not, "miss_records":
+    each one's anchored.Miss by its text, "seeds", "rest":
     the remnant gaps (W5) of the pieces the tail pass reviewed or decided, bounded by the ranges steps 1-3 removed}.
     """
     layout = an.Layout(sc["height"], sc["width"], sc["spans"], sc["gaps"])
@@ -967,12 +975,14 @@ def decide(
     )
     undecided = review + _undecided_blocks(left, owned, decide_unit)  # 6
     final = settle(layout, everything, gutter(layout.width))  # 7
+    records = {miss_text(m): m for m in got["misses"] + late["misses"]}
     return {
         "removed": [_entry(r) for r in final],
         "undecided": sorted(undecided, key=lambda u: u["start"]),
         "kept_problem": kept_problem(layout, final) if final else None,
         "watermarks": sorted({r["key"] for r in removed if r["decision"] in marks}),
-        "misses": sorted({miss_text(m) for m in got["misses"] + late["misses"]}),
+        "misses": sorted(records),
+        "miss_records": records,
         "seeds": seeds_left(layout, everything, got["matches"] + late["matches"]),
         "rest": remnant_gaps(signed, taken, holes),
     }

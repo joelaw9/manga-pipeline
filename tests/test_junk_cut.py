@@ -1108,25 +1108,38 @@ def test_apply_if_clean_records_edge_without_writing_sheets(site, run):
 
 
 @budget(load="db", seconds=60)
-def test_apply_if_clean_does_not_record_on_miss_and_writes_named_sheets(site, run, monkeypatch):
+@pytest.mark.parametrize(
+    "miss",
+    [
+        {"decision": cut.NEW_ROW, "side": "above", "why": "signature", "unit": (232, 304), "segment": None},
+        {"decision": cut.NEW_ROW, "side": "below", "why": "clamped", "unit": (232, 304), "segment": None},
+        {"decision": cut.NEW_ROW, "side": "above", "why": "cap", "unit": None, "segment": (232, 304)},
+        {"decision": cut.NEW_ROW, "side": "above", "why": "cap", "unit": (100, 150), "segment": (232, 304)},
+    ],
+    ids=["signature", "clamped", "cut cap", "card cap"],
+)
+def test_apply_if_clean_does_not_record_on_miss_and_writes_named_sheets(site, run, monkeypatch, miss):
     """When any checked chapter misses, --apply-if-clean writes named sheets, prints no digest, and records nothing."""
     chapter = real_head(site)
     real_decide = cut.strip_units.decide
     calls = 0
+    record: anchored.Miss = miss
+    text = cut.strip_units.miss_text(record)
+    monkeypatch.setattr(cut, "CONTEXT", 10)  # a window narrower than the strip, so its rows show where it came from
 
     def decide_with_miss(scan, decide_unit, known, active_cuts, render):
         nonlocal calls
         calls += 1
         got = real_decide(scan, decide_unit, known, active_cuts, render)
         if calls == 3:  # 1: _hand, 2: _own_check, 3: _check with proposed cut
-            return {**got, "misses": [*got["misses"], f"decision {cut.NEW_ROW} rows 232-304: forced miss"]}
+            return {**got, "misses": [*got["misses"], text], "miss_records": {**got["miss_records"], text: record}}
         return got
 
     monkeypatch.setattr(cut.strip_units, "decide", decide_with_miss)
     code, out, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
     assert code == 0, err
     assert "no digest:" in out, out
-    assert "  context rows " in out, out
+    assert "  context rows 222:314 of 580:" in out, "the window of its unit or segment"
     assert "    spans: " in out, out
     assert "    seeds: " in out, out
     assert sheets_of(out), "named sheets are written on miss"
