@@ -12,9 +12,12 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import config, db, export, intake
+from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.metadata import human, kavita_write, merge
 
+from tests.builders import kavita_series
+from tests.fakes.http import CannedService, Each
 from tests.timing import budget
 from tests.world import World
 
@@ -542,6 +545,40 @@ def test_a_written_series_gaining_a_wrong_link_gets_only_the_removal(world):
 
 
 @budget(load="pure")
+def test_provider_ids_are_sent_with_the_series_as_kavita_holds_it_now():
+    """The series update resends the whole series: read anew, a name changed since the run's first read is kept."""
+    earlier = kavita_series(7, "Old")
+    now = kavita_series(7, "New")
+    svc = CannedService(
+        "kavita",
+        {
+            "/api/Plugin/authenticate": {"token": "t1"},
+            "/api/Series/metadata": {"seriesId": 7, "webLinks": ""},
+            "/api/Series/7": Each([earlier, now]),
+            "/api/Series/update": {},
+        },
+    )
+    kv = kavita_client.Kavita("http://kavita.invalid/", "secret-key", {"/kavita": "/mnt/share"}, svc)
+    assert kv.series(7) == earlier
+    fields = merge.SeriesFields(
+        summary=None,
+        genres=(),
+        tags=(),
+        status=None,
+        age_rating=None,
+        age_rating_kavita=None,
+        language=None,
+        writers=(),
+        pencillers=(),
+        links=(),
+        kavita_ids={"aniListId": 9, "malId": None, "mangaBakaId": None},
+    )
+    kavita_write.links_and_ids(kv, 7, fields)
+    (update,) = [body for _, path, body in svc.sent if path == "/api/Series/update"]
+    assert (update["name"], update["aniListId"]) == ("New", 9), "the ids go out with the series as Kavita holds it"
+
+
+@budget(load="pure")
 def test_find_duplicates_matches_ids_and_bracket_stripped_names_and_skips_parts_and_exempt():
     entries: list[merge.DuplicateEntry] = [
         {"series_id": 1, "library_id": 4, "name": "Solo Leveling", "ids": {}},
@@ -611,6 +648,45 @@ def test_duplicate_tag_is_added_and_pruned_when_peers_or_not_duplicates_change(w
     assert "Duplicate" not in [t["title"] for t in meta(world, kid_a).get("tags", [])], "Duplicate pruned from series A"
     assert "Duplicate" not in [t["title"] for t in meta(world, kid_b).get("tags", [])], "Duplicate pruned from series B"
     assert due(world) == [], "both series stay up to date after pruning"
+
+
+@budget(5.0, load="db")
+def test_a_malformed_override_leaves_its_groups_duplicate_tags_as_they_are(world):
+    kid_a = checked(world, name="Solo Leveling", mb_id=50)
+    kid_b = checked(world, name="Solo Leveling (Official)", mb_id=51)
+    execute(world, "UPDATE series SET rules_key = name WHERE rules_key IS NULL")
+    ((rules_key_b,),) = world.rows("SELECT rules_key FROM series WHERE kavita_series_id = %s", kid_b)
+    overrides = config.abs_path(world.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    override = overrides / f"{rules_key_b}.yaml"
+    override.write_text("not_duplicates: true\n", encoding="utf-8")
+    world.run(export)
+    assert due(world) == [], "both series written without the Duplicate tag while B is exempt"
+
+    override.write_text("not_duplicates: [\n", encoding="utf-8")
+    assert due(world) == [], "a malformed override changes no Duplicate tag of its group"
+    world.run(export)
+    for kid in (kid_a, kid_b):
+        assert "Duplicate" not in [t["title"] for t in meta(world, kid).get("tags", [])], (
+            "a series whose tag depends on a malformed override keeps its last one"
+        )
+
+
+@budget(5.0, load="db")
+def test_an_error_reply_to_the_duplicate_checks_series_list_still_requests_the_scan(world, monkeypatch):
+    kid = checked(world, name="Solo Leveling", mb_id=50)
+    checked(world, name="Solo Leveling (Official)", mb_id=51)
+    execute(world, "UPDATE series SET scan_due = 1")
+
+    def refused(_library_id):
+        raise http.HttpError(500, "http://kavita.invalid/api/Series/all-v2", b"")
+
+    monkeypatch.setattr(world.kavita, "series_in_library", refused)
+    world.run(export)
+    assert ("scan_library", world.cfg["kavita"]["library_id"]) in world.kavita.writes, (
+        "an error reply to the series list ends only the field writes; the scan is still requested"
+    )
+    assert not [w for w in field_writes(world) if w[1] == kid], "no series field is written without the duplicate check"
 
 
 @budget(5.0, load="db")

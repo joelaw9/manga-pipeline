@@ -10,7 +10,7 @@ import copy
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TypeIs
@@ -21,7 +21,7 @@ from manga_pipeline.metadata import covers, ids, platforms, refresh, search, ser
 from manga_pipeline.metadata.records import MANGADEX_LIST, SOURCE_RECORDS, STORED, Records
 from manga_pipeline.replies.kavita import SeriesMetadata
 from manga_pipeline.replies.sources import AniListMedia, MangaBakaSeries, MangaUpdatesSeries
-from manga_pipeline.replies.suwayomi import Chapter, Manga
+from manga_pipeline.replies.suwayomi import Manga
 
 log = logging.getLogger(__name__)
 FETCHED_ORIGINS = ("suwayomi", "kavita", "anilist", "mangabaka", "mangadex")  # replaced by every completed check
@@ -138,14 +138,14 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
     if _scrub(platform):
         log.warning("series %s (%s): platform list: %s", series_id, series["name"], SCRUBBED)
     md_list = None if records["mangadex"] is None else clients.mangadex.chapter_list(records["mangadex"]["id"])
-    refreshed = refresh.completed(ctx, series_id, manga_rows)
-    last = _last_update(ctx, clients, manga_rows, records, refreshed)
+    refresh.completed(ctx, series_id, manga_rows)
+    last = _last_update(ctx, clients, manga_rows, records)
     complete = any(m["status"] == refresh.COMPLETED for m in manga_rows) or (
         (records["mangabaka"] or {}).get("status") == MANGABAKA_COMPLETE
     )
     kid = series["kavita_series_id"]
     written_cover = conn.execute(
-        "SELECT kavita_series_id, inputs, cover_sha256 FROM series_written WHERE series_id = %s", (series_id,)
+        "SELECT kavita_series_id, cover_sha256 FROM series_written WHERE series_id = %s", (series_id,)
     ).fetchone()
     written_sha = (
         written_cover["cover_sha256"]
@@ -153,7 +153,6 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
             kid is not None
             and written_cover is not None
             and written_cover["kavita_series_id"] == kid
-            and written_cover["inputs"] != ""
             and written_cover["cover_sha256"] is not None
         )
         else None
@@ -751,17 +750,11 @@ def _last_update(
     clients: sources.Sources,
     manga_rows: Iterable[Manga],
     records: Records,
-    refreshed: Mapping[int, Sequence[Chapter]] | None = None,
 ) -> datetime | None:
     """Return the series' last published update (SPEC "Metadata checks") as an aware datetime, or None."""
     dates: list[int] = []
     for manga in manga_rows:
-        chapters = (
-            refreshed[manga["id"]]
-            if refreshed is not None and manga["id"] in refreshed
-            else ctx.suwayomi.chapters(manga["id"])
-        )
-        dates += [int(c["uploadDate"]) for c in chapters if c.get("uploadDate")]
+        dates += [int(c["uploadDate"]) for c in ctx.suwayomi.chapters(manga["id"]) if c.get("uploadDate")]
     if dates:
         return datetime.fromtimestamp(max(dates) / 1000, UTC)
     manga = records["mangadex"]

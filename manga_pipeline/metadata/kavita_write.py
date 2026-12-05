@@ -70,10 +70,13 @@ class _State(TypedDict):
 MIN_DUPLICATE_GROUP = 2
 
 
-def _exempt_duplicates(ctx: workflow.Context, candidates: set[int], rules_keys: dict[int, str]) -> set[int]:
-    """Return the subset of candidate series ids marked not_duplicates: true in their override file."""
+def _read_exemptions(
+    ctx: workflow.Context, candidates: set[int], rules_keys: dict[int, str]
+) -> tuple[set[int], set[int]]:
+    """Return (exempt, unreadable): the candidates marked not_duplicates: true, and those with a malformed override."""
     overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
     exempt: set[int] = set()
+    unreadable: set[int] = set()
     for sid in candidates:
         if (rk := rules_keys.get(sid)) is None:
             continue
@@ -81,8 +84,18 @@ def _exempt_duplicates(ctx: workflow.Context, candidates: set[int], rules_keys: 
             if volumes.not_duplicates(overrides, rk):
                 exempt.add(sid)
         except volumes.OverrideError as e:
-            log.warning("series %s: ignoring malformed override file for not_duplicates: %s", sid, e)
-    return exempt
+            log.warning("series %s: malformed override file: Duplicate tags of its group left as they are: %s", sid, e)
+            unreadable.add(sid)
+    return exempt, unreadable
+
+
+def _flagged_before(conn: db.Connection, series_ids: set[int]) -> set[int]:
+    """Return the series among series_ids whose last write carried the Duplicate tag (inputs' 2nd part)."""
+    rows = conn.execute(
+        "SELECT series_id FROM series_written WHERE series_id = ANY(%s) AND split_part(inputs, ':', 2) = '1'",
+        (sorted(series_ids),),
+    )
+    return {r[0] for r in rows}
 
 
 def duplicate_series(ctx: workflow.Context) -> set[int]:
@@ -124,8 +137,13 @@ def duplicate_series(ctx: workflow.Context) -> set[int]:
     candidates = merge.find_duplicates(entries)
     if not candidates:
         return set()
-    exempt = _exempt_duplicates(ctx, candidates, rules_keys)
-    return merge.find_duplicates(entries, exempt) if exempt else candidates
+    exempt, unreadable = _read_exemptions(ctx, candidates, rules_keys)
+    found = merge.find_duplicates(entries, exempt) if exempt else candidates
+    if not unreadable:
+        return found
+    # A malformed file's series may or may not be exempt: every series whose tag depends on it keeps its last one
+    held = (found ^ merge.find_duplicates(entries, exempt | unreadable)) | unreadable
+    return (found - held) | _flagged_before(ctx.conn, held)
 
 
 def inputs(version: int, rules: tags.Rules, *, duplicate: bool = False) -> str:
@@ -156,8 +174,9 @@ def due(ctx: workflow.Context, rules: tags.Rules, *, duplicates: set[int]) -> li
 def run(ctx: workflow.Context) -> None:
     """Write every due series' fields.
 
-    A series Kavita refuses, or whose cover file cannot be read, is logged and stays due. Kavita unreachable ends the
-    step (and the run, as everything after it needs Kavita).
+    A series Kavita refuses, or whose cover file cannot be read, is logged and stays due; an error reply to the
+    duplicate check's series list leaves every series due. Kavita unreachable ends the step (and the run, as everything
+    after it needs Kavita).
     """
     rules = tags.load()
     previous = workflow.get_meta(ctx.conn, FINGERPRINT)
@@ -165,7 +184,11 @@ def run(ctx: workflow.Context) -> None:
         log.info("%s: tag rules changed: every series' fields are worked out again", ctx.part)
         with db.transaction(ctx.conn):
             workflow.set_meta(ctx.conn, FINGERPRINT, rules.fingerprint)
-    duplicates = duplicate_series(ctx)
+    try:
+        duplicates = duplicate_series(ctx)
+    except http.HttpError as e:
+        log.warning("%s: series fields not written this run: Kavita's series list failed: %s", ctx.part, e)
+        return
     for series_id in due(ctx, rules, duplicates=duplicates):
         try:
             write(ctx, series_id, rules, duplicate=series_id in duplicates)
@@ -210,7 +233,7 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate
     _write_lists(kv, kid, list_values, guard, record)
     for key, lock, names_of in PEOPLE:
         _add_people(kv, kid, key, lock, names_of(fields))
-    _links_and_ids(kv, kid, fields)
+    links_and_ids(kv, kid, fields)
     state["cover"] = _cover(ctx, kid, guard, record)
     record(final=True)
     log.info("series %s (%s): fields written to Kavita", series_id, series["name"])
@@ -429,7 +452,7 @@ def wrong_links(links: list[str], fields: merge.SeriesFields) -> list[str]:
     return [u for u in links if (pair := ids.link_id(u)) and pair[0] in wanted and pair[1] != wanted[pair[0]]]
 
 
-def _links_and_ids(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesFields) -> None:
+def links_and_ids(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesFields) -> None:
     """Write the web links, then the provider ids.
 
     Links: each source's link added when Kavita holds none to it; a link to a source's page for another id than the
@@ -447,6 +470,7 @@ def _links_and_ids(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesField
             log.info("Kavita series %s: web link %s removed: not the series' id at that source", kid, url)
         meta["webLinks"] = ",".join(kept + added)
         kv.update_metadata(meta)
+    kv.invalidate_series(kid)  # the ids are compared with, and resent from, the series as Kavita holds it now
     series = kv.series(kid)
     if series is None:
         return

@@ -735,6 +735,17 @@ def test_rename_series_skips_when_already_locked_and_updates_when_unlocked_or_ch
 
 
 @budget(load="pure")
+def test_rename_series_decides_from_the_series_as_kavita_holds_it_now():
+    """A series read earlier in the run is read again: a name Kavita already holds, locked, is not written again."""
+    earlier = kavita_series(7, "Old")
+    now = {**kavita_series(7, "Solo"), "localizedName": "Ore", "nameLocked": True, "localizedNameLocked": True}
+    kv, svc = client({"/api/Series/7": Each([earlier, now]), "/api/Series/update": {}})
+    assert kv.series(7) == earlier
+    assert kv.rename_series(7, "Solo", "Ore") == now, "the rename reads the series anew"
+    assert [c for c in svc.sent if c[1] == "/api/Series/update"] == [], "a name Kavita already holds is not resent"
+
+
+@budget(load="pure")
 def test_series_folder_error_messages_and_trailing_slash_library_folder():
     """Checks series_folder error formatting for 0 or 2 folders and trailing-slash library folder matching."""
     kv_empty, _ = client({"/api/Series/volumes": []})

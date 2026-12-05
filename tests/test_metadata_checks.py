@@ -457,7 +457,9 @@ def test_a_set_id_made_while_a_check_fetches_is_never_undone(world, earlier):
     assert ids_of(world, sid) == [("anilist", "human", "2")], (
         "a check whose stored ids changed while it fetched stores no ids: the replaced human id never comes back"
     )
-    assert world.rows("SELECT data_version FROM series_check") == version, "that check stores nothing"
+    assert world.rows("SELECT data_version FROM series_check") == [(version[0][0] + 1,)], (
+        "only set-id's own rise: that check stores nothing"
+    )
     assert sid in due_now(world), "and stays due"
 
 
@@ -923,40 +925,6 @@ def test_series_cover_cache_skips_mangadex_redownload_and_compares_cached_anilis
     ], "wider Suwayomi thumbnail still beats the cached AniList cover"
 
 
-@budget(load="db")
-def test_completed_refresh_chapters_are_reused_by_last_update_without_second_chapters_call(world, monkeypatch):
-    kid = world.kavita_series("Solo Leveling")
-    manga = world.manga("Solo Leveling")
-    world.suwayomi.manga_rows[manga]["status"] = "COMPLETED"
-    world.suwayomi.add_chapter(manga, "Chapter 1")
-    world.run(intake)
-    sid = series_id(world, kid)
-
-    fetched = False
-    calls_after_fetch = 0
-    orig_chapters = world.suwayomi.chapters
-    orig_fetch = world.suwayomi.fetch_manga_and_chapters
-
-    def spy_chapters(manga_id):
-        nonlocal calls_after_fetch
-        if fetched:
-            calls_after_fetch += 1
-        return orig_chapters(manga_id)
-
-    def spy_fetch(manga_id):
-        nonlocal fetched
-        result = orig_fetch(manga_id)
-        fetched = True
-        return result
-
-    monkeypatch.setattr(world.suwayomi, "chapters", spy_chapters)
-    monkeypatch.setattr(world.suwayomi, "fetch_manga_and_chapters", spy_fetch)
-    with closing(db.connect(world.cfg)) as conn:
-        check.run(world.context(conn, "intake"), world.sources, sid)
-    assert fetched, "completed manga was refreshed"
-    assert calls_after_fetch == 0, "_last_update reuses the refreshed chapters without calling suwayomi.chapters again"
-
-
 # ---------------------------------------------------------------- Phase 10.13 (A2 lost-cover, A3 cover width rules)
 
 
@@ -1132,6 +1100,33 @@ def test_fallback_uses_pre_upscale_stored_width_only_when_pipeline_uploaded_and_
     assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid_m) == [
         (f"suwayomi:manga/{manga_m}/thumbnail",)
     ], "1300px fallback beats Kavita's 1200px manual cover"
+
+
+@budget(5.0, load="db")
+def test_after_set_id_the_check_still_compares_with_the_pre_upscale_width_of_the_pipelines_upload(world):
+    kid = world.kavita_series("Upscaled Series")
+    manga = world.manga("Upscaled Series")
+    world.kavita.metadata_rows[kid] = {"webLinks": "https://anilist.co/manga/80"}
+    world.sources.anilist.records[("media", "80")] = {
+        "id": 80,
+        "format": "MANGA",
+        "coverImage": {"extraLarge": "https://al.invalid/80.png"},
+    }
+    world.sources.anilist.images["https://al.invalid/80.png"] = png(800)
+    world.run(intake)
+    world.run(export)
+    sid = series_id(world, kid)
+    world.kavita.covers[kid] = png(1500)  # Kavita upscales the pipeline's 800px upload
+
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, sid, "anilist", "80")
+    world.suwayomi.thumbnails[manga] = png(900)
+    world.run(intake)
+    assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", sid) == [
+        (f"suwayomi:manga/{manga}/thumbnail",)
+    ], "set-id leaves the upload recorded: 900px beats its 800px pre-upscale width, not Kavita's 1500px"
+    world.run(export)
+    assert world.kavita.covers[kid] == png(900), "the write after set-id uploads the new cover"
 
 
 @budget(load="db")

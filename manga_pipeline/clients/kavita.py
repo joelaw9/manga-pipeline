@@ -208,8 +208,9 @@ class Kavita:
         Usually writes localizedName first, then name, so Kavita keeps any folder-matching name held. When Kavita's
         current localizedName already equals `name` (normalized) while `series["name"]` does not, writes `name` first
         unless this is a swap keeping `series["name"]` as `localized` while `series["name"]` is not `originalName` and
-        matches a folder segment of the series' files.
+        matches a folder segment of the series' files. Decides from the series read anew.
         """
+        self.invalidate_series(series_id)
         series = self.series(series_id)
         if series is None:
             return None
@@ -300,6 +301,10 @@ class Kavita:
     def has_uploaded_cover(self, series_id: int) -> bool:
         """Return whether the series' cover is one uploaded through the API (`uploaded_cover`)."""
         return self.uploaded_cover(series_id) is not None
+
+    def invalidate_series(self, series_id: int) -> None:
+        """Drop the cached series DTO, so the next `series` call reads it from Kavita."""
+        self._series_cache.pop(int(series_id), None)
 
     def invalidate_volumes(self, series_id: int | None = None) -> None:
         """Drop cached volume listings (1 series, or all when series_id is None) before polling after a scan."""
