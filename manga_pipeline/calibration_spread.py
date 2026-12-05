@@ -125,6 +125,13 @@ class _Read:
     measured: list[images.MeasuredPage]
 
 
+@dataclass(frozen=True)
+class _Missing:
+    """The picked file is not there: the file's or the share's, which the parent tells (share_present)."""
+
+    error: str
+
+
 def _file_fault(e: Exception) -> Exception:
     """Return e when it is the file's fault (UNREADABLE's rule); raise it when it is the machine's (an errno)."""
     if isinstance(e, OSError) and e.errno is not None:
@@ -132,11 +139,11 @@ def _file_fault(e: Exception) -> Exception:
     return e
 
 
-def _read(cbz: Path, x_dir: Path, share_present: Callable[[], bool]) -> _Read | Bad:
-    """Return the file read (extracted into x_dir and measured, 1 read), or why it cannot be.
+def _read(cbz: Path, x_dir: Path) -> _Read | _Missing | Bad:
+    """Return the file read (extracted into x_dir and measured, 1 read), _Missing when it is not there, or why not.
 
-    A missing file is the file's while the share is mounted (share_present), else the share's: Unreachable. A missing
-    scratch path, or another OSError with an errno, raises as it is.
+    Runs in a page worker: its arguments and result cross a process boundary (no callable). A missing scratch path, or
+    another OSError with an errno, raises as it is.
     """
     try:
         with workflow.share_errors():
@@ -147,11 +154,7 @@ def _read(cbz: Path, x_dir: Path, share_present: Callable[[], bool]) -> _Read | 
     except FileNotFoundError as e:
         if e.filename is None or Path(os.fsdecode(e.filename)) != cbz:
             raise
-        with workflow.share_errors():
-            present = share_present()
-        if not present:
-            raise workflow.Unreachable(workflow.SHARE, f"{cbz}: {e}") from e
-        return Bad(cbz.name, "missing")
+        return _Missing(str(e))
     except UNREADABLE as e:
         return Bad(cbz.name, f"cannot be read: {_file_fault(e)}")
 
@@ -229,10 +232,33 @@ class _Files:
         """Leave the file out: named in the result, its folders removed at once."""
         self.out.left_out.append(bad)
         self.left.remove(f)
+        self.forget(f)
+
+    def forget(self, f: Path) -> None:
+        """Drop what is known of a file and remove its folders (left out, or no longer picked)."""
         self.read.pop(f, None)
         self.prepared.pop(f, None)
         for d in (self.folder(f), _render_dir(self.folder(f)), _probe_dir(self.folder(f))):
             shutil.rmtree(d, ignore_errors=True)
+
+
+def _read_all(fs: _Files, to_read: Sequence[Path], pool: Executor, share_present: Callable[[], bool]) -> None:
+    """Read the files in the page workers: each read kept, or left out (a missing one only while the share is mounted).
+
+    share_present is asked here, in the parent: a callable cannot go to a page worker. Not mounted: Unreachable.
+    """
+    got_read = results([pool.submit(_read, f, fs.folder(f)) for f in to_read])
+    for f, got in zip(to_read, got_read, strict=True):
+        if isinstance(got, _Missing):
+            with workflow.share_errors():
+                present = share_present()
+            if not present:
+                raise workflow.Unreachable(workflow.SHARE, f"{f}: {got.error}")
+            fs.leave_out(f, Bad(f.name, "missing"))
+        elif isinstance(got, Bad):
+            fs.leave_out(f, got)
+        else:
+            fs.read[f] = got
 
 
 def _pick(
@@ -241,17 +267,12 @@ def _pick(
     """Return the 3 picked files, each with its units, and the layout; None when fewer than 3 files are left.
 
     layout: None for a page series with no stored aspect: the aspect is then computed once, from the first 3 picked
-    files that read, and kept (the returned layout), so no file is planned under another aspect.
+    files that read, and kept (the returned layout), so no file is planned under another aspect. share_present: as
+    _read_all asks it.
     """
     while len(fs.left) >= PICKED:
         picked = [fs.left[i] for i in spread(len(fs.left))]
-        to_read = [f for f in picked if f not in fs.read]
-        got_read = results([pool.submit(_read, f, fs.folder(f), share_present) for f in to_read])
-        for f, got in zip(to_read, got_read, strict=True):
-            if isinstance(got, Bad):
-                fs.leave_out(f, got)
-            else:
-                fs.read[f] = got
+        _read_all(fs, [f for f in picked if f not in fs.read], pool, share_present)
         if any(f not in fs.read for f in picked):
             continue
         if layout is None:

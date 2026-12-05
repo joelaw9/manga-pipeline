@@ -608,10 +608,21 @@ def test_a_missing_file_is_left_out_while_the_share_is_mounted_else_the_share_is
     result = site.spread(series_id, tmp_path / "mounted", layout)
     assert result.picked == ["Ch 2.cbz", "Ch 3.cbz", "Ch 4.cbz"]
     assert calibration_spread.Bad("Ch 1.cbz", "missing") in result.left_out
-    assert not (tmp_path / "mounted" / "f0").exists(), "a left-out file's folder is removed at once"
-    assert (tmp_path / "mounted" / "f1").exists(), "a picked file's stays until the caller removes the work folder"
     with pytest.raises(workflow.Unreachable, match="share"):
         site.spread(series_id, tmp_path / "unmounted", layout, share_present=lambda: False)
+
+
+@budget(load="pool", seconds=20)
+def test_a_file_left_out_after_it_was_read_has_its_folder_removed_at_once(site, tmp_path):
+    series_id = site.series(layout="strip")
+    site.file(series_id, 1, [("cover.jpg", jpeg(colour(seed=7)))])  # reads, then gives no unit
+    for n in range(2, 5):
+        site.file(series_id, n, pages(8, seed=n))
+    result = site.spread(series_id, tmp_path / "w", plan.SeriesLayout("strip", None))
+    assert result.picked == ["Ch 2.cbz", "Ch 3.cbz", "Ch 4.cbz"]
+    assert calibration_spread.Bad("Ch 1.cbz", "no AVIF page") in result.left_out
+    assert not (tmp_path / "w" / "f0").exists(), "a left-out file's folder is removed at once"
+    assert (tmp_path / "w" / "f1").exists(), "a picked file's stays until the caller removes the work folder"
 
 
 @budget(load="pool", seconds=20)
