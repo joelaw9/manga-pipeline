@@ -194,6 +194,24 @@ def test_ocr_device_check_fails_when_the_session_falls_back(monkeypatch):
     assert "not CUDAExecutionProvider" in problem_text(problem), "a session that fell back to CPU fails the check"
 
 
+@budget(seconds=5.0)
+def test_ocr_device_check_session_sets_both_thread_counts(monkeypatch):
+    seen = []
+
+    class Recorded:
+        def __init__(self, _model, sess_options=None, **_kwargs):
+            seen.append(sess_options)
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    monkeypatch.setattr(onnxruntime, "InferenceSession", Recorded)
+    assert ocr.provider_problem("cpu") is None, "the recorded session ran on the CPU provider"
+    (options,) = seen
+    threads = (options.intra_op_num_threads, options.inter_op_num_threads)
+    assert threads == (1, 1), "explicit thread counts of 1: no affinity error per session in an LXC"
+
+
 @budget()
 def test_process_runs_the_ocr_device_check():
     assert preflight.OCR_DEVICE in cli.COMMANDS["process"].checks, "process checks its OCR device"

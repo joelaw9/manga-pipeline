@@ -7,7 +7,6 @@ branches are both applied whatever order they merge in.
 """
 
 import functools
-import os
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -21,6 +20,9 @@ from psycopg.rows import RowMaker
 from manga_pipeline import config
 
 SCHEMA = Path(__file__).with_name("schema")
+# The login's password file: a path under this module's own file cannot exist, so libpq reads none and warns of
+# none (it warns of a path that exists but is not a plain file, such as /dev/null on Linux).
+NO_PASSWORD_FILE = str(Path(__file__) / "pgpass")
 CONNECT_TIMEOUT_S = 10
 KEEPALIVES = 1
 KEEPALIVES_IDLE_S = 30
@@ -178,7 +180,7 @@ def open_connection(cfg: config.Config, dbname: str | None = None) -> Connection
             dbname=dbname,
             user=login["user"],
             password=login["password"] or "",
-            passfile=os.devnull,
+            passfile=NO_PASSWORD_FILE,
             connect_timeout=CONNECT_TIMEOUT_S,
             keepalives=KEEPALIVES,
             keepalives_idle=KEEPALIVES_IDLE_S,

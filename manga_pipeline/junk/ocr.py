@@ -37,11 +37,12 @@ TILE_PX = 1800  # tile height at WIDTH ...
 TILE_OVERLAP = 150  # ... overlapping so a line cut by one tile is whole in the next
 MAX_WEAK_PX = 800  # a weak keyword counts only on a unit at most this tall (strip px; old junk_ocr.max_weak_px)
 PROVIDERS = {"cpu": "CPUExecutionProvider", "dml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider"}
+# explicit thread counts of every session: onnxruntime otherwise logs an affinity error per session in an LXC
+THREADS = 1
 _QUIET: dict[str, str | int] = {
     "Global.log_level": "error",
-    # explicit thread counts: onnxruntime otherwise logs an affinity error per session in an LXC
-    "EngineConfig.onnxruntime.intra_op_num_threads": 1,
-    "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+    "EngineConfig.onnxruntime.intra_op_num_threads": THREADS,
+    "EngineConfig.onnxruntime.inter_op_num_threads": THREADS,
 }
 PARAMS: dict[str, dict[str, str | int | bool]] = {
     "cpu": _QUIET,
@@ -102,8 +103,11 @@ def provider_problem(device: str) -> str | None:
         if device == "cuda":
             onnxruntime.preload_dlls()
         model = importlib.resources.files("rapidocr") / "models" / "PP-OCRv6_det_small.onnx"
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = THREADS
+        options.inter_op_num_threads = THREADS
         session = onnxruntime.InferenceSession(
-            str(model), providers=list(dict.fromkeys([PROVIDERS[device], "CPUExecutionProvider"]))
+            str(model), options, providers=list(dict.fromkeys([PROVIDERS[device], "CPUExecutionProvider"]))
         )
         first = session.get_providers()[0]
     except Exception as e:  # noqa: BLE001  # a missing or broken onnxruntime raises many types; reported as text
