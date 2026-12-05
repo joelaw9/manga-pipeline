@@ -78,7 +78,7 @@ sources:
   download_timeout_hours: 24   # a queued re-download older than this is dropped for the next source
 
 validate:
-  non_chapter_names: ["Notice", "Break Notice", "Hiatus Notice", "Announcement", "Hiatus", "Author's Note"]   # dropped at discover; [] = none
+  non_chapter_names: ["Notice", "Break Notice", "Hiatus Notice", "Announcement", "Hiatus", "Author's Note"]   # dropped at discover when unnumbered, judged at junk when numbered; [] = none
 
 junk:
   claude_token: null   # token from `claude setup-token`, handed to claude -p; secret: set MANGA_PIPELINE_JUNK_CLAUDE_TOKEN
