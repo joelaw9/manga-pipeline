@@ -90,10 +90,10 @@ def _read_exemptions(
 
 
 def _flagged_before(conn: db.Connection, series_ids: set[int]) -> set[int]:
-    """Return the series among series_ids whose last write carried the Duplicate tag (inputs' 2nd part)."""
+    """Return the series among series_ids whose recorded tags hold the Duplicate tag (a partial write's too)."""
     rows = conn.execute(
-        "SELECT series_id FROM series_written WHERE series_id = ANY(%s) AND split_part(inputs, ':', 2) = '1'",
-        (sorted(series_ids),),
+        "SELECT series_id FROM series_written WHERE series_id = ANY(%s) AND written -> 'tags' ? %s",
+        (sorted(series_ids), normalize(merge.DUPLICATE_TAG)),
     )
     return {r[0] for r in rows}
 
@@ -141,8 +141,9 @@ def duplicate_series(ctx: workflow.Context) -> set[int]:
     found = merge.find_duplicates(entries, exempt) if exempt else candidates
     if not unreadable:
         return found
-    # A malformed file's series may or may not be exempt: every series whose tag depends on it keeps its last one
-    held = (found ^ merge.find_duplicates(entries, exempt | unreadable)) | unreadable
+    # A malformed file's series may or may not be exempt: every series whose tag depends on it keeps its last one.
+    # Exempting more only removes duplicates, so those are the ones a duplicate with every malformed file exempt is not.
+    held = found - merge.find_duplicates(entries, exempt | unreadable)
     return (found - held) | _flagged_before(ctx.conn, held)
 
 

@@ -82,6 +82,23 @@ def meta(world, kavita_id):
     return world.kavita.metadata_rows[kavita_id]
 
 
+def no_fields(*, ani_list_id):
+    """Return series fields with nothing but an AniList id."""
+    return merge.SeriesFields(
+        summary=None,
+        genres=(),
+        tags=(),
+        status=None,
+        age_rating=None,
+        age_rating_kavita=None,
+        language=None,
+        writers=(),
+        pencillers=(),
+        links=(),
+        kavita_ids={"aniListId": ani_list_id, "malId": None, "mangaBakaId": None},
+    )
+
+
 def field_writes(world):
     return [w for w in world.kavita.writes if w[0] in ("metadata", "series", "cover")]
 
@@ -560,22 +577,26 @@ def test_provider_ids_are_sent_with_the_series_as_kavita_holds_it_now():
     )
     kv = kavita_client.Kavita("http://kavita.invalid/", "secret-key", {"/kavita": "/mnt/share"}, svc)
     assert kv.series(7) == earlier
-    fields = merge.SeriesFields(
-        summary=None,
-        genres=(),
-        tags=(),
-        status=None,
-        age_rating=None,
-        age_rating_kavita=None,
-        language=None,
-        writers=(),
-        pencillers=(),
-        links=(),
-        kavita_ids={"aniListId": 9, "malId": None, "mangaBakaId": None},
-    )
-    kavita_write.links_and_ids(kv, 7, fields)
+    kavita_write.links_and_ids(kv, 7, no_fields(ani_list_id=9))
     (update,) = [body for _, path, body in svc.sent if path == "/api/Series/update"]
     assert (update["name"], update["aniListId"]) == ("New", 9), "the ids go out with the series as Kavita holds it"
+
+
+@budget(load="pure")
+def test_no_provider_id_is_sent_for_a_series_kavita_dropped_since_the_runs_first_read():
+    svc = CannedService(
+        "kavita",
+        {
+            "/api/Plugin/authenticate": {"token": "t1"},
+            "/api/Series/metadata": {"seriesId": 7, "webLinks": ""},
+            "/api/Series/7": Each([kavita_series(7, "Old"), http.HttpError(404, "http://kavita.invalid/x", b"")]),
+            "/api/Series/update": {},
+        },
+    )
+    kv = kavita_client.Kavita("http://kavita.invalid/", "secret-key", {"/kavita": "/mnt/share"}, svc)
+    assert kv.series(7) is not None
+    kavita_write.links_and_ids(kv, 7, no_fields(ani_list_id=9))
+    assert [c for c in svc.sent if c[1] == "/api/Series/update"] == [], "a series Kavita no longer holds gets no write"
 
 
 @budget(load="pure")
@@ -673,6 +694,46 @@ def test_a_malformed_override_leaves_its_groups_duplicate_tags_as_they_are(world
 
 
 @budget(5.0, load="db")
+def test_a_malformed_override_keeps_the_duplicate_tags_of_a_tagged_pair(world):
+    kid_a = checked(world, name="Solo Leveling", mb_id=50)
+    kid_b = checked(world, name="Solo Leveling (Official)", mb_id=51)
+    world.run(export)
+    for kid in (kid_a, kid_b):
+        assert "Duplicate" in [t["title"] for t in meta(world, kid).get("tags", [])], "the pair starts tagged"
+
+    execute(world, "UPDATE series SET rules_key = name WHERE rules_key IS NULL")
+    ((rules_key_b,),) = world.rows("SELECT rules_key FROM series WHERE kavita_series_id = %s", kid_b)
+    overrides = config.abs_path(world.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    (overrides / f"{rules_key_b}.yaml").write_text("not_duplicates: [\n", encoding="utf-8")
+    # A's last write did not finish: its inputs say nothing, its recorded tags still hold Duplicate
+    execute(world, "UPDATE series_written SET inputs = %s WHERE series_id = %s", "", series_id(world, kid_a))
+    world.run(export)
+    for kid in (kid_a, kid_b):
+        assert "Duplicate" in [t["title"] for t in meta(world, kid).get("tags", [])], (
+            "a series whose tag depends on a malformed override keeps its last one: never removed"
+        )
+
+
+@budget(5.0, load="db")
+def test_a_malformed_override_does_not_hold_a_tag_its_readable_peer_settles(world):
+    kid_a = checked(world, name="Solo Leveling", mb_id=50)
+    kid_b = checked(world, name="Solo Leveling (Official)", mb_id=51)
+    world.run(export)
+    execute(world, "UPDATE series SET rules_key = name WHERE rules_key IS NULL")
+    overrides = config.abs_path(world.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    for kid, text in ((kid_a, "not_duplicates: true\n"), (kid_b, "not_duplicates: [\n")):
+        ((rules_key,),) = world.rows("SELECT rules_key FROM series WHERE kavita_series_id = %s", kid)
+        (overrides / f"{rules_key}.yaml").write_text(text, encoding="utf-8")
+    world.run(export)
+    for kid in (kid_a, kid_b):
+        assert "Duplicate" not in [t["title"] for t in meta(world, kid).get("tags", [])], (
+            "B's only peer is exempt by a readable file: B's own malformed file decides nothing"
+        )
+
+
+@budget(5.0, load="db")
 def test_an_error_reply_to_the_duplicate_checks_series_list_still_requests_the_scan(world, monkeypatch):
     kid = checked(world, name="Solo Leveling", mb_id=50)
     checked(world, name="Solo Leveling (Official)", mb_id=51)
@@ -762,13 +823,13 @@ def test_pruning_duplicate_when_sources_give_no_tags_does_not_lock_out_future_ta
 
 @budget(5.0, load="db")
 def test_set_id_myanimelist_urgent_wait_and_novel_anilist_advance_kavita_writes(world):
-    """M6: set-id invalidates source fetched + marks series_written stale + export waits while urgent."""
+    """M6: set-id invalidates source fetched + raises data_version + export waits while urgent."""
     kid = checked(world, name="Solo Leveling", mb_id=50)
     sid = series_id(world, kid)
     world.run(export)
     assert world.kavita.series_rows[kid].get("malId") in (None, 0)
 
-    # set-id myanimelist must mark series_written stale and urgent; export must wait until intake checks.
+    # set-id myanimelist must raise data_version and mark urgent; export must wait until intake checks.
     with closing(db.connect(world.cfg)) as conn:
         human.set_id(conn, sid, "myanimelist", "121496")
     assert due(world) == [], "export must wait while series_check.urgent is true"

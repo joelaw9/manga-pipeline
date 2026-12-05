@@ -17,7 +17,7 @@ from typing import TypeIs
 
 from manga_pipeline import config, db, notify, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import covers, ids, platforms, refresh, search, series_name, sources
+from manga_pipeline.metadata import covers, ids, kavita_write, platforms, refresh, search, series_name, sources
 from manga_pipeline.metadata.records import MANGADEX_LIST, SOURCE_RECORDS, STORED, Records
 from manga_pipeline.replies.kavita import SeriesMetadata
 from manga_pipeline.replies.sources import AniListMedia, MangaBakaSeries, MangaUpdatesSeries
@@ -145,7 +145,7 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
     )
     kid = series["kavita_series_id"]
     written_cover = conn.execute(
-        "SELECT kavita_series_id, cover_sha256 FROM series_written WHERE series_id = %s", (series_id,)
+        "SELECT kavita_series_id, inputs, cover_sha256 FROM series_written WHERE series_id = %s", (series_id,)
     ).fetchone()
     written_sha = (
         written_cover["cover_sha256"]
@@ -153,6 +153,7 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
             kid is not None
             and written_cover is not None
             and written_cover["kavita_series_id"] == kid
+            and written_cover["inputs"] != kavita_write.INCOMPLETE
             and written_cover["cover_sha256"] is not None
         )
         else None

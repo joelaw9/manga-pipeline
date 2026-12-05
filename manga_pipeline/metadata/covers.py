@@ -21,7 +21,7 @@ from PIL import Image, UnidentifiedImageError
 from manga_pipeline import config, db, errors, images, names, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import sources
+from manga_pipeline.metadata import kavita_write, sources
 from manga_pipeline.metadata.records import Records
 from manga_pipeline.replies.sources import MangaDexCover, MangaDexManga
 from manga_pipeline.replies.suwayomi import Manga
@@ -142,6 +142,7 @@ def _pipeline_uploaded(conn: db.Connection, series_id: int, kavita_series_id: in
     return (
         written is not None
         and written["kavita_series_id"] == kavita_series_id
+        and written["inputs"] != kavita_write.INCOMPLETE
         and written["cover_sha256"] == stored["sha256"]
         and "cover" not in (written["kept"] or ())
     )
