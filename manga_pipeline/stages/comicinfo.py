@@ -7,14 +7,15 @@ and Year out of schema order: build orders them), except what this stage writes 
 stored records (a series whose records give no genres and no tags keeps the download's Genre and Tags), the
 chapter's source, Manga, SeriesGroup and the pages. Series and LocalizedSeries are the series';
 Number, Title, Volume and the file name are the bulk converter's, resolved with the series' other chapters
-(chapter_names.resolve).
+(chapter_names.resolve); a better copy's are its file's (_copy_name), a volumeless main file's volume the one the
+export comparison gives a published file with none (rewrite_plan.changes).
 """
 
 import json
 from collections.abc import Collection, Mapping, Sequence
 
 from manga_pipeline import archive, chapter_names, comicinfo, config, db, names, volumes, workflow
-from manga_pipeline.metadata import merge, naming, tags
+from manga_pipeline.metadata import merge, naming, rewrite_plan, tags
 from manga_pipeline.metadata.records import STORED
 from manga_pipeline.stages import convert
 
@@ -120,29 +121,47 @@ def _resolve_name(
 
 
 def _copy_name(ctx: workflow.Context, series: db.Row, chapter: db.Row) -> naming.Naming | None:
-    """Return a better copy's naming: its file's as it is now (SPEC "Retroactive updates"), not resolved.
+    """Return a better copy's naming: its file's as it is now (SPEC "Retroactive updates").
 
-    An untitled main file takes its platform list or MangaDex title as a new chapter does (naming.source_title), an
-    untitled side file "Side Story <n>". None for any other chapter.
+    A main file with no volume takes the volume the export comparison gives a published main file with none
+    (rewrite_plan.changes, as if the file were already the copy's), none while the comparison cannot name the series'
+    chapters. A malformed override file raises OverrideError (chapter_names.inputs). An untitled main file takes its
+    platform list or MangaDex title as a new chapter does (naming.source_title), an untitled side file "Side Story <n>".
+    None for any other chapter.
     """
     if chapter["published_file_id"] is None:
         return None
     f = _file(ctx, chapter)
     number = float(f["comicinfo_number"])
     title = f["comicinfo_title"] or ""
-    if not title and f["kind"] == names.SIDE:
-        title = naming.SIDE_TITLE.format(n=names.fmt_num(number))
-    elif not title:
-        overrides = volumes.override_file(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), series["rules_key"])
-        titles, md_titles = naming.outside_titles(
-            chapter_names.platform_list(ctx.conn, series["id"]),
-            chapter_names.mangadex_data(ctx.conn, series["id"]).titles,
-            overrides,
-        )
+    volume, source = names.to_volume(f["comicinfo_volume"]), f["volume_source"]
+    if f["kind"] == names.SIDE:
+        title = title or naming.SIDE_TITLE.format(n=names.fmt_num(number))
+        return naming.Naming(f["kind"], volume, number, title, source, opens_covered_volume=False)
+    if title and volume is not None:
+        return naming.Naming(f["kind"], volume, number, title, source, opens_covered_volume=False)
+    rows, overrides, mangadex, platform = chapter_names.inputs(ctx, series)
+    if not title:
+        titles, md_titles = naming.outside_titles(platform, mangadex.titles, overrides)
         season = names.read_identity(f["identity"])[1]
         title = naming.source_title(titles, md_titles, number, None if season is None else int(float(season)))
-    volume = names.to_volume(f["comicinfo_volume"])
-    return naming.Naming(f["kind"], volume, number, title, f["volume_source"], opens_covered_volume=False)
+    if volume is None:
+        volume, source = _comparison_volume(series, f, (rows, overrides, mangadex, platform)) or (None, source)
+    return naming.Naming(f["kind"], volume, number, title, source, opens_covered_volume=False)
+
+
+def _comparison_volume(series: db.Row, f: db.Row, inputs: chapter_names.Inputs) -> tuple[float, str] | None:
+    """Return (volume, volume source) the export comparison gives the volumeless main file f, else None.
+
+    None too while the comparison cannot name the series' chapters (an open download's volume that is not whole, an
+    `override` basis with no file): it skips the series as well. inputs: chapter_names.inputs', which already read the
+    override file.
+    """
+    rows, overrides, mangadex, platform = inputs
+    try:
+        return rewrite_plan.changes(series["naming_basis"], rows, overrides, mangadex, platform).get(f["id"])
+    except volumes.VolumeError:
+        return None
 
 
 def series_fields(
