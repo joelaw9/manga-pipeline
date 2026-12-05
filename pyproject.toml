@@ -229,4 +229,8 @@ forkserver_warmup = "none"
 # test_boundaries parses AST function names directly, which mutmut's trampoline renames (x_<fn>__mutmut_*).
 pytest_add_cli_args_test_selection = [
     "--deselect=tests/test_boundaries.py::test_every_json_and_yaml_load_is_in_a_listed_reader",
+    # these test the docs and the guard hooks, no mutated code (the docs are not copied into mutants/)
+    "--deselect=tests/test_spec_citations.py",
+    "--deselect=tests/test_layout_table.py",
+    "--deselect=tests/test_claude_hooks.py",
 ]
