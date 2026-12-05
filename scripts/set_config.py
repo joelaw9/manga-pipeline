@@ -1,4 +1,4 @@
-"""Set keys of a machine's config.yaml from the command line, at deploys (SPEC "Config"; deploy/README.md).
+"""Set and remove keys of a machine's config.yaml from the command line, at deploys (SPEC "Config"; deploy/README.md).
 
 Each KEY=VALUE names a key of config.yaml.example by its dotted path (export.rewrites_open) and gives its value as YAML
 text for 1 value, written into the file as given. Only that value's text changes: comments, order and formatting stay.
@@ -7,24 +7,35 @@ A block list's text, from the key's `:` to its last item, is replaced whole, so 
 A key missing from the file is added as a new line at the end of its section, which must exist as a block mapping;
 no section is ever created, and a key whose value in the file is a mapping or a block scalar is refused.
 
+--remove KEY removes a dotted key config.yaml.example does not have, a key the program no longer reads: its text from
+the start of its line to the line break after its value's last line, that break included (a block list's items and a
+comment on the key's line go with it; comment lines before and after it stay). A key absent from the file, its
+section included, is no edit. Refused: an argument holding `=` (named by its number, never echoed) or an empty key
+part, a key named twice, a key the example has or holds under a value or an empty mapping (`{}` takes any keys, so its
+entries are live), a key whose value in the file is a mapping, a block scalar, a block list ending in one or an alias,
+the only key of its section, a key in a flow-mapping section, and a key that does not start its line. Removals apply
+before the sets.
+
 2 checks prove the edited text before it replaces the file, all keys or none. The edit check: the edited file loads as
-the original does with only the given keys set to their values, so a duplicate key, an alias or a value that breaks its
-surroundings is refused. The program's own check: config.load of the edited file with this process's environment, as
-the program loads it; on the LXC, run it like the other hand commands, with pipeline.env loaded in a subshell, since
-secrets may live only there:
+the original does with only the removed keys gone and the given keys set to their values, so a duplicate key, an
+alias or a value that breaks its surroundings is refused. The program's own check: config.load of the edited file
+with this process's environment, as the program loads it; on the LXC, run it like the other hand commands, with
+pipeline.env loaded in a subshell, since secrets may live only there:
     ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a &&
       .venv/bin/python -m scripts.set_config KEY=VALUE )
 The edit check runs on every run, `unchanged` keys included. The file is written as <file>.part (mode 0600, then the
 file's own mode and, on POSIX, its owner) and replaced; .part never outlives the run, or the error says to delete it.
 
-It prints 1 line per key, `set KEY`, `added KEY` or `unchanged KEY`, and never a value from the file, old or new, nor
-an argument lacking its `=`: the file may hold secrets. An environment variable with a malformed value is quoted by
+It prints 1 line per key, `removed KEY` or `absent KEY` first, then `set KEY`, `added KEY` or `unchanged KEY`, and
+never a value from the file, old or new, nor an argument lacking its `=` or a --remove argument holding one: the file
+may hold secrets. An environment variable with a malformed value is quoted by
 the program's own check, as every command quotes it. It reads and writes only the config file and takes no lock.
 
 Exit 2 on bad input (a malformed KEY=VALUE, a key config.yaml.example lacks, a key refused as above, a missing,
 unreadable or read-only file); exit 1 when a check fails or the file cannot be written. The file is untouched on either.
 
-Usage, from the project root: python -m scripts.set_config [--config PATH] KEY=VALUE [KEY=VALUE ...]
+Usage, from the project root (at least 1 KEY=VALUE or --remove):
+    python -m scripts.set_config [--config PATH] [--remove KEY]... [KEY=VALUE ...]
 """
 
 import argparse
@@ -42,7 +53,7 @@ LINE_BREAKS = "\r\n\x85\u2028\u2029"  # YAML's line breaks, as PyYAML reads them
 
 
 class RefusedError(Exception):
-    """A KEY=VALUE this script will not apply; the message names the key, never a value."""
+    """A KEY=VALUE or --remove KEY this script will not apply; the message names the key, never a value."""
 
 
 class CheckError(Exception):
@@ -191,6 +202,68 @@ def edit(text: str, key: str, parts: list[str], value: str) -> tuple[str, str]:
     return f"{text[: newline + 1]}{line}{eol}{text[newline + 1 :]}", "added"
 
 
+def parse_removal(n: int, key: str) -> list[str]:
+    """Return the key parts of the n-th --remove KEY; RefusedError for a KEY=VALUE or an empty key part."""
+    if "=" in key:
+        msg = f"--remove argument {n}: must be a KEY, not KEY=VALUE"
+        raise RefusedError(msg)
+    parts = key.split(".")
+    if "" in parts:
+        msg = f"{key}: an empty key part"
+        raise RefusedError(msg)
+    return parts
+
+
+def check_removals(example: yaml.Node, removals: list[tuple[str, list[str]]]) -> None:
+    """RefusedError for a key named twice, or one config.yaml.example has or holds under a value or empty mapping."""
+    keys = [key for key, _ in removals]
+    for key, parts in removals:
+        if keys.count(key) > 1:
+            msg = f"{key}: named twice"
+            raise RefusedError(msg)
+        node: yaml.Node | None = example
+        for part in parts:
+            if not isinstance(node, yaml.MappingNode) or not node.value:  # a value, or a mapping of free keys
+                msg = f"{key}: lies under a value of config.yaml.example, which the program reads"
+                raise RefusedError(msg)
+            node = _child(node, part)
+            if node is None:
+                break
+        else:
+            msg = f"{key}: config.yaml.example has it; only a key the program no longer reads is removed"
+            raise RefusedError(msg)
+
+
+def remove(text: str, key: str, parts: list[str]) -> tuple[str, str]:
+    """Return (the text without the key's line(s), "removed" / "absent")."""
+    parent = _walk(compose(text, "the config file"), parts[:-1])
+    pair = _pair(parent, parts[-1])
+    if pair is None:
+        return text, "absent"
+    if not isinstance(parent, yaml.MappingNode) or parent.flow_style:  # _pair found the key, so a mapping
+        msg = f"{key}: its section is not a block mapping in the file; edit it by hand"
+        raise RefusedError(msg)
+    if len(parent.value) == 1:
+        msg = f"{key}: the only key of its section; edit it by hand"
+        raise RefusedError(msg)
+    key_node, value = pair
+    last = _last(value)
+    if isinstance(value, yaml.MappingNode) or _block_scalar(last):
+        msg = f"{key}: a mapping or a block scalar in the file; edit it by hand"
+        raise RefusedError(msg)
+    if value.start_mark.index < key_node.end_mark.index:  # an alias: its node's text lies at the anchor
+        msg = f"{key}: an alias in the file; edit it by hand"
+        raise RefusedError(msg)
+    start = key_node.start_mark.index
+    line_start = max(text.rfind(c, 0, start) for c in LINE_BREAKS) + 1
+    if text[line_start:start].strip(" \t"):
+        msg = f"{key}: does not start its line; edit it by hand"
+        raise RefusedError(msg)
+    end = _line_end(text, last.end_mark.index)
+    end += 2 if text.startswith("\r\n", end) else min(1, len(text) - end)  # the line break goes too
+    return text[:line_start] + text[end:], "removed"
+
+
 def check_keys(example: yaml.Node, items: list[tuple[str, list[str], str]]) -> None:
     """RefusedError for a key that config.yaml.example lacks or holds as a section."""
     for key, parts, _ in items:
@@ -209,16 +282,24 @@ def _plain(value: config.Yaml) -> config.Yaml:
     return value
 
 
-def check_edit(original: str, edited: str, items: list[tuple[str, list[str], str]]) -> None:
-    """CheckError unless the edited text loads as the original with only the given keys set to their values."""
-    keys = ", ".join(key for key, _, _ in items)
-    msg = f"the edited file does not load as the original with only {keys} set (a duplicate key, an alias, or a value"
-    msg += " that breaks its surroundings)"
+def check_edit(
+    original: str, edited: str, items: list[tuple[str, list[str], str]], removals: list[tuple[str, list[str]]]
+) -> None:
+    """CheckError unless the edited text loads as the original with only the removed keys gone, the given keys set."""
+    keys = ", ".join([key for key, _ in removals] + [key for key, _, _ in items])
+    msg = f"the edited file does not load as the original with only {keys} changed (a duplicate key, an alias, or a"
+    msg += " value that breaks its surroundings)"
     try:
         expected = _plain(yaml.safe_load(original))
         loaded: config.Yaml = yaml.safe_load(edited)
     except yaml.YAMLError:
         raise CheckError(msg) from None
+    for _, parts in removals:
+        node = expected
+        for part in parts[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            node.pop(parts[-1], None)  # an absent key: nothing to drop
     for _, parts, value in items:
         node = expected
         for part in parts[:-1]:
@@ -268,16 +349,25 @@ def writable(path: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Apply every KEY=VALUE to the config file in 1 checked, atomic write; print 1 line per key."""
-    parser = argparse.ArgumentParser(description="Set config.yaml keys, keeping comments and formatting.")
+    """Apply every --remove KEY and KEY=VALUE to the config file in 1 checked, atomic write; print 1 line per key."""
+    parser = argparse.ArgumentParser(description="Set and remove config.yaml keys, keeping comments and formatting.")
     parser.add_argument("--config", type=Path, default=config.DEFAULT, help="config file (default: config.yaml)")
-    parser.add_argument("items", nargs="+", metavar="KEY=VALUE", help="a dotted key and its YAML value")
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--remove", action="append", default=[], metavar="KEY", help="a dotted key config.yaml.example no longer has"
+    )
+    parser.add_argument("items", nargs="*", metavar="KEY=VALUE", help="a dotted key and its YAML value")
+    args = parser.parse_intermixed_args(argv)  # --remove before, between or after the KEY=VALUEs
     path: Path = args.config
     raw: list[str] = args.items
+    raw_removals: list[str] = args.remove
+    if not raw and not raw_removals:
+        parser.error("give at least 1 KEY=VALUE or --remove KEY")
     try:
         items = [parse(n, item) for n, item in enumerate(raw, 1)]
-        check_keys(compose(config.EXAMPLE.read_text(encoding="utf-8"), "config.yaml.example"), items)
+        removals = [(key, parse_removal(n, key)) for n, key in enumerate(raw_removals, 1)]
+        example = compose(config.EXAMPLE.read_text(encoding="utf-8"), "config.yaml.example")
+        check_keys(example, items)
+        check_removals(example, removals)
         try:
             original = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as e:
@@ -286,6 +376,9 @@ def main(argv: list[str] | None = None) -> int:
         writable(path)
         text = original
         lines: list[str] = []
+        for key, parts in removals:
+            text, done = remove(text, key, parts)
+            lines.append(f"{done} {key}")
         for key, parts, value in items:
             text, done = edit(text, key, parts, value)
             lines.append(f"{done} {key}")
@@ -293,7 +386,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"set_config: {e}; {path} untouched\n")
         return 2
     try:
-        check_edit(original, text, items)  # every run: an `unchanged` 1st copy of a duplicate key is still refused
+        # every run: an `unchanged` 1st copy of a duplicate key is still refused
+        check_edit(original, text, items, removals)
         if text != original:
             write(path, text)
     except CheckError as e:

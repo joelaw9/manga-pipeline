@@ -341,3 +341,142 @@ def test_the_program_checks_error_names_the_file_not_its_part(cfg_file, capsys):
     err = capsys.readouterr().err
     assert ".part" not in err, "the error names the config file"
     assert str(cfg_file) in err, "the error names the config file"
+
+
+OLD = '  avifdec: "/opt/libavif/avifdec"   # a tool the program dropped'
+AFTER = '  avifenc: "/opt/libavif/avifenc"'  # the example's line OLD is placed after
+
+
+def with_lines(cfg_file, lines, *, crlf=False):
+    """Write the example with the lines placed after its tools.avifenc line; return (example text, written text)."""
+    full = cfg_file.read_text(encoding="utf-8")
+    text = full.replace(f"{AFTER}\n", f"{AFTER}\n{lines}\n", 1)
+    if crlf:
+        full, text = full.replace("\n", "\r\n"), text.replace("\n", "\r\n")
+    cfg_file.write_bytes(text.encode())
+    return full, text
+
+
+@budget(load="fs")
+def test_a_removed_keys_line_and_its_comment_go(cfg_file, capsys):
+    full, _ = with_lines(cfg_file, OLD)
+    assert run(cfg_file, "--remove", "tools.avifdec") == 0
+    assert cfg_file.read_bytes() == full.encode(), "the key's line goes, its comment with it, every other byte stays"
+    assert capsys.readouterr().out == "removed tools.avifdec\n"
+
+
+@budget(load="fs")
+def test_a_removed_block_lists_items_go_and_comment_lines_around_it_stay(cfg_file):
+    full, _ = with_lines(cfg_file, "  # before\n  old_list:   # c\n    - a\n    # between\n    - b\n  # after")
+    assert run(cfg_file, "--remove", "tools.old_list") == 0
+    expected = full.replace(f"{AFTER}\n", f"{AFTER}\n  # before\n  # after\n", 1)
+    assert cfg_file.read_bytes() == expected.encode(), "the key line and its items go; the comment lines around stay"
+
+
+@pytest.mark.parametrize("key", ["tools.avifdec", "gone.key"], ids=["key", "section"])
+@budget(load="fs")
+def test_an_absent_key_is_no_edit(cfg_file, key, capsys):
+    before = cfg_file.stat().st_mtime_ns
+    assert run(cfg_file, "--remove", key) == 0
+    assert capsys.readouterr().out == f"absent {key}\n"
+    assert cfg_file.stat().st_mtime_ns == before, "nothing to write"
+
+
+@pytest.mark.parametrize(
+    ("lines", "args"),
+    [
+        (OLD, ["--remove", "tools.avifdec=x"]),  # a KEY=VALUE, not a key
+        (OLD, ["--remove", "tools..avifdec"]),  # an empty key part
+        (OLD, ["--remove", "tools.avifdec", "--remove", "tools.avifdec"]),  # named twice
+        (OLD, ["--remove", "export.rewrites_open"]),  # the example has it
+        (OLD, ["--remove", "export"]),  # the example has it as a section
+        (OLD, ["--remove", "paths.kavita_path_map./manga"]),  # under an empty example mapping: a live entry
+        (OLD, ["--remove", "export.rewrites_open.x"]),  # under an example value
+        ("  oldmap:\n    a: 1", ["--remove", "tools.oldmap"]),  # a mapping in the file
+        ("  old: |\n    x", ["--remove", "tools.old"]),  # a block scalar
+        ("  old:\n    - a\n    - |\n      x\n  # c", ["--remove", "tools.old"]),  # a block list ending in one
+        ("  ? old\n  : 1", ["--remove", "tools.old"]),  # the key does not start its line
+        ("  avifdec: &a x\n  other: *a", ["--remove", "tools.other"]),  # an alias
+    ],
+    ids=[
+        "equals",
+        "empty-part",
+        "twice",
+        "example-key",
+        "example-section",
+        "free-mapping",
+        "under-value",
+        "mapping",
+        "block-scalar",
+        "list-ending-block-scalar",
+        "explicit-key",
+        "alias",
+    ],
+)
+@budget(load="fs")
+def test_a_refused_removal_leaves_the_file_untouched(cfg_file, lines, args, capsys):
+    _, text = with_lines(cfg_file, lines)
+    assert run(cfg_file, *args) == 2, "refused as bad input"
+    assert cfg_file.read_bytes() == text.encode(), "the file is untouched"
+    assert "untouched" in capsys.readouterr().err, "the refusal says the file is untouched"
+
+
+@pytest.mark.parametrize(
+    ("tail", "key"),
+    [("oldsec:\n  k: 1\n", "oldsec.k"), ("oldsec: {k: 1, j: 2}\n", "oldsec.k")],
+    ids=["only-key", "flow-section"],
+)
+@budget(load="fs")
+def test_a_removal_its_section_cannot_take_is_refused(cfg_file, tail, key, capsys):
+    text = cfg_file.read_text(encoding="utf-8") + tail
+    cfg_file.write_bytes(text.encode())
+    assert run(cfg_file, "--remove", key) == 2, "refused as bad input"
+    assert cfg_file.read_bytes() == text.encode(), "the file is untouched"
+    assert "untouched" in capsys.readouterr().err
+
+
+@budget(load="fs")
+def test_removing_the_1st_copy_of_a_duplicate_key_is_refused_by_the_edit_check(cfg_file, capsys):
+    _, text = with_lines(cfg_file, f"{OLD}\n  avifdec: x")
+    refused_by_the_edit_check(cfg_file, text, "--remove=tools.avifdec", capsys)
+
+
+@budget(load="fs")
+def test_removing_an_aliased_value_is_refused_by_the_edit_check(cfg_file, capsys):
+    _, text = with_lines(cfg_file, "  avifdec: &a x\n  other: *a")
+    refused_by_the_edit_check(cfg_file, text, "--remove=tools.avifdec", capsys)
+
+
+@budget(load="fs")
+def test_a_removal_and_a_set_make_1_checked_write(cfg_file, capsys):
+    _, text = with_lines(cfg_file, OLD)
+    cfg_file.write_bytes(replace_line(text, "  claude_model:", None).encode())
+    # --remove after the KEY=VALUE: either order is taken
+    assert run(cfg_file, "junk.claude_model=''", "--remove", "tools.avifdec") == 0, "the whole change passes the check"
+    assert capsys.readouterr().out == "removed tools.avifdec\nadded junk.claude_model\n", "removals print first"
+    cfg = config.load(cfg_file, env={})
+    assert "avifdec" not in cfg["tools"], "the dropped key is gone"
+    assert cfg["junk"]["claude_model"] == "", "the new key is added"
+
+
+@budget(load="fs")
+def test_a_removal_in_a_crlf_file_keeps_crlf(cfg_file):
+    full, _ = with_lines(cfg_file, OLD, crlf=True)
+    assert run(cfg_file, "--remove", "tools.avifdec") == 0
+    assert cfg_file.read_bytes() == full.encode(), "the line and its CRLF go; the rest keeps CRLF"
+
+
+@budget(load="fs")
+def test_a_removed_value_or_a_removal_argument_is_never_printed(cfg_file, capsys):
+    with_lines(cfg_file, f"  avifdec: {SHOWN}")
+    run(cfg_file, "--remove", f"tools.avifdec={SHOWN}")
+    run(cfg_file, "--remove", "tools.avifdec")
+    out, err = capsys.readouterr()
+    assert SHOWN not in out + err, "a removed value, or an argument holding =, is never printed"
+
+
+@budget(load="fs")
+def test_a_run_with_nothing_to_do_is_a_usage_error(cfg_file):
+    with pytest.raises(SystemExit) as exit_info:
+        run(cfg_file)
+    assert exit_info.value.code == 2, "argparse's usage error"
