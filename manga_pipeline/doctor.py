@@ -1,7 +1,8 @@
 """Read-only drift & health check (`state doctor`, SPEC "CLI").
 
 Reads 1 consistent read-only DB snapshot, closes it before any share or service call, then checks:
-1. published_file.library_path files exist on disk (when paths.library is mounted),
+1. published_file.library_path files of in-scope series (workflow.SCOPE) exist on disk (when paths.library is
+   mounted),
 2. retention.protected_paths (open rebuilds, queued restores, pending rewrites) exist on disk,
 3. paths.naming_overrides/*.yaml parse cleanly and match at least 1 series.rules_key,
 4. linked suwayomi_manga rows and series.kavita_series_id rows still exist in Suwayomi/Kavita (bulk-checked;
@@ -16,6 +17,7 @@ from manga_pipeline import config, db, errors, retention, volumes, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
+from manga_pipeline.db import sql
 
 
 class DoctorError(Exception):
@@ -36,7 +38,11 @@ def _read_snapshot(cfg: config.Config) -> _Snapshot:
     with db.read_only_snapshot(cfg) as conn:
         published = [
             (int(r[0]), str(r[1]))
-            for r in conn.execute("SELECT id, library_path FROM published_file ORDER BY id").fetchall()
+            for r in conn.execute(
+                sql.SQL("""SELECT pf.id, pf.library_path FROM published_file pf JOIN series s ON s.id = pf.series_id
+                    WHERE {scope} ORDER BY pf.id""").format(scope=workflow.SCOPE),
+                workflow.scope_params(cfg),
+            ).fetchall()
         ]
         protected = retention.protected_stored(conn)
         rules_keys = {

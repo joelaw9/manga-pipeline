@@ -658,6 +658,38 @@ def test_state_doctor_reports_an_unmappable_path_and_a_dropped_share_as_problems
     assert "problem: share unreachable: " in out, "a dropped share is a problem line, not a traceback"
 
 
+@budget(load="db", seconds=5)
+def test_state_doctor_checks_only_in_scope_series_files(tmp_path, monkeypatch, capsys):
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    library_id = cfg["kavita"]["library_id"]
+    with closing(db.connect(cfg)) as conn:
+        inside = add_series(conn, "Alpha", origin="kavita", kavita_library_id=library_id)
+        other_library = add_series(conn, "Beta", origin="kavita", kavita_library_id=library_id + 1)
+        new = add_series(conn, "Gamma")
+        with db.transaction(conn):
+            for sid, name in ((inside, "Alpha"), (other_library, "Beta"), (new, "Gamma")):
+                conn.execute(
+                    """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+                    VALUES (%s, %s, '["",null,null,1,""]', 'pipeline', 'confirmed')""",
+                    (sid, f"library/{name}/Ch.1.cbz"),
+                )
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "library/Alpha/Ch.1.cbz" in out, "a missing file of a series in the library is a problem"
+    assert "library/Gamma/Ch.1.cbz" in out, "a missing file of a series Kavita does not hold yet is a problem"
+    assert "library/Beta/Ch.1.cbz" not in out, "a series in another Kavita library is out of scope: not checked"
+
+    present = config.abs_path(cfg["paths"]["library"]) / "Alpha" / "Ch.1.cbz"
+    present.parent.mkdir(parents=True, exist_ok=True)
+    present.write_bytes(b"ok")
+    assert cli.main(["--config", cfg_path, "--set", 'series.only=["Alpha"]', "state", "doctor"]) == 0, (
+        "a series series.only leaves out is out of scope: its missing file is no problem"
+    )
+    assert "doctor: ok" in capsys.readouterr().out
+
+
 @budget(load="db", seconds=3)
 def test_sigterm_during_run_part_skips_finally_db_writes(tmp_path):
     cfg: config.Config = {
