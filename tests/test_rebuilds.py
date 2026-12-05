@@ -241,7 +241,7 @@ def test_a_rebuild_counts_and_claims_with_conversions_and_holds_no_new_download(
 
 def _report(world):
     with closing(db.read_only(world.cfg)) as conn:
-        return status.report(conn)
+        return status.report(conn, config.cached()["workflow"]["attempt_limit"])
 
 
 @budget(load="db", seconds=10)

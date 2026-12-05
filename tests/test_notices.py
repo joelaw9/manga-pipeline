@@ -54,7 +54,7 @@ def chapter(world):
 def listed_notes(world):
     """Return the chapter notes `status` lists."""
     with closing(db.read_only(world.cfg)) as conn:
-        lines = status.report(conn)
+        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
     start = lines.index("Chapter notes:") + 1
     return [line for line in lines[start:] if line.startswith("  chapter ")]
 

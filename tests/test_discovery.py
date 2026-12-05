@@ -544,7 +544,7 @@ def test_existing_dated_excludes_redownloading_chapters_with_original(world):
 
 @budget(load="db")
 def test_r8_placement_uses_published_files_waits_for_sibling_and_records_note(world):
-    """Checks R8 placement with published_file rows (0, kind=None main/side, nan), sibling wait, and placed note."""
+    """Checks R8 placement with published_file rows (0, main and side, nan), sibling wait, and placed note."""
     chapter_id, _ = discovered(world, "Oneshot", data=cbz(comicinfo=comicinfo(Year="2024", Month="3", Day="1")))
     ((sid,),) = world.rows("SELECT series_id FROM chapter WHERE id = %s", chapter_id)
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
@@ -554,8 +554,8 @@ def test_r8_placement_uses_published_files_waits_for_sibling_and_records_note(wo
                 (library_path, series_id, identity, state, origin, kind, comicinfo_number, comicinfo_date)
             VALUES
                 ('library/S/Ch.0.cbz', %s, '["",null,null,0,""]', 'confirmed', 'pipeline', 'main', '0', '2024-01-01'),
-                ('library/S/Ch.2.cbz', %s, '["",null,null,2,""]', 'confirmed', 'pipeline', NULL, '2', '2024-06-01'),
-                ('library/S/Side.cbz', %s, '["",null,"side",1,""]', 'confirmed', 'pipeline', NULL, '1', '2024-02-01'),
+                ('library/S/Ch.2.cbz', %s, '["",null,null,2,""]', 'confirmed', 'pipeline', 'main', '2', '2024-06-01'),
+                ('library/S/Side.cbz', %s, '["",null,"side",1,""]', 'confirmed', 'pipeline', 'side', '1', '2024-02-01'),
                 ('library/S/Bad.cbz', %s, '["",null,null,9,""]', 'confirmed', 'pipeline', 'main', 'nan', '2024-02-15')
             """,
             (sid, sid, sid, sid),

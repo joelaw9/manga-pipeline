@@ -1221,7 +1221,11 @@ def test_a_forced_avif_that_fails_goes_out_untouched_without_the_cover(site):
 def listed(site, chapter_id):
     """Return the notes status lists for the chapter ([] when it lists none)."""
     head = f"  chapter {chapter_id} ("
-    return [line.split("): ", 1)[1] for line in status.report(site.conn) if line.startswith(head)]
+    return [
+        line.split("): ", 1)[1]
+        for line in status.report(site.conn, config.cached()["workflow"]["attempt_limit"])
+        if line.startswith(head)
+    ]
 
 
 def converted(site, chapter_id):
@@ -1507,7 +1511,9 @@ def test_status_lists_done_chapters_notes_of_the_last_7_days_and_counts_older_on
     assert listed(site, old) == [], "a done chapter updated 8 days ago is not listed"
     assert listed(site, recent) == [f"note {recent}"]
     assert listed(site, open_) == [f"note {open_}"], "an open chapter is listed however old"
-    assert "  1 done chapter(s) with notes, updated over 7 days ago: not listed" in status.report(site.conn)
+    assert "  1 done chapter(s) with notes, updated over 7 days ago: not listed" in status.report(
+        site.conn, config.cached()["workflow"]["attempt_limit"]
+    )
 
 
 @budget(load="pool")
@@ -1527,7 +1533,7 @@ def test_status_counts_done_chapters_with_only_routine_notes_apart(site):
                 "UPDATE chapter SET notes = %s, status = %s, updated_at = %s WHERE id = %s",
                 (json.dumps(notes), state, (now - timedelta(days=days)).isoformat(), chapter_id),
             )
-    lines = status.report(site.conn)
+    lines = status.report(site.conn, config.cached()["workflow"]["attempt_limit"])
     assert listed(site, only) == [], "a done chapter with only routine notes is not listed"
     assert listed(site, mixed) == [short], "a done chapter's routine notes are left out"
     assert listed(site, open_) == [f"{blank}; {width}"], "an open chapter is listed whole"

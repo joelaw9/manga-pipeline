@@ -46,12 +46,10 @@ def _existing_dated(conn: db.Connection, series_id: int, exclude_chapter_id: int
     """Return [(chapter number, ISO date or None)] of a series' published and open main chapters (for R8 placement)."""
     out: list[tuple[float, str | None]] = []
     for r in conn.execute(
-        """SELECT comicinfo_number, comicinfo_date, kind, identity FROM published_file
-        WHERE series_id = %s AND comicinfo_number IS NOT NULL AND (kind = 'main' OR kind IS NULL)""",
+        """SELECT comicinfo_number, comicinfo_date FROM published_file
+        WHERE series_id = %s AND comicinfo_number IS NOT NULL AND kind = 'main'""",
         (series_id,),
     ):
-        if r["kind"] is None and names.read_identity(r["identity"])[2]:
-            continue
         try:
             num = float(r["comicinfo_number"])
         except ValueError:

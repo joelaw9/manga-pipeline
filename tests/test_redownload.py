@@ -499,7 +499,7 @@ def test_status_lists_re_downloads_notes_and_the_commands_that_settle_a_chapter(
     world.download(world.manga_id, "Chapter 24", data=_cbz_with_pages(page, page))
     world.run(intake)
     with closing(db.connect(world.cfg)) as conn:
-        text = "\n".join(status.report(conn))
+        text = "\n".join(status.report(conn, config.cached()["workflow"]["attempt_limit"]))
     assert "waiting on Src (EN) chapter" in text, text
     assert "tried: none" in text, text
     assert "-> retry 2, chapter use 2 SUWAYOMI_CHAPTER_ID, chapter drop 2" in text
@@ -714,6 +714,20 @@ def test_same_source_refresh_source_unavailable_stays_retryable_and_fails(world)
     assert (status_, attempts) == ("ready", 1), "transient same-source outage fails at 1 attempt instead of needs_human"
     assert "Src (EN)" in error
     assert state(world)["same_source_done"] is False, "same_source stays retryable after transient outage"
+
+
+@budget(load="db")
+def test_a_same_source_outage_with_no_numbering_reference_fails_and_stays_retryable(world):
+    old_id = exhausted(world)
+    for chapter_id in [i for i, r in world.suwayomi.chapter_rows.items() if r["mangaId"] == world.manga_id]:
+        del world.suwayomi.chapter_rows[chapter_id]
+    world.suwayomi.unavailable.add(world.suwayomi.manga_rows[world.manga_id]["sourceId"])
+    command(cli.retry, world, chapter=1, series=None)
+    world.run(intake)
+    ((status_, attempts, error),) = world.rows("SELECT status, attempts, last_error FROM chapter")
+    assert (status_, attempts) == ("ready", 1), "a source that could not answer is tried again, not left to a person"
+    assert "Src (EN)" in error, error
+    assert old_id not in world.suwayomi.chapter_rows
 
 
 @budget(load="db")
@@ -962,6 +976,9 @@ def test_pick_from_hit_reads_stored_chapters_for_in_library_completed_manga(worl
         assert isinstance(picked, dict)
         assert picked["chapter_id"] == world.other_chapters[12]
         assert world.other in called
+        assert world.other not in ctx.suwayomi_cache.fetched_chapters, (
+            "a stored list is never taken for a fresh fetch, which a same-source refresh reads"
+        )
 
 
 @budget(load="pure")

@@ -472,7 +472,7 @@ def test_status_sections_come_from_1_snapshot(tmp_path, monkeypatch):
                 return cursor
 
             monkeypatch.setattr(conn, "execute", execute)
-            lines = status.report(conn)
+            lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
         assert len(reads) > 1, "the report read through execute, so the part's write fell between its reads"
         assert one(writer, "SELECT count(*) FROM chapter WHERE identity = 'c1'") == 1, "the part wrote mid-report"
     entries = [line for line in lines if line.startswith("  ")]

@@ -654,7 +654,7 @@ def end_waits(
                     (error, now(ctx.conn), chapter["id"], on),
                 ).fetchone()
                 if updated is not None and updated["attempts"] >= limit:
-                    needs_human(ctx.conn, "chapter", chapter["id"], f"{error} (after {limit} attempts)")
+                    needs_human(ctx.conn, "chapter", chapter["id"], f"{error} (attempt limit {limit} reached)")
             if isinstance(e, stop_on):
                 return
             continue
@@ -693,7 +693,7 @@ def charge_waits(ctx: Context, on: str, reason: str, waited_since: str, at: str)
     ).fetchall()
     for row in rows:
         if row["attempts"] >= limit:
-            needs_human(ctx.conn, "chapter", row["id"], f"{reason} (after {limit} attempts)")
+            needs_human(ctx.conn, "chapter", row["id"], f"{reason} (attempt limit {limit} reached)")
     return len(rows)
 
 
@@ -1224,7 +1224,7 @@ def _outcome_columns(
         return (
             sql.SQL("status = 'ready', attempts = %s, last_error = %s, retry_after = %s"),
             (attempts, outcome.error, after(stamp, RETRY_PAUSE)),
-            f"{outcome.error} (after {limit} attempts)" if attempts >= limit else None,
+            f"{outcome.error} (attempt limit {limit} reached)" if attempts >= limit else None,
         )
     set_: sql.SQL
     values: tuple[object, ...]

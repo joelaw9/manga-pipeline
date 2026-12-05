@@ -146,7 +146,7 @@ def test_status_lists_downloads_not_taken_and_published_files_never_confirmed(wo
                 (series_id,),
             )
     with closing(db.read_only(world.cfg)) as conn:
-        text = "\n".join(status.report(conn))
+        text = "\n".join(status.report(conn, config.cached()["workflow"]["attempt_limit"]))
     assert "Downloads not taken:\n" in text
     assert "new series, metadata not fetched yet" in text
     assert "Published files never confirmed:\n  /lib/Ch.9.cbz" in text
