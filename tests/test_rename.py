@@ -422,6 +422,27 @@ def test_kavita_is_renamed_before_the_folder_moves_when_no_file_changes(world, m
 
 
 @budget(load="db", seconds=10)
+def test_a_names_only_rename_does_not_wait_on_a_folder_kavita_cannot_name(world, monkeypatch):
+    sid = checked(world, "Solo Leveling", name="Solo Leveling")
+    kid, _ = kavita(world, sid)
+    world.kavita.series_rows[kid]["name"] = "Wrong Name"
+
+    def two_folders(_kid):
+        msg = "series spans 2 folders"
+        raise kavita_client.FolderError(msg)
+
+    monkeypatch.setattr(world.kavita, "series_folder", two_folders)
+    outcome = rename.Outcome()
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        rename.apply(ctx, rename.check(ctx, rename.read_db(world.cfg, conn, [sid])), outcome)
+    assert ([o.series["id"] for o in outcome.renamed], outcome.moved) == ([sid], []), (
+        "no folder moved and no file changed: nothing for Kavita to follow"
+    )
+    assert kavita(world, sid)[1][0] == "Solo Leveling", "renamed in Kavita"
+
+
+@budget(load="db", seconds=10)
 def test_an_override_file_that_cannot_be_read_is_a_line_of_the_status_list(world, monkeypatch):
     sid = checked(world, "Solo Leveling")
 
