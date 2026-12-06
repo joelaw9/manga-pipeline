@@ -219,6 +219,24 @@ def test_the_newest_download_chapter_of_another_source_is_not_taken(world):
 
 
 @budget(load="db", seconds=30)
+def test_a_newer_dropped_download_chapter_of_the_same_source_is_not_taken(world):
+    row = published(world)
+    world.rows(  # a newer copy of the same download name and source, dropped by a person
+        """INSERT INTO chapter (series_id, kind, identity, number, download_path, source, source_url, stage, status,
+            content_digest, last_error, discovered_at, updated_at)
+        SELECT series_id, kind, identity, number, download_path, source, 'https://dropped/3', stage, status,
+            content_digest, %s, discovered_at, updated_at
+        FROM chapter WHERE id = 1 RETURNING id""",
+        workflow.DROPPED_BY_PERSON,
+    )
+    ((url,),) = world.rows("SELECT source_url FROM chapter WHERE id = 1")
+    rebuild(world, row["id"])
+    assert world.rows("SELECT source_url FROM chapter WHERE status <> 'done'") == [(url,)], (
+        "a dropped download chapter is never the one a rebuild takes its URL from"
+    )
+
+
+@budget(load="db", seconds=30)
 def test_a_rebuild_counts_and_claims_with_conversions_and_holds_no_new_download(world):
     row = published(world)
     rebuild(world, row["id"])
