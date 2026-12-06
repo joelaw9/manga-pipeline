@@ -26,6 +26,7 @@ Constants are the bulk converter's, frozen: the stored decisions were made with 
 import bisect
 import functools
 import itertools
+import shlex
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Literal, NamedTuple, NotRequired, TypedDict
@@ -538,11 +539,21 @@ def watermarks(
     bands = [r for r in removed if r["where"] == "tail"]
     counts = Counter([r["decision"] for r in bands] + list(chained))
     marks = {d for d, n in counts.items() if n >= MARK_MIN_BANDS}
-    sigs = [s for s in map(images.sig_from_str, middle) if not images.unsignable(s)] + list(known)
+    is_mark = mark_keys(middle, known)
     for r in bands:
-        if r["decision"] not in marks and any(images.matches(images.sig_from_str(r["key"]), s) for s in sigs):
+        if r["decision"] not in marks and is_mark(r["key"]):
             marks.add(r["decision"])
     return marks
+
+
+def mark_keys(middle: Iterable[str], known: Iterable[images.Signature]) -> Callable[[str], bool]:
+    """Return is_mark(key), the watermark key test (watermarks, the beside anchors).
+
+    Whether a decision's key matches a middle block (an unsignable one matches nothing) or one of `known`, the series'
+    remembered watermark keys.
+    """
+    sigs = [s for s in map(images.sig_from_str, middle) if not images.unsignable(s)] + list(known)
+    return lambda key: any(images.matches(images.sig_from_str(key), s) for s in sigs)
 
 
 def tail_pieces(layout: an.Layout, taken: Iterable[strip.Rows], start: int) -> list[TailPiece]:
@@ -907,20 +918,16 @@ def _anchors(
 ) -> list[strip.Rows]:
     """Return the rows junk decisions removed that a beside block may lie next to.
 
-    Matches, cards, cuts and pieces of a decision that acted as no watermark: not in `marks`, nor a head match whose
-    key matches a middle block (an unsignable one matches nothing) or a remembered watermark key.
+    Matches, cards, cuts and pieces of a decision that acted as no watermark: not in `marks`, nor the decision of a
+    head match whose key is a watermark key (mark_keys).
     """
-    sigs = [s for s in map(images.sig_from_str, middle) if not images.unsignable(s)] + list(known)
-    out = [
-        (r["start"], r["end"])
-        for r in removed
-        if r["decision"] not in marks
-        and not (r["where"] == "head" and any(images.matches(images.sig_from_str(r["key"]), s) for s in sigs))
-    ]
+    is_mark = mark_keys(middle, known)
+    acted = set(marks) | {r["decision"] for r in removed if r["where"] == "head" and is_mark(r["key"])}
+    out = [(r["start"], r["end"]) for r in removed if r["decision"] not in acted]
     out += [
         (r["start"], r["end"])
         for r in ranges
-        if r["why"] in ("card", "cut", "piece") and r["decision"] is not None and r["decision"] not in marks
+        if r["why"] in ("card", "cut", "piece") and r["decision"] is not None and r["decision"] not in acted
     ]
     return out
 
@@ -1050,7 +1057,7 @@ def miss_text(m: an.Miss, agreed_in: str | None = None) -> str:
         "fix or undo the decision"
         if agreed_in is None
         else f"it acts here by agreement: give this series its own with junk redecide {m['decision']} junk --series "
-        f"{agreed_in}"
+        f"{shlex.quote(agreed_in)}"
     )
     if m["why"] == "cap" and m["segment"] is not None:
         return f"junk decision {m['decision']}'s {what} grows past its segment at rows {a}-{b}: {fix}"
@@ -1066,7 +1073,8 @@ def decide(
 ) -> StripDecision:
     """Apply decisions to a strip scan, in the old order (SPEC "Junk decisions": chains and cuts).
 
-    decide_unit(kind, sig text) -> the deciding row (dict-like with "id", "verdict", "key", "chain", "decided_at") or
+    decide_unit(kind, sig text) -> the deciding row (dict-like with "id", "verdict", "key", "chain", "decided_at",
+    "decider", and a stand-in's "agreeing" and "agreed_in": store.Decisions.decide's) or
     None; known: the series' watermark keys (parsed); cuts: the series' active cut decisions, oldest first; render(a,
     b): the image of strip rows [a, b), called only when a chain or a cut decision is tried (None: none may be).
     Returns {"removed": final ranges (after the join rule), "undecided": [{"kind", "start", "end", "where", "sig",

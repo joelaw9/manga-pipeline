@@ -5,13 +5,17 @@ block under 200 px beside rows a junk decision removed is marked beside (offered
 """
 
 import numpy as np
+import pytest
 
+from manga_pipeline.junk import store as junk_store
 from manga_pipeline.junk import strip_units as su
 
 from tests import pages as fx
-from tests.test_junk_strip import flat_block, save_one, store, tsig
+from tests.builders import db_row
+from tests.test_junk_strip import DECIDED, flat_block, save_one, store, tsig
 from tests.timing import budget
 
+CHAIN = '{"below":[{"ref":[["S","c.cbz",0]],"segments":[{"kind":"edge"}],"src":null}]}'
 HEIGHT = 20000  # a strip whose head (0-6000) and tail (14000-20000) regions are apart
 
 
@@ -112,8 +116,8 @@ def test_a_short_line_above_the_first_tail_band_is_beside_it():
 
 
 @budget(load="pure")
-def test_a_short_line_past_a_cut_without_credit_is_beside_it():
-    """A head removal starts no credit: a line past the last removed range is beside it, whatever the tail pass does."""
+def test_a_short_line_past_the_last_head_removal_is_beside_it():
+    """A head removal starts no credit: a line past the last removed range is beside it (no tail pass sees it)."""
     got = su.decide(scan(blocks=[(100, 400, 1)], short=[(420, 450, 11)]), store(("block", tsig(1), "junk", 1)))
     assert beside_rows(got) == ([(420, 450)], []), got["undecided"]
 
@@ -154,3 +158,57 @@ def test_the_scan_records_a_signable_short_line_and_no_uniform_one(tmp_path):
     assert [(s["start"], s["end"], s["where"]) for s in sc["short"]] == [(1040, 1070, "head")], sc["short"]
     assert [(b["start"], b["end"]) for b in sc["blocks"]] == [(0, 1000)], "blocks are unchanged (the rest is middle)"
     assert np.asarray(line).std() > 0
+
+
+@budget(load="pure")
+def test_a_tail_watermark_removal_is_no_anchor():
+    """A decision removing 2 tail bands is a watermark: the short line above the first is not beside it."""
+    got = su.decide(
+        scan(blocks=[(19000, 19100, 1), (19500, 19600, 1)], short=[(18940, 18970, 11)]),
+        store(("block", tsig(1), "junk", 1)),
+    )
+    assert got["watermarks"] == [tsig(1)], got["watermarks"]
+    assert got["undecided"] == [], "no anchor: the short line is no unit offered"
+
+
+@budget(load="pure")
+def test_an_agreed_removal_is_an_anchor():
+    """A unit other series' agreement removed is removed junk: the line beside it is offered."""
+
+    def decide_unit(kind, sig):
+        if kind == "block" and sig == tsig(1):
+            return db_row(
+                id=1, verdict="junk", key=sig, chain=None, decided_at=DECIDED, decider=junk_store.AGREEMENT,
+                agreeing=(1, 2), agreed_in="S",
+            )  # fmt: skip
+        return None
+
+    got = su.decide(scan(blocks=[(1000, 1300, 1)], short=[(1340, 1370, 11)]), decide_unit)
+    assert beside_rows(got) == ([(1340, 1370)], []), got["undecided"]
+
+
+@budget(load="pure")
+def test_a_block_with_a_probe_decided_keep_is_not_beside():
+    """A block one of whose probes a keep decides was judged in part: it is not offered as beside."""
+    joins = [
+        {
+            "start": 1340,
+            "end": 1380,
+            "sig": tsig(5),
+            "uniform": False,
+            "rest": {"start": 1380, "end": 1440, "sig": tsig(6)},
+        }
+    ]
+    got = su.decide(
+        scan(blocks=[(1000, 1300, 1), (1340, 1440, 2, joins)]),
+        store(("block", tsig(1), "junk", 1), ("probe", tsig(5), "keep", 5)),
+    )
+    assert beside_rows(got) == ([], [(1340, 1440)]), got["undecided"]
+
+
+@budget(load="pure")
+def test_a_short_line_removed_by_a_chained_decision_has_its_chain_tried():
+    """A short line removed by a chained block decision: its chain is tried (here: no render, which fails fast)."""
+    chained = db_row(id=2, verdict="junk", key=tsig(2), chain=CHAIN, decided_at=DECIDED, decider="claude")
+    with pytest.raises(ValueError, match="no render"):
+        su.decide(scan(short=[(1000, 1030, 2)]), lambda _kind, sig: chained if sig == tsig(2) else None)
