@@ -76,11 +76,12 @@ class Named(NamedTuple):
 
 
 class CutArgs(NamedTuple):
-    """A cut proposal's arguments: its ranges, in the order given, credit and --inside."""
+    """A cut proposal's arguments: its ranges, in the order given, credit, --inside and --side (None: by the seeds)."""
 
     ranges: list[Named]
     credit: bool
     inside: bool
+    side: Side | None = None
 
 
 class EdgeArgs(NamedTuple):
@@ -527,7 +528,7 @@ class Piece(NamedTuple):
 class Version(NamedTuple):
     """1 version built from a chapter's named ranges.
 
-    Its chapter, its ranges as snapped, side, anchor seed, segments and JSON value.
+    Its chapter, its ranges as snapped, side, anchor seed, segments, JSON value and the hint its refusals carry.
     """
 
     chapter: int
@@ -536,6 +537,7 @@ class Version(NamedTuple):
     anchor: an.Seed
     pieces: list[Piece]
     value: Json
+    hint: str
 
 
 def _snap(layout: an.Layout, n: Named, gutter: int, *, inside: bool) -> strip.Rows:
@@ -569,10 +571,14 @@ def _snap(layout: an.Layout, n: Named, gutter: int, *, inside: bool) -> strip.Ro
     return a, b
 
 
-def _anchor(s: Strip, top: int, bottom: int, seeds: Sequence[an.Seed]) -> tuple[Side, an.Seed]:
-    """Return (side, seed) of ranges spanning [top, bottom): the end lying at a seed; Refused when neither does.
+def _anchor(
+    s: Strip, top: int, bottom: int, seeds: Sequence[an.Seed], side: Side | None
+) -> tuple[Side, an.Seed, an.Seed | None]:
+    """Return (side, seed, other) of ranges spanning [top, bottom): the end lying at a seed; Refused when none does.
 
-    Both ends at one: the seed ranking first in SEED_RANK, then the upper end.
+    side given (--side): that side's seed only (below: at the upper end, above: at the lower end), other None.
+    Otherwise both ends at one: the seed ranking first in SEED_RANK, then the upper end; other: the other end's best
+    seed by the same ranking, else None.
     """
     at: list[tuple[int, int, Side, an.Seed]] = []
     for sd in seeds:
@@ -583,17 +589,40 @@ def _anchor(s: Strip, top: int, bottom: int, seeds: Sequence[an.Seed]) -> tuple[
             at.append((an.SEED_RANK[sd["kind"]], 0, "below", sd))
         if sd["side"] == "above" and sd["pos"] >= bottom and sp[1] == bottom:
             at.append((an.SEED_RANK[sd["kind"]], 1, "above", sd))
+    if side is not None:
+        at = [t for t in at if t[2] == side]
+        if not at:
+            end, pos = ("upper", top) if side == "below" else ("lower", bottom)
+            near = sorted((sd for sd in seeds if sd["side"] == side), key=lambda sd: abs(sd["pos"] - pos))[:4]
+            msg = (
+                f"chapter {s.row['id']} rows {top}:{bottom}: the {end} end lies at no {side} seed (nearest {side}"
+                " seeds: " + ", ".join(f"{sd['kind']} at {sd['pos']}" for sd in near) + ")"
+            )
+            raise workflow.Refused(msg)
+        return side, min(at, key=lambda t: t[:2])[3], None
     if not at:
         near = sorted(seeds, key=lambda sd: min(abs(sd["pos"] - top), abs(sd["pos"] - bottom)))[:4]
         msg = f"chapter {s.row['id']} rows {top}:{bottom}: neither end lies at a seed (nearest seeds: " + (
             ", ".join(f"{sd['kind']} {sd['side']} at {sd['pos']}" for sd in near) + ")"
         )
         raise workflow.Refused(msg)
-    _, _, side, sd = min(at, key=lambda t: t[:2])
-    return side, sd
+    _, _, got, sd = min(at, key=lambda t: t[:2])
+    others = [t for t in at if t[2] != got]
+    return got, sd, (min(others, key=lambda t: t[:2])[3] if others else None)
 
 
-def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSig) -> list[Piece]:
+def _hint(other: an.Seed | None) -> str:
+    """Return the clause a version's refusals carry when its other end lies at a seed too (other), else ""."""
+    if other is None:
+        return ""
+    end = "lower" if other["side"] == "above" else "upper"
+    return (
+        f"; the {end} end lies at the {other['kind']} seed {other['side']} at {other['pos']}:"
+        f" --side {other['side']} anchors there"
+    )
+
+
+def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSig, hint: str) -> list[Piece]:
     """Return the segments of a chapter's snapped ranges outward from the anchor; Refused for what cannot be one.
 
     1 segment per span piece of a range (a uniform or unsignable piece is refused); the spans between 2 ranges must
@@ -628,13 +657,13 @@ def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSi
             )
             msg = (
                 f"chapter {chapter} rows {p.start}:{p.end}: an exact piece (a boundary inside span {sp[0]}-{sp[1]})"
-                f" must be {how}, so the span is verified whole"
+                f" must be {how}, so the span is verified whole{hint}"
             )
             raise workflow.Refused(msg)
     return walk
 
 
-def _interior_anchor(s: Strip, sd: an.Seed, pieces: Sequence[Piece]) -> None:
+def _interior_anchor(s: Strip, sd: an.Seed, pieces: Sequence[Piece], hint: str) -> None:
     """Refuse an anchor strictly inside a span unless the first segment is exact (it would match only there)."""
     inside = [sp for sp in s.layout.spans if sp[0] < sd["pos"] < sp[1]]
     if inside and not pieces[0].exact:
@@ -642,12 +671,12 @@ def _interior_anchor(s: Strip, sd: an.Seed, pieces: Sequence[Piece]) -> None:
         msg = (
             f"chapter {s.row['id']}: the anchor ({sd['kind']} seed {sd['side']} at {sd['pos']}) lies inside span"
             f" {x}-{y} (the edge of another removal there): only an exact piece (--inside, followed by the rest of the"
-            " span) may start there; else name ranges anchored at a span boundary"
+            f" span) may start there; else name ranges anchored at a span boundary{hint}"
         )
         raise workflow.Refused(msg)
 
 
-def _version(h: Hand, ranges: Sequence[Named], key: str, *, inside: bool) -> Version:
+def _version(h: Hand, ranges: Sequence[Named], key: str, *, inside: bool, side: Side | None) -> Version:
     """Return the version of a chapter's named ranges: snapped, anchored, its segments, src and ref (plan D2)."""
     s = h.strip
     layout = s.layout
@@ -661,9 +690,10 @@ def _version(h: Hand, ranges: Sequence[Named], key: str, *, inside: bool) -> Ver
         if b.start < a.end:
             msg = f"chapter {a.chapter}: ranges {a.start}:{a.end} and {b.start}:{b.end} overlap"
             raise workflow.Refused(msg)
-    side, sd = _anchor(s, snapped[0].start, snapped[-1].end, h.before["seeds"])
-    pieces = _segments(s, snapped, side, an.span_sigs(s.render))
-    _interior_anchor(s, sd, pieces)
+    side, sd, other = _anchor(s, snapped[0].start, snapped[-1].end, h.before["seeds"], side)
+    hint = _hint(other)
+    pieces = _segments(s, snapped, side, an.span_sigs(s.render), hint)
+    _interior_anchor(s, sd, pieces, hint)
     segments: list[Json] = [
         {"kind": p.kind, "h": round((p.end - p.start) / layout.width, chains.DECIMALS), "tiles": p.tiles}
         | ({"exact": True} if p.exact else {})
@@ -674,7 +704,7 @@ def _version(h: Hand, ranges: Sequence[Named], key: str, *, inside: bool) -> Ver
         "ref": [[key, str(s.row["id"]), sd["pos"]]],
         "src": {"file": PurePosixPath(s.row["download_path"]).name, "sha256": s.row["content_digest"]},
     }
-    return Version(s.row["id"], snapped, side, sd, pieces, value)
+    return Version(s.row["id"], snapped, side, sd, pieces, value, hint)
 
 
 def _already_removed(h: Hand, v: Version) -> list[str]:
@@ -696,7 +726,7 @@ def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
     """Refuse a version that matches nowhere in its own chapter over its named cut pieces (as snapped).
 
     The version is tried alone, overlap extension and its cap included. The refusal names the named cut ranges already
-    removed (_already_removed).
+    removed (_already_removed) and carries the version's hint.
     """
     alone = _cut_decision(inp, chains.text({v.side: [v.value]}), "human", credit=False)
     got = _decide(h.strip, _rules(inp, alone))
@@ -706,7 +736,7 @@ def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
         msg = f"chapter {h.strip.row['id']}: the version matches nowhere in its own chapter over its named pieces" + (
             f" ({'; '.join(new)})" if new else ""
         )
-        raise workflow.Refused("; ".join([msg, *_already_removed(h, v)]))
+        raise workflow.Refused("; ".join([msg, *_already_removed(h, v)]) + v.hint)
 
 
 # ---------------------------------------------------------------- plans
@@ -754,11 +784,14 @@ def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Pa
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id), list(by))
     hand = [_hand(_named_strip(cfg, inp, c, work), inp) for c in by]
-    versions = [_version(h, by[h.strip.row["id"]], inp.key, inside=args.inside) for h in hand]
+    versions = [_version(h, by[h.strip.row["id"]], inp.key, inside=args.inside, side=args.side) for h in hand]
     side = versions[0].side
     for v in versions[1:]:
         if v.side != side:
-            msg = f"chapter {v.chapter}'s ranges anchor {v.side}, chapter {versions[0].chapter}'s {side}: 1 side only"
+            msg = (
+                f"chapter {v.chapter}'s ranges anchor {v.side}, chapter {versions[0].chapter}'s {side}: 1 side only"
+                " (--side names 1 side for all versions)"
+            )
             raise workflow.Refused(msg)
     decision = _cut_decision(
         inp, chains.text({side: [v.value for v in versions]}), _decider(review_id), credit=args.credit
@@ -784,7 +817,7 @@ def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Pa
             " (a credit cut starts the credit block); check them on the sheets"
         )
     pieces = [Named(v.chapter, p.start, p.end, p.kind) for v in versions for p in v.pieces]
-    form: Json = ["cut", [list(n) for n in args.ranges], args.credit, args.inside]
+    form: Json = ["cut", [list(n) for n in args.ranges], args.credit, args.inside, args.side]
     return Plan(inp, _digest_args(form, decision), decision, hand, pieces, lines, None)
 
 
@@ -1358,7 +1391,11 @@ def command_text(args: CutArgs | EdgeArgs) -> str:
     if isinstance(args, EdgeArgs):
         return f"junk cut --edge {args.candidate} {args.side}"
     ranges = [f"{n.chapter}:{n.start}:{n.end}" + (":keep" if n.kind == "keep" else "") for n in args.ranges]
-    flags = [*(["--credit"] if args.credit else []), *(["--inside"] if args.inside else [])]
+    flags = [
+        *(["--credit"] if args.credit else []),
+        *(["--inside"] if args.inside else []),
+        *(["--side", args.side] if args.side is not None else []),
+    ]
     return " ".join(["junk cut", *ranges, *flags])
 
 
