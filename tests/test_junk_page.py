@@ -717,6 +717,14 @@ def test_a_dropped_half_is_not_joined(tmp_path):
 
 
 @budget(4.0, load="fs")
+def test_a_halved_pair_whose_band_is_unsignable_stays_2_pages(tmp_path):
+    """An unsignable band could take no decision: the pair is not recorded, so it is not joined and stays offered."""
+    with mock.patch.object(page_units.store, "unsignable", return_value=True):
+        sc = halved_chapter(tmp_path)
+    assert (sc["halves"], sc["bands"]) == ([], {}), "an unsignable band is no band: no pair"
+
+
+@budget(4.0, load="fs")
 def test_a_halved_pair_with_no_band_stays_2_pages(tmp_path):
     """Halves of 1 tall art image give no band: no pair is recorded or joined, and the halves keep their size reason."""
     sc = halved_chapter(tmp_path, card=False)

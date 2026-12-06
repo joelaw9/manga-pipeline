@@ -1035,7 +1035,8 @@ def halved_pairs(sizes: Sequence[Size], shape: float, cfg: SliceRepair = SLICE_R
     sizes: its content pages, in order. A pair: 2 consecutive pages of 1 width, both edge pages, heights within
     HALF_DIFF_PX, each under HALF_MAX of the page height and together taller than a page by more than band_tolerance.
     Its edges are its outer ones: top for a pair among the first END_HEAD pages, bottom for one among the last END_TAIL,
-    both when among both. Taken from the start, never overlapping.
+    both when among both. Paired over every content page from the start, never overlapping, then the edge ones kept (a
+    run of halves is paired as it was cut, not split at the edge pages' border).
     """
     n = len(sizes)
     head, tail = set(range(min(END_HEAD, n))), set(range(max(0, n - END_TAIL), n))
@@ -1045,16 +1046,16 @@ def halved_pairs(sizes: Sequence[Size], shape: float, cfg: SliceRepair = SLICE_R
     while k < n:
         (w0, h0), (w1, h1) = sizes[k - 1], sizes[k]
         page_h = w0 * shape
-        edges: tuple[Literal["top", "bottom"], ...] = tuple(e for e, side in sides if {k - 1, k} <= side)
         if (
-            edges
-            and w0
+            w0
             and w0 == w1
             and abs(h0 - h1) <= HALF_DIFF_PX
             and max(h0, h1) < HALF_MAX * page_h
             and h0 + h1 > page_h * (1 + cfg["band_tolerance"])
         ):
-            pairs.append(HalvedPair(k - 1, k, edges))
+            edges: tuple[Literal["top", "bottom"], ...] = tuple(e for e, side in sides if {k - 1, k} <= side)
+            if edges:
+                pairs.append(HalvedPair(k - 1, k, edges))
             k += 2
         else:
             k += 1

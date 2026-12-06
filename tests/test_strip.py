@@ -1006,11 +1006,15 @@ HALF = (600, 576)  # shape 1.42 at 600 px: a page is 852 px; 2 halves of 576 are
         ([(600, 852)] * 4 + [HALF, HALF], [(4, 5, ("bottom",))]),
         ([HALF, HALF], [(0, 1, ("top", "bottom"))]),
         ([HALF, HALF, HALF, (600, 852), (600, 852), (600, 852)], [(0, 1, ("top",))]),
+        ([(600, 852)] * 6 + [HALF] * 4, [(8, 9, ("bottom",))]),
     ],
-    ids=["head", "tail", "head-and-tail", "never-overlapping"],
+    ids=["head", "tail", "head-and-tail", "never-overlapping", "paired-as-cut-across-the-edge-border"],
 )
 def test_halved_pairs_are_equal_halves_among_the_edge_pages(sizes, want):
-    """2 edge pages of 1 width, heights within 2 px, each under 0.85 of a page, together over 1.01 pages."""
+    """2 edge pages of 1 width, heights within 2 px, each under 0.85 of a page, together over 1.01 pages.
+
+    A run of halves is paired from the chapter's start: halves 6-7 and 8-9, not 7-8 across the 2 images.
+    """
     assert strip.halved_pairs(sizes, ASPECT) == want, "a halved pair and its outer edges"
 
 
