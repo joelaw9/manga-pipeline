@@ -409,9 +409,13 @@ def _measure(ctx: workflow.Context, series_id: int, files: list[File]) -> tuple[
             paths = [path for path in paths if path not in bad]
     except UnreadableError as e:
         return Problem("unreadable", str(e))
+    except SampleError as e:  # the sample together, each of its files decoded alone
+        return Problem("undecodable", f"the layout sample cannot be decoded: {e}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    return Problem("undecodable", f"no file of the layout sample can be decoded: {'; '.join(left_out)}")
+    shown = "; ".join(left_out[:SHOWN_PROBLEMS])
+    more = f"; and {len(left_out) - SHOWN_PROBLEMS} more" if len(left_out) > SHOWN_PROBLEMS else ""
+    return Problem("undecodable", f"no file of the layout sample can be decoded: {shown}{more}")
 
 
 def _sample(cfg: config.Config, path: str, root: Path, read: dict[str, list[Path]], left_out: list[str]) -> bool:
@@ -420,12 +424,14 @@ def _sample(cfg: config.Config, path: str, root: Path, read: dict[str, list[Path
     UnreadableError for a file that cannot be opened.
     """
     # ponytail: a sample file's pages are decoded here and again by the layout's classification (75 pages at most)
+    work = root / str(len(read) + len(left_out))
     try:
-        pages = _extract(cfg, path, root / str(len(read) + len(left_out)))
+        pages = _extract(cfg, path, work)
         _decode(pages)
     except UnreadableError:  # a ValueError, as archive.UNREADABLE lists: the series', never left out
         raise
     except (SampleError, *archive.UNREADABLE) as e:
+        shutil.rmtree(work, ignore_errors=True)  # a series none of whose files decode leaves no pages behind
         left_out.append(f"{path} ({e})")
         return False
     read[path] = pages
