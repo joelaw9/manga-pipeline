@@ -68,7 +68,7 @@ The pipeline records every chapter it has handled (published, rejected, duplicat
 A Suwayomi manga with downloads is matched to a series in this order, and the match is stored:
 
 1. the series a stored link names (a link made earlier by this order, or by `series link`);
-2. a source id of the manga equal to one stored for a series;
+2. a source id of the manga equal to one stored for a series, unless that series holds a `human` value for that source that differs (an id or `none`: SPEC "Source ids");
 3. exactly 1 series of the library `kavita.library_id` whose name, localized name or original name equals the manga's title under Kavita's name normalising.
 
 A series found by step 3 that already has a row (another source's manga of the same series) is that row. A source id of step 2 held by 2 or more series is a double hit. 2 or more strict hits, or a near hit (a series with a name, localized name or original name that equals the title under a lenient key: Unicode NFKC, case-folded, letters and digits only; or whose lenient key has a fuzzy ratio of 90 or more to the title's, or of which 1 lenient key of 15 or more characters starts the other) make the manga's series `needs_human`, naming the candidates; its chapters are held. A manga with no hit at all is a new series (below). A series whose files lie in no single folder (SPEC "Services") is `needs_human`.

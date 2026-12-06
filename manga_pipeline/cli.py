@@ -309,10 +309,10 @@ def series_link(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def series_set_id(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Set a series' id for a metadata source by hand (`series set-id`); it wins over the rest."""
+    """Set a series' id for a metadata source by hand, or none (`series set-id`); it wins over the rest."""
     with _database(cfg, "set an id in") as conn:
         found = human.set_id(conn, args.series_id, args.source, args.id)
-    log.info("series %s: %s id %s set by hand", args.series_id, args.source, found)
+    log.info("series %s: %s id set to %s by hand", args.series_id, args.source, found)
 
 
 def series_refetch_covers(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -969,7 +969,9 @@ def _series_commands(command: argparse.ArgumentParser) -> None:
     set_id = series.add_parser("set-id", help="set a series' id for a metadata source by hand (wins over the rest)")
     set_id.add_argument("series_id", type=int, help="series id (as status shows it)")
     set_id.add_argument("source", help="anilist, mangaupdates, mangadex, mangabaka or myanimelist")
-    set_id.add_argument("id", help="the source's id (a MangaUpdates id may be its base-36 text)")
+    given = set_id.add_mutually_exclusive_group(required=True)
+    given.add_argument("id", nargs="?", help="the source's id (a MangaUpdates id may be its base-36 text)")
+    given.add_argument("--none", action="store_true", help="the source has no entry for the series")
     set_id.set_defaults(command="series set-id")
     edit = series.add_parser("edit", help="correct chapter titles and volumes by hand (a JSON edit file)")
     edit.add_argument("file", help='JSON: {"series": NAME, "chapters": {"10": {"title": ..., "volume": ...}}}')

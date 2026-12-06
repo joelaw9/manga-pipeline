@@ -486,3 +486,14 @@ class _Rows(list):
 
     def fetchone(self):
         return self[0] if self else None
+
+
+@budget(load="db")
+def test_series_set_id_none_stores_a_human_none(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha", origin="kavita")
+    assert main(tmp_path, cfg, "series", "set-id", str(sid), "anilist", "--none") == 0, "the command succeeds"
+    assert rows(cfg, "SELECT source, origin, source_id FROM series_source_id WHERE series_id = %s", sid) == [
+        ("anilist", "human", "none")
+    ], "a human none is stored for the source"
