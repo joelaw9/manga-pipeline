@@ -858,3 +858,19 @@ def test_state_doctor_exits_1_on_kavita_refused_key_and_preserves_suwayomi_probl
     assert "kavita refused API key: HTTP 401 Unauthorized" in out
     assert "dead suwayomi_manga 101 on series" in out
     assert "warning: suwayomi unreachable, skipped link check" in out
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("argv", "error"),
+    [
+        (["series", "set-id", "1", "anilist"], "is required"),
+        (["series", "set-id", "1", "anilist", "2", "--none"], "not allowed"),
+    ],
+    ids=["neither", "both"],
+)
+def test_set_id_takes_exactly_one_of_an_id_and_none(argv, error, capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(argv)
+    assert exit_.value.code == 2, "a usage error"
+    assert error in capsys.readouterr().err, "argparse names the conflict"
