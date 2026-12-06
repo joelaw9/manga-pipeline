@@ -75,7 +75,7 @@ def store(*rows) -> junk_store.DecideUnit:
     def decide_unit(kind, sig):
         for k, key, verdict, i in rows:
             if k == kind and images.matches(images.sig_from_str(key), images.sig_from_str(sig)):
-                return db_row(id=i, verdict=verdict, key=key, chain=None, decided_at=DECIDED)
+                return db_row(id=i, verdict=verdict, key=key, chain=None, decided_at=DECIDED, decider="claude")
         return None
 
     return decide_unit
@@ -603,7 +603,11 @@ def test_a_piece_decision_removes_a_tail_piece():
     def with_piece(verdict):
         return lambda kind, sig: (
             decide_unit(kind, sig)
-            or (db_row(id=8, verdict=verdict, key=sig, chain=None, decided_at=DECIDED) if kind == "piece" else None)
+            or (
+                db_row(id=8, verdict=verdict, key=sig, chain=None, decided_at=DECIDED, decider="claude")
+                if kind == "piece"
+                else None
+            )
         )
 
     junk = su.decide(sc, with_piece("junk"))

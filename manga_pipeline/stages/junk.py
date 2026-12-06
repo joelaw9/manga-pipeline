@@ -656,15 +656,24 @@ def _stored(memo: Memo) -> store.DecideUnit:
     return lookup
 
 
-def _agreed_strip(sc: chapter_scan.StoredStripScan, removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
-    """Return the strip ranges a stand-in's decision removed and the edge blocks one kept (agreed_units).
-
-    A kept block is named only when no removed range (a probe's, a card's, a cut's) touches it: it is left whole.
-    """
+def _agreed_removed(removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
+    """Return the strip ranges a stand-in's decision removed: its units' and its card's (agreed_units)."""
     out: list[str] = []
+    agreed = {row["id"]: row for row in memo.values() if row is not None and store.agreeing(row)}
     for r in removed:
         found = _removing([r], memo)
         out += [x for kind, row in found for x in _named(f"{kind} rows {r['start']}-{r['end']}", row)]
+        if r["why"] == "card" and (row := agreed.get(r.get("decision", 0))) is not None:
+            out += _named(f"card rows {r['start']}-{r['end']}", row)
+    return out
+
+
+def _agreed_strip(sc: chapter_scan.StoredStripScan, removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
+    """Return the strip ranges a stand-in's decision removed (_agreed_removed) and the edge blocks one kept.
+
+    A kept block is named only when no removed range (a probe's, a card's, a cut's) touches it: it is left whole.
+    """
+    out = _agreed_removed(removed, memo)
     for s in sc["short"]:
         row = memo.get(("block", s["sig"]))
         if row is not None and row["verdict"] == "keep":

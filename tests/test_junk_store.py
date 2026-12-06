@@ -12,7 +12,7 @@ import pytest
 from manga_pipeline import config, db, images, names
 from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, frames, importing, marks, page_units, store, strip_units
+from manga_pipeline.junk import candidates, chains, frames, importing, marks, page_units, store, strip_units
 
 from tests.builders import db_row, one, present, site_cfg
 from tests.timing import budget
@@ -945,6 +945,52 @@ def test_2_other_series_agreeing_decide_a_unit_of_a_series_with_none(verdict):
     )
     assert store.agreeing(got) == (1, 2), "the stand-in names both agreeing decisions"
     assert present(of(rows).decide("probe", UNIT))["verdict"] == verdict, "block and probe decisions agree on a probe"
+
+
+def unit_chain(*segments_of_versions):
+    """Return a unit's chain text: 1 below side, 1 version per segment list."""
+    versions = [{"segments": list(segs), "ref": [["S", "c.cbz", 0]], "src": None} for segs in segments_of_versions]
+    return chains.text({"below": versions})
+
+
+CUT_SEG = {"kind": "cut", "h": 0.5, "tiles": f"{T:016x}"}
+EDGE_SEG = {"kind": "edge"}
+
+
+@budget()
+def test_the_stand_in_takes_the_chained_row_over_a_newer_plain_one():
+    """D2: an agreement acts with a chain when one of its rows has one, though another is newer."""
+    card = unit_chain([CUT_SEG])
+    rows = [
+        stored(1, "A", "block", sig(), "junk", chain=card),
+        stored(2, "B", "block", sig(), "junk", decided_at="2026-11-03T00:00:00+00:00"),
+    ]
+    got = present(of(rows).decide("block", UNIT))
+    assert (got["id"], got["chain"], got["agreed_in"]) == (1, card, "S"), "the chained row stands, with its chain"
+    assert store.agreeing(got) == (1, 2)
+
+
+@budget()
+def test_an_agreement_never_acts_with_an_edge_version():
+    """D2: edge versions are left out first: an older tile-checked chain beats a newer edge-only one."""
+    cut, edge = unit_chain([CUT_SEG]), unit_chain([EDGE_SEG])
+    older_cut = [
+        stored(1, "A", "block", sig(), "junk", chain=cut),
+        stored(2, "B", "block", sig(), "junk", chain=edge, decided_at="2026-11-03T00:00:00+00:00"),
+    ]
+    got = present(of(older_cut).decide("block", UNIT))
+    assert (got["id"], got["chain"]) == (1, cut), "the edge-only chain has nothing left: the tile-checked one stands"
+    both = [
+        stored(1, "A", "block", sig(), "junk", chain=unit_chain([CUT_SEG], [EDGE_SEG])),
+        stored(2, "B", "block", sig(), "junk"),
+    ]
+    assert present(of(both).decide("block", UNIT))["chain"] == cut, "a chain's edge version is dropped, the rest kept"
+    edge_only = [
+        stored(1, "A", "block", sig(), "junk", chain=edge, decided_at="2026-11-03T00:00:00+00:00"),
+        stored(2, "B", "block", sig(), "junk"),
+    ]
+    got = present(of(edge_only).decide("block", UNIT))
+    assert (got["id"], got["chain"]) == (1, None), "no chain left: the newest row stands, acting plain"
 
 
 @budget()

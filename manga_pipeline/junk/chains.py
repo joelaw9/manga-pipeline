@@ -230,6 +230,21 @@ def key_span(chain: Chain) -> str:
     return images.sig_to_str(images.sig_from_str(f"{seg['tiles']}|{seg['h']!r}"))
 
 
+def without_edges(stored: str) -> str | None:
+    """Return a stored chain's text less every version holding an edge segment (a side left empty goes); None: none.
+
+    What an agreement may act with (SPEC "Junk decisions", decisions): an edge removes to the strip end with no tile
+    check.
+    """
+    chain = parse(stored)
+    kept = {
+        side: [v for v in chain.get(side, []) if all(s["kind"] != "edge" for s in v["segments"])]
+        for side in sides(chain)
+    }
+    left = {side: vs for side, vs in kept.items() if vs}
+    return text(left) if left else None
+
+
 def check_unit(stored: str) -> Chain:
     """Return a block or probe decision's chain (its card's extent: versions without a source); ValueError otherwise."""
     chain = parse(stored)

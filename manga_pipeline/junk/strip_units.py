@@ -1038,18 +1038,23 @@ def miss_rows(m: an.Miss) -> strip.Rows:
     return m["unit"]
 
 
-def miss_text(m: an.Miss) -> str:
-    """Return the text of a chain that should have matched and did not (SPEC "Junk decisions": chains and cuts)."""
+def miss_text(m: an.Miss, agreed_in: str | None = None) -> str:
+    """Return the text of a chain that should have matched and did not (SPEC "Junk decisions": chains and cuts).
+
+    agreed_in: the series a decision acting by agreement decided (store.Decisions' stand-in), whose way out is a plain
+    decision of its own; None: the decision is the series' own or global.
+    """
     what = "card" if m["unit"] is not None else "cut"
     a, b = miss_rows(m)
-    if m["why"] == "cap" and m["segment"] is not None:
-        return (
-            f"junk decision {m['decision']}'s {what} grows past its segment at rows {a}-{b}: fix or undo the decision"
-        )
-    return (
-        f"junk decision {m['decision']}'s card ({m['side']}) does not match beside rows {a}-{b}: "
+    fix = (
         "fix or undo the decision"
+        if agreed_in is None
+        else f"it acts here by agreement: give this series its own with junk redecide {m['decision']} junk --series "
+        f"{agreed_in}"
     )
+    if m["why"] == "cap" and m["segment"] is not None:
+        return f"junk decision {m['decision']}'s {what} grows past its segment at rows {a}-{b}: {fix}"
+    return f"junk decision {m['decision']}'s card ({m['side']}) does not match beside rows {a}-{b}: {fix}"
 
 
 def decide(
@@ -1106,7 +1111,8 @@ def decide(
     near = functools.partial(beside, anchors=anchors, removed=gone, units=units)
     undecided = review + _undecided_blocks(left, owned, decide_unit, near)  # 6
     final = settle(layout, everything, gutter(layout.width))  # 7
-    records = {miss_text(m): m for m in got["misses"] + late["misses"]}
+    agreed = {r["decision"]["id"]: r["decision"]["agreed_in"] for r in found if store.agreeing(r["decision"])}
+    records = {miss_text(m, agreed.get(m["decision"])): m for m in got["misses"] + late["misses"]}
     return {
         "removed": [_entry(r) for r in final],
         "undecided": sorted(undecided, key=lambda u: u["start"]),
