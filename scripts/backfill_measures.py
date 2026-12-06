@@ -7,11 +7,11 @@ validate's own measure_file and store_measures, so the stored values are the one
 Series of ok, in-scope series in intake's order: those with ready chapters at discover or validate (claim's order, a
 series with a claimed chapter there after the others), then those with other open chapters there, then the rest by id.
 Each series' rows still lacking measures are read just before its files are submitted. No lock (the user's approval,
-2026-12-06): the update only fills empty columns, so it runs beside every part. A share error stops the run: the
-series' queued jobs are cancelled, the series' results are dropped, and earlier series stay stored.
+2026-12-06): the update only fills empty columns, so it runs beside every part. A share error or Ctrl-C stops the run:
+the series' queued jobs are cancelled, its finished files are stored, and earlier series stay stored.
 
 Run: python -m scripts.backfill_measures [--workers N] [--dry-run] [--config PATH]
-Exit: 0 done, 1 the share is unreachable, 2 bad arguments, 4 a preflight check failed or no database.
+Exit: 0 done, 1 the share is unreachable or Ctrl-C, 2 bad arguments, 4 a preflight check failed or no database.
 """
 
 import argparse
@@ -24,28 +24,36 @@ from concurrent.futures import Executor
 from contextlib import closing
 from dataclasses import dataclass
 
-from manga_pipeline import calibration_spread, config, db, preflight, workflow
+from manga_pipeline import calibration_spread, config, db, logs, preflight, workflow
 from manga_pipeline.convert import image
 from manga_pipeline.db import sql
 from manga_pipeline.stages import validate
 
 DEFAULT_WORKERS = 8
 PROGRESS_EVERY = 500
-CHECKS = (preflight.SHARE_FOLDERS_PRESENT, preflight.LONG_PATHS, preflight.IMAGE_TOOLS)
+MAX_WORKERS = 61  # Windows' ProcessPoolExecutor limit
+# not the image tools' check: it tests tool files this script never runs, by paths relative to its own checkout
+CHECKS = (
+    preflight.SHARE_FOLDERS_PRESENT,
+    preflight.LONG_PATHS,
+    preflight.Check("Pillow AVIF", preflight.HARD, preflight.pillow_avif),
+)
 OPEN_STAGES = ("discover", "validate")
 UNMEASURED = sql.SQL("(f.page_phashes IS NULL OR f.strip_length IS NULL)")
-# rank 0: a ready chapter at discover or validate in an admitted series (claim's order within it); rank 1: another
-# open chapter there; rank 2: the rest
+# rank 0: a ready chapter at discover or validate in an admitted series, ordered by the chapter claim would take first;
+# rank 1: another open chapter there; rank 2: the rest
 SERIES = sql.SQL("""SELECT s.id, (SELECT count(*) FROM published_file f WHERE f.series_id = s.id AND {unmeasured}),
         CASE WHEN r.first_id IS NOT NULL AND {admitted} THEN 0
             WHEN EXISTS (SELECT 1 FROM chapter o WHERE o.series_id = s.id AND o.status <> 'done'
                 AND o.stage = ANY(%(stages)s::text[])) THEN 1
             ELSE 2 END AS rank
     FROM series s
-    CROSS JOIN LATERAL (
-        SELECT bool_and({adopted}) AS adopted, min(c.discovered_at) AS first_at, min(c.id) AS first_id
+    LEFT JOIN LATERAL (
+        SELECT {adopted} AS adopted, c.discovered_at AS first_at, c.id AS first_id
         FROM chapter c
-        WHERE c.series_id = s.id AND c.status = 'ready' AND c.stage = ANY(%(stages)s::text[]) AND {not_paused}) r
+        WHERE c.series_id = s.id AND c.status = 'ready' AND c.stage = ANY(%(stages)s::text[]) AND {not_paused}
+        ORDER BY {adopted}, c.discovered_at, c.id
+        LIMIT 1) r ON TRUE
     WHERE s.status = 'ok' AND {scope}
         AND EXISTS (SELECT 1 FROM published_file f WHERE f.series_id = s.id AND {unmeasured})
     ORDER BY rank,
@@ -75,8 +83,9 @@ class Series:
 
 @dataclass
 class Tally:
-    """The run's counts."""
+    """The run's counts, and where its lines go."""
 
+    out: Callable[[str], None]
     total: int
     stored: int = 0
     skipped: int = 0
@@ -95,18 +104,26 @@ def listed(cfg: config.Config, conn: db.Connection) -> list[Series]:
     return [Series(r[0], r[1], r[2]) for r in conn.execute(SERIES, params)]
 
 
-def _measure_series(cfg: config.Config, conn: db.Connection, pool: Executor, series_id: int) -> list[Measured]:
+def _measure_series(cfg: config.Config, conn: db.Connection, pool: Executor, series_id: int, tally: Tally) -> None:
+    """Measure and store 1 series' files lacking measures; on an error, store the finished ones, then raise."""
     rows = conn.execute(ROWS, (series_id,)).fetchall()
     jobs = [pool.submit(_measure, cfg, r[0], r[1], r[2]) for r in rows]
-    return calibration_spread.results(jobs)
+    try:
+        results = calibration_spread.results(
+            jobs
+        )  # on an error: the queued jobs cancelled, the running ones waited for
+    except BaseException:
+        _store(conn, [j.result() for j in jobs if j.done() and not j.cancelled() and j.exception() is None], tally)
+        raise
+    _store(conn, results, tally)
 
 
-def _store(conn: db.Connection, results: Sequence[Measured], tally: Tally, out: Callable[[str], None]) -> None:
+def _store(conn: db.Connection, results: Sequence[Measured], tally: Tally) -> None:
     batch: list[tuple[str, int, int]] = []
     for file_id, result in results:
         if isinstance(result, str):
             tally.skipped += 1
-            out(f"skipped: {result}")
+            tally.out(f"skipped: {result}")
             continue
         tally.stored += 1
         batch.append((json.dumps(result[0]), result[1], file_id))
@@ -120,7 +137,7 @@ def _store(conn: db.Connection, results: Sequence[Measured], tally: Tally, out: 
 def run(cfg: config.Config, conn: db.Connection, workers: int, out: Callable[[str], None], *, dry_run: bool) -> None:
     """Measure every listed series' files lacking measures and store them; out receives each line to print."""
     series = listed(cfg, conn)
-    tally = Tally(total=sum(s.files for s in series))
+    tally = Tally(out, total=sum(s.files for s in series))
     waiting = [s for s in series if s.rank == 0]
     out(
         f"{tally.total} files lacking measures in {len(series)} series; "
@@ -131,7 +148,7 @@ def run(cfg: config.Config, conn: db.Connection, workers: int, out: Callable[[st
     start = time.monotonic()
     with image.pool(workers) as pool:
         for s in series:
-            _store(conn, _measure_series(cfg, conn, pool, s.id), tally, out)
+            _measure_series(cfg, conn, pool, s.id, tally)
             done = tally.stored + tally.skipped
             if done - tally.shown >= PROGRESS_EVERY:
                 tally.shown = done
@@ -159,10 +176,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")
     args = parse(argv)
-    if args.workers < 1:
-        sys.stderr.write("error: --workers must be at least 1\n")
+    if not 1 <= args.workers <= MAX_WORKERS:
+        sys.stderr.write(f"error: --workers must be 1 to {MAX_WORKERS}\n")
         return 2
     cfg = config.init(args.config)
+    logs.setup(cfg, None)
 
     def out(line: str) -> None:
         sys.stdout.write(f"{line}\n")
@@ -177,6 +195,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 4
     except workflow.Unreachable as e:
         sys.stderr.write(f"error: {e}\n")
+        return 1
+    except KeyboardInterrupt:
+        sys.stderr.write("error: interrupted; the finished files are stored\n")
         return 1
     return 0
 

@@ -52,7 +52,15 @@ def _run(world, *, dry_run=False):
 
 
 @budget(load="pool")
-def test_backfill_measures_fills_unmeasured_files_as_validate_would_and_is_idempotent(world):
+def test_backfill_measures_fills_unmeasured_files_as_validate_would_and_is_idempotent(world, monkeypatch):
+    real = validate.measure_file
+    measured: list[int] = []
+
+    def spy(cfg, file_id, library_path, pending_path):
+        measured.append(file_id)
+        return real(cfg, file_id, library_path, pending_path)
+
+    monkeypatch.setattr(validate, "measure_file", spy)
     files = _files(world)
     assert len(files) == 4, "2 series of 2 files"
     assert all(v[1:] == (None, None) for v in files.values()), "the baseline stores no measures"
@@ -60,11 +68,12 @@ def test_backfill_measures_fills_unmeasured_files_as_validate_would_and_is_idemp
     with closing(db.open_database(world.cfg, builds=False)) as conn:
         validate.store_measures(conn, [('["ffff"]', 7, first)])
     _run(world)
+    assert sorted(measured) == sorted(set(files) - {first}), "a file already measured is never read"
     for file_id, (local, phashes, length) in _files(world).items():
         if file_id == first:
             assert (phashes, length) == ('["ffff"]', 7), "a file already measured is left as it is"
             continue
-        expected = validate.measure_file(world.cfg, file_id, config.to_stored(world.cfg, local), None)
+        expected = real(world.cfg, file_id, config.to_stored(world.cfg, local), None)
         assert isinstance(expected, tuple), "the file is readable"
         assert phashes is not None, "pHashes stored"
         assert (json.loads(phashes), length) == expected, "the values validate stores"
@@ -103,22 +112,54 @@ def test_backfill_measures_stops_on_a_dropped_share(world, monkeypatch, capsys):
     assert backfill_measures.main(["--workers", "1", "--config", cfg_path]) == 1, "a dropped share exits 1"
     assert "share" in capsys.readouterr().err, "the share is named"
     stored = [file_id for file_id, f in _files(world).items() if f[1] is not None]
-    assert stored == ids[:2], "the 1st series' files stay stored; nothing of the 2nd is"
+    assert stored[:2] == ids[:2], "the 1st series' files stay stored"
+    assert ids[2] not in stored, "the file the share failed on is not stored"
+
+
+def _chapter(conn, series_id, number, status, discovered):
+    conn.execute(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, waiting_on, discovered_at,
+            updated_at)
+        VALUES (%s, 'download', %s, %s, 'discover', %s, %s, %s, now() - make_interval(hours => %s), now())""",
+        (
+            series_id,
+            json.dumps(["", None, "", number, ""]),
+            number,
+            status,
+            "intake" if status == "claimed" else None,
+            "bulk_conversion" if status == "waiting" else None,
+            discovered,
+        ),
+    )
 
 
 @budget(load="db")
-def test_backfill_measures_takes_series_in_claim_order(world):
+def test_backfill_measures_takes_series_in_claim_order(tmp_path):
+    world = World(tmp_path)
+    for name, bulk in {
+        **SERIES,
+        "Tower of God": (("Ch.1.cbz", "Tog_Chapter 1", "1"),),
+        "Wind Breaker": (("Ch.1.cbz", "Wb_Chapter 1", "1"),),
+        "Lookism": (("Ch.1.cbz", "Look_Chapter 1", "1"),),
+    }.items():
+        world.kavita_series(name, bulk=bulk)
+    world.run(intake)  # baselines all 5
     with closing(db.open_database(world.cfg, builds=False)) as conn:
         ids = dict(conn.execute("SELECT name, id FROM series").fetchall())
-        orv = ids["Omniscient Reader"]
-        with db.transaction(conn):  # a ready chapter at discover for the later series
-            conn.execute(
-                """INSERT INTO chapter (series_id, kind, identity, number, stage, status, discovered_at, updated_at)
-                VALUES (%s, 'download', '["", null, "", "3", ""]', '3', 'discover', 'ready', now(), now())""",
-                (orv,),
-            )
+        with db.transaction(conn):
+            _chapter(conn, ids["Omniscient Reader"], "3", "ready", 1)  # ready, discovered an hour ago
+            _chapter(conn, ids["Tower of God"], "2", "ready", 5)  # ready, discovered earlier: taken first
+            _chapter(conn, ids["Wind Breaker"], "2", "ready", 9)  # ready and earliest, but a chapter is claimed there
+            _chapter(conn, ids["Wind Breaker"], "3", "claimed", 9)
+            _chapter(conn, ids["Lookism"], "2", "waiting", 9)  # open, not ready
         order = [(s.id, s.rank) for s in backfill_measures.listed(world.cfg, conn)]
-    assert order == [(orv, 0), (ids["Solo Leveling"], 2)], "the series intake waits on comes first"
+    assert order == [
+        (ids["Tower of God"], 0),
+        (ids["Omniscient Reader"], 0),
+        (ids["Wind Breaker"], 0),
+        (ids["Lookism"], 1),
+        (ids["Solo Leveling"], 2),
+    ], "claim's order among the series intake waits on (a claimed series last), then open chapters, then the rest"
 
 
 @budget(load="db")
@@ -134,6 +175,7 @@ def test_backfill_measures_dry_run_writes_nothing(world):
 def test_backfill_measures_refuses_without_the_share(world, capsys):
     cfg_path = str(config_file(world.share.parent, world.cfg))
     assert backfill_measures.main(["--workers", "0", "--config", cfg_path]) == 2, "--workers 0 is refused"
+    assert backfill_measures.main(["--workers", "62", "--config", cfg_path]) == 2, "over Windows' pool limit"
     shutil.move(world.library, world.share.parent / "library-away")  # the share's library folder is gone
     assert backfill_measures.main(["--config", cfg_path]) == 4, "a failed preflight exits 4"
     assert "share folders" in capsys.readouterr().err, "the failed check is named"
