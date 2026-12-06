@@ -9,8 +9,9 @@ series with a claimed chapter there after the others), then those with other ope
 Each series' rows still lacking measures are read just before its files are submitted. No lock (the user's approval,
 2026-12-06): the update only fills empty columns, so it runs beside every part. A share error or Ctrl-C stops the run:
 the series' queued jobs are cancelled, its finished files are stored, and earlier series stay stored. --reverse takes
-the series from the end, so a 2nd machine can run beside a 1st: they meet in the middle, sharing at most the series
-each is on then (the fill-only update stores each file once).
+the series from the end, so a 2nd machine can run beside a 1st: they meet in the middle and share a few series at
+most (each run's order is its own snapshot; the fill-only update stores each file once). Each run's progress counts
+its own list, so its time left reads about double while both run.
 
 Run: python -m scripts.backfill_measures [--workers N] [--reverse] [--dry-run] [--config PATH]
 Exit: 0 done, 1 the share is unreachable or Ctrl-C, 2 bad arguments, 4 a preflight check failed or no database.
