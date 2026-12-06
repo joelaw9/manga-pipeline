@@ -48,13 +48,15 @@ SCOPE = sql.SQL("""(s.kavita_library_id IS NULL OR s.kavita_library_id = %(scope
 ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
 # A junk-stage chapter {c} holds a current junk scan (SPEC "Junk decisions"): same series, same content digest, made
 # with logo detection (a scan without "marks" is not current), for an unsplit page scan with halved pairs (one without
-# "halves" is not current), and under the series' layout (SPEC "State": an override file may change it). The one test
-# of a current scan. Fill {c} with sql.Identifier(alias): a plain str becomes a quoted literal.
+# "halves" is not current), for a strip scan with short blocks (one without "short" is not current), and under the
+# series' layout (SPEC "State": an override file may change it). The one test of a current scan. Fill {c} with
+# sql.Identifier(alias): a plain str becomes a quoted literal.
 SCANNED = sql.SQL("""EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
     JOIN series_conversion sc ON sc.series_id = js.series_id
     WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
     AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout
-    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' = 'true' OR jsonb_typeof(j.doc -> 'halves') = 'array'))""")
+    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' = 'true' OR jsonb_typeof(j.doc -> 'halves') = 'array')
+    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array'))""")
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
 LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no

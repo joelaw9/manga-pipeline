@@ -469,6 +469,7 @@ def tail_chapter(bands, pieces, middle=()) -> tuple[su.StripScan, junk_store.Dec
         "blocks": [
             {"start": int(s), "end": int(e), "where": str(w), "sig": tsig(i), "joins": []} for s, e, i, w in bands
         ],
+        "short": [],
         "measured": {
             f"{s}:{e}": {"std": std, "ink": ink, "uniform": False, "unsignable": False, "sig": tsig(f"p{s}")}
             for s, e, std, ink in pieces
@@ -672,6 +673,7 @@ def scan_of(height, spans, gaps, width) -> su.StripScan:
         "gaps": [list(g) for g in gaps],
         "spans": [list(s) for s in spans],
         "blocks": [],
+        "short": [],
         "measured": {},
         "middle": [],
     }

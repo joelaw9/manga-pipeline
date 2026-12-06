@@ -144,6 +144,8 @@ def test_the_real_head_cut_proposed_recorded_and_decided_removes_10_4s_ranges(si
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "a cut ends no wait: no candidate is covered"
     assert decide_junk(site.cfg, "keep") >= 1, "the notice block is kept as a whole unit"
     run_part(site.cfg, process)
+    assert decide_junk(site.cfg, "keep") >= 1, "the card's short lines beside the cut are offered (beside removed junk)"
+    run_part(site.cfg, process)
     (edit,) = edits(site)
     got = [(r["start"] + CROP, r["end"] + CROP) for r in edit["strip_removed"] if r["why"] == "cut"]
     assert got == NOTICE, "the waiting chapter, decided again, has the cut applied: 10.4's ranges"
@@ -907,6 +909,18 @@ def test_spans_of_a_candidate_pick_a_waiting_chapter_and_its_sheets_stay_within_
     assert code == 0, err
     assert f"chapter {chapter}: tail rows" in out, out
     assert_within_bounds(sheets_of(out))
+
+
+@budget(load="db", seconds=60)
+def test_spans_of_a_candidate_scan_a_waiting_chapter_whose_scan_is_not_current_again(site, run):
+    chapter = real_head(site)
+    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):  # stored before short blocks
+        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'short')::text WHERE chapter_id = %s", (chapter,))
+    code, out, err = run("junk", "cut", "--spans", str(cid))
+    assert code == 0, err
+    assert out.startswith(f"chapter {chapter}:"), "the waiting chapter is scanned again in memory"
+    assert f"unit {111612 - CROP}:{111684 - CROP}" in out, out
 
 
 @budget(load="db", seconds=60)

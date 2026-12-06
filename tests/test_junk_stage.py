@@ -589,7 +589,9 @@ def test_show_lists_a_blocks_waiting_chapters_with_rows_its_sightings_and_its_ci
     out = show(site, tmp_path, capsys, credit["id"])
     assert f"seen in 3 chapters: {first}; 2 with no chapter" in out, "a chapter without a content digest is no sighting"
     assert "superseded by decision 777778; images:" in out, "a cited decision no longer standing says so"
-    assert f"waiting chapters 1: {second} rows 3100:3500\n" in out, "a done chapter waits no more"
+    assert f"waiting chapters 1: {second} scan not current: no rows\n" in out, (
+        "a done chapter waits no more; one whose scan is not current (here: no content digest) shows no rows"
+    )
 
 
 @budget()
@@ -849,6 +851,7 @@ def test_a_badge_in_a_strip_chapter_is_offered_and_blanked_on_its_page(site, mon
         "gaps",
         "spans",
         "blocks",
+        "short",
         "measured",
         "middle",
         "marks",
@@ -1511,6 +1514,9 @@ def test_44_a_credit_cut_on_the_real_card_removes_its_notice_lines_through_the_s
     cut_id = import_decision(site, "cut", chains.key_span(chains.parse(cut)), cut, credit=True)
     decide_junk(site.cfg, "keep")
     run_part(site.cfg, process)
+    assert {c["reason"] for c in open_candidates(site)} == {"beside removed junk"}, open_candidates(site)
+    assert decide_junk(site.cfg, "keep") == 5, "the card's short lines beside the cut are offered (beside removed junk)"
+    run_part(site.cfg, process)
     (edit,) = edits(site)
     got = [(r["start"] + o, r["end"] + o) for r in edit["strip_removed"] if r["why"] == "cut"]
     assert got == [(111612, 111630), (111638, 111657), (111665, 111684)], edit["strip_removed"]
@@ -1946,6 +1952,7 @@ def strip_of_blocks(*blocks) -> chapter_scan.StoredStripScan:
         "gaps": [],
         "spans": [],
         "blocks": [{"start": a, "end": b, "where": "head", "sig": h, "joins": []} for a, b, h in blocks],
+        "short": [],
         "measured": {},
         "middle": [],
         "marks": [],
@@ -2112,6 +2119,7 @@ def test_agreed_strip_logs_kept_probes_and_kept_remainders_without_duplicate_blo
         "height": 2000,
         "gaps": [],
         "spans": [],
+        "short": [],
         "measured": {},
         "middle": [],
         "marks": [],

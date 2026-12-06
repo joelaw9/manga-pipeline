@@ -665,6 +665,10 @@ def _agreed_strip(sc: chapter_scan.StoredStripScan, removed: Sequence[plan.Remov
     for r in removed:
         found = _removing([r], memo)
         out += [x for kind, row in found for x in _named(f"{kind} rows {r['start']}-{r['end']}", row)]
+    for s in sc["short"]:
+        row = memo.get(("block", s["sig"]))
+        if row is not None and row["verdict"] == "keep":
+            out += _named(f"block rows {s['start']}-{s['end']}", row)
     for b in sc["blocks"]:
         row = memo.get(("block", b["sig"]))
         whole = all(r["end"] <= b["start"] or r["start"] >= b["end"] for r in removed)

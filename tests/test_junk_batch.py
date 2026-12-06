@@ -46,6 +46,7 @@ EMPTY_STRIP = json.dumps(
         "gaps": [],
         "spans": [],
         "blocks": [],
+        "short": [],
         "measured": {},
         "middle": [],
         "marks": [],

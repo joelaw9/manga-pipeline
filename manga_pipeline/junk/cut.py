@@ -213,15 +213,15 @@ def _inputs(conn: db.Connection, series: db.Row, named: Sequence[int], candidate
         raise workflow.Refused(msg)
     key = store.series_key(series)
     known = [r[0] for r in conn.execute("SELECT key FROM junk_watermark WHERE series_key = %s ORDER BY key", (key,))]
-    rows = conn.execute(
-        sql.SQL("""SELECT c.id, {waiting} AND s.candidates::jsonb @> to_jsonb(%s::bigint) AS waits
-            FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id
-            WHERE c.series_id = %s AND {scanned} ORDER BY c.id""").format(
+    rows = conn.execute(  # a waiting chapter whose scan is not current is scanned again in memory (_in_hand)
+        sql.SQL("""SELECT c.id, {scanned} AS current,
+                {waiting} AND s.candidates::jsonb @> to_jsonb(%s::bigint) AS waits
+            FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id WHERE c.series_id = %s ORDER BY c.id""").format(
             waiting=candidates.WAITING.format(c=sql.Identifier("c")), scanned=_scanned()
         ),
         (candidate, series["id"]),
     ).fetchall()
-    scanned = [r["id"] for r in rows]
+    scanned = [r["id"] for r in rows if r["current"]]
     waiting = [r["id"] for r in rows if r["waits"]]
     others, _ = checked_others(scanned, named, CHECKED_RECENT + (1 if candidate else 0))
     wanted = {*named, *waiting, *others}
