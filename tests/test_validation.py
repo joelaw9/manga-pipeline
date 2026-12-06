@@ -8,7 +8,7 @@ import zipfile
 import pytest
 from PIL import Image
 
-from manga_pipeline import images, intake, measures, rewrite_covers, validation, volumes
+from manga_pipeline import errors, images, intake, measures, rewrite_covers, validation, volumes
 from manga_pipeline.stages import validate as validate_stage
 
 from tests.pages import ZERO_BYTE, cbz, crc_bad_comicinfo, jpeg, jxl_of_jpeg, manga_page, png
@@ -533,3 +533,30 @@ def test_validate_skips_missing_and_corrupt_published_files(tmp_path):
     }, "valid and cover-only files are stored (a cover-only one with none) while missing and corrupt ones are skipped"
     ((stage, status),) = world.rows("SELECT stage, status FROM chapter")
     assert (stage, status) == ("junk", "ready"), "unreadable older library files do not block new downloads"
+
+
+@budget(5.0, load="db")
+def test_validate_skips_a_published_file_whose_stat_fails(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.kavita_series("Solo Leveling", bulk=tuple((f"Ch.{i}.cbz", f"Grp_Chapter {i}", str(i)) for i in (1, 2)))
+    manga_id = world.manga("Solo Leveling")
+    folder = world.library / "Solo Leveling"
+    for i in (1, 2):
+        cbz(folder / f"Ch.{i}.cbz", pages(n=2, seed=100 * i))
+    world.download(manga_id, "Chapter 3", data=cbz(tmp_path / "ch3.cbz", pages(n=2, seed=500)).read_bytes())
+    real_exists = errors.exists
+
+    def denied(path):
+        if str(path).endswith("Ch.2.cbz"):
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real_exists(path)
+
+    monkeypatch.setattr(errors, "exists", denied)
+    world.run(intake)
+    by_name = {
+        path.rsplit("/", 1)[1]: phashes is not None
+        for path, phashes in world.rows("SELECT library_path, page_phashes FROM published_file")
+    }
+    assert by_name == {"Ch.1.cbz": True, "Ch.2.cbz": False}, "a file whose stat fails is skipped, the other stored"
+    ((stage, status),) = world.rows("SELECT stage, status FROM chapter")
+    assert (stage, status) == ("junk", "ready"), "a non-share stat error on a published file does not stop validate"
