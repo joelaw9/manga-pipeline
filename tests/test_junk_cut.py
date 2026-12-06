@@ -616,7 +616,30 @@ def test_side_refuses_an_end_at_no_seed_of_that_side_and_an_explicit_side_carrie
     assert f"the lower end lies at no above seed (nearest above seeds: gap at {end}" in err, err
     code, _, err = run("junk", "cut", *glued_cut(chapter, end), "--side", "below")
     assert code == 2, "anchored below, the rest piece grows into the keep"
+    assert "matches nowhere" in err, err
     assert "--side" not in err, "an explicit --side refusal names no other side"
+
+
+@budget(load="db", seconds=90)
+def test_side_above_cuts_the_rest_of_junk_whose_top_is_removed_already(site, run):
+    # The Ultimate of All Ages c754: a decision removes the junk's top rows 100:200 (a removed seed inside its span);
+    # its rest 200:560 is glued to the content by touching ink
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    top = [f"{chapter}:100:200", f"{chapter}:200:560:keep", "--inside"]  # an exact cut, its rest kept: never grows
+    _, out, _ = run("junk", "cut", *top)
+    assert run("junk", "cut", *top, "--record", digest_of(out))[0] == 0, "precondition: rows 100:200 removed"
+    hint = f"the lower end lies at the gap seed above at {end}: --side above anchors there"
+    code, _, err = run("junk", "cut", f"{chapter}:200:560", f"{chapter}:562:{end}:keep", "--inside")
+    assert code == 2, "anchored at the removed seed inside the junk's span, the first piece is not exact"
+    assert "lies inside span" in err, err
+    assert hint in err, "the interior-anchor refusal names the other end's seed"
+    # anchored below, 100:200 would be the first cut piece: the recorded cut's key (1 active cut per key span)
+    rest = [f"{chapter}:100:200", f"{chapter}:200:560", f"{chapter}:562:{end}:keep", "--inside"]
+    code, out, err = run("junk", "cut", *rest, "--side", "above")
+    assert code == 0, err
+    assert f"keep 562:{end}, cut 200:560 exact, cut 100:200" in out, out
+    assert f"chapter {chapter}: taken" in out, out
 
 
 # ---------------------------------------------------------------- the checked run

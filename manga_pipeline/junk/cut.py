@@ -726,7 +726,7 @@ def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
     """Refuse a version that matches nowhere in its own chapter over its named cut pieces (as snapped).
 
     The version is tried alone, overlap extension and its cap included. The refusal names the named cut ranges already
-    removed (_already_removed), else carries the version's hint.
+    removed (_already_removed) and carries the version's hint.
     """
     alone = _cut_decision(inp, chains.text({v.side: [v.value]}), "human", credit=False)
     got = _decide(h.strip, _rules(inp, alone))
@@ -736,8 +736,7 @@ def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
         msg = f"chapter {h.strip.row['id']}: the version matches nowhere in its own chapter over its named pieces" + (
             f" ({'; '.join(new)})" if new else ""
         )
-        removed = _already_removed(h, v)
-        raise workflow.Refused("; ".join([msg, *removed]) if removed else msg + v.hint)
+        raise workflow.Refused("; ".join([msg, *_already_removed(h, v)]) + v.hint)
 
 
 # ---------------------------------------------------------------- plans
