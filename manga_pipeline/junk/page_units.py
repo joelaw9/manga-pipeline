@@ -697,18 +697,25 @@ class _BandPass(NamedTuple):
     too_much: set[int]
 
 
-def _band_unit(i: int, b: Band, *, own_shape: bool) -> BandUnit:
+def _band_unit(i: int, b: Band, others: Iterable[Band], *, own_shape: bool) -> BandUnit:
     """Return an undecided band's unit: offered at 1 chapter (D5.16), or only by recurrence when `own_shape`.
 
     own_shape: its page is of its chapter's shape (_own_shape_pages): what lies past the series shape there is
-    usually art, unique to its page.
+    usually art, unique to its page. The unit's box is the band's rows that its page's other band (`others`) does not
+    cover: where the 2 cross, the shared rows lie on the junk band's side, so the band that is the page shows the page.
     """
+    x0, y0, x1, y1 = b["box"]
+    for o in others:
+        if b["where"] == "top" and o["where"] == "bottom":
+            y1 = min(y1, o["box"][1])
+        elif b["where"] == "bottom" and o["where"] == "top":
+            y0 = max(y0, o["box"][3])
     return {
         "kind": "band",
         "key": b["sig"],
         "page": i,
         "where": b["where"],
-        "box": b["box"],
+        "box": [x0, y0, x1, y1],
         "reasons": [] if own_shape else ["band"],
     }
 
@@ -763,7 +770,7 @@ def _band_pass(
         for b in found:
             row = decide_unit("band", b["sig"])
             if row is None:
-                units.append(_band_unit(i, b, own_shape=i in own_shape))
+                units.append(_band_unit(i, b, [o for o in found if o is not b], own_shape=i in own_shape))
             else:
                 decided = True
                 if row["verdict"] == "junk":
