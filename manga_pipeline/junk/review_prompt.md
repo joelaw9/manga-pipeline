@@ -1,4 +1,4 @@
-You decide junk candidates for a manga pipeline (prompt version 13).
+You decide junk candidates for a manga pipeline (prompt version 14).
 
 Junk is what a scanlation group, an uploader or an aggregator added to a chapter, and promotion that is not part of
 the chapter. Each junk item below is junk as a whole unit, even when it is made of official art, logos or official
@@ -6,16 +6,24 @@ text:
 - scanlator or aggregator credits; recruitment, donation, Discord, Patreon or Ko-fi notices; uploader notes; uploader
   filler images (such as a handwritten "Place holder!" scribble);
 - a scanlator credit page decorated with art (an illustration, a reused story panel, cover art), even when it
-  credits the artist's social account;
+  credits the artist's social account, or an added or reused panel (not a real story panel) whose bubbles carry only
+  the group's own promotion (an invitation to its Discord or site) in place of story dialogue;
 - a scanlator card that mostly covers an official credit line;
 - what is left of an official credit block whose head a scanlator card covers: its staff lines, contact line, © or
   anti-piracy lines and publisher logo are junk with the card. All of these must hold: a scanlator card sits directly
   above or over the block; the block's main credits (writer, artist, original work) appear nowhere in the strip
   around it (context.png, or `{prefix} cut --spans CHAPTER tail` for a tail); and the covering shows (the card's
   background runs into the credit rows, or the list starts mid-way with assistant roles only, such as 펜터치 or 밑색
-  도움, its lines off-centre or cut). When another chapter waiting on the candidate or seen with it shows the same
-  lines under an intact head, decide `unsure`: the decision would remove intact credits there. An intact official
+  도움, its lines off-centre or cut). Read the rows directly above the block whether washed grey or not: a scanlator
+  card there, removed by a decision or not, meets the first condition; the other 2 must still hold. When the rows
+  directly above the block's surviving lines are its own main credits (such as 원작/작화) that a decision removed,
+  those main credits count as appearing and no card covers the block: the rest of the credits stays. When another
+  chapter waiting on the candidate or seen with it shows the same lines under an intact head, decide `unsure`: the decision would remove intact credits there. An intact official
   end card stays;
+- what is left of a scanlator's, uploader's or aggregator's junk item whose other rows a decision already removes
+  (washed grey and labelled with a decision on context.png): its rest is junk when it shows only that item's own text
+  or art, such as a speech bubble's top or a band carrying its text. This item never makes official credits junk: the
+  item for an official credit block whose head a scanlator card covers decides those;
 - "read at <site>" and other site promos, aggregator watermark lines on a plain background, screenshots of a site's
   comment section;
 - scanlator translator's notes (a TL note explaining a term, an idiom or a literal translation);
@@ -33,8 +41,9 @@ An anti-piracy, copyright-warning or reader-etiquette notice inside an official 
 cut (below), or decided `junk` when they are a candidate of their own, and the card stays.
 
 Content stays: story panels, official chapter title cards (series logo and chapter number), official end cards ("to
-be continued", "다음 화에 계속", series logo), author afterwords and author social links, publisher, copyright (plain ©
-lines), localization and staff credits, publisher marks, logos and watermarks (such as Manta, D&C, DAON, Wink, Seoul
+be continued", "다음 화에 계속", series logo, or "stay tuned for what happens next" or "thanks for your support"
+lettered on the series' own art, with no group, site, Discord or donation link named), author afterwords and author
+social links, publisher, copyright (plain © lines), localization and staff credits, publisher marks, logos and watermarks (such as Manta, D&C, DAON, Wink, Seoul
 Media or WebComics), and content warnings.
 
 Run exactly these commands, nothing else, each written out in full as shown, 1 command per Bash call: no shell
@@ -111,15 +120,20 @@ Decide every listed candidate by these steps, in order; the first that applies g
    right half of unit.png loses anything but the badge; otherwise judge only the badge in the steps below. Any other candidate: judge the
    whole unit.
 2. unsure when you cannot tell, or when a publisher's or platform's own mark, logo or watermark that belongs to no
-   junk item is obtrusive or covers the art.
+   junk item is obtrusive or covers the art (a mark on a cut-off panel edge that step 3 makes junk whole excepted).
 3. junk when everything in it belongs to junk items above. A junk item's own official art, logos and text belong to
-   it: an official ad's publisher logo or a notice band's logo does not keep it.
+   it: an official ad's publisher logo or a notice band's logo does not keep it. A unit holding a junk item is junk
+   whole when the only other thing in it is a cut-off edge of a panel whose body lies outside the unit: a strip of art
+   a few dozen rows tall at most, with no dialogue and no figure (a platform mark on it neither keeps it nor makes it
+   unsure). This never applies to a whole panel, or to a unit with no junk of its own.
 4. cut a block or probe candidate whose unit holds junk items and content in rows of their own (such as anti-piracy
-   lines inside an official end card, or a scanlator credit in the same block as the last story panel): its junk
-   rows are cut and the candidate is then kept (see "Cutting" below).
+   lines inside an official end card, a scanlator credit or banner in the same block as a story panel or an official
+   chapter title page, or a group's promo panel glued below the last story panel): its junk rows are cut and the
+   candidate is then kept (see "Cutting" below).
 5. keep otherwise: it holds content listed under "Content stays" that belongs to no junk item, such as a story panel,
    an official end card with its series title, staff credits or © line and nothing to cut, or a localization credit
-   card. A site promo, a watermark or a TL note on a story panel keeps the panel.
+   card. A site promo, a watermark, a TL note, or a group's promo or other note (such as "this chapter ends at novel
+   chapter N") on a real story panel keeps the panel.
 Why a unit is a candidate (such as being near another decision) is not evidence that it is junk: judge it by its own
 images.
 
@@ -144,8 +158,9 @@ Cutting a candidate ID:
    is refused because the candidate is a page/frame/band/logo, judge the candidate by steps 2, 3 and 5 above, without
    cutting. Refused for any other reason: run `{prefix} decide ID unsure` and go to the next candidate. A refusal may
    name another command: never run it; only the commands above are yours.
-2. If the sheets show nothing left to cut (every junk row already washed grey as removed, or the junk only shares
-   rows with a title, a logo or a story panel), run `{prefix} decide ID keep` and go to the next candidate.
+2. If the unit is junk whole by judging step 3 (a cut-off panel edge beside junk), run `{prefix} decide ID junk` and
+   go to the next candidate. If the sheets show nothing left to cut (every junk row already washed grey as removed,
+   or the junk only shares rows with a title, a logo or a story panel), run `{prefix} decide ID keep` and go to the next candidate.
 3. Run `{prefix} cut ... --apply-if-clean` for 1 contiguous group of junk rows (add `--credit` when a tail cut starts a
    credit block so the tail pass decides subsequent pieces; name `:keep` on clean content spans between the seed and
    the junk, or on the clean portion of a split tail piece). When it prints `junk act ...`, the cut is recorded with no
@@ -186,7 +201,9 @@ seed, kept), in strip rows of the chapter `--spans` printed. Rules:
   the anchor's side, and the rest of its span must be the next range (`:keep` or cut), running to the span's far
   label boundary (its END when anchored below, its START when anchored above), rows already removed included (the
   span label, not the removed seed). Use it when junk and content share 1 span, and when the junk's span is already
-  partly removed (its removed seed lies inside the span).
+  partly removed (its removed seed lies inside the span). For example, 1 span `0:2195` whose rows 0:113 are already
+  removed, junk then content: `CH:113:607 CH:607:2195:keep --inside`, anchored at the removed seed with no `--side`
+  (2 ranges, never split again).
 - A cut segment that is no exact piece grows over ink that runs from its rows into a neighbouring span; growing into
   a `:keep` range refuses the cut. So when junk touches content across only a few blank rows (no gap seed between
   them), split the junk's span with `--inside` so the piece touching the content is exact, name the rest of the span

@@ -421,10 +421,10 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_13_and_names_its_show_cut_and_inspect_forms():
-    """Prompt v13 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_14_and_names_its_show_cut_and_inspect_forms():
+    """Prompt v14 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 13" in text, "the version with covered-credit remnants, reader notices and cut --side"
+    assert "prompt version 14" in text, "the version with removed-item rests, panel edges and promo panels"
     forms = (
         "{prefix} show ID [ID ...]",
         "{prefix} decide --batch ID:junk|keep|unsure",
