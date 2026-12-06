@@ -13,8 +13,7 @@ from manga_pipeline.junk import candidates
 from scripts import review_smoke
 
 from tests import pg
-from tests.builders import adopted, config_file
-from tests.test_w5_scripts import AT, candidate
+from tests.builders import AT, adopted, candidate, config_file
 from tests.timing import budget
 
 OK = "ok: 4 turn(s), 10 s, 42000 tokens, start 12000, peak 16000 of 1000000, reads 2, shown 0"  # a real line

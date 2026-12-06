@@ -12,6 +12,7 @@ import time
 import zipfile
 from contextlib import closing
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -31,12 +32,14 @@ from manga_pipeline import (
 )
 from manga_pipeline import comicinfo as comicinfo_xml
 from manga_pipeline.clients import http
+from manga_pipeline.convert import record_reader
 from manga_pipeline.metadata import naming, step
 from manga_pipeline.stages import validate
 
 from tests import builders
 from tests.builders import WinFileNotFoundError, add_chapter, db_row, one
 from tests.fakes.suwayomi import page as fake_page
+from tests.pages import solid_png
 from tests.timing import budget
 from tests.world import LIBRARY_ID, World, bulk_record, cbz, comicinfo
 
@@ -971,3 +974,91 @@ def test_removed_rows_leave_out_the_gutter_rule_s_join_rows():
         {"start": 30, "end": 33, "why": "credit"},
     ]
     assert measures.removed_rows(ranges) == 13, "every removed range counts but a join range"
+
+
+def _zip_pages(pages):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, (w, h) in pages:
+            z.writestr(name, solid_png((w, h)))
+    return buf.getvalue()
+
+
+def _strip_chapter(removed):
+    return cast(
+        "record_reader.RecordChapter",
+        {
+            "output": "Ch.1.cbz",
+            "file": "Ch.1.cbz",
+            "sources": [],
+            "kind": "main",
+            "volume": None,
+            "volume_source": "none",
+            "number": "1",
+            "title": None,
+            "pages_out": 1,
+            "edits": {"drops": [], "reshape": {"removed": removed}},
+        },
+    )
+
+
+@budget(load="db")
+def test_a_bulk_baseline_records_each_files_junk_and_cover_state_from_the_record(world):
+    # Pages series with 2 dropped pages on Ch.1 and cover on Vol.1 Ch.1
+    world.kavita_series("Pages Series", bulk=(("Vol.1 Ch.1.cbz", "Grp_Ch 1", "1", "1"),), layout="pages")
+    (world.library / "Pages Series" / "Vol.1 Ch.1.cbz").write_bytes(
+        _zip_pages([("000_cover.png", (800, 1200)), ("001.png", (800, 1200))])
+    )
+    rec_path = world.library / "Pages Series" / record_reader.RECORD_NAME
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["chapters"][0]["edits"]["drops"] = [0, 5]
+    rec["series"]["covers"] = {"volumes": {"1": {"chapter": "Vol.1 Ch.1.cbz"}}}
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+
+    # Strip series: Ch.1 has 0 removed rows, Ch.2 has 400 non-join + 100 join removed rows on width 800 -> 500.0
+    world.kavita_series(
+        "Strip Series",
+        bulk=(("Ch.1.cbz", "Grp_Ch 1", "1"), ("Ch.2.cbz", "Grp_Ch 2", "2")),
+        layout="strip",
+    )
+    for fname in ("Ch.1.cbz", "Ch.2.cbz"):
+        (world.library / "Strip Series" / fname).write_bytes(_zip_pages([("001.png", (800, 2000))]))
+    strip_rec_path = world.library / "Strip Series" / record_reader.RECORD_NAME
+    strip_rec = json.loads(strip_rec_path.read_text(encoding="utf-8"))
+    strip_rec["chapters"][1]["edits"]["reshape"] = {
+        "removed": [{"start": 0, "end": 400, "why": "credit"}, {"start": 400, "end": 500, "why": "join"}]
+    }
+    strip_rec_path.write_text(json.dumps(strip_rec), encoding="utf-8")
+
+    world.run(intake)
+    want = {
+        "library/Pages Series/Vol.1 Ch.1.cbz": (2.0, "volume:1"),
+        "library/Strip Series/Ch.1.cbz": (0.0, "none"),
+        "library/Strip Series/Ch.2.cbz": (500.0, "none"),
+    }
+    baselined = {
+        p: (j, c) for p, j, c in world.rows("SELECT library_path, junk, cover_state FROM published_file ORDER BY id")
+    }
+    assert baselined == want, "baseline._write records junk (pages and strip) and cover_state from the record"
+
+
+@budget(load="pure")
+def test_a_strip_chapters_junk_is_unknown_when_its_cbz_cannot_be_read(tmp_path):
+    (tmp_path / "Ch.1.cbz").write_bytes(b"not a zip")
+    chapter = _strip_chapter([{"start": 0, "end": 400, "why": "credit"}])
+    assert baseline.chapter_junk(tmp_path, chapter, "strip") is None, "an unreadable strip CBZ leaves junk unknown"
+
+
+@budget(load="pure")
+def test_record_covers_skips_invalid_volumes_and_chapter_junk_reraises_share_error(tmp_path, monkeypatch):
+    rec = cast("record_reader.Record", bulk_record("S", 1, [], covers={"bad": "Ch.1.cbz", "2": "Vol.2 Ch.5.cbz"}))
+    assert baseline.record_covers(rec) == {"Vol.2 Ch.5.cbz": "volume:2"}
+
+    chapter = _strip_chapter([{"start": 0, "end": 100, "why": "credit"}])
+
+    def share_io_error(*_a, **_kw):
+        raise OSError(errno.EIO, "share dropped")
+
+    monkeypatch.setattr("zipfile.ZipFile", share_io_error)
+    with pytest.raises(workflow.Unreachable), workflow.share_errors():
+        baseline.chapter_junk(tmp_path, chapter, "strip")

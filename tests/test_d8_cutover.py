@@ -8,9 +8,8 @@ from manga_pipeline import db, intake, process
 from manga_pipeline.junk import candidates, ocr
 from scripts import d8_cutover
 
-from tests.builders import adopted, config_file, present, run_part, running
+from tests.builders import adopted, candidate, config_file, present, run_part, running, series_of, waiting_chapter
 from tests.test_junk_stage import KEYWORD_TEXT, Site, open_candidates, strip_cbz
-from tests.test_w5_scripts import candidate, series_of, waiting_chapter
 from tests.timing import budget
 
 

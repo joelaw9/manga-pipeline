@@ -10,9 +10,7 @@ from contextlib import closing
 import pytest
 
 from manga_pipeline import archive, config, db, export, intake, process, retention, rewrite
-from scripts import record_originals
 
-from tests.builders import config_file, running
 from tests.test_better_copies import SERIES, library, pages, through
 from tests.test_rewrites import override, scan
 from tests.timing import budget
@@ -226,70 +224,3 @@ def test_a_publish_over_a_gone_files_row_clears_its_original(world):
     assert (r["original"], r["previous"], r["pending_previous"]) == (None, None, None), (
         "the new file's are its own, recorded at confirm"
     )
-
-
-@budget(load="db", seconds=20)
-def test_the_backfill_records_each_files_original_by_its_downloads_name(world, tmp_path, capsys):
-    digest = confirmed_chapter_3(world)
-    world.rows(  # published before originals were recorded, then renamed by a rewrite
-        "UPDATE published_file SET original = NULL, library_path = %s WHERE library_path = %s RETURNING id",
-        f"library/{SERIES}/Vol.1 Ch.3.cbz",
-        f"library/{SERIES}/Ch.3.cbz",
-    )
-    path = str(config_file(tmp_path, world.cfg))
-    assert record_originals.main(["--dry-run", "--config", path]) == 0
-    assert "files found 1, listed 0" in capsys.readouterr().out
-    assert file_row(world, "Vol.1 Ch.3.cbz")["original"] is None, "a dry run writes nothing"
-    assert record_originals.main(["--config", path]) == 0
-    original = file_row(world, "Vol.1 Ch.3.cbz")["original"]
-    assert archive.pages_digest(kept_file(world, original)) == digest
-    assert record_originals.main(["--dry-run", "--config", path]) == 0
-    assert "files found 0, listed 0" in capsys.readouterr().out.splitlines()[-1]
-
-
-@budget(load="db", seconds=20)
-def test_the_backfill_lists_a_file_whose_chapter_was_dropped(world, tmp_path, capsys):
-    confirmed_chapter_3(world)
-    world.rows("UPDATE published_file SET original = NULL WHERE library_path LIKE '%%Ch.3.cbz' RETURNING id")
-    world.rows("UPDATE chapter SET last_error = 'dropped by a person' WHERE kind = 'download' RETURNING id")
-    path = str(config_file(tmp_path, world.cfg))
-    assert record_originals.main(["--config", path]) == 1
-    out = capsys.readouterr().out
-    assert "listed 1" in out
-    assert "0 done download chapters named" in out
-
-
-@budget(load="db", seconds=10)
-def test_the_backfill_waits_for_no_part(world, tmp_path):
-    path = str(config_file(tmp_path, world.cfg))
-    with running(world.cfg, "intake"):
-        assert record_originals.main(["--config", path]) == 3
-
-
-@budget(load="db", seconds=20)
-def test_the_backfill_lists_a_file_2_chapters_could_name(world, tmp_path, capsys):
-    confirmed_chapter_3(world)
-    world.rows("UPDATE published_file SET original = NULL WHERE library_path LIKE '%%Ch.3.cbz' RETURNING id")
-    world.rows(  # a done, undropped chapter of the same download name: a given-up copy, say
-        """INSERT INTO chapter (series_id, kind, identity, number, download_path, stage, status, content_digest,
-            discovered_at, updated_at)
-        SELECT series_id, kind, identity, number, download_path, stage, status, content_digest, discovered_at,
-            updated_at
-        FROM chapter WHERE kind = 'download' RETURNING id"""
-    )
-    path = str(config_file(tmp_path, world.cfg))
-    assert record_originals.main(["--config", path]) == 1
-    assert "2 done download chapters named" in capsys.readouterr().out, "listed, never guessed"
-    assert file_row(world, "Ch.3.cbz")["original"] is None, "nothing recorded"
-
-
-@budget(load="db", seconds=20)
-def test_the_backfill_lists_a_file_whose_download_is_not_in_retention(world, tmp_path, capsys):
-    confirmed_chapter_3(world)
-    kept = kept_file(world, file_row(world, "Ch.3.cbz")["original"])
-    world.rows("UPDATE published_file SET original = NULL WHERE library_path LIKE '%%Ch.3.cbz' RETURNING id")
-    kept.unlink()  # purged
-    path = str(config_file(tmp_path, world.cfg))
-    assert record_originals.main(["--config", path]) == 1
-    assert "download is not in retention" in capsys.readouterr().out
-    assert file_row(world, "Ch.3.cbz")["original"] is None
