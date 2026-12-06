@@ -5,6 +5,7 @@ and decide() on small scans. The band, size and text tests are ported from the b
 and tests/test_segmentation.py; the page sizes are recorded from real chapters.
 """
 
+import base64
 import functools
 from pathlib import Path
 from unittest import mock
@@ -1033,6 +1034,64 @@ def stored(row_id, series_key, kind, verdict):
         chain=None,
         bundle=False,
     )
+
+
+OTHER_SIG = images.sig_to_str(((0x00FF00FF00FF00FF,), 3.0))
+
+
+def two_band_scan(h: int, top_cut: int, bottom_cut: int) -> page_units.PageScan:
+    """two_shape_scan's 8 pages of 768 x 1092, page 3 768 x h with a top band (BAND_SIG) and a bottom band (OTHER_SIG).
+
+    Its edge rows are noise (no page continues another), under every key slice repair may read.
+    """
+    sc = two_shape_scan((768, h), (768, 1092), [1092 / 768])
+    noise = np.random.default_rng(0).integers(0, 256, (2, strip.SEAM_ROWS, 768), np.uint8)
+    packed = [base64.b64encode(x.tobytes()).decode() for x in noise]
+    crops = [[0, 0, 768, c] for c in (top_cut, bottom_cut)] + [[0, c, 768, h] for c in (top_cut, bottom_cut)]
+    sc["rows"] = dict.fromkeys([*map(str, range(8)), *(f"3:{','.join(map(str, b))}" for b in crops)], packed)
+    sc["bands"]["3"] = [
+        {"where": "top", "cut": top_cut, "height": top_cut, "how": "gap", "sig": BAND_SIG, "box": [0, 0, 768, top_cut]},
+        {
+            "where": "bottom",
+            "cut": bottom_cut,
+            "height": h - bottom_cut,
+            "how": "gap",
+            "sig": OTHER_SIG,
+            "box": [0, bottom_cut, 768, h],
+        },
+    ]
+    return sc
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("h", "cuts", "decided", "boxes", "crop"),
+    [
+        # 3740 p8: a story page over 2 ad pages, both bands new: the top band (the story and the ads' top) crosses the
+        # bottom band's cut; each is shown in its own rows, the story alone and the ads but their top
+        (2686, (1600, 1092), {}, {"top": [0, 0, 768, 1092], "bottom": [0, 1600, 768, 2686]}, None),
+        # the bottom band (the ads) is junk: the top band shows the story page the crop keeps
+        (2686, (1600, 1092), {OTHER_SIG: "junk"}, {"top": [0, 0, 768, 1092]}, [0, 0, 768, 1092]),
+        # the mirror (2554 p0): the top band is junk, the bottom band shows the page under it
+        (2686, (1600, 1092), {BAND_SIG: "junk"}, {"bottom": [0, 1600, 768, 2686]}, [0, 1600, 768, 2686]),
+        # the other band is decided keep: nothing is cropped, the band still shows only its own rows
+        (2686, (1600, 1092), {OTHER_SIG: "keep"}, {"top": [0, 0, 768, 1092]}, None),
+        # the bands do not cross: each is shown whole
+        (2400, (900, 1500), {}, {"top": [0, 0, 768, 900], "bottom": [0, 1500, 768, 2400]}, None),
+    ],
+    ids=["both-new", "bottom-junk", "top-junk", "beside-keep", "apart"],
+)
+def test_a_band_crossing_its_pages_other_band_is_shown_in_its_own_rows(h, cuts, decided, boxes, crop):
+    """3740: a band crossing the other band's cut showed the story and the ads' top: junk on it cropped the story.
+
+    The shared rows lie on the junk band's side, so each band is shown without them: the page alone, the junk alone.
+    """
+    rows = {("band", s): row(1, v) for s, v in decided.items()}
+    out = page_units.decide(two_band_scan(h, *cuts), decider(rows))
+    got = {u["where"]: u["box"] for u in out["undecided"] if u["kind"] == "band"}
+    assert got == boxes, "an undecided band is shown in the rows the page's other band does not cover"
+    want = [] if crop is None else [{"page": 3, "box": crop}]
+    assert out["edit"]["bands"] == want, "the junk crop is as before"
 
 
 def framed_scan() -> page_units.PageScan:
