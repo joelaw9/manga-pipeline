@@ -1,35 +1,30 @@
-"""Move series folders (agent-workspace/plans/fix-new-series-source-folder.md, step 1; SPEC "Publishing").
+"""Move series folders (agent-workspace/plans/phase-10-25-flat-folders.md, step 1; SPEC "Publishing").
 
-Each series' folder moves to <library root>/<parent>/<its folder name>: parent is --to-parent ("" = the library root,
-else a folder directly under it), else its source folder (metadata.admit.source_folder; Suwayomi's sources listed
-once, under the lock). Under lock.IDLE exclusive: no part runs meanwhile. Every series is refused when the library
-root is not there or --to-parent names no folder under it. Per series, in this order: refused when it is not a new
-series, or while a chapter is claimed or not done at publish or confirm, or a published file is rewrite.BUSY; refused
-when it has no target. Then, so rows and disk never disagree: already there only when its folder holds its published
-files; rows only when a rename was not committed (old folder gone, the target holding every one of its published files,
-of which it has some); refused when the target exists otherwise; with published files, a rename of its old folder,
-refused when that is missing or does not hold them all; without, rows only
-when its old folder is absent or holds nothing (an empty one removed), else a rename. A rename is followed by 1
-transaction rewriting series.folder, published_file.library_path and chapter.library_path, and undone when the
-transaction's writes fail.
+The series are the ids given, or with --all every in-scope series with a folder, in id order. Each series' folder moves
+to <library root>/<parent>/<its folder name>: parent is --to-parent (a folder directly under the library root; with ids
+only), else the library root itself. Under lock.IDLE exclusive: no part runs meanwhile. Every series is refused when the
+share is not mounted (preflight.share_present) or --to-parent names no folder under the root. Per series, in this order:
+refused when it has no folder, or while a chapter is claimed or not done at publish or confirm, or a published file is
+rewrite.BUSY; refused when it has no target. Then, so rows and disk never disagree: already there only when its folder
+holds its published files; rows only when a rename was not committed (old folder gone, the target holding every one of
+its published files, of which it has some); refused when the target exists otherwise; with published files, a rename of
+its old folder, refused when that is missing or does not hold them all; without, rows only when its old folder is absent
+or holds nothing (an empty one removed), else a rename. A rename is followed by 1 transaction rewriting series.folder,
+published_file.library_path and chapter.library_path, and undone when the transaction's writes fail.
 --dry-run prints what each series would get and writes nothing. No Kavita scan: the person requests it.
 
 Usage, from the project root:
-python -m scripts.move_series_folder SERIES_ID... [--to-parent FOLDER] [--dry-run] [--config PATH]
+python -m scripts.move_series_folder (SERIES_ID... | --all) [--to-parent FOLDER] [--dry-run] [--config PATH]
 Exit 0; 2 when a series was refused; 3 when a part runs.
 """
 
 import argparse
 import sys
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from manga_pipeline import config, db, errors, rename, rewrite
-from manga_pipeline.clients import suwayomi
+from manga_pipeline import config, db, errors, preflight, rename, rewrite, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import admit
-from manga_pipeline.replies.suwayomi import Source
 from scripts import _common
 
 # What a move does: its rows only (a rename not committed; no files), or the rename and its rows
@@ -54,19 +49,14 @@ class Move:
         return f"series {self.series_id}: {self.old} -> {self.new}: {self.act}"
 
 
-def decide(
-    cfg: config.Config, conn: db.Connection, series_id: int, parent: str | None, sources: Sequence[Source]
-) -> Move:
+def decide(cfg: config.Config, conn: db.Connection, series_id: int, parent: str) -> Move:
     """Return the series' move (see the module docstring), reading only; MoveRefusedError when it may not move now.
 
-    parent: the folder under the library root ("" = the root), None for the series' source folder (from sources).
+    parent: the folder under the library root ("" = the root).
     """
-    series = conn.execute("SELECT name, origin, folder FROM series WHERE id = %s", (series_id,)).fetchone()
+    series = conn.execute("SELECT name, folder FROM series WHERE id = %s", (series_id,)).fetchone()
     if series is None:
         msg = "no such series"
-        raise MoveRefusedError(msg)
-    if series["origin"] != "new":  # a mistyped id never moves an established library series
-        msg = f"{series['name']} is not a new series"
         raise MoveRefusedError(msg)
     if series["folder"] is None:
         msg = f"{series['name']} has no folder"
@@ -87,10 +77,6 @@ def decide(
     if busy:
         msg = "a published file is busy (a rewrite, a copy or a wait for Kavita)"
         raise MoveRefusedError(msg)
-    if parent is None:
-        parent, why = admit.source_folder(conn, series_id, sources)
-        if parent is None:
-            raise MoveRefusedError(why)
     try:
         new = config.to_stored(
             cfg, config.abs_path(cfg["paths"]["library"]) / parent / PurePosixPath(series["folder"]).name
@@ -160,32 +146,47 @@ def apply(cfg: config.Config, conn: db.Connection, move: Move) -> None:
             raise
 
 
-def _run_problem(cfg: config.Config, parent: str | None) -> str | None:
-    """Why no series may move in this run, or None: the library root is not there, or --to-parent names no folder."""
+def _run_problem(cfg: config.Config, parent: str) -> str | None:
+    """Why no series may move in this run, or None: the share is not mounted, or --to-parent names no folder.
+
+    preflight.share_present, not the library root's presence: paths.library can be the mount point itself, there while
+    the share is not, where a series with no published file would otherwise get its rows moved alone.
+    """
     library = config.abs_path(cfg["paths"]["library"])
-    if not errors.exists(library):
-        return f"the library folder {library} is not there (share not mounted?)"
+    if not preflight.share_present(cfg):
+        return f"the share is not mounted (the library folder {library} or the share's owner file is not there)"
     if parent and parent not in {p.name for p in library.iterdir() if p.is_dir()}:
         return f"--to-parent {parent!r} is not a folder directly under the library root"
     return None
 
 
+def all_series(cfg: config.Config, conn: db.Connection) -> list[int]:
+    """Return every in-scope series with a folder, in id order (--all)."""
+    return [
+        r["id"]
+        for r in conn.execute(
+            sql.SQL("SELECT s.id FROM series s WHERE s.folder IS NOT NULL AND {scope} ORDER BY s.id").format(
+                scope=workflow.SCOPE
+            ),
+            workflow.scope_params(cfg),
+        )
+    ]
+
+
 def run(cfg: config.Config, conn: db.Connection, args: argparse.Namespace) -> bool:
     """Decide, and unless args.dry_run carry out, each series' move, printing 1 line each; return whether any refused.
 
-    Refused at once, every series, when the library root is not there or --to-parent names no folder in it; only then
-    are Suwayomi's sources listed, when no --to-parent is given. A move that fails raises: its rename is undone when
-    its rows were not written, and the series after it are not tried.
+    Refused at once, every series, when the share is not mounted or --to-parent names no folder in it. A move
+    that fails raises: its rename is undone when its rows were not written, and the series after it are not tried.
     """
     problem = _run_problem(cfg, args.to_parent)
     if problem:
         sys.stderr.write(f"error: {problem}\n")
         return True
-    sources = suwayomi.from_config(cfg).sources() if args.to_parent is None else []
     refused = False
-    for series_id in args.series_ids:
+    for series_id in all_series(cfg, conn) if args.all else args.series_ids:
         try:
-            move = decide(cfg, conn, series_id, args.to_parent, sources)
+            move = decide(cfg, conn, series_id, args.to_parent)
         except MoveRefusedError as e:
             sys.stdout.write(f"series {series_id}: refused: {e}\n")
             refused = True
@@ -198,12 +199,18 @@ def run(cfg: config.Config, conn: db.Connection, args: argparse.Namespace) -> bo
 
 def parse(argv: list[str] | None) -> argparse.Namespace:
     """Return the script's arguments."""
-    parser = argparse.ArgumentParser(description="Move series folders into their source folder (or --to-parent).")
-    parser.add_argument("series_ids", metavar="SERIES_ID", type=int, nargs="+")
-    parser.add_argument("--to-parent", help='the folder under the library root to move into ("" = the root)')
+    parser = argparse.ArgumentParser(description="Move series folders into the library root (or --to-parent).")
+    parser.add_argument("series_ids", metavar="SERIES_ID", type=int, nargs="*")
+    parser.add_argument("--all", action="store_true", help="every in-scope series with a folder, in id order")
+    parser.add_argument("--to-parent", default="", help="the folder directly under the library root to move into")
     parser.add_argument("--dry-run", action="store_true", help="print each series' move only; write nothing")
     parser.add_argument("--config", help="config file (default: config.yaml)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.all == bool(args.series_ids):
+        parser.error("give either SERIES_ID... or --all")
+    if args.all and args.to_parent:  # the rollback moves groups of ids back, never every series into 1 folder
+        parser.error("--all moves into the library root only: --to-parent takes SERIES_ID...")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
