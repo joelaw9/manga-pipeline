@@ -492,6 +492,22 @@ def test_a_series_whose_files_cannot_be_adopted_needs_a_human_naming_them(world,
 
 
 @budget(load="db", seconds=3)
+@pytest.mark.parametrize("bad", ["Ch.1.cbz", "Ch.4.cbz"], ids=["first", "last"])
+def test_a_sampled_file_that_cannot_be_decoded_is_left_out_and_the_sample_picked_again(world, bad):
+    files = {f"Ch.{n}.cbz": chapter_file(n * 10 + 1, n * 10 + 2) for n in (1, 2, 3, 4)}
+    files[bad] = BAD_FILES["undecodable"][1]
+    library_series(world, files)
+    world.run(intake)
+    assert world.rows("SELECT status, status_reason FROM series") == [("ok", None)], "the series is adopted"
+    assert world.rows("SELECT count(*) FROM published_file WHERE origin = 'library'") == [(4,)], (
+        "every file is adopted, the undecodable one too: its conversion reads its pages"
+    )
+    assert world.rows("SELECT layout, origin FROM series_conversion") == [("strip", "computed")], (
+        "measured over the files that decode"
+    )
+
+
+@budget(load="db", seconds=3)
 def test_a_chapter_restarting_per_volume_is_not_2_files_of_1_chapter(world):
     library_series(world, {"Vol.1 Ch.1.cbz": chapter_file(1), "Vol.2 Ch.1.cbz": chapter_file(2)})
     world.run(intake)

@@ -23,6 +23,7 @@ from manga_pipeline import (
     config,
     db,
     errors,
+    images,
     kavita_link,
     names,
     preflight,
@@ -388,23 +389,47 @@ def _layout(ctx: workflow.Context, series: db.Row, files: list[File]) -> tuple[s
 def _measure(ctx: workflow.Context, series_id: int, files: list[File]) -> tuple[str, str] | Problem:
     """Measure the layout over the content pages of the first, middle and last files by number (deduplicated).
 
-    Only the pages the geometry check reads (the first strip.SAMPLE_PAGES content pages of each) are extracted, to a
-    scratch folder removed in the end.
+    A picked file whose pages cannot be decoded is left out and the 3 are picked again over the rest; with none left,
+    the problem names every file left out. A file that cannot be opened holds the series. Only the pages the geometry
+    check reads (the first strip.SAMPLE_PAGES content pages of each) are extracted, to a scratch folder removed in the
+    end.
     """
-    ordered = sorted(files, key=lambda f: (f.season or 0, float(f.number)))
-    n = len(ordered)
-    picked = list(dict.fromkeys(ordered[i].library_path for i in (0, n // 2, n - 1)))
+    paths = [f.library_path for f in sorted(files, key=lambda f: (f.season or 0, float(f.number)))]
     root = config.abs_path(ctx.cfg["paths"]["scratch"]) / f"{SCRATCH_PREFIX}{series_id}-{os.getpid()}"
+    read: dict[str, list[Path]] = {}
+    left_out: list[str] = []
     try:
-        chapters = [_extract(ctx.cfg, path, root / str(k)) for k, path in enumerate(picked)]
-        layout, _, _ = _classify(chapters)
+        while paths:
+            n = len(paths)
+            picked = list(dict.fromkeys(paths[i] for i in (0, n // 2, n - 1)))
+            bad = [path for path in picked if path not in read and not _sample(ctx.cfg, path, root, read, left_out)]
+            if not bad:
+                layout, _, _ = _classify([read[path] for path in picked])
+                return layout, "computed"
+            paths = [path for path in paths if path not in bad]
     except UnreadableError as e:
         return Problem("unreadable", str(e))
-    except (SampleError, *archive.UNREADABLE) as e:
-        return Problem("undecodable", f"the layout sample ({', '.join(picked)}) cannot be decoded: {e}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    return layout, "computed"
+    return Problem("undecodable", f"no file of the layout sample can be decoded: {'; '.join(left_out)}")
+
+
+def _sample(cfg: config.Config, path: str, root: Path, read: dict[str, list[Path]], left_out: list[str]) -> bool:
+    """Extract 1 picked file's sample pages into read and decode them: False, noted in left_out, when they do not.
+
+    UnreadableError for a file that cannot be opened.
+    """
+    # ponytail: a sample file's pages are decoded here and again by the layout's classification (75 pages at most)
+    try:
+        pages = _extract(cfg, path, root / str(len(read) + len(left_out)))
+        _decode(pages)
+    except UnreadableError:  # a ValueError, as archive.UNREADABLE lists: the series', never left out
+        raise
+    except (SampleError, *archive.UNREADABLE) as e:
+        left_out.append(f"{path} ({e})")
+        return False
+    read[path] = pages
+    return True
 
 
 def _extract(cfg: config.Config, path: str, work: Path) -> list[Path]:
@@ -428,6 +453,16 @@ def _extract(cfg: config.Config, path: str, work: Path) -> list[Path]:
         page.write_bytes(data)
         out.append(page)
     return out
+
+
+def _decode(pages: list[Path]) -> None:
+    """Decode each page as the layout's classification does; SampleError for one that does not."""
+    for page in pages:
+        try:
+            images.open_flat(page)
+        except Exception as e:  # Pillow raises many types on a page it cannot read
+            msg = f"{page.name}: {e or type(e).__name__}"
+            raise SampleError(msg) from e
 
 
 def _classify(chapters: list[list[Path]]) -> tuple[str, str, list[str]]:
