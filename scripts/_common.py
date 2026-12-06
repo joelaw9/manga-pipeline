@@ -47,11 +47,3 @@ def run_cutover(description: str, work: CutoverWork, argv: Sequence[str] | None 
         return 0
 
     return run_exclusive(cfg, _run)
-
-
-def clear_junk_scan_candidates(conn: db.Connection, chapter_ids: Sequence[int]) -> None:
-    """Clear recorded candidates and bundles on junk_scan for chapter_ids inside the caller's transaction."""
-    db.require_transaction(conn, "clear_junk_scan_candidates")
-    conn.execute(
-        "UPDATE junk_scan SET candidates = '[]', bundles = '[]' WHERE chapter_id = ANY(%s)", (list(chapter_ids),)
-    )
