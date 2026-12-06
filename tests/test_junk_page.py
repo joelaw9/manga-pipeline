@@ -1065,30 +1065,31 @@ def two_band_scan(h: int, top_cut: int, bottom_cut: int) -> page_units.PageScan:
 
 @budget(load="pure")
 @pytest.mark.parametrize(
-    ("h", "cuts", "decided", "box", "crop"),
+    ("h", "cuts", "decided", "boxes", "crop"),
     [
-        # 3740 p8: a story page over 2 ad pages; the bottom band (the ads) is junk, the top band crosses its cut
-        (2686, (1600, 1092), {OTHER_SIG: "junk"}, [0, 0, 768, 1092], [0, 0, 768, 1092]),
-        # the mirror (2554 p0): the top band is junk, the bottom band crosses its cut
-        (2686, (1600, 1092), {BAND_SIG: "junk"}, [0, 1600, 768, 2686], [0, 1600, 768, 2686]),
-        # the bands do not cross: the kept rows hold the whole undecided band
-        (2400, (900, 1500), {OTHER_SIG: "junk"}, [0, 0, 768, 900], [0, 0, 768, 1500]),
-        # the other band is decided keep: nothing is cropped, the band is shown whole
-        (2686, (1600, 1092), {OTHER_SIG: "keep"}, [0, 0, 768, 1600], None),
-        # the junk band would leave under band_min_px: the page stays whole, the band is shown whole
-        (2686, (1600, 10), {OTHER_SIG: "junk"}, [0, 0, 768, 1600], None),
+        # 3740 p8: a story page over 2 ad pages, both bands new: the top band (the story and the ads' top) crosses the
+        # bottom band's cut; each is shown in its own rows, the story alone and the ads but their top
+        (2686, (1600, 1092), {}, {"top": [0, 0, 768, 1092], "bottom": [0, 1600, 768, 2686]}, None),
+        # the bottom band (the ads) is junk: the top band shows the story page the crop keeps
+        (2686, (1600, 1092), {OTHER_SIG: "junk"}, {"top": [0, 0, 768, 1092]}, [0, 0, 768, 1092]),
+        # the mirror (2554 p0): the top band is junk, the bottom band shows the page under it
+        (2686, (1600, 1092), {BAND_SIG: "junk"}, {"bottom": [0, 1600, 768, 2686]}, [0, 1600, 768, 2686]),
+        # the other band is decided keep: nothing is cropped, the band still shows only its own rows
+        (2686, (1600, 1092), {OTHER_SIG: "keep"}, {"top": [0, 0, 768, 1092]}, None),
+        # the bands do not cross: each is shown whole
+        (2400, (900, 1500), {}, {"top": [0, 0, 768, 900], "bottom": [0, 1500, 768, 2400]}, None),
     ],
-    ids=["crossing", "mirror", "apart", "beside-keep", "too-much"],
+    ids=["both-new", "bottom-junk", "top-junk", "beside-keep", "apart"],
 )
-def test_an_undecided_band_beside_a_junk_band_is_shown_in_the_rows_its_crop_keeps(h, cuts, decided, box, crop):
-    """3740: a band crossing its page's junk band showed rows the crop removes; junk on it read as cropping the story.
+def test_a_band_crossing_its_pages_other_band_is_shown_in_its_own_rows(h, cuts, decided, boxes, crop):
+    """3740: a band crossing the other band's cut showed the story and the ads' top: junk on it cropped the story.
 
-    Shown in the rows the junk crop keeps, it asks whether the rest of the page is junk.
+    The shared rows lie on the junk band's side, so each band is shown without them: the page alone, the junk alone.
     """
     rows = {("band", s): row(1, v) for s, v in decided.items()}
     out = page_units.decide(two_band_scan(h, *cuts), decider(rows))
-    (unit,) = [u for u in out["undecided"] if u["kind"] == "band"]
-    assert unit["box"] == box, "an undecided band is shown in the rows the page's junk crop keeps"
+    got = {u["where"]: u["box"] for u in out["undecided"] if u["kind"] == "band"}
+    assert got == boxes, "an undecided band is shown in the rows the page's other band does not cover"
     want = [] if crop is None else [{"page": 3, "box": crop}]
     assert out["edit"]["bands"] == want, "the junk crop is as before"
 
