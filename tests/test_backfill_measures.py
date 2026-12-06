@@ -47,8 +47,27 @@ def _files(world):
 def _run(world, *, dry_run=False):
     lines: list[str] = []
     with closing(db.open_database(world.cfg, builds=False)) as conn:
-        backfill_measures.run(world.cfg, conn, 2, lines.append, dry_run=dry_run)
+        backfill_measures.run(world.cfg, conn, lines.append, backfill_measures.Options(2, dry_run=dry_run))
     return lines
+
+
+@budget(load="pool")
+def test_backfill_measures_reverse_takes_the_series_from_the_end(world, monkeypatch):
+    real = validate.measure_file
+    series_of = dict(world.rows("SELECT id, series_id FROM published_file"))
+    order: list[int] = []
+
+    def spy(cfg, file_id, library_path, pending_path):
+        if series_of[file_id] not in order:
+            order.append(series_of[file_id])
+        return real(cfg, file_id, library_path, pending_path)
+
+    monkeypatch.setattr(validate, "measure_file", spy)
+    monkeypatch.setattr(preflight, "run", lambda _cfg, _checks: [])
+    cfg_path = str(config_file(world.share.parent, world.cfg))
+    assert backfill_measures.main(["--workers", "1", "--reverse", "--config", cfg_path]) == 0, "the run completes"
+    ids = [r[0] for r in world.rows("SELECT id FROM series ORDER BY id")]
+    assert order == ids[::-1], "the series are measured from the end of the order (both rank 2: by id)"
 
 
 @budget(load="pool")

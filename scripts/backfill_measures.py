@@ -8,9 +8,12 @@ Series of ok, in-scope series in intake's order: those with ready chapters at di
 series with a claimed chapter there after the others), then those with other open chapters there, then the rest by id.
 Each series' rows still lacking measures are read just before its files are submitted. No lock (the user's approval,
 2026-12-06): the update only fills empty columns, so it runs beside every part. A share error or Ctrl-C stops the run:
-the series' queued jobs are cancelled, its finished files are stored, and earlier series stay stored.
+the series' queued jobs are cancelled, its finished files are stored, and earlier series stay stored. --reverse takes
+the series from the end, so a 2nd machine can run beside a 1st: they meet in the middle and share a few series at
+most (each run's order is its own snapshot; the fill-only update stores each file once). Each run's progress counts
+its own list, so its time left reads about double while both run.
 
-Run: python -m scripts.backfill_measures [--workers N] [--dry-run] [--config PATH]
+Run: python -m scripts.backfill_measures [--workers N] [--reverse] [--dry-run] [--config PATH]
 Exit: 0 done, 1 the share is unreachable or Ctrl-C, 2 bad arguments, 4 a preflight check failed or no database.
 """
 
@@ -134,19 +137,30 @@ def _store(conn: db.Connection, results: Sequence[Measured], tally: Tally) -> No
         validate.store_measures(conn, batch)
 
 
-def run(cfg: config.Config, conn: db.Connection, workers: int, out: Callable[[str], None], *, dry_run: bool) -> None:
+@dataclass(frozen=True)
+class Options:
+    """A run's spawned workers; dry_run only counts; reverse takes the series from the end of the order."""
+
+    workers: int
+    dry_run: bool = False
+    reverse: bool = False
+
+
+def run(cfg: config.Config, conn: db.Connection, out: Callable[[str], None], options: Options) -> None:
     """Measure every listed series' files lacking measures and store them; out receives each line to print."""
     series = listed(cfg, conn)
+    if options.reverse:  # a 2nd machine works towards a 1st one from the other end
+        series.reverse()
     tally = Tally(out, total=sum(s.files for s in series))
     waiting = [s for s in series if s.rank == 0]
     out(
         f"{tally.total} files lacking measures in {len(series)} series; "
         f"{sum(s.files for s in waiting)} of them in the {len(waiting)} series intake waits on"
     )
-    if dry_run:
+    if options.dry_run:
         return
     start = time.monotonic()
-    with image.pool(workers) as pool:
+    with image.pool(options.workers) as pool:
         for s in series:
             _measure_series(cfg, conn, pool, s.id, tally)
             done = tally.stored + tally.skipped
@@ -166,6 +180,7 @@ def parse(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Measure published files lacking validation measures, in parallel.")
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="spawned measuring workers")
     parser.add_argument("--dry-run", action="store_true", help="print the counts; measure nothing")
+    parser.add_argument("--reverse", action="store_true", help="take the series from the end of the order")
     parser.add_argument("--config", help="config file (default: config.yaml)")
     return parser.parse_args(argv)
 
@@ -189,7 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         preflight.run(cfg, CHECKS)
         with closing(db.open_database(cfg, builds=False)) as conn:
-            run(cfg, conn, args.workers, out, dry_run=args.dry_run)
+            run(cfg, conn, out, Options(args.workers, dry_run=args.dry_run, reverse=args.reverse))
     except (preflight.PreflightError, db.CannotConnectError, db.NoDatabaseError) as e:
         sys.stderr.write(f"error: {e}\n")
         return 4
