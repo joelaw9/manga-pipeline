@@ -109,6 +109,7 @@ STEM_WIDTH = 3  # rendered page names: 001.png, 002.png, ...
 CACHED_PAGES = 3  # decoded source pages render_rows keeps
 PAGE_ASPECT_MIN = 0.9  # h/w: shorter shapes are slivers, not pages
 ASPECT_MIN_PAGES = 3  # pages a shape needs to be a candidate
+CHAPTER_SHAPE_MIN_PAGES = 3  # page-like pages a chapter needs for a shape of its own (as ASPECT_MIN_PAGES; 2 = a mean)
 
 type Size = tuple[int, int]  # a page's (width, height) in px
 type Rows = tuple[int, int]  # strip rows [start, end) in target px
@@ -728,6 +729,12 @@ def output_name(n: int) -> str:
 # ---------------------------------------------------------------- page-format: stitched pages
 
 
+def page_like(size: Size, stitched_ratio: float = SLICE_REPAIR["stitched_ratio"]) -> bool:
+    """Return whether a (w, h) page is page-shaped: PAGE_ASPECT_MIN <= h/w < stitched_ratio (no sliver, no strip)."""
+    w, h = size
+    return bool(w) and PAGE_ASPECT_MIN <= h / w < stitched_ratio
+
+
 def page_aspect(
     chapter_pages: Iterable[Iterable[Size | None]], stitched_ratio: float = SLICE_REPAIR["stitched_ratio"]
 ) -> list[float] | None:
@@ -739,7 +746,7 @@ def page_aspect(
     aspects: Counter[float] = Counter()
     for pages in chapter_pages:
         for d in pages:
-            if d and d[0] and PAGE_ASPECT_MIN <= d[1] / d[0] < stitched_ratio:  # page-like shapes only, no slivers
+            if d and page_like(d, stitched_ratio):  # page-like shapes only, no slivers
                 aspects[round(d[1] / d[0], 3)] += 1
     common = [a for a, n in aspects.most_common(3) if n >= ASPECT_MIN_PAGES]
     return common or None
@@ -998,6 +1005,16 @@ def series_shape(aspects: Sequence[float] | None, cfg: SliceRepair = SLICE_REPAI
     Not max(): banded pages themselves can be a candidate (My Noble Family ch7-10: 1125x2019, h/w 1.795).
     """
     return aspects[0] if aspects else cfg["fallback_page_aspect"]
+
+
+def chapter_shape(sizes: Sequence[Size], cfg: SliceRepair = SLICE_REPAIR) -> float | None:
+    """Return a chapter's own page shape (h/w): the median of its page-like pages; None under CHAPTER_SHAPE_MIN_PAGES.
+
+    sizes: its content pages. Page-like as page_aspect counts them (no slivers, no stitched strips). A median, not the
+    most common size: scanned pages jitter in height (Gunslinger Girl ch13), and a few banded pages can share 1 size.
+    """
+    shapes = [h / w for w, h in sizes if page_like((w, h), cfg["stitched_ratio"])]
+    return statistics.median(shapes) if len(shapes) >= CHAPTER_SHAPE_MIN_PAGES else None
 
 
 def content_indexes(pages: Sequence[str | Path]) -> list[int]:

@@ -1042,6 +1042,30 @@ def test_a_pair_outside_the_edge_pages_is_no_halved_pair():
 
 
 @budget(load="pure")
+@pytest.mark.parametrize(
+    ("sizes", "want"),
+    [
+        ([(650, 924)] * 3 + [(1125, 1500), (1125, 100)], 924 / 650),
+        ([(800, 1161), (800, 1172), (800, 1199), (800, 1124), (800, 1144)], 1161 / 800),
+        ([(650, 924), (650, 1100), (650, 1000), (1200, 853)], 1000 / 650),
+        ([(650, 924), (650, 1100)], None),
+        ([(650, 924), (650, 100), (650, 1300), (650, 924)], None),
+        ([(650, 924)], None),
+        ([], None),
+    ],
+    ids=["slivers-left-out", "scan-jitter", "landscape-left-out", "two-pages", "two-page-like", "one-page", "empty"],
+)
+def test_chapter_shape_is_the_median_of_its_page_like_pages(sizes, want):
+    """The median h/w of pages from PAGE_ASPECT_MIN to under stitched_ratio; under CHAPTER_SHAPE_MIN_PAGES -> None.
+
+    1155 ch2927: a 1125 x 1500 credit page and its 100 px sliver beside 1.422 story pages; Gunslinger Girl ch13's
+    scanned heights jitter, so no exact size repeats. 2 pages have no median that is a page of the chapter (a mean).
+    """
+    got = strip.chapter_shape(sizes)
+    assert got == (None if want is None else pytest.approx(want)), "the median of the page-like pages, else None"
+
+
+@budget(load="pure")
 def test_cover_named_pages_are_no_band_pages():
     """A tall cover-named page is never band-checked."""
     assert strip.band_pages(["000_cover.jpg", "001.jpg"], [(600, 2000), (600, 2000)], ASPECT) == [1], "cover skipped"
