@@ -488,6 +488,25 @@ def test_a_band_on_page_2_recurs_with_page_1_bands_of_other_chapters(conn):
 
 
 @budget(load="db")
+def test_a_band_with_no_reason_seen_in_2_chapters_is_not_offered(conn):
+    """A band on a page of its chapter's shape has no per-chapter reason: seen in 2 chapters, it is no candidate."""
+    band = sig((flip(T, 33),), 3.2)
+    with db.transaction(conn):
+        candidates.write_seen(
+            conn, [("S", "band", band, chapter(n), f"2026-11-0{n - 11}T00:00:00+00:00", "pipeline") for n in (12, 13)]
+        )
+    unit: page_units.BandUnit = {
+        "kind": "band",
+        "key": band,
+        "page": 1,
+        "where": "top",
+        "box": [0, 0, 1, 1],
+        "reasons": [],
+    }
+    assert candidates.select(conn, "S", [unit], word_lists()) == [], "recurrence alone offers it, from 3 chapters"
+
+
+@budget(load="db")
 def test_a_candidate_id_and_folder_follow_its_key_not_the_order_it_is_offered_in(conn):
     a, other = sig((flip(T, 1),)), sig((~T & (2**64 - 1),))
     pick: candidates.Candidate = {"kind": "block", "key": a, "unit": unit_of(a), "reason": "r", "folder": "f-1"}

@@ -411,6 +411,18 @@ def test_unjoined_sliver_is_listed():
 
 
 @budget(load="pure")
+def test_with_no_middle_page_the_chapter_shape_is_the_range():
+    """1155 ch2900: 4 pages of 650 x 924 (1.422), all edge pages, series shape 1.332: none is 'tall'."""
+    assert cands([(650, 924)] * 4, aspects=[1.332]) == [], "a short chapter of its own shape lists no page"
+
+
+@budget(load="pure")
+def test_a_one_page_chapter_is_measured_against_the_series_shape():
+    """1155: a 1-page chapter of 900 x 1350 (1.5), series shape 1.332: no chapter to compare with, so 'tall'."""
+    assert cands([(900, 1350)], aspects=[1.332]) == [(1, "tall")], "1 page has no chapter shape"
+
+
+@budget(load="pure")
 def test_a_chapter_of_cover_named_pages_only_has_no_candidates():
     """No content page: nothing to list."""
     assert cands([(700, 1000)], pages=["cover.jpg"]) == [], "no content page, no candidate"
@@ -787,6 +799,120 @@ def test_an_undecided_band_on_a_middle_page_is_a_candidate_at_1_chapter(tmp_path
     sc = banded_chapter(tmp_path, 2)
     (band,) = [u for u in page_units.decide(sc, decider({}))["undecided"] if u["kind"] == "band"]
     assert (band["page"], band["reasons"]) == (2, ["band"]), "offered by its own chapter, on any page"
+
+
+BAND_SIG = images.sig_to_str(((0x0F0F0F0F0F0F0F0F,), 3.0))
+TWO_SHAPES = [1.332, 1.422]  # series 1155's page shapes: whole chapters come in either
+
+
+def two_shape_scan(page: tuple[int, int], rest: tuple[int, int], aspects=TWO_SHAPES) -> page_units.PageScan:
+    """Build an 8-page scan: middle page 3 of size `page` with an undecided top band, the other pages `rest`."""
+    w, h = page
+    sizes = [list(rest)] * 8
+    sizes[3] = [w, h]
+    band: page_units.Band = {
+        "where": "top",
+        "cut": 90,
+        "height": 90,
+        "how": "gap",
+        "sig": BAND_SIG,
+        "box": [0, 0, w, 90],
+    }
+    return {
+        "layout": "pages",
+        "split": False,
+        "content": list(range(8)),
+        "sizes": sizes,
+        "edges": [{"page": i, "sig": f"s{i}", "frame": None} for i in (0, 1, 5, 6, 7)],
+        "white": [],
+        "bands": {"3": [band]},
+        "rows": {},
+        "aspects": list(aspects),
+        "marks": [],
+    }
+
+
+def band_reasons(sc: page_units.PageScan, rows=None) -> list[list[str]]:
+    return [u["reasons"] for u in page_units.decide(sc, decider(rows or {}))["undecided"] if u["kind"] == "band"]
+
+
+@budget(load="pure")
+def test_a_band_on_a_page_of_its_chapters_shape_is_offered_only_by_recurrence():
+    """1155: a chapter of 650 x 924 pages (1.422) against series shape 1.332: every page is band-scanned.
+
+    The band found on a page of the chapter's own shape (an art slice, unique to its page) keeps its unit, with no
+    per-chapter reason: only recurrence offers it.
+    """
+    assert band_reasons(two_shape_scan((650, 924), (650, 924))) == [[]], "no per-chapter 'band' reason"
+
+
+def credits_ending(sc: page_units.PageScan) -> page_units.PageScan:
+    """Give a scan's tail edge pages text features: a gray chapter whose last page (7) is a credits page."""
+    gray: page_units.TextFeatures = {"plain": 0.3, "mid": 0.3, "chroma": 0.0}
+    credit_page: page_units.TextFeatures = {"plain": 0.9, "mid": 0.0, "chroma": 0.01}
+    for u in sc["edges"]:
+        if u["page"] in (5, 6, 7):
+            u["text"] = credit_page if u["page"] == 7 else gray
+    return sc
+
+
+def page_reasons(sc: page_units.PageScan, page: int, rows=None) -> list[str]:
+    (unit,) = [
+        u for u in page_units.decide(sc, decider(rows or {}))["undecided"] if u["page"] == page and u["kind"] != "band"
+    ]
+    return unit["reasons"]
+
+
+@budget(load="pure")
+def test_a_page_of_its_chapters_shape_with_only_undecided_bands_is_judged_as_a_page():
+    """Such a band offers nothing at 1 chapter, so its page is no band page: the page rules judge it.
+
+    The band scan cut a gutter on last page 7, a credits page of the chapter's shape: the page is offered as 'text'.
+    Once a decision covers its band, it is a band page again (not double-offered).
+    """
+    sc = two_shape_scan((650, 924), (650, 924))
+    sc["bands"] = {"7": sc["bands"]["3"]}
+    sc = credits_ending(sc)
+    assert page_reasons(sc, 7) == ["text"], "judged as a page"
+    assert page_reasons(sc, 7, {("band", BAND_SIG): row(1, "keep")}) == [], "a decided band keeps it a band page"
+
+
+@budget(load="pure")
+def test_a_junk_band_on_a_page_of_its_chapters_shape_is_still_cropped():
+    """A decided junk band on such a page is cropped as before (credit strips inside 1.42 pages in 1155)."""
+    out = page_units.decide(two_shape_scan((650, 924), (650, 924)), decider({("band", BAND_SIG): row(1, "junk")}))
+    assert out["edit"]["bands"] == [{"page": 3, "box": [0, 90, 650, 924]}], "decisions apply as before"
+    assert [u for u in out["undecided"] if u["kind"] == "band"] == [], "a decided band is no unit"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("page", "rest", "aspects"),
+    [
+        ((650, 1040), (650, 924), TWO_SHAPES),
+        ((650, 924), (650, 866), TWO_SHAPES),
+        ((600, 1000), (600, 852), [ASPECT]),
+        ((1131, 1608), (650, 924), TWO_SHAPES),
+        ((650, 900), (650, 924), TWO_SHAPES),
+        ((650, 924), (650, 1300), TWO_SHAPES),
+    ],
+    ids=[
+        "taller-than-its-chapter",
+        "mixed-chapter",
+        "one-shape-series",
+        "another-width",
+        "shorter-than-its-chapter",
+        "no-chapter-shape",
+    ],
+)
+def test_a_band_on_a_page_taller_than_its_chapters_shape_has_the_band_reason(page, rest, aspects):
+    """A 1.6 page in a 1.422 chapter, a 1.422 page in a 1.332 chapter, a 1.667 page in a 1.42 series: 'band'.
+
+    So is a page of the chapter's aspect at another width (a scanlator's 1131 x 1608 page among 650 x 924): a band
+    page is no size candidate, so its band is what offers it; a page more than 1 % shorter than its chapter's shape
+    (1.385 among 1.422); and any band of a chapter with no shape of its own (1 page-like page among strips).
+    """
+    assert band_reasons(two_shape_scan(page, rest, aspects)) == [["band"]], "offered by its own chapter"
 
 
 @budget(3.0, load="fs")

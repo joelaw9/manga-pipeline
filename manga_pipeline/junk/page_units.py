@@ -385,12 +385,13 @@ def page_candidates(
 ) -> list[tuple[int, str]]:
     """Return the edge pages (of the content pages, `sizes` in order) whose size no middle page of the chapter has.
 
-    Another width ("width") or an aspect outside the middle pages' range ("tall" / "short"). Never: band pages, joined
-    pages, spreads. Returns [(content index, why)].
+    Another width ("width") or an aspect outside the middle pages' range ("tall" / "short"); with no middle page, the
+    range is the chapter's own shape (strip.chapter_shape), else the series'. Never: band pages, joined pages, spreads.
+    Returns [(content index, why)].
     """
     if not sizes:
         return []
-    shape = strip.series_shape(aspects)
+    shape = strip.chapter_shape(sizes) or strip.series_shape(aspects)
     width = Counter(w for w, _ in sizes).most_common(1)[0][0]
     wtol, margin = cfg["page_review_width_tolerance"], cfg["page_review_aspect_margin"]
     spread_tolerance = END_PAGES["spread_tolerance"]
@@ -633,8 +634,8 @@ def _white_ends(rest: Sequence[int], white: Container[int]) -> set[int]:
 class _BandPass(NamedTuple):
     """What band decisions make of the band pages.
 
-    {page: kept box} of the cropped ones, the undecided band units, the pages with a signable band, and the pages whose
-    junk bands would leave almost nothing (kept whole).
+    {page: kept box} of the cropped ones, the undecided band units, the pages with a signable band (but those judged as
+    pages, _band_pass), and the pages whose junk bands would leave almost nothing (kept whole).
     """
 
     crops: dict[int, list[int]]
@@ -643,14 +644,39 @@ class _BandPass(NamedTuple):
     too_much: set[int]
 
 
-def _band_unit(i: int, b: Band) -> BandUnit:
+def _band_unit(i: int, b: Band, *, own_shape: bool) -> BandUnit:
+    """Return an undecided band's unit: offered at 1 chapter (D5.16), or only by recurrence when `own_shape`.
+
+    own_shape: its page is of its chapter's shape (_own_shape_pages): what lies past the series shape there is
+    usually art, unique to its page.
+    """
     return {
         "kind": "band",
         "key": b["sig"],
         "page": i,
         "where": b["where"],
         "box": b["box"],
-        "reasons": ["band"],  # D5.16: an undecided band is a candidate at 1 chapter
+        "reasons": [] if own_shape else ["band"],
+    }
+
+
+def _own_shape_pages(sc: PageScan) -> set[int]:
+    """Return the content pages (download indexes) of their chapter's shape and width.
+
+    Within band_tolerance of strip.chapter_shape (the bound strip.band_pages uses, on both sides), and within
+    page_review_width_tolerance of the chapter's most common width (a page of another width is another source's,
+    which page_candidates would offer by its width were it not a band page). Empty when the chapter has no shape.
+    """
+    sizes = [(w, h) for w, h in (sc["sizes"][i] for i in sc["content"])]
+    shape = strip.chapter_shape(sizes)
+    if shape is None:
+        return set()
+    tol, wtol = BAND["band_tolerance"], BAND["page_review_width_tolerance"]
+    width = Counter(w for w, _ in sizes).most_common(1)[0][0]
+    return {
+        i
+        for i, (w, h) in zip(sc["content"], sizes, strict=True)
+        if abs(w / width - 1) <= wtol and w * shape * (1 - tol) <= h <= w * shape * (1 + tol)
     }
 
 
@@ -658,11 +684,14 @@ def _band_pass(
     bands: Mapping[str, Sequence[Band]],
     sizes: Sequence[strip.Size],
     skip: Container[int],
+    own_shape: Container[int],
     decide_unit: store.DecideUnit,
 ) -> _BandPass:
     """Apply the band decisions to the band pages (scan "bands") but those in `skip` (dropped).
 
-    An unsignable band is no band (no decision could be written on it): the page is judged as a page.
+    An unsignable band is no band (no decision could be written on it): the page is judged as a page. An undecided
+    band on a page in `own_shape` (_own_shape_pages) has no per-chapter reason, so a page whose bands are all such is
+    judged as a page too (not banded): no unit of it would offer it otherwise.
     """
     crops: dict[int, list[int]]
     units: list[BandUnit]
@@ -676,14 +705,18 @@ def _band_pass(
         found = [b for b in listed if not store.unsignable("band", b["sig"])]
         if not found:
             continue
-        banded.add(i)
         hits: list[Band] = []
+        decided = False
         for b in found:
             row = decide_unit("band", b["sig"])
             if row is None:
-                units.append(_band_unit(i, b))
-            elif row["verdict"] == "junk":
-                hits.append(b)
+                units.append(_band_unit(i, b, own_shape=i in own_shape))
+            else:
+                decided = True
+                if row["verdict"] == "junk":
+                    hits.append(b)
+        if decided or i not in own_shape:
+            banded.add(i)
         box = _crop(hits, sizes[i]) if hits else None
         if box is not None:
             crops[i] = box
@@ -748,7 +781,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     content, sizes = sc["content"], [(w, h) for w, h in sc["sizes"]]
     edge = _edge_pass(sc["edges"], decide_unit)
     drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
-    band = _band_pass(sc["bands"], sizes, drops, decide_unit)
+    band = _band_pass(sc["bands"], sizes, drops, _own_shape_pages(sc), decide_unit)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
     joined = {i for pair in joins for i in pair}
     reasons = _reasons(sc, band.banded, joined)
