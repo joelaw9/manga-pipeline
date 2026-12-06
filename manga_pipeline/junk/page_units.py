@@ -112,7 +112,8 @@ class EdgeUnit(TypedDict):
 class PageScan(TypedDict):
     """A page-format chapter's scan (scan), JSON-able; page indexes are download indexes, text in its keys.
 
-    The content pages, every page's size [w, h], the edge pages' units, the white pages, {page: its bands}, {box key:
+    The content pages, every page's size [w, h], the edge pages' units, the white pages, {page: its bands}, the halved
+    pairs that gave a band ([first, second], strip.halved_pairs; rejoined by decide unless 1 is dropped), {box key:
     packed edge rows} of the content pages whole and as each band crop leaves them, the series' page aspects, and the
     content pages' logos.
     """
@@ -124,6 +125,7 @@ class PageScan(TypedDict):
     edges: list[EdgeUnit]
     white: list[int]
     bands: dict[str, list[Band]]
+    halves: list[list[int]]
     rows: dict[str, list[str]]
     aspects: list[float]
     marks: list[logo_units.Logo]
@@ -503,6 +505,54 @@ def _band_pages(
     return bands
 
 
+def _half_band(b: Band, h_first: int, size: strip.Size) -> Band | None:
+    """Return a band found on a halved pair's stack as a band of the half it lies in, or None (it spans both halves).
+
+    h_first: the first half's height; size: the half's own size. The cut leaves at least band_min_px of its half.
+    """
+    w, h = size
+    if b["where"] == "top":
+        if b["cut"] > h_first - BAND["band_min_px"]:
+            return None
+        return {**b, "box": [0, 0, w, b["cut"]]}
+    cut = b["cut"] - h_first
+    if cut < BAND["band_min_px"]:
+        return None
+    return {**b, "cut": cut, "box": [0, cut, w, h]}
+
+
+def _halved_bands(
+    content: Sequence[int],
+    csizes: Sequence[strip.Size],
+    shape: float,
+    page: Callable[[int], Image.Image],
+) -> tuple[dict[str, list[Band]], list[list[int]]]:
+    """Return the bands of the halved pairs (strip.halved_pairs) and the pairs that gave one (download indexes).
+
+    Each pair's 2 images are stacked and band-scanned at its outer edges only; a band is kept when it lies inside 1
+    half (_half_band) and is signable.
+    """
+    bands: dict[str, list[Band]] = {}
+    halves: list[list[int]] = []
+    for pair in strip.halved_pairs(csizes, shape):
+        a, b = content[pair.first], content[pair.second]
+        top, bottom = page(a), page(b)
+        stack = Image.new("RGB", (top.width, top.height + bottom.height))
+        stack.paste(top, (0, 0))
+        stack.paste(bottom, (0, top.height))
+        found = False
+        for where in pair.edges:
+            band = find_band(stack, shape, where)
+            i, im = (a, top) if where == "top" else (b, bottom)
+            half = None if band is None else _half_band(band, top.height, im.size)
+            if half is not None and not store.unsignable("band", half["sig"]):
+                bands.setdefault(str(i), []).append(half)
+                found = True
+        if found:
+            halves.append([a, b])
+    return bands, halves
+
+
 def _page_rows(i: int, im: Image.Image, found: Sequence[Band], size: strip.Size) -> dict[str, list[str]]:
     """Return {_box_key: packed edge rows} of a content page, whole and as each crop of its bands `found` leaves it.
 
@@ -541,6 +591,8 @@ def scan(
     ]
     white = [i for i in content if uniform[i] and is_white(page(i))]
     bands = _band_pages(names, content, csizes, shape, page)
+    halved, halves = _halved_bands(content, csizes, shape, page)
+    bands |= halved
     rows: dict[str, list[str]]
     logos: list[logo_units.Logo]
     rows, logos = {}, []
@@ -557,6 +609,7 @@ def scan(
         "edges": edges,
         "white": white,
         "bands": bands,
+        "halves": halves,
         "rows": rows,
         "aspects": list(aspects or []),
         "marks": logos,
@@ -783,6 +836,8 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
     band = _band_pass(sc["bands"], sizes, drops, _own_shape_pages(sc), decide_unit)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
+    # a halved pair is 1 image: rejoined (once: a band cropped off its second half can make slice repair find it too)
+    joins += [p for p in sc["halves"] if not drops & set(p) and p not in joins]
     joined = {i for pair in joins for i in pair}
     reasons = _reasons(sc, band.banded, joined)
     # "band" for an edge page whose junk bands would leave too little (undecided bands are offered by their own units)

@@ -575,6 +575,7 @@ def hand_scan(frame_on=None) -> page_units.PageScan:
         "edges": [{"page": i, "sig": f"s{i}", "frame": f"f{i}" if i == frame_on else None} for i in (0, 1, 3, 4, 5)],
         "white": [],
         "bands": {},
+        "halves": [],
         "rows": {},
         "aspects": [ASPECT],
         "marks": [],
@@ -661,6 +662,88 @@ def test_an_edge_page_whose_junk_bands_leave_too_little_is_still_offered_as_band
     (page,) = [u for u in out["undecided"] if u["page"] == 0 and u["kind"] != "band"]
     assert page["reasons"] == ["band"], "too_much still offers the parent edge page"
     assert out["edit"]["bands"] == [], "too_much leaves the page whole"
+
+
+CARD = 400  # a scanlator card glued onto a page behind a 40 px gutter, then the whole cut into 2 equal halves
+
+
+def halved(full):
+    """Cut an image into 2 equal halves (the first 1 px taller when its height is odd)."""
+    cut = (full.height + 1) // 2
+    return [full.crop((0, 0, 600, cut)), full.crop((0, cut, 600, full.height))]
+
+
+def halved_chapter(tmp_path, *, card=True):
+    """6 content pages: a card on top of page 0 and under page 3, each halved (pairs 0-1 and 4-5), 2 art pages."""
+    head = fx.stack(fx.warning_banner(height=CARD), (40, 600), art(seed=7)) if card else art(1292, seed=7)
+    tail = fx.stack(art(seed=8), (40, 600), fx.warning_banner(height=CARD)) if card else art(1292, seed=8)
+    return scan_of(tmp_path, [*halved(head), art(seed=2), art(seed=3), *halved(tail)])
+
+
+def band_rows(sc):
+    """{(kind, key): junk row} for every band of a scan."""
+    return {("band", b["sig"]): row(n, "junk") for n, b in enumerate((b for bs in sc["bands"].values() for b in bs), 1)}
+
+
+@budget(4.0, load="fs")
+def test_a_halved_pair_is_band_scanned_stacked_at_its_outer_edge(tmp_path):
+    """The head pair's card is a top band of its first half, the tail pair's a bottom band of its second; no other."""
+    sc = halved_chapter(tmp_path)
+    assert sc["halves"] == [[0, 1], [4, 5]], "both pairs gave a band"
+    assert sorted(sc["bands"]) == ["0", "5"], "a band only at each pair's outer edge, on the half it lies in"
+    ((top,), (bottom,)) = sc["bands"]["0"], sc["bands"]["5"]
+    assert (top["where"], top["box"]) == ("top", [0, 0, 600, top["cut"]]), "the card on the first half"
+    assert CARD <= top["cut"] <= CARD + 42, "cut at the card's gutter (its edge's sharpest row)"
+    assert (bottom["where"], bottom["box"]) == ("bottom", [0, bottom["cut"], 600, 646]), "the card on the second half"
+    assert 852 - 646 - 2 <= bottom["cut"] <= 852 + 40 - 646, "cut at the card's gutter, in the second half's rows"
+
+
+@budget(4.0, load="fs")
+def test_junk_halved_bands_are_cropped_and_each_pair_joined_once(tmp_path):
+    """Junk cards: both halves cropped, each pair rejoined once (the cropped tail half is also a sliver)."""
+    sc = halved_chapter(tmp_path)
+    crops = {0: [0, sc["bands"]["0"][0]["cut"], 600, 646], 5: [0, 0, 600, sc["bands"]["5"][0]["cut"]]}
+    alone = page_units.decide({**sc, "halves": []}, decider(band_rows(sc)))
+    assert alone["edit"]["join"] == [[4, 5]], "precondition: slice repair joins the cropped tail half on its own"
+    out = page_units.decide(sc, decider(band_rows(sc)))
+    assert out["edit"]["bands"] == [{"page": i, "box": crops[i]} for i in (0, 5)], "the cards are cropped off"
+    assert sorted(out["edit"]["join"]) == [[0, 1], [4, 5]], "each pair rejoined, once"
+    assert out["undecided"] == [u for u in out["undecided"] if u["kind"] != "band"], "no band is left undecided"
+
+
+@budget(4.0, load="fs")
+def test_kept_halved_bands_still_rejoin_the_pair(tmp_path):
+    """A kept card stays on its page; the pair is 1 image and is rejoined."""
+    sc = halved_chapter(tmp_path)
+    out = page_units.decide(sc, decider({k: row(1, "keep") for k in band_rows(sc)}))
+    assert (out["edit"]["bands"], out["edit"]["join"]) == ([], [[0, 1], [4, 5]]), "joined, not cropped"
+
+
+@budget(4.0, load="fs")
+def test_a_dropped_half_is_not_joined(tmp_path):
+    """A page junk on the first half drops it; its pair is not joined."""
+    sc = halved_chapter(tmp_path)
+    out = page_units.decide(sc, decider({("page", edge(sc, 0)["sig"]): row(1, "junk")}))
+    assert out["edit"]["drop_pages"] == [0], "the half is dropped"
+    assert out["edit"]["join"] == [[4, 5]], "only the other pair is joined"
+
+
+@budget(4.0, load="fs")
+def test_a_halved_pair_whose_band_is_unsignable_stays_2_pages(tmp_path):
+    """An unsignable band could take no decision: the pair is not recorded, so it is not joined and stays offered."""
+    with mock.patch.object(page_units.store, "unsignable", return_value=True):
+        sc = halved_chapter(tmp_path)
+    assert (sc["halves"], sc["bands"]) == ([], {}), "an unsignable band is no band: no pair"
+
+
+@budget(4.0, load="fs")
+def test_a_halved_pair_with_no_band_stays_2_pages(tmp_path):
+    """Halves of 1 tall art image give no band: no pair is recorded or joined, and the halves keep their size reason."""
+    sc = halved_chapter(tmp_path, card=False)
+    assert (sc["halves"], sc["bands"]) == ([], {}), "no band, no pair"
+    out = page_units.decide(sc, decider({}))
+    assert out["edit"]["join"] == [], "nothing joined"
+    assert {u["page"]: u["reasons"] for u in out["undecided"]}[0] == ["short"], "the half is still offered as today"
 
 
 @budget(load="pure")
@@ -826,6 +909,7 @@ def two_shape_scan(page: tuple[int, int], rest: tuple[int, int], aspects=TWO_SHA
         "edges": [{"page": i, "sig": f"s{i}", "frame": None} for i in (0, 1, 5, 6, 7)],
         "white": [],
         "bands": {"3": [band]},
+        "halves": [],
         "rows": {},
         "aspects": list(aspects),
         "marks": [],
