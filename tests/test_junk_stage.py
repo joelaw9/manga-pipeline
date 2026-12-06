@@ -804,6 +804,19 @@ def test_a_scan_made_before_logos_is_scanned_again(site):
     assert [g["page"] for g in json.loads(scan[0])["marks"]] == [3], "its new scan holds the badge"
 
 
+@budget(load="db", seconds=10)
+def test_a_page_scan_made_before_halved_pairs_is_scanned_again(site):
+    site.download("Alpha", 2, logo_cbz("o2"))
+    site.parts()
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'halves')::text, candidates = '[]'")
+        conn.execute("DELETE FROM junk_candidate")
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter is held again"
+    (scan,) = site.rows("SELECT scan FROM junk_scan")
+    assert json.loads(scan[0])["halves"] == [], "its new scan records its halved pairs (none)"
+
+
 def strip_logo_cbz(seed):
     """Return 4 white strip pages of 1200 x 1800, each with a gray noisy panel of its own.
 

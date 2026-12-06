@@ -833,6 +833,52 @@ def test_step_0081_gives_stored_split_scans_and_every_edit_their_null_page_count
 
 
 @budget(BUILD, load="db")
+def test_step_0091_gives_kept_unsplit_page_scans_no_halved_pairs_and_leaves_junk_scans(tmp_path, monkeypatch):
+    older = tmp_path / "schema"
+    older.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0091":
+            shutil.copy(step, older)
+    cfg = db_cfg(tmp_path, built=False)
+    scans = [
+        '{"layout": "pages", "split": false, "marks": []}',
+        '{"layout": "pages", "split": true, "pages": null, "marks": []}',
+        '{"layout": "strip", "marks": []}',
+    ]
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn, db.transaction(conn):
+            conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
+            for n, scan in enumerate(scans, 1):
+                conn.execute(
+                    """INSERT INTO chapter (series_id, kind, identity, number, stage, status, discovered_at, updated_at)
+                    VALUES (1, 'download', %s, %s, 'junk', 'ready', 't', 't')""",
+                    (f'["", null, "", "{n}", ""]', n),
+                )
+                conn.execute(
+                    """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                    VALUES (%s, 1, 'd', %s, 't')""",
+                    (n, scan),
+                )
+                conn.execute("INSERT INTO chapter_edit (chapter_id, edit, scan) VALUES (%s, '{}', %s)", (n, scan))
+            conn.execute(
+                """INSERT INTO chapter (series_id, kind, identity, number, stage, status, discovered_at, updated_at)
+                VALUES (1, 'download', '["", null, "", "4", ""]', 4, 'junk', 'ready', 't', 't')"""
+            )
+            conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (4, '{}')")
+    with closing(db.connect(cfg)) as conn:
+        kept = [r[0] for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
+        live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
+    assert [None if k is None else json.loads(k) for k in kept] == [
+        {**json.loads(scans[0]), "halves": []},
+        json.loads(scans[1]),
+        json.loads(scans[2]),
+        None,
+    ], "a kept unsplit page scan gains no halved pairs; split, strip and absent kept scans are unchanged"
+    assert live == [json.loads(s) for s in scans], "junk_scan rows are left as they are, to be scanned again"
+
+
+@budget(BUILD, load="db")
 def test_step_0080_refuses_an_override_layout_holding_a_page_aspect(tmp_path, monkeypatch):
     rows = [("record", "pages", "[1.5]"), ("override", "pages", "[1.5]"), ("override", "strip", None)]
     cfg = built_to_0079(tmp_path, monkeypatch, rows)

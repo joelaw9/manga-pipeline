@@ -538,10 +538,17 @@ def test_charge_waits_skips_chapters_of_out_of_scope_and_needs_human_series(ctx)
     )
 
 
+CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": []}'
+
+
 @budget(load="db")
-@pytest.mark.parametrize("old_scan", [False, True], ids=["current-scan", "scan-before-logos"])
+@pytest.mark.parametrize(
+    "old_scan",
+    [None, '{"layout": "pages", "split": false, "halves": []}', '{"marks": [], "layout": "pages", "split": false}'],
+    ids=["current-scan", "scan-before-logos", "page-scan-before-halved-pairs"],
+)
 def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(ctx, old_scan):
-    """A scan without logos ("marks") is no current scan.
+    """A scan without logos ("marks"), or an unsplit page scan without halved pairs ("halves"), is no current scan.
 
     So its chapter is claimed (to be scanned) before the scanned one is decided.
     """
@@ -549,8 +556,8 @@ def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(c
     scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
     other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
     scans = [
-        (scanned, "d1", '{"marks": [], "layout": "pages"}'),
-        (other, "d2", '{"layout": "pages"}' if old_scan else '{"marks": [], "layout": "pages"}'),
+        (scanned, "d1", CURRENT_PAGE_SCAN),
+        (other, "d2", old_scan or CURRENT_PAGE_SCAN),
     ]
     with db.transaction(ctx.conn):
         ctx.conn.execute(
@@ -564,7 +571,7 @@ def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(c
         )
     first = other if old_scan else scanned
     assert present(workflow.claim(ctx, ("junk",)))["id"] == first, (
-        "a chapter with a scan before logos is rescanned first"
+        "a chapter with a scan that is not current is rescanned first"
     )
 
 
@@ -605,8 +612,8 @@ def junk(ctx, series, name, *, scanned, adopted=False):
         with db.transaction(ctx.conn):
             ctx.conn.execute(
                 """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
-                VALUES (%s, %s, %s, '{"marks": [], "layout": "pages"}', 't')""",
-                (chapter_id, series, name),
+                VALUES (%s, %s, %s, %s, 't')""",
+                (chapter_id, series, name, CURRENT_PAGE_SCAN),
             )
     return chapter_id
 
