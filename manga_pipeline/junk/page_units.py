@@ -770,7 +770,7 @@ def _band_pass(
         for b in found:
             row = decide_unit("band", b["sig"])
             if row is None:
-                units.append(_band_unit(i, b, [o for o in listed if o is not b], own_shape=i in own_shape))
+                units.append(_band_unit(i, b, [o for o in found if o is not b], own_shape=i in own_shape))
             else:
                 decided = True
                 if row["verdict"] == "junk":
