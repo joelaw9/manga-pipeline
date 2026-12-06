@@ -995,6 +995,48 @@ def test_a_band_page_is_strictly_taller_than_the_limit(h, want):
     assert strip.band_pages(["001.jpg"], [(600, h)], 1.5, {**SC, "band_tolerance": 0.5}) == want, "strictly taller"
 
 
+HALF = (600, 576)  # shape 1.42 at 600 px: a page is 852 px; 2 halves of 576 are 1 page and a 300 px card
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("sizes", "want"),
+    [
+        ([HALF, (600, 575), (600, 852), (600, 852), (600, 852), (600, 852)], [(0, 1, ("top",))]),
+        ([(600, 852)] * 4 + [HALF, HALF], [(4, 5, ("bottom",))]),
+        ([HALF, HALF], [(0, 1, ("top", "bottom"))]),
+        ([HALF, HALF, HALF, (600, 852), (600, 852), (600, 852)], [(0, 1, ("top",))]),
+    ],
+    ids=["head", "tail", "head-and-tail", "never-overlapping"],
+)
+def test_halved_pairs_are_equal_halves_among_the_edge_pages(sizes, want):
+    """2 edge pages of 1 width, heights within 2 px, each under 0.85 of a page, together over 1.01 pages."""
+    assert strip.halved_pairs(sizes, ASPECT) == want, "a halved pair and its outer edges"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    "first2",
+    [
+        [(600, 852), (600, 852)],
+        [(600, 576), (600, 573)],
+        [(600, 430), (600, 430)],
+        [(600, 576), (500, 576)],
+        [(600, 730), (600, 730)],
+    ],
+    ids=["whole-pages", "3-px-apart", "1-page-in-all", "2-widths", "over-0.85"],
+)
+def test_other_pairs_are_no_halved_pair(first2):
+    """Whole pages, unequal heights, a stack of at most 1.01 pages, 2 widths or a half over 0.85: no pair."""
+    assert strip.halved_pairs([*first2, (600, 852), (600, 852), (600, 852), (600, 852)], ASPECT) == [], "no pair"
+
+
+@budget(load="pure")
+def test_a_pair_outside_the_edge_pages_is_no_halved_pair():
+    """Pages 2 and 3 of 7 are no edge pages (first 2, last 3)."""
+    assert strip.halved_pairs([(600, 852)] * 2 + [HALF, HALF] + [(600, 852)] * 3, ASPECT) == [], "middle pair"
+
+
 @budget(load="pure")
 def test_cover_named_pages_are_no_band_pages():
     """A tall cover-named page is never band-checked."""
