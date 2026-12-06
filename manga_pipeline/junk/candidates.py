@@ -231,7 +231,7 @@ def _block_candidate(
     """Return a strip edge block's candidate, or None.
 
     Its flagged probe, else the block when its key is signable and it is near, has a keyword, is the rest of a block
-    whose edge piece is junk, or recurs; else None.
+    whose edge piece is junk, recurs, or lies beside removed junk; else None.
     """
     probe = _flagged_probe(decisions, block, words)
     if probe is not None:
@@ -243,6 +243,8 @@ def _block_candidate(
     if block.get("rest"):
         reasons.append("the rest of a block whose edge piece is junk")
     reasons += _recurrence(conn, decisions.series_key, "block", key, cache=cache)
+    if block.get("beside"):
+        reasons.append("beside removed junk")
     if not reasons:
         return None
     return {"kind": "block", "key": key, "unit": block, "reason": "; ".join(reasons), "cited": cited}
@@ -252,8 +254,9 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
     """Return the candidates among a chapter's undecided units: [{"kind", "key", "reason", "unit"}].
 
     Strip edge blocks: the first probe from the chapter edge that is near or has a keyword is offered instead of its
-    block; else the block when it is near, has a keyword, recurs, or is the rest of a block whose edge piece is junk.
-    Tail pieces always. Pages, frames and bands: their per-chapter reasons, or recurrence. Logos always; a logo variant
+    block; else the block when it is near, has a keyword, recurs, is the rest of a block whose edge piece is junk, or
+    lies beside removed junk (strip_units marks it; a short block is undecided only then). Tail pieces always.
+    Pages, frames and bands: their per-chapter reasons, or recurrence. Logos always; a logo variant
     offers the first of its representatives' keys that an existing candidate matches, else its first. Never a unit with
     an unsignable key (no decision could be written on it), a block's probe included.
     """

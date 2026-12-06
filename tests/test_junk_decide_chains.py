@@ -82,7 +82,7 @@ def deciding(sc, units=(), pieces=()):
     def decide_unit(kind, sig):
         for k, key, i, c in rows:
             if k == kind and images.matches(images.sig_from_str(key), images.sig_from_str(sig)):
-                return db_row(id=i, verdict="junk", key=key, chain=c, decided_at=DECIDED)
+                return db_row(id=i, verdict="junk", key=key, chain=c, decided_at=DECIDED, decider="claude")
         return None
 
     return decide_unit

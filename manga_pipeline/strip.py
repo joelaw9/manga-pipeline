@@ -103,7 +103,9 @@ STRIP_SHARE = 0.75  # continuous page joins at or above this share: long strip (
 # webtoons >= 0.83; The Moon That Rises In The Day, 0.74, has an override)
 SAMPLE_CHAPTERS = 3  # spread-out chapters sampled for the geometry check ...
 SAMPLE_PAGES = 25  # ... first pages of each
-MIN_EDGE_BLOCK_PX = 40  # content blocks shorter than this at a chapter's ends are never junk candidates
+MIN_EDGE_BLOCK_PX = (
+    40  # content blocks shorter than this at a chapter's ends are short blocks, offered only beside junk
+)
 SPAN_BREAK_PX = 2  # a walkable run at least this tall (strip px) separates two spans (spans)
 STEM_WIDTH = 3  # rendered page names: 001.png, 002.png, ...
 CACHED_PAGES = 3  # decoded source pages render_rows keeps

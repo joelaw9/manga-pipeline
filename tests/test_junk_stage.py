@@ -589,7 +589,9 @@ def test_show_lists_a_blocks_waiting_chapters_with_rows_its_sightings_and_its_ci
     out = show(site, tmp_path, capsys, credit["id"])
     assert f"seen in 3 chapters: {first}; 2 with no chapter" in out, "a chapter without a content digest is no sighting"
     assert "superseded by decision 777778; images:" in out, "a cited decision no longer standing says so"
-    assert f"waiting chapters 1: {second} rows 3100:3500\n" in out, "a done chapter waits no more"
+    assert f"waiting chapters 1: {second} scan not current: no rows\n" in out, (
+        "a done chapter waits no more; one whose scan is not current (here: no content digest) shows no rows"
+    )
 
 
 @budget()
@@ -849,6 +851,7 @@ def test_a_badge_in_a_strip_chapter_is_offered_and_blanked_on_its_page(site, mon
         "gaps",
         "spans",
         "blocks",
+        "short",
         "measured",
         "middle",
         "marks",
@@ -1511,6 +1514,9 @@ def test_44_a_credit_cut_on_the_real_card_removes_its_notice_lines_through_the_s
     cut_id = import_decision(site, "cut", chains.key_span(chains.parse(cut)), cut, credit=True)
     decide_junk(site.cfg, "keep")
     run_part(site.cfg, process)
+    assert {c["reason"] for c in open_candidates(site)} == {"beside removed junk"}, open_candidates(site)
+    assert decide_junk(site.cfg, "keep") == 5, "the card's short lines beside the cut are offered (beside removed junk)"
+    run_part(site.cfg, process)
     (edit,) = edits(site)
     got = [(r["start"] + o, r["end"] + o) for r in edit["strip_removed"] if r["why"] == "cut"]
     assert got == [(111612, 111630), (111638, 111657), (111665, 111684)], edit["strip_removed"]
@@ -1892,22 +1898,55 @@ def test_a_chapter_logs_its_agreed_units_when_a_decide_ends_it_and_not_while_wai
 
 
 @budget(load="db", seconds=30)
-def test_an_agreed_chained_decision_removes_no_card_and_holds_nothing(site, monkeypatch):
-    """X's chained band decision and Y's plain one agree: the band goes, its card is not tried, nothing holds."""
+def test_an_agreed_chained_decision_removes_its_card(site, monkeypatch):
+    """D2: X's chained band decision and Y's newer plain one agree: the band goes with its card, named by X's id."""
     data, sc = chained_strip(site, monkeypatch)
     band = sc["blocks"][-2]  # panel e, in the tail half
-    first = tuple(sc["spans"][0])  # panel a's tiles where panel f lies: a card that would miss
-    card = chain_text("below", {**span_segment(strip_rows(data), first), "h": round(400 / 300, 4)}, src=None)
-    ids = agree(site.cfg, "block", band["sig"], chain=card)
-    for _ in range(2):  # the band removed, panel f below it is a tail piece, offered and kept in turn
+    below = tuple(sc["spans"][-1])  # panel f under it: the card
+    card = chain_text("below", span_segment(strip_rows(data), below), src=None)
+    x, y = agree(site.cfg, "block", band["sig"], chain=card)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE junk_decision SET decided_at = '2026-11-02T00:00:00+00:00' WHERE id = %s", (y,))
+    for _ in range(2):  # whatever else the chapter offers is kept
         decide_junk(site.cfg, "keep")
         run_part(site.cfg, process)
-        assert site.chapters()[0][1] != "needs_human", "an agreed chain never holds a chapter"
     (edit,) = edits(site)
-    assert {"start": band["start"], "end": band["end"], "why": "match", "decision": ids[-1], "hash": band["sig"]} in (
+    assert {"start": band["start"], "end": band["end"], "why": "match", "decision": x, "hash": band["sig"]} in (
         edit["strip_removed"]
-    ), edit
-    assert not [r for r in edit["strip_removed"] if r["why"] == "card"], "no card is removed"
+    ), "the chained row stands for the agreement, though Y's is newer"
+    assert any(
+        r["why"] == "card" and r.get("decision") == x and r["start"] <= below[0] and r["end"] >= below[1]
+        for r in edit["strip_removed"]
+    ), edit["strip_removed"]
+
+
+@budget(load="db", seconds=30)
+def test_an_agreed_card_that_misses_holds_the_chapter_until_the_series_takes_the_decision(site, monkeypatch):
+    """D2: an agreed card that does not match holds the chapter; redecide --series gives the series a plain junk."""
+    data, sc = chained_strip(site, monkeypatch)
+    band = sc["blocks"][-2]  # panel e, in the tail half
+    first = tuple(sc["spans"][0])  # panel a's tiles where panel f lies: a card that misses
+    card = chain_text("below", {**span_segment(strip_rows(data), first), "h": round(400 / 300, 4)}, src=None)
+    x, _ = agree(site.cfg, "block", band["sig"], chain=card)
+    decide_junk(site.cfg, "keep")
+    run_part(site.cfg, process)
+    ((status, reason),) = site.rows("SELECT status, last_error FROM chapter")
+    assert status == "needs_human", "an agreed card that should match and does not holds the chapter"
+    assert f"by agreement: give this series its own with junk redecide {x} junk --series Long" in reason, reason
+    with closing(db.connect(site.cfg)) as conn:
+        redecide.redecide_in(conn, [x], "junk", ["Long"], workflow.now(conn))
+        workflow.retry_chapter(conn, site.rows("SELECT id FROM chapter")[0][0])
+    for _ in range(2):
+        decide_junk(site.cfg, "keep")
+        run_part(site.cfg, process)
+    (edit,) = edits(site)
+    ((own,),) = site.rows(
+        "SELECT id FROM junk_decision WHERE series_key = 'Long' AND source = %s", f"redecided decision {x}"
+    )
+    assert {"start": band["start"], "end": band["end"], "why": "match", "decision": own, "hash": band["sig"]} in (
+        edit["strip_removed"]
+    ), "the series' own plain junk removes the band"
+    assert not [r for r in edit["strip_removed"] if r["why"] == "card"], "a plain decision removes no card"
 
 
 def standin(row_id, key, verdict="junk"):
@@ -1946,6 +1985,7 @@ def strip_of_blocks(*blocks) -> chapter_scan.StoredStripScan:
         "gaps": [],
         "spans": [],
         "blocks": [{"start": a, "end": b, "where": "head", "sig": h, "joins": []} for a, b, h in blocks],
+        "short": [],
         "measured": {},
         "middle": [],
         "marks": [],
@@ -1983,6 +2023,20 @@ def test_the_log_names_agreed_junk_of_a_refused_edit_and_only_kept_blocks_left_w
     assert got == ["block rows 0-100 junk by decisions 1 7", "block rows 200-300 keep by decisions 1 8"], (
         "a kept block a card range cuts into is not left whole: not named"
     )
+
+
+@budget()
+def test_the_log_names_the_card_an_agreed_chain_removed():
+    """D2: an agreed unit's card is named with its unit; a card of the series' own decision is not."""
+    sc = strip_of_blocks((0, 100, "h1"))
+    memo: junk_stage.Memo = {("block", "h1"): standin(7, "K1")}
+    removed: list[plan.RemovedRange] = [
+        {"start": 0, "end": 100, "why": "match", "decision": 7, "hash": "h1"},
+        {"start": 120, "end": 400, "why": "card", "decision": 7},
+        {"start": 450, "end": 500, "why": "card", "decision": 3},
+    ]
+    got = junk_stage.agreed_units(sc, applied_of(removed), memo)
+    assert got == ["block rows 0-100 junk by decisions 1 7", "card rows 120-400 junk by decisions 1 7"], got
 
 
 @budget(load="fs")
@@ -2112,6 +2166,7 @@ def test_agreed_strip_logs_kept_probes_and_kept_remainders_without_duplicate_blo
         "height": 2000,
         "gaps": [],
         "spans": [],
+        "short": [],
         "measured": {},
         "middle": [],
         "marks": [],

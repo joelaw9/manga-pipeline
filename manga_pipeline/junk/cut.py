@@ -213,15 +213,15 @@ def _inputs(conn: db.Connection, series: db.Row, named: Sequence[int], candidate
         raise workflow.Refused(msg)
     key = store.series_key(series)
     known = [r[0] for r in conn.execute("SELECT key FROM junk_watermark WHERE series_key = %s ORDER BY key", (key,))]
-    rows = conn.execute(
-        sql.SQL("""SELECT c.id, {waiting} AND s.candidates::jsonb @> to_jsonb(%s::bigint) AS waits
-            FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id
-            WHERE c.series_id = %s AND {scanned} ORDER BY c.id""").format(
+    rows = conn.execute(  # a waiting chapter whose scan is not current is scanned again in memory (_in_hand)
+        sql.SQL("""SELECT c.id, {scanned} AS current,
+                {waiting} AND s.candidates::jsonb @> to_jsonb(%s::bigint) AS waits
+            FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id WHERE c.series_id = %s ORDER BY c.id""").format(
             waiting=candidates.WAITING.format(c=sql.Identifier("c")), scanned=_scanned()
         ),
         (candidate, series["id"]),
     ).fetchall()
-    scanned = [r["id"] for r in rows]
+    scanned = [r["id"] for r in rows if r["current"]]
     waiting = [r["id"] for r in rows if r["waits"]]
     others, _ = checked_others(scanned, named, CHECKED_RECENT + (1 if candidate else 0))
     wanted = {*named, *waiting, *others}
@@ -396,7 +396,9 @@ def _named_strip(cfg: config.Config, inp: Inputs, chapter: int, work: Path) -> S
 
 
 def _waiting_strips(cfg: config.Config, inp: Inputs, work: Path) -> Generator[Strip]:
-    """Yield, in id order, the strip of each chapter waiting on the candidate (at junk, not done, current strip scan).
+    """Yield, in id order, the strip of each chapter waiting on the candidate (at junk, not done, a strip scan).
+
+    A scan not current is scanned again in memory (_in_hand).
 
     Only those with a content digest and a usable, readable download; the others are passed over.
     """
@@ -829,7 +831,7 @@ def _in_half(side: Side, anchor: int, height: int) -> bool:
 def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: Path) -> Plan:
     """Build a card side: the open candidate's junk decision carrying an edge version on the side.
 
-    From the lowest-id chapter waiting on the candidate (current strip scan, content digest, usable download) where
+    From the lowest-id chapter waiting on the candidate (a strip scan, content digest, usable download) where
     the side removes rows; its refs the units there in the half toward that edge. Refused when none.
     """
     with db.read_only_snapshot(cfg) as conn:
@@ -859,7 +861,7 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
         why.append(f"chapter {s.row['id']}: its unit at {found} of {s.layout.height} rows, the side removes nothing")
     msg = (
         f"junk candidate {args.candidate}: no chapter waiting on it has its unit in the {args.side} half with rows its"
-        f" side removes ({'; '.join(why) or 'none waits with a current strip scan and a usable download'})"
+        f" side removes ({'; '.join(why) or 'none waits with a strip scan and a usable download'})"
     )
     raise workflow.Refused(msg)
 
@@ -983,7 +985,8 @@ def _check(cfg: config.Config, p: Plan, work: Path, dest: Path | None) -> Checke
         if dest is not None:
             sheets += _also_sheets(s, before, outcomes[-1], dest)
         shutil.rmtree(_pages_folder(work, chapter), ignore_errors=True)
-    unscanned = len(p.inputs.unscanned)
+    in_hand = {h.strip.row["id"] for h in p.hand}  # scanned again in memory when its scan is not current
+    unscanned = len([c for c in p.inputs.unscanned if c not in in_hand])
     total = unscanned + unusable + beyond
     unchecked = (
         f"{total} not checked: {unscanned} without a current scan, {unusable} without a usable download,"
@@ -1240,7 +1243,7 @@ def spans(cfg: config.Config, values: Sequence[str], review_id: str | None) -> l
 def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, work: Path) -> list[str]:
     """Draw each unit matching an open block or probe candidate's key, +- CONTEXT rows.
 
-    In the lowest-id chapter waiting on it (at junk, not done, current strip scan, content digest, usable download);
+    In the lowest-id chapter waiting on it (at junk, not done, a strip scan, content digest, usable download);
     its nearest seeds above and below are named, even outside the window. Refused when no unit there matches.
     """
     with db.read_only_snapshot(cfg) as conn:
@@ -1249,7 +1252,7 @@ def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, 
         open_units = _open_units(conn, inp.key)
     s = next(_waiting_strips(cfg, inp, work), None)
     if s is None:
-        msg = f"junk candidate {candidate}: no chapter waiting on it has a current strip scan and a usable download"
+        msg = f"junk candidate {candidate}: no chapter waiting on it has a strip scan and a usable download"
         raise workflow.Refused(msg)
     units = strip_units.matching_units(s.scan, cand["key"])
     if not units:

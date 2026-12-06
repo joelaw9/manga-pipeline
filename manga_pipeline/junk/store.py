@@ -12,7 +12,8 @@ with one matches no decision, and no decision is written on one.
 
 Other series agree on a unit when 2 or more of them (AGREE_SERIES) hold active decisions of the kinds that act on it
 that match it, all of 1 verdict (SPEC "Junk decisions", decisions): Decisions.decide returns a stand-in row for it
-(decider AGREEMENT, no chain, the agreeing ids in `agreeing`), never written.
+(decider AGREEMENT, an agreeing row's chain less its edge versions, the agreeing ids in `agreeing`, this series in
+`agreed_in`), never written.
 
 Every lookup reads the store index (index): every active decision, each key parsed, cached for the process under the
 store's version (database id, largest decision id, largest act id, the open candidates Claude was unsure of) and
@@ -401,8 +402,10 @@ class Decisions:
 
         Other series agree when the active decisions of the kinds that act on the unit, of neither this series nor
         global, that match it come from AGREE_SERIES or more series and hold 1 verdict; never on a tail piece, and on
-        a frame or a logo only to junk. The stand-in is the newest agreeing row (decided_at, then id: its id names a
-        real decision) with decider AGREEMENT, no chain (it acts plain: D10) and `agreeing`, every agreeing id sorted.
+        a frame or a logo only to junk. Each agreeing row's chain is taken less its versions holding an edge segment
+        (chains.without_edges); the stand-in is the newest agreeing row (decided_at, then id: its id names a real
+        decision) with a chain left, else the newest, with decider AGREEMENT, that chain (it acts as this series' own),
+        `agreeing` (every agreeing id sorted) and `agreed_in` (this series' key: a miss names it).
         """
         if kind in NEVER_AGREED:
             return None
@@ -418,10 +421,14 @@ class Decisions:
             return None
         if verdicts == {"keep"} and kind in AGREED_JUNK_ONLY:
             return None
-        newest = max(hits, key=lambda r: (r["decided_at"], r["id"]))
+        chained = [(r, None if r["chain"] is None else chains.without_edges(r["chain"])) for r in hits]
+        newest, chain = max(
+            [rc for rc in chained if rc[1] is not None] or chained, key=lambda rc: (rc[0]["decided_at"], rc[0]["id"])
+        )
         columns = dict(zip(newest.keys(), newest, strict=True))
         ids = tuple(sorted(r["id"] for r in hits))
-        return db.row(**{**columns, "decider": AGREEMENT, "chain": None, "agreeing": ids})
+        stand_in = {"decider": AGREEMENT, "chain": chain, "agreeing": ids, "agreed_in": self.series_key}
+        return db.row(**{**columns, **stand_in})
 
     def judged_keep(self, sig: images.Signature) -> bool:
         """Return whether a tail piece is judged kept (W5, the bulk converter's Library.judged_keep).
