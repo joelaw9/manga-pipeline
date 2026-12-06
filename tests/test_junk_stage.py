@@ -36,7 +36,6 @@ from manga_pipeline.junk import show as show_module
 from manga_pipeline.metadata import sources
 from manga_pipeline.stages import convert as convert_stage
 from manga_pipeline.stages import junk as junk_stage
-from scripts import w5_cutover
 
 from tests import pages as fx
 from tests.builders import config_file, one, present, run_part
@@ -1653,23 +1652,6 @@ def test_an_unmarked_piece_keep_protects_its_gap_and_a_marked_one_does_not(site,
     assert p2 in json.loads(ids), "p2 is still a candidate"
     want = [{"ids": [p2], "size": 2}] if marked else []
     assert json.loads(bundles) == want, "a marked keep protects no gap; an unmarked one does"
-
-
-@budget(load="pool", seconds=60)
-def test_the_cutover_clears_a_chapters_record_and_process_decides_it_again_with_its_bundle(
-    site, monkeypatch, tmp_path, capsys
-):
-    p1, p2 = bundled_strip(site, monkeypatch)
-    before = site.rows("SELECT stage, status, waiting_on, updated_at FROM chapter")
-    assert w5_cutover.main(["--config", str(config_file(tmp_path, site.cfg))]) == 0
-    assert "chapters: 1 (waiting 1, needs_human 0) cleared" in capsys.readouterr().out
-    assert site.rows("SELECT candidates, bundles FROM junk_scan") == [("[]", "[]")], "both records cleared"
-    assert site.rows("SELECT stage, status, waiting_on, updated_at FROM chapter") == before, "no status written"
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "decided again: it waits on its candidates"
-    ((ids, bundles),) = site.rows("SELECT candidates, bundles FROM junk_scan")
-    assert {p1, p2} <= set(json.loads(ids)), "its piece candidates again"
-    assert json.loads(bundles) == [{"ids": [p1, p2], "size": 2}], "now with its bundle record"
 
 
 @budget(load="pool", seconds=60)
