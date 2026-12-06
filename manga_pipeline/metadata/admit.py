@@ -15,7 +15,7 @@ confirmed it (`series new` after a completed check); else the series is needs_hu
 import logging
 from collections.abc import Iterable, Sequence
 
-from manga_pipeline import config, db, names, preflight, workflow
+from manga_pipeline import config, db, errors, names, preflight, workflow
 from manga_pipeline.clients.kavita_match import series_names
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import ids, merge, series_name
@@ -56,9 +56,10 @@ class _Library:
     def __init__(self, listing: Iterable[Series], cfg: config.Config) -> None:
         self.root = config.abs_path(cfg["paths"]["library"])
         self.holders = kavita_index(listing)
-        if not preflight.share_present(cfg):
+        on_disk = [p.name for p in self.root.iterdir()] if errors.exists(self.root) else []
+        if not preflight.share_present(cfg):  # after the listing: a share that dropped while it was read is seen
             raise workflow.Unreachable(workflow.SHARE, "share not mounted")
-        self._on_disk = [p.name for p in self.root.iterdir()]
+        self._on_disk = on_disk
 
     def folder_clash(self, name: str) -> str | None:
         """Why a folder in the library root holds the name, or None."""

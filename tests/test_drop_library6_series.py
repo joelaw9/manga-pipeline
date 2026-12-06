@@ -4,7 +4,7 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import db
+from manga_pipeline import db, incidents
 from manga_pipeline.db import sql
 from scripts import drop_library6_series
 
@@ -14,6 +14,7 @@ from tests.world import LIBRARY_ID
 
 OUTSIDE = 6  # a Kavita library the pipeline does not sync
 IDENTITY = '["", null, "", "1", ""]'
+NOTES = 5  # a series' notifications: kinds series, title and chapter, a failed-cover and a stuck-rewrite incident
 
 # Every table that may hold a row of the series, its chapters or its published files, with the column that names it
 HELD = {
@@ -77,13 +78,20 @@ def full_series(conn, name, library_id):
                 VALUES (%s, 'anilist', 'media', 'h', '2026-01-01')""",
                 (series_id,),
             ),
-            (
-                """INSERT INTO notification (kind, item_id, text, fix, queued_at)
-                VALUES ('series', %s, 'held', 'fix', '2026-01-01'), ('chapter', %s, 'held', 'fix', '2026-01-01')""",
-                (series_id, chapter_id),
-            ),
         ]:
             conn.execute(query, params)
+        fix = f"fix {series_id}"  # marks the series' notifications
+        db.executemany(
+            conn,
+            "INSERT INTO notification (kind, item_id, text, fix, queued_at) VALUES (%s, %s, %s, %s, '2026-01-01')",
+            [
+                ("series", series_id, "held", fix),
+                ("title", series_id, "name waiting", fix),
+                ("chapter", chapter_id, "held", fix),
+                ("incident", series_id, f"{incidents.FAILED_COVER}{series_id}", fix),
+                ("incident", file_id, f"{incidents.STUCK_REWRITE}{file_id}", fix),
+            ],
+        )
     return series_id, chapter_id
 
 
@@ -97,10 +105,7 @@ def held(conn, series_id, chapter_id):
             (chapter_id if column == "chapter_id" else series_id,),
         ).fetchone()[0]
     ]
-    notes = conn.execute(
-        "SELECT count(*) FROM notification WHERE (kind, item_id) IN (('series', %s), ('chapter', %s))",
-        (series_id, chapter_id),
-    ).fetchone()[0]
+    notes = conn.execute("SELECT count(*) FROM notification WHERE fix = %s", (f"fix {series_id}",)).fetchone()[0]
     return left, notes
 
 
@@ -118,12 +123,12 @@ def test_the_series_go_with_every_row_that_names_them_and_an_in_scope_series_is_
     out = capsys.readouterr().out
     assert "published_file: 2" in out, "the counts"
     assert "dry run: nothing deleted" in out
-    assert held(conn, a, a_chapter) == (list(HELD), 2), "a dry run writes nothing"
+    assert held(conn, a, a_chapter) == (list(HELD), NOTES), "a dry run writes nothing"
     assert drop(cfg, tmp_path, str(a), str(b)) == 0
     assert "deleted" in capsys.readouterr().out
     assert held(conn, a, a_chapter) == ([], 0), "every row of the series, its chapters and files is gone"
     assert held(conn, b, b_chapter) == ([], 0), "every row of the series, its chapters and files is gone"
-    assert held(conn, kept, kept_chapter) == (list(HELD), 2), "an in-scope series keeps every row"
+    assert held(conn, kept, kept_chapter) == (list(HELD), NOTES), "an in-scope series keeps every row"
 
 
 @budget(load="db", seconds=10)
@@ -148,7 +153,7 @@ def test_it_is_refused_and_deletes_nothing_unless_every_series_may_go(site, tmp_
         "open-chapter": "it has an open chapter",
     }[why]
     assert f"refused: series {other}: {expected}" in err, "the refusal names the series and why"
-    assert held(conn, a, a_chapter) == (list(HELD), 2), "nothing deleted, not even the series that may go"
+    assert held(conn, a, a_chapter) == (list(HELD), NOTES), "nothing deleted, not even the series that may go"
 
 
 @budget(load="db", seconds=10)
@@ -157,7 +162,7 @@ def test_it_is_refused_while_a_part_runs(site, tmp_path):
     a, a_chapter = full_series(conn, "Gone A", OUTSIDE)
     with running(cfg, "export"):
         assert drop(cfg, tmp_path, str(a)) == 3, "lock.IDLE exclusive"
-    assert held(conn, a, a_chapter) == (list(HELD), 2), "nothing deleted"
+    assert held(conn, a, a_chapter) == (list(HELD), NOTES), "nothing deleted"
 
 
 @budget(load="db", seconds=5)

@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 
 import pytest
 
-from manga_pipeline import db, export, intake, rename
+from manga_pipeline import db, export, intake, preflight, rename
 from scripts import move_series_folder
 
 from tests.builders import config_file, running
@@ -138,12 +138,20 @@ def test_all_moves_every_in_scope_series_leaves_an_out_of_scope_one_and_a_rerun_
 
 
 @budget(load="db", seconds=10)
-@pytest.mark.parametrize("args", [["--all", "1"], []], ids=["both", "neither"])
-def test_all_with_series_ids_or_neither_is_refused_by_argparse(world, tmp_path, capsys, args):
+@pytest.mark.parametrize(
+    ("args", "why"),
+    [
+        (["--all", "1"], "give either SERIES_ID... or --all"),
+        ([], "give either SERIES_ID... or --all"),
+        (["--all", "--to-parent", SOURCE_FOLDER], "--all moves into the library root only"),
+    ],
+    ids=["both", "neither", "all-to-parent"],
+)
+def test_all_with_series_ids_or_neither_or_to_parent_is_refused_by_argparse(world, tmp_path, capsys, args, why):
     with pytest.raises(SystemExit) as stopped:
         move(world, tmp_path, *args)
     assert stopped.value.code == 2, "argparse refuses: exit 2"
-    assert "give SERIES_ID... or --all, not both" in capsys.readouterr().err
+    assert why in capsys.readouterr().err
 
 
 @budget(load="db", seconds=30)
@@ -250,6 +258,17 @@ def test_every_series_is_refused_while_the_library_root_is_not_there(world, tmp_
     assert "is not there" in capsys.readouterr().err
     unmounted.rename(world.library)
     assert rows(world, sid) == under(AT_SOURCE), "nothing written"
+
+
+@budget(load="db", seconds=20)
+def test_every_series_is_refused_while_the_share_is_not_mounted_though_the_library_root_is_there(
+    world, tmp_path, capsys
+):
+    sid = fileless(world)  # no published file: its rows alone would move
+    preflight.owner_file(world.cfg).unlink()  # paths.library as the mount point: there, the share not mounted
+    assert move(world, tmp_path, str(sid)) == 2, "refused before any series"
+    assert "the share is not mounted" in capsys.readouterr().err
+    assert world.rows("SELECT folder FROM series WHERE id = %s", sid) == [(AT_SOURCE,)], "nothing written"
 
 
 @budget(load="db", seconds=30)

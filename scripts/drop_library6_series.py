@@ -5,7 +5,8 @@ library paths that series 249 and 264 move to when folders are flattened (publis
 Each listed series is deleted with every row that references it or its chapters and published files: the tables of
 NON_CASCADING in that order, then the series row, whose ON DELETE CASCADE foreign keys remove the rest (a chapter's
 page, chapter_edit, junk_scan and volume_cover rows; the series' metadata, naming and cover rows), and the
-notifications naming the series or its chapters. A row of another series that references one of these rows makes the
+notifications naming the series (kinds series and title, a failed-cover incident), its chapters (kind chapter) or its
+published files (a stuck-rewrite incident). A row of another series that references one of these rows makes the
 delete fail: the transaction rolls back and nothing is deleted. Nothing on the share is touched.
 
 Refused, with nothing deleted, unless every listed series exists, is out of scope (its kavita_library_id is set and is
@@ -21,7 +22,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, incidents
 from manga_pipeline.db import sql
 from scripts import _common
 
@@ -74,9 +75,12 @@ def delete(conn: db.Connection, series_ids: Sequence[int]) -> None:
     """Delete the series and every row that references them or their chapters, inside the caller's transaction."""
     ids = list(series_ids)
     conn.execute(
-        """DELETE FROM notification WHERE (kind = 'series' AND item_id = ANY(%s))
-            OR (kind = 'chapter' AND item_id IN (SELECT id FROM chapter WHERE series_id = ANY(%s)))""",
-        (ids, ids),
+        """DELETE FROM notification WHERE (kind IN ('series', 'title') AND item_id = ANY(%(ids)s))
+            OR (kind = 'chapter' AND item_id IN (SELECT id FROM chapter WHERE series_id = ANY(%(ids)s)))
+            OR (kind = 'incident' AND starts_with(text, %(cover)s) AND item_id = ANY(%(ids)s))
+            OR (kind = 'incident' AND starts_with(text, %(rewrite)s)
+                AND item_id IN (SELECT id FROM published_file WHERE series_id = ANY(%(ids)s)))""",
+        {"ids": ids, "cover": incidents.FAILED_COVER, "rewrite": incidents.STUCK_REWRITE},
     )
     for table in NON_CASCADING:
         conn.execute(sql.SQL("DELETE FROM {} WHERE series_id = ANY(%s)").format(sql.Identifier(table)), (ids,))
