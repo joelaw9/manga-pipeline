@@ -697,18 +697,22 @@ class _BandPass(NamedTuple):
     too_much: set[int]
 
 
-def _band_unit(i: int, b: Band, *, own_shape: bool) -> BandUnit:
+def _band_unit(i: int, b: Band, *, own_shape: bool, kept: Sequence[int] | None) -> BandUnit:
     """Return an undecided band's unit: offered at 1 chapter (D5.16), or only by recurrence when `own_shape`.
 
     own_shape: its page is of its chapter's shape (_own_shape_pages): what lies past the series shape there is
-    usually art, unique to its page.
+    usually art, unique to its page. kept: the box its page's junk bands crop the page to, if any: the unit is
+    shown in those rows (a band crossing a junk band's cut shows the rest of the page, what junk on it would remove).
     """
+    x0, y0, x1, y1 = b["box"]
+    if kept is not None:
+        y0, y1 = max(y0, kept[1]), min(y1, kept[3])
     return {
         "kind": "band",
         "key": b["sig"],
         "page": i,
         "where": b["where"],
-        "box": b["box"],
+        "box": [x0, y0, x1, y1],
         "reasons": [] if own_shape else ["band"],
     }
 
@@ -759,11 +763,12 @@ def _band_pass(
         if not found:
             continue
         hits: list[Band] = []
+        open_bands: list[Band] = []
         decided = False
         for b in found:
             row = decide_unit("band", b["sig"])
             if row is None:
-                units.append(_band_unit(i, b, own_shape=i in own_shape))
+                open_bands.append(b)
             else:
                 decided = True
                 if row["verdict"] == "junk":
@@ -775,6 +780,7 @@ def _band_pass(
             crops[i] = box
         elif hits:
             too_much.add(i)  # the bands would leave almost nothing: the page stays whole and is a candidate
+        units.extend(_band_unit(i, b, own_shape=i in own_shape, kept=box) for b in open_bands)
     return _BandPass(crops, units, banded, too_much)
 
 
