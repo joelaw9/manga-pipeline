@@ -421,10 +421,10 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_12_and_names_its_show_cut_and_inspect_forms():
-    """Prompt v12 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_13_and_names_its_show_cut_and_inspect_forms():
+    """Prompt v13 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 12" in text, "the version with junk inspect, pre-injection, --batch, and context.png strips"
+    assert "prompt version 13" in text, "the version with covered-credit remnants, reader notices and cut --side"
     forms = (
         "{prefix} show ID [ID ...]",
         "{prefix} decide --batch ID:junk|keep|unsure",
@@ -437,6 +437,7 @@ def test_the_prompt_is_version_12_and_names_its_show_cut_and_inspect_forms():
         "--credit",
         "--apply-if-clean",
         "--record DIGEST",
+        "--side above|below",
         "When a bundle mixes junk and content across separate members",
         "When junk and content share rows inside 1 bundle member",
         "read `context.png` only",
