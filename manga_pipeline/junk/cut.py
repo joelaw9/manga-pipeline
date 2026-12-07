@@ -628,7 +628,8 @@ def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSi
     """Return the segments of a chapter's snapped ranges outward from the anchor; Refused for what cannot be one.
 
     1 segment per span piece of a range (a uniform or unsignable piece is refused); the spans between 2 ranges must
-    all be named; a piece whose far edge lies inside its span is exact and must be followed by the rest of that span.
+    all be named; a piece whose far edge lies inside its span is exact and must be followed by the next piece of that
+    span, the last being the span's rest (chains.exact_runs_ok).
     """
     layout, chapter = s.layout, s.row["id"]
     out: list[Piece] = []
@@ -647,21 +648,16 @@ def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSi
                 raise workflow.Refused(msg)
             out.append(Piece(n.kind, a, b, sig.split("|")[0], b < y if side == "below" else a > x))
     walk = out if side == "below" else out[::-1]
-    for p, nxt in zip(walk, [*walk[1:], None], strict=True):
-        if p.exact and (nxt is None or nxt.exact):
-            sp = next(sp for sp in layout.spans if sp[0] <= p.start and p.end <= sp[1])
-            rest = (p.end, sp[1]) if side == "below" else (sp[0], p.start)
-            how = (
-                f"followed by the rest of its span as 1 range: name {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut"
-                " range)"
-                if nxt is None
-                else "followed by the rest of its span as 1 range, not split again"
-            )
-            msg = (
-                f"chapter {chapter} rows {p.start}:{p.end}: an exact piece (a boundary inside span {sp[0]}-{sp[1]})"
-                f" must be {how}, so the span is verified whole{hint}"
-            )
-            raise workflow.Refused(msg)
+    if not chains.exact_runs_ok(["exact" if p.exact else "plain" for p in walk]):
+        p = walk[-1]  # with no edge segment, only an outermost exact piece breaks the rule
+        sp = next(sp for sp in layout.spans if sp[0] <= p.start and p.end <= sp[1])
+        rest = (p.end, sp[1]) if side == "below" else (sp[0], p.start)
+        msg = (
+            f"chapter {chapter} rows {p.start}:{p.end}: an exact piece (a boundary inside span {sp[0]}-{sp[1]}) must"
+            f" be followed by the next piece of its span, the last the rest of the span: name"
+            f" {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut range), so the span is verified whole{hint}"
+        )
+        raise workflow.Refused(msg)
     return walk
 
 
@@ -672,8 +668,8 @@ def _interior_anchor(s: Strip, sd: an.Seed, pieces: Sequence[Piece], hint: str) 
         x, y = inside[0]
         msg = (
             f"chapter {s.row['id']}: the anchor ({sd['kind']} seed {sd['side']} at {sd['pos']}) lies inside span"
-            f" {x}-{y} (the edge of another removal there): only an exact piece (--inside, followed by the rest of the"
-            f" span) may start there; else name ranges anchored at a span boundary{hint}"
+            f" {x}-{y} (the edge of another removal there): only an exact piece (--inside, followed by the next piece"
+            f" of its span) may start there; else name ranges anchored at a span boundary{hint}"
         )
         raise workflow.Refused(msg)
 
@@ -724,11 +720,33 @@ def _already_removed(h: Hand, v: Version) -> list[str]:
     return out
 
 
+def _grows_into_keep(h: Hand, v: Version) -> list[str]:
+    """Return the clause naming the version's cut piece whose overlap extension reaches a keep, or none.
+
+    Tried at the version's anchor over the rows its decide without the proposal removed by matches, cards and cuts
+    (the rows the matcher sees; the tail pass and the join rule run after it, and their rows would shrink its
+    background sample). Approximate: a late cut's rows count too, and a block that arises only after other chains
+    match is not found.
+    """
+    taken = [(r["start"], r["end"]) for r in h.before["removed"] if r["why"] in ("match", "card", "cut")]
+    version = chains.versions(chains.parse(chains.text({v.side: [v.value]})))[0][1]
+    view = strip_units.view(h.strip.layout, h.strip.render)
+    got = an.blocked_cut(view, version, v.side, v.anchor["pos"], taken)
+    if got is None:
+        return []
+    clause = (
+        f"its cut piece {got[0]}:{got[1]} grows over ink touching it into a :keep range: split its span with --inside"
+        " so the piece touching the keep is exact (an exact piece never grows), anchored with --side on the keep's"
+        " side"
+    )
+    return [clause]
+
+
 def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
     """Refuse a version that matches nowhere in its own chapter over its named cut pieces (as snapped).
 
-    The version is tried alone, overlap extension and its cap included. The refusal names the named cut ranges already
-    removed (_already_removed) and carries the version's hint.
+    The version is tried alone, overlap extension and its cap included. The refusal names a cut piece growing into a
+    keep (_grows_into_keep) and the named cut ranges already removed (_already_removed), and carries the version's hint.
     """
     alone = _cut_decision(inp, chains.text({v.side: [v.value]}), "human", credit=False)
     got = _decide(h.strip, _rules(inp, alone))
@@ -738,7 +756,7 @@ def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
         msg = f"chapter {h.strip.row['id']}: the version matches nowhere in its own chapter over its named pieces" + (
             f" ({'; '.join(new)})" if new else ""
         )
-        raise workflow.Refused("; ".join([msg, *_already_removed(h, v)]) + v.hint)
+        raise workflow.Refused("; ".join([msg, *_grows_into_keep(h, v), *_already_removed(h, v)]) + v.hint)
 
 
 # ---------------------------------------------------------------- plans

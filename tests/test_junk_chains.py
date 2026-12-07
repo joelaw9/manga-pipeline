@@ -40,6 +40,15 @@ def test_a_canonical_chain_parses_and_prints_back_the_same(stored):
 
 
 @budget(load="pure")
+def test_a_run_of_exact_pieces_ending_in_its_rest_is_accepted():
+    value = {"above": [version(seg(exact=True), seg("keep", 0.2, OTHER, exact=True), seg("keep", 0.1, OTHER), src=SRC)]}
+    chain = chains.parse(chains.text(value))
+    assert [s.get("exact", False) for s in chains.versions(chain)[0][1]["segments"]] == [True, True, False], (
+        "a span's exact pieces run outward, each followed by the next piece, the last the rest"
+    )
+
+
+@budget(load="pure")
 @pytest.mark.parametrize(
     ("value", "match"),
     [
@@ -48,6 +57,11 @@ def test_a_canonical_chain_parses_and_prints_back_the_same(stored):
         ({"above": [version({"kind": "edge"}, seg())]}, "edge is the last segment only"),
         ({"above": [version(seg(exact=True))]}, "exact segment is not followed"),
         ({"above": [version(seg(exact=True), {"kind": "edge"})]}, "exact segment is not followed"),
+        ({"above": [version(seg(exact=True), seg(exact=True, tiles=OTHER))]}, "exact segment is not followed"),
+        (
+            {"above": [version(seg(exact=True), seg(exact=True, tiles=OTHER), {"kind": "edge"})]},
+            "exact segment is not followed",
+        ),
         ({"above": [version(seg("keep"))]}, "holds no cut or edge"),
         ({"above": [version(seg(tiles="C1D84387CF25A7A5"))]}, "lowercase 16-hex"),
         ({"above": [version(seg(h=1))]}, "finite float > 0"),

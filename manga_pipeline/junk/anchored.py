@@ -474,13 +474,12 @@ def try_version(
     match (with its parts) when its cut / keep spans match their tiles and it takes a row not removed yet; covered when
     they match and its cut / edge rows are all removed already; else signature (a span differed), clamped (the walk
     reached the strip end with art left there) or uniform (it reached the strip end over blank or removed rows only).
-    ValueError for an exact segment not followed by the non-exact rest of its span (junk.chains refuses it).
+    ValueError for a version breaking the exact-segment rule (chains.exact_runs_ok; junk.chains refuses it).
     """
     segs = version["segments"]
-    for s, nxt in zip(segs, [*segs[1:], None], strict=True):
-        if _exact(s) and (nxt is None or nxt["kind"] == "edge" or _exact(nxt)):
-            msg = f"version {version!r}: an exact segment not followed by the non-exact rest of its span"
-            raise ValueError(msg)
+    if not chains.exact_runs_ok([chains.mark(s) for s in segs]):
+        msg = f"version {version!r}: {chains.EXACT_RULE}"
+        raise ValueError(msg)
     layout = view.layout
     placed = _place(layout, anchor, side, segs)
     if isinstance(placed, list):
@@ -644,7 +643,7 @@ def _at_seed(
         else:
             state, parts = try_version(view, v, side, pos, taken)
             if parts is not None:
-                grown, capped = _extended(parts, taken, view.extend)
+                grown, capped, _ = _extended(parts, taken, view.extend)
                 if grown is not None:
                     win = (e, grown)
                     break
@@ -678,21 +677,35 @@ def _misses(
     return out
 
 
+def _split_spans(parts: Sequence[Part]) -> list[list[Part]]:
+    """Return the pieces of each span the parts split: a run of exact segments and the segment after it."""
+    groups: list[list[Part]] = []
+    run: list[Part] = []
+    for p in parts:
+        if _exact(p.seg):
+            run.append(p)
+        elif run:
+            groups.append([*run, p])
+            run = []
+    return groups
+
+
 def _extended(
     parts: Sequence[Part], taken: Sequence[strip.Rows], extend: Extend
-) -> tuple[list[Part] | None, strip.Rows | None]:
-    """Return (parts with every cut segment overlap-extended, None), (None, None) or (None, the capped segment).
+) -> tuple[list[Part] | None, strip.Rows | None, strip.Rows | None]:
+    """Return (parts with every cut segment overlap-extended, None, None), or why there is none.
 
-    (None, None) when an extension reaches a keep segment; (None, (start, end) of the segment) when it adds more than
-    the segment's own height (the cap: rows already removed or in the match's own cut / edge segments do not count; I
-    Stole c0006: a notice line bridged to a tall panel by an 8 px run). An exact segment is never extended. A span an
-    exact segment splits (the exact piece and the next segment, the rest of the span) is reached by an extension
-    through its piece facing the extended segment: a cut piece counts as removed (no extension grows into that span),
-    a keep piece is blocked like any keep. Either piece of a split span never extends across the other (glued).
+    (None, None, (start, end) of the segment) when an extension reaches a keep segment; (None, (start, end) of the
+    segment, None) when it adds more than the segment's own height (the cap: rows already removed or in the match's own
+    cut / edge segments do not count; I Stole c0006: a notice line bridged to a tall panel by an 8 px run). An exact
+    segment is never extended. A span exact segments split (each exact piece and the segment after the run, the rest of
+    the span) is reached by an extension through its piece nearest the extended segment: a cut piece counts as removed
+    (no extension grows into that span), a keep piece is blocked like any keep. No piece of a split span extends across
+    another piece of it (glued).
     """
     blocked = [(p.start, p.end) for p in parts if p.kind == "keep"]
     own = [(p.start, p.end) for p in parts if p.kind != "keep"]
-    pairs = [(p, parts[i + 1]) for i, p in enumerate(parts) if _exact(p.seg)]
+    groups = _split_spans(parts)
     out: list[Part] = []
     for p in parts:
         if p.kind != "cut" or _exact(p.seg):
@@ -700,22 +713,35 @@ def _extended(
             continue
         x, y = p.start, p.end
         stop: list[strip.Rows] = []
-        for pair in pairs:
-            rows = [(q.start, q.end) for q in pair]
-            if (x, y) in rows:  # this segment's own split span: its glued partner
+        for group in groups:
+            rows = [(q.start, q.end) for q in group]
+            if (x, y) in rows:  # this segment's own split span: its glued pieces
                 stop += [r for r in rows if r != (x, y)]
                 continue
             above = max(b for _, b in rows) <= x  # the split span lies above this segment
-            facing = max(pair, key=lambda q: q.end) if above else min(pair, key=lambda q: q.start)
+            facing = max(group, key=lambda q: q.end) if above else min(group, key=lambda q: q.start)
             if facing.kind == "cut":
                 stop.append((facing.start, facing.end))
         got = extend((x, y), blocked, [*taken, *stop])
         if got is None:
-            return None, None
+            return None, None, (x, y)
         if sum(e - s for s, e in uncovered(got[0], got[1], [*taken, *own])) > y - x:
-            return None, (x, y)
+            return None, (x, y), None
         out.append(Part(p.kind, got[0], got[1], p.seg))
-    return out, None
+    return out, None, None
+
+
+def blocked_cut(
+    view: View, version: chains.Version, side: Side, anchor: int, taken: Sequence[strip.Rows]
+) -> strip.Rows | None:
+    """Return the cut segment of a version tried at an anchor whose overlap extension reaches a keep, or None.
+
+    None also when the version does not match there (try_version) or every extension stays clear of its keeps.
+    """
+    state, parts = try_version(view, version, side, anchor, taken)
+    if state != "match" or parts is None:
+        return None
+    return _extended(parts, taken, view.extend)[2]
 
 
 # ---------------------------------------------------------------- overlap extension
