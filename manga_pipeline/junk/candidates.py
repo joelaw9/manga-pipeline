@@ -55,7 +55,7 @@ class Candidate(TypedDict):
     """A candidate among a chapter's undecided units (select): its kind, key text, unit and reason.
 
     cited: the decisions its reason names (a near decision); folder: the folder its images were written to, once
-    written.
+    written; offered: a page a person offered (`junk offer`): a new candidate opened for it is marked offered.
     """
 
     kind: str
@@ -64,6 +64,7 @@ class Candidate(TypedDict):
     reason: str
     cited: NotRequired[list[int]]
     folder: NotRequired[str]
+    offered: NotRequired[bool]
 
 
 class Gone(RuntimeError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
@@ -280,6 +281,8 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
                 else [*u.get("reasons", []), *_recurrence(conn, series_key, kind, key, cache=seen_cache)]
             )
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)} if reasons else None
+            if found is not None and u["kind"] == "page" and u["offered"]:
+                found["offered"] = True
         if found is not None:
             out.append(found)
     return out
@@ -307,8 +310,10 @@ def find(conn: db.Connection, decisions: store.Decisions, kind: str, key: str) -
 def join(conn: db.Connection, series_key: str, picks: Iterable[Candidate], at: str) -> list[int]:
     """Join each pick to its matching candidate, or open one, inside the caller's transaction.
 
-    A new candidate opens in the folder its images were written to (p["folder"]). Gone for a pick that found a candidate
-    when its images were not written and now finds none. Returns each pick's id, in pick order (picks may share one).
+    A new candidate opens in the folder its images were written to (p["folder"]), marked offered when its pick is
+    (`junk offer`: no review lists it); a candidate an offered pick joins is marked so too. Gone for a pick that found
+    a candidate when its images were not written and now finds none. Returns each pick's id, in pick order (picks may
+    share one).
     """
     db.require_transaction(conn, "join")
     ids: list[int] = []
@@ -321,12 +326,14 @@ def join(conn: db.Connection, series_key: str, picks: Iterable[Candidate], at: s
                 raise Gone(msg)
             new = db.one_row(
                 conn,
-                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
-                (series_key, p["kind"], p["key"], p["reason"], p["folder"], at),
+                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at, offered)
+                VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                (series_key, p["kind"], p["key"], p["reason"], p["folder"], at, p.get("offered", False)),
             )
             ids.append(new[0])
         else:
+            if p.get("offered", False) and not row["offered"]:
+                conn.execute("UPDATE junk_candidate SET offered = TRUE WHERE id = %s", (row["id"],))
             ids.append(row["id"])
     return ids
 

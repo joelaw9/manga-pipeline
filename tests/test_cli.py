@@ -68,6 +68,7 @@ ARGV = {
     "junk backup": ["junk", "backup", "bak"],
     "junk cut": ["junk", "cut", "--spans", "1"],
     "junk inspect": ["junk", "inspect", "1"],
+    "junk offer": ["junk", "offer", "1", "3"],
     "junk late": ["junk", "late"],
     "junk restore": ["junk", "restore", "bak"],
     "junk review": ["junk", "review"],
@@ -147,6 +148,7 @@ SPEC = {
     "junk backup": (set(), None, []),
     "junk cut": ({"idle"}, None, [*LOCKED, "scratch space", "OCR device"]),
     "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
+    "junk offer": (set(), None, []),
     "junk late": (set(), None, ["workflow settings", "share folders", "scratch space"]),
     "junk restore": ({"idle", "idle exclusive"}, None, []),
     "junk review": (

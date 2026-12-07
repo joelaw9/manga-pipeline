@@ -58,7 +58,7 @@ def test_a_scan_and_decision_of_a_cbz_in_hand_writes_nothing(tmp_path, monkeypat
         else:
             pages = extracted(tmp_path, cbz(8, seed="s1", credit=True))
             aspects = present(strip.page_aspect([pages.sizes]))  # as the stage computes them for a new series
-            sc = chapter_scan.scan_pages(pages, [False] * len(pages.paths), aspects)
+            sc = chapter_scan.scan_pages(pages, [False] * len(pages.paths), aspects, ())
         applied = chapter_scan.apply(sc, lambda kind, text: decisions.decide(kind, store.parse_key(kind, text)), [])
         picks = candidates.select(conn, "Series", applied.undecided, WORDS)
         assert applied.problem is None, applied.problem

@@ -313,6 +313,7 @@ def test_junk_review_on_a_missing_database_exits_4_and_creates_none(tmp_path, mi
         ["junk", "redecide", "1", "keep"],
         ["junk", "undo", "1"],
         ["junk", "backup", "backups"],
+        ["junk", "offer", "1", "3"],
     ],
 )
 def test_junk_commands_on_a_missing_database_are_refused_and_create_none(tmp_path, missing, capsys, argv):

@@ -8,6 +8,7 @@ and tests/test_segmentation.py; the page sizes are recorded from real chapters.
 import base64
 import functools
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 import numpy as np
@@ -1265,3 +1266,66 @@ def test_a_frame_keep_does_not_suppress_band_cropping(tmp_path):
     assert junk_stage.agreed_units(sc, applied, memo) == ["band on page 0 junk by decisions 2 3"], (
         "agreed band cropped off a frame-kept page is logged"
     )
+
+
+# ---------------------------------------------------------------- offered pages (junk offer)
+
+
+def offered_scan(tmp_path, offered) -> page_units.PageScan:
+    """scan_of 8 art pages (edge pages 0, 1, 5, 6, 7) with the pages `offered` made units by with_offers."""
+    ims = [art(seed=s) for s in range(8)]
+    sc = scan_of(tmp_path, ims)
+    paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
+    out = page_units.with_offers(sc, paths, [False] * 8, offered)
+    assert out["split"] is False, "the chapter is not split"
+    return out
+
+
+@budget(2.0, load="fs")
+def test_an_offered_middle_page_is_a_page_unit_offered_by_its_signature(tmp_path):
+    sc = offered_scan(tmp_path, {3})
+    assert [u["page"] for u in sc["edges"]] == [0, 1, 3, 5, 6, 7], "the offered middle page joins the units, in order"
+    unit = edge(sc, 3)
+    assert unit.get("offered") is True, "it is marked offered"
+    assert unit["sig"], "it is keyed by its signature"
+    (got,) = [u for u in page_units.decide(sc, decider({}))["undecided"] if u["page"] == 3]
+    assert got == {"kind": "page", "key": unit["sig"], "page": 3, "reasons": [page_units.OFFERED], "offered": True}, (
+        "undecided, it is a page unit with the offered reason"
+    )
+
+
+@budget(2.0, load="fs")
+def test_a_page_junk_decision_drops_an_offered_middle_page(tmp_path):
+    sc = offered_scan(tmp_path, {3})
+    out = page_units.decide(sc, decider({("page", edge(sc, 3)["sig"]): row(1, "junk")}))
+    assert out["edit"]["drop_pages"] == [3], "a page decision decides an offered page wherever it sits"
+
+
+@budget(2.0, load="fs")
+@pytest.mark.parametrize(("offered", "want"), [(set(), "keep"), ({7}, None)], ids=["edge-page", "offered-edge-page"])
+def test_a_frame_decision_never_decides_an_offered_page(tmp_path, offered, want):
+    """A frame keep on an edge page's frame keeps it; offered, the page is decided by page decisions only."""
+    sc = offered_scan(tmp_path, offered)
+    edge(sc, 7)["frame"] = "frame-of-7"  # decider matches exact keys: any text stands in for a frame key
+    keep = row(1, "keep")
+    got = page_units.page_decision(edge(sc, 7), decider({("frame", "frame-of-7"): keep}))
+    assert (None if got is None else got["verdict"]) == want, "a frame decision decides only a page not offered"
+    undecided = {u["page"]: u["kind"] for u in page_units.decide(sc, decider({}))["undecided"]}
+    assert undecided[7] == ("page" if offered else "frame"), "an offered page is offered by its signature"
+
+
+@budget(2.0, load="fs")
+def test_offer_problems_name_each_offer_the_scan_cannot_apply(tmp_path):
+    sc = offered_scan(tmp_path, {3, 4})
+    edge(sc, 4)["sig"] = None  # as a uniform page's
+    labels = ["000_cover.png", *names(7)]
+    got = chapter_scan.offer_problems(sc, labels, [0, 3, 4, 9])
+    assert got == [
+        "page 0: a cover page, never junk-checked",
+        "page 4: uniform: no decision can be written on it",
+        "page 9: out of range (0..7)",
+    ], "each offer that is no signable unit is named; a unit is none"
+    strip_scan = cast("chapter_scan.Scan", {"layout": "strip"})  # only its layout is read
+    assert chapter_scan.offer_problems(strip_scan, labels, [3]) == [
+        "page 3: the chapter is a strip (junk cut cuts strips)"
+    ], "a strip chapter has no page units"

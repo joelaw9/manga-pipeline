@@ -37,7 +37,15 @@ WRITE_LOCK = 0x6D616E6761
 # Workflow-state tables, emptied by `state reset` in this order (children first). A step adding one adds it here,
 # unless its rows belong to a chapter through a foreign key with ON DELETE CASCADE (chapter_edit): emptying chapter
 # empties it.
-WORKFLOW_TABLES = ("page", "chapter", "unmatched_download", "junk_candidate", "series_naming", "volume_cover_wanted")
+WORKFLOW_TABLES = (
+    "page",
+    "junk_offer",
+    "chapter",
+    "unmatched_download",
+    "junk_candidate",
+    "series_naming",
+    "volume_cover_wanted",
+)
 MAINTENANCE_DATABASE = "postgres"  # where a missing database is created from
 
 Error = psycopg.Error  # any database error, for callers that report one without importing the driver

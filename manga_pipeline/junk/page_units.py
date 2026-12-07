@@ -100,13 +100,15 @@ class EdgeUnit(TypedDict):
     """An edge page's unit (scan).
 
     Its page (download index), whole-page signature text (None when uniform), frame key text (None when uniform or the
-    frame has no content), and its text features (tail pages only).
+    frame has no content), its text features (tail pages only), and whether a person offered it (`junk offer`: a unit
+    whatever its place, decided by page decisions only).
     """
 
     page: int
     sig: str | None
     frame: str | None
     text: NotRequired[TextFeatures]
+    offered: NotRequired[bool]
 
 
 class PageScan(TypedDict):
@@ -167,13 +169,20 @@ def split_of(
     return None
 
 
+OFFERED = "offered by a person"  # an offered page's candidate reason (`junk offer`)
+
+
 class PageUnit(TypedDict):
-    """An undecided edge page: its kind ("page" by its signature, "frame" by its frame), key text, page, reasons."""
+    """An undecided edge page: its kind ("page" by its signature, "frame" by its frame), key text, page, reasons.
+
+    offered: a person offered the page (`junk offer`).
+    """
 
     kind: Literal["page", "frame"]
     key: str
     page: int
     reasons: list[str]
+    offered: bool
 
 
 class BandUnit(TypedDict):
@@ -616,6 +625,29 @@ def scan(
     }
 
 
+def with_offers(
+    sc: PageScan | SplitScan, paths: Sequence[Path], uniform: Sequence[bool], offered: Container[int]
+) -> PageScan | SplitScan:
+    """Return a page scan with the pages a person offered (`junk offer`) as units, marked offered.
+
+    An offered edge page's unit is marked; an offered content page that is no edge page gets a unit like an edge
+    page's (decoded as the scan decodes). A split scan has no page units: it is returned as it is (an offer the scan
+    cannot apply is chapter_scan.offer_problems').
+    """
+    if sc["split"] is True:
+        return sc
+    have = {u["page"] for u in sc["edges"]}
+    page = _OnePage(paths)
+    added = [
+        _edge_unit(i, page(i), uniform=uniform[i], tail=False) for i in sc["content"] if i in offered and i not in have
+    ]
+    edges = sorted([*sc["edges"], *added], key=lambda u: u["page"])
+    for u in edges:
+        if u["page"] in offered:
+            u["offered"] = True
+    return {**sc, "edges": edges}
+
+
 def _crop(found: Iterable[Band], size: strip.Size) -> list[int] | None:
     """Return the kept box of a page once bands `found` are cut off, or None when it would keep under band_min_px."""
     w, h = size
@@ -641,10 +673,11 @@ def page_decision(unit: EdgeUnit, decide_unit: store.DecideUnit) -> db.Row | Non
     """Return the row deciding an edge page from its whole-page signature and its frame, or None.
 
     The signature by page decisions and the frame by frame decisions: the first in lookup order (store.in_lookup_order),
-    the page's on a tie; None when neither decides.
+    the page's on a tie; None when neither decides. An offered page by its signature only: a frame decision matches any
+    page with a like border, and a story page's border is no junk mark.
     """
     page = decide_unit("page", unit["sig"]) if unit["sig"] else None
-    frame = decide_unit("frame", unit["frame"]) if unit["frame"] else None
+    frame = decide_unit("frame", unit["frame"]) if unit["frame"] and not unit.get("offered") else None
     hits = [r for r in (page, frame) if r is not None]
     return store.in_lookup_order(hits)[0] if hits else None
 
@@ -653,7 +686,7 @@ class _EdgePass(NamedTuple):
     """What decisions make of the edge pages.
 
     The pages dropped as junk, and {page: (kind, key text)} of the signed ones no decision covers: by their frame when
-    it has one, else by their signature.
+    it has one and was not offered, else by their signature.
     """
 
     drops: set[int]
@@ -669,7 +702,8 @@ def _edge_pass(edges: Iterable[EdgeUnit], decide_unit: store.DecideUnit) -> _Edg
         row = page_decision(u, decide_unit)
         if row is None:
             if u["sig"] is not None:
-                undecided[u["page"]] = ("frame", u["frame"]) if u["frame"] else ("page", u["sig"])
+                offered = u.get("offered", False)
+                undecided[u["page"]] = ("frame", u["frame"]) if u["frame"] and not offered else ("page", u["sig"])
         elif row["verdict"] == "junk":
             drops.add(u["page"])
     return _EdgePass(drops, undecided)
@@ -851,11 +885,13 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     band_pages = band.too_much
     for i in sorted(band_pages & {u["page"] for u in sc["edges"]}):
         reasons.setdefault(i, []).append("band")
+    offered = {u["page"] for u in sc["edges"] if u.get("offered")}
     undecided: list[PageUnit] = []
     for i, (kind, key) in sorted(edge.undecided.items()):
         if i in drops:
             continue
-        undecided.append({"kind": kind, "key": key, "page": i, "reasons": reasons.get(i, [])})
+        why = reasons.get(i, []) + ([OFFERED] if i in offered else [])
+        undecided.append({"kind": kind, "key": key, "page": i, "reasons": why, "offered": i in offered})
     return {
         "edit": {
             "split": False,
