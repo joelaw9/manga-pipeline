@@ -21,19 +21,24 @@ class Refused(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the E
     """The command refuses: the item is not in the state it needs."""
 
 
+def reviewable(conn: db.Connection, cfg: config.Config) -> list[db.Row]:
+    """Return the open candidates a review may show: neither unsure nor stuck, in open_rows order."""
+    limit = cfg["junk"]["review_limit"]
+    return [r for r in candidates.open_rows(conn) if r["verdict"] is None and r["reviews"] < limit]
+
+
 def listable(conn: db.Connection, cfg: config.Config) -> list[db.Row]:
     """Return the open candidates Claude may be shown, a series at a time, at most junk.review_batch.
 
-    Neither unsure nor stuck, in open_rows order, grouped by series in the order of each series' first candidate. A
-    series that fits the room left is taken whole; one larger than the whole batch is cut to the room left (_cut:
-    never inside a bundle); one that does not fit but is not larger than the batch waits for a later review, and the
-    listing goes on until the batch is full.
+    The reviewable ones, grouped by series in the order of each series' first candidate. A series that fits the room
+    left is taken whole; one larger than the whole batch is cut to the room left (_cut: never inside a bundle); one
+    that does not fit but is not larger than the batch waits for a later review, and the listing goes on until the
+    batch is full.
     """
-    limit, batch = cfg["junk"]["review_limit"], cfg["junk"]["review_batch"]
+    batch = cfg["junk"]["review_batch"]
     by_series: dict[str, list[db.Row]] = {}
-    for r in candidates.open_rows(conn):
-        if r["verdict"] is None and r["reviews"] < limit:
-            by_series.setdefault(r["series_key"], []).append(r)
+    for r in reviewable(conn, cfg):
+        by_series.setdefault(r["series_key"], []).append(r)
     bundles = candidates.bundles(conn)
     out: list[db.Row] = []
     for rows in by_series.values():
