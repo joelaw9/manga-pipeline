@@ -670,7 +670,8 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
     world.cfg["junk"]["claude_token"] = tok
     path = kept(world.cfg, tmp_path)
     image = "A" * 300_000
-    tool = {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"data": image}]}]}}
+    said = {"text": f"echo {tok}", tok: "key"}
+    tool = {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"data": image}, said]}]}}
 
     def printed(*_a, **kw):
         kw["stdout"].write((json.dumps(tool) + "\n").encode())
@@ -690,6 +691,9 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
     assert [list(r)[1] for r in got] == ["prompt", "line", "line", "line", "stderr"], got
     assert got[1]["line"]["message"]["content"][0]["content"][0]["data"] == "<omitted 300000 characters>", (
         "a string longer than KEPT_CHARS (an image's data) is replaced by its length"
+    )
+    assert got[1]["line"]["message"]["content"][0]["content"][1] == {"text": "echo [REDACTED]", "[REDACTED]": "key"}, (
+        "the token is scrubbed from a JSON line's strings and keys"
     )
     assert got[2]["line"] == "not json [REDACTED]", "a line that is no JSON is kept as its scrubbed text"
     assert got[4]["stderr"] == "warning [REDACTED]\n", "stderr is kept scrubbed"

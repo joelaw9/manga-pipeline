@@ -365,7 +365,6 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
     err = review_dir / f"{call.review_id}.stderr"
     done: subprocess.CompletedProcess[bytes] | None = None
     with out.open("wb") as stdout, err.open("wb") as stderr:
-        _keep(call.review_id, "prompt", _scrub(prompt, token))  # whole: the manifest is what Claude was given
         try:
             done = subprocess.run(
                 call.cmd,
@@ -382,6 +381,8 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
         finally:  # the timeout and a SIGTERM's SystemExit keep the transcript too
             stdout.flush()  # the files are still open: what was written through them is read below
             stderr.flush()
+            # written when Claude ends, as 1 block: a run across midnight stays in 1 day's file
+            _keep(call.review_id, "prompt", _scrub(prompt, token))  # whole: the manifest is what Claude was given
             lines = _reply(out, call.review_id, token)
             if said := _scrub(err.read_bytes().decode("utf-8", errors="replace"), token):
                 _keep(call.review_id, "stderr", said)
@@ -515,4 +516,6 @@ def _clean(value: Json, token: str) -> Json:
 
 def _keep(review_id: str, field: str, value: Json) -> None:
     """Write 1 transcript record, `{"review": review_id, field: value}`, to the transcript file (SPEC "Logging")."""
-    transcript.info(json.dumps({"review": review_id, field: value}, ensure_ascii=False))
+    transcript.info(
+        json.dumps({"review": review_id, field: value})
+    )  # ASCII escapes: a lone surrogate Claude prints still writes
