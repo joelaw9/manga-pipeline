@@ -344,7 +344,7 @@ def test_2_named_chapters_are_2_versions_of_1_cut(site, run):
         (["232:250", "285:304"], False, "is not named"),
         (["232:277", "258:304"], False, "overlap"),
         (["232:700"], False, "past the strip end"),
-        (["371:390"], True, "must be followed by the rest of its span as 1 range: name"),
+        (["371:390"], True, "must be followed by the next piece of its span, the last the rest of the span: name"),
     ],
     ids=["no-boundary", "no-seed", "unnamed-span", "overlap", "past-the-end", "exact-without-its-rest"],
 )
@@ -619,7 +619,10 @@ def test_side_refuses_an_end_at_no_seed_of_that_side_and_an_explicit_side_carrie
     code, _, err = run("junk", "cut", *glued_cut(chapter, end), "--side", "below")
     assert code == 2, "anchored below, the rest piece grows into the keep"
     assert "matches nowhere" in err, err
-    assert "--side" not in err, "an explicit --side refusal names no other side"
+    assert "anchors there" not in err, "an explicit --side refusal names no other side"
+    assert "its cut piece 300:560 grows over ink touching it into a :keep range" in err, (
+        "the refusal names the cut piece whose growth reaches the keep"
+    )
 
 
 @budget(load="db", seconds=90)
@@ -642,6 +645,48 @@ def test_side_above_cuts_the_rest_of_junk_whose_top_is_removed_already(site, run
     assert code == 0, err
     assert f"keep 562:{end}, cut 200:560 exact, cut 100:200" in out, out
     assert f"chapter {chapter}: taken" in out, out
+
+
+@budget(load="db", seconds=90)
+def test_a_cut_growing_into_a_keep_beside_a_removed_block_is_refused_naming_the_piece(site, run):
+    # beside a removed block the decide's rows hold the join rule's rows too; the refusal still names the piece
+    a = np.full((3000, 300, 3), 255, np.uint8)
+    a[30:230, 20:280] = noise("first", 260, 200)
+    a[260:560, 20:280] = noise("ad", 260, 300)
+    a[562:1800, 20:280] = noise("splash", 260, 1238)
+    a[2000:2900, 20:280] = noise("story", 260, 900)
+    chapter = chapter_of(site, pages_cbz([a]))
+    spans = scan_of(site, chapter)["spans"]
+    assert spans[1:3] == [[260, 560], [562, spans[2][1]]], f"precondition: 3 head spans: {spans}"
+    first, end = f"{chapter}:{spans[0][0]}:{spans[0][1]}", spans[2][1]
+    _, out, err = run("junk", "cut", first)
+    assert run("junk", "cut", first, "--record", digest_of(out))[0] == 0, err
+    code, _, err = run("junk", "cut", f"{chapter}:260:560", f"{chapter}:562:{end}:keep", "--side", "below")
+    assert code == 2, "anchored at the removed block's seed, the cut grows into the keep"
+    assert "its cut piece 260:560 grows over ink touching it into a :keep range" in err, err
+
+
+@budget(load="db", seconds=90)
+def test_inside_names_a_middle_piece_between_content_and_credit(site, run):
+    # Breakers c21: story art, a group banner and the official credit in 1 span; the banner is cut alone
+    a = np.full((3000, 300, 3), 255, np.uint8)
+    a[100:1000, 20:280] = noise("story art", 260, 900)
+    a[1000:1300, 20:280] = noise("banner", 260, 300)
+    a[1300:1500, 20:280] = noise("credit", 260, 200)
+    a[2000:2900, 20:280] = noise("story", 260, 900)
+    chapter = chapter_of(site, pages_cbz([a]))
+    spans = scan_of(site, chapter)["spans"]
+    assert spans[0][0] == 100, f"precondition: 1 head span from row 100: {spans}"
+    end = spans[0][1]
+    named = [f"{chapter}:100:1000:keep", f"{chapter}:1000:1300", f"{chapter}:1300:{end}:keep", "--inside"]
+    code, out, err = run("junk", "cut", *named, "--side", "above")
+    assert code == 0, err
+    assert f"keep 1300:{end} exact, cut 1000:1300 exact, keep 100:1000" in out, out
+    assert f"chapter {chapter}: taken" in out, out
+    assert run("junk", "cut", *named, "--side", "above", "--record", digest_of(out))[0] == 0, "it records"
+    ((chain,),) = site.rows("SELECT chain FROM junk_decision WHERE kind = 'cut'")
+    segs = chains.versions(chains.parse(chain))[0][1]["segments"]
+    assert [s.get("exact", False) for s in segs] == [True, True, False], "2 exact pieces, then the rest of the span"
 
 
 # ---------------------------------------------------------------- the checked run

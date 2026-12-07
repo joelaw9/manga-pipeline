@@ -976,6 +976,11 @@ def _no_match() -> an.Anchored:
     return {"added": [], "matched": [], "matches": [], "holes": [], "misses": []}
 
 
+def view(layout: an.Layout, render: an.Render) -> an.View:
+    """Return the strip as the matcher reads it: its span signatures and overlap extension from render."""
+    return an.View(layout, an.span_sigs(render), an.extender(layout, render), EDGE_PX)
+
+
 def _anchor(
     layout: an.Layout, removed: list[Removed], cuts: Sequence[an.Entry], render: an.Render | None
 ) -> tuple[an.View | None, an.Anchored]:
@@ -990,8 +995,8 @@ def _anchor(
     if render is None:
         msg = "a chained or cut junk decision is tried, but decide was given no render of the strip"
         raise ValueError(msg)
-    view = an.View(layout, an.span_sigs(render), an.extender(layout, render), EDGE_PX)
-    return view, an.anchored_ranges(view, removed, an.seeds(layout, removed, EDGE_PX), pool)
+    v = view(layout, render)
+    return v, an.anchored_ranges(v, removed, an.seeds(layout, removed, EDGE_PX), pool)
 
 
 def _tail_bands(
