@@ -4,13 +4,14 @@ import io
 import json
 import zipfile
 from contextlib import closing
+from typing import cast
 
 import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import cli, db, intake, process
-from manga_pipeline.junk import page_units, review
+from manga_pipeline.junk import candidates, page_units, review
 
 from tests.builders import config_file, run_part
 from tests.test_junk_stage import Site, open_candidates
@@ -18,15 +19,21 @@ from tests.timing import budget
 from tests.world import credit_page
 
 
-def pages_cbz(seed, *, credit=False):
-    """Return 8 noise pages of 1 size (no rule offers any), then the credit page when `credit` (a size candidate)."""
+def pages_cbz(seed, *, credit=False, cover=False, white=None):
+    """Return 8 noise pages of 1 size (no rule offers any), then the credit page when `credit` (a size candidate).
+
+    cover: the first page is named as a cover (000_cover.png); white: that page (0-indexed) is plain white.
+    """
     rng = np.random.default_rng(seed)
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
         for n in range(1, 9):
+            pixels = rng.integers(0, 255, (142, 100, 3), dtype=np.uint8)
+            if n - 1 == white:
+                pixels[:] = 255
             buf = io.BytesIO()
-            Image.fromarray(rng.integers(0, 255, (142, 100, 3), dtype=np.uint8)).save(buf, "PNG")
-            z.writestr(f"{n:03}.png", buf.getvalue())
+            Image.fromarray(pixels).save(buf, "PNG")
+            z.writestr("000_cover.png" if cover and n == 1 else f"{n:03}.png", buf.getvalue())
         if credit:
             z.writestr("009.png", credit_page())
     return data.getvalue()
@@ -119,8 +126,8 @@ def test_a_dry_run_checks_and_writes_nothing(site, tmp_path, capsys):
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize(
     ("page", "want"),
-    [(8, "out of range (0..7)"), (99, "out of range (0..7)")],
-    ids=["one-past", "far-past"],
+    [(8, "out of range (0..7)"), (99, "out of range (0..7)"), (-1, "pages count from 0")],
+    ids=["one-past", "far-past", "negative"],
 )
 def test_a_page_out_of_range_is_refused(site, tmp_path, capsys, page, want):
     chapter_id = at_junk(site)
@@ -199,3 +206,86 @@ def test_an_offer_the_scan_cannot_apply_holds_the_chapter_until_withdrawn(site, 
     run_part(site.cfg, process)
     (stage,) = site.rows("SELECT stage FROM chapter")
     assert stage[0] != "junk", "withdrawn and retried, the chapter leaves junk"
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize(
+    "case",
+    [(pages_cbz(1, cover=True), 0, "is a cover page"), (pages_cbz(1, white=3), 3, "is uniform or unsignable")],
+    ids=["cover-page", "uniform-page"],
+)
+def test_a_page_that_can_be_no_unit_is_refused(site, tmp_path, capsys, case):
+    data, page, want = case
+    chapter_id = at_junk(site, data)
+    code, out = offer(site, tmp_path, capsys, chapter_id, page)
+    assert (code, want in out) == (2, True), out
+    assert site.rows("SELECT * FROM junk_offer") == [], "a refusal writes nothing"
+
+
+@budget(load="pool", seconds=30)
+def test_an_offer_on_a_strip_series_is_refused_but_a_withdrawal_is_not(site, tmp_path, capsys):
+    """A strip has no page units (junk cut cuts it); an offer made before the series was a strip is withdrawn."""
+    chapter_id = at_junk(site)
+    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE series_conversion SET layout = 'strip'")
+    code, out = offer(site, tmp_path, capsys, chapter_id, 4)
+    assert (code, "its series is a strip" in out) == (2, True), out
+    code, out = offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
+    assert code == 0, out
+
+
+@budget(load="pool", seconds=30)
+def test_an_offer_made_for_another_download_is_replaced(site, tmp_path, capsys):
+    """The scan ignores an offer of another content digest; offering the page again replaces it."""
+    chapter_id = at_junk(site)
+    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE junk_offer SET content_digest = 'an earlier download'")
+    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    assert code == 0, out
+    assert "replaces an offer of the page made for another download" in out, out
+    rows = site.rows(
+        "SELECT o.content_digest = c.content_digest FROM junk_offer o JOIN chapter c ON c.id = o.chapter_id"
+    )
+    assert rows == [(True,)], "the offer now holds the chapter's download"
+
+
+@budget(load="pool", seconds=60)
+def test_an_offer_before_validate_is_checked_by_the_scan(site, tmp_path, capsys):
+    """A chapter not measured yet: the command cannot check the page; validate measures it and the scan offers it."""
+    chapter_id = at_junk(site)
+    with closing(db.connect(site.cfg)) as conn:  # as a chapter ready at validate, its pages not measured
+        conn.execute("DELETE FROM page WHERE chapter_id = %s", (chapter_id,))
+        conn.execute("UPDATE chapter SET stage = 'validate' WHERE id = %s", (chapter_id,))
+    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    assert code == 0, out
+    assert "not measured yet: its junk scan checks the page" in out, out
+    run_part(site.cfg, intake)
+    run_part(site.cfg, process)
+    (cand,) = open_candidates(site)
+    assert (cand["kind"], cand["offered"]) == ("page", True), "the scan offers the page once it is measured"
+
+
+@budget(load="pool", seconds=30)
+def test_an_offered_pick_marks_the_candidate_it_joins_offered(site, tmp_path, capsys):
+    """A candidate not offered that an offered page joins becomes offered: no review lists it."""
+    chapter_id = at_junk(site)
+    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    run_part(site.cfg, process)
+    (cand,) = open_candidates(site)
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE junk_candidate SET offered = FALSE")  # as a rule opened it
+        ((series_key,),) = conn.execute("SELECT series_key FROM junk_candidate").fetchall()
+        unit = cast("candidates.Unit", {})  # join reads no unit
+        pick: candidates.Candidate = {
+            "kind": "page",
+            "key": cand["key"],
+            "unit": unit,
+            "reason": page_units.OFFERED,
+            "offered": True,
+        }
+        with db.transaction(conn):
+            joined = candidates.join(conn, series_key, [pick], "2026-12-07T00:00:00+00:00")
+    assert joined == [cand["id"]], "the offered pick joins the candidate"
+    assert site.rows("SELECT offered FROM junk_candidate") == [(True,)], "the candidate it joins is marked offered"

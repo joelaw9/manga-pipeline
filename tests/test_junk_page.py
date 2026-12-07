@@ -1302,16 +1302,20 @@ def test_a_page_junk_decision_drops_an_offered_middle_page(tmp_path):
 
 
 @budget(2.0, load="fs")
-@pytest.mark.parametrize(("offered", "want"), [(set(), "keep"), ({7}, None)], ids=["edge-page", "offered-edge-page"])
-def test_a_frame_decision_never_decides_an_offered_page(tmp_path, offered, want):
-    """A frame keep on an edge page's frame keeps it; offered, the page is decided by page decisions only."""
-    sc = offered_scan(tmp_path, offered)
+def test_an_offered_page_has_no_frame_so_no_frame_decision_decides_it(tmp_path):
+    """A frame keep on an edge page's frame keeps it; offered, the page holds no frame key (and no frame sighting)."""
+    ims = [art(seed=s) for s in range(8)]
+    sc = scan_of(tmp_path, ims)
     edge(sc, 7)["frame"] = "frame-of-7"  # decider matches exact keys: any text stands in for a frame key
-    keep = row(1, "keep")
-    got = page_units.page_decision(edge(sc, 7), decider({("frame", "frame-of-7"): keep}))
-    assert (None if got is None else got["verdict"]) == want, "a frame decision decides only a page not offered"
-    undecided = {u["page"]: u["kind"] for u in page_units.decide(sc, decider({}))["undecided"]}
-    assert undecided[7] == ("page" if offered else "frame"), "an offered page is offered by its signature"
+    keep = decider({("frame", "frame-of-7"): row(1, "keep")})
+    assert present(page_units.page_decision(edge(sc, 7), keep))["verdict"] == "keep", "the frame keep decides it"
+    paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
+    offered = page_units.with_offers(sc, paths, [False] * 8, {7})
+    assert offered["split"] is False, "the chapter is not split"
+    assert edge(offered, 7)["frame"] is None, "an offered page holds no frame key"
+    assert page_units.page_decision(edge(offered, 7), keep) is None, "no frame decision decides an offered page"
+    undecided = {u["page"]: u["kind"] for u in page_units.decide(offered, decider({}))["undecided"]}
+    assert undecided[7] == "page", "an offered page is offered by its signature"
 
 
 @budget(2.0, load="fs")

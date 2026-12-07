@@ -101,7 +101,7 @@ class EdgeUnit(TypedDict):
 
     Its page (download index), whole-page signature text (None when uniform), frame key text (None when uniform or the
     frame has no content), its text features (tail pages only), and whether a person offered it (`junk offer`: a unit
-    whatever its place, decided by page decisions only).
+    whatever its place, with no frame key: with_offers).
     """
 
     page: int
@@ -628,11 +628,13 @@ def scan(
 def with_offers(
     sc: PageScan | SplitScan, paths: Sequence[Path], uniform: Sequence[bool], offered: Container[int]
 ) -> PageScan | SplitScan:
-    """Return a page scan with the pages a person offered (`junk offer`) as units, marked offered.
+    """Return a page scan with the pages a person offered (`junk offer`) as units, marked offered and with no frame.
 
     An offered edge page's unit is marked; an offered content page that is no edge page gets a unit like an edge
-    page's (decoded as the scan decodes). A split scan has no page units: it is returned as it is (an offer the scan
-    cannot apply is chapter_scan.offer_problems').
+    page's (decoded as the scan decodes). An offered unit holds no frame key: it is decided and offered by its page
+    signature only (a frame decision matches any page with a like border, and a story page's border is no junk mark),
+    and no frame sighting is recorded for it. A split scan has no page units: it is returned as it is (an offer the
+    scan cannot apply is chapter_scan.offer_problems').
     """
     if sc["split"] is True:
         return sc
@@ -645,6 +647,7 @@ def with_offers(
     for u in edges:
         if u["page"] in offered:
             u["offered"] = True
+            u["frame"] = None
     return {**sc, "edges": edges}
 
 
@@ -673,11 +676,10 @@ def page_decision(unit: EdgeUnit, decide_unit: store.DecideUnit) -> db.Row | Non
     """Return the row deciding an edge page from its whole-page signature and its frame, or None.
 
     The signature by page decisions and the frame by frame decisions: the first in lookup order (store.in_lookup_order),
-    the page's on a tie; None when neither decides. An offered page by its signature only: a frame decision matches any
-    page with a like border, and a story page's border is no junk mark.
+    the page's on a tie; None when neither decides.
     """
     page = decide_unit("page", unit["sig"]) if unit["sig"] else None
-    frame = decide_unit("frame", unit["frame"]) if unit["frame"] and not unit.get("offered") else None
+    frame = decide_unit("frame", unit["frame"]) if unit["frame"] else None
     hits = [r for r in (page, frame) if r is not None]
     return store.in_lookup_order(hits)[0] if hits else None
 
@@ -686,7 +688,7 @@ class _EdgePass(NamedTuple):
     """What decisions make of the edge pages.
 
     The pages dropped as junk, and {page: (kind, key text)} of the signed ones no decision covers: by their frame when
-    it has one and was not offered, else by their signature.
+    it has one, else by their signature.
     """
 
     drops: set[int]
@@ -702,8 +704,7 @@ def _edge_pass(edges: Iterable[EdgeUnit], decide_unit: store.DecideUnit) -> _Edg
         row = page_decision(u, decide_unit)
         if row is None:
             if u["sig"] is not None:
-                offered = u.get("offered", False)
-                undecided[u["page"]] = ("frame", u["frame"]) if u["frame"] and not offered else ("page", u["sig"])
+                undecided[u["page"]] = ("frame", u["frame"]) if u["frame"] else ("page", u["sig"])
         elif row["verdict"] == "junk":
             drops.add(u["page"])
     return _EdgePass(drops, undecided)

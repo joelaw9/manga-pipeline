@@ -13,13 +13,18 @@ from manga_pipeline.junk import candidates, review, store
 STAGES = ("discover", "validate", "junk")  # a chapter is offered on before its junk is done
 
 
-def offer(conn: db.Connection, chapter_id: int, page: int, *, withdraw: bool, dry_run: bool) -> list[str]:
-    """Record (or with withdraw, delete) a person's offer of page `page` of a chapter, in 1 transaction; its lines.
+DRY_RUN = "dry run: nothing written"
 
-    workflow.Refused, writing nothing, when it does not apply (SPEC "Junk decisions", Decision commands). dry_run: every
-    check, the same lines, nothing written.
+
+def offer(conn: db.Connection, chapter_id: int, page: int, review_limit: int, *, dry_run: bool) -> list[str]:
+    """Record a person's offer of page `page` of a chapter, in 1 transaction; its lines.
+
+    workflow.Refused, writing nothing, when it does not apply (SPEC "Junk decisions", Decision commands).
+    review_limit: junk.review_limit (a candidate past it holds its chapter). dry_run: every check, the same lines,
+    nothing written; conn is then a read-only connection (db.read_only), read in 1 snapshot.
     """
-    with db.transaction(conn):
+    _check_page(chapter_id, page)
+    with conn.transaction() if dry_run else db.transaction(conn):
         chapter = _chapter(conn, chapter_id)
         series = db.one_row(
             conn,
@@ -27,35 +32,61 @@ def offer(conn: db.Connection, chapter_id: int, page: int, *, withdraw: bool, dr
             LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s""",
             (chapter["series_id"],),
         )
-        held = conn.execute(
-            "SELECT 1 FROM junk_offer WHERE chapter_id = %s AND page = %s", (chapter_id, page)
-        ).fetchone()
-        if withdraw:
-            if held is None:
-                msg = f"chapter {chapter_id}: page {page} is not offered"
-                raise workflow.Refused(msg)
-            lines = [f"chapter {chapter_id}: page {page} withdrawn"]
-        else:
-            if held is not None:
-                msg = f"chapter {chapter_id}: page {page} is offered already"
-                raise workflow.Refused(msg)
-            if series["layout"] == "strip":
-                msg = f"chapter {chapter_id}: its series is a strip: junk cut cuts strips"
-                raise workflow.Refused(msg)
-            lines = [f"chapter {chapter_id}: page {page} offered", *_page_lines(conn, chapter, series, page)]
-        scanned = conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (chapter_id,)).fetchone()
-        lines.append(_next_step(chapter, scanned=scanned is not None))
+        held = _held(conn, chapter_id, page)
+        if held is not None and held["content_digest"] == chapter["content_digest"]:
+            msg = f"chapter {chapter_id}: page {page} is offered already"
+            raise workflow.Refused(msg)
+        if series["layout"] == "strip":
+            msg = f"chapter {chapter_id}: its series is a strip: junk cut cuts strips"
+            raise workflow.Refused(msg)
+        lines = [f"chapter {chapter_id}: page {page} offered"]
+        if held is not None:  # made for another download: the scan ignores it
+            lines.append("it replaces an offer of the page made for another download")
+        lines += [*_page_lines(conn, chapter, series, page, review_limit), _next_step(conn, chapter)]
         if dry_run:
-            return [*lines, "dry run: nothing written"]
-        if withdraw:
-            conn.execute("DELETE FROM junk_offer WHERE chapter_id = %s AND page = %s", (chapter_id, page))
-        else:
-            conn.execute(
-                "INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) VALUES (%s, %s, %s, %s)",
-                (chapter_id, page, chapter["content_digest"], db.now(conn)),
-            )
-        conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))  # scanned again with the offers
+            return [*lines, DRY_RUN]
+        conn.execute(
+            """INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) VALUES (%s, %s, %s, %s)
+            ON CONFLICT (chapter_id, page) DO UPDATE
+            SET content_digest = excluded.content_digest, offered_at = excluded.offered_at""",
+            (chapter_id, page, chapter["content_digest"], db.now(conn)),
+        )
+        _rescan(conn, chapter_id)
     return lines
+
+
+def withdraw(conn: db.Connection, chapter_id: int, page: int, *, dry_run: bool) -> list[str]:
+    """Delete a person's offer of page `page` of a chapter, in 1 transaction; its lines (dry_run: as for offer)."""
+    _check_page(chapter_id, page)
+    with conn.transaction() if dry_run else db.transaction(conn):
+        chapter = _chapter(conn, chapter_id)
+        if _held(conn, chapter_id, page) is None:
+            msg = f"chapter {chapter_id}: page {page} is not offered"
+            raise workflow.Refused(msg)
+        lines = [f"chapter {chapter_id}: page {page} withdrawn", _next_step(conn, chapter)]
+        if dry_run:
+            return [*lines, DRY_RUN]
+        conn.execute("DELETE FROM junk_offer WHERE chapter_id = %s AND page = %s", (chapter_id, page))
+        _rescan(conn, chapter_id)
+    return lines
+
+
+def _check_page(chapter_id: int, page: int) -> None:
+    if page < 0:
+        msg = f"chapter {chapter_id}: page {page} out of range (pages count from 0)"
+        raise workflow.Refused(msg)
+
+
+def _held(conn: db.Connection, chapter_id: int, page: int) -> db.Row | None:
+    """Return the page's offer row (its content digest), or None."""
+    return conn.execute(
+        "SELECT content_digest FROM junk_offer WHERE chapter_id = %s AND page = %s", (chapter_id, page)
+    ).fetchone()
+
+
+def _rescan(conn: db.Connection, chapter_id: int) -> None:
+    """Delete the chapter's junk scan: it is scanned again with the offers."""
+    conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
 
 
 def _chapter(conn: db.Connection, chapter_id: int) -> db.Row:
@@ -76,7 +107,7 @@ def _chapter(conn: db.Connection, chapter_id: int) -> db.Row:
     return chapter
 
 
-def _page_lines(conn: db.Connection, chapter: db.Row, series: db.Row, page: int) -> list[str]:
+def _page_lines(conn: db.Connection, chapter: db.Row, series: db.Row, page: int, review_limit: int) -> list[str]:
     """Return what the page's measures say of the offer; Refused for a page that can be no unit, or a kept one.
 
     Before validate the chapter has no measures: the scan checks the page.
@@ -112,14 +143,15 @@ def _page_lines(conn: db.Connection, chapter: db.Row, series: db.Row, page: int)
     found = candidates.find(conn, decisions, "page", sig)
     if found is None:
         return ["its scan offers it as a page candidate (decide it with junk decide ID junk|keep)"]
-    held = " (it holds the chapter: decide it first)" if found["verdict"] == "unsure" else ""
+    holds = found["verdict"] == "unsure" or candidates.stuck(found, review_limit)
+    held = " (it holds the chapter: decide it first)" if holds else ""
     return [f"it joins page candidate {found['id']}{held}"]
 
 
-def _next_step(chapter: db.Row, *, scanned: bool) -> str:
+def _next_step(conn: db.Connection, chapter: db.Row) -> str:
     """Return what happens to the chapter next."""
     if chapter["status"] == "needs_human":
         return "next: the chapter is needs_human: retry it (a candidate holding it is decided first)"
-    if not scanned:
+    if conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (chapter["id"],)).fetchone() is None:
         return "next: process scans it with the offers"
     return "next: its junk scan is deleted; process scans it again with the offers"

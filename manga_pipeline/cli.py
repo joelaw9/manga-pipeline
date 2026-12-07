@@ -547,10 +547,14 @@ def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
 def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
     """Offer a page of a page chapter as a junk candidate, or withdraw the offer (`junk offer`).
 
-    --dry-run checks and prints, writing nothing.
+    --dry-run checks and prints on a read-only connection: it writes nothing and applies no schema step.
     """
-    with _database(cfg, "offer") as conn:
-        _lines(offer.offer(conn, args.chapter, args.page, withdraw=args.withdraw, dry_run=args.dry_run))
+    with (_read_only if args.dry_run else _database)(cfg, "offer") as conn:
+        if args.withdraw:
+            _lines(offer.withdraw(conn, args.chapter, args.page, dry_run=args.dry_run))
+        else:
+            limit = cfg["junk"]["review_limit"]
+            _lines(offer.offer(conn, args.chapter, args.page, limit, dry_run=args.dry_run))
 
 
 def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
