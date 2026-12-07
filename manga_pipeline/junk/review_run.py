@@ -33,9 +33,13 @@ from manga_pipeline import config, db, workflow
 from manga_pipeline.junk import candidates, groups, review, show
 
 log = logging.getLogger(__name__)
+transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript file's logger (SPEC "Logging")
+
+type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 
 TIMEOUT_S = 15 * 60  # the Claude process is killed after this
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
+KEPT_CHARS = 262_144  # a longer string in a transcript line (an image's data) is replaced by its length
 PROMPT = Path(__file__).with_name("review_prompt.md")
 OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
 WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
@@ -359,8 +363,10 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
     review_dir = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     out = review_dir / f"{call.review_id}.jsonl"
     err = review_dir / f"{call.review_id}.stderr"
-    try:
-        with out.open("wb") as stdout, err.open("wb") as stderr:
+    done: subprocess.CompletedProcess[bytes] | None = None
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        _keep(call.review_id, "prompt", _scrub(prompt, token))  # whole: the manifest is what Claude was given
+        try:
             done = subprocess.run(
                 call.cmd,
                 input=prompt.encode("utf-8"),
@@ -371,18 +377,22 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
                 timeout=TIMEOUT_S,
                 check=False,  # the exit is judged below
             )
-    except subprocess.TimeoutExpired:
-        lines = _reply(out)
-        tail = _stderr_tail(err, token)
-        suffix = f"; stderr: {tail}" if tail else ""
+        except subprocess.TimeoutExpired:
+            pass  # judged below, with what Claude printed before it was killed
+        finally:  # the timeout and a SIGTERM's SystemExit keep the transcript too
+            stdout.flush()  # the files are still open: what was written through them is read below
+            stderr.flush()
+            lines = _reply(out, call.review_id, token)
+            if said := _scrub(err.read_bytes().decode("utf-8", errors="replace"), token):
+                _keep(call.review_id, "stderr", said)
+    tail = _stderr_tail(err, token)
+    suffix = f"; stderr: {tail}" if tail else ""
+    if done is None:
         return (
             f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}",
             False,
         )
-    lines = _reply(out)
     seen = acts(lines, call.prefix)
-    tail = _stderr_tail(err, token)
-    suffix = f"; stderr: {tail}" if tail else ""
     results = [line for line in lines if line.get("type") == "result"]
     reply = results[-1] if results else None
     if reply is None:
@@ -468,19 +478,41 @@ def usage(lines: list[ClaudeReply], reply: ClaudeReply) -> str:
     return f"{(reply.get('duration_ms') or 0) // 1000} s, {tokens} tokens, {contexts(lines)} of {window}"
 
 
-def _reply(path: Path) -> list[ClaudeReply]:
+def _reply(path: Path, review_id: str, token: str) -> list[ClaudeReply]:
     """Return the assistant and result lines Claude printed to `path` (stream-json), read 1 line at a time.
 
-    A line that is no JSON object, or another type (a tool result, with its image), is skipped. Unchecked: an object
-    is not checked to be an assistant or a result line beyond its type.
+    Every line also goes to the review's transcript (SPEC "Junk decisions", review), cleaned (`_clean`): parsed, or as
+    its text when it is no JSON. A line that is no JSON object, or another type (a tool result, with its image), is
+    not returned. Unchecked: an object is not checked to be an assistant or a result line beyond its type.
     """
     out: list[ClaudeReply] = []
     with path.open("rb") as lines:
         for raw in lines:
             try:
-                line: ClaudeReply | list[object] | str | float | bool | None = json.loads(raw)
+                loaded = json.loads(raw)
             except (UnicodeDecodeError, json.JSONDecodeError):
+                _keep(review_id, "line", _clean(raw.decode("utf-8", errors="replace").rstrip("\r\n"), token))
                 continue
+            kept: Json = loaded
+            _keep(review_id, "line", _clean(kept, token))
+            line: ClaudeReply | list[object] | str | float | bool | None = loaded
             if isinstance(line, dict) and line.get("type") in ("assistant", "result"):
                 out.append(line)
     return out
+
+
+def _clean(value: Json, token: str) -> Json:
+    """Return value with the token replaced in every string and key, and each string over KEPT_CHARS replaced."""
+    if isinstance(value, str):
+        text = _scrub(value, token)
+        return f"<omitted {len(text)} characters>" if len(text) > KEPT_CHARS else text
+    if isinstance(value, dict):
+        return {_scrub(k, token): _clean(v, token) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean(v, token) for v in value]
+    return value
+
+
+def _keep(review_id: str, field: str, value: Json) -> None:
+    """Write 1 transcript record, `{"review": review_id, field: value}`, to the transcript file (SPEC "Logging")."""
+    transcript.info(json.dumps({"review": review_id, field: value}, ensure_ascii=False))
