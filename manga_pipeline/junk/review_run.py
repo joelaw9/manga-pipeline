@@ -1,6 +1,7 @@
-"""`junk review` (SPEC "Junk decisions", review): starts `claude -p` when some open candidate can be listed.
+"""`junk review` (SPEC "Junk decisions", review): starts `claude -p` when some candidate is reviewable.
 
-It exits at once when none can.
+It exits at once when none is, or when fewer than `junk.review_min` are and the oldest has waited less than
+`junk.review_max_wait_minutes`.
 
 Claude's environment is built from nothing: the OS variables a program needs, the Claude token from the config as
 CLAUDE_CODE_OAUTH_TOKEN, and this review's id as review.REVIEW_ID_VARIABLE; no MANGA_PIPELINE_ variable and no API
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import timedelta
 from pathlib import Path, PurePath
 from typing import Literal, NamedTuple, TypedDict
 
@@ -265,6 +267,22 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
     return result, ran, False
 
 
+def _held(cfg: config.Config, conn: db.Connection) -> str | None:
+    """Return why no review starts, as its ok result, or None (SPEC "Junk decisions", review: the minimum).
+
+    None reviewable, or fewer than junk.review_min while the oldest is younger than junk.review_max_wait_minutes.
+    """
+    rows = review.reviewable(conn, cfg)
+    if not rows:
+        return "ok: nothing to review"
+    least = cfg["junk"]["review_min"]
+    oldest = min(r["created_at"] for r in rows)  # open_rows orders by reviews first: rows[0] need not be the oldest
+    waited = workflow.after(oldest, timedelta(minutes=cfg["junk"]["review_max_wait_minutes"])) <= workflow.now(conn)
+    if len(rows) < least and not waited:
+        return f"ok: {len(rows)} candidate(s) waiting, under junk.review_min {least}"
+    return None
+
+
 def run(cfg: config.Config, conn: db.Connection) -> None:
     """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
     start = workflow.now(conn)
@@ -283,14 +301,11 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     folder = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     shutil.rmtree(folder, ignore_errors=True)
     groups.remove_all(cfg)
-    if not review.listable(conn, cfg):
-        log.info("junk review: no candidate to review")
+    held = _held(cfg, conn)
+    if held is not None:
+        log.info("junk review: %s", held)
         end = workflow.now(conn)
-        _meta(
-            conn,
-            [("last_end", end), ("last_result", "ok: nothing to review"), ("last_success", end)],
-            clear_first_start=True,
-        )
+        _meta(conn, [("last_end", end), ("last_result", held), ("last_success", end)], clear_first_start=True)
         return
     review_id = uuid.uuid4().hex
     result, ran, unreachable, terminated, ok = "error: not run", False, False, False, False

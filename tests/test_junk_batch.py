@@ -4,13 +4,15 @@ Candidates are rows made open by a junk chapter waiting on them; their images ar
 """
 
 import json
+import os
+import subprocess
 from contextlib import closing
 
 import pytest
 from PIL import Image
 
 from manga_pipeline import cli, config, db
-from manga_pipeline.junk import candidates, groups, review
+from manga_pipeline.junk import candidates, groups, review, review_run
 
 from tests.builders import add_chapter, add_series, adopted, config_file, db_row, one
 from tests.timing import budget
@@ -550,3 +552,125 @@ def test_tile_sheets_layout_scaling_pagination_and_remove_all(tmp_path):
     groups.remove_all(cfg)
     assert not rev.exists()
     assert (keep / "b.png").exists()
+
+
+class Claude:
+    """A stand-in for claude -p: counts its starts and ends each with an ok result."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        """Make an executable junk.claude_path names and route review_run's subprocess.run here."""
+        self.exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
+        self.exe.write_text("", encoding="utf-8")
+        self.exe.chmod(0o755)
+        self.starts = 0
+        monkeypatch.setattr(review_run.subprocess, "run", self.run)
+
+    def run(self, *_a, **kw):
+        """Count a start; write 1 ok result line to Claude's stdout file."""
+        self.starts += 1
+        kw["stdout"].write(b'{"type":"result","is_error":false,"subtype":"success","num_turns":1,"duration_ms":1000}\n')
+        return subprocess.CompletedProcess(["claude"], 0)
+
+
+def gated(cfg: config.Config, claude: Claude, review_min: int, batch: int = 20) -> config.Config:
+    return {
+        **cfg,
+        "junk": {
+            **cfg["junk"],
+            "claude_path": str(claude.exe),
+            "review_batch": batch,
+            "review_min": review_min,
+            "review_max_wait_minutes": 60,
+        },
+    }
+
+
+def made_now(conn, *ids):
+    """Stamp the candidates (all when none named) as created now: under the maximum wait."""
+    with db.transaction(conn):
+        conn.execute(
+            "UPDATE junk_candidate SET created_at = %s WHERE %s OR id = ANY(%s)", (db.now(conn), not ids, list(ids))
+        )
+
+
+def review_meta(conn):
+    return dict(conn.execute("SELECT key, value FROM meta WHERE key LIKE 'junk-review.%'").fetchall())
+
+
+@budget(load="db")
+def test_fewer_new_candidates_than_review_min_start_no_claude(site, tmp_path, monkeypatch):
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    [a.candidate(0x1000 + i) for i in range(2)]
+    made_now(conn)
+    claude = Claude(tmp_path, monkeypatch)
+    review_run.run(gated(cfg, claude, 3), conn)
+    assert claude.starts == 0, "2 new candidates under junk.review_min 3: Claude is not started"
+    meta = review_meta(conn)
+    assert meta["junk-review.last_result"] == "ok: 2 candidate(s) waiting, under junk.review_min 3", meta
+    assert "junk-review.last_success" in meta, "holding under the minimum is a success"
+    assert "junk-review.first_start" not in meta, "as nothing to review, it clears the first start"
+    rows = conn.execute("SELECT reviews, review_open FROM junk_candidate").fetchall()
+    assert [tuple(r) for r in rows] == [(0, 0), (0, 0)], "a held review counts no review and leaves none open"
+
+
+@budget(load="db")
+def test_the_minimum_counts_every_reviewable_candidate_not_the_packed_listing(site, tmp_path, monkeypatch):
+    cfg, conn = site
+    a, b = Series(cfg, conn, "A"), Series(cfg, conn, "B")
+    [a.candidate(0x1000 + i) for i in range(2)]
+    [b.candidate(0x2000 + i) for i in range(2)]
+    made_now(conn)
+    claude = Claude(tmp_path, monkeypatch)
+    run_cfg = gated(cfg, claude, 3, batch=3)
+    assert len(review.listable(conn, run_cfg)) == 2, "B (2) does not fit the room left (1): 2 are listed"
+    review_run.run(run_cfg, conn)
+    assert claude.starts == 1, "4 reviewable reach junk.review_min 3 though only 2 fit the batch: the review runs"
+
+
+@budget(load="db")
+def test_unsure_and_stuck_candidates_do_not_count_toward_the_minimum(site, tmp_path, monkeypatch):
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    ids = [a.candidate(0x1000 + i) for i in range(4)]
+    made_now(conn)
+    with db.transaction(conn):
+        conn.execute("UPDATE junk_candidate SET verdict = 'unsure' WHERE id = %s", (ids[2],))
+        conn.execute("UPDATE junk_candidate SET reviews = %s WHERE id = %s", (cfg["junk"]["review_limit"], ids[3]))
+    claude = Claude(tmp_path, monkeypatch)
+    review_run.run(gated(cfg, claude, 3), conn)
+    assert claude.starts == 0, "2 open + 1 unsure + 1 stuck is 2 reviewable, under junk.review_min 3"
+    assert review_meta(conn)["junk-review.last_result"] == "ok: 2 candidate(s) waiting, under junk.review_min 3"
+
+
+@budget(load="db")
+def test_the_oldest_candidate_past_the_max_wait_starts_a_review_under_the_minimum(site, tmp_path, monkeypatch):
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    old, new = a.candidate(0x1000), a.candidate(0x1001)  # old keeps its created_at, far past 60 minutes
+    made_now(conn, new)
+    with db.transaction(conn):  # 1 review already: old sorts after new in open_rows
+        conn.execute("UPDATE junk_candidate SET reviews = 1 WHERE id = %s", (old,))
+    assert [r["id"] for r in review.listable(conn, cfg)] == [new, old], "the oldest is not the first row"
+    claude = Claude(tmp_path, monkeypatch)
+    review_run.run(gated(cfg, claude, 3), conn)
+    assert claude.starts == 1, "the oldest reviewable candidate waited junk.review_max_wait_minutes: the review runs"
+
+
+@budget(load="db")
+def test_no_reviewable_candidate_under_a_minimum_is_nothing_to_review(site, tmp_path, monkeypatch):
+    cfg, conn = site
+    claude = Claude(tmp_path, monkeypatch)
+    review_run.run(gated(cfg, claude, 3), conn)
+    assert claude.starts == 0
+    assert review_meta(conn)["junk-review.last_result"] == "ok: nothing to review"
+
+
+@budget(load="db")
+def test_review_min_0_starts_a_review_for_1_new_candidate(site, tmp_path, monkeypatch):
+    cfg, conn = site
+    Series(cfg, conn, "A").candidate(0x1000)
+    made_now(conn)
+    claude = Claude(tmp_path, monkeypatch)
+    review_run.run(gated(cfg, claude, 0), conn)
+    assert claude.starts == 1, "junk.review_min 0 sets no minimum"

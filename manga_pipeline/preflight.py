@@ -215,6 +215,8 @@ def workflow_settings(cfg: config.Config) -> str | None:
         ("convert.workers", 1),
         ("junk.review_limit", 1),
         ("junk.review_batch", 1),
+        ("junk.review_min", 0),
+        ("junk.review_max_wait_minutes", 1),
         *((f"metadata.{name}", 1) for name in cfg["metadata"]),
     ):
         section, name = key.split(".")
