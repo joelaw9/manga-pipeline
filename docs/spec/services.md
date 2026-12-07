@@ -25,6 +25,7 @@ The pipeline talks to Suwayomi (GraphQL) and Kavita (REST) through 1 HTTP layer,
 - A manga is put in or taken out of Suwayomi's library with `updateManga` (`patch: {inLibrary}`); only `source switch` and `source retire` do so.
 - The library is read 50 manga at a time, in id order, each query starting after the last id read (a manga added or removed meanwhile shifts nothing), and chapters per manga; the whole library is never asked for in 1 query.
 - A manga Suwayomi does not hold is reported as absent, not as an error.
+- Taking chapters off the download queue reads the queue first and sends only the chapters in it, and nothing when none is: Suwayomi waits for each chapter it is sent to leave the queue, and times out on one not in it now (a finished download has left it).
 - A download lies at `<source display name>/<manga title>/<chapter>.cbz`, where `<chapter>` is `<scanlator>_<chapter name>`, or the chapter name alone when the chapter has no scanlator. Each of the 3 parts is made a valid file name the way Suwayomi does it: leading and trailing dots and spaces are removed (nothing left gives `(invalid)`); control characters, DEL and `" * / : < > ? \ |` become `_`; the result is cut to 240 UTF-16 units and 240 UTF-8 bytes, never inside a character.
 
 ### Discord
