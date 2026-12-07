@@ -27,6 +27,7 @@ GRAPHQL = "/api/graphql"
 PATH_ERROR = {"errors": [{"message": "No route to host", "path": ["fetchSourceManga"]}], "data": None}
 PING = {"data": {"mangas": {"totalCount": 758}}}  # the ping reads the library size
 MANGA = {"id": 9, "title": "T", "status": "ONGOING", "url": "/t", "inLibrary": False, "sourceId": "7", "source": None}
+QUEUED_1 = {"state": "QUEUED", "tries": 0, "progress": 0.0, "position": 0, "chapter": {"id": 1, "mangaId": 9}}
 CHAPTER = {"id": 90, "mangaId": 9, "name": "Ch.1", "scanlator": None, "chapterNumber": 1.0, "sourceOrder": 1}
 
 
@@ -212,12 +213,28 @@ def test_start_downloader():
 
 
 @budget(load="pure")
-def test_dequeue_sends_the_chapter_ids():
-    s, service = client({"data": {"dequeueChapterDownloads": {"downloadStatus": {"state": "STOPPED"}}}})
-    s.dequeue([5])
+def test_dequeue_sends_only_the_queued_chapter_ids():
+    entry = {"state": "ERROR", "tries": 3, "progress": 0.0, "position": 0, "chapter": {"id": 5, "mangaId": 9}}
+    s, service = client(
+        {"data": {"downloadStatus": {"state": "STOPPED", "queue": [entry]}}},
+        {"data": {"dequeueChapterDownloads": {"downloadStatus": {"state": "STOPPED"}}}},
+    )
+    s.dequeue([5, 6])
     query, variables = sent_query(service)
-    assert variables == {"ids": [5]}
+    assert variables == {"ids": [5]}, "a chapter not in the queue is not sent: Suwayomi would time out waiting on it"
     assert "dequeueChapterDownloads(input: {ids: $ids})" in query
+
+
+@budget(load="pure")
+def test_dequeue_of_chapters_not_queued_sends_no_mutation():
+    s, service = client(
+        {"data": {"downloadStatus": {"state": "STARTED", "queue": []}}},
+        {"data": {"downloadStatus": {"state": "STARTED", "queue": []}}},
+    )
+    s.download_queue()
+    s.dequeue([5])
+    assert len(service.sent) == 2, "the queue is read afresh, not from the cache"
+    assert "dequeueChapterDownloads" not in sent_query(service)[0], "nothing queued: no dequeue is sent"
 
 
 @budget(load="pure")
@@ -579,6 +596,7 @@ def test_read_caches_handle_negative_manga_and_queue_write_invalidations():
     s, service = client(
         {"data": {"mangas": {"nodes": []}}},
         {"data": {"downloadStatus": {"state": "STOPPED", "queue": []}}},
+        {"data": {"downloadStatus": {"state": "STOPPED", "queue": [QUEUED_1]}}},  # dequeue's own read
         {"data": {"dequeueChapterDownloads": {"downloadStatus": {"state": "STOPPED"}}}},
         {"data": {"downloadStatus": {"state": "STOPPED", "queue": []}}},
         {"data": {"deleteDownloadedChapters": {"chapters": []}}},
@@ -597,7 +615,7 @@ def test_read_caches_handle_negative_manga_and_queue_write_invalidations():
     assert s.download_queue()["state"] == "STOPPED"
     s.start_downloader()
     assert s.download_queue()["state"] == "STARTED"
-    assert len(service.sent) == 8, "each queue-mutating write invalidates cached download_queue"
+    assert len(service.sent) == 9, "each queue-mutating write invalidates cached download_queue"
 
 
 @budget(load="pure")
