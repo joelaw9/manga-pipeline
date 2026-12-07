@@ -39,7 +39,6 @@ type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 
 TIMEOUT_S = 15 * 60  # the Claude process is killed after this
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
-KEPT_CHARS = 16_384  # a longer string in a transcript line (an image's data) is replaced by its length
 PROMPT = Path(__file__).with_name("review_prompt.md")
 OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
 WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
@@ -503,15 +502,24 @@ def _reply(path: Path, review_id: str, token: str) -> list[ClaudeReply]:
 
 
 def _clean(value: Json, token: str) -> Json:
-    """Return value with the token replaced in every string and key, and each string over KEPT_CHARS replaced."""
+    """Return value with the token replaced in every string and key, and each image's data replaced by its length."""
     if isinstance(value, str):
-        text = _scrub(value, token)
-        return f"<omitted {len(text)} characters>" if len(text) > KEPT_CHARS else text
+        return _scrub(value, token)
     if isinstance(value, dict):
-        return {_scrub(k, token): _clean(v, token) for k, v in value.items()}
+        return {
+            _scrub(k, token): f"<omitted {len(v)} characters>"
+            if isinstance(v, str) and _image_data(value, k)
+            else _clean(v, token)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [_clean(v, token) for v in value]
     return value
+
+
+def _image_data(holder: dict[str, Json], key: str) -> bool:
+    """Whether holder[key] is an image read's base64: a content block's `source.data`, a tool result's `file.base64`."""
+    return (key == "data" and holder.get("type") == "base64") or key == "base64"
 
 
 def _keep(review_id: str, field: str, value: Json) -> None:
