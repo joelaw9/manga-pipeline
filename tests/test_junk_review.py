@@ -669,7 +669,7 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
     world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
     world.cfg["junk"]["claude_token"] = tok
     path = kept(world.cfg, tmp_path)
-    image = "A" * 300_000
+    image = "A" * 20_000
     said = {"text": f"echo {tok}", tok: "key"}
     tool = {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"data": image}, said]}]}}
 
@@ -689,7 +689,7 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
     assert len({r["review"] for r in got}) == 1, "every record names its review"
     assert "## Candidates to review" in got[0]["prompt"], "the 1st record is the whole prompt, with the manifest"
     assert [list(r)[1] for r in got] == ["prompt", "line", "line", "line", "stderr"], got
-    assert got[1]["line"]["message"]["content"][0]["content"][0]["data"] == "<omitted 300000 characters>", (
+    assert got[1]["line"]["message"]["content"][0]["content"][0]["data"] == "<omitted 20000 characters>", (
         "a string longer than KEPT_CHARS (an image's data) is replaced by its length"
     )
     assert got[1]["line"]["message"]["content"][0]["content"][1] == {"text": "echo [REDACTED]", "[REDACTED]": "key"}, (

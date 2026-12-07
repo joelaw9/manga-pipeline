@@ -39,7 +39,7 @@ type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 
 TIMEOUT_S = 15 * 60  # the Claude process is killed after this
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
-KEPT_CHARS = 262_144  # a longer string in a transcript line (an image's data) is replaced by its length
+KEPT_CHARS = 16_384  # a longer string in a transcript line (an image's data) is replaced by its length
 PROMPT = Path(__file__).with_name("review_prompt.md")
 OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
 WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
