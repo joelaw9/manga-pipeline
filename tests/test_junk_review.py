@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db, fleet, intake, preflight, process
+from manga_pipeline import cli, config, db, fleet, intake, logs, preflight, process
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import groups, ocr, review, review_run
@@ -649,6 +649,79 @@ def test_cli_junk_decide_batch_supports_repeated_flag(site, tmp_path, capsys):
     assert code == 0, err
     verdicts = dict(site.rows("SELECT source, verdict FROM junk_decision ORDER BY id"))
     assert verdicts == {f"candidate {ids[0]}": "junk", f"candidate {ids[1]}": "keep"}, verdicts
+
+
+def kept(cfg, tmp_path):
+    """Point the logs at tmp_path/logs as the entry point sets them up for `junk review`; return the transcript file."""
+    cfg["logging"]["dir"] = str(tmp_path / "logs")
+    logs.setup(cfg, "junk-review")
+    return tmp_path / "logs" / "junk-review.transcript.log"
+
+
+def records(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@budget(load="db", seconds=15)
+def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp_path, monkeypatch):
+    """SPEC "Junk decisions", review: the prompt, every line Claude printed and its stderr go to the transcript file."""
+    tok = "sk-ant-oat-transcript-123"
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
+    world.cfg["junk"]["claude_token"] = tok
+    path = kept(world.cfg, tmp_path)
+    image = "A" * 300_000
+    said = {"text": f"echo {tok}", tok: "key"}
+    tool = {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"data": image}, said]}]}}
+
+    def printed(*_a, **kw):
+        kw["stdout"].write((json.dumps(tool) + "\n").encode())
+        kw["stdout"].write(f"not json {tok}\n".encode())
+        kw["stdout"].write(b'{"type":"result","is_error":false,"subtype":"success","num_turns":1,"duration_ms":1}\n')
+        kw["stderr"].write(f"warning {tok}\n".encode())
+        return review_run.subprocess.CompletedProcess(["claude"], 0)
+
+    monkeypatch.setattr(review_run.subprocess, "run", printed)
+    with closing(db.connect(world.cfg)) as conn:
+        review_run.run(world.cfg, conn)
+    text = path.read_text(encoding="utf-8")
+    assert tok not in text, "the token is never in a transcript"
+    got = records(path)
+    assert len({r["review"] for r in got}) == 1, "every record names its review"
+    assert "## Candidates to review" in got[0]["prompt"], "the 1st record is the whole prompt, with the manifest"
+    assert [list(r)[1] for r in got] == ["prompt", "line", "line", "line", "stderr"], got
+    assert got[1]["line"]["message"]["content"][0]["content"][0]["data"] == "<omitted 300000 characters>", (
+        "a string longer than KEPT_CHARS (an image's data) is replaced by its length"
+    )
+    assert got[1]["line"]["message"]["content"][0]["content"][1] == {"text": "echo [REDACTED]", "[REDACTED]": "key"}, (
+        "the token is scrubbed from a JSON line's strings and keys"
+    )
+    assert got[2]["line"] == "not json [REDACTED]", "a line that is no JSON is kept as its scrubbed text"
+    assert got[4]["stderr"] == "warning [REDACTED]\n", "stderr is kept scrubbed"
+
+
+@budget(load="db", seconds=15)
+def test_a_timed_out_review_keeps_its_transcript_and_no_empty_stderr(world, tmp_path, monkeypatch):
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
+    path = kept(world.cfg, tmp_path)
+
+    def write_then_timeout(*_a, **kw):
+        kw["stdout"].write(b'{"type":"assistant","message":{"id":"m1","content":[]}}\n')
+        raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
+
+    monkeypatch.setattr(review_run.subprocess, "run", write_then_timeout)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
+        review_run.run(world.cfg, conn)
+    assert [list(r)[1] for r in records(path)] == ["prompt", "line"], "a run killed at the time limit keeps its lines"
+
+
+@budget(load="subprocess", seconds=20)
+def test_a_review_that_cannot_start_claude_keeps_no_transcript(world, tmp_path):
+    cfg = copy.deepcopy(world.cfg)
+    cfg["junk"]["claude_path"] = str(tmp_path / "none")
+    path = kept(cfg, tmp_path)
+    with closing(db.connect(cfg)) as conn, pytest.raises(review_run.ReviewError, match="no executable"):
+        review_run.run(cfg, conn)
+    assert not path.exists(), "a review whose Claude never starts keeps no transcript"
 
 
 @budget(load="db", seconds=15)

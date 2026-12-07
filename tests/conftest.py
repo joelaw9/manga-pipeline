@@ -76,13 +76,15 @@ def no_network(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def reset_logging():
-    """Close and remove manga_pipeline logger handlers and reset its level after every test."""
+    """Close and remove the package and transcript loggers' handlers and reset their level after every test."""
     yield
-    logger = logging.getLogger("manga_pipeline")
-    for handler in logger.handlers[:]:
-        logger.removeHandler(handler)
-        handler.close()
-    logger.setLevel(logging.NOTSET)
+    for name in ("manga_pipeline", "manga_pipeline.transcript"):
+        logger = logging.getLogger(name)
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            handler.close()
+        logger.setLevel(logging.NOTSET)
+        logger.propagate = True
 
 
 def pytest_addoption(parser):
