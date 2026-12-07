@@ -276,11 +276,12 @@ def _held(cfg: config.Config, conn: db.Connection) -> str | None:
     if not rows:
         return "ok: nothing to review"
     least = cfg["junk"]["review_min"]
+    if len(rows) >= least:
+        return None
     oldest = min(r["created_at"] for r in rows)  # open_rows orders by reviews first: rows[0] need not be the oldest
-    waited = workflow.after(oldest, timedelta(minutes=cfg["junk"]["review_max_wait_minutes"])) <= workflow.now(conn)
-    if len(rows) < least and not waited:
-        return f"ok: {len(rows)} candidate(s) waiting, under junk.review_min {least}"
-    return None
+    if workflow.after(oldest, timedelta(minutes=cfg["junk"]["review_max_wait_minutes"])) <= workflow.now(conn):
+        return None
+    return f"ok: {len(rows)} candidate(s) waiting, under junk.review_min {least}"
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:

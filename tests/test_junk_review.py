@@ -391,9 +391,7 @@ def test_the_token_is_never_in_an_error(world, tmp_path, capsys, monkeypatch):
 def test_the_review_child_sees_the_reviews_set_values(world: World, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
     cfg: config.Config = {**world.cfg, "junk": {**world.cfg["junk"], "claude_path": str(exe)}}
-    path = config_file(tmp_path, cfg)
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):  # review_batch is machine-local: not compared
-        fleet.store(conn, {**cfg, "junk": {**cfg["junk"], "review_batch": 7}})
+    path = config_file(tmp_path, cfg)  # review_batch is machine-local: --set needs no new fleet version
     assert cli.main(["--config", str(path), "--set", "junk.review_batch=7", "junk", "review"]) == 0
     (child,) = [yaml.safe_load(p.read_bytes()) for p in sorted((tmp_path / "claude" / "dump").glob("config-*.yaml"))]
     assert child["junk"]["review_batch"] == 7, "Claude's junk commands run with the review's --set values"

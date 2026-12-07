@@ -615,6 +615,17 @@ def test_fewer_new_candidates_than_review_min_start_no_claude(site, tmp_path, mo
 
 
 @budget(load="db")
+def test_exactly_review_min_new_candidates_start_a_review(site, tmp_path, monkeypatch):
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    [a.candidate(0x1000 + i) for i in range(3)]
+    made_now(conn)
+    claude = Claude(tmp_path, monkeypatch)
+    review_run.run(gated(cfg, claude, 3), conn)
+    assert claude.starts == 1, "3 new candidates reach junk.review_min 3: the review runs at once"
+
+
+@budget(load="db")
 def test_the_minimum_counts_every_reviewable_candidate_not_the_packed_listing(site, tmp_path, monkeypatch):
     cfg, conn = site
     a, b = Series(cfg, conn, "A"), Series(cfg, conn, "B")
