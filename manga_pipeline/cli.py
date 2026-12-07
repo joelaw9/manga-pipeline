@@ -60,6 +60,7 @@ from manga_pipeline.junk import (
     cut,
     inspect_pages,
     late,
+    offer,
     redecide,
     review,
     review_run,
@@ -543,6 +544,19 @@ def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
     _lines(inspect_pages.inspect_chapter(cfg, args.chapter, args.page, review_id))
 
 
+def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Offer a page of a page chapter as a junk candidate, or withdraw the offer (`junk offer`).
+
+    --dry-run checks and prints on a read-only connection: it writes nothing and applies no schema step.
+    """
+    with (_read_only if args.dry_run else _database)(cfg, "offer") as conn:
+        if args.withdraw:
+            _lines(offer.withdraw(conn, args.chapter, args.page, dry_run=args.dry_run))
+        else:
+            limit = cfg["junk"]["review_limit"]
+            _lines(offer.offer(conn, args.chapter, args.page, limit, dry_run=args.dry_run))
+
+
 def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print the open junk candidates to decide, 1 line each with its image paths (`junk list`; --all: every one).
 
@@ -889,6 +903,7 @@ COMMANDS = {
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
+    "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
     "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
     "junk restore": Command(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
@@ -1105,6 +1120,12 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     inspect_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
     inspect_.add_argument("page", nargs="?", type=int, metavar="PAGE", help="0-indexed page in archive order")
     inspect_.set_defaults(command="junk inspect")
+    offer_ = junk.add_parser("offer", help="offer a page of a page chapter as a junk candidate a person decides")
+    offer_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
+    offer_.add_argument("page", type=int, metavar="PAGE", help="0-indexed page in archive order")
+    offer_.add_argument("--withdraw", action="store_true", help="withdraw the offer instead")
+    offer_.add_argument("--dry-run", action="store_true", help="check and print, write nothing")
+    offer_.set_defaults(command="junk offer")
     late_ = junk.add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
     late_.set_defaults(command="junk late")
     junk.add_parser("review", help="let Claude decide the open candidates (claude -p)").set_defaults(

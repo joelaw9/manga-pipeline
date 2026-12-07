@@ -6,7 +6,7 @@ the pages, the series' decisions, known watermarks, page aspects (page_aspects r
 workers. The caller stores what it keeps.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -95,9 +95,41 @@ def renderer(pages: Extracted) -> Callable[[int, int], Image.Image]:
     return render
 
 
-def scan_pages(pages: Extracted, uniform: Sequence[bool], aspects: Sequence[float]) -> Scan:
-    """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature)."""
-    return page_units.scan(pages.paths, pages.names, pages.sizes, uniform, aspects)
+def scan_pages(pages: Extracted, uniform: Sequence[bool], aspects: Sequence[float], offered: Collection[int]) -> Scan:
+    """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
+
+    offered: the pages a person offered (`junk offer`): units of the scan (page_units.with_offers).
+    """
+    sc = page_units.scan(pages.paths, pages.names, pages.sizes, uniform, aspects)
+    return page_units.with_offers(sc, pages.paths, uniform, offered)
+
+
+def offer_problems(sc: Scan, names: Sequence[str], offered: Iterable[int]) -> list[str]:
+    """Return why each offered page (`junk offer`) is no unit of the scan: "page N: why"; [] when all are.
+
+    names: the download's page names in archive order. An offered page is a unit only of an unsplit page scan, and
+    only when it is a content page with a signable signature.
+    """
+    content = set(strip.content_indexes(names))
+    edges = {u["page"]: u for u in sc["edges"]} if sc["layout"] == "pages" and sc["split"] is False else {}
+    out: list[str] = []
+    for p in sorted(offered):
+        if p >= len(names):
+            why = f"out of range (0..{len(names) - 1})"
+        elif p not in content:
+            why = "a cover page, never junk-checked"
+        elif sc["layout"] == "strip":
+            why = "the chapter is a strip (junk cut cuts strips)"
+        elif p not in edges:
+            why = "the chapter is split back into pages: it has no page units"
+        elif (sig := edges[p]["sig"]) is None:
+            why = "uniform: no decision can be written on it"
+        elif store.unsignable("page", sig):
+            why = "unsignable: no decision can be written on it"
+        else:
+            continue
+        out.append(f"page {p}: {why}")
+    return out
 
 
 SEEN_KINDS = ("block", "page", "frame", "band")  # the kinds seen_units records

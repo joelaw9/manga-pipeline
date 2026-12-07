@@ -118,7 +118,7 @@ def test_joining_a_candidate_cleaned_up_meanwhile_fails_and_writes_nothing(site)
     pick: candidates.Candidate = {  # its images were never written
         "kind": "page",
         "key": key,
-        "unit": {"kind": "page", "key": key, "page": 0, "reasons": []},
+        "unit": {"kind": "page", "key": key, "page": 0, "reasons": [], "offered": False},
         "reason": "r",
     }
     with db.transaction(conn), pytest.raises(candidates.Gone, match="cleaned up meanwhile"):

@@ -302,9 +302,11 @@ def _aspects(ctx: workflow.Context, series: db.Row, sizes: Sequence[strip.Size])
 def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> workflow.OUTCOMES:
     """Scan the chapter's pages by the series' layout and record the scan; the chapter stays ready (Ready).
 
-    The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, or strip OCR
-    text holding a NUL character, is needs_human.
+    The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, strip OCR
+    text holding a NUL character, or a page a person offered (`junk offer`, offers) that the scan cannot make a unit
+    (chapter_scan.offer_problems) is needs_human.
     """
+    offered = offers(ctx.conn, chapter)
     work = _scratch(ctx, chapter)
     try:
         cbz = config.to_local(ctx.cfg, chapter["download_path"])
@@ -325,9 +327,14 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 return workflow.NeedsHuman(f"OCR text of strip rows {rows} holds a NUL character: it cannot be stored")
         else:
             uniform = [m["junk_signature"] is None for m in measured]
-            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes))
+            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes), offered)
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
+    problems = chapter_scan.offer_problems(sc, names, offered)
+    if problems:
+        return workflow.NeedsHuman(
+            f"junk offer cannot apply: {'; '.join(problems)} -> junk offer {chapter['id']} PAGE --withdraw, then retry"
+        )
     at = workflow.now(ctx.conn)
     seen = candidates.seen_rows(key, chapter["identity"], chapter_scan.seen_units(sc), at)
 
@@ -348,6 +355,15 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         candidates.write_seen(conn, seen)
 
     return workflow.Ready(record=record)
+
+
+def offers(conn: db.Connection, chapter: db.Row) -> list[int]:
+    """Return the pages a person offered on the chapter (`junk offer`) for its content digest, in order."""
+    rows = conn.execute(
+        "SELECT page FROM junk_offer WHERE chapter_id = %s AND content_digest = %s ORDER BY page",
+        (chapter["id"], chapter["content_digest"]),
+    )
+    return [r["page"] for r in rows]
 
 
 def _nul_rows(sc: strip_units.StripScan) -> list[tuple[int, int]]:
