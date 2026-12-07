@@ -33,6 +33,7 @@ from manga_pipeline import (
     identify,
     incidents,
     intake,
+    library_copy,
     lock,
     logs,
     pause,
@@ -262,6 +263,13 @@ def chapter_use(cfg: config.Config, args: argparse.Namespace) -> None:
     with _database(cfg, "use") as conn:
         workflow.use_chapter(conn, args.chapter, args.suwayomi_chapter)
     log.info("chapter %s will be re-downloaded from Suwayomi chapter %s", args.chapter, args.suwayomi_chapter)
+
+
+def chapter_take(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Have a chapter held as not the same chapter replace its published file at its next junk (`chapter take`)."""
+    with _database(cfg, "take") as conn:
+        file = library_copy.take(cfg, conn, args.chapter)
+    log.info("chapter %s will replace %s (file %s)", args.chapter, file["library_path"], file["id"])
 
 
 def chapter_drop(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -853,6 +861,7 @@ COMMANDS = {
     ),
     "retry": Command((), None, None, (), _unlocked(retry)),
     "chapter use": Command((), None, None, (), _unlocked(chapter_use)),
+    "chapter take": Command((), None, None, (preflight.SHARE_FOLDERS_PRESENT,), _unlocked(chapter_take)),
     "chapter drop": Command((), None, None, (preflight.SHARE_FOLDERS_PRESENT,), _unlocked(chapter_drop)),
     "smoke": Command(
         (), None, None, SMOKE_CHECKS, _unlocked(lambda cfg, args: _lines(smoke.run(cfg, all_checks=args.all)))
@@ -1134,6 +1143,11 @@ def _chapter_commands(command: argparse.ArgumentParser) -> None:
     use.add_argument("chapter", type=int, help="chapter id")
     use.add_argument("suwayomi_chapter", type=int, help="Suwayomi chapter id of the replacement")
     use.set_defaults(command="chapter use")
+    take = chapter.add_parser(
+        "take", help="a needs_human chapter held as not the same chapter replaces its published file"
+    )
+    take.add_argument("chapter", type=int, help="chapter id")
+    take.set_defaults(command="chapter take")
     drop = chapter.add_parser("drop", help="give a needs_human chapter up: its download goes, it is never published")
     drop.add_argument("chapter", type=int, help="chapter id")
     drop.set_defaults(command="chapter drop")

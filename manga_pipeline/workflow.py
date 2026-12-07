@@ -770,6 +770,8 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
         fix = f"retry {row['id']}"
         if row["stage"] == "validate":
             fix += f", chapter use {row['id']} SUWAYOMI_CHAPTER_ID"
+        if row["stage"] == "junk" and reason.startswith(COPY_HELD):
+            fix += f", chapter take {row['id']}"
         cols = row.keys()
         if may_drop(row["stage"], row["published_file_id"] if "published_file_id" in cols else None):
             fix += f", chapter drop {row['id']}"
@@ -1069,6 +1071,43 @@ def use_chapter(conn: db.Connection, chapter_id: int, suwayomi_chapter_id: int) 
                 redownload = jsonb_set(coalesce(redownload, '{}')::jsonb, '{chosen}', to_jsonb(%s::bigint))::text
             WHERE id = %s""",
             (now(conn), suwayomi_chapter_id, chapter_id),
+        )
+
+
+# The last_error of a download held at junk as not the same chapter as its published copy (SPEC "Library copies"),
+# before the file's path: `chapter take` settles only such a hold.
+COPY_HELD = "not the same chapter as the published "
+
+
+def takeable(conn: db.Connection, chapter_id: int) -> db.Row:
+    """Return the row of a chapter `chapter take` may take; Refused otherwise.
+
+    A download needs_human at junk, naming no published file, held as not the same chapter (COPY_HELD).
+    """
+    row = _refuse_unless_human(conn, chapter_id, ("junk",))
+    if row["kind"] != "download":
+        msg = f"chapter {chapter_id} is a {row['kind']} chapter, not a download"
+        raise Refused(msg)
+    if row["published_file_id"] is not None:
+        msg = f"chapter {chapter_id} already names published file {row['published_file_id']}"
+        raise Refused(msg)
+    if not (row["last_error"] or "").startswith(COPY_HELD):
+        msg = f"chapter {chapter_id} is not held as not the same chapter as its published file: {row['last_error']}"
+        raise Refused(msg)
+    return row
+
+
+def take_chapter(conn: db.Connection, chapter_id: int, file_id: int) -> None:
+    """Record a person's take (chapter take): the chapter, still takeable, is ready with file_id as its take_file.
+
+    SPEC "Library copies": junk then takes that file as a better copy without the better-copy rule.
+    """
+    with db.transaction(conn):
+        takeable(conn, chapter_id)
+        conn.execute(
+            """UPDATE chapter SET take_file = %s, status = 'ready', attempts = 0, retry_after = NULL, updated_at = %s
+            WHERE id = %s""",
+            (file_id, now(conn), chapter_id),
         )
 
 
