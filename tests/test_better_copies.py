@@ -373,3 +373,26 @@ def test_take_record_raises_and_rolls_back_when_file_becomes_busy_mid_junk(world
             outcome.record(conn)
         assert one(conn, "SELECT published_file_id FROM chapter WHERE id = %s", (cid,)) is None
         assert one(conn, "SELECT took_file FROM chapter WHERE id = %s", (cid,)) is False
+
+
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize("origin", ["bulk", "library"])
+def test_a_download_taken_past_the_same_chapter_test_replaces_its_file(world, origin):
+    """A held download a person took replaces its file (SPEC "Library copies"; 3537, 2026-12-07)."""
+    library(world)
+    download = copy(world, width=16, n=8)  # 8 pages against the file's 4: not the same chapter
+    for part in (intake, intake, process):
+        world.run(part)
+    ((chapter_id, error),) = world.rows("SELECT id, last_error FROM chapter WHERE kind = 'download'")
+    assert error.startswith(workflow.COPY_HELD), "set up: held as not the same chapter"
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE published_file SET origin = %s", (origin,))
+    with closing(db.connect(world.cfg)) as conn:
+        library_copy.take(world.cfg, conn, chapter_id)
+    for part in (process, intake, export):
+        world.run(part)
+    assert files(world) == ["Vol.1 Ch.1.cbz", "Vol.1 Ch.2.cbz"], "1 file, under its name"
+    assert not download.exists(), "the download put aside at publish"
+    r = row(world)
+    assert (r["origin"], r["pages_in"], r["source_name"]) == ("pipeline", 8, "Chapter 2"), "the row is the download's"
+    assert r["previous"] is not None, "the replaced file is kept: rewrite restore undoes the take"

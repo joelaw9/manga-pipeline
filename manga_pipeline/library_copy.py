@@ -3,7 +3,8 @@
 A chapter whose season, side label and number the series already has published is a duplicate (dropped), a better
 copy (it takes the file: SPEC "Retroactive updates"), or held for a person (a doubtful one, or a better copy of a busy
 file). Judged at junk, once the series' baseline has recorded what the library holds: at junk's start only what no
-junk can change (judge), the rest once its junk is decided, on the lengths after junk (after_junk).
+junk can change (judge), the rest once its junk is decided, on the lengths after junk (after_junk). A copy a person
+took (`chapter take`: take) takes its file without the rule.
 """
 
 import dataclasses
@@ -71,7 +72,7 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow
     held = held_part(ctx, chapter, chapter["identity"], chapter["content_digest"])
     if held is not None:  # a part joined while this download was past discover
         return held
-    published = _file_of(ctx, chapter)
+    published = copy_file(ctx.cfg, ctx.conn, chapter)
     if published is None or isinstance(published, workflow.NeedsHuman):
         return published
     # only a file measured from the library gives its pages' digest (a stored original's file was re-encoded)
@@ -89,15 +90,66 @@ def after_junk(
     edit: its chapter_edit. None when it is no copy (or names its file), Take when it is a better copy (whose record
     hook writes published_file_id, took_file, and volume_cover inside Done.record's transaction); else the outcome: a
     duplicate's Dropped, or NeedsHuman (2 files, a volume that cannot be read, not the same chapter, or a better copy
-    of a busy file).
+    of a busy file). A chapter a person took (take_file) is judged by _taken, nothing measured.
     """
     if chapter["published_file_id"] is not None:
         return None
-    found = _copy_of(ctx, chapter, edit)
-    if found is None or isinstance(found, workflow.NeedsHuman):
-        return found
-    published, ours, theirs, layout = found
+    published = copy_file(ctx.cfg, ctx.conn, chapter)
+    if chapter["take_file"] is not None:
+        return _taken(ctx, chapter, published)
+    if published is None or isinstance(published, workflow.NeedsHuman):
+        return published
+    ours, theirs, layout = _copy_of(ctx, chapter, published, edit)
     return _outcome(ctx, chapter, published, decide(ours, theirs, layout))
+
+
+def _taken(
+    ctx: workflow.Context, chapter: db.Row, published: db.Row | workflow.NeedsHuman | None
+) -> workflow.NeedsHuman | Take | None:
+    """Judge a chapter a person took (SPEC "Library copies"): it takes the file it took when that is still its copy.
+
+    published: copy_file's answer. Its NeedsHuman stands; another file is held naming both (a copy hold, which
+    `chapter take` settles again); no copy is held while the file taken is still a confirmed file in the library (a
+    volume or its chapter now tells them apart: no copy hold, as `chapter take` finds no copy), else the chapter is no
+    copy.
+    """
+    if isinstance(published, workflow.NeedsHuman):
+        return published
+    chosen, cid = chapter["take_file"], chapter["id"]
+    if published is not None and published["id"] == chosen:
+        return _take(ctx, chapter, published)
+    if published is not None:
+        return workflow.NeedsHuman(
+            f"{workflow.COPY_HELD}{published['library_path']} (file {published['id']}), not file {chosen}, which "
+            f"chapter take chose: chapter take {cid} again, or chapter drop {cid}"
+        )
+    row = ctx.conn.execute("SELECT * FROM published_file WHERE id = %s AND state = 'confirmed'", (chosen,)).fetchone()
+    if row is not None and _in_library(ctx.cfg, row):
+        return workflow.NeedsHuman(
+            f"chapter take chose the published {row['library_path']} (file {chosen}), which is no longer this "
+            f"download's copy (a volume or its chapter now tells them apart): chapter drop {cid}, or retry {cid} once "
+            "they agree"
+        )
+    return None
+
+
+def take(cfg: config.Config, conn: db.Connection, chapter_id: int) -> db.Row:
+    """Record a person's take of a chapter held as not the same chapter (`chapter take`); return the file it takes.
+
+    The chapter must be takeable (workflow.takeable) and have 1 published copy (copy_file, read outside any
+    transaction: it may read the download's ComicInfo.xml); workflow.take_chapter checks the chapter again and records
+    the file. workflow.Refused otherwise.
+    """
+    row = workflow.takeable(conn, chapter_id)
+    published = copy_file(cfg, conn, row)
+    if published is None:
+        msg = f"chapter {chapter_id}: no published file of this chapter is in the library"
+        raise workflow.Refused(msg)
+    if isinstance(published, workflow.NeedsHuman):
+        msg = f"chapter {chapter_id}: {published.reason}"
+        raise workflow.Refused(msg)
+    workflow.take_chapter(conn, chapter_id, published["id"])
+    return published
 
 
 def earlier_copy(conn: db.Connection, chapter: db.Row) -> bool:
@@ -233,21 +285,17 @@ def _outcome(
         case Duplicate(reason):
             return _duplicate(ctx, chapter, published, reason)
         case NotSameChapter(reason):
-            return workflow.NeedsHuman(f"not the same chapter as the published {published['library_path']}: {reason}")
+            return workflow.NeedsHuman(f"{workflow.COPY_HELD}{published['library_path']}: {reason}")
 
 
 def _copy_of(
-    ctx: workflow.Context, chapter: db.Row, edit: measures.JunkEdit
-) -> tuple[db.Row, Copy[float], PublishedCopy, str] | workflow.NeedsHuman | None:
-    """Return (the published file, our copy, the published copy, the series' layout) of the chapter's copy (_file_of).
+    ctx: workflow.Context, chapter: db.Row, published: db.Row, edit: measures.JunkEdit
+) -> tuple[Copy[float], PublishedCopy, str]:
+    """Return (our copy, the published copy, the series' layout) of the chapter's copy of published (copy_file's).
 
     Our copy: its page rows' measures, its lengths leaving a 000_cover page out (rewrite_covers.content_pages; width
-    and bits per pixel over every page), and the junk edit removes (measures.junk). None or NeedsHuman as _file_of
-    gives them.
+    and bits per pixel over every page), and the junk edit removes (measures.junk).
     """
-    published = _file_of(ctx, chapter)
-    if published is None or isinstance(published, workflow.NeedsHuman):
-        return published
     pages = list(page_store.load(ctx.conn, chapter["id"]).values())
     if not pages:
         msg = f"chapter {chapter['id']} has no page rows: validate stores them"
@@ -260,11 +308,11 @@ def _copy_of(
     )
     junk = measures.junk(edit, layout, ours.median_page_width)
     ours_copy = Copy(ours, rating(PurePosixPath(chapter["download_path"]).stem), junk)
-    return published, ours_copy, published_copy(ctx, published, layout), layout
+    return ours_copy, published_copy(ctx, published, layout), layout
 
 
-def _file_of(ctx: workflow.Context, chapter: db.Row) -> db.Row | workflow.NeedsHuman | None:
-    """Return the published file of the chapter's copy.
+def copy_file(cfg: config.Config, conn: db.Connection, chapter: db.Row) -> db.Row | workflow.NeedsHuman | None:
+    """Return the published file of the chapter's copy: the 1 lookup of it (the copy check and `chapter take`).
 
     Returned when the series has 1 confirmed published file of the chapter, still in the library; None when it has
     none; NeedsHuman for 2 or more, or a volume that cannot be read.
@@ -272,19 +320,14 @@ def _file_of(ctx: workflow.Context, chapter: db.Row) -> db.Row | workflow.NeedsH
     key = validation.chapter_key(chapter["identity"])
     rows = [
         r
-        for r in ctx.conn.execute(
+        for r in conn.execute(
             "SELECT * FROM published_file WHERE series_id = %s AND state = 'confirmed'", (chapter["series_id"],)
         )
-        # A published file gone from the library is no copy: publishing replaces its record (SPEC "Publishing"); a
-        # file whose queued rewrite renamed it is in the library under its queued name (SPEC "Retroactive updates").
-        if validation.chapter_key(r["identity"]) == key
-        and any(errors.exists(config.to_local(ctx.cfg, p)) for p in (r["library_path"], r["pending_path"]) if p)
+        if validation.chapter_key(r["identity"]) == key and _in_library(cfg, r)
     ]
     if rows:
         ours = functools.cache(
-            lambda: chapter_names.download_volume(
-                ctx.cfg, chapter["download_path"], fields=chapter["download_comicinfo"]
-            )
+            lambda: chapter_names.download_volume(cfg, chapter["download_path"], fields=chapter["download_comicinfo"])
         )
         try:
             rows = [r for r in rows if chapter_names.same_chapter(ours, r["comicinfo_volume"], r["volume_source"])]
@@ -297,6 +340,16 @@ def _file_of(ctx: workflow.Context, chapter: db.Row) -> db.Row | workflow.NeedsH
             f"the series has {len(rows)} published files of this chapter: {', '.join(r['library_path'] for r in rows)}"
         )
     return rows[0]
+
+
+def _in_library(cfg: config.Config, published: db.Row) -> bool:
+    """Return whether a published file is in the library, under its path or its queued one.
+
+    A published file gone from the library is no copy: publishing replaces its record (SPEC "Publishing"); a file
+    whose queued rewrite renamed it is in the library under its queued name (SPEC "Retroactive updates").
+    """
+    paths = (published["library_path"], published["pending_path"])
+    return any(errors.exists(config.to_local(cfg, p)) for p in paths if p)
 
 
 def published_copy(ctx: workflow.Context, published: db.Row, layout: str) -> PublishedCopy:
