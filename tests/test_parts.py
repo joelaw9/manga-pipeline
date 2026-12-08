@@ -324,7 +324,9 @@ def test_unreachable_share_in_a_wait_pass_skips_the_pass_and_the_drain_goes_on(s
     monkeypatch.setattr(junk, "junk_decision_over", wait_over)
     with caplog.at_level(logging.INFO, logger="manga_pipeline"):
         run_part(site.cfg, process)
-    assert "process: wait pass skipped" in caplog.text
+    assert caplog.text.count("process: wait pass skipped") == 1, (
+        "a skipped pass is tried again 5 minutes on, not at once"
+    )
     assert meta(site.cfg, "process")["process.last_result"] == "ok", "SPEC 'Parts': a skipped pass ends no drain"
     assert rows(site.cfg, "SELECT stage, status FROM chapter WHERE series_id <> %s", one_series(site.cfg, held)) == [
         ("comicinfo", "ready")
