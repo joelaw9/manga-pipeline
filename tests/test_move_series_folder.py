@@ -1,5 +1,6 @@
 """scripts/move_series_folder.py (plan phase-10-25-flat-folders, step 1): a series folder moved with its rows."""
 
+import io
 from contextlib import closing
 from pathlib import PurePosixPath
 
@@ -229,6 +230,31 @@ def test_a_fileless_series_moves_its_rows_only_and_its_empty_folder_is_removed(w
     assert on_disk(world, AT_SOURCE) is None, "the empty old folder removed"
     assert on_disk(world, AT_ROOT) is None, "no folder made: export makes it at the first publish"
     assert "rows only (no files)" in capsys.readouterr().out
+
+
+@budget(load="db", seconds=20)
+def test_moves_and_refusals_print_whole_as_utf_8_on_a_cp1252_stdout(world, tmp_path, monkeypatch):
+    """Names outside the code page print (Windows, redirected: cp1252), each line at once: a kill loses none."""
+    sid = fileless(world)
+    world.rows("UPDATE series SET folder = %s WHERE id = %s RETURNING id", f"library/{SOURCE_FOLDER}/≪Thing≫", sid)
+    ((nameless,),) = world.rows("INSERT INTO series (name, origin) VALUES ('≪Nameless≫', 'kavita') RETURNING id")
+    out = io.BytesIO()
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(out, encoding="cp1252"))
+    assert move(world, tmp_path, str(nameless), str(sid)) == 2
+    text = out.getvalue().decode("utf-8")
+    assert f"series {nameless}: refused: ≪Nameless≫ has no folder" in text, "a refusal line prints whole"
+    assert f"series {sid}: library/{SOURCE_FOLDER}/≪Thing≫ -> library/≪Thing≫: rows only (no files)" in text, (
+        "a move line prints whole, after its move"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_the_run_error_prints_whole_as_utf_8_on_a_cp1252_stderr(world, tmp_path, monkeypatch):
+    sid = fileless(world)
+    err = io.BytesIO()
+    monkeypatch.setattr("sys.stderr", io.TextIOWrapper(err, encoding="cp1252"))
+    assert move(world, tmp_path, str(sid), "--to-parent", "≪Nope≫") == 2
+    assert "error: --to-parent '≪Nope≫' is not a folder" in err.getvalue().decode("utf-8"), "stderr is UTF-8 too"
 
 
 @budget(load="db", seconds=30)

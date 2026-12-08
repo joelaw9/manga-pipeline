@@ -19,6 +19,7 @@ Exit 0; 2 when a series was refused; 3 when a part runs.
 """
 
 import argparse
+import io
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -215,6 +216,11 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     """Move the series' folders on the configured database and share; print 1 line per series."""
+    # Series names and folders print whatever the code page, redirected too; each line written at once: a saved
+    # output lists every move made before a kill (the rollback reads it)
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", line_buffering=True)
     args = parse(argv)
     cfg = config.init(args.config)
     return _common.run_exclusive(cfg, lambda conn: 2 if run(cfg, conn, args) else 0)
