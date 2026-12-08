@@ -481,6 +481,23 @@ def test_drain_returns_how_many_ended_done(ctx):
 
 
 @budget(load="db")
+def test_drain_calls_between_before_every_claim_the_last_included(ctx):
+    series = add_series(ctx.conn, "S")
+    for name in ("a", "b"):
+        add_chapter(ctx.conn, series, name, "junk", number=1)
+    events = []
+
+    def stage(_ctx, row):
+        events.append(f"work {row['identity']}")
+        return Done()
+
+    workflow.drain(ctx, {"junk": stage}, between=lambda: events.append("between"))
+    assert events == ["between", "work a", "between", "work b", "between"], (
+        "a chapter the last call frees is still claimed"
+    )
+
+
+@budget(load="db")
 def test_charge_waits_costs_1_attempt_per_chapter_waiting_since_the_cutoff_and_ends_at_the_limit(ctx):
     series = add_series(ctx.conn, "S")
     tired = add_chapter(ctx.conn, series, "a", "confirm", attempts=2, number=1)
@@ -761,6 +778,7 @@ def test_end_waits_counts_attempts_to_needs_human_on_persistent_error(ctx):
 
     for expected in range(1, limit):
         workflow.end_waits(ctx, "junk_decision", broken)
+        ctx = workflow.context(ctx.cfg, ctx.conn, ctx.part)  # the next run: a run charges a chapter once
         cur = chapter(ctx.conn, row["id"])
         assert (cur["status"], cur["attempts"]) == ("waiting", expected)
         assert "ValueError: corrupt candidate" in cur["last_error"]
@@ -783,6 +801,38 @@ def test_end_waits_propagates_transient_errors_without_charging_attempts(ctx):
         workflow.end_waits(ctx, "kavita_scan", flaky, transient=(TimeoutError,))
     cur = chapter(ctx.conn, row["id"])
     assert (cur["status"], cur["attempts"], cur["last_error"]) == ("waiting", 0, None)
+
+
+@budget(load="db")
+def test_end_waits_charges_a_chapter_once_per_run_however_often_it_checks(ctx):
+    row = claimed(ctx)
+    workflow.work(ctx, row, returns(Waiting("junk_decision")))
+    seen = []
+
+    def broken(_ctx, chapter_row):
+        seen.append(chapter_row["id"])
+        msg = "corrupt candidate"
+        raise ValueError(msg)
+
+    for _ in range(3):
+        workflow.end_waits(ctx, "junk_decision", broken)
+    cur = chapter(ctx.conn, row["id"])
+    assert (cur["status"], cur["attempts"]) == ("waiting", 1), "SPEC 'Chapter stages': tried again by a later run"
+    assert seen == [row["id"]], "a chapter that failed in this run is not checked again in it"
+
+
+@budget(load="db")
+def test_end_waits_returns_how_many_it_made_ready(ctx):
+    first, second = two_waiting(ctx, "kavita_scan")
+
+    def moved_by_another(_ctx, row):
+        if row["id"] == second:  # another machine moves it between the read and the write
+            with db.transaction(ctx.conn):
+                ctx.conn.execute("UPDATE chapter SET status = 'ready', waiting_on = NULL WHERE id = %s", (second,))
+        return True
+
+    assert workflow.end_waits(ctx, "kavita_scan", moved_by_another) == 1, "a row already moved is not counted"
+    assert chapter(ctx.conn, first)["status"] == "ready"
 
 
 def two_waiting(ctx, on):

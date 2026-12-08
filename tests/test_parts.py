@@ -178,24 +178,19 @@ def test_out_of_scope_series_is_untouched_by_every_part(tmp_path, monkeypatch):
 
 
 @budget(load="db", seconds=2)
-@pytest.mark.parametrize("where", ["stage", "wait check"])
-def test_unreachable_share_is_the_runs_result_with_exit_0(site, tmp_path, monkeypatch, where):
+def test_unreachable_share_is_the_runs_result_with_exit_0(site, tmp_path, monkeypatch):
     cfg = site.cfg
-    site.download("Alpha", 2, data=cbz(credit=where == "wait check"))
+    site.download("Alpha", 2)
     run_part(cfg, intake)
-    run_part(cfg, process)  # the chapter now waits (wait check) or is done with junk (stage)
-    if where == "wait check":
-        before = ("junk", "waiting", 0)
-    else:
-        with closing(db.connect(cfg)) as conn, db.transaction(conn):
-            conn.execute("UPDATE chapter SET stage = 'junk'")
-        before = ("junk", "ready", 0)
+    run_part(cfg, process)  # the chapter is now done with junk
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET stage = 'junk'")
+    before = ("junk", "ready", 0)
 
     def eio(*_args):
         raise OSError(errno.EIO, "Input/output error")
 
     monkeypatch.setitem(process.STAGES, "junk", eio)
-    monkeypatch.setattr(junk, "junk_decision_over", eio)
     assert cli.main(["--config", str(config_file(tmp_path, cfg)), "process"]) == 0
     for handler in logging.getLogger("manga_pipeline").handlers[:]:  # close the log file cli.main opened
         logging.getLogger("manga_pipeline").removeHandler(handler)
@@ -316,21 +311,62 @@ def test_each_outcome_and_the_run_counts_are_logged(site, caplog):
 
 @budget(load="db", seconds=2)
 @pytest.mark.parametrize("error", [workflow.Unreachable("share"), OSError(errno.EIO, "io")], ids=["unreachable", "eio"])
-def test_unreachable_share_in_a_wait_check_ends_the_run(site, monkeypatch, error):
-    site.download("Alpha", 2, data=cbz(credit=True))
+def test_unreachable_share_in_a_wait_pass_skips_the_pass_and_the_drain_goes_on(site, monkeypatch, caplog, error):
+    held = site.download("Alpha", 2, data=cbz(credit=True))
     run_part(site.cfg, intake)
     run_part(site.cfg, process)
+    site.download("Beta", 2)
+    run_part(site.cfg, intake)
 
     def wait_over(_ctx, _chapter):
         raise error
 
     monkeypatch.setattr(junk, "junk_decision_over", wait_over)
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("DELETE FROM meta WHERE key = %s", (f"{workflow.owner('process')}.last_success",))
+    with caplog.at_level(logging.INFO, logger="manga_pipeline"):
+        run_part(site.cfg, process)
+    assert "process: wait pass skipped" in caplog.text
+    assert meta(site.cfg, "process")["process.last_result"] == "ok", "SPEC 'Parts': a skipped pass ends no drain"
+    assert rows(site.cfg, "SELECT stage, status FROM chapter WHERE series_id <> %s", one_series(site.cfg, held)) == [
+        ("comicinfo", "ready")
+    ], "the other series' chapter is still worked"
+    assert chapter_of(site.cfg, held)[0][1:3] == ("waiting", 0), "a skipped pass charges no attempt"
+
+
+def one_series(cfg, path):
+    """Return the series id of the chapter whose download is path."""
+    return rows(cfg, "SELECT series_id FROM chapter WHERE download_path = %s", config.to_stored(cfg, path))[0][0]
+
+
+@budget(load="db", seconds=3)
+@pytest.mark.parametrize(("step", "freed"), [(process.WAIT_CHECK_S + 1, True), (process.WAIT_CHECK_S - 1, False)])
+def test_a_decision_during_a_drain_frees_its_chapter_at_the_next_wait_pass(site, monkeypatch, caplog, step, freed):
+    held = site.download("Alpha", 2, data=cbz(credit=True))
+    run_part(site.cfg, intake)
     run_part(site.cfg, process)
-    got = meta(site.cfg, "process")
-    assert got["process.last_result"] == "unreachable: share"
-    assert "process.last_success" not in got, "a run that met an unreachable share is no success"
+    assert chapter_of(site.cfg, held)[0][1::3] == ("waiting", "junk_decision")
+    site.download("Beta", 2)
+    run_part(site.cfg, intake)
+    clock = [0.0]
+    real = process.STAGES["junk"]
+
+    def junk_stage(ctx, chapter):
+        """Take `step` seconds in all for the other chapter's junk work, while a review decides the candidate."""
+        if not clock[0]:
+            decide_junk(site.cfg)
+            clock[0] += step
+        return real(ctx, chapter)
+
+    monkeypatch.setitem(process.STAGES, "junk", junk_stage)
+    monkeypatch.setattr(process, "_clock", lambda: clock[0])
+    with caplog.at_level(logging.INFO, logger="manga_pipeline"):
+        run_part(site.cfg, process)
+    if freed:
+        assert chapter_of(site.cfg, held)[0][:2] == ("comicinfo", "ready"), (
+            "SPEC 'Parts': a wait pass every 5 minutes of a drain frees a decided chapter, worked in the same run"
+        )
+        assert "process: wait pass: 1 junk_decision and 0 open_copy made ready" in caplog.text
+    else:
+        assert chapter_of(site.cfg, held)[0][1] == "waiting", "no wait pass before 5 minutes have passed"
 
 
 @budget(load="db", seconds=2)
