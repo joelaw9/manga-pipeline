@@ -670,7 +670,7 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
     world.cfg["junk"]["claude_token"] = tok
     path = kept(world.cfg, tmp_path)
     image = "A" * 500  # an image read of any size
-    said = {"text": f"echo {tok}", tok: "key", "data": "B" * 20_000}  # a long string that is no image
+    said = {"text": f"echo {tok}", tok: "key", "data": "B" * 300_000}  # a long string that is no image
     block = {"type": "image", "source": {"type": "base64", "data": image, "media_type": "image/png"}}
     tool = {
         "type": "user",
@@ -704,7 +704,7 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
     assert line["message"]["content"][0]["content"][1] == {
         "text": "echo [REDACTED]",
         "[REDACTED]": "key",
-        "data": "B" * 20_000,
+        "data": "B" * 300_000,
     }, "the token is scrubbed from a JSON line's strings and keys, and a long string that is no image is kept whole"
     assert got[2]["line"] == "not json [REDACTED]", "a line that is no JSON is kept as its scrubbed text"
     assert got[4]["stderr"] == "warning [REDACTED]\n", "stderr is kept scrubbed"

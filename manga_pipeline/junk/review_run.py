@@ -518,7 +518,7 @@ def _clean(value: Json, token: str) -> Json:
 
 
 def _image_data(holder: dict[str, Json], key: str) -> bool:
-    """Whether holder[key] is an image read's base64: a content block's `source.data`, a tool result's `file.base64`."""
+    """Whether holder[key] is an image read's base64: a base64 block's `data`, or any `base64` field (`file.base64`)."""
     return (key == "data" and holder.get("type") == "base64") or key == "base64"
 
 
