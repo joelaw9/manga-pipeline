@@ -20,13 +20,14 @@ import zipfile
 import zlib
 from contextlib import closing
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
 from PIL import Image, ImageFont
 
 from manga_pipeline import cli, config, db, process, retention, workflow
-from manga_pipeline.junk import anchored, chains, cut, groups, ocr, review, sheet_draw, store
+from manga_pipeline.junk import anchored, chains, cut, groups, ocr, review, sheet_draw, store, strip_units
 
 from tests.builders import config_file, present, run_part
 from tests.pages import png_cbz as pages_cbz
@@ -1222,6 +1223,37 @@ def test_propose_prints_miss_context_for_up_to_limit_and_omits_above_limit(monke
     out_many = "\n".join(cut.format_proposal(plan, cut_args, checked_two, []))
     assert "  context rows" not in out_many, "miss context is omitted when misses exceed MISS_CONTEXT_MAX"
     assert "  hint:" not in out_many, out_many
+
+
+@budget(load="pure")
+def test_blank_rows_a_keep_holds_are_no_miss_and_are_printed():
+    # chapter 13922: a cut's keep made a card hole over the gap beside the kept span, so the tail pass no longer
+    # dropped the gap's blank rows (68807:68936); only rows holding a span row are a miss
+    layout = anchored.Layout(400, 100, [[0, 100], [200, 300]], [[100, 200], [300, 400]])
+    strip = cut.Strip(db.row(id=7), cast("strip_units.StripScan", {}), layout, lambda _a, _b: Image.new("RGB", (1, 1)))
+    before = cast("cut.Decided", {"removed": [{"start": 120, "end": 180}, {"start": 210, "end": 260}]})
+    after = cast("cut.Decided", {"removed": []})
+    missed, blank = cut.lost(strip, before, after)
+    assert missed == [(210, 260)], "a lost part holding a span row is a miss"
+    assert blank == [(120, 180)], "a lost part of blank rows only is no miss: it is listed apart"
+    decision: store.Decision = {
+        "series_key": "s",
+        "kind": "cut",
+        "key": "k",
+        "verdict": "junk",
+        "decider": "human",
+        "decided_at": "2026-12-08T00:00:00+00:00",
+        "source": "cut",
+    }
+    plan = cut.Plan(
+        cut.Inputs(db.row(id=1, name="s"), "s", store.Index([]), [], [], {}, [], [], {}), [], decision, [], [], [], None
+    )
+    held = cut.Outcome(7, [], taken=True, also=[], blank=[(120, 180)])
+    args = cut.CutArgs([cut.Named(7, 210, 260, "cut")], credit=False, inside=False)
+    out = cut.format_proposal(plan, args, cut.Checked([held], {}, [], "0 not checked"), [])
+    assert "chapter 7: taken" in out, out
+    assert "chapter 7: keeps blank rows 120:180, removed without it (a keep's card hole holds them)" in out, out
+    assert any(line.startswith("digest: ") for line in out), "blank rows kept are no miss: the digest is printed"
 
 
 @budget(load="db", seconds=60)

@@ -204,6 +204,11 @@ seed, kept), in strip rows of the chapter `--spans` printed. Rules:
   partly removed (its removed seed lies inside the span). For example, 1 span `0:2195` whose rows 0:113 are already
   removed, junk then content: `CH:113:607 CH:607:2195:keep --inside`, anchored at the removed seed with no `--side`
   (2 ranges, never split again).
+- When the junk's span is partly removed and the cut would start a few rows from a span label (a sliver of the
+  removed span left, or the removed seed a few rows inside the next span), anchor on the content's side instead:
+  `--side above` at the seed at the content's end (`--side below` at the seed at the content's start), naming the
+  partly removed span whole from its label, for example `CH:2:249 CH:253:300 CH:300:500 CH:502:1742:keep --inside
+  --side above` (rows 2:247 already removed).
 - A cut segment that is no exact piece grows over ink that runs from its rows into a neighbouring span; growing into
   a `:keep` range refuses the cut. So when junk touches content across only a few blank rows (no gap seed between
   them), split the junk's span with `--inside` so the piece touching the content is exact, name the rest of the span
