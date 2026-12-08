@@ -607,15 +607,25 @@ def _name(chapter: db.Row) -> str:
     return f"chapter {chapter['id']} (series {chapter['series_id']}, {chapter['identity']}, at {chapter['stage']})"
 
 
-def drain(ctx: Context, stages: Mapping[str, Stage], series_id: int | None = None) -> int:
+def drain(
+    ctx: Context,
+    stages: Mapping[str, Stage],
+    series_id: int | None = None,
+    *,
+    between: Callable[[], None] | None = None,
+) -> int:
     """Work chapters until none is ready at the stages of `stages` ({stage: stage function}).
 
-    Claims again by priority after each one. Returns how many ended Done.
+    Claims again by priority after each one; `between`, when given, runs before every claim. Returns how many ended
+    Done.
     """
     done = 0
-    while chapter := claim(ctx, tuple(stages), series_id):
+    while True:
+        if between is not None:
+            between()
+        if not (chapter := claim(ctx, tuple(stages), series_id)):
+            return done
         done += isinstance(work(ctx, chapter, stages[chapter["stage"]]), Done)
-    return done
 
 
 def end_waits(
@@ -625,22 +635,23 @@ def end_waits(
     *,
     transient: tuple[type[BaseException], ...] = (),
     stop_on: tuple[type[BaseException], ...] = (),
-) -> None:
+) -> int:
     """Make every in-scope chapter waiting on `on` ready again at its stage when holds(ctx, chapter) is true.
 
     Or needs_human when it returns a NeedsHuman (no further wait can help). Transient errors and Unreachable
-    propagate without charging an attempt; any other exception records 1 attempt and escalates to needs_human at
-    workflow.attempt_limit. An exception of a `stop_on` type is charged so too, then ends the check for this run. The
-    chapters of a needs_human series keep waiting.
+    propagate without charging an attempt; any other exception records 1 attempt, adds the chapter to the run's failed
+    set (a later check in the same run skips it) and escalates to needs_human at workflow.attempt_limit. An exception
+    of a `stop_on` type is charged so too, then ends the check for this run. The chapters of a needs_human series keep
+    waiting. Returns how many chapters it made ready.
     """
     rows = ctx.conn.execute(
         sql.SQL("""SELECT c.* FROM chapter c JOIN series s ON s.id = c.series_id
-        WHERE c.status = 'waiting' AND c.waiting_on = %(on)s AND s.status = 'ok' AND {scope} ORDER BY c.id""").format(
-            scope=SCOPE
-        ),
-        _params(ctx, on=on),
+        WHERE c.status = 'waiting' AND c.waiting_on = %(on)s AND s.status = 'ok' AND {scope}
+            AND c.id <> ALL(%(failed)s::bigint[]) ORDER BY c.id""").format(scope=SCOPE),
+        _params(ctx, on=on, failed=sorted(ctx.failed)),
     ).fetchall()
     limit = ctx.cfg["workflow"]["attempt_limit"]
+    made_ready = 0
     for chapter in rows:
         try:
             with share_errors():
@@ -649,6 +660,7 @@ def end_waits(
             raise
         except Exception as e:
             log.exception("%s: checking the %s wait of %s failed", ctx.part, on, _name(chapter))
+            ctx.failed.add(chapter["id"])
             error = f"{type(e).__name__}: {e}"
             with db.transaction(ctx.conn):
                 updated = ctx.conn.execute(
@@ -659,7 +671,7 @@ def end_waits(
                 if updated is not None and updated["attempts"] >= limit:
                     needs_human(ctx.conn, "chapter", chapter["id"], f"{error} (attempt limit {limit} reached)")
             if isinstance(e, stop_on):
-                return
+                return made_ready
             continue
         if isinstance(ended, NeedsHuman):
             with db.transaction(ctx.conn):
@@ -671,11 +683,12 @@ def end_waits(
                     needs_human(ctx.conn, "chapter", chapter["id"], ended.reason)
         elif ended:
             with db.transaction(ctx.conn):
-                ctx.conn.execute(
+                made_ready += ctx.conn.execute(
                     """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
                     WHERE id = %s AND status = 'waiting' AND waiting_on = %s""",
                     (now(ctx.conn), chapter["id"], on),
-                )
+                ).rowcount
+    return made_ready
 
 
 def charge_waits(ctx: Context, on: str, reason: str, waited_since: str, at: str) -> int:

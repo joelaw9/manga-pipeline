@@ -10,7 +10,7 @@ Suwayomi to Kavita manga pipeline: junk removal, metadata, bad-download repair, 
 
 - Takes what Suwayomi downloads (new chapters of existing series, and whole new series of any size) and lands it in the Kavita library: validated, junk removed, images converted, `ComicInfo.xml` written.
 - Keeps series metadata current: a full retrieval for a new series, a refresh of the fields that go stale for an existing one, and a rewrite of what is already published when a refresh changes it.
-- Never waits on Suwayomi, Kavita or a junk decision. A chapter that depends on one of them is recorded as waiting and picked up by a later run.
+- Never waits on Suwayomi, Kavita or a junk decision. A chapter that depends on one of them is recorded as waiting and picked up by a later run, or by a running `process` at its next wait pass (junk decisions; SPEC "Parts").
 - Runs unattended on a Debian LXC with an NVIDIA GPU. `process` (junk and convert) also runs on Windows machines with NVIDIA GPUs against the same database, each chapter worked once, with the same output whichever machine works it.
 - Suwayomi downloads CBZ files. The downloads folder and the library are on the same NFS export.
 - Series written by the bulk converter carry its series record, `.optimizer.json`, in the series folder; the pipeline reads it and never writes it. The bulk converter no longer runs, so no new record appears; the pipeline is the only converter. A library series with no record is adopted: its files are recorded, then each goes through the pipeline and replaces itself.
