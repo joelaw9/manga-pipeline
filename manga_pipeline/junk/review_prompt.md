@@ -183,10 +183,10 @@ is exclusive, so `START:END` is exactly the range that names that span. Red line
 below R` means a cut may start at the first span below row R; `seed above R` means a cut may end at the last span above
 row R. A `removed` seed is the edge of rows the decisions already remove: those rows lie on the other side of the seed
 (below a `seed above`, above a `seed below`); do not name them (except inside the rest of a span after an exact piece,
-below). Rows washed grey are rows the decisions already remove;
+or a partly removed span named whole from its label, below). Rows washed grey are rows the decisions already remove;
 each such range has a grey bar and a `removed START:END` label in the rightmost label lane. They are already gone: never
-name them in a cut (except inside the rest of a span after an exact piece, below), and do not count junk in them as
-left over.
+name them in a cut (except inside the rest of a span after an exact piece, or a partly removed span named whole from its
+label, below), and do not count junk in them as left over.
 
 How to name a cut: ranges `CHAPTER:START:END` (cut) and `CHAPTER:START:END:keep` (content between the junk and the
 seed, kept), in strip rows of the chapter `--spans` printed. Rules:
@@ -204,6 +204,11 @@ seed, kept), in strip rows of the chapter `--spans` printed. Rules:
   partly removed (its removed seed lies inside the span). For example, 1 span `0:2195` whose rows 0:113 are already
   removed, junk then content: `CH:113:607 CH:607:2195:keep --inside`, anchored at the removed seed with no `--side`
   (2 ranges, never split again).
+- When the junk's span is partly removed and the cut would start a few rows from a span label (a sliver of the
+  removed span left, or the removed seed a few rows inside the next span), anchor on the content's side instead:
+  `--side above` at the seed at the content's end (`--side below` at the seed at the content's start), naming the
+  partly removed span whole from its label, for example `CH:2:249 CH:253:300 CH:300:500 CH:502:1742:keep --inside
+  --side above` (rows 2:247 already removed).
 - A cut segment that is no exact piece grows over ink that runs from its rows into a neighbouring span; growing into
   a `:keep` range refuses the cut. So when junk touches content across only a few blank rows (no gap seed between
   them), split the junk's span with `--inside` so the piece touching the content is exact, name the rest of the span
