@@ -277,7 +277,7 @@ def test_a_file_without_comicinfo_takes_its_folders_name(kav, tmp_path):
 
 
 @budget(load="fs")
-def test_a_scan_sees_a_replaced_file_unless_sizes_are_stale(kav, tmp_path):
+def test_a_scan_sees_a_replaced_file_unless_sizes_are_stale_or_its_date_is_unchanged(kav, tmp_path):
     path = put(tmp_path, "Alpha/Ch.1.cbz", "Alpha", pages=2)
     sid = kav.add_series("Alpha", "Alpha")
     old = kav.series_files(sid)[0]["bytes"]
@@ -289,7 +289,12 @@ def test_a_scan_sees_a_replaced_file_unless_sizes_are_stale(kav, tmp_path):
     kav.stale_sizes = False
     kav.scan_library(4)
     kav.run_scans()
-    assert kav.series_files(sid)[0]["bytes"] == path.stat().st_size
+    assert kav.series_files(sid)[0]["bytes"] == old, "a file whose date is the one indexed is not re-read"
+    later = path.stat().st_mtime_ns + 1_000_000_000
+    os.utime(path, ns=(later, later))
+    kav.scan_library(4)
+    kav.run_scans()
+    assert kav.series_files(sid)[0]["bytes"] == path.stat().st_size, "a file modified since is re-read"
 
 
 @budget(load="fs")
