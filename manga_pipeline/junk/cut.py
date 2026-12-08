@@ -943,7 +943,7 @@ def _miss_context(s: Strip, before: Decided, misses: Sequence[an.Miss], lost: Se
     return tuple(lines)
 
 
-def _outcome(p: Plan, s: Strip, before: Decided, after: Decided) -> Outcome:
+def outcome(p: Plan, s: Strip, before: Decided, after: Decided) -> Outcome:
     """Return a checked chapter's outcome; Refused when the proposal changes it and its kept check fails.
 
     A miss: a miss text the decide with the proposal has and the one without lacks, or rows removed without it that it
@@ -992,7 +992,7 @@ def _check(cfg: config.Config, p: Plan, work: Path, dest: Path | None) -> Checke
     for h in p.hand:
         got = _decide(h.strip, proposed)
         after[h.strip.row["id"]] = got
-        outcomes.append(_outcome(p, h.strip, h.before, got))
+        outcomes.append(outcome(p, h.strip, h.before, got))
         if dest is not None:
             sheets += _also_sheets(h.strip, h.before, outcomes[-1], dest)
     others, beyond = checked_others(p.inputs.scanned, after, CHECKED_RECENT)
@@ -1006,7 +1006,7 @@ def _check(cfg: config.Config, p: Plan, work: Path, dest: Path | None) -> Checke
             continue
         s = _in_hand(cfg, ch, _extracted(ch, cbz, pages, work), today.decisions)
         before = _decide(s, today)
-        outcomes.append(_outcome(p, s, before, _decide(s, proposed)))
+        outcomes.append(outcome(p, s, before, _decide(s, proposed)))
         if dest is not None:
             sheets += _also_sheets(s, before, outcomes[-1], dest)
         shutil.rmtree(_pages_folder(work, chapter), ignore_errors=True)
@@ -1369,6 +1369,16 @@ def _chapters(p: Plan) -> list[tuple[int, str]]:
     return [(h.strip.row["id"], h.strip.row["content_digest"]) for h in p.hand]
 
 
+def _blank_lines(outcomes: Sequence[Outcome]) -> list[str]:
+    """Return a line per outcome keeping blank rows removed without the proposal (no miss)."""
+    return [
+        f"chapter {o.chapter}: keeps blank rows {', '.join(f'{a}:{b}' for a, b in o.blank)}, removed without it"
+        " (blank rows only: no miss)"
+        for o in outcomes
+        if o.blank
+    ]
+
+
 def format_proposal(p: Plan, args: CutArgs | EdgeArgs, checked: Checked, sheets: Sequence[Path]) -> list[str]:
     """Return the proposal lines for `propose` and for a missed `apply_if_clean`."""
     missed = [o for o in checked.outcomes if o.misses]
@@ -1379,11 +1389,7 @@ def format_proposal(p: Plan, args: CutArgs | EdgeArgs, checked: Checked, sheets:
         lines.append(f"chapter {o.chapter}: {text}")
         if show_context and o.misses:
             lines.extend(o.miss_context)
-        if o.blank:
-            rows = ", ".join(f"{a}:{b}" for a, b in o.blank)
-            lines.append(
-                f"chapter {o.chapter}: keeps blank rows {rows}, removed without it (a keep's card hole holds them)"
-            )
+        lines += _blank_lines([o])
     if show_context:
         if isinstance(args, EdgeArgs):
             lines.append(
@@ -1489,6 +1495,7 @@ def apply_if_clean(
     lines = [
         *p.lines,
         f"checked {len(checked.outcomes)} chapters: {taken} taken, {no_cut} no cut",
+        *_blank_lines(checked.outcomes),
         checked.unchecked,
         f"junk act {act}: undo it with junk undo {act}",
     ]

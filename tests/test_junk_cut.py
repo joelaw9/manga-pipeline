@@ -1248,11 +1248,23 @@ def test_blank_rows_a_keep_holds_are_no_miss_and_are_printed():
     plan = cut.Plan(
         cut.Inputs(db.row(id=1, name="s"), "s", store.Index([]), [], [], {}, [], [], {}), [], decision, [], [], [], None
     )
-    held = cut.Outcome(7, [], taken=True, also=[], blank=[(120, 180)])
+    plan = plan._replace(pieces=[cut.Named(7, 210, 260, "cut")])
+    mine = {"start": 210, "end": 260, "decision": cut.NEW_ROW, "why": "cut"}
+
+    def decided(*removed: dict[str, object]) -> cut.Decided:
+        return cast(
+            "cut.Decided",
+            {"removed": list(removed), "misses": [], "miss_records": {}, "kept_problem": None, "seeds": []},
+        )
+
+    held = cut.outcome(plan, strip, decided({"start": 120, "end": 180, "why": "join"}), decided(mine))
+    assert (held.misses, held.taken, list(held.blank)) == ([], True, [(120, 180)]), "blank rows kept are no miss"
+    beaten = cut.outcome(plan, strip, decided({"start": 230, "end": 290, "why": "match"}), decided(mine))
+    assert beaten.misses, "span rows 260:290 removed without the cut and kept with it are a miss"
     args = cut.CutArgs([cut.Named(7, 210, 260, "cut")], credit=False, inside=False)
     out = cut.format_proposal(plan, args, cut.Checked([held], {}, [], "0 not checked"), [])
     assert "chapter 7: taken" in out, out
-    assert "chapter 7: keeps blank rows 120:180, removed without it (a keep's card hole holds them)" in out, out
+    assert "chapter 7: keeps blank rows 120:180, removed without it (blank rows only: no miss)" in out, out
     assert any(line.startswith("digest: ") for line in out), "blank rows kept are no miss: the digest is printed"
 
 

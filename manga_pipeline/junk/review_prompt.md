@@ -183,10 +183,10 @@ is exclusive, so `START:END` is exactly the range that names that span. Red line
 below R` means a cut may start at the first span below row R; `seed above R` means a cut may end at the last span above
 row R. A `removed` seed is the edge of rows the decisions already remove: those rows lie on the other side of the seed
 (below a `seed above`, above a `seed below`); do not name them (except inside the rest of a span after an exact piece,
-below). Rows washed grey are rows the decisions already remove;
+or a partly removed span named whole from its label, below). Rows washed grey are rows the decisions already remove;
 each such range has a grey bar and a `removed START:END` label in the rightmost label lane. They are already gone: never
-name them in a cut (except inside the rest of a span after an exact piece, below), and do not count junk in them as
-left over.
+name them in a cut (except inside the rest of a span after an exact piece, or a partly removed span named whole from its
+label, below), and do not count junk in them as left over.
 
 How to name a cut: ranges `CHAPTER:START:END` (cut) and `CHAPTER:START:END:keep` (content between the junk and the
 seed, kept), in strip rows of the chapter `--spans` printed. Rules:
