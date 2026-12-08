@@ -21,19 +21,27 @@ class Refused(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the E
     """The command refuses: the item is not in the state it needs."""
 
 
+def reviewable(conn: db.Connection, cfg: config.Config) -> list[db.Row]:
+    """Return the open candidates a review may show: neither unsure nor stuck nor offered, in open_rows order.
+
+    An offered candidate (`junk offer`) is a person's to decide: a page the rules missed, which Claude might keep.
+    """
+    limit = cfg["junk"]["review_limit"]
+    return [r for r in candidates.open_rows(conn) if r["verdict"] is None and r["reviews"] < limit and not r["offered"]]
+
+
 def listable(conn: db.Connection, cfg: config.Config) -> list[db.Row]:
     """Return the open candidates Claude may be shown, a series at a time, at most junk.review_batch.
 
-    Neither unsure nor stuck, in open_rows order, grouped by series in the order of each series' first candidate. A
-    series that fits the room left is taken whole; one larger than the whole batch is cut to the room left (_cut:
-    never inside a bundle); one that does not fit but is not larger than the batch waits for a later review, and the
-    listing goes on until the batch is full.
+    The reviewable ones, grouped by series in the order of each series' first candidate. A series that fits the room
+    left is taken whole; one larger than the whole batch is cut to the room left (_cut: never inside a bundle); one
+    that does not fit but is not larger than the batch waits for a later review, and the listing goes on until the
+    batch is full.
     """
-    limit, batch = cfg["junk"]["review_limit"], cfg["junk"]["review_batch"]
+    batch = cfg["junk"]["review_batch"]
     by_series: dict[str, list[db.Row]] = {}
-    for r in candidates.open_rows(conn):
-        if r["verdict"] is None and r["reviews"] < limit:
-            by_series.setdefault(r["series_key"], []).append(r)
+    for r in reviewable(conn, cfg):
+        by_series.setdefault(r["series_key"], []).append(r)
     bundles = candidates.bundles(conn)
     out: list[db.Row] = []
     for rows in by_series.values():
@@ -179,7 +187,7 @@ def get_open(conn: db.Connection, candidate_id: int, review_id: str | None) -> d
         raise Refused(msg)
     if not candidates.is_open(conn, row):
         covering = candidates.covering(store.by_series(conn), row)
-        why = "no chapter waits on it" if covering is None else _covered(covering, row["series_key"])
+        why = "no chapter waits on it" if covering is None else covered_text(covering, row["series_key"])
         msg = f"junk candidate {candidate_id} is not open: {why}"
         raise Refused(msg)
     if review_id and (row["review_id"] != review_id or row["review_open"] != 1):
@@ -209,7 +217,7 @@ def check_series_in_scope(conn: db.Connection, series: db.Row, label: str, revie
     return series
 
 
-def _covered(covering: db.Row, series_key: str) -> str:
+def covered_text(covering: db.Row, series_key: str) -> str:
     """Return why a candidate is closed by the decision covering it: that decision, or the agreeing ones."""
     agreed = store.agreeing(covering)
     if not agreed:
@@ -395,7 +403,7 @@ def _check_batch_conflicts(
         if (cov := candidates.covering(lambda _k, d=decisions: d, row)) is not None:
             msg = (
                 f"junk candidate {row['id']} conflicts with another verdict in this batch:"
-                f" {_covered(cov, row['series_key'])}"
+                f" {covered_text(cov, row['series_key'])}"
             )
             raise Refused(msg)
 

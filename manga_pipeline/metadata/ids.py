@@ -48,6 +48,7 @@ DESCRIPTION_LINKS = (
         ),
     ),
 )
+NONE = "none"  # a human value: the source has no entry for the series (`series set-id --none`); never an id's form
 type Pair = tuple[str, str]  # (source, id in its form)
 type Known = tuple[str, str, str]  # (source, origin, id) of 1 series
 
@@ -202,23 +203,45 @@ def anilist_ids(media: AniListMedia) -> list[Pair]:
     return [pair for pair in found if pair]
 
 
+def counted(rows: Iterable[Known]) -> dict[str, set[str]]:
+    """Return the values that count per source of 1 series: its `human` values if any, else every origin's.
+
+    The 1 owner of "a human value wins" (SPEC "Source ids").
+    """
+    human: dict[str, set[str]] = {}
+    every: dict[str, set[str]] = {}
+    for source, origin, value in rows:
+        every.setdefault(source, set()).add(value)
+        if origin == "human":
+            human.setdefault(source, set()).add(value)
+    return {source: human.get(source, values) for source, values in every.items()}
+
+
 def resolve(rows: Iterable[Known]) -> tuple[dict[str, str], str | None]:
     """Resolve 1 series' ids into the agreed id per source.
 
     rows: (source, origin, id) of 1 series. Returns ({source: id}, problem): the agreed id per source, and None, or
-    the disagreement as text. A `human` id is the source's id whatever the other origins hold.
+    the disagreement as text. A `human` id is the source's id whatever the other origins hold (counted); a declined
+    source has no id and no problem.
     """
+    rows = list(dict.fromkeys(rows))
     by_source: dict[str, list[tuple[str, str]]] = {}
-    for source, origin, value in dict.fromkeys(rows):
+    for source, origin, value in rows:
         by_source.setdefault(source, []).append((origin, value))
     agreed: dict[str, str] = {}
     problems: list[str] = []
-    for source, held in sorted(by_source.items()):
-        human = {value for origin, value in held if origin == "human"}
-        values = human or {value for _, value in held}
+    for source, values in sorted(counted(rows).items()):
+        held = by_source[source]
+        if values == {NONE}:
+            continue
         if len(values) == 1:
-            agreed[source] = values.pop()
+            agreed[source] = next(iter(values))
         else:
             shown = ", ".join(f"{value} ({origin})" for origin, value in sorted(held, key=lambda h: (h[1], h[0])))
             problems.append(f"{source} ids disagree: {shown}")
     return agreed, "; ".join(problems) or None
+
+
+def declined(rows: Iterable[Known]) -> set[str]:
+    """Return the sources a person said have no entry for the series: the only value that counts is NONE."""
+    return {source for source, values in counted(rows).items() if values == {NONE}}

@@ -75,7 +75,7 @@ def store(*rows) -> junk_store.DecideUnit:
     def decide_unit(kind, sig):
         for k, key, verdict, i in rows:
             if k == kind and images.matches(images.sig_from_str(key), images.sig_from_str(sig)):
-                return db_row(id=i, verdict=verdict, key=key, chain=None, decided_at=DECIDED)
+                return db_row(id=i, verdict=verdict, key=key, chain=None, decided_at=DECIDED, decider="claude")
         return None
 
     return decide_unit
@@ -469,6 +469,7 @@ def tail_chapter(bands, pieces, middle=()) -> tuple[su.StripScan, junk_store.Dec
         "blocks": [
             {"start": int(s), "end": int(e), "where": str(w), "sig": tsig(i), "joins": []} for s, e, i, w in bands
         ],
+        "short": [],
         "measured": {
             f"{s}:{e}": {"std": std, "ink": ink, "uniform": False, "unsignable": False, "sig": tsig(f"p{s}")}
             for s, e, std, ink in pieces
@@ -602,7 +603,11 @@ def test_a_piece_decision_removes_a_tail_piece():
     def with_piece(verdict):
         return lambda kind, sig: (
             decide_unit(kind, sig)
-            or (db_row(id=8, verdict=verdict, key=sig, chain=None, decided_at=DECIDED) if kind == "piece" else None)
+            or (
+                db_row(id=8, verdict=verdict, key=sig, chain=None, decided_at=DECIDED, decider="claude")
+                if kind == "piece"
+                else None
+            )
         )
 
     junk = su.decide(sc, with_piece("junk"))
@@ -672,6 +677,7 @@ def scan_of(height, spans, gaps, width) -> su.StripScan:
         "gaps": [list(g) for g in gaps],
         "spans": [list(s) for s in spans],
         "blocks": [],
+        "short": [],
         "measured": {},
         "middle": [],
     }

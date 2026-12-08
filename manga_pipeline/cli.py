@@ -33,6 +33,7 @@ from manga_pipeline import (
     identify,
     incidents,
     intake,
+    library_copy,
     lock,
     logs,
     pause,
@@ -59,6 +60,7 @@ from manga_pipeline.junk import (
     cut,
     inspect_pages,
     late,
+    offer,
     redecide,
     review,
     review_run,
@@ -264,6 +266,13 @@ def chapter_use(cfg: config.Config, args: argparse.Namespace) -> None:
     log.info("chapter %s will be re-downloaded from Suwayomi chapter %s", args.chapter, args.suwayomi_chapter)
 
 
+def chapter_take(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Have a chapter held as not the same chapter replace its published file at its next junk (`chapter take`)."""
+    with _database(cfg, "take") as conn:
+        file = library_copy.take(cfg, conn, args.chapter)
+    log.info("chapter %s will replace %s (file %s)", args.chapter, file["library_path"], file["id"])
+
+
 def chapter_drop(cfg: config.Config, args: argparse.Namespace) -> None:
     """Give a needs_human chapter up: its download goes the retention way first, then the chapter is done.
 
@@ -309,10 +318,10 @@ def series_link(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def series_set_id(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Set a series' id for a metadata source by hand (`series set-id`); it wins over the rest."""
+    """Set a series' id for a metadata source by hand, or none (`series set-id`); it wins over the rest."""
     with _database(cfg, "set an id in") as conn:
         found = human.set_id(conn, args.series_id, args.source, args.id)
-    log.info("series %s: %s id %s set by hand", args.series_id, args.source, found)
+    log.info("series %s: %s id set to %s by hand", args.series_id, args.source, found)
 
 
 def series_refetch_covers(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -533,6 +542,19 @@ def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
         raise _no_database(cfg, "inspect")
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
     _lines(inspect_pages.inspect_chapter(cfg, args.chapter, args.page, review_id))
+
+
+def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Offer a page of a page chapter as a junk candidate, or withdraw the offer (`junk offer`).
+
+    --dry-run checks and prints on a read-only connection: it writes nothing and applies no schema step.
+    """
+    with (_read_only if args.dry_run else _database)(cfg, "offer") as conn:
+        if args.withdraw:
+            _lines(offer.withdraw(conn, args.chapter, args.page, dry_run=args.dry_run))
+        else:
+            limit = cfg["junk"]["review_limit"]
+            _lines(offer.offer(conn, args.chapter, args.page, limit, dry_run=args.dry_run))
 
 
 def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -756,7 +778,7 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
     """Draw span sheets, or propose a cut or a card side, or record one (`junk cut`).
 
     Exactly 1 form: --spans, --edge, or named ranges; --record or --apply-if-clean goes with a proposal's arguments,
-    --credit and --inside with ranges.
+    --credit, --inside and --side with ranges.
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
     forms = [name for name, given in (("--spans", args.spans), ("--edge", args.edge), ("ranges", args.ranges)) if given]
@@ -764,21 +786,21 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
         msg = f"junk cut takes 1 of --spans, --edge or ranges, got {', '.join(forms) or 'none'}"
         raise workflow.Refused(msg)
     if args.spans:
-        if args.record is not None or args.apply_if_clean or args.credit or args.inside:
-            msg = "--spans draws sheets only: no --record, --apply-if-clean, --credit or --inside"
+        if args.record is not None or args.apply_if_clean or args.credit or args.inside or args.side:
+            msg = "--spans draws sheets only: no --record, --apply-if-clean, --credit, --inside or --side"
             raise workflow.Refused(msg)
         _lines(cut.spans(cfg, args.spans, review_id))
         return
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
-    if args.edge and (args.credit or args.inside):
-        msg = "--credit and --inside go with ranges, not --edge"
+    if args.edge and (args.credit or args.inside or args.side):
+        msg = "--credit, --inside and --side go with ranges, not --edge"
         raise workflow.Refused(msg)
     request = (
         cut.parse_edge(args.edge)
         if args.edge
-        else cut.CutArgs([cut.parse_range(t) for t in args.ranges], args.credit, args.inside)
+        else cut.CutArgs([cut.parse_range(t) for t in args.ranges], args.credit, args.inside, args.side)
     )
     if args.apply_if_clean:
         act, lines = cut.apply_if_clean(cfg, locked_connection(conn), request, review_id)
@@ -853,6 +875,7 @@ COMMANDS = {
     ),
     "retry": Command((), None, None, (), _unlocked(retry)),
     "chapter use": Command((), None, None, (), _unlocked(chapter_use)),
+    "chapter take": Command((), None, None, (preflight.SHARE_FOLDERS_PRESENT,), _unlocked(chapter_take)),
     "chapter drop": Command((), None, None, (preflight.SHARE_FOLDERS_PRESENT,), _unlocked(chapter_drop)),
     "smoke": Command(
         (), None, None, SMOKE_CHECKS, _unlocked(lambda cfg, args: _lines(smoke.run(cfg, all_checks=args.all)))
@@ -880,6 +903,7 @@ COMMANDS = {
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
+    "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
     "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
     "junk restore": Command(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
@@ -969,7 +993,9 @@ def _series_commands(command: argparse.ArgumentParser) -> None:
     set_id = series.add_parser("set-id", help="set a series' id for a metadata source by hand (wins over the rest)")
     set_id.add_argument("series_id", type=int, help="series id (as status shows it)")
     set_id.add_argument("source", help="anilist, mangaupdates, mangadex, mangabaka or myanimelist")
-    set_id.add_argument("id", help="the source's id (a MangaUpdates id may be its base-36 text)")
+    given = set_id.add_mutually_exclusive_group(required=True)
+    given.add_argument("id", nargs="?", help="the source's id (a MangaUpdates id may be its base-36 text)")
+    given.add_argument("--none", action="store_true", help="the source has no entry for the series")
     set_id.set_defaults(command="series set-id")
     edit = series.add_parser("edit", help="correct chapter titles and volumes by hand (a JSON edit file)")
     edit.add_argument("file", help='JSON: {"series": NAME, "chapters": {"10": {"title": ..., "volume": ...}}}')
@@ -1094,6 +1120,12 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     inspect_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
     inspect_.add_argument("page", nargs="?", type=int, metavar="PAGE", help="0-indexed page in archive order")
     inspect_.set_defaults(command="junk inspect")
+    offer_ = junk.add_parser("offer", help="offer a page of a page chapter as a junk candidate a person decides")
+    offer_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
+    offer_.add_argument("page", type=int, metavar="PAGE", help="0-indexed page in archive order")
+    offer_.add_argument("--withdraw", action="store_true", help="withdraw the offer instead")
+    offer_.add_argument("--dry-run", action="store_true", help="check and print, write nothing")
+    offer_.set_defaults(command="junk offer")
     late_ = junk.add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
     late_.set_defaults(command="junk late")
     junk.add_parser("review", help="let Claude decide the open candidates (claude -p)").set_defaults(
@@ -1113,6 +1145,11 @@ def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
     cut_.add_argument("--edge", nargs=2, metavar=("ID", "SIDE"), help="a card side above|below on a candidate")
     cut_.add_argument("--credit", action="store_true", help="the cut's tail ranges are tail bands")
     cut_.add_argument("--inside", action="store_true", help="an end inside a span is an exact boundary")
+    cut_.add_argument(
+        "--side",
+        choices=("above", "below"),
+        help="the cut's side: below anchors at the upper end's seed, above at the lower end's",
+    )
     cut_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
     cut_.add_argument(
         "--apply-if-clean", action="store_true", help="check and record immediately when 0 checked chapters miss"
@@ -1127,6 +1164,11 @@ def _chapter_commands(command: argparse.ArgumentParser) -> None:
     use.add_argument("chapter", type=int, help="chapter id")
     use.add_argument("suwayomi_chapter", type=int, help="Suwayomi chapter id of the replacement")
     use.set_defaults(command="chapter use")
+    take = chapter.add_parser(
+        "take", help="a needs_human chapter held as not the same chapter replaces its published file"
+    )
+    take.add_argument("chapter", type=int, help="chapter id")
+    take.set_defaults(command="chapter take")
     drop = chapter.add_parser("drop", help="give a needs_human chapter up: its download goes, it is never published")
     drop.add_argument("chapter", type=int, help="chapter id")
     drop.set_defaults(command="chapter drop")

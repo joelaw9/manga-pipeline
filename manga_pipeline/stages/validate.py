@@ -169,7 +169,7 @@ def _phashes(text: str) -> list[str]:
     return json.loads(text)
 
 
-def _persist_published_measures(conn: db.Connection, batch: Sequence[tuple[str, int, int]]) -> None:
+def store_measures(conn: db.Connection, batch: Sequence[tuple[str, int, int]]) -> None:
     """Persist measured (page_phashes JSON, strip_length, file id) without overwriting existing values."""
     with db.transaction(conn):
         db.executemany(
@@ -181,9 +181,9 @@ def _persist_published_measures(conn: db.Connection, batch: Sequence[tuple[str, 
         )
 
 
-def _published_local_path(cfg: config.Config, row: db.Row) -> Path | None:
+def _published_local_path(cfg: config.Config, library_path: str | None, pending_path: str | None) -> Path | None:
     """Return the local path of a published file on disk (falling back to pending_path), or None if absent/unusable."""
-    for stored in (row["library_path"], row["pending_path"]):
+    for stored in (library_path, pending_path):
         if not stored or workflow.unusable_here(stored):
             continue
         try:
@@ -195,45 +195,54 @@ def _published_local_path(cfg: config.Config, row: db.Row) -> Path | None:
     return None
 
 
+def measure_file(
+    cfg: config.Config, file_id: int, library_path: str | None, pending_path: str | None
+) -> tuple[list[str], int] | str:
+    """Return a published file's (page pHashes, strip length) as validation stores them, or why it was skipped.
+
+    Plain arguments, so a spawned worker can run it. A file with no content page gives ([], 0). A file missing,
+    unusable here or unreadable gives the warning text; a share error is raised.
+    """
+    try:
+        local = _published_local_path(cfg, library_path, pending_path)
+        if local is None:
+            return (
+                f"published file {file_id} missing or unusable on disk ({library_path}): "
+                "skipped for validation measures"
+            )
+        pages = images.measure_published(local, skip=rewrite_covers.is_cover)
+    except archive.UNREADABLE as e:
+        return f"published file {file_id} unreadable ({library_path}): {e}"
+    except OSError as e:
+        if errors.is_share_error(e):
+            raise
+        return f"published file {file_id} cannot be read ({library_path}): {e}"
+    summary = measures.summary(pages)
+    return summary["page_phashes"] or [], summary["strip_length"] or 0  # no content page: none
+
+
 def _fill_published_measures(ctx: workflow.Context, rows: Sequence[db.Row]) -> dict[int, tuple[list[str], int]]:
     """Measure any published files lacking page_phashes or strip_length and persist them once (SPEC "Validation").
 
     Reads library CBZs outside any DB transaction and persists in batches of MEASURE_BATCH so progress survives
-    interruption. A file with no content page is stored with none ([], 0). Missing or unreadable library files are
-    skipped with a warning; share errors propagate.
+    interruption. Missing or unreadable library files are skipped with a warning; share errors propagate.
     """
     filled: dict[int, tuple[list[str], int]] = {}
     batch: list[tuple[str, int, int]] = []
     for row in rows:
         if row["page_phashes"] is not None and row["strip_length"] is not None:
             continue
-        local = _published_local_path(ctx.cfg, row)
-        if local is None:
-            log.warning(
-                "published file %s missing or unusable on disk (%s): skipped for validation measures",
-                row["id"],
-                row["library_path"],
-            )
+        result = measure_file(ctx.cfg, row["id"], row["library_path"], row["pending_path"])
+        if isinstance(result, str):
+            log.warning("%s", result)
             continue
-        try:
-            pages = images.measure_published(local, skip=rewrite_covers.is_cover)
-        except archive.UNREADABLE as e:
-            log.warning("published file %s unreadable (%s): %s", row["id"], row["library_path"], e)
-            continue
-        except OSError as e:
-            if errors.is_share_error(e):
-                raise
-            log.warning("published file %s cannot be read (%s): %s", row["id"], row["library_path"], e)
-            continue
-        summary = measures.summary(pages)
-        phashes, length = summary["page_phashes"] or [], summary["strip_length"] or 0  # no content page: none
-        filled[row["id"]] = (phashes, length)
-        batch.append((json.dumps(phashes), length, row["id"]))
+        filled[row["id"]] = result
+        batch.append((json.dumps(result[0]), result[1], row["id"]))
         if len(batch) >= MEASURE_BATCH:
-            _persist_published_measures(ctx.conn, batch)
+            store_measures(ctx.conn, batch)
             batch.clear()
     if batch:
-        _persist_published_measures(ctx.conn, batch)
+        store_measures(ctx.conn, batch)
     return filled
 
 

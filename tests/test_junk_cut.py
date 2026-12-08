@@ -144,6 +144,8 @@ def test_the_real_head_cut_proposed_recorded_and_decided_removes_10_4s_ranges(si
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "a cut ends no wait: no candidate is covered"
     assert decide_junk(site.cfg, "keep") >= 1, "the notice block is kept as a whole unit"
     run_part(site.cfg, process)
+    assert decide_junk(site.cfg, "keep") >= 1, "the card's short lines beside the cut are offered (beside removed junk)"
+    run_part(site.cfg, process)
     (edit,) = edits(site)
     got = [(r["start"] + CROP, r["end"] + CROP) for r in edit["strip_removed"] if r["why"] == "cut"]
     assert got == NOTICE, "the waiting chapter, decided again, has the cut applied: 10.4's ranges"
@@ -342,7 +344,7 @@ def test_2_named_chapters_are_2_versions_of_1_cut(site, run):
         (["232:250", "285:304"], False, "is not named"),
         (["232:277", "258:304"], False, "overlap"),
         (["232:700"], False, "past the strip end"),
-        (["371:390"], True, "must be followed by the rest of its span as 1 range: name"),
+        (["371:390"], True, "must be followed by the next piece of its span, the last the rest of the span: name"),
     ],
     ids=["no-boundary", "no-seed", "unnamed-span", "overlap", "past-the-end", "exact-without-its-rest"],
 )
@@ -526,12 +528,25 @@ def test_a_cut_naming_only_kept_ranges_or_a_chapter_without_readable_pages_is_re
         (["1:0:10", "--spans", "1"], "takes 1 of --spans, --edge or ranges"),
         (["--spans", "1", "--record", "abc"], "draws sheets only"),
         (["--edge", "1", "below", "--credit"], "go with ranges"),
+        (["--edge", "1", "below", "--side", "above"], "go with ranges"),
+        (["--spans", "1", "--side", "above"], "draws sheets only"),
         (["--edge", "x", "below"], "not ID above|below"),
         (["--spans", "1", "middle"], "not ID, CHAPTER head|tail or CHAPTER A:B"),
         (["1:10:5"], "START must be below END"),
         (["1:a:5"], "not CHAPTER:START:END"),
     ],
-    ids=["none", "2-forms", "spans-record", "edge-credit", "edge-id", "spans-region", "start-end", "not-a-range"],
+    ids=[
+        "none",
+        "2-forms",
+        "spans-record",
+        "edge-credit",
+        "edge-side",
+        "spans-side",
+        "edge-id",
+        "spans-region",
+        "start-end",
+        "not-a-range",
+    ],
 )
 def test_a_command_line_of_no_form_is_refused(run, argv, why):
     code, _, err = run("junk", "cut", *argv)
@@ -549,6 +564,129 @@ def test_inside_makes_an_exact_segment_and_an_anchor_inside_a_span_needs_one(sit
     run("junk", "cut", *exact, "--record", digest_of(out))
     code, _, err = run("junk", "cut", f"{chapter}:{logo[0] + 19}:{logo[1]}", "--inside")
     assert (code, "lies inside span" in err) == (2, True), "the cut's edge inside the logo anchors only an exact piece"
+
+
+def glued_head(site, number, content_end):
+    """Return a chapter: junk 100:560, content 562:content_end, 2 blank rows apart (their ink touches)."""
+    a = np.full((3000, 300, 3), 255, np.uint8)
+    a[100:560, 20:280] = noise("ad", 260, 460)
+    a[562:content_end, 20:280] = noise("splash", 260, content_end - 562)
+    a[2000:2900, 20:280] = noise("story", 260, 900)
+    return chapter_of(site, pages_cbz([a]), number)
+
+
+def glued_cut(chapter, content_end):
+    """Return the junk cut whole as 2 pieces (an exact one and the rest of its span), the content kept."""
+    return [f"{chapter}:100:300", f"{chapter}:300:560", f"{chapter}:562:{content_end}:keep", "--inside"]
+
+
+@budget(load="db", seconds=90)
+def test_side_above_anchors_a_cut_glued_to_content_at_the_contents_far_end(site, run):
+    # the junk's ink reaches the content across 2 blank rows: anchored at the strip start (the default), the rest piece
+    # 300:560 grows into the keep and matches nowhere; anchored at the gap seed below the content (--side above), the
+    # piece next to the content is exact (never grows) and the rest is glued to it
+    chapter = glued_head(site, 2, 1800)
+    other = glued_head(site, 3, 1500)  # the same junk over a content span of another height
+    spans = scan_of(site, chapter)["spans"]
+    assert spans[:2] == [[100, 560], [562, spans[1][1]]], f"precondition: 2 spans 2 rows apart: {spans}"
+    end = spans[1][1]  # the content's last row as the scan finds it
+    code, _, err = run("junk", "cut", *glued_cut(chapter, end))
+    assert code == 2, "the default anchor (the strip start) matches nowhere"
+    assert "matches nowhere" in err, err
+    assert f"the lower end lies at the gap seed above at {end}: --side above" in err, (
+        "the refusal names the other end's seed and the --side that anchors there"
+    )
+    code, out, err = run("junk", "cut", *glued_cut(chapter, end), "--side", "above")
+    assert code == 0, err
+    assert f"keep 562:{end}, cut 300:560 exact, cut 100:300" in out, out
+    assert f"chapter {chapter}: taken" in out, out
+    assert f"chapter {other}: no cut" in out, "another content height matches no version: no cut, not a miss"
+    code, _, err = run("junk", "cut", *glued_cut(chapter, end), "--side", "above", "--record", digest_of(out))
+    assert code == 0, err
+    ((chain,),) = site.rows("SELECT chain FROM junk_decision WHERE kind = 'cut'")
+    assert list(chains.parse(chain)) == ["above"], "the decision's chain is of the side named"
+    ((cmd,),) = site.rows("SELECT command FROM junk_act ORDER BY id DESC LIMIT 1")
+    assert cmd.endswith("--inside --side above"), "the act records --side"
+
+
+@budget(load="db", seconds=60)
+def test_side_refuses_an_end_at_no_seed_of_that_side_and_an_explicit_side_carries_no_hint(site, run):
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    code, _, err = run("junk", "cut", f"{chapter}:100:560", f"{chapter}:562:1000:keep", "--inside", "--side", "above")
+    assert code == 2, "the lower end 1000 lies at no above seed"
+    assert f"the lower end lies at no above seed (nearest above seeds: gap at {end}" in err, err
+    code, _, err = run("junk", "cut", *glued_cut(chapter, end), "--side", "below")
+    assert code == 2, "anchored below, the rest piece grows into the keep"
+    assert "matches nowhere" in err, err
+    assert "anchors there" not in err, "an explicit --side refusal names no other side"
+    assert "its cut piece 300:560 grows over ink touching it into a :keep range" in err, (
+        "the refusal names the cut piece whose growth reaches the keep"
+    )
+
+
+@budget(load="db", seconds=90)
+def test_side_above_cuts_the_rest_of_junk_whose_top_is_removed_already(site, run):
+    # The Ultimate of All Ages c754: a decision removes the junk's top rows 100:200 (a removed seed inside its span);
+    # its rest 200:560 is glued to the content by touching ink
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    top = [f"{chapter}:100:200", f"{chapter}:200:560:keep", "--inside"]  # an exact cut, its rest kept: never grows
+    _, out, _ = run("junk", "cut", *top)
+    assert run("junk", "cut", *top, "--record", digest_of(out))[0] == 0, "precondition: rows 100:200 removed"
+    hint = f"the lower end lies at the gap seed above at {end}: --side above anchors there"
+    code, _, err = run("junk", "cut", f"{chapter}:200:560", f"{chapter}:562:{end}:keep", "--inside")
+    assert code == 2, "anchored at the removed seed inside the junk's span, the first piece is not exact"
+    assert "lies inside span" in err, err
+    assert hint in err, "the interior-anchor refusal names the other end's seed"
+    # anchored below, 100:200 would be the first cut piece: the recorded cut's key (1 active cut per key span)
+    rest = [f"{chapter}:100:200", f"{chapter}:200:560", f"{chapter}:562:{end}:keep", "--inside"]
+    code, out, err = run("junk", "cut", *rest, "--side", "above")
+    assert code == 0, err
+    assert f"keep 562:{end}, cut 200:560 exact, cut 100:200" in out, out
+    assert f"chapter {chapter}: taken" in out, out
+
+
+@budget(load="db", seconds=90)
+def test_a_cut_growing_into_a_keep_beside_a_removed_block_is_refused_naming_the_piece(site, run):
+    # beside a removed block the decide's rows hold the join rule's rows too; the refusal still names the piece
+    a = np.full((3000, 300, 3), 255, np.uint8)
+    a[30:230, 20:280] = noise("first", 260, 200)
+    a[260:560, 20:280] = noise("ad", 260, 300)
+    a[562:1800, 20:280] = noise("splash", 260, 1238)
+    a[2000:2900, 20:280] = noise("story", 260, 900)
+    chapter = chapter_of(site, pages_cbz([a]))
+    spans = scan_of(site, chapter)["spans"]
+    assert spans[1:3] == [[260, 560], [562, spans[2][1]]], f"precondition: 3 head spans: {spans}"
+    first, end = f"{chapter}:{spans[0][0]}:{spans[0][1]}", spans[2][1]
+    _, out, err = run("junk", "cut", first)
+    assert run("junk", "cut", first, "--record", digest_of(out))[0] == 0, err
+    code, _, err = run("junk", "cut", f"{chapter}:260:560", f"{chapter}:562:{end}:keep", "--side", "below")
+    assert code == 2, "anchored at the removed block's seed, the cut grows into the keep"
+    assert "its cut piece 260:560 grows over ink touching it into a :keep range" in err, err
+
+
+@budget(load="db", seconds=90)
+def test_inside_names_a_middle_piece_between_content_and_credit(site, run):
+    # Breakers c21: story art, a group banner and the official credit in 1 span; the banner is cut alone
+    a = np.full((3000, 300, 3), 255, np.uint8)
+    a[100:1000, 20:280] = noise("story art", 260, 900)
+    a[1000:1300, 20:280] = noise("banner", 260, 300)
+    a[1300:1500, 20:280] = noise("credit", 260, 200)
+    a[2000:2900, 20:280] = noise("story", 260, 900)
+    chapter = chapter_of(site, pages_cbz([a]))
+    spans = scan_of(site, chapter)["spans"]
+    assert spans[0][0] == 100, f"precondition: 1 head span from row 100: {spans}"
+    end = spans[0][1]
+    named = [f"{chapter}:100:1000:keep", f"{chapter}:1000:1300", f"{chapter}:1300:{end}:keep", "--inside"]
+    code, out, err = run("junk", "cut", *named, "--side", "above")
+    assert code == 0, err
+    assert f"keep 1300:{end} exact, cut 1000:1300 exact, keep 100:1000" in out, out
+    assert f"chapter {chapter}: taken" in out, out
+    assert run("junk", "cut", *named, "--side", "above", "--record", digest_of(out))[0] == 0, "it records"
+    ((chain,),) = site.rows("SELECT chain FROM junk_decision WHERE kind = 'cut'")
+    segs = chains.versions(chains.parse(chain))[0][1]["segments"]
+    assert [s.get("exact", False) for s in segs] == [True, True, False], "2 exact pieces, then the rest of the span"
 
 
 # ---------------------------------------------------------------- the checked run
@@ -816,6 +954,18 @@ def test_spans_of_a_candidate_pick_a_waiting_chapter_and_its_sheets_stay_within_
     assert code == 0, err
     assert f"chapter {chapter}: tail rows" in out, out
     assert_within_bounds(sheets_of(out))
+
+
+@budget(load="db", seconds=60)
+def test_spans_of_a_candidate_scan_a_waiting_chapter_whose_scan_is_not_current_again(site, run):
+    chapter = real_head(site)
+    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):  # stored before short blocks
+        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'short')::text WHERE chapter_id = %s", (chapter,))
+    code, out, err = run("junk", "cut", "--spans", str(cid))
+    assert code == 0, err
+    assert out.startswith(f"chapter {chapter}:"), "the waiting chapter is scanned again in memory"
+    assert f"unit {111612 - CROP}:{111684 - CROP}" in out, out
 
 
 @budget(load="db", seconds=60)
@@ -1228,3 +1378,7 @@ def test_cut_pure_parsers_checked_others_digest_lanes_and_command_text():
         == "junk cut 1:0:10 1:10:20:keep --credit --inside"
     )
     assert cut.command_text(cut.CutArgs([cut.Named(2, 5, 9, "cut")], credit=False, inside=False)) == "junk cut 2:5:9"
+    assert (
+        cut.command_text(cut.CutArgs([cut.Named(2, 5, 9, "cut")], credit=False, inside=False, side="above"))
+        == "junk cut 2:5:9 --side above"
+    )

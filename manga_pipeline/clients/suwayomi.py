@@ -312,10 +312,19 @@ class Suwayomi:
         self.graphql(query, _unread, {"ids": list(chapter_ids)})
 
     def dequeue(self, chapter_ids: Iterable[int]) -> None:
-        """Remove chapters from the download queue (a chapter not queued is no error)."""
+        """Remove chapters from the download queue (a chapter not queued is no error).
+
+        Only queued chapters are sent: Suwayomi v2.4 waits for each id it is sent to leave the queue, and times out on
+        one not in it now (a finished download has left it).
+        """
+        wanted = set(chapter_ids)
+        self._queue_cache = None
+        queued = [e["chapter"]["id"] for e in self.download_queue()["queue"] if e["chapter"]["id"] in wanted]
+        if not queued:
+            return
         self._queue_cache = None
         query = "mutation ($ids: [Int!]!) { dequeueChapterDownloads(input: {ids: $ids}) { downloadStatus { state } } }"
-        self.graphql(query, _unread, {"ids": list(chapter_ids)})
+        self.graphql(query, _unread, {"ids": queued})
 
     def start_downloader(self) -> None:
         """Start Suwayomi's downloader."""

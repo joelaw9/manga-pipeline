@@ -183,6 +183,8 @@ class JunkConfig(TypedDict):
     claude_model: str
     review_limit: int
     review_batch: int
+    review_min: int
+    review_max_wait_minutes: int
     ocr_device: str
     ocr_workers: int
     keywords: list[str]

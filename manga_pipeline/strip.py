@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ReadOnly, TypedDict
+from typing import Literal, NamedTuple, ReadOnly, TypedDict
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -103,12 +103,15 @@ STRIP_SHARE = 0.75  # continuous page joins at or above this share: long strip (
 # webtoons >= 0.83; The Moon That Rises In The Day, 0.74, has an override)
 SAMPLE_CHAPTERS = 3  # spread-out chapters sampled for the geometry check ...
 SAMPLE_PAGES = 25  # ... first pages of each
-MIN_EDGE_BLOCK_PX = 40  # content blocks shorter than this at a chapter's ends are never junk candidates
+MIN_EDGE_BLOCK_PX = (
+    40  # content blocks shorter than this at a chapter's ends are short blocks, offered only beside junk
+)
 SPAN_BREAK_PX = 2  # a walkable run at least this tall (strip px) separates two spans (spans)
 STEM_WIDTH = 3  # rendered page names: 001.png, 002.png, ...
 CACHED_PAGES = 3  # decoded source pages render_rows keeps
 PAGE_ASPECT_MIN = 0.9  # h/w: shorter shapes are slivers, not pages
 ASPECT_MIN_PAGES = 3  # pages a shape needs to be a candidate
+CHAPTER_SHAPE_MIN_PAGES = 3  # page-like pages a chapter needs for a shape of its own (as ASPECT_MIN_PAGES; 2 = a mean)
 
 type Size = tuple[int, int]  # a page's (width, height) in px
 type Rows = tuple[int, int]  # strip rows [start, end) in target px
@@ -728,6 +731,12 @@ def output_name(n: int) -> str:
 # ---------------------------------------------------------------- page-format: stitched pages
 
 
+def page_like(size: Size, stitched_ratio: float = SLICE_REPAIR["stitched_ratio"]) -> bool:
+    """Return whether a (w, h) page is page-shaped: PAGE_ASPECT_MIN <= h/w < stitched_ratio (no sliver, no strip)."""
+    w, h = size
+    return bool(w) and PAGE_ASPECT_MIN <= h / w < stitched_ratio
+
+
 def page_aspect(
     chapter_pages: Iterable[Iterable[Size | None]], stitched_ratio: float = SLICE_REPAIR["stitched_ratio"]
 ) -> list[float] | None:
@@ -739,7 +748,7 @@ def page_aspect(
     aspects: Counter[float] = Counter()
     for pages in chapter_pages:
         for d in pages:
-            if d and d[0] and PAGE_ASPECT_MIN <= d[1] / d[0] < stitched_ratio:  # page-like shapes only, no slivers
+            if d and page_like(d, stitched_ratio):  # page-like shapes only, no slivers
                 aspects[round(d[1] / d[0], 3)] += 1
     common = [a for a, n in aspects.most_common(3) if n >= ASPECT_MIN_PAGES]
     return common or None
@@ -1000,6 +1009,16 @@ def series_shape(aspects: Sequence[float] | None, cfg: SliceRepair = SLICE_REPAI
     return aspects[0] if aspects else cfg["fallback_page_aspect"]
 
 
+def chapter_shape(sizes: Sequence[Size], cfg: SliceRepair = SLICE_REPAIR) -> float | None:
+    """Return a chapter's own page shape (h/w): the median of its page-like pages; None under CHAPTER_SHAPE_MIN_PAGES.
+
+    sizes: its content pages. Page-like as page_aspect counts them (no slivers, no stitched strips). A median, not the
+    most common size: scanned pages jitter in height (Gunslinger Girl ch13), and a few banded pages can share 1 size.
+    """
+    shapes = [h / w for w, h in sizes if page_like((w, h), cfg["stitched_ratio"])]
+    return statistics.median(shapes) if len(shapes) >= CHAPTER_SHAPE_MIN_PAGES else None
+
+
 def content_indexes(pages: Sequence[str | Path]) -> list[int]:
     """Indexes of non-cover pages (cover-named pages are never reshaped or junk-checked)."""
     return [i for i, p in enumerate(pages) if not archive.is_cover_name(Path(str(p)).name)]
@@ -1015,6 +1034,51 @@ def band_pages(
     finds a band on it.
     """
     return [i for i in content_indexes(pages) if sizes[i][1] > sizes[i][0] * shape * (1 + cfg["band_tolerance"])]
+
+
+HALF_DIFF_PX = 2  # a halved pair: its 2 heights differ by at most this ...
+HALF_MAX = 0.85  # ... each under this share of the series' page height
+
+
+class HalvedPair(NamedTuple):
+    """2 content pages that are 1 image cut in 2 (halved_pairs): their positions and the edges a band may sit at."""
+
+    first: int
+    second: int
+    edges: tuple[Literal["top", "bottom"], ...]
+
+
+def halved_pairs(sizes: Sequence[Size], shape: float, cfg: SliceRepair = SLICE_REPAIR) -> list[HalvedPair]:
+    """Return the halved pairs among a page chapter's edge pages (SPEC "Junk decisions", Pages), by sizes only.
+
+    sizes: its content pages, in order. A pair: 2 consecutive pages of 1 width, both edge pages, heights within
+    HALF_DIFF_PX, each under HALF_MAX of the page height and together taller than a page by more than band_tolerance.
+    Its edges are its outer ones: top for a pair among the first END_HEAD pages, bottom for one among the last END_TAIL,
+    both when among both. Paired over every content page from the start, never overlapping, then the edge ones kept (a
+    run of halves is paired as it was cut, not split at the edge pages' border).
+    """
+    n = len(sizes)
+    head, tail = set(range(min(END_HEAD, n))), set(range(max(0, n - END_TAIL), n))
+    sides: tuple[tuple[Literal["top", "bottom"], set[int]], ...] = (("top", head), ("bottom", tail))
+    pairs: list[HalvedPair] = []
+    k = 1
+    while k < n:
+        (w0, h0), (w1, h1) = sizes[k - 1], sizes[k]
+        page_h = w0 * shape
+        if (
+            w0
+            and w0 == w1
+            and abs(h0 - h1) <= HALF_DIFF_PX
+            and max(h0, h1) < HALF_MAX * page_h
+            and h0 + h1 > page_h * (1 + cfg["band_tolerance"])
+        ):
+            edges: tuple[Literal["top", "bottom"], ...] = tuple(e for e, side in sides if {k - 1, k} <= side)
+            if edges:
+                pairs.append(HalvedPair(k - 1, k, edges))
+            k += 2
+        else:
+            k += 1
+    return pairs
 
 
 # ---------------------------------------------------------------- page-format: per-page credit review

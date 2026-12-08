@@ -27,6 +27,8 @@ def _convert(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 
 STAGES = {"junk": junk.run, "convert": _convert}
 STAGED_KEEP_S = 24 * 3600  # a staged file no chapter names is deleted once this old
+WAIT_CHECK_S = 300  # a drain's wait passes are this far apart: a decision frees its chapters within about 5 minutes
+_clock = time.monotonic  # the wait passes' clock (a test patches it)
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:
@@ -35,13 +37,40 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
 
 
 def work(ctx: workflow.Context) -> None:
-    """Do the part's work: remove a killed run's leftovers, end junk decision and open copy waits, then drain."""
+    """Do the part's work: remove a killed run's leftovers, then drain with wait passes (SPEC "Parts").
+
+    A wait pass runs before the first claim and again before a claim once WAIT_CHECK_S have passed since the last one
+    ended.
+    """
     with workflow.share_errors():
         clean_scratch(ctx.cfg)
         clean_staging(ctx)
-    workflow.end_waits(ctx, "junk_decision", junk.junk_decision_over)
-    workflow.end_waits(ctx, "open_copy", junk.open_copy_over)
-    workflow.drain(ctx, STAGES)
+    last: float | None = None
+
+    def between() -> None:
+        nonlocal last
+        if last is None or _clock() - last >= WAIT_CHECK_S:
+            wait_pass(ctx)
+            last = _clock()
+
+    workflow.drain(ctx, STAGES, between=between)
+
+
+def wait_pass(ctx: workflow.Context) -> None:
+    """End the junk decision and open copy waits that are over; a pass the share cannot serve is skipped."""
+    start = _clock()
+    try:
+        decided = workflow.end_waits(ctx, "junk_decision", junk.junk_decision_over)
+        copies = workflow.end_waits(ctx, "open_copy", junk.open_copy_over)
+    except errors.Unreachable as e:
+        log.warning("process: wait pass skipped: %s", e)
+        return
+    log.info(
+        "process: wait pass: %d junk_decision and %d open_copy made ready in %.1f s",
+        decided,
+        copies,
+        _clock() - start,
+    )
 
 
 def clean_scratch(cfg: config.Config) -> None:

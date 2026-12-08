@@ -110,8 +110,8 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 def current_scan(conn: db.Connection, chapter: db.Row) -> db.Row | None:
     """Return the chapter's junk_scan row when it is current, else None.
 
-    Current: same series, same content digest, holding logos (a scan made before logo detection holds none), made under
-    the series' layout.
+    Current: same series, same content digest, holding logos (a scan made before logo detection holds none), for an
+    unsplit page scan holding halved pairs (one made before them holds none), made under the series' layout.
     """
     current = workflow.SCANNED.format(c=sql.Identifier("c"))
     query = sql.SQL("SELECT s.* FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id WHERE c.id = %s AND {}")
@@ -302,9 +302,11 @@ def _aspects(ctx: workflow.Context, series: db.Row, sizes: Sequence[strip.Size])
 def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> workflow.OUTCOMES:
     """Scan the chapter's pages by the series' layout and record the scan; the chapter stays ready (Ready).
 
-    The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, or strip OCR
-    text holding a NUL character, is needs_human.
+    The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, strip OCR
+    text holding a NUL character, or a page a person offered (`junk offer`, offers) that the scan cannot make a unit
+    (chapter_scan.offer_problems) is needs_human.
     """
+    offered = offers(ctx.conn, chapter)
     work = _scratch(ctx, chapter)
     try:
         cbz = config.to_local(ctx.cfg, chapter["download_path"])
@@ -325,9 +327,14 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 return workflow.NeedsHuman(f"OCR text of strip rows {rows} holds a NUL character: it cannot be stored")
         else:
             uniform = [m["junk_signature"] is None for m in measured]
-            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes))
+            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes), offered)
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
+    problems = chapter_scan.offer_problems(sc, names, offered)
+    if problems:
+        return workflow.NeedsHuman(
+            f"junk offer cannot apply: {'; '.join(problems)} -> junk offer {chapter['id']} PAGE --withdraw, then retry"
+        )
     at = workflow.now(ctx.conn)
     seen = candidates.seen_rows(key, chapter["identity"], chapter_scan.seen_units(sc), at)
 
@@ -348,6 +355,15 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         candidates.write_seen(conn, seen)
 
     return workflow.Ready(record=record)
+
+
+def offers(conn: db.Connection, chapter: db.Row) -> list[int]:
+    """Return the pages a person offered on the chapter (`junk offer`) for its content digest, in order."""
+    rows = conn.execute(
+        "SELECT page FROM junk_offer WHERE chapter_id = %s AND content_digest = %s ORDER BY page",
+        (chapter["id"], chapter["content_digest"]),
+    )
+    return [r["page"] for r in rows]
 
 
 def _nul_rows(sc: strip_units.StripScan) -> list[tuple[int, int]]:
@@ -656,15 +672,29 @@ def _stored(memo: Memo) -> store.DecideUnit:
     return lookup
 
 
-def _agreed_strip(sc: chapter_scan.StoredStripScan, removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
-    """Return the strip ranges a stand-in's decision removed and the edge blocks one kept (agreed_units).
-
-    A kept block is named only when no removed range (a probe's, a card's, a cut's) touches it: it is left whole.
-    """
+def _agreed_removed(removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
+    """Return the strip ranges a stand-in's decision removed: its units' and its card's (agreed_units)."""
     out: list[str] = []
+    agreed = {row["id"]: row for row in memo.values() if row is not None and store.agreeing(row)}
     for r in removed:
         found = _removing([r], memo)
         out += [x for kind, row in found for x in _named(f"{kind} rows {r['start']}-{r['end']}", row)]
+        if r["why"] == "card" and (row := agreed.get(r.get("decision", 0))) is not None:
+            out += _named(f"card rows {r['start']}-{r['end']}", row)
+    return out
+
+
+def _agreed_strip(sc: chapter_scan.StoredStripScan, removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
+    """Return the strip ranges a stand-in's decision removed (_agreed_removed) and the edge blocks one kept.
+
+    A kept block is named only when no removed range (a probe's, a card's, a cut's) touches it: it is left whole.
+    """
+    out = _agreed_removed(removed, memo)
+    for s in sc["short"]:
+        row = memo.get(("block", s["sig"]))
+        whole = all(r["end"] <= s["start"] or r["start"] >= s["end"] for r in removed)
+        if row is not None and row["verdict"] == "keep" and whole:
+            out += _named(f"block rows {s['start']}-{s['end']}", row)
     for b in sc["blocks"]:
         row = memo.get(("block", b["sig"]))
         whole = all(r["end"] <= b["start"] or r["start"] >= b["end"] for r in removed)

@@ -25,14 +25,28 @@ META_KEY = "fleet.version"
 # (config.secret_keys).
 MACHINE_LOCAL_SECTIONS = ("logging", "preflight", "database", "paths", "tools")
 MACHINE_LOCAL_KEYS = (
+    ("intake", "settle_minutes"),
+    ("metadata", "checks_per_run"),
+    ("metadata", "recent_months"),
+    ("metadata", "complete_months"),
+    ("metadata", "recent_days"),
+    ("metadata", "quiet_days"),
+    ("metadata", "complete_days"),
+    ("sources", "ranking"),
+    ("sources", "download_timeout_hours"),
+    ("export", "rewrites_open"),
     ("convert", "workers"),
     ("convert", "min_scratch_free_mb"),
     ("junk", "ocr_device"),
     ("junk", "ocr_workers"),
     ("junk", "claude_path"),
     ("junk", "claude_model"),
+    ("junk", "review_batch"),
+    ("junk", "review_min"),
+    ("junk", "review_max_wait_minutes"),
     ("suwayomi", "url"),
     ("kavita", "url"),
+    ("kavita", "rescan_after_minutes"),
 )
 COMPILED = (".pyc", ".pyo", ".meta")  # left out of the program digest: compiled bytecode and mutmut metadata
 PART_NAMES = ("program", "shared settings", "runtime packages", "tools")

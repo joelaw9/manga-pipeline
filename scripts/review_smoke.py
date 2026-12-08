@@ -217,7 +217,8 @@ def scratch(machine: config.Config) -> Generator[Path]:
 def _drop(cfg_path: Path) -> None:
     cfg = config.load(cfg_path, env={})
     with closing(db.open_connection(cfg, db.MAINTENANCE_DATABASE)) as conn:
-        conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(DATABASE)))
+        # no FORCE: it would end an autovacuum worker as a backend, which the test role may not; a plain drop stops one
+        conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(DATABASE)))
 
 
 def attempt(machine: config.Config, run: Run) -> tuple[list[str], bool, bool]:

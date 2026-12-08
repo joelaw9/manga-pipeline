@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db, fleet, intake, preflight, process
+from manga_pipeline import cli, config, db, fleet, intake, logs, preflight, process
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import groups, ocr, review, review_run
@@ -391,9 +391,7 @@ def test_the_token_is_never_in_an_error(world, tmp_path, capsys, monkeypatch):
 def test_the_review_child_sees_the_reviews_set_values(world: World, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
     cfg: config.Config = {**world.cfg, "junk": {**world.cfg["junk"], "claude_path": str(exe)}}
-    path = config_file(tmp_path, cfg)
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):  # review_batch is shared: the fleet's version has 7
-        fleet.store(conn, {**cfg, "junk": {**cfg["junk"], "review_batch": 7}})
+    path = config_file(tmp_path, cfg)  # review_batch is machine-local: --set needs no new fleet version
     assert cli.main(["--config", str(path), "--set", "junk.review_batch=7", "junk", "review"]) == 0
     (child,) = [yaml.safe_load(p.read_bytes()) for p in sorted((tmp_path / "claude" / "dump").glob("config-*.yaml"))]
     assert child["junk"]["review_batch"] == 7, "Claude's junk commands run with the review's --set values"
@@ -421,10 +419,10 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_12_and_names_its_show_cut_and_inspect_forms():
-    """Prompt v12 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_14_and_names_its_show_cut_and_inspect_forms():
+    """Prompt v14 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 12" in text, "the version with junk inspect, pre-injection, --batch, and context.png strips"
+    assert "prompt version 14" in text, "the version with removed-item rests, panel edges and promo panels"
     forms = (
         "{prefix} show ID [ID ...]",
         "{prefix} decide --batch ID:junk|keep|unsure",
@@ -437,6 +435,7 @@ def test_the_prompt_is_version_12_and_names_its_show_cut_and_inspect_forms():
         "--credit",
         "--apply-if-clean",
         "--record DIGEST",
+        "--side above|below",
         "When a bundle mixes junk and content across separate members",
         "When junk and content share rows inside 1 bundle member",
         "read `context.png` only",
@@ -650,6 +649,90 @@ def test_cli_junk_decide_batch_supports_repeated_flag(site, tmp_path, capsys):
     assert code == 0, err
     verdicts = dict(site.rows("SELECT source, verdict FROM junk_decision ORDER BY id"))
     assert verdicts == {f"candidate {ids[0]}": "junk", f"candidate {ids[1]}": "keep"}, verdicts
+
+
+def kept(cfg, tmp_path):
+    """Point the logs at tmp_path/logs as the entry point sets them up for `junk review`; return the transcript file."""
+    cfg["logging"]["dir"] = str(tmp_path / "logs")
+    logs.setup(cfg, "junk-review")
+    return tmp_path / "logs" / "junk-review.transcript.log"
+
+
+def records(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@budget(load="db", seconds=15)
+def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp_path, monkeypatch):
+    """SPEC "Junk decisions", review: the prompt, every line Claude printed and its stderr go to the transcript file."""
+    tok = "sk-ant-oat-transcript-123"
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
+    world.cfg["junk"]["claude_token"] = tok
+    path = kept(world.cfg, tmp_path)
+    image = "A" * 500  # an image read of any size
+    said = {"text": f"echo {tok}", tok: "key", "data": "B" * 300_000}  # a long string that is no image
+    block = {"type": "image", "source": {"type": "base64", "data": image, "media_type": "image/png"}}
+    tool = {
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "content": [block, said]}]},
+        "tool_use_result": {"type": "image", "file": {"base64": image, "type": "image/png"}},
+    }
+
+    def printed(*_a, **kw):
+        kw["stdout"].write((json.dumps(tool) + "\n").encode())
+        kw["stdout"].write(f"not json {tok}\n".encode())
+        kw["stdout"].write(b'{"type":"result","is_error":false,"subtype":"success","num_turns":1,"duration_ms":1}\n')
+        kw["stderr"].write(f"warning {tok}\n".encode())
+        return review_run.subprocess.CompletedProcess(["claude"], 0)
+
+    monkeypatch.setattr(review_run.subprocess, "run", printed)
+    with closing(db.connect(world.cfg)) as conn:
+        review_run.run(world.cfg, conn)
+    text = path.read_text(encoding="utf-8")
+    assert tok not in text, "the token is never in a transcript"
+    got = records(path)
+    assert len({r["review"] for r in got}) == 1, "every record names its review"
+    assert "## Candidates to review" in got[0]["prompt"], "the 1st record is the whole prompt, with the manifest"
+    assert [list(r)[1] for r in got] == ["prompt", "line", "line", "line", "stderr"], got
+    line = got[1]["line"]
+    assert line["message"]["content"][0]["content"][0]["source"]["data"] == "<omitted 500 characters>", (
+        "an image content block's data is replaced by its length, whatever its size"
+    )
+    assert line["tool_use_result"]["file"]["base64"] == "<omitted 500 characters>", (
+        "a tool result's image file is replaced by its length"
+    )
+    assert line["message"]["content"][0]["content"][1] == {
+        "text": "echo [REDACTED]",
+        "[REDACTED]": "key",
+        "data": "B" * 300_000,
+    }, "the token is scrubbed from a JSON line's strings and keys, and a long string that is no image is kept whole"
+    assert got[2]["line"] == "not json [REDACTED]", "a line that is no JSON is kept as its scrubbed text"
+    assert got[4]["stderr"] == "warning [REDACTED]\n", "stderr is kept scrubbed"
+
+
+@budget(load="db", seconds=15)
+def test_a_timed_out_review_keeps_its_transcript_and_no_empty_stderr(world, tmp_path, monkeypatch):
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
+    path = kept(world.cfg, tmp_path)
+
+    def write_then_timeout(*_a, **kw):
+        kw["stdout"].write(b'{"type":"assistant","message":{"id":"m1","content":[]}}\n')
+        raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
+
+    monkeypatch.setattr(review_run.subprocess, "run", write_then_timeout)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
+        review_run.run(world.cfg, conn)
+    assert [list(r)[1] for r in records(path)] == ["prompt", "line"], "a run killed at the time limit keeps its lines"
+
+
+@budget(load="subprocess", seconds=20)
+def test_a_review_that_cannot_start_claude_keeps_no_transcript(world, tmp_path):
+    cfg = copy.deepcopy(world.cfg)
+    cfg["junk"]["claude_path"] = str(tmp_path / "none")
+    path = kept(cfg, tmp_path)
+    with closing(db.connect(cfg)) as conn, pytest.raises(review_run.ReviewError, match="no executable"):
+        review_run.run(cfg, conn)
+    assert not path.exists(), "a review whose Claude never starts keeps no transcript"
 
 
 @budget(load="db", seconds=15)

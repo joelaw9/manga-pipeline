@@ -14,7 +14,8 @@ held row's (the bulk converter's) ref names its folder and archive and its src.s
 `junk cut` makes names the series key and the chapter id, and its src is the download's file name and its pages digest
 (chapter.content_digest).
 SEGMENT = {"kind": "cut" | "keep", "h", "tiles", "exact"?: true} (h in strip widths, at most 4 decimals; exact: exactly
-round(h x width) rows, followed by the non-exact rest of the span it splits) or {"kind": "edge"} (last only). A version
+round(h x width) rows; a span's exact segments run outward from the anchor, each followed by the next piece of the span
+it splits, the last being the non-exact rest of that span: `exact_runs_ok`) or {"kind": "edge"} (last only). A version
 holds a cut or edge segment. A `none` exemption or a `skip` segment is refused (no command makes them); a global
 decision or a keep carries no chain (no global rows are made).
 """
@@ -34,6 +35,7 @@ TILE_HEX = 16  # hex digits of 1 tile hash
 SHA256_HEX = 64  # hex digits of a source archive's sha256
 REF_LEN = 3  # [series, chapter key, anchor start]
 UNIT_KINDS = ("block", "probe")  # the unit decisions that may carry a card's extent
+EXACT_RULE = "an exact segment is not followed by another piece of the span it splits, ending in its non-exact rest"
 
 
 class Span(TypedDict):
@@ -121,6 +123,25 @@ def _segment(s: Json) -> Segment:
     return span
 
 
+type Mark = Literal["exact", "plain", "edge"]
+
+
+def mark(seg: Segment) -> Mark:
+    """Return a segment's mark for exact_runs_ok: exact, plain (a non-exact cut or keep) or edge."""
+    if seg["kind"] == "edge":
+        return "edge"
+    return "exact" if seg.get("exact", False) else "plain"
+
+
+def exact_runs_ok(marks: Sequence[Mark]) -> bool:
+    """Return whether a version's segments (as marks, outward from the anchor) keep the exact-segment rule.
+
+    Every exact segment is followed by an exact or a plain segment (the next piece of the span it splits), never by an
+    edge segment or nothing: a run of exact segments ends in the non-exact rest of its span.
+    """
+    return all(m != "exact" or nxt in ("exact", "plain") for m, nxt in zip(marks, [*marks[1:], None], strict=True))
+
+
 def _ref(o: Json) -> tuple[str, str, int]:
     if (
         isinstance(o, Sequence)
@@ -172,10 +193,9 @@ def _version(v: Json) -> Version:
     if "edge" in kinds[:-1]:
         msg = f"version {v!r}: edge is the last segment only"
         raise ValueError(msg)
-    for s, nxt in zip(segments, [*segments[1:], None], strict=True):
-        if s["kind"] != "edge" and s.get("exact") and (nxt is None or nxt["kind"] == "edge" or nxt.get("exact")):
-            msg = f"version {v!r}: an exact segment is not followed by the non-exact rest of the span it splits"
-            raise ValueError(msg)
+    if not exact_runs_ok([mark(s) for s in segments]):
+        msg = f"version {v!r}: {EXACT_RULE}"
+        raise ValueError(msg)
     return {"segments": segments, "ref": [_ref(o) for o in refs], "src": _source(v["src"])}
 
 
@@ -228,6 +248,21 @@ def key_span(chain: Chain) -> str:
     first = versions(chain)[0][1]
     seg = next(s for s in first["segments"] if s["kind"] == "cut")  # check_cut: a cut chain's versions hold a cut
     return images.sig_to_str(images.sig_from_str(f"{seg['tiles']}|{seg['h']!r}"))
+
+
+def without_edges(stored: str) -> str | None:
+    """Return a stored chain's text less every version holding an edge segment (a side left empty goes); None: none.
+
+    What an agreement may act with (SPEC "Junk decisions", decisions): an edge removes to the strip end with no tile
+    check.
+    """
+    chain = parse(stored)
+    kept = {
+        side: [v for v in chain.get(side, []) if all(s["kind"] != "edge" for s in v["segments"])]
+        for side in sides(chain)
+    }
+    left = {side: vs for side, vs in kept.items() if vs}
+    return text(left) if left else None
 
 
 def check_unit(stored: str) -> Chain:

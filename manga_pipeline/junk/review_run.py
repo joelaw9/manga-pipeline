@@ -1,6 +1,7 @@
-"""`junk review` (SPEC "Junk decisions", review): starts `claude -p` when some open candidate can be listed.
+"""`junk review` (SPEC "Junk decisions", review): starts `claude -p` when some candidate is reviewable.
 
-It exits at once when none can.
+It exits at once when none is, or when fewer than `junk.review_min` are and the oldest has waited less than
+`junk.review_max_wait_minutes`.
 
 Claude's environment is built from nothing: the OS variables a program needs, the Claude token from the config as
 CLAUDE_CODE_OAUTH_TOKEN, and this review's id as review.REVIEW_ID_VARIABLE; no MANGA_PIPELINE_ variable and no API
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import timedelta
 from pathlib import Path, PurePath
 from typing import Literal, NamedTuple, TypedDict
 
@@ -31,6 +33,9 @@ from manga_pipeline import config, db, workflow
 from manga_pipeline.junk import candidates, groups, review, show
 
 log = logging.getLogger(__name__)
+transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript file's logger (SPEC "Logging")
+
+type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 
 TIMEOUT_S = 15 * 60  # the Claude process is killed after this
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
@@ -265,6 +270,23 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
     return result, ran, False
 
 
+def _held(cfg: config.Config, conn: db.Connection) -> str | None:
+    """Return why no review starts, as its ok result, or None (SPEC "Junk decisions", review: the minimum).
+
+    None reviewable, or fewer than junk.review_min while the oldest is younger than junk.review_max_wait_minutes.
+    """
+    rows = review.reviewable(conn, cfg)
+    if not rows:
+        return "ok: nothing to review"
+    least = cfg["junk"]["review_min"]
+    if len(rows) >= least:
+        return None
+    oldest = min(r["created_at"] for r in rows)  # open_rows orders by reviews first: rows[0] need not be the oldest
+    if workflow.after(oldest, timedelta(minutes=cfg["junk"]["review_max_wait_minutes"])) <= workflow.now(conn):
+        return None
+    return f"ok: {len(rows)} candidate(s) waiting, under junk.review_min {least}"
+
+
 def run(cfg: config.Config, conn: db.Connection) -> None:
     """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
     start = workflow.now(conn)
@@ -283,14 +305,11 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     folder = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     shutil.rmtree(folder, ignore_errors=True)
     groups.remove_all(cfg)
-    if not review.listable(conn, cfg):
-        log.info("junk review: no candidate to review")
+    held = _held(cfg, conn)
+    if held is not None:
+        log.info("junk review: %s", held)
         end = workflow.now(conn)
-        _meta(
-            conn,
-            [("last_end", end), ("last_result", "ok: nothing to review"), ("last_success", end)],
-            clear_first_start=True,
-        )
+        _meta(conn, [("last_end", end), ("last_result", held), ("last_success", end)], clear_first_start=True)
         return
     review_id = uuid.uuid4().hex
     result, ran, unreachable, terminated, ok = "error: not run", False, False, False, False
@@ -343,8 +362,9 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
     review_dir = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     out = review_dir / f"{call.review_id}.jsonl"
     err = review_dir / f"{call.review_id}.stderr"
-    try:
-        with out.open("wb") as stdout, err.open("wb") as stderr:
+    done: subprocess.CompletedProcess[bytes] | None = None
+    with out.open("wb") as stdout, err.open("wb") as stderr:
+        try:
             done = subprocess.run(
                 call.cmd,
                 input=prompt.encode("utf-8"),
@@ -355,18 +375,24 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
                 timeout=TIMEOUT_S,
                 check=False,  # the exit is judged below
             )
-    except subprocess.TimeoutExpired:
-        lines = _reply(out)
-        tail = _stderr_tail(err, token)
-        suffix = f"; stderr: {tail}" if tail else ""
+        except subprocess.TimeoutExpired:
+            pass  # judged below, with what Claude printed before it was killed
+        finally:  # the timeout and a SIGTERM's SystemExit keep the transcript too
+            stdout.flush()  # the files are still open: what was written through them is read below
+            stderr.flush()
+            # written when Claude ends, as 1 block: a run across midnight stays in 1 day's file
+            _keep(call.review_id, "prompt", _scrub(prompt, token))  # whole: the manifest is what Claude was given
+            lines = _reply(out, call.review_id, token)
+            if said := _scrub(err.read_bytes().decode("utf-8", errors="replace"), token):
+                _keep(call.review_id, "stderr", said)
+    tail = _stderr_tail(err, token)
+    suffix = f"; stderr: {tail}" if tail else ""
+    if done is None:
         return (
             f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}",
             False,
         )
-    lines = _reply(out)
     seen = acts(lines, call.prefix)
-    tail = _stderr_tail(err, token)
-    suffix = f"; stderr: {tail}" if tail else ""
     results = [line for line in lines if line.get("type") == "result"]
     reply = results[-1] if results else None
     if reply is None:
@@ -452,19 +478,52 @@ def usage(lines: list[ClaudeReply], reply: ClaudeReply) -> str:
     return f"{(reply.get('duration_ms') or 0) // 1000} s, {tokens} tokens, {contexts(lines)} of {window}"
 
 
-def _reply(path: Path) -> list[ClaudeReply]:
+def _reply(path: Path, review_id: str, token: str) -> list[ClaudeReply]:
     """Return the assistant and result lines Claude printed to `path` (stream-json), read 1 line at a time.
 
-    A line that is no JSON object, or another type (a tool result, with its image), is skipped. Unchecked: an object
-    is not checked to be an assistant or a result line beyond its type.
+    Every line also goes to the review's transcript (SPEC "Junk decisions", review), cleaned (`_clean`): parsed, or as
+    its text when it is no JSON. A line that is no JSON object, or another type (a tool result, with its image), is
+    not returned. Unchecked: an object is not checked to be an assistant or a result line beyond its type.
     """
     out: list[ClaudeReply] = []
     with path.open("rb") as lines:
         for raw in lines:
             try:
-                line: ClaudeReply | list[object] | str | float | bool | None = json.loads(raw)
+                loaded = json.loads(raw)
             except (UnicodeDecodeError, json.JSONDecodeError):
+                _keep(review_id, "line", _clean(raw.decode("utf-8", errors="replace").rstrip("\r\n"), token))
                 continue
+            kept: Json = loaded
+            _keep(review_id, "line", _clean(kept, token))
+            line: ClaudeReply | list[object] | str | float | bool | None = loaded
             if isinstance(line, dict) and line.get("type") in ("assistant", "result"):
                 out.append(line)
     return out
+
+
+def _clean(value: Json, token: str) -> Json:
+    """Return value with the token replaced in every string and key, and each image's data replaced by its length."""
+    if isinstance(value, str):
+        return _scrub(value, token)
+    if isinstance(value, dict):
+        return {
+            _scrub(k, token): f"<omitted {len(v)} characters>"
+            if isinstance(v, str) and _image_data(value, k)
+            else _clean(v, token)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_clean(v, token) for v in value]
+    return value
+
+
+def _image_data(holder: dict[str, Json], key: str) -> bool:
+    """Whether holder[key] is an image read's base64: a base64 block's `data`, or any `base64` field (`file.base64`)."""
+    return (key == "data" and holder.get("type") == "base64") or key == "base64"
+
+
+def _keep(review_id: str, field: str, value: Json) -> None:
+    """Write 1 transcript record, `{"review": review_id, field: value}`, to the transcript file (SPEC "Logging")."""
+    transcript.info(
+        json.dumps({"review": review_id, field: value})
+    )  # ASCII escapes: a lone surrogate Claude prints still writes

@@ -26,6 +26,7 @@ Constants are the bulk converter's, frozen: the stored decisions were made with 
 import bisect
 import functools
 import itertools
+import shlex
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Literal, NamedTuple, NotRequired, TypedDict
@@ -45,6 +46,8 @@ BLANK_INK = 40  # ... and no pixel further than this from its median is blank (s
 WEDGE_PX = 130  # W3: a piece (with gutters) shorter than this between 2 credit bands is dropped (strip_tail.wedge_px)
 MIN_PAGE = strip.RESTITCH["min_page"]  # kept check: a strip at least this long is never cut below it
 MARK_MIN_BANDS = 2  # tail bands sharing 1 decision that make it a mark
+BESIDE_PX = 80  # an undecided block this near removed junk, nothing but blank rows between, is beside it ...
+BESIDE_MAX_PX = 200  # ... when shorter than this (a card's own line, not a story block)
 
 
 class Piece(TypedDict):
@@ -78,6 +81,19 @@ class EdgeBlock(Piece):
     joins: list[Join]
 
 
+class ShortBlock(TypedDict):
+    """An edge-region content block under strip.MIN_EDGE_BLOCK_PX, not uniform, signable: rows, edge, signature text.
+
+    A unit decided by block decisions and offered only beside removed junk (SPEC "Junk decisions": units); no hard
+    joins, no OCR.
+    """
+
+    start: int
+    end: int
+    where: str
+    sig: str
+
+
 class Measure(TypedDict):
     """What the tail rules read of a gap-free run but its signature: luma std, ink, uniform, unsignable."""
 
@@ -105,9 +121,9 @@ type PieceMeasure = SignedMeasure | UnsignedMeasure  # measure_piece's, told apa
 class StripScan(TypedDict):
     """A strip chapter's scan (scan), JSON-able: everything decide reads.
 
-    The strip's width and height, its gaps and spans ([start, end] each), its edge blocks, {"start:end": measure} of
-    every tail block and remainder, and the signature texts of its middle blocks. The junk stage stores it with its
-    content pages and their logos.
+    The strip's width and height, its gaps and spans ([start, end] each), its edge blocks and short blocks,
+    {"start:end": measure} of every tail block and remainder, and the signature texts of its middle blocks. The junk
+    stage stores it with its content pages and their logos.
     """
 
     layout: Literal["strip"]
@@ -116,6 +132,7 @@ class StripScan(TypedDict):
     gaps: list[list[int]]
     spans: list[list[int]]
     blocks: list[EdgeBlock]
+    short: list[ShortBlock]
     measured: dict[str, PieceMeasure]
     middle: list[str]
 
@@ -135,17 +152,22 @@ class Matched[R](TypedDict):
 
 
 class LeftBlock(Piece):
-    """An edge block no junk decision removed: its edge, its non-uniform pieces as probes, rest for a remainder."""
+    """An edge block no junk decision removed: its edge, its non-uniform pieces as probes, rest for a remainder.
+
+    short: a short block (no probes).
+    """
 
     where: str
     probes: list[Piece]
     rest: NotRequired[bool]
+    short: NotRequired[bool]
 
 
 class BlockUnit(LeftBlock):
-    """An undecided edge block, with the probes no decision covers."""
+    """An undecided edge block, with the probes no decision covers; beside: it lies beside removed junk."""
 
     kind: Literal["block"]
+    beside: NotRequired[bool]
 
 
 class PieceUnit(TypedDict):
@@ -319,12 +341,13 @@ def _join(piece: _Part, rest: _Part, want: _Want) -> Join:
 
 
 class _Edges(NamedTuple):
-    """The edge blocks of a strip (each with its hard joins) and the measures of tail blocks and remainders.
+    """The edge blocks of a strip (each with its hard joins), its short blocks and the measures of tail blocks.
 
     {"start:end": measure_piece} of every tail block and every remainder of one.
     """
 
     blocks: list[EdgeBlock]
+    short: list[ShortBlock]
     measured: dict[str, PieceMeasure]
 
 
@@ -337,11 +360,13 @@ def _edge_blocks(
     """Return the edge blocks among a strip's content blocks [(start, end)].
 
     render(start, end) -> image, want(unit, image): each final unit dict (edge block or non-uniform join piece) with
-    its image. A block under strip.MIN_EDGE_BLOCK_PX or uniform is no unit (a tail one is still measured).
+    its image. A uniform block is no unit (a tail one is still measured); one under strip.MIN_EDGE_BLOCK_PX is a short
+    block when signable, else no unit.
     """
     edge: list[EdgeBlock]
+    short: list[ShortBlock]
     measured: dict[str, PieceMeasure]
-    edge, measured = [], {}
+    edge, short, measured = [], [], {}
     for s, e in blocks:
         where = strip.edge_region(s, e, height, EDGE_PX)
         if where is None:
@@ -349,7 +374,12 @@ def _edge_blocks(
         im = render(s, e)
         if where == "tail":
             measured[f"{s}:{e}"] = measure_piece(im)
-        if e - s < strip.MIN_EDGE_BLOCK_PX or images.is_uniform(im):
+        if images.is_uniform(im):
+            continue
+        if e - s < strip.MIN_EDGE_BLOCK_PX:
+            sig = images.signature(im)
+            if not images.unsignable(sig):
+                short.append({"start": s, "end": e, "where": where, "sig": images.sig_to_str(sig)})
             continue
         joins: list[Join] = []
         for piece, rest in _hard_join_pieces(im, s, e, where):
@@ -359,19 +389,19 @@ def _edge_blocks(
         block: EdgeBlock = {**_unit(s, e, im), "where": where, "joins": joins}
         want(block, im)
         edge.append(block)
-    return _Edges(edge, measured)
+    return _Edges(edge, short, measured)
 
 
 def _middle_sigs(blocks: Iterable[strip.Rows], height: int, render: Callable[[int, int], Image.Image]) -> list[str]:
     """Return the signature texts of the non-uniform middle blocks that could match a tail band.
 
-    Middle blocks lie wholly outside both edge regions; one could match a tail band when at least
-    strip.MIN_EDGE_BLOCK_PX tall and at most what an edge region allows.
+    Middle blocks lie wholly outside both edge regions; one could match a tail band (a short block's included) when at
+    most what an edge region allows.
     """
     tallest = EDGE_PX / (1 - images.ASPECT_TOLERANCE) ** 2  # a taller block can match no tail band
     middle: list[str] = []
     for s, e in blocks:
-        if e - s < strip.MIN_EDGE_BLOCK_PX or e - s > tallest or e <= EDGE_PX or s >= height - EDGE_PX:
+        if e - s > tallest or e <= EDGE_PX or s >= height - EDGE_PX:
             continue
         im = render(s, e)
         if not images.is_uniform(im):
@@ -417,6 +447,7 @@ def scan(
         "gaps": [list(g) for g in gaps],
         "spans": [list(s) for s in spans],
         "blocks": edge.blocks,
+        "short": edge.short,
         "measured": edge.measured,
         "middle": _middle_sigs(blocks_all, st.height, render),
     }
@@ -426,15 +457,16 @@ def scan(
 
 
 def match_blocks[R](
-    blocks: Iterable[EdgeBlock], approve: Callable[[str, str], R | None]
+    blocks: Iterable[EdgeBlock], approve: Callable[[str, str], R | None], short: Iterable[ShortBlock] = ()
 ) -> tuple[list[Matched[R]], list[LeftBlock]]:
-    """Apply the stored decisions to the edge blocks; return (removed, left).
+    """Apply the stored decisions to the edge blocks and short blocks; return (removed, left).
 
     removed [{"start", "end", "where", "decision", "why": "match", "sig"}]; left: the edge blocks no junk decision
     removed, each with its non-uniform pieces as "probes". approve(kind, sig text) -> the deciding junk row or None.
     A block matching whole is removed; else its hard-join pieces are tried from the chapter edge inward and the
     first match is removed, then its remainder (removed when it matches, else left as a block without probes, marked
-    "rest": 1 cut per block); else the block is left.
+    "rest": 1 cut per block); else the block is left. A short block matching a block decision is removed, else left
+    without probes, marked "short".
     """
     removed: list[Matched[R]]
     left: list[LeftBlock]
@@ -465,6 +497,21 @@ def match_blocks[R](
             gone(r, row, b["where"])
         else:
             left.append({**r, "where": b["where"], "probes": [], "rest": True})
+    for s in short:
+        row = approve("block", s["sig"])
+        if row is not None:
+            gone(s, row, s["where"])
+        else:
+            left.append(
+                {
+                    "start": s["start"],
+                    "end": s["end"],
+                    "sig": s["sig"],
+                    "where": s["where"],
+                    "probes": [],
+                    "short": True,
+                }
+            )
     return removed, left
 
 
@@ -492,11 +539,21 @@ def watermarks(
     bands = [r for r in removed if r["where"] == "tail"]
     counts = Counter([r["decision"] for r in bands] + list(chained))
     marks = {d for d, n in counts.items() if n >= MARK_MIN_BANDS}
-    sigs = [s for s in map(images.sig_from_str, middle) if not images.unsignable(s)] + list(known)
+    is_mark = mark_keys(middle, known)
     for r in bands:
-        if r["decision"] not in marks and any(images.matches(images.sig_from_str(r["key"]), s) for s in sigs):
+        if r["decision"] not in marks and is_mark(r["key"]):
             marks.add(r["decision"])
     return marks
+
+
+def mark_keys(middle: Iterable[str], known: Iterable[images.Signature]) -> Callable[[str], bool]:
+    """Return is_mark(key), the watermark key test (watermarks, the beside anchors).
+
+    Whether a decision's key matches a middle block (an unsignable one matches nothing) or one of `known`, the series'
+    remembered watermark keys.
+    """
+    sigs = [s for s in map(images.sig_from_str, middle) if not images.unsignable(s)] + list(known)
+    return lambda key: any(images.matches(images.sig_from_str(key), s) for s in sigs)
 
 
 def tail_pieces(layout: an.Layout, taken: Iterable[strip.Rows], start: int) -> list[TailPiece]:
@@ -780,21 +837,98 @@ def rest_members(gaps: Iterable[RestGap], judged: Callable[[str], bool]) -> list
     return sorted(out, key=lambda p: p["start"])
 
 
+def _next_to(unit: strip.Rows, anchor: strip.Rows, removed: Sequence[strip.Rows], units: Sequence[strip.Rows]) -> bool:
+    """Return whether `unit` lies within BESIDE_PX rows of `anchor` with no unit of the scan between.
+
+    Between: the rows from the nearer edge of one to that of the other, less the removed ranges; a scan unit (`units`,
+    the edge blocks and short blocks) overlapping them stops it. Overlapping rows are never beside.
+    """
+    if anchor[0] >= unit[1]:
+        lo, hi = unit[1], anchor[0]
+    elif anchor[1] <= unit[0]:
+        lo, hi = anchor[1], unit[0]
+    else:
+        return False
+    if hi - lo > BESIDE_PX:
+        return False
+    parts = an.uncovered(lo, hi, removed)
+    return not any(an.hits(s, e, parts) for s, e in units)
+
+
+def beside(
+    blocks: Sequence[BlockUnit],
+    anchors: Sequence[strip.Rows],
+    removed: Sequence[strip.Rows],
+    units: Sequence[strip.Rows],
+) -> list[BlockUnit]:
+    """Return the blocks beside removed junk (SPEC "Junk decisions": candidates), in the order found.
+
+    A block is beside when it is next to (_next_to) an anchor (a range a junk decision removed, not as a watermark) or
+    to a block already found beside, so a card's lines are found together.
+    """
+    found: list[BlockUnit] = []
+    near, rest = list(anchors), list(blocks)
+    grew = True
+    while grew:
+        grew = False
+        for b in list(rest):
+            if any(_next_to((b["start"], b["end"]), a, removed, units) for a in near):
+                found.append(b)
+                near.append((b["start"], b["end"]))
+                rest.remove(b)
+                grew = True
+    return found
+
+
 def _undecided_blocks(
-    left: Iterable[LeftBlock], owned: Sequence[strip.Rows], decide_unit: store.DecideUnit
+    left: Iterable[LeftBlock],
+    owned: Sequence[strip.Rows],
+    decide_unit: store.DecideUnit,
+    near: Callable[[Sequence[BlockUnit]], list[BlockUnit]],
 ) -> list[BlockUnit]:
     """Return the edge blocks match_blocks left that nothing removed touches and no block decision covers.
 
     No removed range or tail piece (`owned`, [(start, end)]) touches them and no block decision covers them; each with
-    the probes no probe decision covers (a probe decided keep is no longer offered).
+    the probes no probe decision covers (a probe decided keep is no longer offered). near(blocks) -> those beside
+    removed junk, among the blocks under BESIDE_MAX_PX that are no rest and have no probe decided: marked "beside". A
+    short block is returned only when beside.
     """
     out: list[BlockUnit] = []
+    eligible: list[BlockUnit] = []
     for b in left:
         if an.hits(b["start"], b["end"], owned):
             continue
         if decide_unit("block", b["sig"]) is None:
             probes = [p for p in b["probes"] if decide_unit("probe", p["sig"]) is None]
-            out.append({**b, "kind": "block", "probes": probes})
+            u: BlockUnit = {**b, "kind": "block", "probes": probes}
+            out.append(u)
+            if not b.get("rest") and b["end"] - b["start"] < BESIDE_MAX_PX and len(probes) == len(b["probes"]):
+                eligible.append(u)
+    for u in near(eligible):
+        u["beside"] = True
+    return [u for u in out if not u.get("short") or u.get("beside")]
+
+
+def _anchors(
+    removed: Iterable[Removed],
+    ranges: Iterable[Range],
+    marks: set[int],
+    middle: Iterable[str],
+    known: Iterable[images.Signature],
+) -> list[strip.Rows]:
+    """Return the rows junk decisions removed that a beside block may lie next to.
+
+    Matches, cards, cuts and pieces of a decision that acted as no watermark: not in `marks`, nor the decision of a
+    head match whose key is a watermark key (mark_keys).
+    """
+    is_mark = mark_keys(middle, known)
+    acted = set(marks) | {r["decision"] for r in removed if r["where"] == "head" and is_mark(r["key"])}
+    out = [(r["start"], r["end"]) for r in removed if r["decision"] not in acted]
+    out += [
+        (r["start"], r["end"])
+        for r in ranges
+        if r["why"] in ("card", "cut", "piece") and r["decision"] is not None and r["decision"] not in acted
+    ]
     return out
 
 
@@ -842,6 +976,11 @@ def _no_match() -> an.Anchored:
     return {"added": [], "matched": [], "matches": [], "holes": [], "misses": []}
 
 
+def view(layout: an.Layout, render: an.Render) -> an.View:
+    """Return the strip as the matcher reads it: its span signatures and overlap extension from render."""
+    return an.View(layout, an.span_sigs(render), an.extender(layout, render), EDGE_PX)
+
+
 def _anchor(
     layout: an.Layout, removed: list[Removed], cuts: Sequence[an.Entry], render: an.Render | None
 ) -> tuple[an.View | None, an.Anchored]:
@@ -856,8 +995,8 @@ def _anchor(
     if render is None:
         msg = "a chained or cut junk decision is tried, but decide was given no render of the strip"
         raise ValueError(msg)
-    view = an.View(layout, an.span_sigs(render), an.extender(layout, render), EDGE_PX)
-    return view, an.anchored_ranges(view, removed, an.seeds(layout, removed, EDGE_PX), pool)
+    v = view(layout, render)
+    return v, an.anchored_ranges(v, removed, an.seeds(layout, removed, EDGE_PX), pool)
 
 
 def _tail_bands(
@@ -911,18 +1050,23 @@ def miss_rows(m: an.Miss) -> strip.Rows:
     return m["unit"]
 
 
-def miss_text(m: an.Miss) -> str:
-    """Return the text of a chain that should have matched and did not (SPEC "Junk decisions": chains and cuts)."""
+def miss_text(m: an.Miss, agreed_in: str | None = None) -> str:
+    """Return the text of a chain that should have matched and did not (SPEC "Junk decisions": chains and cuts).
+
+    agreed_in: the series a decision acting by agreement decided (store.Decisions' stand-in), whose way out is a plain
+    decision of its own; None: the decision is the series' own or global.
+    """
     what = "card" if m["unit"] is not None else "cut"
     a, b = miss_rows(m)
-    if m["why"] == "cap" and m["segment"] is not None:
-        return (
-            f"junk decision {m['decision']}'s {what} grows past its segment at rows {a}-{b}: fix or undo the decision"
-        )
-    return (
-        f"junk decision {m['decision']}'s card ({m['side']}) does not match beside rows {a}-{b}: "
+    fix = (
         "fix or undo the decision"
+        if agreed_in is None
+        else f"it acts here by agreement: give this series its own with junk redecide {m['decision']} junk --series "
+        f"{shlex.quote(agreed_in)}"
     )
+    if m["why"] == "cap" and m["segment"] is not None:
+        return f"junk decision {m['decision']}'s {what} grows past its segment at rows {a}-{b}: {fix}"
+    return f"junk decision {m['decision']}'s card ({m['side']}) does not match beside rows {a}-{b}: {fix}"
 
 
 def decide(
@@ -934,7 +1078,8 @@ def decide(
 ) -> StripDecision:
     """Apply decisions to a strip scan, in the old order (SPEC "Junk decisions": chains and cuts).
 
-    decide_unit(kind, sig text) -> the deciding row (dict-like with "id", "verdict", "key", "chain", "decided_at") or
+    decide_unit(kind, sig text) -> the deciding row (dict-like with "id", "verdict", "key", "chain", "decided_at",
+    "decider", and a stand-in's "agreeing" and "agreed_in": store.Decisions.decide's) or
     None; known: the series' watermark keys (parsed); cuts: the series' active cut decisions, oldest first; render(a,
     b): the image of strip rows [a, b), called only when a chain or a cut decision is tried (None: none may be).
     Returns {"removed": final ranges (after the join rule), "undecided": [{"kind", "start", "end", "where", "sig",
@@ -949,7 +1094,7 @@ def decide(
         row = decide_unit(kind, sig)
         return row if row is not None and row["verdict"] == "junk" else None
 
-    found, left = match_blocks(sc["blocks"], approve)  # 1
+    found, left = match_blocks(sc["blocks"], approve, sc["short"])  # 1
     removed = _removed(found)
     cut_entries = an.cut_pool(cuts)
     view, got = _anchor(layout, removed, cut_entries, render)  # 2-3
@@ -973,9 +1118,14 @@ def decide(
         + got["matched"]
         + late["matched"]
     )
-    undecided = review + _undecided_blocks(left, owned, decide_unit)  # 6
+    anchors = _anchors(removed, everything, marks, sc["middle"], known)
+    gone = [(r["start"], r["end"]) for r in everything]
+    units = [(b["start"], b["end"]) for b in [*sc["blocks"], *sc["short"]]]
+    near = functools.partial(beside, anchors=anchors, removed=gone, units=units)
+    undecided = review + _undecided_blocks(left, owned, decide_unit, near)  # 6
     final = settle(layout, everything, gutter(layout.width))  # 7
-    records = {miss_text(m): m for m in got["misses"] + late["misses"]}
+    agreed = {r["decision"]["id"]: r["decision"]["agreed_in"] for r in found if store.agreeing(r["decision"])}
+    records = {miss_text(m, agreed.get(m["decision"])): m for m in got["misses"] + late["misses"]}
     return {
         "removed": [_entry(r) for r in final],
         "undecided": sorted(undecided, key=lambda u: u["start"]),
@@ -989,9 +1139,9 @@ def decide(
 
 
 def matching_units(sc: StripScan, key: str) -> list[strip.Rows]:
-    """Return the scan's strip units (edge blocks, their pieces and remainders) whose signature matches key, sorted."""
+    """Return the scan's strip units (edge blocks, their pieces and remainders, short blocks) matching key, sorted."""
     want = images.sig_from_str(key)
-    units: list[tuple[int, int, str]] = []
+    units: list[tuple[int, int, str]] = [(s["start"], s["end"], s["sig"]) for s in sc["short"]]
     for b in sc["blocks"]:
         units.append((b["start"], b["end"], b["sig"]))
         for j in b["joins"]:

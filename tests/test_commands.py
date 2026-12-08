@@ -313,6 +313,7 @@ def test_junk_review_on_a_missing_database_exits_4_and_creates_none(tmp_path, mi
         ["junk", "redecide", "1", "keep"],
         ["junk", "undo", "1"],
         ["junk", "backup", "backups"],
+        ["junk", "offer", "1", "3"],
     ],
 )
 def test_junk_commands_on_a_missing_database_are_refused_and_create_none(tmp_path, missing, capsys, argv):
@@ -486,3 +487,14 @@ class _Rows(list):
 
     def fetchone(self):
         return self[0] if self else None
+
+
+@budget(load="db")
+def test_series_set_id_none_stores_a_human_none(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha", origin="kavita")
+    assert main(tmp_path, cfg, "series", "set-id", str(sid), "anilist", "--none") == 0, "the command succeeds"
+    assert rows(cfg, "SELECT source, origin, source_id FROM series_source_id WHERE series_id = %s", sid) == [
+        ("anilist", "human", "none")
+    ], "a human none is stored for the source"

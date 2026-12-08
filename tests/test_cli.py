@@ -42,6 +42,7 @@ ARGV = {
     "report": ["report"],
     "retry": ["retry", "1"],
     "chapter use": ["chapter", "use", "1", "2"],
+    "chapter take": ["chapter", "take", "1"],
     "chapter drop": ["chapter", "drop", "1"],
     "smoke": ["smoke"],
     "watch": ["watch"],
@@ -67,6 +68,7 @@ ARGV = {
     "junk backup": ["junk", "backup", "bak"],
     "junk cut": ["junk", "cut", "--spans", "1"],
     "junk inspect": ["junk", "inspect", "1"],
+    "junk offer": ["junk", "offer", "1", "3"],
     "junk late": ["junk", "late"],
     "junk restore": ["junk", "restore", "bak"],
     "junk review": ["junk", "review"],
@@ -116,6 +118,7 @@ SPEC = {
     "report": (set(), None, []),
     "retry": (set(), None, []),
     "chapter use": (set(), None, []),
+    "chapter take": (set(), None, ["share folders"]),
     "chapter drop": (set(), None, ["share folders"]),
     "smoke": (set(), None, ["workflow settings", "service settings"]),
     "watch": (set(), None, ["runtime version", "discord settings", "discord webhook"]),
@@ -145,6 +148,7 @@ SPEC = {
     "junk backup": (set(), None, []),
     "junk cut": ({"idle"}, None, [*LOCKED, "scratch space", "OCR device"]),
     "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
+    "junk offer": (set(), None, []),
     "junk late": (set(), None, ["workflow settings", "share folders", "scratch space"]),
     "junk restore": ({"idle", "idle exclusive"}, None, []),
     "junk review": (
@@ -858,3 +862,19 @@ def test_state_doctor_exits_1_on_kavita_refused_key_and_preserves_suwayomi_probl
     assert "kavita refused API key: HTTP 401 Unauthorized" in out
     assert "dead suwayomi_manga 101 on series" in out
     assert "warning: suwayomi unreachable, skipped link check" in out
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("argv", "error"),
+    [
+        (["series", "set-id", "1", "anilist"], "is required"),
+        (["series", "set-id", "1", "anilist", "2", "--none"], "not allowed"),
+    ],
+    ids=["neither", "both"],
+)
+def test_set_id_takes_exactly_one_of_an_id_and_none(argv, error, capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(argv)
+    assert exit_.value.code == 2, "a usage error"
+    assert error in capsys.readouterr().err, "argparse names the conflict"

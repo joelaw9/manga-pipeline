@@ -542,10 +542,10 @@ def _agreed(known: Iterable[ids.Known]) -> dict[str, str]:
 def _id_for(known: list[ids.Known], source: str, searcher: Callable[[], str | None]) -> str | None:
     """Return the source's agreed id, else the id searcher() finds, else None.
 
-    A found id is then known as a search hit, and checked to agree.
+    A found id is then known as a search hit, and checked to agree. A declined source (ids.declined) is never searched.
     """
     value = _agreed(known).get(source)
-    if value is None:
+    if value is None and source not in ids.declined(known):
         value = searcher()
         if value is not None:
             known.append((source, "search", value))
@@ -621,7 +621,7 @@ def _store_disagreement(
             return False
         _store_ids(conn, series["id"], known)
         workflow.needs_human(
-            conn, "series", series["id"], f"{problem} -> fix in Kavita or `series set-id SERIES SOURCE ID`"
+            conn, "series", series["id"], f"{problem} -> fix in Kavita or `series set-id SERIES SOURCE (ID | --none)`"
         )
     return True
 

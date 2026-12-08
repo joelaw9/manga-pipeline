@@ -478,7 +478,7 @@ def test_the_rest_of_a_split_span_of_the_right_height_but_other_tiles_misses():
 def test_the_matcher_refuses_a_version_whose_exact_segment_is_outermost():
     lay = layout(10000, [(0, 9800)])
     view = an.View(lay, lambda _a, _b: tile(9500), keep_extent, EDGE)
-    with pytest.raises(ValueError, match="exact segment not followed"):
+    with pytest.raises(ValueError, match="exact segment is not followed by another piece"):
         an.try_version(view, version(exact("cut", 9500, 9800)), "above", 10000, [])
 
 
@@ -575,6 +575,29 @@ def test_the_rest_of_a_split_span_never_extends_across_its_exact_keep():
     [(s, _, taken)] = calls
     assert s == (0, 507), calls
     assert (507, 600) in taken, "the glued keep's rows count as taken for the rest of its span"
+
+
+@budget(load="pure")
+def test_a_middle_exact_cut_takes_its_rows_between_2_glued_pieces():
+    lay = layout(20000, [(0, 900), (1000, 20000)])
+    v = version(exact("keep", 0, 300), exact("cut", 300, 600), seg("keep", 600, 900))
+    sigs = {(0, 300): sig(0), (300, 600): sig(300), (600, 900): sig(600)}
+    got = run(lay, [], [entry(7, "below", v)], sigs)
+    assert ranges(got) == [(300, 600, 7, "cut")], "only the middle piece's rows are removed"
+
+
+@budget(load="pure")
+def test_a_cut_beside_a_split_span_stops_at_its_nearest_keep_piece():
+    lay = layout(20000, [(0, 500), (502, 1000), (1100, 20000)])
+    v = version(seg("cut", 0, 500), exact("keep", 502, 600), exact("cut", 600, 800), seg("keep", 800, 1000))
+    sigs = {(0, 500): sig(0), (502, 600): sig(502), (600, 800): sig(600), (800, 1000): sig(800)}
+    calls = []
+    got = run(lay, [], [entry(7, "below", v)], sigs, extend=grow_to({(0, 500): (0, 700)}, calls))
+    assert ranges(got) == [], "the cut's ink reaches the split span's keep piece nearest it: no match"
+    [(s, blocked, taken)] = calls
+    assert s == (0, 500), calls
+    assert (502, 600) in blocked, "the group's piece facing the cut is its keep: blocked"
+    assert (600, 800) not in taken, "the group's cut piece beyond its keep is not what the cut faces"
 
 
 # ---------------------------------------------------------------- extension and its cap (synthetic)

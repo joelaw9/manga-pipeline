@@ -8,7 +8,7 @@ than 2 SHOWN items is cut to its first and last SHOWN, with its total.
 
 from collections.abc import Sequence
 
-from manga_pipeline import config, db, images, strip
+from manga_pipeline import config, db, images, strip, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, chapter_scan, strip_units
 from manga_pipeline.stages import junk as junk_stage
@@ -88,14 +88,22 @@ def waiting_line(conn: db.Connection, row: db.Row) -> str:
     """Return the chapters waiting on the candidate (candidates.WAITING_FOR) by id.
 
     For a strip block, probe or piece, each shown chapter with the rows of its units matching the candidate; only the
-    shown chapters' scans are read.
+    shown chapters' scans are read; one not current (workflow.SCANNED) is shown as "scan not current: no rows".
     """
     query = sql.SQL("SELECT js.chapter_id FROM {} ORDER BY 1")
     ids = [int(r[0]) for r in conn.execute(query.format(candidates.WAITING_FOR), (row["id"],))]
     listed = shown(ids)
     rows: dict[int, list[strip.Rows]] = {}
+    stale: set[int] = set()
     if row["kind"] in STRIP_KINDS:
-        for r in conn.execute("SELECT chapter_id, scan FROM junk_scan WHERE chapter_id = ANY(%s)", (listed,)):
+        scans = sql.SQL("""SELECT s.chapter_id, s.scan, {} AS current
+            FROM junk_scan s JOIN chapter c ON c.id = s.chapter_id WHERE s.chapter_id = ANY(%s)""").format(
+            workflow.SCANNED.format(c=sql.Identifier("c"))
+        )
+        for r in conn.execute(scans, (listed,)):
+            if not r["current"]:  # scanned by an older program: its stage scans it again
+                stale.add(int(r["chapter_id"]))
+                continue
             sc = junk_stage.read_scan(r["scan"])
             if sc["layout"] == "strip":  # a piece cut inside a block at decide time is in no scan: no rows
                 found = (
@@ -104,7 +112,12 @@ def waiting_line(conn: db.Connection, row: db.Row) -> str:
                     else strip_units.matching_units(sc, row["key"])
                 )
                 rows[int(r["chapter_id"])] = found
-    items = [f"{c}" + (" rows " + ",".join(f"{a}:{b}" for a, b in rows[c]) if rows.get(c) else "") for c in listed]
+    items = [
+        f"{c} scan not current: no rows"
+        if c in stale
+        else f"{c}" + (" rows " + ",".join(f"{a}:{b}" for a, b in rows[c]) if rows.get(c) else "")
+        for c in listed
+    ]
     return f"waiting chapters {len(ids)}: {joined(items, len(ids))}"
 
 

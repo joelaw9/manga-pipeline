@@ -631,3 +631,48 @@ def test_sibling_at_discover_is_another_chapter_still_to_finish_discover(tmp_pat
         add_chapter(conn, add_series(conn, name="Beta"), '["",null,null,1,""]')
         got = discover.sibling_at_discover(conn, sid, own)
     assert got is want, "a ready or claimed chapter of the series at discover; not itself, not another series'"
+
+
+def library_row_with_anilist(world, *values):
+    """Add a Kavita series, let intake make its row, give it the AniList values (origin, id); return its id."""
+    world.kavita_series("Solo Leveling")
+    world.run(intake)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE origin = 'kavita'")
+    for origin, value in values:
+        world.rows("INSERT INTO series_source_id VALUES (%s, 'anilist', %s, %s) RETURNING 1", sid, origin, value)
+    return sid
+
+
+def linked_series(world, manga_id):
+    return world.rows("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", manga_id)
+
+
+@budget(load="db", seconds=4)
+def test_a_manga_matches_a_series_by_its_source_id(world):
+    sid = library_row_with_anilist(world, ("import", "188747"))
+    manga = world.manga("Another Title")
+    world.suwayomi.add_tracker(manga, 2, 188747)
+    world.download(manga, "Chapter 1")
+    scan(world)
+    assert linked_series(world, manga) == [(sid,)], "an id the series holds links the manga"
+
+
+@budget(load="db", seconds=4)
+def test_a_human_id_equal_to_the_manga_s_links_it_beside_a_differing_import_id(world):
+    sid = library_row_with_anilist(world, ("import", "5"), ("human", "188747"))
+    manga = world.manga("Another Title")
+    world.suwayomi.add_tracker(manga, 2, 188747)
+    world.download(manga, "Chapter 1")
+    scan(world)
+    assert linked_series(world, manga) == [(sid,)], "the human id is the series' id: it links the manga"
+
+
+@budget(load="db", seconds=4)
+@pytest.mark.parametrize("human", ["none", "5"])
+def test_an_id_a_human_value_overrides_matches_no_series(world, human):
+    sid = library_row_with_anilist(world, ("import", "188747"), ("human", human))
+    manga = world.manga("Another Title")
+    world.suwayomi.add_tracker(manga, 2, 188747)
+    world.download(manga, "Chapter 1")
+    scan(world)
+    assert (sid,) not in linked_series(world, manga), "a human value for the source wins over the import id"

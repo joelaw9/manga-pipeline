@@ -292,15 +292,30 @@ def source_ids(manga: suwayomi_replies.Manga) -> list[metadata_ids.Pair]:
 
 
 def _by_source_id(conn: db.Connection, pairs: Collection[metadata_ids.Pair]) -> list[db.Row]:
-    """Return the series rows holding any of the ids, from any origin; 2 or more is a double hit."""
+    """Return the series rows holding any of the ids, from any origin; 2 or more is a double hit.
+
+    An id counts as held as metadata_ids.counted says: not when the series holds a differing `human` value for that
+    source (an id or metadata_ids.NONE).
+    """
     if not pairs:
         return []
-    return conn.execute(
-        """SELECT DISTINCT s.* FROM series_source_id i JOIN series s ON s.id = i.series_id
-        WHERE (i.source, i.source_id) IN (SELECT * FROM unnest(%s::text[], %s::text[]))
-        ORDER BY s.id""",
+    wanted = set(pairs)
+    known: dict[int, list[metadata_ids.Known]] = {}
+    for r in conn.execute(
+        """SELECT series_id, source, origin, source_id FROM series_source_id WHERE series_id IN (
+            SELECT series_id FROM series_source_id
+            WHERE (source, source_id) IN (SELECT * FROM unnest(%s::text[], %s::text[])))""",
         ([p[0] for p in pairs], [p[1] for p in pairs]),
-    ).fetchall()
+    ):
+        known.setdefault(r["series_id"], []).append((r["source"], r["origin"], r["source_id"]))
+    held = sorted(
+        sid
+        for sid, rows in known.items()
+        if any((source, value) in wanted for source, values in metadata_ids.counted(rows).items() for value in values)
+    )
+    if not held:
+        return []
+    return conn.execute("SELECT * FROM series WHERE id = ANY(%s) ORDER BY id", (held,)).fetchall()
 
 
 def _strict_key(name: str) -> str:

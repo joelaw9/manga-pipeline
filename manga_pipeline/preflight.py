@@ -215,6 +215,8 @@ def workflow_settings(cfg: config.Config) -> str | None:
         ("convert.workers", 1),
         ("junk.review_limit", 1),
         ("junk.review_batch", 1),
+        ("junk.review_min", 0),
+        ("junk.review_max_wait_minutes", 1),
         *((f"metadata.{name}", 1) for name in cfg["metadata"]),
     ):
         section, name = key.split(".")
@@ -312,9 +314,14 @@ def image_tools(cfg: config.Config) -> str | None:
     ]
     if missing:
         problems.append(f"not an existing file: {', '.join(missing)}")
-    if not pil_features.check("avif"):
-        problems.append("Pillow lacks AVIF support")
+    if avif := pillow_avif(cfg):
+        problems.append(avif)
     return "; ".join(problems) or None
+
+
+def pillow_avif(_cfg: config.Config) -> str | None:
+    """Check that Pillow decodes AVIF."""
+    return None if pil_features.check("avif") else "Pillow lacks AVIF support"
 
 
 def scorer(cfg: config.Config) -> str | None:

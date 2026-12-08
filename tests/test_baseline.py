@@ -492,6 +492,38 @@ def test_a_series_whose_files_cannot_be_adopted_needs_a_human_naming_them(world,
 
 
 @budget(load="db", seconds=3)
+@pytest.mark.parametrize(("bad", "want"), [(1, [2, 3, 4]), (4, [1, 2, 3])], ids=["first", "last"])
+def test_a_sampled_file_that_cannot_be_decoded_is_left_out_and_the_sample_picked_again(world, monkeypatch, bad, want):
+    files = {f"Ch.{n}.cbz": chapter_file(*range(n * 10, n * 10 + n)) for n in (1, 2, 3, 4)}  # Ch.n holds n pages
+    files[f"Ch.{bad}.cbz"] = BAD_FILES["undecodable"][1]
+    library_series(world, files)
+    measured = []
+
+    def classify(chapters, *_args):
+        measured.extend(len(pages) for pages in chapters)
+        return "strip", "measured", []
+
+    monkeypatch.setattr(adoption.strip, "classify_layout", classify)
+    world.run(intake)
+    assert world.rows("SELECT status, status_reason FROM series") == [("ok", None)], "the series is adopted"
+    assert world.rows("SELECT count(*) FROM published_file WHERE origin = 'library'") == [(4,)], (
+        "every file is adopted, the undecodable one too: its conversion reads its pages"
+    )
+    assert measured == want, "first, middle and last picked again over the 3 files left (Ch.n has n pages)"
+    assert world.rows("SELECT layout, origin FROM series_conversion") == [("strip", "computed")]
+
+
+@budget(load="db", seconds=3)
+def test_a_series_none_of_whose_files_decodes_needs_a_human_naming_them(world):
+    library_series(world, {f"Ch.{n}.cbz": BAD_FILES["undecodable"][1] for n in (1, 2, 3, 4)})
+    world.run(intake)
+    ((status, reason),) = world.rows("SELECT status, status_reason FROM series")
+    assert status == "needs_human", "no layout can be measured"
+    assert all(f"Ch.{n}.cbz" in reason for n in (1, 2, 3, 4)), "the reason names every file left out"
+    assert world.rows("SELECT count(*) FROM published_file") == [(0,)], "nothing is recorded"
+
+
+@budget(load="db", seconds=3)
 def test_a_chapter_restarting_per_volume_is_not_2_files_of_1_chapter(world):
     library_series(world, {"Vol.1 Ch.1.cbz": chapter_file(1), "Vol.2 Ch.1.cbz": chapter_file(2)})
     world.run(intake)

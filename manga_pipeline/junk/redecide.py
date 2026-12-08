@@ -36,8 +36,13 @@ class Step(NamedTuple):
     retire: bool
 
 
-def _checked(conn: db.Connection, ids: Sequence[int], verdict: str, *, global_only: bool) -> list[db.Row]:
-    """Return the decisions ids, active, of the other verdict (and global, when global_only); Refused otherwise."""
+def _checked(
+    conn: db.Connection, ids: Sequence[int], verdict: str, *, global_only: bool, copies: bool = False
+) -> list[db.Row]:
+    """Return the decisions ids, active, of the other verdict (and global, when global_only); Refused otherwise.
+
+    copies: a series decision of the verdict is allowed too (--series copies it into the series named).
+    """
     if verdict not in VERDICTS:
         msg = f"verdict must be one of {VERDICTS}, got {verdict!r}"
         raise Refused(msg)
@@ -49,7 +54,7 @@ def _checked(conn: db.Connection, ids: Sequence[int], verdict: str, *, global_on
         if row["kind"] == "cut":
             msg = f"junk decision {row['id']} is a cut decision: it changes only by junk undo of the act that wrote it"
             raise Refused(msg)
-        if row["verdict"] == verdict:
+        if row["verdict"] == verdict and not (copies and row["series_key"] != store.GLOBAL):
             msg = f"junk decision {row['id']} is {verdict} already"
             raise Refused(msg)
         if global_only and row["series_key"] != store.GLOBAL:
@@ -102,14 +107,15 @@ def redecide(conn: db.Connection, ids: Sequence[int], verdict: str, at: str) -> 
 def redecide_in(conn: db.Connection, ids: Sequence[int], verdict: str, series: Sequence[str], at: str) -> int:
     """Re-decide decisions to verdict in the series named only (--series); the decisions named stay.
 
-    A global decision, or a series decision (D12 (b): a series opting out of an agreement it is one of): each series
-    named gets a decision of verdict on its kind and key. Refused for a series decision of a kind agreement never
-    decides (a tail piece) or naming its own series, and for 2 decisions that would write 1 key in 1 series.
+    A global decision, or a series decision (D12 (b): a series opting out of an agreement it is one of; of its own
+    verdict too: a series taking it as a plain decision of its own, with no chain): each series named gets a decision
+    of verdict on its kind and key. Refused for a series decision of a kind agreement never decides (a tail piece) or
+    naming its own series, and for 2 decisions that would write 1 key in 1 series.
     """
     if len(set(series)) != len(series):
         msg = f"a series is named twice: {list(series)}"
         raise Refused(msg)
-    rows = _checked(conn, ids, verdict, global_only=False)
+    rows = _checked(conn, ids, verdict, global_only=False, copies=True)
     for row in rows:
         if row["series_key"] == store.GLOBAL:
             continue

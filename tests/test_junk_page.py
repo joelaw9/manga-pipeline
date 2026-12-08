@@ -5,8 +5,10 @@ and decide() on small scans. The band, size and text tests are ported from the b
 and tests/test_segmentation.py; the page sizes are recorded from real chapters.
 """
 
+import base64
 import functools
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 import numpy as np
@@ -411,6 +413,18 @@ def test_unjoined_sliver_is_listed():
 
 
 @budget(load="pure")
+def test_with_no_middle_page_the_chapter_shape_is_the_range():
+    """1155 ch2900: 4 pages of 650 x 924 (1.422), all edge pages, series shape 1.332: none is 'tall'."""
+    assert cands([(650, 924)] * 4, aspects=[1.332]) == [], "a short chapter of its own shape lists no page"
+
+
+@budget(load="pure")
+def test_a_one_page_chapter_is_measured_against_the_series_shape():
+    """1155: a 1-page chapter of 900 x 1350 (1.5), series shape 1.332: no chapter to compare with, so 'tall'."""
+    assert cands([(900, 1350)], aspects=[1.332]) == [(1, "tall")], "1 page has no chapter shape"
+
+
+@budget(load="pure")
 def test_a_chapter_of_cover_named_pages_only_has_no_candidates():
     """No content page: nothing to list."""
     assert cands([(700, 1000)], pages=["cover.jpg"]) == [], "no content page, no candidate"
@@ -563,6 +577,7 @@ def hand_scan(frame_on=None) -> page_units.PageScan:
         "edges": [{"page": i, "sig": f"s{i}", "frame": f"f{i}" if i == frame_on else None} for i in (0, 1, 3, 4, 5)],
         "white": [],
         "bands": {},
+        "halves": [],
         "rows": {},
         "aspects": [ASPECT],
         "marks": [],
@@ -649,6 +664,88 @@ def test_an_edge_page_whose_junk_bands_leave_too_little_is_still_offered_as_band
     (page,) = [u for u in out["undecided"] if u["page"] == 0 and u["kind"] != "band"]
     assert page["reasons"] == ["band"], "too_much still offers the parent edge page"
     assert out["edit"]["bands"] == [], "too_much leaves the page whole"
+
+
+CARD = 400  # a scanlator card glued onto a page behind a 40 px gutter, then the whole cut into 2 equal halves
+
+
+def halved(full):
+    """Cut an image into 2 equal halves (the first 1 px taller when its height is odd)."""
+    cut = (full.height + 1) // 2
+    return [full.crop((0, 0, 600, cut)), full.crop((0, cut, 600, full.height))]
+
+
+def halved_chapter(tmp_path, *, card=True):
+    """6 content pages: a card on top of page 0 and under page 3, each halved (pairs 0-1 and 4-5), 2 art pages."""
+    head = fx.stack(fx.warning_banner(height=CARD), (40, 600), art(seed=7)) if card else art(1292, seed=7)
+    tail = fx.stack(art(seed=8), (40, 600), fx.warning_banner(height=CARD)) if card else art(1292, seed=8)
+    return scan_of(tmp_path, [*halved(head), art(seed=2), art(seed=3), *halved(tail)])
+
+
+def band_rows(sc):
+    """{(kind, key): junk row} for every band of a scan."""
+    return {("band", b["sig"]): row(n, "junk") for n, b in enumerate((b for bs in sc["bands"].values() for b in bs), 1)}
+
+
+@budget(4.0, load="fs")
+def test_a_halved_pair_is_band_scanned_stacked_at_its_outer_edge(tmp_path):
+    """The head pair's card is a top band of its first half, the tail pair's a bottom band of its second; no other."""
+    sc = halved_chapter(tmp_path)
+    assert sc["halves"] == [[0, 1], [4, 5]], "both pairs gave a band"
+    assert sorted(sc["bands"]) == ["0", "5"], "a band only at each pair's outer edge, on the half it lies in"
+    ((top,), (bottom,)) = sc["bands"]["0"], sc["bands"]["5"]
+    assert (top["where"], top["box"]) == ("top", [0, 0, 600, top["cut"]]), "the card on the first half"
+    assert CARD <= top["cut"] <= CARD + 42, "cut at the card's gutter (its edge's sharpest row)"
+    assert (bottom["where"], bottom["box"]) == ("bottom", [0, bottom["cut"], 600, 646]), "the card on the second half"
+    assert 852 - 646 - 2 <= bottom["cut"] <= 852 + 40 - 646, "cut at the card's gutter, in the second half's rows"
+
+
+@budget(4.0, load="fs")
+def test_junk_halved_bands_are_cropped_and_each_pair_joined_once(tmp_path):
+    """Junk cards: both halves cropped, each pair rejoined once (the cropped tail half is also a sliver)."""
+    sc = halved_chapter(tmp_path)
+    crops = {0: [0, sc["bands"]["0"][0]["cut"], 600, 646], 5: [0, 0, 600, sc["bands"]["5"][0]["cut"]]}
+    alone = page_units.decide({**sc, "halves": []}, decider(band_rows(sc)))
+    assert alone["edit"]["join"] == [[4, 5]], "precondition: slice repair joins the cropped tail half on its own"
+    out = page_units.decide(sc, decider(band_rows(sc)))
+    assert out["edit"]["bands"] == [{"page": i, "box": crops[i]} for i in (0, 5)], "the cards are cropped off"
+    assert sorted(out["edit"]["join"]) == [[0, 1], [4, 5]], "each pair rejoined, once"
+    assert out["undecided"] == [u for u in out["undecided"] if u["kind"] != "band"], "no band is left undecided"
+
+
+@budget(4.0, load="fs")
+def test_kept_halved_bands_still_rejoin_the_pair(tmp_path):
+    """A kept card stays on its page; the pair is 1 image and is rejoined."""
+    sc = halved_chapter(tmp_path)
+    out = page_units.decide(sc, decider({k: row(1, "keep") for k in band_rows(sc)}))
+    assert (out["edit"]["bands"], out["edit"]["join"]) == ([], [[0, 1], [4, 5]]), "joined, not cropped"
+
+
+@budget(4.0, load="fs")
+def test_a_dropped_half_is_not_joined(tmp_path):
+    """A page junk on the first half drops it; its pair is not joined."""
+    sc = halved_chapter(tmp_path)
+    out = page_units.decide(sc, decider({("page", edge(sc, 0)["sig"]): row(1, "junk")}))
+    assert out["edit"]["drop_pages"] == [0], "the half is dropped"
+    assert out["edit"]["join"] == [[4, 5]], "only the other pair is joined"
+
+
+@budget(4.0, load="fs")
+def test_a_halved_pair_whose_band_is_unsignable_stays_2_pages(tmp_path):
+    """An unsignable band could take no decision: the pair is not recorded, so it is not joined and stays offered."""
+    with mock.patch.object(page_units.store, "unsignable", return_value=True):
+        sc = halved_chapter(tmp_path)
+    assert (sc["halves"], sc["bands"]) == ([], {}), "an unsignable band is no band: no pair"
+
+
+@budget(4.0, load="fs")
+def test_a_halved_pair_with_no_band_stays_2_pages(tmp_path):
+    """Halves of 1 tall art image give no band: no pair is recorded or joined, and the halves keep their size reason."""
+    sc = halved_chapter(tmp_path, card=False)
+    assert (sc["halves"], sc["bands"]) == ([], {}), "no band, no pair"
+    out = page_units.decide(sc, decider({}))
+    assert out["edit"]["join"] == [], "nothing joined"
+    assert {u["page"]: u["reasons"] for u in out["undecided"]}[0] == ["short"], "the half is still offered as today"
 
 
 @budget(load="pure")
@@ -789,6 +886,121 @@ def test_an_undecided_band_on_a_middle_page_is_a_candidate_at_1_chapter(tmp_path
     assert (band["page"], band["reasons"]) == (2, ["band"]), "offered by its own chapter, on any page"
 
 
+BAND_SIG = images.sig_to_str(((0x0F0F0F0F0F0F0F0F,), 3.0))
+TWO_SHAPES = [1.332, 1.422]  # series 1155's page shapes: whole chapters come in either
+
+
+def two_shape_scan(page: tuple[int, int], rest: tuple[int, int], aspects=TWO_SHAPES) -> page_units.PageScan:
+    """Build an 8-page scan: middle page 3 of size `page` with an undecided top band, the other pages `rest`."""
+    w, h = page
+    sizes = [list(rest)] * 8
+    sizes[3] = [w, h]
+    band: page_units.Band = {
+        "where": "top",
+        "cut": 90,
+        "height": 90,
+        "how": "gap",
+        "sig": BAND_SIG,
+        "box": [0, 0, w, 90],
+    }
+    return {
+        "layout": "pages",
+        "split": False,
+        "content": list(range(8)),
+        "sizes": sizes,
+        "edges": [{"page": i, "sig": f"s{i}", "frame": None} for i in (0, 1, 5, 6, 7)],
+        "white": [],
+        "bands": {"3": [band]},
+        "halves": [],
+        "rows": {},
+        "aspects": list(aspects),
+        "marks": [],
+    }
+
+
+def band_reasons(sc: page_units.PageScan, rows=None) -> list[list[str]]:
+    return [u["reasons"] for u in page_units.decide(sc, decider(rows or {}))["undecided"] if u["kind"] == "band"]
+
+
+@budget(load="pure")
+def test_a_band_on_a_page_of_its_chapters_shape_is_offered_only_by_recurrence():
+    """1155: a chapter of 650 x 924 pages (1.422) against series shape 1.332: every page is band-scanned.
+
+    The band found on a page of the chapter's own shape (an art slice, unique to its page) keeps its unit, with no
+    per-chapter reason: only recurrence offers it.
+    """
+    assert band_reasons(two_shape_scan((650, 924), (650, 924))) == [[]], "no per-chapter 'band' reason"
+
+
+def credits_ending(sc: page_units.PageScan) -> page_units.PageScan:
+    """Give a scan's tail edge pages text features: a gray chapter whose last page (7) is a credits page."""
+    gray: page_units.TextFeatures = {"plain": 0.3, "mid": 0.3, "chroma": 0.0}
+    credit_page: page_units.TextFeatures = {"plain": 0.9, "mid": 0.0, "chroma": 0.01}
+    for u in sc["edges"]:
+        if u["page"] in (5, 6, 7):
+            u["text"] = credit_page if u["page"] == 7 else gray
+    return sc
+
+
+def page_reasons(sc: page_units.PageScan, page: int, rows=None) -> list[str]:
+    (unit,) = [
+        u for u in page_units.decide(sc, decider(rows or {}))["undecided"] if u["page"] == page and u["kind"] != "band"
+    ]
+    return unit["reasons"]
+
+
+@budget(load="pure")
+def test_a_page_of_its_chapters_shape_with_only_undecided_bands_is_judged_as_a_page():
+    """Such a band offers nothing at 1 chapter, so its page is no band page: the page rules judge it.
+
+    The band scan cut a gutter on last page 7, a credits page of the chapter's shape: the page is offered as 'text'.
+    Once a decision covers its band, it is a band page again (not double-offered).
+    """
+    sc = two_shape_scan((650, 924), (650, 924))
+    sc["bands"] = {"7": sc["bands"]["3"]}
+    sc = credits_ending(sc)
+    assert page_reasons(sc, 7) == ["text"], "judged as a page"
+    assert page_reasons(sc, 7, {("band", BAND_SIG): row(1, "keep")}) == [], "a decided band keeps it a band page"
+
+
+@budget(load="pure")
+def test_a_junk_band_on_a_page_of_its_chapters_shape_is_still_cropped():
+    """A decided junk band on such a page is cropped as before (credit strips inside 1.42 pages in 1155)."""
+    out = page_units.decide(two_shape_scan((650, 924), (650, 924)), decider({("band", BAND_SIG): row(1, "junk")}))
+    assert out["edit"]["bands"] == [{"page": 3, "box": [0, 90, 650, 924]}], "decisions apply as before"
+    assert [u for u in out["undecided"] if u["kind"] == "band"] == [], "a decided band is no unit"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("page", "rest", "aspects"),
+    [
+        ((650, 1040), (650, 924), TWO_SHAPES),
+        ((650, 924), (650, 866), TWO_SHAPES),
+        ((600, 1000), (600, 852), [ASPECT]),
+        ((1131, 1608), (650, 924), TWO_SHAPES),
+        ((650, 900), (650, 924), TWO_SHAPES),
+        ((650, 924), (650, 1300), TWO_SHAPES),
+    ],
+    ids=[
+        "taller-than-its-chapter",
+        "mixed-chapter",
+        "one-shape-series",
+        "another-width",
+        "shorter-than-its-chapter",
+        "no-chapter-shape",
+    ],
+)
+def test_a_band_on_a_page_taller_than_its_chapters_shape_has_the_band_reason(page, rest, aspects):
+    """A 1.6 page in a 1.422 chapter, a 1.422 page in a 1.332 chapter, a 1.667 page in a 1.42 series: 'band'.
+
+    So is a page of the chapter's aspect at another width (a scanlator's 1131 x 1608 page among 650 x 924): a band
+    page is no size candidate, so its band is what offers it; a page more than 1 % shorter than its chapter's shape
+    (1.385 among 1.422); and any band of a chapter with no shape of its own (1 page-like page among strips).
+    """
+    assert band_reasons(two_shape_scan(page, rest, aspects)) == [["band"]], "offered by its own chapter"
+
+
 @budget(3.0, load="fs")
 def test_an_unsignable_band_is_no_band_and_its_edge_page_is_judged_as_a_page(tmp_path):
     """An unsignable band is no band, and its edge page is judged as a page.
@@ -823,6 +1035,64 @@ def stored(row_id, series_key, kind, verdict):
         chain=None,
         bundle=False,
     )
+
+
+OTHER_SIG = images.sig_to_str(((0x00FF00FF00FF00FF,), 3.0))
+
+
+def two_band_scan(h: int, top_cut: int, bottom_cut: int) -> page_units.PageScan:
+    """two_shape_scan's 8 pages of 768 x 1092, page 3 768 x h with a top band (BAND_SIG) and a bottom band (OTHER_SIG).
+
+    Its edge rows are noise (no page continues another), under every key slice repair may read.
+    """
+    sc = two_shape_scan((768, h), (768, 1092), [1092 / 768])
+    noise = np.random.default_rng(0).integers(0, 256, (2, strip.SEAM_ROWS, 768), np.uint8)
+    packed = [base64.b64encode(x.tobytes()).decode() for x in noise]
+    crops = [[0, 0, 768, c] for c in (top_cut, bottom_cut)] + [[0, c, 768, h] for c in (top_cut, bottom_cut)]
+    sc["rows"] = dict.fromkeys([*map(str, range(8)), *(f"3:{','.join(map(str, b))}" for b in crops)], packed)
+    sc["bands"]["3"] = [
+        {"where": "top", "cut": top_cut, "height": top_cut, "how": "gap", "sig": BAND_SIG, "box": [0, 0, 768, top_cut]},
+        {
+            "where": "bottom",
+            "cut": bottom_cut,
+            "height": h - bottom_cut,
+            "how": "gap",
+            "sig": OTHER_SIG,
+            "box": [0, bottom_cut, 768, h],
+        },
+    ]
+    return sc
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("h", "cuts", "decided", "boxes", "crop"),
+    [
+        # 3740 p8: a story page over 2 ad pages, both bands new: the top band (the story and the ads' top) crosses the
+        # bottom band's cut; each is shown in its own rows, the story alone and the ads but their top
+        (2686, (1600, 1092), {}, {"top": [0, 0, 768, 1092], "bottom": [0, 1600, 768, 2686]}, None),
+        # the bottom band (the ads) is junk: the top band shows the story page the crop keeps
+        (2686, (1600, 1092), {OTHER_SIG: "junk"}, {"top": [0, 0, 768, 1092]}, [0, 0, 768, 1092]),
+        # the mirror (2554 p0): the top band is junk, the bottom band shows the page under it
+        (2686, (1600, 1092), {BAND_SIG: "junk"}, {"bottom": [0, 1600, 768, 2686]}, [0, 1600, 768, 2686]),
+        # the other band is decided keep: nothing is cropped, the band still shows only its own rows
+        (2686, (1600, 1092), {OTHER_SIG: "keep"}, {"top": [0, 0, 768, 1092]}, None),
+        # the bands do not cross: each is shown whole
+        (2400, (900, 1500), {}, {"top": [0, 0, 768, 900], "bottom": [0, 1500, 768, 2400]}, None),
+    ],
+    ids=["both-new", "bottom-junk", "top-junk", "beside-keep", "apart"],
+)
+def test_a_band_crossing_its_pages_other_band_is_shown_in_its_own_rows(h, cuts, decided, boxes, crop):
+    """3740: a band crossing the other band's cut showed the story and the ads' top: junk on it cropped the story.
+
+    The shared rows lie on the junk band's side, so each band is shown without them: the page alone, the junk alone.
+    """
+    rows = {("band", s): row(1, v) for s, v in decided.items()}
+    out = page_units.decide(two_band_scan(h, *cuts), decider(rows))
+    got = {u["where"]: u["box"] for u in out["undecided"] if u["kind"] == "band"}
+    assert got == boxes, "an undecided band is shown in the rows the page's other band does not cover"
+    want = [] if crop is None else [{"page": 3, "box": crop}]
+    assert out["edit"]["bands"] == want, "the junk crop is as before"
 
 
 def framed_scan() -> page_units.PageScan:
@@ -996,3 +1266,70 @@ def test_a_frame_keep_does_not_suppress_band_cropping(tmp_path):
     assert junk_stage.agreed_units(sc, applied, memo) == ["band on page 0 junk by decisions 2 3"], (
         "agreed band cropped off a frame-kept page is logged"
     )
+
+
+# ---------------------------------------------------------------- offered pages (junk offer)
+
+
+def offered_scan(tmp_path, offered) -> page_units.PageScan:
+    """scan_of 8 art pages (edge pages 0, 1, 5, 6, 7) with the pages `offered` made units by with_offers."""
+    ims = [art(seed=s) for s in range(8)]
+    sc = scan_of(tmp_path, ims)
+    paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
+    out = page_units.with_offers(sc, paths, [False] * 8, offered)
+    assert out["split"] is False, "the chapter is not split"
+    return out
+
+
+@budget(2.0, load="fs")
+def test_an_offered_middle_page_is_a_page_unit_offered_by_its_signature(tmp_path):
+    sc = offered_scan(tmp_path, {3})
+    assert [u["page"] for u in sc["edges"]] == [0, 1, 3, 5, 6, 7], "the offered middle page joins the units, in order"
+    unit = edge(sc, 3)
+    assert unit.get("offered") is True, "it is marked offered"
+    assert unit["sig"], "it is keyed by its signature"
+    (got,) = [u for u in page_units.decide(sc, decider({}))["undecided"] if u["page"] == 3]
+    assert got == {"kind": "page", "key": unit["sig"], "page": 3, "reasons": [page_units.OFFERED], "offered": True}, (
+        "undecided, it is a page unit with the offered reason"
+    )
+
+
+@budget(2.0, load="fs")
+def test_a_page_junk_decision_drops_an_offered_middle_page(tmp_path):
+    sc = offered_scan(tmp_path, {3})
+    out = page_units.decide(sc, decider({("page", edge(sc, 3)["sig"]): row(1, "junk")}))
+    assert out["edit"]["drop_pages"] == [3], "a page decision decides an offered page wherever it sits"
+
+
+@budget(2.0, load="fs")
+def test_an_offered_page_has_no_frame_so_no_frame_decision_decides_it(tmp_path):
+    """A frame keep on an edge page's frame keeps it; offered, the page holds no frame key (and no frame sighting)."""
+    ims = [art(seed=s) for s in range(8)]
+    sc = scan_of(tmp_path, ims)
+    edge(sc, 7)["frame"] = "frame-of-7"  # decider matches exact keys: any text stands in for a frame key
+    keep = decider({("frame", "frame-of-7"): row(1, "keep")})
+    assert present(page_units.page_decision(edge(sc, 7), keep))["verdict"] == "keep", "the frame keep decides it"
+    paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
+    offered = page_units.with_offers(sc, paths, [False] * 8, {7})
+    assert offered["split"] is False, "the chapter is not split"
+    assert edge(offered, 7)["frame"] is None, "an offered page holds no frame key"
+    assert page_units.page_decision(edge(offered, 7), keep) is None, "no frame decision decides an offered page"
+    undecided = {u["page"]: u["kind"] for u in page_units.decide(offered, decider({}))["undecided"]}
+    assert undecided[7] == "page", "an offered page is offered by its signature"
+
+
+@budget(2.0, load="fs")
+def test_offer_problems_name_each_offer_the_scan_cannot_apply(tmp_path):
+    sc = offered_scan(tmp_path, {3, 4})
+    edge(sc, 4)["sig"] = None  # as a uniform page's
+    labels = ["000_cover.png", *names(7)]
+    got = chapter_scan.offer_problems(sc, labels, [0, 3, 4, 9])
+    assert got == [
+        "page 0: a cover page, never junk-checked",
+        "page 4: uniform: no decision can be written on it",
+        "page 9: out of range (0..7)",
+    ], "each offer that is no signable unit is named; a unit is none"
+    strip_scan = cast("chapter_scan.Scan", {"layout": "strip"})  # only its layout is read
+    assert chapter_scan.offer_problems(strip_scan, labels, [3]) == [
+        "page 3: the chapter is a strip (junk cut cuts strips)"
+    ], "a strip chapter has no page units"

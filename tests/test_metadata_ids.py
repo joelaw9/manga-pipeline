@@ -230,3 +230,23 @@ def test_to_base36_rejects_negative_numbers():
     """to_base36 raises ValueError on negative inputs instead of looping."""
     with pytest.raises(ValueError, match="non-negative"):
         ids.to_base36(-1)
+
+
+@budget()
+def test_a_source_a_person_declined_has_no_id_and_no_problem():
+    rows = [("anilist", "import", "188747"), ("anilist", "mangadex", "40014"), ("anilist", "human", ids.NONE)]
+    assert ids.resolve(rows) == ({}, None), "a human none wins: no AniList id and no disagreement"
+    assert ids.declined(rows) == {"anilist"}, "the source is declined"
+
+
+@budget()
+def test_none_beside_a_human_id_disagrees():
+    rows = [("anilist", "human", ids.NONE), ("anilist", "human", "2")]
+    agreed, problem = ids.resolve(rows)
+    assert (agreed, problem) == ({}, "anilist ids disagree: 2 (human), none (human)"), "2 human values disagree"
+    assert ids.declined(rows) == set(), "a source with a human id beside none is not declined"
+
+
+@budget()
+def test_a_mangaupdates_id_spelled_none_stays_an_id():
+    assert ids.form("mangaupdates", "none") == str(int("none", 36)), "base-36 text 'none' is a MangaUpdates id"

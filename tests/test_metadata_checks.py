@@ -1177,3 +1177,39 @@ def test_the_fallback_cover_compares_with_the_cover_the_client_calls_uploaded(wo
     assert world.rows("SELECT source_url FROM series_cover WHERE series_id = %s", series_id(world, kid)) == [], (
         "Kavita's uploaded cover is what the client's uploaded_cover returns: an 800px fallback loses to its 1000px"
     )
+
+
+@budget(load="db", seconds=4)
+def test_a_declined_source_is_never_searched_and_its_wrong_ids_hold_nothing(world):
+    kavita_id = world.kavita_series("Solo Leveling")
+    world.run(intake)
+    sid = series_id(world, kavita_id)
+    execute(world, "INSERT INTO series_source_id VALUES (%s, 'anilist', 'import', '188747')", sid)
+    execute(world, "INSERT INTO series_source_id VALUES (%s, 'anilist', 'search', '40014')", sid)
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, sid, "anilist", None)
+    world.sources.calls.clear()
+    world.run(intake)
+    assert [c for c in world.sources.calls if c[0] == "FakeAniList"] == [], (
+        "a declined source is neither searched nor fetched"
+    )
+    status, version, urgent = world.rows(
+        "SELECT s.status, k.data_version, k.urgent FROM series s JOIN series_check k ON k.series_id = s.id"
+        " WHERE s.id = %s",
+        sid,
+    )[0]
+    assert (status, urgent) == ("ok", False), "the check completes: the import id does not disagree"
+    assert version > 1, "the check stored its result"
+    stored = world.rows("SELECT payload IS NULL FROM fetched WHERE series_id = %s AND source = 'anilist'", sid)
+    assert stored == [(True,)], "the declined source is stored as having no record"
+
+
+@budget(load="db", seconds=4)
+def test_set_id_none_then_an_id_replaces_the_none(world):
+    kavita_id = world.kavita_series("Solo Leveling")
+    world.run(intake)
+    sid = series_id(world, kavita_id)
+    with closing(db.connect(world.cfg)) as conn:
+        assert human.set_id(conn, sid, "anilist", None) == ids.NONE, "None stores none"
+        assert human.set_id(conn, sid, "anilist", "2") == "2", "an id replaces it"
+    assert ids_of(world, sid) == [("anilist", "human", "2")], "1 human value per source"

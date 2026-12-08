@@ -47,13 +47,16 @@ SCOPE = sql.SQL("""(s.kavita_library_id IS NULL OR s.kavita_library_id = %(scope
 # held one's chapters are recorded and wait for its name and folder).
 ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
 # A junk-stage chapter {c} holds a current junk scan (SPEC "Junk decisions"): same series, same content digest, made
-# with logo detection (a scan without "marks" is not current) and under the series' layout (SPEC "State": an override
-# file may change it). The one test of a current scan. Fill {c} with sql.Identifier(alias): a plain str becomes a
-# quoted literal.
+# with logo detection (a scan without "marks" is not current), for an unsplit page scan with halved pairs (one without
+# "halves" is not current), for a strip scan with short blocks (one without "short" is not current), and under the
+# series' layout (SPEC "State": an override file may change it). The one test of a current scan. Fill {c} with
+# sql.Identifier(alias): a plain str becomes a quoted literal.
 SCANNED = sql.SQL("""EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
     JOIN series_conversion sc ON sc.series_id = js.series_id
     WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
-    AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout)""")
+    AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout
+    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' = 'true' OR jsonb_typeof(j.doc -> 'halves') = 'array')
+    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array'))""")
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
 LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no
@@ -604,15 +607,25 @@ def _name(chapter: db.Row) -> str:
     return f"chapter {chapter['id']} (series {chapter['series_id']}, {chapter['identity']}, at {chapter['stage']})"
 
 
-def drain(ctx: Context, stages: Mapping[str, Stage], series_id: int | None = None) -> int:
+def drain(
+    ctx: Context,
+    stages: Mapping[str, Stage],
+    series_id: int | None = None,
+    *,
+    between: Callable[[], None] | None = None,
+) -> int:
     """Work chapters until none is ready at the stages of `stages` ({stage: stage function}).
 
-    Claims again by priority after each one. Returns how many ended Done.
+    Claims again by priority after each one; `between`, when given, runs before every claim. Returns how many ended
+    Done.
     """
     done = 0
-    while chapter := claim(ctx, tuple(stages), series_id):
+    while True:
+        if between is not None:
+            between()
+        if not (chapter := claim(ctx, tuple(stages), series_id)):
+            return done
         done += isinstance(work(ctx, chapter, stages[chapter["stage"]]), Done)
-    return done
 
 
 def end_waits(
@@ -622,22 +635,23 @@ def end_waits(
     *,
     transient: tuple[type[BaseException], ...] = (),
     stop_on: tuple[type[BaseException], ...] = (),
-) -> None:
+) -> int:
     """Make every in-scope chapter waiting on `on` ready again at its stage when holds(ctx, chapter) is true.
 
     Or needs_human when it returns a NeedsHuman (no further wait can help). Transient errors and Unreachable
-    propagate without charging an attempt; any other exception records 1 attempt and escalates to needs_human at
-    workflow.attempt_limit. An exception of a `stop_on` type is charged so too, then ends the check for this run. The
-    chapters of a needs_human series keep waiting.
+    propagate without charging an attempt; any other exception records 1 attempt, adds the chapter to the run's failed
+    set (a later check in the same run skips it) and escalates to needs_human at workflow.attempt_limit. An exception
+    of a `stop_on` type is charged so too, then ends the check for this run. The chapters of a needs_human series keep
+    waiting. Returns how many chapters it made ready.
     """
     rows = ctx.conn.execute(
         sql.SQL("""SELECT c.* FROM chapter c JOIN series s ON s.id = c.series_id
-        WHERE c.status = 'waiting' AND c.waiting_on = %(on)s AND s.status = 'ok' AND {scope} ORDER BY c.id""").format(
-            scope=SCOPE
-        ),
-        _params(ctx, on=on),
+        WHERE c.status = 'waiting' AND c.waiting_on = %(on)s AND s.status = 'ok' AND {scope}
+            AND c.id <> ALL(%(failed)s::bigint[]) ORDER BY c.id""").format(scope=SCOPE),
+        _params(ctx, on=on, failed=sorted(ctx.failed)),
     ).fetchall()
     limit = ctx.cfg["workflow"]["attempt_limit"]
+    made_ready = 0
     for chapter in rows:
         try:
             with share_errors():
@@ -646,6 +660,7 @@ def end_waits(
             raise
         except Exception as e:
             log.exception("%s: checking the %s wait of %s failed", ctx.part, on, _name(chapter))
+            ctx.failed.add(chapter["id"])
             error = f"{type(e).__name__}: {e}"
             with db.transaction(ctx.conn):
                 updated = ctx.conn.execute(
@@ -656,7 +671,7 @@ def end_waits(
                 if updated is not None and updated["attempts"] >= limit:
                     needs_human(ctx.conn, "chapter", chapter["id"], f"{error} (attempt limit {limit} reached)")
             if isinstance(e, stop_on):
-                return
+                return made_ready
             continue
         if isinstance(ended, NeedsHuman):
             with db.transaction(ctx.conn):
@@ -668,11 +683,12 @@ def end_waits(
                     needs_human(ctx.conn, "chapter", chapter["id"], ended.reason)
         elif ended:
             with db.transaction(ctx.conn):
-                ctx.conn.execute(
+                made_ready += ctx.conn.execute(
                     """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
                     WHERE id = %s AND status = 'waiting' AND waiting_on = %s""",
                     (now(ctx.conn), chapter["id"], on),
-                )
+                ).rowcount
+    return made_ready
 
 
 def charge_waits(ctx: Context, on: str, reason: str, waited_since: str, at: str) -> int:
@@ -767,6 +783,8 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
         fix = f"retry {row['id']}"
         if row["stage"] == "validate":
             fix += f", chapter use {row['id']} SUWAYOMI_CHAPTER_ID"
+        if row["stage"] == "junk" and reason.startswith(COPY_HELD):
+            fix += f", chapter take {row['id']}"
         cols = row.keys()
         if may_drop(row["stage"], row["published_file_id"] if "published_file_id" in cols else None):
             fix += f", chapter drop {row['id']}"
@@ -1066,6 +1084,43 @@ def use_chapter(conn: db.Connection, chapter_id: int, suwayomi_chapter_id: int) 
                 redownload = jsonb_set(coalesce(redownload, '{}')::jsonb, '{chosen}', to_jsonb(%s::bigint))::text
             WHERE id = %s""",
             (now(conn), suwayomi_chapter_id, chapter_id),
+        )
+
+
+# The last_error of a download held at junk as not the same chapter as its published copy (SPEC "Library copies"),
+# before the file's path: `chapter take` settles only such a hold.
+COPY_HELD = "not the same chapter as the published "
+
+
+def takeable(conn: db.Connection, chapter_id: int) -> db.Row:
+    """Return the row of a chapter `chapter take` may take; Refused otherwise.
+
+    A download needs_human at junk, naming no published file, held as not the same chapter (COPY_HELD).
+    """
+    row = _refuse_unless_human(conn, chapter_id, ("junk",))
+    if row["kind"] != "download":
+        msg = f"chapter {chapter_id} is a {row['kind']} chapter, not a download"
+        raise Refused(msg)
+    if row["published_file_id"] is not None:
+        msg = f"chapter {chapter_id} already names published file {row['published_file_id']}"
+        raise Refused(msg)
+    if not (row["last_error"] or "").startswith(COPY_HELD):
+        msg = f"chapter {chapter_id} is not held as not the same chapter as its published file: {row['last_error']}"
+        raise Refused(msg)
+    return row
+
+
+def take_chapter(conn: db.Connection, chapter_id: int, file_id: int) -> None:
+    """Record a person's take (chapter take): the chapter, still takeable, is ready with file_id as its take_file.
+
+    SPEC "Library copies": junk then takes that file as a better copy without the better-copy rule.
+    """
+    with db.transaction(conn):
+        takeable(conn, chapter_id)
+        conn.execute(
+            """UPDATE chapter SET take_file = %s, status = 'ready', attempts = 0, retry_after = NULL, updated_at = %s
+            WHERE id = %s""",
+            (file_id, now(conn), chapter_id),
         )
 
 
