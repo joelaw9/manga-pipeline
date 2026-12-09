@@ -471,6 +471,18 @@ def test_a_split_cut_matches_a_chapter_whose_rest_of_the_span_differs_in_height_
 
 
 @budget(load="pure")
+def test_a_split_cuts_rest_is_no_card_hole_and_a_keep_before_its_cut_is():
+    lay = layout(10000, [(500, 9800)])
+    v = version(exact("cut", 9500, 9800), seg("keep", 0, 9500))
+    got = run(lay, [], [entry(7, "above", v)], {(9500, 9800): sig(9500)})
+    assert got["holes"] == [], "the rest is the chapter's art, never shielded from the tail rules as a card's"
+    lay = layout(10000, [(0, 300), (400, 9800)])
+    led = version(seg("keep", 0, 300), exact("cut", 400, 700), seg("keep", 700, 9800))
+    got = run(lay, [], [entry(7, "below", led)], {(0, 300): sig(0), (400, 700): sig(400)})
+    assert [h["span"] for h in got["holes"]] == [(0, 700)], "a tested keep before the cut is the card's: a hole"
+
+
+@budget(load="pure")
 def test_a_split_cut_whose_cut_tiles_differ_misses():
     lay = layout(10000, [(500, 9800)])
     v = version(exact("cut", 9500, 9800), seg("keep", 0, 9500))

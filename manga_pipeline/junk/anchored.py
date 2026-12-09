@@ -627,8 +627,11 @@ def anchored_ranges(view: View, removed: Iterable[Ranged], start: Iterable[Seed]
                     "region": sd["region"],
                 }
             )
-            if any(p.kind == "keep" for p in parts):
-                holes.append({"decision": e["decision"], "span": span, "region": sd["region"], "own": own})
+            card = parts[:-1] if e["loose"] else parts  # a split rest is the chapter's art: no card hole of the match
+            if any(p.kind == "keep" for p in card):
+                edge = card[-1].end if sd["side"] == "below" else card[-1].start
+                hole = (min(sd["pos"], edge), max(sd["pos"], edge))
+                holes.append({"decision": e["decision"], "span": hole, "region": sd["region"], "own": own})
             queue.append({"side": sd["side"], "pos": far, "region": sd["region"], "kind": "chained", "units": []})
             for r in add:
                 ends: tuple[tuple[Side, int], ...] = (("below", r["end"]), ("above", r["start"]))
