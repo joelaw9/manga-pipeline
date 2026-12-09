@@ -281,24 +281,6 @@ def keeping(stored: str, keep: Callable[[Version], bool]) -> str | None:
     return text(left) if left else None
 
 
-def first_at_most(stored: str, h: float) -> str:
-    """Return a stored chain's text with every version's first cut or keep segment at most h tall.
-
-    A version made the same as an earlier one of its side goes.
-    """
-    chain = parse(stored)
-    for _, v in versions(chain):
-        first = v["segments"][0]
-        if first["kind"] != "edge":
-            first["h"] = min(first["h"], h)
-    return text(
-        {
-            side: [v for i, v in enumerate(chain.get(side, [])) if v not in chain.get(side, [])[:i]]
-            for side in sides(chain)
-        }
-    )
-
-
 def check_unit(stored: str) -> Chain:
     """Return a block or probe decision's chain (its card's extent: versions without a source); ValueError otherwise."""
     chain = parse(stored)

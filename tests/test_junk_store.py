@@ -1173,12 +1173,12 @@ def test_cuts_of_2_other_series_agree_and_act_in_a_3rd_as_1_stand_in():
 
 
 @budget(load="pure")
-def test_a_stand_ins_cut_is_no_taller_than_the_shortest_agreeing_cut():
-    newest = {"decided_at": "2026-11-02T00:00:00+00:00"}
-    rows = [cut_row(1, "X", h=0.3), cut_row(2, "Y", cut_version(h=0.305), cut_version(h=0.3), h=0.305, **newest)]
+def test_a_stand_in_cuts_with_the_shortest_agreeing_version_alone():
+    newest = cut_row(2, "Y", cut_version(h=0.305), cut_version(h=0.3), h=0.305, decided_at="2026-11-02T00:00:00+00:00")
+    rows = [cut_row(1, "X", tile=flip(CUT_TILE, 3), h=0.298), newest]
     (got,) = agreed(rows)
-    assert got["chain"] == chains.text({"below": [cut_version(h=0.3)]}), (
-        "an insert's height varies across series: the stand-in cuts at the shortest, its versions made the same go"
+    assert (got["id"], got["chain"]) == (2, chains.text({"below": [cut_version(flip(CUT_TILE, 3), h=0.298)]})), (
+        "an insert's height varies: the newest cut stands in with another series' shortest version as stored"
     )
 
 

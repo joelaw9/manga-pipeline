@@ -175,12 +175,15 @@ class _Binned(NamedTuple):
 
 
 class _AgreeCut(NamedTuple):
-    """A cut decision that can act by agreement: its row, key (its signature), side and chain of agreeable versions."""
+    """A cut decision that can act by agreement: its row, key (its signature), side and shortest agreeable version.
+
+    shortest: (its cut's height, the chain text of that version alone; the first on a tie).
+    """
 
     row: db.Row
     sig: images.Signature
     side: str
-    chain: str
+    shortest: tuple[float, str]
 
 
 def _agreeable(version: chains.Version, sig: images.Signature) -> bool:
@@ -202,7 +205,28 @@ def _agree_cut(row: db.Row, sig: images.Signature) -> _AgreeCut | None:
     chain = chains.keeping(row["chain"], lambda v: _agreeable(v, sig))
     if chain is None:
         return None
-    return _AgreeCut(row, sig, chains.sides(chains.parse(chain))[0], chain)
+    found = [
+        (s["h"], v)
+        for _, v in chains.versions(chains.parse(chain))
+        for s in v["segments"][:1]
+        if s["kind"] == "cut"  # an agreeable version's first segment (_agreeable)
+    ]
+    h, version = min(found, key=lambda f: f[0])
+    alone = chains.keeping(chain, lambda v: v == version)
+    if alone is None:
+        msg = f"cut decision {row['id']}: version {version!r} not in its own chain"
+        raise ValueError(msg)
+    return _AgreeCut(row, sig, chains.sides(chains.parse(chain))[0], (h, alone))
+
+
+def _shortest(hits: Sequence[_AgreeCut]) -> str:
+    """Return the chain text of the shortest agreeable version of the agreeing cuts, alone (the first on a tie).
+
+    An insert's height varies across series (resized, re-cropped): a cut shorter than it leaves insert rows, a taller
+    one takes art (Violet's hiring banner: 1.29 to 1.36 W over 11 series). The version as stored: its tiles were
+    hashed over its own height.
+    """
+    return min((o.shortest for o in hits), key=lambda s: s[0])[1]
 
 
 def _aspect_bin(aspect: float) -> int:
@@ -280,10 +304,10 @@ class Index:
         A cut decision C of another series (cuts are never global) with an agreeable version (_agreeable) is agreed when
         the agreeable cut decisions of AGREE_SERIES or more series other than `key` (C's own counts) on C's side have
         keys matching C's key (images.matches; pairwise, not transitive). Newest first, a cut whose key matches an
-        already-agreed one's on its side is left out: 1 stand-in per insert. The stand-in: C's columns, its chain cut
-        to its agreeable versions, each version's cut no taller than the shortest agreeing cut, credit only when every
-        agreeing cut has it, decider AGREEMENT, `agreeing` (the matching ids, sorted) and `agreed_in` (key). Oldest
-        first (decided_at, then id), as cuts() is.
+        already-agreed one's on its side is left out: 1 stand-in per insert. The stand-in: C's columns, its chain the
+        shortest agreeable version of the agreeing cuts alone (_shortest), credit only when every agreeing cut has it,
+        decider AGREEMENT, `agreeing` (the matching ids, sorted) and `agreed_in` (key). Oldest first (decided_at, then
+        id), as cuts() is.
         """
         if key not in self._agreed_cuts:
             self._agreed_cuts[key] = self._agree(key)
@@ -305,17 +329,8 @@ class Index:
         out: list[db.Row] = []
         for c, hits in taken:
             columns = dict(zip(c.row.keys(), c.row, strict=True))
-            # an insert's height varies across series (resized, re-cropped): a cut shorter than it leaves insert rows,
-            # a taller one takes art (Violet's hiring banner: 1.29 to 1.36 W over 11 series)
-            low = min(
-                s["h"]
-                for o in hits
-                for _, v in chains.versions(chains.parse(o.chain))
-                for s in v["segments"][:1]
-                if s["kind"] == "cut"  # an agreeable version's first segment (_agreeable)
-            )
             stand_in = {
-                "chain": chains.first_at_most(c.chain, low),
+                "chain": _shortest(hits),
                 "credit": all(o.row["credit"] for o in hits),
                 "decider": AGREEMENT,
                 "agreeing": tuple(sorted(o.row["id"] for o in hits)),
