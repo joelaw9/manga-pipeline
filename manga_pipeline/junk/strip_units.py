@@ -265,7 +265,8 @@ class StripDecision(TypedDict):
     The final removed ranges (after the join rule), the undecided units, why the removal is refused (None: it is not),
     the keys of the decisions that removed a watermark, the texts of the chains that should have matched and did
     not (each holds the chapter for a person) and each one's record by its text, the strip's seeds as it leaves it
-    (seeds_left: where junk cut anchors a proposal), and its remnant gaps (remnant_gaps: rest_members' input).
+    (seeds_left: where junk cut anchors a proposal), its remnant gaps (remnant_gaps: rest_members' input), and the
+    ids of the decisions a chain or cut matched for (matched: a refused edit's log names the agreed ones).
     """
 
     removed: list[plan.RemovedRange]
@@ -276,6 +277,7 @@ class StripDecision(TypedDict):
     miss_records: dict[str, an.Miss]
     seeds: list[an.Seed]
     rest: list[RestGap]
+    matched: list[int]
 
 
 def measure_piece(im: Image.Image) -> PieceMeasure:
@@ -1073,7 +1075,7 @@ def decide(
     sc: StripScan,
     decide_unit: store.DecideUnit,
     known: Iterable[images.Signature] = (),
-    cuts: Iterable[an.CutRow] = (),
+    cuts: Sequence[an.CutRow] = (),
     render: an.Render | None = None,
 ) -> StripDecision:
     """Apply decisions to a strip scan, in the old order (SPEC "Junk decisions": chains and cuts).
@@ -1096,7 +1098,7 @@ def decide(
 
     found, left = match_blocks(sc["blocks"], approve, sc["short"])  # 1
     removed = _removed(found)
-    cut_entries = an.cut_pool(cuts)
+    cut_entries = an.cut_pool(cuts, {r["id"] for r in cuts if r["decider"] == store.AGREEMENT})
     view, got = _anchor(layout, removed, cut_entries, render)  # 2-3
     ranged: list[Range] = sorted([*removed, *map(_drop, got["added"])], key=lambda r: r["start"])
     marks, bands = _tail_bands(removed, got, sc["middle"], known)  # 4
@@ -1135,6 +1137,7 @@ def decide(
         "miss_records": records,
         "seeds": seeds_left(layout, everything, got["matches"] + late["matches"]),
         "rest": remnant_gaps(signed, taken, holes),
+        "matched": sorted({m["decision"] for m in got["matches"] + late["matches"]}),
     }
 
 

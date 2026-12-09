@@ -22,7 +22,7 @@ decision or a keep carries no chain (no global rows are made).
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NotRequired, TypedDict
 
 from manga_pipeline import images
@@ -256,11 +256,13 @@ def without_edges(stored: str) -> str | None:
     What an agreement may act with (SPEC "Junk decisions", decisions): an edge removes to the strip end with no tile
     check.
     """
+    return keeping(stored, lambda v: all(s["kind"] != "edge" for s in v["segments"]))
+
+
+def keeping(stored: str, keep: Callable[[Version], bool]) -> str | None:
+    """Return a stored chain's text with only the versions keep accepts (a side left empty goes); None: none."""
     chain = parse(stored)
-    kept = {
-        side: [v for v in chain.get(side, []) if all(s["kind"] != "edge" for s in v["segments"])]
-        for side in sides(chain)
-    }
+    kept = {side: [v for v in chain.get(side, []) if keep(v)] for side in sides(chain)}
     left = {side: vs for side, vs in kept.items() if vs}
     return text(left) if left else None
 

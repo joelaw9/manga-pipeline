@@ -171,6 +171,39 @@ class _Binned(NamedTuple):
     verdict: str
 
 
+class _AgreeCut(NamedTuple):
+    """A cut decision that can act by agreement: its row, key (its signature), side and chain of agreeable versions."""
+
+    row: db.Row
+    sig: images.Signature
+    side: str
+    chain: str
+
+
+def _agreeable(version: chains.Version, sig: images.Signature) -> bool:
+    """Return whether a cut version may act by agreement: an exact cut matching the cut's key, then its rest only.
+
+    Nothing before the cut and no other cut segment: a leading keep or a 2nd cut is art or junk only its series
+    decided. Keeps after the rest are allowed: the matcher walks a split cut through its rest only
+    (anchored.split_rest).
+    """
+    cut, *after = version["segments"]
+    if not after or any(s["kind"] != "keep" for s in after):
+        return False
+    rest = after[0]
+    if cut["kind"] != "cut" or not cut.get("exact", False) or rest["kind"] == "edge" or rest.get("exact", False):
+        return False
+    return images.matches(sig, images.sig_from_str(f"{cut['tiles']}|{cut['h']!r}"))
+
+
+def _agree_cut(row: db.Row, sig: images.Signature) -> _AgreeCut | None:
+    """Return a cut decision as agreement reads it, or None when it has no agreeable version."""
+    chain = chains.keeping(row["chain"], lambda v: _agreeable(v, sig))
+    if chain is None:
+        return None
+    return _AgreeCut(row, sig, chains.sides(chains.parse(chain))[0], chain)
+
+
 def _aspect_bin(aspect: float) -> int:
     return math.floor(math.log(aspect) / ASPECT_BIN)
 
@@ -186,7 +219,8 @@ class Index:
 
     Per series key (GLOBAL included): its rows but cuts, and its cut rows apart, oldest first; the signature rows
     (SIGNATURE_KINDS) binned by (kind, tile count, aspect bin) for the near rule and agreement; every frame and logo
-    row by kind, for agreement.
+    row by kind, for agreement; the cut rows with an agreeable version, newest first, binned by (side, tile count,
+    aspect bin), for cut agreement (agreed_cuts).
     """
 
     def __init__(self, rows: Iterable[db.Row], unsure: Iterable[db.Row] = ()) -> None:
@@ -197,10 +231,16 @@ class Index:
         self._ordered: dict[str, list[Keyed]] = {}
         self._plain: dict[str, list[Keyed]] = {}
         self._unsure: dict[str, list[tuple[str, ParsedKey]]] = {}
+        self._agree_cuts: list[_AgreeCut] = []
+        self._cut_bins: dict[tuple[str, int, int], list[_AgreeCut]] = {}
+        self._agreed_cuts: dict[str, list[db.Row]] = {}
         for row in sorted(rows, key=lambda r: r["id"], reverse=True):  # newest id first: lookup order's tie order
             key = parse_key(row["kind"], row["key"])
             if row["kind"] == "cut":
                 self._cuts.setdefault(row["series_key"], []).append(row)
+                if is_signature(key) and (c := _agree_cut(row, key)) is not None:
+                    self._agree_cuts.append(c)
+                    self._cut_bins.setdefault((c.side, len(key[0]), _aspect_bin(key[1])), []).append(c)
                 continue
             self._own.setdefault(row["series_key"], []).append((row, key))
             if row["kind"] in SIGNATURE_KINDS and is_signature(key):
@@ -211,6 +251,7 @@ class Index:
                 self._plain.setdefault(row["kind"], []).append((row, key))
         for cut_rows in self._cuts.values():
             cut_rows.sort(key=lambda r: (r["decided_at"], r["id"]))
+        self._agree_cuts.sort(key=lambda c: (c.row["decided_at"], c.row["id"]), reverse=True)
         for row in unsure:
             self._unsure.setdefault(row["series_key"], []).append((row["kind"], parse_key(row["kind"], row["key"])))
 
@@ -231,6 +272,46 @@ class Index:
     def cuts(self, key: str) -> list[db.Row]:
         """Return the active cut decisions of series key `key`, oldest first (decided_at, then id)."""
         return self._cuts.get(key, [])
+
+    def agreed_cuts(self, key: str) -> list[db.Row]:
+        """Return the stand-in rows of other series' cut decisions agreement lets act in series key `key` (built once).
+
+        A cut decision C of another series (cuts are never global) with an agreeable version (_agreeable) is agreed when
+        the agreeable cut decisions of AGREE_SERIES or more series other than `key` (C's own counts) on C's side have
+        keys matching C's key (images.matches; pairwise, not transitive). Newest first, a cut whose key matches an
+        already-agreed one's on its side is left out: 1 stand-in per insert. The stand-in: C's columns, its chain cut
+        to its agreeable versions, credit only when every agreeing cut has it, decider AGREEMENT, `agreeing` (the
+        matching ids, sorted) and `agreed_in` (key). Oldest first (decided_at, then id), as cuts() is.
+        """
+        if key not in self._agreed_cuts:
+            self._agreed_cuts[key] = self._agree(key)
+        return self._agreed_cuts[key]
+
+    def _agree(self, key: str) -> list[db.Row]:
+        taken: list[tuple[_AgreeCut, list[_AgreeCut]]] = []
+        for c in self._agree_cuts:
+            if c.row["series_key"] == key:
+                continue
+            b = _aspect_bin(c.sig[1])
+            near = [o for n in (b - 1, b, b + 1) for o in self._cut_bins.get((c.side, len(c.sig[0]), n), [])]
+            hits = [o for o in near if o.row["series_key"] != key and images.matches(c.sig, o.sig)]
+            if len({o.row["series_key"] for o in hits}) < AGREE_SERIES:
+                continue
+            if any(t.side == c.side and images.matches(t.sig, c.sig) for t, _ in taken):
+                continue
+            taken.append((c, hits))
+        out: list[db.Row] = []
+        for c, hits in taken:
+            columns = dict(zip(c.row.keys(), c.row, strict=True))
+            stand_in = {
+                "chain": c.chain,
+                "credit": all(o.row["credit"] for o in hits),
+                "decider": AGREEMENT,
+                "agreeing": tuple(sorted(o.row["id"] for o in hits)),
+                "agreed_in": key,
+            }
+            out.append(db.row(**{**columns, **stand_in}))
+        return sorted(out, key=lambda r: (r["decided_at"], r["id"]))
 
     def binned(self, kinds: Iterable[str], tiles: int, aspect: float) -> list[_Binned]:
         """Return the signature rows of these kinds with `tiles` tiles in aspect's bin and its 2 neighbours."""
@@ -368,14 +449,30 @@ class Decisions:
             added = [row for row, _ in layered if row["kind"] == "cut"]
             self._cuts = sorted([*self._cuts, *added], key=lambda r: (r["decided_at"], r["id"]))
             self._own = _ordered([*self._layered, *self._own])  # layered first: newest on a tie
+        self._agreed_cuts = [] if key == GLOBAL or self._held() else idx.agreed_cuts(key)
+
+    def _held(self) -> bool:
+        """Return whether the series holds an unsure candidate no own or global decision covers yet.
+
+        Agreed cuts do not act then: a match suppresses the candidates in its span and could release a chapter held for
+        a person. A decided candidate is closed only by junk review's cleanup: covered ones do not hold.
+        """
+        return any(
+            not any(row["kind"] in DECIDING[kind] and matches(stored, k) for row, stored in self._rows())
+            for kind, k in self._index.unsure(self.series_key)
+        )
 
     def _rows(self) -> Iterator[Keyed]:
         """Yield the stored rows but cuts in lookup order: the series', then the global ones."""
         return itertools.chain(self._own, self._global_keep, self._global_junk)
 
     def cuts(self) -> list[db.Row]:
-        """Return the series' active cut decisions, oldest first (decided_at, then id): the cut pool (junk.anchored)."""
-        return list(self._cuts)
+        """Return the cut pool (junk.anchored): the series' active cut decisions, then other series' agreed ones.
+
+        Each group oldest first (decided_at, then id); the agreed ones are stand-ins (Index.agreed_cuts), none while the
+        series holds an uncovered unsure candidate (_held).
+        """
+        return [*self._cuts, *self._agreed_cuts]
 
     def decide(self, kind: str, key: ParsedKey) -> db.Row | None:
         """Return the deciding row for a unit of `kind` with parsed key `key`, or None (undecided).

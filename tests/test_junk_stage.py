@@ -2287,3 +2287,78 @@ def test_junk_stage_pure_helpers_held_reason_rest_note_seen_kind_and_removed_lab
         "junk cut CHAPTER:A:B --record DIGEST and keep the content members"
         " -> junk decide ID junk|keep, then retry"
     )
+
+
+# ---------------------------------------------------------------- agreement of other series on cut decisions
+
+
+def agreed_cut(site, monkeypatch):
+    """Scan Long's strip chapter; cut the top 80 rows of its last panel in series X and Y.
+
+    Each cut's rest is another chapter's art (another height and tiles). Return (the cut rows, the 2 cut ids).
+    """
+    data, sc = chained_strip(site, monkeypatch)
+    top = sc["spans"][-1][0]
+    rows = (top, top + 80)
+    cut = {**span_segment(strip_rows(data), rows), "exact": True}
+    rest = {"kind": "keep", "h": 0.7, "tiles": "0f0f0f0f0f0f0f0f"}
+    text = chain_text("below", cut, rest, src={"file": "c.cbz", "sha256": "a" * 64})
+    decisions: list[store.Decision] = [
+        {
+            "series_key": s,
+            "kind": "cut",
+            "key": chains.key_span(chains.parse(text)),
+            "verdict": "junk",
+            "decider": "human",
+            "decided_at": at,
+            "source": "test",
+            "chain": text,
+            "credit": False,
+        }
+        for s, at in (("X", "2026-11-01T00:00:00+00:00"), ("Y", "2026-11-02T00:00:00+00:00"))
+    ]
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        store.upsert(conn, decisions)
+    ids = [i for (i,) in site.rows("SELECT id FROM junk_decision WHERE kind = 'cut' ORDER BY id")]
+    return rows, ids
+
+
+@budget(load="db", seconds=30)
+def test_cuts_of_2_other_series_remove_the_insert_in_a_3rd_and_the_log_names_them(site, monkeypatch, caplog):
+    (start, end), ids = agreed_cut(site, monkeypatch)
+    decide_junk(site.cfg, "keep")
+    caplog.set_level("INFO", logger=junk_stage.__name__)
+    run_part(site.cfg, process)
+    (edit,) = edits(site)
+    assert {"start": start, "end": end, "why": "cut", "decision": ids[-1]} in edit["strip_removed"], (
+        "the agreed cut removes the insert, named by the newest agreeing cut, whatever its rest"
+    )
+    (line,) = [r.getMessage() for r in caplog.records if "agreement" in r.getMessage()]
+    assert f"cut rows {start}-{end} junk by decisions {ids[0]} {ids[1]}" in line, line
+
+
+@budget(load="db", seconds=30)
+def test_a_cut_of_1_other_series_removes_nothing(site, monkeypatch):
+    _, ids = agreed_cut(site, monkeypatch)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("DELETE FROM junk_decision WHERE id = %s", (ids[0],))
+    decide_junk(site.cfg, "keep")
+    run_part(site.cfg, process)
+    (edit,) = edits(site)
+    assert not [r for r in edit["strip_removed"] if r["why"] == "cut"], "1 other series is no agreement"
+
+
+@budget()
+def test_the_log_names_the_agreed_cuts_of_an_edit_and_those_matched_behind_a_refusal():
+    sc = strip_of_blocks()
+    cuts = [standin(7, "C1"), standin(8, "C2"), own_row(9, "C3")]
+    refused = applied_of([], "a chain missed")._replace(matched=[7, 9])
+    got = junk_stage.agreed_units(sc, refused, {}, cuts)
+    assert got == ["cut (edit refused) junk by decisions 1 7"], "only the agreed cut that matched, not the own one"
+    removed: list[plan.RemovedRange] = [
+        {"start": 0, "end": 80, "why": "cut", "decision": 8},
+        {"start": 90, "end": 99, "why": "cut", "decision": 9},
+    ]
+    assert junk_stage.agreed_units(sc, applied_of(removed), {}, cuts) == ["cut rows 0-80 junk by decisions 1 8"], (
+        "a range an agreed cut removed is named; the series' own cut is not"
+    )

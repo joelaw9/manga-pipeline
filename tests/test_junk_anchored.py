@@ -90,6 +90,7 @@ def entry(decision, side, v, card=None, *, credit=False) -> an.Entry:
         "where": where,
         "credit": credit,
         "loose": cut_to is not None,
+        "holds": True,
     }
 
 

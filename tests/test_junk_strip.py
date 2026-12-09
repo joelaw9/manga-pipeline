@@ -306,6 +306,7 @@ def test_a_keep_decision_removes_nothing_and_leaves_nothing_undecided():
         "misses": [],
         "miss_records": {},
         "rest": [],
+        "matched": [],
     }, got
     assert [s["kind"] for s in got["seeds"]] == ["strip", "strip"], "no pool: the seeds it would take are still listed"
 

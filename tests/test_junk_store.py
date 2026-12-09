@@ -1126,3 +1126,91 @@ def test_1_other_series_and_a_global_decision_of_1_verdict_make_no_agreement():
     assert (got["id"], store.agreeing(got)) == (2, ()), "a global decision is no other series: the global junk decides"
     with_b = present(of([*rows, stored(3, "B", "block", sig(), "junk")]).decide("block", UNIT))
     assert store.agreeing(with_b) == (1, 3), "a 2nd series agrees, the global row not among them"
+
+
+# ---------------------------------------------------------------- agreement of other series on cut decisions
+
+CUT_SRC = {"file": "c.cbz", "sha256": "ab" * 32}
+CUT_TILE = 0x0123456789ABCDEF
+
+
+def cut_version(tile=CUT_TILE, h=0.3, *, lead=False, second=False):
+    """Return a cut version: an exact cut then its rest (and a keep after), led by a keep or with a 2nd cut if asked."""
+    cut = {"kind": "cut", "h": h, "tiles": f"{tile:016x}", "exact": True}
+    keep = {"kind": "keep", "h": 1.9, "tiles": "0f0f0f0f0f0f0f0f"}
+    segs = [cut, keep, {**keep, "h": 0.9}]
+    if lead:
+        segs = [{**keep, "h": 2.0}, *segs]
+    if second:
+        segs = [cut, keep, {"kind": "cut", "h": 0.2, "tiles": cut["tiles"]}]
+    return {"segments": segs, "ref": [["S", "1", 0]], "src": CUT_SRC}
+
+
+def cut_row(row_id, series_key, *versions, tile=CUT_TILE, h=0.3, **columns):
+    """Return an active human cut row: key the first cut segment, chain these versions (below), else 1 of tile, h."""
+    chain = chains.text({"below": list(versions) or [cut_version(tile, h)]})
+    key = images.sig_to_str(((tile,), h))
+    return stored(
+        row_id, series_key, "cut", key, "junk", **{"decider": "human", "chain": chain, "credit": False, **columns}
+    )
+
+
+def agreed(rows, series_key="S", unsure=()):
+    """Return the agreed stand-ins in series_key's cut pool."""
+    cuts = store.Decisions.of_rows(store.index_of(rows, unsure), series_key, []).cuts()
+    return [r for r in cuts if store.agreeing(r)]
+
+
+@budget(load="pure")
+def test_cuts_of_2_other_series_agree_and_act_in_a_3rd_as_1_stand_in():
+    rows = [cut_row(1, "X"), cut_row(2, "Y", tile=flip(CUT_TILE, 3), decided_at="2026-11-02T00:00:00+00:00")]
+    (got,) = agreed(rows)
+    assert (got["id"], got["decider"], store.agreeing(got)) == (2, store.AGREEMENT, (1, 2)), (
+        "the newest agreeing cut stands in, naming every agreeing cut"
+    )
+    assert got["agreed_in"] == "S", "a stand-in names the series it acts in"
+    assert agreed(rows, "X") == [], "a series' own cut and 1 other series are no agreement"
+
+
+@budget(load="pure")
+def test_cuts_of_1_other_series_or_keys_too_far_apart_do_not_agree():
+    assert agreed([cut_row(1, "X"), cut_row(2, "X")]) == [], "2 cuts of 1 series are 1 series"
+    far = [cut_row(1, "X"), cut_row(2, "Y", tile=flip(CUT_TILE, 10))]
+    assert agreed(far) == [], "keys more than Hamming 6 apart do not match"
+    tall = [cut_row(1, "X"), cut_row(2, "Y", h=0.32)]
+    assert agreed(tall) == [], "heights more than 3 % apart do not match"
+
+
+@budget(load="pure")
+def test_only_a_cut_whose_versions_start_with_the_cut_and_end_in_its_rest_agrees():
+    led = [cut_row(1, "X", cut_version(lead=True)), cut_row(2, "Y", cut_version(lead=True))]
+    assert agreed(led) == [], "a leading keep holds its series' art: no agreement"
+    two = [cut_row(1, "X", cut_version(second=True)), cut_row(2, "Y", cut_version(second=True))]
+    assert agreed(two) == [], "a 2nd cut segment is junk only its series decided: no agreement"
+    mixed = [cut_row(1, "X", cut_version(), cut_version(lead=True)), cut_row(2, "Y")]
+    (got,) = agreed(mixed)
+    versions = chains.versions(chains.parse(got["chain"]))
+    assert [v["segments"][0]["kind"] for _, v in versions] == ["cut"], "only the agreeable versions act"
+
+
+@budget(load="pure")
+def test_an_insert_agreed_by_3_series_acts_as_1_stand_in_and_credit_needs_every_agreeing_cut():
+    rows = [
+        cut_row(1, "X", credit=True),
+        cut_row(2, "Y", credit=True, decided_at="2026-11-02T00:00:00+00:00"),
+        cut_row(3, "Z", credit=False, decided_at="2026-11-03T00:00:00+00:00"),
+    ]
+    (got,) = agreed(rows)
+    assert (got["id"], store.agreeing(got)) == (3, (1, 2, 3)), "1 stand-in per insert: the newest"
+    assert got["credit"] is False, "credit only when every agreeing cut is a credit cut"
+    (both,) = agreed(rows[:2])
+    assert both["credit"] is True, "every agreeing cut a credit cut: the stand-in is one"
+
+
+@budget(load="pure")
+def test_an_uncovered_unsure_candidate_bars_agreed_cuts_and_a_covered_one_does_not():
+    rows = [cut_row(1, "X"), cut_row(2, "Y")]
+    unsure = [db_row(series_key="S", kind="block", key=sig())]
+    assert agreed(rows, unsure=unsure) == [], "a chapter held for a person stays held"
+    covered = [*rows, stored(3, "S", "block", sig(), "keep", decider="human")]
+    assert len(agreed(covered, unsure=unsure)) == 1, "a decided unsure candidate not yet cleaned up holds nothing"

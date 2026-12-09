@@ -164,7 +164,8 @@ class Applied(NamedTuple):
     Its chapter edit, the watermark keys to remember, the units left undecided (the layout's, then the logos'; the ones
     candidates.select would offer are the review's candidates), why the edit is refused (the chains that should have
     matched and did not, else strip_units' kept_problem; None when it is not), and a strip's remnant gaps
-    (strip_units.rest_members' input; none for pages or a refused edit).
+    (strip_units.rest_members' input; none for pages or a refused edit), and the ids of the decisions a strip's chains
+    and cuts matched for (a refused edit's log names the agreed ones; none for pages).
     """
 
     edit: plan.ChapterEdit
@@ -172,6 +173,7 @@ class Applied(NamedTuple):
     undecided: Sequence[candidates.Unit]
     problem: str | None
     rest: list[strip_units.RestGap]
+    matched: Sequence[int] = ()
 
 
 def apply(
@@ -202,9 +204,9 @@ def apply(
     if sc["layout"] == "strip":
         got = strip_units.decide(sc, decide_unit, [images.sig_from_str(k) for k in watermarks], cuts, render)
         if got["misses"]:
-            return Applied(edit, [], [], "; ".join(got["misses"]), [])
+            return Applied(edit, [], [], "; ".join(got["misses"]), [], got["matched"])
         if got["kept_problem"]:
-            return Applied(edit, [], [], got["kept_problem"], [])
+            return Applied(edit, [], [], got["kept_problem"], [], got["matched"])
         edit["strip_removed"] = got["removed"]
         found = list(got["watermarks"])
         logos = logo_units.decide(sc["marks"], logo_units.strip_survives(edit["strip_removed"]), decide_unit)

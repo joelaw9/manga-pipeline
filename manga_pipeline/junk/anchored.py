@@ -14,7 +14,7 @@ Constants are the bulk converter's, frozen: the stored chains were learned with 
 
 import bisect
 import functools
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Container, Iterable, Sequence
 from typing import Literal, NamedTuple, Protocol, ReadOnly, TypedDict
 
 import numpy as np
@@ -89,6 +89,7 @@ class Entry(TypedDict):
     where: str | None  # the unit's edge (card); None: a cut decision (the seed's region)
     credit: bool
     loose: bool  # the version ends in a split rest placed untested (split_rest)
+    holds: bool  # a miss of it holds the chapter; False: another series' cut acting by agreement, tried last
 
 
 class Seed(TypedDict):
@@ -328,8 +329,12 @@ def span_sigs(render: Render) -> SpanSig:
 # ---------------------------------------------------------------- pools
 
 
-def cut_pool(cuts: Iterable[CutRow]) -> list[Entry]:
-    """Return the entries of a series' cut decisions: every version of every row, tried at every seed."""
+def cut_pool(cuts: Iterable[CutRow], agreed: Container[object] = ()) -> list[Entry]:
+    """Return the entries of a series' cut decisions: every version of every row, tried at every seed.
+
+    agreed: the ids of the rows acting by agreement (other series' cuts): tried after the series' own, and a miss of
+    one holds nothing (the series cannot fix another series' decision).
+    """
     out: list[Entry] = []
     for row in cuts:
         decision, stored, added, credit = row["id"], row["chain"], row["decided_at"], row["credit"]
@@ -351,6 +356,7 @@ def cut_pool(cuts: Iterable[CutRow]) -> list[Entry]:
                 "where": None,
                 "credit": credit,
                 "loose": cut_to is not None,
+                "holds": decision not in agreed,
             }
             out.append(entry)
     return out
@@ -374,6 +380,7 @@ def unit_pool(removed: Iterable[UnitRange]) -> list[Entry]:
                 "where": r["where"],
                 "credit": False,
                 "loose": False,
+                "holds": True,
             }
             out.append(entry)
     return out
@@ -565,7 +572,8 @@ def anchored_ranges(view: View, removed: Iterable[Ranged], start: Iterable[Seed]
 
     removed: the ranges removed so far; start: the seeds to begin with (seeds; step 5 passes those of the tail drops
     only); pool: the applicable versions. At each seed every applicable version (side, unit, the gap rule at a gap
-    seed, an edge version's half) is tried longest nominal length first, then by decided_at, then decision id
+    seed, an edge version's half) is tried the series' own first (agreed cuts last), longest nominal length first,
+    then by decided_at, then decision id
     (try_version); the first match wins there: each cut segment is extended by `extend` ((start, end), blocked, taken
     -> (start, end), or None when the extension reaches a keep segment), at most by the segment's own height in rows
     neither removed nor in the match's other cut / edge segments (past either, the version fails there); its cut and
@@ -665,7 +673,8 @@ def _at_seed(
     """
     layout, side, pos = view.layout, sd["side"], sd["pos"]
     cands = [e for e in pool if e["side"] == side and (e["unit"] is None or e["unit"] in sd["units"])]
-    cands.sort(key=lambda e: (-nominal(e["version"], side, pos, layout), e["added"], e["decision"]))
+    cands.sort(key=lambda e: (not e["holds"], -nominal(e["version"], side, pos, layout), e["added"], e["decision"]))
+    quiet = {(e["decision"], e["unit"]) for e in cands if not e["holds"]}
     states: dict[tuple[int, strip.Rows | None], list[State]] = {}
     caps: dict[tuple[int, strip.Rows | None], strip.Rows] = {}
     win: tuple[Entry, list[Part]] | None = None
@@ -690,7 +699,7 @@ def _at_seed(
                     caps.setdefault(key, capped)
         states.setdefault(key, []).append(state)
     won = (win[0]["decision"], win[0]["unit"]) if win is not None else None
-    misses += _misses(side, {k: st for k, st in states.items() if k != won}, caps)
+    misses += _misses(side, {k: st for k, st in states.items() if k != won and k not in quiet}, caps)
     return win
 
 

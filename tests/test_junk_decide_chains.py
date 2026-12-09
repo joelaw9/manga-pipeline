@@ -71,7 +71,9 @@ def chain(side, *segs, cut=True):
 
 
 def cut_row(decision, text, *, credit):
-    return db_row(id=decision, kind="cut", chain=text, credit=credit, decided_at=DECIDED, verdict="junk")
+    return db_row(
+        id=decision, kind="cut", chain=text, credit=credit, decided_at=DECIDED, verdict="junk", decider="claude"
+    )
 
 
 def deciding(sc, units=(), pieces=()):
