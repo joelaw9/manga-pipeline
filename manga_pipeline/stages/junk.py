@@ -59,6 +59,7 @@ from manga_pipeline.junk import (
     store,
     strip_units,
 )
+from manga_pipeline.metadata import merge
 
 log = logging.getLogger(__name__)
 
@@ -231,7 +232,7 @@ def _layout(ctx: workflow.Context, chapter: db.Row, series: db.Row, content_path
     chapters = [content_paths]
     if series["origin"] == "new":
         chapters += _sample(ctx, chapter, series)
-    return strip.ensure_series_layout(ctx.conn, series["id"], chapters)
+    return strip.ensure_series_layout(ctx.conn, series["id"], chapters, merge.stored_genres(ctx.conn, series["id"]))
 
 
 def _sample(ctx: workflow.Context, chapter: db.Row, series: db.Row) -> list[list[Path]]:

@@ -161,6 +161,11 @@ def records_of(rows: Iterable[db.Row]) -> SeriesRecords:
     }
 
 
+def stored_genres(conn: db.Connection, series_id: int) -> list[str]:
+    """Return the series' genres from its stored records by the tag rules (what fields and Kavita take)."""
+    return tags.compute(stored_records(conn, series_id), tags.load())[0]
+
+
 def stored(conn: db.Connection, series_id: int, rules: tags.Rules) -> SeriesFields:
     """Return the series' fields from its stored records and agreed ids."""
     records = stored_records(conn, series_id)
