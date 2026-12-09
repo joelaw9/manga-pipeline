@@ -188,7 +188,8 @@ def _agreeable(version: chains.Version, sig: images.Signature) -> bool:
 
     Nothing before the cut and no other cut segment: a leading keep or a 2nd cut is art or junk only its series
     decided. Keeps after the rest are allowed: the matcher walks a split cut through its rest only
-    (anchored.split_rest, by the same chains.split_at).
+    (anchored.split_rest, by the same chains.split_at). Its 1 cut is exact, and an exact segment never grows: an agreed
+    cut never misses by its cap, so it never holds a chapter on another series' decision.
     """
     cut, *after = version["segments"]
     if chains.split_at(version) != 0 or any(s["kind"] != "keep" for s in after) or cut["kind"] != "cut":
