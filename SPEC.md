@@ -85,7 +85,7 @@ A check can change what is already published: series-level fields go through the
 
 ## Publishing
 
-A finished CBZ is staged on the share and renamed into its series folder under the bulk converter's file name (`Vol.<v> Ch.<n> - <title>.cbz`); a new series lands whole with 1 library scan; the download goes to the retention folder once Kavita has indexed the file. Rules: [docs/spec/publishing.md](docs/spec/publishing.md#publishing)
+A finished CBZ is staged on the share and renamed into its series folder under the bulk converter's file name (`Vol.<v> Ch.<n> - <title>.cbz`); a new series lands whole with 1 library scan; the download goes to the retention folder once Kavita has indexed the file; `file remove` takes a published file out for a person. Rules: [docs/spec/publishing.md](docs/spec/publishing.md#publishing)
 
 ## Config
 
