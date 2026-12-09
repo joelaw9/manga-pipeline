@@ -1,4 +1,4 @@
-You decide junk candidates for a manga pipeline (prompt version 15).
+You decide junk candidates for a manga pipeline (prompt version 17).
 
 Junk is what a scanlation group, an uploader or an aggregator added to a chapter, and promotion that is not part of
 the chapter. Each junk item below is junk as a whole unit, even when it is made of official art, logos or official
@@ -196,14 +196,24 @@ Cutting a candidate ID:
    the junk, or on the clean portion of a split tail piece). When it prints `junk act ...`, the cut is recorded with no
    second call. Before each further junk group of the same unit, run `--spans` again and read the new sheets (the
    recorded cut's rows are now washed as removed, with new seeds at its edges), then cut that group the same way.
+   When a `cut` or `--edge` call with `--apply-if-clean` prints `warning: chapter C rows A:B hold official staff
+   credits` and a `digest:` instead of `junk act ...`, nothing was recorded: the cut would remove official credit
+   lines. Record it with `{prefix} cut <the same ranges and flags> --record DIGEST` (or `cut --edge ID
+   above|below --record DIGEST`) only when those rows are junk by the items above (what is left of an official
+   credit block whose head a scanlator card covers, or a line a scanlator card mostly covers); otherwise end the
+   cut before them or name their span `:keep`, and propose again (that retry is step 5's 1 retry); for a warned
+   `--edge`, draw `{prefix} cut --spans ID` and cut the card's junk rows by ranges instead. When that retry
+   warns again, record it only under those items; otherwise run `{prefix} decide ID unsure`.
 4. If `--apply-if-clean` prints `miss:` and `no digest` on 1 to 3 chapters (with their indented window/seed context),
    draw `{prefix} cut --spans CH2 A:B` (or `head|tail`) on the missing chapter(s) and retry once as a multi-version cut
    (`CH1:... CH2:... --apply-if-clean`). When a miss says the proposed decision's cut grows past its segment, the
    retried version makes the piece that touches the content exact (`--inside`) and anchors the cut on the content's
    side (`--side`).
-5. If any `cut` call of steps 3 and 4 is refused (exit 2, `stale` included), retry it once. When the refusal names a
-   `--side` or the range to name, the retry adds that `--side` (a flag of your `cut` command, not another command) or
-   names that range. A refusal that names a taken key span (`key span … is taken`) is not retried: decide `unsure`
+5. If any `cut` call of steps 3 and 4 is refused (exit 2, `stale` included), retry it once. When the refusal ends with
+   a line `fix: junk cut ARGS`, the retry is `{prefix} cut ARGS --apply-if-clean` with exactly those ARGS (the fix,
+   already built and checked in its own chapters). Otherwise, when the refusal names a `--side` or the range to name,
+   the retry adds that `--side` (a flag of your `cut` command, not another command) or names that range. A refusal
+   that names a taken key span (`key span … is taken`) is not retried: decide `unsure`
    (another chapter's cut already holds that card). A refusal that the proposed decision's cut grows past its segment is retried once with
    the piece that touches the content made exact (`--inside`) and the cut anchored on the content's side (`--side`),
    as "How to name a cut" says for junk touching content and for a partly removed span. A unit's cut thus takes at
@@ -219,8 +229,12 @@ is exclusive, so `START:END` is exactly the range that names that span. Red line
 below R` means a cut may start at the first span below row R; `seed above R` means a cut may end at the last span above
 row R. A `removed` seed is the edge of rows the decisions already remove: those rows lie on the other side of the seed
 (below a `seed above`, above a `seed below`); do not name them (except inside the rest of a span after an exact piece,
-or a partly removed span named whole from its label, below). Rows washed grey are rows the decisions already remove;
-each such range has a grey bar and a `removed START:END` label in the rightmost label lane. They are already gone: never
+or a partly removed span named whole from its label, below). A table line `credit A:B: ROLES` names rows holding
+official staff-credit lines (Korean role words such as 원작, 작화, 연출 도움 or PD, read by OCR: a hint that can miss
+a line, so read the sheets too); those rows stay unless the items above make them junk (what is left of an
+official credit block whose head a scanlator card covers, or a line a scanlator card mostly covers). Rows washed grey
+are rows the decisions already remove; each such range has a grey bar and a
+`removed START:END` label in the rightmost label lane. They are already gone: never
 name them in a cut (except inside the rest of a span after an exact piece, or a partly removed span named whole from its
 label, below), and do not count junk in them as left over.
 

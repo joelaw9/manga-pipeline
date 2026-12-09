@@ -1773,6 +1773,40 @@ def test_a_records_page_aspect_stands_whatever_the_layouts_origin(site, origin, 
     assert computed == [("record" if expected == stored and aspect_origin == "record" else "computed",)]
 
 
+def margin_book_cbz(pages=6, size=(100, 142)):
+    """Return a CBZ of gray noise pages of this size with white top and bottom margins (every join continuous)."""
+    rng = np.random.default_rng(3)
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in range(1, pages + 1):
+            a = rng.integers(0, 255, (size[1], size[0]), dtype=np.uint8)
+            a[:10], a[-10:] = 255, 255
+            buf = io.BytesIO()
+            Image.fromarray(a, "L").save(buf, "PNG")
+            z.writestr(f"{n:03}.png", buf.getvalue())
+    return data.getvalue()
+
+
+@pytest.mark.parametrize(("kind", "want"), [(None, "pages"), ("manhwa", "strip")], ids=["no-claim", "manhwa"])
+@budget(load="db", seconds=20)
+def test_stored_genres_reach_the_classifier(site, kind, want):
+    """Book pages whose joins all read continuous: pages, unless the series' stored records make it a Manhwa."""
+    site.download("Alpha", 1, margin_book_cbz())
+    run_part(site.cfg, intake)
+    site.rows("DELETE FROM fetched RETURNING 1")  # only the records the case stores
+    if kind:
+        site.rows(
+            """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
+            SELECT id, 'mangabaka', 'series', %s, 'h', '2026-01-01' FROM series RETURNING 1""",
+            json.dumps({"id": 50, "type": kind}),
+        )
+    site.rows("DELETE FROM series_conversion RETURNING 1")
+    run_part(site.cfg, process)
+    assert site.rows("SELECT layout, origin FROM series_conversion") == [(want, "computed")], (
+        "the junk stage measures with the series' stored genres"
+    )
+
+
 @budget(load="db", seconds=20)
 def test_a_chapter_with_no_page_like_page_leaves_the_stored_aspect(site):
     page_series(site, sized_cbz((100, 400), 4, seed=1), aspect=[1.42])  # 4.0: stitched, no page-like page

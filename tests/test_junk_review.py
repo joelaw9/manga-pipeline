@@ -419,10 +419,11 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_15_and_names_its_show_cut_and_inspect_forms():
-    """Prompt v15 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_17_and_names_its_show_cut_and_inspect_forms():
+    """Prompt v17 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 15" in text, "the version with filler signs, cut-first, preflight stops and the probe read"
+    assert "prompt version 17" in text, "the version with a refusal's fix line retried as printed"
+    assert "official staff" in text, "and the credit rows and warning"
     forms = (
         "{prefix} show ID [ID ...]",
         "{prefix} decide --batch ID:junk|keep|unsure",
@@ -443,6 +444,7 @@ def test_the_prompt_is_version_15_and_names_its_show_cut_and_inspect_forms():
         "is decided only after you read its `context.png`",
         "fails its preflight check (exit 4)",
         "`key span … is taken`",
+        "a line `fix: junk cut ARGS`, the retry is `{prefix} cut ARGS --apply-if-clean`",
         "it goes to step 4, and only a cut that fails",
     )
     for form in forms:
