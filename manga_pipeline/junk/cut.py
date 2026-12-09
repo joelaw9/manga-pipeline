@@ -499,15 +499,18 @@ def _mine(d: Decided, why: Sequence[str] = DRAWN) -> list[strip.Rows]:
     return sorted((r["start"], r["end"]) for r in d["removed"] if r.get("decision") == NEW_ROW and r["why"] in why)
 
 
-def _lost(s: Strip, before: Decided, after: Decided) -> list[strip.Rows]:
-    """Return the rows removed without the proposal and kept with it: each part longer than 1 gutter.
+def lost(s: Strip, before: Decided, after: Decided) -> tuple[list[strip.Rows], list[strip.Rows]]:
+    """Return (missed, blank): the rows removed without the proposal and kept with it, each part longer than 1 gutter.
 
-    A shorter part is the join rule keeping its gutter elsewhere.
+    A shorter part is the join rule keeping its gutter elsewhere. missed: the parts holding a span row; blank: the
+    parts of blank rows only, which a keep's card hole shields from the tail rules (its gap is no longer dropped and
+    joined): no miss.
     """
     taken = [(r["start"], r["end"]) for r in after["removed"]]
     g = strip_units.gutter(s.layout.width)
     parts = [p for r in before["removed"] for p in an.uncovered(r["start"], r["end"], taken)]
-    return [(a, b) for a, b in an.merged(parts) if b - a > g]
+    long = [(a, b) for a, b in an.merged(parts) if b - a > g]
+    return [r for r in long if not s.layout.blank(*r)], [r for r in long if s.layout.blank(*r)]
 
 
 def _shown(text: str) -> str:
@@ -888,13 +891,17 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
 
 
 class Outcome(NamedTuple):
-    """1 checked chapter's outcome: taken, no cut or a miss, the ranges it also removes, and miss context."""
+    """1 checked chapter's outcome: taken, no cut or a miss, the ranges it also removes, miss context, blank rows kept.
+
+    blank: the parts of blank rows only that the decide without the proposal removes and it keeps (lost); no miss.
+    """
 
     chapter: int
     misses: list[str]
     taken: bool
     also: list[strip.Rows]
     miss_context: tuple[str, ...] = ()
+    blank: Sequence[strip.Rows] = ()
 
 
 class Checked(NamedTuple):
@@ -936,11 +943,11 @@ def _miss_context(s: Strip, before: Decided, misses: Sequence[an.Miss], lost: Se
     return tuple(lines)
 
 
-def _outcome(p: Plan, s: Strip, before: Decided, after: Decided) -> Outcome:
+def outcome(p: Plan, s: Strip, before: Decided, after: Decided) -> Outcome:
     """Return a checked chapter's outcome; Refused when the proposal changes it and its kept check fails.
 
     A miss: a miss text the decide with the proposal has and the one without lacks, or rows removed without it that it
-    keeps (_lost).
+    keeps holding a span row (lost); its blank rows kept are listed apart.
     """
     chapter = s.row["id"]
     if after["removed"] != before["removed"] and after["kept_problem"]:
@@ -948,14 +955,14 @@ def _outcome(p: Plan, s: Strip, before: Decided, after: Decided) -> Outcome:
         raise workflow.Refused(msg)
     new = [t for t in after["misses"] if t not in before["misses"]]
     misses = [_shown(t) for t in new]
-    lost = _lost(s, before, after)
-    if lost:
-        rows = ", ".join(f"{a}:{b}" for a, b in lost)
+    gone, blank = lost(s, before, after)
+    if gone:
+        rows = ", ".join(f"{a}:{b}" for a, b in gone)
         misses.append(f"no longer removes rows {rows}, removed without it (it beats a chain at its seed)")
     named = [(n.start, n.end) for n in p.pieces if n.chapter == chapter]
     mine = _mine(after)
-    ctx = _miss_context(s, before, [after["miss_records"][t] for t in new], lost) if misses else ()
-    return Outcome(chapter, misses, bool(mine), [r for r in mine if not an.hits(*r, named)], ctx)
+    ctx = _miss_context(s, before, [after["miss_records"][t] for t in new], gone) if misses else ()
+    return Outcome(chapter, misses, bool(mine), [r for r in mine if not an.hits(*r, named)], ctx, blank)
 
 
 def _also_sheets(s: Strip, before: Decided, o: Outcome, dest: Path) -> list[Path]:
@@ -985,7 +992,7 @@ def _check(cfg: config.Config, p: Plan, work: Path, dest: Path | None) -> Checke
     for h in p.hand:
         got = _decide(h.strip, proposed)
         after[h.strip.row["id"]] = got
-        outcomes.append(_outcome(p, h.strip, h.before, got))
+        outcomes.append(outcome(p, h.strip, h.before, got))
         if dest is not None:
             sheets += _also_sheets(h.strip, h.before, outcomes[-1], dest)
     others, beyond = checked_others(p.inputs.scanned, after, CHECKED_RECENT)
@@ -999,7 +1006,7 @@ def _check(cfg: config.Config, p: Plan, work: Path, dest: Path | None) -> Checke
             continue
         s = _in_hand(cfg, ch, _extracted(ch, cbz, pages, work), today.decisions)
         before = _decide(s, today)
-        outcomes.append(_outcome(p, s, before, _decide(s, proposed)))
+        outcomes.append(outcome(p, s, before, _decide(s, proposed)))
         if dest is not None:
             sheets += _also_sheets(s, before, outcomes[-1], dest)
         shutil.rmtree(_pages_folder(work, chapter), ignore_errors=True)
@@ -1362,6 +1369,16 @@ def _chapters(p: Plan) -> list[tuple[int, str]]:
     return [(h.strip.row["id"], h.strip.row["content_digest"]) for h in p.hand]
 
 
+def _blank_lines(outcomes: Sequence[Outcome]) -> list[str]:
+    """Return a line per outcome keeping blank rows removed without the proposal (no miss)."""
+    return [
+        f"chapter {o.chapter}: keeps blank rows {', '.join(f'{a}:{b}' for a, b in o.blank)}, removed without it"
+        " (blank rows only: no miss)"
+        for o in outcomes
+        if o.blank
+    ]
+
+
 def format_proposal(p: Plan, args: CutArgs | EdgeArgs, checked: Checked, sheets: Sequence[Path]) -> list[str]:
     """Return the proposal lines for `propose` and for a missed `apply_if_clean`."""
     missed = [o for o in checked.outcomes if o.misses]
@@ -1372,6 +1389,7 @@ def format_proposal(p: Plan, args: CutArgs | EdgeArgs, checked: Checked, sheets:
         lines.append(f"chapter {o.chapter}: {text}")
         if show_context and o.misses:
             lines.extend(o.miss_context)
+        lines += _blank_lines([o])
     if show_context:
         if isinstance(args, EdgeArgs):
             lines.append(
@@ -1477,6 +1495,7 @@ def apply_if_clean(
     lines = [
         *p.lines,
         f"checked {len(checked.outcomes)} chapters: {taken} taken, {no_cut} no cut",
+        *_blank_lines(checked.outcomes),
         checked.unchecked,
         f"junk act {act}: undo it with junk undo {act}",
     ]

@@ -28,6 +28,7 @@ from manga_pipeline import (
     errors,
     handled,
     names,
+    preflight,
     retention,
     rewrite_covers,
     volumes,
@@ -1253,6 +1254,43 @@ def _restore(ctx: workflow.Context, row: db.Row, seen: kavita_client.SeriesFile)
         log.info("%s: %s: progress %d page(s) restored", ctx.part, row["library_path"], want)
 
 
+# The in-scope rewritten files a repeated library scan request charges: still not re-read, waiting since %(since)s or
+# before (p: published_file, s: its series). touch_waiting and charge_waits take the same files.
+CHARGED = sql.SQL("""s.id = p.series_id AND p.indexed_since IS NOT NULL AND p.pending_error IS NULL
+    AND p.indexed_since <= %(since)s AND {scope}""").format(scope=workflow.SCOPE)
+
+
+def touch_waiting(ctx: workflow.Context, waited_since: str) -> int:
+    """Set to now the modified time of each file the next charge_waits(waited_since) charges; return how many.
+
+    A scan that read the old file as it was replaced can leave Kavita judging the new one unchanged by its date (local
+    library kavita-scanning.md). A share error, or a missing file while the share is not mounted, raises Unreachable;
+    a file missing from a mounted share, or refusing the touch, is logged and left to its charge.
+    """
+    rows = ctx.conn.execute(
+        sql.SQL("SELECT p.library_path FROM published_file p, series s WHERE {} ORDER BY p.id").format(CHARGED),
+        {**workflow.scope_params(ctx.cfg), "since": waited_since},
+    ).fetchall()
+    touched = 0
+    for row in rows:
+        local = config.to_local(ctx.cfg, row["library_path"])
+        try:
+            with workflow.share_errors():
+                os.utime(local)
+        except FileNotFoundError:  # a dropped SMB share is Unreachable already (share_errors)
+            with workflow.share_errors():
+                present = preflight.share_present(ctx.cfg)
+            if not present:
+                raise workflow.Unreachable(workflow.SHARE, "share not mounted") from None
+            log.warning("%s: %s: not touched before the scan request: missing", ctx.part, row["library_path"])
+            continue
+        except OSError as e:
+            log.warning("%s: %s: not touched before the scan request: %s", ctx.part, row["library_path"], e)
+            continue
+        touched += 1
+    return touched
+
+
 def charge_waits(ctx: workflow.Context, waited_since: str, at: str) -> int:
     """Add 1 charge to each in-scope rewritten file still not re-read whose wait began at or before waited_since.
 
@@ -1264,9 +1302,7 @@ def charge_waits(ctx: workflow.Context, waited_since: str, at: str) -> int:
     return ctx.conn.execute(
         sql.SQL("""UPDATE published_file p SET wait_charges = p.wait_charges + 1,
             pending_error = CASE WHEN p.wait_charges + 1 >= %(limit)s THEN %(error)s ELSE p.pending_error END
-        FROM series s
-        WHERE s.id = p.series_id AND p.indexed_since IS NOT NULL AND p.pending_error IS NULL
-            AND p.indexed_since <= %(since)s AND {scope}""").format(scope=workflow.SCOPE),
+        FROM series s WHERE {}""").format(CHARGED),
         {**workflow.scope_params(ctx.cfg), "limit": limit, "error": error, "since": waited_since},
     ).rowcount
 

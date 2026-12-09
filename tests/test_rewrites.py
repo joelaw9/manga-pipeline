@@ -300,6 +300,110 @@ def test_a_rewrite_kavita_never_re_reads_is_charged_to_the_limit(world):
     assert all("not re-read" in e for (e,) in errors), "past the limit: listed for a person"
 
 
+def stale_record(world, name):
+    """Make Kavita hold the file's old size with its current date, as a scan that read the old file then stamped it."""
+    key = next(k for k in world.kavita.files if k.endswith(f"/{name}"))
+    world.kavita.files[key]["bytes"] += 1
+    world.kavita.files[key]["mtime"] = world.kavita.local_path(key).stat().st_mtime_ns
+    return world.kavita.local_path(key)
+
+
+def repeat_request(world):
+    """Make the next export's library scan request a repeat one that charges every waiting file."""
+    old = "2000-01-01T00:00:00+00:00"
+    world.rows("UPDATE meta SET value = %s WHERE key = %s RETURNING key", old, export.REQUESTED_AT)
+    world.rows("UPDATE published_file SET indexed_since = %s WHERE indexed_since IS NOT NULL RETURNING id", old)
+
+
+@budget(load="db", seconds=30)
+def test_a_file_kavita_judged_unchanged_is_touched_before_the_repeat_request_and_re_read(world):
+    library(world)
+    override(world, {1: "1", 2: "2-"})
+    world.run(export)
+    scan(world)
+    path = stale_record(world, "Vol.2 Ch.3.cbz")
+    world.run(export)
+    world.kavita.scan_library(4)
+    world.kavita.run_scans()
+    world.run(export)
+    assert world.rows("SELECT count(*) FROM published_file WHERE indexed_since IS NOT NULL") == [(1,)], (
+        "set up: Kavita judges the file unchanged by its date, keeps the old size through a scan, and the file waits"
+    )
+    before = path.stat().st_mtime_ns
+    seen = []
+    request = world.kavita.scan_library
+    world.kavita.scan_library = lambda library_id: (seen.append(path.stat().st_mtime_ns), request(library_id))
+    repeat_request(world)
+    world.run(export)
+    assert seen, "a repeat scan request is made"
+    assert seen[0] > before, "the waiting file is touched before the repeat scan request"
+    world.kavita.run_scans()
+    world.run(export)
+    assert world.rows("SELECT count(*) FROM published_file WHERE indexed_since IS NOT NULL") == [(0,)], (
+        "the touched file is re-read by the next scan and its wait ends"
+    )
+    assert world.rows("SELECT count(*) FROM published_file WHERE pending_error IS NOT NULL") == [(0,)], (
+        "the touched file is re-read by the next scan and its wait ends"
+    )
+
+
+def waiting_file(world):
+    """Leave 1 rewritten file waiting for Kavita since long ago; return its row id and library file."""
+    library(world)
+    override(world, {1: "1", 2: "2-"})
+    world.run(export)
+    repeat_request(world)
+    world.rows("UPDATE published_file SET indexed_since = NULL WHERE library_path NOT LIKE '%%Ch.3.cbz' RETURNING id")
+    ((fid,),) = world.rows("SELECT id FROM published_file WHERE indexed_since IS NOT NULL")
+    return fid, world.library / SERIES / "Vol.2 Ch.3.cbz"
+
+
+def scans(world):
+    return len([w for w in world.kavita.writes if w[0] == "scan_library"])
+
+
+@budget(load="db", seconds=30)
+def test_a_file_whose_wait_began_after_the_last_request_is_not_touched(world):
+    fid, path = waiting_file(world)
+    world.rows("UPDATE published_file SET indexed_since = '2001-01-01T00:00:00+00:00' WHERE id = %s RETURNING id", fid)
+    before = path.stat().st_mtime_ns
+    world.run(export)
+    assert path.stat().st_mtime_ns == before, "only a file the request charges is touched"
+    assert world.rows("SELECT wait_charges FROM published_file WHERE id = %s", fid) == [(0,)], "and it is not charged"
+
+
+@pytest.mark.parametrize("trouble", ["missing", "refused"])
+@budget(load="db", seconds=30)
+def test_a_file_that_cannot_be_touched_is_logged_and_charged_and_the_scan_is_requested(
+    world, monkeypatch, caplog, trouble
+):
+    fid, path = waiting_file(world)
+    if trouble == "missing":
+        path.unlink()
+    else:
+
+        def refuse(_path):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(rewrite.os, "utime", refuse)
+    before = scans(world)
+    world.run(export)
+    assert "not touched before the scan request" in caplog.text, "the file that cannot be touched is logged"
+    assert scans(world) == before + 1, "1 file that cannot be touched never stops the scan request"
+    assert world.rows("SELECT wait_charges FROM published_file WHERE id = %s", fid) == [(1,)], "and it is charged"
+
+
+@budget(load="db", seconds=30)
+def test_a_missing_file_on_an_unmounted_share_ends_the_run_before_the_scan_request(world, monkeypatch):
+    fid, path = waiting_file(world)
+    path.unlink()
+    monkeypatch.setattr(rewrite.preflight, "share_present", lambda _cfg: False)
+    before = scans(world)
+    world.run(export)
+    assert scans(world) == before, "an unmounted share ends the run before the request"
+    assert world.rows("SELECT wait_charges FROM published_file WHERE id = %s", fid) == [(0,)], "and charges nothing"
+
+
 @budget(load="db", seconds=30)
 def test_naming_diff_lists_the_rewrites_and_the_differences_apart(world):
     library(world)
@@ -1023,7 +1127,7 @@ def test_staged_gone_before_step_retained_does_not_treat_unchanged_target_as_ren
 
 @budget(load="db", seconds=15)
 def test_export_rewrite_helpers_respect_series_only_scope(world):
-    """M11: finish_all, restore_all, refresh_covers, waiting, charge_waits, request_scan respect workflow.SCOPE."""
+    """M11: finish_all, restore_all, refresh_covers, waiting, charge_waits, touch_waiting, request_scan keep SCOPE."""
     library(world)
     world.cfg["series"]["only"] = ["OtherSeriesOnly"]
     ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
@@ -1051,6 +1155,7 @@ def test_export_rewrite_helpers_respect_series_only_scope(world):
         assert rewrite.waiting(ctx) == 0
         with db.transaction(conn):
             assert rewrite.charge_waits(ctx, "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00") == 0
+        assert rewrite.touch_waiting(ctx, "2026-01-01T00:00:00+00:00") == 0
         rewrite.restore_all(ctx)
         rewrite.refresh_covers(ctx)
         export.request_scan(ctx)
