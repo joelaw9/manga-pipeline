@@ -9,7 +9,9 @@ and `_reached` (:660-727), `card_holes` (:766-780) and `signable` (:90-95); the 
 
 Not ported: `skip` segments and `none` exemptions (skip and none are refused (no command makes them): junk.chains)
 and global rows (none are made). Pure but for `render`, which returns an image of strip rows [a, b).
-Constants are the bulk converter's, frozen: the stored chains were learned with them.
+Constants are the bulk converter's, frozen: the stored chains were learned with them. Not the bulk converter's: a
+cut version split in a span is walked through its rest only, the rest untested (split_rest), and agreed cuts (other
+series') are tried last and hold nothing when they miss (Entry.holds).
 """
 
 import bisect

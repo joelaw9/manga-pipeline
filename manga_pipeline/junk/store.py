@@ -13,7 +13,10 @@ with one matches no decision, and no decision is written on one.
 Other series agree on a unit when 2 or more of them (AGREE_SERIES) hold active decisions of the kinds that act on it
 that match it, all of 1 verdict (SPEC "Junk decisions", decisions): Decisions.decide returns a stand-in row for it
 (decider AGREEMENT, an agreeing row's chain less its edge versions, the agreeing ids in `agreeing`, this series in
-`agreed_in`), never written.
+`agreed_in`), never written. Cut decisions of 2 or more other series agree when their keys match, each counting
+only its versions that start with an exact cut and continue with its rest and keeps alone (_agreeable): Decisions.cuts
+returns 1 stand-in per insert after the series' own (Index.agreed_cuts), none while the series holds an unsure
+candidate its own and the global decisions leave uncovered.
 
 Every lookup reads the store index (index): every active decision, each key parsed, cached for the process under the
 store's version (database id, largest decision id, largest act id, the open candidates Claude was unsure of) and
