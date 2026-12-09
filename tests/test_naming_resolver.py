@@ -239,6 +239,63 @@ def test_a_gap_fill_fills_only_what_agrees_and_keeps_order(basis, rows, override
     )
 
 
+# rule 1, mangadex basis: a number MangaDex does not list takes its family's volume
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("number", "mangadex"),
+    [
+        (15, {"14": "3", "15.1": "4", "15.2": "4", "16": "4"}),
+        (15.1, {"14": "3", "15": "4", "15.5": "4", "16": "4"}),
+        (15, {"14": "3", "15.1": "4", "15.2": "4", "15.5a": "7"}),
+    ],
+    ids=["whole-against-parts", "part-against-whole-and-extra", "free-text-key-is-no-member"],
+)
+def test_a_number_mangadex_does_not_list_takes_its_familys_volume(number, mangadex):
+    rows = [settled(14, 3, "mangadex"), new(number)]
+    assert volume_of("mangadex", rows, number, mangadex=mangadex) == (4, "mangadex"), (
+        "the numbers MangaDex lists with the same whole number, all in 1 volume, give it"
+    )
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    "mangadex",
+    [
+        {"15.1": "6", "15.2": "7"},
+        {"15.1": "6", "15.2": None},
+        {"14": "6", "16": "6"},
+        {"15.1": "6", "15.2": "Special"},
+        {"15.5a": "6", "NaN": "6", "inf": "6"},
+    ],
+    ids=["split-over-volumes", "partly-unvolumed", "no-family", "free-text-volume", "free-text-keys-only"],
+)
+def test_a_family_split_over_volumes_or_partly_unvolumed_gives_none(mangadex):
+    rows = [settled(14, 6, "mangadex"), new(15)]
+    assert volume_of("mangadex", rows, 15, mangadex=mangadex) == (None, "none"), (
+        "a family gives a volume only when every member holds the same one; free-text keys are no member"
+    )
+
+
+@budget(load="pure")
+def test_a_number_mangadex_lists_with_no_volume_takes_no_family_volume():
+    mangadex = {"15": None, "15.1": "4", "15.2": "4"}
+    assert volume_of("mangadex", [settled(14, 4, "mangadex"), new(15)], 15, mangadex=mangadex) == (None, "none"), (
+        "MangaDex's own 'no volume' for the number stands"
+    )
+
+
+@budget(load="pure")
+def test_a_filename_series_gap_fill_takes_exact_mangadex_numbers_only():
+    """Plan review mangadex-family-volume, Opus finding 1: a family volume never vetoes a filename series' fill."""
+    rows = [settled(15, 3, "filename"), settled(16, 3, "filename"), new(17)]
+    mangadex = {"15.1": "4", "15.2": "4", "16": "3", "17": "3"}
+    assert volume_of("filename", rows, 17, mangadex=mangadex) == (3, "mangadex"), (
+        "MangaDex fills a filename series by its exact numbers; 15's family (volume 4) takes no part"
+    )
+
+
 @budget(load="pure")
 @pytest.mark.parametrize(
     ("basis", "rows", "overrides", "mangadex", "want"),
