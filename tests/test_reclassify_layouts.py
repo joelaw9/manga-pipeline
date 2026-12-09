@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, config, db
+from manga_pipeline import archive, config, db, preflight
 from scripts import reclassify_layouts
 
 from tests import pages as fx
@@ -205,7 +205,63 @@ def test_a_listed_series_that_is_no_computed_strip_is_refused(site, capsys):
     record = site.book_series("Record", origin="record")
     assert site.run("--series", str(strip_id), str(record)) == 2
     assert site.layout(strip_id) == ("strip", "computed"), "refused before any work"
-    assert f"series {record}: not a computed strip" in capsys.readouterr().out
+    assert f"series {record}: not a computed layout" in capsys.readouterr().out
+
+
+@budget(load="db", seconds=10)
+def test_a_rerun_with_the_same_list_lists_a_flipped_series_again(site, capsys):
+    """A stopped run is rerun with its --series list: a series it flipped already has its files printed again."""
+    series_id = site.book_series()
+    assert site.run("--series", str(series_id)) == 0
+    capsys.readouterr()
+    assert site.run("--series", str(series_id)) == 0
+    out = capsys.readouterr().out
+    assert f"series {series_id}: already pages" in out, "not refused: it is a computed layout"
+    assert "  rebuild: " in out, "its rebuild ids are printed again"
+
+
+@budget(load="db", seconds=10)
+def test_an_original_no_longer_in_retention_is_left_out(site, capsys):
+    series_id = site.series()
+    purged = site.file(series_id, 1, colour_slices())
+    for n in (2, 3, 4):
+        site.file(series_id, n, book_pages())
+    original = site.conn.execute("SELECT original FROM published_file WHERE id = %s", (purged,)).fetchone()[0]
+    config.to_local(site.cfg, original).unlink()
+    assert site.run() == 0
+    assert site.layout(series_id) == ("pages", "computed"), "the purged original is no sample: the rest are"
+    out = capsys.readouterr().out
+    assert f"left out file {purged}: its original {original} is no longer in retention" in out
+    assert f"  original not on the share: {purged}\n" in out, "its rebuild would fail: marked"
+
+
+@budget(load="db", seconds=10)
+def test_a_file_that_cannot_be_opened_holds_its_series(site, capsys):
+    series_id = site.series()
+    for n in (1, 2, 3):
+        site.file(series_id, n, book_pages(), origin="library")
+    path = site.conn.execute("SELECT library_path FROM published_file ORDER BY id LIMIT 1").fetchone()[0]
+    config.to_local(site.cfg, path).unlink()
+    assert site.run() == 0
+    assert site.layout(series_id) == ("strip", "computed"), "held: not flipped"
+    assert f"series {series_id}: held" in capsys.readouterr().out
+
+
+@budget(load="db", seconds=10)
+def test_a_share_drop_stops_the_run_keeping_its_flips(site, capsys):
+    first, second = site.book_series("A"), site.series("B")
+    for n in (1, 2, 3):
+        site.file(second, n, book_pages(), origin="library")
+    path = site.conn.execute(
+        "SELECT library_path FROM published_file WHERE series_id = %s ORDER BY id LIMIT 1", (second,)
+    ).fetchone()[0]
+    config.to_local(site.cfg, path).unlink()
+    preflight.owner_file(site.cfg).unlink()  # unmounted: a file missing is the share's (A's files still read)
+    assert site.run() == 1, "a share drop stops the run"
+    assert [site.layout(first), site.layout(second)] == [("pages", "computed"), ("strip", "computed")]
+    out = capsys.readouterr()
+    assert f"series {first}: book: flips to pages" in out.out, "the flip made is printed"
+    assert "error: " in out.err
 
 
 @budget(load="db", seconds=10)

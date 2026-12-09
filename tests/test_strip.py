@@ -376,7 +376,7 @@ def test_one_colour_chapter_keeps_geometry(tmp_path):
 def test_chapter_under_3_pages_is_no_book_chapter():
     assert not strip.book_chapter([shape(700, 1000)] * 2), "2 pages say nothing"
     assert strip.book_chapter([shape(700, 1000)] * 3), "3 gray printed pages are a book chapter"
-    assert not strip.book_layout([]), "no chapter is no book sample"
+    assert not strip.book_sample([]), "no chapter is no book sample"
 
 
 @budget(load="pure")

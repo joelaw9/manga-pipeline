@@ -338,17 +338,31 @@ def book_chapter(pages: Sequence[PageShape]) -> bool:
     BOOK_UNIFORM of them of 1 size whose height / width is within BOOK_ASPECT.
     """
     sample = pages[:SAMPLE_PAGES]
-    n = len(sample)
-    if n < BOOK_MIN_PAGES or sum(p.colour_class != images.COLOUR for p in sample) < BOOK_GRAY * n:
+    return book_sizes([(p.width, p.height) for p in sample]) and sum(
+        p.colour_class != images.COLOUR for p in sample
+    ) >= BOOK_GRAY * len(sample)
+
+
+def book_sizes(sizes: Sequence[tuple[int, int]]) -> bool:
+    """Return whether a chapter's page sizes (width, height) can be a book's: book_chapter's test of sizes alone."""
+    n = len(sizes)
+    if n < BOOK_MIN_PAGES:
         return False
     lo, hi = BOOK_ASPECT
-    sizes = Counter((p.width, p.height) for p in sample)
-    return any(count >= BOOK_UNIFORM * n and lo <= h / w <= hi for (w, h), count in sizes.items())
+    return any(count >= BOOK_UNIFORM * n and lo <= h / w <= hi for (w, h), count in Counter(sizes).items())
 
 
-def book_layout(chapters: Sequence[Sequence[PageShape]]) -> bool:
-    """Return whether a sample is a printed book's: at least 1 chapter, every one a book chapter."""
-    return bool(chapters) and all(book_chapter(c) for c in chapters)
+def book_sample(chapter_pages: Sequence[Sequence[str | Path]]) -> bool:
+    """Return whether a sample is a printed book's: at least 1 chapter, every one a book chapter.
+
+    chapter_pages: each sampled chapter's content page paths in reading order. A chapter's sizes are read from its page
+    headers first: only one whose sizes can be a book's is decoded (a stitched strip never is), and the first chapter
+    that is no book chapter ends the test.
+    """
+    return bool(chapter_pages) and all(
+        book_sizes([images.page_size(p) for p in pages[:SAMPLE_PAGES]]) and book_chapter(page_shapes(pages))
+        for pages in chapter_pages
+    )
 
 
 def claims_strip(genres: Iterable[str] | None) -> bool:
@@ -374,7 +388,7 @@ def classify_layout(
     chapters = list(chapter_pages)
     share = geometry_share(chapters, cfg)
     genres = list(genres or ())
-    if not o and not claims_strip(genres) and book_layout([page_shapes(c) for c in chapters]):
+    if not claims_strip(genres) and book_sample(chapters):
         verdict, why = "pages", f"book pages (continuous joins {share:.0%})"
     else:
         verdict = "strip" if share >= STRIP_SHARE else "pages"
