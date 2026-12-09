@@ -248,8 +248,9 @@ def test_a_gap_fill_fills_only_what_agrees_and_keeps_order(basis, rows, override
     [
         (15, {"14": "3", "15.1": "4", "15.2": "4", "16": "4"}),
         (15.1, {"14": "3", "15": "4", "15.5": "4", "16": "4"}),
+        (15, {"14": "3", "15.1": "4", "15.2": "4", "15.5a": "7"}),
     ],
-    ids=["whole-against-parts", "part-against-whole-and-extra"],
+    ids=["whole-against-parts", "part-against-whole-and-extra", "free-text-key-is-no-member"],
 )
 def test_a_number_mangadex_does_not_list_takes_its_familys_volume(number, mangadex):
     rows = [settled(14, 3, "mangadex"), new(number)]
@@ -265,9 +266,10 @@ def test_a_number_mangadex_does_not_list_takes_its_familys_volume(number, mangad
         {"15.1": "6", "15.2": "7"},
         {"15.1": "6", "15.2": None},
         {"14": "6", "16": "6"},
-        {"15.1": "6", "15.2": "Special", "extra": "6", "NaN": "6", "inf": "6"},
+        {"15.1": "6", "15.2": "Special"},
+        {"15.5a": "6", "NaN": "6", "inf": "6"},
     ],
-    ids=["split-over-volumes", "partly-unvolumed", "no-family", "free-text-keys-and-volume"],
+    ids=["split-over-volumes", "partly-unvolumed", "no-family", "free-text-volume", "free-text-keys-only"],
 )
 def test_a_family_split_over_volumes_or_partly_unvolumed_gives_none(mangadex):
     rows = [settled(14, 6, "mangadex"), new(15)]
