@@ -14,6 +14,7 @@ import errno
 import io
 import json
 import os
+import shlex
 import shutil
 import time
 import zipfile
@@ -27,7 +28,18 @@ import pytest
 from PIL import Image, ImageFont
 
 from manga_pipeline import cli, config, db, process, retention, workflow
-from manga_pipeline.junk import anchored, chains, cut, groups, ocr, review, sheet_draw, store, strip_units
+from manga_pipeline.junk import (
+    anchored,
+    chains,
+    cut,
+    groups,
+    ocr,
+    review,
+    sheet_draw,
+    staff_credits,
+    store,
+    strip_units,
+)
 
 from tests.builders import config_file, present, run_part
 from tests.pages import png_cbz as pages_cbz
@@ -44,6 +56,7 @@ PANELS = ["a", "b", "c", "d", "e", "f"]  # panels_cbz: page n's panels at rows 1
 @pytest.fixture
 def site(tmp_path, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "lines", lambda _im, _device: [])  # no credit line unless a test reads one
     return Site(tmp_path, monkeypatch)
 
 
@@ -175,6 +188,37 @@ def test_a_second_record_and_a_proposal_on_a_taken_key_span_are_refused(site, ru
     code, _, err = run("junk", "cut", *oracle(chapter))
     assert (code, "is taken: covered by decision" in err) == (2, True), err
     assert len(cuts(site)) == 1, "nothing more is written"
+    ((act, command),) = site.rows("SELECT id, command FROM junk_act")
+    assert f"recorded by junk act {act}: {command}" in err, "the refusal names the act and its command"
+    assert f"it holds a version of chapter {chapter}: to replace it, junk undo {act}, then 1 cut naming these" in err, (
+        err
+    )
+
+
+@budget(load="db", seconds=60)
+def test_a_key_span_taken_between_the_build_and_the_records_transaction_names_the_act(site, run, monkeypatch):
+    chapter = real_head(site)
+    _, out, _ = run("junk", "cut", *oracle(chapter))
+    assert run("junk", "cut", *oracle(chapter), "--record", digest_of(out))[0] == 0
+    monkeypatch.setattr(store.Index, "cuts", lambda _self, _key: [])  # the build reads the store before the act
+    code, _, err = run("junk", "cut", *oracle(chapter), "--record", digest_of(out))
+    ((act,),) = site.rows("SELECT id FROM junk_act")
+    assert (code, "is taken: covered by decision" in err) == (2, True), err
+    assert f"recorded by junk act {act}: junk cut " in err, "the record's own check names the act and its command"
+
+
+@budget(load="db", seconds=60)
+def test_a_taken_key_span_of_another_chapters_cut_names_the_way_to_2_versions(site, run):
+    first = real_head(site)
+    _, out, _ = run("junk", "cut", *oracle(first))
+    assert run("junk", "cut", *oracle(first), "--record", digest_of(out))[0] == 0
+    second = real_head(site, 3)
+    code, _, err = run("junk", "cut", *oracle(second))
+    assert (code, "is taken" in err) == (2, True), err
+    ((act, command),) = site.rows("SELECT id, command FROM junk_act")
+    assert f"recorded by junk act {act}: {command}" in err, "the refusal names the ranges recorded"
+    want = f"to add a version: junk undo {act}, then 1 cut naming these ranges and its ranges of chapter {first}"
+    assert want in err, err
 
 
 @budget(load="db", seconds=60)
@@ -688,6 +732,126 @@ def test_inside_names_a_middle_piece_between_content_and_credit(site, run):
     ((chain,),) = site.rows("SELECT chain FROM junk_decision WHERE kind = 'cut'")
     segs = chains.versions(chains.parse(chain))[0][1]["segments"]
     assert [s.get("exact", False) for s in segs] == [True, True, False], "2 exact pieces, then the rest of the span"
+
+
+# ---------------------------------------------------------------- a refusal's fix line
+
+
+def fix_args(err):
+    """Return the arguments a refusal's last line `fix: junk cut ARGS` names."""
+    last = err.strip().splitlines()[-1]
+    assert last.startswith("fix: junk cut "), f"the refusal ends with its fix line: {err}"
+    return shlex.split(last.removeprefix("fix: junk cut "))
+
+
+def assert_taken(run, chapter, args):
+    code, out, err = run("junk", "cut", *args)
+    assert code == 0, f"the fixed command runs: {err}"
+    assert f"chapter {chapter}: taken" in out, out
+
+
+@budget(load="db", seconds=90)
+def test_a_piece_growing_into_a_keep_prints_the_side_of_the_keep_as_its_fix(site, run):
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    code, _, err = run("junk", "cut", *glued_cut(chapter, end), "--side", "below")
+    assert code == 2, "anchored below, the rest piece grows into the keep"
+    assert fix_args(err) == [*glued_cut(chapter, end), "--side", "above"], "300:560 is exact anchored above: no split"
+    assert_taken(run, chapter, fix_args(err))
+
+
+@budget(load="db", seconds=90)
+def test_a_whole_span_piece_growing_into_a_keep_is_split_in_the_fix(site, run):
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    code, _, err = run("junk", "cut", f"{chapter}:100:560", f"{chapter}:562:{end}:keep")
+    assert code == 2, "anchored at the strip start, the whole junk span grows into the keep"
+    want = [f"{chapter}:100:330", f"{chapter}:330:560", f"{chapter}:562:{end}:keep", "--inside", "--side", "above"]
+    assert fix_args(err) == want, "split at the piece's middle, the half touching the keep exact"
+    assert_taken(run, chapter, want)
+
+
+@budget(load="db", seconds=90)
+def test_an_end_at_no_seed_of_its_side_gets_a_keep_to_the_nearest_seed_then_the_split(site, run):
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    code, _, err = run("junk", "cut", f"{chapter}:100:560", f"{chapter}:562:1000:keep", "--inside", "--side", "above")
+    assert (code, "the lower end lies at no above seed" in err) == (2, True), err
+    want = [
+        f"{chapter}:100:330",
+        f"{chapter}:330:560",
+        f"{chapter}:562:1000:keep",
+        f"{chapter}:1000:{end}:keep",
+        "--inside",
+        "--side",
+        "above",
+    ]
+    assert fix_args(err) == want, "a keep to the gap seed below the content, then the grown piece split (2 fixes)"
+    assert_taken(run, chapter, want)
+
+
+def content_then_junk(site, content_end):
+    """Return a chapter: content 100:content_end, junk from 2 rows below it 400 tall (their ink touches), a story."""
+    a = np.full((content_end + 1500, 300, 3), 255, np.uint8)
+    a[100:content_end, 20:280] = noise("content", 260, content_end - 100)
+    a[content_end + 2 : content_end + 402, 20:280] = noise("ad", 260, 400)
+    a[content_end + 600 : content_end + 1400, 20:280] = noise("story", 260, 800)
+    return chapter_of(site, pages_cbz([a]))
+
+
+@budget(load="db", seconds=90)
+def test_an_upper_end_at_no_below_seed_gets_a_keep_from_the_seed_above_it(site, run):
+    # 28195's shape: rows 562:END cut, glued below the span 100:560 kept; anchored below, the upper end lies at no seed
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    code, _, err = run("junk", "cut", f"{chapter}:562:{end}", "--side", "below")
+    assert (code, "the upper end lies at no below seed" in err) == (2, True), err
+    mid = (562 + end) // 2
+    want = [f"{chapter}:100:560:keep", f"{chapter}:562:{mid}", f"{chapter}:{mid}:{end}", "--inside", "--side", "below"]
+    assert fix_args(err) == want, "a keep from the strip start's seed, then the grown piece split (2 fixes)"
+    assert_taken(run, chapter, want)
+
+
+@budget(load="db", seconds=90)
+def test_an_end_at_no_seed_within_the_edge_region_prints_no_fix(site, run):
+    chapter = content_then_junk(site, strip_units.EDGE_PX + 500)
+    bottom = scan_of(site, chapter)["spans"][0][1]  # this tall a page's content and junk scan as 1 span
+    code, _, err = run("junk", "cut", f"{chapter}:{bottom - 400}:{bottom}", "--inside", "--side", "below")
+    assert (code, "the upper end lies at no below seed" in err) == (2, True), err
+    assert "fix:" not in err, "the strip start lies past the edge region: no keep reaches it"
+
+
+@budget(load="db", seconds=90)
+def test_an_exact_piece_without_its_spans_rest_gets_the_rest_kept(site, run):
+    chapter = glued_head(site, 2, 1800)
+    code, _, err = run("junk", "cut", f"{chapter}:100:300", "--inside")
+    assert (code, "must be followed by the next piece of its span" in err) == (2, True), err
+    want = [f"{chapter}:100:300", f"{chapter}:300:560:keep", "--inside"]
+    assert fix_args(err) == want, "the rest of the span named :keep"
+    assert run("junk", "cut", *want)[0] == 0, "the fixed command builds"
+
+
+@budget(load="db", seconds=90)
+def test_an_anchor_inside_a_span_prints_the_hints_side_and_the_rest_as_its_fix(site, run):
+    chapter = glued_head(site, 2, 1800)
+    end = scan_of(site, chapter)["spans"][1][1]
+    top = [f"{chapter}:100:200", f"{chapter}:200:560:keep", "--inside"]
+    _, out, _ = run("junk", "cut", *top)
+    assert run("junk", "cut", *top, "--record", digest_of(out))[0] == 0, "precondition: rows 100:200 removed"
+    code, _, err = run("junk", "cut", f"{chapter}:200:560", f"{chapter}:562:{end}:keep", "--inside")
+    assert (code, "lies inside span" in err) == (2, True), err
+    args = fix_args(err)
+    assert args[-2:] == ["--side", "above"], "the hint's side"
+    assert f"{chapter}:100:200" in " ".join(args), "anchored above, the rest of the junk's span is named"
+    assert_taken(run, chapter, args)
+
+
+@budget(load="db", seconds=60)
+def test_a_snap_refusal_prints_no_fix(site, run):
+    chapter = glued_head(site, 2, 1800)
+    code, _, err = run("junk", "cut", f"{chapter}:150:400")
+    assert (code, "lie at no span boundary" in err) == (2, True), err
+    assert "fix:" not in err, "a boundary is a judgement: no fix"
 
 
 # ---------------------------------------------------------------- the checked run
@@ -1426,3 +1590,81 @@ def test_cut_pure_parsers_checked_others_digest_lanes_and_command_text():
         cut.command_text(cut.CutArgs([cut.Named(2, 5, 9, "cut")], credit=False, inside=False, side="above"))
         == "junk cut 2:5:9 --side above"
     )
+
+
+# ---------------------------------------------------------------- official staff-credit rows
+
+
+def credit_at(monkeypatch, rows):
+    """Make the Korean read find 1 credit line at strip rows `rows` in every piece read that holds them."""
+
+    def read(_render, pieces, _device):
+        return [(rows[0], rows[1], "연출 도움.ASSAM") for a, b in pieces if a <= rows[0] and rows[1] <= b]
+
+    monkeypatch.setattr(staff_credits, "read", read)
+
+
+@budget(load="db", seconds=60)
+def test_spans_name_the_credit_rows_of_the_window(site, run, monkeypatch):
+    chapter = real_head(site)
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "0:580")
+    assert code == 0, err
+    assert "  credit " not in out, "no credit line read, none printed"
+    credit_at(monkeypatch, (60, 84))
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "0:580")
+    assert code == 0, err
+    assert f"  credit 60:84: 연출 ({cut.CREDIT_NOTE})" in out, out
+
+
+@budget(load="db", seconds=60)
+def test_a_cut_removing_credit_rows_warns_and_apply_if_clean_records_only_its_digest(site, run, monkeypatch):
+    """The warning comes before any record: --apply-if-clean prints the digest, which --record then records."""
+    chapter = real_head(site)
+    credit_at(monkeypatch, (250, 270))  # inside the oracle's cut 232:304
+    code, out, err = run("junk", "cut", *oracle(chapter))
+    assert code == 0, err
+    warning = f"warning: chapter {chapter} rows 250:270 hold official staff credits (연출)"
+    assert warning in out, out
+    code, out, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
+    assert code == 0, err
+    assert warning in out, out
+    assert "junk act " not in out, out
+    assert cuts(site) == [], "a credit warning records nothing"
+    code, recorded, err = run("junk", "cut", *oracle(chapter), "--record", digest_of(out))
+    assert code == 0, err
+    assert "junk act " in recorded, recorded
+    assert len(cuts(site)) == 1, "the reviewer records the warned cut with its digest"
+
+
+@budget(load="db", seconds=60)
+def test_credit_rows_beside_the_cut_raise_no_warning(site, run, monkeypatch):
+    """A credit line read beside the cut (rows 306:320, just past its 232:304) is no warning: only removed rows warn."""
+    chapter = real_head(site)
+    credit_at(monkeypatch, (306, 320))
+    code, out, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
+    assert code == 0, err
+    assert "warning: chapter" not in out, out
+    assert "junk act " in out, out
+
+
+@budget(load="db", seconds=60)
+def test_an_edge_side_removing_credit_rows_warns_and_records_nothing(site, run, monkeypatch):
+    chapter = panel_strip(site, PANELS)
+    cid, _ = candidate_for(site, chapter, 2500)
+    credit_at(monkeypatch, (3200, 3220))  # panel f, in the card below the unit (2500:2900)
+    code, out, err = run("junk", "cut", "--edge", str(cid), "below", "--apply-if-clean")
+    assert code == 0, err
+    assert f"warning: chapter {chapter} rows " in out, out
+    assert "junk act " not in out, out
+    assert "digest: " in out, out
+
+
+@budget(load="db", seconds=60)
+def test_an_edge_side_warns_of_credit_rows_in_the_candidates_own_unit(site, run, monkeypatch):
+    """The card side removes its unit too: a credit line inside it (panel e, rows 2500:2900) is read and warned of."""
+    chapter = panel_strip(site, PANELS)
+    cid, _ = candidate_for(site, chapter, 2500)
+    credit_at(monkeypatch, (2600, 2620))
+    code, out, err = run("junk", "cut", "--edge", str(cid), "below")
+    assert code == 0, err
+    assert f"warning: chapter {chapter} rows 2600:2620 hold official staff credits (연출)" in out, out

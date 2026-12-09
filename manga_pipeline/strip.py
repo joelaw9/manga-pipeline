@@ -12,8 +12,8 @@ Planning is decode-free here: page sizes come from the plan's inventory, and the
 long-strip page's uniform-row profile; edge_rows: a slice candidate's edge rows) come from the plan's one decode per
 page. Execution renders the planned output pages (render).
 
-Layout (classify_layout): `layout:` in the series overrides, else page geometry alone; Kavita's genres only flag a
-disagreement.
+Layout (classify_layout): `layout:` in the series overrides; else book pages (book_chapter) of a series whose stored
+genres claim no strip are pages; else the page geometry; the genres' claims only flag a disagreement with the sample.
 """
 
 import itertools
@@ -101,6 +101,11 @@ LONG_STRIP_GENRES = frozenset(g.lower() for g in ("Long Strip", "Web Comic", "We
 ORIGIN_LAYOUT = {"manga": "pages", "manhwa": "strip", "manhua": "strip"}  # Kavita origin genre -> claimed layout
 STRIP_SHARE = 0.75  # continuous page joins at or above this share: long strip (page manga <= 0.71 measured,
 # webtoons >= 0.83; The Moon That Rises In The Day, 0.74, has an override)
+BOOK_MIN_PAGES = 3  # a book chapter: at least this many pages ...
+BOOK_GRAY = 0.5  # ... at least this share of its pages not colour ...
+BOOK_UNIFORM = 0.5  # ... and at least this share of them of 1 size ...
+BOOK_ASPECT = (1.30, 2.0)  # ... whose height / width is a printed page's (1.41-1.44; narrow trims 1.88, plan
+# layout-book-pages: every stored strip measured, webtoon slices of 1 size are colour or claim strip)
 SAMPLE_CHAPTERS = 3  # spread-out chapters sampled for the geometry check ...
 SAMPLE_PAGES = 25  # ... first pages of each
 MIN_EDGE_BLOCK_PX = (
@@ -308,31 +313,95 @@ def layout_claims(genres: Iterable[str] | None, source: str) -> list[tuple[str, 
     return out
 
 
+class PageShape(NamedTuple):
+    """1 page as the book test reads it: its size and its page class (images.classify)."""
+
+    width: int
+    height: int
+    colour_class: str
+
+
+def page_shapes(paths: Sequence[str | Path]) -> list[PageShape]:
+    """Return the shapes of the first SAMPLE_PAGES pages, each decoded and classed as images.measure_pages does."""
+    out: list[PageShape] = []
+    for path in paths[:SAMPLE_PAGES]:
+        im = open_page(path)
+        cls = images.page_class(np.asarray(im), images.COLOUR_BLOCK, images.TINT_P99, images.MARK_LIMITS)
+        out.append(PageShape(im.width, im.height, cls))
+    return out
+
+
+def book_chapter(pages: Sequence[PageShape]) -> bool:
+    """Return whether a chapter is a printed book's: pages, the caller's content pages in reading order.
+
+    Over its first SAMPLE_PAGES pages, at least BOOK_MIN_PAGES: at least BOOK_GRAY of them not colour, and at least
+    BOOK_UNIFORM of them of 1 size whose height / width is within BOOK_ASPECT.
+    """
+    sample = pages[:SAMPLE_PAGES]
+    return book_sizes([(p.width, p.height) for p in sample]) and sum(
+        p.colour_class != images.COLOUR for p in sample
+    ) >= BOOK_GRAY * len(sample)
+
+
+def book_sizes(sizes: Sequence[tuple[int, int]]) -> bool:
+    """Return whether a chapter's page sizes (width, height) can be a book's: book_chapter's test of sizes alone."""
+    n = len(sizes)
+    if n < BOOK_MIN_PAGES:
+        return False
+    lo, hi = BOOK_ASPECT
+    return any(count >= BOOK_UNIFORM * n and lo <= h / w <= hi for (w, h), count in Counter(sizes).items())
+
+
+def book_sample(chapter_pages: Sequence[Sequence[str | Path]]) -> bool:
+    """Return whether a sample is a printed book's: at least 1 chapter, every one a book chapter.
+
+    chapter_pages: each sampled chapter's content page paths in reading order. A chapter's sizes are read from its page
+    headers first: only one whose sizes can be a book's is decoded (a stitched strip never is), and the first chapter
+    that is no book chapter ends the test.
+    """
+    return bool(chapter_pages) and all(
+        book_sizes([images.page_size(p) for p in pages[:SAMPLE_PAGES]]) and book_chapter(page_shapes(pages))
+        for pages in chapter_pages
+    )
+
+
+def claims_strip(genres: Iterable[str] | None) -> bool:
+    """Return whether a series' stored genres claim strip (layout_claims)."""
+    return any(claim == "strip" for _, claim, _ in layout_claims(genres, "stored"))
+
+
 def classify_layout(
     chapter_pages: Iterable[Sequence[str | Path]],
     override: volumes.Overrides | None = None,
-    kavita_genres: Iterable[str] | None = None,
+    genres: Iterable[str] | None = None,
     cfg: GeometryConfig = CONFIG,
 ) -> tuple[str, str, list[str]]:
     """Classify the series layout: return (layout, why, flags).
 
-    An override `layout:` decides; else the geometry check alone: continuous share >= STRIP_SHARE -> "strip", else
-    "pages". flags: one `layout-metadata` flag per Kavita claim (kavita_genres: Kavita's genre titles) that disagrees
-    with the geometry's verdict, the override included. chapter_pages: the sampled chapters' page paths (required).
-    cfg: {"restitch", "slice_repair"} sections.
+    An override `layout:` decides; else "pages" when the stored genres claim no strip and every sampled chapter is a
+    book chapter; else the geometry check: continuous share >= STRIP_SHARE -> "strip", else "pages". flags: one
+    `layout-metadata` flag per claim of the genres (the series' stored genres) that disagrees with the sample's
+    verdict, the override aside. chapter_pages: the sampled chapters' page paths (required). cfg: {"restitch",
+    "slice_repair"} sections.
     """
     o = override_layout(override or {})
-    share = geometry_share(chapter_pages, cfg)
-    verdict = "strip" if share >= STRIP_SHARE else "pages"
+    chapters = list(chapter_pages)
+    share = geometry_share(chapters, cfg)
+    genres = list(genres or ())
+    if not claims_strip(genres) and book_sample(chapters):
+        verdict, why = "pages", f"book pages (continuous joins {share:.0%})"
+    else:
+        verdict = "strip" if share >= STRIP_SHARE else "pages"
+        why = f"continuous joins {share:.0%}"
     flags = [
-        f"layout-metadata: {source} says {claim} ({value}) but continuous joins {share:.0%}: check the Kavita "
-        "series match and the scraper's source"
-        for source, claim, value in layout_claims(kavita_genres, "Kavita")
+        f"layout-metadata: {source} says {claim} ({value}) but the sample says {verdict} ({why}): check the series "
+        "match and the scraper's source"
+        for source, claim, value in layout_claims(genres, "stored")
         if claim != verdict
     ]
     if o:
-        return o, f"override layout: {o} (continuous joins {share:.0%})", flags
-    return verdict, f"continuous joins {share:.0%}", flags
+        return o, f"override layout: {o} ({why})", flags
+    return verdict, why, flags
 
 
 # ---------------------------------------------------------------- long strips
@@ -1092,17 +1161,19 @@ def edge_indexes(n: int) -> list[int]:
 # ---------------------------------------------------------------- the series' layout
 
 
-def ensure_series_layout(conn: db.Connection, series_id: int, chapter_pages: Iterable[Sequence[str | Path]]) -> str:
+def ensure_series_layout(
+    conn: db.Connection, series_id: int, chapter_pages: Iterable[Sequence[str | Path]], genres: Iterable[str]
+) -> str:
     """Return the series' layout ("strip" or "pages", contracts section 5), computing and storing it when missing.
 
     The stored one (from the bulk converter's record at the baseline, or computed earlier), else classify_layout over
-    chapter_pages (the sampled chapters' extracted page paths), stored with origin "computed". The caller holds no
-    transaction.
+    chapter_pages (the sampled chapters' extracted page paths) and genres (its stored genres), stored with origin
+    "computed". The caller holds no transaction.
     """
     row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
     if row is not None:
         return row[0]
-    layout, _, _ = classify_layout(chapter_pages)
+    layout, _, _ = classify_layout(chapter_pages, None, genres)
     with db.transaction(conn):
         inserted = conn.execute(
             """INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, %s, 'computed')
