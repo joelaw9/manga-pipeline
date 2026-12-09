@@ -281,8 +281,9 @@ class Index:
         the agreeable cut decisions of AGREE_SERIES or more series other than `key` (C's own counts) on C's side have
         keys matching C's key (images.matches; pairwise, not transitive). Newest first, a cut whose key matches an
         already-agreed one's on its side is left out: 1 stand-in per insert. The stand-in: C's columns, its chain cut
-        to its agreeable versions, credit only when every agreeing cut has it, decider AGREEMENT, `agreeing` (the
-        matching ids, sorted) and `agreed_in` (key). Oldest first (decided_at, then id), as cuts() is.
+        to its agreeable versions, each version's cut no taller than the shortest agreeing cut, credit only when every
+        agreeing cut has it, decider AGREEMENT, `agreeing` (the matching ids, sorted) and `agreed_in` (key). Oldest
+        first (decided_at, then id), as cuts() is.
         """
         if key not in self._agreed_cuts:
             self._agreed_cuts[key] = self._agree(key)
@@ -304,8 +305,17 @@ class Index:
         out: list[db.Row] = []
         for c, hits in taken:
             columns = dict(zip(c.row.keys(), c.row, strict=True))
+            # an insert's height varies across series (resized, re-cropped): a cut shorter than it leaves insert rows,
+            # a taller one takes art (Violet's hiring banner: 1.29 to 1.36 W over 11 series)
+            low = min(
+                s["h"]
+                for o in hits
+                for _, v in chains.versions(chains.parse(o.chain))
+                for s in v["segments"][:1]
+                if s["kind"] == "cut"  # an agreeable version's first segment (_agreeable)
+            )
             stand_in = {
-                "chain": c.chain,
+                "chain": chains.first_at_most(c.chain, low),
                 "credit": all(o.row["credit"] for o in hits),
                 "decider": AGREEMENT,
                 "agreeing": tuple(sorted(o.row["id"] for o in hits)),
