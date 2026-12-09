@@ -204,7 +204,8 @@ Cutting a candidate ID:
 5. If any `cut` call of steps 3 and 4 is refused (exit 2, `stale` included), retry it once. When the refusal ends with
    a line `fix: junk cut ARGS`, the retry is `{prefix} cut ARGS --apply-if-clean` with exactly those ARGS (the fix,
    already built and checked in its own chapters). Otherwise, when the refusal names a `--side` or the range to name,
-   the retry adds that `--side` (a flag of your `cut` command, not another command) or names that range. A refusal that names a taken key span (`key span … is taken`) is not retried: decide `unsure`
+   the retry adds that `--side` (a flag of your `cut` command, not another command) or names that range. A refusal
+   that names a taken key span (`key span … is taken`) is not retried: decide `unsure`
    (another chapter's cut already holds that card). A refusal that the proposed decision's cut grows past its segment is retried once with
    the piece that touches the content made exact (`--inside`) and the cut anchored on the content's side (`--side`),
    as "How to name a cut" says for junk touching content and for a partly removed span. A unit's cut thus takes at

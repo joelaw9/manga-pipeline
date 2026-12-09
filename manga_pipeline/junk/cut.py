@@ -556,7 +556,7 @@ class Fix(NamedTuple):
     inside: bool
 
 
-class FixableError(workflow.Refused):
+class _FixableError(workflow.Refused):
     """A refusal whose fix is known: `_cut_plan` prints the fixed command when it builds (SPEC: the fix line)."""
 
     def __init__(self, msg: str, fix: Fix) -> None:
@@ -571,7 +571,7 @@ def _refuse(chapter: int, msg: str, other: an.Seed | None, fix: Fix | None = Non
         fix = Fix(chapter, None, other["side"], inside=False)
     if fix is None:
         raise workflow.Refused(msg + _hint(other))
-    raise FixableError(msg + _hint(other), fix)
+    raise _FixableError(msg + _hint(other), fix)
 
 
 def _apply(args: CutArgs, fix: Fix) -> CutArgs:
@@ -910,7 +910,7 @@ def _hand(s: Strip, inp: Inputs) -> Hand:
 def _build(
     cfg: config.Config, hand: Sequence[Hand], inp: Inputs, args: CutArgs, review_id: str | None
 ) -> tuple[list[Version], store.Decision]:
-    """Return a cut's versions and decision from the chapters in hand; Refused (FixableError: a known fix) otherwise.
+    """Return a cut's versions and decision from the chapters in hand; Refused (_FixableError: a known fix) otherwise.
 
     1 version per chapter, all on 1 side, its key span free, each matching in its own chapter.
     """
@@ -943,7 +943,7 @@ def _fixed(
     for _ in range(FIX_STEPS):
         try:
             _build(cfg, hand, inp, args, review_id)
-        except FixableError as e:
+        except _FixableError as e:
             args = _apply(args, e.fix)
         except workflow.Refused:
             return None
@@ -956,13 +956,15 @@ def _taken(conn: db.Connection, taken: db.Row, chapters: Collection[int]) -> str
     """Return the refusal of a cut whose key span active cut decision `taken` holds: its act, command and the way on."""
     act = taken["written_by"]
     command = db.one_row(conn, "SELECT command FROM junk_act WHERE id = %s", (act,))["command"]
-    held = sorted({int(r[1]) for _, v in chains.versions(chains.parse(taken["chain"])) for r in v["ref"]})
-    both = sorted(set(held) & set(chapters))
-    way = (
-        f"it holds a version of chapter {', '.join(map(str, both))}: junk undo {act}, then propose again to replace it"
-        if both
-        else f"to add a version: junk undo {act}, then 1 cut naming its ranges and these (1 version per chapter)"
-    )
+    held = {int(r[1]) for _, v in chains.versions(chains.parse(taken["chain"])) for r in v["ref"]}
+    both, others = sorted(held & set(chapters)), sorted(held - set(chapters))
+    way = f"junk undo {act}, then 1 cut naming these ranges"
+    if others:
+        way += f" and its ranges of chapter {', '.join(map(str, others))} (1 version per chapter)"
+    if both:
+        way = f"it holds a version of chapter {', '.join(map(str, both))}: to replace it, {way}"
+    else:
+        way = f"to add a version: {way}"
     return (
         f"key span {taken['key']} is taken: covered by decision {taken['id']} (1 active cut per key span), recorded by"
         f" junk act {act}: {command}; {way}"
@@ -980,7 +982,7 @@ def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Pa
     hand = [_hand(_named_strip(cfg, inp, c, work), inp) for c in by]
     try:
         versions, decision = _build(cfg, hand, inp, args, review_id)
-    except FixableError as e:
+    except _FixableError as e:
         fixed = _fixed(cfg, hand, inp, _apply(args, e.fix), review_id)
         raise workflow.Refused(str(e) + (f"\nfix: {command_text(fixed)}" if fixed else "")) from None
     side = versions[0].side

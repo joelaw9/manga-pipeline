@@ -178,7 +178,21 @@ def test_a_second_record_and_a_proposal_on_a_taken_key_span_are_refused(site, ru
     assert len(cuts(site)) == 1, "nothing more is written"
     ((act, command),) = site.rows("SELECT id, command FROM junk_act")
     assert f"recorded by junk act {act}: {command}" in err, "the refusal names the act and its command"
-    assert f"it holds a version of chapter {chapter}: junk undo {act}, then propose again" in err, err
+    assert f"it holds a version of chapter {chapter}: to replace it, junk undo {act}, then 1 cut naming these" in err, (
+        err
+    )
+
+
+@budget(load="db", seconds=60)
+def test_a_key_span_taken_between_the_build_and_the_records_transaction_names_the_act(site, run, monkeypatch):
+    chapter = real_head(site)
+    _, out, _ = run("junk", "cut", *oracle(chapter))
+    assert run("junk", "cut", *oracle(chapter), "--record", digest_of(out))[0] == 0
+    monkeypatch.setattr(store.Index, "cuts", lambda _self, _key: [])  # the build reads the store before the act
+    code, _, err = run("junk", "cut", *oracle(chapter), "--record", digest_of(out))
+    ((act,),) = site.rows("SELECT id FROM junk_act")
+    assert (code, "is taken: covered by decision" in err) == (2, True), err
+    assert f"recorded by junk act {act}: junk cut " in err, "the record's own check names the act and its command"
 
 
 @budget(load="db", seconds=60)
@@ -191,7 +205,8 @@ def test_a_taken_key_span_of_another_chapters_cut_names_the_way_to_2_versions(si
     assert (code, "is taken" in err) == (2, True), err
     ((act, command),) = site.rows("SELECT id, command FROM junk_act")
     assert f"recorded by junk act {act}: {command}" in err, "the refusal names the ranges recorded"
-    assert f"junk undo {act}, then 1 cut naming its ranges and these (1 version per chapter)" in err, err
+    want = f"to add a version: junk undo {act}, then 1 cut naming these ranges and its ranges of chapter {first}"
+    assert want in err, err
 
 
 @budget(load="db", seconds=60)
