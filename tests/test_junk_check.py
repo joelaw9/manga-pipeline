@@ -1,7 +1,9 @@
 """`junk check` (SPEC "Junk decisions", decision commands): each verdict against what the stage then does."""
 
+import errno
 import json
 import os
+import zipfile
 from contextlib import closing
 from typing import TYPE_CHECKING
 
@@ -13,7 +15,8 @@ from manga_pipeline.junk import chapter_scan, check, ocr, review
 from manga_pipeline.stages import junk as junk_stage
 
 from tests.builders import run_part
-from tests.test_junk_stage import KEYWORD_TEXT, Site, open_candidates, strip_cbz
+from tests.test_junk_cut import Cli, digest_of, oracle, real_head
+from tests.test_junk_stage import KEYWORD_TEXT, Site, edits, open_candidates, strip_cbz
 from tests.timing import budget
 from tests.world import cbz, decide_junk
 
@@ -193,3 +196,81 @@ def test_a_cut_covering_a_tail_piece_in_part_is_named_and_idle_cuts_are_listed()
     assert check.idle_cuts(got, cuts) == ["  cut decision 8 (key span b) removes nothing here"], (
         "only the cut that removed nothing is listed"
     )
+
+
+def recorded_cut(site, tmp_path, capsys, monkeypatch):
+    """Return (chapter, cut decision) of the real head with junk cut's oracle cut recorded, its notice block kept."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    run = Cli(site, tmp_path, capsys)
+    chapter = real_head(site)
+    _, out, _ = run("junk", "cut", *oracle(chapter))
+    assert run("junk", "cut", *oracle(chapter), "--record", digest_of(out))[0] == 0, "the cut is recorded"
+    ((cut_id,),) = site.rows("SELECT id FROM junk_decision WHERE kind = 'cut'")
+    (line, _) = lines(site, chapter)
+    assert "stays waiting" in line, "a cut covers no candidate: it ends no wait"
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the wait pass agrees"
+    assert decide_junk(site.cfg, "keep") >= 1, "the notice block is kept"
+    return chapter, cut_id
+
+
+@budget(load="db", seconds=90)
+def test_a_recorded_cut_is_rendered_from_the_download_as_the_stage_applies_it(site, tmp_path, capsys, monkeypatch):
+    chapter, cut_id = recorded_cut(site, tmp_path, capsys, monkeypatch)
+    got = lines(site, chapter)
+    applied = [line for line in got if line.endswith(f"cut (decision {cut_id})")]
+    assert applied, ("the cut is applied from the rendered download", got)
+    assert "waits on" in got[0], ("the card's short lines beside the cut are offered", got)
+    run_part(site.cfg, process)
+    query = "SELECT c.status, s.candidates FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id"
+    ((status, listed),) = site.rows(query)
+    assert status == "waiting", "the stage agrees"
+    assert f"waits on {len(json.loads(listed))} candidates" in got[0], (got[0], listed)
+    assert decide_junk(site.cfg, "keep") >= 1
+    got = lines(site, chapter)
+    assert "clears" in got[0], got
+    run_part(site.cfg, process)
+    (edit,) = edits(site)
+    stage = [
+        f"  applies: rows {r['start']}:{r['end']} cut (decision {cut_id})"
+        for r in edit["strip_removed"]
+        if r["why"] == "cut" and r.get("decision") == cut_id
+    ]
+    assert stage, "the stage applied the cut"
+    assert [line for line in got if line.endswith(f"cut (decision {cut_id})")] == stage, "the same rows"
+    scratch = config.abs_path(site.cfg["paths"]["scratch"]) / check.FOLDER / str(os.getpid())
+    assert not scratch.exists(), "the run's scratch folder is removed"
+
+
+@budget(load="db", seconds=90)
+def test_a_share_drop_in_a_render_ends_the_run_and_an_unreadable_download_is_listed(
+    site, tmp_path, capsys, monkeypatch
+):
+    chapter, _ = recorded_cut(site, tmp_path, capsys, monkeypatch)
+
+    def gone(*_args):
+        raise OSError(errno.EIO, "the share is gone")
+
+    monkeypatch.setattr(junk_stage, "extract", gone)
+    with pytest.raises(workflow.Unreachable):
+        lines(site, chapter)
+
+    def broken(*_args):
+        msg = "not a zip file"
+        raise zipfile.BadZipFile(msg)
+
+    monkeypatch.setattr(junk_stage, "extract", broken)
+    got = lines(site, chapter)
+    assert got[0].endswith("cannot be read: not a zip file"), got
+    assert got[1] == check.NOT_PREDICTED, "the run goes on"
+
+
+@budget(load="db", seconds=20)
+def test_a_stored_scan_the_decide_cannot_read_fails_naming_its_chapter(site, monkeypatch):
+    chapter_id = strip_waiting(site, monkeypatch)
+    as_needs_human(site, chapter_id)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        # current (layout, marks, short) but its blocks gone: what the decide reads is missing
+        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'blocks')::text")
+    with pytest.raises(check.CheckError, match=f"chapter {chapter_id}: "):
+        lines(site, chapter_id)

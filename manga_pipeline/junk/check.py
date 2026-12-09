@@ -50,9 +50,13 @@ def run(cfg: config.Config, conn: db.Connection, chapter_ids: Sequence[int]) -> 
     Unreachable when the share drops.
     """
     store.index(conn)  # read once, outside the snapshots: each chapter's snapshot reuses it while no decision changes
+    work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid())
     out: list[str] = []
-    for chapter_id in chapter_ids:
-        out += _chapter(cfg, conn, chapter_id)
+    try:
+        for chapter_id in chapter_ids:
+            out += _chapter(cfg, conn, chapter_id, work / str(chapter_id))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     return [*out, NOT_PREDICTED]
 
 
@@ -65,29 +69,34 @@ class _Ready(NamedTuple):
     known: Mapping[int, images.KnownPage]
 
 
-def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int) -> list[str]:
-    """Return 1 chapter's lines: a refusal, or its verdict with what applies and what holds."""
+def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Path) -> list[str]:
+    """Return 1 chapter's lines: a refusal, or its verdict with what applies and what holds.
+
+    work: the folder a strip's download is extracted into on a render, removed when the chapter is done.
+    """
     with conn.transaction():
         row = conn.execute(CHAPTER, {**workflow.scope_params(cfg), "chapter": chapter_id}).fetchone()
-        why = _refused(row)
-        if row is None or why is not None:
-            return [f"chapter {chapter_id}: {why}"]
-        head = f"chapter {chapter_id} (series {row['series_id']}, {row['identity']}) {row['status']}"
-        ready = _before_decide(cfg, conn, row)
-    if isinstance(ready, str):
-        return [f"{head}: {ready}"]
-    strip_layout = ready.scan["layout"] == "strip"
-    work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid()) / str(chapter_id)
+    why = _refused(row)
+    if row is None or why is not None:
+        return [f"chapter {chapter_id}: {why}"]
+    head = f"chapter {chapter_id} (series {row['series_id']}, {row['identity']}) {row['status']}"
+    early = _not_taken(row) or _override(cfg, row)  # the override file is a share read: outside any snapshot
+    if early is not None:
+        return [f"{head}: {early}"]
     try:
+        with conn.transaction():
+            ready = _before_decide(cfg, conn, row)
+        if isinstance(ready, str):
+            return [f"{head}: {ready}"]
+        strip_layout = ready.scan["layout"] == "strip"
         render = _Render(cfg, row, ready.known, work).rows if strip_layout else None
-        with workflow.share_errors():
-            got = junk_stage.verdict(conn, cfg, ready.scan, ready.inputs, render)
+        got = junk_stage.verdict(conn, cfg, ready.scan, ready.inputs, render)
     except _UnreadableError as e:
         return [f"{head}: {e}"]
-    except workflow.Unreachable:
+    except (workflow.Unreachable, db.Error):
         raise
     except Exception as e:
-        msg = f"chapter {chapter_id}: its stored scan cannot be decided: {e!r}"
+        msg = f"chapter {chapter_id}: its stored scan or decisions cannot be decided: {e!r}"
         raise CheckError(msg) from e
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -96,17 +105,20 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int) -> list[s
     return [f"{head}: {outcome}", *_applies(got), *holds(got), *idle]
 
 
+def _not_taken(row: db.Row) -> str | None:
+    """Return why no part decides the chapter (its series not ok, or out of scope or not admitted), else None."""
+    if row["series_status"] != "ok":
+        return f"not taken: its series is {row['series_status']}"
+    if not row["taken"]:
+        return "not taken: its series is out of scope or not admitted"
+    return None
+
+
 def _before_decide(cfg: config.Config, conn: db.Connection, row: db.Row) -> str | _Ready:
-    """Return the verdict reached before any decide (not taken, an override, rescans, a wait), else the decide's inputs.
+    """Return the verdict reached before the decide (rescans, a wait), else the decide's inputs.
 
     Inside the caller's snapshot.
     """
-    if row["series_status"] != "ok" or not row["taken"]:
-        return f"not taken: its series is {row['series_status']}, not admitted or out of scope"
-    with workflow.share_errors():
-        moved = _override(cfg, row)
-    if moved is not None:
-        return moved
     scan = junk_stage.current_scan(conn, row)
     if scan is None:
         return "rescans: no current scan, the decide is not predicted"
@@ -140,11 +152,13 @@ def _override(cfg: config.Config, row: db.Row) -> str | None:
     if not row["rules_key"]:
         return None
     try:
-        wanted = volumes.override_layout(config.abs_path(cfg["paths"]["naming_overrides"]), row["rules_key"])
+        with workflow.share_errors():
+            wanted = volumes.override_layout(config.abs_path(cfg["paths"]["naming_overrides"]), row["rules_key"])
     except volumes.VolumeError as e:
         return f"needs_human: {e}"
     if wanted and wanted != row["layout"]:
-        return f"rescans: the override file's layout {wanted} is not the series' {row['layout']}"
+        stored = row["layout"] or "none stored"
+        return f"rescans: the override file's layout {wanted} is not the series' ({stored})"
     return None
 
 
@@ -160,16 +174,17 @@ class _Render:
     def rows(self, start: int, end: int) -> Image.Image:
         """Return the image of strip rows [start, end) over the download's content pages."""
         try:
-            if not self._checked:
-                if self._stored is None or workflow.unusable_here(self._stored):
-                    msg = f"its download {self._stored} cannot be opened on this machine"
-                    raise _UnreadableError(msg)
-                _, names, _ = self._pages.files()
-                if not strip.content_indexes(names):
-                    msg = f"its download {self._stored} has no content pages"
-                    raise _UnreadableError(msg)
-                self._checked = True
-            return self._pages.render(start, end)
+            with workflow.share_errors():  # a dropped share ends the run (Unreachable): it is no unreadable file
+                if not self._checked:
+                    if self._stored is None or workflow.unusable_here(self._stored):
+                        msg = f"its download {self._stored} cannot be opened on this machine"
+                        raise _UnreadableError(msg)
+                    _, names, _ = self._pages.files()
+                    if not strip.content_indexes(names):
+                        msg = f"its download {self._stored} has no content pages"
+                        raise _UnreadableError(msg)
+                    self._checked = True
+                return self._pages.render(start, end)
         except (OSError, *archive.UNREADABLE) as e:
             msg = f"its download {self._stored} cannot be read: {e}"
             raise _UnreadableError(msg) from e
