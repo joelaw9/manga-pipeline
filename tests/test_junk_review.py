@@ -564,6 +564,7 @@ def test_claude_model_is_passed_when_set_and_omitted_when_empty(tmp_path):
     base["junk"]["claude_model"] = ""
     argv_default = review_run.command(base, "p")
     assert "--model" not in argv_default, argv_default
+    assert "--no-session-persistence" in argv_default, "Claude keeps no session copy of its own"
     base["junk"]["claude_model"] = "claude-sonnet-4-6"
     argv_model = review_run.command(base, "p")
     assert argv_model[-2:] == ["--model", "claude-sonnet-4-6"], argv_model
