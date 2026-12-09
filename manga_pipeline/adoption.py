@@ -36,7 +36,7 @@ from manga_pipeline import (
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients.kavita_match import normalize
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import naming
+from manga_pipeline.metadata import merge, naming
 
 SCRATCH_PREFIX = "adopt-"  # <paths.scratch>/adopt-<series id>-<pid>/: the layout sample
 SCRATCH_KEEP_S = 86400  # a crashed adoption's sample folder is removed once a day old
@@ -381,38 +381,64 @@ def _layout(ctx: workflow.Context, series: db.Row, files: list[File]) -> tuple[s
         return Problem("override", f"override file of {series['rules_key']}: {e}")
     if wanted:
         return wanted, "override"
-    if not files:
-        return Problem("no files", "no file left to measure the layout over")
     return _measure(ctx, series["id"], files)
 
 
-def _measure(ctx: workflow.Context, series_id: int, files: list[File]) -> tuple[str, str] | Problem:
-    """Measure the layout over the content pages of the first, middle and last files by number (deduplicated).
+@dataclass(frozen=True)
+class Sample:
+    """A series' layout sample: the extracted pages of the picked files in picked order, and each file left out."""
 
-    A picked file whose pages cannot be decoded is left out and the 3 are picked again over the rest; with none left,
-    the problem names every file left out. A file that cannot be opened holds the series. Only the pages the geometry
-    check reads (the first strip.SAMPLE_PAGES content pages of each) are extracted, to a scratch folder removed in the
-    end.
+    picked: list[list[Path]]
+    left_out: list[str]  # "<stored path> (<why>)"
+
+
+def sample_key(season: int | None, number: str) -> tuple[int, float]:
+    """Return a file's place in the layout sample's order: by season, then number."""
+    return season or 0, float(number)
+
+
+def _measure(ctx: workflow.Context, series_id: int, files: list[File]) -> tuple[str, str] | Problem:
+    """Measure the layout over the series' sample (sample_pages) and its stored genres.
+
+    The sample is extracted to a scratch folder removed in the end.
     """
-    paths = [f.library_path for f in sorted(files, key=lambda f: (f.season or 0, float(f.number)))]
+    paths = [f.library_path for f in sorted(files, key=lambda f: sample_key(f.season, f.number))]
     root = config.abs_path(ctx.cfg["paths"]["scratch"]) / f"{SCRATCH_PREFIX}{series_id}-{os.getpid()}"
+    try:
+        sample = sample_pages(ctx.cfg, paths, root)
+        if isinstance(sample, Problem):
+            return sample
+        layout, _, _ = _classify(sample.picked, merge.stored_genres(ctx.conn, series_id))
+    except SampleError as e:  # the sample together, each of its files decoded alone
+        return Problem("undecodable", f"the layout sample cannot be decoded: {e}")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    return layout, "computed"
+
+
+def sample_pages(cfg: config.Config, paths: Sequence[str], root: Path) -> Sample | Problem:
+    """Extract the layout sample: the content pages of the first, middle and last of paths (deduplicated).
+
+    paths: stored paths in sample_key order. A picked file whose pages cannot be decoded is left out and the 3 are
+    picked again over the rest; with none left, the problem names every file left out. A file that cannot be opened
+    holds the series. Only the pages the layout check reads (the first strip.SAMPLE_PAGES content pages of each) are
+    extracted, under root, which the caller removes.
+    """
+    if not paths:
+        return Problem("no files", "no file left to measure the layout over")
+    paths = list(paths)
     read: dict[str, list[Path]] = {}
     left_out: list[str] = []
     try:
         while paths:
             n = len(paths)
             picked = list(dict.fromkeys(paths[i] for i in (0, n // 2, n - 1)))
-            bad = [path for path in picked if path not in read and not _sample(ctx.cfg, path, root, read, left_out)]
+            bad = [path for path in picked if path not in read and not _sample(cfg, path, root, read, left_out)]
             if not bad:
-                layout, _, _ = _classify([read[path] for path in picked])
-                return layout, "computed"
+                return Sample([read[path] for path in picked], left_out)
             paths = [path for path in paths if path not in bad]
     except UnreadableError as e:
         return Problem("unreadable", str(e))
-    except SampleError as e:  # the sample together, each of its files decoded alone
-        return Problem("undecodable", f"the layout sample cannot be decoded: {e}")
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
     shown = "; ".join(left_out[:SHOWN_PROBLEMS])
     more = f"; and {len(left_out) - SHOWN_PROBLEMS} more" if len(left_out) > SHOWN_PROBLEMS else ""
     return Problem("undecodable", f"no file of the layout sample can be decoded: {shown}{more}")
@@ -471,9 +497,9 @@ def _decode(pages: list[Path]) -> None:
             raise SampleError(msg) from e
 
 
-def _classify(chapters: list[list[Path]]) -> tuple[str, str, list[str]]:
+def _classify(chapters: list[list[Path]], genres: list[str]) -> tuple[str, str, list[str]]:
     try:
-        return strip.classify_layout(chapters)
+        return strip.classify_layout(chapters, None, genres)
     except Exception as e:  # Pillow raises many types on a page it cannot read
         msg = str(e) or type(e).__name__
         raise SampleError(msg) from e

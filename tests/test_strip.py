@@ -166,11 +166,27 @@ def webtoon_chapter(out_dir):
     return slice_strip(im, 800, out_dir, fmt="PNG")
 
 
-def metadata_flag(source, claim, value, share):
+def metadata_flag(source, claim, value, verdict, why):
     return (
-        f"layout-metadata: {source} says {claim} ({value}) but continuous joins {share}: check the Kavita series "
+        f"layout-metadata: {source} says {claim} ({value}) but the sample says {verdict} ({why}): check the series "
         "match and the scraper's source"
     )
+
+
+def book_page(size=(700, 1000), seed=0):
+    """Draw a B&W manga page with white top and bottom margins: its joins are continuous (blank edge rows)."""
+    a = np.asarray(fx.manga_page(size, seed=seed)).copy()
+    a[:30], a[-30:] = 255, 255
+    return Image.fromarray(a)
+
+
+def book_chapter(out_dir, sizes):
+    """Save a chapter of book pages of these sizes, in order; return their paths."""
+    return save_pages(out_dir, [book_page(size, seed=i) for i, size in enumerate(sizes)], "b")
+
+
+def shape(w, h, cls=images.GRAY):
+    return strip.PageShape(w, h, cls)
 
 
 @budget(1.0, load="fs")
@@ -186,28 +202,32 @@ def test_webtoon_slices_are_a_strip_by_geometry_alone(tmp_path):
 
 @budget(1.0, load="fs")
 def test_page_format_with_a_manga_origin_is_pages_unflagged(tmp_path):
-    """Gal Maid & Villainess (page format, Kavita `Manga`): pages, no flag."""
+    """Gal Maid & Villainess (page format, stored origin `Manga`): pages, no flag."""
     got = strip.classify_layout([manga_chapter(tmp_path)], None, ["Manga", "Comedy", "Romance"])[::2]
     assert got == ("pages", []), "a Manga origin agreeing with page geometry is not flagged"
 
 
 @budget(1.0, load="fs")
 def test_a_webtoon_with_a_manga_origin_is_a_strip_and_flagged(tmp_path):
-    """Leviathan (Kavita `Manga`, 100 % continuous): strip by geometry, the Kavita origin claim flagged."""
+    """Leviathan (stored origin `Manga`, 100 % continuous colour slices): strip by geometry, the origin flagged."""
     layout, _, flags = strip.classify_layout([joins_chapter(tmp_path, slices=5, others=0)], None, ["Manga", "Action"])
     assert layout == "strip", "geometry decides"
-    assert flags == [metadata_flag("Kavita origin", "pages", "Manga", "100%")], "the disagreeing origin is flagged"
+    assert flags == [metadata_flag("stored origin", "pages", "Manga", "strip", "continuous joins 100%")], (
+        "the disagreeing origin is flagged"
+    )
 
 
 @budget(1.0, load="fs")
 def test_a_long_strip_genre_on_page_format_is_pages_and_flagged(tmp_path):
-    """A Kavita long-strip genre (matched case-insensitively after stripping) no longer restitches.
+    """A stored long-strip genre (matched case-insensitively after stripping) does not restitch page format.
 
     Page geometry says pages, the claim is flagged with the genre as Kavita spells it.
     """
     layout, _, flags = strip.classify_layout([manga_chapter(tmp_path)], None, [" Long Strip"])
     assert layout == "pages", "geometry decides"
-    assert flags == [metadata_flag("Kavita genre", "strip", "Long Strip", "0%")], "the genre claim is flagged"
+    assert flags == [metadata_flag("stored genre", "strip", "Long Strip", "pages", "continuous joins 0%")], (
+        "the genre claim is flagged"
+    )
 
 
 @budget(1.0, load="fs")
@@ -218,15 +238,16 @@ def test_several_origin_genres_claim_nothing(tmp_path):
 
 @budget(1.0, load="fs")
 def test_override_strip_never_silences_the_metadata_check(tmp_path):
-    """Blue Glass shape (page-format pages, Kavita `Manhwa`) under `layout: Strip`: the override decides (case-folded).
+    """Blue Glass shape (page-format pages, stored `Manhwa`) under `layout: Strip`: the override decides (case-folded).
 
     The claim is checked against the geometry's verdict (pages): Manhwa disagrees and is flagged, Manga is not.
     """
     pages = [manga_chapter(tmp_path)]
     layout, why, flags = strip.classify_layout(pages, {"layout": "Strip"}, ["Manhwa"])
-    assert (layout, flags) == ("strip", [metadata_flag("Kavita origin", "strip", "Manhwa", "0%")]), (
-        "the override decides; the claim is checked against geometry"
-    )
+    assert (layout, flags) == (
+        "strip",
+        [metadata_flag("stored origin", "strip", "Manhwa", "pages", "continuous joins 0%")],
+    ), "the override decides; the claim is checked against geometry"
     assert why.startswith("override layout: strip"), "the reason names the override"
     assert strip.classify_layout(pages, {"layout": "strip"}, ["Manga"])[::2] == ("strip", []), (
         "a claim agreeing with geometry is not flagged"
@@ -300,6 +321,93 @@ def test_a_join_between_two_blank_edges_is_continuous(tmp_path):
     pages = save_pages(tmp_path, [Image.fromarray(x) for x in (a, b, c)])
     assert "100%" in strip.classify_layout([pages[:2]])[1], "blank bottom meeting blank top is continuous"
     assert "50%" in strip.classify_layout([pages])[1], "blank top of b ... art bottom of b meets c: 1 of 2"
+
+
+@budget(2.0, load="fs")
+def test_gray_book_pages_with_white_margins_classify_as_pages(tmp_path):
+    """1082's shape: white page margins make every join continuous, yet gray pages of 1 printed size are pages."""
+    chapters = [book_chapter(tmp_path / str(c), [(700, 1000)] * 6) for c in range(3)]
+    assert strip.geometry_share(chapters) == 1, "set up: the margins make every join continuous"
+    layout, why, flags = strip.classify_layout(chapters, None, ["Manga", "Romance"])
+    assert (layout, flags) == ("pages", []), "book chapters of a series claiming no strip are pages"
+    assert why == "book pages (continuous joins 100%)", "the reason names the book test and the share"
+
+
+@budget(2.0, load="fs")
+def test_narrow_trim_book_pages_classify_as_pages(tmp_path):
+    """112's narrow trim: gray print pages 1.88 times as tall as wide are book pages too."""
+    chapters = [book_chapter(tmp_path / str(c), [(500, 940)] * 6) for c in range(2)]
+    assert strip.classify_layout(chapters)[0] == "pages", "h/w 1.88 is within BOOK_ASPECT"
+
+
+@budget(2.0, load="fs")
+def test_book_pages_with_a_tied_second_size_classify_as_pages(tmp_path):
+    """Half the pages landscape spreads, half printed pages: the printed size holds half, so the chapter is a book's."""
+    chapters = [book_chapter(tmp_path / str(c), [(1000, 700)] * 3 + [(700, 1000)] * 3) for c in range(2)]
+    assert strip.classify_layout(chapters)[0] == "pages", "any size holding half the pages counts, not the first"
+
+
+@budget(2.0, load="fs")
+def test_gray_narrow_slices_of_a_manhwa_stay_strip(tmp_path):
+    """804's shape: gray uniform slices 1.86 times as tall as wide, stored origin Manhwa: the claim keeps geometry."""
+    chapters = [book_chapter(tmp_path / str(c), [(500, 930)] * 6) for c in range(3)]
+    layout, why, flags = strip.classify_layout(chapters, None, ["Manhwa", "Action"])
+    assert (layout, why, flags) == ("strip", "continuous joins 100%", []), "a strip claim leaves geometry to decide"
+
+
+@budget(2.0, load="fs")
+def test_colour_uniform_slices_stay_strip(tmp_path):
+    """181 / 216's shape: colour slices of 1 printed-page size with continuous joins, no claim: strip."""
+    im = fx.webtoon_page((400, 600 * 5), seed=0)
+    pages = save_pages(tmp_path, [im.crop((0, 600 * k, 400, 600 * k + 600)) for k in range(5)])
+    assert strip.classify_layout([pages])[0] == "strip", "colour pages are no book chapter"
+
+
+@budget(2.0, load="fs")
+def test_one_colour_chapter_keeps_geometry(tmp_path):
+    """A sample with 1 colour chapter (a colour opening) is no book sample: geometry decides, as before."""
+    im = fx.webtoon_page((400, 600 * 5), seed=0)
+    colour = save_pages(tmp_path / "c", [im.crop((0, 600 * k, 400, 600 * k + 600)) for k in range(5)])
+    books = [book_chapter(tmp_path / str(c), [(700, 1000)] * 6) for c in range(2)]
+    assert strip.classify_layout([colour, *books])[:2] == ("strip", "continuous joins 100%"), "every chapter must be"
+
+
+@budget(load="pure")
+def test_chapter_under_3_pages_is_no_book_chapter():
+    assert not strip.book_chapter([shape(700, 1000)] * 2), "2 pages say nothing"
+    assert strip.book_chapter([shape(700, 1000)] * 3), "3 gray printed pages are a book chapter"
+    assert not strip.book_layout([]), "no chapter is no book sample"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("pages", "want"),
+    [
+        ([shape(700, 1000)] * 2 + [shape(700, 1000, images.COLOUR)] * 2, True),  # half gray: enough
+        ([shape(700, 1000)] + [shape(700, 1000, images.COLOUR)] * 2, False),  # a third gray
+        ([shape(700, 1000, images.TINTED), shape(700, 1000, images.GRAY_MARK), shape(700, 1000)], True),
+        ([shape(700, 900)] * 3, False),  # h/w 1.29
+        ([shape(500, 1000)] * 3, True),  # h/w 2.0
+        ([shape(500, 1001)] * 3, False),  # past 2.0
+        ([shape(700, 1000), shape(700, 1001), shape(700, 1002)], False),  # no size holds half
+    ],
+    ids=["half-gray", "third-gray", "tinted-and-mark", "below-band", "band-top", "above-band", "no-modal-size"],
+)
+def test_book_chapter_limits(pages, want):
+    assert strip.book_chapter(pages) == want, "BOOK_GRAY, BOOK_UNIFORM and BOOK_ASPECT bound a book chapter"
+
+
+@budget(load="pure")
+def test_book_chapter_reads_the_first_sample_pages_only():
+    pages = [shape(700, 1000)] * strip.SAMPLE_PAGES + [shape(700, 1000, images.COLOUR)] * 100
+    assert strip.book_chapter(pages), "pages past SAMPLE_PAGES are not read"
+
+
+@budget(2.0, load="fs")
+def test_generator_input_is_read_once(tmp_path):
+    """classify_layout takes any iterable: a generator is read once, for the geometry and the book test both."""
+    chapters = (book_chapter(tmp_path / str(c), [(700, 1000)] * 6) for c in range(2))
+    assert strip.classify_layout(chapters)[0] == "pages", "the book test sees the chapters the geometry read"
 
 
 # ---------------------------------------------------------------- strip geometry and gaps
@@ -1229,9 +1337,13 @@ def test_ensure_series_layout_keeps_a_stored_layout_and_stores_a_computed_one(tm
             conn.execute(
                 "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'record')", (recorded,)
             )
-        monkeypatch.setattr(strip, "classify_layout", lambda _pages: ("pages", "why", []))
-        assert strip.ensure_series_layout(conn, recorded, []) == "strip", "the record's layout wins"
-        assert strip.ensure_series_layout(conn, fresh, []) == "pages"
+        seen = []
+        monkeypatch.setattr(
+            strip, "classify_layout", lambda _pages, _o, genres: seen.append(genres) or ("pages", "", [])
+        )
+        assert strip.ensure_series_layout(conn, recorded, [], ["Manhwa"]) == "strip", "the record's layout wins"
+        assert strip.ensure_series_layout(conn, fresh, [], ["Manhwa"]) == "pages"
+        assert seen == [["Manhwa"]], "the stored genres reach the classifier, once"
         rows = conn.execute("SELECT layout, origin FROM series_conversion WHERE series_id = %s", (fresh,)).fetchall()
         assert [tuple(r) for r in rows] == [("pages", "computed")], "computed once, then stored"
 
