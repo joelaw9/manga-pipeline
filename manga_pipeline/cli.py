@@ -57,6 +57,7 @@ from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     backup,
     candidates,
+    check,
     cut,
     inspect_pages,
     late,
@@ -119,6 +120,8 @@ CUT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE, preflight.OCR_DEVICE)
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
 # junk late reads the published files' originals on the share and extracts strip ones into the scratch folder.
 LATE_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE)
+# junk check also selects candidates (the word lists) and reads the series' override files.
+CHECK_CHECKS = (*LATE_CHECKS, preflight.JUNK_WORD_LISTS, preflight.NAMING_OVERRIDES)
 # state version digests the program, the shared settings, the packages and the tools of this machine.
 VERSION_CHECKS = (preflight.PYTHON_VERSION, preflight.FREE_SPACE, preflight.IMAGE_TOOLS, preflight.SCORER)
 # watch takes no lock and touches no folder: it needs only the database and a webhook, so it still runs when every
@@ -536,6 +539,15 @@ def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
         _lines(late.run(cfg, conn))
 
 
+def junk_check(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Print what retry or the next wait pass would make of chapters at junk (`junk check`, read only).
+
+    check.CheckError (exit 1) for a stored scan the decide cannot read.
+    """
+    with _read_only(cfg, "check") as conn:
+        _lines(check.run(cfg, conn, args.chapters))
+
+
 def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
     """Draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (`junk inspect`, read only)."""
     if not db.built(cfg):
@@ -905,6 +917,7 @@ COMMANDS = {
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
     "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
+    "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
     "junk restore": Command(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
     ),
@@ -1126,11 +1139,19 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     offer_.add_argument("--withdraw", action="store_true", help="withdraw the offer instead")
     offer_.add_argument("--dry-run", action="store_true", help="check and print, write nothing")
     offer_.set_defaults(command="junk offer")
-    late_ = junk.add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
-    late_.set_defaults(command="junk late")
+    _junk_read_commands(junk.add_parser)
     junk.add_parser("review", help="let Claude decide the open candidates (claude -p)").set_defaults(
         command="junk review"
     )
+
+
+def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
+    """Add the read-only junk reports `junk late` and `junk check` (add_parser: the junk subparsers' add_parser)."""
+    late_ = add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
+    late_.set_defaults(command="junk late")
+    check_ = add_parser("check", help="what retry or the next wait pass would make of chapters at junk (read only)")
+    check_.add_argument("chapters", nargs="+", type=int, metavar="CHAPTER", help="chapter id")
+    check_.set_defaults(command="junk check")
 
 
 def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
@@ -1363,6 +1384,7 @@ def _run(
         conversions.NotQueuedError,
         restore.NotRestoredError,
         late.LateError,
+        check.CheckError,
     ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
