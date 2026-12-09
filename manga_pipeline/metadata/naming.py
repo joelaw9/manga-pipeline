@@ -255,10 +255,10 @@ def resolve[K: Hashable](  # noqa: PLR0913  # 7 inputs the resolver itself uses
     seasons = _basis_list(basis, platform)
     past = _past_finale(rows, main, seasons)
     main, side = [i for i in main if i not in past], side + sorted(past, key=lambda i: (rows[i].number, rows[i].order))
-    # the rows' numbers are the same in every pass below, so the outside sources' volumes are read once
-    sources = _Sources(
-        _override_volumes(override, rows, main), _mangadex_volumes(mangadex.volumes, rows, main), seasons
-    )
+    # the rows' numbers are the same in every pass below, so the outside sources' volumes are read once; a
+    # `mangadex` basis's map serves only its own volumes, so only it takes family volumes (a filename fill is exact)
+    md_lookup = _mangadex_basis_volumes if basis == MANGADEX else _mangadex_volumes
+    sources = _Sources(_override_volumes(override, rows, main), md_lookup(mangadex.volumes, rows, main), seasons)
     settled = {i: (rows[i].volume, rows[i].volume_source) for i in main if rows[i].settled}
     # An open chapter's edited volume is fixed first, as a settled one's: the volumes around it are named from it.
     pinned = {
@@ -508,6 +508,33 @@ def _mangadex_volumes[K: Hashable](
 ) -> dict[int, float]:
     vols = {i: names.to_volume(mangadex.get(names.fmt_num(rows[i].number))) for i in ids}
     return {i: v for i, v in vols.items() if v is not None}
+
+
+def _mangadex_basis_volumes[K: Hashable](
+    mangadex: Mapping[str, str | None], rows: Sequence[Row[K]], ids: Iterable[int]
+) -> dict[int, float]:
+    """Return {row index: volume} of a `mangadex`-basis series' rows: MangaDex's volume, else its family's.
+
+    A number MangaDex lists keeps its listed volume, or none. A number it does not list takes the volume of its
+    family, the numbers it lists with the same whole number (15 -> 15.1, 15.2; 15.1 -> 15, 15.5), when every one
+    holds the same volume. Only plain decimal keys (as episodes.norm_number writes numbers) are family members.
+    """
+    family: dict[str, set[float | None]] = {}
+    for key, volume in mangadex.items():
+        whole, dot, frac = key.partition(".")
+        if whole.isascii() and whole.isdigit() and (not dot or (frac.isascii() and frac.isdigit())):
+            family.setdefault(whole, set()).add(names.to_volume(volume))
+    out: dict[int, float] = {}
+    for i in ids:
+        key = names.fmt_num(rows[i].number)
+        if key in mangadex:
+            v = names.to_volume(mangadex[key])
+        else:
+            members = family.get(key.partition(".")[0], set())
+            v = next(iter(members)) if len(members) == 1 else None
+        if v is not None:
+            out[i] = v
+    return out
 
 
 def _override_volumes[K: Hashable](

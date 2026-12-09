@@ -51,7 +51,8 @@ class Junk:
         if not self._allowed(text):
             self.denials.append({"tool_name": "Bash", "tool_input": {"command": text}})
             return None, ""
-        done = subprocess.run([*self.prefix, *args], capture_output=True, text=True, check=False)
+        # the cli writes UTF-8 (cli.main reconfigures stdout); the locale code page cannot decode Hangul on Windows
+        done = subprocess.run([*self.prefix, *args], capture_output=True, encoding="utf-8", check=False)
         return done.returncode, done.stdout
 
 

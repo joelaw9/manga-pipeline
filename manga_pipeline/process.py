@@ -28,7 +28,8 @@ def _convert(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 STAGES = {"junk": junk.run, "convert": _convert}
 STAGED_KEEP_S = 24 * 3600  # a staged file no chapter names is deleted once this old
 WAIT_CHECK_S = 300  # a drain's wait passes are this far apart: a decision frees its chapters within about 5 minutes
-_clock = time.monotonic  # the wait passes' clock (a test patches it)
+RUN_BUDGET_S = 3 * 3600  # a run stops claiming after this long: it ends before the machines' 4-hour kill
+_clock = time.monotonic  # the wait passes' and the run budget's clock (a test patches it)
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:
@@ -40,18 +41,23 @@ def work(ctx: workflow.Context) -> None:
     """Do the part's work: remove a killed run's leftovers, then drain with wait passes (SPEC "Parts").
 
     A wait pass runs before the first claim and again before a claim once WAIT_CHECK_S have passed since the last one
-    ended.
+    ended. Once RUN_BUDGET_S have passed since the run began, no chapter is claimed and the drain ends.
     """
+    start = _clock()
     with workflow.share_errors():
         clean_scratch(ctx.cfg)
         clean_staging(ctx)
     last: float | None = None
 
-    def between() -> None:
+    def between() -> bool:
         nonlocal last
+        if _clock() - start >= RUN_BUDGET_S:
+            log.info("process: run budget of %d h spent: stopping before the next claim", RUN_BUDGET_S // 3600)
+            return False
         if last is None or _clock() - last >= WAIT_CHECK_S:
             wait_pass(ctx)
             last = _clock()
+        return True
 
     workflow.drain(ctx, STAGES, between=between)
 

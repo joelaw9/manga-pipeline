@@ -491,10 +491,29 @@ def test_drain_calls_between_before_every_claim_the_last_included(ctx):
         events.append(f"work {row['identity']}")
         return Done()
 
-    workflow.drain(ctx, {"junk": stage}, between=lambda: events.append("between"))
+    def between():
+        events.append("between")
+        return True
+
+    workflow.drain(ctx, {"junk": stage}, between=between)
     assert events == ["between", "work a", "between", "work b", "between"], (
         "a chapter the last call frees is still claimed"
     )
+
+
+@budget(load="db")
+def test_drain_ends_when_between_returns_false(ctx):
+    series = add_series(ctx.conn, "S")
+    chapter = add_chapter(ctx.conn, series, "a", "junk", number=1)
+    worked = []
+
+    def stage(_ctx, row):
+        worked.append(row)
+        return Done()
+
+    assert workflow.drain(ctx, {"junk": stage}, between=lambda: False) == 0
+    assert worked == [], "a False from between ends the drain before its claim"
+    assert ctx.conn.execute("SELECT status FROM chapter WHERE id = %s", (chapter,)).fetchone()[0] == "ready"
 
 
 @budget(load="db")

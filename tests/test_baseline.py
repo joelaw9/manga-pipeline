@@ -497,14 +497,17 @@ def test_a_sampled_file_that_cannot_be_decoded_is_left_out_and_the_sample_picked
     files = {f"Ch.{n}.cbz": chapter_file(*range(n * 10, n * 10 + n)) for n in (1, 2, 3, 4)}  # Ch.n holds n pages
     files[f"Ch.{bad}.cbz"] = BAD_FILES["undecodable"][1]
     library_series(world, files)
-    measured = []
+    measured, genres = [], []
 
-    def classify(chapters, *_args):
+    def classify(chapters, _override, stored_genres):
         measured.extend(len(pages) for pages in chapters)
+        genres.append(stored_genres)
         return "strip", "measured", []
 
     monkeypatch.setattr(adoption.strip, "classify_layout", classify)
+    monkeypatch.setattr(adoption.merge, "stored_genres", lambda _conn, _series_id: ["Manhwa"])
     world.run(intake)
+    assert genres == [["Manhwa"]], "the series' stored genres reach the classifier"
     assert world.rows("SELECT status, status_reason FROM series") == [("ok", None)], "the series is adopted"
     assert world.rows("SELECT count(*) FROM published_file WHERE origin = 'library'") == [(4,)], (
         "every file is adopted, the undecodable one too: its conversion reads its pages"
