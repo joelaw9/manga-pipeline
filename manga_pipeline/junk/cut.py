@@ -658,7 +658,7 @@ def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSi
         msg = (
             f"chapter {chapter} rows {p.start}:{p.end}: an exact piece (a boundary inside span {sp[0]}-{sp[1]}) must"
             f" be followed by the next piece of its span, the last the rest of the span: name"
-            f" {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut range), so the span is verified whole{hint}"
+            f" {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut range), so the span is named whole{hint}"
         )
         raise workflow.Refused(msg)
     return walk

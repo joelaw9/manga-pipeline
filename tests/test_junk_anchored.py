@@ -79,15 +79,17 @@ def version(*segs, src=True) -> chains.Version:
 def entry(decision, side, v, card=None, *, credit=False) -> an.Entry:
     """Return a pool entry: a cut decision's, or a card's when card = (its unit, the unit's edge)."""
     unit, where = (None, None) if card is None else card
+    cut_to = an.split_rest(v) if card is None else None  # as cut_pool builds a cut decision's entry
     return {
         "decision": decision,
         "added": ADDED,
         "why": "cut" if card is None else "card",
         "side": side,
-        "version": v,
+        "version": v if cut_to is None else cut_to,
         "unit": unit,
         "where": where,
         "credit": credit,
+        "loose": cut_to is not None,
     }
 
 
@@ -409,7 +411,7 @@ def test_a_uniform_clamp_never_silences_a_signature_miss():
     short = version(seg("cut", 19300, 19400), seg("cut", 19300, 19400), src=False)
     taken = [(19000, 19200), (19300, 19400)]
     view = an.View(lay, lambda _a, _b: None, keep_extent, EDGE)
-    assert an.try_version(view, short, "below", 19200, taken)[0] == "uniform", (
+    assert an.try_version(view, short, ("below", 19200), taken)[0] == "uniform", (
         "a walk to the strip end over removed and blank rows only is uniform"
     )
     removed = [band(19000, 19200, jid=3), band(19300, 19400, jid=9)]
@@ -458,20 +460,59 @@ def test_an_exact_segment_takes_exactly_its_rows_inside_a_span():
 
 
 @budget(load="pure")
-def test_the_rest_of_a_split_span_is_verified_with_the_height_tolerance():
+def test_a_split_cut_matches_a_chapter_whose_rest_of_the_span_differs_in_height_and_tiles():
     lay = layout(10000, [(500, 9800)])
     v = version(exact("cut", 9500, 9800), seg("keep", 0, 9500))
-    assert ranges(run(lay, [], [entry(7, "above", v)], {(9500, 9800): sig(9500), (500, 9500): sig(0)})) == [], (
-        "the span's rest 500 px shorter than named fails"
+    sigs = {(9500, 9800): sig(9500), (500, 9500): "ffff000000000000|9.0"}
+    assert ranges(run(lay, [], [entry(7, "above", v)], sigs)) == [(9500, 9800, 7, "cut")], (
+        "the rest of the span is another chapter's art: placed, not identified"
     )
 
 
 @budget(load="pure")
-def test_the_rest_of_a_split_span_of_the_right_height_but_other_tiles_misses():
-    lay = layout(10000, [(0, 9800)])
+def test_a_split_cut_whose_cut_tiles_differ_misses():
+    lay = layout(10000, [(500, 9800)])
     v = version(exact("cut", 9500, 9800), seg("keep", 0, 9500))
-    sigs = {(9500, 9800): sig(9500), (0, 9500): "ffff000000000000|9.5"}
-    assert ranges(run(lay, [], [entry(7, "above", v)], sigs)) == [], "the rest of the span is tile-verified"
+    sigs = {(9500, 9800): "ffff000000000000|0.3", (500, 9500): sig(0)}
+    assert ranges(run(lay, [], [entry(7, "above", v)], sigs)) == [], "the cut segment itself is tile-verified"
+
+
+@budget(load="pure")
+def test_a_split_cut_whose_leading_keep_differs_misses():
+    lay = layout(10000, [(0, 300), (400, 9800)])
+    v = version(seg("keep", 0, 300), exact("cut", 400, 700), seg("keep", 700, 9800))
+    sigs = {(0, 300): "ffff000000000000|0.3", (400, 700): sig(400)}
+    assert ranges(run(lay, [], [entry(7, "below", v)], sigs)) == [], "a keep before the cut places it: still verified"
+
+
+@budget(load="pure")
+def test_the_segments_after_a_split_rest_neither_clamp_nor_widen_the_match():
+    lay = layout(10000, [(0, 1000)])
+    v = version(exact("cut", 0, 300), seg("keep", 300, 2000), seg("keep", 2100, 4000))
+    got = run(lay, [], [entry(7, "below", v)], {(0, 300): sig(0)})
+    assert ranges(got) == [(0, 300, 7, "cut")], "the keeps past the rest are not walked: no clamp at the strip end"
+    assert got["matches"][0]["span"] == (0, 1000), "the match ends at the end of the span the cut splits"
+
+
+@budget(load="pure")
+def test_at_a_gap_seed_a_short_split_cut_keeps_its_rest_tested():
+    lay = layout(10000, [(0, 4000), (4100, 4800), (5000, 9800)])
+    v = version(exact("cut", 4100, 4120), seg("keep", 4120, 4800))
+    good = {(4100, 4120): sig(4100), (4120, 4800): sig(4120)}
+    assert ranges(run(lay, [], [entry(7, "below", v)], good)) == [(4100, 4120, 7, "cut")], (
+        "a short cut matches at a gap seed when its rest matches too"
+    )
+    other = {(4100, 4120): sig(4100), (4120, 4800): "ffff000000000000|0.77"}
+    assert ranges(run(lay, [], [entry(7, "below", v)], other)) == [], (
+        "at a gap seed a short cut's rest is its keep: tested, not placed loose"
+    )
+
+
+@budget(load="pure")
+def test_a_versions_nominal_length_ends_at_its_last_cut():
+    lay = layout(10000, [(0, 9800)])
+    v = version(exact("cut", 0, 300), seg("keep", 300, 9800))
+    assert an.nominal(v, "below", 0, lay) == 300, "the keeps after the last cut rank nothing"
 
 
 @budget(load="pure")
@@ -479,7 +520,7 @@ def test_the_matcher_refuses_a_version_whose_exact_segment_is_outermost():
     lay = layout(10000, [(0, 9800)])
     view = an.View(lay, lambda _a, _b: tile(9500), keep_extent, EDGE)
     with pytest.raises(ValueError, match="exact segment is not followed by another piece"):
-        an.try_version(view, version(exact("cut", 9500, 9800)), "above", 10000, [])
+        an.try_version(view, version(exact("cut", 9500, 9800)), ("above", 10000), [])
 
 
 @budget(load="pure")
