@@ -1499,9 +1499,7 @@ def test_credit_rows_beside_the_cut_raise_no_warning(site, run, monkeypatch):
 def test_an_edge_side_removing_credit_rows_warns_and_records_nothing(site, run, monkeypatch):
     chapter = panel_strip(site, PANELS)
     cid, _ = candidate_for(site, chapter, 2500)
-    monkeypatch.setattr(
-        staff_credits, "read", lambda _render, pieces, _device: [(pieces[0][0] + 40, pieces[0][0] + 50, "작화 X")]
-    )
+    credit_at(monkeypatch, (3200, 3220))  # panel f, in the card below the unit (2500:2900)
     code, out, err = run("junk", "cut", "--edge", str(cid), "below", "--apply-if-clean")
     assert code == 0, err
     assert f"warning: chapter {chapter} rows " in out, out
