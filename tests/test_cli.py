@@ -148,7 +148,7 @@ SPEC = {
     "junk undo": (set(), None, []),
     "junk backup": (set(), None, []),
     "junk cut": ({"idle"}, None, [*LOCKED, "scratch space", "OCR device"]),
-    "file remove": ({"idle"}, None, [*LOCKED, "workflow settings"]),
+    "file remove": ({"idle"}, None, [*LOCKED, "workflow settings", "share ownership"]),
     "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
     "junk offer": (set(), None, []),
     "junk late": (set(), None, ["workflow settings", "share folders", "scratch space"]),

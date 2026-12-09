@@ -62,9 +62,10 @@ class World:
                 conn.execute(query, (value, chapter_id))
 
     def run(self, *file_ids):
-        """Remove the files."""
+        """Remove the files; return ([removed lines], [listed lines])."""
         with closing(db.connect(self.cfg)) as conn:
-            return file_remove.run(self.cfg, conn, file_ids)
+            lines = list(file_remove.run(self.cfg, conn, file_ids))
+        return [line for ok, line in lines if ok], [line for ok, line in lines if not ok]
 
     def row(self, file_id):
         """Return the file's row, None when deleted."""
@@ -107,9 +108,16 @@ def test_a_removed_file_is_kept_in_retention_and_forgotten(world):
 @budget(load="db")
 def test_its_own_held_conversion_is_ended_with_nothing_handled(world):
     file_id = world.file()
-    conversion = world.conversion(file_id, last_error="mislabelled: 30 of 31 non-blank pages repeat pages")
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / "held.cbz"
+    staged.write_bytes(b"staged")
+    conversion = world.conversion(
+        file_id,
+        last_error="mislabelled: 30 of 31 non-blank pages repeat pages",
+        staged_path=config.to_stored(world.cfg, staged),
+    )
     removed, listed = world.run(file_id)
     assert (len(removed), listed) == (1, []), "its own conversion held for a person does not keep it"
+    assert not staged.exists(), "its staged file (held past convert) goes too"
     row = world.chapter(conversion)
     assert (row["status"], row["last_error"]) == ("done", workflow.DROPPED_BY_PERSON), "the conversion is dropped"
     handled = world.one_row("SELECT count(*) AS n FROM handled_chapter")
@@ -127,6 +135,9 @@ def test_its_own_held_conversion_is_ended_with_nothing_handled(world):
         ("taken", "open chapter"),
         ("ready conversion", "busy"),
         ("rebuild", "busy"),
+        ("conversion that took it", "busy"),
+        ("conversion re-downloading", "busy"),
+        ("join part", "busy"),
     ],
 )
 def test_a_held_file_is_listed_and_the_others_still_go(world, hold, why):
@@ -146,6 +157,12 @@ def test_a_held_file_is_listed_and_the_others_still_go(world, hold, why):
         with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
             conn.execute("UPDATE published_file SET origin = 'pipeline' WHERE id = %s", (file_id,))
         world.conversion(file_id)
+    elif hold == "conversion that took it":
+        world.conversion(file_id, took_file=True)
+    elif hold == "conversion re-downloading":
+        world.conversion(file_id, redownload='{"remove": []}')
+    elif hold == "join part":
+        world.add_chapter('["", null, "", "4", ""]', "comicinfo", join_parts=[file_id])
     removed, listed = world.run(file_id, other)
     assert len(removed) == 1, "the other file is still removed"
     assert len(listed) == 1, f"{hold}: the file is listed"

@@ -116,7 +116,7 @@ REVIEW_CHECKS = (
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR).
 CUT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE, preflight.OCR_DEVICE)
-REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS)
+REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.SHARE_OWNERSHIP)
 # junk inspect reads downloads and retention originals on the share and writes sheets (no OCR).
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
 # junk late reads the published files' originals on the share and extracts strip ones into the scratch folder.
@@ -275,17 +275,18 @@ def remove_files(cfg: config.Config, args: argparse.Namespace, conn: db.Connecti
     """
     locked = locked_connection(conn)
     series = file_remove.series_of(locked, args.file_ids)
-    removed, listed = file_remove.run(cfg, locked, args.file_ids)
-    print(f"files removed {len(removed)}, listed {len(listed)}")
-    for line in (*removed, *listed):
-        print(line)
+    removed = listed = 0
+    for ok, line in file_remove.run(cfg, locked, args.file_ids):
+        print(line, flush=True)
+        removed, listed = removed + ok, listed + (not ok)
+    print(f"files removed {removed}, listed {listed}")
     holds = file_remove.held(locked, series)
     if holds:
         print("needs_human chapters of these series (retry or chapter drop):")
         for line in holds:
             print(f"  {line}")
     if listed:
-        msg = f"{len(listed)} file(s) not removed"
+        msg = f"{listed} file(s) not removed"
         raise file_remove.NotRemovedError(msg)
 
 

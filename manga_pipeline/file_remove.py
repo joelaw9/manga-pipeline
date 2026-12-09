@@ -7,20 +7,12 @@ file gone and removes the row.
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from manga_pipeline import config, db, errors, preflight, retention, workflow
 from manga_pipeline.db import sql
 
 log = logging.getLogger(__name__)
-
-# An open chapter {c} that is file {p}'s own conversion held for a person: a download naming the adopted file, its
-# download a link of it, not a better copy that took it, with no re-download (SPEC "Publishing", removing a file).
-OWN_CONVERSION = sql.SQL(
-    """({c}.kind = 'download' AND {c}.status = 'needs_human' AND {c}.published_file_id = {p}.id
-    AND {p}.origin = 'library' AND starts_with(coalesce({c}.download_path, ''), {linked})
-    AND NOT {c}.took_file AND {c}.redownload IS NULL)"""
-)
 
 
 class NotRemovedError(Exception):
@@ -31,25 +23,27 @@ class _ListedError(Exception):
     """Why a file is not removed, raised inside its transaction to roll it back."""
 
 
-def run(cfg: config.Config, conn: db.Connection, file_ids: Sequence[int]) -> tuple[list[str], list[str]]:
-    """Remove each named file; return ([removed file: its retention copy], [listed file: why]).
+def run(cfg: config.Config, conn: db.Connection, file_ids: Sequence[int]) -> Iterator[tuple[bool, str]]:
+    """Remove each named file; yield (removed, its line) as each is known: removed, its retention copy; else why not.
 
+    Yielded as known, so an error that stops the run (an unreachable share) leaves the earlier files reported.
     workflow.Refused at export.retention_days 0 (the file would go with no copy kept).
     """
     if cfg["export"]["retention_days"] == 0:
         msg = "export.retention_days is 0: a removed file would not be kept"
         raise workflow.Refused(msg)
-    removed, listed, seen = list[str](), list[str](), set[int]()
+    seen = set[int]()
     for file_id in file_ids:
         if file_id in seen:
-            listed.append(f"file {file_id}: named twice")
+            yield False, f"file {file_id}: named twice"
             continue
         seen.add(file_id)
         try:
-            removed.append(f"file {file_id}: {_remove(cfg, conn, file_id)}")
+            line = _remove(cfg, conn, file_id)
         except _ListedError as e:
-            listed.append(f"file {file_id}: {e}")
-    return removed, listed
+            yield False, f"file {file_id}: {e}"
+        else:
+            yield True, f"file {file_id}: {line}"
 
 
 def series_of(conn: db.Connection, file_ids: Sequence[int]) -> list[int]:
@@ -75,11 +69,7 @@ def _remove(cfg: config.Config, conn: db.Connection, file_id: int) -> str:
     with db.transaction(conn):
         file = _read(conn, file_id)
         _check(conn, file)
-        conn.execute(
-            sql.SQL("""UPDATE chapter c SET status = 'done', last_error = %s, notes = NULL, updated_at = %s
-                FROM published_file f WHERE f.id = %s AND {own}""").format(own=_own()),
-            (workflow.DROPPED_BY_PERSON, workflow.now(conn), file_id),
-        )
+        staged = workflow.drop_own_conversion(conn, file_id)
         busy = conn.execute(
             sql.SQL("SELECT {busy} AS busy FROM published_file p WHERE p.id = %s").format(
                 busy=workflow.FILE_BUSY.format(p=sql.Identifier("p"))
@@ -90,6 +80,9 @@ def _remove(cfg: config.Config, conn: db.Connection, file_id: int) -> str:
             msg = "busy with a change (an open chapter, a rewrite, join or copy, a Kavita wait or a cover refresh)"
             raise _ListedError(msg)
         kept = _take_out(cfg, file)
+        with workflow.share_errors():  # the ended conversion's staged file (held past convert) goes too
+            for path in staged:
+                config.to_local(cfg, path).unlink(missing_ok=True)
         conn.execute("UPDATE chapter SET published_file_id = NULL WHERE published_file_id = %s", (file_id,))
         conn.execute("DELETE FROM published_file WHERE id = %s", (file_id,))
         conn.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (file["series_id"],))
@@ -116,7 +109,8 @@ def _check(conn: db.Connection, file: db.Row) -> None:
         raise _ListedError(msg)
     other = conn.execute(
         sql.SQL("""SELECT c.id FROM chapter c JOIN published_file f ON f.id = %s
-            WHERE c.status <> 'done' AND (c.library_path = f.library_path OR c.take_file = f.id) AND NOT {own}
+            WHERE c.status <> 'done' AND (c.library_path = f.library_path OR c.take_file = f.id)
+            AND NOT coalesce({own}, false)
             ORDER BY c.id LIMIT 1""").format(own=_own()),
         (file["id"],),
     ).fetchone()
@@ -136,16 +130,12 @@ def _take_out(cfg: config.Config, file: db.Row) -> str:
             if not preflight.share_present(cfg):
                 msg = "its library file is missing and the share is not mounted"
                 raise _ListedError(msg)
-            return "nothing (already gone from the library)"
+            return "nothing now (already gone from the library: an earlier run may have kept it under library-files)"
         kept = retention.put_library(cfg, local)
         local.unlink()
     return str(kept)
 
 
 def _own() -> sql.Composable:
-    """Return OWN_CONVERSION for chapter c and file f."""
-    return OWN_CONVERSION.format(
-        c=sql.Identifier("c"),
-        p=sql.Identifier("f"),
-        linked=sql.Literal(f"staging/{config.LINK_FOLDER}/"),
-    )
+    """Return workflow.OWN_CONVERSION for chapter c and file f."""
+    return workflow.OWN_CONVERSION.format(c=sql.Identifier("c"), p=sql.Identifier("f"))
