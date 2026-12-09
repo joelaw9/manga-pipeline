@@ -20,7 +20,7 @@ import itertools
 import shutil
 from collections.abc import Collection, Generator, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, NoReturn
 
 from PIL import Image, ImageDraw
 
@@ -64,6 +64,7 @@ MISS_CONTEXT_MAX = 3  # print compact window/seed context when 1..MISS_CONTEXT_M
 MISS_SPANS_MAX = 12  # max spans listed per miss context window
 UNIT_KINDS = ("block", "probe")  # the candidates --spans ID and --edge take (strip units with an edge)
 DRAWN = ("cut", "card")  # why a range the proposed decision removes is listed: its cut or its card
+FIX_STEPS = 3  # a refusal's fix line: the known fixes applied in turn until the cut builds, at most this many
 
 
 class Named(NamedTuple):
@@ -533,7 +534,8 @@ class Piece(NamedTuple):
 class Version(NamedTuple):
     """1 version built from a chapter's named ranges.
 
-    Its chapter, its ranges as snapped, side, anchor seed, segments, JSON value and the hint its refusals carry.
+    Its chapter, its ranges as snapped, side, anchor seed, segments, JSON value and the other end's seed its refusals
+    name (_hint; None: none).
     """
 
     chapter: int
@@ -542,7 +544,43 @@ class Version(NamedTuple):
     anchor: an.Seed
     pieces: list[Piece]
     value: Json
-    hint: str
+    other: an.Seed | None
+
+
+class Fix(NamedTuple):
+    """A refusal's known fix: the refused chapter's ranges as they should be, --side and --inside (None: unchanged)."""
+
+    chapter: int
+    ranges: list[Named] | None
+    side: Side | None
+    inside: bool
+
+
+class FixableError(workflow.Refused):
+    """A refusal whose fix is known: `_cut_plan` prints the fixed command when it builds (SPEC: the fix line)."""
+
+    def __init__(self, msg: str, fix: Fix) -> None:
+        """Hold the refusal's text and its fix."""
+        super().__init__(msg)
+        self.fix = fix
+
+
+def _refuse(chapter: int, msg: str, other: an.Seed | None, fix: Fix | None = None) -> NoReturn:
+    """Raise a version's refusal carrying the other end's hint: its own fix, else the hint's --side, else none."""
+    if fix is None and other is not None:
+        fix = Fix(chapter, None, other["side"], inside=False)
+    if fix is None:
+        raise workflow.Refused(msg + _hint(other))
+    raise FixableError(msg + _hint(other), fix)
+
+
+def _apply(args: CutArgs, fix: Fix) -> CutArgs:
+    """Return the arguments with a fix applied: its chapter's ranges replaced, --side set, --inside never cleared."""
+    by = _by_chapter(args.ranges)
+    if fix.ranges is not None:
+        by[fix.chapter] = fix.ranges
+    ranges = [n for c in by for n in by[c]]
+    return CutArgs(ranges, args.credit, args.inside or fix.inside, fix.side or args.side)
 
 
 def _snap(layout: an.Layout, n: Named, gutter: int, *, inside: bool) -> strip.Rows:
@@ -576,15 +614,55 @@ def _snap(layout: an.Layout, n: Named, gutter: int, *, inside: bool) -> strip.Ro
     return a, b
 
 
-def _anchor(
-    s: Strip, top: int, bottom: int, seeds: Sequence[an.Seed], side: Side | None
-) -> tuple[Side, an.Seed, an.Seed | None]:
-    """Return (side, seed, other) of ranges spanning [top, bottom): the end lying at a seed; Refused when none does.
+def _seed_keep(layout: an.Layout, ranges: Sequence[Named], seeds: Sequence[an.Seed], side: Side) -> Fix | None:
+    """Return the fix of ranges whose end lies at no seed of side: a :keep from the nearest such seed to that end.
 
-    side given (--side): that side's seed only (below: at the upper end, above: at the lower end), other None.
-    Otherwise both ends at one: the seed ranking first in SEED_RANK, then the upper end; other: the other end's best
-    seed by the same ranking, else None.
+    The seed: of that side, beyond the end by at most strip_units.EDGE_PX rows, the nearest; the keep runs from its
+    span's boundary to the ranges' end (or the span boundary next to it when the end lies at none). None: no seed.
     """
+    chapter, top, bottom = ranges[0].chapter, ranges[0].start, ranges[-1].end
+
+    def within(v: int) -> bool:
+        return any(x < v < y for x, y in layout.spans)
+
+    if side == "below":
+        found = [
+            (sd["pos"], sp[0])
+            for sd in seeds
+            if sd["side"] == "below" and 0 <= top - sd["pos"] <= strip_units.EDGE_PX
+            for sp in [layout.next_span(sd["pos"], "below")]
+            if sp is not None and sp[0] < top
+        ]
+        if not found:
+            return None
+        start = max(found)[1]
+        end = top if within(top) else max(b for _, b in layout.spans if b <= top)
+    else:
+        found = [
+            (sd["pos"], sp[1])
+            for sd in seeds
+            if sd["side"] == "above" and 0 <= sd["pos"] - bottom <= strip_units.EDGE_PX
+            for sp in [layout.next_span(sd["pos"], "above")]
+            if sp is not None and sp[1] > bottom
+        ]
+        if not found:
+            return None
+        end = min(found)[1]
+        start = bottom if within(bottom) else min(a for a, _ in layout.spans if a >= bottom)
+    keep = Named(chapter, start, end, "keep")
+    return Fix(chapter, sorted([*ranges, keep]), side, inside=within(start) or within(end))
+
+
+def _anchor(
+    s: Strip, ranges: Sequence[Named], seeds: Sequence[an.Seed], side: Side | None
+) -> tuple[Side, an.Seed, an.Seed | None]:
+    """Return (side, seed, other) of snapped ranges: the end lying at a seed; Refused when none does.
+
+    side given (--side): that side's seed only (below: at the upper end, above: at the lower end), other None; its
+    refusal carries the fix _seed_keep finds. Otherwise both ends at one: the seed ranking first in SEED_RANK, then the
+    upper end; other: the other end's best seed by the same ranking, else None.
+    """
+    top, bottom = ranges[0].start, ranges[-1].end
     at: list[tuple[int, int, Side, an.Seed]] = []
     for sd in seeds:
         sp = s.layout.next_span(sd["pos"], sd["side"])
@@ -603,7 +681,7 @@ def _anchor(
                 f"chapter {s.row['id']} rows {top}:{bottom}: the {end} end lies at no {side} seed (nearest {side}"
                 " seeds: " + ", ".join(f"{sd['kind']} at {sd['pos']}" for sd in near) + ")"
             )
-            raise workflow.Refused(msg)
+            _refuse(s.row["id"], msg, None, _seed_keep(s.layout, ranges, seeds, side))
         return side, min(at, key=lambda t: t[:2])[3], None
     if not at:
         near = sorted(seeds, key=lambda sd: min(abs(sd["pos"] - top), abs(sd["pos"] - bottom)))[:4]
@@ -627,12 +705,14 @@ def _hint(other: an.Seed | None) -> str:
     )
 
 
-def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSig, hint: str) -> list[Piece]:
+def _segments(
+    s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSig, other: an.Seed | None
+) -> list[Piece]:
     """Return the segments of a chapter's snapped ranges outward from the anchor; Refused for what cannot be one.
 
     1 segment per span piece of a range (a uniform or unsignable piece is refused); the spans between 2 ranges must
     all be named; a piece whose far edge lies inside its span is exact and must be followed by the next piece of that
-    span, the last being the span's rest (chains.exact_runs_ok).
+    span, the last being the span's rest (chains.exact_runs_ok): its refusal's fix names that rest :keep.
     """
     layout, chapter = s.layout, s.row["id"]
     out: list[Piece] = []
@@ -658,13 +738,14 @@ def _segments(s: Strip, ranges: Sequence[Named], side: Side, span_sig: an.SpanSi
         msg = (
             f"chapter {chapter} rows {p.start}:{p.end}: an exact piece (a boundary inside span {sp[0]}-{sp[1]}) must"
             f" be followed by the next piece of its span, the last the rest of the span: name"
-            f" {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut range), so the span is verified whole{hint}"
+            f" {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut range), so the span is verified whole"
         )
-        raise workflow.Refused(msg)
+        keep = Named(chapter, rest[0], rest[1], "keep")
+        _refuse(chapter, msg, other, Fix(chapter, sorted([*ranges, keep]), None, inside=True))
     return walk
 
 
-def _interior_anchor(s: Strip, sd: an.Seed, pieces: Sequence[Piece], hint: str) -> None:
+def _interior_anchor(s: Strip, sd: an.Seed, pieces: Sequence[Piece], other: an.Seed | None) -> None:
     """Refuse an anchor strictly inside a span unless the first segment is exact (it would match only there)."""
     inside = [sp for sp in s.layout.spans if sp[0] < sd["pos"] < sp[1]]
     if inside and not pieces[0].exact:
@@ -672,9 +753,9 @@ def _interior_anchor(s: Strip, sd: an.Seed, pieces: Sequence[Piece], hint: str) 
         msg = (
             f"chapter {s.row['id']}: the anchor ({sd['kind']} seed {sd['side']} at {sd['pos']}) lies inside span"
             f" {x}-{y} (the edge of another removal there): only an exact piece (--inside, followed by the next piece"
-            f" of its span) may start there; else name ranges anchored at a span boundary{hint}"
+            f" of its span) may start there; else name ranges anchored at a span boundary"
         )
-        raise workflow.Refused(msg)
+        _refuse(s.row["id"], msg, other)
 
 
 def _version(h: Hand, ranges: Sequence[Named], key: str, *, inside: bool, side: Side | None) -> Version:
@@ -691,10 +772,9 @@ def _version(h: Hand, ranges: Sequence[Named], key: str, *, inside: bool, side: 
         if b.start < a.end:
             msg = f"chapter {a.chapter}: ranges {a.start}:{a.end} and {b.start}:{b.end} overlap"
             raise workflow.Refused(msg)
-    side, sd, other = _anchor(s, snapped[0].start, snapped[-1].end, h.before["seeds"], side)
-    hint = _hint(other)
-    pieces = _segments(s, snapped, side, an.span_sigs(s.render), hint)
-    _interior_anchor(s, sd, pieces, hint)
+    side, sd, other = _anchor(s, snapped, h.before["seeds"], side)
+    pieces = _segments(s, snapped, side, an.span_sigs(s.render), other)
+    _interior_anchor(s, sd, pieces, other)
     segments: list[Json] = [
         {"kind": p.kind, "h": round((p.end - p.start) / layout.width, chains.DECIMALS), "tiles": p.tiles}
         | ({"exact": True} if p.exact else {})
@@ -705,7 +785,7 @@ def _version(h: Hand, ranges: Sequence[Named], key: str, *, inside: bool, side: 
         "ref": [[key, str(s.row["id"]), sd["pos"]]],
         "src": {"file": PurePosixPath(s.row["download_path"]).name, "sha256": s.row["content_digest"]},
     }
-    return Version(s.row["id"], snapped, side, sd, pieces, value, hint)
+    return Version(s.row["id"], snapped, side, sd, pieces, value, other)
 
 
 def _already_removed(h: Hand, v: Version) -> list[str]:
@@ -723,8 +803,8 @@ def _already_removed(h: Hand, v: Version) -> list[str]:
     return out
 
 
-def _grows_into_keep(h: Hand, v: Version) -> list[str]:
-    """Return the clause naming the version's cut piece whose overlap extension reaches a keep, or none.
+def _grows_into_keep(h: Hand, v: Version) -> strip.Rows | None:
+    """Return the version's cut piece whose overlap extension reaches a keep, or None.
 
     Tried at the version's anchor over the rows its decide without the proposal removed by matches, cards and cuts
     (the rows the matcher sees; the tail pass and the join rule run after it, and their rows would shrink its
@@ -734,22 +814,40 @@ def _grows_into_keep(h: Hand, v: Version) -> list[str]:
     taken = [(r["start"], r["end"]) for r in h.before["removed"] if r["why"] in ("match", "card", "cut")]
     version = chains.versions(chains.parse(chains.text({v.side: [v.value]})))[0][1]
     view = strip_units.view(h.strip.layout, h.strip.render)
-    got = an.blocked_cut(view, version, v.side, v.anchor["pos"], taken)
-    if got is None:
-        return []
-    clause = (
-        f"its cut piece {got[0]}:{got[1]} grows over ink touching it into a :keep range: split its span with --inside"
-        " so the piece touching the keep is exact (an exact piece never grows), anchored with --side on the keep's"
-        " side"
-    )
-    return [clause]
+    return an.blocked_cut(view, version, v.side, v.anchor["pos"], taken)
+
+
+def _keep_side(layout: an.Layout, v: Version, piece: strip.Rows) -> Fix | None:
+    """Return the fix of a cut piece growing into a keep: anchored on the keep's side, the piece there exact.
+
+    The keep: the nearest named one outside the piece's span (a keep in its own split span never blocks it). Anchored
+    on its side, the piece is exact when its edge away from the keep lies inside its span; else its named range is
+    split at the piece's middle row. None: no such keep or span.
+    """
+    a, b = piece
+    span = next((sp for sp in layout.spans if sp[0] <= a and b <= sp[1]), None)
+    held = next((n for n in v.ranges if n.kind == "cut" and n.start <= a and b <= n.end), None)
+    if span is None or held is None:
+        return None
+    keeps = [n for n in v.ranges if n.kind == "keep" and (n.end <= span[0] or n.start >= span[1])]
+    if not keeps:
+        return None
+    near = min(keeps, key=lambda n: a - n.end if n.end <= a else n.start - b)
+    side: Side = "below" if near.end <= a else "above"
+    ranges = v.ranges
+    if (b == span[1]) if side == "below" else (a == span[0]):
+        mid = (a + b) // 2
+        split = [Named(held.chapter, held.start, mid, "cut"), Named(held.chapter, mid, held.end, "cut")]
+        ranges = sorted([*(n for n in ranges if n != held), *split])
+    return Fix(v.chapter, ranges, side, inside=True)
 
 
 def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
     """Refuse a version that matches nowhere in its own chapter over its named cut pieces (as snapped).
 
     The version is tried alone, overlap extension and its cap included. The refusal names a cut piece growing into a
-    keep (_grows_into_keep) and the named cut ranges already removed (_already_removed), and carries the version's hint.
+    keep (_grows_into_keep; its fix: _keep_side) and the named cut ranges already removed (_already_removed), and
+    carries the version's hint.
     """
     alone = _cut_decision(inp, chains.text({v.side: [v.value]}), "human", credit=False)
     got = _decide(h.strip, _rules(inp, alone))
@@ -759,7 +857,18 @@ def _own_check(h: Hand, v: Version, inp: Inputs) -> None:
         msg = f"chapter {h.strip.row['id']}: the version matches nowhere in its own chapter over its named pieces" + (
             f" ({'; '.join(new)})" if new else ""
         )
-        raise workflow.Refused("; ".join([msg, *_grows_into_keep(h, v), *_already_removed(h, v)]) + v.hint)
+        grows = _grows_into_keep(h, v)
+        clauses = [msg, *_already_removed(h, v)]
+        fix = None
+        if grows is not None:
+            clauses.insert(
+                1,
+                f"its cut piece {grows[0]}:{grows[1]} grows over ink touching it into a :keep range: split its span"
+                " with --inside so the piece touching the keep is exact (an exact piece never grows), anchored with"
+                " --side on the keep's side",
+            )
+            fix = _keep_side(h.strip.layout, v, grows)
+        _refuse(v.chapter, "; ".join(clauses), v.other, fix)
 
 
 # ---------------------------------------------------------------- plans
@@ -798,15 +907,14 @@ def _hand(s: Strip, inp: Inputs) -> Hand:
     return Hand(s, _decide(s, _rules(inp)))
 
 
-def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Path) -> Plan:
-    """Build a cut proposal: 1 version per named chapter, all on 1 side; its key the first version's key span."""
-    if all(n.kind == "keep" for n in args.ranges):
-        msg = "a cut names at least 1 cut range (CHAPTER:START:END without :keep)"
-        raise workflow.Refused(msg)
+def _build(
+    cfg: config.Config, hand: Sequence[Hand], inp: Inputs, args: CutArgs, review_id: str | None
+) -> tuple[list[Version], store.Decision]:
+    """Return a cut's versions and decision from the chapters in hand; Refused (FixableError: a known fix) otherwise.
+
+    1 version per chapter, all on 1 side, its key span free, each matching in its own chapter.
+    """
     by = _by_chapter(args.ranges)
-    with db.read_only_snapshot(cfg) as conn:
-        inp = _inputs(conn, _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id), list(by))
-    hand = [_hand(_named_strip(cfg, inp, c, work), inp) for c in by]
     versions = [_version(h, by[h.strip.row["id"]], inp.key, inside=args.inside, side=args.side) for h in hand]
     side = versions[0].side
     for v in versions[1:]:
@@ -821,10 +929,61 @@ def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Pa
     )
     taken = next((r for r in inp.store_index.cuts(inp.key) if r["key"] == decision["key"]), None)
     if taken is not None:
-        msg = f"key span {decision['key']} is taken: covered by decision {taken['id']} (1 active cut per key span)"
-        raise workflow.Refused(msg)
+        with db.read_only_snapshot(cfg) as conn:
+            raise workflow.Refused(_taken(conn, taken, list(by)))
     for h, v in zip(hand, versions, strict=True):
         _own_check(h, v, inp)
+    return versions, decision
+
+
+def _fixed(
+    cfg: config.Config, hand: Sequence[Hand], inp: Inputs, args: CutArgs, review_id: str | None
+) -> CutArgs | None:
+    """Return the arguments once they build (_build), each further known fix applied (FIX_STEPS builds); else None."""
+    for _ in range(FIX_STEPS):
+        try:
+            _build(cfg, hand, inp, args, review_id)
+        except FixableError as e:
+            args = _apply(args, e.fix)
+        except workflow.Refused:
+            return None
+        else:
+            return args
+    return None
+
+
+def _taken(conn: db.Connection, taken: db.Row, chapters: Collection[int]) -> str:
+    """Return the refusal of a cut whose key span active cut decision `taken` holds: its act, command and the way on."""
+    act = taken["written_by"]
+    command = db.one_row(conn, "SELECT command FROM junk_act WHERE id = %s", (act,))["command"]
+    held = sorted({int(r[1]) for _, v in chains.versions(chains.parse(taken["chain"])) for r in v["ref"]})
+    both = sorted(set(held) & set(chapters))
+    way = (
+        f"it holds a version of chapter {', '.join(map(str, both))}: junk undo {act}, then propose again to replace it"
+        if both
+        else f"to add a version: junk undo {act}, then 1 cut naming its ranges and these (1 version per chapter)"
+    )
+    return (
+        f"key span {taken['key']} is taken: covered by decision {taken['id']} (1 active cut per key span), recorded by"
+        f" junk act {act}: {command}; {way}"
+    )
+
+
+def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Path) -> Plan:
+    """Build a cut proposal: 1 version per named chapter, all on 1 side; its key the first version's key span."""
+    if all(n.kind == "keep" for n in args.ranges):
+        msg = "a cut names at least 1 cut range (CHAPTER:START:END without :keep)"
+        raise workflow.Refused(msg)
+    by = _by_chapter(args.ranges)
+    with db.read_only_snapshot(cfg) as conn:
+        inp = _inputs(conn, _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id), list(by))
+    hand = [_hand(_named_strip(cfg, inp, c, work), inp) for c in by]
+    try:
+        versions, decision = _build(cfg, hand, inp, args, review_id)
+    except FixableError as e:
+        fixed = _fixed(cfg, hand, inp, _apply(args, e.fix), review_id)
+        raise workflow.Refused(str(e) + (f"\nfix: {command_text(fixed)}" if fixed else "")) from None
+    side = versions[0].side
     lines = [f"cut of series {inp.key}: side {side}, key span {decision['key']}" + (", credit" if args.credit else "")]
     lines += [
         f"version {i}: chapter {v.chapter}, from the {v.anchor['kind']} seed at row {v.anchor['pos']}: "
@@ -1444,8 +1603,7 @@ def _write_decision(conn: db.Connection, p: Plan, args: CutArgs | EdgeArgs, give
         if p.candidate is None:
             taken = store.active_on(conn, p.inputs.key, "cut", p.decision["key"])
             if taken is not None:
-                msg = f"key span {p.decision['key']} is taken: covered by decision {taken['id']}"
-                raise workflow.Refused(msg)
+                raise workflow.Refused(_taken(conn, taken, [h.strip.row["id"] for h in p.hand]))
         else:
             _open_candidate(conn, p.candidate["id"], review_id)
         now = digest(p.args, state(conn, p.inputs.series), _chapters(p))
