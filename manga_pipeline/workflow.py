@@ -612,17 +612,17 @@ def drain(
     stages: Mapping[str, Stage],
     series_id: int | None = None,
     *,
-    between: Callable[[], None] | None = None,
+    between: Callable[[], bool] | None = None,
 ) -> int:
     """Work chapters until none is ready at the stages of `stages` ({stage: stage function}).
 
-    Claims again by priority after each one; `between`, when given, runs before every claim. Returns how many ended
-    Done.
+    Claims again by priority after each one; `between`, when given, runs before every claim and ends the drain when it
+    returns False. Returns how many ended Done.
     """
     done = 0
     while True:
-        if between is not None:
-            between()
+        if between is not None and not between():
+            return done
         if not (chapter := claim(ctx, tuple(stages), series_id)):
             return done
         done += isinstance(work(ctx, chapter, stages[chapter["stage"]]), Done)

@@ -371,6 +371,35 @@ def test_a_decision_during_a_drain_frees_its_chapter_at_the_next_wait_pass(site,
         assert chapter_of(site.cfg, held)[0][1] == "waiting", "no wait pass before 5 minutes have passed"
 
 
+@budget(load="db", seconds=3)
+@pytest.mark.parametrize(("spent", "stopped"), [(process.RUN_BUDGET_S, True), (process.RUN_BUDGET_S - 1, False)])
+def test_a_process_run_stops_claiming_once_its_budget_is_spent_and_ends_ok(site, monkeypatch, caplog, spent, stopped):
+    site.download("Alpha", 1)
+    site.download("Beta", 1)
+    run_part(site.cfg, intake)
+    clock = [0.0]
+    real = process.STAGES["junk"]
+    worked = []
+
+    def junk_stage(ctx, chapter):
+        """Spend `spent` seconds of the run on the first chapter's junk work."""
+        worked.append(chapter["id"])
+        clock[0] = spent
+        return real(ctx, chapter)
+
+    monkeypatch.setitem(process.STAGES, "junk", junk_stage)
+    monkeypatch.setattr(process, "_clock", lambda: clock[0])
+    with caplog.at_level(logging.INFO, logger="manga_pipeline"):
+        run_part(site.cfg, process)
+    assert meta(site.cfg, "process")["process.last_result"] == "ok", "SPEC 'Parts': a run whose budget is spent ends ok"
+    if stopped:
+        assert len(worked) == 1, "SPEC 'Parts': no chapter is claimed once the run has run 3 hours"
+        assert "process: run budget of 3 h spent: stopping before the next claim" in caplog.text
+    else:
+        assert len(set(worked)) == 2, "under the budget the drain goes on"
+        assert "run budget" not in caplog.text
+
+
 @budget(load="db", seconds=2)
 def test_run_end_line_counts_waiting_and_failed(site, monkeypatch, caplog):
     site.download("Alpha", 2, data=cbz(credit=True))
