@@ -224,7 +224,7 @@ addopts = "-p no:cacheprovider"
 
 [tool.mutmut]
 source_paths = ["manga_pipeline"]
-also_copy = ["config.yaml.example", "deploy", "scripts"]
+also_copy = ["config.yaml.example", "deploy", "models", "scripts"]
 mutate_only_covered_lines = true
 process_isolation = "forkserver"
 forkserver_warmup = "none"

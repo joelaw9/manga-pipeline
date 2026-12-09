@@ -27,7 +27,18 @@ from PIL import Image, ImageDraw
 from manga_pipeline import archive, config, db, errors, images, page_store, retention, strip, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import anchored as an
-from manga_pipeline.junk import candidates, chains, chapter_scan, groups, ocr, review, sheet_draw, store, strip_units
+from manga_pipeline.junk import (
+    candidates,
+    chains,
+    chapter_scan,
+    groups,
+    ocr,
+    review,
+    sheet_draw,
+    staff_credits,
+    store,
+    strip_units,
+)
 from manga_pipeline.junk.sheet_draw import BAR_X, FONT_PX, LABEL_X, RED, SheetPage
 from manga_pipeline.replies import Json
 from manga_pipeline.stages import junk as junk_stage
@@ -64,6 +75,8 @@ MISS_CONTEXT_MAX = 3  # print compact window/seed context when 1..MISS_CONTEXT_M
 MISS_SPANS_MAX = 12  # max spans listed per miss context window
 UNIT_KINDS = ("block", "probe")  # the candidates --spans ID and --edge take (strip units with an edge)
 DRAWN = ("cut", "card")  # why a range the proposed decision removes is listed: its cut or its card
+CREDIT_UNLESS = "unless a scanlator card covers their block's head or mostly covers the line"
+CREDIT_NOTE = f"official staff credit: keep {CREDIT_UNLESS}"
 FIX_STEPS = 3  # a refusal's fix line: the known fixes applied in turn until the cut builds, at most this many
 
 
@@ -1384,8 +1397,11 @@ def _span_ocr(a: int, b: int, cached: Sequence[tuple[int, int, str]]) -> str | N
     return joined if len(joined) <= OCR_SNIPPET_MAX else joined[: OCR_SNIPPET_MAX - 3] + "..."
 
 
-def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence[UnitMark]) -> list[str]:
-    """Return indented lines summarizing spans, seeds, removed ranges, candidate ids and cached OCR in `window`."""
+def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence[UnitMark], device: str) -> list[str]:
+    """Return indented lines summarizing spans, credit rows, seeds, removed ranges, candidate ids and cached OCR.
+
+    Credit rows: the window's rows no decision removes, read by the Korean recognizer on `device` (staff_credits).
+    """
     removed = an.merged((r["start"], r["end"]) for r in decided["removed"])
     cached = _cached_ocr(s.scan)
     lines: list[str] = []
@@ -1405,6 +1421,11 @@ def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence
         if snippet is not None:
             parts.append(f"ocr: {snippet}")
         lines.append(" ".join(parts))
+    size = (s.layout.width, s.layout.height)
+    lines.extend(
+        f"  credit {r.start}:{r.end}: {', '.join(r.roles)} ({CREDIT_NOTE})"
+        for r in staff_credits.runs_over(s.render, size, an.uncovered(window[0], window[1], removed), device)
+    )
     lines.extend(f"  seed {sd['side']} {sd['pos']} ({sd['kind']})" for sd in _in_window(decided["seeds"], window))
     lines.extend(f"  removed {ra}:{rb}" for ra, rb in removed if rb > window[0] and ra < window[1])
     return lines
@@ -1454,7 +1475,7 @@ def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, 
         window = (max(0, a - CONTEXT), min(s.layout.height, b + CONTEXT))
         marks = _open_marks(open_units, s, window)
         lines += [f"unit {a}:{b}", _seed_line("above", above), _seed_line("below", below)]
-        lines += _spans_table(s, window, decided, marks)
+        lines += _spans_table(s, window, decided, marks, cfg["junk"]["ocr_device"])
         stem = f"spans-{s.row['id']}-{a}-{b}"
         lines += [f"sheet: {p}" for p in _span_sheets(s, window, decided, dest, stem)]
     return lines
@@ -1494,7 +1515,7 @@ def _window_spans(cfg: config.Config, chapter: int, rows: strip.Rows, review_id:
     return [
         f"chapter {chapter}: rows {window[0]}:{window[1]} of {s.layout.height}",
         *(f"candidate {cid}: unit {a}:{b}" for a, b, cid in marks),
-        *_spans_table(s, window, decided, marks),
+        *_spans_table(s, window, decided, marks, cfg["junk"]["ocr_device"]),
         *(f"sheet: {p}" for p in saved),
     ]
 
@@ -1515,7 +1536,7 @@ def _region_spans(cfg: config.Config, chapter: int, region: str, review_id: str 
     return [
         f"chapter {chapter}: {region} rows {window[0]}:{window[1]} of {s.layout.height}",
         *(f"candidate {cid}: unit {a}:{b}" for a, b, cid in marks),
-        *_spans_table(s, window, decided, marks),
+        *_spans_table(s, window, decided, marks, cfg["junk"]["ocr_device"]),
         *(f"sheet: {p}" for p in saved),
     ]
 
@@ -1576,12 +1597,31 @@ def format_proposal(p: Plan, args: CutArgs | EdgeArgs, checked: Checked, sheets:
     return lines
 
 
+def credit_warnings(device: str, p: Plan, checked: Checked) -> list[str]:
+    """Return a warning per credit run the proposed decision removes rows of, in the named or picked chapters.
+
+    The rows it removes there (its cut, or a card side's unit and card; growth included) are read with the Korean
+    recognizer (staff_credits.runs_over); other checked chapters are not read.
+    """
+    out: list[str] = []
+    for h in p.hand:
+        s = h.strip
+        removed = _mine(checked.after[s.row["id"]], (*DRAWN, "match"))
+        out += [
+            f"warning: chapter {s.row['id']} rows {r.start}:{r.end} hold official staff credits ({', '.join(r.roles)}):"
+            f" the cut removes them; official credits stay {CREDIT_UNLESS}"
+            for r in staff_credits.runs_over(s.render, (s.layout.width, s.layout.height), removed, device)
+        ]
+    return out
+
+
 def propose(cfg: config.Config, args: CutArgs | EdgeArgs, review_id: str | None) -> list[str]:
     """Propose a cut or a card side, writing only sheets; return the lines to print (a digest when no miss)."""
     with _workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
         dest = _sheet_folder(cfg, review_id, work)
         checked = _check(cfg, p, work, dest)
+        p = p._replace(lines=[*p.lines, *credit_warnings(cfg["junk"]["ocr_device"], p, checked)])
         sheets = [*_named_sheets(p, checked, dest), *checked.sheets]
     return format_proposal(p, args, checked, sheets)
 
@@ -1635,16 +1675,20 @@ def record(cfg: config.Config, conn: db.Connection, args: CutArgs | EdgeArgs, gi
 def apply_if_clean(
     cfg: config.Config, conn: db.Connection, args: CutArgs | EdgeArgs, review_id: str | None
 ) -> tuple[int | None, list[str]]:
-    """Propose and immediately record in 1 call when 0 checked chapters miss (and the kept check passes).
+    """Propose and immediately record in 1 call when 0 checked chapters miss, the kept check passes and no credit warns.
 
     Skips writing `also-*.png` sheets; when clean, skips `cut-*.png` sheets too and records after re-verifying the
     inputs digest in 1 transaction. When any chapter misses, writes the named chapters' sheets, prints miss context
-    and `no digest`, and records nothing (returning act id None).
+    and `no digest`, and records nothing (returning act id None). When the decision removes official credit rows
+    (credit_warnings), it records nothing either and prints the proposal with its warning and digest.
     """
     with _workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
         checked = _check(cfg, p, work, dest=None)
-        if any(o.misses for o in checked.outcomes):
+        missed = any(o.misses for o in checked.outcomes)
+        warned = [] if missed else credit_warnings(cfg["junk"]["ocr_device"], p, checked)
+        if missed or warned:
+            p = p._replace(lines=[*p.lines, *warned])
             dest = _sheet_folder(cfg, review_id, work)
             sheets = _named_sheets(p, checked, dest)
             return None, format_proposal(p, args, checked, sheets)

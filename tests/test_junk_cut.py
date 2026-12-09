@@ -28,7 +28,18 @@ import pytest
 from PIL import Image, ImageFont
 
 from manga_pipeline import cli, config, db, process, retention, workflow
-from manga_pipeline.junk import anchored, chains, cut, groups, ocr, review, sheet_draw, store, strip_units
+from manga_pipeline.junk import (
+    anchored,
+    chains,
+    cut,
+    groups,
+    ocr,
+    review,
+    sheet_draw,
+    staff_credits,
+    store,
+    strip_units,
+)
 
 from tests.builders import config_file, present, run_part
 from tests.pages import png_cbz as pages_cbz
@@ -45,6 +56,7 @@ PANELS = ["a", "b", "c", "d", "e", "f"]  # panels_cbz: page n's panels at rows 1
 @pytest.fixture
 def site(tmp_path, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "lines", lambda _im, _device: [])  # no credit line unless a test reads one
     return Site(tmp_path, monkeypatch)
 
 
@@ -1578,3 +1590,81 @@ def test_cut_pure_parsers_checked_others_digest_lanes_and_command_text():
         cut.command_text(cut.CutArgs([cut.Named(2, 5, 9, "cut")], credit=False, inside=False, side="above"))
         == "junk cut 2:5:9 --side above"
     )
+
+
+# ---------------------------------------------------------------- official staff-credit rows
+
+
+def credit_at(monkeypatch, rows):
+    """Make the Korean read find 1 credit line at strip rows `rows` in every piece read that holds them."""
+
+    def read(_render, pieces, _device):
+        return [(rows[0], rows[1], "연출 도움.ASSAM") for a, b in pieces if a <= rows[0] and rows[1] <= b]
+
+    monkeypatch.setattr(staff_credits, "read", read)
+
+
+@budget(load="db", seconds=60)
+def test_spans_name_the_credit_rows_of_the_window(site, run, monkeypatch):
+    chapter = real_head(site)
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "0:580")
+    assert code == 0, err
+    assert "  credit " not in out, "no credit line read, none printed"
+    credit_at(monkeypatch, (60, 84))
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "0:580")
+    assert code == 0, err
+    assert f"  credit 60:84: 연출 ({cut.CREDIT_NOTE})" in out, out
+
+
+@budget(load="db", seconds=60)
+def test_a_cut_removing_credit_rows_warns_and_apply_if_clean_records_only_its_digest(site, run, monkeypatch):
+    """The warning comes before any record: --apply-if-clean prints the digest, which --record then records."""
+    chapter = real_head(site)
+    credit_at(monkeypatch, (250, 270))  # inside the oracle's cut 232:304
+    code, out, err = run("junk", "cut", *oracle(chapter))
+    assert code == 0, err
+    warning = f"warning: chapter {chapter} rows 250:270 hold official staff credits (연출)"
+    assert warning in out, out
+    code, out, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
+    assert code == 0, err
+    assert warning in out, out
+    assert "junk act " not in out, out
+    assert cuts(site) == [], "a credit warning records nothing"
+    code, recorded, err = run("junk", "cut", *oracle(chapter), "--record", digest_of(out))
+    assert code == 0, err
+    assert "junk act " in recorded, recorded
+    assert len(cuts(site)) == 1, "the reviewer records the warned cut with its digest"
+
+
+@budget(load="db", seconds=60)
+def test_credit_rows_beside_the_cut_raise_no_warning(site, run, monkeypatch):
+    """A credit line read beside the cut (rows 306:320, just past its 232:304) is no warning: only removed rows warn."""
+    chapter = real_head(site)
+    credit_at(monkeypatch, (306, 320))
+    code, out, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
+    assert code == 0, err
+    assert "warning: chapter" not in out, out
+    assert "junk act " in out, out
+
+
+@budget(load="db", seconds=60)
+def test_an_edge_side_removing_credit_rows_warns_and_records_nothing(site, run, monkeypatch):
+    chapter = panel_strip(site, PANELS)
+    cid, _ = candidate_for(site, chapter, 2500)
+    credit_at(monkeypatch, (3200, 3220))  # panel f, in the card below the unit (2500:2900)
+    code, out, err = run("junk", "cut", "--edge", str(cid), "below", "--apply-if-clean")
+    assert code == 0, err
+    assert f"warning: chapter {chapter} rows " in out, out
+    assert "junk act " not in out, out
+    assert "digest: " in out, out
+
+
+@budget(load="db", seconds=60)
+def test_an_edge_side_warns_of_credit_rows_in_the_candidates_own_unit(site, run, monkeypatch):
+    """The card side removes its unit too: a credit line inside it (panel e, rows 2500:2900) is read and warned of."""
+    chapter = panel_strip(site, PANELS)
+    cid, _ = candidate_for(site, chapter, 2500)
+    credit_at(monkeypatch, (2600, 2620))
+    code, out, err = run("junk", "cut", "--edge", str(cid), "below")
+    assert code == 0, err
+    assert f"warning: chapter {chapter} rows 2600:2620 hold official staff credits (연출)" in out, out
