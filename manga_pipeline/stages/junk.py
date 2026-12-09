@@ -639,7 +639,8 @@ def agreed_units(
     store.Decisions.cuts). Each with its kind, verdict and the agreeing decisions. A refused edit (applied.problem)
     names each agreed junk the decide looked up and each agreed cut that matched, and nothing kept.
     """
-    agreed_cuts = {r["id"]: r for r in cuts if store.agreeing(r)}
+    acted = set(applied.matched) | {r.get("decision", 0) for r in applied.edit["strip_removed"] if r["why"] == "cut"}
+    agreed_cuts = {r["id"]: r for r in cuts if store.agreeing(r) and r["id"] in acted}
     if not agreed_cuts and not any(r is not None and store.agreeing(r) for r in memo.values()):
         return []
     if applied.problem:
@@ -647,8 +648,7 @@ def agreed_units(
         units = [
             x for (kind, _), r in refused.items() if r["verdict"] == "junk" for x in _named(f"{kind} (edit refused)", r)
         ]
-        matched = [agreed_cuts[i] for i in applied.matched if i in agreed_cuts]
-        return units + [x for r in matched for x in _named("cut (edit refused)", r)]
+        return units + [x for r in agreed_cuts.values() for x in _named("cut (edit refused)", r)]
     edit = applied.edit
     if sc["layout"] == "strip":
         out = _agreed_strip(sc, edit["strip_removed"], memo)

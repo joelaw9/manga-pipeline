@@ -188,13 +188,10 @@ def _agreeable(version: chains.Version, sig: images.Signature) -> bool:
 
     Nothing before the cut and no other cut segment: a leading keep or a 2nd cut is art or junk only its series
     decided. Keeps after the rest are allowed: the matcher walks a split cut through its rest only
-    (anchored.split_rest).
+    (anchored.split_rest, by the same chains.split_at).
     """
     cut, *after = version["segments"]
-    if not after or any(s["kind"] != "keep" for s in after):
-        return False
-    rest = after[0]
-    if cut["kind"] != "cut" or not cut.get("exact", False) or rest["kind"] == "edge" or rest.get("exact", False):
+    if chains.split_at(version) != 0 or any(s["kind"] != "keep" for s in after) or cut["kind"] != "cut":
         return False
     return images.matches(sig, images.sig_from_str(f"{cut['tiles']}|{cut['h']!r}"))
 
@@ -452,7 +449,6 @@ class Decisions:
             added = [row for row, _ in layered if row["kind"] == "cut"]
             self._cuts = sorted([*self._cuts, *added], key=lambda r: (r["decided_at"], r["id"]))
             self._own = _ordered([*self._layered, *self._own])  # layered first: newest on a tie
-        self._agreed_cuts = [] if key == GLOBAL or self._held() else idx.agreed_cuts(key)
 
     def _held(self) -> bool:
         """Return whether the series holds an unsure candidate no own or global decision covers yet.
@@ -475,7 +471,8 @@ class Decisions:
         Each group oldest first (decided_at, then id); the agreed ones are stand-ins (Index.agreed_cuts), none while the
         series holds an uncovered unsure candidate (_held).
         """
-        return [*self._cuts, *self._agreed_cuts]
+        key = self.series_key
+        return [*self._cuts, *([] if key == GLOBAL or self._held() else self._index.agreed_cuts(key))]
 
     def decide(self, kind: str, key: ParsedKey) -> db.Row | None:
         """Return the deciding row for a unit of `kind` with parsed key `key`, or None (undecided).

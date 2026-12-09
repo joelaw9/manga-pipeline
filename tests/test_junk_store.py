@@ -1187,7 +1187,7 @@ def test_only_a_cut_whose_versions_start_with_the_cut_and_end_in_its_rest_agrees
     assert agreed(led) == [], "a leading keep holds its series' art: no agreement"
     two = [cut_row(1, "X", cut_version(second=True)), cut_row(2, "Y", cut_version(second=True))]
     assert agreed(two) == [], "a 2nd cut segment is junk only its series decided: no agreement"
-    mixed = [cut_row(1, "X", cut_version(), cut_version(lead=True)), cut_row(2, "Y")]
+    mixed = [cut_row(1, "Y"), cut_row(2, "X", cut_version(), cut_version(lead=True))]  # the mixed row the newest
     (got,) = agreed(mixed)
     versions = chains.versions(chains.parse(got["chain"]))
     assert [v["segments"][0]["kind"] for _, v in versions] == ["cut"], "only the agreeable versions act"
@@ -1214,3 +1214,23 @@ def test_an_uncovered_unsure_candidate_bars_agreed_cuts_and_a_covered_one_does_n
     assert agreed(rows, unsure=unsure) == [], "a chapter held for a person stays held"
     covered = [*rows, stored(3, "S", "block", sig(), "keep", decider="human")]
     assert len(agreed(covered, unsure=unsure)) == 1, "a decided unsure candidate not yet cleaned up holds nothing"
+
+
+@budget(load="pure")
+def test_cut_keys_agree_pairwise_not_by_a_chain_of_near_matches():
+    rows = [
+        cut_row(1, "X", tile=CUT_TILE),
+        cut_row(2, "Y", tile=flip(CUT_TILE, 5), decided_at="2026-11-02T00:00:00+00:00"),
+        cut_row(3, "Z", tile=flip(CUT_TILE, 10), decided_at="2026-11-03T00:00:00+00:00"),
+    ]
+    got = agreed(rows)
+    assert [store.agreeing(r) for r in got] == [(1, 2), (2, 3)], (
+        "each key agrees with the keys that match it: X with Y and Z with Y (5 bits apart), never Z with X (10 bits)"
+    )
+
+
+@budget(load="pure")
+def test_cuts_on_opposite_sides_do_not_agree():
+    above = cut_row(2, "Y")
+    above = stored(2, "Y", "cut", above["key"], "junk", decider="human", chain=above["chain"].replace("below", "above"))
+    assert agreed([cut_row(1, "X"), above]) == [], "a cut below a seed and one above it are not 1 insert"

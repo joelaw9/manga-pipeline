@@ -133,6 +133,20 @@ def mark(seg: Segment) -> Mark:
     return "exact" if seg.get("exact", False) else "plain"
 
 
+def split_at(version: Version) -> int | None:
+    """Return the index of a cut version's split cut, or None when it has none.
+
+    The split cut is the last cut segment when it is exact and directly followed by its non-exact rest (a keep: the
+    rest of the span it splits, the art of the chapter it was cut on; SPEC "Junk decisions": chains and cuts).
+    """
+    segs = version["segments"]
+    cuts = [i for i, s in enumerate(segs) if s["kind"] == "cut"]
+    if not cuts or cuts[-1] + 1 == len(segs) or mark(segs[cuts[-1]]) != "exact":
+        return None
+    rest = segs[cuts[-1] + 1]
+    return cuts[-1] if rest["kind"] == "keep" and mark(rest) == "plain" else None
+
+
 def exact_runs_ok(marks: Sequence[Mark]) -> bool:
     """Return whether a version's segments (as marks, outward from the anchor) keep the exact-segment rule.
 
