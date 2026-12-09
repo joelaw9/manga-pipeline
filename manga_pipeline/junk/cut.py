@@ -75,8 +75,8 @@ MISS_CONTEXT_MAX = 3  # print compact window/seed context when 1..MISS_CONTEXT_M
 MISS_SPANS_MAX = 12  # max spans listed per miss context window
 UNIT_KINDS = ("block", "probe")  # the candidates --spans ID and --edge take (strip units with an edge)
 DRAWN = ("cut", "card")  # why a range the proposed decision removes is listed: its cut or its card
-CREDIT_PAD = 30  # strip rows at 1000 px wide read beyond a removed range, so a credit line it cuts is read whole
-CREDIT_NOTE = "official staff credit: keep unless a scanlator card covers the block's head"
+CREDIT_UNLESS = "unless a scanlator card covers their block's head or mostly covers the line"
+CREDIT_NOTE = f"official staff credit: keep {CREDIT_UNLESS}"
 
 
 class Named(NamedTuple):
@@ -1260,10 +1260,10 @@ def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence
         if snippet is not None:
             parts.append(f"ocr: {snippet}")
         lines.append(" ".join(parts))
-    read = staff_credits.read(s.render, an.uncovered(window[0], window[1], removed), device)
+    size = (s.layout.width, s.layout.height)
     lines.extend(
         f"  credit {r.start}:{r.end}: {', '.join(r.roles)} ({CREDIT_NOTE})"
-        for r in staff_credits.credit_runs(read, s.layout.width)
+        for r in staff_credits.runs_over(s.render, size, an.uncovered(window[0], window[1], removed), device)
     )
     lines.extend(f"  seed {sd['side']} {sd['pos']} ({sd['kind']})" for sd in _in_window(decided["seeds"], window))
     lines.extend(f"  removed {ra}:{rb}" for ra, rb in removed if rb > window[0] and ra < window[1])
@@ -1439,20 +1439,17 @@ def format_proposal(p: Plan, args: CutArgs | EdgeArgs, checked: Checked, sheets:
 def credit_warnings(device: str, p: Plan, checked: Checked) -> list[str]:
     """Return a warning per credit run the proposed decision removes rows of, in the named or picked chapters.
 
-    The rows it removes there (its cut or card, growth included), each padded by CREDIT_PAD, are read with the Korean
-    recognizer (staff_credits.read); other checked chapters are not read.
+    The rows it removes there (its cut, or a card side's unit and card; growth included) are read with the Korean
+    recognizer (staff_credits.runs_over); other checked chapters are not read.
     """
     out: list[str] = []
     for h in p.hand:
         s = h.strip
-        removed = _mine(checked.after[s.row["id"]])
-        pad = round(CREDIT_PAD * s.layout.width / 1000)
-        pieces = an.merged((max(0, a - pad), min(s.layout.height, b + pad)) for a, b in removed)
+        removed = _mine(checked.after[s.row["id"]], (*DRAWN, "match"))
         out += [
             f"warning: chapter {s.row['id']} rows {r.start}:{r.end} hold official staff credits ({', '.join(r.roles)}):"
-            " the cut removes them; official credits stay unless a scanlator card covers the block's head"
-            for r in staff_credits.credit_runs(staff_credits.read(s.render, pieces, device), s.layout.width)
-            if an.hits(r.start, r.end, removed)
+            f" the cut removes them; official credits stay {CREDIT_UNLESS}"
+            for r in staff_credits.runs_over(s.render, (s.layout.width, s.layout.height), removed, device)
         ]
     return out
 

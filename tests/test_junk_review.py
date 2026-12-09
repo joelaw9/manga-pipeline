@@ -419,8 +419,8 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_15_and_names_its_show_cut_and_inspect_forms():
-    """Prompt v15 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_16_and_names_its_show_cut_and_inspect_forms():
+    """Prompt v16 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
     assert "prompt version 16" in text, "the version with filler signs, cut-first, preflight stops, the probe read"
     assert "official staff" in text, "and the credit rows and warning"

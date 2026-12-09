@@ -22,6 +22,9 @@ NOTICE_WORDS = ("저작", "무단", "금합니다")  # a copyright or anti-pirac
 LEADERS = " \t[(<·•|※-"  # bullets and brackets before a role
 PARTS = ("/", "·")  # several roles on 1 line
 MERGE_PX = 60  # strip rows at 1000 px wide: credit lines this close (about 2 line heights) are 1 run
+# strip rows read on each side of the rows asked about: a short crop is enlarged by the detector (its short side
+# to 736 px) and loses lines; 2 x 300 rows at LINE_WIDTH is taller than that on strips up to 1200 px wide
+CONTEXT = 300
 HANGUL = ("가", "힣")  # the Hangul syllables
 
 
@@ -69,6 +72,27 @@ def credit_runs(lines: Sequence[ocr.Line], width: int) -> list[CreditRun]:
         else:
             runs.append(CreditRun(a, b, tuple(dict.fromkeys(rs))))
     return runs
+
+
+def runs_over(
+    render: Callable[[int, int], Image.Image],
+    size: tuple[int, int],
+    targets: Sequence[tuple[int, int]],
+    device: str,
+) -> list[CreditRun]:
+    """Return the credit runs overlapping any target [a, b) of strip rows; size: the strip's (width, height).
+
+    Each target is read with CONTEXT rows on each side (clamped to the strip, overlapping reads merged).
+    """
+    width, height = size
+    pieces: list[tuple[int, int]] = []
+    for a, b in sorted((max(0, a - CONTEXT), min(height, b + CONTEXT)) for a, b in targets if b > a):
+        if pieces and a <= pieces[-1][1]:
+            pieces[-1] = (pieces[-1][0], max(pieces[-1][1], b))
+        else:
+            pieces.append((a, b))
+    runs = credit_runs(read(render, pieces, device), width)
+    return [r for r in runs if any(a < r.end and r.start < b for a, b in targets)]
 
 
 def read(render: Callable[[int, int], Image.Image], pieces: Sequence[tuple[int, int]], device: str) -> list[ocr.Line]:

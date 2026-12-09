@@ -1485,9 +1485,10 @@ def test_a_cut_removing_credit_rows_warns_and_apply_if_clean_records_only_its_di
 
 
 @budget(load="db", seconds=60)
-def test_credit_rows_the_cut_keeps_raise_no_warning(site, run, monkeypatch):
+def test_credit_rows_beside_the_cut_raise_no_warning(site, run, monkeypatch):
+    """A credit line read beside the cut (rows 306:320, just past its 232:304) is no warning: only removed rows warn."""
     chapter = real_head(site)
-    credit_at(monkeypatch, (111751 - CROP, 111787 - CROP))  # the logo the oracle names :keep
+    credit_at(monkeypatch, (306, 320))
     code, out, err = run("junk", "cut", *oracle(chapter), "--apply-if-clean")
     assert code == 0, err
     assert "warning: chapter" not in out, out
@@ -1506,3 +1507,14 @@ def test_an_edge_side_removing_credit_rows_warns_and_records_nothing(site, run, 
     assert f"warning: chapter {chapter} rows " in out, out
     assert "junk act " not in out, out
     assert "digest: " in out, out
+
+
+@budget(load="db", seconds=60)
+def test_an_edge_side_warns_of_credit_rows_in_the_candidates_own_unit(site, run, monkeypatch):
+    """The card side removes its unit too: a credit line inside it (panel e, rows 2500:2900) is read and warned of."""
+    chapter = panel_strip(site, PANELS)
+    cid, _ = candidate_for(site, chapter, 2500)
+    credit_at(monkeypatch, (2600, 2620))
+    code, out, err = run("junk", "cut", "--edge", str(cid), "below")
+    assert code == 0, err
+    assert f"warning: chapter {chapter} rows 2600:2620 hold official staff credits (연출)" in out, out

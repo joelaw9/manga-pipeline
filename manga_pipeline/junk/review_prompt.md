@@ -199,9 +199,11 @@ Cutting a candidate ID:
    When a `cut` or `--edge` call with `--apply-if-clean` prints `warning: chapter C rows A:B hold official staff
    credits` and a `digest:` instead of `junk act ...`, nothing was recorded: the cut would remove official credit
    lines. Record it with `{prefix} cut <the same ranges and flags> --record DIGEST` (or `cut --edge ID
-   above|below --record DIGEST`) only when those rows are what is left of an official credit block whose head a
-   scanlator card covers (the item above); otherwise end the cut before them or name their span `:keep`, and
-   propose again (that retry is step 5's 1 retry).
+   above|below --record DIGEST`) only when those rows are junk by the items above (what is left of an official
+   credit block whose head a scanlator card covers, or a line a scanlator card mostly covers); otherwise end the
+   cut before them or name their span `:keep`, and propose again (that retry is step 5's 1 retry); for a warned
+   `--edge`, draw `{prefix} cut --spans ID` and cut the card's junk rows by ranges instead. When that retry
+   warns again, record it only under those items; otherwise run `{prefix} decide ID unsure`.
 4. If `--apply-if-clean` prints `miss:` and `no digest` on 1 to 3 chapters (with their indented window/seed context),
    draw `{prefix} cut --spans CH2 A:B` (or `head|tail`) on the missing chapter(s) and retry once as a multi-version cut
    (`CH1:... CH2:... --apply-if-clean`). When a miss says the proposed decision's cut grows past its segment, the
@@ -227,8 +229,9 @@ row R. A `removed` seed is the edge of rows the decisions already remove: those 
 (below a `seed above`, above a `seed below`); do not name them (except inside the rest of a span after an exact piece,
 or a partly removed span named whole from its label, below). A table line `credit A:B: ROLES` names rows holding
 official staff-credit lines (Korean role words such as 원작, 작화, 연출 도움 or PD, read by OCR: a hint that can miss
-a line, so read the sheets too); those rows stay unless they are what is left of an official credit block whose head a
-scanlator card covers. Rows washed grey are rows the decisions already remove; each such range has a grey bar and a
+a line, so read the sheets too); those rows stay unless the items above make them junk (what is left of an
+official credit block whose head a scanlator card covers, or a line a scanlator card mostly covers). Rows washed grey
+are rows the decisions already remove; each such range has a grey bar and a
 `removed START:END` label in the rightmost label lane. They are already gone: never
 name them in a cut (except inside the rest of a span after an exact piece, or a partly removed span named whole from its
 label, below), and do not count junk in them as left over.

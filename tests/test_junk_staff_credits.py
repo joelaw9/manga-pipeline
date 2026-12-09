@@ -88,3 +88,19 @@ def test_lines_maps_rows_back_through_the_scale_and_tiles(monkeypatch):
     im = Image.new("RGB", (750, 1500))  # 3000 rows at 1500 px: 2 tiles, the 2nd at 1650
     got = ocr.lines(im, "cpu")
     assert [(a, b) for a, b, _ in got] == [(5, 15), (830, 840)], "rows are halved back and tile offsets added"
+
+
+@budget(load="fs", seconds=30.0)
+def test_a_short_target_is_read_with_its_context_and_finds_its_credit_line():
+    """A cut of 1 line (rows 60:84) is read with CONTEXT rows around it: a crop of the line alone reads nothing."""
+    with Image.open(DC_CARD) as im:
+
+        def render(a, b):
+            return im.crop((0, a, im.width, b))
+
+        size = (im.width, im.height)
+        (run,) = staff_credits.runs_over(render, size, [(60, 84)], "cpu")
+        notice = staff_credits.runs_over(render, size, [(232, 304)], "cpu")
+    assert run.start <= 60 < run.end, "the run over the cut line is found"
+    assert "총괄" in run.roles, "its role is read"
+    assert notice == [], "the anti-piracy lines name no role"

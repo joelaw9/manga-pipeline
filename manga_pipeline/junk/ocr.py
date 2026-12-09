@@ -5,7 +5,9 @@ chapter's units (only a chapter's unmatched edge blocks and probes are read). Ra
 on onnxruntime, on device `junk.ocr_device`:
 
 - cpu: onnxruntime (CI, any machine);
-- dml: onnxruntime-directml (Windows GPU); DirectML crashes when 2 threads run sessions at once: 1 engine only;
+- dml: onnxruntime-directml (Windows GPU); DirectML crashes when 2 threads run sessions at once: 1 engine only
+  (a process may also hold 1 Korean engine for `lines`, which `junk cut` uses one read at a time, never beside
+  `texts`);
 - cuda: onnxruntime-gpu with its CUDA wheels (Linux NVIDIA); onnxruntime.preload_dlls() finds the wheel libraries.
 
 `text` scales the image to WIDTH and reads it in overlapping tiles (a tall unit is otherwise shrunk until its text is
