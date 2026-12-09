@@ -281,6 +281,10 @@ def request_scan(ctx: workflow.Context) -> None:
     )[0]
     if not (due or waiting):
         return
+    if previous is not None:
+        touched = rewrite.touch_waiting(ctx, previous)
+        if touched:
+            log.info("%s: %d rewritten file(s) not re-read touched", ctx.part, touched)
     try:
         ctx.kavita.scan_library(ctx.cfg["kavita"]["library_id"])
     except http.HttpError as e:

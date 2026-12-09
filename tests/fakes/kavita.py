@@ -8,7 +8,8 @@ It models what the pipeline must cope with (local library `kavita-scanning.md`):
 - a scan is only requested: nothing changes until Kavita runs it (here: until the test calls run_scans());
 - lowestFolderPath is the common parent of the series' files (the library root for a series spanning 2 top folders);
   folderPath is the top folder under the library root, shared by every series below it;
-- with `stale_sizes` set, a scan keeps the old size of a file replaced under the same name;
+- with `stale_sizes` set, a scan keeps the old size of a file replaced under the same name; a file whose modified time
+  is the one it last indexed is not re-read and keeps its old size (2026-12-08: kavita-scanning.md);
 - a file replaced under the same name keeps its chapter, file id and reading progress only while its ComicInfo Volume
   is unchanged; a changed volume, like a new name, gets a new chapter with no progress; every file a scan re-reads
   (new, or modified since) gets a later chapter lastModifiedUtc (measured 2026-11-15: local library
@@ -298,7 +299,8 @@ class FakeKavita(kavita.Kavita):
         """Index 1 file into a series.
 
         A file the series held before the scan under the same volume keeps its ids and reading progress, and with
-        stale_sizes its old size; a re-read file's chapter gets a later lastModifiedUtc.
+        stale_sizes, or when not re-read (its modified time is the one indexed), its old size; a re-read file's chapter
+        gets a later lastModifiedUtc.
         """
         local = self.local_path(path)
         try:
@@ -316,7 +318,7 @@ class FakeKavita(kavita.Kavita):
             "series": series_id,
             "id": kept["id"] if kept is not None else self._new_id(),
             "chapter": kept["chapter"] if kept is not None else self._new_id(),
-            "bytes": kept["bytes"] if kept is not None and self.stale_sizes else local.stat().st_size,
+            "bytes": kept["bytes"] if kept is not None and (self.stale_sizes or not reread) else local.stat().st_size,
             "pages": pages,
             "pagesRead": kept["pagesRead"] if kept is not None else 0,
             "volume": volume,
