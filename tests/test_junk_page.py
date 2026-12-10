@@ -1339,32 +1339,22 @@ CROP_SIG = "8f3c5a1e9b2d4c6a|0.15"  # a signable band signature (decider matches
 CROP_OPEN_SIG = "1b2c3d4e5f6a7b8c|0.15"
 
 
-def cropped_scan(page0, cuts, page2=None) -> page_units.PageScan:
-    """6 pages of 1200x1723; edge page 0 of size `page0` with a band at each (where, cut) of `cuts`.
+def band_at(size, where, cut, sig=CROP_SIG) -> page_units.Band:
+    w, h = size
+    box = [0, 0, w, cut] if where == "top" else [0, cut, w, h]
+    return {"where": where, "cut": cut, "height": box[3] - box[1], "how": "gap", "sig": sig, "box": box}
 
-    Edges 0, 1, 3, 4, 5; page2 (a size) gives middle page 2 a top band at 300 too.
-    """
-    w, h = page0
-    bands: dict[str, list[page_units.Band]] = {}
-    for n, (where, cut) in enumerate(cuts):
-        box = [0, 0, w, cut] if where == "top" else [0, cut, w, h]
-        sig = CROP_SIG if n == 0 else CROP_OPEN_SIG
-        bands.setdefault("0", []).append(
-            {"where": where, "cut": cut, "height": box[3] - box[1], "how": "gap", "sig": sig, "box": box}
-        )
-    sizes = [[w, h]] + [[1200, 1723]] * 5
-    if page2 is not None:
-        sizes[2] = list(page2)
-        box2 = [0, 0, page2[0], 300]
-        bands["2"] = [{"where": "top", "cut": 300, "height": 300, "how": "gap", "sig": CROP_SIG, "box": box2}]
+
+def cropped_scan(sizes, bands, edges=(0, 1, 3, 4, 5)) -> page_units.PageScan:
+    """Pages of these sizes (default 1200x1723), {page: [(where, cut, sig)]} bands, these edge pages."""
     return {
         "layout": "pages",
         "split": False,
-        "content": list(range(6)),
-        "sizes": sizes,
-        "edges": [{"page": i, "sig": f"s{i}", "frame": None} for i in (0, 1, 3, 4, 5)],
+        "content": list(range(len(sizes))),
+        "sizes": [list(z) for z in sizes],
+        "edges": [{"page": i, "sig": f"s{i}", "frame": None} for i in edges],
         "white": [],
-        "bands": bands,
+        "bands": {str(i): [band_at(sizes[i], *b) for b in bs] for i, bs in bands.items()},
         "halves": [],
         "rows": {},
         "aspects": [1.436],
@@ -1372,9 +1362,13 @@ def cropped_scan(page0, cuts, page2=None) -> page_units.PageScan:
     }
 
 
-def page0_reasons(sc) -> list[str]:
+STORY = (1200, 1723)
+
+
+def reasons_of(sc) -> dict[int, list[str]]:
+    """{page: reasons} of the undecided page units, CROP_SIG bands decided junk."""
     out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "junk")}))
-    return next(u["reasons"] for u in out["undecided"] if u["page"] == 0 and u["kind"] != "band")
+    return {u["page"]: u["reasons"] for u in out["undecided"] if u["kind"] != "band"}
 
 
 @budget(load="pure")
@@ -1385,21 +1379,55 @@ def page0_reasons(sc) -> list[str]:
 )
 def test_an_edge_page_cropped_by_junk_bands_is_judged_by_its_crops_size(page0, cut, want):
     """A band crop does not hide an ad page from the size rule: the size its crop leaves is judged (SPEC Candidates)."""
-    assert page0_reasons(cropped_scan(page0, [("top", cut)])) == want, "the crop's size decides the size reason"
+    sc = cropped_scan([page0, *[STORY] * 5], {0: [("top", cut)]})
+    assert reasons_of(sc)[0] == want, "the crop's size decides the size reason"
 
 
 @budget(load="pure")
 def test_a_cropped_edge_page_with_an_undecided_band_is_offered_by_its_band_alone():
     """1 band junk and cropped, 1 undecided: the page stays a band page, not double-offered by its size."""
-    sc = cropped_scan((709, 2400), [("top", 182), ("bottom", 2000)])
+    sc = cropped_scan([(709, 2400), *[STORY] * 5], {0: [("top", 182), ("bottom", 2000, CROP_OPEN_SIG)]})
     out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "junk")}))
     assert out["edit"]["bands"] == [{"page": 0, "box": [0, 182, 709, 2400]}], "the junk band is cropped"
-    assert page0_reasons(sc) == [], "the page holds no size reason"
+    assert reasons_of(sc)[0] == [], "the page holds no size reason"
     assert [u["page"] for u in out["undecided"] if u["kind"] == "band"] == [0], "its undecided band is offered"
 
 
 @budget(load="pure")
-def test_a_cropped_middle_page_leaves_the_middle_range_as_before():
-    """A middle page cropped to another aspect is still no middle page: an edge page of that aspect is offered."""
-    sc = cropped_scan((1200, 1500), [], page2=(1200, 1800))
-    assert page0_reasons(sc) == ["short"], "the middle range comes from the uncropped middle pages, as before"
+@pytest.mark.parametrize("offered", [False, True], ids=["middle", "offered-middle"])
+def test_a_cropped_middle_page_sets_no_range_even_when_offered(offered):
+    """A middle page cropped to another aspect stays out of the middle range, a person's offer of it too (junk offer).
+
+    With no middle page left, the chapter's shape over the uncropped pages sets the range: edge page 0 of the crop's
+    aspect is offered.
+    """
+    sizes = [(1200, 1500), STORY, (1200, 1800), *[STORY] * 3]
+    sc = cropped_scan(sizes, {2: [("top", 300)]}, edges=(0, 1, 2, 3, 4, 5) if offered else (0, 1, 3, 4, 5))
+    got = reasons_of(sc)
+    assert got[0] == ["short"], "no banded middle page sets the range; the chapter's shape does"
+    assert all(got[i] == [] for i in (1, 3, 4, 5)), "the story edge pages are not offered"
+
+
+@budget(load="pure")
+def test_the_chapters_shape_is_read_from_uncropped_pages():
+    """2 ad pages cropped to 1.0 among 2 story pages: the crops do not make the story pages another shape."""
+    ad = (1200, 2200)
+    sc = cropped_scan([ad, STORY, STORY, ad], {0: [("top", 1000)], 3: [("top", 1000)]}, edges=(0, 1, 2, 3))
+    got = reasons_of(sc)
+    assert (got[0], got[3]) == (["short"], ["short"]), "the cropped ad pages are another shape"
+    assert (got[1], got[2]) == ([], []), "the story pages keep the series shape"
+
+
+@budget(load="pure")
+def test_a_cropped_last_page_stays_out_of_the_end_text_rule():
+    """A last page with a junk band cropped (a crop of the middle size) is not a credits page by its text features."""
+    credit: page_units.TextFeatures = {"plain": 0.9, "mid": 0.01, "chroma": 0.02}
+    gray: page_units.TextFeatures = {"plain": 0.5, "mid": 0.3, "chroma": 0.0}
+    sc = cropped_scan([*[STORY] * 5, (1200, 1753)], {5: [("top", 30)]})
+    for u in sc["edges"]:
+        if u["page"] >= 3:
+            u["text"] = credit if u["page"] == 5 else gray
+    assert reasons_of(sc)[5] == [], "a banded last page is never offered by its text"
+    del sc["bands"]["5"]
+    sc["sizes"][5] = list(STORY)
+    assert reasons_of(sc)[5] == ["text"], "the same page unbanded is a credits page"

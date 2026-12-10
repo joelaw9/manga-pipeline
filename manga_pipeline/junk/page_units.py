@@ -392,19 +392,20 @@ def page_candidates(
     aspects: Sequence[float] | None,
     banded: Container[int],
     joined: Container[int],
-    cfg: BandSettings = BAND,
+    cropped: Mapping[int, strip.Size] | None = None,
 ) -> list[tuple[int, str]]:
     """Return the edge pages (of the content pages, `sizes` in order) whose size no middle page of the chapter has.
 
     Another width ("width") or an aspect outside the middle pages' range ("tall" / "short"); with no middle page, the
     range is the chapter's own shape (strip.chapter_shape), else the series'. Never: band pages, joined pages, spreads.
-    Returns [(content index, why)].
+    cropped: {content index: size} of edge pages judged by their band crop's size; the range and the modal width come
+    from `sizes` alone. Returns [(content index, why)].
     """
     if not sizes:
         return []
     shape = strip.chapter_shape(sizes) or strip.series_shape(aspects)
     width = Counter(w for w, _ in sizes).most_common(1)[0][0]
-    wtol, margin = cfg["page_review_width_tolerance"], cfg["page_review_aspect_margin"]
+    wtol, margin = BAND["page_review_width_tolerance"], BAND["page_review_aspect_margin"]
     spread_tolerance = END_PAGES["spread_tolerance"]
     edge = strip.edge_indexes(len(sizes))
     mid = [
@@ -418,7 +419,7 @@ def page_candidates(
     for i in edge:
         if i in banded or i in joined:
             continue
-        w, h = sizes[i]
+        w, h = (cropped or {}).get(i, sizes[i])
         a, wr = h / w, w / width
         spread = SPREAD_WIDTH[0] <= wr <= SPREAD_WIDTH[1] or (wr > WIDE_SHORT[0] and a < WIDE_SHORT[1] * lo)
         if spread and min(mid_a) * (1 - spread_tolerance) <= 2 * a <= max(mid_a) * (1 + spread_tolerance):
@@ -846,17 +847,18 @@ def _reasons(sc: PageScan, band: _BandPass, joined: set[int]) -> dict[int, list[
     content = sc["content"]
     position = {i: k for k, i in enumerate(content)}
     open_bands = {u["page"] for u in band.units}
-    cropped = {u["page"] for u in sc["edges"]} & set(band.crops) - open_bands
+    edge = {content[k] for k in strip.edge_indexes(len(content))}  # not sc["edges"]: it holds offered middle pages
+    cropped = edge & set(band.crops) - open_bands
     csizes = [(w, h) for w, h in (sc["sizes"][i] for i in content)]
     boxes = {position[i]: band.crops[i] for i in cropped}
-    judged = [(b[2] - b[0], b[3] - b[1]) if (b := boxes.get(k)) else size for k, size in enumerate(csizes)]
     reasons = {
         content[k]: [why]
         for k, why in page_candidates(
-            judged,
+            csizes,
             sc["aspects"],
             {position[i] for i in band.banded - cropped},
             {position[i] for i in joined if i in position},
+            {k: (b[2] - b[0], b[3] - b[1]) for k, b in boxes.items()},
         )
     }
     texts = {position[u["page"]]: u["text"] for u in sc["edges"] if "text" in u}
