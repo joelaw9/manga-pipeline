@@ -306,7 +306,9 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
     order; wants: the volumes whose cover image intake should fetch (that file's cover is then left for later); unknown:
     some file's cover is not known yet (covers are then left out). VolumeError as naming.resolve raises it.
 
-    An adopted file (origin library) is never changed: it stays at the volume and cover it holds, for covers too.
+    An adopted file (origin library) is never changed: it keeps the volume and cover it holds. For choosing a volume's
+    cover file, one still to be converted counts at the volume its conversion will publish it in, and holds that
+    volume's cover where it is until then; one never to be converted (_never_converted) is no volume's cover file.
     """
     conn, sid = ctx.conn, series["id"]
     rows, overrides, mangadex, platform = chapter_names.inputs(ctx, series)
@@ -316,11 +318,10 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
     edits, unedited = chapter_names.edits(conn, sid), {i: f["unedited"] for i, f in files.items()}
     held = rewrite_plan.held(rows, edits, unedited)
     edited = {i: e for i, e in rewrite_plan.edit_changes(rows, edits, unedited).items() if i not in adopted}
-    moved: dict[int, tuple[float | None, str | None]] = {
-        i: v
-        for i, v in rewrite_plan.changes(basis, rows, overrides, mangadex, platform).items()
-        if i not in held and i not in adopted
+    resolved = {
+        i: v for i, v in rewrite_plan.changes(basis, rows, overrides, mangadex, platform).items() if i not in held
     }
+    moved: dict[int, tuple[float | None, str | None]] = {i: v for i, v in resolved.items() if i not in adopted}
     moved.update({i: (v, source) for i, (v, source, _, _) in edited.items() if i in held})
     states = {i: f["cover_state"] for i, f in files.items()}
     unknown = any(s is None for s in states.values())
@@ -354,9 +355,13 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
             )
         }
         shas = {v: r["sha256"] for v, r in images.items()}
-        now = rewrite_plan.moved_rows(rows, moved)
+        never = _never_converted(conn, sid)
+        pending = adopted - never  # adopted files still to be converted
+        now = rewrite_plan.moved_rows(rows, moved | {i: v for i, v in resolved.items() if i in pending})
         covered = naming.covered_volumes(basis, now, overrides or {}, mangadex)
-        for fid, act in rewrite_plan.cover_changes(now, covered, states=states, taken=taken, images=shas).items():
+        kept = rewrite_plan.Kept(taken, pending, never)
+        acts = rewrite_plan.cover_changes(now, covered, states=states, images=shas, kept=kept)
+        for fid, act in acts.items():
             if fid in adopted:
                 continue
             if act[0] == "drop":
@@ -382,12 +387,29 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
     return todo, wants, unknown, files
 
 
+def _never_converted(conn: db.Connection, series_id: int) -> set[int]:
+    """Return the series' adopted files never to be converted: named by a done chapter, no replace queued on them.
+
+    A dropped or given-up conversion, or a restore (conversions.CANDIDATE never takes them again); a conversion that
+    published queues its replace on the file (pending_path) and is done before the file's origin changes.
+    """
+    return {
+        r[0]
+        for r in conn.execute(
+            """SELECT DISTINCT p.id FROM published_file p JOIN chapter c ON c.published_file_id = p.id
+            WHERE p.series_id = %s AND p.origin = 'library' AND p.pending_path IS NULL AND c.status = 'done'""",
+            (series_id,),
+        )
+    }
+
+
 def _hash(ctx: workflow.Context, series: db.Row) -> str:
     """Return the hash of the series' naming inputs. VolumeError for a malformed override file.
 
     The inputs: its basis, override file, hand edits, stored MangaDex aggregate, cover list and platform list, its
     stored cover images, the cover images wanted and whether each reached workflow.attempt_limit, the naming code, its
-    published files' rows, its open downloads and the covers they took, and its open rewrites.
+    published files' rows, its open downloads and the covers they took, its open rewrites, and its adopted files never
+    to be converted.
     """
     conn, sid = ctx.conn, series["id"]
     overrides = volumes.override_file(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), series["rules_key"])
@@ -444,6 +466,7 @@ def _hash(ctx: workflow.Context, series: db.Row) -> str:
         [tuple(r) for r in wanted],
         [tuple(r) for r in taken],
         [tuple(r) for r in edits],
+        sorted(_never_converted(conn, sid)),
     ]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
 
