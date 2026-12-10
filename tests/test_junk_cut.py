@@ -1293,6 +1293,39 @@ def test_an_unreadable_archive_is_refused_and_a_share_error_is_not_1(site, run, 
 # ---------------------------------------------------------------- spans table, miss context, --apply-if-clean
 
 
+def edge_lines(out, span):
+    """Return the `edges:` line printed under span line `span` (START:END), else None."""
+    lines = out.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith(f"  span {span} "))
+    nxt = lines[at + 1] if at + 1 < len(lines) else ""
+    return nxt if nxt.startswith("    edges: ") else None
+
+
+@budget(load="db", seconds=60)
+def test_spans_name_the_row_where_a_banner_glued_to_art_meets_it(site, run):
+    """A banner glued to art is 1 span; --spans names their edge row exactly, in strip rows, in a window holding it."""
+    rng = np.random.default_rng(7)
+    page = np.full((2400, 300, 3), 255, np.uint8)
+    page[100:400] = np.clip(20 + rng.normal(0, 8, (300, 300, 1)), 0, 255).repeat(3, axis=2)  # a dark banner
+    page[400:2300] = np.clip(160 + rng.normal(0, 20, (1900, 300, 1)), 0, 255).repeat(3, axis=2)  # the art
+    chapter = chapter_of(site, pages_cbz([page]))
+    for window in ("0:2400", "300:1000"):
+        code, out, err = run("junk", "cut", "--spans", str(chapter), window)
+        assert code == 0, err
+        line = edge_lines(out, "100:2300")
+        assert line is not None, out
+        assert line.removeprefix("    edges: ").startswith("400 ("), f"the art's first row, exactly ({window}): {line}"
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "450:1000")
+    assert (code, edge_lines(out, "100:2300")) == (0, None), "a window past the edge lists no row of it"
+    cut_args = [f"{chapter}:100:400", f"{chapter}:400:2300:keep", "--inside"]
+    code, out, err = run("junk", "cut", *cut_args)
+    assert code == 0, err
+    run("junk", "cut", *cut_args, "--record", digest_of(out))
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "0:2400")
+    assert "[part removed; kept 400:2300]" in out, out
+    assert edge_lines(out, "100:2300") is None, "a removed range's end is printed already: no edges line"
+
+
 @budget(load="db", seconds=60)
 def test_spans_prints_indented_table_with_spans_seeds_removed_candidate_ids_and_cached_ocr(site, run):
     """All 3 --spans forms print indented span/seed/removed/OCR tables and head|tail marks open candidates."""
