@@ -66,6 +66,7 @@ from manga_pipeline.junk import (
     redecide,
     review,
     review_run,
+    settle,
     show,
     store,
     where,
@@ -560,6 +561,15 @@ def _junk_db(cfg: config.Config) -> closing[db.Connection]:
     return _database(cfg, "list, show, decide or re-decide")
 
 
+def junk_settle(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Make the chapters waiting on named candidates ready again, to be decided with the cuts now (`junk settle`)."""
+    review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
+    with _junk_db(cfg) as conn:
+        lines = settle.run(conn, args.ids, review_id)
+    _lines(lines)
+    log.info("junk candidate(s) %s settled", args.ids)
+
+
 def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
     """Print the published files whose junk edit would remove other pixels today (`junk late`, read only).
 
@@ -947,6 +957,7 @@ COMMANDS = {
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
+    "junk settle": Command((), None, None, (), _unlocked(junk_settle)),
     "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
     "junk restore": Command(
@@ -1128,6 +1139,9 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
         "--keep-rest", action="store_true", help="with junk, inside a review: keep the rest of the series it listed"
     )
     decide.set_defaults(command="junk decide")
+    _junk_settle_command(
+        junk.add_parser("settle", help="re-decide the chapters waiting on candidates once their cuts are recorded")
+    )
     rows = junk.add_parser(
         "rows", help="the decisions of a series and the global ones, or every decision, with history"
     )
@@ -1185,6 +1199,12 @@ def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> N
     check_ = add_parser("check", help="what retry or the next wait pass would make of chapters at junk (read only)")
     check_.add_argument("chapters", nargs="+", type=int, metavar="CHAPTER", help="chapter id")
     check_.set_defaults(command="junk check")
+
+
+def _junk_settle_command(settle_: argparse.ArgumentParser) -> None:
+    """Add the `junk settle` arguments to its subparser."""
+    settle_.add_argument("ids", type=int, nargs="+", metavar="ID", help="candidate ids")
+    settle_.set_defaults(command="junk settle")
 
 
 def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:

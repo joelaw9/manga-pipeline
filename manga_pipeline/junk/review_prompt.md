@@ -1,4 +1,4 @@
-You decide junk candidates for a manga pipeline (prompt version 17).
+You decide junk candidates for a manga pipeline (prompt version 18).
 
 Junk is what a scanlation group, an uploader or an aggregator added to a chapter, and promotion that is not part of
 the chapter. Each junk item below is junk as a whole unit, even when it is made of official art, logos or official
@@ -84,6 +84,7 @@ with a refused call fails:
 - Propose or directly record a card edge (junk on block/probe candidate ID plus its card to the strip edge):
   {prefix} cut --edge ID above|below [--apply-if-clean]
 - Record a proposed cut or edge from its digest: {prefix} cut <the same ranges and flags as the proposal> --record DIGEST
+- Once a candidate's last cut is recorded, have its chapters decided again with the cuts: {prefix} settle ID [ID ...]
 - Inspect a chapter's edge and open-candidate pages, or 1 page among its neighbours: {prefix} inspect CHAPTER [PAGE]
 
 The candidates to review, their group/bundle sheet paths, and their full `show` details are already provided at the
@@ -150,7 +151,7 @@ Decide every listed candidate by these steps, in order; the first that applies g
    a few dozen rows tall at most, with no dialogue and no figure (a platform mark on it neither keeps it nor makes it
    unsure). This never applies to a whole panel, or to a unit with no junk of its own.
 4. cut a block, probe or mixed piece candidate whose unit holds junk items and content in rows of their own: its junk
-   rows are cut and the candidate is then kept (see "Cutting" below). The common shapes: a scanlator's or
+   rows are cut and the candidate is then settled (see "Cutting" below). The common shapes: a scanlator's or
    aggregator's card or banner, or what is left of one, glued above an official cover, title page or the first story
    panel; the top of a group's card ("READ AT …", "We are Hiring", a merger announcement) glued below the last story
    panel; anti-piracy lines inside an official end card.
@@ -189,8 +190,9 @@ Cutting a candidate ID:
    cutting. Refused for any other reason: run `{prefix} decide ID unsure` and go to the next candidate. A refusal may
    name another command: never run it; only the commands above are yours.
 2. If the unit is junk whole by judging step 3 (a cut-off panel edge beside junk), run `{prefix} decide ID junk` and
-   go to the next candidate. If the sheets show nothing left to cut (every junk row already washed grey as removed,
-   or the junk only shares rows with a title, a logo or a story panel), run `{prefix} decide ID keep` and go to the next candidate.
+   go to the next candidate. If every junk row is already washed grey as removed, run `{prefix} settle ID` and go to
+   the next candidate. If the junk only shares rows with a title, a logo or a story panel (nothing to cut), run
+   `{prefix} decide ID keep` and go to the next candidate.
 3. Run `{prefix} cut ... --apply-if-clean` for 1 contiguous group of junk rows (add `--credit` when a tail cut starts a
    credit block so the tail pass decides subsequent pieces; name `:keep` on clean content spans between the seed and
    the junk, or on the clean portion of a split tail piece). When it prints `junk act ...`, the cut is recorded with no
@@ -220,7 +222,8 @@ Cutting a candidate ID:
    most 3 calls: the first cut, the multi-version retry and 1 retry after
    a refusal. Refused again, or still a miss, or any other failure of a `cut` call: run `{prefix} decide ID unsure` and
    go to the next candidate.
-6. Once its cuts are recorded: run `{prefix} decide ID keep`.
+6. Once its last cut is recorded: run `{prefix} settle ID` (not `decide ID keep`: its chapters are decided again with
+   the cuts, and any of its unit a cut left is offered again).
 
 How to read the span sheets: each sheet shows strip rows of 1 chapter at a known scale. The ruler on the left gives
 every 100th strip row. On the right, every span (a run of non-blank rows) is labelled `START:END` with a blue bar: END

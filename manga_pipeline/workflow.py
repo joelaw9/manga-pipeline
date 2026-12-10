@@ -13,7 +13,7 @@ import os
 import re
 import socket
 from collections import Counter
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -817,6 +817,26 @@ def retry_chapter(conn: db.Connection, chapter_id: int) -> None:
             msg = f"chapter {chapter_id} is {row['status']}, not needs_human"
             raise Refused(msg)
         _ready_again(conn, sql.SQL("id = %s"), chapter_id)
+
+
+def ready_junk(conn: db.Connection, chapter_ids: Sequence[int]) -> list[int]:
+    """Make the junk-stage chapters among chapter_ids ready again, in the caller's transaction; return their ids.
+
+    A needs_human one as retry_chapter does; one waiting on junk_decision as a wait that ends (end_waits). Any other
+    is left (a ready or running one decides anyway).
+    """
+    db.require_transaction(conn, "ready_junk")
+    held = conn.execute(
+        "SELECT id FROM chapter WHERE id = ANY(%s) AND stage = 'junk' AND status = 'needs_human'", (list(chapter_ids),)
+    ).fetchall()
+    for r in held:
+        _ready_again(conn, sql.SQL("id = %s"), r["id"])
+    waited = conn.execute(
+        """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
+        WHERE id = ANY(%s) AND stage = 'junk' AND status = 'waiting' AND waiting_on = 'junk_decision' RETURNING id""",
+        (now(conn), list(chapter_ids)),
+    ).fetchall()
+    return sorted([r["id"] for r in held] + [r["id"] for r in waited])
 
 
 def retry_series(conn: db.Connection, series_id: int) -> None:
