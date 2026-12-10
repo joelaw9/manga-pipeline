@@ -267,7 +267,7 @@ def _plan(
         return None, lines
     deciding = inp.decisions.decide("band", store.parse_key("band", band["sig"]))
     if deciding is not None and deciding["verdict"] == "keep":
-        msg = f"chapter {args.chapter}: its band is kept: {review.covered_text(deciding, inp.key)}"
+        msg = f"chapter {args.chapter}: its band is kept: {store.covered_text(deciding, inp.key)}"
         raise workflow.Refused(msg)
     held = inp.held
     if held is not None and held["content_digest"] == inp.chapter["content_digest"]:

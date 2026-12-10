@@ -11,7 +11,7 @@ checks (chapter_scan.offer_problems).
 """
 
 from manga_pipeline import db, strip, workflow
-from manga_pipeline.junk import candidates, page_units, review, store
+from manga_pipeline.junk import candidates, page_units, store
 
 STAGES = ("discover", "validate", "junk")  # a chapter is offered on before its junk is done
 
@@ -60,7 +60,7 @@ def withdraw(conn: db.Connection, chapter_id: int, page: int, *, dry_run: bool) 
     """Delete a person's offer of page `page` of a chapter, in 1 transaction; its lines (dry_run: as for offer)."""
     _check_page(chapter_id, page)
     with conn.transaction() if dry_run else db.transaction(conn):
-        chapter = chapter_for_offer(conn, chapter_id)
+        chapter = chapter_for_offer(conn, chapter_id, withdraw=True)
         held = held_offer(conn, chapter_id, page)
         if held is None:
             msg = f"chapter {chapter_id}: page {page} is not offered"
@@ -94,6 +94,13 @@ def _band_text(held: db.Row) -> str:
 
 def write_offer(conn: db.Connection, chapter: db.Row, page: int, band: page_units.BandOffer | None) -> None:
     """Upsert the page's 1 offer for the chapter's download: a page offer (band None) or a band's edge and row."""
+    write_page_offer(conn, chapter["id"], chapter["content_digest"], page, band)
+
+
+def write_page_offer(
+    conn: db.Connection, chapter_id: int, digest: str, page: int, band: page_units.BandOffer | None
+) -> None:
+    """Upsert the page's 1 offer for content digest `digest` (`rewrite rebuild --offer`: before discover set it)."""
     where, at = (None, None) if band is None else (band.where, band.at)
     conn.execute(
         """INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at, band_where, band_at)
@@ -101,7 +108,7 @@ def write_offer(conn: db.Connection, chapter: db.Row, page: int, band: page_unit
         ON CONFLICT (chapter_id, page) DO UPDATE
         SET content_digest = excluded.content_digest, offered_at = excluded.offered_at,
             band_where = excluded.band_where, band_at = excluded.band_at""",
-        (chapter["id"], page, chapter["content_digest"], db.now(conn), where, at),
+        (chapter_id, page, digest, db.now(conn), where, at),
     )
 
 
@@ -110,8 +117,11 @@ def rescan(conn: db.Connection, chapter_id: int) -> None:
     conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
 
 
-def chapter_for_offer(conn: db.Connection, chapter_id: int) -> db.Row:
-    """Return the chapter an offer may name: before its junk is done, with a content digest, not deciding junk."""
+def chapter_for_offer(conn: db.Connection, chapter_id: int, *, withdraw: bool = False) -> db.Row:
+    """Return the chapter an offer may name: before its junk is done, with a content digest, not deciding junk.
+
+    withdraw: an offer is withdrawn: the chapter needs no content digest (a rebuild's offer is made before discover).
+    """
     chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
     if chapter is None:
         msg = f"no chapter {chapter_id}"
@@ -119,7 +129,7 @@ def chapter_for_offer(conn: db.Connection, chapter_id: int) -> db.Row:
     if chapter["stage"] not in STAGES or chapter["status"] == "done":
         msg = f"chapter {chapter_id} is {chapter['status']} at {chapter['stage']}: past junk (rewrite rebuild its file)"
         raise workflow.Refused(msg)
-    if not chapter["content_digest"]:
+    if not withdraw and not chapter["content_digest"]:
         msg = f"chapter {chapter_id} has no content digest yet: offer once discover has read it"
         raise workflow.Refused(msg)
     if chapter["stage"] == "junk" and chapter["status"] == "claimed":
@@ -157,7 +167,7 @@ def _page_lines(conn: db.Connection, chapter: db.Row, series: db.Row, page: int,
     parsed = store.parse_key("page", sig)
     deciding = decisions.decide("page", parsed)
     if deciding is not None and deciding["verdict"] == "keep":
-        msg = f"chapter {chapter['id']}: page {page} is kept: {review.covered_text(deciding, series['rules_key'])}"
+        msg = f"chapter {chapter['id']}: page {page} is kept: {store.covered_text(deciding, series['rules_key'])}"
         raise workflow.Refused(msg)
     if deciding is not None:
         return [f"decision {deciding['id']} (junk) drops it: no candidate needed"]
@@ -176,3 +186,9 @@ def _next_step(conn: db.Connection, chapter: db.Row) -> str:
     if conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (chapter["id"],)).fetchone() is None:
         return "next: process scans it with the offers"
     return "next: its junk scan is deleted; process scans it again with the offers"
+
+
+def series_layout(conn: db.Connection, series_id: int) -> str | None:
+    """Return the series' stored layout (series_conversion), None when none is stored."""
+    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
+    return None if row is None else row["layout"]

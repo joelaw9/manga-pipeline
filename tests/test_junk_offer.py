@@ -289,3 +289,41 @@ def test_an_offered_pick_marks_the_candidate_it_joins_offered(site, tmp_path, ca
             joined = candidates.join(conn, series_key, [pick], "2026-12-07T00:00:00+00:00")
     assert joined == [cand["id"]], "the offered pick joins the candidate"
     assert site.rows("SELECT offered FROM junk_candidate") == [(True,)], "the candidate it joins is marked offered"
+
+
+@budget(load="pool", seconds=60)
+def test_an_offer_before_validate_of_a_page_a_decision_keeps_holds_the_chapter(site, tmp_path, capsys):
+    """Not measured, the command cannot see the keep; the scan holds the chapter naming the decision."""
+    chapter_id = at_junk(site, pages_cbz(1, credit=True))  # the credit page keeps it waiting
+    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    run_part(site.cfg, process)
+    (offered,) = [c for c in open_candidates(site) if c["offered"]]
+    decide(site, tmp_path, offered["id"], "keep")
+    assert offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")[0] == 0
+    with closing(db.connect(site.cfg)) as conn:  # as a chapter ready at validate, its pages not measured
+        conn.execute("DELETE FROM page WHERE chapter_id = %s", (chapter_id,))
+        conn.execute(
+            "UPDATE chapter SET stage = 'validate', status = 'ready', waiting_on = NULL WHERE id = %s", (chapter_id,)
+        )
+    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    assert code == 0, out
+    run_part(site.cfg, intake)
+    run_part(site.cfg, process)
+    ((status, error),) = site.rows("SELECT status, last_error FROM chapter")
+    assert status == "needs_human", "a kept offered page holds the chapter: it would pass junk silently"
+    assert "page 3: kept: decision" in error, error
+    assert f"junk offer {chapter_id} PAGE --withdraw" in error, error
+
+
+@budget(load="pool", seconds=30)
+def test_an_offer_needs_a_content_digest_but_a_withdrawal_does_not(site, tmp_path, capsys):
+    """A rebuild's offer is recorded before discover: it can be withdrawn at once."""
+    chapter_id = at_junk(site)
+    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    with closing(db.connect(site.cfg)) as conn:  # as a rebuild chapter before discover
+        conn.execute("UPDATE chapter SET stage = 'discover', content_digest = NULL WHERE id = %s", (chapter_id,))
+    code, out = offer(site, tmp_path, capsys, chapter_id, 4)
+    assert (code, "has no content digest yet" in out) == (2, True), out
+    code, out = offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
+    assert code == 0, out
+    assert site.rows("SELECT * FROM junk_offer") == [], "the offer is withdrawn"
