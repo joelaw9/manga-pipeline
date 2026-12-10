@@ -469,12 +469,17 @@ def rewrite_drop(cfg: config.Config, args: argparse.Namespace) -> None:
 def rewrite_rebuild(cfg: config.Config, args: argparse.Namespace) -> None:
     """Give each named file a rebuild from its original (`rewrite rebuild`); print what was queued and each file not.
 
-    conversions.NotQueuedError (exit 1) when a file is listed.
+    --offer PAGE records a `junk offer` of each rebuild chapter's page as it is queued. conversions.NotQueuedError
+    (exit 1) when a file is listed; a negative or repeated PAGE is refused (exit 2) before anything is read.
     """
+    offers: list[int] = args.offer or []
+    if any(p < 0 for p in offers) or len(set(offers)) != len(offers):
+        msg = f"--offer pages must be distinct and count from 0: {offers}"
+        raise workflow.Refused(msg)
     with _database(cfg, "rebuild files in") as conn:
-        queued, listed = conversions.rebuild(cfg, conn, args.file_ids)
-    print(f"rebuilds queued {queued}, listed {len(listed)}")
-    for line in listed:
+        queued, listed = conversions.rebuild(cfg, conn, args.file_ids, offers)
+    print(f"rebuilds queued {len(queued)}, listed {len(listed)}")
+    for line in [*queued, *listed]:
         print(line)
     if listed:
         msg = f"{len(listed)} file(s) not queued"
@@ -1109,6 +1114,13 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     retry_rewrite.set_defaults(command="rewrite retry")
     rebuild = rewrites.add_parser("rebuild", help="rebuild pipeline files from their originals in retention")
     rebuild.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")
+    rebuild.add_argument(
+        "--offer",
+        type=int,
+        action="append",
+        metavar="PAGE",
+        help="offer this page of each original (from 0, archive order) as a junk candidate (junk offer)",
+    )
     rebuild.set_defaults(command="rewrite rebuild")
     restore_ = rewrites.add_parser("restore", help="put files' previous versions back from retention")
     restore_.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")

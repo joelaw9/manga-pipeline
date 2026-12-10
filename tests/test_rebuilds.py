@@ -10,12 +10,13 @@ import pytest
 
 from manga_pipeline import archive, cli, comicinfo, config, conversions, db, export, intake, process, status, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import redecide
+from manga_pipeline.junk import redecide, review
 
 from tests.builders import config_file
 from tests.test_better_copies import SERIES, library, pages, through
 from tests.test_conversions import SERIES as ADOPTED
 from tests.test_conversions import adopt, archive_of, png, set_cap
+from tests.test_junk_offer import pages_cbz
 from tests.test_rewrites import scan
 from tests.timing import budget
 from tests.world import World, cbz, decide_junk
@@ -48,8 +49,15 @@ def file_row(world, file_id):
 
 
 def rebuild(world, *file_ids):
+    """Queue the files' rebuilds; return (how many queued, the listed lines)."""
+    queued, listed = rebuild_offering(world, file_ids)
+    return len(queued), listed
+
+
+def rebuild_offering(world, file_ids, offers=()):
+    """Queue the files' rebuilds offering `offers`; return (queued lines, listed lines)."""
     with closing(db.connect(world.cfg)) as conn:
-        return conversions.rebuild(world.cfg, conn, list(file_ids))
+        return conversions.rebuild(world.cfg, conn, list(file_ids), list(offers))
 
 
 def run_rebuild(world):
@@ -386,3 +394,95 @@ def test_rebuild_touches_original_and_export_purge_protects_it_while_open(world)
     os.utime(original, (old, old))
     world.run(export)
     assert original.exists(), "export's retention purge protects an open rebuild's original even past retention_days"
+
+
+# ---------------------------------------------------------------- --offer (SPEC "Junk decisions", Decision commands)
+
+
+def offers_of(world):
+    return world.rows("SELECT chapter_id, page, content_digest FROM junk_offer ORDER BY page")
+
+
+@budget(load="db", seconds=60)
+def test_a_rebuild_offers_pages_of_its_original_and_its_junk_holds_the_page_for_a_person(world):
+    """The offers are written with the chapter, holding the original's digest; the scan offers the page."""
+    row = published(world, data=pages_cbz(1))
+    queued, listed = rebuild_offering(world, [row["id"]], [1, 0])
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"])
+    assert (queued, listed) == ([f"file {row['id']}: rebuild chapter {chapter_id}, offered pages 0, 1"], [])
+    digest = archive.pages_digest(config.to_local(world.cfg, row["original"]))
+    assert offers_of(world) == [(chapter_id, 0, digest), (chapter_id, 1, digest)], (
+        "each page is offered on the rebuild chapter with its original's content digest, before discover"
+    )
+    for part in (intake, process):
+        world.run(part)
+    ((stage, status, waits),) = world.rows("SELECT stage, status, waiting_on FROM chapter WHERE id = %s", chapter_id)
+    assert (stage, status, waits) == ("junk", "waiting", "junk_decision"), "the rebuild waits on its offered pages"
+    with closing(db.connect(world.cfg)) as conn:
+        rows = review.listing(conn, world.cfg, everything=True)
+    assert sorted((c["kind"], c["offered"]) for c in rows) == [("page", True), ("page", True)], (
+        "each offered page is an offered page candidate"
+    )
+
+
+@budget(load="db", seconds=30)
+@pytest.mark.parametrize(
+    ("page", "why"),
+    [(8, "offered page 8 is out of range (0..7)"), (0, "offered page 0 is a cover page")],
+    ids=["out-of-range", "cover"],
+)
+def test_a_page_the_original_cannot_offer_lists_the_file_and_queues_nothing(world, page, why):
+    row = published(world, data=pages_cbz(1, cover=page == 0))
+    queued, listed = rebuild_offering(world, [row["id"]], [page])
+    assert queued == []
+    assert len(listed) == 1
+    assert why in listed[0], listed
+    assert world.rows("SELECT 1 FROM chapter WHERE status <> 'done'") == [], "nothing is queued"
+
+
+@budget(load="db", seconds=30)
+def test_an_offer_on_a_strip_series_lists_the_file(world):
+    row = published(world, data=pages_cbz(1))
+    world.rows("UPDATE series_conversion SET layout = 'strip' RETURNING 1")
+    queued, listed = rebuild_offering(world, [row["id"]], [0])
+    assert (queued, listed) == (
+        [],
+        [f"file {row['id']}: its series is a strip: junk cut cuts strips (no page is offered)"],
+    )
+    assert offers_of(world) == [], "nothing is offered"
+
+
+@budget(load="db", seconds=30)
+def test_an_offer_on_a_file_whose_rebuild_is_open_names_the_chapter(world):
+    row = published(world, data=pages_cbz(1))
+    assert rebuild(world, row["id"]) == (1, [])
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"])
+    queued, listed = rebuild_offering(world, [row["id"]], [0])
+    assert queued == []
+    want = f"a rebuild is open: chapter {chapter_id} (junk offer {chapter_id} PAGE once discover read it)"
+    assert listed == [f"file {row['id']}: {want}"]
+    assert offers_of(world) == [], "no offer is written on a rebuild already open"
+
+
+@budget(load="db", seconds=30)
+@pytest.mark.parametrize("pages", [["-1"], ["0", "0"]], ids=["negative", "repeated"])
+def test_rewrite_rebuild_refuses_a_bad_offer_before_reading(world, tmp_path, capsys, pages):
+    row = published(world, data=pages_cbz(1))
+    path = str(config_file(tmp_path, world.cfg))
+    argv = ["--config", path, "rewrite", "rebuild", str(row["id"])]
+    for p in pages:
+        argv += ["--offer", p]
+    assert cli.main(argv) == 2, "a negative or repeated page is refused"
+    assert "--offer pages must be distinct and count from 0" in capsys.readouterr().err
+    assert world.rows("SELECT 1 FROM chapter WHERE status <> 'done'") == [], "nothing is queued"
+
+
+@budget(load="db", seconds=30)
+def test_rewrite_rebuild_prints_each_queued_files_chapter_and_offers(world, tmp_path, capsys):
+    row = published(world, data=pages_cbz(1))
+    path = str(config_file(tmp_path, world.cfg))
+    assert cli.main(["--config", path, "rewrite", "rebuild", str(row["id"]), "--offer", "2"]) == 0
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"])
+    out = capsys.readouterr().out
+    assert "rebuilds queued 1, listed 0" in out, out
+    assert f"file {row['id']}: rebuild chapter {chapter_id}, offered pages 2" in out, out

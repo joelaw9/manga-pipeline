@@ -7,6 +7,8 @@ Database only: the checks read the page's measures (`page` rows, after validate)
 checks (chapter_scan.offer_problems).
 """
 
+from collections.abc import Iterable
+
 from manga_pipeline import db, strip, workflow
 from manga_pipeline.junk import candidates, review, store
 
@@ -26,6 +28,9 @@ def offer(conn: db.Connection, chapter_id: int, page: int, review_limit: int, *,
     _check_page(chapter_id, page)
     with conn.transaction() if dry_run else db.transaction(conn):
         chapter = _chapter(conn, chapter_id)
+        if not chapter["content_digest"]:
+            msg = f"chapter {chapter_id} has no content digest yet: offer once discover has read it"
+            raise workflow.Refused(msg)
         series = db.one_row(
             conn,
             """SELECT s.id, s.rules_key, sc.layout FROM series s
@@ -45,14 +50,31 @@ def offer(conn: db.Connection, chapter_id: int, page: int, review_limit: int, *,
         lines += [*_page_lines(conn, chapter, series, page, review_limit), _next_step(conn, chapter)]
         if dry_run:
             return [*lines, DRY_RUN]
+        record(conn, chapter_id, [page], chapter["content_digest"])
+    return lines
+
+
+def record(conn: db.Connection, chapter_id: int, pages: Iterable[int], digest: str) -> None:
+    """Write the offers of `pages` of a chapter for content digest `digest`, in the caller's transaction.
+
+    An offer of a page made for another download is replaced; the chapter's junk scan is deleted (scanned again).
+    `rewrite rebuild --offer` calls it as it inserts its chapter (conversions.rebuild).
+    """
+    at = db.now(conn)
+    for page in pages:
         conn.execute(
             """INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) VALUES (%s, %s, %s, %s)
             ON CONFLICT (chapter_id, page) DO UPDATE
             SET content_digest = excluded.content_digest, offered_at = excluded.offered_at""",
-            (chapter_id, page, chapter["content_digest"], db.now(conn)),
+            (chapter_id, page, digest, at),
         )
-        _rescan(conn, chapter_id)
-    return lines
+    _rescan(conn, chapter_id)
+
+
+def series_layout(conn: db.Connection, series_id: int) -> str | None:
+    """Return the series' stored layout (series_conversion), None when none is stored."""
+    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
+    return None if row is None else row["layout"]
 
 
 def withdraw(conn: db.Connection, chapter_id: int, page: int, *, dry_run: bool) -> list[str]:
@@ -90,16 +112,13 @@ def _rescan(conn: db.Connection, chapter_id: int) -> None:
 
 
 def _chapter(conn: db.Connection, chapter_id: int) -> db.Row:
-    """Return the chapter an offer may name: before its junk is done, with a content digest, not deciding junk."""
+    """Return the chapter an offer may name or withdraw from: before its junk is done, not deciding junk."""
     chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
     if chapter is None:
         msg = f"no chapter {chapter_id}"
         raise workflow.Refused(msg)
     if chapter["stage"] not in STAGES or chapter["status"] == "done":
         msg = f"chapter {chapter_id} is {chapter['status']} at {chapter['stage']}: past junk (rewrite rebuild its file)"
-        raise workflow.Refused(msg)
-    if not chapter["content_digest"]:
-        msg = f"chapter {chapter_id} has no content digest yet: offer once discover has read it"
         raise workflow.Refused(msg)
     if chapter["stage"] == "junk" and chapter["status"] == "claimed":
         msg = f"chapter {chapter_id} is claimed at junk (it may be deciding): try again"

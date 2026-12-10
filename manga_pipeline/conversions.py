@@ -17,13 +17,15 @@ import logging
 import os
 import shutil
 import stat
+import zipfile
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from manga_pipeline import comicinfo, config, db, errors, names, rewrite, workflow
+from manga_pipeline import archive, comicinfo, config, db, errors, names, rewrite, strip, workflow
 from manga_pipeline.db import sql
+from manga_pipeline.junk import offer
 
 log = logging.getLogger(__name__)
 
@@ -220,45 +222,53 @@ REBUILD_TAKES = sql.SQL("""f.origin = 'pipeline' AND f.state = 'confirmed' AND f
 REBUILDABLE = sql.SQL("f.original IS NOT NULL AND {}").format(REBUILD_TAKES)
 
 
-def rebuild(cfg: config.Config, conn: db.Connection, file_ids: Sequence[int]) -> tuple[int, list[str]]:
-    """Give each named file a rebuild; return (queued, [listed file: why]).
+def rebuild(
+    cfg: config.Config, conn: db.Connection, file_ids: Sequence[int], offers: Sequence[int] = ()
+) -> tuple[list[str], list[str]]:
+    """Give each named file a rebuild; return ([queued file: its chapter], [listed file: why]).
 
     Each file's share reads come first, outside any transaction; then 1 transaction re-checks it and inserts its
-    chapter. A dropped share raises Unreachable("share").
+    chapter. offers: pages of the original (archive order, from 0) recorded as `junk offer`s of each rebuild chapter in
+    that transaction (SPEC "Junk decisions", Decision commands). A dropped share raises Unreachable("share");
+    ValueError for a negative or repeated page.
     """
-    queued, listed, seen = 0, list[str](), set[int]()
+    if any(p < 0 for p in offers) or len(set(offers)) != len(offers):
+        msg = f"offered pages must be distinct and count from 0: {list(offers)}"
+        raise ValueError(msg)
+    queued, listed, seen = list[str](), list[str](), set[int]()
     chapters_cache: dict[int, dict[str, list[db.Row]]] = {}
     for file_id in file_ids:
         if file_id in seen:
             listed.append(f"file {file_id}: named twice")
             continue
         seen.add(file_id)
-        why = _rebuild_one(cfg, conn, file_id, chapters_cache)
-        if why is None:
-            queued += 1
+        chapter_id, why = _rebuild_one(cfg, conn, file_id, sorted(offers), chapters_cache)
+        if chapter_id is not None:
+            pages = f", offered pages {', '.join(map(str, sorted(offers)))}" if offers else ""
+            queued.append(f"file {file_id}: rebuild chapter {chapter_id}{pages}")
         else:
             listed.append(f"file {file_id}: {why}")
     if queued:
-        log.info("rebuilds: %d queued", queued)
+        log.info("rebuilds: %d queued", len(queued))
     return queued, listed
 
 
 def _rebuild_one(
-    cfg: config.Config, conn: db.Connection, file_id: int, chapters_cache: dict[int, dict[str, list[db.Row]]]
-) -> str | None:
-    """Queue 1 file's rebuild; return None when queued, else why not."""
+    cfg: config.Config,
+    conn: db.Connection,
+    file_id: int,
+    offers: Sequence[int],
+    chapters_cache: dict[int, dict[str, list[db.Row]]],
+) -> tuple[int | None, str]:
+    """Queue 1 file's rebuild with its offers; return (its chapter, "") when queued, else (None, why not)."""
     file = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
     why = None if file is None else _lasting(file)
     if file is None or why is not None:
-        return why or "no such published file"
+        return None, why or "no such published file"
     original = config.to_local(cfg, file["original"])
-    with workflow.share_errors():
-        if not errors.exists(original):
-            return f"its original {file['original']} is no longer in retention"
-        number = comicinfo.download_number(original)
-    parsed = names.identity(names.parse(file["source_name"], number))
-    if parsed != file["identity"]:
-        return f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)"
+    digest, why = _read_original(original, file, offers)
+    if why is not None:
+        return None, why
     sid = file["series_id"]
     if sid not in chapters_cache:
         chapters_cache[sid] = download_chapters(conn, sid)
@@ -272,7 +282,9 @@ def _rebuild_one(
             params,
         ).fetchone()
         if ok is None:
-            return _passing(cfg, conn, file_id)
+            return None, _passing(cfg, conn, file_id, offers)
+        if offers and offer.series_layout(conn, file["series_id"]) == "strip":
+            return None, "its series is a strip: junk cut cuts strips (no page is offered)"
         new = workflow.NewChapter(
             file["series_id"],
             file["identity"],
@@ -282,13 +294,49 @@ def _rebuild_one(
             source_url=None if chapter is None else chapter["source_url"],
             published_file_id=file_id,
         )
-        if workflow.add_chapter(conn, new) is None:
-            return "queued"
+        chapter_id = workflow.add_chapter(conn, new)
+        if chapter_id is None:
+            return None, "queued"
+        offer.record(conn, chapter_id, offers, digest)
     try:
         with workflow.share_errors():
             os.utime(original)
     except OSError as e:
         log.warning("rebuild: could not refresh retention mtime of %s: %s", original, e)
+    return chapter_id, ""
+
+
+def _read_original(original: Path, file: db.Row, offers: Sequence[int]) -> tuple[str, str | None]:
+    """Read a file's original for its rebuild; return (its content digest when offers, else "", why not or None)."""
+    digest = ""
+    with workflow.share_errors():
+        if not errors.exists(original):
+            return digest, f"its original {file['original']} is no longer in retention"
+        number = comicinfo.download_number(original)
+        if offers:
+            bad = _bad_offers(original, offers)
+            if bad:
+                return digest, bad
+            digest = archive.pages_digest(original)  # the rebuild's own: its download is a link of the original
+    parsed = names.identity(names.parse(file["source_name"], number))
+    if parsed != file["identity"]:
+        return (
+            digest,
+            f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)",
+        )
+    return digest, None
+
+
+def _bad_offers(original: Path, offers: Sequence[int]) -> str | None:
+    """Return why an offered page of the original can be no unit (out of range, cover-named), else None."""
+    with zipfile.ZipFile(original) as z:
+        pages = archive.archive_pages(z.namelist())
+    content = set(strip.content_indexes(pages))
+    for p in offers:
+        if p >= len(pages):
+            return f"offered page {p} is out of range (0..{len(pages) - 1}): nothing queued"
+        if p not in content:
+            return f"offered page {p} is a cover page, never junk-checked: nothing queued"
     return None
 
 
@@ -307,11 +355,14 @@ def _lasting(file: db.Row) -> str | None:
     return None
 
 
-def _passing(cfg: config.Config, conn: db.Connection, file_id: int) -> str:
-    """Return why a file a rebuild could take is not taken now (its row re-read in the caller's transaction)."""
+def _passing(cfg: config.Config, conn: db.Connection, file_id: int, offers: Sequence[int]) -> str:
+    """Return why a file a rebuild could take is not taken now (its row re-read in the caller's transaction).
+
+    With offers, an open rebuild is named: its offers are made with `junk offer` once discover read it.
+    """
     row = conn.execute(
         sql.SQL("""SELECT f.*, s.status AS series_status, {scope} AS in_scope,
-            EXISTS (SELECT 1 FROM chapter c WHERE c.published_file_id = f.id AND c.status <> 'done'
+            (SELECT min(c.id) FROM chapter c WHERE c.published_file_id = f.id AND c.status <> 'done'
                 AND {rebuild}) AS rebuilding,
             {busy} AS busy
         FROM published_file f JOIN series s ON s.id = f.series_id WHERE f.id = %(file)s""").format(
@@ -323,7 +374,10 @@ def _passing(cfg: config.Config, conn: db.Connection, file_id: int) -> str:
     ).fetchone()
     if row is None:  # a join removed it since it was read
         return "no such published file"
-    if row["rebuilding"]:
+    if row["rebuilding"] is not None:
+        if offers:
+            open_ = row["rebuilding"]
+            return f"a rebuild is open: chapter {open_} (junk offer {open_} PAGE once discover read it)"
         return "queued"
     if row["series_status"] != "ok" or not row["in_scope"]:
         return f"its series is {row['series_status']}" if row["in_scope"] else "its series is out of scope"
