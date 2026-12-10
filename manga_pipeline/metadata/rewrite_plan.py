@@ -182,11 +182,13 @@ def moved_rows(
 class Kept(NamedTuple):
     """What keeps a volume's cover where it is (cover_changes).
 
-    taken: the volumes whose cover an open chapter took; frozen: the adopted files still to be converted.
+    taken: the volumes whose cover an open chapter took; frozen: the adopted files still to be converted; never: the
+    adopted files never to be converted (no volume's cover file: each keeps what it holds).
     """
 
     taken: AbstractSet[str]
     frozen: AbstractSet[int]
+    never: AbstractSet[int]
 
 
 def cover_changes(
@@ -203,13 +205,17 @@ def cover_changes(
     the volume changes leave them (moved_rows), an adopted file still to be converted at the volume it will hold;
     covered: their covered volumes (naming.covered_volumes); states: {file id: cover_state} (every one known); images:
     {volume: sha256} of the series' stored cover images. A volume an open chapter took the cover of (kept.taken) is left
-    out. A covered volume's cover belongs in its lowest-numbered published file: while that file is in kept.frozen,
-    every file of the volume keeps what it holds; otherwise that file gets it, and once it holds it every other file
-    holding it drops it. A file holding another volume's cover drops it, unless it is that volume's lowest file. A file
-    holding an old image of a volume (stale: MangaDex had a new one) takes the new image when the volume is its own,
-    else drops it. An insert recorded unfit for the volume's current image is not made again.
+    out, and so is a file in kept.never. A covered volume's cover belongs in its lowest-numbered published file: while
+    that file is in kept.frozen, the volume's cover stays where it is; otherwise that file gets it, and once it holds it
+    every other file holding it drops it. A file holding another volume's cover drops it, unless it is that volume's
+    lowest file. A file holding an old image of a volume (stale: MangaDex had a new one) takes the new image when the
+    volume is its own, else drops it. An insert recorded unfit for the volume's current image is not made again.
     """
-    fids = {i: fid for i, r in enumerate(rows) if (fid := _file_id(r)) is not None and r.kind == names.MAIN}
+    fids = {
+        i: fid
+        for i, r in enumerate(rows)
+        if (fid := _file_id(r)) is not None and r.kind == names.MAIN and fid not in kept.never
+    }
     published = sorted(fids, key=lambda i: (rows[i].number, rows[i].order))
     volume = {fids[i]: _fmt(rows[i].volume) for i in published}
     number = {fids[i]: rows[i].volume for i in published}
@@ -217,7 +223,7 @@ def cover_changes(
     out: dict[int, CoverAct] = {}
     for fid, vol in volume.items():
         own = _cover_of(states[fid], HELD), _cover_of(states[fid], STALE)
-        if fid not in homes and vol in waiting and vol in own:
+        if vol in waiting and vol in own:
             continue  # its lowest file is still to be converted: the cover stays where it is
         if settled.get(vol, fid) != fid and vol in own:
             out[fid] = ("drop", None)  # the volume's lowest file holds its cover
@@ -238,8 +244,7 @@ def _cover_homes(
 
     volume: {file id: volume text} in number order. A volume's lowest file is its home. homes: {file id: (volume text,
     volume)} of the homes that do not hold their volume's current image; settled: {volume text: home} of the homes
-    that hold it;
-    waiting: the volumes whose home is in kept.frozen (an adopted file still to be converted).
+    that hold it; waiting: the volumes whose home is in kept.frozen (an adopted file still to be converted).
     """
     homes: dict[int, tuple[str, float]] = {}
     settled: dict[str, int] = {}

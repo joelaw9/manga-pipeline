@@ -343,7 +343,7 @@ def row(fid, number, volume, source="override"):
                       order=fid)  # fmt: skip
 
 
-NOTHING_KEPT = rewrite_plan.Kept(frozenset(), frozenset())
+NOTHING_KEPT = rewrite_plan.Kept(frozenset(), frozenset(), frozenset())
 
 
 def cover_changes(rows, moved, *, states, images, kept=NOTHING_KEPT):
@@ -360,7 +360,9 @@ def cover_changes(rows, moved, *, states, images, kept=NOTHING_KEPT):
 def test_cover_changes_skip_a_taken_volume_and_an_unfit_image():
     rows = [row(1, 1, 1), row(2, 2, 1), row(3, 3, 2), row(4, 4, 2), row(5, 5, 3)]
     states = {1: "volume:1", 2: "none", 3: "none", 4: "none", 5: "unfit:abc"}
-    got = cover_changes(rows, {}, states=states, images={"3": "abc"}, kept=rewrite_plan.Kept({"2"}, frozenset()))
+    got = cover_changes(
+        rows, {}, states=states, images={"3": "abc"}, kept=rewrite_plan.Kept({"2"}, frozenset(), frozenset())
+    )
     assert got == {}, "volume 1 held by its lowest file; volume 2 taken by an open chapter; 3 unfit for its image"
     got = cover_changes(rows, {}, states=states, images={"3": "new"})
     assert got == {3: ("insert", 2), 5: ("insert", 3)}, "the lowest published file; a new image is tried"
@@ -390,10 +392,21 @@ def test_cover_changes_leave_the_holder_while_the_lowest_file_cannot_take_the_co
 def test_cover_changes_leave_a_volume_whose_lowest_file_is_still_to_be_converted():
     rows = [row(1, 1, 1), row(2, 2, 1), row(3, 3, 1)]
     states = {1: "none", 2: "volume:1", 3: "stale:1"}
-    got = cover_changes(rows, {}, states=states, images={"1": "abc"}, kept=rewrite_plan.Kept(frozenset(), {1}))
+    got = cover_changes(
+        rows, {}, states=states, images={"1": "abc"}, kept=rewrite_plan.Kept(frozenset(), {1}, frozenset())
+    )
     assert got == {}, "every file of the volume keeps what it holds, an old image included"
     got = cover_changes(rows, {}, states=states, images={"1": "abc"})
     assert got == {1: ("insert", 1), 3: ("insert", 1)}, "converted: it gets the cover; the stale file is refreshed"
+
+
+@budget(load="pure", seconds=1)
+def test_cover_changes_pass_over_an_adopted_file_never_to_be_converted():
+    rows = [row(1, 1, 1), row(2, 2, 1)]
+    got = cover_changes(
+        rows, {}, states={1: "volume:1", 2: "none"}, images={"1": "abc"}, kept=rewrite_plan.Kept(set(), set(), {1})
+    )
+    assert got == {2: ("insert", 1)}, "file 1 is no volume's cover file: file 2 is volume 1's lowest and gets it"
 
 
 @budget(load="pure", seconds=1)
@@ -654,21 +667,44 @@ def test_a_cover_on_a_volumes_2nd_file_moves_to_its_1st_once_the_1st_is_free(wor
 
 
 @budget(load="db", seconds=60)
-def test_a_volume_whose_1st_file_is_still_to_be_converted_gets_no_cover_elsewhere(world):
-    kid = library(world)
+def test_an_adopted_file_holding_its_volumes_cover_keeps_it_when_the_1st_file_holds_it_too(world):
+    kid = library(world, cover=("Vol.1 Ch.1.cbz", "Vol.1 Ch.2.cbz"))
+    recorded_covers(world, kid, {1: "Vol.1 Ch.1.cbz"})
     world.rows(
-        "UPDATE published_file SET origin = 'library', comicinfo_volume = NULL WHERE library_path LIKE %s RETURNING id",
-        "%Vol.1 Ch.1.cbz",
+        "UPDATE published_file SET origin = 'library', cover_state = 'volume:1'"
+        " WHERE library_path LIKE %s RETURNING id",
+        "%Vol.1 Ch.2.cbz",
     )
     override(world, {1: "1-2", 2: "3-"})
     store_image(world, 1, png(900))
     world.run(export)
+    assert world.rows(
+        """SELECT count(*) FROM chapter c JOIN published_file p ON p.id = c.published_file_id
+        WHERE c.kind = 'rewrite' AND p.origin = 'library'"""
+    ) == [(0,)], "an adopted file is never changed: it keeps volume 1's cover beside Ch.1's"
+
+
+@budget(load="db", seconds=60)
+def test_a_volume_whose_1st_file_is_still_to_be_converted_gets_no_cover_elsewhere(world):
+    library(world)
+    world.rows(
+        "UPDATE published_file SET origin = 'library' WHERE library_path LIKE %s RETURNING id", "%Vol.1 Ch.1.cbz"
+    )
+    override(world, {1: "1-2", 2: "3-"})
+    store_image(world, 1, png(900))
+    for part in (export, process, export):
+        world.run(part)
+    scan(world)
+    world.run(export)
+    world.run(export)  # compared once more after Ch.3's rewrite finished: the stored hash is current
+    assert world.rows("SELECT count(*) FROM chapter WHERE status <> 'done'") == [(0,)], "Ch.3's volume rewrite ended"
+    assert world.rows("SELECT dirty FROM series_naming") == [(False,)], "compared, nothing left to compare"
     assert not any(
         "Vol.1 Ch.2" in p
         for (p,) in world.rows(
             "SELECT p.library_path FROM chapter c JOIN published_file p ON p.id = c.published_file_id"
         )
-    ), "Ch.1 will be volume 1's 1st file once converted: Ch.2 is given no cover"
+    ), "the adopted Ch.1 is volume 1's 1st file until converted: Ch.2 is given no cover"
     ((fid, sid),) = world.rows("SELECT id, series_id FROM published_file WHERE origin = 'library'")
     world.rows(
         """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id, discovered_at,
@@ -682,8 +718,9 @@ def test_a_volume_whose_1st_file_is_still_to_be_converted_gets_no_cover_elsewher
     assert world.rows(
         """SELECT p.library_path FROM chapter c JOIN published_file p ON p.id = c.published_file_id
         WHERE c.kind = 'rewrite' AND c.stage = 'convert'"""
-    ) == [(f"library/{SERIES}/Vol.1 Ch.2.cbz",)], "never converted: Ch.2 is volume 1's 1st file and gets its cover"
-    assert kid
+    ) == [(f"library/{SERIES}/Vol.1 Ch.2.cbz",)], (
+        "never converted: compared again, Ch.1 is no volume's cover file and Ch.2 gets volume 1's cover"
+    )
 
 
 @budget(load="db", seconds=15)
