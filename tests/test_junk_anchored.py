@@ -77,19 +77,22 @@ def version(*segs, src=True) -> chains.Version:
 
 
 def entry(decision, side, v, card=None, *, credit=False) -> an.Entry:
-    """Return a pool entry: a cut decision's, or a card's when card = (its unit, the unit's edge)."""
-    unit, where = (None, None) if card is None else card
-    cut_to = an.split_rest(v) if card is None else None  # as cut_pool builds a cut decision's entry
+    """Return a pool entry: a cut decision's (as cut_pool builds it), or a card's when card = (unit, its edge)."""
+    if card is None:
+        row = db_row(id=decision, chain=chains.text({side: [v]}), decided_at=ADDED, credit=credit)
+        (got,) = an.cut_pool([row])
+        return got
+    unit, where = card
     return {
         "decision": decision,
         "added": ADDED,
-        "why": "cut" if card is None else "card",
+        "why": "card",
         "side": side,
-        "version": v if cut_to is None else cut_to,
+        "version": v,
         "unit": unit,
         "where": where,
         "credit": credit,
-        "loose": cut_to is not None,
+        "loose": False,
     }
 
 
@@ -212,7 +215,7 @@ def test_removed_ranges_seed_and_their_units_are_named():
 # ---------------------------------------------------------------- matching
 
 
-@budget(load="pure")
+@budget(1.0, load="pure")  # the file's first chain parse (entry builds through cut_pool) signs the uniform tiles
 def test_longest_version_first_across_rows_whatever_the_recording_order():
     spans = [(0, 18000), (18100, 18160), (18170, 18260), (19000, 20000)]
     lay = layout(20000, spans)
@@ -741,6 +744,17 @@ def test_the_pools_take_every_version_and_skip_units_without_a_chain():
     ], "a unit's chain acts at its own unit; a unit without a chain gives no entry"
     with pytest.raises(ValueError, match="credit"):
         an.cut_pool([db_row(id=4, chain=chains.text(cut), decided_at=ADDED, credit=None)])
+    split = raw_version(exact("cut", 100, 150), seg("keep", 150, 300), seg("cut", 300, 400), seg("keep", 400, 500))
+    split = {**split, "segments": [split["segments"][0], split["segments"][1]]}
+    tail = raw_version(seg("cut", 100, 200), exact("cut", 200, 250), seg("keep", 250, 400), seg("keep", 400, 500))
+    rows = [db_row(id=7, chain=chains.text({"below": [split, tail]}), decided_at=ADDED, credit=False)]
+    got = an.cut_pool(rows)
+    assert [(len(e["version"]["segments"]), e["loose"]) for e in got] == [(2, True), (3, True)], (
+        "a split version is cut after its rest, which is placed untested (loose); the segments past it go"
+    )
+    assert not an.unit_pool([{**units[0], "chain": chains.text({"below": [split]})}])[0]["loose"], (
+        "a unit's chain is never loose: only a cut decision's split rest is placed untested"
+    )
 
 
 # ---------------------------------------------------------------- real strips (fixtures with pixels)
