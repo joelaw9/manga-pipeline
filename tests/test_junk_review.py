@@ -571,6 +571,18 @@ def test_claude_model_is_passed_when_set_and_omitted_when_empty(tmp_path):
     assert review_run.child_config(base)["junk"]["claude_model"] == "claude-sonnet-4-6", "not treated as a secret"
 
 
+@budget(load="pure")
+def test_claude_saves_no_session_of_its_own(tmp_path):
+    """The transcript file is the one copy of a review: Claude runs with --no-session-persistence."""
+    exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
+    exe.write_text("", encoding="utf-8")
+    exe.chmod(0o755)
+    cfg = config.load()
+    cfg["junk"]["claude_path"] = str(exe)
+    argv = review_run.command(cfg, "p")
+    assert "--no-session-persistence" in argv, argv
+
+
 @budget(load="subprocess", seconds=30)
 def test_review_preinjects_listing_and_show_details_and_preserves_literal_prefix_in_ocr(world, tmp_path):
     """Prompt stdin includes the listing and show blocks, without substituting literal {prefix} in OCR text."""
