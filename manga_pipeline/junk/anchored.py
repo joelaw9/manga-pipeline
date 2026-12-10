@@ -10,13 +10,12 @@ and `_reached` (:660-727), `card_holes` (:766-780) and `signable` (:90-95); the 
 Not ported: `skip` segments and `none` exemptions (skip and none are refused (no command makes them): junk.chains)
 and global rows (none are made). Pure but for `render`, which returns an image of strip rows [a, b).
 Constants are the bulk converter's, frozen: the stored chains were learned with them. Not the bulk converter's: a
-cut version split in a span is walked through its rest only, the rest untested (split_rest), and agreed cuts (other
-series') are tried after the series' own (Entry.own).
+cut version split in a span is walked through its rest only, the rest untested (split_rest).
 """
 
 import bisect
 import functools
-from collections.abc import Callable, Container, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Literal, NamedTuple, Protocol, ReadOnly, TypedDict
 
 import numpy as np
@@ -72,7 +71,7 @@ class UnitRange(Ranged):
 
 
 class CutRow(Protocol):
-    """A cut decision's row (a `db.Row`): `id`, `chain`, `decided_at`, `credit` (strip_units: `decider`) are read."""
+    """A cut decision's row (a `db.Row`): `id`, `chain`, `decided_at`, `credit` are read."""
 
     def __getitem__(self, key: str, /) -> object:
         """Return a column's value."""
@@ -91,7 +90,6 @@ class Entry(TypedDict):
     where: str | None  # the unit's edge (card); None: a cut decision (the seed's region)
     credit: bool
     loose: bool  # the version ends in a split rest placed untested (split_rest)
-    own: bool  # the series' own decision; False: another series' cut acting by agreement, tried after the own
 
 
 class Seed(TypedDict):
@@ -331,11 +329,8 @@ def span_sigs(render: Render) -> SpanSig:
 # ---------------------------------------------------------------- pools
 
 
-def cut_pool(cuts: Iterable[CutRow], agreed: Container[object] = ()) -> list[Entry]:
-    """Return the entries of a series' cut decisions: every version of every row, tried at every seed.
-
-    agreed: the ids of the rows acting by agreement (other series' cuts): tried after the series' own.
-    """
+def cut_pool(cuts: Iterable[CutRow]) -> list[Entry]:
+    """Return the entries of a series' cut decisions: every version of every row, tried at every seed."""
     out: list[Entry] = []
     for row in cuts:
         decision, stored, added, credit = row["id"], row["chain"], row["decided_at"], row["credit"]
@@ -357,7 +352,6 @@ def cut_pool(cuts: Iterable[CutRow], agreed: Container[object] = ()) -> list[Ent
                 "where": None,
                 "credit": credit,
                 "loose": cut_to is not None,
-                "own": decision not in agreed,
             }
             out.append(entry)
     return out
@@ -381,7 +375,6 @@ def unit_pool(removed: Iterable[UnitRange]) -> list[Entry]:
                 "where": r["where"],
                 "credit": False,
                 "loose": False,
-                "own": True,
             }
             out.append(entry)
     return out
@@ -567,8 +560,7 @@ def anchored_ranges(view: View, removed: Iterable[Ranged], start: Iterable[Seed]
 
     removed: the ranges removed so far; start: the seeds to begin with (seeds; step 5 passes those of the tail drops
     only); pool: the applicable versions. At each seed every applicable version (side, unit, the gap rule at a gap
-    seed, an edge version's half) is tried the series' own first (agreed cuts last), longest nominal length first,
-    then by decided_at, then decision id
+    seed, an edge version's half) is tried longest nominal length first, then by decided_at, then decision id
     (try_version); the first match wins there: each cut segment is extended by `extend` ((start, end), blocked, taken
     -> (start, end), or None when the extension reaches a keep segment), at most by the segment's own height in rows
     neither removed nor in the match's other cut / edge segments (past either, the version fails there); its cut and
@@ -673,7 +665,6 @@ def _at_seed(
     cands = [e for e in pool if e["side"] == side and (e["unit"] is None or e["unit"] in sd["units"])]
     cands.sort(
         key=lambda e: (
-            not e["own"],
             -nominal(e["version"], side, pos, layout, loose=e["loose"]),
             e["added"],
             e["decision"],

@@ -90,7 +90,6 @@ def entry(decision, side, v, card=None, *, credit=False) -> an.Entry:
         "where": where,
         "credit": credit,
         "loose": cut_to is not None,
-        "own": True,
     }
 
 
@@ -527,17 +526,6 @@ def test_a_split_versions_rest_ranks_nothing_and_any_other_versions_keeps_count(
     v = version(exact("cut", 0, 300), seg("keep", 300, 9800))
     assert an.nominal(v, "below", 0, lay, loose=True) == 300, "a split rest is the cut chapter's art: ranks nothing"
     assert an.nominal(v, "below", 0, lay) == 9800, "a tested keep is part of the match: it counts"
-
-
-@budget(load="pure")
-def test_the_series_own_cut_wins_a_seed_over_a_longer_agreed_cut():
-    lay = layout(10000, [(500, 9800)])
-    own = entry(7, "above", version(exact("cut", 9500, 9800), seg("keep", 0, 9500)))
-    agreed = entry(8, "above", version(exact("cut", 9300, 9800), seg("keep", 0, 9300)))
-    sigs = {(9500, 9800): sig(9500), (9300, 9800): sig(9300)}
-    assert ranges(run(lay, [], [own, agreed], sigs)) == [(9300, 9800, 8, "cut")], "of 2 own cuts the longer wins"
-    got = ranges(run(lay, [], [own, {**agreed, "own": False}], sigs))
-    assert (9500, 9800, 7, "cut") in got, "the series' own cut is tried before any agreed one, whatever their lengths"
 
 
 @budget(load="pure")

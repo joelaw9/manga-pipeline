@@ -534,14 +534,14 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     applied, members, picks, rows, held = v.applied, v.members, v.picks, v.rows, v.held
     watermarks = [(key, k) for k in applied.watermarks]
     if applied.problem:
-        _log_agreed(chapter, agreed_units(sc, applied, memo, inputs.cuts))
+        _log_agreed(chapter, agreed_units(sc, applied, memo))
 
         def too_much(conn: db.Connection) -> None:
             _refill(conn, chapter, key, 0)  # no candidate: the edit itself needs a person
 
         return workflow.NeedsHuman(applied.problem, record=too_much)
     if not picks:
-        _log_agreed(chapter, agreed_units(sc, applied, memo, inputs.cuts))
+        _log_agreed(chapter, agreed_units(sc, applied, memo))
         copy = library_copy.after_junk(ctx, chapter, applied.edit)
         if isinstance(copy, (workflow.Dropped, workflow.NeedsHuman)):
             return _copy_closed(chapter, key, applied, copy)
@@ -558,7 +558,7 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
             _record_candidates(conn, chapter, [i for i in found if i is not None], bundle)
             _refill(conn, chapter, key, len(picks))
 
-        _log_agreed(chapter, agreed_units(sc, applied, memo, inputs.cuts))
+        _log_agreed(chapter, agreed_units(sc, applied, memo))
         return workflow.NeedsHuman(held_reason(held, limit, bundle), record=hold)
     new = [p for p, r in zip(picks, rows, strict=True) if r is None]
     if new:
@@ -671,34 +671,25 @@ def _removing(removed: Sequence[plan.RemovedRange], memo: Memo) -> list[tuple[st
     return out
 
 
-def agreed_units(
-    sc: chapter_scan.Scan, applied: chapter_scan.Applied, memo: Memo, cuts: Sequence[db.Row] = ()
-) -> list[str]:
+def agreed_units(sc: chapter_scan.Scan, applied: chapter_scan.Applied, memo: Memo) -> list[str]:
     """Return the units of a decide's result that other series' agreement removed or kept, each named.
 
     From the decide's lookups (memo), the final row of each unit, no intermediate hit: a strip range removed by a
     stand-in's decision, an edge block left whole and kept by one; an edge page's row as page_units.page_decision
     ranks it; a band's row (a junk band only when its page is cropped); a logo variant decided only by agreement
-    (marks.resolve over its representatives); a strip range an agreed cut removed (cuts: the decide's cut pool,
-    store.Decisions.cuts). Each with its kind, verdict and the agreeing decisions. A refused edit (applied.problem)
-    names each agreed junk the decide looked up and each agreed cut that matched, and nothing kept.
+    (marks.resolve over its representatives). Each with its kind, verdict and the agreeing decisions. A refused edit
+    (applied.problem) names each agreed junk the decide looked up, and nothing kept.
     """
-    acted = set(applied.matched) | {r.get("decision", 0) for r in applied.edit["strip_removed"] if r["why"] == "cut"}
-    agreed_cuts = {r["id"]: r for r in cuts if store.agreeing(r) and r["id"] in acted}
-    if not agreed_cuts and not any(r is not None and store.agreeing(r) for r in memo.values()):
+    if not any(r is not None and store.agreeing(r) for r in memo.values()):
         return []
     if applied.problem:
         refused = {(kind, r["agreeing"]): r for (kind, _), r in memo.items() if r is not None and store.agreeing(r)}
-        units = [
+        return [
             x for (kind, _), r in refused.items() if r["verdict"] == "junk" for x in _named(f"{kind} (edit refused)", r)
         ]
-        return units + [x for r in agreed_cuts.values() for x in _named("cut (edit refused)", r)]
     edit = applied.edit
     if sc["layout"] == "strip":
         out = _agreed_strip(sc, edit["strip_removed"], memo)
-        for r in edit["strip_removed"]:
-            if r["why"] == "cut" and (row := agreed_cuts.get(r.get("decision", 0))) is not None:
-                out += _named(f"cut rows {r['start']}-{r['end']}", row)
         variants = logo_units.decide(sc["marks"], logo_units.strip_survives(edit["strip_removed"]), _stored(memo))
     else:
         out = [] if sc["split"] is True else _agreed_pages(sc, edit, memo)
