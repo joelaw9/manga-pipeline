@@ -486,3 +486,28 @@ def test_rewrite_rebuild_prints_each_queued_files_chapter_and_offers(world, tmp_
     out = capsys.readouterr().out
     assert "rebuilds queued 1, listed 0" in out, out
     assert f"file {row['id']}: rebuild chapter {chapter_id}, offered pages 2" in out, out
+
+
+@budget(load="db", seconds=30)
+def test_an_unreadable_original_with_an_offer_lists_the_file_and_the_rest_are_queued(world):
+    row = published(world, data=pages_cbz(1))
+    config.to_local(world.cfg, row["original"]).write_bytes(b"not a zip")
+    queued, listed = rebuild_offering(world, [row["id"], 999999], [0])
+    assert queued == []
+    assert listed[0].startswith(f"file {row['id']}: its original cannot be read"), listed
+    assert listed[1] == "file 999999: no such published file", "the files after it are still tried"
+
+
+@budget(load="db", seconds=30)
+def test_an_offer_on_a_file_whose_rebuild_is_past_junk_says_to_rebuild_again(world):
+    row = published(world, data=pages_cbz(1))
+    assert rebuild(world, row["id"]) == (1, [])
+    for part in (intake, process):
+        world.run(part)
+    ((chapter_id, stage),) = world.rows(
+        "SELECT id, stage FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"]
+    )
+    assert stage not in ("discover", "validate", "junk"), "process takes the rebuild past junk"
+    queued, listed = rebuild_offering(world, [row["id"]], [0])
+    want = f"a rebuild is open past junk: chapter {chapter_id} (rebuild again with --offer once it is done)"
+    assert (queued, listed) == ([], [f"file {row['id']}: {want}"])

@@ -297,7 +297,8 @@ def _rebuild_one(
         chapter_id = workflow.add_chapter(conn, new)
         if chapter_id is None:
             return None, "queued"
-        offer.record(conn, chapter_id, offers, digest)
+        if offers:
+            offer.record(conn, chapter_id, offers, digest)
     try:
         with workflow.share_errors():
             os.utime(original)
@@ -313,31 +314,35 @@ def _read_original(original: Path, file: db.Row, offers: Sequence[int]) -> tuple
         if not errors.exists(original):
             return digest, f"its original {file['original']} is no longer in retention"
         number = comicinfo.download_number(original)
+        parsed = names.identity(names.parse(file["source_name"], number))
+        if parsed != file["identity"]:
+            why = f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)"
+            return digest, why
         if offers:
-            bad = _bad_offers(original, offers)
+            try:
+                digest, bad = _offered_pages(original, offers)
+            except archive.UNREADABLE as e:
+                return digest, f"its original cannot be read ({e}): nothing queued"
             if bad:
                 return digest, bad
-            digest = archive.pages_digest(original)  # the rebuild's own: its download is a link of the original
-    parsed = names.identity(names.parse(file["source_name"], number))
-    if parsed != file["identity"]:
-        return (
-            digest,
-            f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)",
-        )
     return digest, None
 
 
-def _bad_offers(original: Path, offers: Sequence[int]) -> str | None:
-    """Return why an offered page of the original can be no unit (out of range, cover-named), else None."""
+def _offered_pages(original: Path, offers: Sequence[int]) -> tuple[str, str | None]:
+    """Return (the original's content digest, why an offered page can be no unit (out of range, cover-named) or None).
+
+    The digest is the rebuild's own (its download is a link of the original), as discover will store it.
+    archive.UNREADABLE for an archive that cannot be read.
+    """
     with zipfile.ZipFile(original) as z:
         pages = archive.archive_pages(z.namelist())
-    content = set(strip.content_indexes(pages))
-    for p in offers:
-        if p >= len(pages):
-            return f"offered page {p} is out of range (0..{len(pages) - 1}): nothing queued"
-        if p not in content:
-            return f"offered page {p} is a cover page, never junk-checked: nothing queued"
-    return None
+        content = set(strip.content_indexes(pages))
+        for p in offers:
+            if p >= len(pages):
+                return "", f"offered page {p} is out of range (0..{len(pages) - 1}): nothing queued"
+            if p not in content:
+                return "", f"offered page {p} is a cover page, never junk-checked: nothing queued"
+        return archive.sha1s_digest([archive.sha1(z.read(n)) for n in pages]), None
 
 
 def _lasting(file: db.Row) -> str | None:
@@ -364,6 +369,8 @@ def _passing(cfg: config.Config, conn: db.Connection, file_id: int, offers: Sequ
         sql.SQL("""SELECT f.*, s.status AS series_status, {scope} AS in_scope,
             (SELECT min(c.id) FROM chapter c WHERE c.published_file_id = f.id AND c.status <> 'done'
                 AND {rebuild}) AS rebuilding,
+            (SELECT c.stage FROM chapter c WHERE c.published_file_id = f.id AND c.status <> 'done'
+                AND {rebuild} ORDER BY c.id LIMIT 1) AS rebuilding_stage,
             {busy} AS busy
         FROM published_file f JOIN series s ON s.id = f.series_id WHERE f.id = %(file)s""").format(
             scope=workflow.SCOPE,
@@ -375,12 +382,17 @@ def _passing(cfg: config.Config, conn: db.Connection, file_id: int, offers: Sequ
     if row is None:  # a join removed it since it was read
         return "no such published file"
     if row["rebuilding"] is not None:
-        if offers:
-            open_ = row["rebuilding"]
-            return f"a rebuild is open: chapter {open_} (junk offer {open_} PAGE once discover read it)"
-        return "queued"
+        return _open_rebuild(row) if offers else "queued"
     if row["series_status"] != "ok" or not row["in_scope"]:
         return f"its series is {row['series_status']}" if row["in_scope"] else "its series is out of scope"
     if row["busy"]:
         return "busy"
     return _lasting(row) or "changed since it was read: name it again"
+
+
+def _open_rebuild(row: db.Row) -> str:
+    """Return how an offer reaches a file's open rebuild: `junk offer` before junk, else a rebuild once it is done."""
+    open_ = row["rebuilding"]
+    if row["rebuilding_stage"] not in offer.STAGES:
+        return f"a rebuild is open past junk: chapter {open_} (rebuild again with --offer once it is done)"
+    return f"a rebuild is open: chapter {open_} (junk offer {open_} PAGE once discover read it)"

@@ -311,7 +311,7 @@ def test_an_offer_before_validate_of_a_page_a_decision_keeps_holds_the_chapter(s
     run_part(site.cfg, process)
     ((status, error),) = site.rows("SELECT status, last_error FROM chapter")
     assert status == "needs_human", "a kept offered page holds the chapter: it would pass junk silently"
-    assert "page 3: kept by decision" in error, error
+    assert "page 3: kept: decision" in error, error
     assert f"junk offer {chapter_id} PAGE --withdraw" in error, error
 
 

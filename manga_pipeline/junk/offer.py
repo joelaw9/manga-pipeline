@@ -10,7 +10,7 @@ checks (chapter_scan.offer_problems).
 from collections.abc import Iterable
 
 from manga_pipeline import db, strip, workflow
-from manga_pipeline.junk import candidates, review, store
+from manga_pipeline.junk import candidates, store
 
 STAGES = ("discover", "validate", "junk")  # a chapter is offered on before its junk is done
 
@@ -155,7 +155,7 @@ def _page_lines(conn: db.Connection, chapter: db.Row, series: db.Row, page: int,
     parsed = store.parse_key("page", sig)
     deciding = decisions.decide("page", parsed)
     if deciding is not None and deciding["verdict"] == "keep":
-        msg = f"chapter {chapter['id']}: page {page} is kept: {review.covered_text(deciding, series['rules_key'])}"
+        msg = f"chapter {chapter['id']}: page {page} is kept: {store.covered_text(deciding, series['rules_key'])}"
         raise workflow.Refused(msg)
     if deciding is not None:
         return [f"decision {deciding['id']} (junk) drops it: no candidate needed"]

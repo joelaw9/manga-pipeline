@@ -335,7 +335,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
             sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes), offered)
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
-    problems = chapter_scan.offer_problems(sc, names, offered) or _kept_offers(ctx.conn, sc, key, offered)
+    problems = [*chapter_scan.offer_problems(sc, names, offered), *_kept_offers(ctx.conn, sc, key, offered)]
     if problems:
         return workflow.NeedsHuman(
             f"junk offer cannot apply: {'; '.join(problems)} -> junk offer {chapter['id']} PAGE --withdraw, then retry"
@@ -363,7 +363,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
 
 
 def _kept_offers(conn: db.Connection, sc: chapter_scan.Scan, key: str, offered: Sequence[int]) -> list[str]:
-    """Return "page N: kept by decision D (...)" for each offered page whose signature a keep decision decides.
+    """Return "page N: kept: why (...)" for each offered page whose signature a keep decision decides.
 
     An offer made before validate is not checked by `junk offer`: kept, the page would pass junk silently.
     """
@@ -375,7 +375,7 @@ def _kept_offers(conn: db.Connection, sc: chapter_scan.Scan, key: str, offered: 
         if u["page"] in offered and u["sig"] is not None:
             row = decisions.decide("page", store.parse_key("page", u["sig"]))
             if row is not None and row["verdict"] == "keep":
-                out.append(f"page {u['page']}: kept by decision {row['id']} (junk redecide {row['id']} junk)")
+                out.append(f"page {u['page']}: kept: {store.covered_text(row, key)}")
     return out
 
 
