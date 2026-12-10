@@ -564,12 +564,23 @@ def test_claude_model_is_passed_when_set_and_omitted_when_empty(tmp_path):
     base["junk"]["claude_model"] = ""
     argv_default = review_run.command(base, "p")
     assert "--model" not in argv_default, argv_default
-    assert "--no-session-persistence" in argv_default, "Claude keeps no session copy of its own"
     base["junk"]["claude_model"] = "claude-sonnet-4-6"
     argv_model = review_run.command(base, "p")
     assert argv_model[-2:] == ["--model", "claude-sonnet-4-6"], argv_model
     assert "claude_model" not in fleet.shared_settings(base).get("junk", {}), "claude_model is machine-local"
     assert review_run.child_config(base)["junk"]["claude_model"] == "claude-sonnet-4-6", "not treated as a secret"
+
+
+@budget(load="pure")
+def test_claude_saves_no_session_of_its_own(tmp_path):
+    """The transcript file is the one copy of a review: Claude runs with --no-session-persistence."""
+    exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
+    exe.write_text("", encoding="utf-8")
+    exe.chmod(0o755)
+    cfg = config.load()
+    cfg["junk"]["claude_path"] = str(exe)
+    argv = review_run.command(cfg, "p")
+    assert "--no-session-persistence" in argv, argv
 
 
 @budget(load="subprocess", seconds=30)
