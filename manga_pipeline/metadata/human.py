@@ -74,7 +74,8 @@ def new_series(conn: db.Connection, series_id: int, name: str | None = None) -> 
 
     Its check is made due at once: the next intake checks it and admits it (metadata/admit.py). When its check has
     completed, its admission compared its ids, so the person saw them: it is then confirmed a series of its own and its
-    ids are not compared again. Refused for any other series, and for a name with nothing in it.
+    ids are not compared again. Without name it keeps the admission name it holds, and a confirmation stays. Refused
+    for any other series, and for a name with nothing in it.
     """
     if name is not None and not name.strip():
         msg = "--name is empty"
@@ -93,8 +94,9 @@ def new_series(conn: db.Connection, series_id: int, name: str | None = None) -> 
             msg = f"series {series_id} is not held (needs_human): it is admitted at the next intake"
             raise workflow.Refused(msg)
         conn.execute(
-            """UPDATE series SET status = 'ok', status_reason = NULL, admit_name = %s, admit_confirmed =
-                EXISTS (SELECT 1 FROM series_check WHERE series_id = %s AND data_version > 0)
+            """UPDATE series SET status = 'ok', status_reason = NULL, admit_name = COALESCE(%s, admit_name),
+                admit_confirmed = admit_confirmed
+                    OR EXISTS (SELECT 1 FROM series_check WHERE series_id = %s AND data_version > 0)
             WHERE id = %s""",
             (name.strip() if name is not None else None, series_id, series_id),
         )

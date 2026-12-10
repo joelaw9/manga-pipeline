@@ -53,7 +53,7 @@ A Suwayomi manga, or a hand-placed folder, is matched to a series by a stored li
 
 ## Source review
 
-The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
+The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand; a story's 2nd edition becomes a series of its own with `source new`. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
 
 ## Services
 

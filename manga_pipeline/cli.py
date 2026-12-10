@@ -514,6 +514,12 @@ def source_switch(cfg: config.Config, args: argparse.Namespace, conn: db.Connect
     _lines(source_review.switch(ctx, args.series_id, args.manga_id))
 
 
+def source_new(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Make a manga a new series of its own, named by the person (`source new`)."""
+    ctx = workflow.context(cfg, locked_connection(conn), "source")
+    _lines(source_review.new_series(ctx, args.manga_id, args.name))
+
+
 def source_replace(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Queue a linked manga's copies of a series' published files (`source replace`)."""
     ctx = workflow.context(cfg, locked_connection(conn), "source")
@@ -934,6 +940,7 @@ COMMANDS = {
     "source search": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_search)),
     "source sample": Command(("source",), S, "source", SAMPLE_CHECKS, source_sample_command),
     "source switch": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_switch),
+    "source new": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_new),
     "source replace": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_replace),
     "source retire": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_retire),
     "state reset": Command(
@@ -1205,6 +1212,10 @@ def _source_commands(command: argparse.ArgumentParser) -> None:
     sample = source.add_parser("sample", help="judge a manga's copies of a series' latest files (stores nothing)")
     sample.add_argument("--chapters", type=int, default=source_review.SAMPLE_CHAPTERS, help="files to sample")
     switch = source.add_parser("switch", help="link a manga to a series and add it to Suwayomi's library")
+    new = source.add_parser("new", help="make a manga a new series of its own, named NAME (a 2nd edition)")
+    new.add_argument("manga_id", type=int, help="Suwayomi manga id")
+    new.add_argument("--name", required=True, help='the series name, e.g. "Title (Manhwa)"')
+    new.add_argument("--yes", action="store_true", required=True, help="confirm")
     replace = source.add_parser("replace", help="queue a linked manga's copies of published files")
     files = replace.add_mutually_exclusive_group(required=True)
     files.add_argument("--file", type=int, action="append", metavar="ID", help="a published file (source measure)")
