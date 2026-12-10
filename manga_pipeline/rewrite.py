@@ -1004,7 +1004,8 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
 
     In 1 transaction: its VERSION values as stored, NULL and JSON included, but its path and size, the queued ones,
     and its cover, the queued one (a stale:V a cover refresh set meanwhile kept); the version it undoes becomes its
-    previous version. Its pending fields and error are cleared; the series is due a scan.
+    previous version. Its pending fields and error, and its chosen copy (take_chapter), are cleared; the series is
+    due a scan.
     """
     with db.transaction(conn):
         undone = _version(conn, row["id"])
@@ -1015,7 +1016,8 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
             conn,
             sql.SQL("""UPDATE published_file SET {kept}, unedited = %s, library_path = pending_path,
                 size = pending_size, cover_state = pending_cover, previous = pending_previous,
-                {pending}, pending_error = NULL, pending_attempts = 0, wait_charges = 0, indexed_since = %s
+                {pending}, pending_error = NULL, pending_attempts = 0, wait_charges = 0, indexed_since = %s,
+                take_chapter = NULL
             WHERE id = %s RETURNING *""").format(
                 kept=sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(c)) for c in kept),
                 pending=_set_null(PENDING),

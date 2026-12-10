@@ -549,7 +549,7 @@ def source_new(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
 def source_replace(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Queue a linked manga's copies of a series' published files (`source replace`)."""
     ctx = workflow.context(cfg, locked_connection(conn), "source")
-    _lines(source_review.replace(ctx, args.series_id, args.manga_id, None if args.all else args.file))
+    _lines(source_review.replace(ctx, args.series_id, args.manga_id, None if args.all else args.file, take=args.take))
 
 
 def source_retire(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
@@ -1316,6 +1316,9 @@ def _source_commands(command: argparse.ArgumentParser) -> None:
     files = replace.add_mutually_exclusive_group(required=True)
     files.add_argument("--file", type=int, action="append", metavar="ID", help="a published file (source measure)")
     files.add_argument("--all", action="store_true", help="every confirmed published file")
+    replace.add_argument(
+        "--take", action="store_true", help="take each queued copy even where the better-copy rule finds a duplicate"
+    )
     retire = source.add_parser("retire", help="take a manga out of Suwayomi's library and unlink it")
     for sub in (measure, search, sample, switch, replace, retire):
         sub.add_argument("series_id", type=int, help="series id (as status shows it)")

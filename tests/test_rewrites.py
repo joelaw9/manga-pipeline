@@ -1022,7 +1022,7 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
             carry_pages_read = 5, carry_old_pages = 10, carry_new_pages = 10,
             carry_page_shift = 1, carry_kavita_modified = '2026-01-01T00:00:00',
             original = 'retention/Src/S/old.cbz', previous = 'retention/library-files/S/prev.cbz',
-            previous_values = '{"before": {}}'::jsonb
+            previous_values = '{"before": {}}'::jsonb, take_chapter = 77
         WHERE id = %s RETURNING id""",
         fid,
     )
@@ -1065,6 +1065,7 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
         "previous",
         "previous_values",
         "unedited",
+        "take_chapter",
         *rewrite.PENDING,
         *rewrite.CARRY,
     )
