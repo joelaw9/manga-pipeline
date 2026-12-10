@@ -135,7 +135,7 @@ def _page_scan(sc: Scan, names: Sequence[str], p: int) -> page_units.PageScan | 
     if sc["layout"] == "strip":
         return "the chapter is a strip (junk cut cuts strips)"
     if sc["split"] is True:
-        return "the chapter is split back into pages: it has no page units"
+        return SPLIT
     return sc
 
 
@@ -155,25 +155,30 @@ def _page_problem(sc: Scan, names: Sequence[str], p: int) -> str | None:
     return None
 
 
+def halved_edge_problem(sc: page_units.PageScan, page: int, where: str) -> str | None:
+    """Why a band cut at edge `where` of a page is no unit: the edge lies inside a halved pair the scan rejoins."""
+    if any(page == (pair[0] if where == "bottom" else pair[1]) for pair in sc["halves"]):
+        return f"its {where} edge is inside a halved pair the scan rejoins"
+    return None
+
+
 def _band_problem(sc: Scan, names: Sequence[str], p: int, b: page_units.BandOffer) -> str | None:
     """Why the band `junk cut --band` cut off page p is no unit of the scan, or None."""
     pages = _page_scan(sc, names, p)
     if isinstance(pages, str):
         return pages
-    if any(p == (pair[0] if b.where == "bottom" else pair[1]) for pair in pages["halves"]):
-        return f"its {b.where} edge is inside a halved pair the scan rejoins"
+    why = halved_edge_problem(pages, p, b.where)
+    if why is not None:
+        return why
     band = next((x for x in pages["bands"].get(str(p), []) if x.get("offered") and x["where"] == b.where), None)
     if band is None:
-        reach = page_units.BAND["band_cut_reach"]
-        return (
-            f"no band near row {b.at}: no gutter or seam within {reach:.0%} of the page's height, or the band is too"
-            " small, uniform or without ink"
-        )
+        return page_units.no_band_text(b.at)
     if store.unsignable("band", band["sig"]):
         return "its band is unsignable: no decision can be written on it"
     return None
 
 
+SPLIT = "the chapter is split back into pages: it has no page units"  # why a split scan takes no offer
 SEEN_KINDS = ("block", "page", "frame", "band")  # the kinds seen_units records
 
 

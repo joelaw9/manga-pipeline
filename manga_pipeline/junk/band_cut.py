@@ -30,7 +30,7 @@ from manga_pipeline.stages import junk as junk_stage
 SIDES = ("top", "bottom")
 FORM_PARTS = 2  # CHAPTER:PAGE
 SHEET_H = 1400  # a sheet's height at most (px): the page is drawn at this height or its own, the smaller
-RULER_W = 56  # the row ruler's column (px), a row number every RULER_STEP rows
+RULER_W = 56  # the row ruler's column (px): a tick every RULER_STEP rows, a row number every 2nd tick
 RULER_STEP = 50
 SHADE = (255, 0, 0)  # the band's tint
 SHADE_ALPHA = 0.35
@@ -48,14 +48,14 @@ class BandArgs(NamedTuple):
 def parse(values: Sequence[str]) -> BandArgs:
     """Return `--band CHAPTER:PAGE [top|bottom ROW]`'s arguments; workflow.Refused for malformed ones."""
     parts = values[0].split(":")
-    if len(values) not in (1, 3) or len(parts) != FORM_PARTS or not all(p.isdigit() for p in parts):
+    if len(values) not in (1, 3) or len(parts) != FORM_PARTS or not all(p.isdecimal() for p in parts):
         msg = f"--band takes CHAPTER:PAGE [top|bottom ROW], got {' '.join(values)}"
         raise workflow.Refused(msg)
     chapter, page = int(parts[0]), int(parts[1])
     if len(values) == 1:
         return BandArgs(chapter, page, None)
     side, row = values[1], values[2]
-    if side not in SIDES or not row.isdigit():
+    if side not in SIDES or not row.isdecimal():
         msg = f"--band CHAPTER:PAGE takes top|bottom and a row, got {side} {row}"
         raise workflow.Refused(msg)
     at = int(row)
@@ -142,11 +142,8 @@ def _scan_problem(sc: chapter_scan.Scan | None, args: BandArgs) -> str | None:
     if sc is None or sc["layout"] == "strip":
         return None
     if sc["split"] is True:
-        return "the chapter is split back into pages: it has no page units"
-    band = args.band
-    if band is not None and any(args.page == (p[0] if band.where == "bottom" else p[1]) for p in sc["halves"]):
-        return f"its {band.where} edge is inside a halved pair the scan rejoins"
-    return None
+        return chapter_scan.SPLIT
+    return None if args.band is None else chapter_scan.halved_edge_problem(sc, args.page, args.band.where)
 
 
 def _refuse_scan(sc: chapter_scan.Scan | None, args: BandArgs) -> None:
@@ -237,8 +234,10 @@ class _Plan(NamedTuple):
     digest: str
 
 
-def _plan(cfg: config.Config, args: BandArgs, review_id: str | None, work: Path) -> tuple[_Plan | None, list[str]]:
-    """Build a proposal (None when no band: the ruled sheet and the cut points are its lines), drawing its sheet."""
+def _plan(
+    cfg: config.Config, args: BandArgs, review_id: str | None, work: Path, *, draw: bool
+) -> tuple[_Plan | None, list[str]]:
+    """Build a proposal (None when no band: the cut points, and the ruled sheet, are its lines); draw: its sheet."""
     offered = args.band
     if offered is None:
         msg = "a proposal names top|bottom and a row"
@@ -255,16 +254,15 @@ def _plan(cfg: config.Config, args: BandArgs, review_id: str | None, work: Path)
     name = f"band-{args.chapter}-{args.page}-{offered.where}-{offered.at}.png"
     band = page_units.offered_band(im, offered)
     if band is None or store.unsignable("band", band["sig"]):
-        path = _sheet(im, None, dest, name)
+        sheet = [f"sheet: {_sheet(im, None, dest, name)}"] if draw else []
         reach = page_units.BAND["band_cut_reach"]
         lines = [
             (
-                f"chapter {args.chapter} page {args.page}: no band near row {offered.at}: no gutter or seam within"
-                f" {reach:.0%} of the page's height ({round(reach * im.height)} rows), or the band is too small,"
-                " uniform, without ink or unsignable; pick a row from the cut points"
+                f"chapter {args.chapter} page {args.page}: {page_units.no_band_text(offered.at)}, or unsignable"
+                f" (the reach is {round(reach * im.height)} rows); pick a row from the cut points"
             ),
             *_points_lines(im),
-            f"sheet: {path}",
+            *sheet,
         ]
         return None, lines
     deciding = inp.decisions.decide("band", store.parse_key("band", band["sig"]))
@@ -285,7 +283,7 @@ def _plan(cfg: config.Config, args: BandArgs, review_id: str | None, work: Path)
     form: Json = ["band", args.chapter, args.page, offered.where, offered.at, band["cut"], band["sig"]]
     value: Json = [form, inp.state, [args.chapter, inp.chapter["content_digest"]]]
     digest = hashlib.sha256(chains.text(value).encode()).hexdigest()[: cut.DIGEST_HEX]
-    path = _sheet(im, band, dest, name)
+    sheet = [f"sheet: {_sheet(im, band, dest, name)}"] if draw else []
     lines = [
         (
             f"chapter {args.chapter} page {args.page} ({im.width}x{im.height}): band {offered.where} cut at row"
@@ -298,7 +296,7 @@ def _plan(cfg: config.Config, args: BandArgs, review_id: str | None, work: Path)
             else f"decided junk by decision {deciding['id']}: --record records the band only"
         ),
         *_page_lines(inp),
-        f"sheet: {path}",
+        *sheet,
         f"digest: {digest} (record it with --record DIGEST)",
     ]
     return _Plan(inp, band, deciding, digest), lines
@@ -320,7 +318,7 @@ def propose(cfg: config.Config, args: BandArgs, review_id: str | None) -> list[s
     workflow.Refused, its lines the ruled sheet and the cut points, when the row gives no band.
     """
     with cut.workspace(cfg) as work:
-        plan, lines = _plan(cfg, args, review_id, work)
+        plan, lines = _plan(cfg, args, review_id, work, draw=True)
     if plan is None:
         raise workflow.Refused("\n".join(lines))
     return lines
@@ -336,17 +334,21 @@ def record(
     decides its key (no act then), and the chapter's scan deleted.
     """
     with cut.workspace(cfg) as work:
-        plan, lines = _plan(cfg, args, review_id, work)
+        plan, lines = _plan(cfg, args, review_id, work, draw=False)
     if plan is None or args.band is None:
         raise workflow.Refused("\n".join(lines))
     inp = plan.inputs
     with db.transaction(conn):
         chapter = offer.chapter_for_offer(conn, args.chapter)
         now = state(conn, inp.key, args.chapter, args.page)
-        if now != inp.state or chapter["content_digest"] != inp.chapter["content_digest"]:
+        if (
+            now != inp.state
+            or chapter["content_digest"] != inp.chapter["content_digest"]
+            or chapter["series_id"] != inp.chapter["series_id"]
+        ):
             msg = (
-                f"stale: the inputs of digest {given} changed (a decision, the page's offer or the download changed"
-                " since)"
+                f"stale: the inputs of digest {given} changed (a decision, the page's offer, the download or the"
+                " chapter's series changed since)"
             )
             raise workflow.Refused(msg)
         if plan.digest != given:

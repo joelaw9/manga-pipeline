@@ -386,6 +386,14 @@ def find_band(im: Image.Image, aspect: float, where: str, cfg: BandSettings = BA
     return None if cut is None else _band(im, where, cut, cfg)
 
 
+def no_band_text(at: int, cfg: BandSettings = BAND) -> str:
+    """Return why a band offer at row `at` gives no band (offered_band None): the command's and the scan's wording."""
+    return (
+        f"no band near row {at}: no gutter or seam within {cfg['band_cut_reach']:.0%} of the page's height, or the"
+        " band is too small, uniform or without ink"
+    )
+
+
 def offered_band(im: Image.Image, offer: BandOffer, cfg: BandSettings = BAND) -> Band | None:
     """Return the band `junk cut --band` cuts off a page at offer.where, marked offered, or None when it gives none.
 
@@ -701,9 +709,10 @@ def with_offers(
     page's (decoded as the scan decodes). An offered unit holds no frame key: it is decided and offered by its page
     signature only (a frame decision matches any page with a like border, and a story page's border is no junk mark),
     and no frame sighting is recorded for it. Each band offer on a content page cuts its page (offered_band): the band
-    replaces a band the scan found at that edge, and the page's edge rows are measured again with its crops; one that
-    gives no band adds nothing. A split scan has no page units: it is returned as it is (an offer the scan cannot apply
-    is chapter_scan.offer_problems').
+    replaces a band the scan found at that edge, and the page's edge rows are measured again with its crops; its page's
+    edge unit then holds no frame key (the border takes in the band: a frame decision or sighting would match the cut
+    block on other chapters' pages, never the page that stays); one that gives no band adds nothing. A split scan has
+    no page units: it is returned as it is (an offer the scan cannot apply is chapter_scan.offer_problems').
     """
     if sc["split"] is True:
         return sc
@@ -725,6 +734,9 @@ def with_offers(
             continue
         found[str(i)] = [*(b for b in found.get(str(i), []) if b["where"] != offer.where), band]
         rows |= _page_rows(i, page(i), found[str(i)], (sc["sizes"][i][0], sc["sizes"][i][1]))
+        for u in edges:
+            if u["page"] == i:
+                u["frame"] = None
     return {**sc, "edges": edges, "bands": found, "rows": rows}
 
 

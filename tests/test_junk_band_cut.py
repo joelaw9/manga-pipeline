@@ -46,8 +46,8 @@ def band_page(seed=0, h=H):
     return px
 
 
-def band_cbz(seed=1, *, credit=False):
-    """Return 8 noise pages of the series' shape, then the band page, then the credit page when `credit`."""
+def band_cbz(seed=1, *, credit=False, h=H):
+    """Return 8 noise pages of the series' shape, then the band page (`h` rows), then the credit page when `credit`."""
     rng = np.random.default_rng(seed)
     pages = [
         np.asarray(
@@ -59,7 +59,7 @@ def band_cbz(seed=1, *, credit=False):
     ]
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
-        for n, px in enumerate([*pages, band_page()], 1):
+        for n, px in enumerate([*pages, band_page(h=h)], 1):
             buf = io.BytesIO()
             Image.fromarray(px).save(buf, "PNG")
             z.writestr(f"{n:03}.png", buf.getvalue())
@@ -287,8 +287,9 @@ def test_a_changed_input_between_proposal_and_record_is_stale(site, run):
         (["left", SEAM], "top|bottom"),
         (["bottom", SEAM, "--apply-if-clean"], "--record only"),
         (["bottom", SEAM, "--edge", "1", "below"], "1 of --spans, --edge, --band or ranges"),
+        (["--record", "0" * 16], "--record goes with a proposal"),
     ],
-    ids=["row-low", "row-high", "side", "apply-if-clean", "edge"],
+    ids=["row-low", "row-high", "side", "apply-if-clean", "edge", "ruler-record"],
 )
 def test_malformed_band_calls_are_refused(site, run, argv, want):
     chapter = at_junk(site, band_cbz())
@@ -307,6 +308,10 @@ def test_a_page_offer_or_a_strip_series_is_refused(site, run, tmp_path, capsys):
         conn.execute("UPDATE series_conversion SET layout = 'strip'")
     code, out = run("--band", f"{chapter}:{PAGE}")
     assert (code, "a strip" in out) == (2, True), out
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("DELETE FROM series_conversion")
+    code, out = run("--band", f"{chapter}:{PAGE}")
+    assert (code, "not decided yet" in out) == (2, True), out
 
 
 @budget(load="pool", seconds=60)
@@ -322,3 +327,41 @@ def test_junk_offer_replaces_a_band_and_withdraw_removes_one(site, run, tmp_path
     assert code == 0, out
     code, out = offer(site, tmp_path, capsys, chapter, PAGE, "--withdraw")
     assert (code, "withdrawn: its band (bottom at row" in out) == (0, True), out
+
+
+SHORT = 540  # the real case's page: shorter than the series' shape (800 x 1118 among 800 x 1500)
+
+
+@budget(load="pool", seconds=60)
+def test_a_short_last_page_candidate_is_cut_and_its_chapter_goes_on(site, run):
+    """The real case: the short page's candidate names --band; cut, the chapter leaves it and the page is cropped."""
+    chapter = at_junk(site, band_cbz(h=SHORT))
+    run_part(site.cfg, process)
+    (cand,) = [c for c in open_candidates(site) if c["kind"] in ("page", "frame")]
+    code, out = run("--spans", cand["id"])
+    assert (code, "cut its page with junk cut --band CHAPTER:PAGE" in out) == (2, True), out
+    code, out = run("--band", f"{chapter}:{PAGE}", "bottom", SEAM)
+    assert code == 0, out
+    code, out = run("--band", f"{chapter}:{PAGE}", "bottom", SEAM, "--record", digest_of(out))
+    assert code == 0, out
+    run_part(site.cfg, process)
+    assert ("junk", "waiting", "junk_decision") not in site.chapters(), "nothing holds the chapter any more"
+    edit = edit_of(site, chapter)
+    assert {"page": PAGE, "box": [0, 0, W, SEAM]} in edit["bands"], "the story part stays"
+    assert PAGE not in edit["drop_pages"], "the page is kept"
+    ((scan,),) = site.rows("SELECT scan FROM chapter_edit WHERE chapter_id = %s", chapter)  # kept at Done
+    (unit,) = [u for u in json.loads(scan)["edges"] if u["page"] == PAGE]
+    assert unit["frame"] is None, "a cut page's border takes in the block: it holds no frame key"
+
+
+@budget(load="pool", seconds=60)
+def test_a_band_a_keep_decision_decides_is_refused(site, run, tmp_path, capsys):
+    chapter, out = recorded(site, run)
+    act = next(ln.split()[2].rstrip(":") for ln in out.splitlines() if ln.startswith("junk act "))
+    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "undo", act]) == 0
+    run_part(site.cfg, process)
+    (cand,) = [c for c in open_candidates(site) if c["kind"] == "band"]
+    decide(site, tmp_path, cand["id"], "keep")
+    capsys.readouterr()
+    code, out = run("--band", f"{chapter}:{PAGE}", "bottom", SEAM)
+    assert (code, "its band is kept" in out) == (2, True), out
