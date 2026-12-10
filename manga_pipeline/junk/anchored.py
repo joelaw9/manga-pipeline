@@ -9,7 +9,8 @@ and `_reached` (:660-727), `card_holes` (:766-780) and `signable` (:90-95); the 
 
 Not ported: `skip` segments and `none` exemptions (skip and none are refused (no command makes them): junk.chains)
 and global rows (none are made). Pure but for `render`, which returns an image of strip rows [a, b).
-Constants are the bulk converter's, frozen: the stored chains were learned with them.
+Constants are the bulk converter's, frozen: the stored chains were learned with them. Not the bulk converter's: a
+cut version split in a span is walked through its rest only, the rest untested (split_rest).
 """
 
 import bisect
@@ -88,6 +89,7 @@ class Entry(TypedDict):
     unit: strip.Rows | None  # the removed unit a unit's chain acts on (its edges only); None: a cut decision
     where: str | None  # the unit's edge (card); None: a cut decision (the seed's region)
     credit: bool
+    loose: bool  # the version ends in a split rest placed untested (split_rest)
 
 
 class Seed(TypedDict):
@@ -339,15 +341,17 @@ def cut_pool(cuts: Iterable[CutRow]) -> list[Entry]:
             msg = f"cut decision {decision}: credit {credit!r} is not a bool"
             raise ValueError(msg)
         for side, v in chains.versions(chains.parse(stored)):
+            cut_to = split_rest(v)
             entry: Entry = {
                 "decision": decision,
                 "added": added,
                 "why": "cut",
                 "side": side,
-                "version": v,
+                "version": v if cut_to is None else cut_to,
                 "unit": None,
                 "where": None,
                 "credit": credit,
+                "loose": cut_to is not None,
             }
             out.append(entry)
     return out
@@ -370,6 +374,7 @@ def unit_pool(removed: Iterable[UnitRange]) -> list[Entry]:
                 "unit": (r["start"], r["end"]),
                 "where": r["where"],
                 "credit": False,
+                "loose": False,
             }
             out.append(entry)
     return out
@@ -431,17 +436,29 @@ def exact_rows(sp: strip.Rows, seg: chains.Span, side: Side, width: int) -> stri
     return (sp[0], sp[0] + n) if side == "below" else (sp[1] - n, sp[1])
 
 
+def split_rest(version: chains.Version) -> chains.Version | None:
+    """Return a cut decision's version cut after its split rest, or None when it has none.
+
+    A version whose last cut segment is exact and directly followed by its non-exact rest (chains.exact_runs_ok: the
+    rest of the span the cut splits) is matched through that rest only, the rest placed untested (SPEC "Junk
+    decisions": chains and cuts): the rest and the spans after it are the art of the chapter it was cut on.
+    """
+    at = chains.split_at(version)
+    return None if at is None else {**version, "segments": version["segments"][: at + 2]}
+
+
 def _place(
-    layout: Layout, pos: int, side: Side, segs: Sequence[chains.Segment]
+    layout: Layout, pos: int, side: Side, segs: Sequence[chains.Segment], *, loose: bool = False
 ) -> list[Part] | Literal["clamped", "mismatch"]:
     """Return the placement of segs walked from pos, or why there is none.
 
     A cut / keep segment takes the next span when its height is h x W within max(2 px, 3 %), an exact one exactly
-    round(h x W) rows of it from its near end (exact_rows); an edge segment every row to the strip end. clamped: the
-    walk reached the strip end; mismatch: a span's height differed.
+    round(h x W) rows of it from its near end (exact_rows); an edge segment every row to the strip end; loose: the last
+    segment (a split rest) takes the next span whatever its height. clamped: the walk reached the strip end;
+    mismatch: a span's height differed.
     """
     parts: list[Part] = []
-    for seg in segs:
+    for i, seg in enumerate(segs):
         if seg["kind"] == "edge":
             x, y = (pos, layout.height) if side == "below" else (0, pos)
             if y <= x:
@@ -452,6 +469,8 @@ def _place(
             return "clamped"
         if seg.get("exact", False):
             rows = exact_rows(sp, seg, side, layout.width)
+        elif loose and i == len(segs) - 1:
+            rows = sp
         else:
             rows = sp if _h_ok(sp[1] - sp[0], seg, layout.width) else None
         if rows is None:
@@ -467,13 +486,14 @@ def _tiles_ok(part: Part, span_sig: SpanSig) -> bool:
 
 
 def try_version(
-    view: View, version: chains.Version, side: Side, anchor: int, taken: Sequence[strip.Rows]
+    view: View, version: chains.Version, at: tuple[Side, int], taken: Sequence[strip.Rows], *, loose: bool = False
 ) -> tuple[State, list[Part] | None]:
-    """Return 1 version tried at an anchor: (state, parts).
+    """Return 1 version tried at an anchor: (state, parts). at: (side, anchor).
 
     match (with its parts) when its cut / keep spans match their tiles and it takes a row not removed yet; covered when
     they match and its cut / edge rows are all removed already; else signature (a span differed), clamped (the walk
     reached the strip end with art left there) or uniform (it reached the strip end over blank or removed rows only).
+    loose: the version ends in a split rest (split_rest), placed whatever its height and tiles.
     ValueError for a version breaking the exact-segment rule (chains.exact_runs_ok; junk.chains refuses it).
     """
     segs = version["segments"]
@@ -481,9 +501,11 @@ def try_version(
         msg = f"version {version!r}: {chains.EXACT_RULE}"
         raise ValueError(msg)
     layout = view.layout
-    placed = _place(layout, anchor, side, segs)
+    side, anchor = at
+    placed = _place(layout, anchor, side, segs, loose=loose)
     if isinstance(placed, list):
-        if not all(_tiles_ok(p, view.span_sig) for p in placed):
+        tested = placed[:-1] if loose else placed
+        if not all(_tiles_ok(p, view.span_sig) for p in tested):
             return "signature", None
         taking = [(p.start, p.end) for p in placed if p.kind != "keep"]
         return ("match", placed) if any(uncovered(x, y, taken) for x, y in taking) else ("covered", None)
@@ -494,10 +516,15 @@ def try_version(
     return ("clamped" if art else "uniform"), None
 
 
-def nominal(version: chains.Version, side: Side, anchor: int, layout: Layout) -> float:
-    """Return a version's nominal length in px: heights (x W); an edge segment adds its anchor's distance to an end."""
+def nominal(version: chains.Version, side: Side, anchor: int, layout: Layout, *, loose: bool = False) -> float:
+    """Return a version's nominal length in px: heights (x W); an edge segment adds its anchor's distance to an end.
+
+    loose: the version ends in a split rest placed untested (split_rest), which ranks nothing: it is the art of the
+    chapter it was cut on.
+    """
+    segs = version["segments"][:-1] if loose else version["segments"]
     n = 0.0
-    for s in version["segments"]:
+    for s in segs:
         if s["kind"] == "edge":
             n += layout.height - anchor if side == "below" else anchor
         else:
@@ -505,11 +532,15 @@ def nominal(version: chains.Version, side: Side, anchor: int, layout: Layout) ->
     return n
 
 
-def _gap_ok(version: chains.Version, width: int) -> bool:
-    """Return the gap rule: at least 1 keep segment, or at least MIN_EDGE_BLOCK_PX of cut segments."""
+def _gap_ok(version: chains.Version, width: int, *, loose: bool = False) -> bool:
+    """Return the gap rule: at least 1 tested keep segment, or at least MIN_EDGE_BLOCK_PX of cut segments.
+
+    loose: the version's last segment is a split rest placed untested (split_rest), which counts as no keep.
+    """
     segs = version["segments"]
+    tested = segs[:-1] if loose else segs
     return (
-        any(s["kind"] == "keep" for s in segs)
+        any(s["kind"] == "keep" for s in tested)
         or sum(s["h"] * width for s in segs if s["kind"] == "cut") >= strip.MIN_EDGE_BLOCK_PX
     )
 
@@ -588,8 +619,11 @@ def anchored_ranges(view: View, removed: Iterable[Ranged], start: Iterable[Seed]
                     "region": sd["region"],
                 }
             )
-            if any(p.kind == "keep" for p in parts):
-                holes.append({"decision": e["decision"], "span": span, "region": sd["region"], "own": own})
+            card = parts[:-1] if e["loose"] else parts  # a split rest is the chapter's art: no card hole of the match
+            if any(p.kind == "keep" for p in card):
+                edge = card[-1].end if sd["side"] == "below" else card[-1].start
+                hole = (min(sd["pos"], edge), max(sd["pos"], edge))
+                holes.append({"decision": e["decision"], "span": hole, "region": sd["region"], "own": own})
             queue.append({"side": sd["side"], "pos": far, "region": sd["region"], "kind": "chained", "units": []})
             for r in add:
                 ends: tuple[tuple[Side, int], ...] = (("below", r["end"]), ("above", r["start"]))
@@ -629,19 +663,27 @@ def _at_seed(
     """
     layout, side, pos = view.layout, sd["side"], sd["pos"]
     cands = [e for e in pool if e["side"] == side and (e["unit"] is None or e["unit"] in sd["units"])]
-    cands.sort(key=lambda e: (-nominal(e["version"], side, pos, layout), e["added"], e["decision"]))
+    cands.sort(
+        key=lambda e: (
+            -nominal(e["version"], side, pos, layout, loose=e["loose"]),
+            e["added"],
+            e["decision"],
+        )
+    )
     states: dict[tuple[int, strip.Rows | None], list[State]] = {}
     caps: dict[tuple[int, strip.Rows | None], strip.Rows] = {}
     win: tuple[Entry, list[Part]] | None = None
     for e in cands:
         v, key = e["version"], (e["decision"], e["unit"])
+        # at a gap seed a split rest is tested when the gap rule needs it as a keep (a short cut's tiles alone)
+        loose = e["loose"] and (sd["kind"] != "gap" or _gap_ok(v, layout.width, loose=True))
         state: State
         if _off_half(v, side, pos, layout.height):
             state = "off"
-        elif sd["kind"] == "gap" and not _gap_ok(v, layout.width):
+        elif sd["kind"] == "gap" and not _gap_ok(v, layout.width, loose=loose):
             state = "gap"
         else:
-            state, parts = try_version(view, v, side, pos, taken)
+            state, parts = try_version(view, v, (side, pos), taken, loose=loose)
             if parts is not None:
                 grown, capped, _ = _extended(parts, taken, view.extend)
                 if grown is not None:
@@ -738,7 +780,7 @@ def blocked_cut(
 
     None also when the version does not match there (try_version) or every extension stays clear of its keeps.
     """
-    state, parts = try_version(view, version, side, anchor, taken)
+    state, parts = try_version(view, version, (side, anchor), taken)
     if state != "match" or parts is None:
         return None
     return _extended(parts, taken, view.extend)[2]
