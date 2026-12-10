@@ -836,24 +836,33 @@ def _joins(
     return [[keep[j["page"]], keep[j["sliver"]]] for j in strip.find_slices(ksizes, edges) if j["join"]]
 
 
-def _reasons(sc: PageScan, banded: set[int], joined: set[int]) -> dict[int, list[str]]:
+def _reasons(sc: PageScan, band: _BandPass, joined: set[int]) -> dict[int, list[str]]:
     """Return the per-chapter candidate reasons of a scan's edge pages (SPEC "Junk decisions", candidates).
 
-    {page: [reason]}: size, else text (end_text_page; never a banded or joined page).
+    {page: [reason]}: size, else text (end_text_page; never a banded or joined page). An edge page whose bands are all
+    decided and whose junk bands are cropped is judged by its crop's size (a band crop does not hide an ad page of
+    another width); a banded page with an undecided band is offered by its band unit alone.
     """
     content = sc["content"]
     position = {i: k for k, i in enumerate(content)}
+    open_bands = {u["page"] for u in band.units}
+    cropped = {u["page"] for u in sc["edges"]} & set(band.crops) - open_bands
     csizes = [(w, h) for w, h in (sc["sizes"][i] for i in content)]
+    boxes = {position[i]: band.crops[i] for i in cropped}
+    judged = [(b[2] - b[0], b[3] - b[1]) if (b := boxes.get(k)) else size for k, size in enumerate(csizes)]
     reasons = {
         content[k]: [why]
         for k, why in page_candidates(
-            csizes, sc["aspects"], {position[i] for i in banded}, {position[i] for i in joined if i in position}
+            judged,
+            sc["aspects"],
+            {position[i] for i in band.banded - cropped},
+            {position[i] for i in joined if i in position},
         )
     }
     texts = {position[u["page"]]: u["text"] for u in sc["edges"] if "text" in u}
     if len(texts) == min(strip.END_TAIL, len(content)) and content:
         last = end_text_page(csizes, texts)
-        if last is not None and content[last] not in banded | joined and content[last] not in reasons:
+        if last is not None and content[last] not in band.banded | joined and content[last] not in reasons:
             reasons[content[last]] = ["text"]
     return reasons
 
@@ -881,7 +890,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     # a halved pair is 1 image: rejoined (once: a band cropped off its second half can make slice repair find it too)
     joins += [p for p in sc["halves"] if not drops & set(p) and p not in joins]
     joined = {i for pair in joins for i in pair}
-    reasons = _reasons(sc, band.banded, joined)
+    reasons = _reasons(sc, band, joined)
     # "band" for an edge page whose junk bands would leave too little (undecided bands are offered by their own units)
     band_pages = band.too_much
     for i in sorted(band_pages & {u["page"] for u in sc["edges"]}):
