@@ -579,3 +579,17 @@ def test_restore_touches_previous_and_export_purge_protects_it_while_queued(worl
     assert previous.exists(), (
         "export's retention purge protects a queued restore's previous version past retention_days"
     )
+
+
+@budget(load="db", seconds=60)
+def test_a_rebuild_keeps_a_files_chosen_copy_and_a_restore_clears_it(world):
+    """Source replace --take's choice outlives a rebuild's replace; rewrite restore, a person's undo, clears it."""
+    before = published(world)
+    world.rows("UPDATE published_file SET take_chapter = 77 WHERE id = %s RETURNING id", before["id"])
+    assert rebuild(world, before["id"]) == (1, [])
+    run_rebuild(world)
+    reread(world)
+    assert file_row(world, before["id"])["take_chapter"] == 77, "a rebuild's settle keeps the choice"
+    assert restore(world, before["id"]) == (1, [])
+    world.run(export)
+    assert file_row(world, before["id"])["take_chapter"] is None, "a restore clears the choice"

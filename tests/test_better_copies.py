@@ -396,3 +396,83 @@ def test_a_download_taken_past_the_same_chapter_test_replaces_its_file(world, or
     r = row(world)
     assert (r["origin"], r["pages_in"], r["source_name"]) == ("pipeline", 8, "Chapter 2"), "the row is the download's"
     assert r["previous"] is not None, "the replaced file is kept: rewrite restore undoes the take"
+
+
+def chosen(world, name="Chapter 2", width=15, n=4, choose=0):
+    """Add a download of chapter 2 and record its Suwayomi chapter (plus choose) as Vol.1 Ch.2's chosen copy.
+
+    width 15 < 0.95 x 16: by the rule alone a duplicate. Returns the download's path.
+    """
+    manga = next((i for i, m in world.suwayomi.manga_rows.items() if m["title"] == SERIES), None)
+    suwayomi_id, path = world.download(manga or world.manga(SERIES), name, data=pages(width, n, name))
+    world.rows(
+        "UPDATE published_file SET take_chapter = %s WHERE library_path LIKE '%%Ch.2.cbz' RETURNING id",
+        suwayomi_id + choose,
+    )
+    return path
+
+
+@budget(load="db", seconds=10)
+def test_a_chosen_copy_the_rule_finds_a_duplicate_replaces_its_file(world):
+    """Source replace --take (SPEC "Library copies"): a duplicate of the file's chosen copy is better."""
+    library(world)
+    download = chosen(world)
+    through(world)
+    r = row(world)
+    assert (r["origin"], r["median_page_width"], r["source_name"]) == ("pipeline", 15, "Chapter 2"), "taken"
+    assert not download.exists(), "the download put aside at publish"
+    assert r["take_chapter"] is not None, "a replace keeps the choice (a conversion's or rebuild's must)"
+
+
+@budget(load="db", seconds=10)
+def test_a_choice_naming_another_suwayomi_chapter_leaves_the_rule_alone(world):
+    """A re-download from another Suwayomi chapter is judged by the rule alone: a duplicate is dropped."""
+    library(world)
+    chosen(world, choose=1000)
+    through(world)
+    ((error,),) = world.rows("SELECT last_error FROM chapter WHERE kind = 'download'")
+    assert "a duplicate" in error, "the choice names another Suwayomi chapter"
+    assert row(world)["origin"] == "bulk"
+
+
+@budget(load="db", seconds=10)
+def test_a_hand_placed_duplicate_of_a_file_with_no_choice_is_dropped(world):
+    """No Suwayomi chapter and no choice: None never matches None."""
+    library(world)
+    copy(world, width=15)
+    for part in (intake, intake):
+        world.run(part)
+    world.rows("UPDATE chapter SET suwayomi_chapter_id = NULL WHERE kind = 'download' RETURNING id")
+    for part in (process, export):
+        world.run(part)
+    ((error,),) = world.rows("SELECT last_error FROM chapter WHERE kind = 'download'")
+    assert "a duplicate" in error, "a hand-placed download is judged by the rule alone"
+    assert row(world)["origin"] == "bulk"
+
+
+@budget(load="db", seconds=10)
+def test_a_chosen_copy_that_is_not_the_same_chapter_is_still_held(world):
+    """The choice overrides only a duplicate: not the same chapter is held for a person."""
+    library(world)
+    chosen(world, width=16, n=8)  # 8 pages against the file's 4
+    for part in (intake, intake, process):
+        world.run(part)
+    ((status, error),) = world.rows("SELECT status, last_error FROM chapter WHERE kind = 'download'")
+    assert (status, error.startswith(workflow.COPY_HELD)) == ("needs_human", True), error
+
+
+@budget(load="db", seconds=15)
+def test_a_chosen_copy_sent_back_to_junk_by_a_layout_change_is_taken_again(world):
+    """layout_changed clears the chapter's take; the choice on the file takes it again at junk."""
+    library(world)
+    chosen(world)
+    for part in (intake, intake, process):
+        world.run(part)
+    ((sid, cid),) = world.rows("SELECT series_id, id FROM chapter WHERE kind = 'download' AND took_file")
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET stage = 'convert', status = 'ready' WHERE id = %s", (cid,))
+        workflow.layout_changed(conn, sid)
+    assert world.rows("SELECT stage, took_file FROM chapter WHERE id = %s", cid) == [("junk", False)], "set up"
+    for part in (process, export):
+        world.run(part)
+    assert row(world)["source_name"] == "Chapter 2", "taken again"

@@ -319,6 +319,97 @@ def test_replace_is_refused_for_an_unlinked_manga_or_a_file_of_another_series(wo
     assert not world.suwayomi.queue
 
 
+def choices(w):
+    return dict(w.rows("SELECT id, take_chapter FROM published_file WHERE take_chapter IS NOT NULL ORDER BY id"))
+
+
+@budget(load="db", seconds=4)
+def test_replace_take_records_each_queued_and_arriving_files_chosen_copy_before_queueing(world, capsys):
+    manga, chapters = switched(world, capsys)
+    downloaded = world.suwayomi.path(chapters[3])
+    downloaded.parent.mkdir(parents=True)
+    downloaded.write_bytes(zipped(pages()))
+    world.suwayomi.chapter_rows[chapters[3]]["isDownloaded"] = True  # its file in place: it arrives
+    argv = ("source", "replace", "1", str(manga), "--file", "3", "--file", "4", "--take", "--yes")
+    code, lines, _ = main(world, capsys, *argv)
+    assert code == 0, lines
+    chose = ", chosen over the rule (--take)"
+    assert lines == [
+        f"file 3 #3: skipped: Suwayomi has chapter {chapters[3]} downloaded, its file in place: that file arrives"
+        + chose,
+        f"file 4 #4: queued chapter {chapters[4]} Chapter 4{chose}",
+        "queued 1 of 2",
+    ]
+    assert choices(world) == {3: chapters[3], 4: chapters[4]}, "the arriving file's choice too"
+
+
+@budget(load="db", seconds=4)
+def test_replace_without_take_clears_an_earlier_choice(world, capsys):
+    manga, _ = switched(world, capsys)
+    world.rows("UPDATE published_file SET take_chapter = 99 WHERE id IN (3, 4) RETURNING id")
+    assert main(world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--yes")[0] == 0
+    assert choices(world) == {4: 99}, "the last replace of a file names what the person wants; file 4 not named"
+
+
+@budget(load="db", seconds=4)
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ("DELETE FROM published_file WHERE id = 4 RETURNING id", "file 4 #4: skipped: no longer published"),
+        ("UPDATE published_file SET pending_error = 'x' WHERE id = 4 RETURNING id", "busy with a change"),
+    ],
+    ids=["removed", "busy"],
+)
+def test_replace_take_checks_each_file_again_before_recording(world, capsys, monkeypatch, change, why):
+    manga, chapters = switched(world, capsys)
+    listed = world.suwayomi.chapters
+
+    def meanwhile(manga_id):  # between replace's first read and its transaction
+        world.rows(change)
+        return listed(manga_id)
+
+    monkeypatch.setattr(world.suwayomi, "chapters", meanwhile)
+    code, lines, _ = main(
+        world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--file", "4", "--take", "--yes"
+    )
+    assert code == 0, lines
+    assert why in lines[1], lines
+    assert choices(world) == {3: chapters[3]}
+    assert [e["chapter"] for e in world.suwayomi.queue] == [chapters[3]]
+
+
+@budget(load="db", seconds=4)
+def test_replace_take_rechecks_an_unfinished_chapter_of_the_files_key(world, capsys, monkeypatch):
+    manga, chapters = switched(world, capsys)
+    listed = world.suwayomi.chapters
+
+    def meanwhile(manga_id):
+        with closing(db.connect(world.cfg)) as conn:
+            add_chapter(conn, 1, '["grp", null, "", "4", ""]', "junk")
+        return listed(manga_id)
+
+    monkeypatch.setattr(world.suwayomi, "chapters", meanwhile)
+    code, lines, _ = main(
+        world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--file", "4", "--take", "--yes"
+    )
+    assert code == 0, lines
+    assert lines[1] == "file 4 #4: skipped: an unfinished chapter of the series has its chapter key", lines
+    assert choices(world) == {3: chapters[3]}
+
+
+@budget(load="db", seconds=4)
+def test_replace_take_keeps_its_choices_when_queueing_fails(world, capsys, monkeypatch):
+    manga, chapters = switched(world, capsys)
+
+    def down(_ids):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.suwayomi, "enqueue", down)
+    code, _, err = main(world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--take", "--yes")
+    assert code != 0, err
+    assert choices(world) == {3: chapters[3]}, "recorded before queueing: running replace again queues it"
+
+
 def through(w):
     for part in (intake, intake, process, export):
         w.run(part)
