@@ -167,6 +167,7 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
     argv = [
         claude,
         "-p",
+        "--no-session-persistence",  # the transcript file is the one copy: Claude's own grows by GBs a day
         "--output-format",
         "stream-json",
         "--verbose",  # stream-json needs it: every assistant message, with its usage

@@ -59,6 +59,7 @@ from manga_pipeline.junk import (
     store,
     strip_units,
 )
+from manga_pipeline.metadata import merge
 
 log = logging.getLogger(__name__)
 
@@ -132,9 +133,15 @@ class Pages:
     pages as the scan laid them (the matcher's pixels, SPEC "Junk decisions": chains and cuts).
     """
 
-    def __init__(self, ctx: workflow.Context, chapter: db.Row) -> None:
-        """Hold the chapter whose download is extracted on first use."""
-        self._ctx, self._chapter = ctx, chapter
+    def __init__(
+        self,
+        cfg: config.Config,
+        chapter: db.Row,
+        known: Callable[[], Mapping[int, images.KnownPage]],
+        work: Path,
+    ) -> None:
+        """Hold the chapter whose download is extracted into `work` on first use; known: its page rows' loader."""
+        self._cfg, self._chapter, self._known, self._work = cfg, chapter, known, work
         self._files: tuple[list[Path], list[str], list[strip.Size]] | None = None
         self._render: Callable[[int, int], Image.Image] | None = None
 
@@ -142,9 +149,7 @@ class Pages:
         """Return the extracted pages' (paths, names, sizes), in archive order, extracting them the first time."""
         if self._files is None:
             paths, names, sizes, _ = extract(
-                config.to_local(self._ctx.cfg, self._chapter["download_path"]),
-                page_store.load(self._ctx.conn, self._chapter["id"]),
-                _scratch(self._ctx, self._chapter),
+                config.to_local(self._cfg, self._chapter["download_path"]), self._known(), self._work
             )
             self._files = (paths, names, sizes)
         return self._files
@@ -227,7 +232,7 @@ def _layout(ctx: workflow.Context, chapter: db.Row, series: db.Row, content_path
     chapters = [content_paths]
     if series["origin"] == "new":
         chapters += _sample(ctx, chapter, series)
-    return strip.ensure_series_layout(ctx.conn, series["id"], chapters)
+    return strip.ensure_series_layout(ctx.conn, series["id"], chapters, merge.stored_genres(ctx.conn, series["id"]))
 
 
 def _sample(ctx: workflow.Context, chapter: db.Row, series: db.Row) -> list[list[Path]]:
@@ -505,7 +510,7 @@ def decide(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row) -> wor
 
     The claim's scratch folder is removed when the decide ends.
     """
-    pages = Pages(ctx, chapter)
+    pages = Pages(ctx.cfg, chapter, lambda: page_store.load(ctx.conn, chapter["id"]), _scratch(ctx, chapter))
     try:
         return _decided(ctx, chapter, key, row, pages)
     finally:
@@ -525,9 +530,8 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     inputs = decide_inputs(ctx.conn, decisions)
     memo = inputs.memo
     render = pages.render if sc["layout"] == "strip" else None
-    applied = chapter_scan.apply(sc, inputs.decide_unit, inputs.watermarks, inputs.cuts, render)
-    applied = applied._replace(watermarks=own_watermarks(applied.watermarks, applied.edit["strip_removed"], memo))
-    members = strip_units.rest_members(applied.rest, lambda sig: decisions.judged_keep(images.sig_from_str(sig)))
+    v = verdict(ctx.conn, ctx.cfg, sc, inputs, render)
+    applied, members, picks, rows, held = v.applied, v.members, v.picks, v.rows, v.held
     watermarks = [(key, k) for k in applied.watermarks]
     if applied.problem:
         _log_agreed(chapter, agreed_units(sc, applied, memo, inputs.cuts))
@@ -536,7 +540,6 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
             _refill(conn, chapter, key, 0)  # no candidate: the edit itself needs a person
 
         return workflow.NeedsHuman(applied.problem, record=too_much)
-    picks = candidates.select(ctx.conn, key, applied.undecided, ocr.word_lists(ctx.cfg["junk"]))
     if not picks:
         _log_agreed(chapter, agreed_units(sc, applied, memo, inputs.cuts))
         copy = library_copy.after_junk(ctx, chapter, applied.edit)
@@ -545,8 +548,6 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
         done = _done(chapter, key, applied, members, Kept(row["scan"], inputs.watermarks))
         return _with_take(done, copy)
     limit = ctx.cfg["junk"]["review_limit"]
-    rows = [candidates.find(ctx.conn, decisions, p["kind"], p["key"]) for p in picks]
-    held = [r for r in rows if r is not None and (r["verdict"] == "unsure" or candidates.stuck(r, limit))]
     if held:
         # the chapter keeps the candidates it waits on open, so junk decide can name them
         found = [None if r is None else int(r["id"]) for r in rows]
@@ -577,7 +578,7 @@ type Memo = dict[tuple[str, str], db.Row | None]  # a decide's lookups: (unit ki
 
 
 class DecideInputs(NamedTuple):
-    """A decide's inputs but its scan: the decision lookup, its memo, the known watermark keys and the cut decisions.
+    """A decide's inputs but its scan: the decision lookup, its memo, the known watermark keys, the cut decisions.
 
     The lookup is over the series' decisions, each answer kept in memo; the watermark keys sorted; the cut decisions as
     store.Decisions.cuts gives them.
@@ -587,6 +588,7 @@ class DecideInputs(NamedTuple):
     memo: Memo
     watermarks: list[str]
     cuts: list[db.Row]
+    decisions: store.Decisions
 
 
 def decide_inputs(conn: db.Connection, decisions: store.Decisions) -> DecideInputs:
@@ -601,7 +603,49 @@ def decide_inputs(conn: db.Connection, decisions: store.Decisions) -> DecideInpu
     known = conn.execute(
         "SELECT key FROM junk_watermark WHERE series_key = %s ORDER BY key", (decisions.series_key,)
     ).fetchall()
-    return DecideInputs(decide_unit, memo, [r["key"] for r in known], decisions.cuts())
+    return DecideInputs(decide_unit, memo, [r["key"] for r in known], decisions.cuts(), decisions)
+
+
+class Verdict(NamedTuple):
+    """What a decide makes of a chapter's stored scan, before any write (verdict).
+
+    applied: the decisions applied (its watermarks those the chapter's own removals found, own_watermarks); members:
+    the rest-of-card bundle members (strip_units.rest_members); picks: the candidates it would wait on (none when the
+    edit is refused); rows: each pick's open candidate row, or None (a new candidate); held: the rows Claude was unsure
+    of or that are stuck (candidates.stuck), which hold the chapter for a person.
+    """
+
+    applied: chapter_scan.Applied
+    members: list[strip_units.RestPiece]
+    picks: list[candidates.Candidate]
+    rows: list[db.Row | None]
+    held: list[db.Row]
+
+
+def verdict(
+    conn: db.Connection,
+    cfg: config.Config,
+    sc: chapter_scan.Scan,
+    inputs: DecideInputs,
+    render: Callable[[int, int], Image.Image] | None,
+) -> Verdict:
+    """Return what the decide makes of a stored scan with these inputs; reads, writes nothing (the stage's held rule).
+
+    A refused edit (applied.problem) has no picks. render: a strip's pixels (Pages.render), None for pages.
+    """
+    decisions = inputs.decisions
+    applied = chapter_scan.apply(sc, inputs.decide_unit, inputs.watermarks, inputs.cuts, render)
+    applied = applied._replace(
+        watermarks=own_watermarks(applied.watermarks, applied.edit["strip_removed"], inputs.memo)
+    )
+    members = strip_units.rest_members(applied.rest, lambda sig: decisions.judged_keep(images.sig_from_str(sig)))
+    if applied.problem:
+        return Verdict(applied, members, [], [], [])
+    picks = candidates.select(conn, decisions.series_key, applied.undecided, ocr.word_lists(cfg["junk"]))
+    limit = cfg["junk"]["review_limit"]
+    rows = [candidates.find(conn, decisions, p["kind"], p["key"]) for p in picks]
+    held = [r for r in rows if r is not None and (r["verdict"] == "unsure" or candidates.stuck(r, limit))]
+    return Verdict(applied, members, picks, rows, held)
 
 
 def own_watermarks(found: Sequence[str], removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
@@ -822,11 +866,20 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
     ).fetchone()
     if row is None:
         return True
-    limit = ctx.cfg["junk"]["review_limit"]
+    return wait_state(ctx.conn, row, ctx.cfg["junk"]["review_limit"])
+
+
+def wait_state(conn: db.Connection, row: db.Row, limit: int) -> bool | workflow.NeedsHuman:
+    """Return whether a current scan's junk_decision wait is over: True, NeedsHuman or False; reads only.
+
+    row: the chapter's current junk_scan row (its candidates and bundles). Over when a candidate it waits on is gone or
+    covered by a decision (a cut covers none), or it waits on none; else NeedsHuman when one is unsure or stuck (limit:
+    junk.review_limit); else False.
+    """
     ids = _candidate_ids(row["candidates"])
     held: list[db.Row] = []
-    decisions = store.by_series(ctx.conn)
-    by_id = {c["id"]: c for c in ctx.conn.execute("SELECT * FROM junk_candidate WHERE id = ANY(%s)", (ids,)).fetchall()}
+    decisions = store.by_series(conn)
+    by_id = {c["id"]: c for c in conn.execute("SELECT * FROM junk_candidate WHERE id = ANY(%s)", (ids,)).fetchall()}
     for cid in ids:
         c = by_id.get(cid)
         if c is None:

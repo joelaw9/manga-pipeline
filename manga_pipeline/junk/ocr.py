@@ -5,7 +5,9 @@ chapter's units (only a chapter's unmatched edge blocks and probes are read). Ra
 on onnxruntime, on device `junk.ocr_device`:
 
 - cpu: onnxruntime (CI, any machine);
-- dml: onnxruntime-directml (Windows GPU); DirectML crashes when 2 threads run sessions at once: 1 engine only;
+- dml: onnxruntime-directml (Windows GPU); DirectML crashes when 2 threads run sessions at once: 1 engine only
+  (a process may also hold 1 Korean engine for `lines`, which `junk cut` uses one read at a time, never beside
+  `texts`);
 - cuda: onnxruntime-gpu with its CUDA wheels (Linux NVIDIA); onnxruntime.preload_dlls() finds the wheel libraries.
 
 `text` scales the image to WIDTH and reads it in overlapping tiles (a tall unit is otherwise shrunk until its text is
@@ -24,6 +26,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TypedDict
 
 import numpy as np
@@ -52,17 +55,25 @@ PARAMS: dict[str, dict[str, str | int | bool]] = {
 type Reader = Callable[[NDArray[np.uint8]], list[str]]  # 1 engine: a tile's text lines
 
 
+type Line = tuple[int, int, str]  # a text line: its top and bottom row (bottom exclusive) and its text
+type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 Korean engine: a tile's lines with their rows
+# the Korean recognizer `lines` reads with (RapidOCR's korean_PP-OCRv5_rec_mobile, vendored: the wheel lacks it)
+KOREAN_MODEL = Path(__file__).resolve().parents[2] / "models" / "korean_PP-OCRv5_rec_mobile.onnx"
+LINE_WIDTH = 1500  # px: `lines` scales to this width (Korean credit lines read best there, plan junk-cut-credit-rows)
+
+
 @dataclass
-class _Engines:
+class _Engines[R]:
     """A device's engines: those not reading now, how many were made, and how many may be (the most workers asked)."""
 
-    idle: queue.Queue[Reader] = field(default_factory=queue.Queue[Reader])
+    idle: queue.Queue[R] = field(default_factory=queue.Queue[R])
     made: int = 0
     cap: int = 1
 
 
-_engines: dict[str, _Engines] = {}
-_making = threading.Lock()  # guards _engines and makes 1 engine at a time
+_engines: dict[str, _Engines[Reader]] = {}
+_line_engines: dict[str, _Engines[LineReader]] = {}  # `lines`' engines: 1 per device, reads are 1 at a time
+_making = threading.Lock()  # guards both pools and makes 1 engine at a time
 
 
 class OcrError(Exception):
@@ -137,6 +148,39 @@ def _new_reader(device: str) -> Reader:
     return read
 
 
+def _new_line_reader(device: str) -> LineReader:
+    """Return a Korean reader of 1 tile: its lines with their rows (RapidOCR, the vendored Korean recognizer)."""
+    import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
+    from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
+    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
+
+    if device == "cuda":
+        onnxruntime.preload_dlls()
+    engine = RapidOCR(
+        params={
+            **PARAMS[device],
+            "Rec.lang_type": LangRec.KOREAN,
+            "Rec.ocr_version": OCRVersion.PPOCRV5,
+            "Rec.model_type": ModelType.MOBILE,
+            "Rec.model_path": str(KOREAN_MODEL),
+        }
+    )
+
+    def read(array: NDArray[np.uint8]) -> list[Line]:
+        result = engine(array)
+        if not isinstance(result, RapidOCROutput):
+            msg = f"RapidOCR returned {type(result).__name__}, not its full result"
+            raise TypeError(msg)
+        if result.boxes is None or result.txts is None:
+            return []
+        return [
+            (int(min(y for _, y in box)), int(max(y for _, y in box)) + 1, txt)
+            for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
+        ]
+
+    return read
+
+
 def tiles(im: Image.Image) -> list[Image.Image]:
     """Horizontal slices of im, at most TILE_PX tall, overlapping by TILE_OVERLAP."""
     if im.height <= TILE_PX:
@@ -162,15 +206,15 @@ def _check_device(device: str) -> None:
         raise ValueError(msg)
 
 
-def _take(device: str) -> Reader:
-    """Return an idle engine of `device`, making one while fewer than its cap exist, else waiting for one."""
+def _take[R](pool: dict[str, _Engines[R]], device: str, make: Callable[[str], R]) -> R:
+    """Return an idle engine of `device` in `pool`, making one while fewer than its cap exist, else waiting for one."""
     with _making:
-        engines = _engines.setdefault(device, _Engines())
+        engines = pool.setdefault(device, _Engines[R]())
         try:
             return engines.idle.get_nowait()
         except queue.Empty:
             if engines.made < engines.cap:
-                read = _new_reader(device)
+                read = make(device)
                 engines.made += 1
                 return read
     return engines.idle.get()
@@ -183,7 +227,7 @@ def text(im: Image.Image, device: str) -> str:
     """
     _check_device(device)
     im = scale(im)
-    read = _take(device)
+    read = _take(_engines, device, _new_reader)
     try:
         t0 = time.perf_counter()
         lines: list[str] = []
@@ -193,6 +237,29 @@ def text(im: Image.Image, device: str) -> str:
         _engines[device].idle.put(read)
     log.debug("ocr %s %dx%d -> %d line(s) %.3fs", device, im.width, im.height, len(lines), time.perf_counter() - t0)
     return "\n".join(lines).replace("\x00", "")
+
+
+def lines(im: Image.Image, device: str) -> list[Line]:
+    """Return the text lines read in im with the Korean recognizer, each with its rows in im's own pixels.
+
+    im is scaled to LINE_WIDTH and read in tiles as `text` reads; a line in a tile overlap may come back twice.
+    """
+    _check_device(device)
+    scaled = scale(im, LINE_WIDTH)
+    ratio = im.height / scaled.height
+    read = _take(_line_engines, device, _new_line_reader)
+    out: list[Line] = []
+    try:
+        y = 0
+        for t in tiles(scaled):
+            for top, bottom, txt in read(np.asarray(t)):
+                a = min(im.height, max(0, round((y + top) * ratio)))
+                b = min(im.height, max(a, round((y + bottom) * ratio)))
+                out.append((a, b, txt.replace("\0", "")))
+            y += TILE_PX - TILE_OVERLAP
+    finally:
+        _line_engines[device].idle.put(read)
+    return out
 
 
 def texts(images: Sequence[Image.Image], device: str, workers: int) -> list[str]:

@@ -2,7 +2,7 @@
 
 Each command returns the lines it prints (the entry point prints them). `survey`, `measure` and `search` change
 nothing; `switch`, `replace` and `retire` change Suwayomi's library and download queue and the series' manga links,
-nothing else. Every path is a stored path made local (config.to_local).
+nothing else; `new` also adds a new series' row. Every path is a stored path made local (config.to_local).
 """
 
 import statistics
@@ -10,9 +10,22 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from manga_pipeline import archive, config, db, errors, library_copy, names, redownload, rewrite, validation, workflow
+from manga_pipeline import (
+    archive,
+    config,
+    db,
+    errors,
+    identify,
+    library_copy,
+    names,
+    redownload,
+    rewrite,
+    validation,
+    workflow,
+)
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
+from manga_pipeline.metadata import check
 from manga_pipeline.replies import suwayomi as suwayomi_replies
 
 RECENT = 10  # a series' combined measures are over its latest this many confirmed published files
@@ -400,6 +413,51 @@ def switch(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
         ctx.suwayomi.set_in_library(manga_id, in_library=True)
     done = f"manga {manga_id} {found['title']} linked to series {series_id} and in Suwayomi's library"
     return [f"{done}: its new chapters download; source replace queues its copies of published files"]
+
+
+def new_series(ctx: workflow.Context, manga_id: int, name: str) -> list[str]:
+    """Make the manga a new series of its own, named name, before it is discovered (SPEC "Source review").
+
+    1 transaction: the series row (origin new, not admitted; name its admission name, confirmed: its ids are not
+    compared with other series'), the manga's link, its check due at once; then the manga goes into Suwayomi's
+    library. No alt_name: the manga's title could carry another type suffix than name's, which the search would read.
+    Refused: an empty name, a name series.only does not hold, an unknown manga or uninstalled source, a linked manga.
+    """
+    name = name.strip()
+    if not name:
+        msg = "--name is empty"
+        raise workflow.Refused(msg)
+    if not workflow.in_scope(ctx.cfg, [name], None):
+        msg = f"series.only does not hold {name!r}: add it there first, or the series is never worked"
+        raise workflow.Refused(msg)
+    found, _ = manga(ctx, manga_id)
+    with db.transaction(ctx.conn):
+        row = ctx.conn.execute(
+            """SELECT s.id, s.kavita_series_id FROM suwayomi_manga m JOIN series s ON s.id = m.series_id
+            WHERE m.manga_id = %s""",
+            (manga_id,),
+        ).fetchone()
+        if row is not None:
+            way = (
+                f"source retire {row['id']} {manga_id} --yes there first"
+                if row["kavita_series_id"] is not None
+                else f"series new {row['id']} --name NAME if it is held; if source new made it, add the manga to"
+                " Suwayomi's library"
+            )
+            msg = f"manga {manga_id} is linked to series {row['id']}: {way}"
+            raise workflow.Refused(msg)
+        series_id = db.one_row(
+            ctx.conn,
+            """INSERT INTO series (name, origin, admit_name, admit_confirmed) VALUES (%s, 'new', %s, true)
+            RETURNING id""",
+            (name, name),
+        )[0]
+        identify.link_manga(ctx.conn, found, series_id)
+        check.make_urgent(ctx.conn, series_id)
+    if not found["inLibrary"]:
+        ctx.suwayomi.set_in_library(manga_id, in_library=True)
+    done = f"manga {manga_id} {found['title']} is new series {series_id} ({name}), in Suwayomi's library"
+    return [f"{done}: the next intake checks and admits it; its new chapters download, its existing ones when queued"]
 
 
 def replace(ctx: workflow.Context, series_id: int, manga_id: int, file_ids: Sequence[int] | None) -> list[str]:
