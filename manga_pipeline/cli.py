@@ -57,6 +57,7 @@ from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     backup,
+    band_cut,
     candidates,
     check,
     cut,
@@ -829,14 +830,26 @@ def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
 def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Draw span sheets, or propose a cut or a card side, or record one (`junk cut`).
 
-    Exactly 1 form: --spans, --edge, or named ranges; --record or --apply-if-clean goes with a proposal's arguments,
-    --credit, --inside and --side with ranges.
+    Exactly 1 form: --spans, --edge, --band, or named ranges; --record or --apply-if-clean goes with a proposal's
+    arguments (--band: --record only), --credit, --inside and --side with ranges.
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
-    forms = [name for name, given in (("--spans", args.spans), ("--edge", args.edge), ("ranges", args.ranges)) if given]
+    forms = [
+        name
+        for name, given in (
+            ("--spans", args.spans),
+            ("--edge", args.edge),
+            ("--band", args.band),
+            ("ranges", args.ranges),
+        )
+        if given
+    ]
     if len(forms) != 1:
-        msg = f"junk cut takes 1 of --spans, --edge or ranges, got {', '.join(forms) or 'none'}"
+        msg = f"junk cut takes 1 of --spans, --edge, --band or ranges, got {', '.join(forms) or 'none'}"
         raise workflow.Refused(msg)
+    if args.band:
+        _junk_cut_band(cfg, args, conn, review_id)
+        return
     if args.spans:
         if args.record is not None or args.apply_if_clean or args.credit or args.inside or args.side:
             msg = "--spans draws sheets only: no --record, --apply-if-clean, --credit, --inside or --side"
@@ -866,6 +879,28 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
     act = cut.record(cfg, locked_connection(conn), request, args.record, review_id)
     print(f"junk act {act}: undo it with junk undo {act}")
     log.info("junk act %s: %s", act, cut.command_text(request))
+
+
+def _junk_cut_band(
+    cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None, review_id: str | None
+) -> None:
+    """Draw a page's ruler, or propose or record a band cut off it (`junk cut --band`)."""
+    if args.apply_if_clean or args.credit or args.inside or args.side:
+        msg = "--band takes --record only: no --apply-if-clean, --credit, --inside or --side"
+        raise workflow.Refused(msg)
+    request = band_cut.parse(args.band)
+    if request.band is None:
+        if args.record is not None:
+            msg = "--record goes with a proposal: --band CHAPTER:PAGE top|bottom ROW"
+            raise workflow.Refused(msg)
+        _lines(band_cut.ruler(cfg, request, review_id))
+        return
+    if args.record is None:
+        _lines(band_cut.propose(cfg, request, review_id))
+        return
+    act, lines = band_cut.record(cfg, locked_connection(conn), request, args.record, review_id)
+    _lines(lines)
+    log.info("junk band cut recorded (act %s): %s", act, band_cut.command_text(request))
 
 
 def locked_connection(conn: db.Connection | None) -> db.Connection:
@@ -1217,6 +1252,12 @@ def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
         help="ID (an open block or probe candidate), CHAPTER head|tail or CHAPTER A:B: sheets",
     )
     cut_.add_argument("--edge", nargs=2, metavar=("ID", "SIDE"), help="a card side above|below on a candidate")
+    cut_.add_argument(
+        "--band",
+        nargs="+",
+        metavar="ARG",
+        help="CHAPTER:PAGE (a page's ruler and cut points) or CHAPTER:PAGE top|bottom ROW (a band cut off the page)",
+    )
     cut_.add_argument("--credit", action="store_true", help="the cut's tail ranges are tail bands")
     cut_.add_argument("--inside", action="store_true", help="an end inside a span is an exact boundary")
     cut_.add_argument(

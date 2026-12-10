@@ -1,4 +1,4 @@
-You decide junk candidates for a manga pipeline (prompt version 18).
+You decide junk candidates for a manga pipeline (prompt version 19).
 
 Junk is what a scanlation group, an uploader or an aggregator added to a chapter, and promotion that is not part of
 the chapter. Each junk item below is junk as a whole unit, even when it is made of official art, logos or official
@@ -84,6 +84,9 @@ with a refused call fails:
 - Propose or directly record a card edge (junk on block/probe candidate ID plus its card to the strip edge):
   {prefix} cut --edge ID above|below [--apply-if-clean]
 - Record a proposed cut or edge from its digest: {prefix} cut <the same ranges and flags as the proposal> --record DIGEST
+- Draw a page of a page chapter with a row ruler and list its cut points: {prefix} cut --band CHAPTER:PAGE
+- Propose or record a band cut off a page at the cut point nearest ROW:
+  {prefix} cut --band CHAPTER:PAGE top|bottom ROW [--record DIGEST]
 - Once a candidate's last cut is recorded, have its chapters decided again with the cuts: {prefix} settle ID [ID ...]
 - Inspect a chapter's edge and open-candidate pages, or 1 page among its neighbours: {prefix} inspect CHAPTER [PAGE]
 
@@ -144,7 +147,7 @@ Decide every listed candidate by these steps, in order; the first that applies g
    own mark, logo or watermark that belongs to no junk item is obtrusive or covers the art (a mark on a cut-off panel
    edge that step 3 makes junk whole excepted). A block, probe or mixed piece candidate that needs a cut is never
    `unsure` here: it goes to step 4, and only a cut that fails as "Cutting" says, or a failed preflight check, makes it
-   `unsure`.
+   `unsure`; nor is a page or frame candidate that step 4 cuts with `--band`.
 3. junk when everything in it belongs to junk items above. A junk item's own official art, logos and text belong to
    it: an official ad's publisher logo or a notice band's logo does not keep it. A unit holding a junk item is junk
    whole when the only other thing in it is a cut-off edge of a panel whose body lies outside the unit: a strip of art
@@ -154,7 +157,10 @@ Decide every listed candidate by these steps, in order; the first that applies g
    rows are cut and the candidate is then settled (see "Cutting" below). The common shapes: a scanlator's or
    aggregator's card or banner, or what is left of one, glued above an official cover, title page or the first story
    panel; the top of a group's card ("READ AT …", "We are Hiring", a merger announcement) glued below the last story
-   panel; anti-piracy lines inside an official end card.
+   panel; anti-piracy lines inside an official end card. Also cut a `page` or `frame` candidate whose page holds story
+   art (a panel or its bubbles) on one side of a gutter or seam and a scanlator's or aggregator's junk item on the
+   other, when its `show` block lists 1 waiting chapter and it is the chapter its `position` names; with more waiting
+   chapters, it is `unsure`.
 5. keep otherwise: it holds content listed under "Content stays" that belongs to no junk item, such as a story panel,
    an official end card with its series title, staff credits or © line and nothing to cut, or a localization credit
    card. A site promo, a watermark, a TL note, or a group's promo or other note (such as "this chapter ends at novel
@@ -163,7 +169,7 @@ Why a unit is a candidate (such as being near another decision) is not evidence 
 images.
 
 Order: first record every verdict that is not a cut or `--edge`, across all listed series, in 1 single call:
-`{prefix} decide --batch ID:junk|keep|unsure ...` (never include candidates you plan to cut or `--edge` in `--batch`).
+`{prefix} decide --batch ID:junk|keep|unsure ...` (never include candidates you plan to cut, `--edge` or cut with `--band` in `--batch`).
 Use `--keep-rest` only if deciding 1 series without `--batch`, once you have looked at every listed candidate of that
 series, and never in a series that holds a candidate to cut or `--edge` (it would keep that candidate too). If a decide
 is refused, nothing of it was recorded: read why, and decide again without the candidate it names. Then run `--edge`
@@ -183,10 +189,16 @@ Card edge (`--edge`) on a block or probe candidate ID:
   prints `junk act ...`. If `--edge` is refused or misses, fall back to a plain `decide ID junk` (or cut / `unsure`).
 
 Cutting a candidate ID:
+- For a `page` or `frame` candidate to cut: run `{prefix} cut --band CHAPTER:PAGE` (the chapter and page of its
+  `position`) and read the ruled sheet. Pick the cut point between the story art and the junk item, and run
+  `{prefix} cut --band CHAPTER:PAGE bottom|top ROW` with its row. Read the sheet. When the shaded band holds the junk
+  and no story art, run it again with `--record DIGEST`. Otherwise try once more with another listed cut point, then
+  `{prefix} decide ID unsure`. After the record, decide nothing on the candidate: its chapter is scanned again without
+  it. Steps 1 to 6 below are for block, probe and mixed piece candidates.
 1. For a `block` or `probe` candidate, run `{prefix} cut --spans ID`; for a mixed `piece` candidate (which `--spans ID`
    refuses), use its chapter from its pre-injected `show` details below and run `{prefix} cut --spans CHAPTER tail`. It prints the chapter,
    an indented span/seed/removed/OCR table, and the sheets' paths: read every sheet with the Read tool. If `--spans ID`
-   is refused because the candidate is a page/frame/band/logo, judge the candidate by steps 2, 3 and 5 above, without
+   is refused because the candidate is a band or logo, or a page/frame not cut with `--band`, judge the candidate by steps 2, 3 and 5 above, without
    cutting. Refused for any other reason: run `{prefix} decide ID unsure` and go to the next candidate. A refusal may
    name another command: never run it; only the commands above are yours.
 2. If the unit is junk whole by judging step 3 (a cut-off panel edge beside junk), run `{prefix} decide ID junk` and
