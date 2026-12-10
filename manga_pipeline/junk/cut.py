@@ -31,6 +31,7 @@ from manga_pipeline.junk import (
     candidates,
     chains,
     chapter_scan,
+    edges,
     groups,
     ocr,
     review,
@@ -1397,6 +1398,21 @@ def _span_ocr(a: int, b: int, cached: Sequence[tuple[int, int, str]]) -> str | N
     return joined if len(joined) <= OCR_SNIPPET_MAX else joined[: OCR_SNIPPET_MAX - 3] + "..."
 
 
+def _span_edges(s: Strip, kept: Sequence[strip.Rows], window: strip.Rows) -> list[tuple[int, float]]:
+    """Return the straight edge rows (edges.edge_rows) of a span's kept parts in `window`, in strip rows.
+
+    A part's first row (a span start or a removed range's end) is not listed: the table names it already.
+    """
+    out: list[tuple[int, float]] = []
+    for x, y in kept:
+        first, end = max(x + 1, window[0]), min(y, window[1])
+        if first >= end:
+            continue
+        lo, hi = max(0, first - edges.CONTEXT), min(s.layout.height, end + edges.CONTEXT)
+        out += [(lo + r, score) for r, score in edges.edge_rows(s.render(lo, hi), first - lo, end - lo)]
+    return out
+
+
 def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence[UnitMark], device: str) -> list[str]:
     """Return indented lines summarizing spans, credit rows, seeds, removed ranges, candidate ids and cached OCR.
 
@@ -1421,6 +1437,9 @@ def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence
         if snippet is not None:
             parts.append(f"ocr: {snippet}")
         lines.append(" ".join(parts))
+        found = _span_edges(s, uncovered, window)
+        if found:
+            lines.append("    edges: " + ", ".join(f"{r} ({score:.2f})" for r, score in found))
     size = (s.layout.width, s.layout.height)
     lines.extend(
         f"  credit {r.start}:{r.end}: {', '.join(r.roles)} ({CREDIT_NOTE})"
