@@ -1039,11 +1039,35 @@ def test_a_global_keep_beats_an_agreed_junk_and_an_agreed_keep_beats_a_global_ju
 
 
 @budget()
-def test_a_tail_piece_is_never_decided_by_agreement():
-    rows = [stored(1, "A", "piece", sig(), "junk"), stored(2, "B", "piece", sig(), "junk")]
-    assert of(rows).decide("piece", UNIT) is None, "pieces never agree (D4)"
-    blocks = [stored(1, "A", "block", sig(), "junk"), stored(2, "B", "block", sig(), "junk")]
-    assert of(blocks).decide("block", UNIT) is not None, "the same 2 series agree on a block of that key"
+def test_tail_piece_agrees_only_on_junk_within_hamming_2():
+    rows = [stored(1, "A", "piece", sig(), "junk"), stored(2, "B", "block", sig((flip(T, 2),)), "junk")]
+    got = present(of(rows).decide("piece", UNIT))
+    assert (got["verdict"], store.agreeing(got)) == ("junk", (1, 2)), "piece agrees on >=2 series within Hamming 2"
+    far = [stored(1, "A", "piece", sig(), "junk"), stored(2, "B", "block", sig((flip(T, 4),)), "junk")]
+    assert of(far).decide("piece", UNIT) is None, "piece agreement requires Hamming <= 2"
+    keeps = [stored(1, "A", "piece", sig(), "keep"), stored(2, "B", "piece", sig(), "keep")]
+    assert of(keeps).decide("piece", UNIT) is None, "pieces never agree to keep"
+    vetoed = [*rows, stored(3, "C", "probe", sig((flip(T, 5),)), "keep")]
+    assert of(vetoed).decide("piece", UNIT) is None, "1 conflicting keep across AGREE_KINDS vetoes piece agreement"
+
+
+@budget()
+def test_page_and_band_expanded_agreement_and_own_series_opt_out():
+    assert present(of([stored(1, "A", "page", sig(), "junk")]).decide("page", UNIT))["verdict"] == "junk"
+    assert of([stored(1, "A", "page", sig(), "keep")]).decide("page", UNIT) is None, "page keep still needs >=2"
+    assert present(of([stored(1, "A", "block", sig(), "junk")]).decide("band", UNIT))["verdict"] == "junk"
+    assert of([stored(1, "A", "block", sig((flip(T, 2),)), "junk")]).decide("band", UNIT) is None, "1 series needs d==0"
+    band_two = [
+        stored(1, "A", "block", sig((flip(T, 3),)), "junk"),
+        stored(2, "B", "probe", sig((flip(T, 4),)), "junk"),
+    ]
+    assert present(of(band_two).decide("band", UNIT))["verdict"] == "junk", "2 series agree across band/block/probe"
+    opt_out = [*band_two, stored(3, "S", "block", sig(), "keep")]
+    assert present(of(opt_out).decide("band", UNIT))["verdict"] == "keep", (
+        "own-series keep across AGREE_KINDS opts out of band agreement and beats deterministic rules"
+    )
+    band_keeps = [stored(1, "A", "block", sig(), "keep"), stored(2, "B", "block", sig(), "keep")]
+    assert of(band_keeps).decide("band", UNIT) is None, "band agreed keep checks band decisions only"
 
 
 @budget()

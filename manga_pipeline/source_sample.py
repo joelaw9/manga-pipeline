@@ -168,16 +168,23 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
     decisions = store.Decisions(conn, key)
     extracted = chapter_scan.Extracted(paths, [p.name for p in paths], [(m["width"], m["height"]) for m in pages])
     sc: chapter_scan.Scan
+    junk = s.ctx.cfg["junk"]
     if s.layout == "strip":
-        junk = s.ctx.cfg["junk"]
         sc = chapter_scan.scan_strip(extracted, decisions, junk["ocr_device"], junk["ocr_workers"])
     else:
         aspects, _ = chapter_scan.page_aspects(conn, s.series["id"], extracted.sizes)
-        sc = chapter_scan.scan_pages(extracted, [m["junk_signature"] is None for m in pages], aspects, ())
+        sc = chapter_scan.scan_pages(
+            extracted,
+            [m["junk_signature"] is None for m in pages],
+            aspects,
+            (),
+            ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
+        )
 
     inputs = junk_stage.decide_inputs(conn, decisions)
     render = chapter_scan.renderer(extracted) if sc["layout"] == "strip" else None
-    return chapter_scan.apply(sc, inputs.decide_unit, inputs.watermarks, inputs.cuts, render)
+    opts = chapter_scan.ApplyOptions(inputs.watermarks, inputs.cuts, render, ocr.word_lists(junk))
+    return chapter_scan.apply(sc, inputs.decide_unit, opts)
 
 
 def _outcome(verdict: library_copy.Better | library_copy.Duplicate | library_copy.NotSameChapter) -> str:

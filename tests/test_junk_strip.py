@@ -631,7 +631,7 @@ def test_an_unmeasured_tail_piece_fails_fast():
         pytest.fail(f"rows {a}-{b} rendered: no chain or cut acted, so every piece edge is the scan's")
 
     with pytest.raises(ValueError, match="1300-1500 was not measured"):
-        su.decide(sc, decide_unit, render=render)
+        su.decide(sc, decide_unit, su.StripOptions(render=render))
 
 
 @budget(2.0, load="fs")
@@ -931,8 +931,58 @@ def test_an_unsignable_middle_block_makes_no_watermark():
 def test_a_remembered_watermark_starts_no_credit_block_and_decide_names_the_watermark_keys():
     """The chapter of test_without_the_watermark_rule_the_story_before_is_reviewed, in a series that knows 855."""
     sc, decide_unit = tail_chapter([(1000, 1100, 855), (1500, 1800, 1)], [piece(1100, 1500), piece(1800, 1900)])
-    got = su.decide(sc, decide_unit, [images.sig_from_str(tsig(855))])
+    got = su.decide(sc, decide_unit, su.StripOptions([images.sig_from_str(tsig(855))]))
     reviewed = [(u["start"], u["end"]) for u in got["undecided"] if u["kind"] == "piece"]
     assert reviewed == [(1800, 1900)], "the story after the watermark is no tail piece"
     assert got["watermarks"] == [tsig(855)], "decide names the key for the series to remember"
     assert su.decide(sc, decide_unit)["watermarks"] == [], "without the series' memory 855 is a credit here"
+
+
+# ---------------------------------------------------------------- deterministic unjoined-small-block rules (auto_rules)
+
+
+@budget()
+def test_domain_and_qr_rules_remove_unjoined_small_block_only_and_obey_series_keep():
+    words: su.ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": ["yen press"]}
+    sig_a = images.sig_to_str(images.signature(fx.manga_page((800, 300), seed=11)))
+    sig_b = images.sig_to_str(images.signature(fx.manga_page((800, 300), seed=22)))
+    sc: su.StripScan = {
+        "layout": "strip",
+        "width": 800,
+        "height": 4000,
+        "gaps": [[0, 20], [320, 360], [3660, 3700]],
+        "spans": [[20, 320], [360, 3660], [3700, 4000]],
+        "blocks": [
+            {"start": 20, "end": 320, "sig": sig_a, "where": "head", "joins": [], "text": "Read at asura.gg"},
+            {
+                "start": 3700,
+                "end": 4000,
+                "sig": sig_b,
+                "where": "tail",
+                "joins": [
+                    {
+                        "start": 3900,
+                        "end": 4000,
+                        "sig": sig_b,
+                        "uniform": False,
+                        "rest": {"start": 3700, "end": 3900, "sig": sig_a},
+                    }
+                ],
+                "text": "Read at asura.gg",
+            },
+        ],
+        "short": [],
+        "measured": {},
+        "middle": [],
+    }
+    opts = su.StripOptions(words=words)
+    out = su.decide(sc, lambda _k, _s: None, opts)
+    assert [(r["start"], r["end"], r["why"]) for r in out["removed"] if r["why"] != "join"] == [
+        (20, 320, "rule:domain-junk")
+    ], "unjoined small head block is removed by rule; joined tail block is NOT auto-removed"
+    assert any(u["start"] == 3700 for u in out["undecided"]), "joined block stays undecided for Claude"
+
+    # Series keep ALWAYS beats rule:domain-junk
+    keep_row = db_row(id=99, verdict="keep", key=sig_a, chain=None, decided_at=DECIDED, decider="human")
+    kept = su.decide(sc, lambda k, s: keep_row if k == "block" and s == sig_a else None, opts)
+    assert kept["removed"] == [], "series keep overrides rule:domain-junk"

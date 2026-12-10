@@ -432,7 +432,7 @@ def test_redecide_series_writes_a_decision_in_another_series_and_undo_retires_it
 
 
 @budget(load="db")
-def test_redecide_series_refuses_the_rows_own_series_a_piece_and_a_series_holding_the_key(site):
+def test_redecide_series_refuses_the_rows_own_series_and_a_series_holding_the_key_but_allows_piece(site):
     _cfg, conn = site
     more_series(conn, "U")
     s = decide(conn, "S", FAR[0], "junk")
@@ -456,12 +456,15 @@ def test_redecide_series_refuses_the_rows_own_series_a_piece_and_a_series_holdin
     before = active(conn)
     for ids, series, why in (
         ([s], ["S"], "own: re-decide it without --series"),
-        ([piece], ["T"], "agreement never decides one"),
         ([s], ["U"], f"its own decision {held}"),
     ):
         with pytest.raises(review.Refused, match=why):
             redecide.redecide_in(conn, ids, "keep", series, AT)
     assert active(conn) == before, "nothing is written"
+    redecide.redecide_in(conn, [piece], "keep", ["T"], AT)
+    got = store.Decisions(conn, "T").decide("piece", store.parse_key("piece", key(FAR[1])))
+    assert got is not None
+    assert got["verdict"] == "keep"
 
 
 @budget(load="db")

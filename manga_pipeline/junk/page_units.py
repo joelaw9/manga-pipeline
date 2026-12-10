@@ -15,6 +15,7 @@ Constants are the bulk converter's, frozen: the stored decisions were made with 
 """
 
 import base64
+import logging
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -27,7 +28,9 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import frames, logo_units, store
+from manga_pipeline.junk import auto_rules, frames, logo_units, ocr, store
+
+log = logging.getLogger(__name__)
 
 
 class BandSettings(strip.SliceRepair, strip.Restitch):
@@ -86,6 +89,7 @@ class Band(TypedDict):
     how: str
     sig: str
     box: list[int]
+    meta: NotRequired[auto_rules.BandMeta]
 
 
 class TextFeatures(TypedDict):
@@ -573,6 +577,32 @@ def _page_rows(i: int, im: Image.Image, found: Sequence[Band], size: strip.Size)
     return rows
 
 
+def attach_band_meta(
+    sc: PageScan | SplitScan,
+    paths: Sequence[Path],
+    ocr_bands: Callable[[Sequence[Image.Image]], list[str]],
+) -> None:
+    """Measure band_metrics, QR URLs and OCR text on signable bands of `sc`, attaching `meta` in place."""
+    if sc["split"] is True or not sc["bands"]:
+        return
+    page = _OnePage(paths)
+    todo: list[tuple[Band, Image.Image, auto_rules.BandMetrics, list[str]]] = []
+    for key, listed in sc["bands"].items():
+        i = int(key)
+        for b in listed:
+            if store.unsignable("band", b["sig"]):
+                continue
+            x0, y0, x1, y1 = b["box"]
+            crop = page(i).crop((x0, y0, x1, y1))
+            rgb = np.asarray(crop)
+            todo.append((b, crop, auto_rules.band_metrics(rgb), auto_rules.qr_urls(rgb)))
+    if not todo:
+        return
+    read = ocr_bands([im for _, im, _, _ in todo])
+    for (b, _, metrics, urls), txt in zip(todo, read, strict=True):
+        b["meta"] = {**metrics, "ocr_text": txt, "qr_urls": urls}
+
+
 def scan(
     paths: Sequence[Path],
     names: Sequence[str],
@@ -775,41 +805,66 @@ def _own_shape_pages(sc: PageScan) -> set[int]:
     }
 
 
-def _band_pass(
-    bands: Mapping[str, Sequence[Band]],
-    sizes: Sequence[strip.Size],
-    skip: Container[int],
-    own_shape: Container[int],
-    decide_unit: store.DecideUnit,
-) -> _BandPass:
-    """Apply the band decisions to the band pages (scan "bands") but those in `skip` (dropped).
+def _band_rule_verdict(b: Band, words: ocr.WordLists | None) -> str | None:
+    if words is None or (meta := b.get("meta")) is None:
+        return None
+    return auto_rules.band_verdict(meta, b["height"], words)
 
-    An unsignable band is no band (no decision could be written on it): the page is judged as a page. An undecided
-    band on a page in `own_shape` (_own_shape_pages) has no per-chapter reason, so a page whose bands are all such is
-    judged as a page too (not banded): no unit of it would offer it otherwise.
-    """
-    crops: dict[int, list[int]]
-    units: list[BandUnit]
-    banded: set[int]
-    too_much: set[int]
-    crops, units, banded, too_much = {}, [], set(), set()
-    for key, listed in bands.items():
+
+def _page_band_hits(
+    i: int,
+    found: Sequence[Band],
+    *,
+    in_own_shape: bool,
+    decide_unit: store.DecideUnit,
+    words: ocr.WordLists | None,
+) -> tuple[list[Band], list[BandUnit], bool]:
+    hits: list[Band] = []
+    units: list[BandUnit] = []
+    decided = False
+    for b in found:
+        row = decide_unit("band", b["sig"])
+        if row is not None:
+            decided = True
+            if row["verdict"] == "junk":
+                hits.append(b)
+            continue
+        rule = _band_rule_verdict(b, words)
+        if rule == "junk":
+            log.info("junk rule:band-ocr-junk: page %d %s band", i, b["where"])
+            decided = True
+            hits.append(b)
+        else:
+            if rule == "keep":
+                log.info("junk rule:band-art-keep: page %d %s band suppressed", i, b["where"])
+            units.append(_band_unit(i, b, [o for o in found if o is not b], own_shape=in_own_shape or rule == "keep"))
+    return hits, units, decided
+
+
+def _band_pass(
+    sc: PageScan,
+    skip: Container[int],
+    decide_unit: store.DecideUnit,
+    words: ocr.WordLists | None = None,
+) -> _BandPass:
+    """Apply band decisions and deterministic rules to the band pages of `sc` (excluding `skip`)."""
+    sizes = [(w, h) for w, h in sc["sizes"]]
+    own_shape = _own_shape_pages(sc)
+    crops: dict[int, list[int]] = {}
+    units: list[BandUnit] = []
+    banded: set[int] = set()
+    too_much: set[int] = set()
+    for key, listed in sc["bands"].items():
         i = int(key)
         if i in skip:
             continue
         found = [b for b in listed if not store.unsignable("band", b["sig"])]
         if not found:
             continue
-        hits: list[Band] = []
-        decided = False
-        for b in found:
-            row = decide_unit("band", b["sig"])
-            if row is None:
-                units.append(_band_unit(i, b, [o for o in found if o is not b], own_shape=i in own_shape))
-            else:
-                decided = True
-                if row["verdict"] == "junk":
-                    hits.append(b)
+        hits, page_units_, decided = _page_band_hits(
+            i, found, in_own_shape=i in own_shape, decide_unit=decide_unit, words=words
+        )
+        units.extend(page_units_)
         if decided or i not in own_shape:
             banded.add(i)
         box = _crop(hits, sizes[i]) if hits else None
@@ -858,7 +913,7 @@ def _reasons(sc: PageScan, banded: set[int], joined: set[int]) -> dict[int, list
     return reasons
 
 
-def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecision:
+def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.WordLists | None = None) -> PageDecision:
     """Apply decisions to a page-format scan.
 
     decide_unit(kind, key text) -> the deciding row or None. Returns {"edit": the page-layout keys of the chapter edit,
@@ -876,7 +931,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     content, sizes = sc["content"], [(w, h) for w, h in sc["sizes"]]
     edge = _edge_pass(sc["edges"], decide_unit)
     drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
-    band = _band_pass(sc["bands"], sizes, drops, _own_shape_pages(sc), decide_unit)
+    band = _band_pass(sc, drops, decide_unit, words)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
     # a halved pair is 1 image: rejoined (once: a band cropped off its second half can make slice repair find it too)
     joins += [p for p in sc["halves"] if not drops & set(p) and p not in joins]

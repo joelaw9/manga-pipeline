@@ -331,8 +331,15 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 rows = ", ".join(f"{s}-{e}" for s, e in nul)
                 return workflow.NeedsHuman(f"OCR text of strip rows {rows} holds a NUL character: it cannot be stored")
         else:
+            junk = ctx.cfg["junk"]
             uniform = [m["junk_signature"] is None for m in measured]
-            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes), offered)
+            sc = chapter_scan.scan_pages(
+                pages,
+                uniform,
+                _aspects(ctx, series, sizes),
+                offered,
+                ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
+            )
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
     problems = chapter_scan.offer_problems(sc, names, offered)
@@ -634,14 +641,16 @@ def verdict(
     A refused edit (applied.problem) has no picks. render: a strip's pixels (Pages.render), None for pages.
     """
     decisions = inputs.decisions
-    applied = chapter_scan.apply(sc, inputs.decide_unit, inputs.watermarks, inputs.cuts, render)
+    words = ocr.word_lists(cfg["junk"])
+    opts = chapter_scan.ApplyOptions(inputs.watermarks, inputs.cuts, render, words)
+    applied = chapter_scan.apply(sc, inputs.decide_unit, opts)
     applied = applied._replace(
         watermarks=own_watermarks(applied.watermarks, applied.edit["strip_removed"], inputs.memo)
     )
     members = strip_units.rest_members(applied.rest, lambda sig: decisions.judged_keep(images.sig_from_str(sig)))
     if applied.problem:
         return Verdict(applied, members, [], [], [])
-    picks = candidates.select(conn, decisions.series_key, applied.undecided, ocr.word_lists(cfg["junk"]))
+    picks = candidates.select(conn, decisions.series_key, applied.undecided, words)
     limit = cfg["junk"]["review_limit"]
     rows = [candidates.find(conn, decisions, p["kind"], p["key"]) for p in picks]
     held = [r for r in rows if r is not None and (r["verdict"] == "unsure" or candidates.stuck(r, limit))]

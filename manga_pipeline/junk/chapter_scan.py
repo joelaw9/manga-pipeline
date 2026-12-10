@@ -95,12 +95,21 @@ def renderer(pages: Extracted) -> Callable[[int, int], Image.Image]:
     return render
 
 
-def scan_pages(pages: Extracted, uniform: Sequence[bool], aspects: Sequence[float], offered: Collection[int]) -> Scan:
+def scan_pages(
+    pages: Extracted,
+    uniform: Sequence[bool],
+    aspects: Sequence[float],
+    offered: Collection[int],
+    ocr_bands: Callable[[Sequence[Image.Image]], list[str]] | None = None,
+) -> Scan:
     """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
 
     offered: the pages a person offered (`junk offer`): units of the scan (page_units.with_offers).
+    ocr_bands: optional batched OCR reader for signable bands (`ocr.texts`).
     """
     sc = page_units.scan(pages.paths, pages.names, pages.sizes, uniform, aspects)
+    if ocr_bands is not None:
+        page_units.attach_band_meta(sc, pages.paths, ocr_bands)
     return page_units.with_offers(sc, pages.paths, uniform, offered)
 
 
@@ -174,19 +183,18 @@ class Applied(NamedTuple):
     rest: list[strip_units.RestGap]
 
 
-def apply(
-    sc: Scan,
-    decide_unit: store.DecideUnit,
-    watermarks: Sequence[str],
-    cuts: Sequence[db.Row] = (),
-    render: Callable[[int, int], Image.Image] | None = None,
-) -> Applied:
-    """Apply the decisions on a scan: its layout's, then the logos' on what that leaves.
+class ApplyOptions(NamedTuple):
+    """Optional inputs to `apply`: watermark keys, cuts, strip renderer, and OCR word lists."""
 
-    A strip's layout decisions take the series' known watermarks (junk_watermark keys), its cut decisions
-    (store.Decisions.cuts) and render (renderer; called only when a chain or a cut decision is tried); a refused strip
-    edit stops before the logos.
-    """
+    watermarks: Sequence[str] = ()
+    cuts: Sequence[db.Row] = ()
+    render: Callable[[int, int], Image.Image] | None = None
+    words: ocr.WordLists | None = None
+
+
+def apply(sc: Scan, decide_unit: store.DecideUnit, opts: ApplyOptions | None = None) -> Applied:
+    """Apply the decisions and optional deterministic rules on a scan: its layout's, then the logos'."""
+    watermarks, cuts, render, words = opts or ApplyOptions()
     edit: plan.ChapterEdit = {
         "drop_pages": [],
         "bands": [],
@@ -200,7 +208,8 @@ def apply(
     undecided: list[candidates.Unit]
     rest: list[strip_units.RestGap] = []
     if sc["layout"] == "strip":
-        got = strip_units.decide(sc, decide_unit, [images.sig_from_str(k) for k in watermarks], cuts, render)
+        strip_opts = strip_units.StripOptions([images.sig_from_str(k) for k in watermarks], cuts, render, words)
+        got = strip_units.decide(sc, decide_unit, strip_opts)
         if got["misses"]:
             return Applied(edit, [], [], "; ".join(got["misses"]), [])
         if got["kept_problem"]:
@@ -211,7 +220,7 @@ def apply(
         undecided = [*got["undecided"], *logos["undecided"]]
         rest = got["rest"]
     else:
-        got = page_units.decide(sc, decide_unit)
+        got = page_units.decide(sc, decide_unit, words)
         edit = {**edit, **got["edit"]}
         logos = logo_units.decide(sc["marks"], logo_units.page_survives(edit), decide_unit)
         undecided = [*got["undecided"], *logos["undecided"]]

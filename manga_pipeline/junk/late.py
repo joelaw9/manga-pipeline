@@ -18,7 +18,7 @@ from PIL import Image
 from manga_pipeline import archive, config, conversions, db, errors, images, page_store, strip, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
-from manga_pipeline.junk import anchored, chapter_scan, store
+from manga_pipeline.junk import anchored, chapter_scan, ocr, store
 from manga_pipeline.stages import junk as junk_stage
 
 FOLDER = "junk-late"  # below paths.scratch: each run's folder, <pid>
@@ -126,11 +126,17 @@ def _judge(cfg: config.Config, series: Series, kept: Candidate) -> str | None:
         raise LateError(msg) from e
     if layout != series.layout:
         return f"the series' layout changed since its scan ({layout} -> {series.layout}); {_original(cfg, kept)}"
+    words = ocr.word_lists(cfg["junk"])
     original = _Original(cfg, kept)
     try:
         render = original.render if layout == "strip" else None
         try:
-            now = _apply(kept, sc, series.inputs, series.inputs.watermarks, render)
+            now = _apply(
+                kept,
+                sc,
+                series.inputs,
+                chapter_scan.ApplyOptions(series.inputs.watermarks, series.inputs.cuts, render, words),
+            )
             if now.problem:
                 return f"its decide is now refused: {now.problem}; {_original(cfg, kept)}"
             found = differences(stored, now.edit)
@@ -141,7 +147,13 @@ def _judge(cfg: config.Config, series: Series, kept: Candidate) -> str | None:
         why = "decisions"
         if set(kept.watermarks) != set(series.inputs.watermarks):
             try:
-                why = cause(stored, _apply(kept, sc, series.inputs, kept.watermarks, render), now.edit)
+                then = _apply(
+                    kept,
+                    sc,
+                    series.inputs,
+                    chapter_scan.ApplyOptions(kept.watermarks, series.inputs.cuts, render, words),
+                )
+                why = cause(stored, then, now.edit)
             except _UnreadableError as e:
                 why = f"not told: {e}"
     finally:
@@ -153,12 +165,11 @@ def _apply(
     kept: Candidate,
     sc: chapter_scan.Scan,
     inputs: junk_stage.DecideInputs,
-    watermarks: Sequence[str],
-    render: Callable[[int, int], Image.Image] | None,
+    opts: chapter_scan.ApplyOptions,
 ) -> chapter_scan.Applied:
     """Run the decide on a kept scan; LateError naming the file for any error but the share's and the original's."""
     try:
-        return chapter_scan.apply(sc, inputs.decide_unit, watermarks, inputs.cuts, render)
+        return chapter_scan.apply(sc, inputs.decide_unit, opts)
     except (_UnreadableError, errors.Unreachable):
         raise
     except Exception as e:
