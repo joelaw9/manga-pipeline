@@ -22,13 +22,12 @@ MIN_SCORE = 0.3  # the hand reviews' straight-edge boundaries scored 0.33 to 1.0
 CONTEXT = 2 + NEAR  # rows a caller renders beyond the rows it asks about: their windows reach that far
 
 
-def _shifted(a: NDArray[np.int16], k: int) -> NDArray[np.int16]:
-    """Return out[i] = a[i + k], -1 where i + k lies outside a."""
-    out = np.full_like(a, -1)
-    h = a.shape[0]
-    if abs(k) < h:
-        out[max(0, -k) : h - max(0, k)] = a[max(0, k) : h - max(0, -k)]
-    return out
+def _max_shifted(out: NDArray[np.int16], a: NDArray[np.int16], k: int) -> None:
+    """Set out[i] to max(out[i], a[i + k]) where i + k lies inside a, in place."""
+    if k > 0:
+        np.maximum(out[:-k], a[k:], out=out[:-k])
+    else:
+        np.maximum(out[-k:], a[:k], out=out[-k:])
 
 
 def _changes(px: NDArray[np.uint8]) -> NDArray[np.int16]:
@@ -39,13 +38,15 @@ def _changes(px: NDArray[np.uint8]) -> NDArray[np.int16]:
     return d
 
 
-def _peaks(d: NDArray[np.int16]) -> NDArray[np.int16]:
-    """Return 1 per row and column where the column peaks at the row, else 0."""
-    side = np.maximum(_shifted(d, -1), _shifted(d, 1))
-    far = np.full_like(d, -1)
+def _peaks(d: NDArray[np.int16]) -> NDArray[np.bool_]:
+    """Return per row and column whether the column peaks at the row."""
+    side, far = np.full_like(d, -1), np.full_like(d, -1)
+    for k in (-1, 1):
+        _max_shifted(side, d, k)
     for k in range(2, NEAR + 1):
-        far = np.maximum(far, np.maximum(_shifted(d, -k), _shifted(d, k)))
-    return ((d > 2 * LEVEL) & (d >= side) & (d > far + MARGIN)).astype(np.int16)
+        _max_shifted(far, d, -k)
+        _max_shifted(far, d, k)
+    return (d > 2 * LEVEL) & (d >= side) & (d > far + MARGIN)
 
 
 def edge_rows(im: Image.Image, lo: int, hi: int) -> list[tuple[int, float]]:
@@ -53,16 +54,20 @@ def edge_rows(im: Image.Image, lo: int, hi: int) -> list[tuple[int, float]]:
 
     Rows within CONTEXT of im's ends are not listed. A row is picked when its score is at least MIN_SCORE, more than
     the SEP rows above and at least the SEP rows below (rows outside [lo, hi) score 0); it is given as the row of it
-    and its 2 neighbours at which the most columns peak (the upper on a tie), its score rounded to 2 places, and left
-    out when that row lies outside [lo, hi) (an edge just outside, such as a span's own start, seen by its neighbour).
+    and its 2 neighbours at which the most columns peak (the upper on a tie), its score rounded to 2 places. Column
+    peaks outside [lo, hi) are dropped first: an edge just outside (a span's own start) neither lists nor hides one.
     """
-    px = np.asarray(im.convert("RGB"))
+    px = np.asarray(im if im.mode == "RGB" else im.convert("RGB"))
     lo, hi = max(lo, CONTEXT), min(hi, px.shape[0] - CONTEXT)
     if lo >= hi:
         return []
     peaks = _peaks(_changes(px))
+    peaks[:lo] = False
+    peaks[hi:] = False
     exact = peaks.mean(axis=1)
-    near = np.maximum(peaks, np.maximum(_shifted(peaks, -1), _shifted(peaks, 1)))
+    near = peaks.copy()
+    near[1:] |= peaks[:-1]
+    near[:-1] |= peaks[1:]
     score = np.zeros(px.shape[0])
     score[lo:hi] = near[lo:hi].mean(axis=1)
     out: list[tuple[int, float]] = []
@@ -72,7 +77,6 @@ def edge_rows(im: Image.Image, lo: int, hi: int) -> list[tuple[int, float]]:
             or score[i + 1 : i + SEP + 1].max(initial=0) > score[i]
         ):
             continue
-        row = i - 1 + int(np.argmax(exact[i - 1 : i + 2]))
-        if lo <= row < hi:
-            out.append((row, round(float(score[i]), 2)))
+        row = i - 1 + int(np.argmax(exact[i - 1 : i + 2]))  # inside [lo, hi): no column peaks outside
+        out.append((row, round(float(score[i]), 2)))
     return out

@@ -82,3 +82,11 @@ def test_rows_outside_the_rows_asked_are_not_listed():
     assert rows_of(edges.edge_rows(im, 0, 200)) == [100, 120], "both, 20 rows apart"
     assert rows_of(edges.edge_rows(im, 114, 200)) == [120], "lo past the strong edge keeps the weaker one"
     assert rows_of(edges.edge_rows(im, 101, 120)) == [], "an edge at lo - 1 or at hi is not given as its neighbour"
+
+
+@budget()
+@pytest.mark.parametrize("gap", [9, 10])
+def test_an_edge_more_than_8_rows_inside_the_rows_asked_is_listed(gap):
+    """A band starting a span: the span's start edge, outside the rows asked, does not hide the band's foot 9 in."""
+    im = image([flat(100, 255), noise(gap, 30, 8), noise(100, 160, 8, seed=3)])
+    assert rows_of(edges.edge_rows(im, 101, 100 + gap + 100)) == [100 + gap], "the band's foot, exactly"
