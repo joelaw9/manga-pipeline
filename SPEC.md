@@ -61,7 +61,7 @@ Suwayomi, Kavita, the Discord webhook and the metadata sources are reached throu
 
 ## Junk decisions
 
-A chapter's junk units are matched against stored decisions, per signature, and against what 2 or more other series agree on; Claude decides the rest through `junk review` while the chapter waits; the bulk converter's decisions, imported once, stay as knowledge; decisions keep their history and can be listed, shown, re-decided, undone and backed up; `junk cut` proposes and records a cut or a card's side from span sheets; `junk late` lists the published files whose kept scan, decided again today, removes other pixels; `junk check` tells what `retry` or the next wait pass would make of chapters at junk; the chapter edit tells convert what to drop, crop, join or cut. Rules: [docs/spec/junk.md](docs/spec/junk.md#junk-decisions)
+A chapter's junk units are matched against stored decisions, per signature, and against what 2 or more other series agree on; Claude decides the rest through `junk review` while the chapter waits; the bulk converter's decisions, imported once, stay as knowledge; decisions keep their history and can be listed, shown, re-decided, undone and backed up; `junk cut` proposes and records a cut or a card's side from span sheets, or a page's band from a ruled page; `junk settle` has the chapters waiting on a cut's candidates decided again; `junk late` lists the published files whose kept scan, decided again today, removes other pixels; `junk check` tells what `retry` or the next wait pass would make of chapters at junk; the chapter edit tells convert what to drop, crop, join or cut. Rules: [docs/spec/junk.md](docs/spec/junk.md#junk-decisions)
 
 ## Metadata
 

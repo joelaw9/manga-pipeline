@@ -302,12 +302,21 @@ def _in_review_scope(conn: db.Connection, series: db.Row, chapters: Sequence[int
     return review.check_series_in_scope(conn, series, f"chapter {', '.join(map(str, chapters))}", review_id)
 
 
+PAGE_KINDS = ("page", "frame", "band")  # a page chapter's page candidates: --band cuts their page
+
+
 def _open_candidate(conn: db.Connection, candidate: int, review_id: str | None) -> db.Row:
     """Return an open block or probe candidate's row (review.get_open); Refused otherwise."""
     try:
         row = review.get_open(conn, candidate, review_id)
     except review.Refused as e:
         raise workflow.Refused(str(e)) from None
+    if row["kind"] in PAGE_KINDS:
+        msg = (
+            f"junk candidate {candidate} is a {row['kind']}, not a block or probe: judge it whole, or cut its page"
+            " with junk cut --band CHAPTER:PAGE"
+        )
+        raise workflow.Refused(msg)
     if row["kind"] not in UNIT_KINDS:
         msg = (
             f"junk candidate {candidate} is a {row['kind']}, not a block or probe: draw its chapter's head or tail"
@@ -436,7 +445,7 @@ def _waiting_strips(cfg: config.Config, inp: Inputs, work: Path) -> Generator[St
 
 
 @contextlib.contextmanager
-def _workspace(cfg: config.Config) -> Generator[Path]:
+def workspace(cfg: config.Config) -> Generator[Path]:
     """Yield this call's scratch folder (groups.scratch_folder); its pages (x/) are removed at its end."""
     own = groups.scratch_folder(cfg, SCRATCH)
     try:
@@ -445,7 +454,7 @@ def _workspace(cfg: config.Config) -> Generator[Path]:
         shutil.rmtree(own / "x", ignore_errors=True)
 
 
-def _sheet_folder(cfg: config.Config, review_id: str | None, work: Path) -> Path:
+def sheet_folder(cfg: config.Config, review_id: str | None, work: Path) -> Path:
     """Return where sheets go: <paths.candidates>/review-<id>-cut/ in a review (Claude reads there), else work."""
     dest = groups.folder(cfg, f"{review_id}-cut") if review_id else work
     dest.mkdir(parents=True, exist_ok=True)
@@ -482,7 +491,8 @@ def _decide(s: Strip, rules: Rules) -> Decided:
     return strip_units.decide(s.scan, decide_unit, opts)
 
 
-def _decider(review_id: str | None) -> str:
+def decider(review_id: str | None) -> str:
+    """Return who decides: Claude in a review (review_id), else a person."""
     return "claude" if review_id else "human"
 
 
@@ -953,7 +963,7 @@ def _build(
             )
             raise workflow.Refused(msg)
     decision = _cut_decision(
-        inp, chains.text({side: [v.value for v in versions]}), _decider(review_id), credit=args.credit
+        inp, chains.text({side: [v.value for v in versions]}), decider(review_id), credit=args.credit
     )
     taken = next((r for r in inp.store_index.cuts(inp.key) if r["key"] == decision["key"]), None)
     if taken is not None:
@@ -1052,8 +1062,8 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
     with db.read_only_snapshot(cfg) as conn:
         cand = _open_candidate(conn, args.candidate, review_id)
         inp = _inputs(conn, _candidate_series(conn, cand), [], args.candidate, words=ocr.word_lists(cfg["junk"]))
-    decider, why = _decider(review_id), list[str]()
-    trial = _rules(inp, _edge_decision(cand, args.side, [[inp.key, "0", 0]], decider))  # ref: matching reads none
+    who, why = decider(review_id), list[str]()
+    trial = _rules(inp, _edge_decision(cand, args.side, [[inp.key, "0", 0]], who))  # ref: matching reads none
     for s in _waiting_strips(cfg, inp, work):
         got = _decide(s, trial)
         units, card = _mine(got, ("match",)), _mine(got, ("card",))
@@ -1067,7 +1077,7 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
                 f" chapter {s.row['id']}'s unit at "
                 + ", ".join(f"{a}:{b}" for (a, b), p in anchors if _in_half(args.side, p, s.layout.height))
             ]
-            decision = _edge_decision(cand, args.side, refs, decider)
+            decision = _edge_decision(cand, args.side, refs, who)
             form: Json = ["edge", cand["id"], args.side]
             pieces = [Named(s.row["id"], a, b, "cut") for a, b in card]
             return Plan(inp, _digest_args(form, decision), decision, [_hand(s, inp)], pieces, lines, cand)
@@ -1474,7 +1484,7 @@ def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence
 
 def spans(cfg: config.Config, values: Sequence[str], review_id: str | None) -> list[str]:
     """`junk cut --spans ID`, `--spans CHAPTER head|tail` or `--spans CHAPTER A:B`: draw span sheets; return lines."""
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         if len(values) == 1 and values[0].isdecimal():
             return _candidate_spans(cfg, int(values[0]), review_id, work)
         if len(values) == REGION_ARGS and values[0].isdecimal() and values[1] in ("head", "tail"):
@@ -1505,7 +1515,7 @@ def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, 
         raise workflow.Refused(msg)
     decided = _decide(s, _rules(inp))
     seeds = decided["seeds"]
-    dest = _sheet_folder(cfg, review_id, work)
+    dest = sheet_folder(cfg, review_id, work)
     lines = [f"chapter {s.row['id']}: candidate {candidate}'s units, {s.layout.height} rows"]
     for a, b in units:
         above = max((sd for sd in seeds if sd["pos"] <= a), key=lambda sd: sd["pos"], default=None)
@@ -1549,7 +1559,7 @@ def _window_spans(cfg: config.Config, chapter: int, rows: strip.Rows, review_id:
     decided = _decide(s, _rules(inp))
     sheets = _drawn_sheets(s, window, decided)
     _marked(sheets, marks)
-    saved = _save_sheets(sheets, _sheet_folder(cfg, review_id, work), f"spans-{chapter}-{window[0]}-{window[1]}")
+    saved = _save_sheets(sheets, sheet_folder(cfg, review_id, work), f"spans-{chapter}-{window[0]}-{window[1]}")
     return [
         f"chapter {chapter}: rows {window[0]}:{window[1]} of {s.layout.height}",
         *(f"candidate {cid}: unit {a}:{b}" for a, b, cid in marks),
@@ -1570,7 +1580,7 @@ def _region_spans(cfg: config.Config, chapter: int, region: str, review_id: str 
     decided = _decide(s, _rules(inp))
     sheets = _drawn_sheets(s, window, decided)
     _marked(sheets, marks)
-    saved = _save_sheets(sheets, _sheet_folder(cfg, review_id, work), f"spans-{chapter}-{region}")
+    saved = _save_sheets(sheets, sheet_folder(cfg, review_id, work), f"spans-{chapter}-{region}")
     return [
         f"chapter {chapter}: {region} rows {window[0]}:{window[1]} of {s.layout.height}",
         *(f"candidate {cid}: unit {a}:{b}" for a, b, cid in marks),
@@ -1655,9 +1665,9 @@ def credit_warnings(device: str, p: Plan, checked: Checked) -> list[str]:
 
 def propose(cfg: config.Config, args: CutArgs | EdgeArgs, review_id: str | None) -> list[str]:
     """Propose a cut or a card side, writing only sheets; return the lines to print (a digest when no miss)."""
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
-        dest = _sheet_folder(cfg, review_id, work)
+        dest = sheet_folder(cfg, review_id, work)
         checked = _check(cfg, p, work, dest)
         p = p._replace(lines=[*p.lines, *credit_warnings(cfg["junk"]["ocr_device"], p, checked)])
         sheets = [*_named_sheets(p, checked, dest), *checked.sheets]
@@ -1705,7 +1715,7 @@ def record(cfg: config.Config, conn: db.Connection, args: CutArgs | EdgeArgs, gi
     The decision is built before the transaction; inside it the key span (a cut) or the candidate (a card side) is
     checked free, the digest is read again from the database, and the decision written.
     """
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
     return _write_decision(conn, p, args, given, review_id)
 
@@ -1720,14 +1730,14 @@ def apply_if_clean(
     and `no digest`, and records nothing (returning act id None). When the decision removes official credit rows
     (credit_warnings), it records nothing either and prints the proposal with its warning and digest.
     """
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
         checked = _check(cfg, p, work, dest=None)
         missed = any(o.misses for o in checked.outcomes)
         warned = [] if missed else credit_warnings(cfg["junk"]["ocr_device"], p, checked)
         if missed or warned:
             p = p._replace(lines=[*p.lines, *warned])
-            dest = _sheet_folder(cfg, review_id, work)
+            dest = sheet_folder(cfg, review_id, work)
             sheets = _named_sheets(p, checked, dest)
             return None, format_proposal(p, args, checked, sheets)
         expected = digest(p.args, p.inputs.state, _chapters(p))

@@ -2,7 +2,8 @@
 
 Each command returns the lines it prints (the entry point prints them). `survey`, `measure` and `search` change
 nothing; `switch`, `replace` and `retire` change Suwayomi's library and download queue and the series' manga links,
-nothing else; `new` also adds a new series' row. Every path is a stored path made local (config.to_local).
+nothing else; `new` also adds a new series' row, `replace` also records each file's chosen copy (take_chapter).
+Every path is a stored path made local (config.to_local).
 """
 
 import statistics
@@ -460,13 +461,18 @@ def new_series(ctx: workflow.Context, manga_id: int, name: str) -> list[str]:
     return [f"{done}: the next intake checks and admits it; its new chapters download, its existing ones when queued"]
 
 
-def replace(ctx: workflow.Context, series_id: int, manga_id: int, file_ids: Sequence[int] | None) -> list[str]:
+def replace(
+    ctx: workflow.Context, series_id: int, manga_id: int, file_ids: Sequence[int] | None, *, take: bool = False
+) -> list[str]:
     """Queue the manga's chapters matching the named published files (None: every one), then start the downloader.
 
     Skipped and printed: a file not confirmed, one busy with a change (rewrite.BUSY), one whose chapter key an
-    unfinished chapter of the series has, one with no match, one whose match Suwayomi has downloaded with its file in
-    place (Suwayomi queues no second copy of it). Refused unless the manga is linked to the series and in
-    Suwayomi's library.
+    unfinished chapter of the series has, one with no match. A match Suwayomi has downloaded with its file in place is
+    not queued (Suwayomi queues no second copy): that file arrives. Refused unless the manga is linked to the series
+    and in Suwayomi's library.
+
+    Before queueing, 1 transaction checks each matched file again (gone, or skipped as above) and records on it its
+    chosen copy (published_file.take_chapter): the match with take, none without (clearing an earlier one).
     """
     reviewed(ctx, series_id)
     linked(ctx.conn, series_id, manga_id)
@@ -480,28 +486,49 @@ def replace(ctx: workflow.Context, series_id: int, manga_id: int, file_ids: Sequ
     listed = ctx.suwayomi.chapters(manga_id)
     ref = reference(rows)
     (folder,) = _download_folders(ctx.cfg, found)
-    out: list[str] = []
-    queue: list[int] = []
+    lines: dict[int, str] = {}  # file id: its line
+    matched: dict[int, tuple[suwayomi_replies.Chapter, bool]] = {}  # file id: (its match, arriving)
     for r in wanted:
-        head = f"file {r['id']} {key_text(r['identity'])}"
         why = skip(r)
         hit = None if why else redownload.pick_chapter(r["identity"], number(r["identity"]) or 0.0, ref, listed)
-        if (
-            hit is not None
-            and hit["isDownloaded"]
-            and errors.exists(folder / suwayomi.chapter_file(hit["scanlator"], hit["name"]))
-        ):
-            why = f"Suwayomi has chapter {hit['id']} downloaded, its file in place: that file arrives"
         if why or hit is None:
-            out.append(f"{head}: skipped: {why or 'no match on the manga'}")
+            lines[r["id"]] = f"{_head(r)}: skipped: {why or 'no match on the manga'}"
             continue
-        queue.append(hit["id"])
-        out.append(f"{head}: queued chapter {hit['id']} {hit['name']}")
+        arriving = hit["isDownloaded"] and errors.exists(folder / suwayomi.chapter_file(hit["scanlator"], hit["name"]))
+        matched[r["id"]] = (hit, arriving)
+    queue: list[int] = []
+    wanted_by_id = {r["id"]: r for r in wanted}
+    with db.transaction(ctx.conn):
+        skip = _skipping(ctx.conn, series_id)
+        for file_id, (hit, arriving) in matched.items():
+            row = ctx.conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
+            why = "no longer published" if row is None else skip(row)
+            if row is None or why:
+                lines[file_id] = f"{_head(row or wanted_by_id[file_id])}: skipped: {why}"
+                continue
+            choice = hit["id"] if take else None
+            ctx.conn.execute(
+                "UPDATE published_file SET take_chapter = %s WHERE id = %s AND take_chapter IS DISTINCT FROM %s",
+                (choice, file_id, choice),
+            )
+            chose = ", chosen over the rule (--take)" if take else ""
+            if arriving:
+                lines[file_id] = (
+                    f"{_head(row)}: skipped: Suwayomi has chapter {hit['id']} downloaded, its file in place: "
+                    f"that file arrives{chose}"
+                )
+            else:
+                queue.append(hit["id"])
+                lines[file_id] = f"{_head(row)}: queued chapter {hit['id']} {hit['name']}{chose}"
     if queue:
         ctx.suwayomi.enqueue(queue)
         ctx.suwayomi.start_downloader()
-    out.append(f"queued {len(queue)} of {len(wanted)}")
-    return out
+    return [*(lines[r["id"]] for r in wanted), f"queued {len(queue)} of {len(wanted)}"]
+
+
+def _head(row: db.Row) -> str:
+    """Return a published file's line head in replace's output."""
+    return f"file {row['id']} {key_text(row['identity'])}"
 
 
 def _files(conn: db.Connection, series_id: int, file_ids: Sequence[int]) -> list[db.Row]:

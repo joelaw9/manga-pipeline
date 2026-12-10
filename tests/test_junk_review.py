@@ -328,7 +328,7 @@ def test_a_review_that_cannot_start_claude_records_why(world, tmp_path):
 
 
 @budget(load="subprocess", seconds=20)
-def test_claude_may_read_only_the_candidates_folder_and_run_5_junk_commands(world, tmp_path):
+def test_claude_may_read_only_the_candidates_folder_and_run_6_junk_commands(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, [])
     _, cfg = review_cmd(tmp_path, world.cfg, exe)
     (argv,) = dumps(tmp_path / "claude", "argv")
@@ -336,9 +336,14 @@ def test_claude_may_read_only_the_candidates_folder_and_run_5_junk_commands(worl
     candidates = review_run.rule_path(config.abs_path(cfg["paths"]["candidates"]))
     assert candidates.startswith("//"), "Read: the candidates folder only"
     assert allowed[0] == f"Read({candidates}/**)", "Read: the candidates folder only"
-    assert [a.split(" junk ")[1] for a in allowed[1:]] == ["list)", "show *)", "decide *)", "cut *)", "inspect *)"], (
-        "the 5 junk commands; list exactly, so never list --all"
-    )
+    assert [a.split(" junk ")[1] for a in allowed[1:]] == [
+        "list)",
+        "show *)",
+        "decide *)",
+        "cut *)",
+        "settle *)",
+        "inspect *)",
+    ], "the 6 junk commands; list exactly, so never list --all"
     assert argv[argv.index("--tools") + 1] == "Read,Bash"
     assert "--permission-prompts" in argv
 
@@ -419,10 +424,10 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_17_and_names_its_show_cut_and_inspect_forms():
-    """Prompt v17 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_19_and_names_its_show_cut_settle_and_inspect_forms():
+    """Prompt v19 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 17" in text, "the version with a refusal's fix line retried as printed"
+    assert "prompt version 19" in text, "the version that cuts a page or frame candidate's band with --band"
     assert "official staff" in text, "and the credit rows and warning"
     forms = (
         "{prefix} show ID [ID ...]",
@@ -433,6 +438,9 @@ def test_the_prompt_is_version_17_and_names_its_show_cut_and_inspect_forms():
         "{prefix} cut CHAPTER:START:END[:keep]",
         "{prefix} cut --edge ID above|below [--apply-if-clean]",
         "{prefix} inspect CHAPTER [PAGE]",
+        "{prefix} settle ID [ID ...]",
+        "run `{prefix} settle ID` (not `decide ID keep`",
+        "If every junk row is already washed grey as removed, run `{prefix} settle ID`",
         "--credit",
         "--apply-if-clean",
         "--record DIGEST",

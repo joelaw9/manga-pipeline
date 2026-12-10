@@ -756,3 +756,16 @@ def acts_of(conn: db.Connection, ids: Sequence[int]) -> dict[int, list[str]]:
     for decision, act, change in log:
         acts.setdefault(decision, []).append(f"{change} {act}")
     return acts
+
+
+def covered_text(covering: db.Row, series_key: str) -> str:
+    """Return why a candidate is closed by the decision covering it: that decision, or the agreeing ones."""
+    agreed = agreeing(covering)
+    if not agreed:
+        return f"decision {covering['id']} ({covering['verdict']}) covers it (junk redecide {covering['id']})"
+    other = "keep" if covering["verdict"] == "junk" else "junk"
+    ids = ", ".join(map(str, agreed))
+    return (
+        f"decisions {ids} of other series agree it is {covering['verdict']} (junk redecide {agreed[0]} {other}"
+        f" --series {series_key} opts this series out)"
+    )

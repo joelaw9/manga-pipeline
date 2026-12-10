@@ -309,7 +309,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
 
     The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, strip OCR
     text holding a NUL character, or a page a person offered (`junk offer`, offers) that the scan cannot make a unit
-    (chapter_scan.offer_problems) is needs_human.
+    (chapter_scan.offer_problems) or that a keep decision decides (_kept_offers) is needs_human.
     """
     offered = offers(ctx.conn, chapter)
     work = _scratch(ctx, chapter)
@@ -337,12 +337,15 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 pages,
                 uniform,
                 _aspects(ctx, series, sizes),
-                offered,
+                chapter_scan.PageOffers(offered.pages, offered.bands),
                 ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
             )
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
-    problems = chapter_scan.offer_problems(sc, names, offered)
+    problems = [
+        *chapter_scan.offer_problems(sc, names, offered.pages, offered.bands),
+        *_kept_offers(ctx.conn, sc, key, offered.pages),
+    ]
     if problems:
         return workflow.NeedsHuman(
             f"junk offer cannot apply: {'; '.join(problems)} -> junk offer {chapter['id']} PAGE --withdraw, then retry"
@@ -369,13 +372,44 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
     return workflow.Ready(record=record)
 
 
-def offers(conn: db.Connection, chapter: db.Row) -> list[int]:
-    """Return the pages a person offered on the chapter (`junk offer`) for its content digest, in order."""
+def _kept_offers(conn: db.Connection, sc: chapter_scan.Scan, key: str, offered: Sequence[int]) -> list[str]:
+    """Return "page N: kept: why (...)" for each offered page whose signature a keep decision decides.
+
+    An offer made before validate is not checked by `junk offer`: kept, the page would pass junk silently.
+    """
+    if not offered or sc["layout"] != "pages" or sc["split"] is not False:
+        return []
+    decisions = store.Decisions(conn, key)
+    out: list[str] = []
+    for u in sc["edges"]:
+        if u["page"] in offered and u["sig"] is not None:
+            row = decisions.decide("page", store.parse_key("page", u["sig"]))
+            if row is not None and row["verdict"] == "keep":
+                out.append(f"page {u['page']}: kept: {store.covered_text(row, key)}")
+    return out
+
+
+class Offers(NamedTuple):
+    """A chapter's offers for its content digest.
+
+    The pages a person offered (`junk offer`), in order, and the bands `junk cut --band` cut, by page.
+    """
+
+    pages: list[int]
+    bands: dict[int, page_units.BandOffer]
+
+
+def offers(conn: db.Connection, chapter: db.Row) -> Offers:
+    """Return the chapter's offers (junk_offer rows) for its content digest."""
     rows = conn.execute(
-        "SELECT page FROM junk_offer WHERE chapter_id = %s AND content_digest = %s ORDER BY page",
+        """SELECT page, band_where, band_at FROM junk_offer WHERE chapter_id = %s AND content_digest = %s
+        ORDER BY page""",
         (chapter["id"], chapter["content_digest"]),
+    ).fetchall()
+    return Offers(
+        [r["page"] for r in rows if r["band_where"] is None],
+        {r["page"]: page_units.BandOffer(r["band_where"], r["band_at"]) for r in rows if r["band_where"] is not None},
     )
-    return [r["page"] for r in rows]
 
 
 def _nul_rows(sc: strip_units.StripScan) -> list[tuple[int, int]]:
