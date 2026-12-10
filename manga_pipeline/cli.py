@@ -28,6 +28,7 @@ from manga_pipeline import (
     doctor,
     errors,
     export,
+    file_remove,
     hand_edits,
     handled,
     identify,
@@ -116,6 +117,7 @@ REVIEW_CHECKS = (
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR).
 CUT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE, preflight.OCR_DEVICE)
+REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.SHARE_OWNERSHIP)
 # junk inspect reads downloads and retention originals on the share and writes sheets (no OCR).
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
 # junk late reads the published files' originals on the share and extracts strip ones into the scratch folder.
@@ -267,6 +269,28 @@ def chapter_use(cfg: config.Config, args: argparse.Namespace) -> None:
     with _database(cfg, "use") as conn:
         workflow.use_chapter(conn, args.chapter, args.suwayomi_chapter)
     log.info("chapter %s will be re-downloaded from Suwayomi chapter %s", args.chapter, args.suwayomi_chapter)
+
+
+def remove_files(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Take published files out of the library (`file remove`); print each removed, each not, and the series' holds.
+
+    file_remove.NotRemovedError (exit 1) when a file is listed.
+    """
+    locked = locked_connection(conn)
+    series = file_remove.series_of(locked, args.file_ids)
+    removed = listed = 0
+    for ok, line in file_remove.run(cfg, locked, args.file_ids):
+        print(line, flush=True)
+        removed, listed = removed + ok, listed + (not ok)
+    print(f"files removed {removed}, listed {listed}")
+    holds = file_remove.held(locked, series)
+    if holds:
+        print("needs_human chapters of these series (retry or chapter drop):")
+        for line in holds:
+            print(f"  {line}")
+    if listed:
+        msg = f"{listed} file(s) not removed"
+        raise file_remove.NotRemovedError(msg)
 
 
 def chapter_take(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -895,6 +919,7 @@ COMMANDS = {
     "chapter use": Command((), None, None, (), _unlocked(chapter_use)),
     "chapter take": Command((), None, None, (preflight.SHARE_FOLDERS_PRESENT,), _unlocked(chapter_take)),
     "chapter drop": Command((), None, None, (preflight.SHARE_FOLDERS_PRESENT,), _unlocked(chapter_drop)),
+    "file remove": Command((), S, None, REMOVE_CHECKS, remove_files),
     "smoke": Command(
         (), None, None, SMOKE_CHECKS, _unlocked(lambda cfg, args: _lines(smoke.run(cfg, all_checks=args.all)))
     ),
@@ -995,6 +1020,7 @@ def parser() -> argparse.ArgumentParser:
     _rewrite_commands(commands.add_parser("rewrite", help="retroactive rewrites of published files"))
     _junk_commands(commands.add_parser("junk", help="junk decisions"))
     _chapter_commands(commands.add_parser("chapter", help="settle a needs_human chapter"))
+    _file_commands(commands.add_parser("file", help="published files"))
     _source_commands(commands.add_parser("source", help="review a series' source, step by step"))
     _state_commands(commands.add_parser("state", help="workflow state and share ownership"))
     return p
@@ -1183,6 +1209,15 @@ def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
         "--apply-if-clean", action="store_true", help="check and record immediately when 0 checked chapters miss"
     )
     cut_.set_defaults(command="junk cut")
+
+
+def _file_commands(command: argparse.ArgumentParser) -> None:
+    """Add the file command's actions to its parser."""
+    files = command.add_subparsers(dest="file_command", required=True, metavar="ACTION")
+    remove = files.add_parser("remove", help="take published files out of the library (kept in retention)")
+    remove.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")
+    remove.add_argument("--yes", action="store_true", required=True, help="confirm")
+    remove.set_defaults(command="file remove")
 
 
 def _chapter_commands(command: argparse.ArgumentParser) -> None:
@@ -1394,6 +1429,7 @@ def _run(
         rename.RenameError,
         conversions.NotQueuedError,
         restore.NotRestoredError,
+        file_remove.NotRemovedError,
         late.LateError,
         check.CheckError,
     ) as e:
