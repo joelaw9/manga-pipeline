@@ -9,6 +9,7 @@ took (`chapter take`: take) takes its file without the rule.
 
 import dataclasses
 import functools
+import logging
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ from manga_pipeline import (
 )
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import parts
+
+log = logging.getLogger(__name__)
 
 SAME_CHAPTER = 0.15  # page count or strip length within this share: the same chapter (old duplicate_page_tolerance)
 NOT_WORSE = 0.95  # page width and bits per pixel at least this many times the published copy's: not worse
@@ -278,11 +281,19 @@ def decide(ours: Copy[float], theirs: PublishedCopy, layout: str) -> Better | Du
 def _outcome(
     ctx: workflow.Context, chapter: db.Row, published: db.Row, verdict: Better | Duplicate | NotSameChapter
 ) -> workflow.Dropped | workflow.NeedsHuman | Take:
-    """Act on decide's verdict: a better copy takes its file, a duplicate is dropped, another chapter is held."""
+    """Act on decide's verdict: a better copy takes its file, a duplicate is dropped, another chapter is held.
+
+    A duplicate of a file whose chosen copy (take_chapter, source replace --take) is the chapter's Suwayomi chapter
+    is taken as a better copy.
+    """
     match verdict:
         case Better():
             return _take(ctx, chapter, published)
         case Duplicate(reason):
+            chosen = published["take_chapter"]
+            if chosen is not None and chosen == chapter["suwayomi_chapter_id"]:
+                log.info("chapter %s: %s, but chosen with source replace --take: taken", chapter["id"], reason)
+                return _take(ctx, chapter, published)
             return _duplicate(ctx, chapter, published, reason)
         case NotSameChapter(reason):
             return workflow.NeedsHuman(f"{workflow.COPY_HELD}{published['library_path']}: {reason}")

@@ -6,7 +6,7 @@ the pages, the series' decisions, known watermarks, page aspects (page_aspects r
 workers. The caller stores what it keeps.
 """
 
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -95,43 +95,90 @@ def renderer(pages: Extracted) -> Callable[[int, int], Image.Image]:
     return render
 
 
-def scan_pages(pages: Extracted, uniform: Sequence[bool], aspects: Sequence[float], offered: Collection[int]) -> Scan:
+def scan_pages(
+    pages: Extracted,
+    uniform: Sequence[bool],
+    aspects: Sequence[float],
+    offered: Collection[int],
+    bands: Mapping[int, page_units.BandOffer],
+) -> Scan:
     """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
 
-    offered: the pages a person offered (`junk offer`): units of the scan (page_units.with_offers).
+    offered: the pages a person offered (`junk offer`); bands: the bands `junk cut --band` cut, by page: units of the
+    scan (page_units.with_offers).
     """
     sc = page_units.scan(pages.paths, pages.names, pages.sizes, uniform, aspects)
-    return page_units.with_offers(sc, pages.paths, uniform, offered)
+    return page_units.with_offers(sc, pages.paths, uniform, offered, bands)
 
 
-def offer_problems(sc: Scan, names: Sequence[str], offered: Iterable[int]) -> list[str]:
-    """Return why each offered page (`junk offer`) is no unit of the scan: "page N: why"; [] when all are.
+def offer_problems(
+    sc: Scan, names: Sequence[str], offered: Iterable[int], bands: Mapping[int, page_units.BandOffer]
+) -> list[str]:
+    """Return why each offer is no unit of the scan: "page N: why"; [] when all are.
 
-    names: the download's page names in archive order. An offered page is a unit only of an unsplit page scan, and
-    only when it is a content page with a signable signature.
+    names: the download's page names in archive order. An offered page (`junk offer`) is a unit only of an unsplit page
+    scan, and only when it is a content page with a signable signature; a band `junk cut --band` cut (`bands`) only of
+    an unsplit page scan, on a content page, not at the inner edge of a pair it rejoins, and only when the cut gives a
+    signable band.
     """
-    content = set(strip.content_indexes(names))
-    edges = {u["page"]: u for u in sc["edges"]} if sc["layout"] == "pages" and sc["split"] is False else {}
-    out: list[str] = []
-    for p in sorted(offered):
-        if p >= len(names):
-            why = f"out of range (0..{len(names) - 1})"
-        elif p not in content:
-            why = "a cover page, never junk-checked"
-        elif sc["layout"] == "strip":
-            why = "the chapter is a strip (junk cut cuts strips)"
-        elif p not in edges:
-            why = "the chapter is split back into pages: it has no page units"
-        elif (sig := edges[p]["sig"]) is None:
-            why = "uniform: no decision can be written on it"
-        elif store.unsignable("page", sig):
-            why = "unsignable: no decision can be written on it"
-        else:
-            continue
-        out.append(f"page {p}: {why}")
+    out = [f"page {p}: {why}" for p in sorted(offered) if (why := _page_problem(sc, names, p))]
+    out += [f"page {p}: {why}" for p, b in sorted(bands.items()) if (why := _band_problem(sc, names, p, b))]
     return out
 
 
+def _page_scan(sc: Scan, names: Sequence[str], p: int) -> page_units.PageScan | str:
+    """Return the unsplit page scan an offer on page p can be a unit of, or why it can be none."""
+    if p >= len(names):
+        return f"out of range (0..{len(names) - 1})"
+    if p not in strip.content_indexes(names):
+        return "a cover page, never junk-checked"
+    if sc["layout"] == "strip":
+        return "the chapter is a strip (junk cut cuts strips)"
+    if sc["split"] is True:
+        return SPLIT
+    return sc
+
+
+def _page_problem(sc: Scan, names: Sequence[str], p: int) -> str | None:
+    """Why offered page p is no unit of the scan, or None."""
+    pages = _page_scan(sc, names, p)
+    if isinstance(pages, str):
+        return pages
+    edges = {u["page"]: u for u in pages["edges"]}
+    if p not in edges:
+        return "the chapter is split back into pages: it has no page units"
+    sig = edges[p]["sig"]
+    if sig is None:
+        return "uniform: no decision can be written on it"
+    if store.unsignable("page", sig):
+        return "unsignable: no decision can be written on it"
+    return None
+
+
+def halved_edge_problem(sc: page_units.PageScan, page: int, where: str) -> str | None:
+    """Why a band cut at edge `where` of a page is no unit: the edge lies inside a halved pair the scan rejoins."""
+    if any(page == (pair[0] if where == "bottom" else pair[1]) for pair in sc["halves"]):
+        return f"its {where} edge is inside a halved pair the scan rejoins"
+    return None
+
+
+def _band_problem(sc: Scan, names: Sequence[str], p: int, b: page_units.BandOffer) -> str | None:
+    """Why the band `junk cut --band` cut off page p is no unit of the scan, or None."""
+    pages = _page_scan(sc, names, p)
+    if isinstance(pages, str):
+        return pages
+    why = halved_edge_problem(pages, p, b.where)
+    if why is not None:
+        return why
+    band = next((x for x in pages["bands"].get(str(p), []) if x.get("offered") and x["where"] == b.where), None)
+    if band is None:
+        return page_units.no_band_text(b.at)
+    if store.unsignable("band", band["sig"]):
+        return "its band is unsignable: no decision can be written on it"
+    return None
+
+
+SPLIT = "the chapter is split back into pages: it has no page units"  # why a split scan takes no offer
 SEEN_KINDS = ("block", "page", "frame", "band")  # the kinds seen_units records
 
 

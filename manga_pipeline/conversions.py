@@ -297,8 +297,8 @@ def _rebuild_one(
         chapter_id = workflow.add_chapter(conn, new)
         if chapter_id is None:
             return None, "queued"
-        if offers:
-            offer.record(conn, chapter_id, offers, digest)
+        for page in offers:  # a new chapter: no junk scan to delete
+            offer.write_page_offer(conn, chapter_id, digest, page, None)
     try:
         with workflow.share_errors():
             os.utime(original)

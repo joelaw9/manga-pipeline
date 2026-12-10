@@ -1276,7 +1276,7 @@ def offered_scan(tmp_path, offered) -> page_units.PageScan:
     ims = [art(seed=s) for s in range(8)]
     sc = scan_of(tmp_path, ims)
     paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
-    out = page_units.with_offers(sc, paths, [False] * 8, offered)
+    out = page_units.with_offers(sc, paths, [False] * 8, offered, {})
     assert out["split"] is False, "the chapter is not split"
     return out
 
@@ -1310,7 +1310,7 @@ def test_an_offered_page_has_no_frame_so_no_frame_decision_decides_it(tmp_path):
     keep = decider({("frame", "frame-of-7"): row(1, "keep")})
     assert present(page_units.page_decision(edge(sc, 7), keep))["verdict"] == "keep", "the frame keep decides it"
     paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
-    offered = page_units.with_offers(sc, paths, [False] * 8, {7})
+    offered = page_units.with_offers(sc, paths, [False] * 8, {7}, {})
     assert offered["split"] is False, "the chapter is not split"
     assert edge(offered, 7)["frame"] is None, "an offered page holds no frame key"
     assert page_units.page_decision(edge(offered, 7), keep) is None, "no frame decision decides an offered page"
@@ -1323,14 +1323,14 @@ def test_offer_problems_name_each_offer_the_scan_cannot_apply(tmp_path):
     sc = offered_scan(tmp_path, {3, 4})
     edge(sc, 4)["sig"] = None  # as a uniform page's
     labels = ["000_cover.png", *names(7)]
-    got = chapter_scan.offer_problems(sc, labels, [0, 3, 4, 9])
+    got = chapter_scan.offer_problems(sc, labels, [0, 3, 4, 9], {})
     assert got == [
         "page 0: a cover page, never junk-checked",
         "page 4: uniform: no decision can be written on it",
         "page 9: out of range (0..7)",
     ], "each offer that is no signable unit is named; a unit is none"
     strip_scan = cast("chapter_scan.Scan", {"layout": "strip"})  # only its layout is read
-    assert chapter_scan.offer_problems(strip_scan, labels, [3]) == [
+    assert chapter_scan.offer_problems(strip_scan, labels, [3], {}) == [
         "page 3: the chapter is a strip (junk cut cuts strips)"
     ], "a strip chapter has no page units"
 

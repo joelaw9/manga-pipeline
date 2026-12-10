@@ -569,8 +569,8 @@ def test_a_cut_naming_only_kept_ranges_or_a_chapter_without_readable_pages_is_re
 @pytest.mark.parametrize(
     ("argv", "why"),
     [
-        ([], "takes 1 of --spans, --edge or ranges"),
-        (["1:0:10", "--spans", "1"], "takes 1 of --spans, --edge or ranges"),
+        ([], "takes 1 of --spans, --edge, --band or ranges"),
+        (["1:0:10", "--spans", "1"], "takes 1 of --spans, --edge, --band or ranges"),
         (["--spans", "1", "--record", "abc"], "draws sheets only"),
         (["--edge", "1", "below", "--credit"], "go with ranges"),
         (["--edge", "1", "below", "--side", "above"], "go with ranges"),
