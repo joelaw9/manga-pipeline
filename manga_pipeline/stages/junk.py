@@ -332,10 +332,10 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 return workflow.NeedsHuman(f"OCR text of strip rows {rows} holds a NUL character: it cannot be stored")
         else:
             uniform = [m["junk_signature"] is None for m in measured]
-            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes), offered)
+            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes), offered.pages, offered.bands)
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
-    problems = chapter_scan.offer_problems(sc, names, offered)
+    problems = chapter_scan.offer_problems(sc, names, offered.pages, offered.bands)
     if problems:
         return workflow.NeedsHuman(
             f"junk offer cannot apply: {'; '.join(problems)} -> junk offer {chapter['id']} PAGE --withdraw, then retry"
@@ -362,13 +362,27 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
     return workflow.Ready(record=record)
 
 
-def offers(conn: db.Connection, chapter: db.Row) -> list[int]:
-    """Return the pages a person offered on the chapter (`junk offer`) for its content digest, in order."""
+class Offers(NamedTuple):
+    """A chapter's offers for its content digest.
+
+    The pages a person offered (`junk offer`), in order, and the bands `junk cut --band` cut, by page.
+    """
+
+    pages: list[int]
+    bands: dict[int, page_units.BandOffer]
+
+
+def offers(conn: db.Connection, chapter: db.Row) -> Offers:
+    """Return the chapter's offers (junk_offer rows) for its content digest."""
     rows = conn.execute(
-        "SELECT page FROM junk_offer WHERE chapter_id = %s AND content_digest = %s ORDER BY page",
+        """SELECT page, band_where, band_at FROM junk_offer WHERE chapter_id = %s AND content_digest = %s
+        ORDER BY page""",
         (chapter["id"], chapter["content_digest"]),
+    ).fetchall()
+    return Offers(
+        [r["page"] for r in rows if r["band_where"] is None],
+        {r["page"]: page_units.BandOffer(r["band_where"], r["band_at"]) for r in rows if r["band_where"] is not None},
     )
-    return [r["page"] for r in rows]
 
 
 def _nul_rows(sc: strip_units.StripScan) -> list[tuple[int, int]]:

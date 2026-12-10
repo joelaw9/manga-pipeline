@@ -55,7 +55,8 @@ class Candidate(TypedDict):
     """A candidate among a chapter's undecided units (select): its kind, key text, unit and reason.
 
     cited: the decisions its reason names (a near decision); folder: the folder its images were written to, once
-    written; offered: a page a person offered (`junk offer`): a new candidate opened for it is marked offered.
+    written; offered: a page a person offered (`junk offer`), or a band `junk cut --band` cut whose decision was undone:
+    a new candidate opened for it is marked offered.
     """
 
     kind: str
@@ -281,7 +282,7 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
                 else [*u.get("reasons", []), *_recurrence(conn, series_key, kind, key, cache=seen_cache)]
             )
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)} if reasons else None
-            if found is not None and u["kind"] == "page" and u["offered"]:
+            if found is not None and u["kind"] in ("page", "band") and u.get("offered", False):
                 found["offered"] = True
         if found is not None:
             out.append(found)
