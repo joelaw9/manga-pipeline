@@ -306,7 +306,9 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
     order; wants: the volumes whose cover image intake should fetch (that file's cover is then left for later); unknown:
     some file's cover is not known yet (covers are then left out). VolumeError as naming.resolve raises it.
 
-    An adopted file (origin library) is never changed: it stays at the volume and cover it holds, for covers too.
+    An adopted file (origin library) is never changed: it keeps the volume and cover it holds. For choosing a volume's
+    cover file, one still to be converted (named by no done chapter) counts at the volume its conversion will publish it
+    in, and holds that volume's cover where it is until then.
     """
     conn, sid = ctx.conn, series["id"]
     rows, overrides, mangadex, platform = chapter_names.inputs(ctx, series)
@@ -316,11 +318,10 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
     edits, unedited = chapter_names.edits(conn, sid), {i: f["unedited"] for i, f in files.items()}
     held = rewrite_plan.held(rows, edits, unedited)
     edited = {i: e for i, e in rewrite_plan.edit_changes(rows, edits, unedited).items() if i not in adopted}
-    moved: dict[int, tuple[float | None, str | None]] = {
-        i: v
-        for i, v in rewrite_plan.changes(basis, rows, overrides, mangadex, platform).items()
-        if i not in held and i not in adopted
+    resolved = {
+        i: v for i, v in rewrite_plan.changes(basis, rows, overrides, mangadex, platform).items() if i not in held
     }
+    moved: dict[int, tuple[float | None, str | None]] = {i: v for i, v in resolved.items() if i not in adopted}
     moved.update({i: (v, source) for i, (v, source, _, _) in edited.items() if i in held})
     states = {i: f["cover_state"] for i, f in files.items()}
     unknown = any(s is None for s in states.values())
@@ -354,9 +355,18 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
             )
         }
         shas = {v: r["sha256"] for v, r in images.items()}
-        now = rewrite_plan.moved_rows(rows, moved)
+        done = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT published_file_id FROM chapter WHERE series_id = %s AND status = 'done'", (sid,)
+            )
+        }
+        pending = adopted - done  # adopted files still to be converted
+        now = rewrite_plan.moved_rows(rows, moved | {i: v for i, v in resolved.items() if i in pending})
         covered = naming.covered_volumes(basis, now, overrides or {}, mangadex)
-        for fid, act in rewrite_plan.cover_changes(now, covered, states=states, taken=taken, images=shas).items():
+        kept = rewrite_plan.Kept(taken, pending)
+        acts = rewrite_plan.cover_changes(now, covered, states=states, images=shas, kept=kept)
+        for fid, act in acts.items():
             if fid in adopted:
                 continue
             if act[0] == "drop":
