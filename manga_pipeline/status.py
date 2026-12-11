@@ -41,7 +41,7 @@ def run(cfg: config.Config) -> list[str]:
     trained_at, manifest_err = ml_scorer.read_trained_at(cfg)  # manifest is on the share: read outside the snapshot
     with closing(db.read_only(cfg)) as conn:
         with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
-            lines = _report(conn, cfg["workflow"]["attempt_limit"])
+            lines = report(conn, cfg["workflow"]["attempt_limit"])
             ml_lines = _ml_model(cfg, conn, trained_at, manifest_err)
             run = rename.read_db(cfg, conn, None, for_status=True)
         names = rename.waiting(cfg, run)  # override files: a share read, outside the snapshot
@@ -50,6 +50,8 @@ def run(cfg: config.Config) -> list[str]:
 
 def report(conn: db.Connection, attempt_limit: int) -> list[str]:
     """Return the status report as lines, read in 1 read transaction so its sections agree while a part runs."""
+    if db.in_transaction(conn):
+        return _report(conn, attempt_limit)
     with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
         return _report(conn, attempt_limit)
 

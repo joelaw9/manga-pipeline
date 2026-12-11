@@ -5,17 +5,24 @@ never triggers ONNX inference) and from `scripts/backfill_junk_embeddings.py`.
 """
 
 import logging
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, errors
 from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, ml_scorer, store
 
 log = logging.getLogger(__name__)
 
 BATCH_SIZE = 64
+DEFAULT_IO_WORKERS = 1
 
 
 _MISSING_SQL = sql.SQL("""FROM junk_decision d
@@ -58,33 +65,86 @@ def decisions_since(conn: db.Connection, trained_at: str) -> int:
     )
 
 
-def sync_missing(cfg: config.Config, conn: db.Connection, batch_size: int = BATCH_SIZE) -> int:
+def _load_one(decided_root: Path, folder: str) -> tuple[str, NDArray[np.uint8]] | None:
+    unit_path = decided_root / folder / "unit.png"
+    if not errors.exists(unit_path):
+        return None
+    try:
+        with Image.open(unit_path) as im:
+            return folder, np.asarray(im.convert("RGB"), dtype=np.uint8)
+    except OSError as e:
+        if errors.is_share_error(e):
+            raise
+        log.warning("ML embed skip %s: %s", unit_path, e)
+        return None
+
+
+def _load_chunk(
+    decided_root: Path, chunk: Sequence[str], pool: ThreadPoolExecutor | None
+) -> list[tuple[str, NDArray[np.uint8]]]:
+    if pool is None or len(chunk) <= 1:
+        items = (_load_one(decided_root, folder) for folder in chunk)
+        return [item for item in items if item is not None]
+
+    def _load(folder: str) -> tuple[str, NDArray[np.uint8]] | None:
+        return _load_one(decided_root, folder)
+
+    return [item for item in pool.map(_load, chunk) if item is not None]
+
+
+class SyncOptions(NamedTuple):
+    """Execution options for `sync_missing`: ONNX batch size, CPU threads, loader threads, progress callback."""
+
+    batch_size: int = BATCH_SIZE
+    threads: int = 1
+    io_workers: int = DEFAULT_IO_WORKERS
+    on_progress: Callable[[int, int, int], None] | None = None
+
+
+DEFAULT_OPTIONS = SyncOptions()
+
+
+def _check_options(options: SyncOptions) -> None:
+    if options.batch_size <= 0:
+        msg = f"batch_size must be positive, got {options.batch_size}"
+        raise ValueError(msg)
+    if options.threads < 0:
+        msg = f"threads must be >= 0, got {options.threads}"
+        raise ValueError(msg)
+    if options.io_workers <= 0:
+        msg = f"io_workers must be positive, got {options.io_workers}"
+        raise ValueError(msg)
+
+
+def sync_missing(cfg: config.Config, conn: db.Connection, options: SyncOptions = DEFAULT_OPTIONS) -> int:
     """Embed and store all active non-ML `decided/` unit images missing for `junk.ml_model`; return count inserted."""
+    _check_options(options)
     model_id = cfg["junk"]["ml_model"].strip()
     if not model_id:
         return 0
     todo = missing_images(conn, model_id)
-    if not todo:
+    total = len(todo)
+    if not total:
         return 0
     decided_root = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED
     inserted = 0
-    batch: list[tuple[str, str, bytes]] = []
-    for folder in todo:
-        unit_path = decided_root / folder / "unit.png"
-        if not unit_path.is_file():
-            continue
-        try:
-            with Image.open(unit_path) as im:
-                rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-        except OSError as e:
-            log.warning("ML embed skip %s: %s", unit_path, e)
-            continue
-        batch.append((folder, model_id, ml_scorer.embed_rgb(cfg, rgb)))
-        if len(batch) >= batch_size:
-            inserted += _flush(conn, batch)
-            batch.clear()
-    if batch:
-        inserted += _flush(conn, batch)
+    done = 0
+    with ExitStack() as stack:
+        pool = (
+            stack.enter_context(ThreadPoolExecutor(max_workers=options.io_workers))
+            if options.io_workers > 1 and total > 1
+            else None
+        )
+        for start in range(0, total, options.batch_size):
+            chunk = todo[start : start + options.batch_size]
+            loaded = _load_chunk(decided_root, chunk, pool)
+            if loaded:
+                embs = ml_scorer.embed_rgb_batch(cfg, [rgb for _, rgb in loaded], threads=options.threads)
+                rows = [(folder, model_id, emb) for (folder, _), emb in zip(loaded, embs, strict=True)]
+                inserted += _flush(conn, rows)
+            done += len(chunk)
+            if options.on_progress is not None:
+                options.on_progress(done, total, inserted)
     return inserted
 
 
