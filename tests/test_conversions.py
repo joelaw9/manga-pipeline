@@ -39,7 +39,7 @@ from manga_pipeline.stages import comicinfo, discover, publish, validate
 from tests.builders import add_chapter, add_series, claimed, episode_record, one, platform_list
 from tests.pages import solid_png
 from tests.timing import budget
-from tests.world import LIBRARY_ID, World, cbz
+from tests.world import LIBRARY_ID, World, cbz, decide_junk
 
 SERIES = "Solo Leveling"
 OTHER = "Other (EN)"
@@ -968,3 +968,98 @@ def test_an_untitled_conversion_takes_mangadexs_title_after_the_lists(world):
     assert library_files(world) == ["Ch.1 - Listed.cbz", "Ch.2 - From MangaDex.cbz"], (
         "SPEC 'Publishing': the list title first, else MangaDex's first descriptive one"
     )
+
+
+# --- a download of an adopted file's chapter (SPEC "Library copies")
+
+
+def download_state(world):
+    """Return (stage, status, waiting_on, last_error or "") of the 1 chapter naming no published file."""
+    ((stage_, status_, on, error),) = world.rows(
+        "SELECT stage, status, waiting_on, last_error FROM chapter WHERE published_file_id IS NULL"
+    )
+    return stage_, status_, on, error or ""
+
+
+@budget(load="db", seconds=30)
+def test_a_download_waits_for_its_adopted_files_conversion_then_is_compared_after_junk(world, monkeypatch):
+    """The adopted file lacks the download's credit page: with junk in, 4 pages against 3 would be another chapter."""
+    layout_override(world)
+    adopt(world, {"Ch.5.cbz": cbz(seed="s5")})  # 3 story pages; the cap 0: no conversion queued
+    world.download(world.manga(SERIES), "Chapter 5", data=cbz(seed="s5", credit=True))  # the same 3 + a credit page
+    world.run(intake)
+    world.run(process)
+    file_id = file_ids(world)["Ch.5.cbz"]
+    ((on, data),) = world.rows("SELECT waiting_on, wait_data FROM chapter WHERE published_file_id IS NULL")
+    assert (on, json.loads(data)) == ("open_copy", {"file_id": file_id}), (
+        "its copy's conversion is not queued yet (conversions paused): it waits for it"
+    )
+    set_cap(world, 1)
+    world.run(intake)  # queues the conversion
+    world.run(process)
+    assert download_state(world)[:3] == ("junk", "waiting", "open_copy"), "its copy's conversion is open: it waits"
+    with monkeypatch.context() as m:
+        m.setattr(export.rewrite, "finish_all", lambda _ctx: set())
+        world.run(export)  # the conversion publishes: done, its replace queued, the file still origin library
+    assert world.rows("SELECT origin, pending_path IS NOT NULL FROM published_file") == [("library", True)], (
+        "set up: the conversion is done, its replace not settled"
+    )
+    world.run(process)
+    assert download_state(world)[:3] == ("junk", "waiting", "open_copy"), (
+        "a queued replace still holds it: the file is converted only once the replace settles"
+    )
+    world.run(export)  # the replace settles: origin pipeline, its measures and junk stored
+    world.run(process)
+    assert download_state(world)[:3] == ("junk", "waiting", "junk_decision"), f"the wait ended: {download_state(world)}"
+    decide_junk(world.cfg, "junk")
+    world.run(process)
+    stage_, status_, _, error = download_state(world)
+    assert (stage_, status_) == ("junk", "done"), "judged once its junk is decided"
+    assert error.startswith("dropped: a duplicate of the published"), (
+        f"3 pages after junk against the converted file's 3: the same chapter, no better ({error})"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_a_download_does_not_wait_on_an_adopted_file_whose_conversion_was_dropped(world):
+    """A dropped conversion converts nothing: judged at once, both copies with their junk in."""
+    layout_override(world)
+    adopt(world, {"Ch.5.cbz": cbz(seed="s5")})
+    set_cap(world, 1)
+    queue(world)
+    (link_of(world, "Ch.5.cbz") / "x").mkdir(parents=True)  # a link error: needs_human at discover
+    world.run(intake)
+    cli.chapter_drop(world.cfg, argparse.Namespace(chapter=chapter_of(world, "Ch.5.cbz")))
+    world.download(world.manga(SERIES), "Chapter 5", data=cbz(seed="s5", credit=True))
+    world.run(intake)
+    world.run(process)
+    stage_, status_, on, _ = download_state(world)
+    assert (stage_, status_, on) == ("junk", "waiting", "junk_decision"), f"no open_copy wait: {download_state(world)}"
+    decide_junk(world.cfg, "junk")
+    world.run(process)
+    _, status_, _, error = download_state(world)
+    assert status_ == "needs_human", "4 pages against 3 with junk in: held as not the same chapter"
+    assert workflow.COPY_HELD in error, "4 pages against 3 with junk in: held as not the same chapter"
+    assert "pages_in 4 against 3" in error, "compared with junk in on both sides"
+
+
+@budget(load="db", seconds=10)
+def test_a_download_a_person_took_does_not_wait_for_its_files_conversion(world):
+    """A person's `chapter take` recorded the file: the download takes it without waiting for its conversion."""
+    layout_override(world)
+    adopt(world, {"Ch.5.cbz": cbz(seed="s5")})  # the cap 0: no conversion queued
+    world.download(world.manga(SERIES), "Chapter 5", data=cbz(seed="s5", credit=True))
+    world.run(intake)
+    world.run(process)
+    assert download_state(world)[:3] == ("junk", "waiting", "open_copy"), "set up: it waits for the conversion"
+    file_id = file_ids(world)["Ch.5.cbz"]
+    world.rows(  # a take recorded before the wait existed: the chapter held and taken, then retried
+        """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, take_file = %s
+        WHERE published_file_id IS NULL RETURNING id""",
+        file_id,
+    )
+    world.run(process)
+    decide_junk(world.cfg, "junk")
+    world.run(process)
+    ((took, named),) = world.rows("SELECT took_file, published_file_id FROM chapter WHERE take_file IS NOT NULL")
+    assert (took, named) == (True, file_id), "it took the file it was given, its conversion not waited for"
