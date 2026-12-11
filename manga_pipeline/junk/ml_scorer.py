@@ -27,6 +27,10 @@ log = logging.getLogger(__name__)
 MANIFEST_NAME = "manifest.json"
 SERVICE = "ml_model"
 MIN_BANK_WARN = 1000
+# The audit sample (SPEC "Junk decisions", Candidates): 1 in AUDIT_KEEP_EVERY of the keeps Auto-KEEP would suppress
+# and 1 in AUDIT_JUNK_EVERY of the junk hits Auto-JUNK would write stay candidates for review (plan ml-audit, D2).
+AUDIT_KEEP_EVERY = 10
+AUDIT_JUNK_EVERY = 20
 _CLIP_SIZE = 224
 _SEQ_NDIM = 3
 _BIN_CLASSES = 2
@@ -85,6 +89,13 @@ _loaded: list[_Bundle] = []
 _batch_clip: dict[tuple[Path, int], tuple[ort.InferenceSession, str, str]] = {}
 _failed: dict[Path, str] = {}
 _bank_warned: set[str] = set()
+
+
+def audited(series_key: str, kind: str, key: str, verdict: Literal["junk", "keep"]) -> bool:
+    """Whether a unit is in the audit sample for verdict: the same answer on every machine and every run."""
+    every = AUDIT_KEEP_EVERY if verdict == "keep" else AUDIT_JUNK_EVERY
+    digest = hashlib.sha256(f"{series_key}|{kind}|{key}".encode()).digest()
+    return int.from_bytes(digest) % every == 0
 
 
 def bundle_dir(cfg: config.Config) -> Path | None:

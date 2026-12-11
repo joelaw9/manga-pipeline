@@ -504,7 +504,8 @@ def _remove_orphans(root: Path, named: Container[str]) -> None:
 # ---------------------------------------------------------------- images
 
 
-def _fit(im: Image.Image, width: int = UNIT_WIDTH) -> Image.Image:
+def fit(im: Image.Image, width: int = UNIT_WIDTH) -> Image.Image:
+    """Return im scaled down to at most width wide (a candidate's stored images; the ML scorer's unit too)."""
     if im.width <= width:
         return im
     return im.resize((width, max(1, round(im.height * width / im.width))))
@@ -521,8 +522,8 @@ def write_images(
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    images.save_png(_fit(unit_im), dest / "unit.png")
-    images.save_png(_fit(context_im), dest / "context.png")
+    images.save_png(fit(unit_im), dest / "unit.png")
+    images.save_png(fit(context_im), dest / "context.png")
     (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
     return dest
 
