@@ -716,16 +716,13 @@ def ml_eligible(
     sc: chapter_scan.Scan,
     p: candidates.Candidate,
     r: db.Row | None,
-    bundled: set[tuple[str, str]],
 ) -> bool:
-    """Whether candidate `p` is eligible for local ML Auto-JUNK / Auto-KEEP gating."""
-    if (
-        r is not None
-        or p.get("offered")
-        or p.get("recurring")
-        or p["kind"] not in _ML_ELIGIBLE_KINDS
-        or (p["kind"], p["key"]) in bundled
-    ):
+    """Whether candidate `p` is eligible for local ML scoring.
+
+    Recurring units and bundled `piece`s are scored (eligible for Auto-JUNK), while Auto-KEEP enforces the
+    `RECUR_CHAPTERS` safety valve and all-or-nothing bundle suppression in `ml_keep_suppressed`.
+    """
+    if r is not None or p.get("offered") or p["kind"] not in _ML_ELIGIBLE_KINDS:
         return False
     if p["kind"] != "block":
         return True
@@ -753,8 +750,7 @@ def _ml_score_picks(
     v: Verdict,
     cached: dict[int, "Drawn"],
 ) -> tuple[list[tuple["Drawn", ml_scorer.Score]], dict[int, "Drawn"]]:
-    bundled: set[tuple[str, str]] = {("piece", m["sig"]) for m in v.members} if len(v.members) > 1 else set()
-    elig = [p for p, r in zip(v.picks, v.rows, strict=True) if ml_eligible(ml.sc, p, r, bundled)]
+    elig = [p for p, r in zip(v.picks, v.rows, strict=True) if ml_eligible(ml.sc, p, r)]
     if not elig:
         return [], cached
     to_draw = [p for p in elig if id(p) not in cached]
@@ -780,11 +776,27 @@ def _ml_score_picks(
     return scored, rendered
 
 
-def _ml_record_junk(ml: _MlContext, hits: Sequence["Drawn"]) -> None:
+def _bundle_spans(v: Verdict) -> set[tuple[int, int]]:
+    return {(m["start"], m["end"]) for m in v.members} if len(v.members) > 1 else set()
+
+
+def _piece_span(p: candidates.Candidate) -> tuple[int, int] | None:
+    if p["kind"] != "piece":
+        return None
+    u = p["unit"]
+    if "start" not in u or "end" not in u:
+        return None
+    return (u["start"], u["end"])
+
+
+def _ml_record_junk(ml: _MlContext, hits: Sequence["Drawn"], bundle_spans: set[tuple[int, int]]) -> None:
     unique: list[Drawn] = []
+    bundled_keys: set[tuple[str, str]] = set()
     seen_keys: set[tuple[str, str]] = set()
     for d in hits:
         pair = (d.pick["kind"], d.pick["key"])
+        if _piece_span(d.pick) in bundle_spans:
+            bundled_keys.add(pair)
         if pair not in seen_keys:
             seen_keys.add(pair)
             unique.append(d)
@@ -802,6 +814,7 @@ def _ml_record_junk(ml: _MlContext, hits: Sequence["Drawn"]) -> None:
                 "decided_at": at,
                 "source": None,
                 "images": d.pick.get("folder"),
+                "bundle": (d.pick["kind"], d.pick["key"]) in bundled_keys,
             }
             for d in unique
             if store.active_on(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]) is None
@@ -811,6 +824,44 @@ def _ml_record_junk(ml: _MlContext, hits: Sequence["Drawn"]) -> None:
         act = store.new_act(ml.ctx.conn, f"ml auto-junk chapter {ml.chapter['id']}", at)
         store.write(ml.ctx.conn, rows, act)
     log.info("junk ml:auto-junk: chapter %s act %d (%d unit(s))", ml.chapter["id"], act, len(rows))
+
+
+def ml_keep_suppressed(
+    ml: _MlContext,
+    v: Verdict,
+    scored: Sequence[tuple["Drawn", ml_scorer.Score]],
+) -> set[int]:
+    """Return `id(pick)`s suppressed by Auto-KEEP: enforces `RECUR_CHAPTERS` and all-or-nothing bundle suppression."""
+    bundle_spans = _bundle_spans(v)
+    seen_cache: candidates.SeenCache = {}
+    keep_scored: list[tuple[candidates.Candidate, ml_scorer.Score]] = []
+    for d, s in scored:
+        p = d.pick
+        if s.verdict != "keep" or p.get("recurring"):
+            continue
+        n_ch = candidates.chapters_showing(ml.ctx.conn, ml.key, seen_kind(p["kind"]), p["key"], cache=seen_cache)
+        if n_ch < candidates.RECUR_CHAPTERS:
+            keep_scored.append((p, s))
+    if bundle_spans:
+        bundle_picks = [(p, r) for p, r in zip(v.picks, v.rows, strict=True) if _piece_span(p) in bundle_spans]
+        keep_ids = {id(p) for p, _ in keep_scored}
+        covered_spans = {
+            span for p, r in bundle_picks if r is None and id(p) in keep_ids and (span := _piece_span(p)) is not None
+        }
+        bundle_ok = covered_spans == bundle_spans and all(r is None and id(p) in keep_ids for p, r in bundle_picks)
+        if not bundle_ok:
+            keep_scored = [(p, s) for p, s in keep_scored if _piece_span(p) not in bundle_spans]
+    suppressed: set[int] = set()
+    for p, s in keep_scored:
+        suppressed.add(id(p))
+        log.info(
+            "junk ml:auto-keep: chapter %s %s %s suppressed (p=%.4f)",
+            ml.chapter["id"],
+            p["kind"],
+            p["key"],
+            s.prob,
+        )
+    return suppressed
 
 
 def _ml_gate(
@@ -823,7 +874,7 @@ def _ml_gate(
     junk_hits = [(d, s) for d, s in scored if s.verdict == "junk"]
     if junk_hits:
         if ml.ctx.cfg["junk"]["ml_auto_junk"]:
-            _ml_record_junk(ml, [d for d, _ in junk_hits])
+            _ml_record_junk(ml, [d for d, _ in junk_hits], _bundle_spans(v))
             render = ml.pages.render if ml.sc["layout"] == "strip" else None
             inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key))
             v = verdict(ml.ctx.conn, ml.ctx.cfg, ml.sc, inputs, render)
@@ -839,22 +890,7 @@ def _ml_gate(
                     d.pick["key"],
                     s.prob,
                 )
-    seen_cache: candidates.SeenCache = {}
-    suppressed: set[int] = set()
-    for d, s in scored:
-        if s.verdict != "keep":
-            continue
-        p = d.pick
-        n_ch = candidates.chapters_showing(ml.ctx.conn, ml.key, seen_kind(p["kind"]), p["key"], cache=seen_cache)
-        if n_ch < candidates.RECUR_CHAPTERS:
-            suppressed.add(id(p))
-            log.info(
-                "junk ml:auto-keep: chapter %s %s %s suppressed (p=%.4f)",
-                ml.chapter["id"],
-                p["kind"],
-                p["key"],
-                s.prob,
-            )
+    suppressed = ml_keep_suppressed(ml, v, scored)
     if not suppressed:
         return v, inputs, cached
     kept_pairs = [(p, r) for p, r in zip(v.picks, v.rows, strict=True) if id(p) not in suppressed]
