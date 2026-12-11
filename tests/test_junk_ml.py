@@ -206,7 +206,7 @@ def test_ml_embeddings_sync_missing_embeds_active_non_ml_only(tmp_path, monkeypa
 
 
 @budget(load="pure")
-def test_ml_eligible_guards_probe_joined_short_rest_bundle_offered_and_open():
+def test_ml_eligible_guards_probe_joined_short_rest_offered_and_open():
     sc_strip: Any = {
         "layout": "strip",
         "blocks": [
@@ -224,16 +224,15 @@ def test_ml_eligible_guards_probe_joined_short_rest_bundle_offered_and_open():
     piece: Any = {"kind": "piece", "key": "p1", "unit": {"start": 0, "end": 100}, "reason": "tail"}
     existing_row = db.row(id=1)
 
-    assert junk_stage.ml_eligible(sc_strip, good, None, set()) is True
-    assert junk_stage.ml_eligible(sc_strip, good, existing_row, set()) is False, "open candidate excluded"
-    assert junk_stage.ml_eligible(sc_strip, joined, None, set()) is False, "joined block excluded"
-    assert junk_stage.ml_eligible(sc_strip, rest_b, None, set()) is False, "rest block excluded"
-    assert junk_stage.ml_eligible(sc_strip, short_b, None, set()) is False, "short block excluded"
-    assert junk_stage.ml_eligible(sc_strip, probe, None, set()) is False, "probe excluded"
-    assert junk_stage.ml_eligible(sc_strip, logo, None, set()) is False, "logo excluded"
-    assert junk_stage.ml_eligible(sc_strip, offered, None, set()) is False, "offered unit excluded"
-    assert junk_stage.ml_eligible(sc_strip, piece, None, {("piece", "p1")}) is False, "bundle member excluded"
-    assert junk_stage.ml_eligible(sc_strip, piece, None, set()) is True, "unbundled piece eligible"
+    assert junk_stage.ml_eligible(sc_strip, good, None) is True
+    assert junk_stage.ml_eligible(sc_strip, good, existing_row) is False, "open candidate excluded"
+    assert junk_stage.ml_eligible(sc_strip, joined, None) is False, "joined block excluded"
+    assert junk_stage.ml_eligible(sc_strip, rest_b, None) is False, "rest block excluded"
+    assert junk_stage.ml_eligible(sc_strip, short_b, None) is False, "short block excluded"
+    assert junk_stage.ml_eligible(sc_strip, probe, None) is False, "probe excluded"
+    assert junk_stage.ml_eligible(sc_strip, logo, None) is False, "logo excluded"
+    assert junk_stage.ml_eligible(sc_strip, offered, None) is False, "offered unit excluded"
+    assert junk_stage.ml_eligible(sc_strip, piece, None) is True, "piece eligible (bundled or unbundled)"
 
 
 @budget(load="pool", seconds=30)
@@ -337,25 +336,83 @@ def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
             ml_scorer.score(cfg, bank, idx, WORDS, inp)
 
 
-@budget(load="pure")
-def test_ml_eligible_recurrence_safety_valve():
+@budget(load="db")
+def test_ml_keep_suppressed_enforces_recurrence_and_all_or_nothing_bundle(tmp_path):
+    cfg = site_cfg(tmp_path)
     sc_strip: Any = {
         "layout": "strip",
-        "blocks": [{"start": 0, "end": 200, "where": "head", "sig": "s1", "joins": []}],
+        "blocks": [{"start": 0, "end": 200, "where": "head", "sig": "c1d84387cf25a7a5|1.0", "joins": []}],
     }
-    block: Any = {"kind": "block", "key": "s1", "unit": {"start": 0, "end": 200}, "reason": "kw"}
+    block: Any = {"kind": "block", "key": "c1d84387cf25a7a5|1.0", "unit": {"start": 0, "end": 200}, "reason": "kw"}
     recur_block: Any = {**block, "recurring": True}
-    recur_band: Any = {
-        "kind": "band",
-        "key": "b1",
-        "unit": {"page": 0},
-        "reason": "seen in 3 chapters",
-        "recurring": True,
+    p1: Any = {"kind": "piece", "key": "a1b2c3d4e5f60718|1.0", "unit": {"start": 0, "end": 100}, "reason": "tail"}
+    p2: Any = {"kind": "piece", "key": "1122334455667788|1.0", "unit": {"start": 100, "end": 200}, "reason": "tail"}
+    p3_unbundled_same_sig: Any = {
+        "kind": "piece",
+        "key": "a1b2c3d4e5f60718|1.0",
+        "unit": {"start": 500, "end": 600},
+        "reason": "tail",
     }
 
-    assert junk_stage.ml_eligible(sc_strip, block, None, set()) is True
-    assert junk_stage.ml_eligible(sc_strip, recur_block, None, set()) is False
-    assert junk_stage.ml_eligible(sc_strip, recur_band, None, set()) is False
+    # Recurring units and bundled pieces ARE eligible for scoring (so Auto-JUNK can act on them).
+    assert junk_stage.ml_eligible(sc_strip, recur_block, None) is True
+    assert junk_stage.ml_eligible(sc_strip, p1, None) is True
+
+    im = Image.new("RGB", (32, 32), "white")
+    members: Any = [
+        {"sig": p1["key"], "start": 0, "end": 100},
+        {"sig": p2["key"], "start": 100, "end": 200},
+    ]
+
+    def _drawn(pick: Any) -> Any:
+        return junk_stage.Drawn(pick, im, im, {}, [])
+
+    with closing(db.connect(cfg)) as conn:
+        ml: Any = type("Ml", (), {"ctx": type("Ctx", (), {"conn": conn})(), "chapter": {"id": 1}, "key": "S"})()
+        no_applied: Any = None
+
+        # Recurring unit is NOT suppressed by Auto-KEEP; non-recurring unit IS suppressed.
+        v_rec: Any = junk_stage.Verdict(no_applied, [], [block, recur_block], [None, None], [])
+        sup_rec = junk_stage.ml_keep_suppressed(
+            ml,
+            v_rec,
+            [(_drawn(block), ml_scorer.Score(0.01, "keep")), (_drawn(recur_block), ml_scorer.Score(0.01, "keep"))],
+        )
+        assert sup_rec == {id(block)}
+
+        # Partial bundle Auto-KEEP (p1 keep, p2 uncertain) -> bundle NOT suppressed, unbundled p3 (same sig) IS.
+        v_bun: Any = junk_stage.Verdict(no_applied, members, [p1, p2, p3_unbundled_same_sig], [None, None, None], [])
+        sup_part = junk_stage.ml_keep_suppressed(
+            ml,
+            v_bun,
+            [
+                (_drawn(p1), ml_scorer.Score(0.01, "keep")),
+                (_drawn(p2), ml_scorer.Score(0.50, None)),
+                (_drawn(p3_unbundled_same_sig), ml_scorer.Score(0.01, "keep")),
+            ],
+        )
+        assert sup_part == {id(p3_unbundled_same_sig)}
+
+        # Partial open bundle (p2 already open in junk_candidate) -> NEITHER suppressed.
+        v_open: Any = junk_stage.Verdict(no_applied, members, [p1, p2], [None, db.row(id=9)], [])
+        sup_open = junk_stage.ml_keep_suppressed(
+            ml,
+            v_open,
+            [(_drawn(p1), ml_scorer.Score(0.01, "keep"))],
+        )
+        assert sup_open == set()
+
+        # Full bundle Auto-KEEP (all members new and score keep) -> ALL suppressed.
+        sup_all = junk_stage.ml_keep_suppressed(
+            ml,
+            v_bun,
+            [
+                (_drawn(p1), ml_scorer.Score(0.01, "keep")),
+                (_drawn(p2), ml_scorer.Score(0.02, "keep")),
+                (_drawn(p3_unbundled_same_sig), ml_scorer.Score(0.01, "keep")),
+            ],
+        )
+        assert sup_all == {id(p1), id(p2), id(p3_unbundled_same_sig)}
 
 
 @budget(load="db")
