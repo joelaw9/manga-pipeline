@@ -105,6 +105,7 @@ SPEC = {
         [
             *PART_CHECKS,
             "OCR device",
+            "ML model",
             "junk word lists",
             "image tools",
             "scorer",
@@ -165,7 +166,7 @@ SPEC = {
     "junk review": (
         {"junk-review", "idle"},
         "junk-review.log",
-        [*LOCKED, "workflow settings", "share ownership", "fleet version", "Claude settings"],
+        [*LOCKED, "workflow settings", "share ownership", "fleet version", "Claude settings", "ML model"],
     ),
     "source survey": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source measure": (set(), None, ["workflow settings", "service settings", "share folders"]),

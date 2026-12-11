@@ -30,7 +30,7 @@ from typing import Literal, NamedTuple, TypedDict
 import yaml
 
 from manga_pipeline import config, db, workflow
-from manga_pipeline.junk import candidates, groups, review, show
+from manga_pipeline.junk import candidates, groups, ml_embeddings, review, show
 
 log = logging.getLogger(__name__)
 transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript file's logger (SPEC "Logging")
@@ -304,6 +304,14 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         return
     if gone:
         log.info("junk review: %d closed candidate(s) cleaned up", gone)
+    try:
+        with workflow.share_errors():
+            embedded = ml_embeddings.sync_missing(cfg, conn)
+    except (workflow.Unreachable, ValueError) as e:
+        log.warning("junk review: ML embedding sync skipped (%s)", e)
+        embedded = 0
+    if embedded:
+        log.info("junk review: %d decision embedding(s) synced", embedded)
     folder = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     shutil.rmtree(folder, ignore_errors=True)
     groups.remove_all(cfg)

@@ -1150,3 +1150,49 @@ def test_1_other_series_and_a_global_decision_of_1_verdict_make_no_agreement():
     assert (got["id"], store.agreeing(got)) == (2, ()), "a global decision is no other series: the global junk decides"
     with_b = present(of([*rows, stored(3, "B", "block", sig(), "junk")]).decide("block", UNIT))
     assert store.agreeing(with_b) == (1, 3), "a 2nd series agrees, the global row not among them"
+
+
+# ---------------------------------------------------------------- local ML decider & embedding cache (0097)
+
+
+@budget()
+def test_ml_decider_ranks_below_import_claude_human_and_never_agrees_or_nears():
+    ml_row = stored(1, "A", "block", sig(), "junk", decider="ml", at="2026-12-10T00:00:00+00:00")
+    imp_row = stored(2, "A", "block", sig((flip(T, 1),)), "junk", decider="import", at="2026-11-01T00:00:00+00:00")
+    ordered = store.in_lookup_order([ml_row, imp_row])
+    assert [r["id"] for r in ordered] == [2, 1], "import ranks above a newer ml row in the same tier"
+
+    ml_b = stored(3, "B", "block", sig(), "junk", decider="ml")
+    other = of([ml_row, ml_b], "S")
+    assert other.decide("block", UNIT) is None, "ml rows never form cross-series agreement"
+    assert other.near(UNIT, "block") is None, "ml rows never create near hits"
+
+
+@budget(load="db")
+def test_ml_decider_upsert_precedence_and_embedding_bank_cache(conn):
+    vec_a = np.ones(4, dtype=np.float16).tobytes()
+    vec_b = (np.ones(4, dtype=np.float16) * 2).tobytes()
+    put(conn, {**decision("S", "block", sig(), "junk", decider="ml"), "images": "img-ml"})
+    assert active(conn) == [("S", "junk", "ml")]
+    # claude supersedes ml
+    counts = put(conn, {**decision("S", "block", sig(), "keep", decider="claude"), "images": "img-c"})
+    assert counts["updated"] == 1
+    assert active(conn) == [("S", "keep", "claude")]
+    # ml never supersedes claude
+    counts2 = put(conn, decision("S", "block", sig(), "junk", decider="ml"))
+    assert counts2["unchanged"] == 1
+
+    # Embedding cache: active non-ml only, invalidates on new insert
+    assert store.embeddings(conn, "m1").matrix.shape == (0, 0)
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, model_id, embedding) VALUES (%s, %s, %s), (%s, %s, %s)",
+            ("img-ml", "m1", vec_a, "img-c", "m1", vec_b),
+        )
+    bank = store.embeddings(conn, "m1")
+    assert bank.matrix.shape == (1, 4), "superseded/ml row excluded; active claude row included"
+    assert bank.verdicts == ("keep",)
+    assert bank.series == ("S",)
+    # Retiring the decision excludes it from embeddings immediately
+    retired_by_an_act(conn, one(conn, "SELECT id FROM junk_decision WHERE superseded_by IS NULL"))
+    assert store.embeddings(conn, "m1").matrix.shape == (0, 0)
