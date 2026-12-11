@@ -25,7 +25,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates
+from manga_pipeline.junk import candidates, ml_embeddings, ml_scorer
 from manga_pipeline.metadata import merge, naming, tags
 
 TITLES_SHOWN_DAYS = 30  # status lists the series titles changed at the sources this many days back
@@ -38,16 +38,20 @@ def run(cfg: config.Config) -> list[str]:
     """Return the status report as lines; with no database built yet, 1 line saying so."""
     if not db.built(cfg):
         return [f"no database {cfg['database']['name']}: no run has built it yet"]
+    trained_at, manifest_err = ml_scorer.read_trained_at(cfg)  # manifest is on the share: read outside the snapshot
     with closing(db.read_only(cfg)) as conn:
-        lines = report(conn, cfg["workflow"]["attempt_limit"])
-        with conn.transaction():
+        with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
+            lines = report(conn, cfg["workflow"]["attempt_limit"])
+            ml_lines = _ml_model(cfg, conn, trained_at, manifest_err)
             run = rename.read_db(cfg, conn, None, for_status=True)
         names = rename.waiting(cfg, run)  # override files: a share read, outside the snapshot
-    return [*lines, "Series names waiting for series rename:", *(names or ["  none"])]
+    return [*lines, *ml_lines, "Series names waiting for series rename:", *(names or ["  none"])]
 
 
 def report(conn: db.Connection, attempt_limit: int) -> list[str]:
     """Return the status report as lines, read in 1 read transaction so its sections agree while a part runs."""
+    if db.in_transaction(conn):
+        return _report(conn, attempt_limit)
     with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
         return _report(conn, attempt_limit)
 
@@ -262,6 +266,38 @@ def _needs_human(conn: db.Connection) -> list[str]:
     human = [_human(workflow.human_line("series", r, r["status_reason"])) for r in series]
     human += [_human(workflow.human_line("chapter", r, r["last_error"])) for r in chapters]
     return lines + (human or ["  none"])
+
+
+def _ml_model(
+    cfg: config.Config,
+    conn: db.Connection,
+    trained_at: str | None,
+    manifest_err: str | None,
+) -> list[str]:
+    """Return the ML junk model freshness section when `junk.ml_model` is enabled; else empty."""
+    model_id = cfg["junk"]["ml_model"].strip()
+    if not model_id:
+        return []
+    mode = "auto-junk active" if cfg["junk"]["ml_auto_junk"] else "auto-junk shadow"
+    missing = ml_embeddings.count_missing(conn, model_id)
+    if manifest_err is not None:
+        return [
+            "ML junk model:",
+            f"  {model_id} ({mode}): manifest unreadable ({manifest_err}); {missing:,} missing embedding(s)",
+        ]
+    if trained_at is None:
+        return [
+            "ML junk model:",
+            f"  {model_id} (trained unknown, {mode}): {missing:,} missing embedding(s)",
+        ]
+    since = ml_embeddings.decisions_since(conn, trained_at)
+    return [
+        "ML junk model:",
+        (
+            f"  {model_id} (trained {trained_at[:10]}, {mode}): "
+            f"{since:,} new decision(s) since training; {missing:,} missing embedding(s)"
+        ),
+    ]
 
 
 def _junk_refill(conn: db.Connection) -> list[str]:

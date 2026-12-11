@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from manga_pipeline import config, db, errors
+from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, ml_scorer, store
 
 log = logging.getLogger(__name__)
@@ -24,18 +25,44 @@ BATCH_SIZE = 64
 DEFAULT_IO_WORKERS = 1
 
 
+_MISSING_SQL = sql.SQL("""FROM junk_decision d
+LEFT JOIN junk_decision_embedding e ON e.images = d.images AND e.model_id = %s
+WHERE d.superseded_by IS NULL AND d.retired_by IS NULL AND d.decider <> %s
+  AND d.kind = ANY(%s) AND d.images IS NOT NULL AND e.images IS NULL""")
+
+
 def missing_images(conn: db.Connection, model_id: str) -> list[str]:
     """Return distinct `decided/` image folder names of active non-ML signature decisions lacking an embedding."""
     rows = conn.execute(
-        """SELECT DISTINCT d.images
-        FROM junk_decision d
-        LEFT JOIN junk_decision_embedding e ON e.images = d.images AND e.model_id = %s
-        WHERE d.superseded_by IS NULL AND d.retired_by IS NULL AND d.decider <> %s
-          AND d.kind = ANY(%s) AND d.images IS NOT NULL AND e.images IS NULL
-        ORDER BY d.images""",
+        sql.SQL("SELECT DISTINCT d.images {} ORDER BY d.images").format(_MISSING_SQL),
         (model_id, store.ML, list(store.SIGNATURE_KINDS)),
     ).fetchall()
     return [str(r[0]) for r in rows]
+
+
+def count_missing(conn: db.Connection, model_id: str) -> int:
+    """Return count of distinct active non-ML signature `decided/` images lacking an embedding for `model_id`."""
+    return int(
+        db.one_row(
+            conn,
+            sql.SQL("SELECT count(DISTINCT d.images) {}").format(_MISSING_SQL),
+            (model_id, store.ML, list(store.SIGNATURE_KINDS)),
+        )[0]
+    )
+
+
+def decisions_since(conn: db.Connection, trained_at: str) -> int:
+    """Return count of active non-ML signature image decisions recorded strictly after UTC ISO `trained_at`."""
+    return int(
+        db.one_row(
+            conn,
+            """SELECT count(*) FROM junk_decision
+            WHERE superseded_by IS NULL AND retired_by IS NULL
+              AND decider <> %s AND kind = ANY(%s) AND images IS NOT NULL
+              AND decided_at > %s""",
+            (store.ML, list(store.SIGNATURE_KINDS), trained_at),
+        )[0]
+    )
 
 
 def _load_one(decided_root: Path, folder: str) -> tuple[str, NDArray[np.uint8]] | None:
