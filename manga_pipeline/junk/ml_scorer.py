@@ -17,6 +17,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 import numpy as np
 import onnxruntime as ort
 from numpy.typing import NDArray
+from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
 from manga_pipeline import config, errors
@@ -32,6 +33,20 @@ MIN_BANK = 1000  # scoring refuses below this many bank rows: the kNN features w
 AUDIT_KEEP_EVERY = 10
 AUDIT_JUNK_EVERY = 20
 _CLIP_SIZE = 224
+# What onnxruntime raises when it cannot load or run a model: a bundle defect, made `ValueError` at the load.
+_ORT_ERRORS = (
+    ort_errors.EPFail,
+    ort_errors.EngineError,
+    ort_errors.Fail,
+    ort_errors.InvalidArgument,
+    ort_errors.InvalidGraph,
+    ort_errors.InvalidProtobuf,
+    ort_errors.ModelLoaded,
+    ort_errors.NoModel,
+    ort_errors.NoSuchFile,
+    ort_errors.NotFound,
+    ort_errors.RuntimeException,
+)
 _SEQ_NDIM = 3
 _BIN_CLASSES = 2
 _CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32).reshape(3, 1, 1)
@@ -265,6 +280,14 @@ def _open_bundle(folder: Path, want_id: str) -> _Bundle:
         if got != want:
             msg = f"ML {label} file {path} sha256 {got} != manifest {want}"
             raise ValueError(msg)
+    try:
+        return _sessions(m, folder, clip_path, head_path)
+    except _ORT_ERRORS as e:
+        msg = f"ML model in {folder} does not load or run: {type(e).__name__}: {e}"
+        raise ValueError(msg) from e
+
+
+def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> _Bundle:
     clip = _cpu_session(clip_path)
     clip_out_names = [o.name for o in clip.get_outputs()]
     clip_out = "image_embeds" if "image_embeds" in clip_out_names else clip_out_names[0]
@@ -290,8 +313,9 @@ def _probe(b: _Bundle) -> None:
     if emb.shape != b.lin_w.shape:
         msg = f"ML CLIP embedding dim {emb.shape} != manifest linear_weights len {b.lin_w.shape[0]}"
         raise ValueError(msg)
-    head_dim = b.head.get_inputs()[0].shape[-1]
-    if head_dim != ml_features.HEAD_DIM:  # a fixed other width; ONNX would refuse the run with its own error
+    shape = b.head.get_inputs()[0].shape
+    head_dim = shape[-1] if shape else None
+    if isinstance(head_dim, int) and head_dim != ml_features.HEAD_DIM:  # a fixed other width (None: dynamic)
         msg = f"ML head input width {head_dim!r} != {ml_features.HEAD_DIM}"
         raise ValueError(msg)
     _head_prob(b, np.zeros(ml_features.HEAD_DIM, dtype=np.float32))
@@ -360,12 +384,15 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
                     sess.get_inputs()[0].name,
                     "image_embeds" if "image_embeds" in out_names else out_names[0],
                 )
-            except (OSError, ValueError, RuntimeError) as e:
+            except (OSError, ValueError, RuntimeError, *_ORT_ERRORS) as e:
                 raise errors.Unreachable(SERVICE, str(e)) from e
             _batch_clip[cache_key] = cached
         clip, clip_in, clip_out = cached
     x = np.concatenate([_prep_clip(rgb) for rgb in rgbs], axis=0)
-    raw = clip.run([clip_out], {clip_in: x})[0]
+    try:
+        raw = clip.run([clip_out], {clip_in: x})[0]
+    except _ORT_ERRORS as e:
+        raise errors.Unreachable(SERVICE, f"ML CLIP batch run: {type(e).__name__}: {e}") from e
     arr = np.asarray(raw, dtype=np.float32)
     vecs = arr[:, 0, :] if arr.ndim == _SEQ_NDIM else arr
     want_shape = (len(rgbs), b.lin_w.shape[0])

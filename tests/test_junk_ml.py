@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
 from manga_pipeline import config, db, errors, incidents, status, workflow
@@ -110,6 +111,7 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
         WORDS,
     )
     assert tab.shape == (32,)
+    assert tab.shape[0] + 1 + 7 == ml_features.HEAD_DIM, "the head's input: tabular, linear probability, 7 kNN"
     assert tab[25] == 1.0, "has_ocr_kw"
     assert tab[18] == 1.0, "where_tail"
 
@@ -375,9 +377,14 @@ def test_bad_head_shape_is_unreachable(tmp_path, monkeypatch):
         def get_inputs(self) -> list[_FakeArg]:
             return [_FakeArg("input", (None, ml_features.HEAD_DIM - 1))]
 
+    class _RefusingClip(_FakeClipSession):
+        def run(self, _outs: Any, feed: Any) -> list[object]:
+            raise ort_errors.InvalidArgument(str(feed["pixel_values"].dtype))
+
     cases: list[tuple[str, Any, str]] = [
         ("clip_head_width", lambda path: _FakeClipSession() if path.name == "clip.onnx" else _WideHead(0.5), "width"),
         ("clip_dim", lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5), "dim"),
+        ("clip_ort", lambda path: _RefusingClip() if path.name == "clip.onnx" else _FakeHeadSession(0.5), "InvalidArg"),
     ]
     for model_id, session, pat in cases:
         folder = _make_bundle(tmp_path, model_id=model_id)
@@ -393,6 +400,8 @@ def test_bad_head_shape_is_unreachable(tmp_path, monkeypatch):
         monkeypatch.setattr(ml_scorer, "_cpu_session", session)
         with pytest.raises(errors.Unreachable, match=pat):
             ml_scorer.clip_sha256(cfg)
+        with pytest.raises(errors.Unreachable, match=pat):
+            ml_scorer.clip_sha256(cfg)  # remembered for the run: the bundle is not read again
 
 
 @budget(load="fs")

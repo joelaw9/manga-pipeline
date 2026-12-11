@@ -10,6 +10,7 @@ import shutil
 import sys
 from contextlib import closing
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any
 
 import pytest
 import yaml
@@ -136,6 +137,19 @@ def test_the_child_config_holds_no_secret_and_absolute_paths(world):
     assert child["notify"]["discord_webhook"] is None, "the discord webhook is a secret too"
     assert child["logging"]["dir"] == str(config.ROOT / "state/logs")
     assert child["paths"]["candidates"] == str(config.ROOT / "share/candidates")
+
+
+@budget(load="subprocess", seconds=20)
+def test_review_runs_with_bad_manifest(world, tmp_path, caplog):
+    cfg: Any = {**world.cfg, "junk": {**world.cfg["junk"], "ml_model": "clip_missing"}}  # no such bundle
+    with closing(db.connect(cfg)) as conn:
+        fleet.store(conn, cfg)  # junk.ml_model is a shared setting: as state version --yes after setting it
+    exe = fake_claude(tmp_path / "claude", cfg, ["list", "decide:keep"])
+    code, cfg = review_cmd(tmp_path, cfg, exe)
+    assert code == 0, "a bad ML bundle only warns in a review"
+    assert "ML embedding sync skipped" in caplog.text
+    with closing(db.connect(cfg)) as conn:
+        assert [tuple(r) for r in conn.execute("SELECT decider, verdict FROM junk_decision")] == [("claude", "keep")]
 
 
 @budget(load="subprocess", seconds=20)
@@ -369,7 +383,7 @@ def _review_hiding_the_token(world: World, tmp_path, capsys, monkeypatch, reply)
     """
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "DEBUG")
     token = "tok-SECRET-4711"  # noqa: S105  # a fake test token
-    cfg: config.Config = {**world.cfg, "junk": {**world.cfg["junk"], "claude_token": token}}
+    cfg: Any = {**world.cfg, "junk": {**world.cfg["junk"], "claude_token": token}}
     exe = fake_claude(tmp_path / "claude", cfg, ["list", "decide:keep"], reply=reply)
     code, cfg = review_cmd(tmp_path, cfg, exe)
     log_text = review_log(cfg)
@@ -395,7 +409,7 @@ def test_the_token_is_never_in_an_error(world, tmp_path, capsys, monkeypatch):
 @budget(load="subprocess", seconds=20)
 def test_the_review_child_sees_the_reviews_set_values(world: World, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
-    cfg: config.Config = {**world.cfg, "junk": {**world.cfg["junk"], "claude_path": str(exe)}}
+    cfg: Any = {**world.cfg, "junk": {**world.cfg["junk"], "claude_path": str(exe)}}
     path = config_file(tmp_path, cfg)  # review_batch is machine-local: --set needs no new fleet version
     assert cli.main(["--config", str(path), "--set", "junk.review_batch=7", "junk", "review"]) == 0
     (child,) = [yaml.safe_load(p.read_bytes()) for p in sorted((tmp_path / "claude" / "dump").glob("config-*.yaml"))]

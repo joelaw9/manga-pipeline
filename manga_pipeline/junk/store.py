@@ -512,7 +512,8 @@ class Decisions:
     def _agreed(self, kind: str, key: ParsedKey) -> db.Row | None:
         """Return the stand-in row of other series' agreement on a unit, or None.
 
-        Suppressed when this series holds an unsure candidate or its own decision matching across AGREE_KINDS[kind].
+        Suppressed when this series holds an unsure candidate or its own non-`ml` decision matching across
+        AGREE_KINDS[kind].
         """
         if kind in NEVER_AGREED:
             return None

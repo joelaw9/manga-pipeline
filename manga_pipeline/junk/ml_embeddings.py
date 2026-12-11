@@ -121,7 +121,10 @@ def sync_missing(cfg: config.Config, conn: db.Connection, options: SyncOptions =
     _check_options(options)
     if not cfg["junk"]["ml_model"].strip():
         return 0
-    clip_sha256 = ml_scorer.clip_sha256(cfg)
+    meta = ml_scorer.read_meta(cfg)  # the manifest alone: the bundle loads (and checks its hashes) only to embed
+    if meta.error is not None or meta.clip_sha256 is None:
+        raise errors.Unreachable(ml_scorer.SERVICE, meta.error or "no CLIP sha256")
+    clip_sha256 = meta.clip_sha256
     todo = missing_images(conn, clip_sha256)
     total = len(todo)
     if not total:
