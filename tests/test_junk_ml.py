@@ -236,9 +236,19 @@ def test_ml_eligible_guards_probe_joined_short_rest_offered_and_open():
 
 
 @budget(load="pool", seconds=30)
-@pytest.mark.parametrize("mode", ["auto-keep", "shadow-junk", "auto-junk"])
+@pytest.mark.parametrize("mode", ["auto-keep", "shadow-junk", "auto-junk", "audit-keep", "audit-junk"])
 def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     calls = 0
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: mode.startswith("audit"))
+    decides = 0
+    real_verdict = junk_stage.verdict
+
+    def counted_verdict(*args: Any) -> Any:
+        nonlocal decides
+        decides += 1
+        return real_verdict(*args)
+
+    monkeypatch.setattr(junk_stage, "verdict", counted_verdict)
 
     def ocr_last(_im: Any, _device: str) -> str:
         nonlocal calls
@@ -248,9 +258,9 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     monkeypatch.setattr(ocr, "text", ocr_last)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
-    prob = 0.01 if mode == "auto-keep" else 0.995
+    prob = 0.01 if mode in ("auto-keep", "audit-keep") else 0.995
     site.cfg["junk"]["ml_model"] = "clip_test"
-    site.cfg["junk"]["ml_auto_junk"] = mode == "auto-junk"
+    site.cfg["junk"]["ml_auto_junk"] = mode in ("auto-junk", "audit-junk")
     monkeypatch.setattr(
         ml_scorer,
         "_cpu_session",
@@ -261,8 +271,22 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
     caplog.set_level("INFO", logger=junk_stage.__name__)
     site.parts()
+    preds = site.rows("SELECT DISTINCT verdict, outcome, model_id FROM junk_ml_prediction")
+    want = {
+        "auto-keep": ("keep", "acted"),
+        "shadow-junk": ("junk", "shadow"),
+        "auto-junk": ("junk", "acted"),
+        "audit-keep": ("keep", "audit"),
+        "audit-junk": ("junk", "audit"),
+    }[mode]
+    assert preds == [(*want, "clip_test")], "every scored unit is stored with the outcome of what ML did with it"
 
-    if mode == "auto-keep":
+    if mode in ("audit-keep", "audit-junk"):
+        assert site.chapters() == [("junk", "waiting", "junk_decision")], "an audited unit stays a candidate"
+        assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
+        assert any(f"junk ml:{mode}" in r.message for r in caplog.records)
+        assert decides == 1, "no re-decide when the gate wrote no decision"
+    elif mode == "auto-keep":
         assert site.chapters() == [("comicinfo", "ready", None)], "Auto-KEEP clears junk and convert without Claude"
         assert site.rows("SELECT id FROM junk_candidate") == []
         assert site.rows("SELECT id FROM junk_decision") == []
@@ -337,14 +361,16 @@ def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
 
 
 @budget(load="db")
-def test_ml_keep_suppressed_enforces_recurrence_and_all_or_nothing_bundle(tmp_path):
+def test_ml_keep_outcomes_enforce_recurrence_bundles_and_audit(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path)
+    audited_keys: set[str] = set()
+    monkeypatch.setattr(ml_scorer, "audited", lambda _s, _k, key, _v: key in audited_keys)
     sc_strip: Any = {
         "layout": "strip",
         "blocks": [{"start": 0, "end": 200, "where": "head", "sig": "c1d84387cf25a7a5|1.0", "joins": []}],
     }
     block: Any = {"kind": "block", "key": "c1d84387cf25a7a5|1.0", "unit": {"start": 0, "end": 200}, "reason": "kw"}
-    recur_block: Any = {**block, "recurring": True}
+    recur_block: Any = {**block, "key": "ffd84387cf25a7a5|1.0", "recurring": True}
     p1: Any = {"kind": "piece", "key": "a1b2c3d4e5f60718|1.0", "unit": {"start": 0, "end": 100}, "reason": "tail"}
     p2: Any = {"kind": "piece", "key": "1122334455667788|1.0", "unit": {"start": 100, "end": 200}, "reason": "tail"}
     p3_unbundled_same_sig: Any = {
@@ -363,56 +389,133 @@ def test_ml_keep_suppressed_enforces_recurrence_and_all_or_nothing_bundle(tmp_pa
         {"sig": p1["key"], "start": 0, "end": 100},
         {"sig": p2["key"], "start": 100, "end": 200},
     ]
+    keep = ml_scorer.Score(0.01, "keep")
 
     def _drawn(pick: Any) -> Any:
         return junk_stage.Drawn(pick, im, im, {}, [])
+
+    def acted(out: dict[int, Any]) -> set[int]:
+        return {i for i, o in out.items() if o == "acted"}
 
     with closing(db.connect(cfg)) as conn:
         ml: Any = type("Ml", (), {"ctx": type("Ctx", (), {"conn": conn})(), "chapter": {"id": 1}, "key": "S"})()
         no_applied: Any = None
 
-        # Recurring unit is NOT suppressed by Auto-KEEP; non-recurring unit IS suppressed.
+        # A recurring keep is held, a one-off keep suppressed.
         v_rec: Any = junk_stage.Verdict(no_applied, [], [block, recur_block], [None, None], [])
-        sup_rec = junk_stage.ml_keep_suppressed(
-            ml,
-            v_rec,
-            [(_drawn(block), ml_scorer.Score(0.01, "keep")), (_drawn(recur_block), ml_scorer.Score(0.01, "keep"))],
-        )
-        assert sup_rec == {id(block)}
+        out_rec = junk_stage.ml_keep_outcomes(ml, v_rec, [(_drawn(block), keep), (_drawn(recur_block), keep)])
+        assert out_rec == {id(block): "acted", id(recur_block): "held"}
 
         # Partial bundle Auto-KEEP (p1 keep, p2 uncertain) -> bundle NOT suppressed, unbundled p3 (same sig) IS.
         v_bun: Any = junk_stage.Verdict(no_applied, members, [p1, p2, p3_unbundled_same_sig], [None, None, None], [])
-        sup_part = junk_stage.ml_keep_suppressed(
+        out_part = junk_stage.ml_keep_outcomes(
             ml,
             v_bun,
             [
-                (_drawn(p1), ml_scorer.Score(0.01, "keep")),
+                (_drawn(p1), keep),
                 (_drawn(p2), ml_scorer.Score(0.50, None)),
-                (_drawn(p3_unbundled_same_sig), ml_scorer.Score(0.01, "keep")),
+                (_drawn(p3_unbundled_same_sig), keep),
             ],
         )
-        assert sup_part == {id(p3_unbundled_same_sig)}
+        assert out_part == {id(p1): "held", id(p3_unbundled_same_sig): "acted"}
 
         # Partial open bundle (p2 already open in junk_candidate) -> NEITHER suppressed.
         v_open: Any = junk_stage.Verdict(no_applied, members, [p1, p2], [None, db.row(id=9)], [])
-        sup_open = junk_stage.ml_keep_suppressed(
-            ml,
-            v_open,
-            [(_drawn(p1), ml_scorer.Score(0.01, "keep"))],
-        )
-        assert sup_open == set()
+        assert acted(junk_stage.ml_keep_outcomes(ml, v_open, [(_drawn(p1), keep)])) == set()
 
         # Full bundle Auto-KEEP (all members new and score keep) -> ALL suppressed.
-        sup_all = junk_stage.ml_keep_suppressed(
-            ml,
-            v_bun,
+        full = [(_drawn(p1), keep), (_drawn(p2), ml_scorer.Score(0.02, "keep")), (_drawn(p3_unbundled_same_sig), keep)]
+        assert acted(junk_stage.ml_keep_outcomes(ml, v_bun, full)) == {id(p1), id(p2), id(p3_unbundled_same_sig)}
+
+        # An audited bundle member keeps its whole bundle: it is the audit, the others are held.
+        audited_keys.add(p2["key"])
+        out_aud = junk_stage.ml_keep_outcomes(ml, v_bun, full)
+        assert out_aud == {id(p1): "held", id(p2): "audit", id(p3_unbundled_same_sig): "acted"}
+
+        # The audit is drawn only from would-be acts: an audited recurring keep is held, not audit.
+        audited_keys.add(recur_block["key"])
+        out_rec2 = junk_stage.ml_keep_outcomes(ml, v_rec, [(_drawn(block), keep), (_drawn(recur_block), keep)])
+        assert out_rec2[id(recur_block)] == "held", "a keep ML would not act on is never in the audit sample"
+
+
+@budget(load="pure")
+def test_audited_is_deterministic_and_rate_bound():
+    keys = [f"{i:016x}|1.0" for i in range(10_000)]
+    cases: list[tuple[Any, int]] = [("keep", ml_scorer.AUDIT_KEEP_EVERY), ("junk", ml_scorer.AUDIT_JUNK_EVERY)]
+    for verdict, every in cases:
+        picked = [k for k in keys if ml_scorer.audited("S", "block", k, verdict)]
+        rate = len(picked) / len(keys)
+        assert abs(rate - 1 / every) < 0.01, f"{verdict} audit rate {rate:.4f} is not 1 in {every}"
+        again = [k for k in keys if ml_scorer.audited("S", "block", k, verdict)]
+        assert picked == again, "the sample is the same on every call (and machine)"
+    assert ml_scorer.audited("S", "block", "x", "junk") is ml_scorer.audited("S", "block", "x", "junk")
+
+
+@budget(load="db")
+def test_ml_passes_store_both_passes_and_first_prediction_per_key(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path)
+    cfg["junk"]["ml_model"] = "clip_test"
+    cfg["junk"]["ml_auto_junk"] = True
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    im = Image.new("RGB", (32, 32), "white")
+    junk_b: Any = {"kind": "block", "key": "c1d84387cf25a7a5|1.0", "unit": {}, "reason": "kw"}
+    keep_b: Any = {"kind": "block", "key": "a1b2c3d4e5f60718|1.0", "unit": {}, "reason": "kw"}
+    keep_b2: Any = dict(keep_b)  # the 2nd pass's pick of the same unit
+    passes = iter(
+        [
             [
-                (_drawn(p1), ml_scorer.Score(0.01, "keep")),
-                (_drawn(p2), ml_scorer.Score(0.02, "keep")),
-                (_drawn(p3_unbundled_same_sig), ml_scorer.Score(0.01, "keep")),
+                (junk_stage.Drawn(junk_b, im, im, {}, []), ml_scorer.Score(0.995, "junk")),
+                (junk_stage.Drawn(keep_b, im, im, {}, []), ml_scorer.Score(0.5, None)),
             ],
+            [(junk_stage.Drawn(keep_b2, im, im, {}, []), ml_scorer.Score(0.01, "keep"))],
+        ]
+    )
+    monkeypatch.setattr(junk_stage, "_ml_score_picks", lambda _ml, _v, cached: (next(passes), cached))
+    monkeypatch.setattr(
+        junk_stage, "_ml_record_junk", lambda _ml, hits, _s: {(d.pick["kind"], d.pick["key"]) for d in hits}
+    )
+    applied: Any = type("A", (), {"problem": None})()
+    v2: Any = junk_stage.Verdict(applied, [], [keep_b2], [None], [])
+    monkeypatch.setattr(junk_stage, "decide_inputs", lambda *_: None)
+    monkeypatch.setattr(junk_stage, "verdict", lambda *_: v2)
+    monkeypatch.setattr(junk_stage.store, "Decisions", lambda *_: None)
+    with closing(db.connect(cfg)) as conn:
+        ctx: Any = type("Ctx", (), {"conn": conn, "cfg": cfg})()
+        sc: Any = {"layout": "pages"}
+        chapter: Any = {"id": 7}
+        pages: Any = type("P", (), {"render": None})()
+        no_inputs: Any = None
+        ml: Any = junk_stage.MlContext(ctx, chapter, "S", sc, pages)
+        v1: Any = junk_stage.Verdict(applied, [], [junk_b, keep_b], [None, None], [])
+        out_v, _inputs, _cached = junk_stage.ml_gate(ml, v1, no_inputs)
+        assert out_v.picks == [], "the 2nd pass's keep is suppressed"
+        rows = conn.execute("SELECT key, verdict, outcome, chapter FROM junk_ml_prediction ORDER BY key").fetchall()
+        assert [tuple(r) for r in rows] == [
+            (keep_b["key"], "keep", "acted", 7),
+            (junk_b["key"], "junk", "acted", 7),
+        ], "the 1st pass's written junk and the 2nd pass's keep are both stored"
+
+        # A 2nd prediction of a key stored already is not stored: the first is kept.
+        pred = junk_stage.MlPrediction("block", keep_b["key"], ml_scorer.Score(0.9, "junk"), "shadow")
+        junk_stage.record_ml_predictions(ml, [pred])
+        n, verdict = db.one_row(
+            conn, "SELECT count(*), min(verdict) FROM junk_ml_prediction WHERE key = %s", (keep_b["key"],)
         )
-        assert sup_all == {id(p1), id(p2), id(p3_unbundled_same_sig)}
+        assert (n, verdict) == (1, "keep"), "1 row per series key, kind, key and model: the first"
+
+
+@budget(load="fs")
+def test_fit_unit_rgb_equals_stored_png(tmp_path):
+    cfg = site_cfg(tmp_path, built=False)
+    rng = np.random.default_rng(7)
+    unit = Image.fromarray(rng.integers(0, 256, (20, 1100, 3), dtype=np.uint8))
+    info: Any = {}
+    dest = candidates.write_images(cfg, "c1", unit, unit, info)
+    with Image.open(dest / "unit.png") as stored:
+        want = np.asarray(stored.convert("RGB"), dtype=np.uint8)
+    got = junk_stage.fit_unit_rgb(unit)
+    assert got.shape == want.shape
+    assert np.array_equal(got, want), "the scorer sees the unit exactly as the stored unit.png the model trained on"
 
 
 @budget(load="db")
@@ -705,6 +808,71 @@ def test_status_reports_ml_model_freshness_and_missing_embeddings(tmp_path):
             ml_scorer.read_manifest(manifest_path)
     err_lines = status.run(cfg_on)
     assert "manifest unreadable" in err_lines[err_lines.index("ML junk model:") + 1]
+
+
+@budget(load="db")
+def test_status_ml_audit_counts(tmp_path):
+    base = site_cfg(tmp_path)
+    models_dir = tmp_path / "ml-models"
+    _make_bundle(models_dir, model_id="clip_a")
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": "clip_a", "ml_auto_junk": True},
+    }
+    before, after = "2026-12-11T10:00:00+00:00", "2026-12-11T11:00:00+00:00"
+    keys = [f"{i:016x}|1.0" for i in range(1, 8)]
+
+    def decision(key: str, verdict: str, decider: str = "claude") -> store.Decision:
+        return {
+            "series_key": "S",
+            "kind": "block",
+            "key": key,
+            "verdict": verdict,
+            "decider": decider,
+            "decided_at": after,
+            "source": None,
+        }
+
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        store.upsert(
+            conn,
+            [
+                decision(keys[0], "keep"),  # agrees
+                decision(keys[1], "keep"),  # agrees
+                decision(keys[2], "junk"),  # disagrees
+                decision(keys[4], "junk", store.ML),  # an ml decision is no reviewer's verdict
+                decision(keys[5], "junk"),  # agrees with the audit junk
+            ],
+        )
+        store.upsert(conn, [decision(keys[6], "keep")])
+        act = store.new_act(conn, "undo", after)
+        conn.execute("UPDATE junk_decision SET retired_by = %s WHERE key = %s", (act, keys[6]))
+        rows = [
+            (keys[0], "keep", "audit", "clip_a"),
+            (keys[1], "keep", "audit", "clip_a"),
+            (keys[2], "keep", "audit", "clip_a"),
+            (keys[3], "keep", "audit", "clip_a"),  # undecided
+            (keys[4], "keep", "audit", "clip_a"),  # only an ml decision: undecided
+            (keys[6], "keep", "audit", "clip_a"),  # retired decision: undecided
+            (keys[0], "keep", "acted", "clip_b"),  # another model: not counted
+            (keys[5], "junk", "audit", "clip_a"),
+            (keys[3], "keep", "acted", "clip_a"),  # acted: not judged
+        ]
+        db.executemany(
+            conn,
+            """INSERT INTO junk_ml_prediction
+            (series_key, kind, key, model_id, prob, verdict, outcome, chapter, predicted_at)
+            VALUES ('S', 'block', %s, %s, 0.5, %s, %s, 1, %s) ON CONFLICT DO NOTHING""",
+            [(k, m, v, o, before) for k, v, o, m in rows],
+        )
+    lines = status.run(cfg)
+    section = lines[lines.index("ML junk model:") + 2 : lines.index("ML junk model:") + 4]
+    assert section == [
+        "  audit keep: 2/3 agreed (block 2/3), 3 undecided, precision 0.33-0.67, 95% lower bound 0.21",
+        "  audit junk: 1/1 agreed (block 1/1), 0 undecided, precision 1.00-1.00, 95% lower bound 0.21",
+    ], "the audit counts reviewer verdicts on its own model's unacted predictions only"
+    assert not any("shadow junk" in line for line in lines), "no shadow line without shadow predictions"
 
 
 @budget(load="db")

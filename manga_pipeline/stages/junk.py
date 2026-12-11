@@ -26,7 +26,7 @@ import math
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -577,7 +577,7 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     v = verdict(ctx.conn, ctx.cfg, sc, inputs, render)
     cached_drawn: dict[int, Drawn] = {}
     if ctx.cfg["junk"]["ml_model"].strip() and not v.applied.problem and not v.held and v.picks:
-        v, inputs, cached_drawn = _ml_gate(_MlContext(ctx, chapter, key, sc, pages), v, inputs)
+        v, inputs, cached_drawn = ml_gate(MlContext(ctx, chapter, key, sc, pages), v, inputs)
         memo = inputs.memo
     applied, members, picks, rows, held = v.applied, v.members, v.picks, v.rows, v.held
     watermarks = [(key, k) for k in applied.watermarks]
@@ -704,7 +704,9 @@ def verdict(
 _ML_ELIGIBLE_KINDS = ("block", "band", "page", "piece")
 
 
-class _MlContext(NamedTuple):
+class MlContext(NamedTuple):
+    """The chapter the ML gate runs on: the run's context, the chapter row, its series key, scan and pages."""
+
     ctx: workflow.Context
     chapter: db.Row
     key: str
@@ -720,7 +722,7 @@ def ml_eligible(
     """Whether candidate `p` is eligible for local ML scoring.
 
     Recurring units and bundled `piece`s are scored (eligible for Auto-JUNK), while Auto-KEEP enforces the
-    `RECUR_CHAPTERS` safety valve and all-or-nothing bundle suppression in `ml_keep_suppressed`.
+    `RECUR_CHAPTERS` safety valve and all-or-nothing bundle suppression in `ml_keep_outcomes`.
     """
     if r is not None or p.get("offered") or p["kind"] not in _ML_ELIGIBLE_KINDS:
         return False
@@ -736,17 +738,13 @@ def ml_eligible(
     return edge is not None and not edge["joins"]
 
 
-def _fit_unit_rgb(im: Image.Image) -> NDArray[np.uint8]:
-    """Match `candidates.write_images`'s `UNIT_WIDTH` downscale so serve-time features match `decided/unit.png`."""
-    rgb_im = im.convert("RGB")
-    if rgb_im.width > candidates.UNIT_WIDTH:
-        new_h = max(1, round(rgb_im.height * candidates.UNIT_WIDTH / rgb_im.width))
-        rgb_im = rgb_im.resize((candidates.UNIT_WIDTH, new_h), Image.Resampling.LANCZOS)
-    return np.asarray(rgb_im, dtype=np.uint8)
+def fit_unit_rgb(im: Image.Image) -> NDArray[np.uint8]:
+    """Return the unit as `candidates.write_images` stores it (`decided/unit.png`), as RGB: features match training."""
+    return np.asarray(candidates.fit(im).convert("RGB"), dtype=np.uint8)
 
 
 def _ml_score_picks(
-    ml: _MlContext,
+    ml: MlContext,
     v: Verdict,
     cached: dict[int, "Drawn"],
 ) -> tuple[list[tuple["Drawn", ml_scorer.Score]], dict[int, "Drawn"]]:
@@ -767,7 +765,7 @@ def _ml_score_picks(
             kind=p["kind"],
             key=p["key"],
             series_key=ml.key,
-            rgb=_fit_unit_rgb(d.unit),
+            rgb=fit_unit_rgb(d.unit),
             where=str(d.position.get("where", "")),
             is_joined=False,
             text=p["unit"].get("text", ""),
@@ -789,7 +787,8 @@ def _piece_span(p: candidates.Candidate) -> tuple[int, int] | None:
     return (u["start"], u["end"])
 
 
-def _ml_record_junk(ml: _MlContext, hits: Sequence["Drawn"], bundle_spans: set[tuple[int, int]]) -> None:
+def _ml_record_junk(ml: MlContext, hits: Sequence["Drawn"], bundle_spans: set[tuple[int, int]]) -> set[tuple[str, str]]:
+    """Write hits as `ml` junk decisions under 1 act; return the (kind, key)s written (a key already decided is not)."""
     unique: list[Drawn] = []
     bundled_keys: set[tuple[str, str]] = set()
     seen_keys: set[tuple[str, str]] = set()
@@ -820,77 +819,171 @@ def _ml_record_junk(ml: _MlContext, hits: Sequence["Drawn"], bundle_spans: set[t
             if store.active_on(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]) is None
         ]
         if not rows:
-            return
+            return set()
         act = store.new_act(ml.ctx.conn, f"ml auto-junk chapter {ml.chapter['id']}", at)
         store.write(ml.ctx.conn, rows, act)
     log.info("junk ml:auto-junk: chapter %s act %d (%d unit(s))", ml.chapter["id"], act, len(rows))
+    return {(r["kind"], r["key"]) for r in rows}
 
 
-def ml_keep_suppressed(
-    ml: _MlContext,
+type MlOutcome = Literal["acted", "audit", "shadow", "held"]  # a prediction's outcome (junk_ml_prediction.outcome)
+
+
+def ml_keep_outcomes(
+    ml: MlContext,
     v: Verdict,
     scored: Sequence[tuple["Drawn", ml_scorer.Score]],
-) -> set[int]:
-    """Return `id(pick)`s suppressed by Auto-KEEP: enforces `RECUR_CHAPTERS` and all-or-nothing bundle suppression."""
+) -> dict[int, MlOutcome]:
+    """Return the outcome of each keep-scored pick, by `id(pick)`: `acted` ones Auto-KEEP suppresses.
+
+    Auto-KEEP suppresses a keep that recurs in fewer than `RECUR_CHAPTERS` chapters (and is not marked recurring), a
+    bundled piece only when every member of its bundle is new and would be suppressed. Of the would-be suppressed, the
+    audit sample (`ml_scorer.audited`) stays a candidate (`audit`), and so does the rest of a bundle holding an audited
+    member (`held`); every other keep is `held`.
+    """
     bundle_spans = _bundle_spans(v)
     seen_cache: candidates.SeenCache = {}
-    keep_scored: list[tuple[candidates.Candidate, ml_scorer.Score]] = []
-    for d, s in scored:
-        p = d.pick
-        if s.verdict != "keep" or p.get("recurring"):
+    keeps = [(d.pick, s) for d, s in scored if s.verdict == "keep"]
+    would: list[tuple[candidates.Candidate, ml_scorer.Score]] = []
+    for p, s in keeps:
+        if p.get("recurring"):
             continue
         n_ch = candidates.chapters_showing(ml.ctx.conn, ml.key, seen_kind(p["kind"]), p["key"], cache=seen_cache)
         if n_ch < candidates.RECUR_CHAPTERS:
-            keep_scored.append((p, s))
+            would.append((p, s))
     if bundle_spans:
         bundle_picks = [(p, r) for p, r in zip(v.picks, v.rows, strict=True) if _piece_span(p) in bundle_spans]
-        keep_ids = {id(p) for p, _ in keep_scored}
+        would_ids = {id(p) for p, _ in would}
         covered_spans = {
-            span for p, r in bundle_picks if r is None and id(p) in keep_ids and (span := _piece_span(p)) is not None
+            span for p, r in bundle_picks if r is None and id(p) in would_ids and (span := _piece_span(p)) is not None
         }
-        bundle_ok = covered_spans == bundle_spans and all(r is None and id(p) in keep_ids for p, r in bundle_picks)
+        bundle_ok = covered_spans == bundle_spans and all(r is None and id(p) in would_ids for p, r in bundle_picks)
         if not bundle_ok:
-            keep_scored = [(p, s) for p, s in keep_scored if _piece_span(p) not in bundle_spans]
-    suppressed: set[int] = set()
-    for p, s in keep_scored:
-        suppressed.add(id(p))
-        log.info(
-            "junk ml:auto-keep: chapter %s %s %s suppressed (p=%.4f)",
-            ml.chapter["id"],
-            p["kind"],
-            p["key"],
-            s.prob,
+            would = [(p, s) for p, s in would if _piece_span(p) not in bundle_spans]
+    audit = {id(p) for p, _ in would if ml_scorer.audited(ml.key, p["kind"], p["key"], "keep")}
+    bundle_audited = any(_piece_span(p) in bundle_spans for p, _ in would if id(p) in audit)
+    out: dict[int, MlOutcome] = {id(p): "held" for p, _ in keeps}
+    for p, s in would:
+        if id(p) in audit:
+            out[id(p)] = "audit"
+            _log_ml("audit-keep", ml, p, s)
+        elif not (bundle_audited and _piece_span(p) in bundle_spans):
+            out[id(p)] = "acted"
+            log.info(
+                "junk ml:auto-keep: chapter %s %s %s suppressed (p=%.4f)",
+                ml.chapter["id"],
+                p["kind"],
+                p["key"],
+                s.prob,
+            )
+    return out
+
+
+class MlPrediction(NamedTuple):
+    """1 unit's prediction in the gate and what ML did with it (a `junk_ml_prediction` row's own fields)."""
+
+    kind: str
+    key: str
+    score: ml_scorer.Score
+    outcome: MlOutcome
+
+
+def _note(
+    preds: dict[tuple[str, str], MlPrediction], p: candidates.Candidate, s: ml_scorer.Score, o: MlOutcome
+) -> None:
+    """Keep a unit's first prediction of the gate (its 1st pass's, when a re-decide scores it again)."""
+    preds.setdefault((p["kind"], p["key"]), MlPrediction(p["kind"], p["key"], s, o))
+
+
+def record_ml_predictions(ml: MlContext, preds: Iterable[MlPrediction]) -> None:
+    """Store the gate's predictions with a verdict, 1 row per series key, kind, key and model (the first kept)."""
+    rows = [p for p in preds if p.score.verdict is not None]
+    if not rows:
+        return
+    model_id = ml.ctx.cfg["junk"]["ml_model"].strip()
+    at = workflow.now(ml.ctx.conn)
+    with db.transaction(ml.ctx.conn):
+        db.executemany(
+            ml.ctx.conn,
+            """INSERT INTO junk_ml_prediction
+            (series_key, kind, key, model_id, prob, verdict, outcome, chapter, predicted_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+            [
+                (ml.key, p.kind, p.key, model_id, p.score.prob, p.score.verdict, p.outcome, ml.chapter["id"], at)
+                for p in rows
+            ],
         )
-    return suppressed
 
 
-def _ml_gate(
-    ml: _MlContext,
+def ml_gate(
+    ml: MlContext,
     v: Verdict,
     inputs: DecideInputs,
 ) -> tuple[Verdict, DecideInputs, dict[int, "Drawn"]]:
-    """Run local ML Auto-JUNK (max 1 re-pass, or shadow log) and final-pass Auto-KEEP suppression."""
+    """Run local ML Auto-JUNK (max 1 re-pass, or shadow log) and final-pass Auto-KEEP; store the predictions."""
+    preds: dict[tuple[str, str], MlPrediction] = {}
+    out = _ml_passes(ml, v, inputs, preds)
+    record_ml_predictions(ml, preds.values())
+    return out
+
+
+def _log_ml(tag: str, ml: MlContext, p: candidates.Candidate, s: ml_scorer.Score) -> None:
+    log.info("junk ml:%s: chapter %s %s %s (p=%.4f)", tag, ml.chapter["id"], p["kind"], p["key"], s.prob)
+
+
+def _ml_junk_step(
+    ml: MlContext,
+    v: Verdict,
+    junk_hits: Sequence[tuple["Drawn", ml_scorer.Score]],
+    preds: dict[tuple[str, str], MlPrediction],
+) -> set[tuple[str, str]]:
+    """Log shadow hits, or hold back the audit sample and write the rest as `ml` junk; return the keys written."""
+    if not ml.ctx.cfg["junk"]["ml_auto_junk"]:
+        for d, s in junk_hits:
+            _note(preds, d.pick, s, "shadow")
+            _log_ml("shadow-junk", ml, d.pick, s)
+        return set()
+    to_write: list[tuple[Drawn, ml_scorer.Score]] = []
+    for d, s in junk_hits:
+        if ml_scorer.audited(ml.key, d.pick["kind"], d.pick["key"], "junk"):
+            _note(preds, d.pick, s, "audit")
+            _log_ml("audit-junk", ml, d.pick, s)
+        else:
+            to_write.append((d, s))
+    written: set[tuple[str, str]] = (
+        _ml_record_junk(ml, [d for d, _ in to_write], _bundle_spans(v)) if to_write else set()
+    )
+    for d, s in to_write:
+        _note(preds, d.pick, s, "acted" if (d.pick["kind"], d.pick["key"]) in written else "held")
+    return written
+
+
+def _ml_passes(
+    ml: MlContext,
+    v: Verdict,
+    inputs: DecideInputs,
+    preds: dict[tuple[str, str], MlPrediction],
+) -> tuple[Verdict, DecideInputs, dict[int, "Drawn"]]:
     scored, cached = _ml_score_picks(ml, v, {})
     junk_hits = [(d, s) for d, s in scored if s.verdict == "junk"]
-    if junk_hits:
-        if ml.ctx.cfg["junk"]["ml_auto_junk"]:
-            _ml_record_junk(ml, [d for d, _ in junk_hits], _bundle_spans(v))
-            render = ml.pages.render if ml.sc["layout"] == "strip" else None
-            inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key))
-            v = verdict(ml.ctx.conn, ml.ctx.cfg, ml.sc, inputs, render)
-            if v.applied.problem or v.held or not v.picks:
-                return v, inputs, cached
-            scored, cached = _ml_score_picks(ml, v, cached)
-        else:
-            for d, s in junk_hits:
-                log.info(
-                    "junk ml:shadow-junk: chapter %s %s %s (p=%.4f)",
-                    ml.chapter["id"],
-                    d.pick["kind"],
-                    d.pick["key"],
-                    s.prob,
-                )
-    suppressed = ml_keep_suppressed(ml, v, scored)
+    if junk_hits and _ml_junk_step(ml, v, junk_hits, preds):
+        render = ml.pages.render if ml.sc["layout"] == "strip" else None
+        inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key))
+        v = verdict(ml.ctx.conn, ml.ctx.cfg, ml.sc, inputs, render)
+        if v.applied.problem or v.held or not v.picks:
+            for d, s in scored:
+                if s.verdict == "keep":
+                    _note(preds, d.pick, s, "held")  # no keep step after a re-decide that leaves no pick
+            return v, inputs, cached
+        scored, cached = _ml_score_picks(ml, v, cached)
+        for d, s in scored:
+            if s.verdict == "junk":
+                _note(preds, d.pick, s, "held")  # at most 1 re-pass: a 2nd pass's junk hit is not acted on
+    outcomes = ml_keep_outcomes(ml, v, scored)
+    for d, s in scored:
+        if id(d.pick) in outcomes:
+            _note(preds, d.pick, s, outcomes[id(d.pick)])
+    suppressed = {i for i, o in outcomes.items() if o == "acted"}
     if not suppressed:
         return v, inputs, cached
     kept_pairs = [(p, r) for p, r in zip(v.picks, v.rows, strict=True) if id(p) not in suppressed]
