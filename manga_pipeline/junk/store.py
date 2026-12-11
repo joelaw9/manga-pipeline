@@ -46,6 +46,12 @@ DECIDING: dict[str, tuple[str, ...]] = {
     "frame": ("frame",),
     "logo": ("logo",),
 }
+# A unit's kind -> the kinds of other series' decisions checked for cross-series agreement (and opt-out in own series).
+AGREE_KINDS: dict[str, tuple[str, ...]] = {
+    **DECIDING,
+    "band": ("band", "block", "probe"),
+    "piece": ("piece", "block", "probe"),
+}
 SIGNATURE_KINDS = ("block", "probe", "piece", "page", "band")  # keyed by an image signature
 NEAR_KINDS = ("block", "band", "probe")  # the junk decisions the near rule compares against
 # The index's aspect bins (log scale): at least as wide as the largest aspect ratio the live rule or the near rule
@@ -55,9 +61,12 @@ ASPECT_BIN_MARGIN = 1.05
 ASPECT_BIN = ASPECT_BIN_MARGIN * -math.log(1 - max(images.ASPECT_TOLERANCE, images.NEAR_ASPECT_TOLERANCE))
 DECIDERS = ("import", "claude", "human")
 AGREEMENT = "agreement"  # the decider of a stand-in row: other series' agreement decides (Decisions.decide)
-AGREE_SERIES = 2  # how many other series must agree (plan phase-10-6 D5)
-NEVER_AGREED = ("piece",)  # unit kinds agreement never decides (D4)
-AGREED_JUNK_ONLY = ("frame", "logo")  # unit kinds agreement decides only to junk (D3: no agreed keep)
+AGREE_SERIES = 2  # how many other series must agree by default (plan phase-10-6 D5)
+PAGE_AGREE_JUNK_SERIES = 1  # page junk agrees from 1 other series (Exp 1: 57/57 = 100%)
+BAND_SINGLE_SERIES_THRESHOLD = 0  # band junk agrees from 1 other series at Hamming 0 (Exp 1: 33/33 = 100%)
+PIECE_AGREE_THRESHOLD = 2  # piece junk agrees from >=2 other series at Hamming <= 2 (Phase 0: 302/303 = 99.67%)
+NEVER_AGREED: tuple[str, ...] = ()  # unit kinds agreement never decides
+AGREED_JUNK_ONLY = ("frame", "logo", "piece")  # unit kinds agreement decides only to junk (no agreed keep)
 # An active decision decides units; a superseded or retired one is history (SPEC "Junk decisions", decisions).
 ACTIVE = sql.SQL("superseded_by IS NULL AND retired_by IS NULL")
 
@@ -321,6 +330,33 @@ def decisions_of(conn: db.Connection, keys: Iterable[str]) -> Callable[[str], "D
     return get
 
 
+def _within_threshold(hits: list[db.Row], key: ParsedKey, threshold: int) -> list[db.Row]:
+    if not is_signature(key):
+        return []
+    return [
+        r
+        for r in hits
+        if is_signature(stored := parse_key(r["kind"], r["key"])) and images.matches(stored, key, threshold=threshold)
+    ]
+
+
+def _qualifying_agreed(kind: str, key: ParsedKey, hits: list[db.Row]) -> list[db.Row]:
+    """Return the subset of other-series hits that satisfies `kind`'s unanimity, series-count, and distance rules."""
+    verdicts = {r["verdict"] for r in hits}
+    if len(verdicts) != 1:
+        return []
+    if next(iter(verdicts)) == "keep":
+        pool = (
+            [] if kind in AGREED_JUNK_ONLY else ([r for r in hits if r["kind"] == "band"] if kind == "band" else hits)
+        )
+        return pool if len({r["series_key"] for r in pool}) >= AGREE_SERIES else []
+    need = PAGE_AGREE_JUNK_SERIES if kind == "page" else AGREE_SERIES
+    pool = _within_threshold(hits, key, PIECE_AGREE_THRESHOLD) if kind == "piece" else hits
+    if len({r["series_key"] for r in pool}) >= need:
+        return pool
+    return _within_threshold(hits, key, BAND_SINGLE_SERIES_THRESHOLD) if kind == "band" else []
+
+
 def _near_cap(unit_kind: str, *, own: bool) -> int:
     """Return the near rule's largest tile distance for a unit of unit_kind and a decision.
 
@@ -392,6 +428,13 @@ class Decisions:
         agreed = self._agreed(kind, key)
         if agreed is not None:
             return agreed
+        # An own-series keep across AGREE_KINDS (e.g. from `junk redecide --series`) suppresses agreement AND beats
+        # deterministic auto-junk rules by returning that keep row.
+        agree_kinds = AGREE_KINDS[kind]
+        if agree_kinds != kinds:
+            for row, stored in self._own:
+                if row["verdict"] == "keep" and row["kind"] in agree_kinds and matches(stored, key):
+                    return row
         for row, stored in self._global_junk:
             if row["kind"] in kinds and matches(stored, key):
                 return row
@@ -400,26 +443,21 @@ class Decisions:
     def _agreed(self, kind: str, key: ParsedKey) -> db.Row | None:
         """Return the stand-in row of other series' agreement on a unit, or None.
 
-        Other series agree when the active decisions of the kinds that act on the unit, of neither this series nor
-        global, that match it come from AGREE_SERIES or more series and hold 1 verdict; never on a tail piece, and on
-        a frame or a logo only to junk. Each agreeing row's chain is taken less its versions holding an edge segment
-        (chains.without_edges); the stand-in is the newest agreeing row (decided_at, then id: its id names a real
-        decision) with a chain left, else the newest, with decider AGREEMENT, that chain (it acts as this series' own),
-        `agreeing` (every agreeing id sorted) and `agreed_in` (this series' key: a miss names it).
+        Suppressed when this series holds an unsure candidate or its own decision matching across AGREE_KINDS[kind].
         """
         if kind in NEVER_AGREED:
             return None
+        agree_kinds = AGREE_KINDS[kind]
         if any(
-            cand_kind in DECIDING[kind] and matches(cand_key, key)
+            cand_kind in agree_kinds and matches(cand_key, key)
             for cand_kind, cand_key in self._index.unsure(self.series_key)
         ):
             return None
-        found = self._index.matching(DECIDING[kind], key)
-        hits = [r for r in found if r["series_key"] not in (self.series_key, GLOBAL)]
-        verdicts = {r["verdict"] for r in hits}
-        if len({r["series_key"] for r in hits}) < AGREE_SERIES or len(verdicts) != 1:
+        if any(row["kind"] in agree_kinds and matches(stored, key) for row, stored in self._own):
             return None
-        if verdicts == {"keep"} and kind in AGREED_JUNK_ONLY:
+        found = self._index.matching(agree_kinds, key)
+        hits = _qualifying_agreed(kind, key, [r for r in found if r["series_key"] not in (self.series_key, GLOBAL)])
+        if not hits:
             return None
         chained = [(r, None if r["chain"] is None else chains.without_edges(r["chain"])) for r in hits]
         newest, chain = max(

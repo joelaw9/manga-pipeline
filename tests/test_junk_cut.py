@@ -1518,10 +1518,10 @@ def test_apply_if_clean_does_not_record_on_miss_and_writes_named_sheets(site, ru
     text = cut.strip_units.miss_text(record)
     monkeypatch.setattr(cut, "CONTEXT", 10)  # a window narrower than the strip, so its rows show where it came from
 
-    def decide_with_miss(scan, decide_unit, known, active_cuts, render):
+    def decide_with_miss(scan, decide_unit, options):
         nonlocal calls
         calls += 1
-        got = real_decide(scan, decide_unit, known, active_cuts, render)
+        got = real_decide(scan, decide_unit, options)
         if calls == 3:  # 1: _hand, 2: _own_check, 3: _check with proposed cut
             return {**got, "misses": [*got["misses"], text], "miss_records": {**got["miss_records"], text: record}}
         return got

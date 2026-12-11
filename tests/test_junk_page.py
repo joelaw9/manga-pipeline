@@ -16,7 +16,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import db, images, strip
-from manga_pipeline.junk import chapter_scan, frames, marks, page_units, store
+from manga_pipeline.junk import chapter_scan, frames, marks, ocr, page_units, store
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import pages as fx
@@ -1141,7 +1141,7 @@ def test_the_log_names_the_frame_decision_that_won_not_the_page_row_it_beat(page
     pages += [] if page == "global junk" else [stored(2, "B", "page", "keep")]
     decide_unit, memo = lookup([*pages, stored(3, "A", "frame", "junk"), stored(4, "B", "frame", "junk")])
     sc = framed_scan()
-    applied = chapter_scan.apply(sc, decide_unit, [])
+    applied = chapter_scan.apply(sc, decide_unit)
     assert {("page", PAGE_KEY), ("frame", FRAME_KEY)} <= set(memo), "both of the page's rows were looked up"
     assert junk_stage.agreed_units(sc, applied, memo) == [want], f"only the winner is named, not {beaten}"
 
@@ -1181,7 +1181,7 @@ def test_the_log_names_an_agreed_band_and_logo_and_no_band_left_uncropped(tmp_pa
         )
     ]
     decide_unit, memo = lookup(rows)
-    applied = chapter_scan.apply(sc, decide_unit, [])
+    applied = chapter_scan.apply(sc, decide_unit)
     assert applied.edit["bands"], "the agreed band is cropped off"
     got = junk_stage.agreed_units(sc, applied, memo)
     assert got == ["band on page 2 junk by decisions 1 2", "logo on page 3 junk by decisions 3 4"], got
@@ -1261,7 +1261,7 @@ def test_a_frame_keep_does_not_suppress_band_cropping(tmp_path):
         )
     ]
     decide_unit, memo = lookup(agreed_rows)
-    applied = chapter_scan.apply(sc, decide_unit, [])
+    applied = chapter_scan.apply(sc, decide_unit)
     assert memo[("frame", edge0["frame"])] is not None, "series frame keep matched page 0"
     assert junk_stage.agreed_units(sc, applied, memo) == ["band on page 0 junk by decisions 2 3"], (
         "agreed band cropped off a frame-kept page is logged"
@@ -1333,6 +1333,55 @@ def test_offer_problems_name_each_offer_the_scan_cannot_apply(tmp_path):
     assert chapter_scan.offer_problems(strip_scan, labels, [3], {}) == [
         "page 3: the chapter is a strip (junk cut cuts strips)"
     ], "a strip chapter has no page units"
+
+
+# ---------------------------------------------------------------- deterministic band rules (auto_rules)
+
+
+@budget(2.0, load="fs")
+def test_band_auto_rules_crop_credit_band_suppress_art_band_and_obey_series_keep(tmp_path):
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": ["yen press"]}
+    band_arr = np.full((120, 400, 3), 255, dtype=np.uint8)
+    band_arr[35:43, 80:320] = 0
+    band_arr[55:63, 110:290] = 0
+    band_arr[75:83, 140:260] = 0
+    page_with_band = Image.new("RGB", (400, 720), "white")
+    page_with_band.paste(fx.manga_page((400, 560), seed=1), (0, 0))
+    page_with_band.paste(Image.fromarray(band_arr), (0, 600))
+    ims = [fx.manga_page((400, 560), seed=i) for i in range(4)] + [page_with_band]
+    paths = []
+    for i, im in enumerate(ims):
+        p = tmp_path / f"{i:03d}.png"
+        im.save(p)
+        paths.append(p)
+    sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False] * len(ims), [560 / 400])
+    page_units.attach_band_meta(sc, paths, lambda b_ims: ["Join our Discord!" for _ in b_ims])
+    assert sc["split"] is False
+    assert "4" in sc["bands"]
+    sig = sc["bands"]["4"][0]["sig"]
+
+    # 1. Undecided credit band -> cropped automatically
+    out = page_units.decide(sc, decider({}), words=words)
+    assert [b["page"] for b in out["edit"]["bands"]] == [4]
+    assert not [u for u in out["undecided"] if u["kind"] == "band"]
+
+    # 2. Series keep ALWAYS beats band-ocr-junk
+    kept = page_units.decide(sc, decider({("band", sig): row(1, "keep")}), words=words)
+    assert kept["edit"]["bands"] == []
+
+    # 3. Art-slice band (no kw, seam_ink > 0.30) -> suppressed (reasons == [], recurrence-only)
+    sc["bands"]["4"][0]["meta"] = {
+        "plain_frac": 0.40,
+        "seam_ink": 0.45,
+        "max_seam_ink": 0.60,
+        "ocr_text": "",
+        "qr_urls": [],
+    }
+    sup = page_units.decide(sc, decider({}), words=words)
+    assert sup["edit"]["bands"] == []
+    band_u = [u for u in sup["undecided"] if u["kind"] == "band"]
+    assert len(band_u) == 1
+    assert band_u[0]["reasons"] == []
 
 
 CROP_SIG = "8f3c5a1e9b2d4c6a|0.15"  # a signable band signature (decider matches exact keys)

@@ -160,6 +160,7 @@ class Inputs(NamedTuple):
     waiting: list[int]
     unscanned: list[int]
     state: Json
+    words: ocr.WordLists | None = None
 
 
 def checked_others(scanned: Sequence[int], hand: Collection[int], cap: int) -> tuple[list[int], int]:
@@ -220,7 +221,13 @@ def _strip_scan(text: str) -> strip_units.StripScan:
     return sc
 
 
-def _inputs(conn: db.Connection, series: db.Row, named: Sequence[int], candidate: int = 0) -> Inputs:
+def _inputs(
+    conn: db.Connection,
+    series: db.Row,
+    named: Sequence[int],
+    candidate: int = 0,
+    words: ocr.WordLists | None = None,
+) -> Inputs:
     """Read a proposal's inputs; Refused for a series that is no strip. candidate: the candidate waited on (0: none)."""
     layout = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series["id"],)).fetchone()
     if layout is None or layout["layout"] != "strip":
@@ -255,6 +262,7 @@ def _inputs(conn: db.Connection, series: db.Row, named: Sequence[int], candidate
         waiting,
         [r[0] for r in unscanned if r[0] not in named],
         state(conn, series),
+        words,
     )
 
 
@@ -457,11 +465,12 @@ def sheet_folder(cfg: config.Config, review_id: str | None, work: Path) -> Path:
 
 
 class Rules(NamedTuple):
-    """What a decide applies: the decisions, the known watermark signatures and the cut decisions, oldest first."""
+    """What a decide applies: the decisions, the known watermark signatures, cut decisions, and OCR word lists."""
 
     decisions: store.Decisions
     known: list[images.Signature]
     cuts: list[db.Row]
+    words: ocr.WordLists | None = None
 
 
 def _rules(inp: Inputs, proposed: store.Decision | None = None) -> Rules:
@@ -471,14 +480,15 @@ def _rules(inp: Inputs, proposed: store.Decision | None = None) -> Rules:
         row = db.row(id=NEW_ROW, superseded_by=None, retired_by=None, written_by=None, **proposed)
         layered = [(row, store.parse_key(row["kind"], row["key"]))]
     decisions = store.Decisions.of_rows(inp.store_index, inp.key, layered)
-    return Rules(decisions, [images.sig_from_str(k) for k in inp.known], decisions.cuts())
+    return Rules(decisions, [images.sig_from_str(k) for k in inp.known], decisions.cuts(), inp.words)
 
 
 def _decide(s: Strip, rules: Rules) -> Decided:
     def decide_unit(kind: str, text: str) -> db.Row | None:
         return rules.decisions.decide(kind, store.parse_key(kind, text))
 
-    return strip_units.decide(s.scan, decide_unit, rules.known, rules.cuts, s.render)
+    opts = strip_units.StripOptions(rules.known, rules.cuts, s.render, rules.words)
+    return strip_units.decide(s.scan, decide_unit, opts)
 
 
 def decider(review_id: str | None) -> str:
@@ -835,7 +845,11 @@ def _grows_into_keep(h: Hand, v: Version) -> strip.Rows | None:
     background sample). Approximate: a late cut's rows count too, and a block that arises only after other chains
     match is not found.
     """
-    taken = [(r["start"], r["end"]) for r in h.before["removed"] if r["why"] in ("match", "card", "cut")]
+    taken = [
+        (r["start"], r["end"])
+        for r in h.before["removed"]
+        if r["why"] in ("match", "card", "cut") or r["why"].startswith("rule:")
+    ]
     version = chains.versions(chains.parse(chains.text({v.side: [v.value]})))[0][1]
     view = strip_units.view(h.strip.layout, h.strip.render)
     return an.blocked_cut(view, version, v.side, v.anchor["pos"], taken)
@@ -1002,7 +1016,12 @@ def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Pa
         raise workflow.Refused(msg)
     by = _by_chapter(args.ranges)
     with db.read_only_snapshot(cfg) as conn:
-        inp = _inputs(conn, _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id), list(by))
+        inp = _inputs(
+            conn,
+            _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id),
+            list(by),
+            words=ocr.word_lists(cfg["junk"]),
+        )
     hand = [_hand(_named_strip(cfg, inp, c, work), inp) for c in by]
     try:
         versions, decision = _build(cfg, hand, inp, args, review_id)
@@ -1042,7 +1061,7 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
     """
     with db.read_only_snapshot(cfg) as conn:
         cand = _open_candidate(conn, args.candidate, review_id)
-        inp = _inputs(conn, _candidate_series(conn, cand), [], args.candidate)
+        inp = _inputs(conn, _candidate_series(conn, cand), [], args.candidate, words=ocr.word_lists(cfg["junk"]))
     who, why = decider(review_id), list[str]()
     trial = _rules(inp, _edge_decision(cand, args.side, [[inp.key, "0", 0]], who))  # ref: matching reads none
     for s in _waiting_strips(cfg, inp, work):
@@ -1484,7 +1503,7 @@ def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, 
     """
     with db.read_only_snapshot(cfg) as conn:
         cand = _open_candidate(conn, candidate, review_id)
-        inp = _inputs(conn, _candidate_series(conn, cand), [], candidate)
+        inp = _inputs(conn, _candidate_series(conn, cand), [], candidate, words=ocr.word_lists(cfg["junk"]))
         open_units = _open_units(conn, inp.key)
     s = next(_waiting_strips(cfg, inp, work), None)
     if s is None:
@@ -1529,7 +1548,7 @@ def _window_spans(cfg: config.Config, chapter: int, rows: strip.Rows, review_id:
         raise workflow.Refused(msg)
     with db.read_only_snapshot(cfg) as conn:
         series = _in_review_scope(conn, _series_of(conn, [chapter]), [chapter], review_id)
-        inp = _inputs(conn, series, [chapter])
+        inp = _inputs(conn, series, [chapter], words=ocr.word_lists(cfg["junk"]))
         open_units = _open_units(conn, inp.key)
     s = _named_strip(cfg, inp, chapter, work)
     window = (min(rows[0], s.layout.height), min(rows[1], s.layout.height))
@@ -1553,7 +1572,7 @@ def _region_spans(cfg: config.Config, chapter: int, region: str, review_id: str 
     """Draw a chapter's first or last EDGE_PX rows (an.region_bounds), its seeds and open candidates marked."""
     with db.read_only_snapshot(cfg) as conn:
         series = _in_review_scope(conn, _series_of(conn, [chapter]), [chapter], review_id)
-        inp = _inputs(conn, series, [chapter])
+        inp = _inputs(conn, series, [chapter], words=ocr.word_lists(cfg["junk"]))
         open_units = _open_units(conn, inp.key)
     s = _named_strip(cfg, inp, chapter, work)
     window = an.region_bounds(s.layout.height, region, strip_units.EDGE_PX)
