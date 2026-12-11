@@ -499,17 +499,33 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
         "junk": {**base["junk"], "ml_model": "clip_batch"},
     }
     _make_bundle(tmp_path / "ml-models", model_id="clip_batch")
-    monkeypatch.setattr(
-        ml_scorer,
-        "_cpu_session_threads",
-        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
-    )
+    seen_threads: list[int] = []
+
+    def _fake_session(path: Path, threads: int) -> Any:
+        if path.name == "clip.onnx":
+            seen_threads.append(threads)
+            return _FakeClipSession()
+        return _FakeHeadSession(0.5)
+
+    monkeypatch.setattr(ml_scorer, "_cpu_session_threads", _fake_session)
     decided_dir = Path(cfg["paths"]["candidates"]) / candidates.DECIDED
     for name in ("b-1", "b-2", "b-3"):
         (decided_dir / name).mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (32, 32), "white").save(decided_dir / name / "unit.png")
 
+    assert ml_scorer.embed_rgb_batch(cfg, []) == []
+    with pytest.raises(ValueError, match="threads"):
+        ml_scorer.embed_rgb_batch(cfg, [], threads=-1)
+
     with closing(db.connect(cfg)) as conn:
+        for bad in (
+            ml_embeddings.SyncOptions(batch_size=0),
+            ml_embeddings.SyncOptions(threads=-1),
+            ml_embeddings.SyncOptions(io_workers=0),
+        ):
+            with pytest.raises(ValueError, match="must be"):
+                ml_embeddings.sync_missing(cfg, conn, bad)
+
         with db.transaction(conn):
             store.upsert(
                 conn,
@@ -540,4 +556,5 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
         )
         assert inserted == 3
         assert seen == [(2, 3, 2), (3, 3, 3)]
+        assert seen_threads == [1, 0], "1-thread bundle session + 1 cached 0-thread batch session across both chunks"
         assert store.embeddings(conn, "clip_batch").matrix.shape == (3, 4)

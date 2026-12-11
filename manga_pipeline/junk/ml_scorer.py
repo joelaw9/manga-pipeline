@@ -1,8 +1,8 @@
 """Local ONNX ML junk scorer (SPEC "Junk decisions": CLIP-ViT-B/32 + float16 kNN + LightGBM head).
 
 Loads a versioned model bundle from `<paths.ml_models>/<junk.ml_model>/` lazily once per process on
-`CPUExecutionProvider` (1 thread, deterministic across Linux and Windows), verifies ONNX SHA-256 hashes on load,
-and exposes `embed_rgb` and `score`.
+`CPUExecutionProvider` (1 thread for live scoring, configurable for offline batch backfill), verifies ONNX SHA-256
+hashes on load, and exposes `embed_rgb_batch` and `score`.
 """
 
 import hashlib
@@ -240,6 +240,7 @@ def _load(cfg: config.Config) -> _Bundle:
         _failed[folder] = str(e)
         raise errors.Unreachable(SERVICE, str(e)) from e
     _loaded[:] = [bundle]
+    _batch_clip.clear()
     return bundle
 
 
@@ -262,6 +263,9 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
 
     `threads=1` reuses the cached single-threaded worker session; `threads=0` uses all CPU cores for offline backfill.
     """
+    if threads < 0:
+        msg = f"threads must be >= 0, got {threads}"
+        raise ValueError(msg)
     if not rgbs:
         return []
     b = _load(cfg)
@@ -271,19 +275,26 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
         cache_key = (b.folder, threads)
         cached = _batch_clip.get(cache_key)
         if cached is None:
-            sess = _cpu_session_threads(b.folder / b.manifest["clip_file"], threads)
-            out_names = [o.name for o in sess.get_outputs()]
-            cached = (
-                sess,
-                sess.get_inputs()[0].name,
-                "image_embeds" if "image_embeds" in out_names else out_names[0],
-            )
+            try:
+                sess = _cpu_session_threads(b.folder / b.manifest["clip_file"], threads)
+                out_names = [o.name for o in sess.get_outputs()]
+                cached = (
+                    sess,
+                    sess.get_inputs()[0].name,
+                    "image_embeds" if "image_embeds" in out_names else out_names[0],
+                )
+            except (OSError, ValueError, RuntimeError) as e:
+                raise errors.Unreachable(SERVICE, str(e)) from e
             _batch_clip[cache_key] = cached
         clip, clip_in, clip_out = cached
     x = np.concatenate([_prep_clip(rgb) for rgb in rgbs], axis=0)
     raw = clip.run([clip_out], {clip_in: x})[0]
     arr = np.asarray(raw, dtype=np.float32)
     vecs = arr[:, 0, :] if arr.ndim == _SEQ_NDIM else arr
+    want_shape = (len(rgbs), b.lin_w.shape[0])
+    if vecs.shape != want_shape:
+        msg = f"ML CLIP batch embedding shape {vecs.shape} != {want_shape}"
+        raise ValueError(msg)
     norms = np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8
     unit_vecs = vecs / norms
     return [unit_vecs[i].astype(np.float16).tobytes() for i in range(unit_vecs.shape[0])]
