@@ -1102,8 +1102,13 @@ def wait_state(conn: db.Connection, row: db.Row, limit: int) -> bool | workflow.
 
 
 def open_copy_over(ctx: workflow.Context, chapter: db.Row) -> bool:
-    """Return whether the open_copy wait is over (SPEC "Library copies"): no earlier open copy is ahead of it now."""
-    return not library_copy.earlier_copy(ctx.conn, chapter)
+    """Return whether the open_copy wait is over (SPEC "Library copies"): no earlier open copy is ahead of it now.
+
+    Nor does the adopted file it waits on (library_copy.judge) still await its conversion. Database only.
+    """
+    return not library_copy.earlier_copy(ctx.conn, chapter) and not library_copy.conversion_awaited(
+        ctx.cfg, ctx.conn, chapter["id"]
+    )
 
 
 # ---------------------------------------------------------------- candidate images

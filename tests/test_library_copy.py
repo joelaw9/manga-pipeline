@@ -871,6 +871,7 @@ def test_a_download_with_the_published_files_own_pages_is_a_duplicate_at_once(wo
 def test_an_adopted_files_bits_per_pixel_are_measured_from_it(world, origin, compared):
     with zipfile.ZipFile(io.BytesIO(cbz(seed="new Chapter 5"))) as z:
         padded = {n: z.read(n) + bytes(20000) for n in z.namelist()}  # the same pixels in many more bytes
+    world.cfg["export"]["rewrites_open"] = 0  # no conversion: an adopted file is judged as it is, not waited for
     through_junk(world, copies=[{"data": zipped(padded), "origin": origin, **UNMEASURED}])
     stage, status, error = outcome(world)
     assert (stage, status) == ("junk", "done"), "an equal or worse copy is a duplicate"
@@ -954,7 +955,8 @@ def test_a_pipeline_file_without_stored_junk_is_compared_with_junk_in_on_both_si
 
 
 @budget(load="db", seconds=5)
-def test_an_unconverted_adopted_file_is_compared_with_junk_in_on_both_sides(world):
+def test_an_adopted_file_no_conversion_converts_is_compared_with_junk_in_on_both_sides(world):
+    world.cfg["export"]["rewrites_open"] = 0  # no conversion is queued: the download does not wait for one
     wide = zipped({f"{n:03}.jpg": fx.jpeg(fx.manga_page(size=(300, 420), seed=n)) for n in range(1, 5)})
     adopted = {"data": wide, "origin": "library", **UNMEASURED}  # 4 pages, credit page included
     stage, status, error = judged_after_junk(world, "Chapter 5", adopted)
