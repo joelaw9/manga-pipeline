@@ -891,8 +891,22 @@ class MlPrediction(NamedTuple):
 def _note(
     preds: dict[tuple[str, str], MlPrediction], p: candidates.Candidate, s: ml_scorer.Score, o: MlOutcome
 ) -> None:
-    """Keep a unit's first prediction of the gate (its 1st pass's, when a re-decide scores it again)."""
-    preds.setdefault((p["kind"], p["key"]), MlPrediction(p["kind"], p["key"], s, o))
+    """Keep a unit's first prediction of the gate (its 1st pass's, when a re-decide scores it again).
+
+    A `held` one gives way to a later act or audit on the same key (2 picks of 1 key: a bundled and an unbundled piece).
+    """
+    old = preds.get((p["kind"], p["key"]))
+    if old is None or (old.outcome == "held" and o != "held"):
+        preds[p["kind"], p["key"]] = MlPrediction(p["kind"], p["key"], s, o)
+
+
+def _note_held_keeps(
+    preds: dict[tuple[str, str], MlPrediction], scored: Sequence[tuple["Drawn", ml_scorer.Score]]
+) -> None:
+    """Note scored keeps not noted yet as `held`: no keep step judged them."""
+    for d, s in scored:
+        if s.verdict == "keep":
+            _note(preds, d.pick, s, "held")
 
 
 def record_ml_predictions(ml: MlContext, preds: Iterable[MlPrediction]) -> None:
@@ -944,12 +958,23 @@ def _ml_junk_step(
             _log_ml("shadow-junk", ml, d.pick, s)
         return set()
     to_write: list[tuple[Drawn, ml_scorer.Score]] = []
+    audit: list[store.ParsedKey] = []
     for d, s in junk_hits:
         if ml_scorer.audited(ml.key, d.pick["kind"], d.pick["key"], "junk"):
             _note(preds, d.pick, s, "audit")
             _log_ml("audit-junk", ml, d.pick, s)
+            audit.append(store.parse_key(d.pick["kind"], d.pick["key"]))
         else:
             to_write.append((d, s))
+    # A hit near an audited one is held: its `ml` row would decide the audited unit before any review.
+    near_audit = [
+        (d, s)
+        for d, s in to_write
+        if any(store.matches(a, store.parse_key(d.pick["kind"], d.pick["key"])) for a in audit)
+    ]
+    for d, s in near_audit:
+        _note(preds, d.pick, s, "held")
+    to_write = [(d, s) for d, s in to_write if all(d is not n for n, _ in near_audit)]
     written: set[tuple[str, str]] = (
         _ml_record_junk(ml, [d for d, _ in to_write], _bundle_spans(v)) if to_write else set()
     )
@@ -965,15 +990,14 @@ def _ml_passes(
     preds: dict[tuple[str, str], MlPrediction],
 ) -> tuple[Verdict, DecideInputs, dict[int, "Drawn"]]:
     scored, cached = _ml_score_picks(ml, v, {})
+    first = scored
     junk_hits = [(d, s) for d, s in scored if s.verdict == "junk"]
     if junk_hits and _ml_junk_step(ml, v, junk_hits, preds):
         render = ml.pages.render if ml.sc["layout"] == "strip" else None
         inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key))
         v = verdict(ml.ctx.conn, ml.ctx.cfg, ml.sc, inputs, render)
         if v.applied.problem or v.held or not v.picks:
-            for d, s in scored:
-                if s.verdict == "keep":
-                    _note(preds, d.pick, s, "held")  # no keep step after a re-decide that leaves no pick
+            _note_held_keeps(preds, first)  # no keep step after a re-decide that leaves no pick
             return v, inputs, cached
         scored, cached = _ml_score_picks(ml, v, cached)
         for d, s in scored:
@@ -983,6 +1007,7 @@ def _ml_passes(
     for d, s in scored:
         if id(d.pick) in outcomes:
             _note(preds, d.pick, s, outcomes[id(d.pick)])
+    _note_held_keeps(preds, first)  # a 1st-pass keep the re-decide left no pick of
     suppressed = {i for i, o in outcomes.items() if o == "acted"}
     if not suppressed:
         return v, inputs, cached

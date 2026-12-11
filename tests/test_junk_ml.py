@@ -456,26 +456,43 @@ def test_ml_passes_store_both_passes_and_first_prediction_per_key(tmp_path, monk
     cfg = site_cfg(tmp_path)
     cfg["junk"]["ml_model"] = "clip_test"
     cfg["junk"]["ml_auto_junk"] = True
-    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     im = Image.new("RGB", (32, 32), "white")
-    junk_b: Any = {"kind": "block", "key": "c1d84387cf25a7a5|1.0", "unit": {}, "reason": "kw"}
+    junk_b: Any = {"kind": "block", "key": "0f0f0f0f0f0f0f0f|1.0", "unit": {}, "reason": "kw"}
+    audit_j: Any = {"kind": "block", "key": "c1d84387cf25a7a5|1.0", "unit": {}, "reason": "kw"}
+    near_j: Any = {"kind": "block", "key": "c1d84387cf25a7a4|1.0", "unit": {}, "reason": "kw"}  # 1 bit off audit_j
     keep_b: Any = {"kind": "block", "key": "a1b2c3d4e5f60718|1.0", "unit": {}, "reason": "kw"}
+    keep_gone: Any = {"kind": "block", "key": "5555aaaa5555aaaa|1.0", "unit": {}, "reason": "kw"}
     keep_b2: Any = dict(keep_b)  # the 2nd pass's pick of the same unit
+    audit_j2: Any = dict(audit_j)
+    near_j2: Any = dict(near_j)  # the re-decide picks it again and it now scores keep
+    monkeypatch.setattr(ml_scorer, "audited", lambda _s, _k, key, _v: key == audit_j["key"])
+    junk, keep = ml_scorer.Score(0.995, "junk"), ml_scorer.Score(0.01, "keep")
     passes = iter(
         [
             [
-                (junk_stage.Drawn(junk_b, im, im, {}, []), ml_scorer.Score(0.995, "junk")),
+                (junk_stage.Drawn(junk_b, im, im, {}, []), junk),
+                (junk_stage.Drawn(audit_j, im, im, {}, []), junk),
+                (junk_stage.Drawn(near_j, im, im, {}, []), junk),
                 (junk_stage.Drawn(keep_b, im, im, {}, []), ml_scorer.Score(0.5, None)),
+                (junk_stage.Drawn(keep_gone, im, im, {}, []), keep),
             ],
-            [(junk_stage.Drawn(keep_b2, im, im, {}, []), ml_scorer.Score(0.01, "keep"))],
+            [
+                (junk_stage.Drawn(keep_b2, im, im, {}, []), keep),
+                (junk_stage.Drawn(audit_j2, im, im, {}, []), junk),
+                (junk_stage.Drawn(near_j2, im, im, {}, []), keep),
+            ],
         ]
     )
+    written: list[str] = []
+
+    def record(_ml: Any, hits: Any, _s: Any) -> set[tuple[str, str]]:
+        written.extend(d.pick["key"] for d in hits)
+        return {(d.pick["kind"], d.pick["key"]) for d in hits}
+
     monkeypatch.setattr(junk_stage, "_ml_score_picks", lambda _ml, _v, cached: (next(passes), cached))
-    monkeypatch.setattr(
-        junk_stage, "_ml_record_junk", lambda _ml, hits, _s: {(d.pick["kind"], d.pick["key"]) for d in hits}
-    )
+    monkeypatch.setattr(junk_stage, "_ml_record_junk", record)
     applied: Any = type("A", (), {"problem": None})()
-    v2: Any = junk_stage.Verdict(applied, [], [keep_b2], [None], [])
+    v2: Any = junk_stage.Verdict(applied, [], [keep_b2, audit_j2, near_j2], [None, None, None], [])
     monkeypatch.setattr(junk_stage, "decide_inputs", lambda *_: None)
     monkeypatch.setattr(junk_stage, "verdict", lambda *_: v2)
     monkeypatch.setattr(junk_stage.store, "Decisions", lambda *_: None)
@@ -486,14 +503,20 @@ def test_ml_passes_store_both_passes_and_first_prediction_per_key(tmp_path, monk
         pages: Any = type("P", (), {"render": None})()
         no_inputs: Any = None
         ml: Any = junk_stage.MlContext(ctx, chapter, "S", sc, pages)
-        v1: Any = junk_stage.Verdict(applied, [], [junk_b, keep_b], [None, None], [])
+        v1: Any = junk_stage.Verdict(applied, [], [junk_b, audit_j, near_j, keep_b, keep_gone], [None] * 5, [])
         out_v, _inputs, _cached = junk_stage.ml_gate(ml, v1, no_inputs)
-        assert out_v.picks == [], "the 2nd pass's keep is suppressed"
+        assert written == [junk_b["key"]], "the audited hit and a hit near it are not written"
+        assert out_v.picks == [audit_j2], "the 2nd pass's keep is suppressed; the audited unit stays a candidate"
         rows = conn.execute("SELECT key, verdict, outcome, chapter FROM junk_ml_prediction ORDER BY key").fetchall()
-        assert [tuple(r) for r in rows] == [
-            (keep_b["key"], "keep", "acted", 7),
-            (junk_b["key"], "junk", "acted", 7),
-        ], "the 1st pass's written junk and the 2nd pass's keep are both stored"
+        assert sorted(tuple(r) for r in rows) == sorted(
+            [
+                (junk_b["key"], "junk", "acted", 7),
+                (audit_j["key"], "junk", "audit", 7),
+                (near_j["key"], "keep", "acted", 7),  # a held prediction gives way to a later act on its key
+                (keep_b["key"], "keep", "acted", 7),
+                (keep_gone["key"], "keep", "held", 7),
+            ]
+        ), "both passes are stored, and a unit keeps its 1st outcome when the 2nd pass scores it again"
 
         # A 2nd prediction of a key stored already is not stored: the first is kept.
         pred = junk_stage.MlPrediction("block", keep_b["key"], ml_scorer.Score(0.9, "junk"), "shadow")
@@ -821,7 +844,7 @@ def test_status_ml_audit_counts(tmp_path):
         "junk": {**base["junk"], "ml_model": "clip_a", "ml_auto_junk": True},
     }
     before, after = "2026-12-11T10:00:00+00:00", "2026-12-11T11:00:00+00:00"
-    keys = [f"{i:016x}|1.0" for i in range(1, 8)]
+    keys = [f"{i:016x}|1.0" for i in range(1, 11)]
 
     def decision(key: str, verdict: str, decider: str = "claude") -> store.Decision:
         return {
@@ -843,6 +866,9 @@ def test_status_ml_audit_counts(tmp_path):
                 decision(keys[2], "junk"),  # disagrees
                 decision(keys[4], "junk", store.ML),  # an ml decision is no reviewer's verdict
                 decision(keys[5], "junk"),  # agrees with the audit junk
+                decision(keys[7], "junk"),  # would disagree with the acted keep, were acted rows judged
+                decision(keys[8], "keep"),  # disagrees with the shadow junk
+                {**decision(keys[9], "junk"), "decided_at": "2026-12-11T09:00:00+00:00"},
             ],
         )
         store.upsert(conn, [decision(keys[6], "keep")])
@@ -855,9 +881,11 @@ def test_status_ml_audit_counts(tmp_path):
             (keys[3], "keep", "audit", "clip_a"),  # undecided
             (keys[4], "keep", "audit", "clip_a"),  # only an ml decision: undecided
             (keys[6], "keep", "audit", "clip_a"),  # retired decision: undecided
-            (keys[0], "keep", "acted", "clip_b"),  # another model: not counted
+            (keys[0], "keep", "audit", "clip_b"),  # another model: not counted
+            (keys[8], "junk", "shadow", "clip_a"),  # shadow: its own line
+            (keys[9], "junk", "shadow", "clip_a"),  # decided before the prediction: undecided
             (keys[5], "junk", "audit", "clip_a"),
-            (keys[3], "keep", "acted", "clip_a"),  # acted: not judged
+            (keys[7], "keep", "acted", "clip_a"),  # acted (its key decided junk): not judged
         ]
         db.executemany(
             conn,
@@ -867,12 +895,12 @@ def test_status_ml_audit_counts(tmp_path):
             [(k, m, v, o, before) for k, v, o, m in rows],
         )
     lines = status.run(cfg)
-    section = lines[lines.index("ML junk model:") + 2 : lines.index("ML junk model:") + 4]
+    section = lines[lines.index("ML junk model:") + 2 : lines.index("ML junk model:") + 5]
     assert section == [
         "  audit keep: 2/3 agreed (block 2/3), 3 undecided, precision 0.33-0.67, 95% lower bound 0.21",
         "  audit junk: 1/1 agreed (block 1/1), 0 undecided, precision 1.00-1.00, 95% lower bound 0.21",
-    ], "the audit counts reviewer verdicts on its own model's unacted predictions only"
-    assert not any("shadow junk" in line for line in lines), "no shadow line without shadow predictions"
+        "  shadow junk: 0/1 agreed (block 0/1), 1 undecided, precision 0.00-0.00, 95% lower bound 0.00",
+    ], "the audit counts reviewer verdicts made after its own model's unacted predictions only"
 
 
 @budget(load="db")

@@ -345,7 +345,7 @@ def _wilson_low(k: int, n: int) -> float:
     z2 = WILSON_Z * WILSON_Z
     centre = p + z2 / (2 * n)
     margin = WILSON_Z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n))
-    return (centre - margin) / (1 + z2 / n)
+    return max(0.0, (centre - margin) / (1 + z2 / n))  # 0 at k = 0, not a rounding's -0.00
 
 
 def _junk_refill(conn: db.Connection) -> list[str]:
