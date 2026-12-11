@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import config, db, errors
+from manga_pipeline import config, db, errors, incidents, status
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
@@ -483,3 +483,149 @@ def test_store_ml_rules_and_retirement_precedence(tmp_path):
 def test_backfill_script_rejects_non_positive_batch_size(capsys):
     assert backfill_junk_embeddings.main(["--batch-size", "0"]) == 2
     assert "positive" in capsys.readouterr().err
+
+
+@budget(load="db")
+def test_status_reports_ml_model_freshness_and_missing_embeddings(tmp_path):
+    base = site_cfg(tmp_path)
+    cfg_off: config.Config = {**base, "junk": {**base["junk"], "ml_model": ""}}
+    with closing(db.connect(cfg_off)) as conn, db.transaction(conn):
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": "S",
+                    "kind": "block",
+                    "key": "c1d84387cf25a7a5|1.0",
+                    "verdict": "junk",
+                    "decider": "claude",
+                    "decided_at": "2026-12-09T00:00:00+00:00",
+                    "source": None,
+                    "images": "old-1",
+                },
+                {
+                    "series_key": "S",
+                    "kind": "block",
+                    "key": "a1b2c3d4e5f60718|1.0",
+                    "verdict": "keep",
+                    "decider": "claude",
+                    "decided_at": "2026-12-11T12:00:00+00:00",
+                    "source": None,
+                    "images": "new-1",
+                },
+                {
+                    "series_key": "S",
+                    "kind": "block",
+                    "key": "1122334455667788|1.0",
+                    "verdict": "junk",
+                    "decider": store.ML,
+                    "decided_at": "2026-12-11T13:00:00+00:00",
+                    "source": None,
+                    "images": "ml-1",
+                },
+            ],
+        )
+    assert "ML junk model:" not in status.run(cfg_off)
+
+    models_dir = tmp_path / "ml-models"
+    folder = _make_bundle(models_dir, model_id="clip_fresh")
+    manifest_path = folder / ml_scorer.MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["trained_at"] = "2026-12-10T00:00:00+00:00"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    cfg_on: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": "clip_fresh", "ml_auto_junk": False},
+    }
+    # Embed old-1 so count_missing exercises the LEFT JOIN (1 embedded, 1 still missing).
+    with closing(db.connect(cfg_off)) as conn, db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, model_id, embedding) VALUES (%s, %s, %s)",
+            ("old-1", "clip_fresh", b"\x00" * 8),
+        )
+    lines = status.run(cfg_on)
+    assert "ML junk model:" in lines
+    ml_line = lines[lines.index("ML junk model:") + 1]
+    assert "clip_fresh (trained 2026-12-10, auto-junk shadow)" in ml_line
+    assert "1 new decision(s) since training" in ml_line
+    assert "1 missing embedding(s)" in ml_line
+
+    # Active mode + day-crossing non-UTC offset normalized to UTC (2026-12-10T01:00+09:00 == 2026-12-09T16:00Z).
+    manifest["trained_at"] = "2026-12-10T01:00:00+09:00"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    cfg_active: config.Config = {**cfg_on, "junk": {**cfg_on["junk"], "ml_auto_junk": True}}
+    active_lines = status.run(cfg_active)
+    assert "clip_fresh (trained 2026-12-09, auto-junk active)" in active_lines[active_lines.index("ML junk model:") + 1]
+
+    # Missing trained_at -> trained unknown.
+    manifest.pop("trained_at")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    unk_lines = status.run(cfg_on)
+    assert "trained unknown" in unk_lines[unk_lines.index("ML junk model:") + 1]
+
+    # Naive or invalid trained_at rejected by read_manifest -> unreadable in status.
+    for bad_ts in ("2026-12-10T00:00:00", "not-a-date"):
+        manifest["trained_at"] = bad_ts
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="manifest"):
+            ml_scorer.read_manifest(manifest_path)
+    err_lines = status.run(cfg_on)
+    assert "manifest unreadable" in err_lines[err_lines.index("ML junk model:") + 1]
+
+
+@budget(load="db")
+def test_incidents_queue_ml_retrain_deduplicates(tmp_path, monkeypatch):
+    base = site_cfg(tmp_path)
+    models_dir = tmp_path / "ml-models"
+    folder = _make_bundle(models_dir, model_id="clip_watch")
+    manifest_path = folder / ml_scorer.MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["trained_at"] = "2026-12-10T00:00:00+00:00"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": "clip_watch"},
+    }
+    monkeypatch.setattr(incidents, "ML_RETRAIN_DECISIONS", 2)
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "c1d84387cf25a7a5|1.0",
+                        "verdict": "junk",
+                        "decider": "claude",
+                        "decided_at": "2026-12-11T00:00:00+00:00",
+                        "source": None,
+                        "images": "w-1",
+                    }
+                ],
+            )
+        assert incidents.queue_ml_retrain(cfg, conn) == [], "below threshold"
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "a1b2c3d4e5f60718|1.0",
+                        "verdict": "keep",
+                        "decider": "claude",
+                        "decided_at": "2026-12-11T01:00:00+00:00",
+                        "source": None,
+                        "images": "w-2",
+                    }
+                ],
+            )
+        incidents.watch(cfg, conn)
+        incidents.watch(cfg, conn)
+        queued = conn.execute("SELECT text FROM notification WHERE kind = 'incident'").fetchall()
+        assert len(queued) == 1, "deduplicated to 1 incident notification"
+        assert "clip_watch" in queued[0][0]

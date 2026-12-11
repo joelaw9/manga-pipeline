@@ -9,8 +9,9 @@ import hashlib
 import json
 import logging
 import math
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, NamedTuple, TypedDict, TypeIs
+from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 
 import numpy as np
 import onnxruntime as ort
@@ -45,6 +46,7 @@ class Manifest(TypedDict):
     keep_threshold: float
     linear_weights: list[float]
     linear_bias: float
+    trained_at: NotRequired[str]
 
 
 class ScoreInput(NamedTuple):
@@ -115,6 +117,24 @@ def _req_float(raw: dict[object, object], field: str, path: Path) -> float:
     return float(val)
 
 
+def _parse_trained_at(raw: dict[object, object], path: Path) -> str | None:
+    trained_raw = raw.get("trained_at")
+    if trained_raw is None:
+        return None
+    if not isinstance(trained_raw, str) or not trained_raw:
+        msg = f"{path}: invalid trained_at field"
+        raise ValueError(msg)
+    try:
+        parsed = datetime.fromisoformat(trained_raw)
+    except ValueError as e:
+        msg = f"{path}: invalid trained_at {trained_raw!r}: {e}"
+        raise ValueError(msg) from e
+    if parsed.tzinfo is None:
+        msg = f"{path}: trained_at must include a timezone offset: {trained_raw!r}"
+        raise ValueError(msg)
+    return parsed.astimezone(UTC).isoformat()
+
+
 def read_manifest(path: Path) -> Manifest:
     """Read and validate a model bundle's manifest.json; ValueError on missing/bad fields."""
     raw: object = json.loads(path.read_text(encoding="utf-8"))
@@ -140,7 +160,7 @@ def read_manifest(path: Path) -> Manifest:
     if not (0.0 <= keep_t < junk_t <= 1.0):
         msg = f"{path}: thresholds must satisfy 0 <= keep_threshold ({keep_t}) < junk_threshold ({junk_t}) <= 1"
         raise ValueError(msg)
-    return {
+    out: Manifest = {
         "model_id": _req_str(raw, "model_id", path),
         "feature_version": ml_features.FEATURE_VERSION,
         "clip_file": _req_str(raw, "clip_file", path),
@@ -152,6 +172,25 @@ def read_manifest(path: Path) -> Manifest:
         "linear_weights": weights,
         "linear_bias": _req_float(raw, "linear_bias", path),
     }
+    trained_at = _parse_trained_at(raw, path)
+    if trained_at is not None:
+        out["trained_at"] = trained_at
+    return out
+
+
+def read_trained_at(cfg: config.Config) -> tuple[str | None, str | None]:
+    """Read normalized UTC `trained_at` from the active bundle's manifest; return `(trained_at, error)`."""
+    folder = bundle_dir(cfg)
+    if folder is None:
+        return None, None
+    want_id = cfg["junk"]["ml_model"].strip()
+    try:
+        m = read_manifest(folder / MANIFEST_NAME)
+        if m["model_id"] != want_id:
+            return None, f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}"
+    except (OSError, ValueError) as e:
+        return None, str(e)
+    return m.get("trained_at"), None
 
 
 def check_bundle(cfg: config.Config) -> str | None:
