@@ -19,6 +19,7 @@ from manga_pipeline import (
     archive,
     chapter_names,
     config,
+    conversions,
     db,
     errors,
     handled,
@@ -65,10 +66,11 @@ def _file_path(cfg: config.Config, published: db.Row) -> Path:
 def awaits_conversion(cfg: config.Config, conn: db.Connection, file_id: int) -> bool:
     """Return whether published file file_id is an adopted file still to be converted (SPEC "Library copies").
 
-    Confirmed, origin library, and busy (workflow.FILE_BUSY: its conversion or a better copy open, or its replace
-    queued, failed or waiting for Kavita; a conversion is done at publish before its replace settles the file's origin)
-    or named by no chapter while conversions are queued at all (export.rewrites_open above 0). A file named only by
-    done chapters and not busy (a dropped or given-up conversion, a restore) is not. Database only: no share read.
+    Confirmed, origin library, and busy (workflow.FILE_BUSY: its conversion or a better copy open, its replace queued,
+    failed or waiting for Kavita, a join or a cover refresh; a conversion is done at publish before its replace settles
+    the file's origin), or a file intake will give a conversion (conversions.CANDIDATE, whatever export.rewrites_open
+    allows now: at 0 conversions are paused, not given up). A file named only by done chapters and not busy (a
+    dropped or given-up conversion, a restore) is not. Database only: no share read.
     """
     return _awaits(cfg, conn, sql.SQL("%(file)s"), {"file": file_id})
 
@@ -84,12 +86,11 @@ def conversion_awaited(cfg: config.Config, conn: db.Connection, chapter_id: int)
 
 def _awaits(cfg: config.Config, conn: db.Connection, file_id: sql.Composable, params: dict[str, int]) -> bool:
     """Run awaits_conversion's test on the file whose id the SQL `file_id` gives, its parameters in `params`."""
-    query = sql.SQL("""SELECT 1 FROM published_file p WHERE p.id = {file_id} AND p.origin = 'library'
-        AND p.state = 'confirmed' AND ({busy}
-            OR (%(cap)s > 0 AND NOT EXISTS (SELECT 1 FROM chapter n WHERE n.published_file_id = p.id)))""").format(
-        file_id=file_id, busy=workflow.FILE_BUSY.format(p=sql.Identifier("p"))
+    query = sql.SQL("""SELECT 1 FROM published_file p JOIN series s ON s.id = p.series_id WHERE p.id = {file_id}
+        AND ({candidate} OR (p.origin = 'library' AND p.state = 'confirmed' AND {busy}))""").format(
+        file_id=file_id, candidate=conversions.CANDIDATE, busy=workflow.FILE_BUSY.format(p=sql.Identifier("p"))
     )
-    return conn.execute(query, {**params, "cap": cfg["export"]["rewrites_open"]}).fetchone() is not None
+    return conn.execute(query, {**params, **workflow.scope_params(cfg)}).fetchone() is not None
 
 
 def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow.NeedsHuman | workflow.Waiting | None:
@@ -408,7 +409,7 @@ def published_copy(ctx: workflow.Context, published: db.Row, layout: str) -> Pub
       less ours;
     - measured from an adopted file (origin library; its junk not known): as measured, against ours with its junk in
       (judge makes a download wait while the file is still to be converted: this is a file whose conversion ended
-      without converting it, at export.rewrites_open 0, or in source sample).
+      without converting it, or in source sample).
     """
     m = original(ctx, published)
     junk = published["junk"]

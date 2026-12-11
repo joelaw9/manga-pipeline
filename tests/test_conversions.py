@@ -985,10 +985,17 @@ def download_state(world):
 def test_a_download_waits_for_its_adopted_files_conversion_then_is_compared_after_junk(world, monkeypatch):
     """The adopted file lacks the download's credit page: with junk in, 4 pages against 3 would be another chapter."""
     layout_override(world)
-    adopt(world, {"Ch.5.cbz": cbz(seed="s5")})  # 3 story pages
+    adopt(world, {"Ch.5.cbz": cbz(seed="s5")})  # 3 story pages; the cap 0: no conversion queued
     world.download(world.manga(SERIES), "Chapter 5", data=cbz(seed="s5", credit=True))  # the same 3 + a credit page
+    world.run(intake)
+    world.run(process)
+    file_id = file_ids(world)["Ch.5.cbz"]
+    ((on, data),) = world.rows("SELECT waiting_on, wait_data FROM chapter WHERE published_file_id IS NULL")
+    assert (on, json.loads(data)) == ("open_copy", {"file_id": file_id}), (
+        "its copy's conversion is not queued yet (conversions paused): it waits for it"
+    )
     set_cap(world, 1)
-    world.run(intake)  # queues the conversion, validates the download
+    world.run(intake)  # queues the conversion
     world.run(process)
     assert download_state(world)[:3] == ("junk", "waiting", "open_copy"), "its copy's conversion is open: it waits"
     with monkeypatch.context() as m:
@@ -1014,17 +1021,15 @@ def test_a_download_waits_for_its_adopted_files_conversion_then_is_compared_afte
 
 
 @budget(load="db", seconds=10)
-@pytest.mark.parametrize("ended", ["dropped", "cap-0"])
-def test_a_download_does_not_wait_on_an_adopted_file_no_conversion_will_convert(world, ended):
-    """A dropped conversion, or no conversion queued at all: judged at once, both copies with their junk in."""
+def test_a_download_does_not_wait_on_an_adopted_file_whose_conversion_was_dropped(world):
+    """A dropped conversion converts nothing: judged at once, both copies with their junk in."""
     layout_override(world)
     adopt(world, {"Ch.5.cbz": cbz(seed="s5")})
-    if ended == "dropped":
-        set_cap(world, 1)
-        queue(world)
-        (link_of(world, "Ch.5.cbz") / "x").mkdir(parents=True)  # a link error: needs_human at discover
-        world.run(intake)
-        cli.chapter_drop(world.cfg, argparse.Namespace(chapter=chapter_of(world, "Ch.5.cbz")))
+    set_cap(world, 1)
+    queue(world)
+    (link_of(world, "Ch.5.cbz") / "x").mkdir(parents=True)  # a link error: needs_human at discover
+    world.run(intake)
+    cli.chapter_drop(world.cfg, argparse.Namespace(chapter=chapter_of(world, "Ch.5.cbz")))
     world.download(world.manga(SERIES), "Chapter 5", data=cbz(seed="s5", credit=True))
     world.run(intake)
     world.run(process)
@@ -1036,3 +1041,25 @@ def test_a_download_does_not_wait_on_an_adopted_file_no_conversion_will_convert(
     assert status_ == "needs_human", "4 pages against 3 with junk in: held as not the same chapter"
     assert workflow.COPY_HELD in error, "4 pages against 3 with junk in: held as not the same chapter"
     assert "pages_in 4 against 3" in error, "compared with junk in on both sides"
+
+
+@budget(load="db", seconds=10)
+def test_a_download_a_person_took_does_not_wait_for_its_files_conversion(world):
+    """A person's `chapter take` recorded the file: the download takes it without waiting for its conversion."""
+    layout_override(world)
+    adopt(world, {"Ch.5.cbz": cbz(seed="s5")})  # the cap 0: no conversion queued
+    world.download(world.manga(SERIES), "Chapter 5", data=cbz(seed="s5", credit=True))
+    world.run(intake)
+    world.run(process)
+    assert download_state(world)[:3] == ("junk", "waiting", "open_copy"), "set up: it waits for the conversion"
+    file_id = file_ids(world)["Ch.5.cbz"]
+    world.rows(  # a take recorded before the wait existed: the chapter held and taken, then retried
+        """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, take_file = %s
+        WHERE published_file_id IS NULL RETURNING id""",
+        file_id,
+    )
+    world.run(process)
+    decide_junk(world.cfg, "junk")
+    world.run(process)
+    ((took, named),) = world.rows("SELECT took_file, published_file_id FROM chapter WHERE take_file IS NOT NULL")
+    assert (took, named) == (True, file_id), "it took the file it was given, its conversion not waited for"

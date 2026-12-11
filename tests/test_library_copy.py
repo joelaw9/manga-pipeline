@@ -34,7 +34,7 @@ from manga_pipeline.stages import junk
 
 from tests import pages as fx
 from tests import test_rewrites as rewrites
-from tests.builders import present
+from tests.builders import add_chapter, present
 from tests.fakes.suwayomi import page as fake_page
 from tests.timing import budget
 from tests.world import World, cbz, decide_junk
@@ -94,20 +94,37 @@ def published_copy(  # noqa: PLR0913  # 1 published_file row's varied columns
     return path
 
 
-def through_junk(world, name="Chapter 5", copies=(), *, gone=False):
-    """Take a download through intake, then add the published copies (published_copy keywords), then run process."""
+def through_junk(world, name="Chapter 5", copies=(), *, gone=False, ended=False):
+    """Take a download through intake, then add the published copies (published_copy keywords), then run process.
+
+    ended: each copy is named by a done chapter, as a dropped conversion leaves an adopted file (conversion_ended).
+    """
     _, path = world.download(world.manga_id, name, data=cbz(seed=f"new {name}"))
     world.run(intake)
     for copy in copies:
         made = published_copy(world, **copy)
         if gone:
             made.unlink()
+        if ended:
+            conversion_ended(world, made)
     world.run(process)
     return path
 
 
+def conversion_ended(world, path):
+    """Name the published file at `path` by a done chapter: its conversion ended without converting it (dropped)."""
+    with closing(db.connect(world.cfg)) as conn:
+        ((file_id, identity),) = conn.execute(
+            "SELECT id, identity FROM published_file WHERE library_path = %s", (config.to_stored(world.cfg, path),)
+        ).fetchall()
+        add_chapter(conn, 1, identity, "discover", status="done", published_file_id=file_id)
+
+
 def outcome(world):
-    ((stage, status, error),) = world.rows("SELECT stage, status, last_error FROM chapter")
+    """Return (stage, status, last_error or "") of the 1 download chapter (conversion_ended's has no download)."""
+    ((stage, status, error),) = world.rows(
+        "SELECT stage, status, last_error FROM chapter WHERE download_path IS NOT NULL"
+    )
     return stage, status, error or ""
 
 
@@ -871,8 +888,7 @@ def test_a_download_with_the_published_files_own_pages_is_a_duplicate_at_once(wo
 def test_an_adopted_files_bits_per_pixel_are_measured_from_it(world, origin, compared):
     with zipfile.ZipFile(io.BytesIO(cbz(seed="new Chapter 5"))) as z:
         padded = {n: z.read(n) + bytes(20000) for n in z.namelist()}  # the same pixels in many more bytes
-    world.cfg["export"]["rewrites_open"] = 0  # no conversion: an adopted file is judged as it is, not waited for
-    through_junk(world, copies=[{"data": zipped(padded), "origin": origin, **UNMEASURED}])
+    through_junk(world, copies=[{"data": zipped(padded), "origin": origin, **UNMEASURED}], ended=True)
     stage, status, error = outcome(world)
     assert (stage, status) == ("junk", "done"), "an equal or worse copy is a duplicate"
     assert ("bits per pixel" in error and "against" in error) == compared, (
@@ -924,15 +940,18 @@ def test_copies_are_the_same_chapter_after_junk_though_not_before(world):
     )
 
 
-def judged_after_junk(world, name, copy):
+def judged_after_junk(world, name, copy, *, ended=False):
     """Take a download of `name` with a credit page (4 pages) to junk, add the published copy, decide the page junk.
 
-    copy: published_copy keywords, or None for the bulk file. Returns outcome once the chapter is judged.
+    copy: published_copy keywords, or None for the bulk file; ended: as through_junk's. Returns outcome once the
+    chapter is judged.
     """
     world.download(world.manga_id, name, data=cbz(seed=f"new {name}", credit=True))
     world.run(intake)
     if copy is not None:
-        published_copy(world, **copy)
+        made = published_copy(world, **copy)
+        if ended:
+            conversion_ended(world, made)
     world.run(process)
     assert outcome(world)[:2] == ("junk", "waiting"), "set up: its credit page waits on a junk decision"
     decide_junk(world.cfg, "junk")
@@ -955,11 +974,10 @@ def test_a_pipeline_file_without_stored_junk_is_compared_with_junk_in_on_both_si
 
 
 @budget(load="db", seconds=5)
-def test_an_adopted_file_no_conversion_converts_is_compared_with_junk_in_on_both_sides(world):
-    world.cfg["export"]["rewrites_open"] = 0  # no conversion is queued: the download does not wait for one
+def test_an_adopted_file_whose_conversion_ended_is_compared_with_junk_in_on_both_sides(world):
     wide = zipped({f"{n:03}.jpg": fx.jpeg(fx.manga_page(size=(300, 420), seed=n)) for n in range(1, 5)})
     adopted = {"data": wide, "origin": "library", **UNMEASURED}  # 4 pages, credit page included
-    stage, status, error = judged_after_junk(world, "Chapter 5", adopted)
+    stage, status, error = judged_after_junk(world, "Chapter 5", adopted, ended=True)
     assert (stage, status) == ("junk", "done"), "4 pages against its 4, junk in on both (3 after junk: not)"
     assert "median page width 16 against 300" in error, "the same chapter, then narrower: a duplicate"
 
