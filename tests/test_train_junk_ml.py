@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import config, db
-from manga_pipeline.junk import ml_features, ocr, store
+from manga_pipeline.junk import ml_features, ml_scorer, ocr, store
 from scripts import train_junk_ml as tr
 
 from tests.builders import present
@@ -177,6 +177,8 @@ def test_build_dataset_round_trips_the_cache(tmp_path):
     assert np.array_equal(ds.e_all, ds.e_all.astype(np.float16).astype(np.float32)), "rounded to float16, as cached"
     cache = tmp_path / "cache.npz"
     tr.save_dataset(cache, ds)
+    with np.load(cache, allow_pickle=True) as stored:
+        assert stored["E_all"].dtype == np.float16, "the cache stores embeddings as float16"
     back = tr.load_dataset(cache)
     for name, a, b in zip(tr.Dataset._fields, ds, back, strict=True):
         assert np.array_equal(a, b), f"{name} round-trips the cache"
@@ -194,3 +196,89 @@ def test_check_parity_raises_on_a_mismatch():
     tr.check_parity(head, x, probs)
     with pytest.raises(tr.ParityError, match="ONNX parity failed"):
         tr.check_parity(head, x, probs + 0.01)
+
+
+def _corpus(n_series=20, per=30):
+    """Return a separable synthetic corpus: 20 series of 30 rows, the first 16 train; half junk."""
+    rng = np.random.default_rng(11)
+    n = n_series * per
+    y = (np.arange(n) % 2).astype(np.int8)
+    x_tab = rng.random((n, 32), dtype=np.float32)
+    x_tab[:, 0] += y
+    x_tab[:, 2] = 100.0  # short units: eligible blocks
+    e = rng.standard_normal((n, 16)).astype(np.float32)
+    e[:, 0] += 3 * y
+    e /= np.linalg.norm(e, axis=1, keepdims=True)
+    series = np.array([f"s{i // per}" for i in range(n)], dtype=object)
+    is_test = (np.arange(n) // per >= 16).astype(np.int8)
+    kinds = np.array(["block"] * n, dtype=object)
+    return tr.Dataset(x_tab, e.astype(np.float16).astype(np.float32), y, is_test, series, kinds, np.zeros(n, np.int8))
+
+
+@pytest.fixture
+def cached(tmp_path, monkeypatch):
+    """Return a prebuilt cache and a stand-in CLIP file; the database must not be read."""
+    clip = tmp_path / "clip.onnx"
+    clip.write_bytes(b"clip")
+    monkeypatch.setattr(tr, "hf_hub_download", lambda **_: str(clip))
+
+    def no_db(_cfg):
+        msg = "a cache hit reads no database"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(tr.db, "read_only_snapshot", no_db)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    tr.save_dataset(cache / "full_dataset_test_v1.npz", _corpus())
+    return tmp_path, cache
+
+
+@budget(seconds=30.0, load="pool")
+def test_main_on_a_cache_writes_a_bundle(cached):
+    tmp_path, cache = cached
+    out = tmp_path / "bundle"
+    code = tr.main(["--cache", str(cache), "--model-id", "test_v1", "--out", str(out)])
+    assert code == 0, "a cache hit trains, reports and writes the bundle"
+    manifest = json.loads((out / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert set(manifest) == set(ml_scorer.Manifest.__annotations__), "every manifest field written"
+    assert manifest["model_id"] == "test_v1", "the manifest names the model"
+    assert manifest["clip_sha256"] == tr.sha256_file(out / tr.CLIP_OUT_NAME), "the CLIP file copied and hashed"
+    assert len(manifest["linear_weights"]) == 16, "the linear probe's weights, 1 per embedding dimension"
+    assert (out / tr.HEAD_OUT_NAME).is_file(), "the head written"
+
+
+@budget(seconds=30.0, load="pool")
+def test_main_exits_1_on_a_parity_failure(cached, monkeypatch):
+    _, cache = cached
+
+    def fail(*_):
+        msg = "ONNX parity failed: 1.0"
+        raise tr.ParityError(msg)
+
+    monkeypatch.setattr(tr, "check_parity", fail)
+    assert tr.main(["--cache", str(cache), "--model-id", "test_v1"]) == 1, "a parity failure exits 1"
+
+
+@budget(load="fs")
+def test_main_exits_2_on_a_bad_config(tmp_path):
+    assert tr.main(["--config", str(tmp_path / "missing.yaml")]) == 2, "a config that does not load exits 2"
+
+
+@budget(load="fs")
+def test_cache_build_indexes_train_series_only(tmp_path, monkeypatch):
+    rows = [
+        db.row(series_key="old", decided_at="2026-01-01"),
+        db.row(series_key="new", decided_at="2026-06-01"),
+    ]
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
+    indexed = []
+    empty = store.index_of([])
+    monkeypatch.setattr(tr.store, "index_of", lambda rs: indexed.append(list(rs)) or empty)
+    monkeypatch.setattr(tr.ort, "InferenceSession", lambda *_, **__: _FakeClip())
+    built = _corpus()
+    monkeypatch.setattr(tr, "build_dataset", lambda *_: built)
+    cache = tmp_path / "c.npz"
+    ds = tr.dataset(config.load(), cache, tmp_path / "clip.onnx")
+    assert indexed == [[rows[0]]], "the pHash index holds the train series' rows only: no test-series leak"
+    assert ds is built, "the built corpus is returned"
+    assert cache.is_file(), "and cached"

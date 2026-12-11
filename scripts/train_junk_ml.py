@@ -328,17 +328,20 @@ def build_dataset(rows: Sequence[db.Row], train_series: set[str], src: RowSource
 
 
 def save_dataset(path: Path, ds: Dataset) -> None:
-    """Write the cache (embeddings as float16)."""
-    np.savez_compressed(
-        path,
-        X_tab=ds.x_tab,
-        E_all=ds.e_all.astype(np.float16),
-        y=ds.y,
-        is_test=ds.is_test,
-        series=ds.series,
-        kinds=ds.kinds,
-        is_joined=ds.is_joined,
-    )
+    """Write the cache (embeddings as float16) through `<name>.part`, so a cut-short write leaves no cache."""
+    part = path.with_name(f"{path.name}.part")
+    with part.open("wb") as f:
+        np.savez_compressed(
+            f,
+            X_tab=ds.x_tab,
+            E_all=ds.e_all.astype(np.float16),
+            y=ds.y,
+            is_test=ds.is_test,
+            series=ds.series,
+            kinds=ds.kinds,
+            is_joined=ds.is_joined,
+        )
+    part.replace(path)
 
 
 def load_dataset(path: Path) -> Dataset:
