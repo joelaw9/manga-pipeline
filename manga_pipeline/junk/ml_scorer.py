@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict, TypeIs
 
@@ -79,6 +80,7 @@ class _Bundle(NamedTuple):
 
 
 _loaded: list[_Bundle] = []
+_batch_clip: dict[tuple[Path, int], tuple[ort.InferenceSession, str, str]] = {}
 _failed: dict[Path, str] = {}
 _bank_warned: set[str] = set()
 
@@ -184,9 +186,13 @@ def _sha256(path: Path) -> str:
 
 
 def _cpu_session(path: Path) -> ort.InferenceSession:
+    return _cpu_session_threads(path, 1)
+
+
+def _cpu_session_threads(path: Path, threads: int) -> ort.InferenceSession:
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 1
-    opts.inter_op_num_threads = 1
+    opts.intra_op_num_threads = threads
+    opts.inter_op_num_threads = threads
     return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 
@@ -251,14 +257,36 @@ def _embed_with_bundle(b: _Bundle, rgb: NDArray[np.uint8]) -> NDArray[np.float32
     return (vec / norm).astype(np.float32)
 
 
-def embed_vector(cfg: config.Config, rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
-    """Return the L2-normalized float32 CLIP embedding vector for an RGB image."""
-    return _embed_with_bundle(_load(cfg), rgb)
+def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, threads: int = 1) -> list[bytes]:
+    """Return L2-normalized float16 CLIP embedding bytes for a batch of RGB images.
 
-
-def embed_rgb(cfg: config.Config, rgb: NDArray[np.uint8]) -> bytes:
-    """Return the L2-normalized float16 CLIP embedding bytes for storage in `junk_decision_embedding`."""
-    return embed_vector(cfg, rgb).astype(np.float16).tobytes()
+    `threads=1` reuses the cached single-threaded worker session; `threads=0` uses all CPU cores for offline backfill.
+    """
+    if not rgbs:
+        return []
+    b = _load(cfg)
+    if threads == 1:
+        clip, clip_in, clip_out = b.clip, b.clip_in, b.clip_out
+    else:
+        cache_key = (b.folder, threads)
+        cached = _batch_clip.get(cache_key)
+        if cached is None:
+            sess = _cpu_session_threads(b.folder / b.manifest["clip_file"], threads)
+            out_names = [o.name for o in sess.get_outputs()]
+            cached = (
+                sess,
+                sess.get_inputs()[0].name,
+                "image_embeds" if "image_embeds" in out_names else out_names[0],
+            )
+            _batch_clip[cache_key] = cached
+        clip, clip_in, clip_out = cached
+    x = np.concatenate([_prep_clip(rgb) for rgb in rgbs], axis=0)
+    raw = clip.run([clip_out], {clip_in: x})[0]
+    arr = np.asarray(raw, dtype=np.float32)
+    vecs = arr[:, 0, :] if arr.ndim == _SEQ_NDIM else arr
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8
+    unit_vecs = vecs / norms
+    return [unit_vecs[i].astype(np.float16).tobytes() for i in range(unit_vecs.shape[0])]
 
 
 def _head_prob(b: _Bundle, full_vec: NDArray[np.float32]) -> float:
