@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 
 from manga_pipeline import config, db, preflight, workflow
-from manga_pipeline.junk import ml_embeddings
+from manga_pipeline.junk import ml_embeddings, ml_scorer
 
 PROGRESS_EVERY = 1024
 BACKFILL_IO_WORKERS = 12
@@ -73,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         with closing(db.open_database(cfg, builds=False)) as conn:
-            todo = len(ml_embeddings.missing_images(conn, model_id))
+            todo = len(ml_embeddings.missing_images(conn, ml_scorer.clip_sha256(cfg)))
             sys.stdout.write(f"missing embeddings for {model_id}: {todo}\n")
             sys.stdout.flush()
             with workflow.share_errors():

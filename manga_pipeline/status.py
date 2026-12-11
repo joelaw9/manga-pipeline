@@ -38,11 +38,11 @@ def run(cfg: config.Config) -> list[str]:
     """Return the status report as lines; with no database built yet, 1 line saying so."""
     if not db.built(cfg):
         return [f"no database {cfg['database']['name']}: no run has built it yet"]
-    trained_at, manifest_err = ml_scorer.read_trained_at(cfg)  # manifest is on the share: read outside the snapshot
+    meta = ml_scorer.read_meta(cfg)  # manifest is on the share: read outside the snapshot
     with closing(db.read_only(cfg)) as conn:
         with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
             lines = report(conn, cfg["workflow"]["attempt_limit"])
-            ml_lines = _ml_model(cfg, conn, trained_at, manifest_err)
+            ml_lines = _ml_model(cfg, conn, meta)
             run = rename.read_db(cfg, conn, None, for_status=True)
         names = rename.waiting(cfg, run)  # override files: a share read, outside the snapshot
     return [*lines, *ml_lines, "Series names waiting for series rename:", *(names or ["  none"])]
@@ -271,23 +271,23 @@ def _needs_human(conn: db.Connection) -> list[str]:
 def _ml_model(
     cfg: config.Config,
     conn: db.Connection,
-    trained_at: str | None,
-    manifest_err: str | None,
+    meta: ml_scorer.Meta,
 ) -> list[str]:
     """Return the ML junk model section when `junk.ml_model` is enabled: freshness, then the audit; else empty."""
     model_id = cfg["junk"]["ml_model"].strip()
     if not model_id:
         return []
     mode = "auto-junk active" if cfg["junk"]["ml_auto_junk"] else "auto-junk shadow"
-    missing = ml_embeddings.count_missing(conn, model_id)
-    if manifest_err is not None:
-        head = f"  {model_id} ({mode}): manifest unreadable ({manifest_err}); {missing:,} missing embedding(s)"
-    elif trained_at is None:
+    if meta.error is not None or meta.clip_sha256 is None:
+        head = f"  {model_id} ({mode}): manifest unreadable ({meta.error})"
+    elif meta.trained_at is None:
+        missing = ml_embeddings.count_missing(conn, meta.clip_sha256)
         head = f"  {model_id} (trained unknown, {mode}): {missing:,} missing embedding(s)"
     else:
-        since = ml_embeddings.decisions_since(conn, trained_at)
+        missing = ml_embeddings.count_missing(conn, meta.clip_sha256)
+        since = ml_embeddings.decisions_since(conn, meta.trained_at)
         head = (
-            f"  {model_id} (trained {trained_at[:10]}, {mode}): "
+            f"  {model_id} (trained {meta.trained_at[:10]}, {mode}): "
             f"{since:,} new decision(s) since training; {missing:,} missing embedding(s)"
         )
     return ["ML junk model:", head, *_ml_audit(conn, model_id)]

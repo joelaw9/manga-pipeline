@@ -1186,7 +1186,7 @@ def test_ml_decider_upsert_precedence_and_embedding_bank_cache(conn):
     assert store.embeddings(conn, "m1").matrix.shape == (0, 0)
     with db.transaction(conn):
         conn.execute(
-            "INSERT INTO junk_decision_embedding (images, model_id, embedding) VALUES (%s, %s, %s), (%s, %s, %s)",
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s), (%s, %s, %s)",
             ("img-ml", "m1", vec_a, "img-c", "m1", vec_b),
         )
     bank = store.embeddings(conn, "m1")

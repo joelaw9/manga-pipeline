@@ -322,7 +322,7 @@ type EmbeddingVersion = tuple[str, str, int, str, int | None, int | None]
 
 
 class EmbeddingBank(NamedTuple):
-    """Active non-ML decision embeddings for 1 model_id, cached per process."""
+    """Active non-ML decision embeddings of 1 CLIP model (its file's sha256), cached per process."""
 
     matrix: NDArray[np.float32]  # shape (N, D), L2-normalized float32
     verdicts: tuple[str, ...]
@@ -330,30 +330,30 @@ class EmbeddingBank(NamedTuple):
 
 
 _EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'),
-    (SELECT count(*) FROM junk_decision_embedding WHERE model_id = %s),
-    (SELECT coalesce(max(images), '') FROM junk_decision_embedding WHERE model_id = %s),
+    (SELECT count(*) FROM junk_decision_embedding WHERE clip_sha256 = %s),
+    (SELECT coalesce(max(images), '') FROM junk_decision_embedding WHERE clip_sha256 = %s),
     (SELECT max(id) FROM junk_decision WHERE decider <> %s),
     (SELECT max(id) FROM junk_act)""")
 _emb_cached: list[tuple[EmbeddingVersion, EmbeddingBank]] = []
 
 
-def _emb_version(conn: db.Connection, model_id: str) -> EmbeddingVersion:
-    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION, (model_id, model_id, ML))
-    return db_id, model_id, int(count), str(max_img), dec_id, act_id
+def _emb_version(conn: db.Connection, clip_sha256: str) -> EmbeddingVersion:
+    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION, (clip_sha256, clip_sha256, ML))
+    return db_id, clip_sha256, int(count), str(max_img), dec_id, act_id
 
 
-def _read_embeddings(conn: db.Connection, model_id: str, *, keep: bool) -> EmbeddingBank:
-    now = _emb_version(conn, model_id)
+def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> EmbeddingBank:
+    now = _emb_version(conn, clip_sha256)
     if _emb_cached and _emb_cached[0][0] == now:
         return _emb_cached[0][1]
     rows = conn.execute(
         sql.SQL("""SELECT e.embedding, d.verdict, d.series_key
             FROM junk_decision_embedding e
             JOIN junk_decision d ON d.images = e.images
-            WHERE e.model_id = %s AND d.superseded_by IS NULL AND d.retired_by IS NULL
+            WHERE e.clip_sha256 = %s AND d.superseded_by IS NULL AND d.retired_by IS NULL
               AND d.decider <> %s AND d.kind = ANY(%s)
             ORDER BY d.id"""),
-        (model_id, ML, list(SIGNATURE_KINDS)),
+        (clip_sha256, ML, list(SIGNATURE_KINDS)),
     ).fetchall()
     if rows:
         vecs = [np.frombuffer(bytes(r[0]), dtype=np.float16).astype(np.float32) for r in rows]
@@ -369,13 +369,13 @@ def _read_embeddings(conn: db.Connection, model_id: str, *, keep: bool) -> Embed
     return built
 
 
-def embeddings(conn: db.Connection, model_id: str) -> EmbeddingBank:
-    """Return active non-ML decision embeddings for `model_id`, cached under its own version tuple."""
+def embeddings(conn: db.Connection, clip_sha256: str) -> EmbeddingBank:
+    """Return active non-ML decision embeddings of a CLIP model, cached under its own version tuple."""
     if db.in_transaction(conn):
-        return _read_embeddings(conn, model_id, keep=False)
+        return _read_embeddings(conn, clip_sha256, keep=False)
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        return _read_embeddings(conn, model_id, keep=True)
+        return _read_embeddings(conn, clip_sha256, keep=True)
 
 
 def by_series(conn: db.Connection) -> Callable[[str], "Decisions"]:
@@ -803,6 +803,16 @@ def get(conn: db.Connection, decision_id: int) -> db.Row | None:
 def active_on(conn: db.Connection, series_key_: str, kind: str, key: str) -> db.Row | None:
     """Return the active decision of series key series_key_ on kind and key, or None."""
     return _newest(conn, series_key_, kind, key, ACTIVE)
+
+
+def ml_retired_matching(conn: db.Connection, series_key_: str, kind: str, key: str) -> bool:
+    """Whether a retired `ml` decision of the series and kind matches key: an undone ML act stays undone."""
+    unit = parse_key(kind, key)
+    rows = conn.execute(
+        "SELECT key FROM junk_decision WHERE series_key = %s AND kind = %s AND decider = %s AND retired_by IS NOT NULL",
+        (series_key_, kind, ML),
+    )
+    return any(matches(parse_key(kind, r[0]), unit) for r in rows)
 
 
 def act_rows(conn: db.Connection, act: int, change: str) -> list[int]:

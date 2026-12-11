@@ -433,6 +433,7 @@ DISCORD_WEBHOOK = Check("discord webhook", HARD, discord_webhook)
 SHARE_OWNERSHIP = Check("share ownership", HARD, share_ownership)
 OCR_DEVICE = Check("OCR device", HARD, ocr_device)
 ML_MODEL = Check("ML model", HARD, ml_model)
+ML_MODEL_SOFT = Check("ML model (review)", SOFT, ml_model)  # junk review only syncs embeddings with it
 JUNK_WORD_LISTS = Check("junk word lists", HARD, junk_word_lists)
 IMAGE_TOOLS = Check("image tools", HARD, image_tools)
 SCORER = Check("scorer", HARD, scorer)

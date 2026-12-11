@@ -78,7 +78,7 @@ def queue_ml_retrain(cfg: config.Config, conn: db.Connection) -> list[str]:
     model_id = cfg["junk"]["ml_model"].strip()
     if not model_id:
         return []
-    trained_at, manifest_err = ml_scorer.read_trained_at(cfg)  # share read outside transaction
+    trained_at, _clip, manifest_err = ml_scorer.read_meta(cfg)  # share read outside transaction
     if manifest_err is not None:
         log.warning("ML retrain check skipped: %s", manifest_err)
         return []
