@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import NamedTuple, NotRequired, TypedDict, TypeIs
 
 import numpy as np
+from numpy.typing import NDArray
 
 from manga_pipeline import db, images
 from manga_pipeline.db import sql
@@ -59,7 +60,8 @@ NEAR_KINDS = ("block", "band", "probe")  # the junk decisions the near rule comp
 # aspects either rule compares lie in 1 bin or 2 adjacent ones: a query reads its own bin and both neighbours.
 ASPECT_BIN_MARGIN = 1.05
 ASPECT_BIN = ASPECT_BIN_MARGIN * -math.log(1 - max(images.ASPECT_TOLERANCE, images.NEAR_ASPECT_TOLERANCE))
-DECIDERS = ("import", "claude", "human")
+DECIDERS = ("import", "claude", "human", "ml")
+ML = "ml"  # local ML auto-junk decider (series-scoped only; never agrees, never enters kNN bank)
 AGREEMENT = "agreement"  # the decider of a stand-in row: other series' agreement decides (Decisions.decide)
 AGREE_SERIES = 2  # how many other series must agree by default (plan phase-10-6 D5)
 PAGE_AGREE_JUNK_SERIES = 1  # page junk agrees from 1 other series (Exp 1: 57/57 = 100%)
@@ -154,17 +156,24 @@ def _tier(row: db.Row) -> int:
     return 0 if keep else 1
 
 
+def _decider_rank(decider: str) -> int:
+    """Rank deciders within 1 tier: pipeline human/claude (0), import (1), ml (2)."""
+    if decider == ML:
+        return 2
+    return 1 if decider == "import" else 0
+
+
 def in_lookup_order(rows: Iterable[db.Row]) -> list[db.Row]:
     """Return decision rows in lookup order.
 
     The series' keeps, its junk, global keeps, the agreed keeps of other series, their agreed junk, global junk (a
     stand-in row is agreed, any other row the series' unless global); within each, the pipeline's decisions (claude,
-    human) before the imported ones, then newest first. Keeps go first because matching is not transitive: a unit
-    within reach of a kept and a junk key stays kept, whichever is newer and whoever made it. Equal rows keep their
-    given order.
+    human) before the imported ones, then ml, then newest first. Keeps go first because matching is not transitive: a
+    unit within reach of a kept and a junk key stays kept, whichever is newer and whoever made it. Equal rows keep
+    their given order.
     """
     newest = sorted(rows, key=lambda r: r["decided_at"], reverse=True)
-    return sorted(newest, key=lambda r: (_tier(r), r["decider"] == "import"))
+    return sorted(newest, key=lambda r: (_tier(r), _decider_rank(r["decider"])))
 
 
 type Keyed = tuple[db.Row, ParsedKey]  # a decision row and its key parsed (parse_key)
@@ -307,6 +316,66 @@ def _read(conn: db.Connection, *, keep: bool) -> Index:
     if keep:
         _cached[:] = [(now, built)]
     return built
+
+
+type EmbeddingVersion = tuple[str, str, int, str, int | None, int | None]
+
+
+class EmbeddingBank(NamedTuple):
+    """Active non-ML decision embeddings for 1 model_id, cached per process."""
+
+    matrix: NDArray[np.float32]  # shape (N, D), L2-normalized float32
+    verdicts: tuple[str, ...]
+    series: tuple[str, ...]
+
+
+_EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'),
+    (SELECT count(*) FROM junk_decision_embedding WHERE model_id = %s),
+    (SELECT coalesce(max(images), '') FROM junk_decision_embedding WHERE model_id = %s),
+    (SELECT max(id) FROM junk_decision WHERE decider <> %s),
+    (SELECT max(id) FROM junk_act)""")
+_emb_cached: list[tuple[EmbeddingVersion, EmbeddingBank]] = []
+
+
+def _emb_version(conn: db.Connection, model_id: str) -> EmbeddingVersion:
+    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION, (model_id, model_id, ML))
+    return db_id, model_id, int(count), str(max_img), dec_id, act_id
+
+
+def _read_embeddings(conn: db.Connection, model_id: str, *, keep: bool) -> EmbeddingBank:
+    now = _emb_version(conn, model_id)
+    if _emb_cached and _emb_cached[0][0] == now:
+        return _emb_cached[0][1]
+    rows = conn.execute(
+        sql.SQL("""SELECT e.embedding, d.verdict, d.series_key
+            FROM junk_decision_embedding e
+            JOIN junk_decision d ON d.images = e.images
+            WHERE e.model_id = %s AND d.superseded_by IS NULL AND d.retired_by IS NULL
+              AND d.decider <> %s AND d.kind = ANY(%s)
+            ORDER BY d.id"""),
+        (model_id, ML, list(SIGNATURE_KINDS)),
+    ).fetchall()
+    if rows:
+        vecs = [np.frombuffer(bytes(r[0]), dtype=np.float16).astype(np.float32) for r in rows]
+        matrix = np.vstack(vecs)
+        verdicts = tuple(str(r[1]) for r in rows)
+        series = tuple(str(r[2]) for r in rows)
+    else:
+        matrix = np.zeros((0, 0), dtype=np.float32)
+        verdicts, series = (), ()
+    built = EmbeddingBank(matrix, verdicts, series)
+    if keep:
+        _emb_cached[:] = [(now, built)]
+    return built
+
+
+def embeddings(conn: db.Connection, model_id: str) -> EmbeddingBank:
+    """Return active non-ML decision embeddings for `model_id`, cached under its own version tuple."""
+    if db.in_transaction(conn):
+        return _read_embeddings(conn, model_id, keep=False)
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        return _read_embeddings(conn, model_id, keep=True)
 
 
 def by_series(conn: db.Connection) -> Callable[[str], "Decisions"]:
@@ -453,10 +522,14 @@ class Decisions:
             for cand_kind, cand_key in self._index.unsure(self.series_key)
         ):
             return None
-        if any(row["kind"] in agree_kinds and matches(stored, key) for row, stored in self._own):
+        if any(
+            row["decider"] != ML and row["kind"] in agree_kinds and matches(stored, key) for row, stored in self._own
+        ):
             return None
         found = self._index.matching(agree_kinds, key)
-        hits = _qualifying_agreed(kind, key, [r for r in found if r["series_key"] not in (self.series_key, GLOBAL)])
+        hits = _qualifying_agreed(
+            kind, key, [r for r in found if r["series_key"] not in (self.series_key, GLOBAL) and r["decider"] != ML]
+        )
         if not hits:
             return None
         chained = [(r, None if r["chain"] is None else chains.without_edges(r["chain"])) for r in hits]
@@ -501,7 +574,7 @@ class Decisions:
         best: tuple[int, float, str, int] | None = None
         hit: tuple[db.Row, int, float] | None = None
         for e in found:
-            if e.verdict != "junk":
+            if e.verdict != "junk" or e.row["decider"] == ML:
                 continue
             own = e.series_key in (self.series_key, GLOBAL)
             if own and images.matches(e.sig, sig):
@@ -520,6 +593,9 @@ class Decisions:
 def _check(r: Decision) -> None:
     if r["kind"] not in KINDS or r["verdict"] not in ("junk", "keep") or r["decider"] not in DECIDERS:
         msg = f"not a junk decision: {r}"
+        raise ValueError(msg)
+    if r["decider"] == ML and (r["series_key"] == GLOBAL or r["verdict"] != "junk"):
+        msg = f"an ml decision must be series-scoped junk: {r}"
         raise ValueError(msg)
     try:
         key = parse_key(r["kind"], r["key"])
@@ -597,12 +673,16 @@ def _on_key(conn: db.Connection, r: Decision, where: sql.Composable) -> db.Row |
 
 def _keeps(old: db.Row, r: Decision) -> bool:
     """Whether the row old on r's key stays as it is (SPEC "Junk decisions", import)."""
-    if old["superseded_by"] is not None:
-        return True  # an import's history row: the newest on the key is the import that superseded it
+    if old["superseded_by"] is not None or old["retired_by"] is not None:
+        return True  # history row or retired by an act (undo/redecide): never superseded by upsert
+    if old["decider"] == ML:
+        return r["decider"] == ML  # any human, claude, or import decision supersedes an active ml row
+    if r["decider"] == ML:
+        return True  # ml never supersedes any existing decision
     if r["decider"] != "import":
         return old["decider"] != "import"  # a pipeline decision supersedes only an import
-    if old["decider"] != "import" or old["written_by"] is not None or old["retired_by"] is not None:
-        return True  # the pipeline's own, or a key an act wrote or retired
+    if old["decider"] != "import" or old["written_by"] is not None:
+        return True  # the pipeline's own, or a key an act wrote
     same = all(old[c] == r[c] for c in ("verdict", "decider", "decided_at", "source")) and (
         old["chain"] == r.get("chain")
         and old["credit"] == r.get("credit", False)

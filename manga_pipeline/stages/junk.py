@@ -28,6 +28,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
 from manga_pipeline import (
@@ -53,6 +55,7 @@ from manga_pipeline.junk import (
     groups,
     logo_units,
     marks,
+    ml_scorer,
     ocr,
     page_units,
     sheet_draw,
@@ -572,6 +575,10 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     memo = inputs.memo
     render = pages.render if sc["layout"] == "strip" else None
     v = verdict(ctx.conn, ctx.cfg, sc, inputs, render)
+    cached_drawn: dict[int, Drawn] = {}
+    if ctx.cfg["junk"]["ml_model"].strip() and not v.applied.problem and not v.held and v.picks:
+        v, inputs, cached_drawn = _ml_gate(_MlContext(ctx, chapter, key, sc, pages), v, inputs)
+        memo = inputs.memo
     applied, members, picks, rows, held = v.applied, v.members, v.picks, v.rows, v.held
     watermarks = [(key, k) for k in applied.watermarks]
     if applied.problem:
@@ -603,7 +610,10 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
         return workflow.NeedsHuman(held_reason(held, limit, bundle), record=hold)
     new = [p for p, r in zip(picks, rows, strict=True) if r is None]
     if new:
-        write_images(ctx, chapter, key, draw_candidates(new, pages, applied.edit["strip_removed"]))
+        to_draw = [p for p in new if id(p) not in cached_drawn]
+        drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, pages, applied.edit["strip_removed"])}
+        rendered = {**cached_drawn, **drawn_new}
+        write_images(ctx, chapter, key, [rendered[id(p)] for p in new])
     at = workflow.now(ctx.conn)
 
     def wait(conn: db.Connection) -> None:
@@ -691,15 +701,179 @@ def verdict(
     return Verdict(applied, members, picks, rows, held)
 
 
-def own_watermarks(found: Sequence[str], removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
-    """Return the watermark keys a decide found, but those only an agreement removed: none of them is remembered.
+_ML_ELIGIBLE_KINDS = ("block", "band", "page", "piece")
 
-    From the rows that removed the strip ranges (_removing): a key a stand-in removed is dropped unless a stored row
-    of the decide removed a range of that key too.
+
+class _MlContext(NamedTuple):
+    ctx: workflow.Context
+    chapter: db.Row
+    key: str
+    sc: chapter_scan.Scan
+    pages: Pages
+
+
+def ml_eligible(
+    sc: chapter_scan.Scan,
+    p: candidates.Candidate,
+    r: db.Row | None,
+    bundled: set[tuple[str, str]],
+) -> bool:
+    """Whether candidate `p` is eligible for local ML Auto-JUNK / Auto-KEEP gating."""
+    if (
+        r is not None
+        or p.get("offered")
+        or p.get("recurring")
+        or p["kind"] not in _ML_ELIGIBLE_KINDS
+        or (p["kind"], p["key"]) in bundled
+    ):
+        return False
+    if p["kind"] != "block":
+        return True
+    unit = p["unit"]
+    if sc["layout"] != "strip" or "start" not in unit or "end" not in unit:
+        return False
+    if unit.get("rest") or unit.get("short") or unit["end"] - unit["start"] > ocr.MAX_WEAK_PX:
+        return False
+    by_rows = {(b["start"], b["end"]): b for b in sc["blocks"]}
+    edge = by_rows.get((unit["start"], unit["end"]))
+    return edge is not None and not edge["joins"]
+
+
+def _fit_unit_rgb(im: Image.Image) -> NDArray[np.uint8]:
+    """Match `candidates.write_images`'s `UNIT_WIDTH` downscale so serve-time features match `decided/unit.png`."""
+    rgb_im = im.convert("RGB")
+    if rgb_im.width > candidates.UNIT_WIDTH:
+        new_h = max(1, round(rgb_im.height * candidates.UNIT_WIDTH / rgb_im.width))
+        rgb_im = rgb_im.resize((candidates.UNIT_WIDTH, new_h), Image.Resampling.LANCZOS)
+    return np.asarray(rgb_im, dtype=np.uint8)
+
+
+def _ml_score_picks(
+    ml: _MlContext,
+    v: Verdict,
+    cached: dict[int, "Drawn"],
+) -> tuple[list[tuple["Drawn", ml_scorer.Score]], dict[int, "Drawn"]]:
+    bundled: set[tuple[str, str]] = {("piece", m["sig"]) for m in v.members} if len(v.members) > 1 else set()
+    elig = [p for p, r in zip(v.picks, v.rows, strict=True) if ml_eligible(ml.sc, p, r, bundled)]
+    if not elig:
+        return [], cached
+    to_draw = [p for p in elig if id(p) not in cached]
+    drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, ml.pages, v.applied.edit["strip_removed"])}
+    rendered = {**cached, **drawn_new}
+    model_id = ml.ctx.cfg["junk"]["ml_model"].strip()
+    bank = store.embeddings(ml.ctx.conn, model_id)
+    idx = store.index(ml.ctx.conn)
+    words = ocr.word_lists(ml.ctx.cfg["junk"])
+    scored: list[tuple[Drawn, ml_scorer.Score]] = []
+    for p in elig:
+        d = rendered[id(p)]
+        inp = ml_scorer.ScoreInput(
+            kind=p["kind"],
+            key=p["key"],
+            series_key=ml.key,
+            rgb=_fit_unit_rgb(d.unit),
+            where=str(d.position.get("where", "")),
+            is_joined=False,
+            text=p["unit"].get("text", ""),
+        )
+        scored.append((d, ml_scorer.score(ml.ctx.cfg, bank, idx, words, inp)))
+    return scored, rendered
+
+
+def _ml_record_junk(ml: _MlContext, hits: Sequence["Drawn"]) -> None:
+    unique: list[Drawn] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for d in hits:
+        pair = (d.pick["kind"], d.pick["key"])
+        if pair not in seen_keys:
+            seen_keys.add(pair)
+            unique.append(d)
+    write_images(ml.ctx, ml.chapter, ml.key, unique)
+    at = workflow.now(ml.ctx.conn)
+    with db.transaction(ml.ctx.conn):
+        workflow.holds_claim(ml.ctx, ml.chapter)
+        rows: list[store.Decision] = [
+            {
+                "series_key": ml.key,
+                "kind": d.pick["kind"],
+                "key": d.pick["key"],
+                "verdict": "junk",
+                "decider": store.ML,
+                "decided_at": at,
+                "source": None,
+                "images": d.pick.get("folder"),
+            }
+            for d in unique
+            if store.active_on(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]) is None
+        ]
+        if not rows:
+            return
+        act = store.new_act(ml.ctx.conn, f"ml auto-junk chapter {ml.chapter['id']}", at)
+        store.write(ml.ctx.conn, rows, act)
+    log.info("junk ml:auto-junk: chapter %s act %d (%d unit(s))", ml.chapter["id"], act, len(rows))
+
+
+def _ml_gate(
+    ml: _MlContext,
+    v: Verdict,
+    inputs: DecideInputs,
+) -> tuple[Verdict, DecideInputs, dict[int, "Drawn"]]:
+    """Run local ML Auto-JUNK (max 1 re-pass, or shadow log) and final-pass Auto-KEEP suppression."""
+    scored, cached = _ml_score_picks(ml, v, {})
+    junk_hits = [(d, s) for d, s in scored if s.verdict == "junk"]
+    if junk_hits:
+        if ml.ctx.cfg["junk"]["ml_auto_junk"]:
+            _ml_record_junk(ml, [d for d, _ in junk_hits])
+            render = ml.pages.render if ml.sc["layout"] == "strip" else None
+            inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key))
+            v = verdict(ml.ctx.conn, ml.ctx.cfg, ml.sc, inputs, render)
+            if v.applied.problem or v.held or not v.picks:
+                return v, inputs, cached
+            scored, cached = _ml_score_picks(ml, v, cached)
+        else:
+            for d, s in junk_hits:
+                log.info(
+                    "junk ml:shadow-junk: chapter %s %s %s (p=%.4f)",
+                    ml.chapter["id"],
+                    d.pick["kind"],
+                    d.pick["key"],
+                    s.prob,
+                )
+    seen_cache: candidates.SeenCache = {}
+    suppressed: set[int] = set()
+    for d, s in scored:
+        if s.verdict != "keep":
+            continue
+        p = d.pick
+        n_ch = candidates.chapters_showing(ml.ctx.conn, ml.key, seen_kind(p["kind"]), p["key"], cache=seen_cache)
+        if n_ch < candidates.RECUR_CHAPTERS:
+            suppressed.add(id(p))
+            log.info(
+                "junk ml:auto-keep: chapter %s %s %s suppressed (p=%.4f)",
+                ml.chapter["id"],
+                p["kind"],
+                p["key"],
+                s.prob,
+            )
+    if not suppressed:
+        return v, inputs, cached
+    kept_pairs = [(p, r) for p, r in zip(v.picks, v.rows, strict=True) if id(p) not in suppressed]
+    new_picks = [p for p, _ in kept_pairs]
+    new_rows = [r for _, r in kept_pairs]
+    return Verdict(v.applied, v.members, new_picks, new_rows, v.held), inputs, cached
+
+
+def own_watermarks(found: Sequence[str], removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
+    """Return the watermark keys a decide found, but those only an agreement or ML removed: none of them is remembered.
+
+    From the rows that removed the strip ranges (_removing): a key a stand-in or ML row removed is dropped unless a
+    non-ML stored row of the decide removed a range of that key too.
     """
     rows = _removing(removed, memo)
-    agreed = {r["key"] for _, r in rows if store.agreeing(r)} - {r["key"] for _, r in rows if not store.agreeing(r)}
-    return [k for k in found if k not in agreed]
+    excluded = {r["key"] for _, r in rows if store.agreeing(r) or r["decider"] == store.ML} - {
+        r["key"] for _, r in rows if not store.agreeing(r) and r["decider"] != store.ML
+    }
+    return [k for k in found if k not in excluded]
 
 
 def _removing(removed: Sequence[plan.RemovedRange], memo: Memo) -> list[tuple[str, db.Row]]:

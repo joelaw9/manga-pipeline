@@ -1,5 +1,8 @@
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+
+import numpy as np
+from numpy.typing import NDArray
 
 def preload_dlls(
     cuda: bool = True,
@@ -7,6 +10,11 @@ def preload_dlls(
     msvc: bool = True,
     directory: str | os.PathLike[str] | None = None,
 ) -> None: ...
+
+class NodeArg:
+    name: str
+    shape: Sequence[int | str | None]
+    type: str
 
 class SessionOptions:
     intra_op_num_threads: int
@@ -22,3 +30,10 @@ class InferenceSession:
         **kwargs: object,
     ) -> None: ...
     def get_providers(self) -> Sequence[str]: ...
+    def get_inputs(self) -> list[NodeArg]: ...
+    def get_outputs(self) -> list[NodeArg]: ...
+    def run(
+        self,
+        output_names: Sequence[str] | None,
+        input_feed: Mapping[str, NDArray[np.float32]],
+    ) -> list[object]: ...

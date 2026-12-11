@@ -1,0 +1,485 @@
+"""Unit tests for local ML junk feature extraction, ONNX scorer, manifest validation, and embedding sync."""
+
+import hashlib
+import json
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from manga_pipeline import config, db, errors
+from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, store
+from manga_pipeline.stages import junk as junk_stage
+from scripts import backfill_junk_embeddings
+
+from tests.builders import site_cfg
+from tests.test_junk_stage import KEYWORD_TEXT, Site, panels_cbz
+from tests.timing import budget
+
+WORDS: ocr.WordLists = {"keywords": ["discord", ".com"], "weak": [".com"], "paired": [], "suppress": ["yen press"]}
+
+
+class _FakeArg:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeClipSession:
+    def get_inputs(self) -> list[_FakeArg]:
+        return [_FakeArg("pixel_values")]
+
+    def get_outputs(self) -> list[_FakeArg]:
+        return [_FakeArg("image_embeds")]
+
+    def run(self, _outs: Any, _feed: Any) -> list[object]:
+        vec = np.zeros((1, 4), dtype=np.float32)
+        vec[0, 0] = 3.0
+        vec[0, 1] = 4.0
+        return [vec]
+
+
+class _FakeHeadSession:
+    def __init__(self, prob: float) -> None:
+        self.prob = prob
+        self.seen_shape: tuple[int, ...] = ()
+
+    def get_inputs(self) -> list[_FakeArg]:
+        return [_FakeArg("input")]
+
+    def get_outputs(self) -> list[_FakeArg]:
+        return [_FakeArg("label"), _FakeArg("probabilities")]
+
+    def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[object]:
+        arr = feed["input"]
+        self.seen_shape = arr.shape
+        return [np.array([1]), np.array([[1.0 - self.prob, self.prob]], dtype=np.float32)]
+
+
+def _make_bundle(
+    root: Path,
+    model_id: str = "clip_test",
+    *,
+    junk_t: float = 0.99,
+    keep_t: float = 0.05,
+    bad_hash: bool = False,
+) -> Path:
+    folder = root / model_id
+    folder.mkdir(parents=True, exist_ok=True)
+    clip_bytes = b"fake-clip-onnx"
+    head_bytes = b"fake-head-onnx"
+    (folder / "clip.onnx").write_bytes(clip_bytes)
+    (folder / "head.onnx").write_bytes(head_bytes)
+    manifest = {
+        "model_id": model_id,
+        "feature_version": ml_features.FEATURE_VERSION,
+        "clip_file": "clip.onnx",
+        "clip_sha256": "0" * 64 if bad_hash else hashlib.sha256(clip_bytes).hexdigest(),
+        "head_file": "head.onnx",
+        "head_sha256": hashlib.sha256(head_bytes).hexdigest(),
+        "junk_threshold": junk_t,
+        "keep_threshold": keep_t,
+        "linear_weights": [0.5, -0.25, 0.0, 0.0],
+        "linear_bias": 0.1,
+    }
+    (folder / ml_scorer.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    return folder
+
+
+@budget(load="pure")
+def test_ml_features_shapes_and_knn_excludes_own_series():
+    rgb = np.full((100, 200, 3), 240, dtype=np.uint8)
+    rgb[20:40, 50:150] = 20
+    tab = ml_features.tabular_vector(
+        ml_features.TabularInput(
+            "block", rgb, "tail", is_joined=False, text="Join our Discord!", phash=(64.0, 64.0, 0.0, 0.0)
+        ),
+        WORDS,
+    )
+    assert tab.shape == (32,)
+    assert tab[25] == 1.0, "has_ocr_kw"
+    assert tab[18] == 1.0, "where_tail"
+
+    bank = store.EmbeddingBank(
+        matrix=np.array([[1.0, 0.0], [0.9, 0.43589], [0.0, 1.0]], dtype=np.float32),
+        verdicts=("junk", "junk", "keep"),
+        series=("Own", "Other", "Other2"),
+    )
+    emb = np.array([1.0, 0.0], dtype=np.float32)
+    knn = ml_features.knn_features(emb, "Own", bank)
+    assert len(knn) == 7
+    assert pytest.approx(knn[0], abs=1e-4) == 0.9, "own series 1.0 match must be excluded"
+    assert pytest.approx(knn[1], abs=1e-4) == 0.0
+    assert knn[4] == 1.0, "1 other junk series >= 0.85"
+
+
+@budget(load="fs")
+def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch):
+    cfg: config.Config = {
+        **config.load(),
+        "paths": {**config.load()["paths"], "ml_models": str(tmp_path)},
+        "junk": {**config.load()["junk"], "ml_model": ""},
+    }
+    assert ml_scorer.check_bundle(cfg) is None, "empty ml_model disables check"
+
+    cfg_bad: config.Config = {**cfg, "junk": {**cfg["junk"], "ml_model": "clip_bad"}}
+    assert ml_scorer.check_bundle(cfg_bad) is not None, "missing bundle fails preflight"
+
+    _make_bundle(tmp_path, model_id="clip_bad", bad_hash=True)
+    assert ml_scorer.check_bundle(cfg_bad) is None, "preflight checks presence/schema only, not 89MB hash"
+    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
+    with pytest.raises(errors.Unreachable, match="sha256"):
+        ml_scorer.embed_rgb(cfg_bad, rgb)
+
+    cfg_on: config.Config = {**cfg, "junk": {**cfg["junk"], "ml_model": "clip_test"}}
+    _make_bundle(tmp_path, model_id="clip_test", bad_hash=False)
+    head = _FakeHeadSession(prob=0.995)
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path: _FakeClipSession() if path.name == "clip.onnx" else head,
+    )
+    bank = store.EmbeddingBank(np.zeros((0, 0), dtype=np.float32), (), ())
+    idx = store.index_of([])
+    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    res = ml_scorer.score(cfg_on, bank, idx, WORDS, inp)
+    assert res.verdict == "junk"
+    assert pytest.approx(res.prob, abs=1e-5) == 0.995
+    assert head.seen_shape == (1, 40)
+    assert len(ml_scorer.embed_rgb(cfg_on, rgb)) == 4 * 2  # 4 float16 values = 8 bytes
+
+
+@budget(load="db")
+def test_ml_embeddings_sync_missing_embeds_active_non_ml_only(tmp_path, monkeypatch):
+    base = site_cfg(tmp_path)
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(tmp_path / "ml-models")},
+        "junk": {**base["junk"], "ml_model": "clip_test"},
+    }
+    _make_bundle(tmp_path / "ml-models")
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+    )
+    decided_dir = Path(cfg["paths"]["candidates"]) / candidates.DECIDED
+    for name in ("img-1", "img-ml"):
+        (decided_dir / name).mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (32, 32), "white").save(decided_dir / name / "unit.png")
+
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "c1d84387cf25a7a5|1.0",
+                        "verdict": "junk",
+                        "decider": "claude",
+                        "decided_at": "2026-12-10T00:00:00+00:00",
+                        "source": None,
+                        "images": "img-1",
+                    },
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "a1b2c3d4e5f60718|1.0",
+                        "verdict": "junk",
+                        "decider": "ml",
+                        "decided_at": "2026-12-10T00:00:00+00:00",
+                        "source": None,
+                        "images": "img-ml",
+                    },
+                ],
+            )
+        assert ml_embeddings.sync_missing(cfg, conn) == 1, "embeds active non-ml row only"
+        assert ml_embeddings.sync_missing(cfg, conn) == 0, "idempotent on second run"
+        bank = store.embeddings(conn, "clip_test")
+        assert bank.matrix.shape == (1, 4)
+        assert bank.verdicts == ("junk",)
+
+
+@budget(load="pure")
+def test_ml_eligible_guards_probe_joined_short_rest_bundle_offered_and_open():
+    sc_strip: Any = {
+        "layout": "strip",
+        "blocks": [
+            {"start": 0, "end": 200, "where": "head", "sig": "s1", "joins": []},
+            {"start": 300, "end": 500, "where": "head", "sig": "s2", "joins": [{"start": 300, "end": 400}]},
+        ],
+    }
+    good: Any = {"kind": "block", "key": "s1", "unit": {"start": 0, "end": 200}, "reason": "kw"}
+    joined: Any = {"kind": "block", "key": "s2", "unit": {"start": 300, "end": 500}, "reason": "kw"}
+    rest_b: Any = {"kind": "block", "key": "s1", "unit": {"start": 0, "end": 200, "rest": True}, "reason": "rest"}
+    short_b: Any = {"kind": "block", "key": "s1", "unit": {"start": 0, "end": 200, "short": True}, "reason": "beside"}
+    probe: Any = {"kind": "probe", "key": "s1", "unit": {"start": 0, "end": 100}, "reason": "kw"}
+    logo: Any = {"kind": "logo", "key": "l1", "unit": {"page": 0}, "reason": "logo"}
+    offered: Any = {**good, "offered": True}
+    piece: Any = {"kind": "piece", "key": "p1", "unit": {"start": 0, "end": 100}, "reason": "tail"}
+    existing_row = db.row(id=1)
+
+    assert junk_stage.ml_eligible(sc_strip, good, None, set()) is True
+    assert junk_stage.ml_eligible(sc_strip, good, existing_row, set()) is False, "open candidate excluded"
+    assert junk_stage.ml_eligible(sc_strip, joined, None, set()) is False, "joined block excluded"
+    assert junk_stage.ml_eligible(sc_strip, rest_b, None, set()) is False, "rest block excluded"
+    assert junk_stage.ml_eligible(sc_strip, short_b, None, set()) is False, "short block excluded"
+    assert junk_stage.ml_eligible(sc_strip, probe, None, set()) is False, "probe excluded"
+    assert junk_stage.ml_eligible(sc_strip, logo, None, set()) is False, "logo excluded"
+    assert junk_stage.ml_eligible(sc_strip, offered, None, set()) is False, "offered unit excluded"
+    assert junk_stage.ml_eligible(sc_strip, piece, None, {("piece", "p1")}) is False, "bundle member excluded"
+    assert junk_stage.ml_eligible(sc_strip, piece, None, set()) is True, "unbundled piece eligible"
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("mode", ["auto-keep", "shadow-junk", "auto-junk"])
+def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
+    calls = 0
+
+    def ocr_last(_im: Any, _device: str) -> str:
+        nonlocal calls
+        calls += 1
+        return KEYWORD_TEXT if calls == 1 else ""
+
+    monkeypatch.setattr(ocr, "text", ocr_last)
+    site = Site(tmp_path, monkeypatch)
+    _make_bundle(Path(site.cfg["paths"]["ml_models"]))
+    prob = 0.01 if mode == "auto-keep" else 0.995
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    site.cfg["junk"]["ml_auto_junk"] = mode == "auto-junk"
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(prob),
+    )
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    caplog.set_level("INFO", logger=junk_stage.__name__)
+    site.parts()
+
+    if mode == "auto-keep":
+        assert site.chapters() == [("comicinfo", "ready", None)], "Auto-KEEP clears junk and convert without Claude"
+        assert site.rows("SELECT id FROM junk_candidate") == []
+        assert site.rows("SELECT id FROM junk_decision") == []
+        assert any("junk ml:auto-keep" in r.message for r in caplog.records)
+    elif mode == "shadow-junk":
+        assert site.chapters() == [("junk", "waiting", "junk_decision")], "shadow mode leaves candidates for Claude"
+        assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
+        assert any("junk ml:shadow-junk" in r.message for r in caplog.records)
+    else:
+        assert site.chapters() == [("comicinfo", "ready", None)], "Active Auto-JUNK removes junk and clears process"
+        ml_rows = site.rows("SELECT decider, verdict, written_by, images FROM junk_decision WHERE decider = 'ml'")
+        assert ml_rows, "ml decisions recorded"
+        assert all(r[0] == "ml" and r[1] == "junk" and r[2] is not None and r[3] for r in ml_rows)
+        assert any("junk ml:auto-junk" in r.message for r in caplog.records)
+
+
+@budget(load="fs")
+def test_ml_manifest_rejects_nan_and_inverted_thresholds(tmp_path):
+    folder = _make_bundle(tmp_path, junk_t=0.95, keep_t=0.05)
+    manifest_path = folder / ml_scorer.MANIFEST_NAME
+    base = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    for bad in (
+        {**base, "keep_threshold": 0.95, "junk_threshold": 0.95},
+        {**base, "keep_threshold": 0.99, "junk_threshold": 0.5},
+        {**base, "keep_threshold": -0.1},
+        {**base, "junk_threshold": 1.1},
+        {**base, "linear_bias": float("nan")},
+        {**base, "linear_weights": [0.5, float("inf")]},
+    ):
+        manifest_path.write_text(json.dumps(bad, allow_nan=True), encoding="utf-8")
+        with pytest.raises(ValueError, match="manifest"):
+            ml_scorer.read_manifest(manifest_path)
+
+
+@budget(load="fs")
+def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
+    base = config.load()
+    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
+    bank = store.EmbeddingBank(np.zeros((0, 0), dtype=np.float32), (), ())
+    idx = store.index_of([])
+    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+
+    class _BadHead(_FakeHeadSession):
+        def __init__(self, out: list[object]) -> None:
+            super().__init__(0.5)
+            self._out = out
+
+        def run(self, _outs: Any, _feed: dict[str, np.ndarray]) -> list[object]:
+            return self._out
+
+    cases: list[tuple[list[object], str]] = [
+        ([np.array([1]), [{0: 0.1, 1: 0.9}]], "2-column"),
+        ([np.array([1]), np.array([0.9], dtype=np.float32)], "shape"),
+        ([np.array([1]), np.array([[0.1, np.nan]], dtype=np.float32)], "out of"),
+    ]
+    for i, (out, pat) in enumerate(cases):
+        model_id = f"clip_mal_{i}"
+        _make_bundle(tmp_path, model_id=model_id)
+        cfg: config.Config = {
+            **base,
+            "paths": {**base["paths"], "ml_models": str(tmp_path)},
+            "junk": {**base["junk"], "ml_model": model_id},
+        }
+        monkeypatch.setattr(
+            ml_scorer,
+            "_cpu_session",
+            lambda path, o=out: _FakeClipSession() if path.name == "clip.onnx" else _BadHead(o),
+        )
+        with pytest.raises(ValueError, match=pat):
+            ml_scorer.score(cfg, bank, idx, WORDS, inp)
+
+
+@budget(load="pure")
+def test_ml_eligible_recurrence_safety_valve():
+    sc_strip: Any = {
+        "layout": "strip",
+        "blocks": [{"start": 0, "end": 200, "where": "head", "sig": "s1", "joins": []}],
+    }
+    block: Any = {"kind": "block", "key": "s1", "unit": {"start": 0, "end": 200}, "reason": "kw"}
+    recur_block: Any = {**block, "recurring": True}
+    recur_band: Any = {
+        "kind": "band",
+        "key": "b1",
+        "unit": {"page": 0},
+        "reason": "seen in 3 chapters",
+        "recurring": True,
+    }
+
+    assert junk_stage.ml_eligible(sc_strip, block, None, set()) is True
+    assert junk_stage.ml_eligible(sc_strip, recur_block, None, set()) is False
+    assert junk_stage.ml_eligible(sc_strip, recur_band, None, set()) is False
+
+
+@budget(load="db")
+def test_store_ml_rules_and_retirement_precedence(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        with pytest.raises(ValueError, match="ml"), db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": store.GLOBAL,
+                        "kind": "block",
+                        "key": "c1d84387cf25a7a5|1.0",
+                        "verdict": "junk",
+                        "decider": store.ML,
+                        "decided_at": "2026-12-10T00:00:00+00:00",
+                        "source": None,
+                        "images": "img-g",
+                    }
+                ],
+            )
+        with pytest.raises(ValueError, match="ml"), db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "c1d84387cf25a7a5|1.0",
+                        "verdict": "keep",
+                        "decider": store.ML,
+                        "decided_at": "2026-12-10T00:00:00+00:00",
+                        "source": None,
+                        "images": "img-k",
+                    }
+                ],
+            )
+
+        # Retired ml row must not be superseded by import; active ml row is superseded by claude/import.
+        at = "2026-12-10T00:00:00+00:00"
+        with db.transaction(conn):
+            act = store.new_act(conn, "ml auto-junk", at)
+            ids = store.write(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "c1d84387cf25a7a5|1.0",
+                        "verdict": "junk",
+                        "decider": store.ML,
+                        "decided_at": at,
+                        "source": None,
+                        "images": "img-1",
+                    }
+                ],
+                act,
+            )
+            undo_act = store.new_act(conn, "junk undo", at, undoes=act)
+            store.retire(conn, ids, undo_act)
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "c1d84387cf25a7a5|1.0",
+                        "verdict": "junk",
+                        "decider": "import",
+                        "decided_at": at,
+                        "source": None,
+                        "images": None,
+                    }
+                ],
+            )
+        rows = conn.execute("SELECT decider, retired_by FROM junk_decision ORDER BY id").fetchall()
+        assert [(r["decider"], r["retired_by"] is not None) for r in rows] == [("ml", True)], (
+            "import must not supersede or overwrite a retired ml row"
+        )
+
+        # Active ml row on a second key IS superseded by import.
+        with db.transaction(conn):
+            act2 = store.new_act(conn, "ml auto-junk", at)
+            store.write(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "a1b2c3d4e5f60718|1.0",
+                        "verdict": "junk",
+                        "decider": store.ML,
+                        "decided_at": at,
+                        "source": None,
+                        "images": "img-2",
+                    }
+                ],
+                act2,
+            )
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "a1b2c3d4e5f60718|1.0",
+                        "verdict": "keep",
+                        "decider": "import",
+                        "decided_at": at,
+                        "source": None,
+                        "images": None,
+                    }
+                ],
+            )
+        rows2 = conn.execute(
+            "SELECT decider, superseded_by FROM junk_decision WHERE key = %s ORDER BY id", ("a1b2c3d4e5f60718|1.0",)
+        ).fetchall()
+        assert [(r["decider"], r["superseded_by"] is not None) for r in rows2] == [
+            ("ml", True),
+            ("import", False),
+        ]
+
+
+@budget(load="pure")
+def test_backfill_script_rejects_non_positive_batch_size(capsys):
+    assert backfill_junk_embeddings.main(["--batch-size", "0"]) == 2
+    assert "positive" in capsys.readouterr().err

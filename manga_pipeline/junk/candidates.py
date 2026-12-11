@@ -66,6 +66,7 @@ class Candidate(TypedDict):
     cited: NotRequired[list[int]]
     folder: NotRequired[str]
     offered: NotRequired[bool]
+    recurring: NotRequired[bool]
 
 
 class Gone(RuntimeError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
@@ -244,12 +245,16 @@ def _block_candidate(
     reasons, cited = strip_reasons(decisions, block, "block", words)
     if block.get("rest"):
         reasons.append("the rest of a block whose edge piece is junk")
-    reasons += _recurrence(conn, decisions.series_key, "block", key, cache=cache)
+    recur = _recurrence(conn, decisions.series_key, "block", key, cache=cache)
+    reasons += recur
     if block.get("beside"):
         reasons.append("beside removed junk")
     if not reasons:
         return None
-    return {"kind": "block", "key": key, "unit": block, "reason": "; ".join(reasons), "cited": cited}
+    cand: Candidate = {"kind": "block", "key": key, "unit": block, "reason": "; ".join(reasons), "cited": cited}
+    if recur:
+        cand["recurring"] = True
+    return cand
 
 
 def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], words: ocr.WordLists) -> list[Candidate]:
@@ -276,12 +281,13 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
             key = next((k for k in u["keys"] if find(conn, decisions, kind, k) is not None), u["keys"][0])
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(u["reasons"])}
         else:
+            recur = [] if kind == "piece" else _recurrence(conn, series_key, kind, key, cache=seen_cache)
             reasons: list[str] = (
-                ["tail piece after a credit band"]
-                if kind == "piece"
-                else [*u.get("reasons", []), *_recurrence(conn, series_key, kind, key, cache=seen_cache)]
+                ["tail piece after a credit band"] if kind == "piece" else [*u.get("reasons", []), *recur]
             )
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)} if reasons else None
+            if found is not None and recur:
+                found["recurring"] = True
             if found is not None and u["kind"] in ("page", "band") and u.get("offered", False):
                 found["offered"] = True
         if found is not None:
