@@ -16,6 +16,7 @@ from manga_pipeline import images
 from manga_pipeline.junk import auto_rules, junk_domains, ocr, store
 
 FEATURE_VERSION = 1
+HEAD_DIM = 40  # the head's input: 32 tabular, the CLIP linear probability and 7 kNN features
 KINDS = ("block", "probe", "band", "page", "piece")
 KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(KINDS)}
 

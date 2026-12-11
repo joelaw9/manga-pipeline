@@ -116,7 +116,7 @@ REVIEW_CHECKS = (
     preflight.SHARE_OWNERSHIP,
     preflight.FLEET_VERSION,
     preflight.CLAUDE_SETTINGS,
-    preflight.ML_MODEL,
+    preflight.ML_MODEL_SOFT,
 )
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR).

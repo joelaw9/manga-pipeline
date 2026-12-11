@@ -754,8 +754,7 @@ def _ml_score_picks(
     to_draw = [p for p in elig if id(p) not in cached]
     drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, ml.pages, v.applied.edit["strip_removed"])}
     rendered = {**cached, **drawn_new}
-    model_id = ml.ctx.cfg["junk"]["ml_model"].strip()
-    bank = store.embeddings(ml.ctx.conn, model_id)
+    bank = store.embeddings(ml.ctx.conn, ml_scorer.clip_sha256(ml.ctx.cfg))
     idx = store.index(ml.ctx.conn)
     words = ocr.word_lists(ml.ctx.cfg["junk"])
     scored: list[tuple[Drawn, ml_scorer.Score]] = []
@@ -817,6 +816,7 @@ def _ml_record_junk(ml: MlContext, hits: Sequence["Drawn"], bundle_spans: set[tu
             }
             for d in unique
             if store.active_on(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]) is None
+            and not store.ml_retired_matching(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"])
         ]
         if not rows:
             return set()
@@ -960,7 +960,9 @@ def _ml_junk_step(
     to_write: list[tuple[Drawn, ml_scorer.Score]] = []
     audit: list[store.ParsedKey] = []
     for d, s in junk_hits:
-        if ml_scorer.audited(ml.key, d.pick["kind"], d.pick["key"], "junk"):
+        if store.ml_retired_matching(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]):
+            _note(preds, d.pick, s, "held")  # a person undid ML junk on a unit like it
+        elif ml_scorer.audited(ml.key, d.pick["kind"], d.pick["key"], "junk"):
             _note(preds, d.pick, s, "audit")
             _log_ml("audit-junk", ml, d.pick, s)
             audit.append(store.parse_key(d.pick["kind"], d.pick["key"]))

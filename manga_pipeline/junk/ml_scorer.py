@@ -17,6 +17,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 import numpy as np
 import onnxruntime as ort
 from numpy.typing import NDArray
+from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
 from manga_pipeline import config, errors
@@ -26,12 +27,26 @@ log = logging.getLogger(__name__)
 
 MANIFEST_NAME = "manifest.json"
 SERVICE = "ml_model"
-MIN_BANK_WARN = 1000
+MIN_BANK = 1000  # scoring refuses below this many bank rows: the kNN features would be the empty bank's
 # The audit sample (SPEC "Junk decisions", Candidates): 1 in AUDIT_KEEP_EVERY of the keeps Auto-KEEP would suppress
 # and 1 in AUDIT_JUNK_EVERY of the junk hits Auto-JUNK would write stay candidates for review (plan ml-audit, D2).
 AUDIT_KEEP_EVERY = 10
 AUDIT_JUNK_EVERY = 20
 _CLIP_SIZE = 224
+# What onnxruntime raises when it cannot load or run a model: a bundle defect, made `ValueError` at the load.
+_ORT_ERRORS = (
+    ort_errors.EPFail,
+    ort_errors.EngineError,
+    ort_errors.Fail,
+    ort_errors.InvalidArgument,
+    ort_errors.InvalidGraph,
+    ort_errors.InvalidProtobuf,
+    ort_errors.ModelLoaded,
+    ort_errors.NoModel,
+    ort_errors.NoSuchFile,
+    ort_errors.NotFound,
+    ort_errors.RuntimeException,
+)
 _SEQ_NDIM = 3
 _BIN_CLASSES = 2
 _CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32).reshape(3, 1, 1)
@@ -88,7 +103,6 @@ class _Bundle(NamedTuple):
 _loaded: list[_Bundle] = []
 _batch_clip: dict[tuple[Path, int], tuple[ort.InferenceSession, str, str]] = {}
 _failed: dict[Path, str] = {}
-_bank_warned: set[str] = set()
 
 
 def audited(series_key: str, kind: str, key: str, verdict: Literal["junk", "keep"]) -> bool:
@@ -191,19 +205,27 @@ def read_manifest(path: Path) -> Manifest:
     return out
 
 
-def read_trained_at(cfg: config.Config) -> tuple[str | None, str | None]:
-    """Read normalized UTC `trained_at` from the active bundle's manifest; return `(trained_at, error)`."""
+class Meta(NamedTuple):
+    """The active bundle's manifest as status and the retrain incident read it: no ONNX file opened."""
+
+    trained_at: str | None
+    clip_sha256: str | None
+    error: str | None
+
+
+def read_meta(cfg: config.Config) -> Meta:
+    """Read the active bundle's normalized UTC `trained_at` and CLIP sha256; an unreadable manifest is `error`."""
     folder = bundle_dir(cfg)
     if folder is None:
-        return None, None
+        return Meta(None, None, None)
     want_id = cfg["junk"]["ml_model"].strip()
     try:
         m = read_manifest(folder / MANIFEST_NAME)
-        if m["model_id"] != want_id:
-            return None, f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}"
     except (OSError, ValueError) as e:
-        return None, str(e)
-    return m.get("trained_at"), None
+        return Meta(None, None, str(e))
+    if m["model_id"] != want_id:
+        return Meta(None, None, f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}")
+    return Meta(m.get("trained_at"), m["clip_sha256"], None)
 
 
 def check_bundle(cfg: config.Config) -> str | None:
@@ -258,11 +280,19 @@ def _open_bundle(folder: Path, want_id: str) -> _Bundle:
         if got != want:
             msg = f"ML {label} file {path} sha256 {got} != manifest {want}"
             raise ValueError(msg)
+    try:
+        return _sessions(m, folder, clip_path, head_path)
+    except _ORT_ERRORS as e:
+        msg = f"ML model in {folder} does not load or run: {type(e).__name__}: {e}"
+        raise ValueError(msg) from e
+
+
+def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> _Bundle:
     clip = _cpu_session(clip_path)
     clip_out_names = [o.name for o in clip.get_outputs()]
     clip_out = "image_embeds" if "image_embeds" in clip_out_names else clip_out_names[0]
     head = _cpu_session(head_path)
-    return _Bundle(
+    b = _Bundle(
         folder,
         m,
         clip,
@@ -273,6 +303,27 @@ def _open_bundle(folder: Path, want_id: str) -> _Bundle:
         np.asarray(m["linear_weights"], dtype=np.float32),
         m["linear_bias"],
     )
+    _probe(b)
+    return b
+
+
+def _probe(b: _Bundle) -> None:
+    """Run both models once on dummy input; ValueError when an output does not fit the manifest or the head."""
+    emb = _embed_with_bundle(b, np.full((_CLIP_SIZE, _CLIP_SIZE, 3), 128, dtype=np.uint8))
+    if emb.shape != b.lin_w.shape:
+        msg = f"ML CLIP embedding dim {emb.shape} != manifest linear_weights len {b.lin_w.shape[0]}"
+        raise ValueError(msg)
+    shape = b.head.get_inputs()[0].shape
+    head_dim = shape[-1] if shape else None
+    if isinstance(head_dim, int) and head_dim != ml_features.HEAD_DIM:  # a fixed other width (None: dynamic)
+        msg = f"ML head input width {head_dim!r} != {ml_features.HEAD_DIM}"
+        raise ValueError(msg)
+    _head_prob(b, np.zeros(ml_features.HEAD_DIM, dtype=np.float32))
+
+
+def clip_sha256(cfg: config.Config) -> str:
+    """Return the loaded bundle's CLIP file sha256, the embedding bank's key; `Unreachable` when it cannot load."""
+    return _load(cfg).manifest["clip_sha256"]
 
 
 def _load(cfg: config.Config) -> _Bundle:
@@ -333,12 +384,15 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
                     sess.get_inputs()[0].name,
                     "image_embeds" if "image_embeds" in out_names else out_names[0],
                 )
-            except (OSError, ValueError, RuntimeError) as e:
+            except (OSError, ValueError, RuntimeError, *_ORT_ERRORS) as e:
                 raise errors.Unreachable(SERVICE, str(e)) from e
             _batch_clip[cache_key] = cached
         clip, clip_in, clip_out = cached
     x = np.concatenate([_prep_clip(rgb) for rgb in rgbs], axis=0)
-    raw = clip.run([clip_out], {clip_in: x})[0]
+    try:
+        raw = clip.run([clip_out], {clip_in: x})[0]
+    except _ORT_ERRORS as e:
+        raise errors.Unreachable(SERVICE, f"ML CLIP batch run: {type(e).__name__}: {e}") from e
     arr = np.asarray(raw, dtype=np.float32)
     vecs = arr[:, 0, :] if arr.ndim == _SEQ_NDIM else arr
     want_shape = (len(rgbs), b.lin_w.shape[0])
@@ -381,14 +435,12 @@ def score(
 ) -> Score:
     """Score 1 undecided candidate unit and return its probability and verdict."""
     b = _load(cfg)
-    model_id = b.manifest["model_id"]
-    if bank.matrix.shape[0] < MIN_BANK_WARN and model_id not in _bank_warned:
-        log.warning("ML embedding bank for %s has only %d rows (< %d)", model_id, bank.matrix.shape[0], MIN_BANK_WARN)
-        _bank_warned.add(model_id)
+    if bank.matrix.shape[0] < MIN_BANK:
+        msg = (
+            f"embedding bank has {bank.matrix.shape[0]} row(s) (< {MIN_BANK}) for CLIP {b.manifest['clip_sha256'][:12]}"
+        )
+        raise errors.Unreachable(SERVICE, msg)
     emb = _embed_with_bundle(b, inp.rgb)
-    if emb.shape[0] != b.lin_w.shape[0]:
-        msg = f"ML CLIP embedding dim {emb.shape[0]} != manifest linear_weights len {b.lin_w.shape[0]}"
-        raise ValueError(msg)
     logit = float(np.dot(emb, b.lin_w)) + b.lin_b
     lin_prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
     phash = ml_features.phash_features(inp.kind, inp.key, inp.series_key, index)

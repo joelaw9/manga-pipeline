@@ -8,10 +8,11 @@ from typing import Any
 
 import numpy as np
 import pytest
+from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
-from manga_pipeline import config, db, errors, incidents, status
-from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, store
+from manga_pipeline import config, db, errors, incidents, status, workflow
+from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
 
@@ -23,8 +24,9 @@ WORDS: ocr.WordLists = {"keywords": ["discord", ".com"], "weak": [".com"], "pair
 
 
 class _FakeArg:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, shape: tuple[int | None, ...] = ()) -> None:
         self.name = name
+        self.shape = shape
 
 
 class _FakeClipSession:
@@ -48,7 +50,7 @@ class _FakeHeadSession:
         self.seen_shape: tuple[int, ...] = ()
 
     def get_inputs(self) -> list[_FakeArg]:
-        return [_FakeArg("input")]
+        return [_FakeArg("input", (None, ml_features.HEAD_DIM))]
 
     def get_outputs(self) -> list[_FakeArg]:
         return [_FakeArg("label"), _FakeArg("probabilities")]
@@ -89,6 +91,15 @@ def _make_bundle(
     return folder
 
 
+CLIP_SHA = hashlib.sha256(b"fake-clip-onnx").hexdigest()  # every test bundle's CLIP file: the bank's key
+
+
+def _bank(n: int = ml_scorer.MIN_BANK) -> store.EmbeddingBank:
+    """Return a bank of n rows of other series (scoring needs MIN_BANK)."""
+    matrix = np.tile(np.array([[0.0, 0.0, 1.0, 0.0]], dtype=np.float32), (n, 1))
+    return store.EmbeddingBank(matrix, ("keep",) * n, ("Other",) * n)
+
+
 @budget(load="pure")
 def test_ml_features_shapes_and_knn_excludes_own_series():
     rgb = np.full((100, 200, 3), 240, dtype=np.uint8)
@@ -100,6 +111,7 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
         WORDS,
     )
     assert tab.shape == (32,)
+    assert tab.shape[0] + 1 + 7 == ml_features.HEAD_DIM, "the head's input: tabular, linear probability, 7 kNN"
     assert tab[25] == 1.0, "has_ocr_kw"
     assert tab[18] == 1.0, "where_tail"
 
@@ -142,7 +154,7 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
         "_cpu_session",
         lambda path: _FakeClipSession() if path.name == "clip.onnx" else head,
     )
-    bank = store.EmbeddingBank(np.zeros((0, 0), dtype=np.float32), (), ())
+    bank = _bank()
     idx = store.index_of([])
     inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
     res = ml_scorer.score(cfg_on, bank, idx, WORDS, inp)
@@ -200,7 +212,7 @@ def test_ml_embeddings_sync_missing_embeds_active_non_ml_only(tmp_path, monkeypa
             )
         assert ml_embeddings.sync_missing(cfg, conn) == 1, "embeds active non-ml row only"
         assert ml_embeddings.sync_missing(cfg, conn) == 0, "idempotent on second run"
-        bank = store.embeddings(conn, "clip_test")
+        bank = store.embeddings(conn, CLIP_SHA)
         assert bank.matrix.shape == (1, 4)
         assert bank.verdicts == ("junk",)
 
@@ -258,6 +270,7 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     monkeypatch.setattr(ocr, "text", ocr_last)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)  # the site's bank is empty; its size is not under test here
     prob = 0.01 if mode in ("auto-keep", "audit-keep") else 0.995
     site.cfg["junk"]["ml_model"] = "clip_test"
     site.cfg["junk"]["ml_auto_junk"] = mode in ("auto-junk", "audit-junk")
@@ -325,10 +338,6 @@ def test_ml_manifest_rejects_nan_and_inverted_thresholds(tmp_path):
 @budget(load="fs")
 def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
     base = config.load()
-    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
-    bank = store.EmbeddingBank(np.zeros((0, 0), dtype=np.float32), (), ())
-    idx = store.index_of([])
-    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
 
     class _BadHead(_FakeHeadSession):
         def __init__(self, out: list[object]) -> None:
@@ -356,8 +365,104 @@ def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
             "_cpu_session",
             lambda path, o=out: _FakeClipSession() if path.name == "clip.onnx" else _BadHead(o),
         )
-        with pytest.raises(ValueError, match=pat):
-            ml_scorer.score(cfg, bank, idx, WORDS, inp)
+        with pytest.raises(errors.Unreachable, match=pat):
+            ml_scorer.clip_sha256(cfg)  # the load's probe runs the head
+
+
+@budget(load="fs")
+def test_bad_head_shape_is_unreachable(tmp_path, monkeypatch):
+    base = config.load()
+
+    class _WideHead(_FakeHeadSession):
+        def get_inputs(self) -> list[_FakeArg]:
+            return [_FakeArg("input", (None, ml_features.HEAD_DIM - 1))]
+
+    class _RefusingClip(_FakeClipSession):
+        def run(self, _outs: Any, feed: Any) -> list[object]:
+            raise ort_errors.InvalidArgument(str(feed["pixel_values"].dtype))
+
+    cases: list[tuple[str, Any, str]] = [
+        ("clip_head_width", lambda path: _FakeClipSession() if path.name == "clip.onnx" else _WideHead(0.5), "width"),
+        ("clip_dim", lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5), "dim"),
+        ("clip_ort", lambda path: _RefusingClip() if path.name == "clip.onnx" else _FakeHeadSession(0.5), "InvalidArg"),
+    ]
+    for model_id, session, pat in cases:
+        folder = _make_bundle(tmp_path, model_id=model_id)
+        if model_id == "clip_dim":  # 3 weights for the CLIP model's 4 outputs
+            manifest = json.loads((folder / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
+            manifest["linear_weights"] = [0.5, -0.25, 0.0]
+            (folder / ml_scorer.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+        cfg: config.Config = {
+            **base,
+            "paths": {**base["paths"], "ml_models": str(tmp_path)},
+            "junk": {**base["junk"], "ml_model": model_id},
+        }
+        monkeypatch.setattr(ml_scorer, "_cpu_session", session)
+        with pytest.raises(errors.Unreachable, match=pat):
+            ml_scorer.clip_sha256(cfg)
+        with pytest.raises(errors.Unreachable, match=pat):
+            ml_scorer.clip_sha256(cfg)  # remembered for the run: the bundle is not read again
+
+
+@budget(load="fs")
+def test_small_bank_is_unreachable(tmp_path, monkeypatch):
+    base = config.load()
+    _make_bundle(tmp_path, model_id="clip_small")
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(tmp_path)},
+        "junk": {**base["junk"], "ml_model": "clip_small"},
+    }
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+    )
+    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
+    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    with pytest.raises(errors.Unreachable, match="embedding bank"):
+        ml_scorer.score(cfg, _bank(ml_scorer.MIN_BANK - 1), store.index_of([]), WORDS, inp)
+    assert ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp).verdict is None
+
+
+@budget(load="db")
+def test_bank_survives_head_retrain(tmp_path, monkeypatch):
+    base = site_cfg(tmp_path)
+    models = tmp_path / "ml-models"
+    for model_id in ("clip_v1", "clip_v2"):
+        _make_bundle(models, model_id=model_id)  # 1 CLIP file, a head retrained
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+    )
+    cfgs: list[config.Config] = [
+        {**base, "paths": {**base["paths"], "ml_models": str(models)}, "junk": {**base["junk"], "ml_model": m}}
+        for m in ("clip_v1", "clip_v2")
+    ]
+    decided = Path(base["paths"]["candidates"]) / candidates.DECIDED / "img-1"
+    decided.mkdir(parents=True)
+    Image.new("RGB", (32, 32), "white").save(decided / "unit.png")
+    with closing(db.connect(base)) as conn:
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "S",
+                        "kind": "block",
+                        "key": "c1d84387cf25a7a5|1.0",
+                        "verdict": "junk",
+                        "decider": "claude",
+                        "decided_at": "2026-12-10T00:00:00+00:00",
+                        "source": None,
+                        "images": "img-1",
+                    }
+                ],
+            )
+        assert ml_embeddings.sync_missing(cfgs[0], conn) == 1
+        assert ml_embeddings.sync_missing(cfgs[1], conn) == 0, "the retrained head reads the bank v1 embedded"
+        assert store.embeddings(conn, ml_scorer.clip_sha256(cfgs[1])).matrix.shape == (1, 4)
 
 
 @budget(load="db")
@@ -525,6 +630,56 @@ def test_ml_passes_store_both_passes_and_first_prediction_per_key(tmp_path, monk
             conn, "SELECT count(*), min(verdict) FROM junk_ml_prediction WHERE key = %s", (keep_b["key"],)
         )
         assert (n, verdict) == (1, "keep"), "1 row per series key, kind, key and model: the first"
+
+
+@budget(load="db")
+def test_undo_of_ml_sticks(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path)
+    cfg["junk"]["ml_model"] = "clip_test"
+    cfg["junk"]["ml_auto_junk"] = True
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    undone_key, near_key = "c1d84387cf25a7a5|1.0", "c1d84387cf25a7a6|1.0"  # 2 bits apart
+    with closing(db.connect(cfg)) as conn:
+        at = workflow.now(conn)
+        with db.transaction(conn):
+            act = store.new_act(conn, "ml auto-junk chapter 1", at)
+            row: Any = {
+                "series_key": "S",
+                "kind": "block",
+                "key": undone_key,
+                "verdict": "junk",
+                "decider": "ml",
+                "decided_at": at,
+                "source": None,
+                "images": None,
+            }
+            store.write(conn, [row], act)
+        assert not store.ml_retired_matching(conn, "S", "block", near_key), "an active ml decision blocks nothing"
+        redecide.undo(conn, act, at)
+        assert store.ml_retired_matching(conn, "S", "block", near_key), "a unit near an undone ml decision"
+        assert not store.ml_retired_matching(conn, "T", "block", near_key), "another series' undo does not count"
+        assert not store.ml_retired_matching(conn, "S", "block", "0f0f0f0f0f0f0f0f|1.0"), "a unit not like it"
+
+        im = Image.new("RGB", (32, 32), "white")
+        hit: Any = {"kind": "block", "key": near_key, "unit": {}, "reason": "kw"}
+        monkeypatch.setattr(
+            junk_stage,
+            "_ml_score_picks",
+            lambda _ml, _v, c: ([(junk_stage.Drawn(hit, im, im, {}, []), ml_scorer.Score(0.995, "junk"))], c),
+        )
+        written: list[Any] = []
+        monkeypatch.setattr(junk_stage, "_ml_record_junk", lambda _ml, hits, _s: written.extend(hits) or set())
+        ctx: Any = type("Ctx", (), {"conn": conn, "cfg": cfg})()
+        sc: Any = {"layout": "pages"}
+        chapter: Any = {"id": 2}
+        pages: Any = type("P", (), {"render": None})()
+        applied: Any = type("A", (), {"problem": None})()
+        no_inputs: Any = None
+        ml: Any = junk_stage.MlContext(ctx, chapter, "S", sc, pages)
+        out_v, _i, _c = junk_stage.ml_gate(ml, junk_stage.Verdict(applied, [], [hit], [None], []), no_inputs)
+        assert written == [], "ML does not write junk again on a unit like one a person undid"
+        assert out_v.picks == [hit], "the unit stays a candidate for review"
+        assert [tuple(r) for r in conn.execute("SELECT outcome FROM junk_ml_prediction")] == [("held",)]
 
 
 @budget(load="fs")
@@ -740,7 +895,7 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
         assert inserted == 3
         assert seen == [(2, 3, 2), (3, 3, 3)]
         assert seen_threads == [1, 0], "1-thread bundle session + 1 cached 0-thread batch session across both chunks"
-        assert store.embeddings(conn, "clip_batch").matrix.shape == (3, 4)
+        assert store.embeddings(conn, CLIP_SHA).matrix.shape == (3, 4)
 
 
 @budget(load="db")
@@ -800,8 +955,8 @@ def test_status_reports_ml_model_freshness_and_missing_embeddings(tmp_path):
     # Embed old-1 so count_missing exercises the LEFT JOIN (1 embedded, 1 still missing).
     with closing(db.connect(cfg_off)) as conn, db.transaction(conn):
         conn.execute(
-            "INSERT INTO junk_decision_embedding (images, model_id, embedding) VALUES (%s, %s, %s)",
-            ("old-1", "clip_fresh", b"\x00" * 8),
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s)",
+            ("old-1", CLIP_SHA, b"\x00" * 8),
         )
     lines = status.run(cfg_on)
     assert "ML junk model:" in lines
@@ -830,7 +985,9 @@ def test_status_reports_ml_model_freshness_and_missing_embeddings(tmp_path):
         with pytest.raises(ValueError, match="manifest"):
             ml_scorer.read_manifest(manifest_path)
     err_lines = status.run(cfg_on)
-    assert "manifest unreadable" in err_lines[err_lines.index("ML junk model:") + 1]
+    err_line = err_lines[err_lines.index("ML junk model:") + 1]
+    assert "manifest unreadable" in err_line
+    assert "missing" not in err_line, "no CLIP sha to count missing embeddings under"
 
 
 @budget(load="db")

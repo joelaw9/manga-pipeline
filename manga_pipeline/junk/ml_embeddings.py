@@ -26,27 +26,27 @@ DEFAULT_IO_WORKERS = 1
 
 
 _MISSING_SQL = sql.SQL("""FROM junk_decision d
-LEFT JOIN junk_decision_embedding e ON e.images = d.images AND e.model_id = %s
+LEFT JOIN junk_decision_embedding e ON e.images = d.images AND e.clip_sha256 = %s
 WHERE d.superseded_by IS NULL AND d.retired_by IS NULL AND d.decider <> %s
   AND d.kind = ANY(%s) AND d.images IS NOT NULL AND e.images IS NULL""")
 
 
-def missing_images(conn: db.Connection, model_id: str) -> list[str]:
+def missing_images(conn: db.Connection, clip_sha256: str) -> list[str]:
     """Return distinct `decided/` image folder names of active non-ML signature decisions lacking an embedding."""
     rows = conn.execute(
         sql.SQL("SELECT DISTINCT d.images {} ORDER BY d.images").format(_MISSING_SQL),
-        (model_id, store.ML, list(store.SIGNATURE_KINDS)),
+        (clip_sha256, store.ML, list(store.SIGNATURE_KINDS)),
     ).fetchall()
     return [str(r[0]) for r in rows]
 
 
-def count_missing(conn: db.Connection, model_id: str) -> int:
-    """Return count of distinct active non-ML signature `decided/` images lacking an embedding for `model_id`."""
+def count_missing(conn: db.Connection, clip_sha256: str) -> int:
+    """Return count of distinct active non-ML signature `decided/` images lacking an embedding of a CLIP model."""
     return int(
         db.one_row(
             conn,
             sql.SQL("SELECT count(DISTINCT d.images) {}").format(_MISSING_SQL),
-            (model_id, store.ML, list(store.SIGNATURE_KINDS)),
+            (clip_sha256, store.ML, list(store.SIGNATURE_KINDS)),
         )[0]
     )
 
@@ -117,12 +117,15 @@ def _check_options(options: SyncOptions) -> None:
 
 
 def sync_missing(cfg: config.Config, conn: db.Connection, options: SyncOptions = DEFAULT_OPTIONS) -> int:
-    """Embed and store all active non-ML `decided/` unit images missing for `junk.ml_model`; return count inserted."""
+    """Embed and store the active non-ML `decided/` unit images missing for the model's CLIP; return how many."""
     _check_options(options)
-    model_id = cfg["junk"]["ml_model"].strip()
-    if not model_id:
+    if not cfg["junk"]["ml_model"].strip():
         return 0
-    todo = missing_images(conn, model_id)
+    meta = ml_scorer.read_meta(cfg)  # the manifest alone: the bundle loads (and checks its hashes) only to embed
+    if meta.error is not None or meta.clip_sha256 is None:
+        raise errors.Unreachable(ml_scorer.SERVICE, meta.error or "no CLIP sha256")
+    clip_sha256 = meta.clip_sha256
+    todo = missing_images(conn, clip_sha256)
     total = len(todo)
     if not total:
         return 0
@@ -140,7 +143,7 @@ def sync_missing(cfg: config.Config, conn: db.Connection, options: SyncOptions =
             loaded = _load_chunk(decided_root, chunk, pool)
             if loaded:
                 embs = ml_scorer.embed_rgb_batch(cfg, [rgb for _, rgb in loaded], threads=options.threads)
-                rows = [(folder, model_id, emb) for (folder, _), emb in zip(loaded, embs, strict=True)]
+                rows = [(folder, clip_sha256, emb) for (folder, _), emb in zip(loaded, embs, strict=True)]
                 inserted += _flush(conn, rows)
             done += len(chunk)
             if options.on_progress is not None:
@@ -153,8 +156,8 @@ def _flush(conn: db.Connection, rows: list[tuple[str, str, bytes]]) -> int:
     with db.transaction(conn):
         for row in rows:
             cur = conn.execute(
-                "INSERT INTO junk_decision_embedding (images, model_id, embedding) VALUES (%s, %s, %s) "
-                "ON CONFLICT (images, model_id) DO NOTHING",
+                "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s) "
+                "ON CONFLICT (images, clip_sha256) DO NOTHING",
                 row,
             )
             inserted += cur.rowcount

@@ -75,6 +75,7 @@ def test_shipped_checks():
         "fleet version": (HARD, preflight.fleet_version),
         "long paths": (HARD, preflight.long_paths),
         "ML model": (HARD, preflight.ml_model),
+        "ML model (review)": (SOFT, preflight.ml_model),
     }
     assert shipped == want, "SPEC 'Preflight' lists every check with its kind"
 
