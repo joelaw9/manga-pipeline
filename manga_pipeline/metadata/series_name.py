@@ -1,10 +1,10 @@
 """A series' name and romanized name, the free-name test, what a rename must do (SPEC "Retroactive updates").
 
-Pure: callers read the records, Kavita's names and the folders. The rule is the old metadata tool's (kavita_enrich):
-a person's name first (the override file's `name`, then `series new --name`); else AniList's English title less
-" @COMIC"; else the series' own Kavita name, then its localized name, that MangaDex's English alternative titles, else
-MangaBaka's English titles, else MangaDex's main English title list, holds, that no romanized title is and that is not
-AniList's romaji; else the ComicInfo name as it is. Names are compared under Kavita's normalising.
+Pure: callers read the records, Kavita's names and the folders. The rule is the old metadata tool's (kavita_enrich): a
+person's name first (the override file's `name`, then `series new --name`); else AniList's English title less "@COMIC"
+and any space before it; else the series' own Kavita name, then its localized name, that MangaDex's English alternative
+titles, else MangaBaka's English titles, else MangaDex's main English title list, holds, that no romanized title is and
+that is not AniList's romaji; else the ComicInfo name as it is. Names are compared under Kavita's normalising.
 """
 
 from collections.abc import Collection, Iterable
@@ -16,7 +16,7 @@ from manga_pipeline.clients.kavita_match import normalize
 from manga_pipeline.metadata.records import SeriesRecords
 from manga_pipeline.replies.sources import AniListMedia
 
-ANILIST_SUFFIX = " @COMIC"  # AniList's mark on a title also used by an anime (KE:1257, either case)
+ANILIST_SUFFIX = "@COMIC"  # AniList's mark on a title also used by an anime (KE:1257; any case, any space before)
 ROMANIZED = ("ja-ro", "ko-ro", "zh-ro")  # MangaDex's romanized title languages
 
 
@@ -44,16 +44,21 @@ class Chosen:
 
 @dataclass(frozen=True)
 class Due:
-    """What a rename must change: the files' Series, Kavita's name, Kavita's localized name, the folder."""
+    """What a rename must change: the files' Series, Kavita's name, Kavita's localized name, the folder.
+
+    marked: Kavita's localized name still carries AniList's mark, so the localized name and the files' LocalizedSeries
+    are replaced.
+    """
 
     files: bool
     kavita_name: bool
     localized: bool
     folder: bool
+    marked: bool
 
     def any(self) -> bool:
         """Return whether anything is due."""
-        return self.files or self.kavita_name or self.localized or self.folder
+        return self.files or self.kavita_name or self.localized or self.folder or self.marked
 
 
 def _less_suffix(title: str | None) -> str:
@@ -61,6 +66,12 @@ def _less_suffix(title: str | None) -> str:
     if title.casefold().endswith(ANILIST_SUFFIX.casefold()):
         title = title[: -len(ANILIST_SUFFIX)].strip()
     return title
+
+
+def marked(title: str | None) -> bool:
+    """Return whether a title ends with AniList's mark: a localized name given before the mark was stripped."""
+    title = (title or "").strip()
+    return _less_suffix(title) != title
 
 
 def anilist_english(media: AniListMedia | None) -> str:
@@ -175,4 +186,5 @@ def due(own: Own, kavita_localized: str | None, folder: str, chosen_: Chosen) ->
         kavita_name=normalize(own.name) != key or (chosen_.source == "person" and own.name != chosen_.name),
         localized=bool(chosen_.romaji) and normalize(kavita_localized or "") != normalize(chosen_.romaji),
         folder=PurePosixPath(folder).name != names.folder_name(chosen_.name),
+        marked=marked(kavita_localized),
     )
