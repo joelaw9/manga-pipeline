@@ -80,10 +80,14 @@ def test_prep_row_reads_the_decided_folder(tmp_path, info, want):
     _folder(tmp_path, "u1", json.dumps(info).encode() if isinstance(info, dict) else info)
     got = tr.prep_row(db.row(id=7, images="u1"), tmp_path)
     assert got is not None, "a readable unit is prepped"
-    assert (got.text, got.where, got.has_info, got.span, got.rest) == want, "info.json fields as stored"
-    assert got.row_id == 7, "the row's id"
+    u = got.unit
+    assert (u.text, u.where, u.has_info, u.span, u.rest) == want, "info.json fields as stored"
+    assert u.row_id == 7, "the row's id"
     assert got.clip_in.shape == (1, 3, 224, 224), "CLIP's input batch of 1 (ml_scorer.prep_clip)"
-    assert (got.pix.width, got.pix.height) == (32, 48), "the unit's size"
+    assert (u.pix.width, u.pix.height) == (32, 48), "the unit's size"
+    want_red = (1.0 - 0.48145466) / 0.26862954  # (1 - CLIP's red mean) / its std: a white pixel's red input
+    assert abs(float(got.clip_in[0, 0, 0, 0]) - want_red) < 1e-6, "CLIP's normalisation, channels first"
+    assert got.clip_in.dtype == np.float32, "CLIP's input is float32"
 
 
 @budget(load="fs")
@@ -363,6 +367,18 @@ def test_evaluation_index_leaves_out_only_the_test_series(trained, monkeypatch):
     assert len(indexed) == 1, "without --out the full index is not built"
 
 
+@budget(seconds=30.0, load="pool")
+def test_the_bundle_is_built_on_every_index_row(trained, monkeypatch):
+    tmp_path, cache = trained
+    indexed = []
+    real = store.index_of
+    monkeypatch.setattr(tr.store, "index_of", lambda rs: indexed.append(list(rs)) or real(indexed[-1]))
+    assert tr.main(["--cache", str(cache), "--out", str(tmp_path / "clip_b32_v3"), *SEPARABLE_TARGETS]) == 0
+    assert len(indexed) == 2, "the evaluation's index, then the bundle's"
+    keys = {r["series_key"] for r in indexed[1]}
+    assert keys == {f"s{i:02d}" for i in range(N_SERIES)} | {store.GLOBAL}, "the bundle's index holds every row"
+
+
 @budget(load="fs")
 def test_main_exits_2_on_a_bad_config(tmp_path):
     assert tr.main(["--config", str(tmp_path / "missing.yaml")]) == 2, "a config that does not load exits 2"
@@ -418,9 +434,11 @@ def test_knn_matrix_matches_the_old_serving_loop():
     ser = np.array([f"s{i % 9}" for i in range(len(bank))], dtype=object)
     y = (rng.random(len(bank)) < 0.4).astype(np.int8)
     verdicts = ["junk" if v else "keep" for v in y.tolist()]
-    queries = np.vstack([bank[:40], _clustered(rng, 4, 10, 32, 0.15)])  # own rows included: same-series duplicates
+    # own rows included (same-series duplicates); over 512 queries: more than 1 chunk
+    queries = np.vstack([bank[:40], _clustered(rng, 30, 20, 32, 0.15)])
     q_ser = np.array([f"s{i % 11}" for i in range(len(queries))], dtype=object)
-    got = ml_features.knn_matrix(queries, q_ser, bank, y, ser)
+    codes, _ = store.series_codes(np.concatenate([ser, q_ser]))
+    got = ml_features.knn_matrix(queries, codes[len(ser) :], bank, y, codes[: len(ser)])
     want = np.array([_old_knn(q, s, bank, verdicts, ser.tolist()) for q, s in zip(queries, q_ser, strict=True)])
     assert np.abs(got - want).max() <= 1e-5, "the vectorised kNN equals the old loop"
     assert got[:, 4].max() >= 2, "the series counts are exercised"
@@ -436,8 +454,7 @@ def test_knn_matrix_edge_banks(bank_ser, bank_y):
     rng = np.random.default_rng(3)
     q = _clustered(rng, 1, 1, 8, 0.0)
     bank = _clustered(rng, len(bank_ser), 1, 8, 0.0) if bank_ser else np.zeros((0, 0), dtype=np.float32)
-    got = ml_features.knn_matrix(
-        q, np.array(["own"], dtype=object), bank, np.array(bank_y, dtype=np.int8), np.array(bank_ser, dtype=object)
-    )
+    codes, _ = store.series_codes(np.array([*bank_ser, "own"], dtype=object))
+    got = ml_features.knn_matrix(q, codes[-1:], bank, np.array(bank_y, dtype=np.int8), codes[:-1])
     want = _old_knn(q[0], "own", bank, ["junk" if v else "keep" for v in bank_y], bank_ser)
     assert np.allclose(got[0], want, atol=1e-6), "the edge cases give the old loop's values"

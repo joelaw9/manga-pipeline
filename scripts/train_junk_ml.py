@@ -9,7 +9,7 @@ scores (`ml_features.scorable`), and with `--out` writes a bundle (`ml_scorer.Ma
 in `<out>.part/`, loaded by `ml_scorer.open_bundle` as the program loads it, then renamed. The model id is the
 `--out` folder's name. Read only, no lock. Needs the `train` dependency group.
 
-python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--out DIR]
+python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--out DIR] [--keep-oof-target F] [--junk-oof-target F]
 """
 
 import argparse
@@ -114,17 +114,23 @@ class ClipSession(Protocol):
         ...
 
 
-class Prepped(NamedTuple):
-    """1 decision row ready to embed: its id, CLIP input batch of 1, pixels and `info.json` fields."""
+class Unit(NamedTuple):
+    """What the cache keeps of 1 decision row's unit: its id, pixels and `info.json` fields."""
 
     row_id: int
-    clip_in: F32
     pix: ml_features.Pixels
     text: str
     where: str
     has_info: bool
     span: int  # the stored strip rows' span, -1 when none is stored
     rest: bool
+
+
+class Prepped(NamedTuple):
+    """1 decision row ready to embed: what the cache keeps, and its CLIP input batch of 1 (dropped once embedded)."""
+
+    unit: Unit
+    clip_in: F32
 
 
 class Cached(NamedTuple):
@@ -218,7 +224,8 @@ def prep_row(row: db.Row, decided_root: Path) -> Prepped | None:
                     span = int(rows[1]) - int(rows[0])
             text = str(info.get("text") or "")
             rest = candidates.REST_REASON in str(info.get("reason") or "")
-    return Prepped(int(row["id"]), ml_scorer.prep_clip(rgb), ml_features.pixels(rgb), text, where, has_info, span, rest)
+    unit = Unit(int(row["id"]), ml_features.pixels(rgb), text, where, has_info, span, rest)
+    return Prepped(unit, ml_scorer.prep_clip(rgb))
 
 
 def _batches(rows: Sequence[db.Row]) -> Iterator[tuple[int, Sequence[db.Row]]]:
@@ -231,7 +238,7 @@ def build_cache(rows: Sequence[db.Row], decided_root: Path, sess: ClipSession) -
     in_name = sess.get_inputs()[0].name
     out_names = [o.name for o in sess.get_outputs()]
     out_name = "image_embeds" if "image_embeds" in out_names else out_names[0]
-    items: list[Prepped] = []
+    items: list[Unit] = []
     embs: list[NDArray[np.float16]] = []
     t1 = time.perf_counter()
 
@@ -247,21 +254,24 @@ def build_cache(rows: Sequence[db.Row], decided_root: Path, sess: ClipSession) -
             arr = np.asarray(sess.run([out_name], {in_name: x_clip})[0], dtype=np.float32)
             vecs = arr[:, 0, :] if arr.ndim == CLS_RANK else arr
             vecs = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8)
-            items += prepped
+            items += [item.unit for item in prepped]  # the CLIP inputs go with the batch
             embs += [emb.astype(np.float16) for emb in vecs]
             if (start // BATCH_SIZE) % PROGRESS_BATCHES == 0 and start > 0:
                 dt = time.perf_counter() - t1
                 out(f"  processed {start}/{len(rows)} ({dt:.1f}s, {dt / start * 1000:.1f} ms/img)")
+    if not items:
+        msg = f"none of the {len(rows)} training rows has a readable unit"
+        raise ValueError(msg)
     return Cached(
         np.array([i.row_id for i in items], dtype=np.int64),
-        np.array([i.pix.stats for i in items], dtype=np.float32).reshape(len(items), -1),
-        np.array([(i.pix.width, i.pix.height) for i in items], dtype=np.int32).reshape(len(items), 2),
+        np.array([i.pix.stats for i in items], dtype=np.float32),
+        np.array([(i.pix.width, i.pix.height) for i in items], dtype=np.int32),
         np.array([i.text for i in items], dtype=object),
         np.array([i.where for i in items], dtype=object),
         np.array([i.has_info for i in items], dtype=np.int8),
         np.array([i.span for i in items], dtype=np.int32),
         np.array([i.rest for i in items], dtype=np.int8),
-        np.stack(embs, axis=0).astype(np.float32) if embs else np.zeros((0, 0), dtype=np.float32),
+        np.stack(embs, axis=0).astype(np.float32),
     )
 
 
@@ -382,10 +392,10 @@ def tabular(cp: Corpus, index: store.Index, words: ocr.WordLists) -> F32:
     return np.stack(vecs, axis=0).astype(np.float32)
 
 
-def knn(e_q: F32, ser_q: Obj, e_b: F32, y_b: I8, ser_b: Obj) -> F32:
-    """Return the 7 kNN features (`ml_features.knn_matrix`) of each query against the bank, timed."""
+def knn(e_q: F32, c_q: I64, e_b: F32, y_b: I8, c_b: I64) -> F32:
+    """Return the 7 kNN features (`ml_features.knn_matrix`) of each query against the bank, timed; c: series codes."""
     t0 = time.perf_counter()
-    feats = ml_features.knn_matrix(e_q, ser_q, e_b, y_b, ser_b)
+    feats = ml_features.knn_matrix(e_q, c_q, e_b, y_b, c_b)
     out(f"kNN features of {len(e_q)} rows in {time.perf_counter() - t0:.1f}s")
     return feats
 
@@ -471,19 +481,21 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
     """Train on the train series and report held-out precision on the test series' eligible units.
 
     Thresholds are picked on the eligible train rows' OOF; each line's lower bound is `status.wilson_low`'s, the
-    audit's. targets: the run's (junk, keep) OOF precision targets, reported on the last line of each sweep.
+    audit's. targets: the run's (junk, keep) OOF precision targets, marked in each sweep.
     """
     tr, te = ~cp.is_test, cp.is_test
     e = cp.cached.emb
     x_tr, y_tr, g_tr, e_tr = x_tab[tr], cp.y[tr], cp.series[tr], e[tr]
-    x_te, y_te, g_te, e_te = x_tab[te], cp.y[te], cp.series[te], e[te]
+    x_te, y_te, e_te = x_tab[te], cp.y[te], e[te]
     k_te, el_tr, el_te = cp.kinds[te], cp.eligible[tr], cp.eligible[te]
     out(f"Split counts: train={len(y_tr)} (junk={(y_tr == 1).sum()}), test={len(y_te)} (junk={(y_te == 1).sum()})")
 
     oof_lin = oof_linear(e_tr, y_tr, g_tr)
     prob_lin_te = linear().fit(e_tr, y_tr).predict_proba(e_te)[:, 1].astype(np.float32)
-    knn_tr = knn(e_tr, g_tr, e_tr, y_tr, g_tr)
-    knn_te = knn(e_te, g_te, e_tr, y_tr, g_tr)
+    codes, _ = store.series_codes(cp.series)
+    c_tr, c_te = codes[tr], codes[te]
+    knn_tr = knn(e_tr, c_tr, e_tr, y_tr, c_tr)
+    knn_te = knn(e_te, c_te, e_tr, y_tr, c_tr)
 
     x_tr_f = np.hstack([x_tr, oof_lin[:, None], knn_tr]).astype(np.float32)
     x_te_f = np.hstack([x_te, prob_lin_te[:, None], knn_te]).astype(np.float32)
@@ -530,10 +542,11 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     """
     model_id = dest.name
     e, y, ser = cp.cached.emb, cp.y, cp.series
+    codes, _ = store.series_codes(ser)
     out(f"\nTraining final deployment bundle on all {len(y)} items -> {dest}")
     oof_lin_all = oof_linear(e, y, ser)
     lr_final = linear().fit(e, y)
-    x_all_f = np.hstack([x_tab, oof_lin_all[:, None], knn(e, ser, e, y, ser)]).astype(np.float32)
+    x_all_f = np.hstack([x_tab, oof_lin_all[:, None], knn(e, codes, e, y, codes)]).astype(np.float32)
     oof_all = oof_head(x_all_f, y, ser)
     clf_final = classifier().fit(x_all_f, y)
     head_bytes = head_onnx(clf_final, x_all_f.shape[1])

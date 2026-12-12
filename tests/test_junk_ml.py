@@ -97,7 +97,8 @@ CLIP_SHA = hashlib.sha256(b"fake-clip-onnx").hexdigest()  # every test bundle's 
 def _bank(n: int = ml_scorer.MIN_BANK) -> store.EmbeddingBank:
     """Return a bank of n rows of other series (scoring needs MIN_BANK)."""
     matrix = np.tile(np.array([[0.0, 0.0, 1.0, 0.0]], dtype=np.float32), (n, 1))
-    return store.EmbeddingBank(matrix, np.zeros(n, dtype=np.int8), np.array(["Other"] * n, dtype=object))
+    series = np.array(["Other"] * n, dtype=object)
+    return store.EmbeddingBank(matrix, np.zeros(n, dtype=np.int8), series, *store.series_codes(series))
 
 
 @budget(load="pure")
@@ -121,9 +122,10 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
     assert tab[18] == 1.0, "where_tail"
 
     bank = store.EmbeddingBank(
-        matrix=np.array([[1.0, 0.0], [0.9, 0.43589], [0.0, 1.0]], dtype=np.float32),
-        y=np.array([1, 1, 0], dtype=np.int8),
-        series=np.array(["Own", "Other", "Other2"], dtype=object),
+        np.array([[1.0, 0.0], [0.9, 0.43589], [0.0, 1.0]], dtype=np.float32),
+        np.array([1, 1, 0], dtype=np.int8),
+        np.array(["Own", "Other", "Other2"], dtype=object),
+        *store.series_codes(np.array(["Own", "Other", "Other2"], dtype=object)),
     )
     emb = np.array([1.0, 0.0], dtype=np.float32)
     knn = ml_features.knn_features(emb, "Own", bank)

@@ -152,12 +152,15 @@ def phash_features(kind: str, key: str, series_key: str, index: store.Index) -> 
 
 def knn_matrix(
     e_q: NDArray[np.float32],
-    ser_q: NDArray[np.object_],
+    code_q: NDArray[np.int64],
     bank_e: NDArray[np.float32],
     bank_y: NDArray[np.int8],
-    bank_ser: NDArray[np.object_],
+    code_b: NDArray[np.int64],
 ) -> NDArray[np.float32]:
-    """Return the 7 leak-free cosine kNN features of each query (rows of `e_q`, series `ser_q`) against the bank.
+    """Return the 7 leak-free cosine kNN features of each query (rows of `e_q`) against the bank.
+
+    `code_q` and `code_b`: each row's series as a non-negative integer, equal for rows of 1 series (a query's series
+    the bank lacks: any code no bank row has).
 
     Per query, over the bank's rows of other series: the max junk and keep similarity, the mean of the top 3 of each
     (the max with fewer than 3), how many series hold a junk or keep row at `_KNN_SIM_COUNT` or more, and max junk
@@ -167,9 +170,7 @@ def knn_matrix(
     feats = np.tile(np.asarray(_KNN_NONE, dtype=np.float32), (n, 1))
     if n == 0 or bank_e.shape[0] == 0:
         return feats
-    _, codes = np.unique(np.concatenate([bank_ser, ser_q]).astype(str), return_inverse=True)
-    code_b, code_q = codes[: len(bank_ser)], codes[len(bank_ser) :]
-    n_codes = int(codes.max()) + 1
+    n_codes = int(code_b.max()) + 1
     for start in range(0, n, _KNN_CHUNK):
         sims = e_q[start : start + _KNN_CHUNK] @ bank_e.T
         other = code_b[None, :] != code_q[start : start + _KNN_CHUNK, None]
@@ -195,7 +196,8 @@ def knn_matrix(
 
 def knn_features(emb: NDArray[np.float32], series_key: str, bank: store.EmbeddingBank) -> NDArray[np.float32]:
     """Return the 7 kNN features (`knn_matrix`) of 1 embedding of series `series_key` against the bank."""
-    return knn_matrix(emb[None, :], np.array([series_key], dtype=object), bank.matrix, bank.y, bank.series)[0]
+    code = bank.code_of.get(series_key, -1)  # a series with no bank row: no row to leave out
+    return knn_matrix(emb[None, :], np.array([code], dtype=np.int64), bank.matrix, bank.y, bank.codes)[0]
 
 
 class TabularInput(NamedTuple):

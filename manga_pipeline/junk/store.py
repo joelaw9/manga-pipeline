@@ -327,6 +327,8 @@ class EmbeddingBank(NamedTuple):
     matrix: NDArray[np.float32]  # shape (N, D), L2-normalized float32
     y: NDArray[np.int8]  # 1 junk, 0 keep
     series: NDArray[np.object_]  # each row's series key
+    codes: NDArray[np.int64]  # each row's series as an integer (code_of)
+    code_of: dict[str, int]  # series key -> its code
 
 
 _EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'),
@@ -363,10 +365,17 @@ def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> Em
     else:
         matrix = np.zeros((0, 0), dtype=np.float32)
         y, series = np.zeros(0, dtype=np.int8), np.zeros(0, dtype=object)
-    built = EmbeddingBank(matrix, y, series)
+    built = EmbeddingBank(matrix, y, series, *series_codes(series))
     if keep:
         _emb_cached[:] = [(now, built)]
     return built
+
+
+def series_codes(series: NDArray[np.object_]) -> tuple[NDArray[np.int64], dict[str, int]]:
+    """Return each series key as an integer, equal for equal keys, and the key -> code map."""
+    code_of: dict[str, int] = {}
+    codes = np.array([code_of.setdefault(str(s), len(code_of)) for s in series.tolist()], dtype=np.int64)
+    return codes, code_of
 
 
 def embeddings(conn: db.Connection, clip_sha256: str) -> EmbeddingBank:
