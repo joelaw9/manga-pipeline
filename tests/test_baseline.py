@@ -124,7 +124,7 @@ def test_a_record_that_does_not_parse_holds_the_series_at_validate_too(world):
     world.series_without_record("Solo Leveling")
     world.write_record("Solo Leveling", PARTIAL)
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
-        workflow.set_meta(conn, step.BASELINE_PASS_AT, workflow.now(conn))  # the day's pass ran before it broke
+        workflow.set_meta(conn, step.BASELINE_PASS_AT, db.now(conn))  # the day's pass ran before it broke
     world.download(world.manga("Solo Leveling"), "Chapter 2")
     world.run(intake)
     assert world.rows("SELECT status FROM series") == [("needs_human",)], "validate holds the series as the pass does"
@@ -737,7 +737,7 @@ def test_a_held_series_is_not_read_again_for_its_other_waiting_chapters(world, m
     world.download(manga, "Chapter 5", scanlator="Grp")
     checks_down(world, monkeypatch)  # both wait at validate for the check
     with closing(db.connect(world.cfg)) as conn:  # the day's pass already ran: the waits are what adopts
-        conn.execute("INSERT INTO meta (key, value) VALUES (%s, %s)", (step.BASELINE_PASS_AT, workflow.now(conn)))
+        conn.execute("INSERT INTO meta (key, value) VALUES (%s, %s)", (step.BASELINE_PASS_AT, db.now(conn)))
     reads = []
     prepare = adoption.prepare
 

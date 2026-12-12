@@ -72,5 +72,5 @@ def record(conn: db.Connection, series_id: int, identity: str, outcome: Outcome,
     conn.execute(
         "INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)"
         " VALUES (%s, %s, %s, %s, %s)",
-        (series_id, identity, outcome, digest, workflow.now(conn)),
+        (series_id, identity, outcome, digest, db.now(conn)),
     )

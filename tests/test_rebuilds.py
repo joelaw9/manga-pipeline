@@ -129,7 +129,7 @@ def test_a_decision_changed_after_publish_reaches_the_file_by_its_rebuild(world)
     assert pages_in == 5, "set up: published with its credit page"
     with closing(db.connect(world.cfg)) as conn:
         ((keep,),) = conn.execute("SELECT id FROM junk_decision WHERE verdict = 'keep' AND decider = 'human'")
-        redecide.redecide(conn, [keep], "junk", workflow.now(conn))
+        redecide.redecide(conn, [keep], "junk", db.now(conn))
     rebuild(world, file_id)
     run_rebuild(world)
     after = file_row(world, file_id)

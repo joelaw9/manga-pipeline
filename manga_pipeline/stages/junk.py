@@ -354,7 +354,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         return workflow.NeedsHuman(
             f"junk offer cannot apply: {'; '.join(problems)} -> junk offer {chapter['id']} PAGE --withdraw, then retry"
         )
-    at = workflow.now(ctx.conn)
+    at = db.now(ctx.conn)
     seen = candidates.seen_rows(key, chapter["identity"], chapter_scan.seen_units(sc), at)
 
     def record(conn: db.Connection) -> None:
@@ -438,7 +438,7 @@ def _refill(conn: db.Connection, chapter: db.Row, key: str, waited_on: int) -> N
         sql.SQL("""UPDATE chapter SET junk_decided_at = %s, junk_candidates = %s,
             junk_new_series = NOT EXISTS (SELECT 1 FROM junk_decision WHERE series_key = %s AND {active})
         WHERE id = %s AND junk_candidates IS NULL""").format(active=store.ACTIVE),
-        (workflow.now(conn), waited_on, key, chapter["id"]),
+        (db.now(conn), waited_on, key, chapter["id"]),
     )
 
 
@@ -500,7 +500,7 @@ def _done(
             """INSERT INTO chapter_edit (chapter_id, edit, scan, scan_watermarks, scan_at) VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT (chapter_id) DO UPDATE SET edit = excluded.edit, scan = excluded.scan,
                 scan_watermarks = excluded.scan_watermarks, scan_at = excluded.scan_at""",
-            (chapter["id"], json.dumps(edit), kept.scan, json.dumps(kept.watermarks), workflow.now(conn)),
+            (chapter["id"], json.dumps(edit), kept.scan, json.dumps(kept.watermarks), db.now(conn)),
         )
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
         text = db.one_row(conn, "SELECT notes FROM chapter WHERE id = %s", (chapter["id"],))[0]
@@ -615,7 +615,7 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
         drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, pages, applied.edit["strip_removed"])}
         rendered = {**cached_drawn, **drawn_new}
         write_images(ctx, chapter, key, [rendered[id(p)] for p in new])
-    at = workflow.now(ctx.conn)
+    at = db.now(ctx.conn)
 
     def wait(conn: db.Connection) -> None:
         _remember(conn, watermarks)
@@ -797,7 +797,7 @@ def _ml_record_junk(ml: MlContext, hits: Sequence["Drawn"], bundle_spans: set[tu
             seen_keys.add(pair)
             unique.append(d)
     write_images(ml.ctx, ml.chapter, ml.key, unique)
-    at = workflow.now(ml.ctx.conn)
+    at = db.now(ml.ctx.conn)
     with db.transaction(ml.ctx.conn):
         workflow.holds_claim(ml.ctx, ml.chapter)
         rows: list[store.Decision] = [
@@ -913,7 +913,7 @@ def record_ml_predictions(ml: MlContext, preds: Iterable[MlPrediction]) -> None:
     if not rows:
         return
     model_id = ml.ctx.cfg["junk"]["ml_model"].strip()
-    at = workflow.now(ml.ctx.conn)
+    at = db.now(ml.ctx.conn)
     with db.transaction(ml.ctx.conn):
         db.executemany(
             ml.ctx.conn,

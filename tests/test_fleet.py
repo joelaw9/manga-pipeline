@@ -253,7 +253,7 @@ def test_a_failed_chapter_waits_5_minutes_on_every_machine_and_its_series_goes_o
     workflow.work(b, other, returns(Waiting("junk_decision")))
     assert workflow.claim(b, ("junk",)) is None
     with db.transaction(fleet.conn):  # the pause is over
-        fleet.conn.execute("UPDATE chapter SET retry_after = %s WHERE id = %s", (workflow.now(fleet.conn), first["id"]))
+        fleet.conn.execute("UPDATE chapter SET retry_after = %s WHERE id = %s", (db.now(fleet.conn), first["id"]))
     assert workflow.claim(a, ("junk",)) is None, "never again in the run that failed it"
     assert present(workflow.claim(b, ("junk",)))["id"] == first["id"], "another run takes it once the pause is over"
 
@@ -276,7 +276,7 @@ def test_every_stored_time_comes_from_the_servers_clock(fleet):
     a = fleet.machine("a")
     row = present(workflow.claim(a, ("junk",)))
     workflow.work(a, row, returns(Failed("bad page")))
-    server = real_datetime.fromisoformat(workflow.now(fleet.conn))
+    server = real_datetime.fromisoformat(db.now(fleet.conn))
     stored = real_datetime.fromisoformat(fleet.row(row["id"])["updated_at"])
     assert abs((server - stored).total_seconds()) <= 2, "the stored time is the server's"
 
@@ -332,7 +332,7 @@ def test_no_module_reads_the_machines_clock_as_a_datetime():
         for p in sorted(root.rglob("*.py"))
         if (lines := machine_clock_reads(p.read_text(encoding="utf-8")))
     }
-    assert found == {}, "every stored time comes from the server's clock (workflow.now), never the machine's"
+    assert found == {}, "every stored time comes from the server's clock (db.now), never the machine's"
 
 
 @budget(load="pure")

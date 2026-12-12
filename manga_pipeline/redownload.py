@@ -533,7 +533,7 @@ def enqueue(
         "chapter_id": found["chapter_id"],
         "path": found["path"],
         "url": found["url"],
-        "enqueued_at": workflow.now(ctx.conn),
+        "enqueued_at": db.now(ctx.conn),
     }
     state["expected"] = expected
     save(ctx, chapter, state)
@@ -560,7 +560,7 @@ def download_state(
     if row["isDownloaded"]:
         return "complete" if errors.exists(config.to_local(ctx.cfg, expected["path"])) else "failed"
     queued_at = datetime.fromisoformat(expected["enqueued_at"])
-    if datetime.fromisoformat(workflow.now(ctx.conn)) - queued_at > timedelta(
+    if datetime.fromisoformat(db.now(ctx.conn)) - queued_at > timedelta(
         hours=ctx.cfg["sources"]["download_timeout_hours"]
     ):
         return "failed"

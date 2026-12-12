@@ -196,7 +196,7 @@ def _admit(ctx: workflow.Context, series: db.Row, library: _Library, sources: Se
                     name,
                     chosen.romaji if romaji else None,
                     config.to_stored(ctx.cfg, folder),
-                    workflow.now(conn),
+                    db.now(conn),
                     fresh["id"],
                 ),
             )

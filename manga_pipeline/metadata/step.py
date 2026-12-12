@@ -90,7 +90,7 @@ def baseline_pass(ctx: workflow.Context, listed_series: Sequence[kavita_replies.
     """
     conn = ctx.conn
     last = workflow.get_meta(conn, BASELINE_PASS_AT)
-    now = workflow.now(conn)
+    now = db.now(conn)
     if last is not None and last > workflow.after(now, -timedelta(days=1)):
         return
     rows = conn.execute(

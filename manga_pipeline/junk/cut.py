@@ -1703,7 +1703,7 @@ def _write_decision(conn: db.Connection, p: Plan, args: CutArgs | EdgeArgs, give
                 " changed since)"
             )
             raise workflow.Refused(msg)
-        at = workflow.now(conn)
+        at = db.now(conn)
         act = store.new_act(conn, command_text(args), at)
         store.write(conn, [{**p.decision, "decided_at": at}], act)
     return act

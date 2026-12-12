@@ -523,6 +523,6 @@ def _record(conn: db.Connection, series_id: int, kid: int, inputs_text: str, sta
                 "written": json.dumps(state["written"]),
                 "kept": json.dumps(sorted(state["kept"])),
                 "cover": state["cover"],
-                "now": workflow.now(conn),
+                "now": db.now(conn),
             },
         )

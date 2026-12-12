@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, export, intake, process, rewrite, state, strip, workflow
+from manga_pipeline import cli, config, db, export, intake, process, rewrite, state, strip
 from manga_pipeline.convert import plan
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.junk import chapter_scan, ocr, redecide, review, store
@@ -98,20 +98,20 @@ def credit_unit(site):
 
 def redecided(site, ids, verdict):
     with closing(db.connect(site.cfg)) as conn:
-        return redecide.redecide(conn, ids, verdict, workflow.now(conn))
+        return redecide.redecide(conn, ids, verdict, db.now(conn))
 
 
 def retired(site, ids):
     """Retire decisions in 1 act, as a person's junk redecide --retire does a global one; return the act."""
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        act = store.new_act(conn, "junk redecide --retire", workflow.now(conn))
+        act = store.new_act(conn, "junk redecide --retire", db.now(conn))
         store.retire(conn, ids, act)
     return act
 
 
 def undone(site, act):
     with closing(db.connect(site.cfg)) as conn:
-        return redecide.undo(conn, act, workflow.now(conn))
+        return redecide.undo(conn, act, db.now(conn))
 
 
 def upsert(site, *decisions):
@@ -325,7 +325,7 @@ def decided(site, verdicts):
         with closing(db.connect(site.cfg)) as conn:
             rows = review.listing(conn, site.cfg, everything=True)
             for r in rows:
-                review.decide(conn, [r["id"]], verdicts.get(r["kind"], "keep"), None, workflow.now(conn))
+                review.decide(conn, [r["id"]], verdicts.get(r["kind"], "keep"), None, db.now(conn))
         if not rows:
             return
         site.world.run(process)

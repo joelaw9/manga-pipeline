@@ -657,7 +657,7 @@ def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: 
         raise workflow.Refused(str(e)) from None
     with _junk_db(cfg) as conn:
         try:
-            overrides = review.decide_batch(conn, items, review_id, workflow.now(conn))
+            overrides = review.decide_batch(conn, items, review_id, db.now(conn))
         except review.Refused as e:
             raise workflow.Refused(str(e)) from None
     log.info("junk candidate(s) %s decided in batch by %s", items, decider)
@@ -699,9 +699,9 @@ def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
     with _junk_db(cfg) as conn:
         try:
             if args.keep_rest:
-                kept, overrides = review.decide_junk_keeping_rest(conn, ids, review_id, workflow.now(conn))
+                kept, overrides = review.decide_junk_keeping_rest(conn, ids, review_id, db.now(conn))
             else:
-                overrides = review.decide(conn, ids, verdict, review_id, workflow.now(conn))
+                overrides = review.decide(conn, ids, verdict, review_id, db.now(conn))
                 kept = []
         except review.Refused as e:
             raise workflow.Refused(str(e)) from None
@@ -789,7 +789,7 @@ def junk_redecide(cfg: config.Config, args: argparse.Namespace) -> None:
         msg = "--series and --retire go apart: name series to opt out, or retire the global decision"
         raise workflow.Refused(msg)
     with _junk_db(cfg) as conn:
-        at = workflow.now(conn)
+        at = db.now(conn)
         try:
             if args.series:
                 act = redecide.redecide_in(conn, args.ids, args.verdict, args.series, at)
@@ -807,7 +807,7 @@ def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
     """Reverse a junk act exactly, in a new act (`junk undo`)."""
     with _junk_db(cfg) as conn:
         try:
-            act = redecide.undo(conn, args.act, workflow.now(conn))
+            act = redecide.undo(conn, args.act, db.now(conn))
         except review.Refused as e:
             raise workflow.Refused(str(e)) from None
     print(f"junk act {act} undid act {args.act}")

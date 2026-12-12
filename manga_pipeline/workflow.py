@@ -310,11 +310,6 @@ def scope_params(cfg: config.Config) -> ScopeParams:
     return {"scope_library": cfg["kavita"]["library_id"], "scope_only": list(cfg["series"]["only"])}
 
 
-def now(conn: db.Connection) -> str:
-    """Return the time the program stores: the database server's clock (SPEC "State")."""
-    return db.now(conn)
-
-
 def after(stamp: str, delta: timedelta) -> str:
     """Return a stored time plus delta, in the stored form."""
     return (datetime.fromisoformat(stamp) + delta).isoformat(timespec="seconds")
@@ -339,7 +334,7 @@ def add_chapter(conn: db.Connection, new: NewChapter) -> int | None:
     Returns its id; None when it names a published file another open chapter already names (nothing inserted).
     """
     db.require_transaction(conn, "add_chapter")
-    stamp = now(conn)
+    stamp = db.now(conn)
     row = conn.execute(
         """INSERT INTO chapter (series_id, kind, identity, download_path, suwayomi_chapter_id, source, source_url,
             published_file_id, stage, status, discovered_at, updated_at)
@@ -479,7 +474,7 @@ def _free_dead_claims_tx(conn: db.Connection, *, part: str | None, owner: str | 
         sql.SQL("c.status = 'claimed'"),
         sql.SQL("NOT {}").format(lock.held_sql(sql.Identifier("c", "claimed_by"))),
     ]
-    params: dict[str, object] = {"now": now(conn)}
+    params: dict[str, object] = {"now": db.now(conn)}
     if owner is not None:
         clauses.append(sql.SQL("c.claimed_by <> %(owner)s"))
         params["owner"] = owner
@@ -665,7 +660,7 @@ def end_waits(
                 updated = ctx.conn.execute(
                     """UPDATE chapter SET attempts = attempts + 1, last_error = %s, updated_at = %s
                     WHERE id = %s AND status = 'waiting' AND waiting_on = %s RETURNING attempts""",
-                    (error, now(ctx.conn), chapter["id"], on),
+                    (error, db.now(ctx.conn), chapter["id"], on),
                 ).fetchone()
                 if updated is not None and updated["attempts"] >= limit:
                     needs_human(ctx.conn, "chapter", chapter["id"], f"{error} (attempt limit {limit} reached)")
@@ -685,7 +680,7 @@ def end_waits(
                 made_ready += ctx.conn.execute(
                     """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
                     WHERE id = %s AND status = 'waiting' AND waiting_on = %s""",
-                    (now(ctx.conn), chapter["id"], on),
+                    (db.now(ctx.conn), chapter["id"], on),
                 ).rowcount
     return made_ready
 
@@ -758,7 +753,7 @@ def needs_human(conn: db.Connection, kind: Literal["chapter", "series"], item_id
                 last_error = %s, updated_at = %s
             FROM series s WHERE c.id = %s AND s.id = c.series_id
             RETURNING c.id, c.identity, c.stage, c.published_file_id, s.name""",
-            (reason, now(conn), item_id),
+            (reason, db.now(conn), item_id),
         )
     else:
         row = db.one_row(
@@ -826,7 +821,7 @@ def ready_junk(conn: db.Connection, chapter_ids: Sequence[int]) -> list[int]:
     waited = conn.execute(
         """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
         WHERE id = ANY(%s) AND stage = 'junk' AND status = 'waiting' AND waiting_on = 'junk_decision' RETURNING id""",
-        (now(conn), list(chapter_ids)),
+        (db.now(conn), list(chapter_ids)),
     ).fetchall()
     return sorted([r["id"] for r in held] + [r["id"] for r in waited])
 
@@ -899,7 +894,7 @@ def layout_changed(conn: db.Connection, series_id: int) -> None:
     conn.execute(
         """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
         WHERE series_id = %s AND kind = 'download' AND stage = 'junk' AND status = 'waiting'""",
-        (now(conn), series_id),
+        (db.now(conn), series_id),
     )
 
 
@@ -909,7 +904,7 @@ def _back_to_junk(conn: db.Connection, where: sql.Composable, params: tuple[obje
         sql.SQL("""UPDATE chapter SET stage = 'junk', status = 'ready', waiting_on = NULL, wait_data = NULL,
             claimed_by = NULL, attempts = 0, retry_after = NULL, updated_at = %s
         WHERE {where}""").format(where=where),
-        (now(conn), *params),
+        (db.now(conn), *params),
     )
 
 
@@ -943,7 +938,7 @@ def _ready_again(conn: db.Connection, where: sql.SQL, value: int) -> int:
                 ELSE jsonb_set(jsonb_set(jsonb_set(redownload::jsonb, '{{tried}}', '[]'), '{{same_source_done}}',
                     'false'), '{{chosen}}', 'null')::text END
         WHERE {where}""").format(where=where),
-        (now(conn), value),
+        (db.now(conn), value),
     ).rowcount
 
 
@@ -1101,7 +1096,7 @@ def use_chapter(conn: db.Connection, chapter_id: int, suwayomi_chapter_id: int) 
             """UPDATE chapter SET status = 'ready', attempts = 0, retry_after = NULL, updated_at = %s,
                 redownload = jsonb_set(coalesce(redownload, '{}')::jsonb, '{chosen}', to_jsonb(%s::bigint))::text
             WHERE id = %s""",
-            (now(conn), suwayomi_chapter_id, chapter_id),
+            (db.now(conn), suwayomi_chapter_id, chapter_id),
         )
 
 
@@ -1138,7 +1133,7 @@ def take_chapter(conn: db.Connection, chapter_id: int, file_id: int) -> None:
         conn.execute(
             """UPDATE chapter SET take_file = %s, status = 'ready', attempts = 0, retry_after = NULL, updated_at = %s
             WHERE id = %s""",
-            (file_id, now(conn), chapter_id),
+            (file_id, db.now(conn), chapter_id),
         )
 
 
@@ -1174,7 +1169,7 @@ def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Conn
         _refuse_unless_human(conn, chapter_id, _droppable_stages(conn, chapter_id))
         conn.execute(
             sql.SQL("UPDATE chapter SET {drop} WHERE id = %s").format(drop=_DROPPED),
-            (DROPPED_BY_PERSON, now(conn), chapter_id),
+            (DROPPED_BY_PERSON, db.now(conn), chapter_id),
         )
         record(conn)
 
@@ -1190,7 +1185,7 @@ def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
             """UPDATE chapter c SET {drop} FROM published_file f WHERE f.id = %s AND {own}
             RETURNING c.staged_path"""
         ).format(drop=_DROPPED, own=OWN_CONVERSION.format(c=sql.Identifier("c"), p=sql.Identifier("f"))),
-        (DROPPED_BY_PERSON, now(conn), file_id),
+        (DROPPED_BY_PERSON, db.now(conn), file_id),
     ).fetchall()
     return [r["staged_path"] for r in rows if r["staged_path"]]
 
@@ -1233,7 +1228,7 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
     ok. Unreachable raised outside a stage (discovery, a wait check) ends the run; either way the exit code stays 0.
     Any other exception is recorded as "error" and left to the caller, unlogged.
     """
-    start = now(ctx.conn)
+    start = db.now(ctx.conn)
     with db.transaction(ctx.conn):
         set_meta(ctx.conn, f"{ctx.owner}.last_start", start)
         ctx.conn.execute(
@@ -1262,7 +1257,7 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
                 if services:
                     result = f"unreachable: {', '.join(sorted(services))}"
             with db.transaction(ctx.conn):
-                end = now(ctx.conn)
+                end = db.now(ctx.conn)
                 set_meta(ctx.conn, f"{ctx.owner}.last_end", end)
                 set_meta(ctx.conn, f"{ctx.owner}.last_result", result)
                 if result == "ok":
@@ -1279,7 +1274,7 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
     """
     limit = ctx.cfg["workflow"]["attempt_limit"]
     with db.transaction(ctx.conn):
-        stamp = now(ctx.conn)
+        stamp = db.now(ctx.conn)
         set_, values, limit_reason = _outcome_columns(chapter, outcome, limit, stamp)
         changed = ctx.conn.execute(
             sql.SQL(
@@ -1358,7 +1353,7 @@ def share_errors() -> Generator[None]:
 
 
 def _params(ctx: Context, **extra: object) -> dict[str, object]:
-    return {"part": ctx.part, "owner": ctx.owner, "now": now(ctx.conn), **scope_params(ctx.cfg), **extra}
+    return {"part": ctx.part, "owner": ctx.owner, "now": db.now(ctx.conn), **scope_params(ctx.cfg), **extra}
 
 
 def set_meta(conn: db.Connection, key: str, value: str) -> None:

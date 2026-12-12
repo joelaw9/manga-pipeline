@@ -1710,7 +1710,7 @@ def held_on_unsure(site, chapter):
     """Mark the real head's 1 candidate unsure, so the next process run holds its chapter; return the candidate."""
     ((cid,),) = site.rows("SELECT id FROM junk_candidate")
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cid], "unsure", None, workflow.now(conn))
+        review.decide(conn, [cid], "unsure", None, db.now(conn))
     run_part(site.cfg, process)
     assert site.rows("SELECT status FROM chapter WHERE id = %s", chapter) == [("needs_human",)], "held on it"
     return cid

@@ -108,7 +108,7 @@ def _queue_run(ctx: workflow.Context, series: db.Row, run: parts.Run) -> int:
         target = PurePosixPath(first["library_path"]).parent / names.file_name(
             float(whole), title or "", names.to_volume(first["comicinfo_volume"])
         )
-        now = workflow.now(conn)
+        now = db.now(conn)
         made = conn.execute(
             """INSERT INTO chapter (series_id, kind, identity, source, stage, status, published_file_id, join_parts,
                 library_path, comicinfo_series, comicinfo_volume, comicinfo_number, comicinfo_title, comicinfo_date,

@@ -11,7 +11,7 @@ import pytest
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
-from manga_pipeline import config, db, errors, incidents, status, strip, workflow
+from manga_pipeline import config, db, errors, incidents, status, strip
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
@@ -680,7 +680,7 @@ def test_undo_of_ml_sticks(tmp_path, monkeypatch):
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     undone_key, near_key = "c1d84387cf25a7a5|1.0", "c1d84387cf25a7a6|1.0"  # 2 bits apart
     with closing(db.connect(cfg)) as conn:
-        at = workflow.now(conn)
+        at = db.now(conn)
         with db.transaction(conn):
             act = store.new_act(conn, "ml auto-junk chapter 1", at)
             row: Any = {

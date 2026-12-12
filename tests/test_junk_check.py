@@ -101,7 +101,7 @@ def test_an_unsure_candidate_holds_with_the_stages_own_reason(site):
     chapter_id = only_chapter(site)
     (cand,) = open_candidates(site)
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "unsure", None, workflow.now(conn))
+        review.decide(conn, [cand["id"]], "unsure", None, db.now(conn))
     (line, _) = lines(site, chapter_id)
     assert "needs_human" in line, line
     run_part(site.cfg, process)

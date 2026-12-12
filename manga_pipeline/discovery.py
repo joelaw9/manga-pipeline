@@ -254,7 +254,7 @@ def _record(ctx: workflow.Context, found: list[workflow.NewChapter], unmatched: 
 
     Each file is checked before the write transaction, so a stalled share never holds the write lock.
     """
-    stamp = workflow.now(ctx.conn)
+    stamp = db.now(ctx.conn)
     # Checked after the row: confirm moves a download away before its chapter is done, so a file still here once its
     # chapter reads done is a new download, not one an export confirmed since the listing.
     kept = _filter_kept(ctx, found)

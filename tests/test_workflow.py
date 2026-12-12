@@ -226,7 +226,7 @@ def test_attempt_limit_makes_the_chapter_needs_human(ctx, caplog):
         assert workflow.claim(ctx, ("junk",)) is None, "a chapter that failed is tried again by a later run"
         ctx = workflow.context(ctx.cfg, ctx.conn, ctx.part)  # the next run, once the retry pause is over
         with db.transaction(ctx.conn):
-            ctx.conn.execute("UPDATE chapter SET retry_after = %s", (workflow.now(ctx.conn),))
+            ctx.conn.execute("UPDATE chapter SET retry_after = %s", (db.now(ctx.conn),))
         row = workflow.claim(ctx, ("junk",))
         assert row is not None, "the next run claims the chapter once its retry pause is over"
     workflow.work(ctx, row, returns(Failed("bad page")))
@@ -774,7 +774,7 @@ def test_stage_failures_and_a_failed_wait_check_share_the_attempt_limit(ctx):
         workflow.work(ctx, row, returns(Failed("bad page")))
         ctx = workflow.context(ctx.cfg, ctx.conn, ctx.part)  # the next run, once the retry pause is over
         with db.transaction(ctx.conn):
-            ctx.conn.execute("UPDATE chapter SET retry_after = %s", (workflow.now(ctx.conn),))
+            ctx.conn.execute("UPDATE chapter SET retry_after = %s", (db.now(ctx.conn),))
         row = present(workflow.claim(ctx, ("junk",)))
     workflow.work(ctx, row, returns(Waiting("junk_decision")))
     workflow.end_waits(ctx, "junk_decision", raises(ValueError("corrupt candidate")))

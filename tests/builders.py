@@ -267,7 +267,7 @@ def add_chapter(conn, series_id, identity, stage="discover", discovered_at=None,
     columns set other chapter columns (download_path among them) as given; a chapter past discover carries its number:
     columns' number=, else its identity's (identity_number).
     """
-    stamp = discovered_at or workflow.now(conn)
+    stamp = discovered_at or db.now(conn)
     if stage != "discover" and "number" not in columns:
         columns = {"number": identity_number(identity), **columns}
     with db.transaction(conn):
