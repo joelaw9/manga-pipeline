@@ -403,6 +403,18 @@ CANDIDATE_RATIO = 45  # fuzzy ratio a hit's title needs to a known name to be a 
 CANDIDATES_PER_SOURCE = 3  # the closest titles of a source kept as candidates
 
 
+class Served(NamedTuple):
+    """A candidate's chapters as read: what its source served, judged against the series."""
+
+    keys: int  # its distinct chapter keys
+    top: float | None  # its highest chapter number
+    listed: int  # the series' published chapter keys it lists
+    fill: tuple[suwayomi_replies.Chapter, ...]  # the chapters migrate would queue (fill)
+
+
+NOT_SERVED = Served(0, None, 0, ())  # a candidate whose source could not serve its chapters
+
+
 @dataclass(frozen=True)
 class Candidate:
     """A Suwayomi manga that may be the series (SPEC "Source review", step 8)."""
@@ -413,11 +425,8 @@ class Candidate:
     source_rank: int  # its source's place in sources.ranking; a source not ranked after every ranked one
     ratio: float  # its title's best fuzzy ratio to a known name
     exact: bool  # its title equals a known name by names.key
-    unserved: str | None  # why its source could not serve its chapters; None when it did (the rest is then empty)
-    keys: int  # its distinct chapter keys
-    top: float | None  # its highest chapter number
-    listed: int  # the series' published chapter keys it lists
-    fill: tuple[suwayomi_replies.Chapter, ...]  # the chapters migrate would queue (fill)
+    unserved: str | None  # why its source could not serve its chapters (served is then NOT_SERVED); None when it did
+    served: Served
     in_library: bool
     linked_to: int | None  # the other series linking it: it cannot be migrated to
     sharers: tuple[suwayomi_replies.Manga, ...]  # the other library manga with its download folder (to --retire)
@@ -429,6 +438,7 @@ class Linked:
 
     manga_id: int
     title: str
+    found: bool  # Suwayomi still has it
     source: str | None  # its source's display name; None when not installed or Suwayomi has no such manga
     in_library: bool
 
@@ -447,7 +457,8 @@ class Ranking:
 def rank(ctx: workflow.Context, series_id: int, source_names: Sequence[str]) -> Ranking:
     """Return the Suwayomi manga that may be the series, best first (SPEC "Source review", step 8). Changes nothing.
 
-    source_names: the sources to search; none: sources.ranking's installed ones, then those of the linked manga.
+    source_names: the sources to search; none: sources.ranking's (an uninstalled one listed as not searched), then
+    those of the linked manga.
     """
     with ctx.conn.transaction():
         series = reviewed(ctx, series_id)
@@ -465,43 +476,73 @@ def rank(ctx: workflow.Context, series_id: int, source_names: Sequence[str]) -> 
     linked_rows = [_linked(ctx, r["manga_id"], r["title"]) for r in links]
     installed = {s["displayName"]: s for s in ctx.suwayomi.sources()}
     ranking: list[str] = ctx.cfg["sources"]["ranking"]
-    wanted = source_names or [
-        *(n for n in ranking if n in installed),
-        *(m.source for m in linked_rows if m.source is not None),
-    ]
+    wanted = source_names or [*ranking, *(m.source for m in linked_rows if m.source is not None)]
     keys = {k for n in known if (k := names.key(n))}
-    against = _Against(
-        series_id,
-        {validation.chapter_key(r["identity"]) for r in rows},
-        discovery.by_folder(workflow.suwayomi_library(ctx)),
-    )
+    published_keys = {validation.chapter_key(r["identity"]) for r in rows}
+    folders = discovery.by_folder(workflow.suwayomi_library(ctx))
     linked_ids = {m.manga_id for m in linked_rows}
     found: list[Candidate] = []
     unserved: list[str] = []
     for name in dict.fromkeys(wanted):
         if name not in installed:
-            unserved.append(f"{name}: not installed")
+            unserved.append(f"{name}: not installed" if source_names else f"{name}: not installed, not searched")
             continue
         source = installed[name]
         try:
-            hits = _hits(ctx, source["id"], known[:CANDIDATE_NAMES])
+            close = _close_hits(ctx, source["id"], known, keys, linked_ids)
         except suwayomi.SourceUnavailableError as e:
             unserved.append(f"{name}: the source cannot answer: {str(e).splitlines()[0]}")
             continue
-        scored = sorted(
-            ((_ratio(h["title"], keys), h) for h in hits if h["id"] not in linked_ids),
-            key=lambda t: (-t[0], t[1]["id"]),
-        )
-        close = [(ratio, h) for ratio, h in scored if ratio >= CANDIDATE_RATIO][:CANDIDATES_PER_SOURCE]
-        rank_of = ranking.index(name) if name in ranking else len(ranking)
         for ratio, hit in close:
-            exact = names.key(hit["title"]) in keys
-            found.append(_candidate(ctx, against, hit, source, (rank_of, ratio, exact)))
-    found.sort(key=lambda c: (c.linked_to is not None, not c.exact, -c.ratio, -c.listed, -len(c.fill), c.source_rank))
+            try:  # 1 hit its source cannot serve leaves the source's other hits
+                served, why = _served(ctx, series_id, hit, published_keys), None
+            except suwayomi.SourceUnavailableError as e:
+                served, why = NOT_SERVED, str(e).splitlines()[0]
+            link = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (hit["id"],)).fetchone()
+            folder = suwayomi.download_folders(source, hit["title"])
+            found.append(
+                Candidate(
+                    manga_id=hit["id"],
+                    title=hit["title"],
+                    source=name,
+                    source_rank=ranking.index(name) if name in ranking else len(ranking),
+                    ratio=ratio,
+                    exact=names.key(hit["title"]) in keys,
+                    unserved=why,
+                    served=served,
+                    in_library=hit["inLibrary"],
+                    linked_to=None if link is None else link["series_id"],
+                    sharers=tuple(m for m, _ in folders.get(folder, []) if m["id"] != hit["id"]),
+                )
+            )
+    found.sort(key=_order_key)
     numbers = [n for r in rows if (n := number(r["identity"])) is not None]
-    return Ranking(
-        tuple(found), tuple(linked_rows), tuple(unserved), len(against.published_keys), max(numbers, default=None)
+    return Ranking(tuple(found), tuple(linked_rows), tuple(unserved), len(published_keys), max(numbers, default=None))
+
+
+def _order_key(c: Candidate) -> tuple[bool, bool, bool, float, int, int, int]:
+    """Return a candidate's place: another series' last, then unserved; then exact title, ratio, keys listed, fill."""
+    return (
+        c.linked_to is not None,
+        c.unserved is not None,
+        not c.exact,
+        -c.ratio,
+        -c.served.listed,
+        -len(c.served.fill),
+        c.source_rank,
     )
+
+
+def _close_hits(
+    ctx: workflow.Context, source_id: str, known: Sequence[str], keys: set[str], linked_ids: set[int]
+) -> list[tuple[float, suwayomi_replies.Manga]]:
+    """Return a source's hits that may be the series, closest title first.
+
+    Each at least CANDIDATE_RATIO, not linked to the series; at most CANDIDATES_PER_SOURCE.
+    """
+    hits = [h for h in _hits(ctx, source_id, known[:CANDIDATE_NAMES]) if h["id"] not in linked_ids]
+    scored = sorted(((_ratio(h["title"], keys), h) for h in hits), key=lambda t: (-t[0], t[1]["id"]))
+    return [(ratio, h) for ratio, h in scored if ratio >= CANDIDATE_RATIO][:CANDIDATES_PER_SOURCE]
 
 
 def _ratio(title: str, keys: set[str]) -> float:
@@ -513,74 +554,43 @@ def _linked(ctx: workflow.Context, manga_id: int, stored_title: str) -> Linked:
     """Return a linked manga as candidates lists it apart."""
     found = ctx.suwayomi.manga(manga_id)
     if found is None:
-        return Linked(manga_id, stored_title, None, in_library=False)
+        return Linked(manga_id, stored_title, found=False, source=None, in_library=False)
     source = None if found["source"] is None else found["source"]["displayName"]
-    return Linked(manga_id, found["title"], source, in_library=found["inLibrary"])
+    return Linked(manga_id, found["title"], found=True, source=source, in_library=found["inLibrary"])
 
 
-@dataclass(frozen=True)
-class _Against:
-    """What each candidate of a series is judged against: the series, its published keys, the library's folders."""
-
-    series_id: int
-    published_keys: set[validation.ChapterKey]
-    folders: dict[tuple[str, str], list[tuple[suwayomi_replies.Manga, suwayomi_replies.Source]]]
-
-
-def _candidate(
-    ctx: workflow.Context,
-    against: _Against,
-    hit: suwayomi_replies.Manga,
-    source: suwayomi_replies.Source,
-    scores: tuple[int, float, bool],
-) -> Candidate:
-    """Return a search hit as a candidate. scores: (its source's rank, its title ratio, whether its title is exact)."""
-    unserved = None
-    listed: list[suwayomi_replies.Chapter] = []
-    try:  # 1 hit its source cannot serve leaves the source's other hits
-        listed = chapters(ctx, hit)
-    except suwayomi.SourceUnavailableError as e:
-        unserved = str(e).splitlines()[0]
+def _served(
+    ctx: workflow.Context, series_id: int, hit: suwayomi_replies.Manga, published_keys: set[validation.ChapterKey]
+) -> Served:
+    """Return a hit's chapters as read; SourceUnavailableError when its source cannot serve them."""
+    listed = chapters(ctx, hit)
     keys = chapter_keys(listed)
-    queue, _ = fill(ctx.conn, against.series_id, listed)
+    queue, _ = fill(ctx.conn, series_id, listed)
     numbers = [n for c in listed if (n := redownload.numbering(c)[1]) is not None]
-    link = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (hit["id"],)).fetchone()
-    folder = suwayomi.download_folders(source, hit["title"])
-    source_rank, ratio, exact = scores
-    return Candidate(
-        hit["id"],
-        hit["title"],
-        source["displayName"],
-        source_rank,
-        ratio,
-        exact,
-        unserved,
-        len(keys),
-        max(numbers, default=None),
-        len(keys & against.published_keys),
-        tuple(queue),
-        hit["inLibrary"],
-        None if link is None else link["series_id"],
-        tuple(m for m, _ in against.folders.get(folder, []) if m["id"] != hit["id"]),
-    )
+    return Served(len(keys), max(numbers, default=None), len(keys & published_keys), tuple(queue))
 
 
 def candidates(ctx: workflow.Context, series_id: int, source_names: Sequence[str]) -> list[str]:
     """Return rank's candidates as printed (SPEC "Source review", step 8)."""
     ranked = rank(ctx, series_id, source_names)
     out = list(ranked.unserved_sources)
-    for i, c in enumerate(ranked.candidates):
+    sample = next((c for c in ranked.candidates if c.unserved is None and c.linked_to is None), None)
+    for c in ranked.candidates:
         out.append(_candidate_text(c, ranked))
-        if i == 0:
+        if c is sample:
             out.append(f"  check its pages first: source sample {series_id} {c.manga_id}")
     if not ranked.candidates:
         out.append("no candidate")
-    out += [
-        f"linked: manga {m.manga_id} {m.title}: {m.source or 'source not installed'}, "
-        f"{'in' if m.in_library else 'not in'} Suwayomi's library"
-        for m in ranked.linked
-    ]
+    out += map(_linked_text, ranked.linked)
     return out
+
+
+def _linked_text(m: Linked) -> str:
+    """Return a linked manga's line."""
+    if not m.found:
+        return f"linked: manga {m.manga_id} {m.title}: Suwayomi has none"
+    library = "in" if m.in_library else "not in"
+    return f"linked: manga {m.manga_id} {m.title}: {m.source or 'source not installed'}, {library} Suwayomi's library"
 
 
 def _num(n: float | None) -> str:
@@ -599,10 +609,10 @@ def _candidate_text(c: Candidate, ranked: Ranking) -> str:
         return f"{head}: its source cannot serve its chapters: {c.unserved}"
     parts = [
         head,
-        f"{c.keys} chapter keys",
-        f"top {_num(c.top)} (series {_num(ranked.top)})",
-        f"lists {c.listed} of {ranked.published_keys} published keys",
-        f"fills {len(c.fill)}{_chapter_range(c.fill)}",
+        f"{c.served.keys} chapter keys",
+        f"top {_num(c.served.top)} (series {_num(ranked.top)})",
+        f"lists {c.served.listed} of {ranked.published_keys} published keys",
+        f"fills {len(c.served.fill)}{_chapter_range(c.served.fill)}",
         f"{'in' if c.in_library else 'not in'} Suwayomi's library",
     ]
     if c.linked_to is not None:
@@ -931,16 +941,16 @@ def fill(
 
     1 per key, the first in the source's order; reads the database only. Missing: its key held by no published file,
     chapter or handled chapter (refresh.held_keys), its season and side label a published file's, and, while a later
-    season is published, not above its season's highest published number.
+    season is published, not above the highest published number of its season and side label (none: no top).
     """
     held = refresh.held_keys(conn, series_id)
     runs: set[tuple[str | None, str | None]] = set()
-    tops: dict[str | None, float] = {}
+    tops: dict[tuple[str | None, str | None], float] = {}  # (season, side label): its highest published number
     for (identity,) in conn.execute("SELECT identity FROM published_file WHERE series_id = %s", (series_id,)):
         season, side, found = validation.chapter_key(identity)
         runs.add((season, side))
         if found is not None:
-            tops[season] = max(tops.get(season, float(found)), float(found))
+            tops[season, side] = max(tops.get((season, side), float(found)), float(found))
     latest = max((_season(season) for season, _ in runs), default=0.0)
     queue: list[suwayomi_replies.Chapter] = []
     skipped: list[tuple[suwayomi_replies.Chapter, str]] = []
@@ -953,8 +963,8 @@ def fill(
             continue
         elif (season, side) not in runs:
             skipped.append((chapter, "a season or side label no published file has"))
-        elif _season(season) < latest and (season not in tops or float(found) > tops[season]):
-            skipped.append((chapter, "above its season's highest published number while a later season is published"))
+        elif _season(season) < latest and ((season, side) not in tops or float(found) > tops[season, side]):
+            skipped.append((chapter, "above its run's highest published number while a later season is published"))
         else:
             held.add(key)
             queue.append(chapter)

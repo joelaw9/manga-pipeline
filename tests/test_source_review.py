@@ -605,11 +605,17 @@ def test_candidates_lists_linked_manga_apart_and_marks_one_another_series_links(
     elsewhere = hit(world, "Alpha X", range(1, 6))  # the closer title
     link(world, elsewhere, beta)
     free = hit(world, "Alpha Zeta", range(1, 6))
+    gone = world.suwayomi.add_manga("Delta", "999")
+    link(world, gone)
+    del world.suwayomi.manga_rows[gone]
     lines = listed_candidates(world, capsys)
     heads = [line.split(" ", 2)[1] for line in lines if line.startswith("manga ")]
     assert heads == [str(free), str(elsewhere)], "a manga another series links last; ours is no candidate"
-    assert f"linked to series {beta}: cannot be migrated to" in lines[-2]
-    assert lines[-1] == f"linked: manga {ours} {SERIES}: {SOURCE} (EN), not in Suwayomi's library"
+    assert f"linked to series {beta}: cannot be migrated to" in lines[-3]
+    assert lines[-2:] == [
+        f"linked: manga {ours} {SERIES}: {SOURCE} (EN), not in Suwayomi's library",
+        f"linked: manga {gone} Delta: Suwayomi has none",
+    ]
 
 
 @budget(load="db", seconds=3)
@@ -619,6 +625,87 @@ def test_candidates_names_the_library_manga_sharing_the_download_folder_but_not_
     lines = {line.split(" ", 2)[1]: line for line in listed_candidates(world, capsys) if line.startswith("manga ")}
     assert lines[str(fresh)].endswith(f"library manga with its download folder (--retire): {shown} {SERIES}")
     assert "download folder" not in lines[str(shown)], "a library manga does not share its folder with itself"
+
+
+@budget(load="db", seconds=3)
+def test_candidates_puts_an_unserved_hit_after_the_served_ones_and_samples_a_served_one(world, capsys, monkeypatch):
+    dead, _ = candidate(world)  # the exact title
+    served = hit(world, "Alpha Kingdom", range(1, 4))
+    fetch = world.suwayomi.fetch_manga_and_chapters
+
+    def one_dead(manga_id):
+        if manga_id == dead:
+            msg = "HTTP 404"
+            raise source_review.suwayomi.SourceUnavailableError(msg)
+        return fetch(manga_id)
+
+    monkeypatch.setattr(world.suwayomi, "fetch_manga_and_chapters", one_dead)
+    lines = listed_candidates(world, capsys)
+    assert lines[0].startswith(f"manga {served} Alpha Kingdom:"), "a served candidate before an unserved exact title"
+    assert lines[1] == f"  check its pages first: source sample 1 {served}", "the sample line under the served one"
+    assert lines[2].startswith(f"manga {dead} {SERIES}:"), lines
+    assert len(lines) == 3, lines
+
+
+@budget(load="db", seconds=3)
+def test_candidates_prints_no_sample_line_without_a_served_candidate(world, capsys, monkeypatch):
+    dead, _ = candidate(world)
+
+    def down(_manga_id):
+        msg = "HTTP 404"
+        raise source_review.suwayomi.SourceUnavailableError(msg)
+
+    monkeypatch.setattr(world.suwayomi, "fetch_manga_and_chapters", down)
+    assert listed_candidates(world, capsys) == [
+        f"manga {dead} {SERIES}: {SOURCE} (EN), title ratio 100: its source cannot serve its chapters: HTTP 404"
+    ], "no page sample is offered for a manga whose chapters could not be read"
+
+
+@budget(load="db", seconds=4)
+def test_candidates_searches_the_ranked_sources_and_a_linked_mangas_source_by_default(world, capsys):
+    ours = world.manga(SERIES)  # on the world's own source, not ranked
+    link(world, ours)
+    fresh, _ = candidate(world)
+    world.cfg["sources"]["ranking"] = ["Gone (EN)", f"{SOURCE} (EN)"]
+    code, lines, err = main(world, capsys, "source", "candidates", "1")
+    assert code == 0, err
+    assert lines[0] == "Gone (EN): not installed, not searched", lines
+    searched = {w[1] for w in world.suwayomi.writes if w[0] == "search_source"}
+    assert searched == {better(world), world.source}, "the ranked installed source and the linked manga's"
+    assert lines[1].startswith(f"manga {fresh} {SERIES}: {SOURCE} (EN),"), lines
+
+
+@budget(load="db", seconds=3)
+def test_candidates_prints_a_named_uninstalled_source_and_keeps_the_3_closest_titles(world, capsys):
+    kept = [hit(world, title, range(1, 3)) for title in ("Alpha A", "Alpha Bb", "Alpha Ccc")]
+    hit(world, "Alpha Dddd", range(1, 3))  # the 4th closest
+    code, lines, err = main(
+        world, capsys, "source", "candidates", "1", "--source", f"{SOURCE} (EN)", "--source", "Gone (EN)"
+    )
+    assert code == 0, err
+    assert lines[0] == "Gone (EN): not installed", lines
+    heads = [line.split(" ", 2)[1] for line in lines if line.startswith("manga ")]
+    assert heads == [str(m) for m in kept], "at most 3 per source, the closest titles"
+
+
+@budget(load="db", seconds=3)
+def test_candidates_leaves_out_a_hit_below_the_title_ratio(world, capsys):
+    exact, _ = candidate(world)
+    hit(world, "Alpha Beta Gamma Delta Epsilon", range(1, 3))  # a title ratio of 33
+    heads = [line.split(" ", 2)[1] for line in listed_candidates(world, capsys) if line.startswith("manga ")]
+    assert heads == [str(exact)], heads
+
+
+@budget(load="db", seconds=3)
+def test_candidates_prints_a_source_that_cannot_answer_and_searches_the_next(world, capsys):
+    candidate(world)
+    own = world.suwayomi.source_rows[world.source]["displayName"]
+    other = world.manga("Alpha Other")
+    world.suwayomi.unavailable.add(better(world))
+    code, lines, err = main(world, capsys, "source", "candidates", "1", "--source", f"{SOURCE} (EN)", "--source", own)
+    assert code == 0, err
+    assert lines[0] == f"{SOURCE} (EN): the source cannot answer: No route to host (source {better(world)})", lines
+    assert lines[1].startswith(f"manga {other} Alpha Other: {own},"), lines
 
 
 # ---------------------------------------------------------------- fill
@@ -666,9 +753,30 @@ def test_fill_holds_a_seasons_keys_above_its_top_while_a_later_season_is_publish
     manga, chapters = candidate(world, range(1, 21), names={20: "S2 Chapter 3"})
     queue, skipped = filled(world, manga)
     assert queue == [chapters[20]], "season 2, the latest, fills; season 1 holds nothing above its top"
-    above = "above its season's highest published number while a later season is published"
+    above = "above its run's highest published number while a later season is published"
     assert ("Chapter 19", above) in skipped, skipped
     assert {why for _, why in skipped} == {above}
+
+
+@budget(load="db", seconds=3)
+def test_fill_holds_each_runs_keys_above_its_own_top(world):
+    identities = {
+        1: '["grp", null, "", "1", ""]',
+        2: '["grp", null, "", "10", ""]',
+        3: '["grp", null, "side story", "3", ""]',
+        4: '["grp", "2", "", "1", ""]',
+        5: '["grp", "2", "", "2", ""]',
+    }
+    for file_id, identity in identities.items():  # published: main 1 and 10, side story 3, season 2's 1 and 2
+        world.rows("UPDATE published_file SET identity = %s WHERE id = %s RETURNING id", identity, file_id)
+    manga = hit(world, SERIES, ())
+    names = ("Side Story 4", "Side Story 5", "Chapter 11", "Chapter 7", "Side Story 2")
+    chapters = {name: world.suwayomi.add_chapter(manga, name, scanlator=SOURCE) for name in names}
+    queue, skipped = filled(world, manga)
+    assert queue == [chapters["Chapter 7"], chapters["Side Story 2"]], "each run below its own top fills"
+    assert [name for name, _ in skipped] == ["Side Story 4", "Side Story 5", "Chapter 11"], (
+        "the main run's top never holds the side story's numbers, nor the reverse"
+    )
 
 
 # ---------------------------------------------------------------- migrate
@@ -732,6 +840,15 @@ def test_migrate_refuses_a_retire_named_twice(world, capsys):
     manga, _ = candidate(world)
     ran = migrate(world, capsys, manga, old, old)
     assert (ran.code, f"--retire {old} named twice" in ran.err) == (2, True), ran
+    assert not library_writes(world)
+
+
+@budget(load="db", seconds=3)
+def test_migrate_refuses_a_retire_of_the_manga_migrated_to(world, capsys):
+    manga, _ = candidate(world)
+    link(world, manga)
+    ran = migrate(world, capsys, manga, manga)
+    assert (ran.code, f"manga {manga} is the manga migrated to: it cannot be a --retire too" in ran.err) == (2, True)
     assert not library_writes(world)
 
 
