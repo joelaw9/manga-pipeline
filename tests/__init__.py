@@ -13,6 +13,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import cast
 
 from manga_pipeline import config
 
@@ -55,10 +56,10 @@ config.load = _load
 
 
 @functools.cache
-def _base():
-    return _load(env={})
+def _base() -> config.Config:
+    return cast("config.Config", _load(env={}))  # _in_tmp keeps the shape the example checked
 
 
-def base_cfg():
+def base_cfg() -> config.Config:
     """Return the test config with no environment variable applied: read once, a fresh deep copy each call."""
     return copy.deepcopy(_base())
