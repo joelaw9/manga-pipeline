@@ -54,7 +54,7 @@ def queue(cfg: config.Config, conn: db.Connection) -> Queued:
     refuses.
     """
     cap = cfg["export"]["rewrites_open"]
-    params: dict[str, object] = workflow.scope_params(cfg)
+    params: dict[str, object] = {**workflow.scope_params(cfg)}
     files = conn.execute(
         sql.SQL("""SELECT p.id FROM published_file p JOIN series s ON s.id = p.series_id
         WHERE {candidate}
