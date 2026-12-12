@@ -364,8 +364,7 @@ def _plan(
     measured = images.measure_pages(cbz, known=page_store.load(ctx.conn, chapter["id"]), members=members)
     chapter_plan = plan.build(f"chapter {chapter['id']}", measured, files, edit, layout)
     if not chapter_plan.kept():
-        msg = "the chapter edit drops every page"
-        raise plan.NeedsHuman(msg)
+        raise plan.NeedsHuman(plan.DROPS_EVERY_PAGE)
     return chapter_plan
 
 

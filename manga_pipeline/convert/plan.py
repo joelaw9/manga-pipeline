@@ -267,6 +267,9 @@ class EditError(ValueError):
     """A chapter_edit whose keys or value types are wrong."""
 
 
+DROPS_EVERY_PAGE = "the chapter edit drops every page"  # NeedsHuman's reason when nothing is left
+
+
 class NeedsHuman(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
     """The chapter cannot be planned and no attempt can change that (the stage makes it needs_human)."""
 
@@ -554,7 +557,7 @@ def _edits(entries: list[PlanPage], edit: ChapterEdit, layout: SeriesLayout, fil
     _check_joined(entries, edit)
     out["join"] = [{"page": name(a, "join"), "sliver": name(b, "join")} for a, b in edit["join"]]
     if edit["split"]:
-        out["split"] = _split_spec(content, edit, out["drop"], layout.page_aspect)
+        out["split"] = _split_spec(content, edit, out, layout.page_aspect)
     return out
 
 
@@ -573,8 +576,7 @@ def _strip_spec(content: list[PlanPage], edit: ChapterEdit, x_dir: Path) -> Stri
         raise EditError(msg)
     cut = strip.cut_strip(st.height, strip.find_gaps(st), edit["strip_removed"])
     if not cut["kept"]:
-        msg = "the chapter edit drops every page"
-        raise NeedsHuman(msg)
+        raise NeedsHuman(DROPS_EVERY_PAGE)
     pages: list[strip.NamedRows] = [
         {"name": q["name"], "top": p["top"], "th": p["th"]} for q, p in zip(content, st.pages, strict=True)
     ]
@@ -629,24 +631,51 @@ def _check_joined(entries: list[PlanPage], edit: ChapterEdit) -> None:
 
 
 def _split_spec(
-    content: list[PlanPage], edit: ChapterEdit, drops: list[Drop], page_aspect: list[float] | None
+    content: list[PlanPage], edit: ChapterEdit, edits: PlannedEdits, page_aspect: list[float] | None
 ) -> StripSpec:
     """Return a split chapter's spec ({"width", "pages", "kept", "cuts", "irregular", "resliced"}).
 
-    Its non-cover pages not dropped: a re-sliced chapter's stack into its recorded page count (split_pages), else each
-    image at the series' page aspect. Raises EditError when the edit holds another page-layout edit.
+    Its non-cover pages not dropped (edits["drop"]), each banded one's crop rows only (edits["crop"]: a box spanning its
+    page's width), laid at the chapter's width; then cut: a re-sliced chapter's stack into its recorded page count
+    (split_pages), else each image, as cropped, at the series' page aspect. The cuts are in kept coordinates. Raises
+    EditError for a join, a drop or a band in a re-sliced chapter, or a band narrower than its page; NeedsHuman when
+    every image is dropped.
     """
-    if edit["drop_pages"] or edit["bands"] or edit["join"]:
-        msg = "chapter_edit of a split chapter holds another page-layout edit"
+    if edit["join"]:
+        msg = "chapter_edit of a split chapter holds a join"
         raise EditError(msg)
-    dropped = {d["page"] for d in drops}
+    if edit["split_pages"] is not None and (edit["drop_pages"] or edit["bands"]):
+        msg = "chapter_edit of a re-sliced chapter holds a drop or a band"
+        raise EditError(msg)
+    dropped = {d["page"] for d in edits["drop"]}
+    boxes = {c["page"]: c["box"] for c in edits["crop"]}
     kept = [q for q in content if q["name"] not in dropped]
-    names, sizes = [q["name"] for q in kept], [q["size"] for q in kept]
-    pl = strip.plan_pages(names, sizes, page_aspect, pages_n=edit["split_pages"])
+    if not kept:
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    width, laid, _ = strip.strip_layout([q["size"] for q in kept])
+    spans: list[strip.Rows] = []  # each image's rows in the stack: all of them, or its band crop's
+    for q, p in zip(kept, laid, strict=True):
+        box = boxes.get(q["name"])
+        if box is None:
+            spans.append((p["top"], p["top"] + p["th"]))
+            continue
+        left, top, right, bottom = box
+        if left != 0 or right != q["size"][0]:
+            msg = f"chapter_edit band box {box} of split page {q['name']} does not span its width"
+            raise EditError(msg)
+        spans.append((p["top"] + round(top * p["th"] / p["h"]), p["top"] + round(bottom * p["th"] / p["h"])))
+    rows: list[list[int]] = []
+    for s, e in spans:  # adjacent spans merged: a chapter with no band keeps [[0, height]]
+        if rows and rows[-1][1] == s:
+            rows[-1][1] = e
+        else:
+            rows.append([s, e])
+    heights = [(width, e - s) for s, e in spans]
+    pl = strip.plan_pages([q["name"] for q in kept], heights, page_aspect, pages_n=edit["split_pages"])
     return {
-        "width": pl["width"],
-        "pages": [{"name": p["name"], "top": p["top"], "th": p["th"]} for p in pl["pages"]],
-        "kept": [[0, pl["height"]]],
+        "width": width,
+        "pages": [{"name": q["name"], "top": p["top"], "th": p["th"]} for q, p in zip(kept, laid, strict=True)],
+        "kept": rows,
         "cuts": list(pl["cuts"]),
         "irregular": [i["page"] for i in pl["irregular"]],
         "resliced": edit["split_pages"],
