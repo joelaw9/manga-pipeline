@@ -6,9 +6,10 @@ from contextlib import closing
 import psycopg
 import pytest
 
-from manga_pipeline import archive, comicinfo, config, db, export, page_removal, rewrite, workflow
+from manga_pipeline import archive, cli, comicinfo, config, db, export, page_removal, rewrite, workflow
 from manga_pipeline.errors import Unreachable
 
+from tests.builders import config_file
 from tests.test_better_copies import library
 from tests.test_rebuilds import file_row, published
 from tests.test_restore import restore
@@ -82,7 +83,7 @@ def test_removed_pages_leave_the_others_byte_for_byte_renumbered_and_recorded_as
         k: v for k, v in before_fields.items() if k != "PageCount"
     }, "every other field kept"
     entries = comicinfo.read_pages(xml)
-    assert [e["Image"] for e in entries] in ([], ["0", "1"]), "Page entries renumbered"
+    assert [e["Image"] for e in entries] == ["0", "1"], "Page entries renumbered"
     assert after["junk"] == file["junk"], "junk counts junk decisions only"
     assert page_bytes(config.to_local(world.cfg, after["previous"])) == old, "the file before it is its previous"
     assert after["previous_values"]["before"]["library_path"] == file["library_path"], "its row recorded"
@@ -138,7 +139,8 @@ def test_a_bulk_files_pages_out_loses_the_removed_pages(world):
     remove(world, row["id"], 3)
     settled(world)
     after = file_row(world, row["id"])
-    assert after["pages_out"] == (None if row["pages_out"] is None else row["pages_out"] - 1)
+    assert row["pages_out"] is not None, "the bulk row records its pages_out"
+    assert after["pages_out"] == row["pages_out"] - 1, "pages_out loses the removed page"
     assert len(page_bytes(path_of(world, after))) == 3
 
 
@@ -160,6 +162,18 @@ def _no_comicinfo(world, row):
     archive.write(path, members)
 
 
+def _unreadable(world, row):
+    path_of(world, row).write_bytes(b"not a zip")
+
+
+def _bad_page_entry(world, row):
+    path = path_of(world, row)
+    xml = archive.read_comicinfo(path)
+    assert xml is not None
+    rewrite.copy_replacing(path, path.with_suffix(".x"), archive.COMICINFO, xml.replace(b'Image="1"', b'Image="x"'))
+    path.with_suffix(".x").replace(path)
+
+
 REFUSALS = {
     "not-confirmed": (_sql("UPDATE published_file SET state = 'unconfirmed' WHERE id = %s RETURNING id"), [1]),
     "adopted": (_sql("UPDATE published_file SET origin = 'library' WHERE id = %s RETURNING id"), [1]),
@@ -167,7 +181,11 @@ REFUSALS = {
     "series-not-ok": (_sql("UPDATE series SET status = 'needs_human' WHERE id = %s RETURNING id", "series_id"), [1]),
     "strip": (_sql("UPDATE series_conversion SET layout = 'strip' WHERE series_id = %s RETURNING 1", "series_id"), [1]),
     "no-layout": (_sql("DELETE FROM series_conversion WHERE series_id = %s RETURNING 1", "series_id"), [1]),
+    "not-in-kavita": (_sql("UPDATE series SET kavita_series_id = NULL WHERE id = %s RETURNING id", "series_id"), [1]),
+    "out-of-scope": (_sql("UPDATE series SET kavita_library_id = 999 WHERE id = %s RETURNING id", "series_id"), [1]),
     "missing": (_missing, [1]),
+    "unreadable": (_unreadable, [1]),
+    "bad-page-entry": (_bad_page_entry, [1]),
     "no-comicinfo": (_no_comicinfo, [1]),
     "negative": (None, [-1]),
     "out-of-range": (None, [4]),
@@ -290,3 +308,43 @@ def test_dry_run_writes_the_pages_and_neighbours_and_queues_nothing(world, file)
 def test_a_removal_cannot_stay_queued_without_its_rewrite(world, file):
     with pytest.raises(psycopg.errors.CheckViolation):
         world.rows("UPDATE published_file SET pending_removed = ARRAY[1] WHERE id = %s RETURNING id", file["id"])
+
+
+@budget(load="db", seconds=60)
+def test_kavita_not_listing_the_file_refuses(world, file, monkeypatch):
+    monkeypatch.setattr(world.kavita, "series_files", lambda _kid: [])
+    with pytest.raises(page_removal.NotQueuedError, match="Kavita does not list it"):
+        remove(world, file["id"], 1)
+    assert staged_removals(world) == []
+
+
+def _cover_named(world, row, index):
+    """Rename the file's page `index` to a name Kavita takes as a cover (not 000_cover), keeping its place."""
+    path = path_of(world, row)
+    with zipfile.ZipFile(path) as z:
+        named = archive.archive_pages(z.namelist())[index]
+        members = [(n, z.read(n)) for n in z.namelist()]
+    stem, dot, ext = named.rpartition(".")
+    archive.write(path, [((f"{stem}_cover{dot}{ext}" if n == named else n), d) for n, d in members])
+    world.rows("UPDATE published_file SET size = %s WHERE id = %s RETURNING id", path.stat().st_size, row["id"])
+
+
+@budget(load="db", seconds=60)
+@pytest.mark.parametrize(("cover_named", "removed", "want"), [(None, 3, False), (2, 2, True)], ids=["plain", "named"])
+def test_kavitas_cover_is_regenerated_when_page_0_or_a_cover_named_page_goes(world, file, cover_named, removed, want):
+    if cover_named is not None:
+        _cover_named(world, file, cover_named)
+    remove(world, file["id"], removed)
+    assert file_row(world, file["id"])["carry_cover"] is want
+
+
+@budget(load="db", seconds=60)
+def test_the_command_prints_its_preview_and_its_queued_line(world, file, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(workflow, "context", lambda _cfg, conn, part: world.context(conn, part))
+    path = str(config_file(tmp_path, world.cfg))
+    assert cli.main(["--config", path, "rewrite", "remove-pages", str(file["id"]), "1", "--dry-run"]) == 0
+    assert "* 1 " in capsys.readouterr().out, "the named page's line"
+    assert file_row(world, file["id"])["pending_path"] is None, "a dry run queues nothing"
+    assert cli.main(["--config", path, "rewrite", "remove-pages", str(file["id"]), "1"]) == 0
+    assert f"file {file['id']}: removing 1 page(s)" in capsys.readouterr().out
+    assert cli.main(["--config", path, "rewrite", "remove-pages", str(file["id"]), "1"]) == 1, "busy now: not queued"

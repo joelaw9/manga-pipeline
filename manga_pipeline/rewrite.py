@@ -938,7 +938,7 @@ def _restore_renamed(cfg: config.Config, row: db.Row, target: Path, old: Path) -
         return False
     kept = None if row["pending_previous"] is None else config.to_local(cfg, row["pending_previous"])
     if kept is None or not errors.exists(kept):
-        msg = f"cannot tell whether the restore's rename ran: check {target} by hand"
+        msg = f"cannot tell whether the rename ran: check {target} by hand"
         raise RuntimeError(msg)
     return not target.samefile(kept) and target.stat().st_size == row["pending_size"]
 

@@ -8,6 +8,7 @@ as a restore is queued (`restore`). `rewrite.finish` swaps it in and `rewrite._s
 `rewrite restore` puts the pages back. `--dry-run` (`preview`) writes the named pages and their neighbours as PNG.
 """
 
+import contextlib
 import logging
 import shutil
 import uuid
@@ -23,7 +24,7 @@ from manga_pipeline.db import sql
 
 log = logging.getLogger(__name__)
 
-ORIGINS = ("pipeline", "bulk")
+ORIGINS = ("pipeline", "bulk")  # an adopted file (origin library) is replaced by its conversion
 # What a replace or rewrite settled between the command's reads changes (a store-mode rewrite may keep the size)
 UNCHANGED = (
     "library_path",
@@ -33,7 +34,7 @@ UNCHANGED = (
     "cover_state",
     "unedited",
     "previous",
-)  # an adopted file (origin library) is replaced by its conversion
+)
 
 
 class NotQueuedError(Exception):
@@ -94,7 +95,8 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int]) -> str:
             )
             _queue(conn, now["id"], queued)
     except BaseException:
-        staged.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):  # a share that dropped: the orphan goes at clean_staging's 24 h
+            staged.unlink(missing_ok=True)
         raise
     log.info("remove-pages: %s: pages %s queued for removal", first["library_path"], removed)
     return f"file {file_id}: removing {len(removed)} page(s): {', '.join(plan.removed)}"
@@ -108,17 +110,18 @@ def preview(cfg: config.Config, conn: db.Connection, file_id: int, pages: Sequen
     file = _checked(cfg, conn, file_id)
     source = config.to_local(cfg, file["library_path"])
     out = config.abs_path(cfg["paths"]["scratch"]) / "remove-pages" / str(file_id)
-    with workflow.share_errors():
+    with workflow.share_errors():  # the share's reads; the PNGs go to the local scratch folder
         plan = _plan(source, pages)
-        shutil.rmtree(out, ignore_errors=True)  # an earlier preview's pages go once these are known good
-        out.mkdir(parents=True)
         shown = sorted({i for p in pages for i in (p - 1, p, p + 1) if 0 <= i < len(plan.pages)})
-        lines: list[str] = []
         with zipfile.ZipFile(source) as z:
-            for i in shown:
-                png = out / f"{i:04d}.png"
-                images.save_png(images.open_image(z.read(plan.pages[i]))[0], png)
-                lines.append(f"{'*' if i in pages else ' '} {i} {plan.pages[i]} {png}")
+            data = {i: z.read(plan.pages[i]) for i in shown}
+    shutil.rmtree(out, ignore_errors=True)  # an earlier preview's pages go once these are known good
+    out.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    for i in shown:
+        png = out / f"{i:04d}.png"
+        images.save_png(images.open_image(data[i])[0], png)
+        lines.append(f"{'*' if i in pages else ' '} {i} {plan.pages[i]} {png}")
     return lines
 
 
