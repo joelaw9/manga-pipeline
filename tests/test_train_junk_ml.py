@@ -1,48 +1,22 @@
-"""Tests for scripts/train_junk_ml.py (plan ml-audit, PR 3a): the trainer's pure parts and its cache build."""
+"""Tests for scripts/train_junk_ml.py (plan ml-audit, PRs 3a and 3b): the trainer's parts, its cache and its bundle."""
 
 import json
-import math
 
 import numpy as np
+import onnx
 import pytest
+from onnx import TensorProto, helper
 from PIL import Image
 
 from manga_pipeline import config, db
-from manga_pipeline.junk import ml_features, ml_scorer, ocr, store
+from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
 from scripts import train_junk_ml as tr
 
-from tests.builders import present
 from tests.timing import budget
 
 KEY = "c1d84387cf25a7a5|1.0"
-DIM = 512
-
-
-def _brute_knn(e_q, ser_q, e_b, y_b, ser_b):
-    """Return the 7 kNN features of each query, 1 bank row at a time."""
-    rows = []
-    for q, s in zip(e_q, ser_q, strict=True):
-        sims = {"j": [], "k": []}
-        near = {"j": set(), "k": set()}
-        for b, y, sb in zip(e_b, y_b, ser_b, strict=True):
-            if sb == s:
-                continue
-            v = float(np.dot(q, b))
-            side = "j" if y == 1 else "k"
-            sims[side].append(v)
-            if v >= tr.KNN_NEAR:
-                near[side].add(sb)
-        mx = {k: max(v) if v else -1.0 for k, v in sims.items()}
-        t3 = {k: float(np.mean(sorted(v)[-3:])) if len(v) >= 3 else mx[k] for k, v in sims.items()}
-        rows.append([mx["j"], mx["k"], t3["j"], t3["k"], len(near["j"]), len(near["k"]), mx["j"] - mx["k"]])
-    return np.array(rows, dtype=np.float32)
-
-
-@budget()
-def test_wilson_lb():
-    assert tr.wilson_lb(0, 0) == 0.0, "no trials: a lower bound of 0"
-    assert math.isclose(tr.wilson_lb(50, 100), 0.41885, abs_tol=1e-4), "50 of 100 at z 1.6449"
-    assert tr.wilson_lb(0, 10) == 0.0, "the bound is clamped at 0"
+DIM = 16  # the synthetic corpus' embedding width
+N_SERIES, PER = 20, 30  # the synthetic corpus: series of rows, the first 16 series train
 
 
 @budget()
@@ -64,29 +38,19 @@ def test_pick_threshold_low():
 
 
 @budget()
-def test_knn_matrix_features_matches_brute_force():
-    rng = np.random.default_rng(7)
-    e = rng.standard_normal((50, 8)).astype(np.float32)
-    e /= np.linalg.norm(e, axis=1, keepdims=True)
-    e[1] = e[0]  # a near pair in 2 series
-    y = (rng.random(50) < 0.4).astype(np.int8)
-    ser = np.array([f"s{i % 7}" for i in range(50)], dtype=object)
-    got = tr.knn_matrix_features(e, ser, tr.Bank(e, y, ser))
-    assert np.allclose(got, _brute_knn(e, ser, e, y, ser), atol=1e-5), "vectorised kNN equals the row-by-row rule"
-
-
-@budget(load="fs")
-def test_load_clip_224(tmp_path):
-    good = tmp_path / "unit.png"
-    Image.new("RGB", (40, 30), (255, 0, 0)).save(good)
-    rgb, clip_in = present(tr.load_clip_224(good))
-    assert rgb.shape == (30, 40, 3), "the RGB pixels keep the image's size"
-    assert clip_in.shape == (3, 224, 224), "CLIP's input is 224x224, channels first"
-    assert clip_in.dtype == np.float32, "CLIP's input is float32"
-    assert math.isclose(float(clip_in[0, 0, 0]), (1.0 - tr.CLIP_MEAN[0, 0, 0]) / tr.CLIP_STD[0, 0, 0], rel_tol=1e-6)
-    bad = tmp_path / "bad.png"
-    bad.write_bytes(b"not a png")
-    assert tr.load_clip_224(bad) is None, "an unreadable image is left out"
+def test_thresholds_are_picked_on_eligible_rows_only():
+    # 40 eligible rows: junk above 0.5 only; 200 probes (never scored) where junk sits low and keep high
+    oof = np.concatenate([np.linspace(0.0, 1.0, 40), np.linspace(0.0, 1.0, 200)])
+    y = np.concatenate([(np.linspace(0.0, 1.0, 40) > 0.5).astype(np.int8), np.r_[np.ones(100), np.zeros(100)]])
+    y = y.astype(np.int8)
+    eligible = np.r_[np.ones(40, dtype=bool), np.zeros(200, dtype=bool)]
+    junk_t, keep_t = tr.thresholds(oof, y, eligible, (1.0, 1.0))
+    want = (tr.pick_threshold_high(oof[:40], y[:40], 1.0), tr.pick_threshold_low(oof[:40], y[:40], 1.0))
+    assert (junk_t, keep_t) == want, "the thresholds come from the units the gate scores"
+    assert (junk_t, keep_t) != (
+        tr.pick_threshold_high(oof, y, 1.0),
+        tr.pick_threshold_low(oof, y, 1.0),
+    ), "the probes would move them"
 
 
 def _folder(root, name, info):
@@ -98,44 +62,42 @@ def _folder(root, name, info):
     return d
 
 
-def _src(tmp_path):
-    return tr.RowSource(tmp_path, store.index_of([]), ocr.word_lists(config.load()["junk"]))
-
-
-def _expected(where, text, has_info):
-    rgb = np.asarray(Image.new("RGB", (32, 48), "white"), dtype=np.uint8)
-    phash = ml_features.phash_features("block", KEY, "s", store.index_of([]))
-    inp = ml_features.TabularInput(
-        kind="block", rgb=rgb, where=where, is_joined=False, text=text, phash=phash, has_info=has_info
-    )
-    return ml_features.tabular_vector(inp, ocr.word_lists(config.load()["junk"]))
-
-
 @pytest.mark.parametrize(
-    ("info", "where", "text", "has_info"),
+    ("info", "want"),
     [
-        (json.dumps({"text": "visit site", "position": {"where": "bottom"}}).encode(), "bottom", "visit site", True),
-        (json.dumps({"text": None}).encode(), "", "", True),
-        (None, "", "", False),
-        (b"{not json", "", "", False),
+        (
+            {"text": "visit site", "reason": "kw", "position": {"where": "bottom", "rows": [100, 260]}},
+            ("visit site", "bottom", True, 160, False),
+        ),
+        ({"text": None, "reason": f"x; {candidates.REST_REASON}"}, ("", "", True, -1, True)),
+        (None, ("", "", False, -1, False)),
+        (b"{not json", ("", "", False, -1, False)),
     ],
-    ids=["info", "null-text", "missing", "corrupt"],
+    ids=["info", "rest-no-position", "missing", "corrupt"],
 )
 @budget(load="fs")
-def test_prep_row_reads_the_decided_folder(tmp_path, info, where, text, has_info):
-    _folder(tmp_path, "u1", info)
-    row = db.row(images="u1", kind="block", key=KEY, series_key="s", verdict="junk")
-    got = tr.prep_row(row, _src(tmp_path))
+def test_prep_row_reads_the_decided_folder(tmp_path, info, want):
+    _folder(tmp_path, "u1", json.dumps(info).encode() if isinstance(info, dict) else info)
+    got = tr.prep_row(db.row(id=7, images="u1"), tmp_path)
     assert got is not None, "a readable unit is prepped"
-    assert np.array_equal(got.tab, _expected(where, text, has_info)), "tabular features from info.json, as stored"
-    assert got.joined == 0, "no decided info.json holds a join: is_joined is False, as serving passes it"
+    assert (got.text, got.where, got.has_info, got.span, got.rest) == want, "info.json fields as stored"
+    assert got.row_id == 7, "the row's id"
+    assert got.clip_in.shape == (1, 3, 224, 224), "CLIP's input batch of 1 (ml_scorer.prep_clip)"
+    assert (got.pix.width, got.pix.height) == (32, 48), "the unit's size"
+
+
+@budget(load="fs")
+def test_prep_row_leaves_out_an_unreadable_unit(tmp_path):
+    (tmp_path / "u1").mkdir()
+    (tmp_path / "u1" / "unit.png").write_bytes(b"broken")
+    assert tr.prep_row(db.row(id=1, images="u1"), tmp_path) is None, "an unreadable unit is left out"
 
 
 class _FakeClip:
-    """A CLIP session that embeds each input as its first 512 pixel values, as (batch, 1, 512)."""
+    """A CLIP session that embeds each input as its first 512 values, as (batch, 1, 512)."""
 
     def __init__(self):
-        self.calls = 0
+        self.shapes = []
 
     def get_inputs(self):
         return [_Arg("pixel_values")]
@@ -144,10 +106,10 @@ class _FakeClip:
         return [_Arg("last_hidden_state"), _Arg("image_embeds")]
 
     def run(self, output_names, input_feed):
-        self.calls += 1
         assert output_names == ["image_embeds"], "the image embedding output is read"
         x = input_feed["pixel_values"]
-        return [x.reshape(len(x), -1)[:, None, :DIM] + 3.0]
+        self.shapes.append(x.shape)
+        return [x.reshape(len(x), -1)[:, None, :512] + 3.0]
 
 
 class _Arg:
@@ -156,33 +118,254 @@ class _Arg:
 
 
 @budget(load="fs")
-def test_build_dataset_round_trips_the_cache(tmp_path):
+def test_build_cache_round_trips(tmp_path):
     rng = np.random.default_rng(3)
     for name in ("a", "b", "c"):
         d = tmp_path / name
         d.mkdir()
         Image.fromarray(rng.integers(0, 255, (24, 24, 3), dtype=np.uint8)).save(d / "unit.png")
     (tmp_path / "c" / "unit.png").write_bytes(b"broken")
-    rows = [
-        db.row(images="a", kind="block", key=KEY, series_key="s1", verdict="junk"),
-        db.row(images="b", kind="band", key=KEY, series_key="s2", verdict="keep"),
-        db.row(images="c", kind="page", key=KEY, series_key="s1", verdict="keep"),
-    ]
-    ds = tr.build_dataset(rows, {"s1"}, _src(tmp_path), _FakeClip())
-    assert ds.y.tolist() == [1, 0], "the unreadable unit is left out; junk is 1"
-    assert ds.is_test.tolist() == [0, 1], "a train series' row is 0, another's 1"
-    assert ds.series.tolist() == ["s1", "s2"], "series kept per row"
-    assert ds.e_all.dtype == np.float32, "embeddings come back as float32"
-    assert np.allclose(np.linalg.norm(ds.e_all, axis=1), 1.0, atol=1e-3), "embeddings are unit length"
-    assert np.array_equal(ds.e_all, ds.e_all.astype(np.float16).astype(np.float32)), "rounded to float16, as cached"
+    rows = [db.row(id=1, images="a"), db.row(id=2, images="b"), db.row(id=3, images="c")]
+    clip = _FakeClip()
+    c = tr.build_cache(rows, tmp_path, clip)
+    assert clip.shapes == [(2, 3, 224, 224)], "a batch is (n, 3, 224, 224): prep_clip's batches of 1 joined"
+    assert c.ids.tolist() == [1, 2], "the unreadable unit is left out"
+    assert np.allclose(np.linalg.norm(c.emb, axis=1), 1.0, atol=1e-3), "embeddings are unit length"
+    assert np.array_equal(c.emb, c.emb.astype(np.float16).astype(np.float32)), "rounded to float16, as cached"
     cache = tmp_path / "cache.npz"
-    tr.save_dataset(cache, ds)
+    tr.save_cache(cache, c)
     with np.load(cache, allow_pickle=True) as stored:
-        assert stored["E_all"].dtype == np.float16, "the cache stores embeddings as float16"
-    back = tr.load_dataset(cache)
-    for name, a, b in zip(tr.Dataset._fields, ds, back, strict=True):
+        assert stored["emb"].dtype == np.float16, "the cache stores embeddings as float16"
+    back = tr.load_cache(cache)
+    for name, a, b in zip(tr.Cached._fields, c, back, strict=True):
         assert np.array_equal(a, b), f"{name} round-trips the cache"
         assert a.dtype == b.dtype, f"{name} keeps its type through the cache"
+
+
+@budget()
+def test_cache_name_follows_the_rows_clip_and_layout(monkeypatch):
+    rows = [db.row(id=1, verdict="junk", images="a"), db.row(id=2, verdict="keep", images="b")]
+    name = tr.cache_name(rows)
+    assert tr.cache_name(rows) == name, "the same rows: the same cache"
+    assert tr.cache_name(rows[:1]) != name, "a row gone: another cache"
+    assert tr.cache_name([rows[0], db.row(id=2, verdict="junk", images="b")]) != name, "a verdict changed"
+    monkeypatch.setattr(tr, "CACHE_VERSION", tr.CACHE_VERSION + 1)
+    assert tr.cache_name(rows) != name, "another cache layout"
+    monkeypatch.setattr(tr, "CLIP_REVISION", "0" * 40)
+    assert "_000000000000_" in tr.cache_name(rows), "the CLIP revision names the cache"
+
+
+@budget(load="fs")
+def test_save_cache_deletes_older_caches(tmp_path):
+    old = tmp_path / "full_dataset_old.npz"
+    old.write_bytes(b"old")
+    other = tmp_path / "keep.txt"
+    other.write_bytes(b"x")
+    c = _cached(np.arange(2), np.zeros((2, DIM), dtype=np.float32))
+    tr.save_cache(tmp_path / "full_dataset_new.npz", c)
+    assert not old.exists(), "an older cache is deleted"
+    assert other.exists(), "a file that is no cache stays"
+    assert (tmp_path / "full_dataset_new.npz").exists(), "the new cache stays"
+
+
+def _row(i, series, verdict, **cols):
+    """Return a decision row as ROWS reads it; cols: images, kind, decided_at."""
+    return db.row(
+        id=i,
+        series_key=series,
+        kind=cols.get("kind", "block"),
+        key=KEY,
+        verdict=verdict,
+        decider="claude",
+        decided_at=cols.get("decided_at", "2026-01-01"),
+        images=cols.get("images"),
+        superseded_by=None,
+        retired_by=None,
+        source=None,
+        chain=None,
+        credit=False,
+        bundle=False,
+        written_by=None,
+    )
+
+
+def _cached(ids, emb, *, text=None, span=100):
+    n = len(ids)
+    return tr.Cached(
+        np.asarray(ids, dtype=np.int64),
+        np.full((n, 11), 0.5, dtype=np.float32),
+        np.tile(np.array([[100, 50]], dtype=np.int32), (n, 1)),
+        np.array(text if text is not None else [""] * n, dtype=object),
+        np.array(["tail"] * n, dtype=object),
+        np.ones(n, dtype=np.int8),
+        np.full(n, span, dtype=np.int32),
+        np.zeros(n, dtype=np.int8),
+        np.asarray(emb, dtype=np.float32),
+    )
+
+
+@budget()
+def test_tabular_reads_the_index_and_the_current_words():
+    rows = [_row(1, "s1", "keep", images="u1")]
+    lone_junk = _row(2, "s2", "junk")  # imageless (an import): the only near neighbour
+    cp = tr.corpus(_cached([1], np.zeros((1, DIM)), text=["join our discord"]), rows)
+    words = ocr.word_lists(config.load()["junk"])
+    without = tr.tabular(cp, store.index_of(rows), words)
+    with_import = tr.tabular(cp, store.index_of([*rows, lone_junk]), words)
+    assert without[0, -4] == 64.0, "no other-series junk row: the max distance"
+    assert with_import[0, -4] == 0.0, "the imageless junk row is the pHash index's, as serving's"
+    assert with_import[0, -2] == 1.0, "and counts as a near junk row"
+    no_words: ocr.WordLists = {"keywords": [], "weak": [], "paired": [], "suppress": []}
+    assert tr.tabular(cp, store.index_of(rows), no_words)[0, 25] != without[0, 25], "text features use today's words"
+
+
+@budget()
+def test_corpus_marks_the_units_the_gate_scores():
+    kinds = ["block", "block", "block", "probe", "band", "piece"]
+    rows = [_row(i, "s1", "junk", images=f"u{i}", kind=k) for i, k in enumerate(kinds)]
+    c = _cached(range(6), np.zeros((6, DIM)))
+    c = c._replace(span=np.array([100, 900, -1, 100, -1, 20], dtype=np.int32))
+    c = c._replace(rest=np.array([0, 0, 0, 0, 0, 0], dtype=np.int8))
+    assert tr.corpus(c, rows).eligible.tolist() == [True, False, False, False, True, True], (
+        "a block of 40 to 800 rows, never a probe; band and piece always"
+    )
+    c = c._replace(rest=np.array([1, 0, 0, 0, 0, 0], dtype=np.int8))
+    assert not tr.corpus(c, rows).eligible[0], "a rest block is never scored"
+
+
+def _tiny_clip(path):
+    """Write a real ONNX CLIP stand-in: the first DIM values of each flattened input, named image_embeds."""
+    nodes = [
+        helper.make_node("Flatten", ["pixel_values"], ["flat"], axis=1),
+        helper.make_node("Slice", ["flat", "starts", "ends", "axes"], ["image_embeds"]),
+    ]
+    inits = [
+        helper.make_tensor("starts", TensorProto.INT64, [1], [0]),
+        helper.make_tensor("ends", TensorProto.INT64, [1], [DIM]),
+        helper.make_tensor("axes", TensorProto.INT64, [1], [1]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "tiny_clip",
+        [helper.make_tensor_value_info("pixel_values", TensorProto.FLOAT, [None, 3, 224, 224])],
+        [helper.make_tensor_value_info("image_embeds", TensorProto.FLOAT, [None, DIM])],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, str(path))
+
+
+def _synthetic():
+    """Return a separable corpus (rows and cache): N_SERIES series of PER rows with images, half junk, 1 import."""
+    rng = np.random.default_rng(11)
+    n = N_SERIES * PER
+    y = (np.arange(n) % 2).astype(np.int8)
+    rows = [
+        _row(
+            i + 1,
+            f"s{i // PER:02d}",
+            "junk" if y[i] else "keep",
+            images=f"u{i}",
+            decided_at=f"2026-01-{1 + i // PER:02d}",
+        )
+        for i in range(n)
+    ]
+    rows.append(_row(n + 1, store.GLOBAL, "junk"))  # an imageless global decision
+    e = rng.standard_normal((n, DIM)).astype(np.float32)
+    e[:, 0] += 3 * y
+    e /= np.linalg.norm(e, axis=1, keepdims=True)
+    c = _cached(np.arange(1, n + 1), e.astype(np.float16).astype(np.float32))
+    c = c._replace(stats=(c.stats + y[:, None]).astype(np.float32))
+    return rows, c
+
+
+SEPARABLE_TARGETS = ("--junk-oof-target", "1.0", "--keep-oof-target", "1.0")  # ordered cuts on separable data
+
+
+@pytest.fixture
+def trained(tmp_path, monkeypatch):
+    """Return a cache of the synthetic rows, the rows load_rows returns, and a real tiny CLIP."""
+    rows, c = _synthetic()
+    clip = tmp_path / "clip.onnx"
+    _tiny_clip(clip)
+    monkeypatch.setattr(tr, "hf_hub_download", lambda **_: str(clip))
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    tr.save_cache(cache / tr.cache_name([r for r in rows if r["images"] is not None]), c)
+    return tmp_path, cache
+
+
+@budget(seconds=30.0, load="pool")
+def test_main_writes_a_bundle_the_program_loads(trained):
+    tmp_path, cache = trained
+    out = tmp_path / "clip_b32_v9"
+    args = ["--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]
+    assert tr.main(args) == 0, "trains, reports and writes the bundle"
+    manifest = json.loads((out / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert set(manifest) == set(ml_scorer.Manifest.__annotations__), "every manifest field written"
+    assert manifest["model_id"] == "clip_b32_v9", "the model id is the folder's name"
+    assert len(manifest["linear_weights"]) == DIM, "the linear probe's weights, 1 per embedding dimension"
+    ml_scorer.open_bundle(out, "clip_b32_v9")  # the program loads it
+    assert not out.with_name("clip_b32_v9.part").exists(), "the staging folder was renamed"
+
+
+@budget(load="fs")
+def test_main_refuses_an_existing_out(trained):
+    tmp_path, cache = trained
+    live = tmp_path / "clip_b32_v1"
+    live.mkdir()
+    (live / "manifest.json").write_text("{}", encoding="utf-8")
+    assert tr.main(["--cache", str(cache), "--out", str(live)]) == 2, "an existing bundle folder exits 2"
+    assert (live / "manifest.json").read_text(encoding="utf-8") == "{}", "and is left untouched"
+    (tmp_path / "clip_b32_v2.part").mkdir()
+    assert tr.main(["--cache", str(cache), "--out", str(tmp_path / "clip_b32_v2")]) == 2, "a staging folder too"
+
+
+@budget(seconds=30.0, load="pool")
+def test_main_exits_1_on_a_refused_bundle(trained, monkeypatch):
+    tmp_path, cache = trained
+
+    def refuse(folder, want_id):
+        msg = f"ML manifest model_id {want_id!r} refused in {folder}"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(tr.ml_scorer, "open_bundle", refuse)
+    out = tmp_path / "clip_b32_v2"
+    assert tr.main(["--cache", str(cache), "--out", str(out)]) == 1, "a bundle the program refuses exits 1"
+    assert not out.exists(), "no bundle written"
+    assert not out.with_name("clip_b32_v2.part").exists(), "and no staging folder left"
+
+
+@budget(seconds=30.0, load="pool")
+def test_main_exits_1_on_a_parity_failure(trained, monkeypatch):
+    _, cache = trained
+
+    def fail(*_):
+        msg = "ONNX parity failed: 1.0"
+        raise tr.ParityError(msg)
+
+    monkeypatch.setattr(tr, "check_parity", fail)
+    assert tr.main(["--cache", str(cache)]) == 1, "a parity failure exits 1"
+
+
+@budget(seconds=30.0, load="pool")
+def test_evaluation_index_leaves_out_only_the_test_series(trained, monkeypatch):
+    _, cache = trained
+    indexed = []
+    real = store.index_of
+    monkeypatch.setattr(tr.store, "index_of", lambda rs: indexed.append(list(rs)) or real(indexed[-1]))
+    assert tr.main(["--cache", str(cache)]) == 0
+    keys = {r["series_key"] for r in indexed[0]}
+    assert store.GLOBAL in keys, "the global decisions are in the evaluation index"
+    assert keys == {f"s{i:02d}" for i in range(16)} | {store.GLOBAL}, "every series but the test series"
+    assert len(indexed) == 1, "without --out the full index is not built"
+
+
+@budget(load="fs")
+def test_main_exits_2_on_a_bad_config(tmp_path):
+    assert tr.main(["--config", str(tmp_path / "missing.yaml")]) == 2, "a config that does not load exits 2"
 
 
 @budget(load="pool")
@@ -198,87 +381,63 @@ def test_check_parity_raises_on_a_mismatch():
         tr.check_parity(head, x, probs + 0.01)
 
 
-def _corpus(n_series=20, per=30):
-    """Return a separable synthetic corpus: 20 series of 30 rows, the first 16 train; half junk."""
-    rng = np.random.default_rng(11)
-    n = n_series * per
-    y = (np.arange(n) % 2).astype(np.int8)
-    x_tab = rng.random((n, 32), dtype=np.float32)
-    x_tab[:, 0] += y
-    x_tab[:, 2] = 100.0  # short units: eligible blocks
-    e = rng.standard_normal((n, 16)).astype(np.float32)
-    e[:, 0] += 3 * y
-    e /= np.linalg.norm(e, axis=1, keepdims=True)
-    series = np.array([f"s{i // per}" for i in range(n)], dtype=object)
-    is_test = (np.arange(n) // per >= 16).astype(np.int8)
-    kinds = np.array(["block"] * n, dtype=object)
-    return tr.Dataset(x_tab, e.astype(np.float16).astype(np.float32), y, is_test, series, kinds, np.zeros(n, np.int8))
+def _old_knn(emb, series_key, matrix, verdicts, series):
+    """Return serving's kNN as it was before plan ml-audit 3b, 1 bank row at a time: knn_matrix's reference."""
+    if matrix.shape[0] == 0:
+        return (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)
+    sims = matrix @ emb
+    junk, keep, junk_ser, keep_ser = [], [], set(), set()
+    for s_val, verd, sk in zip(sims.tolist(), verdicts, series, strict=True):
+        if sk == series_key:
+            continue
+        if verd == "junk":
+            junk.append(s_val)
+            if s_val >= 0.85:
+                junk_ser.add(sk)
+        else:
+            keep.append(s_val)
+            if s_val >= 0.85:
+                keep_ser.add(sk)
+    max_j = max(junk) if junk else -1.0
+    max_k = max(keep) if keep else -1.0
+    top_j = sum(sorted(junk, reverse=True)[:3]) / 3 if len(junk) >= 3 else max_j
+    top_k = sum(sorted(keep, reverse=True)[:3]) / 3 if len(keep) >= 3 else max_k
+    return (max_j, max_k, top_j, top_k, float(len(junk_ser)), float(len(keep_ser)), max_j - max_k)
 
 
-@pytest.fixture
-def cached(tmp_path, monkeypatch):
-    """Return a prebuilt cache and a stand-in CLIP file; the database must not be read."""
-    clip = tmp_path / "clip.onnx"
-    clip.write_bytes(b"clip")
-    monkeypatch.setattr(tr, "hf_hub_download", lambda **_: str(clip))
-
-    def no_db(_cfg):
-        msg = "a cache hit reads no database"
-        raise AssertionError(msg)
-
-    monkeypatch.setattr(tr.db, "read_only_snapshot", no_db)
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    tr.save_dataset(cache / "full_dataset_test_v1.npz", _corpus())
-    return tmp_path, cache
+def _clustered(rng, n_centres, per, dim, spread):
+    centres = rng.standard_normal((n_centres, dim))
+    pts = np.repeat(centres, per, axis=0) + spread * rng.standard_normal((n_centres * per, dim))
+    return (pts / np.linalg.norm(pts, axis=1, keepdims=True)).astype(np.float32)
 
 
-@budget(seconds=30.0, load="pool")
-def test_main_on_a_cache_writes_a_bundle(cached):
-    tmp_path, cache = cached
-    out = tmp_path / "bundle"
-    code = tr.main(["--cache", str(cache), "--model-id", "test_v1", "--out", str(out)])
-    assert code == 0, "a cache hit trains, reports and writes the bundle"
-    manifest = json.loads((out / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
-    assert set(manifest) == set(ml_scorer.Manifest.__annotations__), "every manifest field written"
-    assert manifest["model_id"] == "test_v1", "the manifest names the model"
-    assert manifest["clip_sha256"] == tr.sha256_file(out / tr.CLIP_OUT_NAME), "the CLIP file copied and hashed"
-    assert len(manifest["linear_weights"]) == 16, "the linear probe's weights, 1 per embedding dimension"
-    assert (out / tr.HEAD_OUT_NAME).is_file(), "the head written"
+@budget()
+def test_knn_matrix_matches_the_old_serving_loop():
+    rng = np.random.default_rng(7)
+    bank = _clustered(rng, 6, 20, 32, 0.15)  # 6 tight clusters: many similarities above 0.85
+    ser = np.array([f"s{i % 9}" for i in range(len(bank))], dtype=object)
+    y = (rng.random(len(bank)) < 0.4).astype(np.int8)
+    verdicts = ["junk" if v else "keep" for v in y.tolist()]
+    queries = np.vstack([bank[:40], _clustered(rng, 4, 10, 32, 0.15)])  # own rows included: same-series duplicates
+    q_ser = np.array([f"s{i % 11}" for i in range(len(queries))], dtype=object)
+    got = ml_features.knn_matrix(queries, q_ser, bank, y, ser)
+    want = np.array([_old_knn(q, s, bank, verdicts, ser.tolist()) for q, s in zip(queries, q_ser, strict=True)])
+    assert np.abs(got - want).max() <= 1e-5, "the vectorised kNN equals the old loop"
+    assert got[:, 4].max() >= 2, "the series counts are exercised"
 
 
-@budget(seconds=30.0, load="pool")
-def test_main_exits_1_on_a_parity_failure(cached, monkeypatch):
-    _, cache = cached
-
-    def fail(*_):
-        msg = "ONNX parity failed: 1.0"
-        raise tr.ParityError(msg)
-
-    monkeypatch.setattr(tr, "check_parity", fail)
-    assert tr.main(["--cache", str(cache), "--model-id", "test_v1"]) == 1, "a parity failure exits 1"
-
-
-@budget(load="fs")
-def test_main_exits_2_on_a_bad_config(tmp_path):
-    assert tr.main(["--config", str(tmp_path / "missing.yaml")]) == 2, "a config that does not load exits 2"
-
-
-@budget(load="fs")
-def test_cache_build_indexes_train_series_only(tmp_path, monkeypatch):
-    rows = [
-        db.row(series_key="old", decided_at="2026-01-01"),
-        db.row(series_key="new", decided_at="2026-06-01"),
-    ]
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
-    indexed = []
-    empty = store.index_of([])
-    monkeypatch.setattr(tr.store, "index_of", lambda rs: indexed.append(list(rs)) or empty)
-    monkeypatch.setattr(tr.ort, "InferenceSession", lambda *_, **__: _FakeClip())
-    built = _corpus()
-    monkeypatch.setattr(tr, "build_dataset", lambda *_: built)
-    cache = tmp_path / "c.npz"
-    ds = tr.dataset(config.load(), cache, tmp_path / "clip.onnx")
-    assert indexed == [[rows[0]]], "the pHash index holds the train series' rows only: no test-series leak"
-    assert ds is built, "the built corpus is returned"
-    assert cache.is_file(), "and cached"
+@pytest.mark.parametrize(
+    ("bank_ser", "bank_y"),
+    [([], []), (["own", "own"], [1, 0]), (["a", "b"], [1, 1]), (["a"], [0])],
+    ids=["empty", "own-series-only", "fewer-than-3-junk", "keep-only"],
+)
+@budget()
+def test_knn_matrix_edge_banks(bank_ser, bank_y):
+    rng = np.random.default_rng(3)
+    q = _clustered(rng, 1, 1, 8, 0.0)
+    bank = _clustered(rng, len(bank_ser), 1, 8, 0.0) if bank_ser else np.zeros((0, 0), dtype=np.float32)
+    got = ml_features.knn_matrix(
+        q, np.array(["own"], dtype=object), bank, np.array(bank_y, dtype=np.int8), np.array(bank_ser, dtype=object)
+    )
+    want = _old_knn(q[0], "own", bank, ["junk" if v else "keep" for v in bank_y], bank_ser)
+    assert np.allclose(got[0], want, atol=1e-6), "the edge cases give the old loop's values"

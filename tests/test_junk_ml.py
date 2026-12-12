@@ -11,7 +11,7 @@ import pytest
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
-from manga_pipeline import config, db, errors, incidents, status, workflow
+from manga_pipeline import config, db, errors, incidents, status, strip, workflow
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
@@ -97,7 +97,7 @@ CLIP_SHA = hashlib.sha256(b"fake-clip-onnx").hexdigest()  # every test bundle's 
 def _bank(n: int = ml_scorer.MIN_BANK) -> store.EmbeddingBank:
     """Return a bank of n rows of other series (scoring needs MIN_BANK)."""
     matrix = np.tile(np.array([[0.0, 0.0, 1.0, 0.0]], dtype=np.float32), (n, 1))
-    return store.EmbeddingBank(matrix, ("keep",) * n, ("Other",) * n)
+    return store.EmbeddingBank(matrix, np.zeros(n, dtype=np.int8), np.array(["Other"] * n, dtype=object))
 
 
 @budget(load="pure")
@@ -106,7 +106,12 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
     rgb[20:40, 50:150] = 20
     tab = ml_features.tabular_vector(
         ml_features.TabularInput(
-            "block", rgb, "tail", is_joined=False, text="Join our Discord!", phash=(64.0, 64.0, 0.0, 0.0)
+            "block",
+            ml_features.pixels(rgb),
+            "tail",
+            is_joined=False,
+            text="Join our Discord!",
+            phash=(64.0, 64.0, 0.0, 0.0),
         ),
         WORDS,
     )
@@ -117,8 +122,8 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
 
     bank = store.EmbeddingBank(
         matrix=np.array([[1.0, 0.0], [0.9, 0.43589], [0.0, 1.0]], dtype=np.float32),
-        verdicts=("junk", "junk", "keep"),
-        series=("Own", "Other", "Other2"),
+        y=np.array([1, 1, 0], dtype=np.int8),
+        series=np.array(["Own", "Other", "Other2"], dtype=object),
     )
     emb = np.array([1.0, 0.0], dtype=np.float32)
     knn = ml_features.knn_features(emb, "Own", bank)
@@ -214,7 +219,7 @@ def test_ml_embeddings_sync_missing_embeds_active_non_ml_only(tmp_path, monkeypa
         assert ml_embeddings.sync_missing(cfg, conn) == 0, "idempotent on second run"
         bank = store.embeddings(conn, CLIP_SHA)
         assert bank.matrix.shape == (1, 4)
-        assert bank.verdicts == ("junk",)
+        assert bank.y.tolist() == [1], "the junk row's label"
 
 
 @budget(load="pure")
@@ -245,6 +250,27 @@ def test_ml_eligible_guards_probe_joined_short_rest_offered_and_open():
     assert junk_stage.ml_eligible(sc_strip, logo, None) is False, "logo excluded"
     assert junk_stage.ml_eligible(sc_strip, offered, None) is False, "offered unit excluded"
     assert junk_stage.ml_eligible(sc_strip, piece, None) is True, "piece eligible (bundled or unbundled)"
+
+
+@pytest.mark.parametrize(
+    ("kind", "span", "rest", "want"),
+    [
+        ("block", 200, False, True),
+        ("block", strip.MIN_EDGE_BLOCK_PX - 1, False, False),
+        ("block", ocr.MAX_WEAK_PX + 1, False, False),
+        ("block", ocr.MAX_WEAK_PX, False, True),
+        ("block", None, False, False),
+        ("block", 200, True, False),
+        ("probe", 200, False, False),
+        ("band", None, False, True),
+        ("page", None, False, True),
+        ("piece", 30, False, True),
+        ("logo", None, False, False),
+    ],
+)
+@budget(load="pure")
+def test_scorable_is_the_gates_rule(kind, span, rest, want):
+    assert ml_features.scorable(kind, span, rest=rest) is want, "the units the ML gate scores, by shape"
 
 
 @budget(load="pool", seconds=30)

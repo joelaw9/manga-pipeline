@@ -1,17 +1,21 @@
 """Offline trainer of the local ML junk gate's bundle (SPEC "Junk decisions"): CLIP-ViT-B/32 + LightGBM head.
 
-Reads active non-`ml` decisions with images (`junk_decision`, `paths.candidates/decided/`), embeds their units with CLIP
-into a cache (`--cache`; a later run with the same `--model-id` reads it and no database), reports held-out precision on
-the newest 20% of series, and with `--out` writes a bundle (`ml_scorer.Manifest`) trained on every row. Read only, no
-lock. Needs the `train` dependency group.
+Reads the active non-`ml` junk and keep decisions of the scored kinds in 1 snapshot: those with images
+(`paths.candidates/decided/`) are trained on, all of them are the pHash index, as serving's store index holds them.
+Each readable unit's pixel statistics, `info.json` fields and CLIP embedding go into a cache (`--cache`), named by the
+CLIP revision, the cache layout and the training rows, so a later run on the same rows embeds nothing. The tabular
+features are built after load. Reports held-out precision on the newest 20% of series, on the units the ML gate
+scores (`ml_features.scorable`), and with `--out` writes a bundle (`ml_scorer.Manifest`) trained on every row: built
+in `<out>.part/`, loaded by `ml_scorer.open_bundle` as the program loads it, then renamed. The model id is the
+`--out` folder's name. Read only, no lock. Needs the `train` dependency group.
 
-python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--out DIR] [--model-id ID]
+python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--out DIR]
 """
 
 import argparse
 import hashlib
 import json
-import math
+import shutil
 import sys
 import time
 from collections.abc import Iterator, Sequence
@@ -32,7 +36,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupKFold
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, status
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
 
 CACHE_DEFAULT = "state/ml-cache"
@@ -41,8 +45,7 @@ CLIP_HF_FILE = "onnx/vision_model_quantized.onnx"
 CLIP_REVISION = "6b7c523703ae26e39be4b03774966f8571c7f523"  # serves sha256 583fd111…, clip_b32_v1's CLIP
 CLIP_OUT_NAME = "clip_b32_int8.onnx"
 HEAD_OUT_NAME = "junk_head.onnx"
-CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32).reshape(3, 1, 1)
-CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32).reshape(3, 1, 1)
+CACHE_VERSION = 2  # the cache's layout: raise it when the fields it stores change
 TRAIN_SHARE = 0.80  # the earliest series by first decision train; the rest test
 BATCH_SIZE = 64
 IO_WORKERS = 12
@@ -50,9 +53,6 @@ PROGRESS_BATCHES = 25
 FOLDS = 5
 LINEAR_ALPHA = 0.5  # 1 / C for C 2.0 (scikit-learn 1.10 replaces C with alpha; same results)
 LINEAR_ITER = 500
-KNN_NEAR = 0.85
-KNN_CHUNK = 512  # queries per similarity matrix
-TOP = 3  # the kNN top-k mean's k
 CLS_RANK = 3  # a CLIP output of (batch, tokens, dim): the first token is the image embedding
 PARITY_MAX = 1e-5
 MIN_HITS = 20
@@ -69,18 +69,24 @@ WHERE superseded_by IS NULL AND retired_by IS NULL
   AND decider <> 'ml'
   AND kind IN ('block', 'probe', 'band', 'page', 'piece')
   AND verdict IN ('junk', 'keep')
-  AND images IS NOT NULL
 ORDER BY decided_at, id
 """
 
 type F32 = NDArray[np.float32]
 type F64 = NDArray[np.float64]
 type I8 = NDArray[np.int8]
+type I32 = NDArray[np.int32]
+type I64 = NDArray[np.int64]
+type Mask = NDArray[np.bool_]
 type Obj = NDArray[np.object_]
 
 
 class ParityError(Exception):
     """The exported ONNX head disagrees with the LightGBM model it came from."""
+
+
+class BundleError(Exception):
+    """The bundle written is one the program refuses to load (`ml_scorer.open_bundle`)."""
 
 
 class Named(Protocol):
@@ -108,58 +114,49 @@ class ClipSession(Protocol):
         ...
 
 
-class Bank(NamedTuple):
-    """The kNN bank: embeddings, labels and series of the labelled rows."""
-
-    e: F32
-    y: I8
-    series: Obj
-
-
-class RowSource(NamedTuple):
-    """Where a decision row's features come from: its decided folder root, the train-series pHash index, word lists."""
-
-    decided_root: Path
-    train_idx: store.Index
-    words: ocr.WordLists
-
-
 class Prepped(NamedTuple):
-    """1 decision row ready to embed: its CLIP input, tabular features and join flag."""
+    """1 decision row ready to embed: its id, CLIP input batch of 1, pixels and `info.json` fields."""
 
-    row: db.Row
+    row_id: int
     clip_in: F32
-    tab: F32
-    joined: int
+    pix: ml_features.Pixels
+    text: str
+    where: str
+    has_info: bool
+    span: int  # the stored strip rows' span, -1 when none is stored
+    rest: bool
 
 
-class Dataset(NamedTuple):
-    """The cached corpus: per row its tabular features, CLIP embedding, label, test flag, series, kind, join flag."""
+class Cached(NamedTuple):
+    """The cache: per readable training row its id, pixels, `info.json` fields and CLIP embedding."""
 
-    x_tab: F32
-    e_all: F32
-    y: I8
-    is_test: I8
-    series: Obj
+    ids: I64
+    stats: F32  # (n, 11) ml_features.pixel_features
+    size: I32  # (n, 2) width, height
+    text: Obj
+    where: Obj
+    has_info: I8
+    span: I32  # -1: no stored rows
+    rest: I8
+    emb: F32
+
+
+class Corpus(NamedTuple):
+    """The cached rows with what the decision rows give them: kind, key, series, label, eligibility and split."""
+
+    cached: Cached
     kinds: Obj
-    is_joined: I8
+    keys: Obj
+    series: Obj
+    y: I8
+    eligible: Mask
+    is_test: Mask
 
 
 def out(line: str) -> None:
     """Write 1 report line."""
     sys.stdout.write(f"{line}\n")
     sys.stdout.flush()
-
-
-def wilson_lb(k: int, n: int, z: float = 1.6449) -> float:
-    """Return the Wilson lower bound of k successes in n (0 for n 0)."""
-    if n == 0:
-        return 0.0
-    p = k / n
-    denom = 1.0 + z * z / n
-    center = p + z * z / (2.0 * n)
-    rad = z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * n)) / n)
-    return max(0.0, (center - rad) / denom)
 
 
 def sha256_file(path: Path) -> str:
@@ -169,19 +166,6 @@ def sha256_file(path: Path) -> str:
         while chunk := f.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
-
-
-def load_clip_224(path: Path) -> tuple[NDArray[np.uint8], F32] | None:
-    """Return the image's RGB pixels and its normalised 224x224 CLIP input, or None for an unreadable image."""
-    try:
-        with Image.open(path) as im:
-            rgb_im = im.convert("RGB")
-            rgb = np.asarray(rgb_im, dtype=np.uint8)
-            resized = rgb_im.resize((224, 224), Image.Resampling.BILINEAR)
-            arr = np.asarray(resized, dtype=np.float32).transpose(2, 0, 1) / 255.0
-            return rgb, ((arr - CLIP_MEAN) / CLIP_STD).astype(np.float32)
-    except (OSError, ValueError):
-        return None
 
 
 def pick_threshold_high(probs: F64, y_true: I8, target_prec: float, min_hits: int = MIN_HITS) -> float:
@@ -210,68 +194,31 @@ def pick_threshold_low(probs: F64, y_true: I8, target_prec: float, min_hits: int
     return best_t
 
 
-def knn_matrix_features(e_q: F32, ser_q: Obj, bank: Bank) -> F32:
-    """Return the 7 leak-free kNN features of each query against the bank's other-series rows."""
-    e_b, y_b, ser_b = bank
-    chunk = KNN_CHUNK
-    n = len(e_q)
-    feats = np.zeros((n, 7), dtype=np.float32)
-    j_mask = y_b == 1
-    k_mask = y_b == 0
-    for i in range(0, n, chunk):
-        eq = e_q[i : i + chunk]
-        sq = ser_q[i : i + chunk]
-        sims = eq @ e_b.T
-        for j in range(len(eq)):
-            srow = sims[j]
-            other = ser_b != sq[j]
-            jm = j_mask & other
-            km = k_mask & other
-            sj = srow[jm]
-            sk = srow[km]
-            max_j = float(sj.max()) if len(sj) else -1.0
-            max_k = float(sk.max()) if len(sk) else -1.0
-            t3j = float(np.partition(sj, -TOP)[-TOP:].mean()) if len(sj) >= TOP else max_j
-            t3k = float(np.partition(sk, -TOP)[-TOP:].mean()) if len(sk) >= TOP else max_k
-            nj_ser = len(set(ser_b[jm & (srow >= KNN_NEAR)]))
-            nk_ser = len(set(ser_b[km & (srow >= KNN_NEAR)]))
-            feats[i + j] = [max_j, max_k, t3j, t3k, float(nj_ser), float(nk_ser), max_j - max_k]
-    return feats
-
-
-def prep_row(row: db.Row, src: RowSource) -> Prepped | None:
-    """Return the row's CLIP input and tabular features from its decided folder, or None for an unreadable unit."""
-    img_dir = src.decided_root / str(row["images"])
-    res = load_clip_224(img_dir / "unit.png")
-    if res is None:
+def prep_row(row: db.Row, decided_root: Path) -> Prepped | None:
+    """Return the row's CLIP input, pixels and `info.json` fields from its decided folder (None: unreadable unit)."""
+    img_dir = decided_root / str(row["images"])
+    try:
+        with Image.open(img_dir / "unit.png") as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    except (OSError, ValueError):
         return None
-    rgb, clip_in = res
-    has_info = False
-    where = ""
-    text = ""
+    has_info, where, text, span, rest = False, "", "", -1, False
     if (img_dir / "info.json").is_file():
         try:
             info = candidates.read_info(img_dir)
+        except (OSError, ValueError):
+            info = None
+        if info is not None:
             has_info = True
             pos = info.get("position")
-            where = str(pos.get("where", "")) if pos is not None else ""
+            if pos is not None:
+                where = str(pos.get("where", ""))
+                rows = pos.get("rows")  # a strip unit's [start, end)
+                if rows:
+                    span = int(rows[1]) - int(rows[0])
             text = str(info.get("text") or "")
-        except (OSError, ValueError):
-            pass
-    phash = ml_features.phash_features(row["kind"], row["key"], row["series_key"], src.train_idx)
-    tab = ml_features.tabular_vector(
-        ml_features.TabularInput(
-            kind=row["kind"],
-            rgb=rgb,
-            where=where,
-            is_joined=False,  # as serving passes it: no decided info.json holds a join
-            text=text,
-            phash=phash,
-            has_info=has_info,
-        ),
-        src.words,
-    )
-    return Prepped(row, clip_in, tab, 0)
+            rest = candidates.REST_REASON in str(info.get("reason") or "")
+    return Prepped(int(row["id"]), ml_scorer.prep_clip(rgb), ml_features.pixels(rgb), text, where, has_info, span, rest)
 
 
 def _batches(rows: Sequence[db.Row]) -> Iterator[tuple[int, Sequence[db.Row]]]:
@@ -279,91 +226,98 @@ def _batches(rows: Sequence[db.Row]) -> Iterator[tuple[int, Sequence[db.Row]]]:
         yield start, rows[start : start + BATCH_SIZE]
 
 
-def build_dataset(rows: Sequence[db.Row], train_series: set[str], src: RowSource, sess: ClipSession) -> Dataset:
-    """Embed every readable row with CLIP; embeddings are kept as float16, as the cache stores them."""
+def build_cache(rows: Sequence[db.Row], decided_root: Path, sess: ClipSession) -> Cached:
+    """Read and embed every readable row; embeddings are kept as float16, as the cache stores them."""
     in_name = sess.get_inputs()[0].name
     out_names = [o.name for o in sess.get_outputs()]
     out_name = "image_embeds" if "image_embeds" in out_names else out_names[0]
-    x_list: list[F32] = []
-    e_list: list[NDArray[np.float16]] = []
-    y_list: list[int] = []
-    te_list: list[int] = []
-    ser_list: list[str] = []
-    kind_list: list[str] = []
-    join_list: list[int] = []
+    items: list[Prepped] = []
+    embs: list[NDArray[np.float16]] = []
     t1 = time.perf_counter()
 
     def prep(row: db.Row) -> Prepped | None:
-        return prep_row(row, src)
+        return prep_row(row, decided_root)
 
     with ThreadPoolExecutor(max_workers=IO_WORKERS) as pool:
         for start, chunk in _batches(rows):
             prepped = [item for item in pool.map(prep, chunk) if item is not None]
             if not prepped:
                 continue
-            x_clip = np.stack([item.clip_in for item in prepped], axis=0)
+            x_clip = np.concatenate([item.clip_in for item in prepped], axis=0)
             arr = np.asarray(sess.run([out_name], {in_name: x_clip})[0], dtype=np.float32)
             vecs = arr[:, 0, :] if arr.ndim == CLS_RANK else arr
             vecs = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8)
-            for item, emb in zip(prepped, vecs, strict=True):
-                x_list.append(item.tab)
-                e_list.append(emb.astype(np.float16))
-                y_list.append(1 if item.row["verdict"] == "junk" else 0)
-                te_list.append(0 if item.row["series_key"] in train_series else 1)
-                ser_list.append(item.row["series_key"])
-                kind_list.append(item.row["kind"])
-                join_list.append(item.joined)
+            items += prepped
+            embs += [emb.astype(np.float16) for emb in vecs]
             if (start // BATCH_SIZE) % PROGRESS_BATCHES == 0 and start > 0:
                 dt = time.perf_counter() - t1
                 out(f"  processed {start}/{len(rows)} ({dt:.1f}s, {dt / start * 1000:.1f} ms/img)")
-    return Dataset(
-        np.stack(x_list, axis=0).astype(np.float32),
-        np.stack(e_list, axis=0).astype(np.float32),
-        np.array(y_list, dtype=np.int8),
-        np.array(te_list, dtype=np.int8),
-        np.array(ser_list, dtype=object),
-        np.array(kind_list, dtype=object),
-        np.array(join_list, dtype=np.int8),
+    return Cached(
+        np.array([i.row_id for i in items], dtype=np.int64),
+        np.array([i.pix.stats for i in items], dtype=np.float32).reshape(len(items), -1),
+        np.array([(i.pix.width, i.pix.height) for i in items], dtype=np.int32).reshape(len(items), 2),
+        np.array([i.text for i in items], dtype=object),
+        np.array([i.where for i in items], dtype=object),
+        np.array([i.has_info for i in items], dtype=np.int8),
+        np.array([i.span for i in items], dtype=np.int32),
+        np.array([i.rest for i in items], dtype=np.int8),
+        np.stack(embs, axis=0).astype(np.float32) if embs else np.zeros((0, 0), dtype=np.float32),
     )
 
 
-def save_dataset(path: Path, ds: Dataset) -> None:
-    """Write the cache (embeddings as float16) through `<name>.part`, so a cut-short write leaves no cache."""
+def save_cache(path: Path, c: Cached) -> None:
+    """Write the cache (embeddings as float16) through `<name>.part`, then delete every other cache in its folder."""
     part = path.with_name(f"{path.name}.part")
     with part.open("wb") as f:
         np.savez_compressed(
             f,
-            X_tab=ds.x_tab,
-            E_all=ds.e_all.astype(np.float16),
-            y=ds.y,
-            is_test=ds.is_test,
-            series=ds.series,
-            kinds=ds.kinds,
-            is_joined=ds.is_joined,
+            ids=c.ids,
+            stats=c.stats,
+            size=c.size,
+            text=c.text,
+            where=c.where,
+            has_info=c.has_info,
+            span=c.span,
+            rest=c.rest,
+            emb=c.emb.astype(np.float16),
         )
     part.replace(path)
+    for old in path.parent.glob("full_dataset_*.npz"):
+        if old != path:
+            old.unlink()
 
 
-def load_dataset(path: Path) -> Dataset:
+def load_cache(path: Path) -> Cached:
     """Read the cache (embeddings back as float32)."""
     with np.load(path, allow_pickle=True) as d:
-        return Dataset(
-            np.asarray(d["X_tab"], dtype=np.float32),
-            np.asarray(d["E_all"]).astype(np.float32),
-            np.asarray(d["y"], dtype=np.int8),
-            np.asarray(d["is_test"], dtype=np.int8),
-            np.asarray(d["series"], dtype=object),
-            np.asarray(d["kinds"], dtype=object),
-            np.asarray(d["is_joined"], dtype=np.int8),
+        return Cached(
+            np.asarray(d["ids"], dtype=np.int64),
+            np.asarray(d["stats"], dtype=np.float32),
+            np.asarray(d["size"], dtype=np.int32),
+            np.asarray(d["text"], dtype=object),
+            np.asarray(d["where"], dtype=object),
+            np.asarray(d["has_info"], dtype=np.int8),
+            np.asarray(d["span"], dtype=np.int32),
+            np.asarray(d["rest"], dtype=np.int8),
+            np.asarray(d["emb"]).astype(np.float32),
         )
+
+
+def cache_name(train_rows: Sequence[db.Row]) -> str:
+    """Return the cache file's name: the CLIP revision, the cache layout and a digest of the training rows."""
+    h = hashlib.sha256()
+    for r in train_rows:
+        h.update(f"{r['id']}|{r['verdict']}|{r['images']}\n".encode())
+    return f"full_dataset_{CLIP_REVISION[:12]}_c{CACHE_VERSION}_{h.hexdigest()[:12]}.npz"
 
 
 def load_rows(cfg: config.Config) -> list[db.Row]:
-    """Return the active non-`ml` junk and keep decisions with images, oldest first, in 1 snapshot."""
+    """Return the active non-`ml` junk and keep decisions of the scored kinds, oldest first, in 1 snapshot."""
     t0 = time.perf_counter()
     with db.read_only_snapshot(cfg) as conn:
         rows = conn.execute(ROWS).fetchall()
-    out(f"Loaded {len(rows)} active non-ML rows with images in {time.perf_counter() - t0:.1f}s")
+    n_img = sum(1 for r in rows if r["images"] is not None)
+    out(f"Loaded {len(rows)} active non-ML rows ({n_img} with images) in {time.perf_counter() - t0:.1f}s")
     return rows
 
 
@@ -378,6 +332,62 @@ def train_series_of(rows: Sequence[db.Row]) -> set[str]:
     cut = int(len(ordered) * TRAIN_SHARE)
     out(f"Series split: {cut} train, {len(ordered) - cut} test (0 overlap)")
     return set(ordered[:cut])
+
+
+def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
+    """Return the cached rows joined to their decision rows: kind, key, series, label, eligibility and test flag."""
+    by_id = {int(r["id"]): r for r in train_rows}
+    rows = [by_id[int(i)] for i in c.ids]
+    train_series = train_series_of(train_rows)
+    kinds = np.array([r["kind"] for r in rows], dtype=object)
+    span = [int(s) if s >= 0 else None for s in c.span.tolist()]
+    eligible = np.array(
+        [
+            ml_features.scorable(k, s, rest=bool(r))
+            for k, s, r in zip(kinds.tolist(), span, c.rest.tolist(), strict=True)
+        ],
+        dtype=np.bool_,
+    )
+    return Corpus(
+        c,
+        kinds,
+        np.array([r["key"] for r in rows], dtype=object),
+        np.array([r["series_key"] for r in rows], dtype=object),
+        np.array([1 if r["verdict"] == "junk" else 0 for r in rows], dtype=np.int8),
+        eligible,
+        np.array([r["series_key"] not in train_series for r in rows], dtype=np.bool_),
+    )
+
+
+def tabular(cp: Corpus, index: store.Index, words: ocr.WordLists) -> F32:
+    """Return each row's 32 tabular features, its pHash features against `index`."""
+    t0 = time.perf_counter()
+    c = cp.cached
+    vecs = [
+        ml_features.tabular_vector(
+            ml_features.TabularInput(
+                kind=str(cp.kinds[i]),
+                pix=ml_features.Pixels(int(c.size[i, 0]), int(c.size[i, 1]), tuple(c.stats[i].tolist())),
+                where=str(c.where[i]),
+                is_joined=False,  # as serving passes it: no decided info.json holds a join
+                text=str(c.text[i]),
+                phash=ml_features.phash_features(str(cp.kinds[i]), str(cp.keys[i]), str(cp.series[i]), index),
+                has_info=bool(c.has_info[i]),
+            ),
+            words,
+        )
+        for i in range(len(cp.y))
+    ]
+    out(f"Tabular features of {len(vecs)} rows in {time.perf_counter() - t0:.1f}s")
+    return np.stack(vecs, axis=0).astype(np.float32)
+
+
+def knn(e_q: F32, ser_q: Obj, e_b: F32, y_b: I8, ser_b: Obj) -> F32:
+    """Return the 7 kNN features (`ml_features.knn_matrix`) of each query against the bank, timed."""
+    t0 = time.perf_counter()
+    feats = ml_features.knn_matrix(e_q, ser_q, e_b, y_b, ser_b)
+    out(f"kNN features of {len(e_q)} rows in {time.perf_counter() - t0:.1f}s")
+    return feats
 
 
 def classifier() -> lgb.LGBMClassifier:
@@ -420,6 +430,14 @@ def oof_head(x: F32, y: I8, groups: Obj) -> F64:
     return oof
 
 
+def thresholds(oof: F64, y: I8, eligible: Mask, targets: tuple[float, float]) -> tuple[float, float]:
+    """Return the (junk, keep) thresholds picked on the eligible rows' OOF at the (junk, keep) precision targets."""
+    return (
+        pick_threshold_high(oof[eligible], y[eligible], targets[0]),
+        pick_threshold_low(oof[eligible], y[eligible], targets[1]),
+    )
+
+
 def head_onnx(clf: lgb.LGBMClassifier, width: int) -> bytes:
     """Return the head exported as ONNX (probabilities as a plain tensor)."""
     model = convert_lightgbm(clf, initial_types=[("input", FloatTensorType([None, width]))], zipmap=False)
@@ -437,7 +455,7 @@ def check_parity(head_bytes: bytes, x: F32, probs: F64) -> None:
         raise ParityError(msg)
 
 
-def _by_kind(hit: NDArray[np.bool_], y_te: I8, k_te: Obj, label: int) -> str:
+def _by_kind(hit: Mask, y_te: I8, k_te: Obj, label: int) -> str:
     return " ".join(
         f"{k}:{int((y_te[hit & (k_te == k)] == label).sum())}/{int((hit & (k_te == k)).sum())}"
         for k in REPORT_KINDS
@@ -445,23 +463,27 @@ def _by_kind(hit: NDArray[np.bool_], y_te: I8, k_te: Obj, label: int) -> str:
     )
 
 
-def evaluate(ds: Dataset) -> None:
-    """Train on the train series and report held-out precision on the test series' eligible units."""
-    tr, te = ds.is_test == 0, ds.is_test == 1
-    x_tr, y_tr, g_tr, e_tr = ds.x_tab[tr], ds.y[tr], ds.series[tr], ds.e_all[tr]
-    x_te, y_te, g_te, e_te = ds.x_tab[te], ds.y[te], ds.series[te], ds.e_all[te]
-    k_te, j_te = ds.kinds[te], ds.is_joined[te]
+def _bound(ok: int, n: int) -> str:
+    return f"LB {100.0 * status.wilson_low(ok, n):5.2f}%" if n else "LB   n/a"
+
+
+def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
+    """Train on the train series and report held-out precision on the test series' eligible units.
+
+    Thresholds are picked on the eligible train rows' OOF; each line's lower bound is `status.wilson_low`'s, the
+    audit's. targets: the run's (junk, keep) OOF precision targets, reported on the last line of each sweep.
+    """
+    tr, te = ~cp.is_test, cp.is_test
+    e = cp.cached.emb
+    x_tr, y_tr, g_tr, e_tr = x_tab[tr], cp.y[tr], cp.series[tr], e[tr]
+    x_te, y_te, g_te, e_te = x_tab[te], cp.y[te], cp.series[te], e[te]
+    k_te, el_tr, el_te = cp.kinds[te], cp.eligible[tr], cp.eligible[te]
     out(f"Split counts: train={len(y_tr)} (junk={(y_tr == 1).sum()}), test={len(y_te)} (junk={(y_te == 1).sum()})")
 
     oof_lin = oof_linear(e_tr, y_tr, g_tr)
     prob_lin_te = linear().fit(e_tr, y_tr).predict_proba(e_te)[:, 1].astype(np.float32)
-
-    out("Computing leak-free kNN features...")
-    t_knn = time.perf_counter()
-    bank = Bank(e_tr, y_tr, g_tr)
-    knn_tr = knn_matrix_features(e_tr, g_tr, bank)
-    knn_te = knn_matrix_features(e_te, g_te, bank)
-    out(f"kNN done in {time.perf_counter() - t_knn:.1f}s")
+    knn_tr = knn(e_tr, g_tr, e_tr, y_tr, g_tr)
+    knn_te = knn(e_te, g_te, e_tr, y_tr, g_tr)
 
     x_tr_f = np.hstack([x_tr, oof_lin[:, None], knn_tr]).astype(np.float32)
     x_te_f = np.hstack([x_te, prob_lin_te[:, None], knn_te]).astype(np.float32)
@@ -470,108 +492,114 @@ def evaluate(ds: Dataset) -> None:
     probs_te = clf_eval.predict_proba(x_te_f)[:, 1]
     check_parity(head_onnx(clf_eval, x_tr_f.shape[1]), x_te_f, probs_te)
 
-    # Eligible: block unjoined <= MAX_WEAK_PX, band, page, piece; never probe
-    elig = (k_te != "probe") & ~((k_te == "block") & ((j_te == 1) | (x_te[:, 2] > ocr.MAX_WEAK_PX)))
-    out(f"\n================ FULL-CORPUS (~38k) TEST RESULTS (n={len(y_te)}, eligible={elig.sum()}) ================")
-    auc_all = roc_auc_score(y_te, probs_te)
-    auc_elig = roc_auc_score(y_te[elig], probs_te[elig])
+    out(f"\n================ HELD-OUT TEST RESULTS (n={len(y_te)}, eligible={el_te.sum()}) ================")
+    auc_all, auc_elig = roc_auc_score(y_te, probs_te), roc_auc_score(y_te[el_te], probs_te[el_te])
     out(f"Test ROC-AUC (all): {auc_all:.5f}  |  Eligible: {auc_elig:.5f}")
+    oof_el, y_el = oof[el_tr], y_tr[el_tr]
 
     out("\n--- Auto-JUNK on ELIGIBLE unseen-series items ---")
-    for target in JUNK_TARGETS:
-        t = pick_threshold_high(oof, y_tr, target)
-        m = (probs_te >= t) & elig
-        n_hit = int(m.sum())
-        ok = int((y_te[m] == 1).sum())
-        tot = int((y_te[elig] == 1).sum())
+    for target in sorted({*JUNK_TARGETS, targets[0]}, reverse=True):
+        t = pick_threshold_high(oof_el, y_el, target)
+        m = (probs_te >= t) & el_te
+        n_hit, ok, tot = int(m.sum()), int((y_te[m] == 1).sum()), int((y_te[el_te] == 1).sum())
         prec = 100.0 * ok / n_hit if n_hit else 0.0
-        lb = 100.0 * wilson_lb(ok, n_hit)
+        mark = "  <- run target" if target == targets[0] else ""
         out(
-            f"  OOF>={target * 100:5.1f}% (t={t:.4f}) | {ok:4d}/{n_hit:4d} ({prec:5.2f}%, LB {lb:5.2f}%, "
-            f"{n_hit - ok:2d} FP) rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 1)}"
+            f"  OOF>={target * 100:5.1f}% (t={t:.4f}) | {ok:4d}/{n_hit:4d} ({prec:5.2f}%, {_bound(ok, n_hit)}, "
+            f"{n_hit - ok:2d} FP) rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 1)}{mark}"
         )
 
     out("\n--- Auto-KEEP on ELIGIBLE unseen-series items ---")
-    for target in KEEP_TARGETS:
-        t = pick_threshold_low(oof, y_tr, target)
-        m = (probs_te <= t) & elig
-        n_hit = int(m.sum())
-        ok = int((y_te[m] == 0).sum())
-        tot = int((y_te[elig] == 0).sum())
+    for target in sorted({*KEEP_TARGETS, targets[1]}, reverse=True):
+        t = pick_threshold_low(oof_el, y_el, target)
+        m = (probs_te <= t) & el_te
+        n_hit, ok, tot = int(m.sum()), int((y_te[m] == 0).sum()), int((y_te[el_te] == 0).sum())
         prec = 100.0 * ok / n_hit if n_hit else 0.0
-        lb = 100.0 * wilson_lb(ok, n_hit)
+        mark = "  <- run target" if target == targets[1] else ""
         out(
-            f"  OOF>={target * 100:5.1f}% (t={t:.4f}) | {ok:4d}/{n_hit:4d} ({prec:5.2f}%, LB {lb:5.2f}%, "
-            f"{n_hit - ok:2d} err) rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 0)}"
+            f"  OOF>={target * 100:5.1f}% (t={t:.4f}) | {ok:4d}/{n_hit:4d} ({prec:5.2f}%, {_bound(ok, n_hit)}, "
+            f"{n_hit - ok:2d} err) rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 0)}{mark}"
         )
 
 
-def write_bundle(ds: Dataset, dest: Path, model_id: str, targets: tuple[float, float], clip_src: Path) -> None:
-    """Train on every row and write the bundle: CLIP, head and manifest, thresholds from all-row OOF.
+def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float], clip_src: Path) -> None:
+    """Train on every row and write the bundle into `<dest>.part/`, load it as the program does, then rename it.
 
-    targets: (junk, keep) OOF precision targets.
+    Thresholds from the eligible rows' OOF; the model id is `dest`'s name. ParityError or BundleError leaves nothing
+    behind. targets: (junk, keep) OOF precision targets.
     """
-    out(f"\nTraining final deployment bundle on all {len(ds.y)} items -> {dest}")
-    oof_lin_all = oof_linear(ds.e_all, ds.y, ds.series)
-    lr_final = linear().fit(ds.e_all, ds.y)
-    knn_all = knn_matrix_features(ds.e_all, ds.series, Bank(ds.e_all, ds.y, ds.series))
-    x_all_f = np.hstack([ds.x_tab, oof_lin_all[:, None], knn_all]).astype(np.float32)
-    oof_all = oof_head(x_all_f, ds.y, ds.series)
-    clf_final = classifier().fit(x_all_f, ds.y)
-    junk_t = pick_threshold_high(oof_all, ds.y, targets[0])
-    keep_t = pick_threshold_low(oof_all, ds.y, targets[1])
+    model_id = dest.name
+    e, y, ser = cp.cached.emb, cp.y, cp.series
+    out(f"\nTraining final deployment bundle on all {len(y)} items -> {dest}")
+    oof_lin_all = oof_linear(e, y, ser)
+    lr_final = linear().fit(e, y)
+    x_all_f = np.hstack([x_tab, oof_lin_all[:, None], knn(e, ser, e, y, ser)]).astype(np.float32)
+    oof_all = oof_head(x_all_f, y, ser)
+    clf_final = classifier().fit(x_all_f, y)
+    head_bytes = head_onnx(clf_final, x_all_f.shape[1])
+    check_parity(head_bytes, x_all_f, clf_final.predict_proba(x_all_f)[:, 1])
+    junk_t, keep_t = thresholds(oof_all, y, cp.eligible, targets)
 
-    dest.mkdir(parents=True, exist_ok=True)
-    clip_dst = dest / CLIP_OUT_NAME
-    head_dst = dest / HEAD_OUT_NAME
-    clip_dst.write_bytes(clip_src.read_bytes())
-    head_dst.write_bytes(head_onnx(clf_final, x_all_f.shape[1]))
-    manifest: ml_scorer.Manifest = {
-        "model_id": model_id,
-        "feature_version": ml_features.FEATURE_VERSION,
-        "clip_file": CLIP_OUT_NAME,
-        "clip_sha256": sha256_file(clip_dst),
-        "head_file": HEAD_OUT_NAME,
-        "head_sha256": sha256_file(head_dst),
-        "junk_threshold": junk_t,
-        "keep_threshold": keep_t,
-        "linear_weights": [float(v) for v in lr_final.coef_[0].tolist()],
-        "linear_bias": float(lr_final.intercept_[0]),
-        "trained_at": datetime.now(UTC).isoformat(timespec="seconds"),
-    }
-    (dest / ml_scorer.MANIFEST_NAME).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    part = dest.with_name(f"{dest.name}.part")
+    part.mkdir(parents=True)
+    try:
+        clip_dst = part / CLIP_OUT_NAME
+        head_dst = part / HEAD_OUT_NAME
+        shutil.copyfile(clip_src, clip_dst)
+        head_dst.write_bytes(head_bytes)
+        manifest: ml_scorer.Manifest = {
+            "model_id": model_id,
+            "feature_version": ml_features.FEATURE_VERSION,
+            "clip_file": CLIP_OUT_NAME,
+            "clip_sha256": sha256_file(clip_dst),
+            "head_file": HEAD_OUT_NAME,
+            "head_sha256": sha256_file(head_dst),
+            "junk_threshold": junk_t,
+            "keep_threshold": keep_t,
+            "linear_weights": [float(v) for v in lr_final.coef_[0].tolist()],
+            "linear_bias": float(lr_final.intercept_[0]),
+            "trained_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        (part / ml_scorer.MANIFEST_NAME).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        try:
+            ml_scorer.open_bundle(part, model_id)
+        except (OSError, ValueError) as err:
+            msg = f"the program refuses the bundle: {err}"
+            raise BundleError(msg) from err
+        part.rename(dest)
+    except BaseException:
+        shutil.rmtree(part)
+        raise
     out(f"Wrote bundle to {dest}: junk_t={junk_t:.4f}, keep_t={keep_t:.4f}")
 
 
-def dataset(cfg: config.Config, cache_file: Path, clip: Path) -> Dataset:
-    """Return the cached corpus, building and caching it from the database and decided folders when absent."""
+def cached_rows(cfg: config.Config, train_rows: Sequence[db.Row], cache_dir: Path, clip: Path) -> Cached:
+    """Return the cache of these training rows, building it (and deleting older caches) when absent."""
+    cache_file = cache_dir / cache_name(train_rows)
     if cache_file.exists():
-        out(f"Loading cached full dataset {cache_file}...")
-        return load_dataset(cache_file)
-    rows = load_rows(cfg)
-    train_series = train_series_of(rows)
-    train_idx = store.index_of([r for r in rows if r["series_key"] in train_series])
+        out(f"Loading cache {cache_file}...")
+        return load_cache(cache_file)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 0  # all cores for offline batch embedding
     opts.inter_op_num_threads = 0
     sess = ort.InferenceSession(str(clip), sess_options=opts, providers=["CPUExecutionProvider"])
-    src = RowSource(
-        config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED, train_idx, ocr.word_lists(cfg["junk"])
-    )
     t1 = time.perf_counter()
-    ds = build_dataset(rows, train_series, src, sess)
-    save_dataset(cache_file, ds)
-    out(f"Cached {len(ds.y)} full-corpus items to {cache_file} in {time.perf_counter() - t1:.1f}s")
-    return ds
+    c = build_cache(train_rows, config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED, sess)
+    save_cache(cache_file, c)
+    out(f"Cached {len(c.ids)} of {len(train_rows)} rows to {cache_file} in {time.perf_counter() - t1:.1f}s")
+    return c
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Train, report and optionally write a bundle; exit 1 on an ONNX parity failure, 2 on a bad config."""
+    """Train, report and optionally write a bundle.
+
+    Exit 1: an ONNX parity failure or a bundle the program refuses; 2: a bad config, or an `--out` (or its `.part`)
+    that exists.
+    """
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=None, help="Path to config.yaml")
     ap.add_argument("--cache", type=Path, default=None, help=f"Cache folder (default {CACHE_DEFAULT})")
-    ap.add_argument("--out", type=Path, default=None, help="Output directory for model bundle")
-    ap.add_argument("--model-id", default="clip_b32_v1")
+    ap.add_argument("--out", type=Path, default=None, help="New bundle folder; its name is the model id")
     ap.add_argument("--keep-oof-target", type=float, default=0.95)
     ap.add_argument("--junk-oof-target", type=float, default=0.995)
     args = ap.parse_args(argv)
@@ -580,16 +608,29 @@ def main(argv: list[str] | None = None) -> int:
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2
+    dest: Path | None = args.out
+    if dest is not None:
+        for taken in (dest, dest.with_name(f"{dest.name}.part")):
+            if taken.exists():
+                sys.stderr.write(f"{taken} exists: a bundle is written to a new folder only\n")
+                return 2
+    targets: tuple[float, float] = (args.junk_oof_target, args.keep_oof_target)
     cache_dir: Path = args.cache if args.cache is not None else config.abs_path(CACHE_DEFAULT)
     cache_dir.mkdir(parents=True, exist_ok=True)
     clip = Path(hf_hub_download(repo_id=CLIP_REPO, filename=CLIP_HF_FILE, revision=CLIP_REVISION))
     out(f"CLIP ONNX ready: {clip} ({clip.stat().st_size / 1e6:.1f} MB)")
+    rows = load_rows(cfg)
+    train_rows = [r for r in rows if r["images"] is not None]
+    cp = corpus(cached_rows(cfg, train_rows, cache_dir, clip), train_rows)
+    words = ocr.word_lists(cfg["junk"])
+    test_series = set(cp.series[cp.is_test].tolist())
     try:
-        ds = dataset(cfg, cache_dir / f"full_dataset_{args.model_id}.npz", clip)
-        evaluate(ds)
-        if args.out is not None:
-            write_bundle(ds, args.out, args.model_id, (args.junk_oof_target, args.keep_oof_target), clip)
-    except ParityError as e:
+        evaluate(
+            cp, tabular(cp, store.index_of([r for r in rows if r["series_key"] not in test_series]), words), targets
+        )
+        if dest is not None:
+            write_bundle(cp, tabular(cp, store.index_of(rows), words), dest, targets, clip)
+    except (ParityError, BundleError) as e:
         sys.stderr.write(f"{e}\n")
         return 1
     return 0

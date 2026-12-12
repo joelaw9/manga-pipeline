@@ -331,7 +331,7 @@ def _ml_audit(conn: db.Connection, model_id: str) -> list[str]:
             high = agreed / len(decided)
             line += (
                 f" ({per_kind}), {undecided} undecided, precision {low:.2f}-{high:.2f}, "
-                f"95% lower bound {_wilson_low(agreed, len(decided)):.2f}"
+                f"95% lower bound {wilson_low(agreed, len(decided)):.2f}"
             )
         else:
             line += f", {undecided} undecided"
@@ -339,7 +339,7 @@ def _ml_audit(conn: db.Connection, model_id: str) -> list[str]:
     return lines
 
 
-def _wilson_low(k: int, n: int) -> float:
+def wilson_low(k: int, n: int) -> float:
     """Return the Wilson score interval's lower bound of k successes in n trials (n > 0) at WILSON_Z."""
     p = k / n
     z2 = WILSON_Z * WILSON_Z

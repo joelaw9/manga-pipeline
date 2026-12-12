@@ -34,6 +34,7 @@ UNIT_WIDTH = 1000  # px: the unit image's largest width
 CONTEXT_PX = 700  # px of strip above and below the unit in its context image
 CLOSED_KEEP = timedelta(hours=1)  # a candidate closed this long is deleted with its folder
 ORPHAN_KEEP_S = 24 * 3600  # a folder no row names is removed once this old (another machine may be recording it)
+REST_REASON = "the rest of a block whose edge piece is junk"  # a rest block's reason
 
 # An undecided unit of a chapter's scan: what its layout's decide and the logos' leave undecided.
 type Unit = (
@@ -244,7 +245,7 @@ def _block_candidate(
         return None
     reasons, cited = strip_reasons(decisions, block, "block", words)
     if block.get("rest"):
-        reasons.append("the rest of a block whose edge piece is junk")
+        reasons.append(REST_REASON)
     recur = _recurrence(conn, decisions.series_key, "block", key, cache=cache)
     reasons += recur
     if block.get("beside"):

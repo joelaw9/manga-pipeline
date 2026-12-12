@@ -325,8 +325,8 @@ class EmbeddingBank(NamedTuple):
     """Active non-ML decision embeddings of 1 CLIP model (its file's sha256), cached per process."""
 
     matrix: NDArray[np.float32]  # shape (N, D), L2-normalized float32
-    verdicts: tuple[str, ...]
-    series: tuple[str, ...]
+    y: NDArray[np.int8]  # 1 junk, 0 keep
+    series: NDArray[np.object_]  # each row's series key
 
 
 _EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'),
@@ -358,12 +358,12 @@ def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> Em
     if rows:
         vecs = [np.frombuffer(bytes(r[0]), dtype=np.float16).astype(np.float32) for r in rows]
         matrix = np.vstack(vecs)
-        verdicts = tuple(str(r[1]) for r in rows)
-        series = tuple(str(r[2]) for r in rows)
+        y = np.array([1 if r[1] == "junk" else 0 for r in rows], dtype=np.int8)
+        series = np.array([str(r[2]) for r in rows], dtype=object)
     else:
         matrix = np.zeros((0, 0), dtype=np.float32)
-        verdicts, series = (), ()
-    built = EmbeddingBank(matrix, verdicts, series)
+        y, series = np.zeros(0, dtype=np.int8), np.zeros(0, dtype=object)
+    built = EmbeddingBank(matrix, y, series)
     if keep:
         _emb_cached[:] = [(now, built)]
     return built

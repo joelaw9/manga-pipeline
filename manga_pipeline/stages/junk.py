@@ -55,6 +55,7 @@ from manga_pipeline.junk import (
     groups,
     logo_units,
     marks,
+    ml_features,
     ml_scorer,
     ocr,
     page_units,
@@ -701,9 +702,6 @@ def verdict(
     return Verdict(applied, members, picks, rows, held)
 
 
-_ML_ELIGIBLE_KINDS = ("block", "band", "page", "piece")
-
-
 class MlContext(NamedTuple):
     """The chapter the ML gate runs on: the run's context, the chapter row, its series key, scan and pages."""
 
@@ -724,14 +722,14 @@ def ml_eligible(
     Recurring units and bundled `piece`s are scored (eligible for Auto-JUNK), while Auto-KEEP enforces the
     `RECUR_CHAPTERS` safety valve and all-or-nothing bundle suppression in `ml_keep_outcomes`.
     """
-    if r is not None or p.get("offered") or p["kind"] not in _ML_ELIGIBLE_KINDS:
+    if r is not None or p.get("offered"):
         return False
     if p["kind"] != "block":
-        return True
+        return ml_features.scorable(p["kind"], None, rest=False)
     unit = p["unit"]
     if sc["layout"] != "strip" or "start" not in unit or "end" not in unit:
         return False
-    if unit.get("rest") or unit.get("short") or unit["end"] - unit["start"] > ocr.MAX_WEAK_PX:
+    if unit.get("short") or not ml_features.scorable("block", unit["end"] - unit["start"], rest=bool(unit.get("rest"))):
         return False
     by_rows = {(b["start"], b["end"]): b for b in sc["blocks"]}
     edge = by_rows.get((unit["start"], unit["end"]))
