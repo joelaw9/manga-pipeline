@@ -138,7 +138,7 @@ def _inputs(conn: db.Connection, args: BandArgs, review_id: str | None) -> _Inpu
 
 
 def _scan_problem(sc: chapter_scan.Scan | None, args: BandArgs) -> str | None:
-    """Why the chapter's current scan rules the band out (split, or the inner edge of a pair it rejoins), or None."""
+    """Why the chapter's current scan rules a band out (re-sliced, or the inner edge of a pair it rejoins) or None."""
     if sc is None or sc["layout"] == "strip":
         return None
     if sc["split"] is True:

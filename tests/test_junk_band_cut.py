@@ -19,7 +19,7 @@ from PIL import Image
 from manga_pipeline import cli, db, intake, process
 from manga_pipeline.junk import chapter_scan, page_units, review
 
-from tests.builders import config_file, run_part
+from tests.builders import config_file, db_row, run_part
 from tests.test_junk_offer import at_junk, decide, offer, reviewable_ids
 from tests.test_junk_stage import Site, open_candidates
 from tests.timing import budget
@@ -198,6 +198,34 @@ def test_a_cut_band_replaces_the_band_the_scan_found_at_its_edge(tmp_path):
 def test_the_reach_is_3_percent_of_a_page_and_of_twice_the_width_of_a_taller_image():
     assert page_units.band_reach((W, H)) == pytest.approx(0.03 * H), "a page: 3 % of its height, as before"
     assert page_units.band_reach((800, 14970)) == pytest.approx(48), "a stitched image: 3 % of twice its width"
+    tall = Image.fromarray(band_page(h=2000))  # reach 24 rows; the gutter and the seam are 30 rows from SEAM - 30
+    assert page_units.offered_band(tall, page_units.BandOffer("bottom", SEAM - 30)) is None, "neither is in reach"
+
+
+@budget(load="fs", seconds=5)
+def test_a_stitched_band_offer_is_an_undecided_band_unit_and_a_dropped_image_keeps_no_band(tmp_path):
+    paths = []
+    with zipfile.ZipFile(io.BytesIO(stitched_band_cbz())) as z:
+        for name in z.namelist():
+            paths.append(tmp_path / name)
+            paths[-1].write_bytes(z.read(name))
+    sizes = [Image.open(p).size for p in paths]
+    sc = page_units.scan(paths, [p.name for p in paths], sizes, [False, False], [H / W])
+    assert (sc["split"], sc.get("pages")) == (True, None), "the chapter is stitched"
+    at = 3 * H + SEAM
+    band = page_units.PageOffers((), {0: page_units.BandOffer("bottom", at)})
+    out = page_units.decide(page_units.with_offers(sc, paths, [0, 1], [False, False], band), lambda _k, _t: None)
+    (unit,) = out["undecided"]
+    assert (unit["kind"], unit["page"], unit.get("offered")) == ("band", 0, True), "an undecided offered band unit"
+    assert out["edit"]["bands"] == [], "undecided, nothing is cropped"
+    both = page_units.PageOffers({0}, {0: page_units.BandOffer("bottom", at)})
+    sc2 = page_units.with_offers(sc, paths, [0, 1], [False, False], both)
+    (image,) = page_units.scan_edges(sc2)
+    junk = db_row(id=1, verdict="junk", series_key="S", key="k1", decider="human", decided_at="2026-01-01")
+    out = page_units.decide(sc2, lambda kind, text: junk if (kind, text) == ("page", image["sig"]) else None)
+    assert (out["edit"]["drop_pages"], out["edit"]["bands"], out["undecided"]) == ([0], [], []), (
+        "a dropped image's band is not decided or cropped"
+    )
 
 
 # ---------------------------------------------------------------- the command
@@ -254,9 +282,23 @@ def test_a_band_cut_off_a_stitched_image_is_cropped_before_the_chapter_is_cut_in
     assert (edit["split"], edit["split_pages"]) == (True, None), "the chapter is stitched"
     assert edit["bands"] == [{"page": 0, "box": [0, 0, W, at]}], "the band is cropped off its image"
     ((stage, status),) = site.rows("SELECT stage, status FROM chapter")
-    assert (stage, status) != ("junk", "needs_human"), "the offer is a unit: no split error"
-    assert stage != "junk", "the chapter goes on past junk"
-    assert status != "needs_human", "convert cuts the cropped image into pages"
+    assert stage not in {"junk", "convert"}, f"convert cuts the cropped image into pages ({stage}, {status})"
+    assert status != "needs_human", "the chapter goes on"
+
+
+@budget(load="pool", seconds=60)
+def test_a_band_on_a_chapter_scanned_re_sliced_is_refused(site, run):
+    chapter = at_junk(site, band_cbz())
+    resliced = json.dumps({"layout": "pages", "split": True, "pages": 12, "marks": []})
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute(
+            """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+            SELECT id, series_id, content_digest, %s, '2026-12-12T00:00:00+00:00' FROM chapter WHERE id = %s""",
+            (resliced, chapter),
+        )
+    code, out = run("--band", f"{chapter}:{PAGE}", "bottom", SEAM)
+    assert code != 0, out
+    assert chapter_scan.SPLIT in out, out
 
 
 @budget(load="pool", seconds=60)

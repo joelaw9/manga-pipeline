@@ -663,7 +663,11 @@ def _split_spec(
         if left != 0 or right != q["size"][0]:
             msg = f"chapter_edit band box {box} of split page {q['name']} does not span its width"
             raise EditError(msg)
-        spans.append((p["top"] + round(top * p["th"] / p["h"]), p["top"] + round(bottom * p["th"] / p["h"])))
+        s, e = p["top"] + round(top * p["th"] / p["h"]), p["top"] + round(bottom * p["th"] / p["h"])
+        if e <= s:
+            msg = f"chapter_edit band box {box} of split page {q['name']} keeps no row of the stack"
+            raise EditError(msg)
+        spans.append((s, e))
     rows: list[list[int]] = []
     for s, e in spans:  # adjacent spans merged: a chapter with no band keeps [[0, height]]
         if rows and rows[-1][1] == s:

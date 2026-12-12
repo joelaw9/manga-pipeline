@@ -671,6 +671,15 @@ def test_a_split_edit_convert_cannot_apply_is_malformed(tmp_path, edit, why):
         ch.plan({**NO_EDIT, "split": True, **edit}, page_aspect=[1.4])
 
 
+@budget(load="pool")
+def test_a_band_crop_that_keeps_no_row_of_a_wide_image_is_malformed(tmp_path):
+    wide = ("001.png", png(colour((400, 100))))  # laid 25 rows tall at the chapter's width 100
+    rest = [(f"00{n}.png", png(colour((100, 280), seed=n))) for n in (2, 3)]
+    ch = Chapter(tmp_path, [wide, *rest])
+    with pytest.raises(plan.EditError, match="keeps no row of the stack"):
+        ch.plan({**NO_EDIT, "split": True, "bands": [{"page": 0, "box": [0, 0, 400, 1]}]}, page_aspect=[1.4])
+
+
 @budget(load="pure")
 def test_a_cover_inside_the_chapter_is_a_name_problem():
     names = pages.target_names([("a.jpg", images.JPEG), ("Ch1_cover.jpg", images.JPEG), ("b.jpg", images.JPEG)])

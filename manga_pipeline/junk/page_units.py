@@ -51,7 +51,7 @@ BAND: BandSettings = {
     "band_min_px": 16,  # a band (and what it leaves of the page) is at least this tall
     "band_seam_min_px": 100,  # a band cut on a seam (no gutter) is at least this tall
     "band_search": 0.12,  # the cut is looked for within this share of the page height around the naive cut
-    "band_cut_reach": 0.03,  # junk cut --band: the cut is looked for within this share of the page height of its row
+    "band_cut_reach": 0.03,  # junk cut --band: the cut is looked for within this share of the page height (band_reach)
     "page_review_width_tolerance": 0.05,  # size rule: a width this far off the modal width is another size
     "page_review_aspect_margin": 0.03,  # size rule: the middle pages' aspect range widened by this
 }
