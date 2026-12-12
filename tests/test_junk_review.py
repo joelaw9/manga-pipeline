@@ -21,6 +21,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import groups, ocr, review, review_run
 from manga_pipeline.metadata import sources
 
+from tests import base_cfg
 from tests.builders import config_file, one, problem_text, run_part
 from tests.test_junk_cut import PANELS, candidate_for, oracle, panel_strip, real_head, sheets_of
 from tests.test_junk_stage import KEYWORD_TEXT, Site
@@ -112,7 +113,7 @@ def test_claudes_environment_needs_the_token():
 @budget(load="pure")
 def test_the_command_line_needs_an_executable_claude(tmp_path):
     """A junk.claude_path that is no executable (preflight refuses one) fails before Claude starts."""
-    cfg: config.Config = {**config.cached(), "junk": {**config.cached()["junk"], "claude_path": str(tmp_path / "none")}}
+    cfg: config.Config = {**base_cfg(), "junk": {**base_cfg()["junk"], "claude_path": str(tmp_path / "none")}}
     with pytest.raises(review_run.ReviewError, match="no executable"):
         review_run.command(cfg, "junk")
 
@@ -365,8 +366,8 @@ def test_claude_may_read_only_the_candidates_folder_and_run_6_junk_commands(worl
 @budget(load="pure")
 def test_review_checks_need_claude_and_its_token(tmp_path):
     cfg: config.Config = {
-        **config.cached(),
-        "junk": {**config.cached()["junk"], "claude_path": str(tmp_path / "none"), "claude_token": None},
+        **base_cfg(),
+        "junk": {**base_cfg()["junk"], "claude_path": str(tmp_path / "none"), "claude_token": None},
     }
     problem = preflight.claude_settings(cfg)
     assert "claude_path" in problem_text(problem), "both are needed to start Claude"

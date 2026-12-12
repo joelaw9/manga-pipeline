@@ -14,6 +14,7 @@ from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, chains, frames, importing, marks, page_units, store, strip_units
 
+from tests import base_cfg
 from tests.builders import db_row, one, present, site_cfg
 from tests.timing import budget
 from tests.world import bulk_record
@@ -644,7 +645,7 @@ def test_a_unit_matching_a_decided_candidate_but_no_decision_gets_its_own_candid
 
 def word_lists() -> config.JunkConfig:
     """Return the config's junk section with empty word lists: no unit has a keyword."""
-    return {**config.cached()["junk"], "keywords": [], "weak": [], "paired": [], "suppress": []}
+    return {**base_cfg()["junk"], "keywords": [], "weak": [], "paired": [], "suppress": []}
 
 
 def unit_of(key) -> strip_units.BlockUnit:

@@ -26,6 +26,7 @@ from manga_pipeline.convert import calibrate, check, covers, image, record_reade
 from manga_pipeline.convert import pages as convert_pages
 from manga_pipeline.stages import convert
 
+from tests import base_cfg
 from tests import pages as fx
 from tests.builders import (
     WinFileNotFoundError,
@@ -1223,7 +1224,7 @@ def listed(site, chapter_id):
     head = f"  chapter {chapter_id} ("
     return [
         line.split("): ", 1)[1]
-        for line in status.report(site.conn, config.cached()["workflow"]["attempt_limit"])
+        for line in status.report(site.conn, base_cfg()["workflow"]["attempt_limit"])
         if line.startswith(head)
     ]
 
@@ -1512,7 +1513,7 @@ def test_status_lists_done_chapters_notes_of_the_last_7_days_and_counts_older_on
     assert listed(site, recent) == [f"note {recent}"]
     assert listed(site, open_) == [f"note {open_}"], "an open chapter is listed however old"
     assert "  1 done chapter(s) with notes, updated over 7 days ago: not listed" in status.report(
-        site.conn, config.cached()["workflow"]["attempt_limit"]
+        site.conn, base_cfg()["workflow"]["attempt_limit"]
     )
 
 
@@ -1533,7 +1534,7 @@ def test_status_counts_done_chapters_with_only_routine_notes_apart(site):
                 "UPDATE chapter SET notes = %s, status = %s, updated_at = %s WHERE id = %s",
                 (json.dumps(notes), state, (now - timedelta(days=days)).isoformat(), chapter_id),
             )
-    lines = status.report(site.conn, config.cached()["workflow"]["attempt_limit"])
+    lines = status.report(site.conn, base_cfg()["workflow"]["attempt_limit"])
     assert listed(site, only) == [], "a done chapter with only routine notes is not listed"
     assert listed(site, mixed) == [short], "a done chapter's routine notes are left out"
     assert listed(site, open_) == [f"{blank}; {width}"], "an open chapter is listed whole"

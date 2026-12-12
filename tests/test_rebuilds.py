@@ -12,6 +12,7 @@ from manga_pipeline import archive, cli, comicinfo, config, conversions, db, exp
 from manga_pipeline.db import sql
 from manga_pipeline.junk import redecide, review
 
+from tests import base_cfg
 from tests.builders import config_file
 from tests.test_better_copies import SERIES, library, pages, through
 from tests.test_conversions import SERIES as ADOPTED
@@ -267,7 +268,7 @@ def test_a_rebuild_counts_and_claims_with_conversions_and_holds_no_new_download(
 
 def _report(world):
     with closing(db.read_only(world.cfg)) as conn:
-        return status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        return status.report(conn, base_cfg()["workflow"]["attempt_limit"])
 
 
 @budget(load="db", seconds=10)

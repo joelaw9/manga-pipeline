@@ -209,7 +209,7 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     """Move the series' folders on the configured database and share; print 1 line per series."""
     args = parse(argv)
-    cfg = config.init(args.config)
+    cfg = config.load(args.config)
     with closing(db.open_database(cfg, builds=False)) as conn:
         try:
             with lock.held(conn, cfg, (), lock.EXCLUSIVE):

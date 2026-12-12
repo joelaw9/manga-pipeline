@@ -36,6 +36,7 @@ from manga_pipeline.junk import candidates
 from manga_pipeline.metadata import episodes, platforms
 from manga_pipeline.stages import comicinfo, discover, publish, validate
 
+from tests import base_cfg
 from tests.builders import add_chapter, add_series, claimed, episode_record, one, platform_list
 from tests.pages import solid_png
 from tests.timing import budget
@@ -112,7 +113,7 @@ def stage(world, part, chapter_id, run):
 
 def report(world):
     with closing(db.read_only(world.cfg)) as conn:
-        return status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        return status.report(conn, base_cfg()["workflow"]["attempt_limit"])
 
 
 def png(colour, size=(40, 60)):

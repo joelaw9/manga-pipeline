@@ -5,9 +5,10 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import config, db, status
+from manga_pipeline import db, status
 from manga_pipeline.metadata import records
 
+from tests import base_cfg
 from tests.builders import add_series, site_cfg
 from tests.timing import budget
 
@@ -36,7 +37,7 @@ def series(conn, name, layout, mu_type):
 
 
 def notes(conn):
-    lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
+    lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
     start = lines.index("Series notes:") + 1
     return [line for line in lines[start:] if line.startswith("  series ")]
 
@@ -69,5 +70,5 @@ def test_open_computed_calibration_groups_are_listed_and_fixed_ones_are_not(conn
 
 @budget(load="db")
 def test_no_series_note_reads_none(conn):
-    lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
+    lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
     assert lines[lines.index("Series notes:") + 1] == "  none"

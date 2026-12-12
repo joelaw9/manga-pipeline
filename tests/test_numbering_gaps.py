@@ -5,9 +5,10 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import chapter_names, config, db, intake, names, status
+from manga_pipeline import chapter_names, db, intake, names, status
 from manga_pipeline.metadata import naming
 
+from tests import base_cfg
 from tests.timing import budget
 from tests.world import World, cbz
 
@@ -196,7 +197,7 @@ def test_status_reports_numbering_and_volume_gaps(world):
             (json.dumps(agg),),
         )
     with closing(db.connect(world.cfg)) as conn:
-        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
     idx = lines.index("Numbering and volume gaps:")
     section = lines[idx + 1]
     assert "Gappy Series" in section, f"expected Gappy Series in gaps section, got {section!r}"

@@ -10,6 +10,7 @@ from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources as metadata_sources
 
+from tests import base_cfg
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.sources import fake_sources
 from tests.fakes.suwayomi import FakeSuwayomi, cbz
@@ -44,7 +45,7 @@ def services(tmp_path, monkeypatch):
 @budget(load="fs")
 def test_smoke_reports_what_both_services_answer_and_writes_nothing(services, tmp_path):
     suw, kav = services
-    out = "\n".join(smoke.run(config.cached()))
+    out = "\n".join(smoke.run(base_cfg()))
     assert "suwayomi: 1 manga in the library, 1 sources" in out
     assert '"Re:Zero" (MangaDex (EN)): 2 chapters, 1 downloaded' in out
     assert "  Group_Ch.1_ Start.cbz" in out
@@ -62,7 +63,7 @@ def test_empty_libraries_are_reported_not_a_failure(services):
     suw, kav = services
     suw.manga_rows.clear()
     kav.series_rows.clear()
-    out = "\n".join(smoke.run(config.cached()))
+    out = "\n".join(smoke.run(base_cfg()))
     assert "suwayomi: the library is empty" in out
     assert "kavita: library 4 holds 0 series" in out
 
@@ -78,7 +79,7 @@ def test_kavita_is_checked_though_suwayomi_failed(services, monkeypatch):
     monkeypatch.setattr(suw, "library_size", down)
     lines = []
     with pytest.raises(smoke.SmokeError, match="suwayomi: Unreachable: suwayomi: timed out"):
-        lines.extend(smoke.run(config.cached()))  # the error ends the report: the lines before it are kept
+        lines.extend(smoke.run(base_cfg()))  # the error ends the report: the lines before it are kept
     out = "\n".join(lines)
     assert "suwayomi: FAILED" in out, "SPEC 'Services': both are tried"
     assert "kavita: library 4 holds 1 series" in out, "SPEC 'Services': both are tried"
@@ -90,14 +91,14 @@ def test_a_mapped_path_that_does_not_exist_fails_the_check(tmp_path):
     (tmp_path / "library" / "Alpha" / "Ch.1.cbz").unlink()
     lines = []
     with pytest.raises(smoke.SmokeError, match="1 of 1 mapped paths do not exist"):
-        lines.extend(smoke.run(config.cached()))  # the error ends the report: the lines before it are kept
+        lines.extend(smoke.run(base_cfg()))  # the error ends the report: the lines before it are kept
     assert "MISSING" in "\n".join(lines)
 
 
 @budget(load="fs")
 @pytest.mark.usefixtures("services")
 def test_a_library_id_kavita_does_not_have_fails_the_check():
-    cfg: config.Config = {**config.cached(), "kavita": {**config.cached()["kavita"], "library_id": 9}}
+    cfg: config.Config = {**base_cfg(), "kavita": {**base_cfg()["kavita"], "library_id": 9}}
     with pytest.raises(smoke.SmokeError, match=r"kavita\.library_id 9 is none of Kavita's libraries"):
         list(smoke.run(cfg))
 
@@ -111,7 +112,7 @@ def test_a_series_without_a_usable_folder_is_reported_not_a_failure(services, tm
     kav.scan_library(4)
     kav.run_scans()
     assert len(kav.series_in_library(4)) == 1, "both folders' files are 1 series"
-    assert "no usable folder" in "\n".join(smoke.run(config.cached()))
+    assert "no usable folder" in "\n".join(smoke.run(base_cfg()))
 
 
 @budget(load="fs")
@@ -138,8 +139,8 @@ def test_cli_refuses_smoke_without_an_api_key(capsys):
 def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(metadata_sources, "new_sources", fake_sources)
     cfg: config.Config = {
-        **config.cached(),
-        "junk": {**config.cached()["junk"], "claude_path": str(tmp_path / "no-claude")},
+        **base_cfg(),
+        "junk": {**base_cfg()["junk"], "claude_path": str(tmp_path / "no-claude")},
     }
     out = "\n".join(smoke.run(cfg, all_checks=True))
     assert "mangabaka: ok" in out
@@ -184,7 +185,7 @@ def test_smoke_claude_scrubs_pipeline_secrets_from_subprocess_env(tmp_path, monk
         exe = tmp_path / "fake_claude.sh"
         exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
         exe.chmod(0o755)
-    cfg: config.Config = {**config.cached(), "junk": {**config.cached()["junk"], "claude_path": str(exe)}}
+    cfg: config.Config = {**base_cfg(), "junk": {**base_cfg()["junk"], "claude_path": str(exe)}}
     out = "\n".join(smoke.run(cfg, all_checks=True))
     assert "claude: claude 1.0" in out
     seen_vars = set(dump.read_text(encoding="utf-8").splitlines())

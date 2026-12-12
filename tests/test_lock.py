@@ -12,6 +12,7 @@ import pytest
 from manga_pipeline import config, db, lock
 from manga_pipeline.db import sql
 
+from tests import base_cfg
 from tests.builders import one, site_cfg
 from tests.timing import budget
 
@@ -106,7 +107,7 @@ def test_locks_of_another_database_are_not_held_here(cfg, tmp_path):
 
 @budget(load="db")
 def test_no_lock_when_locks_are_off(cfg: config.Config):
-    off: config.Config = {**cfg, "lock": {**config.cached()["lock"], "enabled": False}}
+    off: config.Config = {**cfg, "lock": {**base_cfg()["lock"], "enabled": False}}
     with (
         closing(db.connect(cfg)) as a,
         closing(db.connect(cfg)) as b,

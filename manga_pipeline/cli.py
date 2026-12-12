@@ -1401,7 +1401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.scheduled and not command.automated:
         p.error(f"--scheduled is only for the commands the timers and tasks start, not {args.command}")
     try:
-        cfg = config.init(args.config, args.set)
+        cfg = config.load(args.config, sets=args.set)
     except config.ConfigError as e:
         p.error(str(e))
     conns: list[db.Connection] = []

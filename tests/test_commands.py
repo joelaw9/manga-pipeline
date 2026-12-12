@@ -18,7 +18,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import backup
 from manga_pipeline.metadata import sources
 
-from tests import pg
+from tests import base_cfg, pg
 from tests.builders import add_chapter, add_series, adopted, config_file, download, one, run_part, running, site_cfg
 from tests.timing import budget
 from tests.world import World, cbz
@@ -369,7 +369,7 @@ def test_a_builder_whose_role_cannot_create_the_database_exits_4(tmp_path, missi
 
 @budget(load="db", seconds=5)
 def test_a_connection_the_server_ends_mid_run_exits_1_with_its_traceback(tmp_path, monkeypatch):
-    cfg = adopted(tmp_path, logging={**config.cached()["logging"], "dir": str(tmp_path / "logs")})
+    cfg = adopted(tmp_path, logging={**base_cfg()["logging"], "dir": str(tmp_path / "logs")})
 
     def ended_mid_run(cfg, conn):
         with closing(db.connect(cfg)) as server:
@@ -473,7 +473,7 @@ def test_status_sections_come_from_1_snapshot(tmp_path, monkeypatch):
                 return cursor
 
             monkeypatch.setattr(conn, "execute", execute)
-            lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
+            lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
         assert len(reads) > 1, "the report read through execute, so the part's write fell between its reads"
         assert one(writer, "SELECT count(*) FROM chapter WHERE identity = 'c1'") == 1, "the part wrote mid-report"
     entries = [line for line in lines if line.startswith("  ")]

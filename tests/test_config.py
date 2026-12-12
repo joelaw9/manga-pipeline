@@ -11,7 +11,7 @@ import pytest
 
 from manga_pipeline import config
 
-from tests import TMP, LiveConfigReadError, builders, real_load
+from tests import TMP, LiveConfigReadError, base_cfg, builders, real_load
 from tests.timing import budget
 
 EXAMPLE = """\
@@ -66,7 +66,7 @@ def test_a_file_that_is_not_yaml_is_named_by_line_and_column_without_its_content
 
 @budget(load="fs")
 def test_default_config_is_the_test_copy():
-    cfg = config.cached()
+    cfg = base_cfg()
     folders = {k: v for k, v in cfg["paths"].items() if k != "kavita_path_map"}
     local_prefixes = cfg["paths"]["kavita_path_map"].values()
     paths = [cfg["logging"]["dir"], *folders.values(), *local_prefixes]
@@ -249,17 +249,6 @@ def test_set_below_a_non_mapping_file_value_is_refused(tmp_path):
     text = EXAMPLE.replace('logging:\n  dir: "state/logs"\n  keep_days: 14\n', "logging: 1\n")
     with pytest.raises(config.ConfigError, match=r"--set logging\.dir: logging in the config file is not a mapping"):
         check(tmp_path, text, sets=["logging.dir=x"])
-
-
-@budget(load="fs")
-def test_init_sets_the_process_config_until_reset():
-    assert config.init(sets=["logging.level=WARNING"]) is config.cached()
-    assert config.cached()["logging"]["level"] == "WARNING", "every module reads init's config through cached()"
-    config.init()
-    assert config.cached()["logging"]["level"] != "WARNING", "a second init replaces the first"
-    config.init(sets=["logging.level=WARNING"])
-    config.reset()
-    assert config.cached()["logging"]["level"] != "WARNING", "reset forgets init's config"
 
 
 def _example_leaves(mapping, parts=()):

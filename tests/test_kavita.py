@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import config
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.errors import Unreachable
 
+from tests import base_cfg
 from tests.builders import kavita_series
 from tests.fakes.http import CannedService, Each, reply
 from tests.timing import budget
@@ -309,7 +309,7 @@ def test_scan_library_posts_an_unforced_library_scan():
 
 @budget(load="pure")
 def test_from_config_reads_the_kavita_keys():
-    cfg = config.cached()
+    cfg = base_cfg()
     k = kavita.from_config(cfg)
     assert k.base == "http://kavita.invalid"
     assert k.local_path("/kavita/library") == Path(cfg["paths"]["kavita_path_map"]["/kavita"], "library")
