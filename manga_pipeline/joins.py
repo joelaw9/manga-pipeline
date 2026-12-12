@@ -26,16 +26,16 @@ SERIES = sql.SQL("""SELECT s.* FROM series s WHERE s.status = 'ok' AND s.kavita_
     ORDER BY s.id""").format(scope=workflow.SCOPE)
 
 
-def published(conn: db.Connection, series_ids: Sequence[int] | None) -> dict[int, list[parts.File]]:
-    """Return the series' published files as the run rule takes them ({series id: files}; None: every series)."""
-    out: dict[int, list[parts.File]] = {}
+def published(conn: db.Connection, series_id: int) -> list[parts.File]:
+    """Return the series' published files as the run rule takes them."""
+    out: list[parts.File] = []
     for r in conn.execute(
-        """SELECT id, series_id, identity, comicinfo_volume, origin, state, joined_parts FROM published_file
-        WHERE %(ids)s::bigint[] IS NULL OR series_id = ANY(%(ids)s::bigint[]) ORDER BY id""",
-        {"ids": None if series_ids is None else list(series_ids)},
+        """SELECT id, identity, comicinfo_volume, origin, state, joined_parts FROM published_file
+        WHERE series_id = %s ORDER BY id""",
+        (series_id,),
     ):
         _, season, side, number, _ = names.read_identity(r["identity"])
-        out.setdefault(r["series_id"], []).append(
+        out.append(
             parts.File(
                 id=r["id"],
                 season=season,
@@ -62,7 +62,7 @@ def queue(ctx: workflow.Context) -> None:
     overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
     made = 0
     for series in conn.execute(SERIES, workflow.scope_params(ctx.cfg)).fetchall():
-        runs = parts.runs(published(conn, [series["id"]]).get(series["id"], []))
+        runs = parts.runs(published(conn, series["id"]))
         if not runs:
             continue
         try:
@@ -90,7 +90,7 @@ def _queue_run(ctx: workflow.Context, series: db.Row, run: parts.Run) -> int:
     """
     conn = ctx.conn
     with db.transaction(conn):
-        again = parts.runs(published(conn, [series["id"]]).get(series["id"], []))
+        again = parts.runs(published(conn, series["id"]))
         if run not in again:
             return 0
         rows = conn.execute(

@@ -19,8 +19,8 @@ Every lookup reads the store index (index): every active decision, each key pars
 store's version (database id, largest decision id, largest act id, the open candidates Claude was unsure of) and
 read again when the version moves. Every writer moves it: a decision is inserted (a new id), or retired or restored by
 an act (a new act id); write transactions never overlap (db.transaction). A script or schema step that changes
-junk_decision rows without a new id or act runs while no part runs (lock.IDLE exclusive), as
-scripts/mark_bundle_rows.py does, or a running process keeps its old index.
+junk_decision rows without a new id or act runs while no part runs (lock.IDLE exclusive), or a running process keeps
+its old index.
 """
 
 import itertools

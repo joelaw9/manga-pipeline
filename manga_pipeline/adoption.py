@@ -156,8 +156,6 @@ def prepare(ctx: workflow.Context, series: db.Row, folder: str | Problem) -> Pre
         if isinstance(listed, list):
             return listed
         folder, paths, problems = listed
-        if series["folder"] is None:
-            series = _with_folder(ctx.conn, series, folder)
         files = _read(ctx, paths, problems)
         problems += _same_chapters(files)
         name = series_name([f.series for f in files], series)
@@ -292,20 +290,6 @@ def _listed(
         else:
             paths.append(stored)
     return folder, paths, problems
-
-
-def _with_folder(conn: db.Connection, series: db.Row, folder: str) -> db.Row:
-    """Return the series row as it reads once its folder is stored, writing nothing.
-
-    Its rules key the folder's name, as schema step 0040's trigger gives it, unless it has one. Its caller is the census
-    (read only): baseline.take stores the folder before it adopts.
-    """
-    return db.one_row(
-        conn,
-        """SELECT (jsonb_populate_record(s, jsonb_build_object('folder', %s::text, 'rules_key', %s::text))).*
-        FROM series s WHERE s.id = %s""",
-        (folder, series["rules_key"] or PurePosixPath(folder).name, series["id"]),
-    )
 
 
 def _read(ctx: workflow.Context, paths: list[str], problems: list[Problem]) -> list[File]:
