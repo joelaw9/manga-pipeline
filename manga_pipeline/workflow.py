@@ -937,7 +937,6 @@ def reset(conn: db.Connection) -> None:
             """UPDATE series SET status = 'ok', status_reason = NULL
             WHERE folder IS NOT NULL AND (kavita_series_id IS NOT NULL OR admitted_at IS NOT NULL)"""
         )
-        conn.execute("DELETE FROM series_naming")
 
 
 def _ready_again(conn: db.Connection, where: sql.SQL, value: int) -> int:
