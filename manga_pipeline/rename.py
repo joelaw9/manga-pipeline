@@ -43,10 +43,6 @@ NO_CHOICE = series_name.Chosen("", "", "")  # a series not decided yet
 NOTHING_DUE = series_name.Due(files=False, kavita_name=False, localized=False, folder=False, marked=False)
 
 
-class RenameError(Exception):
-    """A rename left something undone: the message lists what (exit 1)."""
-
-
 @dataclass(frozen=True)
 class File:
     """A published file of a series: its id, stored path and whether its row records a size."""
@@ -591,7 +587,7 @@ def _store(cfg: config.Config, conn: db.Connection, one: Planned, names_: tuple[
     ]
     with db.transaction(conn):
         if target != old:
-            folder_rows(conn, sid, old, target)
+            _folder_rows(conn, sid, old, target)
         db.executemany(conn, "UPDATE published_file SET size = %s WHERE id = %s", sizes)
         kavita_name, localized, comicinfo_name = names_
         conn.execute(
@@ -607,7 +603,7 @@ def _store(cfg: config.Config, conn: db.Connection, one: Planned, names_: tuple[
             )
 
 
-def folder_rows(conn: db.Connection, series_id: int, old: str, new: str) -> None:
+def _folder_rows(conn: db.Connection, series_id: int, old: str, new: str) -> None:
     """Move a series' rows to its new folder (caller's transaction): its folder, and each path under the old one."""
     params = {"id": series_id, "old": old, "new": new}
     conn.execute("UPDATE series SET folder = %(new)s WHERE id = %(id)s", params)

@@ -23,7 +23,7 @@ class SourceError(ValueError):
 
 
 def bulk_time(added: str) -> str:
-    """Return the bulk converter's `added` (SQLite CURRENT_TIMESTAMP, UTC) as our time text (workflow.now's format)."""
+    """Return the bulk converter's `added` (SQLite CURRENT_TIMESTAMP, UTC) as our time text (db.now's format)."""
     out = added.replace(" ", "T") + "+00:00"
     datetime.fromisoformat(out)
     return out

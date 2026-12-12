@@ -44,18 +44,6 @@ def not_admitted(series_id: int) -> NotTaken:
     return NotTaken("new series, metadata not fetched yet", listed=True, series_id=series_id)
 
 
-class KavitaSeries:
-    """The library's series, read from Kavita once per run and only when a manga needs them."""
-
-    def __init__(self, ctx: workflow.Context) -> None:
-        """Keep the run's context; Kavita is not read until rows() is first called."""
-        self._ctx = ctx
-
-    def rows(self) -> list[kavita_replies.Series]:
-        """Return the series of kavita.library_id, read from Kavita on the first call only."""
-        return kavita_link.listing(self._ctx)
-
-
 ALL_COLUMNS = sql.SQL("s.*")  # every series column: what _Subject.linked reads by default
 
 
@@ -113,7 +101,7 @@ def _folder_subject(folder: str) -> _Subject:
     )
 
 
-def series_for(ctx: workflow.Context, manga: suwayomi_replies.Manga, kavita_series: KavitaSeries) -> db.Row | NotTaken:
+def series_for(ctx: workflow.Context, manga: suwayomi_replies.Manga) -> db.Row | NotTaken:
     """Return the series row of a library manga, or NotTaken.
 
     A series row may be needs_human (near or double hit, no usable folder): its chapters are recorded and held.
@@ -123,7 +111,7 @@ def series_for(ctx: workflow.Context, manga: suwayomi_replies.Manga, kavita_seri
     row = subject.linked(conn)
     by_source_id = row is None
     if by_source_id:
-        rows = _by_source_id(conn, source_ids(manga))
+        rows = _by_source_id(conn, metadata_ids.suwayomi_ids(manga))
         if len(rows) > 1:
             candidates = ", ".join(f"{r['name']} (series {r['id']})" for r in rows)
             return _store_held_series(
@@ -137,12 +125,10 @@ def series_for(ctx: workflow.Context, manga: suwayomi_replies.Manga, kavita_seri
             with db.transaction(conn):
                 subject.write_link(conn, row["id"])
         return _taken(ctx, row)
-    return _by_names(ctx, subject, [manga["title"]], kavita_series)
+    return _by_names(ctx, subject, [manga["title"]])
 
 
-def series_for_folder(
-    ctx: workflow.Context, folder: str, paths: Iterable[Path], kavita_series: KavitaSeries
-) -> db.Row | NotTaken:
+def series_for_folder(ctx: workflow.Context, folder: str, paths: Iterable[Path]) -> db.Row | NotTaken:
     """Return the series row of a hand-placed download folder ("<source folder>/<title folder>", holding paths).
 
     Or NotTaken. Found by its stored link, else its title folder's name, else (read only then) the ComicInfo Series its
@@ -160,7 +146,7 @@ def series_for_folder(
         if series and series != title:
             yield series
 
-    return _by_names(ctx, subject, titles(), kavita_series)
+    return _by_names(ctx, subject, titles())
 
 
 def link_manga(conn: db.Connection, manga: suwayomi_replies.Manga, series_id: int) -> None:
@@ -169,9 +155,7 @@ def link_manga(conn: db.Connection, manga: suwayomi_replies.Manga, series_id: in
     _manga_subject(manga).write_link(conn, series_id)
 
 
-def sweep(
-    ctx: workflow.Context, library: Iterable[suwayomi_replies.Manga], kavita_series: KavitaSeries
-) -> list[suwayomi_replies.Manga]:
+def sweep(ctx: workflow.Context, library: Iterable[suwayomi_replies.Manga]) -> list[suwayomi_replies.Manga]:
     """Link each library manga with no link to its series when steps 2 or 3 find exactly 1.
 
     SPEC "Series identification"; a near, double or missing hit writes nothing. Returns the manga left unlinked.
@@ -179,16 +163,16 @@ def sweep(
     conn = ctx.conn
     linked = {row[0] for row in conn.execute("SELECT manga_id FROM suwayomi_manga")}
     by_key: dict[str, dict[int, kavita_replies.Series]] = {}
-    for kseries in kavita_series.rows():
+    for kseries in kavita_link.listing(ctx):
         for key in _strict_keys(kseries):
             by_key.setdefault(key, {})[kseries["id"]] = kseries
     left: list[suwayomi_replies.Manga] = []
     for manga in library:
         if manga["id"] in linked:
             continue
-        rows = _by_source_id(conn, source_ids(manga))
+        rows = _by_source_id(conn, metadata_ids.suwayomi_ids(manga))
         if not rows:
-            strict = list(by_key.get(_strict_key(manga["title"]), {}).values()) if _strict_key(manga["title"]) else []
+            strict = list(by_key.get(normalize(manga["title"]), {}).values()) if normalize(manga["title"]) else []
             if len(strict) == 1:
                 rows = conn.execute("SELECT * FROM series WHERE kavita_series_id = %s", (strict[0]["id"],)).fetchall()
         if len(rows) == 1 and workflow.row_in_scope(ctx.cfg, rows[0]):
@@ -226,9 +210,7 @@ def comicinfo_series(paths: Iterable[Path]) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
-def _by_names(
-    ctx: workflow.Context, subject: _Subject, titles: Iterable[str], kavita_series: KavitaSeries
-) -> db.Row | NotTaken:
+def _by_names(ctx: workflow.Context, subject: _Subject, titles: Iterable[str]) -> db.Row | NotTaken:
     """Run step 3 over each title in turn.
 
     The first with exactly 1 strict hit is the series; else the first near or double hit holds the subject's series
@@ -240,21 +222,21 @@ def _by_names(
     held: str | None = None
     for title in titles:
         tried.append(title)
-        strict = [s for s in kavita_series.rows() if _strict_key(title) and _strict_key(title) in _strict_keys(s)]
+        strict = [s for s in kavita_link.listing(ctx) if normalize(title) and normalize(title) in _strict_keys(s)]
         if len(strict) == 1:
             found = strict[0]
             if not workflow.in_scope(cfg, series_names(found), found["libraryId"]):
                 return OUT_OF_SCOPE
             # An admitted new series Kavita lists now is matched first (it may be this subject's second source); one
             # it lists under a name a still unmatched new series is admitted as is held, not made a second series
-            if _strict_keys(found) & kavita_link.attach_all(ctx, kavita_series.rows()):
+            if _strict_keys(found) & kavita_link.attach_all(ctx, kavita_link.listing(ctx)):
                 reason = (
                     f"{subject.label} {title!r} matches Kavita series {found['name']} ({found['id']}), named as an"
                     " admitted new series not found in Kavita yet"
                 )
                 return _store_held_series(ctx.conn, subject, reason, tried[1] if len(tried) > 1 else None)
             return _store_kavita_series(ctx, subject, found)
-        near = [s for s in kavita_series.rows() if _near(title, s)]
+        near = [s for s in kavita_link.listing(ctx) if _near(title, s)]
         if held is None and (strict or near):
             kind = "matches 2 or more Kavita series" if strict else "nearly matches"
             candidates = ", ".join(f"{s['name']} (Kavita {s['id']})" for s in strict or near)
@@ -286,11 +268,6 @@ def _taken(ctx: workflow.Context, row: db.Row) -> db.Row | NotTaken:
     return _with_folder(ctx, row)
 
 
-def source_ids(manga: suwayomi_replies.Manga) -> list[metadata_ids.Pair]:
-    """Return the (source, id) pairs a manga carries (SPEC "Source ids": its trackers and its MangaDex URL)."""
-    return metadata_ids.suwayomi_ids(manga)
-
-
 def _by_source_id(conn: db.Connection, pairs: Collection[metadata_ids.Pair]) -> list[db.Row]:
     """Return the series rows holding any of the ids, from any origin; 2 or more is a double hit.
 
@@ -316,10 +293,6 @@ def _by_source_id(conn: db.Connection, pairs: Collection[metadata_ids.Pair]) -> 
     if not held:
         return []
     return conn.execute("SELECT * FROM series WHERE id = ANY(%s) ORDER BY id", (held,)).fetchall()
-
-
-def _strict_key(name: str) -> str:
-    return normalize(name)
 
 
 def _strict_keys(series: kavita_replies.Series) -> set[str]:

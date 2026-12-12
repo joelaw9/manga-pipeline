@@ -134,6 +134,16 @@ def test_a_name_held_only_by_its_folder_is_renamed_as_kavita_allows(world):
 def test_a_series_whose_name_is_right_gets_only_its_folder_renamed(world):
     sid = checked(world, "Solo Leveling", name="Solo Leveling", folder="Solo Leveling (old)")
     before = files(world, "Solo Leveling (old)")
+    for n, path in ((1, "library/Solo Leveling (old)/Ch.1.cbz"), (2, "library/Solo Leveling (old) 2/Ch.2.cbz")):
+        world.rows(
+            """INSERT INTO chapter (series_id, kind, identity, number, stage, status, library_path, discovered_at,
+                updated_at)
+            VALUES (%s, 'download', %s, %s, 'junk', 'ready', %s, '2026-01-01', '2026-01-01') RETURNING id""",
+            sid,
+            str(n),
+            n,
+            path,
+        )
     writes = len(world.kavita.writes)
     done, _ = renamed(world)
     assert [p.series["id"] for p in done] == [sid]
@@ -142,6 +152,10 @@ def test_a_series_whose_name_is_right_gets_only_its_folder_renamed(world):
         "no Kavita write for a folder rename"
     )
     assert world.rows("SELECT folder FROM series") == [("library/Solo Leveling",)]
+    assert world.rows("SELECT library_path FROM chapter WHERE series_id = %s ORDER BY number", sid) == [
+        ("library/Solo Leveling/Ch.1.cbz",),
+        ("library/Solo Leveling (old) 2/Ch.2.cbz",),
+    ], "an open chapter's path under the old folder follows it; a folder that only starts with its name does not"
 
 
 @budget(load="db", seconds=10)

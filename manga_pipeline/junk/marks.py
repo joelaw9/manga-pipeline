@@ -15,7 +15,6 @@ DELTA_MAX. Pixels are RGB uint8 arrays (H, W, 3). Boxes are (x0, y0, x1, y1), en
 """
 
 import base64
-import hashlib
 import io
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -78,11 +77,6 @@ class Template:
     def from_key(cls, text: str) -> Self:
         """Return the template a decision key (key_text) holds."""
         return cls.from_png(base64.b64decode(text))
-
-    def review_id(self) -> str:
-        """Stable id from the pixels (not the PNG encoding, not a position)."""
-        h = hashlib.sha1(repr(self.size).encode() + self.mask.tobytes() + self.rgb.tobytes(), usedforsecurity=False)
-        return "m" + h.hexdigest()[:8]
 
 
 def same_variant(a: Template, b: Template) -> bool | np.bool_:

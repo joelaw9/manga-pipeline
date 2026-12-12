@@ -15,6 +15,7 @@ import pytest
 from manga_pipeline import archive, config, db, discovery, errors, kavita_link, retention, workflow
 from manga_pipeline.junk import candidates, review_run
 
+from tests import base_cfg
 from tests.builders import WinFileNotFoundError, add_chapter, add_series, adopted, one, share_paths, site_cfg
 from tests.timing import budget
 from tests.world import World
@@ -131,7 +132,7 @@ def test_junk_review_records_an_unreachable_share_and_exits_quietly(tmp_path, mo
 
 @budget(load="pure")
 def test_a_path_with_a_parent_step_is_never_stored(tmp_path):
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     with pytest.raises(config.PathError, match=r"'\.\.'"):
         config.to_stored(cfg, tmp_path / "share" / "library" / ".." / "elsewhere")
 
@@ -139,7 +140,7 @@ def test_a_path_with_a_parent_step_is_never_stored(tmp_path):
 @budget(load="pure")
 @pytest.mark.parametrize("root", ["staging", None])
 def test_a_series_folder_under_another_root_or_none_is_refused(tmp_path, root):
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     folder = tmp_path / "share" / root / "S" if root else tmp_path / "elsewhere" / "S"
     with pytest.raises(config.PathError):
         kavita_link.library_folder(cfg, folder)

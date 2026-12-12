@@ -171,12 +171,12 @@ def test_unsure_makes_the_chapter_needs_human_until_decided_and_retried(site):
     site.parts()
     (cand,) = open_candidates(site)
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "unsure", None, workflow.now(conn))
+        review.decide(conn, [cand["id"]], "unsure", None, db.now(conn))
         assert review.listing(conn, site.cfg) == [], "an unsure candidate is never listed to Claude again"
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "needs_human", None)], "unsure: a person decides"
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "keep", None, workflow.now(conn))
+        review.decide(conn, [cand["id"]], "keep", None, db.now(conn))
         workflow.retry_chapter(conn, site.rows("SELECT id FROM chapter")[0][0])
     run_part(site.cfg, process)
     assert site.chapters()[0][0] != "junk", "decided and retried, the chapter goes on"
@@ -218,7 +218,7 @@ def test_an_imported_decision_closes_the_candidate_and_its_folder(site):
                     "key": cand["key"],
                     "verdict": "keep",
                     "decider": "import",
-                    "decided_at": workflow.now(conn),
+                    "decided_at": db.now(conn),
                     "source": "t",
                 }
             ],
@@ -442,7 +442,7 @@ def test_a_range_a_decision_removes_beside_a_new_candidate_is_washed_and_recorde
         for row in open_candidates(site):
             rows = present(candidate_files(site, row)[0].get("position")).get("rows")
             verdict = "junk" if present(rows)[1] > 3200 else "keep"
-            review.decide(conn, [row["id"]], verdict, None, workflow.now(conn))
+            review.decide(conn, [row["id"]], verdict, None, db.now(conn))
     run_part(site.cfg, process)
     site.download("Long", 3, strip_cbz("r3"))
     site.parts()
@@ -751,7 +751,7 @@ def decide_kinds(cfg, verdicts):
     with closing(db.connect(cfg)) as conn:
         rows = review.listing(conn, cfg, everything=True)
         for r in rows:
-            review.decide(conn, [r["id"]], verdicts[r["kind"]], None, workflow.now(conn))
+            review.decide(conn, [r["id"]], verdicts[r["kind"]], None, db.now(conn))
     return sorted(r["kind"] for r in rows)
 
 
@@ -962,7 +962,7 @@ def test_an_edge_page_decided_junk_frees_its_chapter_though_its_band_is_unsure(s
     with closing(db.connect(site.cfg)) as conn:
         for c in got:
             verdict = "unsure" if c["kind"] == "band" else "junk"
-            review.decide(conn, [c["id"]], verdict, None, workflow.now(conn))
+            review.decide(conn, [c["id"]], verdict, None, db.now(conn))
     run_part(site.cfg, process)
     assert all(ch[0] != "junk" for ch in site.chapters()), (
         "the page is dropped, so its band holds nothing: no person is asked"
@@ -1189,7 +1189,7 @@ def test_a_layout_change_keeps_a_needs_human_chapters_candidate_open_until_decid
     site.parts()
     (cand,) = open_candidates(site)
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "unsure", None, workflow.now(conn))
+        review.decide(conn, [cand["id"]], "unsure", None, db.now(conn))
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "needs_human", None)], "unsure: a person decides"
     set_override_layout(site, "Alpha", "strip")
@@ -1198,7 +1198,7 @@ def test_a_layout_change_keeps_a_needs_human_chapters_candidate_open_until_decid
     assert site.chapters()[0] == ("junk", "needs_human", None), "a needs_human chapter is not reset"
     with closing(db.connect(site.cfg)) as conn:
         assert cand["id"] in [r["id"] for r in candidates.open_rows(conn)], "its candidate stays open"
-        review.decide(conn, [cand["id"]], "keep", None, workflow.now(conn))
+        review.decide(conn, [cand["id"]], "keep", None, db.now(conn))
         workflow.retry_chapter(conn, 1)
     seen = decided_from(monkeypatch)
     run_part(site.cfg, process)
@@ -1309,7 +1309,7 @@ def test_a_first_decide_held_on_unsure_candidates_records_them(site):
     site.parts()
     (cand,) = open_candidates(site)
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "unsure", None, workflow.now(conn))
+        review.decide(conn, [cand["id"]], "unsure", None, db.now(conn))
     site.download("Alpha", 3, cbz(credit=True))
     site.parts()
     got = site.rows("SELECT status, junk_candidates FROM chapter ORDER BY id")
@@ -1621,8 +1621,8 @@ def test_a_split_bundle_is_recorded_marked_and_noted_mixed_in_status(site, monke
     ((bundles,),) = site.rows("SELECT bundles FROM junk_scan")
     assert json.loads(bundles) == [{"ids": [p1, p2], "size": 2}], "the wait records the bundle with its candidates"
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [p1], "junk", None, workflow.now(conn))
-        review.decide(conn, [p2], "keep", None, workflow.now(conn))
+        review.decide(conn, [p1], "junk", None, db.now(conn))
+        review.decide(conn, [p2], "keep", None, db.now(conn))
     assert site.rows("SELECT DISTINCT bundle FROM junk_decision WHERE kind = 'piece'") == [(True,)], "both marked"
     decide_kinds(site.cfg, {"block": "keep"})
     run_part(site.cfg, process)
@@ -1634,7 +1634,7 @@ def test_a_split_bundle_is_recorded_marked_and_noted_mixed_in_status(site, monke
     assert note in capsys.readouterr().out, "status shows the chapter's note"
     with closing(db.connect(site.cfg)) as conn:
         kept = one(conn, "SELECT id FROM junk_decision WHERE kind = 'piece' AND verdict = 'keep'")
-        redecide.redecide(conn, [kept], "junk", workflow.now(conn))
+        redecide.redecide(conn, [kept], "junk", db.now(conn))
         with db.transaction(conn):  # the chapter is junk-checked again (as a layout change sends it back)
             conn.execute("UPDATE chapter SET stage = 'junk', status = 'ready'")
     run_part(site.cfg, process)
@@ -1677,7 +1677,7 @@ def test_an_unmarked_piece_keep_protects_its_gap_and_a_marked_one_does_not(site,
 def test_a_held_bundle_member_records_the_bundle_names_it_and_a_rescan_drops_a_stale_record(site, monkeypatch):
     p1, p2 = bundled_strip(site, monkeypatch)
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [p1], "unsure", None, workflow.now(conn))
+        review.decide(conn, [p1], "unsure", None, db.now(conn))
     run_part(site.cfg, process)
     ((reason,),) = site.rows("SELECT last_error FROM chapter")
     assert f"rest of card {p1} {p2}: judge them together (junk decide {p1} {p2} junk|keep)" in reason, reason
@@ -1877,7 +1877,7 @@ def test_an_agreed_unit_is_no_candidate_and_ends_a_wait(site):
     (c,) = open_candidates(site)
     ids = agree(site.cfg, c["kind"], c["key"])
     assert open_candidates(site) == [], "the agreement closes the candidate"
-    with closing(db.connect(site.cfg)) as conn, pytest.raises(review.Refused) as refused:
+    with closing(db.connect(site.cfg)) as conn, pytest.raises(errors.Refused) as refused:
         review.get_open(conn, c["id"], None)
     assert f"decisions {ids[0]}, {ids[1]} of other series agree it is junk" in str(refused.value), refused.value
     run_part(site.cfg, process)
@@ -1968,7 +1968,7 @@ def test_an_agreed_card_that_misses_holds_the_chapter_until_the_series_takes_the
     assert status == "needs_human", "an agreed card that should match and does not holds the chapter"
     assert f"by agreement: give this series its own with junk redecide {x} junk --series Long" in reason, reason
     with closing(db.connect(site.cfg)) as conn:
-        redecide.redecide_in(conn, [x], "junk", ["Long"], workflow.now(conn))
+        redecide.redecide_in(conn, [x], "junk", ["Long"], db.now(conn))
         workflow.retry_chapter(conn, site.rows("SELECT id FROM chapter")[0][0])
     for _ in range(2):
         decide_junk(site.cfg, "keep")

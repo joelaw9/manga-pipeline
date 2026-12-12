@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import config
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.errors import Unreachable
 
+from tests import base_cfg
 from tests.builders import kavita_series
 from tests.fakes.http import CannedService, Each, reply
 from tests.timing import budget
@@ -169,35 +169,6 @@ def test_series_in_library_stops_after_an_empty_page(monkeypatch):
 
 
 @budget(load="pure")
-def test_collections_are_read_with_their_id_and_title_only():
-    reply = [{"id": 2, "title": "Reading", "itemCount": 319, "promoted": False}, {"id": 5, "title": "Done"}]
-    k, service = client({"/api/Collection": reply})
-    assert k.collections() == [{"id": 2, "title": "Reading"}, {"id": 5, "title": "Done"}]
-    assert service.sent[-1] == ("GET", "/api/Collection", None)
-
-
-@budget(load="pure")
-@pytest.mark.parametrize(
-    "reply", [{"id": 2}, [{"title": "Reading"}], [{"id": "2", "title": "Reading"}], [{"id": True, "title": "x"}], [3]]
-)
-def test_a_collection_reply_lacking_an_int_id_or_a_str_title_is_a_reply_error(reply):
-    k, _service = client({"/api/Collection": reply})
-    with pytest.raises(kavita.ReplyError):
-        k.collections()
-
-
-@budget(load="pure")
-def test_collection_series_follows_pages(monkeypatch):
-    monkeypatch.setattr(kavita, "PAGE_SIZE", 2)
-    k, service = client({"/api/Series/series-by-collection": Each([[{"id": 1}, {"id": 2}], [{"id": 3}]])})
-    assert k.collection_series(2) == [{"id": 1}, {"id": 2}, {"id": 3}]
-    assert service.sent[1:] == [
-        ("GET", "/api/Series/series-by-collection?collectionId=2&PageNumber=1&PageSize=2", None),
-        ("GET", "/api/Series/series-by-collection?collectionId=2&PageNumber=2&PageSize=2", None),
-    ]
-
-
-@budget(load="pure")
 def test_series_is_its_dto():
     k, service = client({"/api/Series/12": {"id": 12, "name": "S"}})
     assert k.series(12) == {"id": 12, "name": "S"}
@@ -338,7 +309,7 @@ def test_scan_library_posts_an_unforced_library_scan():
 
 @budget(load="pure")
 def test_from_config_reads_the_kavita_keys():
-    cfg = config.cached()
+    cfg = base_cfg()
     k = kavita.from_config(cfg)
     assert k.base == "http://kavita.invalid"
     assert k.local_path("/kavita/library") == Path(cfg["paths"]["kavita_path_map"]["/kavita"], "library")

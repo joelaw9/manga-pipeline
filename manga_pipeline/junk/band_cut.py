@@ -357,7 +357,7 @@ def record(
         offer.write_offer(conn, chapter, args.page, args.band)
         act = None
         if plan.deciding is None:
-            at = workflow.now(conn)
+            at = db.now(conn)
             act = store.new_act(conn, command_text(args), at)
             decision: store.Decision = {
                 "series_key": inp.key,

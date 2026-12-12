@@ -14,10 +14,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from manga_pipeline import config
 from manga_pipeline.clients import http, suwayomi
 from manga_pipeline.errors import Unreachable
 
+from tests import base_cfg
 from tests.builders import present
 from tests.fakes.http import CannedService, Clock, Each, Reply, Transport, http_error
 from tests.timing import budget
@@ -471,7 +471,7 @@ def test_deleting_downloads_clears_the_chapter_cache():
 
 @budget(load="pure")
 def test_from_config_reads_the_url():
-    assert suwayomi.from_config(config.cached()).base == "http://suwayomi.invalid"
+    assert suwayomi.from_config(base_cfg()).base == "http://suwayomi.invalid"
 
 
 # --- download file names

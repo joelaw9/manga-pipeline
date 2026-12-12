@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"{bad}\n")
         return 2
     try:
-        cfg = config.init(args.config, sets=args.sets)
+        cfg = config.load(args.config, sets=args.sets)
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2

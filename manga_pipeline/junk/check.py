@@ -16,7 +16,7 @@ from typing import NamedTuple
 
 from PIL import Image
 
-from manga_pipeline import archive, config, db, images, page_store, strip, volumes, workflow
+from manga_pipeline import archive, config, db, errors, images, page_store, strip, volumes, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, chapter_scan, store
@@ -35,10 +35,6 @@ CHAPTER = sql.SQL("""SELECT c.*, s.rules_key, s.status AS series_status, v.layou
     WHERE c.id = %(chapter)s""").format(scope=workflow.SCOPE, admitted=workflow.ADMITTED)
 
 
-class CheckError(Exception):
-    """A stored scan or decision the decide cannot read or apply (exit 1), naming its chapter."""
-
-
 class _UnreadableError(Exception):
     """A chapter's download cannot be read for a render: the chapter is listed with why, the run goes on."""
 
@@ -46,7 +42,7 @@ class _UnreadableError(Exception):
 def run(cfg: config.Config, conn: db.Connection, chapter_ids: Sequence[int]) -> list[str]:
     """Return `junk check`'s lines: each chapter's verdict and details, then what is not predicted.
 
-    conn: a read-only connection (db.read_only). CheckError for a stored scan the decide cannot read or apply;
+    conn: a read-only connection (db.read_only). errors.CommandError for a stored scan the decide cannot read or apply;
     Unreachable when the share drops.
     """
     store.index(conn)  # read once, outside the snapshots: each chapter's snapshot reuses it while no decision changes
@@ -97,7 +93,7 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Pat
         raise
     except Exception as e:
         msg = f"chapter {chapter_id}: its stored scan or decisions cannot be decided: {e!r}"
-        raise CheckError(msg) from e
+        raise errors.CommandError(msg) from e
     finally:
         shutil.rmtree(work, ignore_errors=True)
     idle = idle_cuts(got, ready.inputs.cuts) if strip_layout else []

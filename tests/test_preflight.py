@@ -15,7 +15,7 @@ from manga_pipeline.convert import vship
 from manga_pipeline.junk import ocr
 from manga_pipeline.preflight import HARD, SOFT, Check
 
-from tests import pg, real_load
+from tests import base_cfg, pg, real_load
 from tests.builders import loaded_cfg, problem_text, share_paths, site_cfg
 from tests.conftest import REAL_LONG_PATHS_VALUE
 from tests.fakes import convert as fake_convert
@@ -35,14 +35,14 @@ def broken(text):
 
 
 def with_min_free(mb, folder=None) -> config.Config:
-    cfg: config.Config = {**config.cached(), "preflight": {**config.cached()["preflight"], "min_free_mb": mb}}
+    cfg: config.Config = {**base_cfg(), "preflight": {**base_cfg()["preflight"], "min_free_mb": mb}}
     if folder is not None:
         cfg["logging"] = {**cfg["logging"], "dir": str(folder)}
     return cfg
 
 
 def with_share_floor(mb, library) -> config.Config:
-    base = config.cached()
+    base = base_cfg()
     return {
         **base,
         "preflight": {**base["preflight"], "min_share_free_mb": mb},
@@ -82,13 +82,13 @@ def test_shipped_checks():
 
 @budget(load="pure")
 def test_all_passing_returns_no_problems():
-    assert preflight.run(config.cached(), [Check("a", HARD, ok), Check("b", SOFT, ok)]) == []
+    assert preflight.run(base_cfg(), [Check("a", HARD, ok), Check("b", SOFT, ok)]) == []
 
 
 @budget(load="pure")
 def test_soft_problem_is_logged_and_the_run_goes_on(caplog):
     with caplog.at_level(logging.WARNING, logger="manga_pipeline"):
-        soft = preflight.run(config.cached(), [Check("disk", SOFT, broken("low"))])
+        soft = preflight.run(base_cfg(), [Check("disk", SOFT, broken("low"))])
     assert soft == ["disk: low"]
     assert "disk: low" in caplog.text
 
@@ -102,20 +102,20 @@ def test_hard_problems_stop_the_run_after_every_check_ran():
         Check("c", HARD, broken("second")),
     ]
     with pytest.raises(preflight.PreflightError, match="a: first; c: second"):
-        preflight.run(config.cached(), checks)
+        preflight.run(base_cfg(), checks)
     assert seen == ["b"], "a hard failure must not skip the later checks"
 
 
 @budget(load="pure")
 def test_unknown_level_is_refused_before_any_check_runs():
     with pytest.raises(ValueError, match="HARD or SOFT: needs-x"):
-        preflight.run(config.cached(), [Check("needs-x", "Hard", broken("missing"))])
+        preflight.run(base_cfg(), [Check("needs-x", "Hard", broken("missing"))])
 
 
 @budget(load="pure")
 def test_python_version_refuses_older_than_3_13():
-    assert preflight.python_version(config.cached(), (3, 12, 9)) == "Python 3.13 or later is required, this is 3.12"
-    assert preflight.python_version(config.cached(), (3, 13, 0)) is None
+    assert preflight.python_version(base_cfg(), (3, 12, 9)) == "Python 3.13 or later is required, this is 3.12"
+    assert preflight.python_version(base_cfg(), (3, 13, 0)) is None
 
 
 @budget(load="fs")
@@ -293,41 +293,39 @@ def test_folder_layout_on_windows_ignores_letter_case(tmp_path):
 
 @budget(load="pure")
 def test_junk_word_lists_refuse_a_weak_or_paired_term_that_is_no_keyword():
-    junk = config.cached()["junk"]
+    junk = base_cfg()["junk"]
     cfg: config.Config = {
-        **config.cached(),
+        **base_cfg(),
         "junk": {**junk, "weak": [*junk["weak"], "stray"], "paired": [*junk["paired"], "odd"]},
     }
     assert preflight.junk_word_lists(cfg) == (
         "junk.weak terms not in junk.keywords: ['stray']; junk.paired terms not in junk.keywords: ['odd']"
     ), "a weak or paired term only restricts a keyword: one that is no keyword would do nothing"
-    assert preflight.junk_word_lists(config.cached()) is None
+    assert preflight.junk_word_lists(base_cfg()) is None
 
 
 @budget(load="pure")
 def test_workflow_settings_refuse_an_attempt_limit_below_1():
-    cfg: config.Config = {**config.cached(), "workflow": {"attempt_limit": 0}}
+    cfg: config.Config = {**base_cfg(), "workflow": {"attempt_limit": 0}}
     assert preflight.workflow_settings(cfg) == "workflow.attempt_limit must be at least 1, got 0"
-    assert preflight.workflow_settings(config.cached()) is None
+    assert preflight.workflow_settings(base_cfg()) is None
 
 
 @budget(load="fs")
 def test_workflow_settings_refuse_a_series_named_by_a_number(tmp_path):
-    cfg = loaded_cfg(
-        tmp_path, {**config.cached(), "series": {"only": ["Alpha", 86]}}
-    )  # YAML: an unquoted 86 is a number
+    cfg = loaded_cfg(tmp_path, {**base_cfg(), "series": {"only": ["Alpha", 86]}})  # YAML: an unquoted 86 is a number
     assert preflight.workflow_settings(cfg) == "series.only must list series names as text, got ['Alpha', 86]"
 
 
 @budget(load="pure")
 def test_workflow_settings_refuse_a_kavita_library_id_below_1():
-    cfg: config.Config = {**config.cached(), "kavita": {**config.cached()["kavita"], "library_id": 0}}
+    cfg: config.Config = {**base_cfg(), "kavita": {**base_cfg()["kavita"], "library_id": 0}}
     assert preflight.workflow_settings(cfg) == "kavita.library_id must be at least 1, got 0", "scope reads it"
 
 
 def services(tmp_path, **changes) -> config.Config:
     """Return the test config with (section, key) = value changes, e.g. kavita__url="x", loaded from its file."""
-    cfg = {**config.cached()}
+    cfg = {**base_cfg()}
     for name, value in changes.items():
         section, key = name.split("__")
         cfg[section] = {**cfg[section], key: value}
@@ -336,7 +334,7 @@ def services(tmp_path, **changes) -> config.Config:
 
 @budget(load="pure")
 def test_service_settings_pass_with_urls_a_key_and_a_path_map():
-    assert preflight.service_settings(config.cached()) is None
+    assert preflight.service_settings(base_cfg()) is None
 
 
 @budget(load="fs")
@@ -455,7 +453,7 @@ def test_share_ownership_applies_no_schema_step(tmp_path, monkeypatch):
     ],
 )
 def test_workflow_settings_check_the_rescan_retention_and_settle_periods(tmp_path, section, key, value, want):
-    cfg = loaded_cfg(tmp_path, {**config.cached(), section: {**config.cached()[section], key: value}})
+    cfg = loaded_cfg(tmp_path, {**base_cfg(), section: {**base_cfg()[section], key: value}})
     assert preflight.workflow_settings(cfg) == want, "a period below its floor is refused"
 
 
@@ -508,7 +506,7 @@ def with_tools(folder, **paths) -> config.Config:
         return str(paths.get(name, folder / name))
 
     return {
-        **config.cached(),
+        **base_cfg(),
         "tools": {
             "avifenc": path("avifenc"),
             "jpegtran": path("jpegtran"),
@@ -546,9 +544,9 @@ def test_scratch_space_measures_the_scratch_drive(tmp_path):
 
     def cfg(mb, folder) -> config.Config:
         return {
-            **config.cached(),
-            "paths": {**config.cached()["paths"], "scratch": str(folder)},
-            "convert": {**config.cached()["convert"], "min_scratch_free_mb": mb},
+            **base_cfg(),
+            "paths": {**base_cfg()["paths"], "scratch": str(folder)},
+            "convert": {**base_cfg()["convert"], "min_scratch_free_mb": mb},
         }
 
     assert "below convert.min_scratch_free_mb" in problem_text(
@@ -566,7 +564,7 @@ def test_scratch_space_measures_the_scratch_drive(tmp_path):
 def test_long_paths_on_windows_need_the_registry_value_1(monkeypatch, value, problem):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(preflight, "long_paths_value", lambda: value)
-    got = preflight.long_paths(config.cached())
+    got = preflight.long_paths(base_cfg())
     if problem is None:
         assert got is None, "a path of 260+ characters opens with value 1"
     else:
@@ -606,7 +604,7 @@ def test_long_paths_absent_is_a_problem(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(preflight, "long_paths_value", lambda: None)
     assert "LongPathsEnabled under HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem is absent: set it to 1" in (
-        problem_text(preflight.long_paths(config.cached()))
+        problem_text(preflight.long_paths(base_cfg()))
     ), "Windows' default (no value) is off"
 
 
@@ -618,12 +616,12 @@ def test_long_paths_are_no_problem_off_windows(monkeypatch):
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(preflight, "long_paths_value", unread)
-    assert preflight.long_paths(config.cached()) is None, "only Windows limits paths to 260 characters"
+    assert preflight.long_paths(base_cfg()) is None, "only Windows limits paths to 260 characters"
 
 
 @budget(load="pure")
 def test_workflow_settings_refuse_convert_workers_below_1():
-    cfg: config.Config = {**config.cached(), "convert": {**config.cached()["convert"], "workers": 0}}
+    cfg: config.Config = {**base_cfg(), "convert": {**base_cfg()["convert"], "workers": 0}}
     assert preflight.workflow_settings(cfg) == "convert.workers must be at least 1, got 0"
 
 
@@ -638,8 +636,8 @@ def test_workflow_settings_refuse_convert_workers_below_1():
 def test_ocr_device_check_refuses_workers_below_1_and_above_1_on_dml(monkeypatch, device, workers, problem):
     monkeypatch.setattr(ocr, "provider_problem", lambda _device: None)  # dml loads only on a Windows GPU
     cfg: config.Config = {
-        **config.cached(),
-        "junk": {**config.cached()["junk"], "ocr_device": device, "ocr_workers": workers},
+        **base_cfg(),
+        "junk": {**base_cfg()["junk"], "ocr_device": device, "ocr_workers": workers},
     }
     assert problem in problem_text(preflight.ocr_device(cfg)), "the pool size is checked before any OCR runs"
 
@@ -647,5 +645,5 @@ def test_ocr_device_check_refuses_workers_below_1_and_above_1_on_dml(monkeypatch
 @budget(load="pure", seconds=5.0)
 def test_ocr_device_check_passes_1_worker_on_dml(monkeypatch):
     monkeypatch.setattr(ocr, "provider_problem", lambda _device: None)
-    cfg: config.Config = {**config.cached(), "junk": {**config.cached()["junk"], "ocr_device": "dml", "ocr_workers": 1}}
+    cfg: config.Config = {**base_cfg(), "junk": {**base_cfg()["junk"], "ocr_device": "dml", "ocr_workers": 1}}
     assert preflight.ocr_device(cfg) is None, "dml reads serially on 1 engine"

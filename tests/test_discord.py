@@ -5,10 +5,10 @@ import logging
 
 import pytest
 
-from manga_pipeline import config
 from manga_pipeline.clients import discord, http
 from manga_pipeline.errors import Unreachable
 
+from tests import base_cfg
 from tests.fakes.http import Clock, Reply, Transport, http_error
 from tests.timing import budget
 
@@ -66,6 +66,6 @@ def test_an_unreachable_discord_never_shows_the_webhook(transport, caplog):
 
 @budget(load="pure")
 def test_no_webhook_means_no_client():
-    cfg = config.cached()
+    cfg = base_cfg()
     assert discord.from_config({**cfg, "notify": {"discord_webhook": None}}) is None, "Discord off"
     assert isinstance(discord.from_config({**cfg, "notify": {"discord_webhook": WEBHOOK}}), discord.Discord)

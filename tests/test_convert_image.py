@@ -283,7 +283,7 @@ def test_cover_names_are_kept_or_prefixed_to_keep_the_order():
 def test_2_pages_whose_names_share_a_stem_are_not_extracted(tmp_path):
     cbz = tmp_path / "c.cbz"
     archive.write(cbz, [("cover.jpg", jpeg(colour())), ("cover.png", png(gray()))])
-    paths, problems = pages.extract(cbz, tmp_path / "x")
+    paths, _, problems = pages.extract_members(cbz, tmp_path / "x")
     assert paths == []
     assert "share a name stem" in problems[0]
     assert not (tmp_path / "x").exists()
