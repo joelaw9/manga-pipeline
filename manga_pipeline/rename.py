@@ -40,7 +40,7 @@ ARCHIVES = (".cbz", ".cbr", ".cb7", ".cbt", ".zip", ".rar", ".7z", ".7zip", ".ta
 # What a Kavita write can raise for 1 series: the series is listed and the run goes on.
 KAVITA_ERRORS = (http.HttpError, ReplyError, workflow.Unreachable)
 NO_CHOICE = series_name.Chosen("", "", "")  # a series not decided yet
-NOTHING_DUE = series_name.Due(files=False, kavita_name=False, localized=False, folder=False)
+NOTHING_DUE = series_name.Due(files=False, kavita_name=False, localized=False, folder=False, marked=False)
 
 
 @dataclass(frozen=True)
@@ -79,8 +79,8 @@ class Planned:
         return self.chosen.name if self.name_changes else (self.kavita or {}).get("name") or self.chosen.name
 
     def localized(self) -> str:
-        """Return Kavita's localized name after the rename: the romanized name; else "" when the name changes."""
-        if self.chosen.romaji or self.name_changes:
+        """Return Kavita's localized name after the rename: the romanized name, or "" (name changed, AniList mark)."""
+        if self.chosen.romaji or self.name_changes or self.due.marked:
             return self.chosen.romaji
         return (self.kavita or {}).get("localizedName") or ""
 
@@ -94,7 +94,9 @@ class Planned:
             acts.append(f"name -> {self.chosen.name!r} ({self.chosen.source}), {len(self.rewrite)} files rewritten")
         elif self.due.kavita_name:
             acts.append(f"Kavita name -> {self.chosen.name!r}")
-        if self.due.localized or self.name_changes:
+        if self.due.marked and not self.due.files:
+            acts.append(f"AniList's mark dropped, {len(self.rewrite)} files rewritten")
+        if self.due.localized or self.name_changes or self.due.marked:
             acts.append(f"localized name -> {self.localized()!r}")
         if self.due.folder:
             acts.append(f"folder -> {self.target}")
@@ -261,6 +263,7 @@ def waiting(cfg: config.Config, run: Run) -> list[str]:
             due = one.due
             what = [w for w, on in (("files", due.files), ("Kavita name", due.kavita_name)) if on]
             what += [w for w, on in (("localized name", due.localized), ("folder", due.folder)) if on]
+            what += ["AniList's mark"] if due.marked else []
             lines.append(f"  series {s['id']} ({s['comicinfo_series']}): {one.chosen.name!r}: {', '.join(what)}")
     return lines
 
@@ -360,7 +363,7 @@ def _folders(cfg: config.Config, one: Planned) -> Planned:
         one = replace(one, target=target)
     else:
         one = replace(one, target=target)
-    if one.due.files:
+    if one.due.files or one.due.marked:
         now = config.to_local(cfg, one.folder)
         stray = sorted(p.name for p in now.iterdir() if p.name.lower().endswith(ARCHIVES) and p.name not in published)
         if stray:
@@ -377,21 +380,23 @@ def _moved(one: Planned, path: str) -> str:
 def _files_to_rewrite(cfg: config.Config, one: Planned) -> list[str]:
     """Return the stored paths (as they are now) of the files to rewrite; _LeftError for a file not fit to.
 
-    Every file must read and rebuild, and carry the stored ComicInfo name or the new name.
+    Every file must read and rebuild, and carry the stored ComicInfo name or the new name. A file is rewritten when its
+    Series or LocalizedSeries is not the new one.
     """
-    if not one.due.files:
+    if not (one.due.files or one.due.marked):
         return []
     known = {normalize(one.series["comicinfo_series"] or ""), normalize(one.chosen.name)}
     out: list[str] = []
     for f in one.files:
         path = _moved(one, f.path)
         xml = _comicinfo(cfg, path)
-        carried = _series_in(path, xml)
+        fields = _fields_in(path, xml)
+        carried = fields.get("Series")
         if normalize(carried or "") not in known:
             msg = f"{path} carries Series {carried!r}, neither its stored name nor the new one"
             raise _LeftError(msg)
         new_xml(path, xml, one.chosen)
-        if carried != one.chosen.name:
+        if not _carries(fields, one.chosen):
             out.append(path)
     return out
 
@@ -417,9 +422,14 @@ def _comicinfo(cfg: config.Config, stored: str) -> bytes:
     return xml
 
 
-def _series_in(stored: str, xml: bytes) -> str | None:
+def _carries(fields: dict[str, str], chosen: series_name.Chosen) -> bool:
+    """Return whether a file's ComicInfo fields already carry the name as Series and the romanized name (or none)."""
+    return (fields.get("Series"), fields.get("LocalizedSeries") or "") == (chosen.name, chosen.romaji)
+
+
+def _fields_in(stored: str, xml: bytes) -> dict[str, str]:
     try:
-        return comicinfo.read_all(xml).get("Series")
+        return comicinfo.read_all(xml)
     except comicinfo.UNPARSEABLE as e:
         msg = f"{stored}: its ComicInfo.xml cannot be read ({e})"
         raise _LeftError(msg) from e
@@ -486,10 +496,12 @@ def _rename(ctx: workflow.Context, one: Planned, outcome: Outcome) -> None:
     try:
         if one.due.files:
             _kavita_names(kavita, one, one.chosen.name, one.series["comicinfo_series"] or "")
-        elif written:  # no file changes: Kavita's names first, so the folder never moves under a name Kavita lacks
-            _kavita_names(kavita, one, name, localized)
+        elif written and not one.due.marked:  # no file changes: Kavita's names first, so the folder never moves
+            _kavita_names(kavita, one, name, localized)  # under a name Kavita lacks
         for path in one.rewrite:
             _rewrite_file(cfg, path, one.chosen)
+        if one.due.marked and not one.due.files:  # after the files: Kavita's mark keeps a stopped run due
+            _kavita_names(kavita, one, name, localized)
         if one.folder != one.target:
             _rename_folder(config.to_local(cfg, one.folder), config.to_local(cfg, one.target))
         moved = one.series["folder"] != one.target or (one.due.files and not _followed(ctx, one))
@@ -542,11 +554,11 @@ def _kavita_names(kavita: Kavita, one: Planned, name: str, localized: str) -> No
 def _rewrite_file(cfg: config.Config, stored: str, chosen: series_name.Chosen) -> None:
     """Replace a file by a copy with its new ComicInfo.xml, the old file kept the retention way.
 
-    A file already carrying the name (a rerun) is left.
+    A file already carrying the names (a rerun) is left.
     """
     file = config.to_local(cfg, stored)
     xml = _comicinfo(cfg, stored)
-    if _series_in(stored, xml) == chosen.name:
+    if _carries(_fields_in(stored, xml), chosen):
         return
     data = new_xml(stored, xml, chosen)
     part = file.with_name(f"{file.name}.part")
@@ -575,14 +587,14 @@ def _store(cfg: config.Config, conn: db.Connection, one: Planned, names_: tuple[
     ]
     with db.transaction(conn):
         if target != old:
-            folder_rows(conn, sid, old, target)
+            _folder_rows(conn, sid, old, target)
         db.executemany(conn, "UPDATE published_file SET size = %s WHERE id = %s", sizes)
         kavita_name, localized, comicinfo_name = names_
         conn.execute(
             "UPDATE series SET name = %s, comicinfo_series = %s, localized_name = %s WHERE id = %s",
             (kavita_name, comicinfo_name, localized or None, sid),
         )
-        if one.due.files:
+        if one.due.files or one.due.marked:  # every rewritten file carries the name as Series
             conn.execute("UPDATE published_file SET comicinfo_series = %s WHERE series_id = %s", (one.chosen.name, sid))
             conn.execute(
                 """UPDATE chapter SET comicinfo_series = %s
@@ -591,7 +603,7 @@ def _store(cfg: config.Config, conn: db.Connection, one: Planned, names_: tuple[
             )
 
 
-def folder_rows(conn: db.Connection, series_id: int, old: str, new: str) -> None:
+def _folder_rows(conn: db.Connection, series_id: int, old: str, new: str) -> None:
     """Move a series' rows to its new folder (caller's transaction): its folder, and each path under the old one."""
     params = {"id": series_id, "old": old, "new": new}
     conn.execute("UPDATE series SET folder = %(new)s WHERE id = %(id)s", params)

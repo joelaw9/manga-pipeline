@@ -62,7 +62,7 @@ def checks_and_admit(ctx: workflow.Context, clients: sources.Sources) -> set[int
             log.exception("series %s: metadata check failed", series_id)
     # after the checks: a series whose check completed now is adopted now
     _tried(ctx, "baseline pass", lambda: baseline_pass(ctx, kavita_link.listing(ctx)))
-    # admission lists Suwayomi's sources: a service down leaves the series pending until the next run
+    # admission reads the share: a share failure raises (the run's problem)
     admitted: set[int] = set()
     _tried(ctx, "admission", lambda: admitted.update(admit.run(ctx, kavita_link.listing(ctx))))
     return admitted

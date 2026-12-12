@@ -130,7 +130,7 @@ def new_series(ctx: workflow.Context) -> None:
 
 
 def _folder_ready(ctx: workflow.Context, series: db.Row) -> bool:
-    """Create the series' folder (and its source folder), or check the one there holds only its own files.
+    """Create the series' folder, or check the one there holds only its own files.
 
     A share not mounted (preflight.share_present: paths.library can be the mount point itself) is the share's problem:
     Unreachable("share").
@@ -144,7 +144,7 @@ def _folder_ready(ctx: workflow.Context, series: db.Row) -> bool:
         if not errors.exists(folder):
             if not preflight.share_present(ctx.cfg):  # never a series' problem, and never a folder on the local disk
                 raise workflow.Unreachable(workflow.SHARE, "share not mounted")
-            folder.mkdir(parents=True)  # its source folder too, when the library has none yet
+            folder.mkdir(parents=True)
             return True
         names = [p.name for p in folder.iterdir()]
         own = _own_files(ctx, series, folder)
