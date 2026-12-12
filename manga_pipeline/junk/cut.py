@@ -307,10 +307,7 @@ PAGE_KINDS = ("page", "frame", "band")  # a page chapter's page candidates: --ba
 
 def _open_candidate(conn: db.Connection, candidate: int, review_id: str | None) -> db.Row:
     """Return an open block or probe candidate's row (review.get_open); Refused otherwise."""
-    try:
-        row = review.get_open(conn, candidate, review_id)
-    except review.Refused as e:
-        raise workflow.Refused(str(e)) from None
+    row = review.get_open(conn, candidate, review_id)
     if row["kind"] in PAGE_KINDS:
         msg = (
             f"junk candidate {candidate} is a {row['kind']}, not a block or probe: judge it whole, or cut its page"

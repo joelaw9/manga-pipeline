@@ -29,7 +29,7 @@ from typing import Literal, NamedTuple, TypedDict
 
 import yaml
 
-from manga_pipeline import config, db, workflow
+from manga_pipeline import config, db, errors, workflow
 from manga_pipeline.junk import candidates, groups, ml_embeddings, review, show
 
 log = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOC
 PATH_KEYS: tuple[tuple[Literal["logging"], Literal["dir"]], ...] = (("logging", "dir"),)
 
 
-class ReviewError(RuntimeError):
+class ReviewError(errors.CommandError):
     """Claude's run failed (non-zero exit, an error result, a refused tool call, or the time limit)."""
 
 

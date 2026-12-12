@@ -25,10 +25,6 @@ type Listings = dict[int, dict[Path, kavita_client.SeriesFile] | str]
 """Kavita's files per Kavita series id, read once per run; or why Kavita refused the series (http.HttpError)."""
 
 
-class NotRestoredError(Exception):
-    """A file `rewrite restore` named was not queued (exit 1); each is listed with why."""
-
-
 def run(ctx: workflow.Context, file_ids: Sequence[int]) -> tuple[int, list[str]]:
     """Queue a restore of each named file; return (queued, [listed file: why]).
 

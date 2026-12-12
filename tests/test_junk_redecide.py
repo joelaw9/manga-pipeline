@@ -10,7 +10,7 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from manga_pipeline import cli, config, db
+from manga_pipeline import cli, config, db, errors
 from manga_pipeline.junk import candidates, frames, redecide, review, store, where
 
 from tests.builders import add_chapter, add_series, adopted, config_file, one, present
@@ -116,7 +116,7 @@ def test_redecide_refuses_all_when_one_row_is_inactive(site):
     first, second = decide(conn, "S", FAR[0], "junk"), decide(conn, "S", FAR[1], "junk")
     redecide.redecide(conn, [second], "keep", AT)
     before = active(conn)
-    with pytest.raises(review.Refused, match=f"{second} is not active"):
+    with pytest.raises(errors.Refused, match=f"{second} is not active"):
         redecide.redecide(conn, [first, second], "keep", AT)
     assert active(conn) == before, "nothing is written"
 
@@ -127,7 +127,7 @@ def test_redecide_refuses_when_another_row_of_the_other_verdict_still_decides_a_
     first = decide(conn, "S", FAR[0], "keep")
     second = decide(conn, "S", FAR[0] ^ 1, "keep")  # near: it decides the first's key too, and keeps rank first
     before = active(conn)
-    with pytest.raises(review.Refused, match=f"decision {second} \\(keep\\) still decides"):
+    with pytest.raises(errors.Refused, match=f"decision {second} \\(keep\\) still decides"):
         redecide.redecide(conn, [first], "junk", AT)
     assert active(conn) == before, "a re-decision that changes nothing is refused whole"
 
@@ -174,7 +174,7 @@ def test_redecide_global_junk_discovers_series_from_sightings(site):
 def test_redecide_global_with_no_sighting_is_refused(site):
     _cfg, conn = site
     g = decide(conn, "", FAR[0], "junk", "import")
-    with pytest.raises(review.Refused, match="decides no sighted unit"):
+    with pytest.raises(errors.Refused, match="decides no sighted unit"):
         redecide.redecide(conn, [g], "keep", AT)
 
 
@@ -196,9 +196,9 @@ def test_redecide_refuses_series_with_retire_and_options_on_a_series_row(site, t
     args = ["--config", path, "junk", "redecide", str(g), "keep", "--series", "S", "--retire"]
     assert cli.main(args) == 2, "--series with --retire is refused"
     assert "go apart" in capsys.readouterr().err, "the refusal says why"
-    with pytest.raises(review.Refused, match="own: re-decide it without --series"):
+    with pytest.raises(errors.Refused, match="own: re-decide it without --series"):
         redecide.redecide_in(conn, [s], "keep", ["S"], AT)
-    with pytest.raises(review.Refused, match="no series has"):
+    with pytest.raises(errors.Refused, match="no series has"):
         redecide.redecide_in(conn, [g], "keep", ["Nope"], AT)
 
 
@@ -209,12 +209,12 @@ def test_undo_refuses_an_undone_act_an_undo_and_an_act_changed_since(site):
     act = redecide.redecide(conn, [row], "keep", AT)
     written = one(conn, "SELECT max(id) FROM junk_decision")
     later = redecide.redecide(conn, [written], "junk", AT)
-    with pytest.raises(review.Refused, match="has changed since"):
+    with pytest.raises(errors.Refused, match="has changed since"):
         redecide.undo(conn, act, AT)
     undo = redecide.undo(conn, later, AT)
-    with pytest.raises(review.Refused, match="undone already"):
+    with pytest.raises(errors.Refused, match="undone already"):
         redecide.undo(conn, later, AT)
-    with pytest.raises(review.Refused, match="is an undo"):
+    with pytest.raises(errors.Refused, match="is an undo"):
         redecide.undo(conn, undo, AT)
     redecide.undo(conn, act, AT)
     assert deciding(conn, "S", FAR[0]) == "junk", "with the later act undone, the first is undone too"
@@ -274,12 +274,12 @@ def test_redecide_refuses_an_unknown_a_twice_named_or_a_same_verdict_decision(si
         ([row, row], "keep", "named twice"),
         ([row], "junk", "is junk already"),
     ):
-        with pytest.raises(review.Refused, match=why):
+        with pytest.raises(errors.Refused, match=why):
             redecide.redecide(conn, ids, verdict, AT)
     g = decide(conn, "", FAR[1], "junk", "import")
-    with pytest.raises(review.Refused, match="series is named twice"):
+    with pytest.raises(errors.Refused, match="series is named twice"):
         redecide.redecide_in(conn, [g], "keep", ["S", "S"], AT)
-    with pytest.raises(review.Refused, match="--retire is for a global one"):
+    with pytest.raises(errors.Refused, match="--retire is for a global one"):
         redecide.retire_global(conn, [row], "keep", AT)
 
 
@@ -288,14 +288,14 @@ def test_redecide_in_refuses_a_series_with_its_own_decision_on_the_key(site):
     _cfg, conn = site
     g = decide(conn, "", FAR[0], "junk", "import")
     own = decide(conn, "S", FAR[0], "junk")
-    with pytest.raises(review.Refused, match=f"its own decision {own}"):
+    with pytest.raises(errors.Refused, match=f"its own decision {own}"):
         redecide.redecide_in(conn, [g], "keep", ["S"], AT)
 
 
 @budget(load="db")
 def test_undo_refuses_an_unknown_act(site):
     _cfg, conn = site
-    with pytest.raises(review.Refused, match="no junk act 999"):
+    with pytest.raises(errors.Refused, match="no junk act 999"):
         redecide.undo(conn, 999, AT)
 
 
@@ -384,7 +384,7 @@ def test_redecide_refuses_a_cut_decision(site, tmp_path, capsys):
     args = ["--config", str(config_file(tmp_path, cfg)), "junk", "redecide", str(row), "keep"]
     assert cli.main(args) == 2, "a cut decision is refused"
     assert "is a cut decision" in capsys.readouterr().err, "the refusal says why"
-    with pytest.raises(review.Refused, match="is a cut decision"):
+    with pytest.raises(errors.Refused, match="is a cut decision"):
         redecide.redecide(conn, [row], "junk", AT)  # named before "junk already"
 
 
@@ -458,7 +458,7 @@ def test_redecide_series_refuses_the_rows_own_series_and_a_series_holding_the_ke
         ([s], ["S"], "own: re-decide it without --series"),
         ([s], ["U"], f"its own decision {held}"),
     ):
-        with pytest.raises(review.Refused, match=why):
+        with pytest.raises(errors.Refused, match=why):
             redecide.redecide_in(conn, ids, "keep", series, AT)
     assert active(conn) == before, "nothing is written"
     redecide.redecide_in(conn, [piece], "keep", ["T"], AT)
@@ -473,7 +473,7 @@ def test_redecide_series_refuses_2_rows_on_1_key_for_1_series(site):
     more_series(conn, "U")
     s, t = decide(conn, "S", FAR[0], "junk"), decide(conn, "T", FAR[0], "junk")
     before = active(conn)
-    with pytest.raises(review.Refused, match=f"junk decisions {s} and {t} are on 1 key"):
+    with pytest.raises(errors.Refused, match=f"junk decisions {s} and {t} are on 1 key"):
         redecide.redecide_in(conn, [s, t], "keep", ["U"], AT)
     assert active(conn) == before, "refused before any write"
 

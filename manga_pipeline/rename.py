@@ -43,10 +43,6 @@ NO_CHOICE = series_name.Chosen("", "", "")  # a series not decided yet
 NOTHING_DUE = series_name.Due(files=False, kavita_name=False, localized=False, folder=False)
 
 
-class RenameError(Exception):
-    """A rename left something undone: the message lists what (exit 1)."""
-
-
 @dataclass(frozen=True)
 class File:
     """A published file of a series: its id, stored path and whether its row records a size."""

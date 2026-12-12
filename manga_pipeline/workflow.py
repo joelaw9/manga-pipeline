@@ -24,7 +24,7 @@ from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.db import sql
-from manga_pipeline.errors import Unreachable, is_share_error
+from manga_pipeline.errors import Refused, Unreachable, is_share_error
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.replies import Json
 from manga_pipeline.replies import kavita as kavita_replies
@@ -787,10 +787,6 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
     if row["origin"] == "new" and row["admitted_at"] is None:
         fix = "" if "series new" in reason else f"series link or series new {row['id']}"
     return f"series {row['id']} ({row['name']}): {reason}", fix
-
-
-class Refused(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
-    """A person's command that does not apply to the item it names; nothing was changed."""
 
 
 def retry_chapter(conn: db.Connection, chapter_id: int) -> None:

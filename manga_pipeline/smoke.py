@@ -6,7 +6,7 @@ import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from manga_pipeline import config
+from manga_pipeline import config, errors
 from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.metadata import sources
 
@@ -16,14 +16,10 @@ _OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
 _WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
 
 
-class SmokeError(Exception):
-    """A smoke check failed; the entry point exits 1."""
-
-
 def run(cfg: config.Config, *, all_checks: bool = False) -> Iterator[str]:
     """Check Suwayomi and Kavita (and metadata sources + claude with all_checks=True), yielding each line as known.
 
-    Raises SmokeError naming every problem once every check has run.
+    Raises errors.CommandError naming every problem once every check has run.
     """
     checks: list[tuple[str, Callable[[config.Config], Iterator[str]]]] = [
         ("suwayomi", _suwayomi),
@@ -48,7 +44,7 @@ def run(cfg: config.Config, *, all_checks: bool = False) -> Iterator[str]:
             problems.append(f"{name}: {type(e).__name__}: {e}")
             yield f"{name}: FAILED: {type(e).__name__}: {e}"
     if problems:
-        raise SmokeError("; ".join(problems))
+        raise errors.CommandError("; ".join(problems))
 
 
 def _meta_source(

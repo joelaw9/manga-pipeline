@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from manga_pipeline import cli, config, smoke
+from manga_pipeline import cli, config, errors, smoke
 from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources as metadata_sources
@@ -78,7 +78,7 @@ def test_kavita_is_checked_though_suwayomi_failed(services, monkeypatch):
 
     monkeypatch.setattr(suw, "library_size", down)
     lines = []
-    with pytest.raises(smoke.SmokeError, match="suwayomi: Unreachable: suwayomi: timed out"):
+    with pytest.raises(errors.CommandError, match="suwayomi: Unreachable: suwayomi: timed out"):
         lines.extend(smoke.run(base_cfg()))  # the error ends the report: the lines before it are kept
     out = "\n".join(lines)
     assert "suwayomi: FAILED" in out, "SPEC 'Services': both are tried"
@@ -90,7 +90,7 @@ def test_kavita_is_checked_though_suwayomi_failed(services, monkeypatch):
 def test_a_mapped_path_that_does_not_exist_fails_the_check(tmp_path):
     (tmp_path / "library" / "Alpha" / "Ch.1.cbz").unlink()
     lines = []
-    with pytest.raises(smoke.SmokeError, match="1 of 1 mapped paths do not exist"):
+    with pytest.raises(errors.CommandError, match="1 of 1 mapped paths do not exist"):
         lines.extend(smoke.run(base_cfg()))  # the error ends the report: the lines before it are kept
     assert "MISSING" in "\n".join(lines)
 
@@ -99,7 +99,7 @@ def test_a_mapped_path_that_does_not_exist_fails_the_check(tmp_path):
 @pytest.mark.usefixtures("services")
 def test_a_library_id_kavita_does_not_have_fails_the_check():
     cfg: config.Config = {**base_cfg(), "kavita": {**base_cfg()["kavita"], "library_id": 9}}
-    with pytest.raises(smoke.SmokeError, match=r"kavita\.library_id 9 is none of Kavita's libraries"):
+    with pytest.raises(errors.CommandError, match=r"kavita\.library_id 9 is none of Kavita's libraries"):
         list(smoke.run(cfg))
 
 

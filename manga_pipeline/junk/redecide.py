@@ -8,8 +8,8 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 from manga_pipeline import db
+from manga_pipeline.errors import Refused
 from manga_pipeline.junk import store, where
-from manga_pipeline.junk.review import Refused
 
 VERDICTS = ("junk", "keep")
 

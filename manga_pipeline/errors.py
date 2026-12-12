@@ -1,4 +1,8 @@
-"""Errors raised below the workflow layer and handled by it (SPEC "Parts", "Services")."""
+"""Errors the program raises below the command layer (SPEC "Parts", "Services").
+
+A service unreachable (handled by the workflow), a refusal (exit 2) and a command failure (exit 1, handled by
+the entry point).
+"""
 
 import errno
 from pathlib import Path
@@ -25,6 +29,14 @@ class Unreachable(Exception):  # noqa: N818  # a signal, not an error (PEP 8: th
         super().__init__(f"{service}: {reason}" if reason else service)
         self.service = service
         self.reason = reason
+
+
+class Refused(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
+    """A person's command that does not apply to the item it names; nothing was changed."""
+
+
+class CommandError(Exception):
+    """A command failed in a way it reports: exit 1 with its message."""
 
 
 def dropped_share(error: BaseException) -> bool:

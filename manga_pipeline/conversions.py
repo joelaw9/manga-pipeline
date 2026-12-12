@@ -185,10 +185,6 @@ def clean_links(cfg: config.Config, conn: db.Connection) -> None:
             log.info("conversions: removed %s: no open chapter's download is in it", entry)
 
 
-class NotQueuedError(Exception):
-    """A file `rewrite rebuild` named was not queued (exit 1); each is listed with why."""
-
-
 def download_chapters(conn: db.Connection, series_id: int) -> dict[str, list[db.Row]]:
     """Return the series' done download chapters, not dropped, by their download's stem, newest first."""
     query = sql.SQL(

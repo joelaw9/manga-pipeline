@@ -20,10 +20,6 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.db import sql
 
 
-class DoctorError(Exception):
-    """`state doctor` found 1 or more drift/health problems (exit 1)."""
-
-
 @dataclass(frozen=True)
 class _Snapshot:
     published: list[tuple[int, str]]
@@ -168,7 +164,7 @@ def _check_kavita(cfg: config.Config, links: list[tuple[int, str, int]]) -> tupl
 
 
 def run(cfg: config.Config) -> Iterator[str]:
-    """Run all read-only drift checks, yielding warnings and problem lines; raises DoctorError if any problem found."""
+    """Run every read-only drift check, yielding warnings and problem lines; errors.CommandError on any problem."""
     snap = _read_snapshot(cfg)
     problems, share_warnings = _check_share(cfg, snap)
     suw_problems, suw_warnings = _check_suwayomi(cfg, snap.suwayomi_links)
@@ -180,5 +176,5 @@ def run(cfg: config.Config) -> Iterator[str]:
         yield f"problem: {problem}"
     if problems:
         msg = f"{len(problems)} problem(s) found"
-        raise DoctorError(msg)
+        raise errors.CommandError(msg)
     yield "doctor: ok"

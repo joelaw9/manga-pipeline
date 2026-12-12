@@ -1877,7 +1877,7 @@ def test_an_agreed_unit_is_no_candidate_and_ends_a_wait(site):
     (c,) = open_candidates(site)
     ids = agree(site.cfg, c["kind"], c["key"])
     assert open_candidates(site) == [], "the agreement closes the candidate"
-    with closing(db.connect(site.cfg)) as conn, pytest.raises(review.Refused) as refused:
+    with closing(db.connect(site.cfg)) as conn, pytest.raises(errors.Refused) as refused:
         review.get_open(conn, c["id"], None)
     assert f"decisions {ids[0]}, {ids[1]} of other series agree it is junk" in str(refused.value), refused.value
     run_part(site.cfg, process)

@@ -278,7 +278,7 @@ def chapter_use(cfg: config.Config, args: argparse.Namespace) -> None:
 def remove_files(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Take published files out of the library (`file remove`); print each removed, each not, and the series' holds.
 
-    file_remove.NotRemovedError (exit 1) when a file is listed.
+    errors.CommandError (exit 1) when a file is listed.
     """
     locked = locked_connection(conn)
     series = file_remove.series_of(locked, args.file_ids)
@@ -294,7 +294,7 @@ def remove_files(cfg: config.Config, args: argparse.Namespace, conn: db.Connecti
             print(f"  {line}")
     if listed:
         msg = f"{listed} file(s) not removed"
-        raise file_remove.NotRemovedError(msg)
+        raise errors.CommandError(msg)
 
 
 def chapter_take(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -394,7 +394,7 @@ def series_names(cfg: config.Config, args: argparse.Namespace) -> None:
 def series_rename(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Rename the series (SPEC "Retroactive updates", Series names), then wait for Kavita.
 
-    RenameError listing what was not done.
+    errors.CommandError listing what was not done.
     """
     conn = locked_connection(conn)
     if cfg["export"]["retention_days"] == 0:
@@ -420,7 +420,7 @@ def series_rename(cfg: config.Config, args: argparse.Namespace, conn: db.Connect
     rename.finish_names(ctx, outcome, behind)
     if outcome.left:
         msg = f"{len(outcome.left)} series not done (listed above)"
-        raise rename.RenameError(msg)
+        raise errors.CommandError(msg)
 
 
 def naming_diff(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -472,7 +472,7 @@ def rewrite_drop(cfg: config.Config, args: argparse.Namespace) -> None:
 def rewrite_rebuild(cfg: config.Config, args: argparse.Namespace) -> None:
     """Give each named file a rebuild from its original (`rewrite rebuild`); print what was queued and each file not.
 
-    --offer PAGE records a `junk offer` of each rebuild chapter's page as it is queued. conversions.NotQueuedError
+    --offer PAGE records a `junk offer` of each rebuild chapter's page as it is queued. errors.CommandError
     (exit 1) when a file is listed; a negative or repeated PAGE is refused (exit 2) before anything is read.
     """
     offers: list[int] = args.offer or []
@@ -486,13 +486,13 @@ def rewrite_rebuild(cfg: config.Config, args: argparse.Namespace) -> None:
         print(line)
     if listed:
         msg = f"{len(listed)} file(s) not queued"
-        raise conversions.NotQueuedError(msg)
+        raise errors.CommandError(msg)
 
 
 def rewrite_restore(cfg: config.Config, args: argparse.Namespace) -> None:
     """Queue each named file's previous version back (`rewrite restore`); print what was queued and each file not.
 
-    restore.NotRestoredError (exit 1) when a file is listed.
+    errors.CommandError (exit 1) when a file is listed.
     """
     with _database(cfg, "restore files in") as conn:
         queued, listed = restore.run(workflow.context(cfg, conn, "export"), args.file_ids)
@@ -501,7 +501,7 @@ def rewrite_restore(cfg: config.Config, args: argparse.Namespace) -> None:
         print(line)
     if listed:
         msg = f"{len(listed)} file(s) not queued"
-        raise restore.NotRestoredError(msg)
+        raise errors.CommandError(msg)
 
 
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -581,7 +581,7 @@ def junk_settle(cfg: config.Config, args: argparse.Namespace) -> None:
 def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
     """Print the published files whose junk edit would remove other pixels today (`junk late`, read only).
 
-    late.LateError (exit 1) for a kept scan the decide cannot read.
+    errors.CommandError (exit 1) for a kept scan the decide cannot read.
     """
     with _read_only(cfg, "list") as conn:
         _lines(late.run(cfg, conn))
@@ -590,7 +590,7 @@ def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
 def junk_check(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print what retry or the next wait pass would make of chapters at junk (`junk check`, read only).
 
-    check.CheckError (exit 1) for a stored scan the decide cannot read.
+    errors.CommandError (exit 1) for a stored scan the decide cannot read.
     """
     with _read_only(cfg, "check") as conn:
         _lines(check.run(cfg, conn, args.chapters))
@@ -625,10 +625,7 @@ def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
     with _junk_db(cfg) as conn:
-        try:
-            rows = review.listing(conn, cfg, review_id, everything=args.all)
-        except review.Refused as e:
-            raise workflow.Refused(str(e)) from None
+        rows = review.listing(conn, cfg, review_id, everything=args.all)
         _lines(review.format_listing(cfg, conn, rows, review_id, everything=args.all))
 
 
@@ -636,10 +633,7 @@ def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print open junk candidates as junk/show.py words them (`junk show`), all or none."""
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
     with _junk_db(cfg) as conn:
-        try:
-            rows = [review.get_open(conn, i, review_id) for i in args.ids]
-        except review.Refused as e:
-            raise workflow.Refused(str(e)) from None
+        rows = [review.get_open(conn, i, review_id) for i in args.ids]
         for row in rows:
             print("\n".join(show.lines(cfg, conn, row)))
 
@@ -651,15 +645,9 @@ def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: 
     if args.keep_rest:
         msg = "--keep-rest goes with positional IDs junk, not --batch"
         raise workflow.Refused(msg)
-    try:
-        items = [review.parse_batch_item(t) for t in args.batch]
-    except review.Refused as e:
-        raise workflow.Refused(str(e)) from None
+    items = [review.parse_batch_item(t) for t in args.batch]
     with _junk_db(cfg) as conn:
-        try:
-            overrides = review.decide_batch(conn, items, review_id, db.now(conn))
-        except review.Refused as e:
-            raise workflow.Refused(str(e)) from None
+        overrides = review.decide_batch(conn, items, review_id, db.now(conn))
     log.info("junk candidate(s) %s decided in batch by %s", items, decider)
     for o in overrides:
         log.warning("%s", review.override_text(o))
@@ -697,14 +685,11 @@ def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
         msg = f"--keep-rest goes with junk, not {verdict}"
         raise workflow.Refused(msg)
     with _junk_db(cfg) as conn:
-        try:
-            if args.keep_rest:
-                kept, overrides = review.decide_junk_keeping_rest(conn, ids, review_id, db.now(conn))
-            else:
-                overrides = review.decide(conn, ids, verdict, review_id, db.now(conn))
-                kept = []
-        except review.Refused as e:
-            raise workflow.Refused(str(e)) from None
+        if args.keep_rest:
+            kept, overrides = review.decide_junk_keeping_rest(conn, ids, review_id, db.now(conn))
+        else:
+            overrides = review.decide(conn, ids, verdict, review_id, db.now(conn))
+            kept = []
     log.info("junk candidate(s) %s decided %s by %s", ids, verdict, decider)
     if kept:
         log.info("junk candidate(s) %s kept as the rest by %s", [r["id"] for r in kept], decider)
@@ -790,15 +775,12 @@ def junk_redecide(cfg: config.Config, args: argparse.Namespace) -> None:
         raise workflow.Refused(msg)
     with _junk_db(cfg) as conn:
         at = db.now(conn)
-        try:
-            if args.series:
-                act = redecide.redecide_in(conn, args.ids, args.verdict, args.series, at)
-            elif args.retire:
-                act = redecide.retire_global(conn, args.ids, args.verdict, at)
-            else:
-                act = redecide.redecide(conn, args.ids, args.verdict, at)
-        except review.Refused as e:
-            raise workflow.Refused(str(e)) from None
+        if args.series:
+            act = redecide.redecide_in(conn, args.ids, args.verdict, args.series, at)
+        elif args.retire:
+            act = redecide.retire_global(conn, args.ids, args.verdict, at)
+        else:
+            act = redecide.redecide(conn, args.ids, args.verdict, at)
     print(f"junk act {act}: undo it with junk undo {act}")
     log.info("junk act %s: decision(s) %s re-decided %s", act, args.ids, args.verdict)
 
@@ -806,30 +788,21 @@ def junk_redecide(cfg: config.Config, args: argparse.Namespace) -> None:
 def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
     """Reverse a junk act exactly, in a new act (`junk undo`)."""
     with _junk_db(cfg) as conn:
-        try:
-            act = redecide.undo(conn, args.act, db.now(conn))
-        except review.Refused as e:
-            raise workflow.Refused(str(e)) from None
+        act = redecide.undo(conn, args.act, db.now(conn))
     print(f"junk act {act} undid act {args.act}")
     log.info("junk act %s undid act %s", act, args.act)
 
 
 def junk_backup(cfg: config.Config, args: argparse.Namespace) -> None:
     """Write the junk knowledge into a new folder in DIR (`junk backup`)."""
-    try:
-        folder = backup.backup(cfg, Path(args.dir))
-    except review.Refused as e:
-        raise workflow.Refused(str(e)) from None
+    folder = backup.backup(cfg, Path(args.dir))
     print(f"junk knowledge backed up to {folder}")
     log.info("junk knowledge backed up to %s", folder)
 
 
 def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
     """Write a junk backup back into an empty junk store, ids kept (`junk restore`)."""
-    try:
-        counts = backup.restore(conn, Path(args.dir))
-    except review.Refused as e:
-        raise workflow.Refused(str(e)) from None
+    counts = backup.restore(conn, Path(args.dir))
     print(", ".join(f"{table} {n}" for table, n in counts.items()))
     log.info("junk knowledge restored from %s: %s", args.dir, counts)
 
@@ -1500,17 +1473,7 @@ def _run(
         return 4
     except config.ConfigError as e:  # a database setting, checked where the database is opened
         p.error(str(e))
-    except (
-        smoke.SmokeError,
-        doctor.DoctorError,
-        review_run.ReviewError,
-        rename.RenameError,
-        conversions.NotQueuedError,
-        restore.NotRestoredError,
-        file_remove.NotRemovedError,
-        late.LateError,
-        check.CheckError,
-    ) as e:
+    except errors.CommandError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     except Exception:

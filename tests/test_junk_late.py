@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, export, intake, process, rewrite, state, strip
+from manga_pipeline import cli, config, db, errors, export, intake, process, rewrite, state, strip
 from manga_pipeline.convert import plan
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.junk import chapter_scan, ocr, redecide, review, store
@@ -266,14 +266,14 @@ def test_a_kept_scan_missing_a_field_exits_1_naming_the_file(site, tmp_path, cap
     err = capsys.readouterr().err
     assert f"error: file {file}: its kept scan cannot be decided" in err, "cli's handled path prints the 1 error line"
     # not "Traceback": a logging handler an earlier test in this worker left on a closed stream prints one of its own
-    assert "LateError" not in err, "a handled LateError, not an unexpected error logged with its traceback"
+    assert "CommandError" not in err, "a handled CommandError, not an unexpected error logged with its traceback"
 
 
 @budget(load="db", seconds=60)
 def test_an_edit_that_cannot_be_read_stops_the_command_naming_the_edit(site):
     file = credit(site, "keep")
     site.rows("UPDATE chapter_edit SET edit = '{}' RETURNING 1")
-    with pytest.raises(junk_late.LateError, match=f"file {file}: its edit cannot be read"):
+    with pytest.raises(errors.CommandError, match=f"file {file}: its edit cannot be read"):
         late(site)
 
 

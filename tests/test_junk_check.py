@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from manga_pipeline import config, db, process, workflow
+from manga_pipeline import config, db, errors, process, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import chapter_scan, check, ocr, review
 from manga_pipeline.stages import junk as junk_stage
@@ -272,5 +272,5 @@ def test_a_stored_scan_the_decide_cannot_read_fails_naming_its_chapter(site, mon
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         # current (layout, marks, short) but its blocks gone: what the decide reads is missing
         conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'blocks')::text")
-    with pytest.raises(check.CheckError, match=f"chapter {chapter_id}: "):
+    with pytest.raises(errors.CommandError, match=f"chapter {chapter_id}: "):
         lines(site, chapter_id)
