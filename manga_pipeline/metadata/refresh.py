@@ -25,7 +25,7 @@ def completed(ctx: workflow.Context, series_id: int, manga_rows: Iterable[Manga]
     done = [m for m in manga_rows if m["status"] == COMPLETED]
     if not done:
         return
-    held = _held_keys(ctx.conn, series_id)
+    held = held_keys(ctx.conn, series_id)
     for manga in done:
         before = {c["id"] for c in ctx.suwayomi.chapters(manga["id"])}
         try:
@@ -54,7 +54,7 @@ def key(chapter: Chapter) -> ChapterKey:
     return validation.chapter_key(names.identity(item))
 
 
-def _held_keys(conn: db.Connection, series_id: int) -> set[ChapterKey]:
+def held_keys(conn: db.Connection, series_id: int) -> set[ChapterKey]:
     """Return the chapter keys of the series' published files, unfinished chapters and handled chapters."""
     rows = conn.execute(
         """SELECT identity FROM published_file WHERE series_id = %(id)s

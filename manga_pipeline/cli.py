@@ -144,7 +144,8 @@ EDIT_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, pre
 # series names reads Kavita, the override files and every file of a series due a rename; series rename writes them.
 NAMES_CHECKS = (*EDIT_CHECKS, preflight.SERVICE_SETTINGS)
 RENAME_CHECKS = tuple(dict.fromkeys((*RESET_CHECKS, *NAMES_CHECKS)))
-# source survey, measure and search read the clients and scope; survey and measure read library files.
+# source survey, measure, search and candidates read the clients and scope; survey and measure read library
+# files.
 SOURCE_READ_CHECKS = SMOKE_CHECKS
 SOURCE_MEASURE_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT)
 # rewrite rebuild reads originals in retention and queues work that keeps the replaced files there.
@@ -552,6 +553,12 @@ def source_search(cfg: config.Config, args: argparse.Namespace) -> None:
         _lines(source_review.search(workflow.context(cfg, conn, "source"), args.series_id, args.source))
 
 
+def source_candidates(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Print the Suwayomi manga that may be a series, best first (`source candidates`)."""
+    with _read_only(cfg, "candidates") as conn:
+        _lines(source_review.candidates(workflow.context(cfg, conn, "source"), args.series_id, args.source))
+
+
 def source_sample_command(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Print the better-copy rule's outcome on a manga's copies of a series' files (`source sample`)."""
     ctx = workflow.context(cfg, locked_connection(conn), "source")
@@ -580,6 +587,12 @@ def source_retire(cfg: config.Config, args: argparse.Namespace, conn: db.Connect
     """Take a manga out of Suwayomi's library and unlink it from a series (`source retire`)."""
     ctx = workflow.context(cfg, locked_connection(conn), "source")
     _lines(source_review.retire(ctx, args.series_id, args.manga_id))
+
+
+def source_migrate(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Retire old manga, switch a series to a manga and queue its missing chapters (`source migrate`)."""
+    ctx = workflow.context(cfg, locked_connection(conn), "source")
+    _lines(source_review.migrate(ctx, args.series_id, args.manga_id, args.retire))
 
 
 def _junk_db(cfg: config.Config) -> closing[db.Connection]:
@@ -1007,11 +1020,13 @@ COMMANDS = {
     "source survey": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_survey)),
     "source measure": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_measure)),
     "source search": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_search)),
+    "source candidates": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_candidates)),
     "source sample": Command(("source",), S, "source", SAMPLE_CHECKS, source_sample_command),
     "source switch": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_switch),
     "source new": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_new),
     "source replace": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_replace),
     "source retire": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_retire),
+    "source migrate": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_migrate),
     "state reset": Command(
         (), X, None, RESET_CHECKS, lambda cfg, _args, conn: state.reset(cfg, locked_connection(conn))
     ),
@@ -1334,11 +1349,17 @@ def _source_commands(command: argparse.ArgumentParser) -> None:
         "--take", action="store_true", help="take each queued copy even where the better-copy rule finds a duplicate"
     )
     retire = source.add_parser("retire", help="take a manga out of Suwayomi's library and unlink it")
-    for sub in (measure, search, sample, switch, replace, retire):
+    candidates = source.add_parser("candidates", help="the Suwayomi manga that may be a series, best first")
+    candidates.add_argument("--source", action="append", default=[], metavar="NAME", help='a source, e.g. "Src (EN)"')
+    migrate = source.add_parser("migrate", help="retire, switch to a manga and queue the chapters the series lacks")
+    migrate.add_argument(
+        "--retire", type=int, action="append", default=[], metavar="MANGA_ID", help="a linked manga to retire first"
+    )
+    for sub in (measure, search, sample, switch, replace, retire, candidates, migrate):
         sub.add_argument("series_id", type=int, help="series id (as status shows it)")
-    for sub in (sample, switch, replace, retire):
+    for sub in (sample, switch, replace, retire, migrate):
         sub.add_argument("manga_id", type=int, help="Suwayomi manga id")
-    for sub in (switch, replace, retire):
+    for sub in (switch, replace, retire, migrate):
         sub.add_argument("--yes", action="store_true", required=True, help="confirm")
     for name, sub in source.choices.items():
         sub.set_defaults(command=f"source {name}")

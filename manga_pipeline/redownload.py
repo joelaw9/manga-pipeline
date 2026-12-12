@@ -351,11 +351,22 @@ def _reference_inputs(
     ctx: workflow.Context, series: db.Row, reference: int | None
 ) -> tuple[list[str], list[tuple[str, float | None]]]:
     ref_manga = ctx.suwayomi.manga(reference) if reference else None
+    known = known_names(ctx, series, [None if ref_manga is None else ref_manga["title"]])
+    ours = [numbering(row) for row in ctx.suwayomi.chapters(reference)] if reference else []
+    return known, ours
+
+
+def known_names(ctx: workflow.Context, series: db.Row, titles: Sequence[str | None]) -> list[str]:
+    """Return the names a series is searched by, 1 per names.key, Latin-script ones first (SPEC "Bad downloads").
+
+    In order: its name, alternative and localized names, titles, its ComicInfo Series, its stored records' titles, its
+    original name.
+    """
     names_given: list[str | None] = [
         series["name"],
         series["alt_name"],
         series["localized_name"],
-        None if ref_manga is None else ref_manga["title"],
+        *titles,
         series["comicinfo_series"],
         *_fetched_titles(ctx, series["id"]),
         series["original_name"],
@@ -370,9 +381,7 @@ def _reference_inputs(
         if k and k not in seen:
             seen.add(k)
             (latin if _is_latin(name) else other).append(name)
-    known = [*latin, *other]
-    ours = [numbering(row) for row in ctx.suwayomi.chapters(reference)] if reference else []
-    return known, ours
+    return [*latin, *other]
 
 
 def _pick_from_hit(

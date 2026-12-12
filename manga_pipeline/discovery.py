@@ -46,14 +46,10 @@ def scan(ctx: workflow.Context) -> list[workflow.NewChapter]:
     found: list[workflow.NewChapter] = []
     pending_new: list[workflow.NewChapter] = []
     if folders:
-        by_folder: dict[tuple[str, str], list[tuple[suwayomi_replies.Manga, suwayomi_replies.Source]]] = {}
-        for manga in workflow.suwayomi_library(ctx):
-            source = manga["source"]
-            if source is not None:  # no extension installed: no folder name to rebuild
-                by_folder.setdefault(suwayomi.download_folders(source, manga["title"]), []).append((manga, source))
+        mapped = by_folder(workflow.suwayomi_library(ctx))
         for key, files in sorted(folders.items()):
             paths = [root / key[0] / key[1] / name for name in files]
-            mangas = by_folder.get(key, [])
+            mangas = mapped.get(key, [])
             if len(mangas) > 1:
                 unmatched += [(p, f"{len(mangas)} library manga map to its folder") for p in paths]
                 continue
@@ -66,6 +62,21 @@ def scan(ctx: workflow.Context) -> list[workflow.NewChapter]:
             pending_new += pending_here
     _record(ctx, found, unmatched)
     return pending_new
+
+
+def by_folder(
+    library: Sequence[suwayomi_replies.Manga],
+) -> dict[tuple[str, str], list[tuple[suwayomi_replies.Manga, suwayomi_replies.Source]]]:
+    """Return the library manga by the download folder each maps to: (source folder, manga folder) under mangas.
+
+    A manga with no source installed is left out: there is no folder name to rebuild.
+    """
+    mapped: dict[tuple[str, str], list[tuple[suwayomi_replies.Manga, suwayomi_replies.Source]]] = {}
+    for manga in library:
+        source = manga["source"]
+        if source is not None:
+            mapped.setdefault(suwayomi.download_folders(source, manga["title"]), []).append((manga, source))
+    return mapped
 
 
 def _settled(path: Path, settled_by: float) -> bool:
