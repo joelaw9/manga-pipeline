@@ -212,7 +212,7 @@ def tail_probe(start, end, n):
 
 
 @budget(load="pure")
-def test_a_kept_probe_ends_its_blocks_probes_and_leaves_the_block():
+def test_a_kept_probe_ends_the_probes_that_hold_it_and_leaves_the_block():
     """A story panel at the tail with a corner watermark and false hard joins (series 1104, chapter 63980).
 
     Every probe runs from the block's edge (row 19802) up to a join, so each holds or lies inside the kept one: once
