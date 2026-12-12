@@ -231,6 +231,18 @@ def test_a_kept_probe_ends_its_blocks_probes_and_leaves_the_block():
 
 
 @budget(load="pure")
+def test_a_kept_probe_leaves_the_probes_inside_it():
+    """A credit strip under a hard join below a panel: the larger probe (credit and panel) kept, the credit is not.
+
+    The keep judged the 2 together, not the credit alone: the inner probe stays offerable, the larger ones go.
+    """
+    probes = [tail_probe(19700, 19802, 21), tail_probe(19249, 19802, 22), tail_probe(19203, 19802, 23)]
+    got = su.decide(scan(blocks=[(18000, 19802, 2, probes)]), store(("probe", tsig(22), "keep", 7)))
+    left = [[p["sig"] for p in u["probes"]] for u in got["undecided"] if u["kind"] == "block"]
+    assert left == [[tsig(21)]], "only the probe inside the kept one is left"
+
+
+@budget(load="pure")
 def test_a_short_line_removed_by_a_chained_decision_has_its_chain_tried():
     """A short line removed by a chained block decision: its chain is tried (here: no render, which fails fast)."""
     chained = db_row(id=2, verdict="junk", key=tsig(2), chain=CHAIN, decided_at=DECIDED, decider="claude")
