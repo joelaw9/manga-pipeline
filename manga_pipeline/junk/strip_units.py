@@ -168,7 +168,7 @@ class LeftBlock(Piece):
 
 
 class BlockUnit(LeftBlock):
-    """An undecided edge block, with the probes no decision covers; beside: it lies beside removed junk."""
+    """An undecided edge block, with only the probes before its first kept one; beside: it lies beside removed junk."""
 
     kind: Literal["block"]
     beside: NotRequired[bool]
@@ -900,10 +900,12 @@ def _undecided_blocks(
 ) -> list[BlockUnit]:
     """Return the edge blocks match_blocks left that nothing removed touches and no block decision covers.
 
-    No removed range or tail piece (`owned`, [(start, end)]) touches them and no block decision covers them; each with
-    the probes no probe decision covers (a probe decided keep is no longer offered). near(blocks) -> those beside
-    removed junk, among the blocks under BESIDE_MAX_PX that are no rest and have no probe decided: marked "beside". A
-    short block is returned only when beside.
+    No removed range or tail piece (`owned`, [(start, end)]) touches them and no block decision covers them. A decided
+    probe left here is a keep. Every probe runs from the block's edge, listed from the edge in, each holding the ones
+    before it: the block keeps only the probes before its first kept one, inside the kept rows (the keep judged none
+    of them alone); the ones after it hold the kept rows. near(blocks) -> those beside removed junk, among the blocks
+    under BESIDE_MAX_PX that are no rest and have no probe decided: marked "beside". A short block is returned only
+    when beside.
     """
     out: list[BlockUnit] = []
     eligible: list[BlockUnit] = []
@@ -911,10 +913,11 @@ def _undecided_blocks(
         if an.hits(b["start"], b["end"], owned):
             continue
         if decide_unit("block", b["sig"]) is None:
-            probes = [p for p in b["probes"] if decide_unit("probe", p["sig"]) is None]
-            u: BlockUnit = {**b, "kind": "block", "probes": probes}
+            n = next((i for i, p in enumerate(b["probes"]) if decide_unit("probe", p["sig"]) is not None), None)
+            kept = n is not None
+            u: BlockUnit = {**b, "kind": "block", "probes": b["probes"][:n]}
             out.append(u)
-            if not b.get("rest") and b["end"] - b["start"] < BESIDE_MAX_PX and len(probes) == len(b["probes"]):
+            if not b.get("rest") and b["end"] - b["start"] < BESIDE_MAX_PX and not kept:
                 eligible.append(u)
     for u in near(eligible):
         u["beside"] = True

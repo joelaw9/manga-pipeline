@@ -725,6 +725,14 @@ def test_one_hard_join_per_seam():
     assert strip.hard_joins(three_tones(), MAX_SEAM) == [60, 120], "one row per seam"
 
 
+@budget(load="pure")
+@pytest.mark.parametrize(("where", "rows", "heights"), [("head", [60, 120], [60, 120]), ("tail", [120, 60], [80, 140])])
+def test_edge_pieces_run_from_the_chapter_edge_smallest_first(where, rows, heights):
+    """Each piece holds the ones before it: a kept probe ends only the probes after it (SPEC "Junk decisions")."""
+    pieces = strip.edge_pieces(three_tones(), where, MAX_SEAM)
+    assert [(k, im.height) for k, im in pieces] == list(zip(rows, heights, strict=True)), "from the edge in"
+
+
 # ---------------------------------------------------------------- sliced page repair
 
 MAX_SLICED = 5
