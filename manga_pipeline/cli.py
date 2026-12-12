@@ -1408,7 +1408,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     with _sigterm_guard():
         try:
             try:
-                conn = _open(cfg, command) if command.locked else None
+                conn = db.open_database(cfg, builds=command.builds) if command.locked else None
                 conns.extend([conn] if conn is not None else [])
                 pause_conn = None
                 if args.scheduled:  # the connection holding lock.AUTOMATION: watch, unlocked, gets one of its own
@@ -1518,15 +1518,6 @@ def _run(
         log.exception("%s: failed", args.command)
         return 1
     return 0
-
-
-def _open(cfg: config.Config, command: Command) -> db.Connection:
-    """Open the command's 1 connection, before its locks (SPEC "Run lock").
-
-    A command that builds creates a missing database; for any other, a database missing or holding no schema record is
-    NoDatabaseError.
-    """
-    return db.open_database(cfg, builds=command.builds)
 
 
 if __name__ == "__main__":

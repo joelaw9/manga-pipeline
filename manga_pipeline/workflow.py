@@ -384,7 +384,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
     """
     stages = [s for s in stages if s not in ctx.unreachable]
     with db.transaction(ctx.conn):
-        _free_dead_claims(ctx)
+        free_dead_claims(ctx.conn, ctx.cfg, part=ctx.part, owner=ctx.owner)  # other owners' dead claims: ready again
         params = _params(
             ctx,
             stages=stages,
@@ -456,14 +456,6 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
             ),
             params,
         ).fetchone()
-
-
-def _free_dead_claims(ctx: Context) -> None:
-    """Free the claims of every other owner of this part whose run lock is not held, inside the claim's transaction.
-
-    They go back to ready, attempts unchanged. None with lock.enabled false: no run holds a lock then (SPEC "State").
-    """
-    free_dead_claims(ctx.conn, ctx.cfg, part=ctx.part, owner=ctx.owner)
 
 
 def free_dead_claims(

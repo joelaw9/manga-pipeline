@@ -111,7 +111,7 @@ def series_for(ctx: workflow.Context, manga: suwayomi_replies.Manga) -> db.Row |
     row = subject.linked(conn)
     by_source_id = row is None
     if by_source_id:
-        rows = _by_source_id(conn, source_ids(manga))
+        rows = _by_source_id(conn, metadata_ids.suwayomi_ids(manga))
         if len(rows) > 1:
             candidates = ", ".join(f"{r['name']} (series {r['id']})" for r in rows)
             return _store_held_series(
@@ -170,9 +170,9 @@ def sweep(ctx: workflow.Context, library: Iterable[suwayomi_replies.Manga]) -> l
     for manga in library:
         if manga["id"] in linked:
             continue
-        rows = _by_source_id(conn, source_ids(manga))
+        rows = _by_source_id(conn, metadata_ids.suwayomi_ids(manga))
         if not rows:
-            strict = list(by_key.get(_strict_key(manga["title"]), {}).values()) if _strict_key(manga["title"]) else []
+            strict = list(by_key.get(normalize(manga["title"]), {}).values()) if normalize(manga["title"]) else []
             if len(strict) == 1:
                 rows = conn.execute("SELECT * FROM series WHERE kavita_series_id = %s", (strict[0]["id"],)).fetchall()
         if len(rows) == 1 and workflow.row_in_scope(ctx.cfg, rows[0]):
@@ -222,7 +222,7 @@ def _by_names(ctx: workflow.Context, subject: _Subject, titles: Iterable[str]) -
     held: str | None = None
     for title in titles:
         tried.append(title)
-        strict = [s for s in kavita_link.listing(ctx) if _strict_key(title) and _strict_key(title) in _strict_keys(s)]
+        strict = [s for s in kavita_link.listing(ctx) if normalize(title) and normalize(title) in _strict_keys(s)]
         if len(strict) == 1:
             found = strict[0]
             if not workflow.in_scope(cfg, series_names(found), found["libraryId"]):
@@ -268,11 +268,6 @@ def _taken(ctx: workflow.Context, row: db.Row) -> db.Row | NotTaken:
     return _with_folder(ctx, row)
 
 
-def source_ids(manga: suwayomi_replies.Manga) -> list[metadata_ids.Pair]:
-    """Return the (source, id) pairs a manga carries (SPEC "Source ids": its trackers and its MangaDex URL)."""
-    return metadata_ids.suwayomi_ids(manga)
-
-
 def _by_source_id(conn: db.Connection, pairs: Collection[metadata_ids.Pair]) -> list[db.Row]:
     """Return the series rows holding any of the ids, from any origin; 2 or more is a double hit.
 
@@ -298,10 +293,6 @@ def _by_source_id(conn: db.Connection, pairs: Collection[metadata_ids.Pair]) -> 
     if not held:
         return []
     return conn.execute("SELECT * FROM series WHERE id = ANY(%s) ORDER BY id", (held,)).fetchall()
-
-
-def _strict_key(name: str) -> str:
-    return normalize(name)
 
 
 def _strict_keys(series: kavita_replies.Series) -> set[str]:

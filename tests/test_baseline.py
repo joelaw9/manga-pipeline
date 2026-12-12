@@ -499,7 +499,7 @@ def test_a_sampled_file_that_cannot_be_decoded_is_left_out_and_the_sample_picked
     library_series(world, files)
     measured, genres = [], []
 
-    def classify(chapters, _override, stored_genres):
+    def classify(chapters, stored_genres):
         measured.extend(len(pages) for pages in chapters)
         genres.append(stored_genres)
         return "strip", "measured", []

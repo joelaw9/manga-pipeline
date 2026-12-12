@@ -483,7 +483,7 @@ def _decode(pages: list[Path]) -> None:
 
 def _classify(chapters: list[list[Path]], genres: list[str]) -> tuple[str, str, list[str]]:
     try:
-        return strip.classify_layout(chapters, None, genres)
+        return strip.classify_layout(chapters, genres)
     except Exception as e:  # Pillow raises many types on a page it cannot read
         msg = str(e) or type(e).__name__
         raise SampleError(msg) from e

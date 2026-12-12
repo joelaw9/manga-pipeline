@@ -1440,13 +1440,7 @@ def _page_images(
     i = u["page"]
     page = images.open_flat(paths[i])[0].convert("RGB")
     if "box" in u:
-        unit_im, box = page.crop(_box(u["box"])), u["box"]
+        unit_im, box = page.crop(images.as_box(u["box"])), u["box"]
     else:
         unit_im, box = page, None
     return unit_im, page_context(paths, i, box, page=page)
-
-
-def _box(box: Sequence[int]) -> tuple[int, int, int, int]:
-    """Return a band's box [x0, y0, x1, y1] as the 4-tuple Pillow's crop takes."""
-    x0, y0, x1, y1 = box
-    return x0, y0, x1, y1
