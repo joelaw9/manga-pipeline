@@ -22,7 +22,7 @@ import yaml
 
 from manga_pipeline import cli, config, db, rewrite, workflow
 
-from tests import pg
+from tests import base_cfg, pg
 from tests.builders import add_chapter, add_series, one, present, site_cfg
 from tests.timing import budget
 
@@ -317,7 +317,7 @@ def test_built_is_false_for_an_empty_database_and_true_once_connected(tmp_path):
 )
 @budget(load="pure")
 def test_bad_database_settings_are_config_errors(change, error):
-    cfg: config.Config = {**config.cached(), "database": config.cached()["database"] | change}
+    cfg: config.Config = {**base_cfg(), "database": base_cfg()["database"] | change}
     with pytest.raises(config.ConfigError, match=error):
         db.connect(cfg)
 
@@ -325,11 +325,11 @@ def test_bad_database_settings_are_config_errors(change, error):
 @budget(load="db")
 def test_a_refused_login_cannot_connect_and_never_shows_the_password():
     login: config.DatabaseConfig = {
-        **config.cached()["database"],
+        **base_cfg()["database"],
         "user": "mp_test_no_such_role",  # a role the test server does not have
         "password": "wrong-secret",
     }
-    cfg: config.Config = {**config.cached(), "database": login}
+    cfg: config.Config = {**base_cfg(), "database": login}
     with pytest.raises(db.CannotConnectError) as e:
         db.connect(cfg)
     assert "localhost:5432" in str(e.value)
@@ -340,8 +340,8 @@ def test_a_refused_login_cannot_connect_and_never_shows_the_password():
 @budget(load="db")
 def test_a_socket_folder_needs_no_password():
     cfg: config.Config = {
-        **config.cached(),
-        "database": {**config.cached()["database"], "host": "/nowhere", "password": None},
+        **base_cfg(),
+        "database": {**base_cfg()["database"], "host": "/nowhere", "password": None},
     }
     with pytest.raises(db.CannotConnectError, match="/nowhere"):  # not a config error: the login is tried
         db.connect(cfg)
@@ -641,7 +641,7 @@ def test_a_cli_run_with_no_config_reaches_no_database(tmp_path):
     ],
 )
 def test_a_cli_run_with_a_production_config_fails_to_log_in(tmp_path, login):
-    done = _cli_status(tmp_path, {**config.cached(), "database": login})
+    done = _cli_status(tmp_path, {**base_cfg(), "database": login})
     assert done.returncode == 4, f"the server refuses the pipeline's own login to tests: {done.stderr}"
     assert "cannot use the database server" in done.stderr
     assert "not-a-test-secret" not in done.stderr
@@ -649,7 +649,7 @@ def test_a_cli_run_with_a_production_config_fails_to_log_in(tmp_path, login):
 
 @budget(load="db")
 def test_a_bad_database_setting_exits_2_and_a_refused_login_exits_4(tmp_path, capsys):
-    base = config.cached()  # cli.main replaces the cached config with the file's
+    base = base_cfg()
 
     def status(login):
         path = tmp_path / "config.yaml"

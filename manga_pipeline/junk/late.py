@@ -29,10 +29,6 @@ CANDIDATES = sql.SQL("""FROM published_file f JOIN series s ON s.id = f.series_i
     WHERE e.scan IS NOT NULL AND {takes}""").format(takes=conversions.REBUILD_TAKES)
 
 
-class LateError(Exception):
-    """A kept scan the decide cannot read or apply (exit 1), naming its file."""
-
-
 class _UnreadableError(Exception):
     """A strip file's original cannot be read for a render: the file is listed with why, the run goes on."""
 
@@ -60,7 +56,7 @@ class Series(NamedTuple):
 def run(cfg: config.Config, conn: db.Connection) -> list[str]:
     """Return `junk late`'s lines: each listed file, then the count. conn: a read-only connection (db.read_only).
 
-    LateError for a kept scan the decide cannot read or apply; Unreachable when the share drops.
+    errors.CommandError for a kept scan the decide cannot read or apply; Unreachable when the share drops.
     """
     params = workflow.scope_params(cfg)
     store.index(conn)  # read once, outside the snapshots: each series' snapshot reuses it while no decision changes
@@ -117,13 +113,13 @@ def _judge(cfg: config.Config, series: Series, kept: Candidate) -> str | None:
         stored = plan.check_edit(kept.edit)
     except plan.EditError as e:
         msg = f"file {kept.id}: its edit cannot be read: {e}"
-        raise LateError(msg) from e
+        raise errors.CommandError(msg) from e
     try:
         sc = junk_stage.read_scan(kept.scan)
         layout = sc["layout"]
     except Exception as e:
         msg = f"file {kept.id}: its kept scan cannot be read: {e!r}"
-        raise LateError(msg) from e
+        raise errors.CommandError(msg) from e
     if layout != series.layout:
         return f"the series' layout changed since its scan ({layout} -> {series.layout}); {_original(cfg, kept)}"
     words = ocr.word_lists(cfg["junk"])
@@ -167,14 +163,14 @@ def _apply(
     inputs: junk_stage.DecideInputs,
     opts: chapter_scan.ApplyOptions,
 ) -> chapter_scan.Applied:
-    """Run the decide on a kept scan; LateError naming the file for any error but the share's and the original's."""
+    """Run the decide on a kept scan; errors.CommandError naming the file for any error but the share or original."""
     try:
         return chapter_scan.apply(sc, inputs.decide_unit, opts)
     except (_UnreadableError, errors.Unreachable):
         raise
     except Exception as e:
         msg = f"file {kept.id}: its kept scan cannot be decided: {e!r}"
-        raise LateError(msg) from e
+        raise errors.CommandError(msg) from e
 
 
 def cause(stored: plan.ChapterEdit, then: chapter_scan.Applied, now: plan.ChapterEdit) -> str:

@@ -1,16 +1,19 @@
 """Tests never read the live config.yaml (SPEC "Tests").
 
-Importing this package points config.load (and with it config.init and config.cached) at tests/test_config.yaml,
+Importing this package points config.load at tests/test_config.yaml,
 whose "$TMP/..." values land in one temp dir per test run, and removes every MANGA_PIPELINE_* and PG* variable from
 the environment so the developer's shell cannot change a result. Asking for the live config.yaml raises
-LiveConfigReadError.
+LiveConfigReadError. base_cfg() is that test config, read once per process: a fresh copy each call.
 """
 
 import atexit
+import copy
+import functools
 import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import cast
 
 from manga_pipeline import config
 
@@ -50,4 +53,13 @@ for name in [n for n in os.environ if n.upper().startswith((f"{config.ENV_PREFIX
     del os.environ[name]
 config.DEFAULT = TMP / "default-config.yaml"
 config.load = _load
-config.reset()
+
+
+@functools.cache
+def _base() -> config.Config:
+    return cast("config.Config", _load(env={}))  # _in_tmp keeps the shape the example checked
+
+
+def base_cfg() -> config.Config:
+    """Return the test config with no environment variable applied: read once, a fresh deep copy each call."""
+    return copy.deepcopy(_base())

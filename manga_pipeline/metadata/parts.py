@@ -52,14 +52,13 @@ def _part(number: str | None) -> tuple[int, int] | None:
     return key[0], int(key[1])
 
 
-def runs(files: Iterable[File], *, any_origin: bool = False) -> list[Run]:
+def runs(files: Iterable[File]) -> list[Run]:
     """Return the runs of 1 series' published files (every file of the series, confirmed or not).
 
     A run: main-chapter files numbered N.1 … N.k (k ≥ 2, every number from .1 to .k), of 1 season and 1 volume, with
     no other file numbered N but a joined file, which counts as its parts N.1 … N.m; 1 file per part; at least 1 file
     that is not the joined file. Beside 2 or 3 parts a file N.5 is an extra chapter and the run stands; any other part
-    beyond .k leaves the numbers as they are (no run). Every file of the run is confirmed and of origin pipeline
-    (any_origin: any origin, for the census).
+    beyond .k leaves the numbers as they are (no run). Every file of the run is confirmed and of origin pipeline.
     """
     groups: dict[tuple[str | None, int], list[tuple[File, str]]] = {}
     for f in files:
@@ -68,13 +67,13 @@ def runs(files: Iterable[File], *, any_origin: bool = False) -> list[Run]:
             groups.setdefault((f.season, key[0]), []).append((f, key[1]))
     out: list[Run] = []
     for (season, whole), group in sorted(groups.items(), key=lambda g: (g[0][0] or "", g[0][1])):
-        run = _run(season, whole, group, any_origin=any_origin)
+        run = _run(season, whole, group)
         if run is not None:
             out.append(run)
     return out
 
 
-def _run(season: str | None, whole: int, group: list[tuple[File, str]], *, any_origin: bool) -> Run | None:
+def _run(season: str | None, whole: int, group: list[tuple[File, str]]) -> Run | None:
     """Return the run of chapter N's files (each with its number's decimal part), or None."""
     numbered = _numbered(group)
     if numbered is None:
@@ -88,7 +87,7 @@ def _run(season: str | None, whole: int, group: list[tuple[File, str]], *, any_o
         top >= MIN_PARTS
         and bool(new)  # a joined file alone has nothing to join
         and len({names.to_volume(f.volume) for f in members}) == 1
-        and all(f.confirmed and (any_origin or f.origin == "pipeline") for f in members)
+        and all(f.confirmed and f.origin == "pipeline" for f in members)
     )
     return Run(season, whole, tuple(f.id for f in members), top) if ok else None
 

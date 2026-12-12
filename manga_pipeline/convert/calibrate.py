@@ -20,7 +20,6 @@ from manga_pipeline.convert import image, plan, record_reader
 CEILING = image.AVIF_QUALITY  # 80: an open group's quality, and the q a sample must pass to be counted
 LADDER = (75, 70, 65, 60, 55, 50)  # probed qualities, highest first
 PER_CHAPTER = 14  # sample pages a chapter adds per group (the bulk converter's 40 pages over 3 chapters)
-MAX_SAMPLES = 40  # a group holding this many samples takes no more
 MIN_SAMPLES = 20  # samples that fix a group (the bulk converter's calibration_min_pages; no chapter minimum)
 MIN_COUNTED = 20  # samples passing at CEILING a probe needs to pass
 MEAN_MIN = 85  # a probe's mean score at least this
@@ -149,19 +148,18 @@ def units(chapter_plan: plan.RoutedPlan, x_dir: Path, rendered: Sequence[Path]) 
 
 
 def pick(group_units: Sequence[Unit], sampled: Collection[str]) -> list[Unit]:
-    """Pick up to PER_CHAPTER units (fewer when the group nears MAX_SAMPLES), evenly spaced over the unsampled ones.
+    """Pick up to PER_CHAPTER units, evenly spaced over the unsampled ones.
 
     Unsampled: those whose sha1 is not among the sampled ones; of pages with 1 sha1 (a repeated page) only the first
     counts.
     """
-    room = min(PER_CHAPTER, MAX_SAMPLES - len(sampled))
     fresh: list[Unit] = []
     seen = set(sampled)
     for u in group_units:
         if u["sha1"] not in seen:
             seen.add(u["sha1"])
             fresh.append(u)
-    return spaced(fresh, room) if room > 0 else []
+    return spaced(fresh, PER_CHAPTER)
 
 
 def probe(encoder: image.Encoder, picked: Sequence[Unit], work_dir: Path) -> dict[str, Scores]:

@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import config, db, status
+from manga_pipeline import db, status
 
+from tests import base_cfg
 from tests.builders import add_chapter, add_series, adopted
 from tests.timing import budget
 
@@ -51,7 +52,7 @@ def test_status_reports_candidates_per_chapter_for_new_and_known_series(site):
     old = recorded(conn, b, "c3", 9, new=False)
     with db.transaction(conn):  # out of the window
         conn.execute("UPDATE chapter SET junk_decided_at = '2000-01-01T00:00:00+00:00' WHERE id = %s", (old,))
-    got = section(status.report(conn, config.cached()["workflow"]["attempt_limit"]))
+    got = section(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
     assert got[0] == "  series with no decision of their own: 2 chapter(s), 2 candidate(s), 1.00 per chapter", (
         "new series: chapters first decided in the window and the candidates they waited on"
     )
@@ -75,7 +76,7 @@ def test_status_reports_claude_decisions_per_day_and_junk_needs_human(site):
                 to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'), 'candidate'
             FROM generate_series(1, 3) n"""
         )
-    got = section(status.report(conn, config.cached()["workflow"]["attempt_limit"]))
+    got = section(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
     assert got[1].startswith("  decisions Claude made per day: "), "Claude's decisions per day"
     assert got[1].endswith(" 3"), "3 Claude rows today"
     assert got[2] == "  junk chapters that need a human: 1", "the junk chapters held for a person"
@@ -127,6 +128,6 @@ def test_step_0075_backfills_the_chapters_with_a_stored_scan(site):
 @budget(load="db")
 def test_status_reports_none_when_no_chapter_and_no_decision_is_in_the_window(site):
     _cfg, conn = site
-    assert section(status.report(conn, config.cached()["workflow"]["attempt_limit"]))[0] == "  none", (
+    assert section(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))[0] == "  none", (
         "an empty refill section reads none, as the others do"
     )

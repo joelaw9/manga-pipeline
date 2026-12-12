@@ -37,10 +37,6 @@ UNCHANGED = (
 )
 
 
-class NotQueuedError(Exception):
-    """A removal `rewrite remove-pages` was asked for was not queued (exit 1), with why."""
-
-
 class _Queued(NamedTuple):
     """A removal as queued on its file's row: the staged file, its size, Kavita's entry, the pages and the new count.
 
@@ -67,7 +63,7 @@ class _Plan(NamedTuple):
 def run(ctx: workflow.Context, file_id: int, pages: Sequence[int]) -> str:
     """Queue the removal of pages from a published file; return the line saying what was queued.
 
-    workflow.Refused at export.retention_days 0 (the version a removal replaces would not be kept); NotQueuedError
+    workflow.Refused at export.retention_days 0 (the version a removal replaces would not be kept); errors.CommandError
     with why when it is not queued; Unreachable from the share or Kavita stops it with nothing queued.
     """
     if ctx.cfg["export"]["retention_days"] == 0:
@@ -81,7 +77,7 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int]) -> str:
     seen = _listed(ctx, first, source)
     if seen["pages"] != len(plan.pages):
         msg = f"Kavita lists {seen['pages']} pages, the library file holds {len(plan.pages)}: let Kavita read it first"
-        raise NotQueuedError(msg)
+        raise errors.CommandError(msg)
     staged = config.abs_path(cfg["paths"]["staging"]) / f"remove-{file_id}-{uuid.uuid4().hex}.cbz"
     removed = sorted(pages)
     try:
@@ -126,7 +122,7 @@ def preview(cfg: config.Config, conn: db.Connection, file_id: int, pages: Sequen
 
 
 def _checked(cfg: config.Config, conn: db.Connection, file_id: int) -> db.Row:
-    """Return the file's row with its series' fields once the database checks pass, else raise NotQueuedError."""
+    """Return the file's row with its series' fields once the database checks pass, else raise errors.CommandError."""
     file = conn.execute(
         sql.SQL("""SELECT f.*, s.status AS series_status, s.kavita_series_id AS kid, {scope} AS in_scope,
             c.layout, {busy} AS busy
@@ -137,10 +133,10 @@ def _checked(cfg: config.Config, conn: db.Connection, file_id: int) -> db.Row:
     ).fetchone()
     if file is None:
         msg = "no such published file"
-        raise NotQueuedError(msg)
+        raise errors.CommandError(msg)
     why = _why(file)
     if why is not None:
-        raise NotQueuedError(why)
+        raise errors.CommandError(why)
     return file
 
 
@@ -153,7 +149,7 @@ def _rechecked(cfg: config.Config, conn: db.Connection, first: db.Row) -> db.Row
     now = _checked(cfg, conn, first["id"])
     if any(now[c] != first[c] for c in UNCHANGED):
         msg = "changed since it was read (a rewrite settled meanwhile): name it again"
-        raise NotQueuedError(msg)
+        raise errors.CommandError(msg)
     return now
 
 
@@ -185,23 +181,23 @@ def _series_why(file: db.Row) -> str | None:
 
 
 def _plan(source: Path, pages: Sequence[int]) -> _Plan:
-    """Read the library file: its page names, the removed ones and the ComicInfo.xml without them. NotQueuedError."""
+    """Read the library file: page names, the removed ones and the ComicInfo.xml without them; errors.CommandError."""
     if not errors.exists(source):
         msg = f"its library file {source} is missing"
-        raise NotQueuedError(msg)
+        raise errors.CommandError(msg)
     try:
         with zipfile.ZipFile(source) as z:
             names = archive.archive_pages(z.namelist())
             old = archive.read_comicinfo_zip(z)
     except archive.UNREADABLE as e:
         msg = f"its library file {source} cannot be read: {e}"
-        raise NotQueuedError(msg) from e
+        raise errors.CommandError(msg) from e
     bad = _bad_pages(names, pages)
     if bad is not None:
-        raise NotQueuedError(bad)
+        raise errors.CommandError(bad)
     if old is None:
         msg = f"its library file {source} holds no ComicInfo.xml"
-        raise NotQueuedError(msg)
+        raise errors.CommandError(msg)
     gone = set(pages)
     try:
         fields = comicinfo.valid_fields(old)
@@ -209,7 +205,7 @@ def _plan(source: Path, pages: Sequence[int]) -> _Plan:
         xml = comicinfo.build(fields | {"PageCount": str(len(names) - len(gone))}, entries)
     except comicinfo.UNPARSEABLE as e:
         msg = f"its ComicInfo.xml cannot be rebuilt: {e}"
-        raise NotQueuedError(msg) from e
+        raise errors.CommandError(msg) from e
     return _Plan(names, [names[i] for i in sorted(gone)], xml)
 
 
@@ -246,16 +242,16 @@ def renumbered(entries: list[dict[str, str]], gone: set[int]) -> list[dict[str, 
 
 
 def _listed(ctx: workflow.Context, file: db.Row, source: Path) -> kavita_client.SeriesFile:
-    """Return Kavita's entry of the file, else raise NotQueuedError. Unreachable stops the command."""
+    """Return Kavita's entry of the file, else raise errors.CommandError. Unreachable stops the command."""
     try:
         listing = ctx.kavita.series_files(file["kid"])
     except http.HttpError as e:
         msg = f"Kavita refused its series {file['kid']}: {e}"
-        raise NotQueuedError(msg) from e
+        raise errors.CommandError(msg) from e
     seen = next((f for f in listing if f["path"] == source), None)
     if seen is None:
         msg = "Kavita does not list it"
-        raise NotQueuedError(msg)
+        raise errors.CommandError(msg)
     return seen
 
 

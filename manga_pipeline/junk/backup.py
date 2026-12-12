@@ -12,7 +12,7 @@ from pathlib import Path
 
 from manga_pipeline import config, db
 from manga_pipeline.db import sql
-from manga_pipeline.junk.review import Refused
+from manga_pipeline.errors import Refused
 
 # The junk knowledge, in restore order: a table's rows name rows of the tables before it.
 TABLES = ("junk_act", "junk_decision", "junk_act_row", "junk_seen", "junk_watermark")

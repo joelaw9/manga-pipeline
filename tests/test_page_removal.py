@@ -6,7 +6,7 @@ from contextlib import closing
 import psycopg
 import pytest
 
-from manga_pipeline import archive, cli, comicinfo, config, db, export, page_removal, rewrite, workflow
+from manga_pipeline import archive, cli, comicinfo, config, db, errors, export, page_removal, rewrite, workflow
 from manga_pipeline.errors import Unreachable
 
 from tests.builders import config_file
@@ -200,7 +200,7 @@ def test_a_refused_removal_queues_nothing_and_writes_nothing(world, file, case):
     change, pages = REFUSALS[case]
     if change is not None:
         change(world, file)
-    with pytest.raises(page_removal.NotQueuedError):
+    with pytest.raises(errors.CommandError):
         remove(world, file["id"], *pages)
     assert file_row(world, file["id"])["pending_path"] is None, "nothing queued"
     assert staged_removals(world) == [], "nothing left in staging"
@@ -208,7 +208,7 @@ def test_a_refused_removal_queues_nothing_and_writes_nothing(world, file, case):
 
 @budget(load="db", seconds=60)
 def test_an_unknown_file_is_refused(world, file):
-    with pytest.raises(page_removal.NotQueuedError, match="no such published file"):
+    with pytest.raises(errors.CommandError, match="no such published file"):
         remove(world, file["id"] + 1000, 0)
 
 
@@ -216,7 +216,7 @@ def test_an_unknown_file_is_refused(world, file):
 def test_a_cover_page_is_the_cover_rewrites(world):
     library(world, cover=("Vol.1 Ch.2.cbz",))
     ((fid,),) = world.rows("SELECT id FROM published_file WHERE library_path LIKE '%%Vol.1 Ch.2.cbz'")
-    with pytest.raises(page_removal.NotQueuedError, match="volume covers"):
+    with pytest.raises(errors.CommandError, match="volume covers"):
         remove(world, fid, 0)
 
 
@@ -228,7 +228,7 @@ def test_kavitas_page_count_must_be_the_library_files(world, file, monkeypatch):
         return [f | {"pages": f["pages"] + 1} for f in real(kid)]
 
     monkeypatch.setattr(world.kavita, "series_files", files)
-    with pytest.raises(page_removal.NotQueuedError, match="let Kavita read it first"):
+    with pytest.raises(errors.CommandError, match="let Kavita read it first"):
         remove(world, file["id"], 1)
     assert staged_removals(world) == []
 
@@ -243,7 +243,7 @@ def test_a_file_replaced_between_the_reads_is_refused_and_its_staged_copy_remove
         return size
 
     monkeypatch.setattr(rewrite, "copy_replacing", copying)
-    with pytest.raises(page_removal.NotQueuedError, match="changed since it was read"):
+    with pytest.raises(errors.CommandError, match="changed since it was read"):
         remove(world, file["id"], 1)
     assert file_row(world, file["id"])["pending_path"] is None
     assert staged_removals(world) == [], "its staged copy removed"
@@ -313,7 +313,7 @@ def test_a_removal_cannot_stay_queued_without_its_rewrite(world, file):
 @budget(load="db", seconds=60)
 def test_kavita_not_listing_the_file_refuses(world, file, monkeypatch):
     monkeypatch.setattr(world.kavita, "series_files", lambda _kid: [])
-    with pytest.raises(page_removal.NotQueuedError, match="Kavita does not list it"):
+    with pytest.raises(errors.CommandError, match="Kavita does not list it"):
         remove(world, file["id"], 1)
     assert staged_removals(world) == []
 

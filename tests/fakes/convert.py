@@ -26,6 +26,8 @@ from PIL import Image
 from manga_pipeline import config, fleet, images
 from manga_pipeline.convert import image, pages, tools, vship
 
+from tests import base_cfg
+
 REAL_RUN = tools.run  # taken at import, before install replaces it
 REAL_SCORER = vship.Scorer  # taken at import, before install replaces it
 REAL_FLEET_TOOLS = fleet.tool_versions  # taken at import, before install replaces it
@@ -143,7 +145,7 @@ def install(patch):
     tools" preflight check pass.
     """
     for name in (*tools.NAMES, "vship"):
-        path = config.abs_path(config.cached()["tools"][name])
+        path = config.abs_path(base_cfg()["tools"][name])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     patch(tools, "run", fake_run)

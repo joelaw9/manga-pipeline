@@ -219,15 +219,6 @@ class Config(TypedDict):
     junk: JunkConfig
 
 
-class _Process:
-    """Holder of the process config: set by init and cached, forgotten by reset."""
-
-    cfg: Config | None = None
-
-
-_process = _Process()
-
-
 @overload
 def load(
     path: str | Path | None = None, example: None = None, env: Mapping[str, str] | None = None, sets: Iterable[str] = ()
@@ -259,27 +250,6 @@ def load(
         _put(cfg, parts, _convert(text, leaves[parts], source), source)
     _check(cfg, schema, path, (), names)
     return cfg
-
-
-def init(path: str | Path | None = None, sets: Iterable[str] = ()) -> Config:
-    """Load the process config (the entry point calls this once) and return it; cached() returns it from then on."""
-    _process.cfg = load(path, sets=sets)
-    return _process.cfg
-
-
-def reset() -> None:
-    """Forget the process config: the next cached() loads the default again."""
-    _process.cfg = None
-
-
-def cached() -> Config:
-    """Return the process config: init's, else config.yaml + the environment, loaded once.
-
-    Read-only: callers must not modify it.
-    """
-    if _process.cfg is None:
-        _process.cfg = load()
-    return _process.cfg
 
 
 def secret_keys(example: str | Path | None = None) -> list[tuple[str, str]]:

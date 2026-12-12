@@ -11,7 +11,7 @@ from contextlib import closing
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db
+from manga_pipeline import cli, config, db, errors
 from manga_pipeline.junk import candidates, groups, review, review_run
 
 from tests.builders import add_chapter, add_series, adopted, config_file, db_row, one
@@ -165,7 +165,7 @@ def test_decide_of_several_ids_refuses_all_and_writes_nothing_when_one_is_not_op
     cfg, conn = site
     s = Series(cfg, conn, "A")
     good = s.candidate(FAR[0])
-    with pytest.raises(review.Refused, match="999"):
+    with pytest.raises(errors.Refused, match="999"):
         review.decide(conn, [good, 999], "junk", None, AT)
     assert decisions(conn) == [], "nothing is written when 1 id is refused"
 
@@ -177,7 +177,7 @@ def test_inside_a_review_decide_refuses_all_when_one_id_was_not_listed_by_it(sit
     first = a.candidate(FAR[0])
     listed(with_batch(cfg, 1), conn)
     second = a.candidate(FAR[1])
-    with pytest.raises(review.Refused, match="not listed by this review"):
+    with pytest.raises(errors.Refused, match="not listed by this review"):
         review.decide(conn, [first, second], "keep", "r1", AT)
     assert decisions(conn) == [], "nothing is written"
 
@@ -186,7 +186,7 @@ def test_inside_a_review_decide_refuses_all_when_one_id_was_not_listed_by_it(sit
 def test_decide_refuses_a_candidate_named_twice(site):
     cfg, conn = site
     cid = Series(cfg, conn, "A").candidate(FAR[0])
-    with pytest.raises(review.Refused, match="twice"):
+    with pytest.raises(errors.Refused, match="twice"):
         review.decide(conn, [cid, cid], "junk", None, AT)
 
 
@@ -238,9 +238,9 @@ def test_keep_rest_refuses_2_series_another_verdict_and_a_person(site, tmp_path,
     a, b = Series(cfg, conn, "A"), Series(cfg, conn, "B")
     ia, ib = a.candidate(FAR[0]), b.candidate(FAR[1])
     listed(cfg, conn)
-    with pytest.raises(review.Refused, match="1 series"):
+    with pytest.raises(errors.Refused, match="1 series"):
         review.decide_junk_keeping_rest(conn, [ia, ib], "r1", AT)
-    with pytest.raises(review.Refused, match="for a review"):
+    with pytest.raises(errors.Refused, match="for a review"):
         review.decide_junk_keeping_rest(conn, [ia], None, AT)
     path = str(config_file(tmp_path, cfg))
     assert cli.main(["--config", path, "junk", "decide", str(ia), "keep", "--keep-rest"]) == 2, "keep is refused"
@@ -255,7 +255,7 @@ def test_decide_of_a_covered_candidate_names_the_covering_row(site):
     first = a.candidate(FAR[0])
     review.decide(conn, [first], "junk", None, AT)
     row = one(conn, "SELECT id FROM junk_decision")
-    with pytest.raises(review.Refused, match=f"decision {row} \\(junk\\) covers it"):
+    with pytest.raises(errors.Refused, match=f"decision {row} \\(junk\\) covers it"):
         review.get_open(conn, first, None)
 
 
@@ -423,13 +423,13 @@ def test_decide_batch_is_atomic_and_refuses_duplicates_and_bad_tokens(site):
     cfg, conn = site
     c1 = Series(cfg, conn, "A").candidate(FAR[0])
     review.listing(conn, cfg, "r1")
-    with pytest.raises(review.Refused, match="named twice"):
+    with pytest.raises(errors.Refused, match="named twice"):
         review.decide_batch(conn, [(c1, "junk"), (c1, "keep")], "r1", AT)
-    with pytest.raises(review.Refused, match="no such candidate"):
+    with pytest.raises(errors.Refused, match="no such candidate"):
         review.decide_batch(conn, [(c1, "junk"), (999999, "keep")], "r1", AT)
-    with pytest.raises(review.Refused, match="bad --batch item"):
+    with pytest.raises(errors.Refused, match="bad --batch item"):
         review.parse_batch_item("notanid:junk")
-    with pytest.raises(review.Refused, match="bad --batch item"):
+    with pytest.raises(errors.Refused, match="bad --batch item"):
         review.parse_batch_item("1:bogus")
     assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "nothing written on refusal"
 
@@ -442,7 +442,7 @@ def test_decide_batch_refuses_conflicting_verdicts_on_matching_candidates(site):
     c1 = a.candidate(FAR[0], kind="block")
     c2 = a.candidate(FAR[0] ^ 1, kind="probe")
     review.listing(conn, cfg, "r1")
-    with pytest.raises(review.Refused, match="conflicts with another verdict"):
+    with pytest.raises(errors.Refused, match="conflicts with another verdict"):
         review.decide_batch(conn, [(c1, "junk"), (c2, "keep")], "r1", AT)
     assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "entire batch rolled back"
 
@@ -471,7 +471,7 @@ def test_decide_batch_refuses_conflicting_verdicts_in_reverse_block_probe_direct
     c1 = a.candidate(FAR[0], kind="block")
     c2 = a.candidate(FAR[0] ^ 1, kind="probe")
     review.listing(conn, cfg, "r1")
-    with pytest.raises(review.Refused, match="conflicts with another verdict"):
+    with pytest.raises(errors.Refused, match="conflicts with another verdict"):
         review.decide_batch(conn, [(c1, "keep"), (c2, "junk")], "r1", AT)
     assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "entire batch rolled back"
 

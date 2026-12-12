@@ -15,10 +15,6 @@ from manga_pipeline.db import sql
 log = logging.getLogger(__name__)
 
 
-class NotRemovedError(Exception):
-    """A file `file remove` named was not removed (exit 1); each is listed with why."""
-
-
 class _ListedError(Exception):
     """Why a file is not removed, raised inside its transaction to roll it back."""
 

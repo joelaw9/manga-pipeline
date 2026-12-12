@@ -236,12 +236,3 @@ def extract_members(cbz: Path, x_dir: Path) -> tuple[list[Path], list[tuple[str,
     for path, (_, data) in zip(paths, members, strict=True):
         path.write_bytes(data)
     return paths, members, []
-
-
-def extract(cbz: Path, x_dir: Path) -> tuple[list[Path], list[str]]:
-    """Write a CBZ's pages (archive.archive_pages order) into x_dir under target_names.
-
-    Returns (their paths, the name_problems); with a problem nothing is written.
-    """
-    paths, _, problems = extract_members(cbz, x_dir)
-    return paths, problems

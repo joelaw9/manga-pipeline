@@ -229,7 +229,7 @@ def test_identify_reuses_concurrent_kavita_series_and_keeps_existing_folder(tmp_
         ctx = world.context(conn, "intake")
         manga = ctx.suwayomi.manga(manga_id)
         assert manga is not None
-        series = identify.series_for(ctx, manga, identify.KavitaSeries(ctx))
+        series = identify.series_for(ctx, manga)
         assert isinstance(series, db.Row)
         assert series["folder"] == "library/Manual", "concurrently inserted series and folder are reused"
 

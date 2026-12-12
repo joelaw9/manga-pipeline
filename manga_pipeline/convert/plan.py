@@ -876,9 +876,9 @@ def build(
 ) -> ChapterPlan:
     """Build the ChapterPlan of 1 chapter.
 
-    measured: images.measure_pages of the download; files: its pages' extracted files (pages.extract), in the same
-    order; edit: check_edit's dict; layout: the series' SeriesLayout. Raises NeedsHuman (an EXIF rotation, a strip edit
-    that removes every row) and EditError.
+    measured: images.measure_pages of the download; files: its pages' extracted files (pages.extract_members), in the
+    same order; edit: check_edit's dict; layout: the series' SeriesLayout. Raises NeedsHuman (an EXIF rotation, a strip
+    edit that removes every row) and EditError.
     Route and outcomes are set after, by routes: they depend on the volume cover's AVIF encode; the quality is set by
     the caller once calibration chose it.
     """

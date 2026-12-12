@@ -4,7 +4,7 @@
 Kavita id a join chapter: a `rewrite` chapter naming the run's first file, `join_parts` its other files, starting at
 comicinfo, under the rewrite cap. `comicinfo_run` builds the joined file in staging; `rewrite.publish_run` queues it,
 `rewrite.finish` replaces the first file and removes the others. `published` reads published files as the rule takes
-them (the census uses it too).
+them.
 """
 
 import logging
@@ -26,16 +26,16 @@ SERIES = sql.SQL("""SELECT s.* FROM series s WHERE s.status = 'ok' AND s.kavita_
     ORDER BY s.id""").format(scope=workflow.SCOPE)
 
 
-def published(conn: db.Connection, series_ids: Sequence[int] | None) -> dict[int, list[parts.File]]:
-    """Return the series' published files as the run rule takes them ({series id: files}; None: every series)."""
-    out: dict[int, list[parts.File]] = {}
+def published(conn: db.Connection, series_id: int) -> list[parts.File]:
+    """Return the series' published files as the run rule takes them."""
+    out: list[parts.File] = []
     for r in conn.execute(
-        """SELECT id, series_id, identity, comicinfo_volume, origin, state, joined_parts FROM published_file
-        WHERE %(ids)s::bigint[] IS NULL OR series_id = ANY(%(ids)s::bigint[]) ORDER BY id""",
-        {"ids": None if series_ids is None else list(series_ids)},
+        """SELECT id, identity, comicinfo_volume, origin, state, joined_parts FROM published_file
+        WHERE series_id = %s ORDER BY id""",
+        (series_id,),
     ):
         _, season, side, number, _ = names.read_identity(r["identity"])
-        out.setdefault(r["series_id"], []).append(
+        out.append(
             parts.File(
                 id=r["id"],
                 season=season,
@@ -62,7 +62,7 @@ def queue(ctx: workflow.Context) -> None:
     overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
     made = 0
     for series in conn.execute(SERIES, workflow.scope_params(ctx.cfg)).fetchall():
-        runs = parts.runs(published(conn, [series["id"]]).get(series["id"], []))
+        runs = parts.runs(published(conn, series["id"]))
         if not runs:
             continue
         try:
@@ -90,7 +90,7 @@ def _queue_run(ctx: workflow.Context, series: db.Row, run: parts.Run) -> int:
     """
     conn = ctx.conn
     with db.transaction(conn):
-        again = parts.runs(published(conn, [series["id"]]).get(series["id"], []))
+        again = parts.runs(published(conn, series["id"]))
         if run not in again:
             return 0
         rows = conn.execute(
@@ -108,7 +108,7 @@ def _queue_run(ctx: workflow.Context, series: db.Row, run: parts.Run) -> int:
         target = PurePosixPath(first["library_path"]).parent / names.file_name(
             float(whole), title or "", names.to_volume(first["comicinfo_volume"])
         )
-        now = workflow.now(conn)
+        now = db.now(conn)
         made = conn.execute(
             """INSERT INTO chapter (series_id, kind, identity, source, stage, status, published_file_id, join_parts,
                 library_path, comicinfo_series, comicinfo_volume, comicinfo_number, comicinfo_title, comicinfo_date,
