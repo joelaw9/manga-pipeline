@@ -1,24 +1,25 @@
 """Pure feature extraction for the local ML junk classifier (SPEC "Junk decisions").
 
-Shared 1:1 between runtime scoring (`ml_scorer.py`) and offline training (`agent-workspace/train_junk_ml.py`) so
-train and serve compute identical features with zero skew. Imports no database, workflow, or client modules.
+Shared 1:1 between runtime scoring (`ml_scorer.py`, `stages/junk.ml_eligible`) and offline training
+(`scripts/train_junk_ml.py`) so train and serve compute identical features and eligibility. Imports no database,
+workflow, or client modules.
 """
 
 import math
 import re
-from collections.abc import Sequence
 from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
 
-from manga_pipeline import images
+from manga_pipeline import images, strip
 from manga_pipeline.junk import auto_rules, junk_domains, ocr, store
 
 FEATURE_VERSION = 1
 HEAD_DIM = 40  # the head's input: 32 tabular, the CLIP linear probability and 7 kNN features
 KINDS = ("block", "probe", "band", "page", "piece")
 KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(KINDS)}
+SCORED_KINDS = ("block", "band", "page", "piece")  # the kinds the ML gate scores: never a probe
 
 _KOREAN_RE = re.compile(r"[\uac00-\ud7a3]")
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
@@ -30,6 +31,35 @@ _PHASH_MAX = 64
 _PHASH_NEAR = 10
 _KNN_SIM_COUNT = 0.85
 _KNN_TOP_K = 3
+_KNN_CHUNK = 512  # queries per similarity matrix
+_KNN_NONE = (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)  # no other-series row of either verdict
+
+
+def scorable(kind: str, span: int | None, *, rest: bool) -> bool:
+    """Whether a unit of this kind is one the ML gate scores, by its own shape (the rule's 1 owner).
+
+    A block: its strip rows `span` (None: unknown) is at least `strip.MIN_EDGE_BLOCK_PX` (a shorter one is a short
+    block) and at most `ocr.MAX_WEAK_PX`, and it is not the rest of a junk edge piece. Band, page and piece: always.
+    """
+    if kind not in SCORED_KINDS:
+        return False
+    if kind != "block":
+        return True
+    return span is not None and not rest and strip.MIN_EDGE_BLOCK_PX <= span <= ocr.MAX_WEAK_PX
+
+
+class Pixels(NamedTuple):
+    """A unit image's size and its 11 pixel statistics (`pixel_features`): the tabular vector's image part."""
+
+    width: int
+    height: int
+    stats: tuple[float, ...]
+
+
+def pixels(rgb: NDArray[np.uint8]) -> Pixels:
+    """Return the unit image's size and pixel statistics."""
+    h, w = rgb.shape[:2]
+    return Pixels(int(w), int(h), pixel_features(rgb))
 
 
 def pixel_features(rgb: NDArray[np.uint8]) -> tuple[float, ...]:
@@ -120,50 +150,61 @@ def phash_features(kind: str, key: str, series_key: str, index: store.Index) -> 
     return float(min_j), float(min_k), float(nj10), float(nk10)
 
 
-def knn_features(
-    emb: NDArray[np.float32],
-    series_key: str,
-    bank: store.EmbeddingBank,
-) -> tuple[float, float, float, float, float, float, float]:
-    """Return 7 leak-free cosine kNN features against other series' active non-ML embeddings."""
-    if bank.matrix.shape[0] == 0:
-        return (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)
-    sims = bank.matrix @ emb
-    junk_sims: list[float] = []
-    keep_sims: list[float] = []
-    junk_ser: set[str] = set()
-    keep_ser: set[str] = set()
-    for s_val, verd, sk in zip(sims.tolist(), bank.verdicts, bank.series, strict=True):
-        if sk == series_key:
-            continue
-        sim = float(s_val)
-        if verd == "junk":
-            junk_sims.append(sim)
-            if sim >= _KNN_SIM_COUNT:
-                junk_ser.add(sk)
-        else:
-            keep_sims.append(sim)
-            if sim >= _KNN_SIM_COUNT:
-                keep_ser.add(sk)
-    max_j = max(junk_sims) if junk_sims else -1.0
-    max_k = max(keep_sims) if keep_sims else -1.0
-    top3_j = _top_mean(junk_sims, _KNN_TOP_K, max_j)
-    top3_k = _top_mean(keep_sims, _KNN_TOP_K, max_k)
-    return (max_j, max_k, top3_j, top3_k, float(len(junk_ser)), float(len(keep_ser)), max_j - max_k)
+def knn_matrix(
+    e_q: NDArray[np.float32],
+    code_q: NDArray[np.int64],
+    bank_e: NDArray[np.float32],
+    bank_y: NDArray[np.int8],
+    code_b: NDArray[np.int64],
+) -> NDArray[np.float32]:
+    """Return the 7 leak-free cosine kNN features of each query (rows of `e_q`) against the bank.
+
+    `code_q` and `code_b`: each row's series as a non-negative integer, equal for rows of 1 series (a query's series
+    the bank lacks: any code no bank row has).
+
+    Per query, over the bank's rows of other series: the max junk and keep similarity, the mean of the top 3 of each
+    (the max with fewer than 3), how many series hold a junk or keep row at `_KNN_SIM_COUNT` or more, and max junk
+    less max keep. -1 for a max with no row.
+    """
+    n = e_q.shape[0]
+    feats = np.tile(np.asarray(_KNN_NONE, dtype=np.float32), (n, 1))
+    if n == 0 or bank_e.shape[0] == 0:
+        return feats
+    n_codes = int(code_b.max()) + 1
+    for start in range(0, n, _KNN_CHUNK):
+        sims = e_q[start : start + _KNN_CHUNK] @ bank_e.T
+        other = code_b[None, :] != code_q[start : start + _KNN_CHUNK, None]
+        cols: list[NDArray[np.float64]] = []
+        for label in (1, 0):
+            mask = other & (bank_y == label)[None, :]
+            masked = np.where(mask, sims, np.float32(-np.inf))
+            hits = mask.sum(axis=1)
+            top = np.where(hits > 0, masked.max(axis=1).astype(np.float64), -1.0)
+            k = min(_KNN_TOP_K, masked.shape[1])
+            top_k = np.partition(masked, -k, axis=1)[:, -k:].astype(np.float64)
+            mean_k = np.where(hits >= _KNN_TOP_K, top_k.sum(axis=1) / _KNN_TOP_K, top)
+            rows, cols_near = np.nonzero(mask & (sims >= _KNN_SIM_COUNT))
+            pairs = np.unique(rows * n_codes + code_b[cols_near])
+            near_series = np.bincount(pairs // n_codes, minlength=len(sims)).astype(np.float64)
+            cols += [top, mean_k, near_series]
+        max_j, mean_j, ser_j, max_k, mean_k_, ser_k = cols
+        feats[start : start + len(sims)] = np.stack(
+            [max_j, max_k, mean_j, mean_k_, ser_j, ser_k, max_j - max_k], axis=1
+        ).astype(np.float32)
+    return feats
 
 
-def _top_mean(values: Sequence[float], k: int, fallback: float) -> float:
-    if len(values) < k:
-        return fallback
-    top = sorted(values, reverse=True)[:k]
-    return sum(top) / k
+def knn_features(emb: NDArray[np.float32], series_key: str, bank: store.EmbeddingBank) -> NDArray[np.float32]:
+    """Return the 7 kNN features (`knn_matrix`) of 1 embedding of series `series_key` against the bank."""
+    code = bank.code_of.get(series_key, -1)  # a series with no bank row: no row to leave out
+    return knn_matrix(emb[None, :], np.array([code], dtype=np.int64), bank.matrix, bank.y, bank.codes)[0]
 
 
 class TabularInput(NamedTuple):
-    """Inputs to `tabular_vector`: unit kind, RGB image, edge location, join flag, OCR text, pHash stats."""
+    """Inputs to `tabular_vector`: unit kind, its image's `Pixels`, edge location, join flag, OCR text, pHash stats."""
 
     kind: str
-    rgb: NDArray[np.uint8]
+    pix: Pixels
     where: str
     is_joined: bool
     text: str
@@ -173,9 +214,8 @@ class TabularInput(NamedTuple):
 
 def tabular_vector(inp: TabularInput, words: ocr.WordLists) -> NDArray[np.float32]:
     """Assemble the 32-element tabular feature vector (float32)."""
-    h, w = inp.rgb.shape[:2]
+    w, h = inp.pix.width, inp.pix.height
     w_low = inp.where.lower()
-    pix = pixel_features(inp.rgb)
     txt = text_features(inp.text, h, words)
     vec = [
         float(KIND_TO_ID[inp.kind]),
@@ -183,7 +223,7 @@ def tabular_vector(inp: TabularInput, words: ocr.WordLists) -> NDArray[np.float3
         float(h),
         float(h / max(w, 1)),
         float(math.log1p(w * h)),
-        *pix,
+        *inp.pix.stats,
         1.0 if inp.has_info else 0.0,
         1.0 if w_low in ("head", "top") else 0.0,
         1.0 if w_low in ("tail", "bottom") else 0.0,

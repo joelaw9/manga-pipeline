@@ -88,7 +88,9 @@ class Score(NamedTuple):
     verdict: Literal["junk", "keep"] | None
 
 
-class _Bundle(NamedTuple):
+class Bundle(NamedTuple):
+    """A loaded model bundle: its folder, manifest, both sessions, their tensor names and the linear probe."""
+
     folder: Path
     manifest: Manifest
     clip: ort.InferenceSession
@@ -100,7 +102,7 @@ class _Bundle(NamedTuple):
     lin_b: float
 
 
-_loaded: list[_Bundle] = []
+_loaded: list[Bundle] = []
 _batch_clip: dict[tuple[Path, int], tuple[ort.InferenceSession, str, str]] = {}
 _failed: dict[Path, str] = {}
 
@@ -268,7 +270,12 @@ def _cpu_session_threads(path: Path, threads: int) -> ort.InferenceSession:
     return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 
-def _open_bundle(folder: Path, want_id: str) -> _Bundle:
+def open_bundle(folder: Path, want_id: str) -> Bundle:
+    """Return the bundle in `folder` loaded and probed; ValueError for anything the program would refuse.
+
+    The checks: the manifest (`read_manifest`), its model_id against `want_id`, the files' sha256, both sessions
+    loading and running, the CLIP embedding's width and the head's input width.
+    """
     m = read_manifest(folder / MANIFEST_NAME)
     if m["model_id"] != want_id:
         msg = f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}"
@@ -287,12 +294,12 @@ def _open_bundle(folder: Path, want_id: str) -> _Bundle:
         raise ValueError(msg) from e
 
 
-def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> _Bundle:
+def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> Bundle:
     clip = _cpu_session(clip_path)
     clip_out_names = [o.name for o in clip.get_outputs()]
     clip_out = "image_embeds" if "image_embeds" in clip_out_names else clip_out_names[0]
     head = _cpu_session(head_path)
-    b = _Bundle(
+    b = Bundle(
         folder,
         m,
         clip,
@@ -307,7 +314,7 @@ def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> _B
     return b
 
 
-def _probe(b: _Bundle) -> None:
+def _probe(b: Bundle) -> None:
     """Run both models once on dummy input; ValueError when an output does not fit the manifest or the head."""
     emb = _embed_with_bundle(b, np.full((_CLIP_SIZE, _CLIP_SIZE, 3), 128, dtype=np.uint8))
     if emb.shape != b.lin_w.shape:
@@ -326,7 +333,7 @@ def clip_sha256(cfg: config.Config) -> str:
     return _load(cfg).manifest["clip_sha256"]
 
 
-def _load(cfg: config.Config) -> _Bundle:
+def _load(cfg: config.Config) -> Bundle:
     folder = bundle_dir(cfg)
     if folder is None:
         msg = "junk.ml_model is empty: ML scorer is disabled"
@@ -336,7 +343,7 @@ def _load(cfg: config.Config) -> _Bundle:
     if folder in _failed:
         raise errors.Unreachable(SERVICE, _failed[folder])
     try:
-        bundle = _open_bundle(folder, cfg["junk"]["ml_model"].strip())
+        bundle = open_bundle(folder, cfg["junk"]["ml_model"].strip())
     except (OSError, ValueError, RuntimeError) as e:
         _failed[folder] = str(e)
         raise errors.Unreachable(SERVICE, str(e)) from e
@@ -345,14 +352,15 @@ def _load(cfg: config.Config) -> _Bundle:
     return bundle
 
 
-def _prep_clip(rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
+def prep_clip(rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
+    """Return 1 RGB image as CLIP's normalised input batch of 1, shape (1, 3, 224, 224)."""
     im = Image.fromarray(rgb, mode="RGB").resize((_CLIP_SIZE, _CLIP_SIZE), Image.Resampling.BILINEAR)
     arr = np.asarray(im, dtype=np.float32).transpose(2, 0, 1) / 255.0
     return ((arr - _CLIP_MEAN) / _CLIP_STD)[None, :, :, :].astype(np.float32)
 
 
-def _embed_with_bundle(b: _Bundle, rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
-    raw = b.clip.run([b.clip_out], {b.clip_in: _prep_clip(rgb)})[0]
+def _embed_with_bundle(b: Bundle, rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
+    raw = b.clip.run([b.clip_out], {b.clip_in: prep_clip(rgb)})[0]
     arr = np.asarray(raw, dtype=np.float32)
     vec = arr[0, 0, :] if arr.ndim == _SEQ_NDIM else arr[0]
     norm = float(np.linalg.norm(vec)) + 1e-8
@@ -388,7 +396,7 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
                 raise errors.Unreachable(SERVICE, str(e)) from e
             _batch_clip[cache_key] = cached
         clip, clip_in, clip_out = cached
-    x = np.concatenate([_prep_clip(rgb) for rgb in rgbs], axis=0)
+    x = np.concatenate([prep_clip(rgb) for rgb in rgbs], axis=0)
     try:
         raw = clip.run([clip_out], {clip_in: x})[0]
     except _ORT_ERRORS as e:
@@ -404,7 +412,7 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
     return [unit_vecs[i].astype(np.float16).tobytes() for i in range(unit_vecs.shape[0])]
 
 
-def _head_prob(b: _Bundle, full_vec: NDArray[np.float32]) -> float:
+def _head_prob(b: Bundle, full_vec: NDArray[np.float32]) -> float:
     outs = b.head.run(None, {b.head_in: full_vec[None, :]})
     if len(outs) < _BIN_CLASSES:
         msg = f"ML head returned {len(outs)} output(s), expected >= {_BIN_CLASSES} (zipmap=False)"
@@ -445,10 +453,10 @@ def score(
     lin_prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
     phash = ml_features.phash_features(inp.kind, inp.key, inp.series_key, index)
     tab = ml_features.tabular_vector(
-        ml_features.TabularInput(inp.kind, inp.rgb, inp.where, inp.is_joined, inp.text, phash),
+        ml_features.TabularInput(inp.kind, ml_features.pixels(inp.rgb), inp.where, inp.is_joined, inp.text, phash),
         words,
     )
-    knn = np.asarray(ml_features.knn_features(emb, inp.series_key, bank), dtype=np.float32)
+    knn = ml_features.knn_features(emb, inp.series_key, bank)
     full = np.concatenate([tab, np.array([lin_prob], dtype=np.float32), knn])
     prob = _head_prob(b, full)
     verdict: Literal["junk", "keep"] | None = None

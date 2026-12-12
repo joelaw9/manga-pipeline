@@ -1191,8 +1191,8 @@ def test_ml_decider_upsert_precedence_and_embedding_bank_cache(conn):
         )
     bank = store.embeddings(conn, "m1")
     assert bank.matrix.shape == (1, 4), "superseded/ml row excluded; active claude row included"
-    assert bank.verdicts == ("keep",)
-    assert bank.series == ("S",)
+    assert bank.y.tolist() == [0], "the keep row's label"
+    assert bank.series.tolist() == ["S"], "its series"
     # Retiring the decision excludes it from embeddings immediately
     retired_by_an_act(conn, one(conn, "SELECT id FROM junk_decision WHERE superseded_by IS NULL"))
     assert store.embeddings(conn, "m1").matrix.shape == (0, 0)
