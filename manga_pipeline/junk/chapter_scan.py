@@ -6,9 +6,8 @@ the pages, the series' decisions, known watermarks, page aspects (page_aspects r
 workers. The caller stores what it keeps.
 """
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
 
 from PIL import Image
@@ -96,18 +95,11 @@ def renderer(pages: Extracted) -> Callable[[int, int], Image.Image]:
     return render
 
 
-class PageOffers(NamedTuple):
-    """A chapter's human-offered pages (`junk offer`) and bands (`junk cut --band`)."""
-
-    pages: Collection[int] = ()
-    bands: Mapping[int, page_units.BandOffer] = MappingProxyType({})
-
-
 def scan_pages(
     pages: Extracted,
     uniform: Sequence[bool],
     aspects: Sequence[float],
-    offers: PageOffers | None = None,
+    offers: page_units.PageOffers | None = None,
     ocr_bands: Callable[[Sequence[Image.Image]], list[str]] | None = None,
 ) -> Scan:
     """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
@@ -116,11 +108,11 @@ def scan_pages(
     (page_units.with_offers).
     ocr_bands: optional batched OCR reader for signable bands (`ocr.texts`).
     """
-    offered = offers or PageOffers()
     sc = page_units.scan(pages.paths, pages.names, pages.sizes, uniform, aspects)
     if ocr_bands is not None:
         page_units.attach_band_meta(sc, pages.paths, ocr_bands)
-    return page_units.with_offers(sc, pages.paths, uniform, offered.pages, offered.bands)
+    content = strip.content_indexes(pages.names)
+    return page_units.with_offers(sc, pages.paths, content, uniform, offers or page_units.PageOffers())
 
 
 def offer_problems(
@@ -128,25 +120,25 @@ def offer_problems(
 ) -> list[str]:
     """Return why each offer is no unit of the scan: "page N: why"; [] when all are.
 
-    names: the download's page names in archive order. An offered page (`junk offer`) is a unit only of an unsplit page
-    scan, and only when it is a content page with a signable signature; a band `junk cut --band` cut (`bands`) only of
-    an unsplit page scan, on a content page, not at the inner edge of a pair it rejoins, and only when the cut gives a
-    signable band.
+    names: the download's page names in archive order. An offered page (`junk offer`) is a unit only of a page scan
+    that is not re-sliced (a stitched scan's offered image is one), and only when it is a content page with a signable
+    signature; a band `junk cut --band` cut (`bands`) likewise, on a content page, not at the inner edge of a pair an
+    unsplit scan rejoins, and only when the cut gives a signable band.
     """
     out = [f"page {p}: {why}" for p in sorted(offered) if (why := _page_problem(sc, names, p))]
     out += [f"page {p}: {why}" for p, b in sorted(bands.items()) if (why := _band_problem(sc, names, p, b))]
     return out
 
 
-def _page_scan(sc: Scan, names: Sequence[str], p: int) -> page_units.PageScan | str:
-    """Return the unsplit page scan an offer on page p can be a unit of, or why it can be none."""
+def _page_scan(sc: Scan, names: Sequence[str], p: int) -> page_units.PageScan | page_units.SplitScan | str:
+    """Return the page scan (unsplit or stitched) an offer on page p can be a unit of, or why it can be none."""
     if p >= len(names):
         return f"out of range (0..{len(names) - 1})"
     if p not in strip.content_indexes(names):
         return "a cover page, never junk-checked"
     if sc["layout"] == "strip":
         return "the chapter is a strip (junk cut cuts strips)"
-    if sc["split"] is True:
+    if sc["split"] is True and sc["pages"] is not None:
         return SPLIT
     return sc
 
@@ -156,9 +148,9 @@ def _page_problem(sc: Scan, names: Sequence[str], p: int) -> str | None:
     pages = _page_scan(sc, names, p)
     if isinstance(pages, str):
         return pages
-    edges = {u["page"]: u for u in pages["edges"]}
+    edges = {u["page"]: u for u in page_units.scan_edges(pages)}
     if p not in edges:
-        return "the chapter is split back into pages: it has no page units"
+        return "not a unit of the scan"
     sig = edges[p]["sig"]
     if sig is None:
         return "uniform: no decision can be written on it"
@@ -179,10 +171,11 @@ def _band_problem(sc: Scan, names: Sequence[str], p: int, b: page_units.BandOffe
     pages = _page_scan(sc, names, p)
     if isinstance(pages, str):
         return pages
-    why = halved_edge_problem(pages, p, b.where)
+    why = halved_edge_problem(pages, p, b.where) if pages["split"] is False else None
     if why is not None:
         return why
-    band = next((x for x in pages["bands"].get(str(p), []) if x.get("offered") and x["where"] == b.where), None)
+    found = page_units.scan_bands(pages).get(str(p), [])
+    band = next((x for x in found if x.get("offered") and x["where"] == b.where), None)
     if band is None:
         return page_units.no_band_text(b.at)
     if store.unsignable("band", band["sig"]):
@@ -190,7 +183,7 @@ def _band_problem(sc: Scan, names: Sequence[str], p: int, b: page_units.BandOffe
     return None
 
 
-SPLIT = "the chapter is split back into pages: it has no page units"  # why a split scan takes no offer
+SPLIT = "the chapter is re-sliced: its images are not pages"  # why a re-sliced scan takes no offer
 SEEN_KINDS = ("block", "page", "frame", "band")  # the kinds seen_units records
 
 
@@ -198,15 +191,13 @@ def seen_units(sc: Scan) -> list[tuple[str, str]]:
     """Return the units [(kind, key)] a scan records as seen in its chapter (junk_seen), of SEEN_KINDS."""
     if sc["layout"] == "strip":
         return [("block", b["sig"]) for b in sc["blocks"]]
-    if sc["split"] is True:
-        return []
     out: list[tuple[str, str]] = []
-    for u in sc["edges"]:
+    for u in page_units.scan_edges(sc):
         if u["frame"]:
             out.append(("frame", u["frame"]))
         if u["sig"]:
             out.append(("page", u["sig"]))
-    out += [("band", b["sig"]) for found in sc["bands"].values() for b in found]
+    out += [("band", b["sig"]) for found in page_units.scan_bands(sc).values() for b in found]
     return out
 
 

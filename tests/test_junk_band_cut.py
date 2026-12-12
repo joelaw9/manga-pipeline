@@ -103,6 +103,27 @@ def edit_of(site, chapter_id):
     return json.loads(text)
 
 
+def stitched_band_cbz(seed=1):
+    """Return a stitched chapter: 2 images of 4 pages each, the first ending in the band page (`band_page`)."""
+    rng = np.random.default_rng(seed)
+
+    def noise():
+        return np.asarray(
+            Image.fromarray(rng.integers(0, 255, (142, 100, 3), dtype=np.uint8)).resize(
+                (W, H), Image.Resampling.NEAREST
+            )
+        )
+
+    images = [np.vstack([noise(), noise(), noise(), band_page()]), np.vstack([noise() for _ in range(4)])]
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, px in enumerate(images, 1):
+            buf = io.BytesIO()
+            Image.fromarray(px).save(buf, "PNG")
+            z.writestr(f"{n:03}.png", buf.getvalue())
+    return data.getvalue()
+
+
 def recorded(site, run, at=SEAM):
     """Return the chapter at junk with the band cut at `at` recorded, and the record's output."""
     chapter = at_junk(site, band_cbz())
@@ -136,13 +157,13 @@ def test_a_band_is_cut_at_the_point_nearest_the_row_within_3_percent_of_the_page
 
 
 @budget(load="pure", seconds=2)
-def test_a_band_offer_on_a_split_scan_or_inside_a_halved_pair_is_named():
+def test_a_band_offer_on_a_re_sliced_scan_or_inside_a_halved_pair_is_named():
     names = [f"{n:03}.png" for n in range(1, 10)]
     bottom = page_units.BandOffer("bottom", SEAM)
-    split = cast("chapter_scan.Scan", {"layout": "pages", "split": True})
-    assert chapter_scan.offer_problems(split, names, [], {PAGE: bottom}) == [
-        f"page {PAGE}: the chapter is split back into pages: it has no page units"
-    ], "a split scan has no page units"
+    resliced = cast("chapter_scan.Scan", {"layout": "pages", "split": True, "pages": 4, "marks": []})
+    assert chapter_scan.offer_problems(resliced, names, [], {PAGE: bottom}) == [
+        f"page {PAGE}: the chapter is re-sliced: its images are not pages"
+    ], "a re-sliced chapter's images are not pages: no band of one is cut"
     halved = cast("chapter_scan.Scan", {"layout": "pages", "split": False, "halves": [[7, 8]], "bands": {}})
     assert chapter_scan.offer_problems(halved, names, [], {7: bottom}) == [
         "page 7: its bottom edge is inside a halved pair the scan rejoins"
@@ -164,11 +185,19 @@ def test_a_cut_band_replaces_the_band_the_scan_found_at_its_edge(tmp_path):
     assert sc["split"] is False
     scanned = [b for b in sc["bands"].get(str(PAGE), []) if b["where"] == "bottom"]
     assert scanned, "the scan finds a bottom band on the tall page"
-    out = page_units.with_offers(sc, paths, [False] * 9, (), {PAGE: page_units.BandOffer("bottom", SEAM)})
+    offers = page_units.PageOffers((), {PAGE: page_units.BandOffer("bottom", SEAM)})
+    out = page_units.with_offers(sc, paths, sc["content"], [False] * 9, offers)
     assert out["split"] is False
     got = [(b["where"], b["cut"], b.get("offered", False)) for b in out["bands"][str(PAGE)]]
     assert got == [("bottom", SEAM, True)], "1 bottom band: the cut one"
-    assert page_units.with_offers(sc, paths, [False] * 9, (), {}) == sc, "no band offer: the scan as it was"
+    no_offer = page_units.with_offers(sc, paths, sc["content"], [False] * 9, page_units.PageOffers())
+    assert no_offer == sc, "no band offer: the scan as it was"
+
+
+@budget(load="pure")
+def test_the_reach_is_3_percent_of_a_page_and_of_twice_the_width_of_a_taller_image():
+    assert page_units.band_reach((W, H)) == pytest.approx(0.03 * H), "a page: 3 % of its height, as before"
+    assert page_units.band_reach((800, 14970)) == pytest.approx(48), "a stitched image: 3 % of twice its width"
 
 
 # ---------------------------------------------------------------- the command
@@ -209,6 +238,25 @@ def test_a_recorded_band_crops_the_page_and_keeps_it(site, run):
     edit = edit_of(site, chapter)
     assert {"page": PAGE, "box": [0, 0, W, SEAM]} in edit["bands"], "the page keeps its story part"
     assert PAGE not in edit["drop_pages"], "the page is kept"
+
+
+@budget(load="pool", seconds=60)
+def test_a_band_cut_off_a_stitched_image_is_cropped_before_the_chapter_is_cut_into_pages(site, run):
+    """A stitched chapter's image is a page for a band: its rows are taken out, and the chapter goes on to convert."""
+    chapter = at_junk(site, stitched_band_cbz())
+    at = 3 * H + SEAM
+    code, out = run("--band", f"{chapter}:0", "bottom", at)
+    assert code == 0, out
+    code, out = run("--band", f"{chapter}:0", "bottom", at, "--record", digest_of(out))
+    assert code == 0, out
+    run_part(site.cfg, process)
+    edit = edit_of(site, chapter)
+    assert (edit["split"], edit["split_pages"]) == (True, None), "the chapter is stitched"
+    assert edit["bands"] == [{"page": 0, "box": [0, 0, W, at]}], "the band is cropped off its image"
+    ((stage, status),) = site.rows("SELECT stage, status FROM chapter")
+    assert (stage, status) != ("junk", "needs_human"), "the offer is a unit: no split error"
+    assert stage != "junk", "the chapter goes on past junk"
+    assert status != "needs_human", "convert cuts the cropped image into pages"
 
 
 @budget(load="pool", seconds=60)

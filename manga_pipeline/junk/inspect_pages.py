@@ -17,7 +17,7 @@ from pathlib import Path
 from PIL import Image, ImageCms
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
-from manga_pipeline.junk import candidates, chapter_scan, groups, review, store
+from manga_pipeline.junk import candidates, chapter_scan, groups, page_units, review, store
 from manga_pipeline.stages import junk as junk_stage
 
 SCRATCH = "junk-inspect"
@@ -27,13 +27,13 @@ DECODE_ERRORS = (*archive.UNREADABLE, SyntaxError, ImageCms.PyCMSError, OSError)
 
 def _scan_units(sc: chapter_scan.Scan) -> Iterator[tuple[int, str, str]]:
     """Yield `(page_index, kind, key_text)` for each page/frame/band/logo unit in `sc`."""
-    if sc["layout"] == "pages" and sc["split"] is False:
-        for edge in sc["edges"]:
+    if sc["layout"] == "pages":
+        for edge in page_units.scan_edges(sc):
             if edge["sig"]:
                 yield edge["page"], "page", edge["sig"]
             if edge["frame"]:
                 yield edge["page"], "frame", edge["frame"]
-        for page_text, bands in sc["bands"].items():
+        for page_text, bands in page_units.scan_bands(sc).items():
             page_idx = int(page_text)
             for band in bands:
                 yield page_idx, "band", band["sig"]

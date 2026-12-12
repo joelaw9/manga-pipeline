@@ -341,7 +341,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 pages,
                 uniform,
                 _aspects(ctx, series, sizes),
-                chapter_scan.PageOffers(offered.pages, offered.bands),
+                page_units.PageOffers(offered.pages, offered.bands),
                 ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
             )
     finally:
@@ -381,11 +381,11 @@ def _kept_offers(conn: db.Connection, sc: chapter_scan.Scan, key: str, offered: 
 
     An offer made before validate is not checked by `junk offer`: kept, the page would pass junk silently.
     """
-    if not offered or sc["layout"] != "pages" or sc["split"] is not False:
+    if not offered or sc["layout"] != "pages":
         return []
     decisions = store.Decisions(conn, key)
     out: list[str] = []
-    for u in sc["edges"]:
+    for u in page_units.scan_edges(sc):
         if u["page"] in offered and u["sig"] is not None:
             row = decisions.decide("page", store.parse_key("page", u["sig"]))
             if row is not None and row["verdict"] == "keep":
@@ -1063,7 +1063,7 @@ def agreed_units(sc: chapter_scan.Scan, applied: chapter_scan.Applied, memo: Mem
         out = _agreed_strip(sc, edit["strip_removed"], memo)
         variants = logo_units.decide(sc["marks"], logo_units.strip_survives(edit["strip_removed"]), _stored(memo))
     else:
-        out = [] if sc["split"] is True else _agreed_pages(sc, edit, memo)
+        out = _agreed_pages(sc, edit, memo)
         variants = logo_units.decide(sc["marks"], logo_units.page_survives(edit), _stored(memo))
     for unit in variants["undecided"]:  # undecided by stored rows alone: decided, if at all, by agreement
         out += _named(f"logo on page {unit['page']}", marks.resolve([memo.get(("logo", k)) for k in unit["keys"]]))
@@ -1128,7 +1128,7 @@ def _agreed_strip(sc: chapter_scan.StoredStripScan, removed: Sequence[plan.Remov
     return out
 
 
-def _agreed_pages(sc: page_units.PageScan, edit: plan.ChapterEdit, memo: Memo) -> list[str]:
+def _agreed_pages(sc: page_units.PageScan | page_units.SplitScan, edit: plan.ChapterEdit, memo: Memo) -> list[str]:
     """Return the edge pages and bands a stand-in row decides (agreed_units), as the band pass skips dropped pages."""
 
     def lookup(kind: str, text: str) -> db.Row | None:
@@ -1137,11 +1137,11 @@ def _agreed_pages(sc: page_units.PageScan, edit: plan.ChapterEdit, memo: Memo) -
     out: list[str] = []
     skipped = set(edit["drop_pages"])
     cropped = {b["page"] for b in edit["bands"]}  # a page whose junk bands would leave too little is not
-    for u in sc["edges"]:
+    for u in page_units.scan_edges(sc):
         row = page_units.page_decision(u, lookup)
         if row is not None:
             out += _named(f"{row['kind']} of page {u['page']}", row)
-    for page, listed in sc["bands"].items():
+    for page, listed in page_units.scan_bands(sc).items():
         if int(page) in skipped:
             continue
         rows = [lookup("band", band["sig"]) for band in listed]
