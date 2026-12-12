@@ -210,8 +210,6 @@ ignore_names = [
     "MAX_IMAGE_PIXELS",  # Pillow's module setting (images.py)
     "intra_op_num_threads",  # onnxruntime.SessionOptions attributes the session reads (junk/ocr.py)
     "inter_op_num_threads",
-    "collections",  # Kavita.collections and collection_series: used only by scripts/queue_first.py
-    "collection_series",
 ]
 # TypedDict fields are read by key, which vulture cannot see: scripts/vulture_check.py drops the findings on them.
 
