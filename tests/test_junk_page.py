@@ -1271,12 +1271,73 @@ def test_a_frame_keep_does_not_suppress_band_cropping(tmp_path):
 # ---------------------------------------------------------------- offered pages (junk offer)
 
 
+def stitched_scan(tmp_path, offered=()) -> page_units.SplitScan:
+    """scan() of a stitched chapter of 2 images (3 art pages each), the images `offered` made units by with_offers."""
+    ims = [Image.fromarray(np.vstack([np.asarray(art(seed=3 * k + s)) for s in range(3)])) for k in range(2)]
+    paths = []
+    for i, im in enumerate(ims, 1):
+        paths.append(tmp_path / f"{i:03d}.png")
+        im.save(paths[-1])
+    sc = page_units.scan(paths, [x.name for x in paths], [im.size for im in ims], [False, False], [ASPECT])
+    assert sc["split"] is True, "the chapter is stitched"
+    assert sc["pages"] is None, "the chapter is stitched"
+    return cast(
+        "page_units.SplitScan",
+        page_units.with_offers(sc, paths, [0, 1], [False, False], page_units.PageOffers(offered)),
+    )
+
+
+STITCHED_EDIT = {"split": True, "split_pages": None, "drop_pages": [], "bands": [], "join": []}  # today's edit
+
+
+@budget(2.0, load="fs")
+def test_a_stitched_chapter_with_no_offer_is_scanned_and_decided_as_before(tmp_path):
+    sc = stitched_scan(tmp_path)
+    assert sc == {"layout": "pages", "split": True, "pages": None, "marks": []}, "no offer: the scan as it was"
+    assert page_units.decide(sc, decider({})) == {"edit": STITCHED_EDIT, "undecided": []}, "the edit as it was"
+    assert chapter_scan.seen_units(sc) == [], "nothing seen"
+
+
+@budget(2.0, load="fs")
+def test_an_offered_image_of_a_stitched_chapter_is_a_page_unit_and_a_junk_decision_drops_it(tmp_path):
+    sc = stitched_scan(tmp_path, {0})
+    (unit,) = page_units.scan_edges(sc)
+    assert (unit["page"], unit.get("offered"), unit["frame"]) == (0, True, None), "the image is an offered unit"
+    assert unit["sig"], "it is keyed by its whole-image signature"
+    out = page_units.decide(sc, decider({}))
+    assert out["edit"] == STITCHED_EDIT, "undecided, nothing is dropped"
+    assert out["undecided"] == [
+        {"kind": "page", "key": unit["sig"], "page": 0, "reasons": [page_units.OFFERED], "offered": True}
+    ], "undecided, it is a page candidate with the offered reason"
+    dropped = page_units.decide(sc, decider({("page", unit["sig"]): row(1, "junk")}))
+    assert dropped == {"edit": {**STITCHED_EDIT, "drop_pages": [0]}, "undecided": []}, "junk: the image is dropped"
+    assert chapter_scan.seen_units(sc) == [("page", unit["sig"])], "the offered image is recorded as seen"
+    assert chapter_scan.offer_problems(sc, ["001.png", "002.png"], [0], {}) == [], "the offer is a unit"
+
+
+@budget(2.0, load="fs")
+def test_an_offer_off_a_stitched_chapter_s_content_is_named_not_raised(tmp_path):
+    sc = stitched_scan(tmp_path, {5})
+    assert "offers" not in sc, "an offer on no content image makes no unit"
+    assert chapter_scan.offer_problems(sc, ["001.png", "002.png"], [5], {}) == ["page 5: out of range (0..1)"]
+
+
+@budget(load="pure")
+def test_a_re_sliced_scan_takes_no_offer():
+    sc: page_units.SplitScan = {"layout": "pages", "split": True, "pages": 4, "marks": []}
+    out = page_units.with_offers(sc, [], [0, 1, 2], [False] * 3, page_units.PageOffers({0}))
+    assert out == sc, "a re-sliced scan is returned as it is"
+    assert chapter_scan.offer_problems(sc, ["001.png", "002.png", "003.png"], [0], {}) == [
+        f"page 0: {chapter_scan.SPLIT}"
+    ], "its images are not pages"
+
+
 def offered_scan(tmp_path, offered) -> page_units.PageScan:
     """scan_of 8 art pages (edge pages 0, 1, 5, 6, 7) with the pages `offered` made units by with_offers."""
     ims = [art(seed=s) for s in range(8)]
     sc = scan_of(tmp_path, ims)
     paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
-    out = page_units.with_offers(sc, paths, [False] * 8, offered, {})
+    out = page_units.with_offers(sc, paths, sc["content"], [False] * 8, page_units.PageOffers(offered))
     assert out["split"] is False, "the chapter is not split"
     return out
 
@@ -1310,7 +1371,7 @@ def test_an_offered_page_has_no_frame_so_no_frame_decision_decides_it(tmp_path):
     keep = decider({("frame", "frame-of-7"): row(1, "keep")})
     assert present(page_units.page_decision(edge(sc, 7), keep))["verdict"] == "keep", "the frame keep decides it"
     paths = [tmp_path / f"{i:03d}.png" for i in range(1, 9)]
-    offered = page_units.with_offers(sc, paths, [False] * 8, {7}, {})
+    offered = page_units.with_offers(sc, paths, sc["content"], [False] * 8, page_units.PageOffers({7}))
     assert offered["split"] is False, "the chapter is not split"
     assert edge(offered, 7)["frame"] is None, "an offered page holds no frame key"
     assert page_units.page_decision(edge(offered, 7), keep) is None, "no frame decision decides an offered page"

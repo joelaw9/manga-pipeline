@@ -251,6 +251,15 @@ def test_inspect_handles_logo_split_strip_and_stale_scans_and_reraises_share_err
     assert any(line.startswith("sheet: ") for line in lines), lines
     assert not any("page 3:" in line for line in lines), lines
 
+    # Stitched scan whose offered band on page 3 is the open candidate's unit: it is listed
+    (band_key,) = [c["key"] for c in open_candidates(site) if c["kind"] == "band"]
+    offered = {"edges": [], "bands": {"3": [{"sig": band_key}]}, "sizes": {"3": [100, 142]}}
+    stitched = json.dumps({"layout": "pages", "split": True, "pages": None, "marks": [], "offers": offered})
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE junk_scan SET scan = %s WHERE chapter_id = %s", (stitched, ch_id))
+    lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
+    assert any("page 3:" in line for line in lines), lines
+
     # Strip scan with matching series_conversion.layout = 'strip' so current_scan returns it
     strip_scan = json.dumps({"layout": "strip", "marks": []})
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):

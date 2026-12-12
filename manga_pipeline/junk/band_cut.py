@@ -138,11 +138,11 @@ def _inputs(conn: db.Connection, args: BandArgs, review_id: str | None) -> _Inpu
 
 
 def _scan_problem(sc: chapter_scan.Scan | None, args: BandArgs) -> str | None:
-    """Why the chapter's current scan rules the band out (split, or the inner edge of a pair it rejoins), or None."""
+    """Why the chapter's current scan rules a band out (re-sliced, or the inner edge of a pair it rejoins) or None."""
     if sc is None or sc["layout"] == "strip":
         return None
     if sc["split"] is True:
-        return chapter_scan.SPLIT
+        return chapter_scan.SPLIT if sc["pages"] is not None else None
     return None if args.band is None else chapter_scan.halved_edge_problem(sc, args.page, args.band.where)
 
 
@@ -255,11 +255,10 @@ def _plan(
     band = page_units.offered_band(im, offered)
     if band is None or store.unsignable("band", band["sig"]):
         sheet = [f"sheet: {_sheet(im, None, dest, name)}"] if draw else []
-        reach = page_units.BAND["band_cut_reach"]
         lines = [
             (
                 f"chapter {args.chapter} page {args.page}: {page_units.no_band_text(offered.at)}, or unsignable"
-                f" (the reach is {round(reach * im.height)} rows); pick a row from the cut points"
+                f" (the reach is {round(page_units.band_reach(im.size))} rows); pick a row from the cut points"
             ),
             *_points_lines(im),
             *sheet,

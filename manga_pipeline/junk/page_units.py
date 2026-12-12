@@ -18,7 +18,7 @@ import base64
 import itertools
 import logging
 from collections import Counter
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, NamedTuple, NotRequired, ReadOnly, TypedDict
@@ -51,7 +51,7 @@ BAND: BandSettings = {
     "band_min_px": 16,  # a band (and what it leaves of the page) is at least this tall
     "band_seam_min_px": 100,  # a band cut on a seam (no gutter) is at least this tall
     "band_search": 0.12,  # the cut is looked for within this share of the page height around the naive cut
-    "band_cut_reach": 0.03,  # junk cut --band: the cut is looked for within this share of the page height of its row
+    "band_cut_reach": 0.03,  # junk cut --band: the cut is looked for within this share of the page height (band_reach)
     "page_review_width_tolerance": 0.05,  # size rule: a width this far off the modal width is another size
     "page_review_aspect_margin": 0.03,  # size rule: the middle pages' aspect range widened by this
 }
@@ -101,6 +101,13 @@ class BandOffer(NamedTuple):
 
     where: str
     at: int
+
+
+class PageOffers(NamedTuple):
+    """A chapter's human-offered pages (`junk offer`) and bands (`junk cut --band`), by download index."""
+
+    pages: Collection[int] = ()
+    bands: Mapping[int, BandOffer] = MappingProxyType({})
 
 
 class CutPoints(NamedTuple):
@@ -155,16 +162,30 @@ class PageScan(TypedDict):
     marks: list[logo_units.Logo]
 
 
+class SplitOffers(TypedDict):
+    """A stitched chapter's offered units (with_offers), page indexes as download indexes, text in its keys.
+
+    The units of the images a person offered (`junk offer`), {image: [the band `junk cut --band` cut off it]}, and each
+    banded image's size [w, h].
+    """
+
+    edges: list[EdgeUnit]
+    bands: dict[str, list[Band]]
+    sizes: dict[str, list[int]]
+
+
 class SplitScan(TypedDict):
     """A split page-format chapter's scan (stitched or re-sliced): that it is split, and how (no logos).
 
-    pages: a re-sliced chapter's page count (split_of), None for a stitched one.
+    pages: a re-sliced chapter's page count (split_of), None for a stitched one. offers: a stitched chapter's offered
+    units, absent when it has none (with_offers).
     """
 
     layout: Literal["pages"]
     split: Literal[True]
     pages: int | None
     marks: list[logo_units.Logo]
+    offers: NotRequired[SplitOffers]
 
 
 class Split(NamedTuple):
@@ -393,18 +414,28 @@ def find_band(im: Image.Image, aspect: float, where: str, cfg: BandSettings = BA
 def no_band_text(at: int, cfg: BandSettings = BAND) -> str:
     """Return why a band offer at row `at` gives no band (offered_band None): the command's and the scan's wording."""
     return (
-        f"no band near row {at}: no gutter or seam within {cfg['band_cut_reach']:.0%} of the page's height, or the"
+        f"no band near row {at}: no gutter or seam within {cfg['band_cut_reach']:.0%} of the page's height (of twice"
+        f" its width when it is taller), or the"
         " band is too small, uniform or without ink"
     )
+
+
+def band_reach(size: strip.Size, cfg: BandSettings = BAND) -> float:
+    """Return how far (rows) from the named row `junk cut --band` looks for a cut on a page of this (w, h).
+
+    band_cut_reach of its height, or of twice its width when it is taller (a stitched image of many pages).
+    """
+    w, h = size
+    return cfg["band_cut_reach"] * min(h, 2 * w)
 
 
 def offered_band(im: Image.Image, offer: BandOffer, cfg: BandSettings = BAND) -> Band | None:
     """Return the band `junk cut --band` cuts off a page at offer.where, marked offered, or None when it gives none.
 
-    Cut at the gutter, else the seam, nearest the row named within band_cut_reach of the page's height (_band_cut, as
-    find_band cuts); None when there is neither, or the band is no band (_band: too small, uniform, without ink).
+    Cut at the gutter, else the seam, nearest the row named within band_reach (_band_cut, as find_band cuts); None when
+    there is neither, or the band is no band (_band: too small, uniform, without ink).
     """
-    cut = _band_cut(im, offer.at, cfg["band_cut_reach"] * im.height, cfg)
+    cut = _band_cut(im, offer.at, band_reach(im.size, cfg), cfg)
     band = None if cut is None else _band(im, offer.where, cut, cfg)
     return None if band is None else {**band, "offered": True}
 
@@ -730,9 +761,9 @@ def scan(
 def with_offers(
     sc: PageScan | SplitScan,
     paths: Sequence[Path],
+    content: Sequence[int],
     uniform: Sequence[bool],
-    offered: Container[int],
-    bands: Mapping[int, BandOffer],
+    offers: PageOffers,
 ) -> PageScan | SplitScan:
     """Return a page scan with the pages a person offered (`junk offer`) as units, and the bands `junk cut --band` cut.
 
@@ -742,11 +773,14 @@ def with_offers(
     and no frame sighting is recorded for it. Each band offer on a content page cuts its page (offered_band): the band
     replaces a band the scan found at that edge, and the page's edge rows are measured again with its crops; its page's
     edge unit then holds no frame key (the border takes in the band: a frame decision or sighting would match the cut
-    block on other chapters' pages, never the page that stays); one that gives no band adds nothing. A split scan has
-    no page units: it is returned as it is (an offer the scan cannot apply is chapter_scan.offer_problems').
+    block on other chapters' pages, never the page that stays); one that gives no band adds nothing. content: the
+    chapter's content pages (strip.content_indexes; a page scan's own). A stitched scan gets its offers on content
+    pages as `offers` (_split_offers); a re-sliced one is returned as it is (an offer the scan cannot apply is
+    chapter_scan.offer_problems').
     """
     if sc["split"] is True:
-        return sc
+        return sc if sc["pages"] is not None else _split_offers(sc, paths, content, uniform, offers)
+    offered, bands = offers
     have = {u["page"] for u in sc["edges"]}
     page = _OnePage(paths)
     added = [
@@ -769,6 +803,47 @@ def with_offers(
             if u["page"] == i:
                 u["frame"] = None
     return {**sc, "edges": edges, "bands": found, "rows": rows}
+
+
+def _split_offers(
+    sc: SplitScan, paths: Sequence[Path], content: Sequence[int], uniform: Sequence[bool], offers: PageOffers
+) -> SplitScan:
+    """Return a stitched scan with its offers on content images as `offers`, or as it is when none makes a unit.
+
+    An offered image is a unit as an offered page is (with_offers: no frame key); a band offer cuts its image
+    (offered_band), one that gives no band adds nothing.
+    """
+    page = _OnePage(paths)
+    edges: list[EdgeUnit] = []
+    for i in content:
+        if i in offers.pages:
+            unit = _edge_unit(i, page(i), uniform=uniform[i], tail=False)
+            edges.append({**unit, "frame": None, "offered": True})
+    found: dict[str, list[Band]] = {}
+    sizes: dict[str, list[int]] = {}
+    for i, offer in sorted(offers.bands.items()):
+        band = offered_band(page(i), offer) if i in content else None
+        if band is not None:
+            found[str(i)], sizes[str(i)] = [band], list(page(i).size)
+    if not edges and not found:
+        return sc
+    return {**sc, "offers": {"edges": edges, "bands": found, "sizes": sizes}}
+
+
+def scan_edges(sc: PageScan | SplitScan) -> list[EdgeUnit]:
+    """Return a page-format scan's page units: a page scan's edge pages, a stitched scan's offered images, else none."""
+    if sc["split"] is False:
+        return sc["edges"]
+    offers = sc.get("offers")
+    return [] if offers is None else offers["edges"]
+
+
+def scan_bands(sc: PageScan | SplitScan) -> dict[str, list[Band]]:
+    """Return a page-format scan's bands by page: a page scan's, those cut off a stitched scan's images, else none."""
+    if sc["split"] is False:
+        return sc["bands"]
+    offers = sc.get("offers")
+    return {} if offers is None else offers["bands"]
 
 
 def _crop(found: Iterable[Band], size: strip.Size) -> list[int] | None:
@@ -1032,14 +1107,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
     "undecided": [{"kind", "key", "page", "where"?, "reasons"}]}.
     """
     if sc["split"] is True:
-        edit: plan.PageLayoutEdit = {
-            "split": True,
-            "split_pages": sc["pages"],
-            "drop_pages": [],
-            "bands": [],
-            "join": [],
-        }
-        return {"edit": edit, "undecided": []}
+        return _split_decide(sc, decide_unit)
     content, sizes = sc["content"], [(w, h) for w, h in sc["sizes"]]
     edge = _edge_pass(sc["edges"], decide_unit)
     drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
@@ -1070,3 +1138,39 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
         },
         "undecided": undecided + band.units,
     }
+
+
+def _split_decide(sc: SplitScan, decide_unit: store.DecideUnit) -> PageDecision:
+    """Apply decisions to a split scan: a stitched chapter's offered images and bands, else nothing but its split.
+
+    A junk image is dropped; each band on an image not dropped is decided as any band (_page_band_hits, offered: a
+    person's candidate), a junk one cropped off. White ends, joins and the size and text reasons do not apply: a
+    stitched image is no page of the series' shape.
+    """
+    offers = sc.get("offers") or {"edges": [], "bands": {}, "sizes": {}}
+    edge = _edge_pass(offers["edges"], decide_unit)
+    crops: dict[int, list[int]] = {}
+    units: list[BandUnit] = []
+    for key, listed in offers["bands"].items():
+        i = int(key)
+        found = [b for b in listed if not store.unsignable("band", b["sig"])]
+        if i in edge.drops or not found:
+            continue
+        hits, band_units, _ = _page_band_hits(i, found, in_own_shape=True, decide_unit=decide_unit, words=None)
+        units.extend(band_units)
+        w, h = offers["sizes"][key]
+        box = _crop(hits, (w, h)) if hits else None
+        if box is not None:
+            crops[i] = box
+    pages: list[PageUnit] = [
+        {"kind": kind, "key": key, "page": i, "reasons": [OFFERED], "offered": True}
+        for i, (kind, key) in sorted(edge.undecided.items())
+    ]
+    edit: plan.PageLayoutEdit = {
+        "split": True,
+        "split_pages": sc["pages"],
+        "drop_pages": sorted(edge.drops),
+        "bands": [{"page": i, "box": crops[i]} for i in sorted(crops)],
+        "join": [],
+    }
+    return {"edit": edit, "undecided": [*pages, *units]}

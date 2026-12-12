@@ -580,6 +580,106 @@ def test_a_split_chapter_is_cut_at_the_series_page_aspect(tmp_path):
     assert len(rec["output"]) == 4, "2 stitched pages of 2 pages each"
 
 
+RED = (255, 0, 0)
+
+
+def banded(size, band_h, where, seed=1):
+    """Return a colour image of `size` with a red band `band_h` rows tall stitched onto its top or bottom."""
+    w, h = size
+    im = Image.new("RGB", (w, h + band_h), RED)
+    im.paste(colour(size, seed=seed), (0, band_h if where == "top" else 0))
+    return im
+
+
+def red_rows(path):
+    """Return how many rows of a rendered page are the band's red."""
+    a = np.asarray(Image.open(path).convert("RGB"), np.int16)
+    return int(((a[:, :, 0] > 200) & (a[:, :, 1] < 60) & (a[:, :, 2] < 60)).all(axis=1).sum())
+
+
+def rendered(ch, chapter_plan):
+    """Render the plan's pages (image.render) and return their paths."""
+    return image.render(chapter_plan, image.sources(chapter_plan, ch.x, {}, ch.root / "sources"), ch.rendered_dir)
+
+
+@budget(load="pool")
+def test_a_split_chapter_with_no_drop_or_band_keeps_its_whole_stack_as_today(tmp_path):
+    ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
+    st = present(ch.plan({**NO_EDIT, "split": True}, page_aspect=[1.4]).edits["split"])
+    assert st["kept"] == [[0, 560]], "no row of a split chapter is left out without a drop or a band"
+    assert st["cuts"] == [0, 140, 280, 420, 560], "each image into its 2 pages"
+
+
+@budget(load="pool")
+def test_a_split_chapter_leaves_a_dropped_image_out_of_the_stack(tmp_path):
+    ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
+    p = ch.plan({**NO_EDIT, "split": True, "drop_pages": [0]}, page_aspect=[1.4])
+    st = present(p.edits["split"])
+    assert [q["name"] for q in st["pages"]] == ["002.png"], "a dropped image is not in the stack"
+    assert st["cuts"] == [0, 140, 280], "the image left is cut into its 2 pages"
+
+
+@pytest.mark.parametrize(
+    ("where", "box", "kept"),
+    [("top", [0, 40, 100, 320], [[40, 600]]), ("bottom", [0, 0, 100, 280], [[0, 280], [320, 600]])],
+)
+@budget(load="pool")
+def test_a_split_chapter_takes_a_band_out_before_its_image_is_cut(tmp_path, where, box, kept):
+    first = banded((100, 280), 40, where)
+    ch = Chapter(tmp_path, [("001.png", png(first)), ("002.png", png(colour((100, 280), seed=3)))])
+    p = ch.plan({**NO_EDIT, "split": True, "bands": [{"page": 0, "box": box}]}, page_aspect=[1.4])
+    st = present(p.edits["split"])
+    assert st["kept"] == kept, "the band's rows are left out of the stack"
+    assert st["cuts"] == [0, 140, 280, 420, 560], "the banded image is cut as its 2 pages, without the band"
+    paths = rendered(ch, p)
+    assert len(paths) == 4, "2 pages per image"
+    assert [red_rows(x) for x in paths] == [0, 0, 0, 0], "no row of the band is on a page"
+    assert [Image.open(x).height for x in paths] == [140, 140, 140, 140], "every page at the page height"
+
+
+@budget(load="pool")
+def test_a_band_on_an_image_narrower_than_the_chapter_ends_at_that_image(tmp_path):
+    first = banded((70, 206), 17, "top")  # 70 x 223, laid 319 rows tall at width 100
+    rest = [(f"00{n}.png", png(colour((100, 280), seed=n))) for n in (2, 3)]  # width 100 is the chapter's
+    ch = Chapter(tmp_path, [("001.png", png(first)), *rest])
+    p = ch.plan({**NO_EDIT, "split": True, "bands": [{"page": 0, "box": [0, 17, 70, 223]}]}, page_aspect=[1.4])
+    st = present(p.edits["split"])
+    assert st["kept"] == [[24, 879]], "the crop ends where the image ends: no row of the next image is lost or doubled"
+    assert st["cuts"][-1] == 855, "the cuts count the kept rows only"
+
+
+@budget(load="pool")
+def test_a_split_chapter_dropping_every_image_needs_a_human(tmp_path):
+    ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
+    with pytest.raises(plan.NeedsHuman, match=plan.DROPS_EVERY_PAGE):
+        ch.plan({**NO_EDIT, "split": True, "drop_pages": [0, 1]}, page_aspect=[1.4])
+
+
+@pytest.mark.parametrize(
+    ("edit", "why"),
+    [
+        ({"split_pages": 4, "drop_pages": [0]}, "re-sliced chapter holds a drop or a band"),
+        ({"split_pages": 4, "bands": [{"page": 0, "box": [0, 40, 100, 280]}]}, "re-sliced chapter holds a drop"),
+        ({"join": [[0, 1]]}, "split chapter holds a join"),
+        ({"bands": [{"page": 0, "box": [10, 40, 100, 280]}]}, "does not span its width"),
+    ],
+)
+@budget(load="pool")
+def test_a_split_edit_convert_cannot_apply_is_malformed(tmp_path, edit, why):
+    ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
+    with pytest.raises(plan.EditError, match=why):
+        ch.plan({**NO_EDIT, "split": True, **edit}, page_aspect=[1.4])
+
+
+@budget(load="pool")
+def test_a_band_crop_that_keeps_no_row_of_a_wide_image_is_malformed(tmp_path):
+    wide = ("001.png", png(colour((400, 100))))  # laid 25 rows tall at the chapter's width 100
+    rest = [(f"00{n}.png", png(colour((100, 280), seed=n))) for n in (2, 3)]
+    ch = Chapter(tmp_path, [wide, *rest])
+    with pytest.raises(plan.EditError, match="keeps no row of the stack"):
+        ch.plan({**NO_EDIT, "split": True, "bands": [{"page": 0, "box": [0, 0, 400, 1]}]}, page_aspect=[1.4])
+
+
 @budget(load="pure")
 def test_a_cover_inside_the_chapter_is_a_name_problem():
     names = pages.target_names([("a.jpg", images.JPEG), ("Ch1_cover.jpg", images.JPEG), ("b.jpg", images.JPEG)])

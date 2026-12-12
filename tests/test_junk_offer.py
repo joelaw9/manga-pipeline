@@ -39,6 +39,19 @@ def pages_cbz(seed, *, credit=False, cover=False, white=None):
     return data.getvalue()
 
 
+def stitched_cbz(seed):
+    """Return a stitched chapter: 3 images of 4 noise pages (142 x 100) each, stacked (568 x 100)."""
+    rng = np.random.default_rng(seed)
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in range(1, 4):
+            pixels = rng.integers(0, 255, (4 * 142, 100, 3), dtype=np.uint8)
+            buf = io.BytesIO()
+            Image.fromarray(pixels).save(buf, "PNG")
+            z.writestr(f"{n:03}.png", buf.getvalue())
+    return data.getvalue()
+
+
 @pytest.fixture
 def site(tmp_path, monkeypatch):
     return Site(tmp_path, monkeypatch)
@@ -327,3 +340,49 @@ def test_an_offer_needs_a_content_digest_but_a_withdrawal_does_not(site, tmp_pat
     code, out = offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
     assert code == 0, out
     assert site.rows("SELECT * FROM junk_offer") == [], "the offer is withdrawn"
+
+
+def edit(site, chapter_id):
+    ((text,),) = site.rows("SELECT edit FROM chapter_edit WHERE chapter_id = %s", chapter_id)
+    return json.loads(text)
+
+
+@budget(load="pool", seconds=30)
+def test_an_offered_image_of_a_stitched_chapter_is_a_candidate_and_junk_drops_it(site, tmp_path, capsys):
+    """A stitched chapter's image is a page for an offer: a page candidate; junk drops it, the chapter still split."""
+    chapter_id = at_junk(site, stitched_cbz(1))
+    code, out = offer(site, tmp_path, capsys, chapter_id, 0)
+    assert code == 0, out
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter waits on the offered image"
+    (cand,) = open_candidates(site)
+    assert (cand["kind"], cand["offered"], cand["reason"]) == ("page", True, page_units.OFFERED), (
+        "the offered image is an offered page candidate"
+    )
+    decide(site, tmp_path, cand["id"], "junk")
+    run_part(site.cfg, process)
+    got = edit(site, chapter_id)
+    assert (got["split"], got["split_pages"], got["drop_pages"]) == (True, None, [0]), "the image is dropped"
+
+
+@budget(load="pool", seconds=60)
+def test_an_offered_image_a_decision_keeps_holds_a_stitched_chapter(site, tmp_path, capsys):
+    """Kept, an offered image would pass junk silently: the scan holds the chapter naming the decision."""
+    first = at_junk(site, stitched_cbz(1))
+    assert offer(site, tmp_path, capsys, first, 0)[0] == 0
+    run_part(site.cfg, process)
+    (cand,) = open_candidates(site)
+    decide(site, tmp_path, cand["id"], "keep")
+    site.download("Alpha", 3, stitched_cbz(1))  # the same images: its image 0 is the kept one
+    run_part(site.cfg, intake)
+    ((second,),) = site.rows("SELECT id FROM chapter WHERE id <> %s", first)
+    with closing(db.connect(site.cfg)) as conn:  # an offer made before validate: the command did not check it
+        conn.execute(
+            "INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) "
+            "SELECT id, 0, content_digest, '2026-12-07T00:00:00+00:00' FROM chapter WHERE id = %s",
+            (second,),
+        )
+    run_part(site.cfg, process)
+    ((status, error),) = site.rows("SELECT status, last_error FROM chapter WHERE id = %s", second)
+    assert status == "needs_human", "a kept offered image holds the chapter"
+    assert "page 0: kept: decision" in error, error
