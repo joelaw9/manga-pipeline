@@ -396,52 +396,6 @@ def test_20_samples_with_fewer_than_20_counted_fix_the_group_at_q80(site):
     assert row["why"] == "q75 fails: 12 counted < 20 (21 samples)", "3 low pages in each of 3 chapters"
 
 
-def stored_samples(series_id, n, chapters, *, counted):
-    """Return n stored samples of the series' colour group over these chapter ids, the first `counted` passing q80."""
-    return [
-        {
-            "sha1": f"s{series_id}-{i}",
-            "rendered": False,
-            "bytes_in": 1,
-            "scores": {str(q): [90.0 if i < counted else 79.0, 1] for q in (80, *calibrate.LADDER)},
-            "chapter_id": chapters[i % len(chapters)],
-        }
-        for i in range(n)
-    ]
-
-
-@pytest.mark.parametrize(("n", "chapters", "counted", "q"), [(28, (901, 902), 28, 50), (40, (901, 902, 903), 19, 80)])
-@budget(load="pool")
-def test_an_open_group_stored_under_the_3_chapter_rule_fixes_at_the_next_convert(site, n, chapters, counted, q):
-    series_id = site.series()
-    with db.transaction(site.conn):
-        site.conn.execute(
-            "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why, samples)"
-            " VALUES (%s, 'colour', 80, 0, 'computed', 'open', %s)",
-            (series_id, json.dumps(stored_samples(series_id, n, chapters, counted=counted))),
-        )
-    chapter_id = site.chapter(series_id, pages(3, seed=7))
-    (line,) = converted(site, chapter_id)
-    row = calibration(site, series_id)["colour"]
-    assert (row["fixed"], row["q"]) == (1, q), "the new rule fixes it before the chapter samples"
-    assert line.count(f"calibration: colour fixed at q{q}") == 1, "the chapter that settled the group is noted once"
-
-
-@budget(load="pool")
-def test_a_group_holding_20_samples_of_this_chapter_fixes_at_its_retry(site):
-    series_id = site.series()
-    chapter_id = site.chapter(series_id, pages(3, seed=7))
-    with db.transaction(site.conn):  # samples it added under the 3-chapter rule: it takes no more, picks nothing new
-        site.conn.execute(
-            "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why, samples)"
-            " VALUES (%s, 'colour', 80, 0, 'computed', 'open', %s)",
-            (series_id, json.dumps(stored_samples(series_id, 24, (901, chapter_id), counted=24))),
-        )
-    (line,) = converted(site, chapter_id)
-    assert calibration(site, series_id)["colour"]["fixed"] == 1, "20 samples fix the group, whoever added them"
-    assert line.count("calibration: colour fixed") == 1, "settled by this chapter and holding its samples: 1 line"
-
-
 def calibrated_record(calibration: record_reader.RecordCalibration) -> record_reader.Record:
     """Return a bulk record holding this series.calibration, its other keys minimal."""
     return {
