@@ -259,11 +259,7 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _cpu_session(path: Path) -> ort.InferenceSession:
-    return _cpu_session_threads(path, 1)
-
-
-def _cpu_session_threads(path: Path, threads: int) -> ort.InferenceSession:
+def _cpu_session(path: Path, threads: int) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = threads
     opts.inter_op_num_threads = threads
@@ -295,10 +291,10 @@ def open_bundle(folder: Path, want_id: str) -> Bundle:
 
 
 def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> Bundle:
-    clip = _cpu_session(clip_path)
+    clip = _cpu_session(clip_path, 1)
     clip_out_names = [o.name for o in clip.get_outputs()]
     clip_out = "image_embeds" if "image_embeds" in clip_out_names else clip_out_names[0]
-    head = _cpu_session(head_path)
+    head = _cpu_session(head_path, 1)
     b = Bundle(
         folder,
         m,
@@ -385,7 +381,7 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
         cached = _batch_clip.get(cache_key)
         if cached is None:
             try:
-                sess = _cpu_session_threads(b.folder / b.manifest["clip_file"], threads)
+                sess = _cpu_session(b.folder / b.manifest["clip_file"], threads)
                 out_names = [o.name for o in sess.get_outputs()]
                 cached = (
                     sess,

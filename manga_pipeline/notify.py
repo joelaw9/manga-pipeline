@@ -87,8 +87,8 @@ def digest(rows: Sequence[db.Row], *, total: int | None = None) -> str:
     return "\n".join([head, *lines, foot] if more else [head, *lines])
 
 
-def _claim(conn: db.Connection, which: sql.Composable, limit: int | None) -> list[db.Row]:
-    """Mark the oldest `limit` unsent rows of `which` (all for None) sent and return them, oldest first."""
+def _claim(conn: db.Connection, which: sql.Composable, limit: int) -> list[db.Row]:
+    """Mark the oldest `limit` unsent rows of `which` sent and return them, oldest first."""
     with db.transaction(conn):
         rows = conn.execute(
             sql.SQL("""UPDATE notification SET sent_at = %s WHERE id IN

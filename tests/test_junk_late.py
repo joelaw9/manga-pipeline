@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, export, intake, process, rewrite, state, strip, workflow
+from manga_pipeline import cli, config, db, errors, export, intake, process, rewrite, state, strip
 from manga_pipeline.convert import plan
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.junk import chapter_scan, ocr, redecide, review, store
@@ -98,20 +98,20 @@ def credit_unit(site):
 
 def redecided(site, ids, verdict):
     with closing(db.connect(site.cfg)) as conn:
-        return redecide.redecide(conn, ids, verdict, workflow.now(conn))
+        return redecide.redecide(conn, ids, verdict, db.now(conn))
 
 
 def retired(site, ids):
     """Retire decisions in 1 act, as a person's junk redecide --retire does a global one; return the act."""
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        act = store.new_act(conn, "junk redecide --retire", workflow.now(conn))
+        act = store.new_act(conn, "junk redecide --retire", db.now(conn))
         store.retire(conn, ids, act)
     return act
 
 
 def undone(site, act):
     with closing(db.connect(site.cfg)) as conn:
-        return redecide.undo(conn, act, workflow.now(conn))
+        return redecide.undo(conn, act, db.now(conn))
 
 
 def upsert(site, *decisions):
@@ -266,14 +266,14 @@ def test_a_kept_scan_missing_a_field_exits_1_naming_the_file(site, tmp_path, cap
     err = capsys.readouterr().err
     assert f"error: file {file}: its kept scan cannot be decided" in err, "cli's handled path prints the 1 error line"
     # not "Traceback": a logging handler an earlier test in this worker left on a closed stream prints one of its own
-    assert "LateError" not in err, "a handled LateError, not an unexpected error logged with its traceback"
+    assert "CommandError" not in err, "a handled CommandError, not an unexpected error logged with its traceback"
 
 
 @budget(load="db", seconds=60)
 def test_an_edit_that_cannot_be_read_stops_the_command_naming_the_edit(site):
     file = credit(site, "keep")
     site.rows("UPDATE chapter_edit SET edit = '{}' RETURNING 1")
-    with pytest.raises(junk_late.LateError, match=f"file {file}: its edit cannot be read"):
+    with pytest.raises(errors.CommandError, match=f"file {file}: its edit cannot be read"):
         late(site)
 
 
@@ -325,7 +325,7 @@ def decided(site, verdicts):
         with closing(db.connect(site.cfg)) as conn:
             rows = review.listing(conn, site.cfg, everything=True)
             for r in rows:
-                review.decide(conn, [r["id"]], verdicts.get(r["kind"], "keep"), None, workflow.now(conn))
+                review.decide(conn, [r["id"]], verdicts.get(r["kind"], "keep"), None, db.now(conn))
         if not rows:
             return
         site.world.run(process)

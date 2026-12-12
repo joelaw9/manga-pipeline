@@ -17,6 +17,7 @@ from PIL import Image
 
 from manga_pipeline import chapter_names, cli, config, db, images, intake, measures, redownload, status, workflow
 
+from tests import base_cfg
 from tests.timing import budget
 from tests.world import World, cbz
 
@@ -499,7 +500,7 @@ def test_status_lists_re_downloads_notes_and_the_commands_that_settle_a_chapter(
     world.download(world.manga_id, "Chapter 24", data=_cbz_with_pages(page, page))
     world.run(intake)
     with closing(db.connect(world.cfg)) as conn:
-        text = "\n".join(status.report(conn, config.cached()["workflow"]["attempt_limit"]))
+        text = "\n".join(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
     assert "waiting on Src (EN) chapter" in text, text
     assert "tried: none" in text, text
     assert "-> retry 2, chapter use 2 SUWAYOMI_CHAPTER_ID, chapter drop 2" in text

@@ -227,7 +227,7 @@ def _write_adopted(conn: db.Connection, series: db.Row, found: adoption.Prepared
     conn.execute(
         """UPDATE series SET baseline_at = %s, comicinfo_series = %s, folder = coalesce(folder, %s),
             naming_basis = coalesce(naming_basis, %s) WHERE id = %s""",
-        (workflow.now(conn), found.name, found.folder, found.basis, series["id"]),
+        (db.now(conn), found.name, found.folder, found.basis, series["id"]),
     )
 
 
@@ -293,7 +293,7 @@ class _RecordBaseline(NamedTuple):
 
 
 def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, prepared: _RecordBaseline) -> None:
-    stamp = workflow.now(conn)
+    stamp = db.now(conn)
     db.executemany(
         conn,
         """INSERT INTO published_file (library_path, series_id, identity, state, pages_out, junk, comicinfo_series,

@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import config, preflight
+from manga_pipeline import preflight
 
-from tests import pg, timing
+from tests import base_cfg, pg, timing
 from tests.fakes import convert as fake_convert
 
 TIMINGS = Path(__file__).resolve().parent.parent / "state" / "test-timings.json"
@@ -38,7 +38,7 @@ def _check_host(host: object) -> None:
     name = (host.decode() if isinstance(host, bytes) else str(host)).lower()
     if name in _LOCAL_HOSTS:
         return
-    if name != config.cached()["database"]["host"].lower():
+    if name != base_cfg()["database"]["host"].lower():
         msg = f"tests are offline: DNS lookup for {name!r} was attempted"
         raise NetworkBlockedError(msg)
 
@@ -159,13 +159,6 @@ def long_paths_enabled(monkeypatch):
 def vship_path(request):
     """Provide the real Vship library's path, given with --vship."""
     return Path(request.config.getoption("--vship"))
-
-
-@pytest.fixture(autouse=True)
-def fresh_config():
-    """Reset the process config after every test."""
-    yield
-    config.reset()  # a test's init(..., sets) must not reach the next test
 
 
 def pytest_runtest_logreport(report):

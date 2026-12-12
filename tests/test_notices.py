@@ -13,6 +13,7 @@ import pytest
 
 from manga_pipeline import config, db, export, intake, notices, process, status
 
+from tests import base_cfg
 from tests.timing import budget
 from tests.world import World, cbz, decide_junk
 from tests.world import comicinfo as ci
@@ -54,7 +55,7 @@ def chapter(world):
 def listed_notes(world):
     """Return the chapter notes `status` lists."""
     with closing(db.read_only(world.cfg)) as conn:
-        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
     start = lines.index("Chapter notes:") + 1
     return [line for line in lines[start:] if line.startswith("  chapter ")]
 

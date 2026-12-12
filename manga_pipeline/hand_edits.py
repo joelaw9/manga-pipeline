@@ -218,7 +218,7 @@ def _store(
 ) -> list[str]:
     """Store each wanted chapter's edit as merged leaves it (removed when it has no field left); a line per chapter."""
     lines: list[str] = []
-    now = workflow.now(conn)
+    now = db.now(conn)
     for key, (token, _) in wanted.items():
         kind, season, number = key
         e = merged.get(key)

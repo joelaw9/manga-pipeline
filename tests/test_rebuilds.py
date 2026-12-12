@@ -12,6 +12,7 @@ from manga_pipeline import archive, cli, comicinfo, config, conversions, db, exp
 from manga_pipeline.db import sql
 from manga_pipeline.junk import redecide, review
 
+from tests import base_cfg
 from tests.builders import config_file
 from tests.test_better_copies import SERIES, library, pages, through
 from tests.test_conversions import SERIES as ADOPTED
@@ -128,7 +129,7 @@ def test_a_decision_changed_after_publish_reaches_the_file_by_its_rebuild(world)
     assert pages_in == 5, "set up: published with its credit page"
     with closing(db.connect(world.cfg)) as conn:
         ((keep,),) = conn.execute("SELECT id FROM junk_decision WHERE verdict = 'keep' AND decider = 'human'")
-        redecide.redecide(conn, [keep], "junk", workflow.now(conn))
+        redecide.redecide(conn, [keep], "junk", db.now(conn))
     rebuild(world, file_id)
     run_rebuild(world)
     after = file_row(world, file_id)
@@ -267,7 +268,7 @@ def test_a_rebuild_counts_and_claims_with_conversions_and_holds_no_new_download(
 
 def _report(world):
     with closing(db.read_only(world.cfg)) as conn:
-        return status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        return status.report(conn, base_cfg()["workflow"]["attempt_limit"])
 
 
 @budget(load="db", seconds=10)

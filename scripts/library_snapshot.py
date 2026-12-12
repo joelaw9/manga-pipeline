@@ -245,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--series", type=int, nargs="+", help="only these series (ids)")
     parser.add_argument("--config", help="config file (default: config.yaml)")
     args = parser.parse_args(argv)
-    cfg = config.init(args.config)
+    cfg = config.load(args.config)
     try:
         with closing(db.open_connection(cfg)) as conn:
             conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")

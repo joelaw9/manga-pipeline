@@ -242,7 +242,7 @@ def _commit_compare(ctx: workflow.Context, snap: _Snapshot, cap: int) -> int:
             VALUES (%s, %s, %s, false, 1)
             ON CONFLICT (series_id) DO UPDATE SET naming_hash = excluded.naming_hash,
                 compared_at = excluded.compared_at, dirty = false""",
-            (sid, snap.digest, workflow.now(conn)),
+            (sid, snap.digest, db.now(conn)),
         )
         return made
 
@@ -488,7 +488,7 @@ def _queue_chapter(ctx: workflow.Context, series: db.Row, file_id: int, change: 
     if row is None:
         return 0
     target = _target(row, change.volume, change.title)
-    now = workflow.now(conn)
+    now = db.now(conn)
     made = conn.execute(
         """INSERT INTO chapter (series_id, kind, identity, source, stage, status, published_file_id, library_path,
             comicinfo_series, comicinfo_volume, comicinfo_number, comicinfo_title, comicinfo_date, naming_kind,
@@ -992,7 +992,7 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
                 {}, pending_error = NULL, pending_attempts = 0,
                 indexed_since = %s, wait_charges = 0{}
             WHERE id = %s RETURNING *""").format(_set_null(PENDING), extra_sets),
-            (workflow.now(conn), *extra_params, row["id"]),
+            (db.now(conn), *extra_params, row["id"]),
         )
         if before is not None:
             _record_previous(conn, updated, before)
@@ -1022,7 +1022,7 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
                 kept=sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(c)) for c in kept),
                 pending=_set_null(PENDING),
             ),
-            (*(values[c] for c in kept), _json(values["unedited"]), workflow.now(conn), row["id"]),
+            (*(values[c] for c in kept), _json(values["unedited"]), db.now(conn), row["id"]),
         )
         _record_previous(conn, updated, undone)
         conn.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (row["series_id"],))
@@ -1176,7 +1176,7 @@ def retry(conn: db.Connection, file_id: int) -> db.Row:
         conn.execute(
             """UPDATE published_file SET pending_error = NULL, pending_attempts = 0, wait_charges = 0,
                 indexed_since = CASE WHEN indexed_since IS NULL THEN NULL ELSE %s END WHERE id = %s""",
-            (workflow.now(conn), file_id),
+            (db.now(conn), file_id),
         )
     return row
 

@@ -32,6 +32,7 @@ from manga_pipeline.clients import http
 from manga_pipeline.metadata import covers as cover_images
 from manga_pipeline.metadata import human, naming, rewrite_plan
 
+from tests import base_cfg
 from tests.builders import claimed, one
 from tests.pages import solid_png
 from tests.test_rewrites import SERIES, files, override, progress, read, scan
@@ -313,7 +314,7 @@ def test_a_wanted_cover_failing_to_the_limit_is_listed_and_no_longer_fetched(wor
     assert attempts == 3, "3 attempts (workflow.attempt_limit), then left"
     assert "not an image" in error, "3 attempts (workflow.attempt_limit), then left"
     with db.read_only(world.cfg) as conn:
-        report = " | ".join(status.report(conn, config.cached()["workflow"]["attempt_limit"]))
+        report = " | ".join(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
     assert "volume 2 cover not fetched" in report
     assert files(world)[-1] == "Vol.2 Ch.3.cbz", "the volume rewrite went on without the cover"
 
@@ -330,7 +331,7 @@ def test_a_file_that_cannot_be_read_skips_its_series_and_the_run_goes_on(world):
     assert world.rows("SELECT count(*) FROM series_naming") == [(0,)], "no hash stored: compared again next run"
     with db.read_only(world.cfg) as conn:
         assert "whose cover is not known yet: 1" in " | ".join(
-            status.report(conn, config.cached()["workflow"]["attempt_limit"])
+            status.report(conn, base_cfg()["workflow"]["attempt_limit"])
         )
 
 

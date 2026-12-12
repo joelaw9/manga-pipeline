@@ -7,6 +7,7 @@ import pytest
 
 from manga_pipeline import config, logs
 
+from tests import base_cfg
 from tests.builders import present
 from tests.timing import budget
 
@@ -20,7 +21,7 @@ def logger():
 
 
 def in_dir(folder) -> config.Config:
-    return {**config.cached(), "logging": {**config.cached()["logging"], "dir": str(folder)}}
+    return {**base_cfg(), "logging": {**base_cfg()["logging"], "dir": str(folder)}}
 
 
 @budget(load="fs")
@@ -43,15 +44,15 @@ def test_no_command_logs_to_the_console_only(logger, tmp_path):
 
 @budget(load="fs")
 def test_file_rotates_at_midnight_keeping_keep_days(logger):
-    logs.setup(config.cached(), "process")
+    logs.setup(base_cfg(), "process")
     (handler,) = [h for h in logger.handlers if isinstance(h, TimedRotatingFileHandler)]
-    assert (handler.when, handler.backupCount) == ("MIDNIGHT", config.cached()["logging"]["keep_days"])
+    assert (handler.when, handler.backupCount) == ("MIDNIGHT", base_cfg()["logging"]["keep_days"])
 
 
 @budget(load="fs")
 def test_setup_twice_keeps_one_pair_of_handlers(logger):
-    logs.setup(config.cached(), "export")
-    logs.setup(config.cached(), "export")
+    logs.setup(base_cfg(), "export")
+    logs.setup(base_cfg(), "export")
     assert len(logger.handlers) == 2, "a second setup replaces the first one's handlers"
 
 
@@ -86,10 +87,10 @@ def test_transcript_is_kept_whatever_logging_level(tmp_path):
 
 @budget(load="fs")
 def test_transcript_file_rotates_as_the_log_file(logger):
-    logs.setup(config.cached(), "junk-review")
+    logs.setup(base_cfg(), "junk-review")
     (handler,) = transcript_handlers()
     assert isinstance(handler, TimedRotatingFileHandler)
-    assert (handler.when, handler.backupCount) == ("MIDNIGHT", config.cached()["logging"]["keep_days"])
+    assert (handler.when, handler.backupCount) == ("MIDNIGHT", base_cfg()["logging"]["keep_days"])
     assert len(logger.handlers) == 2, "the transcript handler is not on the package logger"
 
 

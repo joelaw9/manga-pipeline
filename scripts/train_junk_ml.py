@@ -617,7 +617,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--junk-oof-target", type=float, default=0.995)
     args = ap.parse_args(argv)
     try:
-        cfg = config.init(args.config)
+        cfg = config.load(args.config)
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2

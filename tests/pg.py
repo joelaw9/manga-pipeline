@@ -19,6 +19,8 @@ from psycopg import sql
 
 from manga_pipeline import config, db
 
+from tests import base_cfg
+
 PREFIX = "mp_test_"
 POOL = f"{PREFIX}pool_"
 LOCK_SPACE = 0x6D70  # the first key of a pool database's advisory lock; the second is its number
@@ -55,7 +57,7 @@ class LeakedConnectionError(AssertionError):
 
 
 def _login():
-    return config.cached()["database"]
+    return base_cfg()["database"]
 
 
 def connect(dbname):
@@ -75,7 +77,7 @@ def connect(dbname):
 
 def cfg_for(name) -> config.Config:
     """Return the test config with its database section naming database `name`."""
-    return {**config.cached(), "database": {**_login(), "name": name}}
+    return {**base_cfg(), "database": {**_login(), "name": name}}
 
 
 def owned(name):

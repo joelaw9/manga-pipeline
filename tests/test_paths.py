@@ -19,6 +19,7 @@ from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.metadata import sources
 
+from tests import base_cfg
 from tests.builders import run_part, share_paths
 from tests.timing import budget
 from tests.world import World
@@ -59,7 +60,7 @@ def is_stored_form(text):
 )
 @budget(load="fs")
 def test_a_path_is_stored_by_its_root_and_maps_back(tmp_path, path, stored):
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     path = Path(path.format(share=tmp_path / "share"))
     assert config.to_stored(cfg, path) == stored
     assert config.to_local(cfg, stored) == path
@@ -67,7 +68,7 @@ def test_a_path_is_stored_by_its_root_and_maps_back(tmp_path, path, stored):
 
 @budget(load="fs")
 def test_a_path_under_no_root_and_a_stored_text_naming_none_are_refused(tmp_path):
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     with pytest.raises(config.PathError, match="lies under no share root"):
         config.to_stored(cfg, tmp_path / "elsewhere" / "a.cbz")
     for text in ("nowhere/a.cbz", "library/../a.cbz", "library\\a.cbz", str(tmp_path / "share" / "library" / "a")):
@@ -159,7 +160,7 @@ def test_join_below_rejects_windows_drive_escapes_via_pure_windows_path():
 @budget(load="fs")
 def test_to_local_rejects_empty_dot_dotdot_and_backslash_segments_while_keeping_mid_colon(tmp_path):
     r"""config.to_local rejects empty, '.', '..', and '\' segments while keeping mid-segment colons."""
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     assert config.to_local(cfg, "library/Re:Zero/Ch.1.cbz") == tmp_path / "share" / "library" / "Re:Zero" / "Ch.1.cbz"
     for bad in (
         "library/S/./Ch.1.cbz",
@@ -176,7 +177,7 @@ def test_to_local_rejects_empty_dot_dotdot_and_backslash_segments_while_keeping_
 @pytest.mark.skipif(os.name != "nt", reason="WindowsPath parses leading '<Drive>:' segments as drive prefixes")
 def test_to_local_rejects_windows_drive_segments_on_windows(tmp_path):
     """R3: config.to_local rejects leading Windows drive segments on Windows host Paths."""
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     drive = (tmp_path / "share").drive[0]
     other = "C" if drive.upper() != "C" else "D"
     for seg in (f"library/{other}: The Money/Ch.1.cbz", f"library/{drive}: The Money/Ch.1.cbz"):
@@ -187,7 +188,7 @@ def test_to_local_rejects_windows_drive_segments_on_windows(tmp_path):
 @budget(load="fs")
 def test_confined_below_and_confined_stored_reject_escapes(tmp_path):
     """Minor #8: config.confined_below and config.confined_stored confine paths inside the target root."""
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     covers = config.abs_path(cfg["paths"]["covers"])
     (covers / "series").mkdir(parents=True)
     (covers / "series" / "a.jpg").write_bytes(b"img")
@@ -204,7 +205,7 @@ def test_confined_below_and_confined_stored_reject_escapes(tmp_path):
 @budget(load="fs")
 def test_confined_below_and_confined_stored_reject_escaping_symlinks(tmp_path):
     """Minor #8: symlink escaping paths.covers is rejected by resolve().is_relative_to()."""
-    cfg = share_paths(config.cached(), tmp_path / "share")
+    cfg = share_paths(base_cfg(), tmp_path / "share")
     covers = config.abs_path(cfg["paths"]["covers"])
     (covers / "series").mkdir(parents=True)
     outside = tmp_path / "outside.jpg"
