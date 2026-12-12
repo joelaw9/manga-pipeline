@@ -11,7 +11,7 @@ import pytest
 
 from manga_pipeline import config
 
-from tests import TMP, LiveConfigReadError, base_cfg, builders, real_load
+from tests import TMP, LiveConfigReadError, builders, real_load
 from tests.timing import budget
 
 EXAMPLE = """\
@@ -66,7 +66,7 @@ def test_a_file_that_is_not_yaml_is_named_by_line_and_column_without_its_content
 
 @budget(load="fs")
 def test_default_config_is_the_test_copy():
-    cfg = base_cfg()
+    cfg = config.load()
     folders = {k: v for k, v in cfg["paths"].items() if k != "kavita_path_map"}
     local_prefixes = cfg["paths"]["kavita_path_map"].values()
     paths = [cfg["logging"]["dir"], *folders.values(), *local_prefixes]

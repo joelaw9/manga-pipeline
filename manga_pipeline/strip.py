@@ -373,11 +373,10 @@ def classify_layout(
 ) -> tuple[str, str, list[str]]:
     """Classify the series layout: return (layout, why, flags).
 
-    "pages" when the stored genres claim no strip and every sampled chapter is a
-    book chapter; else the geometry check: continuous share >= STRIP_SHARE -> "strip", else "pages". flags: one
-    `layout-metadata` flag per claim of the genres (the series' stored genres) that disagrees with the sample's
-    verdict. chapter_pages: the sampled chapters' page paths (required). cfg: {"restitch",
-    "slice_repair"} sections.
+    "pages" when the stored genres claim no strip and every sampled chapter is a book chapter; else the geometry check:
+    continuous share >= STRIP_SHARE -> "strip", else "pages". flags: one `layout-metadata` flag per claim of the genres
+    (the series' stored genres) that disagrees with the sample's verdict. chapter_pages: the sampled chapters' page
+    paths (required). cfg: {"restitch", "slice_repair"} sections.
     """
     chapters = list(chapter_pages)
     share = geometry_share(chapters, cfg)

@@ -4,7 +4,7 @@
 Kavita id a join chapter: a `rewrite` chapter naming the run's first file, `join_parts` its other files, starting at
 comicinfo, under the rewrite cap. `comicinfo_run` builds the joined file in staging; `rewrite.publish_run` queues it,
 `rewrite.finish` replaces the first file and removes the others. `published` reads published files as the rule takes
-them (the census uses it too).
+them.
 """
 
 import logging

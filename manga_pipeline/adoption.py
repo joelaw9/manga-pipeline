@@ -1,7 +1,7 @@
 """A library series' adoption (SPEC "State"): a series with no bulk-converter record takes its baseline from its files.
 
 `prepare` does every read (Kavita's file list, each file's member list and `ComicInfo.xml`, the layout sample, the
-volume basis) and writes nothing; `baseline.take` records its result in 1 transaction, and the census script reads it.
+volume basis) and writes nothing; `baseline.take` records its result in 1 transaction.
 `plan` is the per-file rule, pure: a file read as a download is.
 """
 
@@ -55,7 +55,7 @@ class UnreadableError(ValueError):
 
 @dataclass(frozen=True)
 class Problem:
-    """Why a series cannot be adopted (D7): `kind` groups it (the census), `text` names the file."""
+    """Why a series cannot be adopted (D7): `kind` groups it, `text` names the file."""
 
     kind: str
     text: str

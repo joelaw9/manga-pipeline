@@ -1381,6 +1381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     with _sigterm_guard():
         try:
             try:
+                # the command's 1 connection, opened before its locks (SPEC "Run lock")
                 conn = db.open_database(cfg, builds=command.builds) if command.locked else None
                 conns.extend([conn] if conn is not None else [])
                 pause_conn = None

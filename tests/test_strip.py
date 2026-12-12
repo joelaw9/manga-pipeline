@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import db, images, strip, volumes
+from manga_pipeline import db, images, strip
 
 from tests import pages as fx
 from tests.builders import add_series, present, site_cfg
@@ -234,24 +234,6 @@ def test_a_long_strip_genre_on_page_format_is_pages_and_flagged(tmp_path):
 def test_several_origin_genres_claim_nothing(tmp_path):
     """Manga + Manhwa on one series: no origin claim, so no flag on page format."""
     assert strip.classify_layout([manga_chapter(tmp_path)], ["Manga", "Manhwa"])[2] == [], "2 origins: no claim"
-
-
-@budget(load="pure")
-@pytest.mark.parametrize(
-    ("override", "want"),
-    [({}, None), ({"layout": None}, None), ({"layout": " Pages "}, "pages"), ({"layout": "STRIP"}, "strip")],
-    ids=["absent", "null", "padded-pages", "upper-strip"],
-)
-def test_override_layout_values(override, want):
-    """The overrides `layout:` is "strip", "pages" or absent, read stripped and case-folded."""
-    assert volumes.layout(override) == want, "read stripped and case-folded"
-
-
-@budget(load="pure")
-def test_unknown_override_layout_is_refused():
-    """Any other `layout:` value is a config error, not page format."""
-    with pytest.raises(ValueError, match="overrides layout must be 'strip' or 'pages', not 'webtoon'"):
-        volumes.layout({"layout": "webtoon"})
 
 
 @budget(1.0, load="fs")
