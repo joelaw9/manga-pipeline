@@ -51,7 +51,6 @@ def scan(ctx: workflow.Context) -> list[workflow.NewChapter]:
             source = manga["source"]
             if source is not None:  # no extension installed: no folder name to rebuild
                 by_folder.setdefault(suwayomi.download_folders(source, manga["title"]), []).append((manga, source))
-        kavita_series = identify.KavitaSeries(ctx)
         for key, files in sorted(folders.items()):
             paths = [root / key[0] / key[1] / name for name in files]
             mangas = by_folder.get(key, [])
@@ -59,13 +58,9 @@ def scan(ctx: workflow.Context) -> list[workflow.NewChapter]:
                 unmatched += [(p, f"{len(mangas)} library manga map to its folder") for p in paths]
                 continue
             if mangas:
-                unmatched_here, found_here, pending_here = _manga_downloads(
-                    ctx, mangas[0][0], mangas[0][1], paths, kavita_series
-                )
+                unmatched_here, found_here, pending_here = _manga_downloads(ctx, mangas[0][0], mangas[0][1], paths)
             else:
-                unmatched_here, found_here, pending_here = _folder_downloads(
-                    ctx, f"{key[0]}/{key[1]}", paths, kavita_series
-                )
+                unmatched_here, found_here, pending_here = _folder_downloads(ctx, f"{key[0]}/{key[1]}", paths)
             unmatched += unmatched_here
             found += found_here
             pending_new += pending_here
@@ -147,10 +142,9 @@ def _manga_downloads(
     manga: suwayomi_replies.Manga,
     source: suwayomi_replies.Source,
     paths: list[Path],
-    kavita_series: identify.KavitaSeries,
 ) -> tuple[list[tuple[Path, str]], list[workflow.NewChapter], list[workflow.NewChapter]]:
     """([(path, reason)] not taken, [NewChapter] taken, [NewChapter] pending new series) for 1 manga's downloads."""
-    series = identify.series_for(ctx, manga, kavita_series)
+    series = identify.series_for(ctx, manga)
     pending = isinstance(series, identify.NotTaken)
     if pending:
         if series.series_id is None:
@@ -180,10 +174,10 @@ def _manga_downloads(
 
 
 def _folder_downloads(
-    ctx: workflow.Context, folder: str, paths: list[Path], kavita_series: identify.KavitaSeries
+    ctx: workflow.Context, folder: str, paths: list[Path]
 ) -> tuple[list[tuple[Path, str]], list[workflow.NewChapter], list[workflow.NewChapter]]:
     """([(path, reason)] not taken, [NewChapter] taken, [NewChapter] pending new series) for a hand-placed folder."""
-    series = identify.series_for_folder(ctx, folder, paths, kavita_series)
+    series = identify.series_for_folder(ctx, folder, paths)
     if isinstance(series, identify.NotTaken):
         unmatched = [(p, series.reason) for p in paths] if series.listed else []
         if series.series_id is None:

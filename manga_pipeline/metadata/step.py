@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 
-from manga_pipeline import adoption, baseline, db, errors, identify, incidents, workflow
+from manga_pipeline import adoption, baseline, db, errors, identify, incidents, kavita_link, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.db import sql
@@ -32,12 +32,11 @@ BASELINE_PASS_AT = "intake.baseline_pass_at"  # noqa: S105  # a meta key's name,
 
 def sync_and_sweep(ctx: workflow.Context) -> bool:
     """Sync the Kavita library and sweep unlinked Suwayomi manga; return False when a service failure skipped it."""
-    kavita_series = identify.KavitaSeries(ctx)
     try:
-        listed = kavita_series.rows()
+        listed = kavita_link.listing(ctx)
         incidents.clear_key_refused(ctx.conn)  # Kavita answered: a key incident already sent is over
         library.sync(ctx, listed)
-        identify.sweep(ctx, workflow.suwayomi_library(ctx), kavita_series)
+        identify.sweep(ctx, workflow.suwayomi_library(ctx))
     except CHECK_FAILURES as e:
         log.warning("%s: metadata step skipped: %s", ctx.part, e)
         return False
@@ -46,7 +45,6 @@ def sync_and_sweep(ctx: workflow.Context) -> bool:
 
 def checks_and_admit(ctx: workflow.Context, clients: sources.Sources) -> set[int]:
     """Fetch wanted covers, run due checks, baseline pass, and admit pending new series; return admitted series ids."""
-    kavita_series = identify.KavitaSeries(ctx)
     try:
         covers.fetch_wanted(ctx)
     except CHECK_FAILURES as e:  # MangaDex down or failing: tried again next run
@@ -63,10 +61,10 @@ def checks_and_admit(ctx: workflow.Context, clients: sources.Sources) -> set[int
             # A reply of an unexpected shape, a file this machine cannot write: this series' problem, not the run's
             log.exception("series %s: metadata check failed", series_id)
     # after the checks: a series whose check completed now is adopted now
-    _tried(ctx, "baseline pass", lambda: baseline_pass(ctx, kavita_series.rows()))
+    _tried(ctx, "baseline pass", lambda: baseline_pass(ctx, kavita_link.listing(ctx)))
     # admission lists Suwayomi's sources: a service down leaves the series pending until the next run
     admitted: set[int] = set()
-    _tried(ctx, "admission", lambda: admitted.update(admit.run(ctx, kavita_series.rows())))
+    _tried(ctx, "admission", lambda: admitted.update(admit.run(ctx, kavita_link.listing(ctx))))
     return admitted
 
 
