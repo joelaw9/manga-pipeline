@@ -109,8 +109,8 @@ def redecide_in(conn: db.Connection, ids: Sequence[int], verdict: str, series: S
 
     A global decision, or a series decision (D12 (b): a series opting out of an agreement it is one of; of its own
     verdict too: a series taking it as a plain decision of its own, with no chain): each series named gets a decision
-    of verdict on its kind and key. Refused for a series decision of a kind agreement never decides (a tail piece) or
-    naming its own series, and for 2 decisions that would write 1 key in 1 series.
+    of verdict on its kind and key. Refused for a series decision naming its own series, and for 2 decisions that would
+    write 1 key in 1 series.
     """
     if len(set(series)) != len(series):
         msg = f"a series is named twice: {list(series)}"
@@ -119,9 +119,6 @@ def redecide_in(conn: db.Connection, ids: Sequence[int], verdict: str, series: S
     for row in rows:
         if row["series_key"] == store.GLOBAL:
             continue
-        if row["kind"] in store.NEVER_AGREED:
-            msg = f"junk decision {row['id']} is a {row['kind']} decision: agreement never decides one (no opt-out)"
-            raise Refused(msg)
         if row["series_key"] in series:
             msg = f"junk decision {row['id']} is series {row['series_key']!r}'s own: re-decide it without --series"
             raise Refused(msg)

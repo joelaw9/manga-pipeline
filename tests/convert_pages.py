@@ -86,7 +86,7 @@ class Chapter:
         self.cbz = self.root / "chapter.cbz"
         archive.write(self.cbz, members)
         self.x = self.root / "x"
-        self.files, problems = pages.extract(self.cbz, self.x)
+        self.files, _, problems = pages.extract_members(self.cbz, self.x)
         assert not problems, problems
         self.measured = images.measure_pages(self.cbz)
         self.out, self.work, self.rendered_dir = self.root / "out", self.root / "work", self.root / "render"

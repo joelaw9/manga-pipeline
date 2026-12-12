@@ -588,13 +588,6 @@ def unit(sha1) -> calibrate.Unit:
     }
 
 
-@budget(load="pure")
-def test_a_group_takes_no_more_than_40_samples():
-    units = [unit(str(i)) for i in range(20)]
-    assert len(calibrate.pick(units, {f"s{i}" for i in range(30)})) == 10, "room for 10 more"
-    assert calibrate.pick(units, {f"s{i}" for i in range(40)}) == [], "a full group takes none"
-
-
 @budget(load="pool")
 def test_2_pages_whose_names_share_a_stem_need_a_human_through_the_stage(site):
     chapter_id = site.chapter(site.series(), [("cover.jpg", jpeg(colour())), ("cover.png", jpeg(gray()))])
@@ -1107,23 +1100,6 @@ BLANKED_RENDER_EDIT = {
     "bands": [{"page": 0, "box": [0, 0, 96, 100]}],
     "blank": [{"page": 1, "box": [10, 10, 40, 30], "fill": [200, 30, 30]}],
 }
-
-
-@budget(load="pool")
-def test_a_blanked_rendered_chapter_of_a_series_whose_open_group_is_full_is_rendered_once(site, monkeypatch):
-    series_id = site.series()
-    full = stored_samples(series_id, 40, (999,), counted=40)
-    with db.transaction(site.conn):
-        site.conn.execute(
-            "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why, samples) "
-            "VALUES (%s, 'colour', 80, 0, 'computed', 'open: 40 samples', %s)",
-            (series_id, json.dumps(full)),
-        )
-    renders = []
-    real = image.render
-    monkeypatch.setattr(image, "render", lambda p, src, out: renders.append(out.name) or real(p, src, out))
-    staged_result(site, site.chapter(series_id, pages(2), edit=BLANKED_RENDER_EDIT))
-    assert renders == ["render-blanked"], "a group holding calibrate.MAX_SAMPLES takes no sample: no unblanked render"
 
 
 @budget(load="pool")

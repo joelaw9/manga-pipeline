@@ -128,13 +128,9 @@ def _layout(conn: db.Connection, series_id: int) -> plan.SeriesLayout:
 def _samples_wanted(row: calibrate.Group | None, chapter_id: int) -> bool:
     """Return whether this group takes samples from this chapter.
 
-    It does with no row yet, or open, short of calibrate.MAX_SAMPLES and none from this chapter yet.
+    It does with no row yet, or open with none from this chapter yet.
     """
-    return row is None or not (
-        row["fixed"]
-        or len(row["samples"]) >= calibrate.MAX_SAMPLES
-        or any(s["chapter_id"] == chapter_id for s in row["samples"])
-    )
+    return row is None or not (row["fixed"] or any(s["chapter_id"] == chapter_id for s in row["samples"]))
 
 
 def _sampling(stored: Mapping[str, calibrate.Group], chapter_plan: plan.RoutedPlan, chapter_id: int) -> bool:

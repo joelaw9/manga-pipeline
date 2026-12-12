@@ -342,7 +342,6 @@ def test_png_round_trip_keeps_the_match(templates):
     assert back.size == t.size
     assert (back.mask == t.mask).all()
     assert marks.same_variant(t, back)
-    assert back.review_id() == t.review_id()
 
 
 @budget(0.5, load="pure")
@@ -355,15 +354,6 @@ def test_representatives_cover_every_member_of_a_variant(templates):
     assert [any(marks.same_variant(r, t) for r in reps) for t in group] == [True] * 4, (
         "every member must match a representative"
     )
-
-
-@budget(0.5, load="pure")
-def test_review_id_is_stable_and_distinct(templates):
-    """Every template's id is 'm' + 8 hex, the same on every call, and distinct across the 7 crops."""
-    ids = [t.review_id() for t in templates]
-    assert ids == [t.review_id() for t in templates]
-    assert [i for i in ids if not re.fullmatch("m[0-9a-f]{8}", i)] == []
-    assert len(set(ids)) == len(ids)
 
 
 @budget(load="pure")
