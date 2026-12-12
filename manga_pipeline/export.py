@@ -91,7 +91,7 @@ def _work(ctx: workflow.Context) -> None:
 
 def clear_kept_scans(ctx: workflow.Context) -> None:
     """Clear the kept junk scans older than export.retention_days (SPEC "Junk decisions"), in 1 statement."""
-    cutoff = workflow.after(workflow.now(ctx.conn), -timedelta(days=ctx.cfg["export"]["retention_days"]))
+    cutoff = workflow.after(db.now(ctx.conn), -timedelta(days=ctx.cfg["export"]["retention_days"]))
     with db.transaction(ctx.conn):
         ctx.conn.execute(
             """UPDATE chapter_edit SET scan = NULL, scan_watermarks = NULL, scan_at = NULL
@@ -232,7 +232,7 @@ def _is_awaited(ctx: workflow.Context, previous: str | None, waiting: int) -> bo
     """Return whether a library scan requested at `previous` is still awaited by `waiting` chapters."""
     if previous is None or waiting <= 0:
         return False
-    cutoff = workflow.after(workflow.now(ctx.conn), -timedelta(minutes=ctx.cfg["kavita"]["rescan_after_minutes"]))
+    cutoff = workflow.after(db.now(ctx.conn), -timedelta(minutes=ctx.cfg["kavita"]["rescan_after_minutes"]))
     return previous > cutoff
 
 
@@ -291,7 +291,7 @@ def request_scan(ctx: workflow.Context) -> None:
         log.exception("%s: library scan request failed", ctx.part)
         service, reason = "kavita", f"library scan request failed: {e}"
         raise workflow.Unreachable(service, reason) from e
-    requested = workflow.now(ctx.conn)  # 1 stamp: a charged chapter must not count as waiting since after the request
+    requested = db.now(ctx.conn)  # 1 stamp: a charged chapter must not count as waiting since after the request
     with db.transaction(ctx.conn):
         ctx.conn.execute(
             sql.SQL("UPDATE series s SET scan_due = 0 WHERE s.scan_due = 1 AND {scope}").format(scope=workflow.SCOPE),

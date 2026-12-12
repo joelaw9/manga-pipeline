@@ -12,7 +12,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import PurePosixPath
 from typing import overload
@@ -88,7 +88,7 @@ type NameMatch = tuple[str | None, str, str, re.Match[str]]
 
 @dataclass
 class Item:
-    """A chapter file and its parse: group, volume, label, number, kind, title, season, pages, width, bytes, date."""
+    """A chapter file and its parse: group, volume, label, number, kind, title, season."""
 
     file: str
     group: str = ""
@@ -97,13 +97,7 @@ class Item:
     number: str | None = None
     kind: str = MAIN
     title: str = ""
-    pages: int = 0
-    width: int = 0
-    bytes: int = 0
-    date: str | None = None
     season: str | None = None  # leading season tag ("S1 - ", "(S2) ", "[Season 2] "), kept off the title
-    error: bool = False  # unreadable CBZ: integrity's to judge, never trashed here
-    notes: list[str] = field(default_factory=list)
 
     @property
     def num(self) -> float | None:
@@ -238,7 +232,7 @@ def parse_name(stem: str, ci: Mapping[str, str] | None = None, non_chapter_names
         _read_shape(item, stem, hit)
     else:
         item.title = clean_title(body)
-    _number_from_comicinfo(item, hit[3].groupdict().get("num") if hit else None, (ci or {}).get("Number") or "")
+    _number_from_comicinfo(item, (ci or {}).get("Number") or "")
     item.kind = _kind(item, [item.title] if hit else [item.title, body], non_chapter_names)
     return item
 
@@ -261,34 +255,19 @@ def _read_shape(item: Item, stem: str, hit: NameMatch) -> None:
     # other leading tags stay with the title ("[Side Story] Chapter 1" -> "[Side Story]")
     item.title = " ".join(x for x in (tags, clean_title(m.group("rest"))) if x)
     if item.label == "prologue" and item.number is None:
-        item.number, item.notes = "0", ["prologue without number -> chapter 0"]
+        item.number = "0"
     if m.groupdict().get("num") and "-" in m.group("num"):
         if item.number is None:
             msg = f"{stem!r}: the num group set no number"
             raise ValueError(msg)
         if not CI_NUMBER.fullmatch(item.number):  # "045.5-1": a decimal with a hyphen part
             item.number = None
-        else:
-            item.notes.append(f"hyphen part {m.group('num')} -> {item.number}")
 
 
-def _number_from_comicinfo(item: Item, name_number: str | None, ci_num: str) -> None:
-    """Set the number of an item its file name left unnumbered from ComicInfo Number (ci_num, "" when absent).
-
-    Note a file name's hyphen-part number (name_number: the number as the name writes it) that ComicInfo disagrees
-    with.
-    """
-    if item.number is None and ci_num:
-        if CI_NUMBER.fullmatch(ci_num):  # not "-1" (Tachiyomi's unknown number), "1e3", "nan"
-            item.number = ci_num
-            item.notes.append("number from ComicInfo")
-    elif (
-        item.number is not None
-        and "-" in (name_number or "")
-        and ci_num
-        and (not CI_NUMBER.fullmatch(ci_num) or number_key(ci_num) != item.key)
-    ):
-        item.notes.append(f"hyphen part {item.number} disagrees with ComicInfo Number {ci_num}")
+def _number_from_comicinfo(item: Item, ci_num: str) -> None:
+    """Set the number of an item its file name left unnumbered from ComicInfo Number (ci_num, "" when absent)."""
+    if item.number is None and CI_NUMBER.fullmatch(ci_num):  # not "", "-1" (Tachiyomi's unknown number), "1e3", "nan"
+        item.number = ci_num
 
 
 def _kind(item: Item, texts: list[str], non_chapter_names: Iterable[str]) -> str:

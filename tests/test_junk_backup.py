@@ -5,9 +5,9 @@ from typing import LiteralString
 
 import pytest
 
-from manga_pipeline import cli, db
+from manga_pipeline import cli, db, errors
 from manga_pipeline.db import sql
-from manga_pipeline.junk import backup, redecide, review, store
+from manga_pipeline.junk import backup, redecide, store
 
 from tests.builders import adopted, config_file, one, site_cfg
 from tests.timing import budget
@@ -127,7 +127,7 @@ def test_restore_refuses_a_database_holding_a_row_in_any_junk_table(source, tmp_
     target = adopted(tmp_path / "b")
     with closing(db.connect(target)) as conn:
         conn.execute(ONE_ROW[table], {"at": AT})
-        with pytest.raises(review.Refused, match=f"{table} holds rows"):
+        with pytest.raises(errors.Refused, match=f"{table} holds rows"):
             backup.restore(conn, folder)
         assert one(conn, "SELECT count(*) FROM junk_watermark") == (table == "junk_watermark"), "nothing is written"
 
@@ -138,7 +138,7 @@ def test_restore_refuses_a_folder_that_is_no_whole_backup(source, tmp_path, drop
     folder = backup.backup(source, tmp_path / "backups")
     (folder / drop).unlink()
     target = adopted(tmp_path / "b")
-    with closing(db.connect(target)) as conn, pytest.raises(review.Refused, match="is no junk backup"):
+    with closing(db.connect(target)) as conn, pytest.raises(errors.Refused, match="is no junk backup"):
         backup.restore(conn, folder)
 
 
@@ -151,7 +151,7 @@ def test_restore_refuses_a_table_lacking_a_column(source, tmp_path):
     )
     columns.write_bytes(text.encode("utf-8"))
     target = adopted(tmp_path / "b")
-    with closing(db.connect(target)) as conn, pytest.raises(review.Refused, match=r"lacks the column\(s\) \['extra'\]"):
+    with closing(db.connect(target)) as conn, pytest.raises(errors.Refused, match=r"lacks the column\(s\) \['extra'\]"):
         backup.restore(conn, folder)
 
 
@@ -159,7 +159,7 @@ def test_restore_refuses_a_table_lacking_a_column(source, tmp_path):
 def test_backup_refuses_an_existing_folder_and_no_database(source, tmp_path, monkeypatch):
     monkeypatch.setattr(db, "now", lambda _conn: AT)
     assert backup.backup(source, tmp_path / "backups").name == "junk-20261125-000000", "named by the server's clock"
-    with pytest.raises(review.Refused, match="exists already"):
+    with pytest.raises(errors.Refused, match="exists already"):
         backup.backup(source, tmp_path / "backups")
-    with pytest.raises(review.Refused, match="nothing to back up"):
+    with pytest.raises(errors.Refused, match="nothing to back up"):
         backup.backup(site_cfg(tmp_path / "c", built=False), tmp_path / "backups2")

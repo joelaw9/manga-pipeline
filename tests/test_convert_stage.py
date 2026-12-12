@@ -26,6 +26,7 @@ from manga_pipeline.convert import calibrate, check, covers, image, record_reade
 from manga_pipeline.convert import pages as convert_pages
 from manga_pipeline.stages import convert
 
+from tests import base_cfg
 from tests import pages as fx
 from tests.builders import (
     WinFileNotFoundError,
@@ -395,52 +396,6 @@ def test_20_samples_with_fewer_than_20_counted_fix_the_group_at_q80(site):
     assert row["why"] == "q75 fails: 12 counted < 20 (21 samples)", "3 low pages in each of 3 chapters"
 
 
-def stored_samples(series_id, n, chapters, *, counted):
-    """Return n stored samples of the series' colour group over these chapter ids, the first `counted` passing q80."""
-    return [
-        {
-            "sha1": f"s{series_id}-{i}",
-            "rendered": False,
-            "bytes_in": 1,
-            "scores": {str(q): [90.0 if i < counted else 79.0, 1] for q in (80, *calibrate.LADDER)},
-            "chapter_id": chapters[i % len(chapters)],
-        }
-        for i in range(n)
-    ]
-
-
-@pytest.mark.parametrize(("n", "chapters", "counted", "q"), [(28, (901, 902), 28, 50), (40, (901, 902, 903), 19, 80)])
-@budget(load="pool")
-def test_an_open_group_stored_under_the_3_chapter_rule_fixes_at_the_next_convert(site, n, chapters, counted, q):
-    series_id = site.series()
-    with db.transaction(site.conn):
-        site.conn.execute(
-            "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why, samples)"
-            " VALUES (%s, 'colour', 80, 0, 'computed', 'open', %s)",
-            (series_id, json.dumps(stored_samples(series_id, n, chapters, counted=counted))),
-        )
-    chapter_id = site.chapter(series_id, pages(3, seed=7))
-    (line,) = converted(site, chapter_id)
-    row = calibration(site, series_id)["colour"]
-    assert (row["fixed"], row["q"]) == (1, q), "the new rule fixes it before the chapter samples"
-    assert line.count(f"calibration: colour fixed at q{q}") == 1, "the chapter that settled the group is noted once"
-
-
-@budget(load="pool")
-def test_a_group_holding_20_samples_of_this_chapter_fixes_at_its_retry(site):
-    series_id = site.series()
-    chapter_id = site.chapter(series_id, pages(3, seed=7))
-    with db.transaction(site.conn):  # samples it added under the 3-chapter rule: it takes no more, picks nothing new
-        site.conn.execute(
-            "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why, samples)"
-            " VALUES (%s, 'colour', 80, 0, 'computed', 'open', %s)",
-            (series_id, json.dumps(stored_samples(series_id, 24, (901, chapter_id), counted=24))),
-        )
-    (line,) = converted(site, chapter_id)
-    assert calibration(site, series_id)["colour"]["fixed"] == 1, "20 samples fix the group, whoever added them"
-    assert line.count("calibration: colour fixed") == 1, "settled by this chapter and holding its samples: 1 line"
-
-
 def calibrated_record(calibration: record_reader.RecordCalibration) -> record_reader.Record:
     """Return a bulk record holding this series.calibration, its other keys minimal."""
     return {
@@ -585,13 +540,6 @@ def unit(sha1) -> calibrate.Unit:
         "jpeg_feed": False,
         "rendered": False,
     }
-
-
-@budget(load="pure")
-def test_a_group_takes_no_more_than_40_samples():
-    units = [unit(str(i)) for i in range(20)]
-    assert len(calibrate.pick(units, {f"s{i}" for i in range(30)})) == 10, "room for 10 more"
-    assert calibrate.pick(units, {f"s{i}" for i in range(40)}) == [], "a full group takes none"
 
 
 @budget(load="pool")
@@ -1109,23 +1057,6 @@ BLANKED_RENDER_EDIT = {
 
 
 @budget(load="pool")
-def test_a_blanked_rendered_chapter_of_a_series_whose_open_group_is_full_is_rendered_once(site, monkeypatch):
-    series_id = site.series()
-    full = stored_samples(series_id, 40, (999,), counted=40)
-    with db.transaction(site.conn):
-        site.conn.execute(
-            "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why, samples) "
-            "VALUES (%s, 'colour', 80, 0, 'computed', 'open: 40 samples', %s)",
-            (series_id, json.dumps(full)),
-        )
-    renders = []
-    real = image.render
-    monkeypatch.setattr(image, "render", lambda p, src, out: renders.append(out.name) or real(p, src, out))
-    staged_result(site, site.chapter(series_id, pages(2), edit=BLANKED_RENDER_EDIT))
-    assert renders == ["render-blanked"], "a group holding calibrate.MAX_SAMPLES takes no sample: no unblanked render"
-
-
-@budget(load="pool")
 def test_a_blanked_rendered_chapter_rendered_twice_stages_the_blanked_render(site, monkeypatch):
     encoded = []
     real = image.process_chapter
@@ -1223,7 +1154,7 @@ def listed(site, chapter_id):
     head = f"  chapter {chapter_id} ("
     return [
         line.split("): ", 1)[1]
-        for line in status.report(site.conn, config.cached()["workflow"]["attempt_limit"])
+        for line in status.report(site.conn, base_cfg()["workflow"]["attempt_limit"])
         if line.startswith(head)
     ]
 
@@ -1512,7 +1443,7 @@ def test_status_lists_done_chapters_notes_of_the_last_7_days_and_counts_older_on
     assert listed(site, recent) == [f"note {recent}"]
     assert listed(site, open_) == [f"note {open_}"], "an open chapter is listed however old"
     assert "  1 done chapter(s) with notes, updated over 7 days ago: not listed" in status.report(
-        site.conn, config.cached()["workflow"]["attempt_limit"]
+        site.conn, base_cfg()["workflow"]["attempt_limit"]
     )
 
 
@@ -1533,7 +1464,7 @@ def test_status_counts_done_chapters_with_only_routine_notes_apart(site):
                 "UPDATE chapter SET notes = %s, status = %s, updated_at = %s WHERE id = %s",
                 (json.dumps(notes), state, (now - timedelta(days=days)).isoformat(), chapter_id),
             )
-    lines = status.report(site.conn, config.cached()["workflow"]["attempt_limit"])
+    lines = status.report(site.conn, base_cfg()["workflow"]["attempt_limit"])
     assert listed(site, only) == [], "a done chapter with only routine notes is not listed"
     assert listed(site, mixed) == [short], "a done chapter's routine notes are left out"
     assert listed(site, open_) == [f"{blank}; {width}"], "an open chapter is listed whole"

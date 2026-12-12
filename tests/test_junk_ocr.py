@@ -9,10 +9,11 @@ import onnxruntime
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from manga_pipeline import cli, config, images, preflight, strip
+from manga_pipeline import cli, images, preflight, strip
 from manga_pipeline.junk import ocr
 from manga_pipeline.junk import strip_units as su
 
+from tests import base_cfg
 from tests.builders import problem_text
 from tests.timing import budget
 
@@ -20,7 +21,7 @@ JUNK_FIX = Path(__file__).parent / "fixtures_pages" / "junk"
 
 
 def words() -> ocr.WordLists:
-    junk = config.cached()["junk"]
+    junk = base_cfg()["junk"]
     return {"keywords": junk["keywords"], "weak": junk["weak"], "paired": junk["paired"], "suppress": junk["suppress"]}
 
 

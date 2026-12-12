@@ -347,8 +347,7 @@ def _mark_box(
     shape: its (height, width). None when the page is not gray-mark: exactly 1 component, under
     limits["mark_max_frac"] of the page's tiles, box within mark_max_w x mark_max_h of the page and at least
     mark_min_area px2 (a lone faint speck is not a badge; it keeps the page colour). The one mark finder:
-    junk.marks.measure measures the logo inside this box. limits: the config's integrity section, the caller's own
-    (never config.cached()).
+    junk.marks.measure measures the logo inside this box. limits: the config's integrity section, the caller's own.
     """
     cfg = limits
     if mask is None or not mask.any() or mask.mean() >= cfg["mark_max_frac"]:

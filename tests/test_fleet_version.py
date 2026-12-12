@@ -15,6 +15,7 @@ import yaml
 from manga_pipeline import config, db, fleet, preflight, workflow
 from manga_pipeline.convert import tools
 
+from tests import base_cfg
 from tests.builders import WinOSError, add_chapter, add_series, adopted, loaded_cfg, present, problem_text
 from tests.fakes import convert as fake_convert
 from tests.timing import budget
@@ -58,9 +59,9 @@ def test_a_secret_in_a_shared_section_is_left_out(tmp_path, monkeypatch):
     path = tmp_path / "config.yaml.example"
     path.write_text(yaml.safe_dump(example), encoding="utf-8")
     monkeypatch.setattr(config, "EXAMPLE", path)
-    workflow = config.cached()["workflow"]
+    workflow = base_cfg()["workflow"]
     shared = [
-        fleet.shared_settings(loaded_cfg(tmp_path, {**config.cached(), "workflow": {**workflow, "token": token}}))
+        fleet.shared_settings(loaded_cfg(tmp_path, {**base_cfg(), "workflow": {**workflow, "token": token}}))
         for token in ("a", "b")
     ]
     assert "workflow" in shared[0], "the secret's section is compared: the test reaches the secret's exclusion"
@@ -87,7 +88,7 @@ SHARED = {
 
 @budget(load="pure")
 def test_the_shared_settings_are_exactly_those_every_machine_must_agree_on():
-    shared = {(s, k) for s, values in fleet.shared_settings(config.cached()).items() for k in values}
+    shared = {(s, k) for s, values in fleet.shared_settings(base_cfg()).items() for k in values}
     assert shared == SHARED, "only settings read by process or on both sides of a hand-off are compared"
 
 
@@ -109,8 +110,8 @@ def test_the_shared_settings_are_exactly_those_every_machine_must_agree_on():
 )
 def test_a_setting_only_1_machine_reads_is_machine_local(section, key):
     assert (section, key) in fleet.MACHINE_LOCAL_KEYS, f"{section}.{key} is read only by commands on 1 machine"
-    assert key in config.cached()[section], f"{section}.{key} is a config key"
-    assert key not in fleet.shared_settings(config.cached()).get(section, {}), f"{section}.{key} is not compared"
+    assert key in base_cfg()[section], f"{section}.{key} is a config key"
+    assert key not in fleet.shared_settings(base_cfg()).get(section, {}), f"{section}.{key} is not compared"
 
 
 @budget(load="db")
@@ -155,7 +156,7 @@ def test_a_database_with_no_version_stops_every_machine(cfg):
 @budget(load="pure")
 def test_jpegtran_s_build_date_is_left_out_and_package_names_are_read_from_requirements(monkeypatch):
     """T2: REAL_FLEET_TOOLS strips jpegtran's `(build ...)` suffix from stderr; package_name strips extras/pins."""
-    cfg = config.cached()
+    cfg = base_cfg()
 
     def fake_run(exe, *args, timeout=None):
         del timeout
@@ -206,7 +207,7 @@ def test_fleet_tool_versions_probes_versions_with_short_timeout(monkeypatch):
     fake_vship = SimpleNamespace(Vship_GetVersion=lambda: SimpleNamespace(major=1, minor=0, patch=0, backend=0))
     monkeypatch.setattr(tools, "run", spy_run)
     monkeypatch.setattr(fleet.ctypes, "CDLL", lambda _path: fake_vship)
-    got = fake_convert.REAL_FLEET_TOOLS(config.cached())
+    got = fake_convert.REAL_FLEET_TOOLS(base_cfg())
     assert timeouts == [fleet.VERSION_TIMEOUT_S] * len(tools.NAMES)
     assert got["avifenc"] == "tool 1.0"
 
@@ -220,14 +221,14 @@ def test_program_digest_ignores_compiled_and_mutmut_meta_files(tmp_path, monkeyp
         (config.ROOT / "pyproject.toml").read_text(encoding="utf-8"), encoding="utf-8"
     )
     monkeypatch.setattr(config, "ROOT", tmp_path)
-    before = fleet.digest(config.cached())["program"]
+    before = fleet.digest(base_cfg())["program"]
     (pkg / "mod.pyc").write_bytes(b"bytecode")
     (pkg / "mod.pyo").write_bytes(b"bytecode")
     (pkg / "mod.py.meta").write_text("{}", encoding="utf-8")
     cache = pkg / "__pycache__"
     cache.mkdir()
     (cache / "mod.cpython-313.pyc").write_bytes(b"bytecode")
-    after = fleet.digest(config.cached())["program"]
+    after = fleet.digest(base_cfg())["program"]
     assert after == before, "compiled and .meta files never enter the program digest"
     (pkg / "mod.py").write_text("x = 2\n", encoding="utf-8")
-    assert fleet.digest(config.cached())["program"] != before, "a real .py edit changes the program digest"
+    assert fleet.digest(base_cfg())["program"] != before, "a real .py edit changes the program digest"

@@ -384,8 +384,8 @@ def _add_part(conn, series_id, path, number, *, title=None):
 
 
 @budget(load="db")
-def test_published_returns_all_series_when_series_ids_is_none(world):
-    """Checks joins.published(conn, None) returns files across all series with confirmed and joined flags."""
+def test_published_returns_the_series_files_with_confirmed_and_joined_flags(world):
+    """joins.published(conn, series_id) returns that series' files only, with their confirmed and joined flags."""
     with closing(db.connect(world.cfg)) as conn:
         sid1 = add_series(conn, "Alpha", status="ok")
         sid2 = add_series(conn, "Beta", status="ok")
@@ -393,11 +393,9 @@ def test_published_returns_all_series_when_series_ids_is_none(world):
             _add_part(conn, sid1, "library/Alpha/Ch.1.1.cbz", "1.1")
             fid2 = _add_part(conn, sid2, "library/Beta/Ch.2.cbz", "2")
             conn.execute("UPDATE published_file SET state = 'unconfirmed', joined_parts = 2 WHERE id = %s", (fid2,))
-        got = joins.published(conn, None)
-    assert set(got) == {sid1, sid2}
-    assert got[sid1][0].confirmed is True
-    assert got[sid2][0].confirmed is False
-    assert got[sid2][0].joined == 2
+        alpha, beta = joins.published(conn, sid1), joins.published(conn, sid2)
+    assert [(f.confirmed, f.joined) for f in alpha] == [(True, None)], "Alpha's 1 file, confirmed"
+    assert [(f.id, f.confirmed, f.joined) for f in beta] == [(fid2, False, 2)], "Beta's 1 file, not confirmed, joined"
 
 
 @budget(load="db")

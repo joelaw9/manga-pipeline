@@ -15,7 +15,7 @@ from manga_pipeline.metadata.records import SeriesRecords
 from manga_pipeline.replies import kavita
 from manga_pipeline.replies import sources as source_replies
 
-from tests import pg
+from tests import base_cfg, pg
 
 
 class WinOSError(OSError):
@@ -149,7 +149,7 @@ def db_row(**columns: object) -> db.Row:
 
 def scope_cfg(library_id: int, only: list[str]) -> config.Config:
     """Return the test config with this Kavita library and series.only: what the scope rule reads."""
-    cfg = config.cached()
+    cfg = base_cfg()
     return {**cfg, "kavita": {**cfg["kavita"], "library_id": library_id}, "series": {**cfg["series"], "only": only}}
 
 
@@ -193,7 +193,7 @@ def site_cfg(tmp_path, *, built=True, **changes: Unpack[ConfigChanges]) -> confi
         (share / key).mkdir(parents=True, exist_ok=True)
     (tmp_path / "overrides").mkdir(exist_ok=True)
     cfg: config.Config = {
-        **config.cached(),
+        **base_cfg(),
         "database": changes.get("database") or pg.cfg_for(pg.current().database(tmp_path.resolve(), built))["database"],
         "paths": {
             "downloads": str(share / "downloads"),
@@ -267,7 +267,7 @@ def add_chapter(conn, series_id, identity, stage="discover", discovered_at=None,
     columns set other chapter columns (download_path among them) as given; a chapter past discover carries its number:
     columns' number=, else its identity's (identity_number).
     """
-    stamp = discovered_at or workflow.now(conn)
+    stamp = discovered_at or db.now(conn)
     if stage != "discover" and "number" not in columns:
         columns = {"number": identity_number(identity), **columns}
     with db.transaction(conn):

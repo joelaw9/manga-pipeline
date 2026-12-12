@@ -128,13 +128,9 @@ def _layout(conn: db.Connection, series_id: int) -> plan.SeriesLayout:
 def _samples_wanted(row: calibrate.Group | None, chapter_id: int) -> bool:
     """Return whether this group takes samples from this chapter.
 
-    It does with no row yet, or open, short of calibrate.MAX_SAMPLES and none from this chapter yet.
+    It does with no row yet, or open with none from this chapter yet.
     """
-    return row is None or not (
-        row["fixed"]
-        or len(row["samples"]) >= calibrate.MAX_SAMPLES
-        or any(s["chapter_id"] == chapter_id for s in row["samples"])
-    )
+    return row is None or not (row["fixed"] or any(s["chapter_id"] == chapter_id for s in row["samples"]))
 
 
 def _sampling(stored: Mapping[str, calibrate.Group], chapter_plan: plan.RoutedPlan, chapter_id: int) -> bool:
@@ -218,22 +214,6 @@ def _spread(
     )
     for line in lines:
         log.info("series %s %s", series_id, line)
-    return lines
-
-
-def _settle(ctx: workflow.Context, chapter: db.Row) -> list[str]:
-    """Fix each open computed group whose stored samples the fix rule already fixes; return a line per group fixed.
-
-    A group stored under an older rule (3 chapters) can hold 20 samples or more and take no more from this chapter;
-    the rule fixes it now, before the chapter's pages are prepared for sampling.
-    """
-    lines: list[str] = []
-    for group, row in sorted(calibrate.rows(ctx.conn, chapter["series_id"]).items()):
-        if row["fixed"] or row["origin"] != "computed" or len(row["samples"]) < calibrate.MIN_SAMPLES:
-            continue
-        g = calibrate.add(ctx.conn, chapter, group, [], guard=lambda _conn: workflow.holds_claim(ctx, chapter))
-        if g["fixed"]:
-            lines.append(_fixed_line(group, g))
     return lines
 
 
@@ -434,11 +414,10 @@ def _encode(
         cover = None if cover_file is None else _cover(enc, cover_file, work / "cover")
         routed = _route(chapter, chapter_plan, None if cover is None else cover.cover)
         spread = _spread(ctx, chapter, routed, enc, work / "spread")
-        settled = _settle(ctx, chapter)
         sampling = _sampling(calibrate.rows(ctx.conn, chapter["series_id"]), routed, chapter["id"])
         prepared = _pages(routed, scratch, sampling=sampling)
         routed.quality, calibrated = _calibrate(ctx, chapter, prepared.units, encoder=enc, work=work)
-        calibrated = list(dict.fromkeys(spread + settled + calibrated))  # a group it settled and last sampled: 1 line
+        calibrated = list(dict.fromkeys(spread + calibrated))
         rec = image.process_chapter(
             image.PageFiles.of(scratch / EXTRACTED, prepared.encoded, prepared.blanked),
             scratch / OUTPUT,

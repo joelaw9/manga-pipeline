@@ -36,6 +36,7 @@ from manga_pipeline.junk import candidates
 from manga_pipeline.metadata import episodes, platforms
 from manga_pipeline.stages import comicinfo, discover, publish, validate
 
+from tests import base_cfg
 from tests.builders import add_chapter, add_series, claimed, episode_record, one, platform_list
 from tests.pages import solid_png
 from tests.timing import budget
@@ -85,9 +86,9 @@ def converting(world):
     return [(path.rsplit("/", 1)[1], stage, status_) for path, stage, status_ in rows]
 
 
-def queue(world, series=None):
+def queue(world):
     with closing(db.connect(world.cfg)) as conn:
-        return conversions.queue(world.cfg, conn, series)
+        return conversions.queue(world.cfg, conn)
 
 
 def link_of(world, name):
@@ -112,7 +113,7 @@ def stage(world, part, chapter_id, run):
 
 def report(world):
     with closing(db.read_only(world.cfg)) as conn:
-        return status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        return status.report(conn, base_cfg()["workflow"]["attempt_limit"])
 
 
 def png(colour, size=(40, 60)):
@@ -146,7 +147,7 @@ class _Rows(list):
 def test_each_adopted_file_gets_1_conversion_chapter_within_the_cap(world):
     adopt(world, {f"Ch.{n}.cbz": cbz(seed=f"a{n}", pages=4) for n in (10, 2, 1)})
     set_cap(world, 2)
-    assert queue(world).queued.total() == 2
+    assert queue(world).queued == 2
     assert converting(world) == [("Ch.1.cbz", "discover", "ready"), ("Ch.2.cbz", "discover", "ready")], (
         "by series, then number (10 after 2)"
     )
@@ -157,10 +158,10 @@ def test_each_adopted_file_gets_1_conversion_chapter_within_the_cap(world):
     assert path == config.to_stored(world.cfg, link_of(world, "Ch.1.cbz")), "its download is its link"
     assert (identity, source) == ('["", null, "", "1", ""]', None), "the file's identity, no Suwayomi chapter"
     done = queue(world)
-    assert (done.queued.total(), done.left.total()) == (0, 1), "the cap is full: the 3rd file is left"
+    assert (done.queued, done.left) == (0, 1), "the cap is full: the 3rd file is left"
     set_cap(world, 5)
-    assert queue(world).queued.total() == 1
-    assert queue(world).queued.total() == 0, "a file named by a chapter gets no 2nd one"
+    assert queue(world).queued == 1
+    assert queue(world).queued == 0, "a file named by a chapter gets no 2nd one"
     assert len(converting(world)) == 3
 
 
@@ -173,12 +174,12 @@ def test_only_confirmed_files_of_ok_series_in_scope_are_queued(world):
     world.rows("UPDATE published_file SET pending_error = 'x' WHERE id = %s RETURNING id", ids["Ch.3.cbz"])  # busy
     set_cap(world, 10)
     world.rows("UPDATE series SET status = 'needs_human' RETURNING id")
-    assert queue(world).queued.total() == 0, "a needs_human series gets none"
+    assert queue(world).queued == 0, "a needs_human series gets none"
     world.rows("UPDATE series SET status = 'ok' RETURNING id")
     world.cfg = {**world.cfg, "series": {**world.cfg["series"], "only": ["Another Series"]}}
-    assert queue(world).queued.total() == 0, "a series out of scope gets none"
+    assert queue(world).queued == 0, "a series out of scope gets none"
     world.cfg = {**world.cfg, "series": {**world.cfg["series"], "only": []}}
-    assert queue(world).queued.total() == 1
+    assert queue(world).queued == 1
     assert converting(world) == [("Ch.4.cbz", "discover", "ready")], "only the confirmed, adopted, free file"
 
 
@@ -204,7 +205,7 @@ def test_a_file_taken_or_converted_meanwhile_gets_no_conversion(world, monkeypat
 
         monkeypatch.setattr(conn, "execute", meanwhile)
         done = conversions.queue(world.cfg, conn)
-    assert done.queued.total() == 1, "the transaction re-checks each file"
+    assert done.queued == 1, "the transaction re-checks each file"
     assert converting(world) == [("Ch.1.cbz", "convert", "ready"), ("Ch.3.cbz", "discover", "ready")]
 
 
@@ -215,7 +216,7 @@ def test_needs_human_conversions_count_against_the_cap(world):
     queue(world)
     world.rows("UPDATE chapter SET status = 'needs_human', last_error = 'x' RETURNING id")
     done = queue(world)
-    assert (done.queued.total(), done.left.total()) == (0, 1), "held conversions keep their slots"
+    assert (done.queued, done.left) == (0, 1), "held conversions keep their slots"
     assert "  3 not converted, 2 conversion(s) open" in report(world), "status shows it"
 
 
@@ -366,9 +367,9 @@ def test_a_retry_during_an_intake_run_is_linked_and_not_dropped(world, monkeypat
     (world.library / SERIES / "Ch.1.cbz").write_bytes(data)
     queued = conversions.queue
 
-    def retry_meanwhile(cfg, conn, series=None):
+    def retry_meanwhile(cfg, conn):
         """Run the queue; then a person retries the chapter while the run drains."""
-        done = queued(cfg, conn, series)
+        done = queued(cfg, conn)
         with closing(db.connect(world.cfg)) as other:
             workflow.retry_chapter(other, chapter_id)
         return done

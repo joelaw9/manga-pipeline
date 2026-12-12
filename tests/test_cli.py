@@ -24,7 +24,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources
 
-from tests import pg
+from tests import base_cfg, pg
 from tests.builders import add_chapter, add_series, config_file, one, running
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.sources import fake_sources
@@ -398,8 +398,13 @@ def test_bad_logging_value_is_a_usage_error(site, capsys):
 @budget(load="fs")
 def test_set_and_env_reach_the_run(site, monkeypatch):
     monkeypatch.setenv(f"{config.ENV_PREFIX}_LOGGING_KEEP_DAYS", "3")
+    seen = []
+    real = cli.logs.setup
+    monkeypatch.setattr(cli.logs, "setup", lambda cfg, command: seen.append(cfg) or real(cfg, command))
     assert run(site, "status", "--set", "logging.level=WARNING") == 0
-    assert (config.cached()["logging"]["level"], config.cached()["logging"]["keep_days"]) == ("WARNING", 3)
+    assert [(c["logging"]["level"], c["logging"]["keep_days"]) for c in seen] == [("WARNING", 3)], (
+        "the run's config carries --set and the environment"
+    )
 
 
 @budget(load="fs")
@@ -495,7 +500,7 @@ def test_metadata_is_no_command(capsys):
 @budget(load="fs")
 def test_bad_config_is_a_usage_error(tmp_path, capsys):
     bad = tmp_path / "config.yaml"
-    bad.write_text(yaml.safe_dump({**config.cached(), "logging": 1}), encoding="utf-8")
+    bad.write_text(yaml.safe_dump({**base_cfg(), "logging": 1}), encoding="utf-8")
     with pytest.raises(SystemExit) as exit_:
         cli.main(["--config", str(bad), "status"])
     assert exit_.value.code == 2
@@ -710,8 +715,8 @@ def test_state_doctor_checks_only_in_scope_series_files(tmp_path, monkeypatch, c
 @budget(load="db", seconds=3)
 def test_sigterm_during_run_part_skips_finally_db_writes(tmp_path):
     cfg: config.Config = {
-        **config.cached(),
-        "database": {**config.cached()["database"], "name": pg.current().database(tmp_path, built=True)},
+        **base_cfg(),
+        "database": {**base_cfg()["database"], "name": pg.current().database(tmp_path, built=True)},
     }
     with closing(db.connect(cfg)) as conn:
         ctx = workflow.context(cfg, conn, "intake")

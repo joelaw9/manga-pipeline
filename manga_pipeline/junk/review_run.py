@@ -29,7 +29,7 @@ from typing import Literal, NamedTuple, TypedDict
 
 import yaml
 
-from manga_pipeline import config, db, workflow
+from manga_pipeline import config, db, errors, workflow
 from manga_pipeline.junk import candidates, groups, ml_embeddings, review, show
 
 log = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOC
 PATH_KEYS: tuple[tuple[Literal["logging"], Literal["dir"]], ...] = (("logging", "dir"),)
 
 
-class ReviewError(RuntimeError):
+class ReviewError(errors.CommandError):
     """Claude's run failed (non-zero exit, an error result, a refused tool call, or the time limit)."""
 
 
@@ -284,14 +284,14 @@ def _held(cfg: config.Config, conn: db.Connection) -> str | None:
     if len(rows) >= least:
         return None
     oldest = min(r["created_at"] for r in rows)  # open_rows orders by reviews first: rows[0] need not be the oldest
-    if workflow.after(oldest, timedelta(minutes=cfg["junk"]["review_max_wait_minutes"])) <= workflow.now(conn):
+    if workflow.after(oldest, timedelta(minutes=cfg["junk"]["review_max_wait_minutes"])) <= db.now(conn):
         return None
     return f"ok: {len(rows)} candidate(s) waiting, under junk.review_min {least}"
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:
     """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
-    start = workflow.now(conn)
+    start = db.now(conn)
     _meta(conn, [("last_start", start)], first_start=start)
     with db.transaction(conn):
         conn.execute("UPDATE junk_candidate SET review_open = 0 WHERE review_open = 1")  # left by a killed review
@@ -300,7 +300,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
             gone = candidates.cleanup(cfg, conn)
     except workflow.Unreachable as e:  # as a part: recorded, exit 0, the next timer run tries again
         log.warning("junk review: unreachable (%s), review ended", e)
-        _meta(conn, [("last_end", workflow.now(conn)), ("last_result", f"unreachable: {e.service}")])
+        _meta(conn, [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
         return
     if gone:
         log.info("junk review: %d closed candidate(s) cleaned up", gone)
@@ -318,7 +318,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     held = _held(cfg, conn)
     if held is not None:
         log.info("junk review: %s", held)
-        end = workflow.now(conn)
+        end = db.now(conn)
         _meta(conn, [("last_end", end), ("last_result", held), ("last_success", end)], clear_first_start=True)
         return
     review_id = uuid.uuid4().hex
@@ -333,7 +333,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         groups.remove_all(cfg)
         if not terminated:
             counted, unsure = _finish_candidates(conn, review_id, ran=ran)
-            end = workflow.now(conn)
+            end = db.now(conn)
             ok = result.startswith("ok")
             _meta(
                 conn,

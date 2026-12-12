@@ -18,10 +18,9 @@ import os
 import shutil
 import stat
 import zipfile
-from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 from manga_pipeline import archive, comicinfo, config, db, errors, names, rewrite, strip, workflow
 from manga_pipeline.db import sql
@@ -39,51 +38,49 @@ CANDIDATE = sql.SQL("""p.origin = 'library' AND p.state = 'confirmed' AND NOT {b
     AND s.status = 'ok' AND {scope}""").format(busy=rewrite.BUSY.format(p=sql.Identifier("p")), scope=workflow.SCOPE)
 
 
-@dataclass
-class Queued:
-    """What queue did, per series id: conversions queued, and files left because the cap was full."""
+class Queued(NamedTuple):
+    """What queue did: conversions queued, and files left because the cap was full."""
 
-    queued: Counter[int] = field(default_factory=Counter)
-    left: Counter[int] = field(default_factory=Counter)
+    queued: int
+    left: int
 
 
-def queue(cfg: config.Config, conn: db.Connection, series: Sequence[int] | None = None) -> Queued:
+def queue(cfg: config.Config, conn: db.Connection) -> Queued:
     """Give a conversion chapter to each candidate adopted file (CANDIDATE), while the cap has room.
 
-    In order of series id, then chapter number; with `series` (series ids), only those series, in that order, then by
-    number. Each file gets 1 short transaction (the database-wide write lock), touching no share: it re-checks the file
-    and that fewer than export.rewrites_open chapters are OPEN, then inserts the chapter, ready at discover, its
-    download its link (discover makes it). It stops at the first file the cap refuses.
+    In order of series id, then chapter number. Each file gets 1 short transaction (the database-wide write lock),
+    touching no share: it re-checks the file and that fewer than export.rewrites_open chapters are OPEN, then inserts
+    the chapter, ready at discover, its download its link (discover makes it). It stops at the first file the cap
+    refuses.
     """
     cap = cfg["export"]["rewrites_open"]
-    params: dict[str, object] = {**workflow.scope_params(cfg), "series": None if series is None else list(series)}
+    params: dict[str, object] = {**workflow.scope_params(cfg)}
     files = conn.execute(
-        sql.SQL("""SELECT p.id, p.series_id FROM published_file p JOIN series s ON s.id = p.series_id
-        WHERE {candidate} AND (%(series)s::bigint[] IS NULL OR p.series_id = ANY(%(series)s::bigint[]))
-        ORDER BY array_position(%(series)s::bigint[], p.series_id), p.series_id,
-            p.comicinfo_number::double precision, p.id""").format(candidate=CANDIDATE),
+        sql.SQL("""SELECT p.id FROM published_file p JOIN series s ON s.id = p.series_id
+        WHERE {candidate}
+        ORDER BY p.series_id, p.comicinfo_number::double precision, p.id""").format(candidate=CANDIDATE),
         params,
     ).fetchall()
-    done = Queued()
+    queued = left = 0
     for i, file in enumerate(files):
         with db.transaction(conn):
             full = db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN))[0] >= cap
             if not full:
-                done.queued[file["series_id"]] += _insert(cfg, conn, file["id"], params)
+                queued += _insert(cfg, conn, file["id"], params)
         if full:
-            done.left.update(f["series_id"] for f in files[i:])
+            left = len(files) - i
             break
-    if done.queued or done.left:
+    if queued or left:
         opened = db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN))[0]
         log.info(
             "conversions: %d queued; %d adopted file(s) left: %d conversions and rebuilds are open, the cap "
             "is %d (export.rewrites_open)",
-            done.queued.total(),
-            done.left.total(),
+            queued,
+            left,
             opened,
             cap,
         )
-    return done
+    return Queued(queued, left)
 
 
 def _insert(cfg: config.Config, conn: db.Connection, file_id: int, params: dict[str, object]) -> int:
@@ -186,10 +183,6 @@ def clean_links(cfg: config.Config, conn: db.Connection) -> None:
             log.warning("conversions: %s not removed, tried again next run: %s", entry, e)
         else:
             log.info("conversions: removed %s: no open chapter's download is in it", entry)
-
-
-class NotQueuedError(Exception):
-    """A file `rewrite rebuild` named was not queued (exit 1); each is listed with why."""
 
 
 def download_chapters(conn: db.Connection, series_id: int) -> dict[str, list[db.Row]]:

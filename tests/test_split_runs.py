@@ -106,10 +106,6 @@ def test_side_chapters_are_never_parts():
 def test_every_member_is_a_confirmed_pipeline_file(member, why):
     files = [f("12.1", fid=1), f("12.2", fid=2, **member)]
     assert runs(files) == [], why
-    if "origin" in member:
-        assert runs(files, any_origin=True) == [Run(None, 12, (1, 2), 2)], "the census counts it"
-    else:
-        assert runs(files, any_origin=True) == [], "an unconfirmed file never joins even with any_origin=True"
 
 
 @budget(load="pure")

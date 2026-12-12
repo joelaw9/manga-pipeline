@@ -12,8 +12,9 @@ Planning is decode-free here: page sizes come from the plan's inventory, and the
 long-strip page's uniform-row profile; edge_rows: a slice candidate's edge rows) come from the plan's one decode per
 page. Execution renders the planned output pages (render).
 
-Layout (classify_layout): `layout:` in the series overrides; else book pages (book_chapter) of a series whose stored
-genres claim no strip are pages; else the page geometry; the genres' claims only flag a disagreement with the sample.
+Layout (classify_layout): book pages (book_chapter) of a series whose stored genres claim no strip are pages; else
+the page geometry; the genres' claims only flag a disagreement with the sample. An override's `layout:` is read by
+its callers (volumes.override_layout).
 """
 
 import itertools
@@ -29,7 +30,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import archive, db, images, volumes
+from manga_pipeline import archive, db, images
 
 
 class Restitch(TypedDict):
@@ -291,11 +292,6 @@ def geometry_share(chapter_pages: Iterable[Sequence[str | Path]], cfg: GeometryC
     return statistics.median(shares) if shares else 0
 
 
-def override_layout(override: volumes.Overrides) -> str | None:
-    """`layout:` from a series overrides mapping: "strip", "pages" or None (volumes.layout)."""
-    return volumes.layout(override)
-
-
 def layout_claims(genres: Iterable[str] | None, source: str) -> list[tuple[str, str, str]]:
     """Return [(what, claim, value)] of the layout claims of a series' genres (metadata check).
 
@@ -372,19 +368,16 @@ def claims_strip(genres: Iterable[str] | None) -> bool:
 
 def classify_layout(
     chapter_pages: Iterable[Sequence[str | Path]],
-    override: volumes.Overrides | None = None,
     genres: Iterable[str] | None = None,
     cfg: GeometryConfig = CONFIG,
 ) -> tuple[str, str, list[str]]:
     """Classify the series layout: return (layout, why, flags).
 
-    An override `layout:` decides; else "pages" when the stored genres claim no strip and every sampled chapter is a
-    book chapter; else the geometry check: continuous share >= STRIP_SHARE -> "strip", else "pages". flags: one
-    `layout-metadata` flag per claim of the genres (the series' stored genres) that disagrees with the sample's
-    verdict, the override aside. chapter_pages: the sampled chapters' page paths (required). cfg: {"restitch",
-    "slice_repair"} sections.
+    "pages" when the stored genres claim no strip and every sampled chapter is a book chapter; else the geometry check:
+    continuous share >= STRIP_SHARE -> "strip", else "pages". flags: one `layout-metadata` flag per claim of the genres
+    (the series' stored genres) that disagrees with the sample's verdict. chapter_pages: the sampled chapters' page
+    paths (required). cfg: {"restitch", "slice_repair"} sections.
     """
-    o = override_layout(override or {})
     chapters = list(chapter_pages)
     share = geometry_share(chapters, cfg)
     genres = list(genres or ())
@@ -399,8 +392,6 @@ def classify_layout(
         for source, claim, value in layout_claims(genres, "stored")
         if claim != verdict
     ]
-    if o:
-        return o, f"override layout: {o} ({why})", flags
     return verdict, why, flags
 
 
@@ -1173,7 +1164,7 @@ def ensure_series_layout(
     row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
     if row is not None:
         return row[0]
-    layout, _, _ = classify_layout(chapter_pages, None, genres)
+    layout, _, _ = classify_layout(chapter_pages, genres)
     with db.transaction(conn):
         inserted = conn.execute(
             """INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, %s, 'computed')

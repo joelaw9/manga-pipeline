@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw
 from manga_pipeline import archive, config, images
 from manga_pipeline.convert import image, pages, plan, vship
 
+from tests import base_cfg
 from tests import pages as test_pages
 
 NO_EDIT: plan.ChapterEdit = {
@@ -85,7 +86,7 @@ class Chapter:
         self.cbz = self.root / "chapter.cbz"
         archive.write(self.cbz, members)
         self.x = self.root / "x"
-        self.files, problems = pages.extract(self.cbz, self.x)
+        self.files, _, problems = pages.extract_members(self.cbz, self.x)
         assert not problems, problems
         self.measured = images.measure_pages(self.cbz)
         self.out, self.work, self.rendered_dir = self.root / "out", self.root / "work", self.root / "render"
@@ -116,9 +117,9 @@ class Chapter:
 
 def tool_paths():
     """Return the test config's paths of avifenc, jpegtran and oxipng, by tool name."""
-    return {name: str(config.abs_path(config.cached()["tools"][name])) for name in ("avifenc", "jpegtran", "oxipng")}
+    return {name: str(config.abs_path(base_cfg()["tools"][name])) for name in ("avifenc", "jpegtran", "oxipng")}
 
 
 def scorer():
     """Return a vship.Scorer of the test config's vship tool."""
-    return vship.Scorer(config.cached()["tools"]["vship"])
+    return vship.Scorer(base_cfg()["tools"]["vship"])

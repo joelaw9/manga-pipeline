@@ -117,7 +117,7 @@ def test_number_from_comicinfo_when_filename_has_none():
 @budget(load="pure")
 def test_comicinfo_number_numbers_an_unnumbered_name():
     it = parse_name("MangaK_Chapte 58", {"Number": "59"}, NAMES)
-    assert (it.kind, it.number, it.title, it.notes) == (MAIN, "59", "Chapte 58", ["number from ComicInfo"]), (
+    assert (it.kind, it.number, it.title) == (MAIN, "59", "Chapte 58"), (
         "numbered by ComicInfo, the name kept as the title"
     )
 
@@ -546,10 +546,9 @@ def test_file_name_needs_a_number():
 
 @budget(load="pure")
 def test_parse_handles_non_decimal_comicinfo_number_on_hyphen_chapter_and_ignores_fullwidth_digits():
-    """M16: hyphen chapters with non-decimal ComicInfo Number note disagreement; fullwidth digits do not match."""
+    """M16: a hyphen chapter keeps its name's number beside a non-decimal ComicInfo Number; fullwidth digits miss."""
     item = names.parse("Chapter 45-1", "45-1")
     assert item.number == "45.1"
-    assert any("disagrees with ComicInfo Number 45-1" in n for n in item.notes), item.notes
     fw = names.parse("Chapter \uff12\uff16.\uff11\uff10")
     assert fw.number is None, f"fullwidth digits must not match ASCII chapter regex: {fw}"
     # R6: fullwidth digits must not match CI_NUMBER, NUM_DOT, VOLUME_ONLY, SEASON_TAG, or RATING.

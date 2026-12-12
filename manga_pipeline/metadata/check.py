@@ -99,7 +99,7 @@ def due(ctx: workflow.Context) -> list[int]:
             AND (k.series_id IS NULL OR k.urgent OR (k.data_version = 0 AND k.next_check_at IS NULL)
                 OR k.next_check_at <= %(now)s)
         ORDER BY k.next_check_at NULLS FIRST, s.id""").format(scope=workflow.SCOPE),
-        {**workflow.scope_params(ctx.cfg), "now": workflow.now(ctx.conn)},
+        {**workflow.scope_params(ctx.cfg), "now": db.now(ctx.conn)},
     ).fetchall()
     always = [r[0] for r in rows if r[1]]
     others = [r[0] for r in rows if not r[1]][: ctx.cfg["metadata"]["checks_per_run"]]
@@ -160,7 +160,7 @@ def run(ctx: workflow.Context, clients: sources.Sources, series_id: int) -> bool
     )
     lost_cover = kid is not None and written_sha is not None and not ctx.kavita.has_uploaded_cover(kid)
     cover = covers.pick(ctx, clients, manga_rows, records, series=series)
-    now = workflow.now(conn)
+    now = db.now(conn)
     with db.transaction(conn):
         if _ids_changed(conn, series, stored):
             return False
@@ -281,7 +281,7 @@ def _put_off(ctx: workflow.Context, series_id: int) -> None:
     """
     conn = ctx.conn
     series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (series_id,))
-    now = workflow.now(conn)
+    now = db.now(conn)
     later = (datetime.fromisoformat(now) + timedelta(days=ctx.cfg["metadata"]["quiet_days"])).isoformat()
     with db.transaction(conn):
         conn.execute(

@@ -19,8 +19,8 @@ Every lookup reads the store index (index): every active decision, each key pars
 store's version (database id, largest decision id, largest act id, the open candidates Claude was unsure of) and
 read again when the version moves. Every writer moves it: a decision is inserted (a new id), or retired or restored by
 an act (a new act id); write transactions never overlap (db.transaction). A script or schema step that changes
-junk_decision rows without a new id or act runs while no part runs (lock.IDLE exclusive), as
-scripts/mark_bundle_rows.py does, or a running process keeps its old index.
+junk_decision rows without a new id or act runs while no part runs (lock.IDLE exclusive), or a running process keeps
+its old index.
 """
 
 import itertools
@@ -67,7 +67,6 @@ AGREE_SERIES = 2  # how many other series must agree by default (plan phase-10-6
 PAGE_AGREE_JUNK_SERIES = 1  # page junk agrees from 1 other series (Exp 1: 57/57 = 100%)
 BAND_SINGLE_SERIES_THRESHOLD = 0  # band junk agrees from 1 other series at Hamming 0 (Exp 1: 33/33 = 100%)
 PIECE_AGREE_THRESHOLD = 2  # piece junk agrees from >=2 other series at Hamming <= 2 (Phase 0: 302/303 = 99.67%)
-NEVER_AGREED: tuple[str, ...] = ()  # unit kinds agreement never decides
 AGREED_JUNK_ONLY = ("frame", "logo", "piece")  # unit kinds agreement decides only to junk (no agreed keep)
 # An active decision decides units; a superseded or retired one is history (SPEC "Junk decisions", decisions).
 ACTIVE = sql.SQL("superseded_by IS NULL AND retired_by IS NULL")
@@ -524,8 +523,6 @@ class Decisions:
         Suppressed when this series holds an unsure candidate or its own non-`ml` decision matching across
         AGREE_KINDS[kind].
         """
-        if kind in NEVER_AGREED:
-            return None
         agree_kinds = AGREE_KINDS[kind]
         if any(
             cand_kind in agree_kinds and matches(cand_key, key)

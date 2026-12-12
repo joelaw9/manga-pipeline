@@ -135,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")
     args = parse(argv)
-    cfg = config.init(args.config)
+    cfg = config.load(args.config)
     try:
         preflight.run(cfg, CHECKS)
     except preflight.PreflightError as e:

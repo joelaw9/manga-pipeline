@@ -8,17 +8,14 @@ Claude) is review_run. A frame junk decision's overriding page keeps (A24: page_
 from collections.abc import Sequence
 from typing import NamedTuple
 
-from manga_pipeline import config, db, workflow
+from manga_pipeline import config, db
 from manga_pipeline.db import sql
+from manga_pipeline.errors import Refused
 from manga_pipeline.junk import candidates, chapter_scan, groups, store
 from manga_pipeline.stages import junk as junk_stage
 
 REVIEW_ID_VARIABLE = "MANGA_JUNK_REVIEW_ID"  # set by junk review in Claude's environment
 VERDICTS = ("junk", "keep", "unsure")
-
-
-class Refused(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
-    """The command refuses: the item is not in the state it needs."""
 
 
 def reviewable(conn: db.Connection, cfg: config.Config) -> list[db.Row]:
@@ -205,7 +202,7 @@ def check_series_in_scope(conn: db.Connection, series: db.Row, label: str, revie
         return series
     if series["rules_key"] is None:
         msg = f"{label}: this review listed no candidate of its series (no rules key)"
-        raise workflow.Refused(msg)
+        raise Refused(msg)
     key = store.series_key(series)
     listed = conn.execute(
         "SELECT 1 FROM junk_candidate WHERE review_id = %s AND review_open = 1 AND series_key = %s LIMIT 1",
@@ -213,7 +210,7 @@ def check_series_in_scope(conn: db.Connection, series: db.Row, label: str, revie
     ).fetchone()
     if listed is None:
         msg = f"{label}: this review listed no candidate of its series ({key})"
-        raise workflow.Refused(msg)
+        raise Refused(msg)
     return series
 
 

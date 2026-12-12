@@ -334,3 +334,14 @@ def test_override_range_rejects_empty_dash_and_non_decimal_values(tmp_path, bad)
     write_override(tmp_path, "BadRange", f"volumes:\n  1: {bad}\n")
     with pytest.raises(volumes.OverrideError, match="chapter range"):
         volumes.override_file(tmp_path, "BadRange")
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("override", "want"),
+    [({}, None), ({"layout": None}, None), ({"layout": " Pages "}, "pages"), ({"layout": "STRIP"}, "strip")],
+    ids=["absent", "null", "padded-pages", "upper-strip"],
+)
+def test_override_layout_values(override, want):
+    """The overrides `layout:` is "strip", "pages" or absent, read stripped and case-folded."""
+    assert volumes.layout(override) == want, "read stripped and case-folded"

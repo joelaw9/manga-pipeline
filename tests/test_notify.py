@@ -4,10 +4,11 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import config, db, export, notify, status, workflow
+from manga_pipeline import db, export, notify, status, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.errors import Unreachable
 
+from tests import base_cfg
 from tests.builders import add_chapter, add_series, db_row, one, site_cfg
 from tests.fakes.discord import FakeDiscord
 from tests.timing import budget
@@ -214,7 +215,7 @@ def test_status_shows_the_reports_not_sent_and_the_titles_changed(conn):
         notify.queue(conn, "title", 9, 'series 9 (N): AniList title changed: "A" -> "B"', "rename it in Kavita")
         conn.execute("UPDATE notification SET failed = 'HTTP 400 from discord webhook' WHERE text = 'b'")
     with conn.transaction():
-        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
     assert any(line.startswith("  2 queued, the oldest since ") for line in lines), "SPEC 'Needs human': unsent shown"
     assert "  refused: b: HTTP 400 from discord webhook" in lines, "a refused report is shown with why"
     assert any(line.startswith('  series 9 (N): AniList title changed: "A" -> "B" (seen ') for line in lines), (
@@ -228,6 +229,6 @@ def test_status_lists_title_changes_of_the_last_30_days_only(conn):
         notify.queue(conn, "title", 9, 'series 9 (N): AniList title changed: "A" -> "B"', "rename it in Kavita")
         conn.execute("UPDATE notification SET queued_at = '2020-01-01T00:00:00+00:00'")
     with conn.transaction():
-        lines = status.report(conn, config.cached()["workflow"]["attempt_limit"])
+        lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
     at = lines.index("Series titles changed at the sources (last 30 days):")
     assert lines[at + 1] == "  none", "SPEC 'Retroactive updates': status lists the changes of the last 30 days"

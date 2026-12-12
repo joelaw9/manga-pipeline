@@ -316,12 +316,12 @@ def image_tools(cfg: config.Config) -> str | None:
     ]
     if missing:
         problems.append(f"not an existing file: {', '.join(missing)}")
-    if avif := pillow_avif(cfg):
+    if avif := _pillow_avif():
         problems.append(avif)
     return "; ".join(problems) or None
 
 
-def pillow_avif(_cfg: config.Config) -> str | None:
+def _pillow_avif() -> str | None:
     """Check that Pillow decodes AVIF."""
     return None if pil_features.check("avif") else "Pillow lacks AVIF support"
 

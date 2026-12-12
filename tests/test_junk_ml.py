@@ -11,7 +11,7 @@ import pytest
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
-from manga_pipeline import config, db, errors, incidents, status, strip, workflow
+from manga_pipeline import config, db, errors, incidents, status, strip
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
@@ -159,7 +159,7 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
     monkeypatch.setattr(
         ml_scorer,
         "_cpu_session",
-        lambda path: _FakeClipSession() if path.name == "clip.onnx" else head,
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else head,
     )
     bank = _bank()
     idx = store.index_of([])
@@ -183,7 +183,7 @@ def test_ml_embeddings_sync_missing_embeds_active_non_ml_only(tmp_path, monkeypa
     monkeypatch.setattr(
         ml_scorer,
         "_cpu_session",
-        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
     )
     decided_dir = Path(cfg["paths"]["candidates"]) / candidates.DECIDED
     for name in ("img-1", "img-ml"):
@@ -305,7 +305,7 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     monkeypatch.setattr(
         ml_scorer,
         "_cpu_session",
-        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(prob),
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(prob),
     )
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
@@ -391,7 +391,7 @@ def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
         monkeypatch.setattr(
             ml_scorer,
             "_cpu_session",
-            lambda path, o=out: _FakeClipSession() if path.name == "clip.onnx" else _BadHead(o),
+            lambda path, _threads, o=out: _FakeClipSession() if path.name == "clip.onnx" else _BadHead(o),
         )
         with pytest.raises(errors.Unreachable, match=pat):
             ml_scorer.clip_sha256(cfg)  # the load's probe runs the head
@@ -410,9 +410,21 @@ def test_bad_head_shape_is_unreachable(tmp_path, monkeypatch):
             raise ort_errors.InvalidArgument(str(feed["pixel_values"].dtype))
 
     cases: list[tuple[str, Any, str]] = [
-        ("clip_head_width", lambda path: _FakeClipSession() if path.name == "clip.onnx" else _WideHead(0.5), "width"),
-        ("clip_dim", lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5), "dim"),
-        ("clip_ort", lambda path: _RefusingClip() if path.name == "clip.onnx" else _FakeHeadSession(0.5), "InvalidArg"),
+        (
+            "clip_head_width",
+            lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _WideHead(0.5),
+            "width",
+        ),
+        (
+            "clip_dim",
+            lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+            "dim",
+        ),
+        (
+            "clip_ort",
+            lambda path, _threads: _RefusingClip() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+            "InvalidArg",
+        ),
     ]
     for model_id, session, pat in cases:
         folder = _make_bundle(tmp_path, model_id=model_id)
@@ -444,7 +456,7 @@ def test_small_bank_is_unreachable(tmp_path, monkeypatch):
     monkeypatch.setattr(
         ml_scorer,
         "_cpu_session",
-        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
     )
     rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
     inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
@@ -462,7 +474,7 @@ def test_bank_survives_head_retrain(tmp_path, monkeypatch):
     monkeypatch.setattr(
         ml_scorer,
         "_cpu_session",
-        lambda path: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
     )
     cfgs: list[config.Config] = [
         {**base, "paths": {**base["paths"], "ml_models": str(models)}, "junk": {**base["junk"], "ml_model": m}}
@@ -668,7 +680,7 @@ def test_undo_of_ml_sticks(tmp_path, monkeypatch):
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     undone_key, near_key = "c1d84387cf25a7a5|1.0", "c1d84387cf25a7a6|1.0"  # 2 bits apart
     with closing(db.connect(cfg)) as conn:
-        at = workflow.now(conn)
+        at = db.now(conn)
         with db.transaction(conn):
             act = store.new_act(conn, "ml auto-junk chapter 1", at)
             row: Any = {
@@ -873,7 +885,7 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
             return _FakeClipSession()
         return _FakeHeadSession(0.5)
 
-    monkeypatch.setattr(ml_scorer, "_cpu_session_threads", _fake_session)
+    monkeypatch.setattr(ml_scorer, "_cpu_session", _fake_session)
     decided_dir = Path(cfg["paths"]["candidates"]) / candidates.DECIDED
     for name in ("b-1", "b-2", "b-3"):
         (decided_dir / name).mkdir(parents=True, exist_ok=True)
