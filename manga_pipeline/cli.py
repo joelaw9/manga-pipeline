@@ -37,6 +37,7 @@ from manga_pipeline import (
     library_copy,
     lock,
     logs,
+    page_removal,
     pause,
     preflight,
     process,
@@ -150,6 +151,9 @@ SOURCE_MEASURE_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT)
 REBUILD_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SHARE_SPACE)
 # rewrite restore reads previous versions in retention and Kavita's progress, and queues work that keeps the files.
 RESTORE_CHECKS = (*REBUILD_CHECKS, preflight.SERVICE_SETTINGS)
+# rewrite remove-pages writes the copy into staging (as file remove writes on the share), reads Kavita, and its
+# --dry-run writes PNGs into the scratch folder.
+REMOVE_PAGES_CHECKS = (*REMOVE_CHECKS, preflight.SHARE_SPACE, preflight.SERVICE_SETTINGS, preflight.SCRATCH_SPACE)
 # source sample reads library files and runs the junk stage's scan and OCR in the scratch folder.
 SAMPLE_CHECKS = (
     *LOCKED_CHECKS,
@@ -502,6 +506,19 @@ def rewrite_restore(cfg: config.Config, args: argparse.Namespace) -> None:
     if listed:
         msg = f"{len(listed)} file(s) not queued"
         raise restore.NotRestoredError(msg)
+
+
+def rewrite_remove_pages(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Queue the removal of named pages from a published file (`rewrite remove-pages`); print what was queued.
+
+    --dry-run writes the pages and their neighbours as PNG and queues nothing. page_removal.NotQueuedError (exit 1)
+    when it is not queued.
+    """
+    locked = locked_connection(conn)
+    if args.dry_run:
+        _lines(page_removal.preview(cfg, locked, args.file_id, args.pages))
+        return
+    print(page_removal.run(workflow.context(cfg, locked, "export"), args.file_id, args.pages))
 
 
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -988,6 +1005,7 @@ COMMANDS = {
     "rewrite retry": Command((), None, None, (), _unlocked(rewrite_retry)),
     "rewrite rebuild": Command((), None, None, REBUILD_CHECKS, _unlocked(rewrite_rebuild)),
     "rewrite restore": Command((), None, None, RESTORE_CHECKS, _unlocked(rewrite_restore)),
+    "rewrite remove-pages": Command((), S, None, REMOVE_PAGES_CHECKS, rewrite_remove_pages),
     "junk list": Command((), None, None, (), _unlocked(junk_list)),
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
@@ -1162,6 +1180,15 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     restore_ = rewrites.add_parser("restore", help="put files' previous versions back from retention")
     restore_.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")
     restore_.set_defaults(command="rewrite restore")
+    remove_pages = rewrites.add_parser("remove-pages", help="take named pages out of a published file")
+    remove_pages.add_argument("file_id", type=int, metavar="FILE_ID", help="published file id")
+    remove_pages.add_argument(
+        "pages", type=int, nargs="+", metavar="PAGE", help="pages to remove (from 0, the library file's archive order)"
+    )
+    remove_pages.add_argument(
+        "--dry-run", action="store_true", help="write the pages and their neighbours as PNG; queue nothing"
+    )
+    remove_pages.set_defaults(command="rewrite remove-pages")
 
 
 def _junk_commands(command: argparse.ArgumentParser) -> None:
@@ -1507,6 +1534,7 @@ def _run(
         rename.RenameError,
         conversions.NotQueuedError,
         restore.NotRestoredError,
+        page_removal.NotQueuedError,
         file_remove.NotRemovedError,
         late.LateError,
         check.CheckError,

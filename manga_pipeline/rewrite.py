@@ -622,14 +622,19 @@ def page_count(cbz: Path) -> int:
         return len(archive.archive_pages(z.namelist()))
 
 
-def copy_replacing(source: Path, dest: Path, name: str, data: bytes) -> int:
+def copy_replacing(source: Path, dest: Path, name: str, data: bytes, omit: Collection[str] = ()) -> int:
     """Write dest: source's members in order, members matching archive.same_member(..., name) replaced by data.
 
-    For ComicInfo.xml this strips any non-junk ComicInfo.xml at any depth; data is stored last. Every other member's
-    bytes are copied unchanged, checked by CRC against the source. Returns dest's size.
+    For ComicInfo.xml this strips any non-junk ComicInfo.xml at any depth; data is stored last. The members named in
+    omit are left out (a page removal's pages). Every other member's bytes are copied unchanged, checked by CRC against
+    the source. Returns dest's size.
     """
     with zipfile.ZipFile(source) as z:
-        members = [(i.filename, z.read(i), i.CRC) for i in z.infolist() if not archive.same_member(i.filename, name)]
+        members = [
+            (i.filename, z.read(i), i.CRC)
+            for i in z.infolist()
+            if not archive.same_member(i.filename, name) and i.filename not in omit
+        ]
     size = archive.write(dest, [*((n, d) for n, d, _ in members), (name, data)])
     try:
         archive.verify_crcs(
@@ -882,7 +887,7 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
 
     Renamed in before a crash recorded it: STEP_RENAMED is recorded. A restore not renamed in makes its staged link
     (again); a better copy or conversion raises FileNotFoundError (recorded on the row without silently dropping its
-    handled record); a metadata or cover rewrite not renamed in is given up.
+    handled record); a metadata or cover rewrite or a page removal not renamed in is given up.
     """
     cfg, conn = ctx.cfg, ctx.conn
     staged = config.to_local(cfg, row["pending_staged"])
@@ -893,7 +898,9 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
             return record_step(conn, row["id"], STEP_RENAMED)
         _link_previous(cfg, row["pending_copy"]["previous"], staged)
         return step
-    if step >= STEP_RETAINED and _renamed(cfg, row, target, old):
+    # a removal keeps its name and may hold no ComicInfo Volume the row names: told apart by inode as a restore is
+    renamed = _restore_renamed if row["pending_removed"] is not None else _renamed
+    if step >= STEP_RETAINED and renamed(cfg, row, target, old):
         return record_step(conn, row["id"], STEP_RENAMED)
     if row["pending_copy"] is not None:
         msg = f"staged file {row['pending_staged']} is gone"
@@ -962,13 +969,16 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
 
     Its pending fields are cleared; the series is due a scan. A join's row then becomes chapter N (_joined); a better
     copy's holds no parts, and records its original and the old file's retention link as its previous version, with
-    that version's row (previous_values; SPEC "Retroactive updates"). A restore settles apart (_settle_restore).
+    that version's row (previous_values; SPEC "Retroactive updates"). A page removal is a replace too: its previous
+    version and row are recorded, its pages_out loses the removed pages, the rest of the row stays. A restore settles
+    apart (_settle_restore).
     """
     if is_restore(row):
         _settle_restore(conn, row)
         return
     with db.transaction(conn):
-        before = _version(conn, row["id"]) if row["pending_copy"] else None
+        replace = bool(row["pending_copy"]) or row["pending_removed"] is not None
+        before = _version(conn, row["id"]) if replace else None
         if row["pending_parts"]:
             _joined(conn, row)
         extra_sets = sql.SQL("")
@@ -982,13 +992,17 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
                 sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values
             )
             extra_params = list(values.values())
+        elif row["pending_removed"] is not None:  # a page removal: the file has fewer pages; junk counts decisions only
+            extra_sets = sql.SQL(", pages_out = pages_out - %s")
+            extra_params = [len(row["pending_removed"])]
         updated = db.one_row(
             conn,
             sql.SQL("""UPDATE published_file SET library_path = pending_path, size = pending_size,
                 comicinfo_volume = pending_volume, volume_source = pending_volume_source,
                 comicinfo_title = pending_title, unedited = pending_unedited,
                 cover_state = coalesce(pending_cover, cover_state),
-                previous = CASE WHEN pending_copy IS NOT NULL THEN pending_previous ELSE previous END,
+                previous = CASE WHEN pending_copy IS NOT NULL OR pending_removed IS NOT NULL THEN pending_previous
+                    ELSE previous END,
                 {}, pending_error = NULL, pending_attempts = 0,
                 indexed_since = %s, wait_charges = 0{}
             WHERE id = %s RETURNING *""").format(_set_null(PENDING), extra_sets),
