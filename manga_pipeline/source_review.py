@@ -1,20 +1,25 @@
 """Source review (SPEC "Source review"): the `source` commands but `sample`, and what they share.
 
-Each command returns the lines it prints (the entry point prints them). `survey`, `measure` and `search` change
-nothing; `switch`, `replace` and `retire` change Suwayomi's library and download queue and the series' manga links,
-nothing else; `new` also adds a new series' row, `replace` also records each file's chosen copy (take_chapter).
+Each command returns the lines it prints (the entry point prints them). `survey`, `measure`, `search` and `candidates`
+change nothing; `switch`, `replace`, `retire` and `migrate` change Suwayomi's library and download queue and the
+series' manga links, nothing else; `new` also adds a new series' row, `replace` also records each file's chosen copy
+(take_chapter).
 Every path is a stored path made local (config.to_local).
 """
 
 import statistics
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
+
+from rapidfuzz import fuzz
 
 from manga_pipeline import (
     archive,
     config,
     db,
+    discovery,
     errors,
     identify,
     library_copy,
@@ -26,7 +31,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import check
+from manga_pipeline.metadata import check, refresh
 from manga_pipeline.replies import suwayomi as suwayomi_replies
 
 RECENT = 10  # a series' combined measures are over its latest this many confirmed published files
@@ -354,22 +359,27 @@ def _disambiguate_exact(
     return matched[0] if len(matched) == 1 else "ambiguous"
 
 
-def _search_source(ctx: workflow.Context, source_id: str, known: Sequence[str], rows: Sequence[db.Row]) -> str:
-    """Return 1 source's line: the manga found, its chapters, coverage, numbering, library and link."""
+def _hits(ctx: workflow.Context, source_id: str, known: Sequence[str]) -> list[suwayomi_replies.Manga]:
+    """Return a source's search hits for every name of known, pooled: each manga once, in the order first found."""
     hits: dict[int, suwayomi_replies.Manga] = {}
     for query in known:
         for hit in ctx.suwayomi.search_source(source_id, query):
             hits[hit["id"]] = hit
-    hit_list = list(hits.values())
+    return list(hits.values())
+
+
+def _search_source(ctx: workflow.Context, source_id: str, known: Sequence[str], rows: Sequence[db.Row]) -> str:
+    """Return 1 source's line: the manga found, its chapters, coverage, numbering, library and link."""
+    hit_list = _hits(ctx, source_id, known)
     ref = reference(rows)
     picked = sample_files(rows, SAMPLE_CHAPTERS)
     found = redownload.pick_manga(hit_list, known)
     if found is None:
         tie = _disambiguate_exact(ctx, hit_list, known, ref, picked)
         if tie is None:
-            return f"no match ({len(hits)} hits)"
+            return f"no match ({len(hit_list)} hits)"
         if isinstance(tie, str):
-            return f"no match ({len(hits)} hits, {tie})"
+            return f"no match ({len(hit_list)} hits, {tie})"
         found, listed, agree = tie
     else:
         listed = chapters(ctx, found)
@@ -385,7 +395,235 @@ def _search_source(ctx: workflow.Context, source_id: str, known: Sequence[str], 
     )
 
 
-# ---------------------------------------------------------------- switch, replace, retire
+# ---------------------------------------------------------------- candidates
+
+
+CANDIDATE_NAMES = 8  # names a candidates search sends to each source (redownload.MAX_SEARCH_NAMES: a re-download's)
+CANDIDATE_RATIO = 45  # fuzzy ratio a hit's title needs to a known name to be a candidate
+CANDIDATES_PER_SOURCE = 3  # the closest titles of a source kept as candidates
+
+
+class Served(NamedTuple):
+    """A candidate's chapters as read: what its source served, judged against the series."""
+
+    keys: int  # its distinct chapter keys
+    top: float | None  # its highest chapter number
+    listed: int  # the series' published chapter keys it lists
+    fill: tuple[suwayomi_replies.Chapter, ...]  # the chapters migrate would queue (fill)
+
+
+NOT_SERVED = Served(0, None, 0, ())  # a candidate whose source could not serve its chapters
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A Suwayomi manga that may be the series (SPEC "Source review", step 8)."""
+
+    manga_id: int
+    title: str
+    source: str  # its source's display name
+    source_rank: int  # its source's place in sources.ranking; a source not ranked after every ranked one
+    ratio: float  # its title's best fuzzy ratio to a known name
+    exact: bool  # its title equals a known name by names.key
+    unserved: str | None  # why its source could not serve its chapters (served is then NOT_SERVED); None when it did
+    served: Served
+    in_library: bool
+    linked_to: int | None  # the other series linking it: it cannot be migrated to
+    sharers: tuple[suwayomi_replies.Manga, ...]  # the other library manga with its download folder (to --retire)
+
+
+@dataclass(frozen=True)
+class Linked:
+    """A manga linked to the series, listed apart from the candidates."""
+
+    manga_id: int
+    title: str
+    found: bool  # Suwayomi still has it
+    source: str | None  # its source's display name; None when not installed or Suwayomi has no such manga
+    in_library: bool
+
+
+@dataclass(frozen=True)
+class Ranking:
+    """What candidates lists: the candidates best first, the linked manga, the sources that could not answer."""
+
+    candidates: tuple[Candidate, ...]
+    linked: tuple[Linked, ...]
+    unserved_sources: tuple[str, ...]  # "<source>: why", as source search prints it
+    published_keys: int  # the series' published chapter keys
+    top: float | None  # the series' highest published chapter number
+
+
+def rank(ctx: workflow.Context, series_id: int, source_names: Sequence[str]) -> Ranking:
+    """Return the Suwayomi manga that may be the series, best first (SPEC "Source review", step 8). Changes nothing.
+
+    source_names: the sources to search; none: sources.ranking's (an uninstalled one listed as not searched), then
+    those of the linked manga.
+    """
+    with ctx.conn.transaction():
+        series = reviewed(ctx, series_id)
+        rows = published(ctx.conn, series_id)
+        links = ctx.conn.execute(
+            "SELECT manga_id, title FROM suwayomi_manga WHERE series_id = %s ORDER BY manga_id", (series_id,)
+        ).fetchall()
+        comicinfo = [
+            r[0]
+            for r in ctx.conn.execute(
+                "SELECT DISTINCT comicinfo_series FROM published_file WHERE series_id = %s ORDER BY 1", (series_id,)
+            )
+        ]
+        known = redownload.known_names(ctx, series, [*(r["title"] for r in links), *comicinfo])
+    linked_rows = [_linked(ctx, r["manga_id"], r["title"]) for r in links]
+    installed = {s["displayName"]: s for s in ctx.suwayomi.sources()}
+    ranking: list[str] = ctx.cfg["sources"]["ranking"]
+    wanted = source_names or [*ranking, *(m.source for m in linked_rows if m.source is not None)]
+    keys = {k for n in known if (k := names.key(n))}
+    published_keys = {validation.chapter_key(r["identity"]) for r in rows}
+    folders = discovery.by_folder(workflow.suwayomi_library(ctx))
+    linked_ids = {m.manga_id for m in linked_rows}
+    found: list[Candidate] = []
+    unserved: list[str] = []
+    for name in dict.fromkeys(wanted):
+        if name not in installed:
+            unserved.append(f"{name}: not installed" if source_names else f"{name}: not installed, not searched")
+            continue
+        source = installed[name]
+        try:
+            close = _close_hits(ctx, source["id"], known, keys, linked_ids)
+        except suwayomi.SourceUnavailableError as e:
+            unserved.append(f"{name}: the source cannot answer: {str(e).splitlines()[0]}")
+            continue
+        for ratio, hit in close:
+            try:  # 1 hit its source cannot serve leaves the source's other hits
+                served, why = _served(ctx, series_id, hit, published_keys), None
+            except suwayomi.SourceUnavailableError as e:
+                served, why = NOT_SERVED, str(e).splitlines()[0]
+            link = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (hit["id"],)).fetchone()
+            folder = suwayomi.download_folders(source, hit["title"])
+            found.append(
+                Candidate(
+                    manga_id=hit["id"],
+                    title=hit["title"],
+                    source=name,
+                    source_rank=ranking.index(name) if name in ranking else len(ranking),
+                    ratio=ratio,
+                    exact=names.key(hit["title"]) in keys,
+                    unserved=why,
+                    served=served,
+                    in_library=hit["inLibrary"],
+                    linked_to=None if link is None else link["series_id"],
+                    sharers=tuple(m for m, _ in folders.get(folder, []) if m["id"] != hit["id"]),
+                )
+            )
+    found.sort(key=_order_key)
+    numbers = [n for r in rows if (n := number(r["identity"])) is not None]
+    return Ranking(tuple(found), tuple(linked_rows), tuple(unserved), len(published_keys), max(numbers, default=None))
+
+
+def _order_key(c: Candidate) -> tuple[bool, bool, bool, float, int, int, int]:
+    """Return a candidate's place: another series' last, then unserved; then exact title, ratio, keys listed, fill."""
+    return (
+        c.linked_to is not None,
+        c.unserved is not None,
+        not c.exact,
+        -c.ratio,
+        -c.served.listed,
+        -len(c.served.fill),
+        c.source_rank,
+    )
+
+
+def _close_hits(
+    ctx: workflow.Context, source_id: str, known: Sequence[str], keys: set[str], linked_ids: set[int]
+) -> list[tuple[float, suwayomi_replies.Manga]]:
+    """Return a source's hits that may be the series, closest title first.
+
+    Each at least CANDIDATE_RATIO, not linked to the series; at most CANDIDATES_PER_SOURCE.
+    """
+    hits = [h for h in _hits(ctx, source_id, known[:CANDIDATE_NAMES]) if h["id"] not in linked_ids]
+    scored = sorted(((_ratio(h["title"], keys), h) for h in hits), key=lambda t: (-t[0], t[1]["id"]))
+    return [(ratio, h) for ratio, h in scored if ratio >= CANDIDATE_RATIO][:CANDIDATES_PER_SOURCE]
+
+
+def _ratio(title: str, keys: set[str]) -> float:
+    """Return a title's best fuzzy ratio to the known names' keys."""
+    return max((fuzz.ratio(names.key(title), k) for k in keys), default=0.0)
+
+
+def _linked(ctx: workflow.Context, manga_id: int, stored_title: str) -> Linked:
+    """Return a linked manga as candidates lists it apart."""
+    found = ctx.suwayomi.manga(manga_id)
+    if found is None:
+        return Linked(manga_id, stored_title, found=False, source=None, in_library=False)
+    source = None if found["source"] is None else found["source"]["displayName"]
+    return Linked(manga_id, found["title"], found=True, source=source, in_library=found["inLibrary"])
+
+
+def _served(
+    ctx: workflow.Context, series_id: int, hit: suwayomi_replies.Manga, published_keys: set[validation.ChapterKey]
+) -> Served:
+    """Return a hit's chapters as read; SourceUnavailableError when its source cannot serve them."""
+    listed = chapters(ctx, hit)
+    keys = chapter_keys(listed)
+    queue, _ = fill(ctx.conn, series_id, listed)
+    numbers = [n for c in listed if (n := redownload.numbering(c)[1]) is not None]
+    return Served(len(keys), max(numbers, default=None), len(keys & published_keys), tuple(queue))
+
+
+def candidates(ctx: workflow.Context, series_id: int, source_names: Sequence[str]) -> list[str]:
+    """Return rank's candidates as printed (SPEC "Source review", step 8)."""
+    ranked = rank(ctx, series_id, source_names)
+    out = list(ranked.unserved_sources)
+    sample = next((c for c in ranked.candidates if c.unserved is None and c.linked_to is None), None)
+    for c in ranked.candidates:
+        out.append(_candidate_text(c, ranked))
+        if c is sample:
+            out.append(f"  check its pages first: source sample {series_id} {c.manga_id}")
+    if not ranked.candidates:
+        out.append("no candidate")
+    out += map(_linked_text, ranked.linked)
+    return out
+
+
+def _linked_text(m: Linked) -> str:
+    """Return a linked manga's line."""
+    if not m.found:
+        return f"linked: manga {m.manga_id} {m.title}: Suwayomi has none"
+    library = "in" if m.in_library else "not in"
+    return f"linked: manga {m.manga_id} {m.title}: {m.source or 'source not installed'}, {library} Suwayomi's library"
+
+
+def _num(n: float | None) -> str:
+    return "-" if n is None else names.fmt_num(n)
+
+
+def _chapter_range(rows: Sequence[suwayomi_replies.Chapter]) -> str:
+    """Return the first and last of chapters as printed, or nothing for none."""
+    return f" ({rows[0]['name']} to {rows[-1]['name']})" if rows else ""
+
+
+def _candidate_text(c: Candidate, ranked: Ranking) -> str:
+    """Return a candidate's line."""
+    head = f"manga {c.manga_id} {c.title}: {c.source}, title ratio {c.ratio:.0f}"
+    if c.unserved is not None:
+        return f"{head}: its source cannot serve its chapters: {c.unserved}"
+    parts = [
+        head,
+        f"{c.served.keys} chapter keys",
+        f"top {_num(c.served.top)} (series {_num(ranked.top)})",
+        f"lists {c.served.listed} of {ranked.published_keys} published keys",
+        f"fills {len(c.served.fill)}{_chapter_range(c.served.fill)}",
+        f"{'in' if c.in_library else 'not in'} Suwayomi's library",
+    ]
+    if c.linked_to is not None:
+        parts.append(f"linked to series {c.linked_to}: cannot be migrated to")
+    if c.sharers:
+        others = ", ".join(f"{m['id']} {m['title']}" for m in c.sharers)
+        parts.append(f"library manga with its download folder (--retire): {others}")
+    return ", ".join(parts)
+
+
+# ---------------------------------------------------------------- switch, replace, retire, migrate
 
 
 def switch(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
@@ -394,13 +632,34 @@ def switch(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
     The link is written first: a library manga with no link would be discovered as a new series. A no-op on a manga
     already linked and in the library.
     """
+    found, _ = _check_switch(ctx, series_id, manga_id)
+    return _apply_switch(ctx, series_id, found)
+
+
+def _check_switch(
+    ctx: workflow.Context, series_id: int, manga_id: int
+) -> tuple[suwayomi_replies.Manga, suwayomi_replies.Source]:
+    """Return the manga switch links and its source; refused (exit 2) as switch refuses it. Changes nothing."""
     reviewed(ctx, series_id)
-    found, _ = manga(ctx, manga_id)
+    found = manga(ctx, manga_id)
+    _refuse_linked_elsewhere(ctx.conn, series_id, manga_id)
+    return found
+
+
+def _refuse_linked_elsewhere(conn: db.Connection, series_id: int, manga_id: int) -> db.Row | None:
+    """Return the manga's link to the series, None when it has none; refused (exit 2) when another series links it."""
+    row = conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (manga_id,)).fetchone()
+    if row is not None and row["series_id"] != series_id:
+        msg = f"manga {manga_id} is linked to series {row['series_id']}"
+        raise workflow.Refused(msg)
+    return row
+
+
+def _apply_switch(ctx: workflow.Context, series_id: int, found: suwayomi_replies.Manga) -> list[str]:
+    """Link the checked manga and add it to Suwayomi's library; the link is checked again in its transaction."""
+    manga_id = found["id"]
     with db.transaction(ctx.conn):
-        row = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (manga_id,)).fetchone()
-        if row is not None and row["series_id"] != series_id:
-            msg = f"manga {manga_id} is linked to series {row['series_id']}"
-            raise workflow.Refused(msg)
+        row = _refuse_linked_elsewhere(ctx.conn, series_id, manga_id)
         if row is not None and found["inLibrary"]:
             return [
                 f"manga {manga_id} is already linked to series {series_id} and in Suwayomi's library: nothing changed"
@@ -578,6 +837,24 @@ def retire(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
     Out of the library first: a library manga with no link would be discovered as a new series.
     """
     reviewed(ctx, series_id)
+    others = [
+        other
+        for (other,) in ctx.conn.execute(
+            "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s AND manga_id <> %s", (series_id, manga_id)
+        ).fetchall()
+    ]
+    found, line = _check_retire(ctx, series_id, manga_id, others)
+    return [line, _apply_retire(ctx, series_id, found)]
+
+
+def _check_retire(
+    ctx: workflow.Context, series_id: int, manga_id: int, others: Sequence[int]
+) -> tuple[suwayomi_replies.Manga, str]:
+    """Return the manga retire takes out and its line of the published keys none of others lists; changes nothing.
+
+    others: the manga ids counted as linked to the series once the manga is retired. Refused (exit 2) as retire
+    refuses it; the series is checked by the caller.
+    """
     linked(ctx.conn, series_id, manga_id)
     found = ctx.suwayomi.manga(manga_id)
     if found is None:
@@ -586,19 +863,116 @@ def retire(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
     listed = ctx.suwayomi.chapters(manga_id)
     _refuse_busy(ctx, series_id, found, listed)
     covered: set[validation.ChapterKey] = set()
-    for (other,) in ctx.conn.execute(
-        "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s AND manga_id <> %s", (series_id, manga_id)
-    ).fetchall():
+    for other in others:
         covered |= chapter_keys(ctx.suwayomi.chapters(other))
     rows = published(ctx.conn, series_id)
     uncovered = [r for r in rows if validation.chapter_key(r["identity"]) not in covered]
     keys = ", ".join(key_text(r["identity"]) for r in uncovered) or "none"
-    out = [f"published keys no other linked manga lists: {keys}"]
+    return found, f"published keys no other linked manga lists: {keys}"
+
+
+def _apply_retire(ctx: workflow.Context, series_id: int, found: suwayomi_replies.Manga) -> str:
+    """Take the checked manga out of Suwayomi's library, then delete its link; return its line."""
+    manga_id = found["id"]
     ctx.suwayomi.set_in_library(manga_id, in_library=False)
     with db.transaction(ctx.conn):
         ctx.conn.execute("DELETE FROM suwayomi_manga WHERE manga_id = %s", (manga_id,))
-    out.append(f"manga {manga_id} {found['title']} out of Suwayomi's library and unlinked from series {series_id}")
+    return f"manga {manga_id} {found['title']} out of Suwayomi's library and unlinked from series {series_id}"
+
+
+def migrate(ctx: workflow.Context, series_id: int, manga_id: int, retire_ids: Sequence[int]) -> list[str]:
+    """Retire each retire_ids manga, switch to the manga, queue its missing chapters (SPEC "Source review", step 9).
+
+    Every check runs before anything changes: the series, the manga (its chapters read: a source that cannot answer
+    is refused), retire_ids (none twice, not the manga), each retire's checks, and the download folder (no library
+    manga but the manga and those retired has it). Then the retires, the switch (its link checked again), the fill.
+    """
+    twice = sorted({i for i in retire_ids if retire_ids.count(i) > 1})
+    if twice:
+        msg = f"--retire {', '.join(map(str, twice))} named twice"
+        raise workflow.Refused(msg)
+    if manga_id in retire_ids:
+        msg = f"manga {manga_id} is the manga migrated to: it cannot be a --retire too"
+        raise workflow.Refused(msg)
+    found, source = _check_switch(ctx, series_id, manga_id)
+    try:
+        listed = chapters(ctx, found)
+    except suwayomi.SourceUnavailableError as e:
+        msg = f"manga {manga_id} ({found['title']}): its source {source['displayName']} cannot answer: "
+        raise workflow.Refused(msg + str(e).splitlines()[0]) from e
+    linked_after = [
+        other
+        for (other,) in ctx.conn.execute(
+            "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s ORDER BY manga_id", (series_id,)
+        ).fetchall()
+        if other not in retire_ids and other != manga_id
+    ]
+    retiring = [_check_retire(ctx, series_id, old, [*linked_after, manga_id]) for old in retire_ids]
+    folder = suwayomi.download_folders(source, found["title"])
+    clash = [
+        m
+        for m, _ in discovery.by_folder(workflow.suwayomi_library(ctx)).get(folder, [])
+        if m["id"] != manga_id and m["id"] not in retire_ids
+    ]
+    if clash:
+        others = ", ".join(f"{m['id']} {m['title']}" for m in clash)
+        msg = (
+            f"library manga {others} has the download folder of manga {manga_id}: discovery takes no download from a"
+            " folder 2 library manga map to; --retire it"
+        )
+        raise workflow.Refused(msg)
+    out: list[str] = []
+    for old, line in retiring:
+        out += [line, _apply_retire(ctx, series_id, old)]
+    out += _apply_switch(ctx, series_id, found)
+    queue, skipped = fill(ctx.conn, series_id, listed)
+    if queue:
+        ctx.suwayomi.enqueue([c["id"] for c in queue])
+        ctx.suwayomi.start_downloader()
+    out.append(f"passed {len(queue)} chapters to Suwayomi's queue{_chapter_range(queue)}")
+    out += [f"not queued: {c['name']}: {why}" for c, why in skipped]
     return out
+
+
+def fill(
+    conn: db.Connection, series_id: int, listed: Sequence[suwayomi_replies.Chapter]
+) -> tuple[list[suwayomi_replies.Chapter], list[tuple[suwayomi_replies.Chapter, str]]]:
+    """Return (the listed chapters the series is missing, those not queued with why): SPEC "Source review", step 9.
+
+    1 per key, the first in the source's order; reads the database only. Missing: its key held by no published file,
+    chapter or handled chapter (refresh.held_keys), its season and side label a published file's, and, while a later
+    season is published, not above the highest published number of its season and side label (none: no top).
+    """
+    held = refresh.held_keys(conn, series_id)
+    runs: set[tuple[str | None, str | None]] = set()
+    tops: dict[tuple[str | None, str | None], float] = {}  # (season, side label): its highest published number
+    for (identity,) in conn.execute("SELECT identity FROM published_file WHERE series_id = %s", (series_id,)):
+        season, side, found = validation.chapter_key(identity)
+        runs.add((season, side))
+        if found is not None:
+            tops[season, side] = max(tops.get((season, side), float(found)), float(found))
+    latest = max((_season(season) for season, _ in runs), default=0.0)
+    queue: list[suwayomi_replies.Chapter] = []
+    skipped: list[tuple[suwayomi_replies.Chapter, str]] = []
+    for chapter in listed:
+        key = refresh.key(chapter)
+        season, side, found = key
+        if found is None:
+            skipped.append((chapter, "no number"))
+        elif key in held:
+            continue
+        elif (season, side) not in runs:
+            skipped.append((chapter, "a season or side label no published file has"))
+        elif _season(season) < latest and ((season, side) not in tops or float(found) > tops[season, side]):
+            skipped.append((chapter, "above its run's highest published number while a later season is published"))
+        else:
+            held.add(key)
+            queue.append(chapter)
+    return queue, skipped
+
+
+def _season(season: str | None) -> float:
+    return float(season or 0)
 
 
 def _refuse_busy(

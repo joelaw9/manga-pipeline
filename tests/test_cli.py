@@ -78,11 +78,13 @@ ARGV = {
     "source survey": ["source", "survey"],
     "source measure": ["source", "measure", "1"],
     "source search": ["source", "search", "1"],
+    "source candidates": ["source", "candidates", "1"],
     "source sample": ["source", "sample", "1", "2"],
     "source switch": ["source", "switch", "1", "2", "--yes"],
     "source new": ["source", "new", "2", "--name", "Alpha (Manhwa)", "--yes"],
     "source replace": ["source", "replace", "1", "2", "--all", "--yes"],
     "source retire": ["source", "retire", "1", "2", "--yes"],
+    "source migrate": ["source", "migrate", "1", "2", "--retire", "3", "--yes"],
     "state reset": ["state", "reset", "--yes"],
     "state adopt": ["state", "adopt", "--yes"],
     "state version": ["state", "version", "--yes"],
@@ -171,6 +173,7 @@ SPEC = {
     "source survey": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source measure": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source search": (set(), None, ["workflow settings", "service settings"]),
+    "source candidates": (set(), None, ["workflow settings", "service settings"]),
     "source sample": (
         {"source", "idle"},
         "source.log",
@@ -188,6 +191,7 @@ SPEC = {
     "source new": ({"intake", "source", "idle"}, "source.log", SOURCE_WRITE_CHECKS),
     "source replace": ({"intake", "source", "idle"}, "source.log", SOURCE_WRITE_CHECKS),
     "source retire": ({"intake", "source", "idle"}, "source.log", SOURCE_WRITE_CHECKS),
+    "source migrate": ({"intake", "source", "idle"}, "source.log", SOURCE_WRITE_CHECKS),
     "state reset": ({"idle", "idle exclusive"}, None, [*LOCKED, "share ownership"]),
     "state adopt": ({"idle", "idle exclusive"}, None, [*LOCKED, "staging folder"]),
     "state version": (
@@ -824,10 +828,11 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
         ["source", "survey"],
         ["source", "measure", "1"],
         ["source", "search", "1"],
+        ["source", "candidates", "1"],
     ],
 )
 def test_unlocked_read_only_commands_exit_2_without_database(tmp_path, monkeypatch, capsys, argv):
-    """M26: all 6 unlocked read-only commands exit 2 (Refused) when no database is built."""
+    """M26: all 7 unlocked read-only commands exit 2 (Refused) when no database is built."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["database"]["name"] = f"{cfg['database']['name']}_missing"
