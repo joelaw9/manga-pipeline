@@ -194,14 +194,14 @@ def test_admit_skips_series_made_urgent_concurrently(tmp_path, monkeypatch):
                 (sid,),
             )
             conn.execute("INSERT INTO series_check (series_id, data_version, urgent) VALUES (%s, 1, false)", (sid,))
-        orig_source_folder = admit.source_folder
+        orig_name_for = admit.name_for
 
-        def race_source_folder(c, series_id, srcs):
+        def race_name_for(c, series):  # before admission's transaction: another run makes it urgent meanwhile
             with db.transaction(c):
-                check.make_urgent(c, series_id)
-            return orig_source_folder(c, series_id, srcs)
+                check.make_urgent(c, series["id"])
+            return orig_name_for(c, series)
 
-        monkeypatch.setattr(admit, "source_folder", race_source_folder)
+        monkeypatch.setattr(admit, "name_for", race_name_for)
         admit.run(world.context(conn, "intake"), [])
         after = db.one_row(conn, "SELECT admitted_at, status FROM series WHERE id = %s", (sid,))
         assert after["admitted_at"] is None, "series made urgent mid-admission is skipped"
