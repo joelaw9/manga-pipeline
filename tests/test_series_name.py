@@ -45,6 +45,9 @@ def records(**titles) -> SeriesRecords:
         ),
         (OWN, records(english="Solo Leveling @comic"), None, Chosen("Solo Leveling", "", "anilist")),
         (OWN, records(english="X", romaji="Ore Dake @COMIC"), None, Chosen("X", "Ore Dake", "anilist")),
+        # AniList writes the mark without its space too (series 1167's romaji)
+        (OWN, records(english="X", romaji="Ore Dake@COMIC"), None, Chosen("X", "Ore Dake", "anilist")),
+        (OWN, records(english="Solo Leveling@comic"), None, Chosen("Solo Leveling", "", "anilist")),
         (OWN, records(english="Solo Leveling"), "Mine", Chosen("Mine", "", "person")),
         (
             Own("Kavita Name", "Loc", None, "Old"),
@@ -120,31 +123,31 @@ def test_a_folder_holds_a_name_by_its_safe_name_in_any_case_or_normalised():
             Own("Old", "Old", None, "Old"),
             "Romaji",
             "library/X/Old",
-            Due(files=True, kavita_name=True, localized=False, folder=True),
+            Due(files=True, kavita_name=True, localized=False, folder=True, marked=False),
         ),
         (
             Own("New", "Romaji", None, "New"),
             "Romaji",
             "library/X/Old",
-            Due(files=False, kavita_name=False, localized=False, folder=True),
+            Due(files=False, kavita_name=False, localized=False, folder=True, marked=False),
         ),
         (
             Own("Old", "Romaji", None, "New"),
             "Romaji",
             "library/X/New",
-            Due(files=False, kavita_name=True, localized=False, folder=False),
+            Due(files=False, kavita_name=True, localized=False, folder=False, marked=False),
         ),
         (
             Own("New", "Other", None, "New"),
             "Other",
             "library/X/New",
-            Due(files=False, kavita_name=False, localized=True, folder=False),
+            Due(files=False, kavita_name=False, localized=True, folder=False, marked=False),
         ),
         (
             Own("New", "Romaji", None, "New"),
             "romaji",
             "library/X/New",
-            Due(files=False, kavita_name=False, localized=False, folder=False),
+            Due(files=False, kavita_name=False, localized=False, folder=False, marked=False),
         ),
     ],
 )
@@ -161,12 +164,27 @@ def test_a_series_without_a_romaji_keeps_its_localized_name():
     assert not got.any(), "the old tool never cleared a localized name"
 
 
+@pytest.mark.parametrize(
+    ("localized", "romaji", "want"),
+    [
+        # series 1167: its name is AniList's romaji less the mark, so it has no romanized name
+        ("Ossan@COMIC", "", Due(files=False, kavita_name=False, localized=False, folder=False, marked=True)),
+        # series 913: a romanized name, given with the mark before
+        ("Akuyaku @comic", "Akuyaku", Due(files=False, kavita_name=False, localized=True, folder=False, marked=True)),
+    ],
+)
+@budget(load="pure")
+def test_a_localized_name_carrying_anilists_mark_is_due(localized, romaji, want):
+    got = due(Own("New", localized, None, "New"), localized, "library/X/New", Chosen("New", romaji, "anilist"))
+    assert got == want, "a marked localized name is replaced (or emptied), and so is the files' LocalizedSeries"
+
+
 @budget(load="pure")
 def test_a_persons_name_keeps_its_own_spelling():
     got = chosen(Own("solo leveling", None, None, "solo leveling"), records(), "Solo Leveling")
     assert got == Chosen("Solo Leveling", "", "person"), "a person's casing is the name"
     assert due(Own("solo leveling", None, None, "solo leveling"), None, "library/Solo Leveling", got) == Due(
-        files=True, kavita_name=True, localized=False, folder=False
+        files=True, kavita_name=True, localized=False, folder=False, marked=False
     ), "a person's spelling is a change"
 
 

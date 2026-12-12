@@ -21,7 +21,7 @@ from manga_pipeline.metadata import check, series_name, step
 from tests.builders import anilist_media, config_file
 from tests.fakes.http import CannedService, Each
 from tests.timing import budget
-from tests.world import World
+from tests.world import BULK, World
 from tests.world import comicinfo as comicinfo_xml
 
 AL = "105398"
@@ -35,12 +35,13 @@ def world(tmp_path):
 def checked(world, english, romaji=None, **where):
     """Add a bulk series Kavita holds as name (in folder), with AniList's record; run intake; return its id.
 
-    where: name (default "Ore Dake"), folder (default the name), al_id (its AniList id, default AL).
+    where: name (default "Ore Dake"), folder (default the name), al_id (its AniList id, default AL),
+    bulk (its chapters).
 
     Its files carry name as ComicInfo Series, as the bulk converter wrote it.
     """
     name, folder, al_id = where.get("name", "Ore Dake"), where.get("folder"), where.get("al_id", AL)
-    world.kavita_series(name, folder)
+    world.kavita_series(name, folder, bulk=where.get("bulk", BULK))
     for n, f in enumerate(sorted((world.library / (folder or name)).glob("*.cbz")), 1):
         archive.replace_member(f, archive.COMICINFO, comicinfo_xml(Series=name, Number=n).encode())
     world.sources.anilist.records[("media", al_id)] = anilist_media(
@@ -153,6 +154,69 @@ def test_a_wrong_kavita_localized_name_is_the_only_change_when_all_else_is_right
     assert [p.series["id"] for p in done] == [sid]
     assert kavita(world, sid)[1] == ("Solo Leveling", "Ore Dake", True, True), "the romaji written, the name kept"
     assert files(world, "Solo Leveling") == before, "no file rewritten"
+
+
+@pytest.mark.parametrize(
+    ("english", "name", "romaji_after"),
+    [
+        (None, "Ore Dake", None),  # series 1167: the name is the romaji less the mark, so no romanized name is left
+        ("Solo Leveling", "Solo Leveling", "Ore Dake"),  # series 913: the romanized name less the mark
+        ("Solo Leveling", "Ore Dake", "Ore Dake"),  # the mark with a new name: the files path and a folder move
+    ],
+)
+@budget(load="db", seconds=10)
+def test_a_localized_name_given_with_anilists_mark_is_replaced_in_kavita_the_row_and_the_files(
+    world, english, name, romaji_after
+):
+    after = english or name
+    sid = checked(world, english, romaji="Ore Dake@COMIC", name=name)
+    kid, _ = kavita(world, sid)
+    world.kavita.series_rows[kid].update(localizedName="Ore Dake@COMIC", localizedNameLocked=True)
+    world.rows("UPDATE series SET localized_name = 'Ore Dake@COMIC' WHERE id = %s RETURNING id", sid)
+    for n, f in enumerate(sorted((world.library / name).glob("*.cbz")), 1):  # as the earlier rename wrote them
+        xml = comicinfo_xml(Series=name, LocalizedSeries="Ore Dake@COMIC", Number=n).encode()
+        archive.replace_member(f, archive.COMICINFO, xml)
+    before = files(world, name)
+    section = status.run(world.cfg)
+    assert any(line.startswith(f"  series {sid} ") and "AniList's mark" in line for line in section), section
+    done, left = renamed(world, sid)
+    assert (left, [p.series["id"] for p in done]) == ([], [sid]), "the marked localized name is due"
+    assert kavita(world, sid)[1][:2] == (after, romaji_after or ""), "Kavita's localized name without the mark"
+    assert world.rows("SELECT localized_name FROM series WHERE id = %s", sid) == [(romaji_after,)]
+    assert files(world, after) == dict.fromkeys(before, (after, romaji_after)), "every file's LocalizedSeries follows"
+    assert renamed(world, sid) == ([], []), "nothing is due afterwards"
+
+
+@pytest.mark.parametrize("english", [None, "Solo Leveling"])
+@budget(load="db", seconds=10)
+def test_a_mark_repair_stopped_among_the_files_is_finished_by_the_next_run(world, monkeypatch, english):
+    name = english or "Ore Dake"
+    bulk = (*BULK, ("Ch.2.cbz", "Grp_Chapter 2", "2"))
+    sid = checked(world, english, romaji="Ore Dake@COMIC", name=name, bulk=bulk)
+    kid, _ = kavita(world, sid)
+    world.kavita.series_rows[kid].update(localizedName="Ore Dake@COMIC", localizedNameLocked=True)
+    for n, f in enumerate(sorted((world.library / name).glob("*.cbz")), 1):
+        xml = comicinfo_xml(Series=name, LocalizedSeries="Ore Dake@COMIC", Number=n).encode()
+        archive.replace_member(f, archive.COMICINFO, xml)
+    assert len(files(world, name)) == 2, "a stop among the files needs 2"
+    real, calls = rename.rewrite.copy_replacing, []
+
+    def stops_at_the_second(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise OSError(errno.EIO, "the share went away")
+        real(*args)
+
+    monkeypatch.setattr(rename.rewrite, "copy_replacing", stops_at_the_second)
+    with pytest.raises(OSError, match="share went away"):
+        renamed(world, sid)
+    monkeypatch.setattr(rename.rewrite, "copy_replacing", real)
+    assert kavita(world, sid)[1][1] == "Ore Dake@COMIC", "Kavita keeps the mark until every file is rewritten"
+    done, left = renamed(world, sid)
+    assert (left, [p.series["id"] for p in done]) == ([], [sid]), "the next run finds the mark and finishes"
+    romaji = "Ore Dake" if english else None
+    assert set(files(world, name).values()) == {(name, romaji)}, "every file without the mark"
+    assert kavita(world, sid)[1][1] == (romaji or ""), "Kavita's localized name without the mark"
 
 
 @budget(load="db", seconds=10)
