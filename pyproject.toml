@@ -48,7 +48,7 @@ ignore = [
     "COM812", "COM819", "ISC001", "W191", "E111", "E114", "E117", "D206", "D300", "Q000", "Q001", "Q002", "Q003",  # the formatter's job
     "D203", "D213",               # incompatible with D211 / D212, which are kept (ruff must drop 1 of each pair)
     "S603",                       # every subprocess call is list-form with runtime arguments, no shell
-    "TRY004",                     # every isinstance check validates a parsed YAML file: a value error, not a type error
+    "TRY004",                     # every isinstance check validates a parsed YAML or JSON value: a value error, not a type error
 ]
 
 [tool.ruff.lint.per-file-ignores]
@@ -58,7 +58,7 @@ ignore = [
 "manga_pipeline/cli.py" = ["T201"]                        # printing is this module's job: a command's own output
 "tests/fake_claude.py" = ["T201"]                         # a fake CLI whose stdout is its result
 # xml.etree on expat >= 2.4.1 resists entity expansion and resolves no external entity. Per file, not a noqa at each of
-# its 5 parses: the file is part of rewrite.CODE, so a comment in it would compare every series again.
+# its 6 parses: the file is part of rewrite.CODE, so a comment in it would compare every series again.
 "manga_pipeline/comicinfo.py" = ["S314"]
 
 [tool.ruff.lint.isort]
@@ -168,8 +168,10 @@ type = "forbidden"
 source_modules = [
     "manga_pipeline.metadata.ids",
     "manga_pipeline.metadata.episodes",
+    "manga_pipeline.metadata.naming",
     "manga_pipeline.metadata.parts",
     "manga_pipeline.metadata.platforms",
+    "manga_pipeline.metadata.records",
     "manga_pipeline.metadata.series_name",
     "manga_pipeline.metadata.tags",
     "manga_pipeline.metadata.rewrite_plan",
@@ -208,7 +210,7 @@ ignore_names = [
     "create_system",  # zipfile.ZipInfo attributes ZipFile.writestr reads (archive.py)
     "external_attr",
     "MAX_IMAGE_PIXELS",  # Pillow's module setting (images.py)
-    "intra_op_num_threads",  # onnxruntime.SessionOptions attributes the session reads (junk/ocr.py)
+    "intra_op_num_threads",  # onnxruntime.SessionOptions attributes the session reads (junk/ocr.py, junk/ml_scorer.py)
     "inter_op_num_threads",
 ]
 # TypedDict fields are read by key, which vulture cannot see: scripts/vulture_check.py drops the findings on them.
