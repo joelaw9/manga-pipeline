@@ -394,13 +394,31 @@ def switch(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
     The link is written first: a library manga with no link would be discovered as a new series. A no-op on a manga
     already linked and in the library.
     """
+    return _apply_switch(ctx, series_id, _check_switch(ctx, series_id, manga_id))
+
+
+def _check_switch(ctx: workflow.Context, series_id: int, manga_id: int) -> suwayomi_replies.Manga:
+    """Return the manga switch links; refused (exit 2) as switch refuses it. Changes nothing."""
     reviewed(ctx, series_id)
     found, _ = manga(ctx, manga_id)
+    _refuse_linked_elsewhere(ctx.conn, series_id, manga_id)
+    return found
+
+
+def _refuse_linked_elsewhere(conn: db.Connection, series_id: int, manga_id: int) -> db.Row | None:
+    """Return the manga's link to the series, None when it has none; refused (exit 2) when another series links it."""
+    row = conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (manga_id,)).fetchone()
+    if row is not None and row["series_id"] != series_id:
+        msg = f"manga {manga_id} is linked to series {row['series_id']}"
+        raise workflow.Refused(msg)
+    return row
+
+
+def _apply_switch(ctx: workflow.Context, series_id: int, found: suwayomi_replies.Manga) -> list[str]:
+    """Link the checked manga and add it to Suwayomi's library; the link is checked again in its transaction."""
+    manga_id = found["id"]
     with db.transaction(ctx.conn):
-        row = ctx.conn.execute("SELECT series_id FROM suwayomi_manga WHERE manga_id = %s", (manga_id,)).fetchone()
-        if row is not None and row["series_id"] != series_id:
-            msg = f"manga {manga_id} is linked to series {row['series_id']}"
-            raise workflow.Refused(msg)
+        row = _refuse_linked_elsewhere(ctx.conn, series_id, manga_id)
         if row is not None and found["inLibrary"]:
             return [
                 f"manga {manga_id} is already linked to series {series_id} and in Suwayomi's library: nothing changed"
@@ -578,6 +596,24 @@ def retire(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
     Out of the library first: a library manga with no link would be discovered as a new series.
     """
     reviewed(ctx, series_id)
+    others = [
+        other
+        for (other,) in ctx.conn.execute(
+            "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s AND manga_id <> %s", (series_id, manga_id)
+        ).fetchall()
+    ]
+    found, line = _check_retire(ctx, series_id, manga_id, others)
+    return [line, _apply_retire(ctx, series_id, found)]
+
+
+def _check_retire(
+    ctx: workflow.Context, series_id: int, manga_id: int, others: Sequence[int]
+) -> tuple[suwayomi_replies.Manga, str]:
+    """Return the manga retire takes out and its line of the published keys none of others lists; changes nothing.
+
+    others: the manga ids counted as linked to the series once the manga is retired. Refused (exit 2) as retire
+    refuses it; the series is checked by the caller.
+    """
     linked(ctx.conn, series_id, manga_id)
     found = ctx.suwayomi.manga(manga_id)
     if found is None:
@@ -586,19 +622,21 @@ def retire(ctx: workflow.Context, series_id: int, manga_id: int) -> list[str]:
     listed = ctx.suwayomi.chapters(manga_id)
     _refuse_busy(ctx, series_id, found, listed)
     covered: set[validation.ChapterKey] = set()
-    for (other,) in ctx.conn.execute(
-        "SELECT manga_id FROM suwayomi_manga WHERE series_id = %s AND manga_id <> %s", (series_id, manga_id)
-    ).fetchall():
+    for other in others:
         covered |= chapter_keys(ctx.suwayomi.chapters(other))
     rows = published(ctx.conn, series_id)
     uncovered = [r for r in rows if validation.chapter_key(r["identity"]) not in covered]
     keys = ", ".join(key_text(r["identity"]) for r in uncovered) or "none"
-    out = [f"published keys no other linked manga lists: {keys}"]
+    return found, f"published keys no other linked manga lists: {keys}"
+
+
+def _apply_retire(ctx: workflow.Context, series_id: int, found: suwayomi_replies.Manga) -> str:
+    """Take the checked manga out of Suwayomi's library, then delete its link; return its line."""
+    manga_id = found["id"]
     ctx.suwayomi.set_in_library(manga_id, in_library=False)
     with db.transaction(ctx.conn):
         ctx.conn.execute("DELETE FROM suwayomi_manga WHERE manga_id = %s", (manga_id,))
-    out.append(f"manga {manga_id} {found['title']} out of Suwayomi's library and unlinked from series {series_id}")
-    return out
+    return f"manga {manga_id} {found['title']} out of Suwayomi's library and unlinked from series {series_id}"
 
 
 def _refuse_busy(
