@@ -203,7 +203,28 @@ def test_a_block_with_a_probe_decided_keep_is_not_beside():
         scan(blocks=[(1000, 1300, 1), (1340, 1440, 2, joins)]),
         store(("block", tsig(1), "junk", 1), ("probe", tsig(5), "keep", 5)),
     )
-    assert beside_rows(got) == ([], [(1340, 1440)]), got["undecided"]
+    assert beside_rows(got) == ([], []), got["undecided"]
+
+
+def tail_probe(start, end, n):
+    """Return a tail block's hard-join piece [start, end) keyed tsig(n), from its join up to the block's edge."""
+    return {"start": start, "end": end, "sig": tsig(n), "uniform": False, "rest": None}
+
+
+@budget(load="pure")
+def test_a_kept_probe_holds_its_block_and_every_other_probe_of_it():
+    """A story panel at the tail with a corner watermark and false hard joins (series 1104, chapter 63980).
+
+    Every probe runs from the block's edge (row 19802) up to a join, so each holds or lies inside the kept one: once
+    the 519-row probe is kept, neither the larger probes (553, 599 rows) nor the block is offered, and no keep has to
+    be given again for each next join up.
+    """
+    probes = [tail_probe(19283, 19802, 21), tail_probe(19249, 19802, 22), tail_probe(19203, 19802, 23)]
+    sc = scan(blocks=[(18000, 19802, 2, probes)])
+    before = su.decide(sc, store())
+    assert [len(u["probes"]) for u in before["undecided"] if u["kind"] == "block"] == [3], "the block with 3 probes"
+    got = su.decide(sc, store(("probe", tsig(21), "keep", 91684)))
+    assert got["undecided"] == [], "the kept probe's rows are content: nothing of its block is offered"
 
 
 @budget(load="pure")

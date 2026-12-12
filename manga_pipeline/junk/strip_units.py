@@ -168,7 +168,7 @@ class LeftBlock(Piece):
 
 
 class BlockUnit(LeftBlock):
-    """An undecided edge block, with the probes no decision covers; beside: it lies beside removed junk."""
+    """An undecided edge block, none of its probes decided; beside: it lies beside removed junk."""
 
     kind: Literal["block"]
     beside: NotRequired[bool]
@@ -900,21 +900,20 @@ def _undecided_blocks(
 ) -> list[BlockUnit]:
     """Return the edge blocks match_blocks left that nothing removed touches and no block decision covers.
 
-    No removed range or tail piece (`owned`, [(start, end)]) touches them and no block decision covers them; each with
-    the probes no probe decision covers (a probe decided keep is no longer offered). near(blocks) -> those beside
-    removed junk, among the blocks under BESIDE_MAX_PX that are no rest and have no probe decided: marked "beside". A
-    short block is returned only when beside.
+    No removed range or tail piece (`owned`, [(start, end)]) touches them, no block decision covers them and no probe
+    decision covers a probe of theirs: a decided probe left here is a keep, and every probe runs from the block's edge,
+    so the block and its other probes hold the kept rows or lie inside them. near(blocks) -> those beside removed junk,
+    among the blocks under BESIDE_MAX_PX that are no rest: marked "beside". A short block is returned only when beside.
     """
     out: list[BlockUnit] = []
     eligible: list[BlockUnit] = []
     for b in left:
         if an.hits(b["start"], b["end"], owned):
             continue
-        if decide_unit("block", b["sig"]) is None:
-            probes = [p for p in b["probes"] if decide_unit("probe", p["sig"]) is None]
-            u: BlockUnit = {**b, "kind": "block", "probes": probes}
+        if decide_unit("block", b["sig"]) is None and all(decide_unit("probe", p["sig"]) is None for p in b["probes"]):
+            u: BlockUnit = {**b, "kind": "block"}
             out.append(u)
-            if not b.get("rest") and b["end"] - b["start"] < BESIDE_MAX_PX and len(probes) == len(b["probes"]):
+            if not b.get("rest") and b["end"] - b["start"] < BESIDE_MAX_PX:
                 eligible.append(u)
     for u in near(eligible):
         u["beside"] = True
