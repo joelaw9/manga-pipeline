@@ -149,13 +149,14 @@ def test_edge_block_kept_whole_when_no_piece_is_approved_junk():
 
 
 @budget(1.0, load="fs")
-def test_a_probe_decided_keep_keeps_its_block_from_being_offered():
-    """The banner probe was decided keep: its rows are content, so its block, which holds them, is not offered."""
+def test_a_probe_decided_keep_is_no_longer_a_probe():
+    """The banner probe was decided keep: the block stays undecided, without that probe, so it is not offered again."""
     sc = su.scan(strip_of([BANNER]))
     (probe,) = [j for j in sc["blocks"][0]["joins"] if not j["uniform"]]
     got = su.decide(sc, store(("probe", probe["sig"], "keep", 3)))
-    assert got["removed"] == [], got["removed"]
-    assert got["undecided"] == [], got["undecided"]
+    (block,) = got["undecided"]
+    assert block["kind"] == "block"
+    assert (block["start"], block["end"], block["probes"]) == (0, 300, []), block
 
 
 @budget(load="fs")
