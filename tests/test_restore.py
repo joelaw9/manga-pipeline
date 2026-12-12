@@ -511,7 +511,7 @@ def test_a_same_name_restore_crashed_after_its_rename_with_no_retention_link_wai
     world.run(export)
     ((step, error),) = world.rows("SELECT pending_step, pending_error FROM published_file WHERE id = %s", file_id)
     assert step == rewrite.STEP_RETAINED, "not guessed"
-    assert "cannot tell whether the restore's rename ran" in error
+    assert "cannot tell whether the rename ran" in error
 
 
 def refresh_volume_1(world):

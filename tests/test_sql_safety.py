@@ -414,8 +414,7 @@ def test_schema_0085_indexes_types_and_constraints(tmp_path):
 @budget(3.0, load="db")
 def test_schema_0085_refuses_partial_pending_and_cleans_orphan_junk_scans(tmp_path, monkeypatch):
     pre = tmp_path / "pre_0085"
-    shutil.copytree(db.SCHEMA, pre)
-    (pre / "0085_sql_audit_indexes.sql").unlink()
+    shutil.copytree(db.SCHEMA, pre, ignore=lambda _, names: [n for n in names if n >= "0085"])  # the steps before 0085
     cfg = site_cfg(tmp_path, built=False)
     with monkeypatch.context() as m:
         m.setattr(db, "SCHEMA", pre)

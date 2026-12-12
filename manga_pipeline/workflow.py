@@ -91,7 +91,7 @@ WINDOWS_UNUSABLE = r"""([<>:"|?*]|[. ](/|$))"""
 # Columns of a queued rewrite on its published_file row, cleared together (aliased by rewrite.py).
 FILE_PENDING = ("pending_path", "pending_staged", "pending_size", "pending_volume", "pending_volume_source",
                 "pending_step", "pending_cover", "pending_copy", "pending_title", "pending_unedited",
-                "pending_parts", "pending_previous")  # fmt: skip
+                "pending_parts", "pending_previous", "pending_removed")  # fmt: skip
 FILE_CARRY = ("carry_pages_read", "carry_old_pages", "carry_new_pages", "carry_page_shift",
               "carry_kavita_modified", "carry_cover")  # fmt: skip
 # A published file busy with a change, {p} its alias (fill it with sql.Identifier(alias)): an open chapter names it (a
