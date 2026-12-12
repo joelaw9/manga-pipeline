@@ -359,6 +359,24 @@ def test_an_error_raised_while_the_query_ran_means_the_source_is_unavailable(cal
 
 
 @budget(load="fs")
+@pytest.mark.parametrize(
+    "call",
+    [lambda s: s.search_source("7", "T"), lambda s: s.fetch_manga_and_chapters(9), lambda s: s.chapter_pages(90)],
+)
+def test_the_source_sites_http_status_without_a_path_means_the_source_is_unavailable(call):
+    s, _ = client(recorded("error_http_status"))  # recorded 2026-12-12: a MangaK manga whose site page is gone
+    with pytest.raises(suwayomi.SourceUnavailableError, match="HTTP error 404"):
+        call(s)
+
+
+@budget(load="pure")
+def test_a_path_less_message_naming_an_http_error_later_is_a_failure():
+    s, _ = client({"errors": [{"message": "Validation error: HTTP error 404 is no field"}], "data": None})
+    with pytest.raises(suwayomi.GraphQLError):
+        s.search_source("7", "T")
+
+
+@budget(load="fs")
 @pytest.mark.parametrize("name", ["error_validation", "error_syntax"])
 def test_a_wrong_query_to_a_source_call_is_a_failure(name):
     s, _ = client(recorded(name))

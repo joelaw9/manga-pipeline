@@ -1,0 +1,30 @@
+{
+ "data": {
+  "fetchMangaAndChapters": {
+   "manga": {
+    "id": 162073,
+    "title": "Walker Of The Worlds",
+    "status": "UNKNOWN",
+    "url": "/titles/z8Nz6xl8-walker-of-the-worlds",
+    "description": null,
+    "inLibrary": false,
+    "sourceId": "5020395055978987501",
+    "source": {
+     "id": "5020395055978987501",
+     "name": "MangaK",
+     "lang": "en",
+     "displayName": "MangaK (EN)"
+    },
+    "trackRecords": {
+     "nodes": []
+    }
+   },
+   "chapters": []
+  }
+ },
+ "errors": [
+  {
+   "message": "HTTP error 404"
+  }
+ ]
+}
