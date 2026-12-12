@@ -26,6 +26,7 @@ Constants are the bulk converter's, frozen: the stored decisions were made with 
 import bisect
 import functools
 import itertools
+import logging
 import shlex
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -37,7 +38,9 @@ from PIL import Image
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import anchored as an
-from manga_pipeline.junk import ocr, store
+from manga_pipeline.junk import auto_rules, ocr, store
+
+log = logging.getLogger(__name__)
 
 EDGE_PX = 6000  # edge region: the first and last rows of a strip whose blocks are junk units (old junk_edge_px)
 MAX_SEAM = strip.SLICE_REPAIR["max_seam_score"]  # hard-join threshold (slice_repair.max_seam_score)
@@ -79,6 +82,7 @@ class EdgeBlock(Piece):
 
     where: str
     joins: list[Join]
+    qr_urls: NotRequired[list[str]]
 
 
 class ShortBlock(TypedDict):
@@ -351,6 +355,13 @@ class _Edges(NamedTuple):
     measured: dict[str, PieceMeasure]
 
 
+def _attach_qr(block: EdgeBlock, im: Image.Image, joins: Sequence[Join], height: int) -> None:
+    if not joins and height <= ocr.MAX_WEAK_PX:
+        urls = auto_rules.qr_urls(np.asarray(im.convert("RGB")))
+        if urls:
+            block["qr_urls"] = urls
+
+
 def _edge_blocks(
     blocks: Iterable[strip.Rows],
     height: int,
@@ -387,6 +398,7 @@ def _edge_blocks(
             if where == "tail":
                 measured[f"{rest.start}:{rest.end}"] = measure_piece(rest.im)
         block: EdgeBlock = {**_unit(s, e, im), "where": where, "joins": joins}
+        _attach_qr(block, im, joins, e - s)
         want(block, im)
         edge.append(block)
     return _Edges(edge, short, measured)
@@ -927,7 +939,8 @@ def _anchors(
     out += [
         (r["start"], r["end"])
         for r in ranges
-        if r["why"] in ("card", "cut", "piece") and r["decision"] is not None and r["decision"] not in acted
+        if (r["why"] in ("card", "cut", "piece") and r["decision"] is not None and r["decision"] not in acted)
+        or r["why"].startswith("rule:")
     ]
     return out
 
@@ -982,12 +995,17 @@ def view(layout: an.Layout, render: an.Render) -> an.View:
 
 
 def _anchor(
-    layout: an.Layout, removed: list[Removed], cuts: Sequence[an.Entry], render: an.Render | None
+    layout: an.Layout,
+    removed: list[Removed],
+    cuts: Sequence[an.Entry],
+    render: an.Render | None,
+    rule_drops: Sequence[Drop] = (),
 ) -> tuple[an.View | None, an.Anchored]:
     """Apply steps 2-3: the chains of the removed units at their edges and the cut decisions at every seed.
 
     Returns the strip as the matcher reads it (None: nothing to try, no pixels read) and what the matcher added. A
-    chain or cut decision to try with no render is an error.
+    chain or cut decision to try with no render is an error. `rule_drops` are included in `taken` and `an.seeds` so
+    cuts and overlap extensions respect deterministic rule removals, while `an.unit_pool` uses only `removed`.
     """
     pool = [*cuts, *an.unit_pool(removed)]
     if not pool:
@@ -996,22 +1014,29 @@ def _anchor(
         msg = "a chained or cut junk decision is tried, but decide was given no render of the strip"
         raise ValueError(msg)
     v = view(layout, render)
-    return v, an.anchored_ranges(v, removed, an.seeds(layout, removed, EDGE_PX), pool)
+    taken: list[Range] = [*removed, *rule_drops]
+    return v, an.anchored_ranges(v, taken, an.seeds(layout, taken, EDGE_PX), pool)
 
 
 def _tail_bands(
-    removed: Sequence[Removed], got: an.Anchored, middle: Iterable[str], known: Iterable[images.Signature]
+    removed: Sequence[Removed],
+    got: an.Anchored,
+    middle: Iterable[str],
+    known: Iterable[images.Signature],
+    rule_drops: Sequence[Drop] = (),
 ) -> tuple[set[int], list[strip.Rows]]:
     """Step 4's tail bands: (the watermark decision ids, the rows of the bands that are no watermark, sorted).
 
-    A tail band is a tail range a block or probe decision removed, or a credit cut decision's; a card range or a cut
-    without credit is none. A chain match that removed a credit band counts 1 band (watermarks' `chained`).
+    A tail band is a tail range a block or probe decision removed, a deterministic rule's tail removal, or a credit cut
+    decision's; a card range or a cut without credit is none. A chain match that removed a credit band counts 1 band
+    (watermarks' `chained`).
     """
     cut_bands = [a for a in got["added"] if a["where"] == "tail" and a["why"] == "cut" and a["credit"]]
     rows = {(a["start"], a["end"]) for a in cut_bands}
     chained = [m["decision"] for m in got["matches"] if rows & set(m["ranges"])]
     marks = watermarks(removed, middle, known, chained)
     bands = [(r["start"], r["end"]) for r in removed if r["where"] == "tail" and r["decision"] not in marks]
+    bands += [(r["start"], r["end"]) for r in rule_drops if r["where"] == "tail"]
     bands += [(a["start"], a["end"]) for a in cut_bands if a["decision"] not in marks]
     return marks, sorted(bands)
 
@@ -1069,25 +1094,57 @@ def miss_text(m: an.Miss, agreed_in: str | None = None) -> str:
     return f"junk decision {m['decision']}'s card ({m['side']}) does not match beside rows {a}-{b}: {fix}"
 
 
-def decide(
-    sc: StripScan,
+def _rule_drops(
+    left: Sequence[LeftBlock],
+    blocks: Sequence[EdgeBlock],
     decide_unit: store.DecideUnit,
-    known: Iterable[images.Signature] = (),
-    cuts: Iterable[an.CutRow] = (),
-    render: an.Render | None = None,
-) -> StripDecision:
-    """Apply decisions to a strip scan, in the old order (SPEC "Junk decisions": chains and cuts).
+    words: ocr.WordLists | None,
+) -> tuple[list[LeftBlock], list[Drop]]:
+    """Apply deterministic domain/QR rules to undecided unjoined small blocks (series keep always beats any rule)."""
+    if words is None:
+        return list(left), []
+    qr_by_span = {(b["start"], b["end"]): b.get("qr_urls", ()) for b in blocks if not b["joins"]}
+    kept: list[LeftBlock] = []
+    drops: list[Drop] = []
+    for b in left:
+        span = (b["start"], b["end"])
+        if (
+            not b.get("short")
+            and not b.get("rest")
+            and not b["probes"]
+            and span in qr_by_span
+            and b["end"] - b["start"] <= ocr.MAX_WEAK_PX
+            and decide_unit("block", b["sig"]) is None
+            and (rule := auto_rules.domain_or_qr_junk(b.get("text", ""), qr_by_span[span], words)) is not None
+        ):
+            log.info("junk %s: strip rows %d-%d (%s)", rule, b["start"], b["end"], b["where"])
+            drops.append(
+                {
+                    "start": b["start"],
+                    "end": b["end"],
+                    "where": b["where"],
+                    "decision": None,
+                    "why": rule,
+                    "sig": None,
+                }
+            )
+            continue
+        kept.append(b)
+    return kept, drops
 
-    decide_unit(kind, sig text) -> the deciding row (dict-like with "id", "verdict", "key", "chain", "decided_at",
-    "decider", and a stand-in's "agreeing" and "agreed_in": store.Decisions.decide's) or
-    None; known: the series' watermark keys (parsed); cuts: the series' active cut decisions, oldest first; render(a,
-    b): the image of strip rows [a, b), called only when a chain or a cut decision is tried (None: none may be).
-    Returns {"removed": final ranges (after the join rule), "undecided": [{"kind", "start", "end", "where", "sig",
-    "text"?, "probes"?}], "kept_problem": text or None, "watermarks": the keys of the block or probe decisions that
-    removed a watermark here, "misses": the texts of the chains that should have matched and did not, "miss_records":
-    each one's anchored.Miss by its text, "seeds", "rest":
-    the remnant gaps (W5) of the pieces the tail pass reviewed or decided, bounded by the ranges steps 1-3 removed}.
-    """
+
+class StripOptions(NamedTuple):
+    """Optional inputs to `decide`: watermark keys, cuts, strip renderer, and OCR word lists."""
+
+    known: Iterable[images.Signature] = ()
+    cuts: Iterable[an.CutRow] = ()
+    render: an.Render | None = None
+    words: ocr.WordLists | None = None
+
+
+def decide(sc: StripScan, decide_unit: store.DecideUnit, opts: StripOptions | None = None) -> StripDecision:
+    """Apply decisions and optional deterministic rules to a strip scan, in the old order (SPEC "Junk decisions")."""
+    known, cuts, render, words = opts or StripOptions()
     layout = an.Layout(sc["height"], sc["width"], sc["spans"], sc["gaps"])
 
     def approve(kind: str, sig: str) -> db.Row | None:
@@ -1095,11 +1152,12 @@ def decide(
         return row if row is not None and row["verdict"] == "junk" else None
 
     found, left = match_blocks(sc["blocks"], approve, sc["short"])  # 1
+    left, rule_drops = _rule_drops(left, sc["blocks"], decide_unit, words)
     removed = _removed(found)
     cut_entries = an.cut_pool(cuts)
-    view, got = _anchor(layout, removed, cut_entries, render)  # 2-3
-    ranged: list[Range] = sorted([*removed, *map(_drop, got["added"])], key=lambda r: r["start"])
-    marks, bands = _tail_bands(removed, got, sc["middle"], known)  # 4
+    view, got = _anchor(layout, removed, cut_entries, render, rule_drops)  # 2-3
+    ranged: list[Range] = sorted([*removed, *rule_drops, *map(_drop, got["added"])], key=lambda r: r["start"])
+    marks, bands = _tail_bands(removed, got, sc["middle"], known, rule_drops)  # 4
     holes = an.card_holes(layout.height, ranged, got["holes"], EDGE_PX)
     taken = [(r["start"], r["end"]) for r in ranged]
     # only a chain or a cut makes a piece edge the scan never measured: without one, a missing measure fails fast

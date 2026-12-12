@@ -31,6 +31,7 @@ from manga_pipeline.junk import (
     candidates,
     chains,
     chapter_scan,
+    edges,
     groups,
     ocr,
     review,
@@ -159,6 +160,7 @@ class Inputs(NamedTuple):
     waiting: list[int]
     unscanned: list[int]
     state: Json
+    words: ocr.WordLists | None = None
 
 
 def checked_others(scanned: Sequence[int], hand: Collection[int], cap: int) -> tuple[list[int], int]:
@@ -219,7 +221,13 @@ def _strip_scan(text: str) -> strip_units.StripScan:
     return sc
 
 
-def _inputs(conn: db.Connection, series: db.Row, named: Sequence[int], candidate: int = 0) -> Inputs:
+def _inputs(
+    conn: db.Connection,
+    series: db.Row,
+    named: Sequence[int],
+    candidate: int = 0,
+    words: ocr.WordLists | None = None,
+) -> Inputs:
     """Read a proposal's inputs; Refused for a series that is no strip. candidate: the candidate waited on (0: none)."""
     layout = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series["id"],)).fetchone()
     if layout is None or layout["layout"] != "strip":
@@ -254,6 +262,7 @@ def _inputs(conn: db.Connection, series: db.Row, named: Sequence[int], candidate
         waiting,
         [r[0] for r in unscanned if r[0] not in named],
         state(conn, series),
+        words,
     )
 
 
@@ -293,12 +302,21 @@ def _in_review_scope(conn: db.Connection, series: db.Row, chapters: Sequence[int
     return review.check_series_in_scope(conn, series, f"chapter {', '.join(map(str, chapters))}", review_id)
 
 
+PAGE_KINDS = ("page", "frame", "band")  # a page chapter's page candidates: --band cuts their page
+
+
 def _open_candidate(conn: db.Connection, candidate: int, review_id: str | None) -> db.Row:
     """Return an open block or probe candidate's row (review.get_open); Refused otherwise."""
     try:
         row = review.get_open(conn, candidate, review_id)
     except review.Refused as e:
         raise workflow.Refused(str(e)) from None
+    if row["kind"] in PAGE_KINDS:
+        msg = (
+            f"junk candidate {candidate} is a {row['kind']}, not a block or probe: judge it whole, or cut its page"
+            " with junk cut --band CHAPTER:PAGE"
+        )
+        raise workflow.Refused(msg)
     if row["kind"] not in UNIT_KINDS:
         msg = (
             f"junk candidate {candidate} is a {row['kind']}, not a block or probe: draw its chapter's head or tail"
@@ -427,7 +445,7 @@ def _waiting_strips(cfg: config.Config, inp: Inputs, work: Path) -> Generator[St
 
 
 @contextlib.contextmanager
-def _workspace(cfg: config.Config) -> Generator[Path]:
+def workspace(cfg: config.Config) -> Generator[Path]:
     """Yield this call's scratch folder (groups.scratch_folder); its pages (x/) are removed at its end."""
     own = groups.scratch_folder(cfg, SCRATCH)
     try:
@@ -436,7 +454,7 @@ def _workspace(cfg: config.Config) -> Generator[Path]:
         shutil.rmtree(own / "x", ignore_errors=True)
 
 
-def _sheet_folder(cfg: config.Config, review_id: str | None, work: Path) -> Path:
+def sheet_folder(cfg: config.Config, review_id: str | None, work: Path) -> Path:
     """Return where sheets go: <paths.candidates>/review-<id>-cut/ in a review (Claude reads there), else work."""
     dest = groups.folder(cfg, f"{review_id}-cut") if review_id else work
     dest.mkdir(parents=True, exist_ok=True)
@@ -447,11 +465,12 @@ def _sheet_folder(cfg: config.Config, review_id: str | None, work: Path) -> Path
 
 
 class Rules(NamedTuple):
-    """What a decide applies: the decisions, the known watermark signatures and the cut decisions, oldest first."""
+    """What a decide applies: the decisions, the known watermark signatures, cut decisions, and OCR word lists."""
 
     decisions: store.Decisions
     known: list[images.Signature]
     cuts: list[db.Row]
+    words: ocr.WordLists | None = None
 
 
 def _rules(inp: Inputs, proposed: store.Decision | None = None) -> Rules:
@@ -461,17 +480,19 @@ def _rules(inp: Inputs, proposed: store.Decision | None = None) -> Rules:
         row = db.row(id=NEW_ROW, superseded_by=None, retired_by=None, written_by=None, **proposed)
         layered = [(row, store.parse_key(row["kind"], row["key"]))]
     decisions = store.Decisions.of_rows(inp.store_index, inp.key, layered)
-    return Rules(decisions, [images.sig_from_str(k) for k in inp.known], decisions.cuts())
+    return Rules(decisions, [images.sig_from_str(k) for k in inp.known], decisions.cuts(), inp.words)
 
 
 def _decide(s: Strip, rules: Rules) -> Decided:
     def decide_unit(kind: str, text: str) -> db.Row | None:
         return rules.decisions.decide(kind, store.parse_key(kind, text))
 
-    return strip_units.decide(s.scan, decide_unit, rules.known, rules.cuts, s.render)
+    opts = strip_units.StripOptions(rules.known, rules.cuts, s.render, rules.words)
+    return strip_units.decide(s.scan, decide_unit, opts)
 
 
-def _decider(review_id: str | None) -> str:
+def decider(review_id: str | None) -> str:
+    """Return who decides: Claude in a review (review_id), else a person."""
     return "claude" if review_id else "human"
 
 
@@ -751,7 +772,7 @@ def _segments(
         msg = (
             f"chapter {chapter} rows {p.start}:{p.end}: an exact piece (a boundary inside span {sp[0]}-{sp[1]}) must"
             f" be followed by the next piece of its span, the last the rest of the span: name"
-            f" {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut range), so the span is verified whole"
+            f" {chapter}:{rest[0]}:{rest[1]}:keep (or as a cut range), so the span is named whole"
         )
         keep = Named(chapter, rest[0], rest[1], "keep")
         _refuse(chapter, msg, other, Fix(chapter, sorted([*ranges, keep]), None, inside=True))
@@ -824,7 +845,11 @@ def _grows_into_keep(h: Hand, v: Version) -> strip.Rows | None:
     background sample). Approximate: a late cut's rows count too, and a block that arises only after other chains
     match is not found.
     """
-    taken = [(r["start"], r["end"]) for r in h.before["removed"] if r["why"] in ("match", "card", "cut")]
+    taken = [
+        (r["start"], r["end"])
+        for r in h.before["removed"]
+        if r["why"] in ("match", "card", "cut") or r["why"].startswith("rule:")
+    ]
     version = chains.versions(chains.parse(chains.text({v.side: [v.value]})))[0][1]
     view = strip_units.view(h.strip.layout, h.strip.render)
     return an.blocked_cut(view, version, v.side, v.anchor["pos"], taken)
@@ -938,7 +963,7 @@ def _build(
             )
             raise workflow.Refused(msg)
     decision = _cut_decision(
-        inp, chains.text({side: [v.value for v in versions]}), _decider(review_id), credit=args.credit
+        inp, chains.text({side: [v.value for v in versions]}), decider(review_id), credit=args.credit
     )
     taken = next((r for r in inp.store_index.cuts(inp.key) if r["key"] == decision["key"]), None)
     if taken is not None:
@@ -991,7 +1016,12 @@ def _cut_plan(cfg: config.Config, args: CutArgs, review_id: str | None, work: Pa
         raise workflow.Refused(msg)
     by = _by_chapter(args.ranges)
     with db.read_only_snapshot(cfg) as conn:
-        inp = _inputs(conn, _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id), list(by))
+        inp = _inputs(
+            conn,
+            _in_review_scope(conn, _series_of(conn, list(by)), list(by), review_id),
+            list(by),
+            words=ocr.word_lists(cfg["junk"]),
+        )
     hand = [_hand(_named_strip(cfg, inp, c, work), inp) for c in by]
     try:
         versions, decision = _build(cfg, hand, inp, args, review_id)
@@ -1031,9 +1061,9 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
     """
     with db.read_only_snapshot(cfg) as conn:
         cand = _open_candidate(conn, args.candidate, review_id)
-        inp = _inputs(conn, _candidate_series(conn, cand), [], args.candidate)
-    decider, why = _decider(review_id), list[str]()
-    trial = _rules(inp, _edge_decision(cand, args.side, [[inp.key, "0", 0]], decider))  # ref: matching reads none
+        inp = _inputs(conn, _candidate_series(conn, cand), [], args.candidate, words=ocr.word_lists(cfg["junk"]))
+    who, why = decider(review_id), list[str]()
+    trial = _rules(inp, _edge_decision(cand, args.side, [[inp.key, "0", 0]], who))  # ref: matching reads none
     for s in _waiting_strips(cfg, inp, work):
         got = _decide(s, trial)
         units, card = _mine(got, ("match",)), _mine(got, ("card",))
@@ -1047,7 +1077,7 @@ def _edge_plan(cfg: config.Config, args: EdgeArgs, review_id: str | None, work: 
                 f" chapter {s.row['id']}'s unit at "
                 + ", ".join(f"{a}:{b}" for (a, b), p in anchors if _in_half(args.side, p, s.layout.height))
             ]
-            decision = _edge_decision(cand, args.side, refs, decider)
+            decision = _edge_decision(cand, args.side, refs, who)
             form: Json = ["edge", cand["id"], args.side]
             pieces = [Named(s.row["id"], a, b, "cut") for a, b in card]
             return Plan(inp, _digest_args(form, decision), decision, [_hand(s, inp)], pieces, lines, cand)
@@ -1397,6 +1427,21 @@ def _span_ocr(a: int, b: int, cached: Sequence[tuple[int, int, str]]) -> str | N
     return joined if len(joined) <= OCR_SNIPPET_MAX else joined[: OCR_SNIPPET_MAX - 3] + "..."
 
 
+def _span_edges(s: Strip, kept: Sequence[strip.Rows], window: strip.Rows) -> list[tuple[int, float]]:
+    """Return the straight edge rows (edges.edge_rows) of a span's kept parts in `window`, in strip rows.
+
+    A part's first row (a span start or a removed range's end) is not listed: the table names it already.
+    """
+    out: list[tuple[int, float]] = []
+    for x, y in kept:
+        first, end = max(x + 1, window[0]), min(y, window[1])
+        if first >= end:
+            continue
+        lo, hi = max(0, first - edges.CONTEXT), min(s.layout.height, end + edges.CONTEXT)
+        out += [(lo + r, score) for r, score in edges.edge_rows(s.render(lo, hi), first - lo, end - lo)]
+    return out
+
+
 def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence[UnitMark], device: str) -> list[str]:
     """Return indented lines summarizing spans, credit rows, seeds, removed ranges, candidate ids and cached OCR.
 
@@ -1421,6 +1466,9 @@ def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence
         if snippet is not None:
             parts.append(f"ocr: {snippet}")
         lines.append(" ".join(parts))
+        found = _span_edges(s, uncovered, window)
+        if found:
+            lines.append("    edges: " + ", ".join(f"{r} ({score:.2f})" for r, score in found))
     size = (s.layout.width, s.layout.height)
     lines.extend(
         f"  credit {r.start}:{r.end}: {', '.join(r.roles)} ({CREDIT_NOTE})"
@@ -1436,7 +1484,7 @@ def _spans_table(s: Strip, window: strip.Rows, decided: Decided, marks: Sequence
 
 def spans(cfg: config.Config, values: Sequence[str], review_id: str | None) -> list[str]:
     """`junk cut --spans ID`, `--spans CHAPTER head|tail` or `--spans CHAPTER A:B`: draw span sheets; return lines."""
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         if len(values) == 1 and values[0].isdecimal():
             return _candidate_spans(cfg, int(values[0]), review_id, work)
         if len(values) == REGION_ARGS and values[0].isdecimal() and values[1] in ("head", "tail"):
@@ -1455,7 +1503,7 @@ def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, 
     """
     with db.read_only_snapshot(cfg) as conn:
         cand = _open_candidate(conn, candidate, review_id)
-        inp = _inputs(conn, _candidate_series(conn, cand), [], candidate)
+        inp = _inputs(conn, _candidate_series(conn, cand), [], candidate, words=ocr.word_lists(cfg["junk"]))
         open_units = _open_units(conn, inp.key)
     s = next(_waiting_strips(cfg, inp, work), None)
     if s is None:
@@ -1467,7 +1515,7 @@ def _candidate_spans(cfg: config.Config, candidate: int, review_id: str | None, 
         raise workflow.Refused(msg)
     decided = _decide(s, _rules(inp))
     seeds = decided["seeds"]
-    dest = _sheet_folder(cfg, review_id, work)
+    dest = sheet_folder(cfg, review_id, work)
     lines = [f"chapter {s.row['id']}: candidate {candidate}'s units, {s.layout.height} rows"]
     for a, b in units:
         above = max((sd for sd in seeds if sd["pos"] <= a), key=lambda sd: sd["pos"], default=None)
@@ -1500,7 +1548,7 @@ def _window_spans(cfg: config.Config, chapter: int, rows: strip.Rows, review_id:
         raise workflow.Refused(msg)
     with db.read_only_snapshot(cfg) as conn:
         series = _in_review_scope(conn, _series_of(conn, [chapter]), [chapter], review_id)
-        inp = _inputs(conn, series, [chapter])
+        inp = _inputs(conn, series, [chapter], words=ocr.word_lists(cfg["junk"]))
         open_units = _open_units(conn, inp.key)
     s = _named_strip(cfg, inp, chapter, work)
     window = (min(rows[0], s.layout.height), min(rows[1], s.layout.height))
@@ -1511,7 +1559,7 @@ def _window_spans(cfg: config.Config, chapter: int, rows: strip.Rows, review_id:
     decided = _decide(s, _rules(inp))
     sheets = _drawn_sheets(s, window, decided)
     _marked(sheets, marks)
-    saved = _save_sheets(sheets, _sheet_folder(cfg, review_id, work), f"spans-{chapter}-{window[0]}-{window[1]}")
+    saved = _save_sheets(sheets, sheet_folder(cfg, review_id, work), f"spans-{chapter}-{window[0]}-{window[1]}")
     return [
         f"chapter {chapter}: rows {window[0]}:{window[1]} of {s.layout.height}",
         *(f"candidate {cid}: unit {a}:{b}" for a, b, cid in marks),
@@ -1524,7 +1572,7 @@ def _region_spans(cfg: config.Config, chapter: int, region: str, review_id: str 
     """Draw a chapter's first or last EDGE_PX rows (an.region_bounds), its seeds and open candidates marked."""
     with db.read_only_snapshot(cfg) as conn:
         series = _in_review_scope(conn, _series_of(conn, [chapter]), [chapter], review_id)
-        inp = _inputs(conn, series, [chapter])
+        inp = _inputs(conn, series, [chapter], words=ocr.word_lists(cfg["junk"]))
         open_units = _open_units(conn, inp.key)
     s = _named_strip(cfg, inp, chapter, work)
     window = an.region_bounds(s.layout.height, region, strip_units.EDGE_PX)
@@ -1532,7 +1580,7 @@ def _region_spans(cfg: config.Config, chapter: int, region: str, review_id: str 
     decided = _decide(s, _rules(inp))
     sheets = _drawn_sheets(s, window, decided)
     _marked(sheets, marks)
-    saved = _save_sheets(sheets, _sheet_folder(cfg, review_id, work), f"spans-{chapter}-{region}")
+    saved = _save_sheets(sheets, sheet_folder(cfg, review_id, work), f"spans-{chapter}-{region}")
     return [
         f"chapter {chapter}: {region} rows {window[0]}:{window[1]} of {s.layout.height}",
         *(f"candidate {cid}: unit {a}:{b}" for a, b, cid in marks),
@@ -1617,9 +1665,9 @@ def credit_warnings(device: str, p: Plan, checked: Checked) -> list[str]:
 
 def propose(cfg: config.Config, args: CutArgs | EdgeArgs, review_id: str | None) -> list[str]:
     """Propose a cut or a card side, writing only sheets; return the lines to print (a digest when no miss)."""
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
-        dest = _sheet_folder(cfg, review_id, work)
+        dest = sheet_folder(cfg, review_id, work)
         checked = _check(cfg, p, work, dest)
         p = p._replace(lines=[*p.lines, *credit_warnings(cfg["junk"]["ocr_device"], p, checked)])
         sheets = [*_named_sheets(p, checked, dest), *checked.sheets]
@@ -1667,7 +1715,7 @@ def record(cfg: config.Config, conn: db.Connection, args: CutArgs | EdgeArgs, gi
     The decision is built before the transaction; inside it the key span (a cut) or the candidate (a card side) is
     checked free, the digest is read again from the database, and the decision written.
     """
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
     return _write_decision(conn, p, args, given, review_id)
 
@@ -1682,14 +1730,14 @@ def apply_if_clean(
     and `no digest`, and records nothing (returning act id None). When the decision removes official credit rows
     (credit_warnings), it records nothing either and prints the proposal with its warning and digest.
     """
-    with _workspace(cfg) as work:
+    with workspace(cfg) as work:
         p = _plan(cfg, args, review_id, work)
         checked = _check(cfg, p, work, dest=None)
         missed = any(o.misses for o in checked.outcomes)
         warned = [] if missed else credit_warnings(cfg["junk"]["ocr_device"], p, checked)
         if missed or warned:
             p = p._replace(lines=[*p.lines, *warned])
-            dest = _sheet_folder(cfg, review_id, work)
+            dest = sheet_folder(cfg, review_id, work)
             sheets = _named_sheets(p, checked, dest)
             return None, format_proposal(p, args, checked, sheets)
         expected = digest(p.args, p.inputs.state, _chapters(p))

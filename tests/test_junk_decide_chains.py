@@ -114,7 +114,7 @@ def test_the_pixel_strip_is_laid_as_built(tmp_path):
 def test_a_credit_cut_of_2_ranges_is_1_band_no_watermark_and_starts_the_credit(tmp_path):
     x = scanned(tmp_path)
     r = x.rows
-    got = su.decide(x.sc, deciding(x.sc), cuts=[credit_lines(x)], render=x.render)
+    got = su.decide(x.sc, deciding(x.sc), su.StripOptions(cuts=[credit_lines(x)], render=x.render))
     assert (*r["line1"], "cut", 9, False) in removed(got), "a cut range names its decision, with no unit hash"
     assert (*r["line2"], "cut", 9, False) in removed(got)
     assert ("piece", r["s5a"][0], r["s5b"][1]) in undecided(got), "1 match is 1 band, no watermark: the credit starts"
@@ -126,7 +126,7 @@ def test_a_credit_cut_of_2_ranges_is_1_band_no_watermark_and_starts_the_credit(t
 def test_a_cut_without_credit_starts_no_credit(tmp_path):
     x = scanned(tmp_path)
     r = x.rows
-    got = su.decide(x.sc, deciding(x.sc), cuts=[credit_lines(x, credit=False)], render=x.render)
+    got = su.decide(x.sc, deciding(x.sc), su.StripOptions(cuts=[credit_lines(x, credit=False)], render=x.render))
     assert (*r["line1"], "cut", 9, False) in removed(got)
     assert not [u for u in got["undecided"] if u["kind"] == "piece"], "no band: no tail pass, no piece"
     assert ("block", r["s5a"][0], r["s5b"][1]) in undecided(got), "the tail block is offered as a block"
@@ -138,7 +138,7 @@ def test_a_credit_cuts_key_equal_to_a_middle_block_or_a_known_watermark_is_no_wa
     cut = credit_lines(x)
     key = chains.key_span(chains.parse(cut["chain"]))
     x.sc["middle"] = [key]
-    got = su.decide(x.sc, deciding(x.sc), [images.sig_from_str(key)], [cut], x.render)
+    got = su.decide(x.sc, deciding(x.sc), su.StripOptions([images.sig_from_str(key)], [cut], x.render))
     assert ("piece", x.rows["s5a"][0], x.rows["s5b"][1]) in undecided(got), (
         "a cut decision's key is never compared: still the credit start"
     )
@@ -151,7 +151,7 @@ def test_a_watermark_chained_block_returns_only_its_match_key_and_its_card_is_no
     r = x.rows
     decide_unit = deciding(x.sc, [(r["panel"], 1, chain("below", seg("cut", r["line1"], x.render), cut=False))])
     key = present(decide_unit("block", next(b["sig"] for b in x.sc["blocks"] if b["start"] == r["panel"][0])))["key"]
-    got = su.decide(x.sc, decide_unit, [images.sig_from_str(key)], render=x.render)
+    got = su.decide(x.sc, decide_unit, su.StripOptions([images.sig_from_str(key)], render=x.render))
     assert (*r["panel"], "match", 1, True) in removed(got)
     assert (*r["line1"], "card", 1, False) in removed(got), "the card's range: its decision, no hash"
     assert got["watermarks"] == [key], "the block's match key alone"
@@ -164,7 +164,7 @@ def test_a_cut_inside_a_tail_block_leaves_a_piece_measured_through_render(tmp_pa
     r = x.rows
     rest = (r["s5a"][1], r["s5b"][1])
     assert f"{rest[0]}:{rest[1]}" not in x.sc["measured"], "the scan never measured the rest of the block"
-    got = su.decide(x.sc, deciding(x.sc), cuts=[credit_lines(x, "s5a")], render=x.render)
+    got = su.decide(x.sc, deciding(x.sc), su.StripOptions(cuts=[credit_lines(x, "s5a")], render=x.render))
     assert (*r["s5a"], "cut", 9, False) in removed(got), got["misses"]
     assert ("piece", *rest) in undecided(got), "the rest of the block is a piece, measured from its pixels"
 
@@ -176,7 +176,7 @@ def test_a_card_hole_survives_the_piece_rule_and_its_blocks_are_no_candidates(tm
     r = x.rows
     card = chain("below", seg("keep", r["line1"], x.render), seg("cut", r["line2"], x.render), cut=False)
     logo = present(x.sc["measured"].get("{}:{}".format(*r["line1"])))["sig"]
-    got = su.decide(x.sc, deciding(x.sc, [(r["panel"], 1, card)], [(logo, 7)]), render=x.render)
+    got = su.decide(x.sc, deciding(x.sc, [(r["panel"], 1, card)], [(logo, 7)]), su.StripOptions(render=x.render))
     assert (*r["panel"], "match", 1, True) in removed(got)
     assert (*r["line2"], "card", 1, False) in removed(got)
     assert not [q for q in got["removed"] if q["start"] < r["line1"][1] and r["line1"][0] < q["end"]], (
@@ -194,10 +194,10 @@ def test_step_5_a_cut_seeded_by_a_tail_drop_withdraws_the_piece_it_covers(tmp_pa
     block = (r["s5a"][0], r["s5b"][1])
     tail = present(x.sc["measured"].get("{}:{}".format(*block)))["sig"]
     decide_unit = deciding(x.sc, [(r["panel"], 1, None)], [(tail, 7)])
-    alone = su.decide(x.sc, decide_unit, render=x.render)
+    alone = su.decide(x.sc, decide_unit, su.StripOptions(render=x.render))
     assert ("piece", *r["line2"]) in undecided(alone), "without the cut: a review piece"
     cut = cut_row(9, chain("above", seg("cut", r["line2"], x.render)), credit=False)
-    got = su.decide(x.sc, decide_unit, cuts=[cut], render=x.render)
+    got = su.decide(x.sc, decide_unit, su.StripOptions(cuts=[cut], render=x.render))
     assert (*block, "piece", 7, True) in removed(got), "the piece decision drops the tail block"
     assert (*r["line2"], "cut", 9, False) in removed(got), "the cut, seeded by that drop's edge"
     assert ("piece", *r["line2"]) not in undecided(got), "the piece it covers is withdrawn"
@@ -217,8 +217,10 @@ def test_step_5_a_piece_the_cut_covers_leaves_the_rest_of_card_and_a_decided_one
     def rest(got):
         return [(p["start"], p["end"]) for g in got["rest"] for p in g["pieces"]]
 
-    assert r["line2"] in rest(su.decide(x.sc, decide_unit, render=x.render)), "without the cut: a W5 piece"
-    got = rest(su.decide(x.sc, decide_unit, cuts=[cut], render=x.render))
+    assert r["line2"] in rest(su.decide(x.sc, decide_unit, su.StripOptions(render=x.render))), (
+        "without the cut: a W5 piece"
+    )
+    got = rest(su.decide(x.sc, decide_unit, su.StripOptions(cuts=[cut], render=x.render)))
     assert r["line2"] not in got, "wholly cut at step 5: it leaves the pieces"
     assert block in got, "the tail block a piece decision drops is still a W5 piece"
 
@@ -228,7 +230,7 @@ def test_a_card_that_does_not_match_is_a_miss(tmp_path):
     x = scanned(tmp_path)
     r = x.rows
     wrong = chain("below", seg("cut", r["line2"], x.render), cut=False)  # LINE2's tiles where LINE1 lies
-    got = su.decide(x.sc, deciding(x.sc, [(r["panel"], 1, wrong)]), render=x.render)
+    got = su.decide(x.sc, deciding(x.sc, [(r["panel"], 1, wrong)]), su.StripOptions(render=x.render))
     a, b = r["panel"]
     assert got["misses"] == [
         f"junk decision 1's card (below) does not match beside rows {a}-{b}: fix or undo the decision"
@@ -246,7 +248,7 @@ def test_a_chain_or_cut_with_no_render_fails_fast(tmp_path):
     x = scanned(tmp_path)
     r = x.rows
     with pytest.raises(ValueError, match="no render"):
-        su.decide(x.sc, deciding(x.sc), cuts=[credit_lines(x)])
+        su.decide(x.sc, deciding(x.sc), su.StripOptions(cuts=[credit_lines(x)]))
     card = chain("below", seg("cut", r["line1"], x.render), cut=False)
     with pytest.raises(ValueError, match="no render"):
         su.decide(x.sc, deciding(x.sc, [(r["panel"], 1, card)]))
@@ -259,7 +261,7 @@ def test_a_credit_cut_matching_twice_in_1_chapter_is_a_watermark(tmp_path):
     x = scanned(tmp_path, same_lines=True)
     r = x.rows
     cut = cut_row(9, chain("below", seg("cut", r["line1"], x.render)), credit=True)
-    got = su.decide(x.sc, deciding(x.sc), cuts=[cut], render=x.render)
+    got = su.decide(x.sc, deciding(x.sc), su.StripOptions(cuts=[cut], render=x.render))
     assert (*r["line1"], "cut", 9, False) in removed(got)
     assert (*r["line2"], "cut", 9, False) in removed(got), "the same cut, matched a second time"
     assert not [u for u in got["undecided"] if u["kind"] == "piece"], "a watermark starts no credit"

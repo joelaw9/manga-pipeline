@@ -34,6 +34,7 @@ UNIT_WIDTH = 1000  # px: the unit image's largest width
 CONTEXT_PX = 700  # px of strip above and below the unit in its context image
 CLOSED_KEEP = timedelta(hours=1)  # a candidate closed this long is deleted with its folder
 ORPHAN_KEEP_S = 24 * 3600  # a folder no row names is removed once this old (another machine may be recording it)
+REST_REASON = "the rest of a block whose edge piece is junk"  # a rest block's reason
 
 # An undecided unit of a chapter's scan: what its layout's decide and the logos' leave undecided.
 type Unit = (
@@ -55,7 +56,8 @@ class Candidate(TypedDict):
     """A candidate among a chapter's undecided units (select): its kind, key text, unit and reason.
 
     cited: the decisions its reason names (a near decision); folder: the folder its images were written to, once
-    written; offered: a page a person offered (`junk offer`): a new candidate opened for it is marked offered.
+    written; offered: a page a person offered (`junk offer`), or a band `junk cut --band` cut whose decision was undone:
+    a new candidate opened for it is marked offered.
     """
 
     kind: str
@@ -65,6 +67,7 @@ class Candidate(TypedDict):
     cited: NotRequired[list[int]]
     folder: NotRequired[str]
     offered: NotRequired[bool]
+    recurring: NotRequired[bool]
 
 
 class Gone(RuntimeError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
@@ -242,13 +245,17 @@ def _block_candidate(
         return None
     reasons, cited = strip_reasons(decisions, block, "block", words)
     if block.get("rest"):
-        reasons.append("the rest of a block whose edge piece is junk")
-    reasons += _recurrence(conn, decisions.series_key, "block", key, cache=cache)
+        reasons.append(REST_REASON)
+    recur = _recurrence(conn, decisions.series_key, "block", key, cache=cache)
+    reasons += recur
     if block.get("beside"):
         reasons.append("beside removed junk")
     if not reasons:
         return None
-    return {"kind": "block", "key": key, "unit": block, "reason": "; ".join(reasons), "cited": cited}
+    cand: Candidate = {"kind": "block", "key": key, "unit": block, "reason": "; ".join(reasons), "cited": cited}
+    if recur:
+        cand["recurring"] = True
+    return cand
 
 
 def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], words: ocr.WordLists) -> list[Candidate]:
@@ -275,13 +282,14 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
             key = next((k for k in u["keys"] if find(conn, decisions, kind, k) is not None), u["keys"][0])
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(u["reasons"])}
         else:
+            recur = [] if kind == "piece" else _recurrence(conn, series_key, kind, key, cache=seen_cache)
             reasons: list[str] = (
-                ["tail piece after a credit band"]
-                if kind == "piece"
-                else [*u.get("reasons", []), *_recurrence(conn, series_key, kind, key, cache=seen_cache)]
+                ["tail piece after a credit band"] if kind == "piece" else [*u.get("reasons", []), *recur]
             )
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)} if reasons else None
-            if found is not None and u["kind"] == "page" and u["offered"]:
+            if found is not None and recur:
+                found["recurring"] = True
+            if found is not None and u["kind"] in ("page", "band") and u.get("offered", False):
                 found["offered"] = True
         if found is not None:
             out.append(found)
@@ -497,7 +505,8 @@ def _remove_orphans(root: Path, named: Container[str]) -> None:
 # ---------------------------------------------------------------- images
 
 
-def _fit(im: Image.Image, width: int = UNIT_WIDTH) -> Image.Image:
+def fit(im: Image.Image, width: int = UNIT_WIDTH) -> Image.Image:
+    """Return im scaled down to at most width wide (a candidate's stored images; the ML scorer's unit too)."""
     if im.width <= width:
         return im
     return im.resize((width, max(1, round(im.height * width / im.width))))
@@ -514,8 +523,8 @@ def write_images(
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    images.save_png(_fit(unit_im), dest / "unit.png")
-    images.save_png(_fit(context_im), dest / "context.png")
+    images.save_png(fit(unit_im), dest / "unit.png")
+    images.save_png(fit(context_im), dest / "context.png")
     (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
     return dest
 

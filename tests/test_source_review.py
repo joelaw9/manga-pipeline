@@ -5,10 +5,10 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import cli, config, db, export, intake, library_copy, lock, process, source_review
+from manga_pipeline import cli, config, db, export, intake, library_copy, lock, process, source_review, workflow
 
-from tests.builders import WinFileNotFoundError, add_chapter, add_series, running, settle
-from tests.source_world import FILES, SERIES, candidate, library, link, main, make_world, pages, zipped
+from tests.builders import WinFileNotFoundError, add_chapter, add_series, running, scope_cfg, settle
+from tests.source_world import FILES, SERIES, SOURCE, candidate, library, link, main, make_world, pages, zipped
 from tests.timing import budget
 
 
@@ -185,6 +185,79 @@ def test_switch_is_refused_for_a_manga_linked_elsewhere_or_with_no_installed_sou
     assert not [w for w in world.suwayomi.writes if w[0] == "set_in_library"]
 
 
+# ---------------------------------------------------------------- new
+
+
+def new_rows(w):
+    return w.rows(
+        """SELECT s.id, s.name, s.alt_name, s.admit_name, s.admit_confirmed, s.admitted_at IS NULL, m.manga_id,
+            c.urgent
+        FROM series s JOIN suwayomi_manga m ON m.series_id = s.id LEFT JOIN series_check c ON c.series_id = s.id
+        WHERE s.origin = 'new'"""
+    )
+
+
+@budget(load="db", seconds=3)
+def test_new_makes_the_manga_its_own_named_series_and_adds_it_to_the_library(world, capsys):
+    manga, _ = candidate(world)
+    code, lines, err = main(world, capsys, "source", "new", str(manga), "--name", " Alpha (Manhwa) ", "--yes")
+    assert code == 0, err
+    ((sid, *row),) = new_rows(world)
+    assert row == ["Alpha (Manhwa)", None, "Alpha (Manhwa)", True, True, manga, True], (
+        "a new series named NAME, confirmed, not admitted, linked, its check due; no alt_name"
+    )
+    assert [w for w in world.suwayomi.writes if w[0] == "set_in_library"] == [("set_in_library", manga, True)]
+    assert f"is new series {sid} (Alpha (Manhwa))" in lines[0]
+    assert "its existing ones when queued" in lines[0], "the person learns the back chapters wait"
+
+
+@budget(load="db", seconds=6)
+def test_new_is_refused_for_a_linked_manga_an_uninstalled_source_an_empty_or_out_of_scope_name(world, capsys):
+    manga, _ = candidate(world)
+    link(world, manga)
+    code, _, err = main(world, capsys, "source", "new", str(manga), "--name", "Alpha (Manhwa)", "--yes")
+    assert (code, f"manga {manga} is linked to series 1: source retire 1 {manga} --yes there first" in err) == (2, True)
+    code, _, err = main(world, capsys, "source", "new", "424242", "--name", "Alpha (Manhwa)", "--yes")
+    assert (code, "Suwayomi has no manga 424242" in err) == (2, True)
+    orphan = world.suwayomi.add_manga(SERIES, "999")  # its extension is gone
+    code, _, err = main(world, capsys, "source", "new", str(orphan), "--name", "Alpha (Manhwa)", "--yes")
+    assert (code, "its source is not installed" in err) == (2, True)
+    fresh, _ = candidate(world)
+    code, _, err = main(world, capsys, "source", "new", str(fresh), "--name", "  ", "--yes")
+    assert (code, "--name is empty" in err) == (2, True)
+    scoped = scope_cfg(world.cfg["kavita"]["library_id"], [SERIES])
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(workflow.Refused, match=r"series\.only does not hold"):
+        source_review.new_series(workflow.context(scoped, conn, "source"), fresh, "Alpha (Manhwa)")
+    assert world.rows("SELECT count(*) FROM series WHERE origin = 'new'") == [(0,)], "a refused new writes nothing"
+    assert world.rows("SELECT manga_id FROM suwayomi_manga") == [(manga,)]
+    assert not [w for w in world.suwayomi.writes if w[0] == "set_in_library"]
+    assert main(world, capsys, "source", "new", str(fresh), "--name", "Alpha (Manhwa)", "--yes")[0] == 0
+    world.suwayomi.manga_rows[fresh]["inLibrary"] = False  # as if it stopped before adding the manga
+    code, _, err = main(world, capsys, "source", "new", str(fresh), "--name", "Alpha (Manhwa)", "--yes")
+    assert (code, "if source new made it, add the manga to Suwayomi's library" in err) == (2, True), (
+        "a series Kavita does not hold cannot be retired: the refusal names the ways that work"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_a_new_series_is_admitted_under_its_name_despite_a_shared_id_and_takes_its_manga_s_downloads(world, capsys):
+    world.rows("INSERT INTO series_source_id VALUES (1, 'anilist', 'search', '7') RETURNING series_id")
+    media = {"id": 7, "format": "MANGA", "title": {"romaji": SERIES, "english": SERIES, "native": None}}
+    world.sources.anilist.results[SERIES] = [media]
+    world.sources.anilist.records[("media", "7")] = media
+    manga, _ = candidate(world, range(1, 1))
+    assert main(world, capsys, "source", "new", str(manga), "--name", "Alpha (Manhwa)", "--yes")[0] == 0
+    world.download(manga, "Chapter 1", scanlator=SOURCE)
+    world.run(intake)
+    ((sid, *row),) = world.rows(
+        "SELECT id, status, comicinfo_series, admitted_at IS NOT NULL FROM series WHERE origin = 'new'"
+    )
+    assert row == ["ok", "Alpha (Manhwa)", True], "the person's name and word stand over the shared AniList id"
+    assert world.rows("SELECT series_id FROM chapter") == [(sid,)], "its download is its own, not series 1's"
+    searched = {c[2] for c in world.sources.calls if c[1] == "search"}
+    assert SERIES in searched, "the name is searched without its type suffix too"
+
+
 # ---------------------------------------------------------------- replace
 
 
@@ -244,6 +317,97 @@ def test_replace_is_refused_for_an_unlinked_manga_or_a_file_of_another_series(wo
     assert code == 2
     assert "no published file 99 of series 1" in err
     assert not world.suwayomi.queue
+
+
+def choices(w):
+    return dict(w.rows("SELECT id, take_chapter FROM published_file WHERE take_chapter IS NOT NULL ORDER BY id"))
+
+
+@budget(load="db", seconds=4)
+def test_replace_take_records_each_queued_and_arriving_files_chosen_copy_before_queueing(world, capsys):
+    manga, chapters = switched(world, capsys)
+    downloaded = world.suwayomi.path(chapters[3])
+    downloaded.parent.mkdir(parents=True)
+    downloaded.write_bytes(zipped(pages()))
+    world.suwayomi.chapter_rows[chapters[3]]["isDownloaded"] = True  # its file in place: it arrives
+    argv = ("source", "replace", "1", str(manga), "--file", "3", "--file", "4", "--take", "--yes")
+    code, lines, _ = main(world, capsys, *argv)
+    assert code == 0, lines
+    chose = ", chosen over the rule (--take)"
+    assert lines == [
+        f"file 3 #3: skipped: Suwayomi has chapter {chapters[3]} downloaded, its file in place: that file arrives"
+        + chose,
+        f"file 4 #4: queued chapter {chapters[4]} Chapter 4{chose}",
+        "queued 1 of 2",
+    ]
+    assert choices(world) == {3: chapters[3], 4: chapters[4]}, "the arriving file's choice too"
+
+
+@budget(load="db", seconds=4)
+def test_replace_without_take_clears_an_earlier_choice(world, capsys):
+    manga, _ = switched(world, capsys)
+    world.rows("UPDATE published_file SET take_chapter = 99 WHERE id IN (3, 4) RETURNING id")
+    assert main(world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--yes")[0] == 0
+    assert choices(world) == {4: 99}, "the last replace of a file names what the person wants; file 4 not named"
+
+
+@budget(load="db", seconds=4)
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ("DELETE FROM published_file WHERE id = 4 RETURNING id", "file 4 #4: skipped: no longer published"),
+        ("UPDATE published_file SET pending_error = 'x' WHERE id = 4 RETURNING id", "busy with a change"),
+    ],
+    ids=["removed", "busy"],
+)
+def test_replace_take_checks_each_file_again_before_recording(world, capsys, monkeypatch, change, why):
+    manga, chapters = switched(world, capsys)
+    listed = world.suwayomi.chapters
+
+    def meanwhile(manga_id):  # between replace's first read and its transaction
+        world.rows(change)
+        return listed(manga_id)
+
+    monkeypatch.setattr(world.suwayomi, "chapters", meanwhile)
+    code, lines, _ = main(
+        world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--file", "4", "--take", "--yes"
+    )
+    assert code == 0, lines
+    assert why in lines[1], lines
+    assert choices(world) == {3: chapters[3]}
+    assert [e["chapter"] for e in world.suwayomi.queue] == [chapters[3]]
+
+
+@budget(load="db", seconds=4)
+def test_replace_take_rechecks_an_unfinished_chapter_of_the_files_key(world, capsys, monkeypatch):
+    manga, chapters = switched(world, capsys)
+    listed = world.suwayomi.chapters
+
+    def meanwhile(manga_id):
+        with closing(db.connect(world.cfg)) as conn:
+            add_chapter(conn, 1, '["grp", null, "", "4", ""]', "junk")
+        return listed(manga_id)
+
+    monkeypatch.setattr(world.suwayomi, "chapters", meanwhile)
+    code, lines, _ = main(
+        world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--file", "4", "--take", "--yes"
+    )
+    assert code == 0, lines
+    assert lines[1] == "file 4 #4: skipped: an unfinished chapter of the series has its chapter key", lines
+    assert choices(world) == {3: chapters[3]}
+
+
+@budget(load="db", seconds=4)
+def test_replace_take_keeps_its_choices_when_queueing_fails(world, capsys, monkeypatch):
+    manga, chapters = switched(world, capsys)
+
+    def down(_ids):
+        raise ConnectionError
+
+    monkeypatch.setattr(world.suwayomi, "enqueue", down)
+    code, _, err = main(world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--take", "--yes")
+    assert code != 0, err
+    assert choices(world) == {3: chapters[3]}, "recorded before queueing: running replace again queues it"
 
 
 def through(w):
@@ -372,11 +536,13 @@ def test_retire_ends_a_manga_whose_source_is_uninstalled_once_no_source_folder_h
 
 
 @budget(load="db", seconds=3)
-@pytest.mark.parametrize("command", ["switch", "replace", "retire"])
+@pytest.mark.parametrize("command", ["switch", "new", "replace", "retire"])
 def test_a_changing_command_is_refused_while_intake_runs(world, capsys, command):
     manga, _ = candidate(world, in_library=True)
     link(world, manga)
-    argv = ["source", command, "1", str(manga), *(["--all"] if command == "replace" else []), "--yes"]
+    extra = {"replace": ["--all"], "new": ["--name", "Alpha (Manhwa)"]}.get(command, [])
+    target = [str(manga)] if command == "new" else ["1", str(manga)]
+    argv = ["source", command, *target, *extra, "--yes"]
     with running(world.cfg, "intake"):
         assert main(world, capsys, *argv)[0] == 3, "intake's lock is the database's: held on any machine"
     assert world.suwayomi.manga_rows[manga]["inLibrary"]
@@ -386,7 +552,7 @@ def test_a_changing_command_is_refused_while_intake_runs(world, capsys, command)
 @budget()
 def test_every_locked_source_command_holds_the_idle_lock_shared_so_state_reset_waits_for_it():
     locked = {name: c for name, c in cli.COMMANDS.items() if name.startswith("source ") and c.locked}
-    assert set(locked) == {"source sample", "source switch", "source replace", "source retire"}, locked
+    assert set(locked) == {"source sample", "source switch", "source new", "source replace", "source retire"}, locked
     assert all(c.idle == lock.SHARED for c in locked.values()), {n: c.idle for n, c in locked.items()}
     assert cli.COMMANDS["state reset"].idle == lock.EXCLUSIVE, "state reset waits for every holder of the idle lock"
 

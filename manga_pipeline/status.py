@@ -25,7 +25,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates
+from manga_pipeline.junk import candidates, ml_embeddings, ml_scorer
 from manga_pipeline.metadata import merge, naming, tags
 
 TITLES_SHOWN_DAYS = 30  # status lists the series titles changed at the sources this many days back
@@ -38,16 +38,20 @@ def run(cfg: config.Config) -> list[str]:
     """Return the status report as lines; with no database built yet, 1 line saying so."""
     if not db.built(cfg):
         return [f"no database {cfg['database']['name']}: no run has built it yet"]
+    meta = ml_scorer.read_meta(cfg)  # manifest is on the share: read outside the snapshot
     with closing(db.read_only(cfg)) as conn:
-        lines = report(conn, cfg["workflow"]["attempt_limit"])
-        with conn.transaction():
+        with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
+            lines = report(conn, cfg["workflow"]["attempt_limit"])
+            ml_lines = _ml_model(cfg, conn, meta)
             run = rename.read_db(cfg, conn, None, for_status=True)
         names = rename.waiting(cfg, run)  # override files: a share read, outside the snapshot
-    return [*lines, "Series names waiting for series rename:", *(names or ["  none"])]
+    return [*lines, *ml_lines, "Series names waiting for series rename:", *(names or ["  none"])]
 
 
 def report(conn: db.Connection, attempt_limit: int) -> list[str]:
     """Return the status report as lines, read in 1 read transaction so its sections agree while a part runs."""
+    if db.in_transaction(conn):
+        return _report(conn, attempt_limit)
     with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot
         return _report(conn, attempt_limit)
 
@@ -262,6 +266,86 @@ def _needs_human(conn: db.Connection) -> list[str]:
     human = [_human(workflow.human_line("series", r, r["status_reason"])) for r in series]
     human += [_human(workflow.human_line("chapter", r, r["last_error"])) for r in chapters]
     return lines + (human or ["  none"])
+
+
+def _ml_model(
+    cfg: config.Config,
+    conn: db.Connection,
+    meta: ml_scorer.Meta,
+) -> list[str]:
+    """Return the ML junk model section when `junk.ml_model` is enabled: freshness, then the audit; else empty."""
+    model_id = cfg["junk"]["ml_model"].strip()
+    if not model_id:
+        return []
+    mode = "auto-junk active" if cfg["junk"]["ml_auto_junk"] else "auto-junk shadow"
+    if meta.error is not None or meta.clip_sha256 is None:
+        head = f"  {model_id} ({mode}): manifest unreadable ({meta.error})"
+    elif meta.trained_at is None:
+        missing = ml_embeddings.count_missing(conn, meta.clip_sha256)
+        head = f"  {model_id} (trained unknown, {mode}): {missing:,} missing embedding(s)"
+    else:
+        missing = ml_embeddings.count_missing(conn, meta.clip_sha256)
+        since = ml_embeddings.decisions_since(conn, meta.trained_at)
+        head = (
+            f"  {model_id} (trained {meta.trained_at[:10]}, {mode}): "
+            f"{since:,} new decision(s) since training; {missing:,} missing embedding(s)"
+        )
+    return ["ML junk model:", head, *_ml_audit(conn, model_id)]
+
+
+ML_AUDIT_LINES = (("audit", "keep"), ("audit", "junk"), ("shadow", "junk"))  # the unacted predictions status judges
+WILSON_Z = 1.96  # the 95% two-sided normal quantile of the audit's lower bound
+
+
+def _ml_audit(conn: db.Connection, model_id: str) -> list[str]:
+    """Return 1 line per unacted prediction group: how many of its decided units the reviewer's verdict agreed with.
+
+    A prediction is decided by the active non-`ml` decision on its own key made after it (SPEC "Junk decisions",
+    Candidates); one with none is undecided, so the precision is a range: agreed over decided and undecided, to agreed
+    over decided. A shadow line shows only when there are shadow predictions.
+    """
+    rows = conn.execute(
+        """SELECT p.outcome, p.verdict, p.kind, d.verdict
+        FROM junk_ml_prediction p
+        LEFT JOIN junk_decision d ON d.series_key = p.series_key AND d.kind = p.kind AND md5(d.key) = md5(p.key)
+            AND d.key = p.key AND d.superseded_by IS NULL AND d.retired_by IS NULL AND d.decider <> 'ml'
+            AND d.decided_at > p.predicted_at
+        WHERE p.model_id = %s AND p.outcome IN ('audit', 'shadow')""",
+        (model_id,),
+    ).fetchall()
+    lines: list[str] = []
+    for outcome, verdict in ML_AUDIT_LINES:
+        group = [(kind, got) for o, v, kind, got in rows if (o, v) == (outcome, verdict)]
+        if outcome == "shadow" and not group:
+            continue
+        decided = [(kind, got == verdict) for kind, got in group if got is not None]
+        undecided = len(group) - len(decided)
+        agreed = sum(ok for _, ok in decided)
+        line = f"  {outcome} {verdict}: {agreed}/{len(decided)} agreed"
+        if decided:
+            kinds = sorted({kind for kind, _ in decided})
+            per_kind = ", ".join(
+                f"{k} {sum(ok for kk, ok in decided if kk == k)}/{sum(kk == k for kk, _ in decided)}" for k in kinds
+            )
+            low = agreed / (len(decided) + undecided)
+            high = agreed / len(decided)
+            line += (
+                f" ({per_kind}), {undecided} undecided, precision {low:.2f}-{high:.2f}, "
+                f"95% lower bound {wilson_low(agreed, len(decided)):.2f}"
+            )
+        else:
+            line += f", {undecided} undecided"
+        lines.append(line)
+    return lines
+
+
+def wilson_low(k: int, n: int) -> float:
+    """Return the Wilson score interval's lower bound of k successes in n trials (n > 0) at WILSON_Z."""
+    p = k / n
+    z2 = WILSON_Z * WILSON_Z
+    centre = p + z2 / (2 * n)
+    margin = WILSON_Z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n))
+    return max(0.0, (centre - margin) / (1 + z2 / n))  # 0 at k = 0, not a rounding's -0.00
 
 
 def _junk_refill(conn: db.Connection) -> list[str]:

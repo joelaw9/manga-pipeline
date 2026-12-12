@@ -1,0 +1,12 @@
+# The errors onnxruntime raises when a session cannot load or run a model: each a plain Exception subclass.
+EPFail: type[Exception]
+EngineError: type[Exception]
+Fail: type[Exception]
+InvalidArgument: type[Exception]
+InvalidGraph: type[Exception]
+InvalidProtobuf: type[Exception]
+ModelLoaded: type[Exception]
+NoModel: type[Exception]
+NoSuchFile: type[Exception]
+NotFound: type[Exception]
+RuntimeException: type[Exception]

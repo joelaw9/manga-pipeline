@@ -9,6 +9,7 @@ took (`chapter take`: take) takes its file without the rule.
 
 import dataclasses
 import functools
+import logging
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from manga_pipeline import (
     archive,
     chapter_names,
     config,
+    conversions,
     db,
     errors,
     handled,
@@ -33,6 +35,8 @@ from manga_pipeline import (
 )
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import parts
+
+log = logging.getLogger(__name__)
 
 SAME_CHAPTER = 0.15  # page count or strip length within this share: the same chapter (old duplicate_page_tolerance)
 NOT_WORSE = 0.95  # page width and bits per pixel at least this many times the published copy's: not worse
@@ -59,13 +63,45 @@ def _file_path(cfg: config.Config, published: db.Row) -> Path:
     return pending if errors.exists(pending) else primary
 
 
-def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow.NeedsHuman | None:
+def awaits_conversion(cfg: config.Config, conn: db.Connection, file_id: int) -> bool:
+    """Return whether published file file_id is an adopted file still to be converted (SPEC "Library copies").
+
+    Confirmed, origin library, and busy (workflow.FILE_BUSY: its conversion or a better copy open, its replace queued,
+    failed or waiting for Kavita, a join or a cover refresh; a conversion is done at publish before its replace settles
+    the file's origin), or a file intake will give a conversion (conversions.CANDIDATE, whatever export.rewrites_open
+    allows now: at 0 conversions are paused, not given up). A file named only by done chapters and not busy (a
+    dropped or given-up conversion, a restore) is not. Database only: no share read.
+    """
+    return _awaits(cfg, conn, sql.SQL("%(file)s"), {"file": file_id})
+
+
+def conversion_awaited(cfg: config.Config, conn: db.Connection, chapter_id: int) -> bool:
+    """Return whether the file a chapter waits open_copy on (its wait data's file_id, set by judge) awaits_conversion.
+
+    False for a chapter whose wait data names no file (it waits on an earlier copy alone). Database only.
+    """
+    file_id = sql.SQL("(SELECT (c.wait_data::jsonb ->> 'file_id')::bigint FROM chapter c WHERE c.id = %(chapter)s)")
+    return _awaits(cfg, conn, file_id, {"chapter": chapter_id})
+
+
+def _awaits(cfg: config.Config, conn: db.Connection, file_id: sql.Composable, params: dict[str, int]) -> bool:
+    """Run awaits_conversion's test on the file whose id the SQL `file_id` gives, its parameters in `params`."""
+    query = sql.SQL("""SELECT 1 FROM published_file p JOIN series s ON s.id = p.series_id WHERE p.id = {file_id}
+        AND ({candidate} OR (p.origin = 'library' AND p.state = 'confirmed' AND {busy}))""").format(
+        file_id=file_id, candidate=conversions.CANDIDATE, busy=workflow.FILE_BUSY.format(p=sql.Identifier("p"))
+    )
+    return conn.execute(query, {**params, **workflow.scope_params(cfg)}).fetchone() is not None
+
+
+def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow.NeedsHuman | workflow.Waiting | None:
     """Judge the chapter as a library copy at junk's start, before its scan; return None or the outcome.
 
     Only what no junk can change is decided here: NeedsHuman for 2 or more confirmed published files of the chapter
     (its key, and its resolved volume: chapter_names.same_chapter) or a volume that cannot be read; Dropped for a
-    download holding the published file's own pages (their digest). None otherwise: no copy, a chapter that already
-    names its file, or a copy after_junk judges once its junk is decided.
+    download holding the published file's own pages (their digest); Waiting open_copy, its wait data the file's id,
+    while the copy is an adopted file whose conversion is still to come (awaits_conversion; not for a chapter a person
+    took), so that it is compared after junk once converted. None otherwise: no copy, a chapter that already names its
+    file, or a copy after_junk judges once its junk is decided.
     """
     if chapter["published_file_id"] is not None:
         return None
@@ -79,6 +115,8 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow
     path = _file_path(ctx.cfg, published)
     if published["pages_in"] is None and archive.pages_digest(path) == chapter["content_digest"]:
         return _duplicate(ctx, chapter, published, "the same pages")
+    if chapter["take_file"] is None and awaits_conversion(ctx.cfg, ctx.conn, published["id"]):
+        return workflow.Waiting("open_copy", {"file_id": published["id"]})
     return None
 
 
@@ -278,11 +316,19 @@ def decide(ours: Copy[float], theirs: PublishedCopy, layout: str) -> Better | Du
 def _outcome(
     ctx: workflow.Context, chapter: db.Row, published: db.Row, verdict: Better | Duplicate | NotSameChapter
 ) -> workflow.Dropped | workflow.NeedsHuman | Take:
-    """Act on decide's verdict: a better copy takes its file, a duplicate is dropped, another chapter is held."""
+    """Act on decide's verdict: a better copy takes its file, a duplicate is dropped, another chapter is held.
+
+    A duplicate of a file whose chosen copy (take_chapter, source replace --take) is the chapter's Suwayomi chapter
+    is taken as a better copy.
+    """
     match verdict:
         case Better():
             return _take(ctx, chapter, published)
         case Duplicate(reason):
+            chosen = published["take_chapter"]
+            if chosen is not None and chosen == chapter["suwayomi_chapter_id"]:
+                log.info("chapter %s: %s, but chosen with source replace --take: taken", chapter["id"], reason)
+                return _take(ctx, chapter, published)
             return _duplicate(ctx, chapter, published, reason)
         case NotSameChapter(reason):
             return workflow.NeedsHuman(f"{workflow.COPY_HELD}{published['library_path']}: {reason}")
@@ -361,7 +407,9 @@ def published_copy(ctx: workflow.Context, published: db.Row, layout: str) -> Pub
     - a stored original whose junk is not known: as stored, against ours with its junk in;
     - measured from the library file of a bulk or pipeline file (its junk removed already): as measured, against ours
       less ours;
-    - measured from an adopted file (origin library; its junk not known): as measured, against ours with its junk in.
+    - measured from an adopted file (origin library; its junk not known): as measured, against ours with its junk in
+      (judge makes a download wait while the file is still to be converted: this is a file whose conversion ended
+      without converting it, or in source sample).
     """
     m = original(ctx, published)
     junk = published["junk"]

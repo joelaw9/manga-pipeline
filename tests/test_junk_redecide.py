@@ -432,7 +432,7 @@ def test_redecide_series_writes_a_decision_in_another_series_and_undo_retires_it
 
 
 @budget(load="db")
-def test_redecide_series_refuses_the_rows_own_series_a_piece_and_a_series_holding_the_key(site):
+def test_redecide_series_refuses_the_rows_own_series_and_a_series_holding_the_key_but_allows_piece(site):
     _cfg, conn = site
     more_series(conn, "U")
     s = decide(conn, "S", FAR[0], "junk")
@@ -456,12 +456,15 @@ def test_redecide_series_refuses_the_rows_own_series_a_piece_and_a_series_holdin
     before = active(conn)
     for ids, series, why in (
         ([s], ["S"], "own: re-decide it without --series"),
-        ([piece], ["T"], "agreement never decides one"),
         ([s], ["U"], f"its own decision {held}"),
     ):
         with pytest.raises(review.Refused, match=why):
             redecide.redecide_in(conn, ids, "keep", series, AT)
     assert active(conn) == before, "nothing is written"
+    redecide.redecide_in(conn, [piece], "keep", ["T"], AT)
+    got = store.Decisions(conn, "T").decide("piece", store.parse_key("piece", key(FAR[1])))
+    assert got is not None
+    assert got["verdict"] == "keep"
 
 
 @budget(load="db")
@@ -630,3 +633,28 @@ def test_redecide_series_on_a_series_decision_through_the_cli(site, tmp_path, ca
     assert cli.main(["--config", path, "junk", "redecide", str(s), "keep", "--series", "U"]) == 0
     assert deciding(conn, "U", FAR[0]) == "keep", "U opts out of S and T's agreement through the CLI"
     assert deciding(conn, "S", FAR[0]) == "junk", "S's decision stays"
+
+
+@budget(load="db")
+def test_junk_undo_reverts_an_ml_act_cleanly_without_creating_a_keep(site):
+    _cfg, conn = site
+    with db.transaction(conn):
+        act = store.new_act(conn, "ml auto-junk chapter 1", AT)
+        store.write(
+            conn,
+            [
+                {
+                    "series_key": "S",
+                    "kind": "block",
+                    "key": key(FAR[0]),
+                    "verdict": "junk",
+                    "decider": "ml",
+                    "decided_at": AT,
+                    "source": None,
+                }
+            ],
+            act,
+        )
+    assert deciding(conn, "S", FAR[0]) == "junk"
+    redecide.undo(conn, act, AT)
+    assert deciding(conn, "S", FAR[0]) is None, "undoing an ml act leaves the key undecided, not kept"

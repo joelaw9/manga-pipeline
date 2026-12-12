@@ -569,8 +569,8 @@ def test_a_cut_naming_only_kept_ranges_or_a_chapter_without_readable_pages_is_re
 @pytest.mark.parametrize(
     ("argv", "why"),
     [
-        ([], "takes 1 of --spans, --edge or ranges"),
-        (["1:0:10", "--spans", "1"], "takes 1 of --spans, --edge or ranges"),
+        ([], "takes 1 of --spans, --edge, --band or ranges"),
+        (["1:0:10", "--spans", "1"], "takes 1 of --spans, --edge, --band or ranges"),
         (["--spans", "1", "--record", "abc"], "draws sheets only"),
         (["--edge", "1", "below", "--credit"], "go with ranges"),
         (["--edge", "1", "below", "--side", "above"], "go with ranges"),
@@ -1293,6 +1293,39 @@ def test_an_unreadable_archive_is_refused_and_a_share_error_is_not_1(site, run, 
 # ---------------------------------------------------------------- spans table, miss context, --apply-if-clean
 
 
+def edge_lines(out, span):
+    """Return the `edges:` line printed under span line `span` (START:END), else None."""
+    lines = out.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith(f"  span {span} "))
+    nxt = lines[at + 1] if at + 1 < len(lines) else ""
+    return nxt if nxt.startswith("    edges: ") else None
+
+
+@budget(load="db", seconds=60)
+def test_spans_name_the_row_where_a_banner_glued_to_art_meets_it(site, run):
+    """A banner glued to art is 1 span; --spans names their edge row exactly, in strip rows, in a window holding it."""
+    rng = np.random.default_rng(7)
+    page = np.full((2400, 300, 3), 255, np.uint8)
+    page[100:400] = np.clip(20 + rng.normal(0, 8, (300, 300, 1)), 0, 255).repeat(3, axis=2)  # a dark banner
+    page[400:2300] = np.clip(160 + rng.normal(0, 20, (1900, 300, 1)), 0, 255).repeat(3, axis=2)  # the art
+    chapter = chapter_of(site, pages_cbz([page]))
+    for window in ("0:2400", "300:1000"):
+        code, out, err = run("junk", "cut", "--spans", str(chapter), window)
+        assert code == 0, err
+        line = edge_lines(out, "100:2300")
+        assert line is not None, out
+        assert line.removeprefix("    edges: ").startswith("400 ("), f"the art's first row, exactly ({window}): {line}"
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "450:1000")
+    assert (code, edge_lines(out, "100:2300")) == (0, None), "a window past the edge lists no row of it"
+    cut_args = [f"{chapter}:100:400", f"{chapter}:400:2300:keep", "--inside"]
+    code, out, err = run("junk", "cut", *cut_args)
+    assert code == 0, err
+    run("junk", "cut", *cut_args, "--record", digest_of(out))
+    code, out, err = run("junk", "cut", "--spans", str(chapter), "0:2400")
+    assert "[part removed; kept 400:2300]" in out, out
+    assert edge_lines(out, "100:2300") is None, "a removed range's end is printed already: no edges line"
+
+
 @budget(load="db", seconds=60)
 def test_spans_prints_indented_table_with_spans_seeds_removed_candidate_ids_and_cached_ocr(site, run):
     """All 3 --spans forms print indented span/seed/removed/OCR tables and head|tail marks open candidates."""
@@ -1485,10 +1518,10 @@ def test_apply_if_clean_does_not_record_on_miss_and_writes_named_sheets(site, ru
     text = cut.strip_units.miss_text(record)
     monkeypatch.setattr(cut, "CONTEXT", 10)  # a window narrower than the strip, so its rows show where it came from
 
-    def decide_with_miss(scan, decide_unit, known, active_cuts, render):
+    def decide_with_miss(scan, decide_unit, options):
         nonlocal calls
         calls += 1
-        got = real_decide(scan, decide_unit, known, active_cuts, render)
+        got = real_decide(scan, decide_unit, options)
         if calls == 3:  # 1: _hand, 2: _own_check, 3: _check with proposed cut
             return {**got, "misses": [*got["misses"], text], "miss_records": {**got["miss_records"], text: record}}
         return got
@@ -1668,3 +1701,102 @@ def test_an_edge_side_warns_of_credit_rows_in_the_candidates_own_unit(site, run,
     code, out, err = run("junk", "cut", "--edge", str(cid), "below")
     assert code == 0, err
     assert f"warning: chapter {chapter} rows 2600:2620 hold official staff credits (연출)" in out, out
+
+
+# ---------------------------------------------------------------- junk settle
+
+
+def held_on_unsure(site, chapter):
+    """Mark the real head's 1 candidate unsure, so the next process run holds its chapter; return the candidate."""
+    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    with closing(db.connect(site.cfg)) as conn:
+        review.decide(conn, [cid], "unsure", None, workflow.now(conn))
+    run_part(site.cfg, process)
+    assert site.rows("SELECT status FROM chapter WHERE id = %s", chapter) == [("needs_human",)], "held on it"
+    return cid
+
+
+def listed(site, chapter):
+    ((text,),) = site.rows("SELECT candidates FROM junk_scan WHERE chapter_id = %s", chapter)
+    return json.loads(text)
+
+
+@budget(load="db", seconds=90)
+def test_settle_after_a_cut_readies_the_held_chapter_which_no_longer_lists_the_candidate(site, run):
+    chapter = real_head(site)
+    cid = held_on_unsure(site, chapter)
+    _, out, _ = run("junk", "cut", *oracle(chapter))
+    assert run("junk", "cut", *oracle(chapter), "--record", digest_of(out))[0] == 0
+    code, out, err = run("junk", "settle", str(cid))
+    assert code == 0, err
+    assert out == f"junk candidate {cid}: chapter(s) {chapter} ready again\n", out
+    assert site.rows("SELECT status, attempts FROM chapter WHERE id = %s", chapter) == [("ready", 0)], "as retry does"
+    run_part(site.cfg, process)
+    assert cid not in listed(site, chapter), "the cut took the candidate's unit: the chapter no longer lists it"
+    assert site.rows("SELECT count(*) FROM junk_decision WHERE kind <> 'cut'") == [(0,)], "settle writes no decision"
+    decide_junk(site.cfg, "keep")  # the card's short lines beside the cut, offered anew
+    run_part(site.cfg, process)
+    (edit,) = edits(site)
+    got = [(r["start"] + CROP, r["end"] + CROP) for r in edit["strip_removed"] if r["why"] == "cut"]
+    assert got == NOTICE, "decided again with the cut: 10.4's ranges"
+
+
+@budget(load="db", seconds=60)
+def test_settle_without_a_cut_holds_the_chapter_again_on_the_unit_left(site, run):
+    chapter = real_head(site)
+    cid = held_on_unsure(site, chapter)
+    assert run("junk", "settle", str(cid))[0] == 0
+    run_part(site.cfg, process)
+    ((status, reason),) = site.rows("SELECT status, last_error FROM chapter WHERE id = %s", chapter)
+    assert (status, f"candidate {cid} " in reason) == ("needs_human", True), "its unit is left: held on it again"
+    assert site.rows("SELECT count(*) FROM junk_decision") == [(0,)], "nothing is kept"
+
+
+@budget(load="db", seconds=60)
+def test_settle_ends_a_junk_decision_wait_and_leaves_a_ready_chapter(site, run):
+    chapter = real_head(site)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")]
+    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    assert run("junk", "settle", str(cid))[0] == 0
+    assert site.chapters() == [("junk", "ready", None)], "its wait ended"
+    code, out, err = run("junk", "settle", str(cid))
+    assert code == 0, err
+    assert out == f"junk candidate {cid}: no needs_human or waiting chapter lists it\n", "a ready chapter is left"
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "no cut: it waits on its unit again"
+    assert listed(site, chapter) == [cid]
+
+
+@budget(load="db", seconds=60)
+def test_settle_refuses_an_unknown_candidate_one_named_twice_and_one_a_review_did_not_list(site, run, monkeypatch):
+    chapter = real_head(site)
+    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    for argv, why in (
+        ([str(cid + 1)], f"no junk candidate {cid + 1}"),
+        ([str(cid), str(cid)], "named twice"),
+    ):
+        code, _, err = run("junk", "settle", *argv)
+        assert (code, why in err) == (2, True), err
+    monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r2")
+    code, _, err = run("junk", "settle", str(cid))
+    assert (code, "not listed by this review" in err) == (2, True), err
+    assert site.rows("SELECT status FROM chapter WHERE id = %s", chapter) == [("waiting",)], "nothing written"
+
+
+@budget(load="db", seconds=60)
+def test_settle_inside_a_review_takes_a_listed_candidate_and_leaves_chapters_not_listing_it(site, run, monkeypatch):
+    chapter = real_head(site, 2)
+    other = panel_strip(site, PANELS, 3)
+    ((cid,),) = site.rows(
+        "SELECT DISTINCT jsonb_array_elements(candidates::jsonb)::bigint FROM junk_scan WHERE chapter_id = %s", chapter
+    )
+    assert cid not in listed(site, other), "precondition: the panel strip waits on candidates of its own"
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE junk_candidate SET review_id = 'r1', review_open = 1 WHERE id = %s", (cid,))
+    monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r1")
+    code, out, err = run("junk", "settle", str(cid))
+    assert code == 0, err
+    assert out == f"junk candidate {cid}: chapter(s) {chapter} ready again\n", out
+    assert site.rows("SELECT status, waiting_on FROM chapter WHERE id = %s", other) == [("waiting", "junk_decision")], (
+        "a chapter not listing the candidate is left"
+    )

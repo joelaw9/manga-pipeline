@@ -15,6 +15,8 @@ Constants are the bulk converter's, frozen: the stored decisions were made with 
 """
 
 import base64
+import itertools
+import logging
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -27,7 +29,9 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import frames, logo_units, store
+from manga_pipeline.junk import auto_rules, frames, logo_units, ocr, store
+
+log = logging.getLogger(__name__)
 
 
 class BandSettings(strip.SliceRepair, strip.Restitch):
@@ -36,6 +40,7 @@ class BandSettings(strip.SliceRepair, strip.Restitch):
     band_min_px: ReadOnly[int]
     band_seam_min_px: ReadOnly[int]
     band_search: ReadOnly[float]
+    band_cut_reach: ReadOnly[float]
     page_review_width_tolerance: ReadOnly[float]
     page_review_aspect_margin: ReadOnly[float]
 
@@ -46,6 +51,7 @@ BAND: BandSettings = {
     "band_min_px": 16,  # a band (and what it leaves of the page) is at least this tall
     "band_seam_min_px": 100,  # a band cut on a seam (no gutter) is at least this tall
     "band_search": 0.12,  # the cut is looked for within this share of the page height around the naive cut
+    "band_cut_reach": 0.03,  # junk cut --band: the cut is looked for within this share of the page height of its row
     "page_review_width_tolerance": 0.05,  # size rule: a width this far off the modal width is another size
     "page_review_aspect_margin": 0.03,  # size rule: the middle pages' aspect range widened by this
 }
@@ -77,7 +83,7 @@ class Band(TypedDict):
     """A credit band on a page (find_band), in source px.
 
     Its edge ("top" | "bottom"), the row it is cut at, its height, how it is cut ("gap" | "seam"), the signature text
-    of its ink box, and its box [x0, y0, x1, y1].
+    of its ink box, and its box [x0, y0, x1, y1]; offered: `junk cut --band` cut it (offered_band).
     """
 
     where: str
@@ -86,6 +92,22 @@ class Band(TypedDict):
     how: str
     sig: str
     box: list[int]
+    meta: NotRequired[auto_rules.BandMeta]
+    offered: NotRequired[bool]
+
+
+class BandOffer(NamedTuple):
+    """A band `junk cut --band` cuts off a page: its edge ("top" | "bottom") and the row named (source px)."""
+
+    where: str
+    at: int
+
+
+class CutPoints(NamedTuple):
+    """Where a page can be cut (cut_points), in source px: its gutters' (first, end) rows, its seams' (row, score)."""
+
+    gutters: list[tuple[int, int]]
+    seams: list[tuple[int, float]]
 
 
 class TextFeatures(TypedDict):
@@ -170,6 +192,7 @@ def split_of(
 
 
 OFFERED = "offered by a person"  # an offered page's candidate reason (`junk offer`)
+CUT_BAND = "cut by junk cut at row"  # a `junk cut --band` band's candidate reason, its cut row after it
 
 
 class PageUnit(TypedDict):
@@ -186,7 +209,10 @@ class PageUnit(TypedDict):
 
 
 class BandUnit(TypedDict):
-    """An undecided band: its key (signature text), page, edge, box [x0, y0, x1, y1] and reasons."""
+    """An undecided band: its key (signature text), page, edge, box [x0, y0, x1, y1] and reasons.
+
+    offered: `junk cut --band` cut it (its decision undone): a person's candidate, never a review's.
+    """
 
     kind: Literal["band"]
     key: str
@@ -194,6 +220,7 @@ class BandUnit(TypedDict):
     where: str
     box: list[int]
     reasons: list[str]
+    offered: NotRequired[bool]
 
 
 class PageDecision(TypedDict):
@@ -283,21 +310,30 @@ def _nearest_seam(a: NDArray[np.float32], step: float, naive: float, reach: floa
     return None if best is None else best[1]
 
 
-def _band_cut(im: Image.Image, page_h: float, where: str, cfg: BandSettings) -> _Cut | None:
-    """Return where to cut a band at `where` off a page whose own part is page_h tall.
+class _Analysis(NamedTuple):
+    """A page in grayscale (g), at analysis width (a: 1 row per `step` source rows)."""
 
-    The gutter point nearest the naive cut within band_search of page_h (moved to the gutter edge's sharpest row when it
-    is not the naive cut itself), else the seam nearest it at full resolution; None when neither (never cut through
-    art).
-    """
+    g: Image.Image
+    a: NDArray[np.float32]
+    step: float
+
+
+def _analysis(im: Image.Image, cfg: BandSettings) -> _Analysis:
     w, h = im.size
     aw = cfg["analysis_width"]
     n = max(2 * strip.SEAM_ROWS + 2, round(h * aw / w))
-    step = h / n
     g = im.convert("L")
-    a = np.asarray(g.resize((aw, n)), np.float32)
-    naive = h - page_h if where == "top" else page_h
-    reach = cfg["band_search"] * page_h
+    return _Analysis(g, np.asarray(g.resize((aw, n)), np.float32), h / n)
+
+
+def _band_cut(im: Image.Image, naive: float, reach: float, cfg: BandSettings) -> _Cut | None:
+    """Return where to cut a band off a page: at the gutter or seam nearest row `naive` within `reach` rows.
+
+    The gutter point nearest the naive cut (moved to the gutter edge's sharpest row when it is not the naive cut
+    itself), else the seam nearest it at full resolution; None when neither (never cut through art).
+    """
+    h = im.height
+    g, a, step = _analysis(im, cfg)
     gap = _nearest_gutter(_gutters(strip.blank_rows(a, cfg), step), naive, reach, h)
     if gap is not None:
         cut, run = gap
@@ -349,8 +385,47 @@ def find_band(im: Image.Image, aspect: float, where: str, cfg: BandSettings = BA
     page_h = w * aspect
     if h <= page_h * (1 + cfg["band_tolerance"]):
         return None
-    cut = _band_cut(im, page_h, where, cfg)
+    naive = h - page_h if where == "top" else page_h
+    cut = _band_cut(im, naive, cfg["band_search"] * page_h, cfg)
     return None if cut is None else _band(im, where, cut, cfg)
+
+
+def no_band_text(at: int, cfg: BandSettings = BAND) -> str:
+    """Return why a band offer at row `at` gives no band (offered_band None): the command's and the scan's wording."""
+    return (
+        f"no band near row {at}: no gutter or seam within {cfg['band_cut_reach']:.0%} of the page's height, or the"
+        " band is too small, uniform or without ink"
+    )
+
+
+def offered_band(im: Image.Image, offer: BandOffer, cfg: BandSettings = BAND) -> Band | None:
+    """Return the band `junk cut --band` cuts off a page at offer.where, marked offered, or None when it gives none.
+
+    Cut at the gutter, else the seam, nearest the row named within band_cut_reach of the page's height (_band_cut, as
+    find_band cuts); None when there is neither, or the band is no band (_band: too small, uniform, without ink).
+    """
+    cut = _band_cut(im, offer.at, cfg["band_cut_reach"] * im.height, cfg)
+    band = None if cut is None else _band(im, offer.where, cut, cfg)
+    return None if band is None else {**band, "offered": True}
+
+
+def cut_points(im: Image.Image, cfg: BandSettings = BAND) -> CutPoints:
+    """Return a page's gutters and seams (_band_cut's rules, over the whole page): where `junk cut --band` can cut.
+
+    A gutter at the page's own top or bottom margin is none; a seam is the best-scoring row of each run of analysis
+    rows whose seam_score reaches max_seam_score, at full resolution, but one at a gutter's rows (the gutter names it).
+    """
+    h = im.height
+    g, a, step = _analysis(im, cfg)
+    gutters = [(round(ys), round(ye)) for ys, ye in _gutters(strip.blank_rows(a, cfg), step) if ys > 0 and ye < h]
+    scored = [
+        (strip.seam_score(a[k - strip.SEAM_ROWS : k], a[k : k + strip.SEAM_ROWS]), k)
+        for k in range(strip.SEAM_ROWS, len(a) - strip.SEAM_ROWS + 1)
+    ]
+    runs = itertools.groupby(scored, key=lambda sk: sk[0] >= cfg["max_seam_score"])
+    best = [max(run) for passing, run in runs if passing]
+    seams = [(_sharpest_row(g, k * step, step), round(score, 1)) for score, k in best]
+    return CutPoints(gutters, [s for s in seams if not any(ys <= s[0] <= ye for ys, ye in gutters)])
 
 
 def page_bands(im: Image.Image, aspect: float, cfg: BandSettings = BAND) -> list[Band]:
@@ -392,19 +467,20 @@ def page_candidates(
     aspects: Sequence[float] | None,
     banded: Container[int],
     joined: Container[int],
-    cfg: BandSettings = BAND,
+    cropped: Mapping[int, strip.Size] | None = None,
 ) -> list[tuple[int, str]]:
     """Return the edge pages (of the content pages, `sizes` in order) whose size no middle page of the chapter has.
 
     Another width ("width") or an aspect outside the middle pages' range ("tall" / "short"); with no middle page, the
     range is the chapter's own shape (strip.chapter_shape), else the series'. Never: band pages, joined pages, spreads.
-    Returns [(content index, why)].
+    cropped: {content index: size} of edge pages judged by their band crop's size; the range and the modal width come
+    from `sizes` alone. Returns [(content index, why)].
     """
     if not sizes:
         return []
     shape = strip.chapter_shape(sizes) or strip.series_shape(aspects)
     width = Counter(w for w, _ in sizes).most_common(1)[0][0]
-    wtol, margin = cfg["page_review_width_tolerance"], cfg["page_review_aspect_margin"]
+    wtol, margin = BAND["page_review_width_tolerance"], BAND["page_review_aspect_margin"]
     spread_tolerance = END_PAGES["spread_tolerance"]
     edge = strip.edge_indexes(len(sizes))
     mid = [
@@ -418,7 +494,7 @@ def page_candidates(
     for i in edge:
         if i in banded or i in joined:
             continue
-        w, h = sizes[i]
+        w, h = (cropped or {}).get(i, sizes[i])
         a, wr = h / w, w / width
         spread = SPREAD_WIDTH[0] <= wr <= SPREAD_WIDTH[1] or (wr > WIDE_SHORT[0] and a < WIDE_SHORT[1] * lo)
         if spread and min(mid_a) * (1 - spread_tolerance) <= 2 * a <= max(mid_a) * (1 + spread_tolerance):
@@ -573,6 +649,32 @@ def _page_rows(i: int, im: Image.Image, found: Sequence[Band], size: strip.Size)
     return rows
 
 
+def attach_band_meta(
+    sc: PageScan | SplitScan,
+    paths: Sequence[Path],
+    ocr_bands: Callable[[Sequence[Image.Image]], list[str]],
+) -> None:
+    """Measure band_metrics, QR URLs and OCR text on signable bands of `sc`, attaching `meta` in place."""
+    if sc["split"] is True or not sc["bands"]:
+        return
+    page = _OnePage(paths)
+    todo: list[tuple[Band, Image.Image, auto_rules.BandMetrics, list[str]]] = []
+    for key, listed in sc["bands"].items():
+        i = int(key)
+        for b in listed:
+            if store.unsignable("band", b["sig"]):
+                continue
+            x0, y0, x1, y1 = b["box"]
+            crop = page(i).crop((x0, y0, x1, y1))
+            rgb = np.asarray(crop)
+            todo.append((b, crop, auto_rules.band_metrics(rgb), auto_rules.qr_urls(rgb)))
+    if not todo:
+        return
+    read = ocr_bands([im for _, im, _, _ in todo])
+    for (b, _, metrics, urls), txt in zip(todo, read, strict=True):
+        b["meta"] = {**metrics, "ocr_text": txt, "qr_urls": urls}
+
+
 def scan(
     paths: Sequence[Path],
     names: Sequence[str],
@@ -626,15 +728,22 @@ def scan(
 
 
 def with_offers(
-    sc: PageScan | SplitScan, paths: Sequence[Path], uniform: Sequence[bool], offered: Container[int]
+    sc: PageScan | SplitScan,
+    paths: Sequence[Path],
+    uniform: Sequence[bool],
+    offered: Container[int],
+    bands: Mapping[int, BandOffer],
 ) -> PageScan | SplitScan:
-    """Return a page scan with the pages a person offered (`junk offer`) as units, marked offered and with no frame.
+    """Return a page scan with the pages a person offered (`junk offer`) as units, and the bands `junk cut --band` cut.
 
     An offered edge page's unit is marked; an offered content page that is no edge page gets a unit like an edge
     page's (decoded as the scan decodes). An offered unit holds no frame key: it is decided and offered by its page
     signature only (a frame decision matches any page with a like border, and a story page's border is no junk mark),
-    and no frame sighting is recorded for it. A split scan has no page units: it is returned as it is (an offer the
-    scan cannot apply is chapter_scan.offer_problems').
+    and no frame sighting is recorded for it. Each band offer on a content page cuts its page (offered_band): the band
+    replaces a band the scan found at that edge, and the page's edge rows are measured again with its crops; its page's
+    edge unit then holds no frame key (the border takes in the band: a frame decision or sighting would match the cut
+    block on other chapters' pages, never the page that stays); one that gives no band adds nothing. A split scan has
+    no page units: it is returned as it is (an offer the scan cannot apply is chapter_scan.offer_problems').
     """
     if sc["split"] is True:
         return sc
@@ -648,7 +757,18 @@ def with_offers(
         if u["page"] in offered:
             u["offered"] = True
             u["frame"] = None
-    return {**sc, "edges": edges}
+    found = {k: list(v) for k, v in sc["bands"].items()}
+    rows = dict(sc["rows"])
+    for i, offer in sorted(bands.items()):
+        band = offered_band(page(i), offer) if i in sc["content"] else None
+        if band is None:
+            continue
+        found[str(i)] = [*(b for b in found.get(str(i), []) if b["where"] != offer.where), band]
+        rows |= _page_rows(i, page(i), found[str(i)], (sc["sizes"][i][0], sc["sizes"][i][1]))
+        for u in edges:
+            if u["page"] == i:
+                u["frame"] = None
+    return {**sc, "edges": edges, "bands": found, "rows": rows}
 
 
 def _crop(found: Iterable[Band], size: strip.Size) -> list[int] | None:
@@ -738,6 +858,7 @@ def _band_unit(i: int, b: Band, others: Iterable[Band], *, own_shape: bool) -> B
     own_shape: its page is of its chapter's shape (_own_shape_pages): what lies past the series shape there is
     usually art, unique to its page. The unit's box is the band's rows that its page's other band (`others`) does not
     cover: where the 2 cross, the shared rows lie on the junk band's side, so the band that is the page shows the page.
+    A band `junk cut --band` cut (its decision undone) is offered whatever its page's shape, as a person's candidate.
     """
     x0, y0, x1, y1 = b["box"]
     for o in others:
@@ -745,7 +866,7 @@ def _band_unit(i: int, b: Band, others: Iterable[Band], *, own_shape: bool) -> B
             y1 = min(y1, o["box"][1])
         elif b["where"] == "bottom" and o["where"] == "top":
             y0 = max(y0, o["box"][3])
-    return {
+    unit: BandUnit = {
         "kind": "band",
         "key": b["sig"],
         "page": i,
@@ -753,6 +874,10 @@ def _band_unit(i: int, b: Band, others: Iterable[Band], *, own_shape: bool) -> B
         "box": [x0, y0, x1, y1],
         "reasons": [] if own_shape else ["band"],
     }
+    if b.get("offered", False):
+        unit["reasons"] = [f"{CUT_BAND} {b['cut']}"]
+        unit["offered"] = True
+    return unit
 
 
 def _own_shape_pages(sc: PageScan) -> set[int]:
@@ -775,42 +900,73 @@ def _own_shape_pages(sc: PageScan) -> set[int]:
     }
 
 
-def _band_pass(
-    bands: Mapping[str, Sequence[Band]],
-    sizes: Sequence[strip.Size],
-    skip: Container[int],
-    own_shape: Container[int],
+def _band_rule_verdict(b: Band, words: ocr.WordLists | None) -> str | None:
+    if words is None or (meta := b.get("meta")) is None:
+        return None
+    return auto_rules.band_verdict(meta, b["height"], words)
+
+
+def _page_band_hits(
+    i: int,
+    found: Sequence[Band],
+    *,
+    in_own_shape: bool,
     decide_unit: store.DecideUnit,
+    words: ocr.WordLists | None,
+) -> tuple[list[Band], list[BandUnit], bool]:
+    hits: list[Band] = []
+    units: list[BandUnit] = []
+    decided = False
+    for b in found:
+        row = decide_unit("band", b["sig"])
+        if row is not None:
+            decided = True
+            if row["verdict"] == "junk":
+                hits.append(b)
+            continue
+        rule = _band_rule_verdict(b, words)
+        if rule == "junk":
+            log.info("junk rule:band-ocr-junk: page %d %s band", i, b["where"])
+            decided = True
+            hits.append(b)
+        else:
+            if rule == "keep":
+                log.info("junk rule:band-art-keep: page %d %s band suppressed", i, b["where"])
+            units.append(_band_unit(i, b, [o for o in found if o is not b], own_shape=in_own_shape or rule == "keep"))
+    return hits, units, decided
+
+
+def _band_pass(
+    sc: PageScan,
+    skip: Container[int],
+    decide_unit: store.DecideUnit,
+    words: ocr.WordLists | None = None,
 ) -> _BandPass:
-    """Apply the band decisions to the band pages (scan "bands") but those in `skip` (dropped).
+    """Apply band decisions and deterministic rules to the band pages of `sc` (excluding `skip`).
 
     An unsignable band is no band (no decision could be written on it): the page is judged as a page. An undecided
     band on a page in `own_shape` (_own_shape_pages) has no per-chapter reason, so a page whose bands are all such is
-    judged as a page too (not banded): no unit of it would offer it otherwise.
+    judged as a page too (not banded): no unit of it would offer it otherwise. A page holding a band `junk cut --band`
+    cut is banded whatever its shape.
     """
-    crops: dict[int, list[int]]
-    units: list[BandUnit]
-    banded: set[int]
-    too_much: set[int]
-    crops, units, banded, too_much = {}, [], set(), set()
-    for key, listed in bands.items():
+    sizes = [(w, h) for w, h in sc["sizes"]]
+    own_shape = _own_shape_pages(sc)
+    crops: dict[int, list[int]] = {}
+    units: list[BandUnit] = []
+    banded: set[int] = set()
+    too_much: set[int] = set()
+    for key, listed in sc["bands"].items():
         i = int(key)
         if i in skip:
             continue
         found = [b for b in listed if not store.unsignable("band", b["sig"])]
         if not found:
             continue
-        hits: list[Band] = []
-        decided = False
-        for b in found:
-            row = decide_unit("band", b["sig"])
-            if row is None:
-                units.append(_band_unit(i, b, [o for o in found if o is not b], own_shape=i in own_shape))
-            else:
-                decided = True
-                if row["verdict"] == "junk":
-                    hits.append(b)
-        if decided or i not in own_shape:
+        hits, page_units_, decided = _page_band_hits(
+            i, found, in_own_shape=i in own_shape, decide_unit=decide_unit, words=words
+        )
+        units.extend(page_units_)
+        if decided or i not in own_shape or any(b.get("offered", False) for b in found):
             banded.add(i)
         box = _crop(hits, sizes[i]) if hits else None
         if box is not None:
@@ -836,29 +992,40 @@ def _joins(
     return [[keep[j["page"]], keep[j["sliver"]]] for j in strip.find_slices(ksizes, edges) if j["join"]]
 
 
-def _reasons(sc: PageScan, banded: set[int], joined: set[int]) -> dict[int, list[str]]:
+def _reasons(sc: PageScan, band: _BandPass, joined: set[int]) -> dict[int, list[str]]:
     """Return the per-chapter candidate reasons of a scan's edge pages (SPEC "Junk decisions", candidates).
 
-    {page: [reason]}: size, else text (end_text_page; never a banded or joined page).
+    {page: [reason]}: size, else text (end_text_page; never a banded or joined page). An edge page whose bands are all
+    decided and whose junk bands are cropped is judged by its crop's size (a band crop does not hide an ad page of
+    another width); a banded page with an undecided band is offered by its band unit alone.
     """
     content = sc["content"]
     position = {i: k for k, i in enumerate(content)}
+    open_bands = {u["page"] for u in band.units}
+    edge = {content[k] for k in strip.edge_indexes(len(content))}  # not sc["edges"]: it holds offered middle pages
+    person_cut = {int(p) for p, found in sc["bands"].items() if any(b.get("offered", False) for b in found)}
+    cropped = edge & set(band.crops) - open_bands - person_cut  # a person's band cut keeps the rest of the page
     csizes = [(w, h) for w, h in (sc["sizes"][i] for i in content)]
+    boxes = {position[i]: band.crops[i] for i in cropped}
     reasons = {
         content[k]: [why]
         for k, why in page_candidates(
-            csizes, sc["aspects"], {position[i] for i in banded}, {position[i] for i in joined if i in position}
+            csizes,
+            sc["aspects"],
+            {position[i] for i in band.banded - cropped},
+            {position[i] for i in joined if i in position},
+            {k: (b[2] - b[0], b[3] - b[1]) for k, b in boxes.items()},
         )
     }
     texts = {position[u["page"]]: u["text"] for u in sc["edges"] if "text" in u}
     if len(texts) == min(strip.END_TAIL, len(content)) and content:
         last = end_text_page(csizes, texts)
-        if last is not None and content[last] not in banded | joined and content[last] not in reasons:
+        if last is not None and content[last] not in band.banded | joined and content[last] not in reasons:
             reasons[content[last]] = ["text"]
     return reasons
 
 
-def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecision:
+def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.WordLists | None = None) -> PageDecision:
     """Apply decisions to a page-format scan.
 
     decide_unit(kind, key text) -> the deciding row or None. Returns {"edit": the page-layout keys of the chapter edit,
@@ -876,12 +1043,12 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit) -> PageDecis
     content, sizes = sc["content"], [(w, h) for w, h in sc["sizes"]]
     edge = _edge_pass(sc["edges"], decide_unit)
     drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
-    band = _band_pass(sc["bands"], sizes, drops, _own_shape_pages(sc), decide_unit)
+    band = _band_pass(sc, drops, decide_unit, words)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
     # a halved pair is 1 image: rejoined (once: a band cropped off its second half can make slice repair find it too)
     joins += [p for p in sc["halves"] if not drops & set(p) and p not in joins]
     joined = {i for pair in joins for i in pair}
-    reasons = _reasons(sc, band.banded, joined)
+    reasons = _reasons(sc, band, joined)
     # "band" for an edge page whose junk bands would leave too little (undecided bands are offered by their own units)
     band_pages = band.too_much
     for i in sorted(band_pages & {u["page"] for u in sc["edges"]}):

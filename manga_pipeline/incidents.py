@@ -13,12 +13,15 @@ from pathlib import PurePosixPath
 from manga_pipeline import config, db, notify, pause, preflight, rewrite
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
+from manga_pipeline.junk import ml_embeddings, ml_scorer
 
 log = logging.getLogger(__name__)
 
 STALL = timedelta(hours=24)  # a part with no successful run for longer is stalled
 UNMATCHED = timedelta(hours=24)  # a download not taken for longer is reported
 PAUSE_MAX = timedelta(hours=24)  # an automation pause open for longer is reported
+ML_RETRAIN_DECISIONS = 10_000  # new non-ML signature image decisions since trained_at before watch alerts
+ML_RETRAIN_FIX = "retrain ML head, deploy new model_id, then state version --yes"
 SUCCESS = ".last_success"  # meta: <owner>.last_success, written by every run that ended ok
 FIRST_START = ".first_start"  # meta: <owner>.first_start, set on first start and cleared on first success
 STALL_FIX = "status (Runs), then the part's log on its machine"
@@ -48,6 +51,7 @@ def watch(cfg: config.Config, conn: db.Connection) -> None:
         + queue_failed_covers(conn, limit)
         + queue_review_errors(conn)
         + queue_long_pause(conn)
+        + queue_ml_retrain(cfg, conn)
         + _key_open(conn)
     )
     for text in found:
@@ -67,6 +71,28 @@ def watch_paused(cfg: config.Config, conn: db.Connection) -> None:
             log.error("skipping Discord send while paused: %s", problem)
             return
         notify.send(conn, discord_client.from_config(cfg))
+
+
+def queue_ml_retrain(cfg: config.Config, conn: db.Connection) -> list[str]:
+    """Queue 1 incident when the active ML model has >= ML_RETRAIN_DECISIONS new image decisions since `trained_at`."""
+    model_id = cfg["junk"]["ml_model"].strip()
+    if not model_id:
+        return []
+    trained_at, _clip, manifest_err = ml_scorer.read_meta(cfg)  # share read outside transaction
+    if manifest_err is not None:
+        log.warning("ML retrain check skipped: %s", manifest_err)
+        return []
+    if trained_at is None:
+        return []
+    with db.transaction(conn):
+        since = ml_embeddings.decisions_since(conn, trained_at)
+        if since < ML_RETRAIN_DECISIONS:
+            return []
+        text = (
+            f"ML model {model_id} has >= {ML_RETRAIN_DECISIONS:,} new decisions since {trained_at[:10]} (retrain due)"
+        )
+        notify.queue(conn, "incident", 0, text, ML_RETRAIN_FIX)
+    return [text]
 
 
 def queue_stalls(conn: db.Connection) -> list[str]:

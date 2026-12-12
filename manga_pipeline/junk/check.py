@@ -25,7 +25,7 @@ from manga_pipeline.stages import junk as junk_stage
 FOLDER = "junk-check"  # below paths.scratch: each run's folder, <pid>
 NOT_PREDICTED = (
     "not predicted: the junk stage's checks before the decide (renamed, put aside, open copy, library copy, notice"
-    " title) and the library copy check after it"
+    " title), local ML gating (junk.ml_model), and the library copy check after it"
 )
 
 # The chapter c with its series s and stored layout v, and whether no part would take it (status, scope, admission)

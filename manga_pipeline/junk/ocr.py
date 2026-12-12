@@ -348,6 +348,12 @@ def word_list_problem(words: WordLists) -> str | None:
     return "; ".join(problems) or None
 
 
+def is_suppressed(text_: str, words: WordLists) -> bool:
+    """Return whether normalized `text_` matches any `junk.suppress` term."""
+    t = normalize(text_)
+    return any(_pattern(s).search(t) for s in words["suppress"])
+
+
 def text_hits(text_: str, height: int, words: WordLists) -> list[str]:
     """Return the keywords found in a unit's OCR text, in list order.
 

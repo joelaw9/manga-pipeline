@@ -86,6 +86,7 @@ class PathsConfig(TypedDict):
     covers: str
     candidates: str
     naming_overrides: str
+    ml_models: str
     kavita_path_map: dict[str, str]
 
 
@@ -187,6 +188,8 @@ class JunkConfig(TypedDict):
     review_max_wait_minutes: int
     ocr_device: str
     ocr_workers: int
+    ml_model: str
+    ml_auto_junk: bool
     keywords: list[str]
     weak: list[str]
     paired: list[str]

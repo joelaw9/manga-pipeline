@@ -77,17 +77,22 @@ def version(*segs, src=True) -> chains.Version:
 
 
 def entry(decision, side, v, card=None, *, credit=False) -> an.Entry:
-    """Return a pool entry: a cut decision's, or a card's when card = (its unit, the unit's edge)."""
-    unit, where = (None, None) if card is None else card
+    """Return a pool entry: a cut decision's (as cut_pool builds it), or a card's when card = (unit, its edge)."""
+    if card is None:
+        row = db_row(id=decision, chain=chains.text({side: [v]}), decided_at=ADDED, credit=credit)
+        (got,) = an.cut_pool([row])
+        return got
+    unit, where = card
     return {
         "decision": decision,
         "added": ADDED,
-        "why": "cut" if card is None else "card",
+        "why": "card",
         "side": side,
         "version": v,
         "unit": unit,
         "where": where,
         "credit": credit,
+        "loose": False,
     }
 
 
@@ -210,7 +215,7 @@ def test_removed_ranges_seed_and_their_units_are_named():
 # ---------------------------------------------------------------- matching
 
 
-@budget(load="pure")
+@budget(1.0, load="pure")  # the file's first chain parse (entry builds through cut_pool) signs the uniform tiles
 def test_longest_version_first_across_rows_whatever_the_recording_order():
     spans = [(0, 18000), (18100, 18160), (18170, 18260), (19000, 20000)]
     lay = layout(20000, spans)
@@ -409,7 +414,7 @@ def test_a_uniform_clamp_never_silences_a_signature_miss():
     short = version(seg("cut", 19300, 19400), seg("cut", 19300, 19400), src=False)
     taken = [(19000, 19200), (19300, 19400)]
     view = an.View(lay, lambda _a, _b: None, keep_extent, EDGE)
-    assert an.try_version(view, short, "below", 19200, taken)[0] == "uniform", (
+    assert an.try_version(view, short, ("below", 19200), taken)[0] == "uniform", (
         "a walk to the strip end over removed and blank rows only is uniform"
     )
     removed = [band(19000, 19200, jid=3), band(19300, 19400, jid=9)]
@@ -458,20 +463,72 @@ def test_an_exact_segment_takes_exactly_its_rows_inside_a_span():
 
 
 @budget(load="pure")
-def test_the_rest_of_a_split_span_is_verified_with_the_height_tolerance():
+def test_a_split_cut_matches_a_chapter_whose_rest_of_the_span_differs_in_height_and_tiles():
     lay = layout(10000, [(500, 9800)])
     v = version(exact("cut", 9500, 9800), seg("keep", 0, 9500))
-    assert ranges(run(lay, [], [entry(7, "above", v)], {(9500, 9800): sig(9500), (500, 9500): sig(0)})) == [], (
-        "the span's rest 500 px shorter than named fails"
+    sigs = {(9500, 9800): sig(9500), (500, 9500): "ffff000000000000|9.0"}
+    assert ranges(run(lay, [], [entry(7, "above", v)], sigs)) == [(9500, 9800, 7, "cut")], (
+        "the rest of the span is another chapter's art: placed, not identified"
     )
 
 
 @budget(load="pure")
-def test_the_rest_of_a_split_span_of_the_right_height_but_other_tiles_misses():
-    lay = layout(10000, [(0, 9800)])
+def test_a_split_cuts_rest_is_no_card_hole_and_a_keep_before_its_cut_is():
+    lay = layout(10000, [(500, 9800)])
     v = version(exact("cut", 9500, 9800), seg("keep", 0, 9500))
-    sigs = {(9500, 9800): sig(9500), (0, 9500): "ffff000000000000|9.5"}
-    assert ranges(run(lay, [], [entry(7, "above", v)], sigs)) == [], "the rest of the span is tile-verified"
+    got = run(lay, [], [entry(7, "above", v)], {(9500, 9800): sig(9500)})
+    assert got["holes"] == [], "the rest is the chapter's art, never shielded from the tail rules as a card's"
+    lay = layout(10000, [(0, 300), (400, 9800)])
+    led = version(seg("keep", 0, 300), exact("cut", 400, 700), seg("keep", 700, 9800))
+    got = run(lay, [], [entry(7, "below", led)], {(0, 300): sig(0), (400, 700): sig(400)})
+    assert [h["span"] for h in got["holes"]] == [(0, 700)], "a tested keep before the cut is the card's: a hole"
+
+
+@budget(load="pure")
+def test_a_split_cut_whose_cut_tiles_differ_misses():
+    lay = layout(10000, [(500, 9800)])
+    v = version(exact("cut", 9500, 9800), seg("keep", 0, 9500))
+    sigs = {(9500, 9800): "ffff000000000000|0.3", (500, 9500): sig(0)}
+    assert ranges(run(lay, [], [entry(7, "above", v)], sigs)) == [], "the cut segment itself is tile-verified"
+
+
+@budget(load="pure")
+def test_a_split_cut_whose_leading_keep_differs_misses():
+    lay = layout(10000, [(0, 300), (400, 9800)])
+    v = version(seg("keep", 0, 300), exact("cut", 400, 700), seg("keep", 700, 9800))
+    sigs = {(0, 300): "ffff000000000000|0.3", (400, 700): sig(400)}
+    assert ranges(run(lay, [], [entry(7, "below", v)], sigs)) == [], "a keep before the cut places it: still verified"
+
+
+@budget(load="pure")
+def test_the_segments_after_a_split_rest_neither_clamp_nor_widen_the_match():
+    lay = layout(10000, [(0, 1000)])
+    v = version(exact("cut", 0, 300), seg("keep", 300, 2000), seg("keep", 2100, 4000))
+    got = run(lay, [], [entry(7, "below", v)], {(0, 300): sig(0)})
+    assert ranges(got) == [(0, 300, 7, "cut")], "the keeps past the rest are not walked: no clamp at the strip end"
+    assert got["matches"][0]["span"] == (0, 1000), "the match ends at the end of the span the cut splits"
+
+
+@budget(load="pure")
+def test_at_a_gap_seed_a_short_split_cut_keeps_its_rest_tested():
+    lay = layout(10000, [(0, 4000), (4100, 4800), (5000, 9800)])
+    v = version(exact("cut", 4100, 4120), seg("keep", 4120, 4800))
+    good = {(4100, 4120): sig(4100), (4120, 4800): sig(4120)}
+    assert ranges(run(lay, [], [entry(7, "below", v)], good)) == [(4100, 4120, 7, "cut")], (
+        "a short cut matches at a gap seed when its rest matches too"
+    )
+    other = {(4100, 4120): sig(4100), (4120, 4800): "ffff000000000000|0.77"}
+    assert ranges(run(lay, [], [entry(7, "below", v)], other)) == [], (
+        "at a gap seed a short cut's rest is its keep: tested, not placed loose"
+    )
+
+
+@budget(load="pure")
+def test_a_split_versions_rest_ranks_nothing_and_any_other_versions_keeps_count():
+    lay = layout(10000, [(0, 9800)])
+    v = version(exact("cut", 0, 300), seg("keep", 300, 9800))
+    assert an.nominal(v, "below", 0, lay, loose=True) == 300, "a split rest is the cut chapter's art: ranks nothing"
+    assert an.nominal(v, "below", 0, lay) == 9800, "a tested keep is part of the match: it counts"
 
 
 @budget(load="pure")
@@ -479,7 +536,7 @@ def test_the_matcher_refuses_a_version_whose_exact_segment_is_outermost():
     lay = layout(10000, [(0, 9800)])
     view = an.View(lay, lambda _a, _b: tile(9500), keep_extent, EDGE)
     with pytest.raises(ValueError, match="exact segment is not followed by another piece"):
-        an.try_version(view, version(exact("cut", 9500, 9800)), "above", 10000, [])
+        an.try_version(view, version(exact("cut", 9500, 9800)), ("above", 10000), [])
 
 
 @budget(load="pure")
@@ -687,6 +744,17 @@ def test_the_pools_take_every_version_and_skip_units_without_a_chain():
     ], "a unit's chain acts at its own unit; a unit without a chain gives no entry"
     with pytest.raises(ValueError, match="credit"):
         an.cut_pool([db_row(id=4, chain=chains.text(cut), decided_at=ADDED, credit=None)])
+    split = raw_version(exact("cut", 100, 150), seg("keep", 150, 300), seg("cut", 300, 400), seg("keep", 400, 500))
+    split = {**split, "segments": [split["segments"][0], split["segments"][1]]}
+    tail = raw_version(seg("cut", 100, 200), exact("cut", 200, 250), seg("keep", 250, 400), seg("keep", 400, 500))
+    rows = [db_row(id=7, chain=chains.text({"below": [split, tail]}), decided_at=ADDED, credit=False)]
+    got = an.cut_pool(rows)
+    assert [(len(e["version"]["segments"]), e["loose"]) for e in got] == [(2, True), (3, True)], (
+        "a split version is cut after its rest, which is placed untested (loose); the segments past it go"
+    )
+    assert not an.unit_pool([{**units[0], "chain": chains.text({"below": [split]})}])[0]["loose"], (
+        "a unit's chain is never loose: only a cut decision's split rest is placed untested"
+    )
 
 
 # ---------------------------------------------------------------- real strips (fixtures with pixels)

@@ -409,13 +409,15 @@ def test_a_cause_the_2nd_decide_cannot_tell_keeps_the_differences(site, monkeypa
     config.to_local(site.cfg, original).write_bytes(b"not a zip")
     real, calls = chapter_scan.apply, []
 
-    def apply(sc, decide_unit, watermarks, cuts=(), render=None):
-        calls.append(watermarks)
-        if len(calls) == 2 and render is not None:  # the decide with the kept keys tries a chain: reads the original
-            render(0, 10)
-        return real(sc, decide_unit, watermarks, cuts, render)
+    def apply_opts(sc, decide_unit, opts):
+        calls.append(opts.watermarks)
+        if (
+            len(calls) == 2 and opts.render is not None
+        ):  # the decide with the kept keys tries a chain: reads the original
+            opts.render(0, 10)
+        return real(sc, decide_unit, opts)
 
-    monkeypatch.setattr(chapter_scan, "apply", apply)
+    monkeypatch.setattr(chapter_scan, "apply", apply_opts)
     (line,) = listed(site)
     assert "rows kept anew " in line, "the differences the 1st decide found are kept"
     assert f"(cause not told: its original {original} cannot be read: " in line, line
@@ -707,12 +709,12 @@ def test_late_original_with_zero_content_pages_is_listed_as_unreadable(site, mon
         z.writestr("000_cover.png", buf.getvalue())
     real, calls = chapter_scan.apply, []
 
-    def apply(sc, decide_unit, watermarks, cuts=(), render=None):
-        calls.append(watermarks)
-        if len(calls) == 2 and render is not None:
-            render(0, 10)
-        return real(sc, decide_unit, watermarks, cuts, render)
+    def apply_opts(sc, decide_unit, opts):
+        calls.append(opts.watermarks)
+        if len(calls) == 2 and opts.render is not None:
+            opts.render(0, 10)
+        return real(sc, decide_unit, opts)
 
-    monkeypatch.setattr(chapter_scan, "apply", apply)
+    monkeypatch.setattr(chapter_scan, "apply", apply_opts)
     (line,) = listed(site)
     assert "has no content pages" in line, line

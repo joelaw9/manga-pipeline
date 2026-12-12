@@ -219,15 +219,15 @@ def test_2_runs_opening_a_new_database_at_once_apply_each_step_once(tmp_path):
 
 
 @budget(BUILD, load="db")
-@pytest.mark.parametrize(("first", "second"), [("0098_a", "0099_b"), ("0099_b", "0098_a")])
+@pytest.mark.parametrize(("first", "second"), [("9998_a", "9999_b"), ("9999_b", "9998_a")])
 def test_steps_from_2_branches_both_apply_whatever_merges_first(tmp_path, monkeypatch, first, second):
     cfg = db_cfg(tmp_path)
-    sql = {"0098_a": "CREATE TABLE a (x BIGINT);", "0099_b": "CREATE TABLE b (x BIGINT);"}
+    sql = {"9998_a": "CREATE TABLE a (x BIGINT);", "9999_b": "CREATE TABLE b (x BIGINT);"}
     monkeypatch.setattr(db, "SCHEMA", steps_folder(tmp_path, (first, sql[first])))
     db.connect(cfg).close()
     monkeypatch.setattr(db, "SCHEMA", steps_folder(tmp_path, (second, sql[second])))
     with closing(db.connect(cfg)) as conn:
-        assert step_names(conn) == [*SHIPPED_STEPS, "0098_a", "0099_b"]
+        assert step_names(conn) == [*SHIPPED_STEPS, "9998_a", "9999_b"]
         conn.execute("SELECT x FROM a UNION ALL SELECT x FROM b")
 
 

@@ -76,6 +76,8 @@ SHARED = {
     ("export", "retention_days"),
     ("validate", "non_chapter_names"),
     ("junk", "review_limit"),
+    ("junk", "ml_model"),
+    ("junk", "ml_auto_junk"),
     ("junk", "keywords"),
     ("junk", "weak"),
     ("junk", "paired"),

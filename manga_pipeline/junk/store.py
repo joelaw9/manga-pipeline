@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import NamedTuple, NotRequired, TypedDict, TypeIs
 
 import numpy as np
+from numpy.typing import NDArray
 
 from manga_pipeline import db, images
 from manga_pipeline.db import sql
@@ -46,6 +47,12 @@ DECIDING: dict[str, tuple[str, ...]] = {
     "frame": ("frame",),
     "logo": ("logo",),
 }
+# A unit's kind -> the kinds of other series' decisions checked for cross-series agreement (and opt-out in own series).
+AGREE_KINDS: dict[str, tuple[str, ...]] = {
+    **DECIDING,
+    "band": ("band", "block", "probe"),
+    "piece": ("piece", "block", "probe"),
+}
 SIGNATURE_KINDS = ("block", "probe", "piece", "page", "band")  # keyed by an image signature
 NEAR_KINDS = ("block", "band", "probe")  # the junk decisions the near rule compares against
 # The index's aspect bins (log scale): at least as wide as the largest aspect ratio the live rule or the near rule
@@ -53,11 +60,15 @@ NEAR_KINDS = ("block", "band", "probe")  # the junk decisions the near rule comp
 # aspects either rule compares lie in 1 bin or 2 adjacent ones: a query reads its own bin and both neighbours.
 ASPECT_BIN_MARGIN = 1.05
 ASPECT_BIN = ASPECT_BIN_MARGIN * -math.log(1 - max(images.ASPECT_TOLERANCE, images.NEAR_ASPECT_TOLERANCE))
-DECIDERS = ("import", "claude", "human")
+DECIDERS = ("import", "claude", "human", "ml")
+ML = "ml"  # local ML auto-junk decider (series-scoped only; never agrees, never enters kNN bank)
 AGREEMENT = "agreement"  # the decider of a stand-in row: other series' agreement decides (Decisions.decide)
-AGREE_SERIES = 2  # how many other series must agree (plan phase-10-6 D5)
-NEVER_AGREED = ("piece",)  # unit kinds agreement never decides (D4)
-AGREED_JUNK_ONLY = ("frame", "logo")  # unit kinds agreement decides only to junk (D3: no agreed keep)
+AGREE_SERIES = 2  # how many other series must agree by default (plan phase-10-6 D5)
+PAGE_AGREE_JUNK_SERIES = 1  # page junk agrees from 1 other series (Exp 1: 57/57 = 100%)
+BAND_SINGLE_SERIES_THRESHOLD = 0  # band junk agrees from 1 other series at Hamming 0 (Exp 1: 33/33 = 100%)
+PIECE_AGREE_THRESHOLD = 2  # piece junk agrees from >=2 other series at Hamming <= 2 (Phase 0: 302/303 = 99.67%)
+NEVER_AGREED: tuple[str, ...] = ()  # unit kinds agreement never decides
+AGREED_JUNK_ONLY = ("frame", "logo", "piece")  # unit kinds agreement decides only to junk (no agreed keep)
 # An active decision decides units; a superseded or retired one is history (SPEC "Junk decisions", decisions).
 ACTIVE = sql.SQL("superseded_by IS NULL AND retired_by IS NULL")
 
@@ -145,17 +156,24 @@ def _tier(row: db.Row) -> int:
     return 0 if keep else 1
 
 
+def _decider_rank(decider: str) -> int:
+    """Rank deciders within 1 tier: pipeline human/claude (0), import (1), ml (2)."""
+    if decider == ML:
+        return 2
+    return 1 if decider == "import" else 0
+
+
 def in_lookup_order(rows: Iterable[db.Row]) -> list[db.Row]:
     """Return decision rows in lookup order.
 
     The series' keeps, its junk, global keeps, the agreed keeps of other series, their agreed junk, global junk (a
     stand-in row is agreed, any other row the series' unless global); within each, the pipeline's decisions (claude,
-    human) before the imported ones, then newest first. Keeps go first because matching is not transitive: a unit
-    within reach of a kept and a junk key stays kept, whichever is newer and whoever made it. Equal rows keep their
-    given order.
+    human) before the imported ones, then ml, then newest first. Keeps go first because matching is not transitive: a
+    unit within reach of a kept and a junk key stays kept, whichever is newer and whoever made it. Equal rows keep
+    their given order.
     """
     newest = sorted(rows, key=lambda r: r["decided_at"], reverse=True)
-    return sorted(newest, key=lambda r: (_tier(r), r["decider"] == "import"))
+    return sorted(newest, key=lambda r: (_tier(r), _decider_rank(r["decider"])))
 
 
 type Keyed = tuple[db.Row, ParsedKey]  # a decision row and its key parsed (parse_key)
@@ -300,6 +318,75 @@ def _read(conn: db.Connection, *, keep: bool) -> Index:
     return built
 
 
+type EmbeddingVersion = tuple[str, str, int, str, int | None, int | None]
+
+
+class EmbeddingBank(NamedTuple):
+    """Active non-ML decision embeddings of 1 CLIP model (its file's sha256), cached per process."""
+
+    matrix: NDArray[np.float32]  # shape (N, D), L2-normalized float32
+    y: NDArray[np.int8]  # 1 junk, 0 keep
+    series: NDArray[np.object_]  # each row's series key
+    codes: NDArray[np.int64]  # each row's series as an integer (code_of)
+    code_of: dict[str, int]  # series key -> its code
+
+
+_EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'),
+    (SELECT count(*) FROM junk_decision_embedding WHERE clip_sha256 = %s),
+    (SELECT coalesce(max(images), '') FROM junk_decision_embedding WHERE clip_sha256 = %s),
+    (SELECT max(id) FROM junk_decision WHERE decider <> %s),
+    (SELECT max(id) FROM junk_act)""")
+_emb_cached: list[tuple[EmbeddingVersion, EmbeddingBank]] = []
+
+
+def _emb_version(conn: db.Connection, clip_sha256: str) -> EmbeddingVersion:
+    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION, (clip_sha256, clip_sha256, ML))
+    return db_id, clip_sha256, int(count), str(max_img), dec_id, act_id
+
+
+def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> EmbeddingBank:
+    now = _emb_version(conn, clip_sha256)
+    if _emb_cached and _emb_cached[0][0] == now:
+        return _emb_cached[0][1]
+    rows = conn.execute(
+        sql.SQL("""SELECT e.embedding, d.verdict, d.series_key
+            FROM junk_decision_embedding e
+            JOIN junk_decision d ON d.images = e.images
+            WHERE e.clip_sha256 = %s AND d.superseded_by IS NULL AND d.retired_by IS NULL
+              AND d.decider <> %s AND d.kind = ANY(%s)
+            ORDER BY d.id"""),
+        (clip_sha256, ML, list(SIGNATURE_KINDS)),
+    ).fetchall()
+    if rows:
+        vecs = [np.frombuffer(bytes(r[0]), dtype=np.float16).astype(np.float32) for r in rows]
+        matrix = np.vstack(vecs)
+        y = np.array([1 if r[1] == "junk" else 0 for r in rows], dtype=np.int8)
+        series = np.array([str(r[2]) for r in rows], dtype=object)
+    else:
+        matrix = np.zeros((0, 0), dtype=np.float32)
+        y, series = np.zeros(0, dtype=np.int8), np.zeros(0, dtype=object)
+    built = EmbeddingBank(matrix, y, series, *series_codes(series))
+    if keep:
+        _emb_cached[:] = [(now, built)]
+    return built
+
+
+def series_codes(series: NDArray[np.object_]) -> tuple[NDArray[np.int64], dict[str, int]]:
+    """Return each series key as an integer, equal for equal keys, and the key -> code map."""
+    code_of: dict[str, int] = {}
+    codes = np.array([code_of.setdefault(str(s), len(code_of)) for s in series.tolist()], dtype=np.int64)
+    return codes, code_of
+
+
+def embeddings(conn: db.Connection, clip_sha256: str) -> EmbeddingBank:
+    """Return active non-ML decision embeddings of a CLIP model, cached under its own version tuple."""
+    if db.in_transaction(conn):
+        return _read_embeddings(conn, clip_sha256, keep=False)
+    with conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        return _read_embeddings(conn, clip_sha256, keep=True)
+
+
 def by_series(conn: db.Connection) -> Callable[[str], "Decisions"]:
     """Return a lookup of series key -> its Decisions, all over 1 read of the store index (for loops over many)."""
     idx = index(conn)
@@ -319,6 +406,33 @@ def decisions_of(conn: db.Connection, keys: Iterable[str]) -> Callable[[str], "D
         return cache[key]
 
     return get
+
+
+def _within_threshold(hits: list[db.Row], key: ParsedKey, threshold: int) -> list[db.Row]:
+    if not is_signature(key):
+        return []
+    return [
+        r
+        for r in hits
+        if is_signature(stored := parse_key(r["kind"], r["key"])) and images.matches(stored, key, threshold=threshold)
+    ]
+
+
+def _qualifying_agreed(kind: str, key: ParsedKey, hits: list[db.Row]) -> list[db.Row]:
+    """Return the subset of other-series hits that satisfies `kind`'s unanimity, series-count, and distance rules."""
+    verdicts = {r["verdict"] for r in hits}
+    if len(verdicts) != 1:
+        return []
+    if next(iter(verdicts)) == "keep":
+        pool = (
+            [] if kind in AGREED_JUNK_ONLY else ([r for r in hits if r["kind"] == "band"] if kind == "band" else hits)
+        )
+        return pool if len({r["series_key"] for r in pool}) >= AGREE_SERIES else []
+    need = PAGE_AGREE_JUNK_SERIES if kind == "page" else AGREE_SERIES
+    pool = _within_threshold(hits, key, PIECE_AGREE_THRESHOLD) if kind == "piece" else hits
+    if len({r["series_key"] for r in pool}) >= need:
+        return pool
+    return _within_threshold(hits, key, BAND_SINGLE_SERIES_THRESHOLD) if kind == "band" else []
 
 
 def _near_cap(unit_kind: str, *, own: bool) -> int:
@@ -392,6 +506,13 @@ class Decisions:
         agreed = self._agreed(kind, key)
         if agreed is not None:
             return agreed
+        # An own-series keep across AGREE_KINDS (e.g. from `junk redecide --series`) suppresses agreement AND beats
+        # deterministic auto-junk rules by returning that keep row.
+        agree_kinds = AGREE_KINDS[kind]
+        if agree_kinds != kinds:
+            for row, stored in self._own:
+                if row["verdict"] == "keep" and row["kind"] in agree_kinds and matches(stored, key):
+                    return row
         for row, stored in self._global_junk:
             if row["kind"] in kinds and matches(stored, key):
                 return row
@@ -400,26 +521,26 @@ class Decisions:
     def _agreed(self, kind: str, key: ParsedKey) -> db.Row | None:
         """Return the stand-in row of other series' agreement on a unit, or None.
 
-        Other series agree when the active decisions of the kinds that act on the unit, of neither this series nor
-        global, that match it come from AGREE_SERIES or more series and hold 1 verdict; never on a tail piece, and on
-        a frame or a logo only to junk. Each agreeing row's chain is taken less its versions holding an edge segment
-        (chains.without_edges); the stand-in is the newest agreeing row (decided_at, then id: its id names a real
-        decision) with a chain left, else the newest, with decider AGREEMENT, that chain (it acts as this series' own),
-        `agreeing` (every agreeing id sorted) and `agreed_in` (this series' key: a miss names it).
+        Suppressed when this series holds an unsure candidate or its own non-`ml` decision matching across
+        AGREE_KINDS[kind].
         """
         if kind in NEVER_AGREED:
             return None
+        agree_kinds = AGREE_KINDS[kind]
         if any(
-            cand_kind in DECIDING[kind] and matches(cand_key, key)
+            cand_kind in agree_kinds and matches(cand_key, key)
             for cand_kind, cand_key in self._index.unsure(self.series_key)
         ):
             return None
-        found = self._index.matching(DECIDING[kind], key)
-        hits = [r for r in found if r["series_key"] not in (self.series_key, GLOBAL)]
-        verdicts = {r["verdict"] for r in hits}
-        if len({r["series_key"] for r in hits}) < AGREE_SERIES or len(verdicts) != 1:
+        if any(
+            row["decider"] != ML and row["kind"] in agree_kinds and matches(stored, key) for row, stored in self._own
+        ):
             return None
-        if verdicts == {"keep"} and kind in AGREED_JUNK_ONLY:
+        found = self._index.matching(agree_kinds, key)
+        hits = _qualifying_agreed(
+            kind, key, [r for r in found if r["series_key"] not in (self.series_key, GLOBAL) and r["decider"] != ML]
+        )
+        if not hits:
             return None
         chained = [(r, None if r["chain"] is None else chains.without_edges(r["chain"])) for r in hits]
         newest, chain = max(
@@ -463,7 +584,7 @@ class Decisions:
         best: tuple[int, float, str, int] | None = None
         hit: tuple[db.Row, int, float] | None = None
         for e in found:
-            if e.verdict != "junk":
+            if e.verdict != "junk" or e.row["decider"] == ML:
                 continue
             own = e.series_key in (self.series_key, GLOBAL)
             if own and images.matches(e.sig, sig):
@@ -482,6 +603,9 @@ class Decisions:
 def _check(r: Decision) -> None:
     if r["kind"] not in KINDS or r["verdict"] not in ("junk", "keep") or r["decider"] not in DECIDERS:
         msg = f"not a junk decision: {r}"
+        raise ValueError(msg)
+    if r["decider"] == ML and (r["series_key"] == GLOBAL or r["verdict"] != "junk"):
+        msg = f"an ml decision must be series-scoped junk: {r}"
         raise ValueError(msg)
     try:
         key = parse_key(r["kind"], r["key"])
@@ -559,12 +683,16 @@ def _on_key(conn: db.Connection, r: Decision, where: sql.Composable) -> db.Row |
 
 def _keeps(old: db.Row, r: Decision) -> bool:
     """Whether the row old on r's key stays as it is (SPEC "Junk decisions", import)."""
-    if old["superseded_by"] is not None:
-        return True  # an import's history row: the newest on the key is the import that superseded it
+    if old["superseded_by"] is not None or old["retired_by"] is not None:
+        return True  # history row or retired by an act (undo/redecide): never superseded by upsert
+    if old["decider"] == ML:
+        return r["decider"] == ML  # any human, claude, or import decision supersedes an active ml row
+    if r["decider"] == ML:
+        return True  # ml never supersedes any existing decision
     if r["decider"] != "import":
         return old["decider"] != "import"  # a pipeline decision supersedes only an import
-    if old["decider"] != "import" or old["written_by"] is not None or old["retired_by"] is not None:
-        return True  # the pipeline's own, or a key an act wrote or retired
+    if old["decider"] != "import" or old["written_by"] is not None:
+        return True  # the pipeline's own, or a key an act wrote
     same = all(old[c] == r[c] for c in ("verdict", "decider", "decided_at", "source")) and (
         old["chain"] == r.get("chain")
         and old["credit"] == r.get("credit", False)
@@ -687,6 +815,16 @@ def active_on(conn: db.Connection, series_key_: str, kind: str, key: str) -> db.
     return _newest(conn, series_key_, kind, key, ACTIVE)
 
 
+def ml_retired_matching(conn: db.Connection, series_key_: str, kind: str, key: str) -> bool:
+    """Whether a retired `ml` decision of the series and kind matches key: an undone ML act stays undone."""
+    unit = parse_key(kind, key)
+    rows = conn.execute(
+        "SELECT key FROM junk_decision WHERE series_key = %s AND kind = %s AND decider = %s AND retired_by IS NOT NULL",
+        (series_key_, kind, ML),
+    )
+    return any(matches(parse_key(kind, r[0]), unit) for r in rows)
+
+
 def act_rows(conn: db.Connection, act: int, change: str) -> list[int]:
     """Return the decisions act changed by change (wrote, retired, restored), in id order."""
     rows = conn.execute(
@@ -718,3 +856,16 @@ def acts_of(conn: db.Connection, ids: Sequence[int]) -> dict[int, list[str]]:
     for decision, act, change in log:
         acts.setdefault(decision, []).append(f"{change} {act}")
     return acts
+
+
+def covered_text(covering: db.Row, series_key: str) -> str:
+    """Return why a candidate is closed by the decision covering it: that decision, or the agreeing ones."""
+    agreed = agreeing(covering)
+    if not agreed:
+        return f"decision {covering['id']} ({covering['verdict']}) covers it (junk redecide {covering['id']})"
+    other = "keep" if covering["verdict"] == "junk" else "junk"
+    ids = ", ".join(map(str, agreed))
+    return (
+        f"decisions {ids} of other series agree it is {covering['verdict']} (junk redecide {agreed[0]} {other}"
+        f" --series {series_key} opts this series out)"
+    )

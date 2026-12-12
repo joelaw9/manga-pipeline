@@ -26,8 +26,10 @@ import math
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
+import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
 from manga_pipeline import (
@@ -53,6 +55,8 @@ from manga_pipeline.junk import (
     groups,
     logo_units,
     marks,
+    ml_features,
+    ml_scorer,
     ocr,
     page_units,
     sheet_draw,
@@ -309,7 +313,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
 
     The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, strip OCR
     text holding a NUL character, or a page a person offered (`junk offer`, offers) that the scan cannot make a unit
-    (chapter_scan.offer_problems) is needs_human.
+    (chapter_scan.offer_problems) or that a keep decision decides (_kept_offers) is needs_human.
     """
     offered = offers(ctx.conn, chapter)
     work = _scratch(ctx, chapter)
@@ -331,11 +335,21 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 rows = ", ".join(f"{s}-{e}" for s, e in nul)
                 return workflow.NeedsHuman(f"OCR text of strip rows {rows} holds a NUL character: it cannot be stored")
         else:
+            junk = ctx.cfg["junk"]
             uniform = [m["junk_signature"] is None for m in measured]
-            sc = chapter_scan.scan_pages(pages, uniform, _aspects(ctx, series, sizes), offered)
+            sc = chapter_scan.scan_pages(
+                pages,
+                uniform,
+                _aspects(ctx, series, sizes),
+                chapter_scan.PageOffers(offered.pages, offered.bands),
+                ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
+            )
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
-    problems = chapter_scan.offer_problems(sc, names, offered)
+    problems = [
+        *chapter_scan.offer_problems(sc, names, offered.pages, offered.bands),
+        *_kept_offers(ctx.conn, sc, key, offered.pages),
+    ]
     if problems:
         return workflow.NeedsHuman(
             f"junk offer cannot apply: {'; '.join(problems)} -> junk offer {chapter['id']} PAGE --withdraw, then retry"
@@ -362,13 +376,44 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
     return workflow.Ready(record=record)
 
 
-def offers(conn: db.Connection, chapter: db.Row) -> list[int]:
-    """Return the pages a person offered on the chapter (`junk offer`) for its content digest, in order."""
+def _kept_offers(conn: db.Connection, sc: chapter_scan.Scan, key: str, offered: Sequence[int]) -> list[str]:
+    """Return "page N: kept: why (...)" for each offered page whose signature a keep decision decides.
+
+    An offer made before validate is not checked by `junk offer`: kept, the page would pass junk silently.
+    """
+    if not offered or sc["layout"] != "pages" or sc["split"] is not False:
+        return []
+    decisions = store.Decisions(conn, key)
+    out: list[str] = []
+    for u in sc["edges"]:
+        if u["page"] in offered and u["sig"] is not None:
+            row = decisions.decide("page", store.parse_key("page", u["sig"]))
+            if row is not None and row["verdict"] == "keep":
+                out.append(f"page {u['page']}: kept: {store.covered_text(row, key)}")
+    return out
+
+
+class Offers(NamedTuple):
+    """A chapter's offers for its content digest.
+
+    The pages a person offered (`junk offer`), in order, and the bands `junk cut --band` cut, by page.
+    """
+
+    pages: list[int]
+    bands: dict[int, page_units.BandOffer]
+
+
+def offers(conn: db.Connection, chapter: db.Row) -> Offers:
+    """Return the chapter's offers (junk_offer rows) for its content digest."""
     rows = conn.execute(
-        "SELECT page FROM junk_offer WHERE chapter_id = %s AND content_digest = %s ORDER BY page",
+        """SELECT page, band_where, band_at FROM junk_offer WHERE chapter_id = %s AND content_digest = %s
+        ORDER BY page""",
         (chapter["id"], chapter["content_digest"]),
+    ).fetchall()
+    return Offers(
+        [r["page"] for r in rows if r["band_where"] is None],
+        {r["page"]: page_units.BandOffer(r["band_where"], r["band_at"]) for r in rows if r["band_where"] is not None},
     )
-    return [r["page"] for r in rows]
 
 
 def _nul_rows(sc: strip_units.StripScan) -> list[tuple[int, int]]:
@@ -531,6 +576,10 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     memo = inputs.memo
     render = pages.render if sc["layout"] == "strip" else None
     v = verdict(ctx.conn, ctx.cfg, sc, inputs, render)
+    cached_drawn: dict[int, Drawn] = {}
+    if ctx.cfg["junk"]["ml_model"].strip() and not v.applied.problem and not v.held and v.picks:
+        v, inputs, cached_drawn = ml_gate(MlContext(ctx, chapter, key, sc, pages), v, inputs)
+        memo = inputs.memo
     applied, members, picks, rows, held = v.applied, v.members, v.picks, v.rows, v.held
     watermarks = [(key, k) for k in applied.watermarks]
     if applied.problem:
@@ -562,7 +611,10 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
         return workflow.NeedsHuman(held_reason(held, limit, bundle), record=hold)
     new = [p for p, r in zip(picks, rows, strict=True) if r is None]
     if new:
-        write_images(ctx, chapter, key, draw_candidates(new, pages, applied.edit["strip_removed"]))
+        to_draw = [p for p in new if id(p) not in cached_drawn]
+        drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, pages, applied.edit["strip_removed"])}
+        rendered = {**cached_drawn, **drawn_new}
+        write_images(ctx, chapter, key, [rendered[id(p)] for p in new])
     at = workflow.now(ctx.conn)
 
     def wait(conn: db.Connection) -> None:
@@ -634,29 +686,348 @@ def verdict(
     A refused edit (applied.problem) has no picks. render: a strip's pixels (Pages.render), None for pages.
     """
     decisions = inputs.decisions
-    applied = chapter_scan.apply(sc, inputs.decide_unit, inputs.watermarks, inputs.cuts, render)
+    words = ocr.word_lists(cfg["junk"])
+    opts = chapter_scan.ApplyOptions(inputs.watermarks, inputs.cuts, render, words)
+    applied = chapter_scan.apply(sc, inputs.decide_unit, opts)
     applied = applied._replace(
         watermarks=own_watermarks(applied.watermarks, applied.edit["strip_removed"], inputs.memo)
     )
     members = strip_units.rest_members(applied.rest, lambda sig: decisions.judged_keep(images.sig_from_str(sig)))
     if applied.problem:
         return Verdict(applied, members, [], [], [])
-    picks = candidates.select(conn, decisions.series_key, applied.undecided, ocr.word_lists(cfg["junk"]))
+    picks = candidates.select(conn, decisions.series_key, applied.undecided, words)
     limit = cfg["junk"]["review_limit"]
     rows = [candidates.find(conn, decisions, p["kind"], p["key"]) for p in picks]
     held = [r for r in rows if r is not None and (r["verdict"] == "unsure" or candidates.stuck(r, limit))]
     return Verdict(applied, members, picks, rows, held)
 
 
-def own_watermarks(found: Sequence[str], removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
-    """Return the watermark keys a decide found, but those only an agreement removed: none of them is remembered.
+class MlContext(NamedTuple):
+    """The chapter the ML gate runs on: the run's context, the chapter row, its series key, scan and pages."""
 
-    From the rows that removed the strip ranges (_removing): a key a stand-in removed is dropped unless a stored row
-    of the decide removed a range of that key too.
+    ctx: workflow.Context
+    chapter: db.Row
+    key: str
+    sc: chapter_scan.Scan
+    pages: Pages
+
+
+def ml_eligible(
+    sc: chapter_scan.Scan,
+    p: candidates.Candidate,
+    r: db.Row | None,
+) -> bool:
+    """Whether candidate `p` is eligible for local ML scoring.
+
+    Recurring units and bundled `piece`s are scored (eligible for Auto-JUNK), while Auto-KEEP enforces the
+    `RECUR_CHAPTERS` safety valve and all-or-nothing bundle suppression in `ml_keep_outcomes`.
+    """
+    if r is not None or p.get("offered"):
+        return False
+    if p["kind"] != "block":
+        return ml_features.scorable(p["kind"], None, rest=False)
+    unit = p["unit"]
+    if sc["layout"] != "strip" or "start" not in unit or "end" not in unit:
+        return False
+    if unit.get("short") or not ml_features.scorable("block", unit["end"] - unit["start"], rest=bool(unit.get("rest"))):
+        return False
+    by_rows = {(b["start"], b["end"]): b for b in sc["blocks"]}
+    edge = by_rows.get((unit["start"], unit["end"]))
+    return edge is not None and not edge["joins"]
+
+
+def fit_unit_rgb(im: Image.Image) -> NDArray[np.uint8]:
+    """Return the unit as `candidates.write_images` stores it (`decided/unit.png`), as RGB: features match training."""
+    return np.asarray(candidates.fit(im).convert("RGB"), dtype=np.uint8)
+
+
+def _ml_score_picks(
+    ml: MlContext,
+    v: Verdict,
+    cached: dict[int, "Drawn"],
+) -> tuple[list[tuple["Drawn", ml_scorer.Score]], dict[int, "Drawn"]]:
+    elig = [p for p, r in zip(v.picks, v.rows, strict=True) if ml_eligible(ml.sc, p, r)]
+    if not elig:
+        return [], cached
+    to_draw = [p for p in elig if id(p) not in cached]
+    drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, ml.pages, v.applied.edit["strip_removed"])}
+    rendered = {**cached, **drawn_new}
+    bank = store.embeddings(ml.ctx.conn, ml_scorer.clip_sha256(ml.ctx.cfg))
+    idx = store.index(ml.ctx.conn)
+    words = ocr.word_lists(ml.ctx.cfg["junk"])
+    scored: list[tuple[Drawn, ml_scorer.Score]] = []
+    for p in elig:
+        d = rendered[id(p)]
+        inp = ml_scorer.ScoreInput(
+            kind=p["kind"],
+            key=p["key"],
+            series_key=ml.key,
+            rgb=fit_unit_rgb(d.unit),
+            where=str(d.position.get("where", "")),
+            is_joined=False,
+            text=p["unit"].get("text", ""),
+        )
+        scored.append((d, ml_scorer.score(ml.ctx.cfg, bank, idx, words, inp)))
+    return scored, rendered
+
+
+def _bundle_spans(v: Verdict) -> set[tuple[int, int]]:
+    return {(m["start"], m["end"]) for m in v.members} if len(v.members) > 1 else set()
+
+
+def _piece_span(p: candidates.Candidate) -> tuple[int, int] | None:
+    if p["kind"] != "piece":
+        return None
+    u = p["unit"]
+    if "start" not in u or "end" not in u:
+        return None
+    return (u["start"], u["end"])
+
+
+def _ml_record_junk(ml: MlContext, hits: Sequence["Drawn"], bundle_spans: set[tuple[int, int]]) -> set[tuple[str, str]]:
+    """Write hits as `ml` junk decisions under 1 act; return the (kind, key)s written (a key already decided is not)."""
+    unique: list[Drawn] = []
+    bundled_keys: set[tuple[str, str]] = set()
+    seen_keys: set[tuple[str, str]] = set()
+    for d in hits:
+        pair = (d.pick["kind"], d.pick["key"])
+        if _piece_span(d.pick) in bundle_spans:
+            bundled_keys.add(pair)
+        if pair not in seen_keys:
+            seen_keys.add(pair)
+            unique.append(d)
+    write_images(ml.ctx, ml.chapter, ml.key, unique)
+    at = workflow.now(ml.ctx.conn)
+    with db.transaction(ml.ctx.conn):
+        workflow.holds_claim(ml.ctx, ml.chapter)
+        rows: list[store.Decision] = [
+            {
+                "series_key": ml.key,
+                "kind": d.pick["kind"],
+                "key": d.pick["key"],
+                "verdict": "junk",
+                "decider": store.ML,
+                "decided_at": at,
+                "source": None,
+                "images": d.pick.get("folder"),
+                "bundle": (d.pick["kind"], d.pick["key"]) in bundled_keys,
+            }
+            for d in unique
+            if store.active_on(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]) is None
+            and not store.ml_retired_matching(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"])
+        ]
+        if not rows:
+            return set()
+        act = store.new_act(ml.ctx.conn, f"ml auto-junk chapter {ml.chapter['id']}", at)
+        store.write(ml.ctx.conn, rows, act)
+    log.info("junk ml:auto-junk: chapter %s act %d (%d unit(s))", ml.chapter["id"], act, len(rows))
+    return {(r["kind"], r["key"]) for r in rows}
+
+
+type MlOutcome = Literal["acted", "audit", "shadow", "held"]  # a prediction's outcome (junk_ml_prediction.outcome)
+
+
+def ml_keep_outcomes(
+    ml: MlContext,
+    v: Verdict,
+    scored: Sequence[tuple["Drawn", ml_scorer.Score]],
+) -> dict[int, MlOutcome]:
+    """Return the outcome of each keep-scored pick, by `id(pick)`: `acted` ones Auto-KEEP suppresses.
+
+    Auto-KEEP suppresses a keep that recurs in fewer than `RECUR_CHAPTERS` chapters (and is not marked recurring), a
+    bundled piece only when every member of its bundle is new and would be suppressed. Of the would-be suppressed, the
+    audit sample (`ml_scorer.audited`) stays a candidate (`audit`), and so does the rest of a bundle holding an audited
+    member (`held`); every other keep is `held`.
+    """
+    bundle_spans = _bundle_spans(v)
+    seen_cache: candidates.SeenCache = {}
+    keeps = [(d.pick, s) for d, s in scored if s.verdict == "keep"]
+    would: list[tuple[candidates.Candidate, ml_scorer.Score]] = []
+    for p, s in keeps:
+        if p.get("recurring"):
+            continue
+        n_ch = candidates.chapters_showing(ml.ctx.conn, ml.key, seen_kind(p["kind"]), p["key"], cache=seen_cache)
+        if n_ch < candidates.RECUR_CHAPTERS:
+            would.append((p, s))
+    if bundle_spans:
+        bundle_picks = [(p, r) for p, r in zip(v.picks, v.rows, strict=True) if _piece_span(p) in bundle_spans]
+        would_ids = {id(p) for p, _ in would}
+        covered_spans = {
+            span for p, r in bundle_picks if r is None and id(p) in would_ids and (span := _piece_span(p)) is not None
+        }
+        bundle_ok = covered_spans == bundle_spans and all(r is None and id(p) in would_ids for p, r in bundle_picks)
+        if not bundle_ok:
+            would = [(p, s) for p, s in would if _piece_span(p) not in bundle_spans]
+    audit = {id(p) for p, _ in would if ml_scorer.audited(ml.key, p["kind"], p["key"], "keep")}
+    bundle_audited = any(_piece_span(p) in bundle_spans for p, _ in would if id(p) in audit)
+    out: dict[int, MlOutcome] = {id(p): "held" for p, _ in keeps}
+    for p, s in would:
+        if id(p) in audit:
+            out[id(p)] = "audit"
+            _log_ml("audit-keep", ml, p, s)
+        elif not (bundle_audited and _piece_span(p) in bundle_spans):
+            out[id(p)] = "acted"
+            log.info(
+                "junk ml:auto-keep: chapter %s %s %s suppressed (p=%.4f)",
+                ml.chapter["id"],
+                p["kind"],
+                p["key"],
+                s.prob,
+            )
+    return out
+
+
+class MlPrediction(NamedTuple):
+    """1 unit's prediction in the gate and what ML did with it (a `junk_ml_prediction` row's own fields)."""
+
+    kind: str
+    key: str
+    score: ml_scorer.Score
+    outcome: MlOutcome
+
+
+def _note(
+    preds: dict[tuple[str, str], MlPrediction], p: candidates.Candidate, s: ml_scorer.Score, o: MlOutcome
+) -> None:
+    """Keep a unit's first prediction of the gate (its 1st pass's, when a re-decide scores it again).
+
+    A `held` one gives way to a later act or audit on the same key (2 picks of 1 key: a bundled and an unbundled piece).
+    """
+    old = preds.get((p["kind"], p["key"]))
+    if old is None or (old.outcome == "held" and o != "held"):
+        preds[p["kind"], p["key"]] = MlPrediction(p["kind"], p["key"], s, o)
+
+
+def _note_held_keeps(
+    preds: dict[tuple[str, str], MlPrediction], scored: Sequence[tuple["Drawn", ml_scorer.Score]]
+) -> None:
+    """Note scored keeps not noted yet as `held`: no keep step judged them."""
+    for d, s in scored:
+        if s.verdict == "keep":
+            _note(preds, d.pick, s, "held")
+
+
+def record_ml_predictions(ml: MlContext, preds: Iterable[MlPrediction]) -> None:
+    """Store the gate's predictions with a verdict, 1 row per series key, kind, key and model (the first kept)."""
+    rows = [p for p in preds if p.score.verdict is not None]
+    if not rows:
+        return
+    model_id = ml.ctx.cfg["junk"]["ml_model"].strip()
+    at = workflow.now(ml.ctx.conn)
+    with db.transaction(ml.ctx.conn):
+        db.executemany(
+            ml.ctx.conn,
+            """INSERT INTO junk_ml_prediction
+            (series_key, kind, key, model_id, prob, verdict, outcome, chapter, predicted_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+            [
+                (ml.key, p.kind, p.key, model_id, p.score.prob, p.score.verdict, p.outcome, ml.chapter["id"], at)
+                for p in rows
+            ],
+        )
+
+
+def ml_gate(
+    ml: MlContext,
+    v: Verdict,
+    inputs: DecideInputs,
+) -> tuple[Verdict, DecideInputs, dict[int, "Drawn"]]:
+    """Run local ML Auto-JUNK (max 1 re-pass, or shadow log) and final-pass Auto-KEEP; store the predictions."""
+    preds: dict[tuple[str, str], MlPrediction] = {}
+    out = _ml_passes(ml, v, inputs, preds)
+    record_ml_predictions(ml, preds.values())
+    return out
+
+
+def _log_ml(tag: str, ml: MlContext, p: candidates.Candidate, s: ml_scorer.Score) -> None:
+    log.info("junk ml:%s: chapter %s %s %s (p=%.4f)", tag, ml.chapter["id"], p["kind"], p["key"], s.prob)
+
+
+def _ml_junk_step(
+    ml: MlContext,
+    v: Verdict,
+    junk_hits: Sequence[tuple["Drawn", ml_scorer.Score]],
+    preds: dict[tuple[str, str], MlPrediction],
+) -> set[tuple[str, str]]:
+    """Log shadow hits, or hold back the audit sample and write the rest as `ml` junk; return the keys written."""
+    if not ml.ctx.cfg["junk"]["ml_auto_junk"]:
+        for d, s in junk_hits:
+            _note(preds, d.pick, s, "shadow")
+            _log_ml("shadow-junk", ml, d.pick, s)
+        return set()
+    to_write: list[tuple[Drawn, ml_scorer.Score]] = []
+    audit: list[store.ParsedKey] = []
+    for d, s in junk_hits:
+        if store.ml_retired_matching(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]):
+            _note(preds, d.pick, s, "held")  # a person undid ML junk on a unit like it
+        elif ml_scorer.audited(ml.key, d.pick["kind"], d.pick["key"], "junk"):
+            _note(preds, d.pick, s, "audit")
+            _log_ml("audit-junk", ml, d.pick, s)
+            audit.append(store.parse_key(d.pick["kind"], d.pick["key"]))
+        else:
+            to_write.append((d, s))
+    # A hit near an audited one is held: its `ml` row would decide the audited unit before any review.
+    near_audit = [
+        (d, s)
+        for d, s in to_write
+        if any(store.matches(a, store.parse_key(d.pick["kind"], d.pick["key"])) for a in audit)
+    ]
+    for d, s in near_audit:
+        _note(preds, d.pick, s, "held")
+    to_write = [(d, s) for d, s in to_write if all(d is not n for n, _ in near_audit)]
+    written: set[tuple[str, str]] = (
+        _ml_record_junk(ml, [d for d, _ in to_write], _bundle_spans(v)) if to_write else set()
+    )
+    for d, s in to_write:
+        _note(preds, d.pick, s, "acted" if (d.pick["kind"], d.pick["key"]) in written else "held")
+    return written
+
+
+def _ml_passes(
+    ml: MlContext,
+    v: Verdict,
+    inputs: DecideInputs,
+    preds: dict[tuple[str, str], MlPrediction],
+) -> tuple[Verdict, DecideInputs, dict[int, "Drawn"]]:
+    scored, cached = _ml_score_picks(ml, v, {})
+    first = scored
+    junk_hits = [(d, s) for d, s in scored if s.verdict == "junk"]
+    if junk_hits and _ml_junk_step(ml, v, junk_hits, preds):
+        render = ml.pages.render if ml.sc["layout"] == "strip" else None
+        inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key))
+        v = verdict(ml.ctx.conn, ml.ctx.cfg, ml.sc, inputs, render)
+        if v.applied.problem or v.held or not v.picks:
+            _note_held_keeps(preds, first)  # no keep step after a re-decide that leaves no pick
+            return v, inputs, cached
+        scored, cached = _ml_score_picks(ml, v, cached)
+        for d, s in scored:
+            if s.verdict == "junk":
+                _note(preds, d.pick, s, "held")  # at most 1 re-pass: a 2nd pass's junk hit is not acted on
+    outcomes = ml_keep_outcomes(ml, v, scored)
+    for d, s in scored:
+        if id(d.pick) in outcomes:
+            _note(preds, d.pick, s, outcomes[id(d.pick)])
+    _note_held_keeps(preds, first)  # a 1st-pass keep the re-decide left no pick of
+    suppressed = {i for i, o in outcomes.items() if o == "acted"}
+    if not suppressed:
+        return v, inputs, cached
+    kept_pairs = [(p, r) for p, r in zip(v.picks, v.rows, strict=True) if id(p) not in suppressed]
+    new_picks = [p for p, _ in kept_pairs]
+    new_rows = [r for _, r in kept_pairs]
+    return Verdict(v.applied, v.members, new_picks, new_rows, v.held), inputs, cached
+
+
+def own_watermarks(found: Sequence[str], removed: Sequence[plan.RemovedRange], memo: Memo) -> list[str]:
+    """Return the watermark keys a decide found, but those only an agreement or ML removed: none of them is remembered.
+
+    From the rows that removed the strip ranges (_removing): a key a stand-in or ML row removed is dropped unless a
+    non-ML stored row of the decide removed a range of that key too.
     """
     rows = _removing(removed, memo)
-    agreed = {r["key"] for _, r in rows if store.agreeing(r)} - {r["key"] for _, r in rows if not store.agreeing(r)}
-    return [k for k in found if k not in agreed]
+    excluded = {r["key"] for _, r in rows if store.agreeing(r) or r["decider"] == store.ML} - {
+        r["key"] for _, r in rows if not store.agreeing(r) and r["decider"] != store.ML
+    }
+    return [k for k in found if k not in excluded]
 
 
 def _removing(removed: Sequence[plan.RemovedRange], memo: Memo) -> list[tuple[str, db.Row]]:
@@ -885,8 +1256,13 @@ def wait_state(conn: db.Connection, row: db.Row, limit: int) -> bool | workflow.
 
 
 def open_copy_over(ctx: workflow.Context, chapter: db.Row) -> bool:
-    """Return whether the open_copy wait is over (SPEC "Library copies"): no earlier open copy is ahead of it now."""
-    return not library_copy.earlier_copy(ctx.conn, chapter)
+    """Return whether the open_copy wait is over (SPEC "Library copies"): no earlier open copy is ahead of it now.
+
+    Nor does the adopted file it waits on (library_copy.judge) still await its conversion. Database only.
+    """
+    return not library_copy.earlier_copy(ctx.conn, chapter) and not library_copy.conversion_awaited(
+        ctx.cfg, ctx.conn, chapter["id"]
+    )
 
 
 # ---------------------------------------------------------------- candidate images

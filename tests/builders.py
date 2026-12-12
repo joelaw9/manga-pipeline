@@ -204,6 +204,7 @@ def site_cfg(tmp_path, *, built=True, **changes: Unpack[ConfigChanges]) -> confi
             "covers": str(share / "covers"),
             "candidates": str(share / "candidates"),
             "naming_overrides": str(tmp_path / "overrides"),
+            "ml_models": str(tmp_path / "ml-models"),
             "kavita_path_map": {"/kavita": str(share)},
         },
     }

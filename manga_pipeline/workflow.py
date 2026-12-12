@@ -13,7 +13,7 @@ import os
 import re
 import socket
 from collections import Counter
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -75,6 +75,13 @@ AT_DISCOVER = sql.SQL("({c}.stage = 'discover' AND {c}.status IN ('ready', 'clai
 # A rebuild {c} (SPEC "Retroactive updates"): its download is a link of a file not of origin library. A done
 # conversion matches too (its file is of origin pipeline once replaced): read it with an open-chapter filter.
 REBUILD = sql.SQL(f"({_LINKED} AND NOT {_ADOPTED_FILE})")
+# Chapter {c}, the own conversion of published file {p} held for a person (SPEC "Publishing", removing a file): a
+# needs_human download naming the adopted file, its download a link of it, not a better copy that took it, with no
+# re-download. Fill {c} and {p} with sql.Identifier(alias).
+OWN_CONVERSION = sql.SQL(
+    f"""({{c}}.kind = 'download' AND {{c}}.status = 'needs_human' AND {{c}}.published_file_id = {{p}}.id
+    AND {{p}}.origin = 'library' AND {_LINKED} AND NOT {{c}}.took_file AND {{c}}.redownload IS NULL)"""
+)
 # A chapter {c} that failed less than RETRY_PAUSE ago is claimed by no machine (SPEC "Chapter stages"). Fill {c} with
 # sql.Identifier(alias).
 RETRY_PAUSE = timedelta(minutes=5)
@@ -812,6 +819,26 @@ def retry_chapter(conn: db.Connection, chapter_id: int) -> None:
         _ready_again(conn, sql.SQL("id = %s"), chapter_id)
 
 
+def ready_junk(conn: db.Connection, chapter_ids: Sequence[int]) -> list[int]:
+    """Make the junk-stage chapters among chapter_ids ready again, in the caller's transaction; return their ids.
+
+    A needs_human one as retry_chapter does; one waiting on junk_decision as a wait that ends (end_waits). Any other
+    is left (a ready or running one decides anyway).
+    """
+    db.require_transaction(conn, "ready_junk")
+    held = conn.execute(
+        "SELECT id FROM chapter WHERE id = ANY(%s) AND stage = 'junk' AND status = 'needs_human'", (list(chapter_ids),)
+    ).fetchall()
+    for r in held:
+        _ready_again(conn, sql.SQL("id = %s"), r["id"])
+    waited = conn.execute(
+        """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
+        WHERE id = ANY(%s) AND stage = 'junk' AND status = 'waiting' AND waiting_on = 'junk_decision' RETURNING id""",
+        (now(conn), list(chapter_ids)),
+    ).fetchall()
+    return sorted([r["id"] for r in held] + [r["id"] for r in waited])
+
+
 def retry_series(conn: db.Connection, series_id: int) -> None:
     """Make a series ok (reason cleared), and its needs_human chapters ready again at their stages, attempts 0.
 
@@ -1155,11 +1182,30 @@ def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Conn
     with db.transaction(conn):
         _refuse_unless_human(conn, chapter_id, _droppable_stages(conn, chapter_id))
         conn.execute(
-            """UPDATE chapter SET status = 'done', last_error = %s, redownload = NULL,
-                notes = NULL, updated_at = %s WHERE id = %s""",
+            sql.SQL("UPDATE chapter SET {drop} WHERE id = %s").format(drop=_DROPPED),
             (DROPPED_BY_PERSON, now(conn), chapter_id),
         )
         record(conn)
+
+
+def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
+    """End published file file_id's own conversion held for a person (OWN_CONVERSION) as chapter drop ends a chapter.
+
+    Runs in the caller's transaction, nothing recorded as handled; returns its staged paths, for the caller to remove.
+    """
+    db.require_transaction(conn, "drop_own_conversion")
+    rows = conn.execute(
+        sql.SQL(
+            """UPDATE chapter c SET {drop} FROM published_file f WHERE f.id = %s AND {own}
+            RETURNING c.staged_path"""
+        ).format(drop=_DROPPED, own=OWN_CONVERSION.format(c=sql.Identifier("c"), p=sql.Identifier("f"))),
+        (DROPPED_BY_PERSON, now(conn), file_id),
+    ).fetchall()
+    return [r["staged_path"] for r in rows if r["staged_path"]]
+
+
+# A chapter dropped for a person: done where it stands (parameters: the reason, the time).
+_DROPPED = sql.SQL("status = 'done', last_error = %s, redownload = NULL, notes = NULL, updated_at = %s")
 
 
 def may_drop(stage: str, published_file_id: int | None) -> bool:

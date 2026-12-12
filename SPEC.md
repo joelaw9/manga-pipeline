@@ -53,7 +53,7 @@ A Suwayomi manga, or a hand-placed folder, is matched to a series by a stored li
 
 ## Source review
 
-The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
+The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand; a story's 2nd edition becomes a series of its own with `source new`. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
 
 ## Services
 
@@ -61,7 +61,7 @@ Suwayomi, Kavita, the Discord webhook and the metadata sources are reached throu
 
 ## Junk decisions
 
-A chapter's junk units are matched against stored decisions, per signature, and against what 2 or more other series agree on; Claude decides the rest through `junk review` while the chapter waits; the bulk converter's decisions, imported once, stay as knowledge; decisions keep their history and can be listed, shown, re-decided, undone and backed up; `junk cut` proposes and records a cut or a card's side from span sheets; `junk late` lists the published files whose kept scan, decided again today, removes other pixels; `junk check` tells what `retry` or the next wait pass would make of chapters at junk; the chapter edit tells convert what to drop, crop, join or cut. Rules: [docs/spec/junk.md](docs/spec/junk.md#junk-decisions)
+A chapter's junk units are matched against stored decisions, per signature, and against what 2 or more other series agree on; Claude decides the rest through `junk review` while the chapter waits; the bulk converter's decisions, imported once, stay as knowledge; decisions keep their history and can be listed, shown, re-decided, undone and backed up; `junk cut` proposes and records a cut or a card's side from span sheets, or a page's band from a ruled page; `junk settle` has the chapters waiting on a cut's candidates decided again; `junk late` lists the published files whose kept scan, decided again today, removes other pixels; `junk check` tells what `retry` or the next wait pass would make of chapters at junk; the chapter edit tells convert what to drop, crop, join or cut. Rules: [docs/spec/junk.md](docs/spec/junk.md#junk-decisions)
 
 ## Metadata
 
@@ -85,7 +85,7 @@ A check can change what is already published: series-level fields go through the
 
 ## Publishing
 
-A finished CBZ is staged on the share and renamed into its series folder under the bulk converter's file name (`Vol.<v> Ch.<n> - <title>.cbz`); a new series lands whole with 1 library scan; the download goes to the retention folder once Kavita has indexed the file. Rules: [docs/spec/publishing.md](docs/spec/publishing.md#publishing)
+A finished CBZ is staged on the share and renamed into its series folder under the bulk converter's file name (`Vol.<v> Ch.<n> - <title>.cbz`); a new series lands whole with 1 library scan; the download goes to the retention folder once Kavita has indexed the file; `file remove` takes a published file out for a person. Rules: [docs/spec/publishing.md](docs/spec/publishing.md#publishing)
 
 ## Config
 

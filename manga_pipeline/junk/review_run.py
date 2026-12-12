@@ -7,7 +7,7 @@ Claude's environment is built from nothing: the OS variables a program needs, th
 CLAUDE_CODE_OAUTH_TOKEN, and this review's id as review.REVIEW_ID_VARIABLE; no MANGA_PIPELINE_ variable and no API
 key. Claude's `junk` commands read a copy of this run's resolved config with every secret set to null and every path
 absolute, written to <paths.scratch>/junk-review/<id>.yaml for the review's length. Claude may read the candidates
-folder and run the 5 junk commands, nothing else; a run with a refused tool call fails. When Claude has ended cleanly
+folder and run the 6 junk commands, nothing else; a run with a refused tool call fails. When Claude has ended cleanly
 (`ok`) or on `permission_denials`, each candidate this review listed counts 1 review (so `junk.review_limit` still
 stops a candidate that keeps leading Claude into a refused call); infrastructure errors clear `review_open` without
 incrementing `reviews`.
@@ -30,7 +30,7 @@ from typing import Literal, NamedTuple, TypedDict
 import yaml
 
 from manga_pipeline import config, db, workflow
-from manga_pipeline.junk import candidates, groups, review, show
+from manga_pipeline.junk import candidates, groups, ml_embeddings, review, show
 
 log = logging.getLogger(__name__)
 transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript file's logger (SPEC "Logging")
@@ -167,6 +167,7 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
     argv = [
         claude,
         "-p",
+        "--no-session-persistence",  # the transcript file is the one copy: Claude's own grows by GBs a day
         "--output-format",
         "stream-json",
         "--verbose",  # stream-json needs it: every assistant message, with its usage
@@ -180,6 +181,7 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
         f"Bash({prefix} show *)",
         f"Bash({prefix} decide *)",
         f"Bash({prefix} cut *)",
+        f"Bash({prefix} settle *)",
         f"Bash({prefix} inspect *)",
         "--add-dir",
         candidates_dir,
@@ -302,6 +304,14 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         return
     if gone:
         log.info("junk review: %d closed candidate(s) cleaned up", gone)
+    try:
+        with workflow.share_errors():
+            embedded = ml_embeddings.sync_missing(cfg, conn)
+    except (workflow.Unreachable, ValueError) as e:
+        log.warning("junk review: ML embedding sync skipped (%s)", e)
+        embedded = 0
+    if embedded:
+        log.info("junk review: %d decision embedding(s) synced", embedded)
     folder = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     shutil.rmtree(folder, ignore_errors=True)
     groups.remove_all(cfg)

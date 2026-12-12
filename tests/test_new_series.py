@@ -175,6 +175,22 @@ def test_a_name_clash_holds_the_series_and_series_new_name_admits_it(world):
     )
 
 
+@budget(load="db", seconds=2)
+def test_series_new_without_a_name_keeps_the_admission_name_and_confirmation_it_holds(world):
+    world.kavita_series("Solo Leveling")
+    world.download(world.manga("Solo Levelling"), "Chapter 1")
+    world.run(intake)
+    ((sid,),) = world.rows(
+        "UPDATE series SET admit_name = 'Solo Levelling (Manhwa)', admit_confirmed = true WHERE origin = 'new'"
+        " RETURNING id"
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        human.new_series(conn, sid)
+    assert world.rows("SELECT status, admit_name, admit_confirmed FROM series WHERE id = %s", sid) == [
+        ("ok", "Solo Levelling (Manhwa)", True)
+    ], "a held series source new made keeps its name and the person's word when series new is run without --name"
+
+
 @budget(load="db")
 def test_series_new_refuses_a_series_that_is_not_a_held_new_one(world):
     world.kavita_series("Solo Leveling")

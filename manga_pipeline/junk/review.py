@@ -187,7 +187,7 @@ def get_open(conn: db.Connection, candidate_id: int, review_id: str | None) -> d
         raise Refused(msg)
     if not candidates.is_open(conn, row):
         covering = candidates.covering(store.by_series(conn), row)
-        why = "no chapter waits on it" if covering is None else covered_text(covering, row["series_key"])
+        why = "no chapter waits on it" if covering is None else store.covered_text(covering, row["series_key"])
         msg = f"junk candidate {candidate_id} is not open: {why}"
         raise Refused(msg)
     if review_id and (row["review_id"] != review_id or row["review_open"] != 1):
@@ -215,19 +215,6 @@ def check_series_in_scope(conn: db.Connection, series: db.Row, label: str, revie
         msg = f"{label}: this review listed no candidate of its series ({key})"
         raise workflow.Refused(msg)
     return series
-
-
-def covered_text(covering: db.Row, series_key: str) -> str:
-    """Return why a candidate is closed by the decision covering it: that decision, or the agreeing ones."""
-    agreed = store.agreeing(covering)
-    if not agreed:
-        return f"decision {covering['id']} ({covering['verdict']}) covers it (junk redecide {covering['id']})"
-    other = "keep" if covering["verdict"] == "junk" else "junk"
-    ids = ", ".join(map(str, agreed))
-    return (
-        f"decisions {ids} of other series agree it is {covering['verdict']} (junk redecide {agreed[0]} {other}"
-        f" --series {series_key} opts this series out)"
-    )
 
 
 class Override(NamedTuple):
@@ -403,7 +390,7 @@ def _check_batch_conflicts(
         if (cov := candidates.covering(lambda _k, d=decisions: d, row)) is not None:
             msg = (
                 f"junk candidate {row['id']} conflicts with another verdict in this batch:"
-                f" {covered_text(cov, row['series_key'])}"
+                f" {store.covered_text(cov, row['series_key'])}"
             )
             raise Refused(msg)
 

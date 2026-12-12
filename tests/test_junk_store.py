@@ -1039,11 +1039,35 @@ def test_a_global_keep_beats_an_agreed_junk_and_an_agreed_keep_beats_a_global_ju
 
 
 @budget()
-def test_a_tail_piece_is_never_decided_by_agreement():
-    rows = [stored(1, "A", "piece", sig(), "junk"), stored(2, "B", "piece", sig(), "junk")]
-    assert of(rows).decide("piece", UNIT) is None, "pieces never agree (D4)"
-    blocks = [stored(1, "A", "block", sig(), "junk"), stored(2, "B", "block", sig(), "junk")]
-    assert of(blocks).decide("block", UNIT) is not None, "the same 2 series agree on a block of that key"
+def test_tail_piece_agrees_only_on_junk_within_hamming_2():
+    rows = [stored(1, "A", "piece", sig(), "junk"), stored(2, "B", "block", sig((flip(T, 2),)), "junk")]
+    got = present(of(rows).decide("piece", UNIT))
+    assert (got["verdict"], store.agreeing(got)) == ("junk", (1, 2)), "piece agrees on >=2 series within Hamming 2"
+    far = [stored(1, "A", "piece", sig(), "junk"), stored(2, "B", "block", sig((flip(T, 4),)), "junk")]
+    assert of(far).decide("piece", UNIT) is None, "piece agreement requires Hamming <= 2"
+    keeps = [stored(1, "A", "piece", sig(), "keep"), stored(2, "B", "piece", sig(), "keep")]
+    assert of(keeps).decide("piece", UNIT) is None, "pieces never agree to keep"
+    vetoed = [*rows, stored(3, "C", "probe", sig((flip(T, 5),)), "keep")]
+    assert of(vetoed).decide("piece", UNIT) is None, "1 conflicting keep across AGREE_KINDS vetoes piece agreement"
+
+
+@budget()
+def test_page_and_band_expanded_agreement_and_own_series_opt_out():
+    assert present(of([stored(1, "A", "page", sig(), "junk")]).decide("page", UNIT))["verdict"] == "junk"
+    assert of([stored(1, "A", "page", sig(), "keep")]).decide("page", UNIT) is None, "page keep still needs >=2"
+    assert present(of([stored(1, "A", "block", sig(), "junk")]).decide("band", UNIT))["verdict"] == "junk"
+    assert of([stored(1, "A", "block", sig((flip(T, 2),)), "junk")]).decide("band", UNIT) is None, "1 series needs d==0"
+    band_two = [
+        stored(1, "A", "block", sig((flip(T, 3),)), "junk"),
+        stored(2, "B", "probe", sig((flip(T, 4),)), "junk"),
+    ]
+    assert present(of(band_two).decide("band", UNIT))["verdict"] == "junk", "2 series agree across band/block/probe"
+    opt_out = [*band_two, stored(3, "S", "block", sig(), "keep")]
+    assert present(of(opt_out).decide("band", UNIT))["verdict"] == "keep", (
+        "own-series keep across AGREE_KINDS opts out of band agreement and beats deterministic rules"
+    )
+    band_keeps = [stored(1, "A", "block", sig(), "keep"), stored(2, "B", "block", sig(), "keep")]
+    assert of(band_keeps).decide("band", UNIT) is None, "band agreed keep checks band decisions only"
 
 
 @budget()
@@ -1126,3 +1150,49 @@ def test_1_other_series_and_a_global_decision_of_1_verdict_make_no_agreement():
     assert (got["id"], store.agreeing(got)) == (2, ()), "a global decision is no other series: the global junk decides"
     with_b = present(of([*rows, stored(3, "B", "block", sig(), "junk")]).decide("block", UNIT))
     assert store.agreeing(with_b) == (1, 3), "a 2nd series agrees, the global row not among them"
+
+
+# ---------------------------------------------------------------- local ML decider & embedding cache (0097)
+
+
+@budget()
+def test_ml_decider_ranks_below_import_claude_human_and_never_agrees_or_nears():
+    ml_row = stored(1, "A", "block", sig(), "junk", decider="ml", at="2026-12-10T00:00:00+00:00")
+    imp_row = stored(2, "A", "block", sig((flip(T, 1),)), "junk", decider="import", at="2026-11-01T00:00:00+00:00")
+    ordered = store.in_lookup_order([ml_row, imp_row])
+    assert [r["id"] for r in ordered] == [2, 1], "import ranks above a newer ml row in the same tier"
+
+    ml_b = stored(3, "B", "block", sig(), "junk", decider="ml")
+    other = of([ml_row, ml_b], "S")
+    assert other.decide("block", UNIT) is None, "ml rows never form cross-series agreement"
+    assert other.near(UNIT, "block") is None, "ml rows never create near hits"
+
+
+@budget(load="db")
+def test_ml_decider_upsert_precedence_and_embedding_bank_cache(conn):
+    vec_a = np.ones(4, dtype=np.float16).tobytes()
+    vec_b = (np.ones(4, dtype=np.float16) * 2).tobytes()
+    put(conn, {**decision("S", "block", sig(), "junk", decider="ml"), "images": "img-ml"})
+    assert active(conn) == [("S", "junk", "ml")]
+    # claude supersedes ml
+    counts = put(conn, {**decision("S", "block", sig(), "keep", decider="claude"), "images": "img-c"})
+    assert counts["updated"] == 1
+    assert active(conn) == [("S", "keep", "claude")]
+    # ml never supersedes claude
+    counts2 = put(conn, decision("S", "block", sig(), "junk", decider="ml"))
+    assert counts2["unchanged"] == 1
+
+    # Embedding cache: active non-ml only, invalidates on new insert
+    assert store.embeddings(conn, "m1").matrix.shape == (0, 0)
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s), (%s, %s, %s)",
+            ("img-ml", "m1", vec_a, "img-c", "m1", vec_b),
+        )
+    bank = store.embeddings(conn, "m1")
+    assert bank.matrix.shape == (1, 4), "superseded/ml row excluded; active claude row included"
+    assert bank.y.tolist() == [0], "the keep row's label"
+    assert bank.series.tolist() == ["S"], "its series"
+    # Retiring the decision excludes it from embeddings immediately
+    retired_by_an_act(conn, one(conn, "SELECT id FROM junk_decision WHERE superseded_by IS NULL"))
+    assert store.embeddings(conn, "m1").matrix.shape == (0, 0)

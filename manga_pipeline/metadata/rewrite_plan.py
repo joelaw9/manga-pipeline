@@ -8,7 +8,7 @@ changes nothing; `differences` lists it for `naming diff`.
 import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from manga_pipeline import names, volumes
 from manga_pipeline.metadata import naming, platforms
@@ -179,31 +179,55 @@ def moved_rows(
     ]
 
 
+class Kept(NamedTuple):
+    """What keeps a volume's cover where it is (cover_changes).
+
+    taken: the volumes whose cover an open chapter took; frozen: the adopted files still to be converted; never: the
+    adopted files never to be converted (no volume's cover file: each keeps what it holds).
+    """
+
+    taken: AbstractSet[str]
+    frozen: AbstractSet[int]
+    never: AbstractSet[int]
+
+
 def cover_changes(
     rows: Sequence[naming.Row[naming.RowKey]],
     covered: Iterable[float],
     *,
     states: Mapping[int, str],
-    taken: AbstractSet[str],
     images: Mapping[str, str],
+    kept: Kept,
 ) -> dict[int, CoverAct]:
     """Return {published file id: ("insert", volume) | ("drop", None)} of the files whose volume cover should change.
 
     The published main files whose volume cover should change (SPEC "Retroactive updates"). rows: the resolver's rows as
-    the volume changes leave them (moved_rows); covered: their covered volumes (naming.covered_volumes); states: {file
-    id: cover_state} (every one known); taken: the volumes whose cover an open chapter took; images: {volume: sha256} of
-    the series' stored cover images. A covered volume whose files hold none of its cover gets it in its lowest-numbered
-    published file; a file holding another volume's cover drops it, unless it is that file; every other file keeps what
-    it holds. A file holding an old image of a volume (stale: MangaDex had a new one) takes the new image when the
+    the volume changes leave them (moved_rows), an adopted file still to be converted at the volume it will hold;
+    covered: their covered volumes (naming.covered_volumes); states: {file id: cover_state} (every one known); images:
+    {volume: sha256} of the series' stored cover images. A volume an open chapter took the cover of (kept.taken) is left
+    out, and so is a file in kept.never. A covered volume's cover belongs in its lowest-numbered published file: while
+    that file is in kept.frozen, the volume's cover stays where it is; otherwise that file gets it, and once it holds it
+    every other file holding it drops it. A file holding another volume's cover drops it, unless it is that volume's
+    lowest file. A file holding an old image of a volume (stale: MangaDex had a new one) takes the new image when the
     volume is its own, else drops it. An insert recorded unfit for the volume's current image is not made again.
     """
-    fids = {i: fid for i, r in enumerate(rows) if (fid := _file_id(r)) is not None and r.kind == names.MAIN}
+    fids = {
+        i: fid
+        for i, r in enumerate(rows)
+        if (fid := _file_id(r)) is not None and r.kind == names.MAIN and fid not in kept.never
+    }
     published = sorted(fids, key=lambda i: (rows[i].number, rows[i].order))
     volume = {fids[i]: _fmt(rows[i].volume) for i in published}
     number = {fids[i]: rows[i].volume for i in published}
-    homes = _cover_homes(volume, covered, taken, states)
+    homes, settled, waiting = _cover_homes(volume, covered, kept, states)
     out: dict[int, CoverAct] = {}
     for fid, vol in volume.items():
+        own = _cover_of(states[fid], HELD), _cover_of(states[fid], STALE)
+        if vol in waiting and vol in own:
+            continue  # its lowest file is still to be converted: the cover stays where it is
+        if settled.get(vol, fid) != fid and vol in own:
+            out[fid] = ("drop", None)  # the volume's lowest file holds its cover
+            continue
         act = _cover_act(states[fid], (vol, number[fid]), homes.get(fid), images)
         if act is not None:
             out[fid] = act
@@ -211,22 +235,33 @@ def cover_changes(
 
 
 def _cover_homes(
-    volume: Mapping[int, str], covered: Iterable[float], taken: AbstractSet[str], states: Mapping[int, str]
-) -> dict[int, tuple[str, float]]:
-    """Return {file id: (volume text, volume)} of the files that should get a covered volume's cover.
+    volume: Mapping[int, str],
+    covered: Iterable[float],
+    kept: Kept,
+    states: Mapping[int, str],
+) -> tuple[dict[int, tuple[str, float]], dict[str, int], set[str]]:
+    """Return (homes, settled, waiting) of the covered volumes no open chapter took.
 
-    The volume's first file (volume: {file id: volume text} in number order), unless an open chapter took the volume's
-    cover or one of its files holds it already (its current image or an old one).
+    volume: {file id: volume text} in number order. A volume's lowest file is its home. homes: {file id: (volume text,
+    volume)} of the homes that do not hold their volume's current image; settled: {volume text: home} of the homes
+    that hold it; waiting: the volumes whose home is in kept.frozen (an adopted file still to be converted).
     """
     homes: dict[int, tuple[str, float]] = {}
+    settled: dict[str, int] = {}
+    waiting: set[str] = set()
     for n in covered:
         v = _fmt(n)
         files = [fid for fid, vol in volume.items() if vol == v]
-        holds = (_cover_of(states[fid], prefix) for fid in files for prefix in (HELD, STALE))
-        if v in taken or not files or v in holds:
+        if v in kept.taken or not files:
             continue
-        homes[files[0]] = (v, n)
-    return homes
+        home = files[0]
+        if home in kept.frozen:
+            waiting.add(v)
+        elif _cover_of(states[home], HELD) == v:
+            settled[v] = home
+        else:
+            homes[home] = (v, n)
+    return homes, settled, waiting
 
 
 def _cover_act(
@@ -241,7 +276,7 @@ def _cover_act(
     volume, number = own
     if home is not None:
         unfit = home[0] in images and state == f"unfit:{images[home[0]]}"
-        return ("insert", home[1]) if held != home[0] and not unfit else None
+        return ("insert", home[1]) if not unfit else None
     # a file with no volume ("") has no image: images holds whole volumes' only
     if stale is not None and number is not None and stale == volume and stale in images:
         return ("insert", number)  # its volume's new image replaces the old one
