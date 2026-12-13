@@ -861,6 +861,7 @@ def finish(ctx: workflow.Context, row: db.Row) -> None:
             msg = f"{target} is already in the library; a library file is never overwritten"
             raise FileExistsError(msg)
         staged.replace(target)
+        archive.fsync_dir(target.parent)
         step = record_step(conn, row["id"], STEP_RENAMED)
     if step < STEP_OLD_REMOVED:
         if target != old and errors.exists(old):

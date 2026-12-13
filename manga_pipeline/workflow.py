@@ -904,6 +904,44 @@ def _back_to_junk(conn: db.Connection, where: sql.Composable, params: tuple[obje
     )
 
 
+def rewind_publish(conn: db.Connection, series_id: int) -> list[str]:
+    """Move a series' ready chapters at publish back to comicinfo (inside the caller's transaction).
+
+    Rewinds chapters at publish so they neither block `series rename` (RENAME_BUSY) nor carry the old series name in
+    their staged `ComicInfo.xml`. Clears the naming columns `stages/comicinfo` wrote on download chapters so
+    `chapter_names.resolve` names them anew, and returns the staged paths cleared from rewrite chapters without a
+    convert result (metadata rewrites and joins, whose comicinfo stage writes a fresh staged file) so the caller can
+    remove them.
+    """
+    db.require_transaction(conn, "rewind_publish")
+    stale = [
+        r[0]
+        for r in conn.execute(
+            """SELECT staged_path FROM chapter
+            WHERE series_id = %s AND stage = 'publish' AND status = 'ready'
+                AND kind = 'rewrite' AND convert_result IS NULL AND staged_path IS NOT NULL""",
+            (series_id,),
+        )
+    ]
+    conn.execute(
+        """UPDATE chapter SET stage = 'comicinfo', attempts = 0, retry_after = NULL, updated_at = %s,
+            library_path = CASE WHEN kind = 'download' THEN NULL ELSE library_path END,
+            comicinfo_series = CASE WHEN kind = 'download' THEN NULL ELSE comicinfo_series END,
+            comicinfo_volume = CASE WHEN kind = 'download' THEN NULL ELSE comicinfo_volume END,
+            comicinfo_number = CASE WHEN kind = 'download' THEN NULL ELSE comicinfo_number END,
+            comicinfo_title = CASE WHEN kind = 'download' THEN NULL ELSE comicinfo_title END,
+            comicinfo_date = CASE WHEN kind = 'download' THEN NULL ELSE comicinfo_date END,
+            naming_kind = CASE WHEN kind = 'download' THEN NULL ELSE naming_kind END,
+            naming_volume_source = CASE WHEN kind = 'download' THEN NULL ELSE naming_volume_source END,
+            naming_unedited = CASE WHEN kind = 'download' THEN NULL ELSE naming_unedited END,
+            staged_path = CASE WHEN kind = 'rewrite' AND convert_result IS NULL THEN NULL ELSE staged_path END,
+            staged_size = CASE WHEN kind = 'rewrite' AND convert_result IS NULL THEN NULL ELSE staged_size END
+        WHERE series_id = %s AND stage = 'publish' AND status = 'ready'""",
+        (db.now(conn), series_id),
+    )
+    return stale
+
+
 def reset(conn: db.Connection) -> None:
     """Empty the workflow state (SPEC "State"): every WORKFLOW_TABLES table, and the series' statuses.
 

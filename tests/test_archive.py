@@ -7,7 +7,9 @@ with its member replace and test. Ported from the bulk converter's tests/test_fo
 
 import errno
 import hashlib
+import os
 import struct
+import sys
 import zipfile
 from pathlib import Path
 
@@ -431,19 +433,22 @@ def test_stream_copy_real_verify_copy_catches_tampering(tmp_path, monkeypatch, m
     src = tmp_path / "src.cbz"
     archive.write(src, MEMBERS)
     dest = tmp_path / "bad.cbz"
-    real_replace = Path.replace
+    part = tmp_path / "bad.cbz.part"
+    real_stat = Path.stat
+    tampered = False
 
-    def tamper(self, target):
-        out = real_replace(self, target)
-        if Path(target) == dest:
-            dest.write_bytes(mutate(dest.read_bytes()))
-        return out
+    def tamper_on_verify(self, *args, **kwargs):
+        nonlocal tampered
+        if self == part and not tampered:
+            tampered = True
+            part.write_bytes(mutate(part.read_bytes()))
+        return real_stat(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "replace", tamper)
+    monkeypatch.setattr(Path, "stat", tamper_on_verify)
     with pytest.raises(OSError, match=pattern):
         archive.stream_copy(src, dest)
-    assert not dest.exists(), "failed verification unlinks dest"
-    assert not (tmp_path / "bad.cbz.part").exists()
+    assert not dest.exists(), "failed verification never replaces dest"
+    assert not part.exists(), "failed verification unlinks .part"
 
 
 @budget(load="fs")
@@ -494,3 +499,239 @@ def test_replace_and_append_comicinfo_remove_subfolder_comicinfo(tmp_path):
             assert ci_members == [archive.COMICINFO], f"{mode}: leftover subfolder ComicInfo.xml: {ci_members}"
             assert z.read(archive.COMICINFO) == new_xml
             assert "__MACOSX/._ComicInfo.xml" in z.namelist(), "junk member is untouched"
+
+
+@budget(load="fs")
+def test_write_fsyncs_part_before_replace(tmp_path, monkeypatch):
+    """archive.write flushes and fsyncs the .part file before replacing dest."""
+    dest = tmp_path / "out.cbz"
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = Path.replace
+
+    def track_fsync(fd):
+        events.append("fsync")
+        return real_fsync(fd)
+
+    def track_replace(self, target):
+        events.append("replace")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    monkeypatch.setattr(Path, "replace", track_replace)
+    archive.write(dest, MEMBERS)
+    assert "fsync" in events, "write must fsync the .part file"
+    assert "replace" in events, "write must replace dest"
+    assert events.index("fsync") < events.index("replace"), "file fsync must precede replace"
+
+
+@budget(load="fs")
+def test_stream_copy_fsyncs_part_before_replace(tmp_path, monkeypatch):
+    """archive.stream_copy flushes and fsyncs the .part file before replacing dest."""
+    src = tmp_path / "src.cbz"
+    dest = tmp_path / "dest.cbz"
+    archive.write_local(src, MEMBERS)
+    events: list[str] = []
+    real_fsync = os.fsync
+    real_replace = Path.replace
+
+    def track_fsync(fd):
+        events.append("fsync")
+        return real_fsync(fd)
+
+    def track_replace(self, target):
+        events.append("replace")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    monkeypatch.setattr(Path, "replace", track_replace)
+    archive.stream_copy(src, dest)
+    assert "fsync" in events, "stream_copy must fsync the .part file"
+    assert "replace" in events, "stream_copy must replace dest"
+    assert events.index("fsync") < events.index("replace"), "file fsync must precede replace"
+
+
+@budget(load="fs")
+def test_write_tests_part_before_replacing_existing_target(tmp_path, monkeypatch):
+    """archive.write tests .part before replacing dest, leaving an existing dest untouched on failure."""
+    dest = tmp_path / "existing.cbz"
+    dest.write_bytes(b"original-good-target")
+
+    def fail_test(_cbz, _size):
+        msg = "corrupt archive"
+        raise zipfile.BadZipFile(msg)
+
+    monkeypatch.setattr(archive, "test", fail_test)
+    with pytest.raises(zipfile.BadZipFile, match="corrupt archive"):
+        archive.write(dest, MEMBERS)
+    assert dest.read_bytes() == b"original-good-target", "failed test must leave existing dest untouched"
+    assert not (tmp_path / "existing.cbz.part").exists(), "failed test must remove .part"
+
+
+@budget(load="fs")
+def test_stream_copy_verifies_part_before_replacing_existing_target(tmp_path, monkeypatch):
+    """archive.stream_copy verifies .part before replacing dest, leaving an existing dest untouched on failure."""
+    src = tmp_path / "src.cbz"
+    dest = tmp_path / "existing.cbz"
+    part = tmp_path / "existing.cbz.part"
+    archive.write_local(src, MEMBERS)
+    dest.write_bytes(b"original-good-target")
+    real_stat = Path.stat
+    tampered = False
+
+    def tamper_on_verify(self, *args, **kwargs):
+        nonlocal tampered
+        if self == part and not tampered:
+            tampered = True
+            data = part.read_bytes()
+            part.write_bytes(bytes([data[0] ^ 0xFF, *data[1:]]))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", tamper_on_verify)
+    with pytest.raises(OSError, match="staged sha256 mismatch after copy"):
+        archive.stream_copy(src, dest)
+    assert dest.read_bytes() == b"original-good-target", "failed verify must leave existing dest untouched"
+    assert not part.exists(), "failed verify must remove .part"
+
+
+@budget(load="fs")
+def test_fsync_dir_syncs_and_closes_on_posix_and_is_noop_on_windows(tmp_path, monkeypatch):
+    """archive.fsync_dir opens, fsyncs, and closes the directory fd on POSIX, and is a no-op on Windows."""
+    calls: list[tuple[str, object]] = []
+
+    def fake_open(path, flags):
+        calls.append(("open", (Path(path), flags)))
+        return 77
+
+    def fake_fsync(fd):
+        calls.append(("fsync", fd))
+
+    def fake_close(fd):
+        calls.append(("close", fd))
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "fsync", fake_fsync)
+    monkeypatch.setattr(os, "close", fake_close)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    archive.fsync_dir(tmp_path)
+    assert calls == [], "fsync_dir must be a no-op on Windows"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    archive.fsync_dir(tmp_path)
+    assert calls == [("open", (tmp_path, os.O_RDONLY)), ("fsync", 77), ("close", 77)], (
+        "fsync_dir opens, fsyncs, and closes the directory on POSIX"
+    )
+
+    calls.clear()
+
+    def failing_fsync(fd):
+        calls.append(("fsync", fd))
+        raise OSError(errno.EIO, "io error")
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+    with pytest.raises(OSError, match="io error"):
+        archive.fsync_dir(tmp_path)
+    assert calls == [("open", (tmp_path, os.O_RDONLY)), ("fsync", 77), ("close", 77)], (
+        "fsync_dir closes the fd even when os.fsync raises"
+    )
+
+
+def _track_posix_dir_fsync(monkeypatch, folder: Path) -> list[tuple[str, Path]]:
+    """Patch POSIX platform and os/Path hooks to record replace and parent-folder fsync events."""
+    events: list[tuple[str, Path]] = []
+    real_platform = sys.platform
+    real_replace = Path.replace
+    real_open = os.open
+    real_fsync = os.fsync
+    real_close = os.close
+    dir_fds: set[int] = set()
+
+    def track_replace(self, target):
+        events.append(("replace", Path(target)))
+        return real_replace(self, target)
+
+    def track_open(path, flags, *args, **kwargs):
+        if Path(path) == folder:
+            fd = 9001 if real_platform == "win32" else real_open(path, flags, *args, **kwargs)
+            dir_fds.add(fd)
+            return fd
+        return real_open(path, flags, *args, **kwargs)
+
+    def track_fsync(fd):
+        if fd in dir_fds:
+            events.append(("dir_fsync", folder))
+            if real_platform != "win32":
+                real_fsync(fd)
+            return
+        real_fsync(fd)
+
+    def track_close(fd):
+        if fd in dir_fds:
+            dir_fds.discard(fd)
+            if real_platform != "win32":
+                real_close(fd)
+            return
+        real_close(fd)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "replace", track_replace)
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    monkeypatch.setattr(os, "close", track_close)
+    return events
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("mode", ["write", "stream_copy"])
+def test_write_and_stream_copy_fsync_parent_folder_after_replace(tmp_path, monkeypatch, mode):
+    """archive.write and stream_copy fsync the parent folder on POSIX after replacing dest."""
+    src = tmp_path / "src.cbz"
+    if mode == "stream_copy":
+        archive.write_local(src, MEMBERS)
+    dest = tmp_path / f"{mode}.cbz"
+    events = _track_posix_dir_fsync(monkeypatch, tmp_path)
+    if mode == "write":
+        archive.write(dest, MEMBERS)
+    else:
+        archive.stream_copy(src, dest)
+    assert events == [("replace", dest), ("dir_fsync", tmp_path)], (
+        f"{mode} must fsync the parent folder after replacing dest on POSIX"
+    )
+
+
+@budget(load="fs")
+def test_zero_page_archive_has_no_digest(tmp_path):
+    """A 0-page CBZ returns None for its content digest across every digest helper."""
+    empty = fx.cbz(tmp_path / "empty.cbz", {}, b"<ComicInfo/>")
+    assert archive.sha1s_digest([]) is None, "empty sha1 list has no digest"
+    assert archive.pages_digest(empty) is None, "0-page CBZ has no digest"
+    assert archive.digest_or_none(empty) is None, "digest_or_none returns None for 0-page CBZ"
+    digest, ci_bytes, ci_error = archive.inspect_discover(empty)
+    assert digest is None, "inspect_discover returns None digest for 0-page CBZ"
+    assert ci_bytes == b"<ComicInfo/>"
+    assert ci_error is None
+
+
+@budget(load="fs")
+def test_write_local_skips_fsync(tmp_path, monkeypatch):
+    """archive.write_local writes disposable scratch CBZs without calling os.fsync."""
+    dest = tmp_path / "scratch.cbz"
+    synced: list[int] = []
+    monkeypatch.setattr(os, "fsync", synced.append)
+    size = archive.write_local(dest, MEMBERS)
+    assert size == dest.stat().st_size
+    assert synced == [], "write_local must not fsync disposable scratch CBZs"
+
+
+@budget(load="fs")
+def test_append_member_fsyncs_parent_folder_after_backup_replace(tmp_path, monkeypatch):
+    """archive.append_member fsyncs the parent folder on POSIX after renaming .cd.bak.part to .cd.bak."""
+    pages_only = [(n, d) for n, d in MEMBERS if n.lower() != archive.COMICINFO.lower()]
+    cbz = tmp_path / "append_dir.cbz"
+    archive.write(cbz, pages_only)
+    events = _track_posix_dir_fsync(monkeypatch, tmp_path)
+    archive.append_member(cbz, archive.COMICINFO, b"<ComicInfo/>")
+    assert events == [("replace", cbz.with_name(cbz.name + ".cd.bak")), ("dir_fsync", tmp_path)], (
+        "append_member must fsync the parent folder after placing .cd.bak on POSIX"
+    )

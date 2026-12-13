@@ -117,11 +117,11 @@ def test_a_series_whose_files_moved_is_held_before_anything_is_published(world):
     world.run(intake)
     world.run(process)
     with closing(db.connect(world.cfg)) as conn:
-        conn.execute("UPDATE series SET folder = 'library/Elsewhere' WHERE name = 'Solo Leveling'")
+        conn.execute("UPDATE series SET folder = 'library/Moved/Solo Leveling' WHERE name = 'Solo Leveling'")
     world.run(export)
     status, reason = world.rows("SELECT status, status_reason FROM series WHERE name = 'Solo Leveling'")[0]
     assert status == "needs_human"
-    assert "library/Elsewhere" in reason
+    assert "library/Moved/Solo Leveling" in reason
     assert "library/Solo Leveling" in reason
     assert world.rows("SELECT stage FROM chapter") == [("publish",)], "nothing published into it"
     assert not list((world.library / "Solo Leveling").glob("Ch.2*")), "no file in either folder"

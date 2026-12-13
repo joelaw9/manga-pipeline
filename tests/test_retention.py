@@ -97,6 +97,7 @@ def test_find_returns_the_kept_file_of_a_download_by_its_content_digest(tmp_path
         download.write_bytes(page_cbz(page))
         retention.put(cfg, download)
     second = archive.pages_digest(config.abs_path(cfg["paths"]["retention"]) / "Src (EN)" / "Title" / "ch1 (2).cbz")
+    assert second is not None, "a CBZ with pages has a content digest"
     kept = retention.find(cfg, download, second)
     assert kept is not None, "a download kept under a taken name is found by its pages"
     assert kept.name == "ch1 (2).cbz", "a download kept under a taken name is found by its pages"
@@ -112,6 +113,7 @@ def test_kept_finds_a_download_put_aside_before_a_crash_by_its_content_digest(tm
         z.writestr("001.png", b"page")
     download.write_bytes(data.getvalue())
     digest = archive.pages_digest(download)
+    assert digest is not None, "a CBZ with pages has a content digest"
     moved = retention.put(cfg, download)  # the move done; the crash before its outcome was recorded
     assert retention.kept(cfg, download, digest) == moved, "the retry finds the kept file by its pages"
     assert retention.kept(cfg, download, "0" * 64) is None, "never another download of its name"

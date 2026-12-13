@@ -3,7 +3,9 @@
 import errno
 import json
 import random
+import struct
 import zipfile
+import zlib
 
 import pytest
 from PIL import Image
@@ -81,6 +83,21 @@ def _encrypted(tmp_path):
 def test_a_bad_download_is_bad(tmp_path, make):
     verdict = validation.check(make(tmp_path), KEY, [])
     assert verdict.kind == "bad", f"a bad download is re-downloaded, not handed to a person: {verdict}"
+
+
+@budget(load="fs")
+def test_a_decompression_bomb_page_is_a_bad_download(tmp_path):
+    """A 16000x16000 (256 MP) PNG header is caught as an unreadable page (bad download)."""
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 16_000, 16_000, 8, 0, 0, 0, 0)
+    bomb = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+    verdict = validation.check(cbz(tmp_path / "bomb.cbz", {"001.png": bomb}), KEY, [])
+    assert verdict.kind == "bad", f"a 256 MP decompression bomb page must be judged bad: {verdict}"
+    assert "exceeds limit" in verdict.reason, f"reason must report the pixel limit: {verdict.reason}"
 
 
 @budget(load="fs")

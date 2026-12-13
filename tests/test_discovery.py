@@ -407,6 +407,39 @@ def test_the_same_pages_as_a_handled_chapter_are_put_aside(world):
     assert kept.exists(), "put aside the retention way"
 
 
+@budget(load="db", seconds=4)
+def test_a_zero_page_chapter_after_a_rejected_zero_page_chapter_is_not_put_aside(world):
+    """A 0-page CBZ gets no digest, so rejecting one never puts a later 0-page chapter aside at discover."""
+    world.kavita_series("Solo Leveling")
+    manga = world.manga("Solo Leveling")
+    empty = cbz(pages=0)
+    world.download(manga, "Chapter 1", data=empty)
+    scan(world)
+    ((ch1,),) = world.rows("SELECT id FROM chapter")
+    assert isinstance(run_stage(world, ch1), workflow.Done), "0-page Ch.1 goes on to validate"
+    ((digest1,),) = world.rows("SELECT content_digest FROM chapter WHERE id = %s", ch1)
+    assert digest1 is None, "0-page CBZ stores no content_digest"
+    # Simulate validate rejecting the 0-page chapter as handled (rejected) with its digest_or_none
+    with closing(db.connect(world.cfg)) as conn:
+        dl1 = config.to_local(world.cfg, world.rows("SELECT download_path FROM chapter WHERE id = %s", ch1)[0][0])
+        rej_digest = archive.digest_or_none(dl1)
+        assert rej_digest is None, "digest_or_none returns None for a 0-page CBZ"
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)
+                VALUES (1, '["",null,"","1",""]', 'rejected', %s, 'now')""",
+                (rej_digest,),
+            )
+    world.download(manga, "Chapter 2", data=empty)
+    scan(world)
+    ((ch2,),) = world.rows("SELECT id FROM chapter WHERE id <> %s", ch1)
+    outcome = run_stage(world, ch2)
+    assert isinstance(outcome, workflow.Done), "a second 0-page chapter must reach validate, not be put aside"
+    assert world.rows("SELECT stage, status, content_digest FROM chapter WHERE id = %s", ch2) == [
+        ("validate", "ready", None)
+    ], "second 0-page chapter proceeds to validate with no digest"
+
+
 @budget(load="db")
 @pytest.mark.parametrize("data", [b"PK\x03\x04 truncated", b"not a zip at all"])
 def test_an_archive_that_cannot_be_read_goes_on_to_validate_without_a_digest(world, data):

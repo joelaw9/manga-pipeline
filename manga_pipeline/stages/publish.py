@@ -8,7 +8,7 @@ import json
 from pathlib import PurePosixPath
 from typing import Literal, TypedDict
 
-from manga_pipeline import config, db, errors, handled, measures, page_store, rewrite_covers, strip, workflow
+from manga_pipeline import archive, config, db, errors, handled, measures, page_store, rewrite_covers, strip, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
@@ -160,6 +160,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         workflow.holds_claim(ctx, chapter)
         # ponytail: check-then-replace; only another writer in the same folder in between could lose a file.
         staged.replace(target)
+        archive.fsync_dir(target.parent)
     elif not errors.exists(target):
         msg = f"neither the staged {staged} nor the published {target} exists"
         raise FileNotFoundError(msg)
