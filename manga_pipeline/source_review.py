@@ -31,7 +31,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.metadata import check, refresh
+from manga_pipeline.metadata import check, parts, refresh
 from manga_pipeline.replies import suwayomi as suwayomi_replies
 
 RECENT = 10  # a series' combined measures are over its latest this many confirmed published files
@@ -941,9 +941,13 @@ def fill(
 
     1 per key, the first in the source's order; reads the database only. Missing: its key held by no published file,
     chapter or handled chapter (refresh.held_keys), its season and side label a published file's, and, while a later
-    season is published, not above the highest published number of its season and side label (none: no top).
+    season is published, not above the highest published number of its season and side label (none: no top), and
+    no part of a part run N.1 … N.k (parts.listed_runs) of a chapter N the series holds.
     """
     held = refresh.held_keys(conn, series_id)
+    has = frozenset(held)  # the series' own: a chapter this fill queues holds no part run
+    keyed = [(chapter, refresh.key(chapter)) for chapter in listed]
+    part_runs = parts.listed_runs(key for _, key in keyed)
     runs: set[tuple[str | None, str | None]] = set()
     tops: dict[tuple[str | None, str | None], float] = {}  # (season, side label): its highest published number
     for (identity,) in conn.execute("SELECT identity FROM published_file WHERE series_id = %s", (series_id,)):
@@ -954,13 +958,14 @@ def fill(
     latest = max((_season(season) for season, _ in runs), default=0.0)
     queue: list[suwayomi_replies.Chapter] = []
     skipped: list[tuple[suwayomi_replies.Chapter, str]] = []
-    for chapter in listed:
-        key = refresh.key(chapter)
+    for chapter, key in keyed:
         season, side, found = key
         if found is None:
             skipped.append((chapter, "no number"))
         elif key in held:
             continue
+        elif (whole := part_runs.get(key)) is not None and whole in has:
+            skipped.append((chapter, f"a part of chapter {whole[2]}, which the series has"))
         elif (season, side) not in runs:
             skipped.append((chapter, "a season or side label no published file has"))
         elif _season(season) < latest and ((season, side) not in tops or float(found) > tops[season, side]):

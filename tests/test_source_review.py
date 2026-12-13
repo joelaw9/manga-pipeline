@@ -779,6 +779,43 @@ def test_fill_holds_each_runs_keys_above_its_own_top(world):
     )
 
 
+@budget(load="db", seconds=3)
+def test_fill_skips_the_part_runs_of_a_chapter_the_series_has(world):
+    for file_id in range(1, 5):  # published: chapters 1 to 4 and side story 5
+        world.rows(
+            "UPDATE published_file SET identity = %s WHERE id = %s RETURNING id",
+            f'["grp", null, "", "{file_id}", ""]',
+            file_id,
+        )
+    world.rows(
+        "UPDATE published_file SET identity = %s WHERE id = 5 RETURNING id", '["grp", null, "side story", "5", ""]'
+    )
+    manga = hit(world, SERIES, ())
+    names = (
+        *("Chapter 1", "Chapter 1.1", "Chapter 1.2"),  # a run listed beside its whole chapter
+        "Chapter 2.1",  # a lone part: no run
+        *("Chapter 3", "Chapter 3.5"),  # an extra beside the manga's own chapter
+        *("Chapter 4.1", "Chapter 4.2", "Chapter 4.5"),  # beside 2 parts, a .5 is an extra
+        *("Chapter 6", "Chapter 6.1", "Chapter 6.2"),  # a run of a chapter the series lacks, listed after it
+        *("Side Story 1.1", "Side Story 1.2"),  # main chapter 1 holds no side story's run
+    )
+    chapters = {name: world.suwayomi.add_chapter(manga, name, scanlator=SOURCE) for name in names}
+    queue, skipped = filled(world, manga)
+    want = (
+        *("Chapter 2.1", "Chapter 3.5", "Chapter 4.5", "Chapter 6", "Chapter 6.1", "Chapter 6.2"),
+        *("Side Story 1.1", "Side Story 1.2"),
+    )
+    assert queue == [chapters[name] for name in want], (
+        "a lone part, an extra and the parts of a chapter the series lacks are missing"
+    )
+    assert skipped == [
+        ("Chapter 1.1", "a part of chapter 1, which the series has"),
+        ("Chapter 1.2", "a part of chapter 1, which the series has"),
+        ("Chapter 4.1", "a part of chapter 4, which the series has"),
+        ("Chapter 4.2", "a part of chapter 4, which the series has"),
+    ], "the part run of a chapter the series has is no missing chapter, listed beside its whole chapter or not"
+
+
 # ---------------------------------------------------------------- migrate
 
 
