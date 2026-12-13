@@ -470,17 +470,18 @@ class Decisions:
         self._set(index(conn), key, [])
 
     @classmethod
-    def of_rows(cls, idx: Index, key: str, layered: list[Keyed]) -> "Decisions":
+    def of_rows(cls, idx: Index, key: str, layered: list[Keyed], *, include_ml: bool = True) -> "Decisions":
         """Return the Decisions of series key `key` over index idx, with rows of the series layered on top.
 
         layered: rows not in the store (junk cut's proposed decision), each key parsed, each of series key `key`
-        (ValueError otherwise); a layered cut row is in cuts().
+        (ValueError otherwise); a layered cut row is in cuts(). Set `include_ml=False` to exclude active own-series
+        `ml` rows from lookup (used when checking whether retiring an `ml` row exposes a shadowed keep).
         """
         self = cls.__new__(cls)
-        self._set(idx, key, layered)
+        self._set(idx, key, layered, include_ml=include_ml)
         return self
 
-    def _set(self, idx: Index, key: str, layered: list[Keyed]) -> None:
+    def _set(self, idx: Index, key: str, layered: list[Keyed], *, include_ml: bool = True) -> None:
         stray = [row["id"] for row, _ in layered if row["series_key"] != key]
         if stray:
             msg = f"layered rows {stray} are not of series key {key!r}"
@@ -489,7 +490,8 @@ class Decisions:
         self._index = idx
         self._layered = [(row, k) for row, k in layered if row["kind"] != "cut"]
         self._cuts = idx.cuts(key)
-        self._own = idx.ordered(key)
+        own = idx.ordered(key)
+        self._own = own if include_ml else [(row, k) for row, k in own if row["decider"] != ML]
         # every series row ranks first, then the global keeps, agreement, the global junk (in_lookup_order)
         found = [] if key == GLOBAL else idx.ordered(GLOBAL)
         self._global_keep = [x for x in found if x[0]["verdict"] == "keep"]

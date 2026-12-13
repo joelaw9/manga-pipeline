@@ -4,8 +4,9 @@
 convert, for a cover, is rewrite_covers'), `finish` (the file acts, recorded step by step on the row), and the progress
 restore once Kavita has re-read the file.
 
-A rewrite never re-encodes pages, and the library never lacks the chapter's file. Only `export` (1 at a time
-fleet-wide: its run lock) acts on a queued row.
+A rewrite never re-encodes pages (except `rewrite cut-strip`, which re-encodes only cropped boundary slices in their own
+format), and the library never lacks the chapter's file. Only `export` (1 at a time fleet-wide: its run lock) acts on a
+queued row.
 """
 
 import hashlib
@@ -13,7 +14,7 @@ import json
 import logging
 import os
 import zipfile
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -586,7 +587,7 @@ def comicinfo_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | wor
         size = archive.replace_member(staged, archive.COMICINFO, xml)
     else:
         staged = config.abs_path(ctx.cfg["paths"]["staging"]) / convert.staged_name(conn, chapter)
-        size = copy_replacing(source, staged, archive.COMICINFO, xml)
+        size = copy_replacing(source, staged, xml)
 
     def record(c: db.Connection) -> None:
         c.execute(
@@ -625,24 +626,49 @@ def page_count(cbz: Path) -> int:
         return len(archive.archive_pages(z.namelist()))
 
 
-def copy_replacing(source: Path, dest: Path, name: str, data: bytes, omit: Collection[str] = ()) -> int:
-    """Write dest: source's members in order, members matching archive.same_member(..., name) replaced by data.
+def copy_replacing(
+    source: Path,
+    dest: Path,
+    xml: bytes,
+    *,
+    omit: Collection[str] = (),
+    replace: Mapping[str, bytes] | None = None,
+) -> int:
+    """Write dest: source's members in order, with ComicInfo.xml replaced by `xml` (stored last).
 
-    For ComicInfo.xml this strips any non-junk ComicInfo.xml at any depth; data is stored last. The members named in
-    omit are left out (a page removal's pages). Every other member's bytes are copied unchanged, checked by CRC against
-    the source. Returns dest's size.
+    Strips any non-junk ComicInfo.xml at any depth. The members named in `omit` are left out (a page removal's or strip
+    cut's omitted members); the members named in `replace` are written in place under their own names with the given
+    bytes (a strip cut's rebuilt boundary slices). Every other member's bytes are copied unchanged, checked by CRC
+    against the source. Returns dest's size.
     """
+    replaced = dict(replace) if replace else {}
+    overlap = set(replaced) & set(omit)
+    if overlap:
+        msg = f"members both omitted and replaced: {sorted(overlap)}"
+        raise ValueError(msg)
+    if any(archive.same_member(k, archive.COMICINFO) for k in replaced):
+        msg = f"replace must not name {archive.COMICINFO}"
+        raise ValueError(msg)
     with zipfile.ZipFile(source) as z:
-        members = [
-            (i.filename, z.read(i), i.CRC)
-            for i in z.infolist()
-            if not archive.same_member(i.filename, name) and i.filename not in omit
-        ]
-    size = archive.write(dest, [*((n, d) for n, d, _ in members), (name, data)])
+        members: list[tuple[str, bytes, int | None]] = []
+        seen: set[str] = set()
+        for i in z.infolist():
+            if archive.same_member(i.filename, archive.COMICINFO) or i.filename in omit:
+                continue
+            if i.filename in replaced:
+                seen.add(i.filename)
+                members.append((i.filename, replaced[i.filename], None))
+            else:
+                members.append((i.filename, z.read(i), i.CRC))
+    missing = set(replaced) - seen
+    if missing:
+        msg = f"{source}: replace member(s) not found: {sorted(missing)}"
+        raise ValueError(msg)
+    size = archive.write(dest, [*((n, d) for n, d, _ in members), (archive.COMICINFO, xml)])
     try:
         archive.verify_crcs(
             dest,
-            ((n, crc) for n, _, crc in members),
+            ((n, crc) for n, _, crc in members if crc is not None),
             f"{dest}: a copied member's CRC differs from {source}'s",
         )
     except RuntimeError:
@@ -769,7 +795,7 @@ class Pending:
 
 
 def queue_pending(conn: db.Connection, file_id: int, pending: Pending) -> None:
-    """Queue a rewrite, better copy, join, restore or page removal on `file_id`; inside the caller's transaction."""
+    """Queue a rewrite, better copy, join, restore, page removal or strip cut on `file_id`; in caller's transaction."""
     db.require_transaction(conn, "queue_pending")
     db.one_row(
         conn,
@@ -1026,9 +1052,9 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
 
     Its pending fields are cleared; the series is due a scan. A join's row then becomes chapter N (_joined); a better
     copy's holds no parts, and records its original and the old file's retention link as its previous version, with
-    that version's row (previous_values; SPEC "Retroactive updates"). A page removal is a replace too: its previous
-    version and row are recorded, its pages_out loses the removed pages, its junk grows by pending_junk when set
-    (decided pages from --decide), and the rest of the row stays. A restore settles apart (_settle_restore).
+    that version's row (previous_values; SPEC "Retroactive updates"). A page removal or strip cut is a replace too: its
+    previous version and row are recorded, its pages_out loses any omitted members, its junk grows by pending_junk when
+    set (decided units from --decide), and the rest of the row stays. A restore settles apart (_settle_restore).
     """
     if is_restore(row):
         _settle_restore(conn, row)
@@ -1049,7 +1075,7 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
                 sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values
             )
             extra_params = list(values.values())
-        elif row["pending_removed"] is not None:  # a page removal: fewer pages; --decide edge pages add to junk
+        elif row["pending_removed"] is not None:  # a page removal or strip cut: fewer pages; --decide adds to junk
             extra_sets = sql.SQL(", pages_out = pages_out - %s")
             extra_params = [len(row["pending_removed"])]
             if row["pending_junk"]:

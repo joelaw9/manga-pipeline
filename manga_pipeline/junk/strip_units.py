@@ -424,23 +424,30 @@ def _middle_sigs(blocks: Iterable[strip.Rows], height: int, render: Callable[[in
 def scan(
     st: strip.Strip,
     ocr_texts: Callable[[Sequence[Image.Image]], list[str]] | None = None,
+    *,
+    render: Callable[[int, int], Image.Image] | None = None,
+    include_middle: bool = True,
 ) -> StripScan:
     """Scan a Strip (strip.make_strip over the chapter's non-cover pages).
 
     ocr_texts(images) -> their texts in order, called once with the image of every edge block and non-uniform
-    hard-join piece; None: no OCR. Its ocr.OcrError fails the scan naming the unit's rows. Returns a JSON-able dict.
+    hard-join piece; None: no OCR. Its ocr.OcrError fails the scan naming the unit's rows. Optional `render` overrides
+    strip.render_rows (e.g. an in-memory edge-chunk renderer); `include_middle=False` skips decoding middle blocks.
+    Returns a JSON-able dict.
     """
     gaps = strip.find_gaps(st)
     spans = strip.spans(st)
     blocks_all = strip.content_blocks(st, gaps)
-    render = functools.partial(strip.render_rows, st.pages, st.width, cache={})
+    render_fn: Callable[[int, int], Image.Image] = (
+        functools.partial(strip.render_rows, st.pages, st.width, cache={}) if render is None else render
+    )
     to_read: list[tuple[Piece, Image.Image]] = []
 
     def want(u: Piece, im: Image.Image) -> None:
         if ocr_texts is not None:
             to_read.append((u, im))
 
-    edge = _edge_blocks(blocks_all, st.height, render, want)
+    edge = _edge_blocks(blocks_all, st.height, render_fn, want)
     if ocr_texts is not None:
         try:
             read = ocr_texts([im for _, im in to_read])
@@ -459,7 +466,7 @@ def scan(
         "blocks": edge.blocks,
         "short": edge.short,
         "measured": edge.measured,
-        "middle": _middle_sigs(blocks_all, st.height, render),
+        "middle": _middle_sigs(blocks_all, st.height, render_fn) if include_middle else [],
     }
 
 
