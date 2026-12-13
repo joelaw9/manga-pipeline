@@ -13,6 +13,7 @@ page (`_judge`) and new series-scoped `page` junk decisions are written under 1 
 import contextlib
 import json
 import logging
+import math
 import shutil
 import uuid
 import zipfile
@@ -20,7 +21,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from manga_pipeline import archive, comicinfo, config, db, errors, images, rewrite, rewrite_covers, workflow
+from manga_pipeline import archive, comicinfo, config, db, errors, images, rewrite, rewrite_covers, strip, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.db import sql
@@ -104,6 +105,7 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
         raise errors.CommandError(msg)
     staged = config.abs_path(cfg["paths"]["staging"]) / f"remove-{file_id}-{uuid.uuid4().hex}.cbz"
     removed = sorted(pages)
+    edges: set[int] = set()
     act: int | None = None
     verdicts: list[Verdict] = []
     written_ids: dict[int, int] = {}
@@ -112,6 +114,12 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
             size = rewrite.copy_replacing(source, staged, archive.COMICINFO, plan.xml, omit=set(plan.removed))
         with db.transaction(conn):
             now = _rechecked(cfg, conn, first)
+            if decide:
+                series_key = _series_key(now)
+                verdicts = _judge(store.index(conn), series_key, plan.keys)
+                _check_refused(verdicts, series_key)
+                edges = edge_pages(plan.pages, now)
+            decided = sum(1 for v in verdicts if v.kind in ("new", "decided", "same_key") and v.page in edges)
             new_cover = 0 in removed or any(archive.is_cover_name(n) for n in plan.removed)
             read = seen["pages_read"]
             rewrite.queue_pending(
@@ -134,14 +142,11 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
                     title=now["comicinfo_title"],
                     unedited=None if now["unedited"] is None else json.dumps(now["unedited"]),
                     removed=removed,
+                    junk=float(decided) if decided else None,
                 ),
             )
             if decide:
-                now_key = _series_key(now)
-                verdicts = _judge(store.index(conn), now_key, plan.keys)
-                _check_refused(verdicts, now_key)
-                act, written_ids = _write_decisions(conn, now_key, verdicts, _command_text(file_id, pages))
-                series_key = now_key
+                act, written_ids = _write_decisions(conn, series_key, verdicts, _command_text(file_id, pages))
     except BaseException:
         with contextlib.suppress(OSError):  # a share that dropped: the orphan goes at clean_staging's 24 h
             staged.unlink(missing_ok=True)
@@ -149,7 +154,9 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
     log.info("remove-pages: %s: pages %s queued for removal", first["library_path"], removed)
     lines = [f"file {file_id}: removing {len(removed)} page(s): {', '.join(plan.removed)}"]
     if decide:
-        lines.extend(_format_verdict(v, series_key, written_id=written_ids.get(v.page)) for v in verdicts)
+        lines.extend(
+            _format_verdict(v, series_key, written_id=written_ids.get(v.page), edge=v.page in edges) for v in verdicts
+        )
         if act is not None:
             lines.append(f"junk act {act}: undo it with junk undo {act}")
     return lines
@@ -180,9 +187,31 @@ def preview(
         images.save_png(images.open_image(data[i])[0], png)
         lines.append(f"{'*' if i in pages else ' '} {i} {plan.pages[i]} {png}")
     if decide:
+        edges = edge_pages(plan.pages, file)
         verdicts = _judge(store.index(conn), series_key, plan.keys)
-        lines.extend(_format_verdict(v, series_key) for v in verdicts)
+        lines.extend(_format_verdict(v, series_key, edge=v.page in edges) for v in verdicts)
     return lines
+
+
+def edge_pages(pages: Sequence[str], file: db.Row) -> set[int]:
+    """Return archive indexes guaranteed to be edge pages of `file`'s original download.
+
+    Reshaped files have no edge units in `page_units.scan`, and a file without `pages_in` that already has a
+    `previous` version may have lost pages to an earlier removal not reflected in `junk`; both return an empty set.
+    Otherwise, non-cover pages (`content_indexes`) narrowed by `shift` prior drops (`pages_in - len(content)`, else
+    `ceil(junk)` when known): first `END_HEAD - shift` and last `END_TAIL - shift` content pages.
+    """
+    if file["reshaped"] or (file["pages_in"] is None and file["previous"] is not None):
+        return set()
+    content = strip.content_indexes(pages)
+    n = len(content)
+    if file["pages_in"] is not None:
+        shift = max(0, file["pages_in"] - n)
+    else:
+        shift = max(0, math.ceil(file["junk"])) if file["junk"] is not None else 0
+    head = max(0, strip.END_HEAD - shift)
+    tail = max(0, strip.END_TAIL - shift)
+    return {content[i] for i in (*range(min(head, n)), *range(max(0, n - tail), n))}
 
 
 def page_keys(page: int, name: str, data: bytes) -> PageKeys:
@@ -275,22 +304,27 @@ def _judge(idx: store.Index, series_key: str, pages: Sequence[PageKeys]) -> list
     return verdicts
 
 
-def _format_verdict(v: Verdict, series_key: str, *, written_id: int | None = None) -> str:
+def _format_verdict(v: Verdict, series_key: str, *, written_id: int | None = None, edge: bool = True) -> str:
     """Format 1 per-page `--decide` verdict line (for `run`, refusal errors, and `--dry-run --decide`)."""
     prefix = f"page {v.page} ({v.name})"
+    note = (
+        " (not counted in this file's junk: not a guaranteed download edge page)"
+        if not edge and v.kind in ("new", "decided", "same_key")
+        else ""
+    )
     if v.kind == "no_key":
         return f"{prefix}: uniform or unsignable (no key): removed with no decision"
     if v.kind == "same_key":
-        return f"{prefix}: matches an earlier named page's decision in this run: no second decision"
+        return f"{prefix}: matches an earlier named page's decision in this run: no second decision{note}"
     if v.kind == "decided" and v.deciding is not None:
-        return f"{prefix}: already decided by decision {v.deciding['id']} (junk): no new decision"
+        return f"{prefix}: already decided by decision {v.deciding['id']} (junk): no new decision{note}"
     if v.kind == "refused" and v.deciding is not None:
         return f"{prefix}: kept: {store.covered_text(v.deciding, series_key)}"
     if written_id is not None:
         retired = f" (retired ml decision {v.retire_ml})" if v.retire_ml is not None else ""
-        return f"{prefix}: recorded page junk decision {written_id}{retired}"
+        return f"{prefix}: recorded page junk decision {written_id}{retired}{note}"
     retiring = f" (retiring ml decision {v.retire_ml})" if v.retire_ml is not None else ""
-    return f"{prefix}: would record a page junk decision{retiring}"
+    return f"{prefix}: would record a page junk decision{retiring}{note}"
 
 
 def _check_refused(verdicts: Sequence[Verdict], series_key: str) -> None:

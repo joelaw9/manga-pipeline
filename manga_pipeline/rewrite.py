@@ -765,6 +765,7 @@ class Pending:
     unedited: str | None
     parts: list[int] | None = None
     removed: list[int] | None = None
+    junk: float | None = None
 
 
 def queue_pending(conn: db.Connection, file_id: int, pending: Pending) -> None:
@@ -776,7 +777,7 @@ def queue_pending(conn: db.Connection, file_id: int, pending: Pending) -> None:
             pending_volume = %s, pending_volume_source = %s, pending_cover = %s, pending_step = 0,
             pending_attempts = 0, carry_pages_read = %s, carry_old_pages = %s, carry_new_pages = %s,
             carry_page_shift = %s, carry_kavita_modified = %s, carry_cover = %s, pending_copy = %s,
-            pending_title = %s, pending_unedited = %s, pending_parts = %s, pending_removed = %s
+            pending_title = %s, pending_unedited = %s, pending_parts = %s, pending_removed = %s, pending_junk = %s
         WHERE id = %s AND pending_path IS NULL RETURNING id""",
         (
             pending.path,
@@ -796,6 +797,7 @@ def queue_pending(conn: db.Connection, file_id: int, pending: Pending) -> None:
             pending.unedited,
             pending.parts,
             pending.removed,
+            pending.junk,
             file_id,
         ),
     )
@@ -1025,8 +1027,8 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
     Its pending fields are cleared; the series is due a scan. A join's row then becomes chapter N (_joined); a better
     copy's holds no parts, and records its original and the old file's retention link as its previous version, with
     that version's row (previous_values; SPEC "Retroactive updates"). A page removal is a replace too: its previous
-    version and row are recorded, its pages_out loses the removed pages, the rest of the row stays. A restore settles
-    apart (_settle_restore).
+    version and row are recorded, its pages_out loses the removed pages, its junk grows by pending_junk when set
+    (decided pages from --decide), and the rest of the row stays. A restore settles apart (_settle_restore).
     """
     if is_restore(row):
         _settle_restore(conn, row)
@@ -1036,7 +1038,7 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
         before = _version(conn, row["id"]) if replace else None
         if row["pending_parts"]:
             _joined(conn, row)
-        extra_sets = sql.SQL("")
+        extra_sets: sql.Composable = sql.SQL("")
         extra_params: list[object] = []
         if row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
             skip = ("size", "cover_state", "comicinfo_volume", "volume_source", "comicinfo_title")
@@ -1047,9 +1049,12 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
                 sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values
             )
             extra_params = list(values.values())
-        elif row["pending_removed"] is not None:  # a page removal: the file has fewer pages; junk counts decisions only
+        elif row["pending_removed"] is not None:  # a page removal: fewer pages; --decide edge pages add to junk
             extra_sets = sql.SQL(", pages_out = pages_out - %s")
             extra_params = [len(row["pending_removed"])]
+            if row["pending_junk"]:
+                extra_sets += sql.SQL(", junk = junk + %s")
+                extra_params.append(row["pending_junk"])
         updated = db.one_row(
             conn,
             sql.SQL("""UPDATE published_file SET library_path = pending_path, size = pending_size,
