@@ -1266,3 +1266,25 @@ def test_gray_jpeg_lossless_page_is_reencoded_grayscale_smaller_with_grayed_true
     assert page_rec["bytes_out"] < page_rec["bytes_in"], "1-channel grayscale JPEG is smaller than YCbCr input"
     with Image.open(ch.out / "001.jpg") as im:
         assert im.mode == "L", "output JPEG is actually 1-channel grayscale"
+
+
+@pytest.mark.parametrize(
+    ("edit", "pages_out"),
+    [
+        ({"join": [[0, 1], [2, 3]]}, 2),
+        ({"split": True, "split_pages": 3}, 3),
+        ({"split": True}, 8),
+        ({"split": True, "drop_pages": [0]}, 6),
+    ],
+    ids=["joined-slivers", "re-sliced", "stitched", "stitched-less-a-drop"],
+)
+@budget(load="pool")
+def test_reshaped_counts_the_pages_convert_renders_less_than_its_images(tmp_path, edit, pages_out):
+    """The better-copy rule's page count is the pages convert renders: images less reshaped (SPEC "Library copies")."""
+    ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour((100, 280), seed=i))) for i in range(4)])
+    full = plan.check_edit(json.dumps({**NO_EDIT, **edit}))
+    assert len(ch.plan(full, page_aspect=[1.4]).render) == pages_out, "set up: what convert renders"
+    dropped = len(full["drop_pages"])
+    assert len(ch.measured) - plan.reshaped(ch.measured, full, [1.4]) - dropped == pages_out, (
+        "reshaped: the images less the pages convert renders of them"
+    )

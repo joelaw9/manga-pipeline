@@ -1041,7 +1041,7 @@ def test_a_download_does_not_wait_on_an_adopted_file_whose_conversion_was_droppe
     _, status_, _, error = download_state(world)
     assert status_ == "needs_human", "4 pages against 3 with junk in: held as not the same chapter"
     assert workflow.COPY_HELD in error, "4 pages against 3 with junk in: held as not the same chapter"
-    assert "pages_in 4 against 3" in error, "compared with junk in on both sides"
+    assert "pages_in as served 4 against 3" in error, "compared with junk in on both sides, as served"
 
 
 @budget(load="db", seconds=10)

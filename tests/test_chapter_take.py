@@ -154,7 +154,7 @@ def test_a_taken_copy_holding_the_published_files_own_pages_is_a_duplicate(world
     ((download,),) = world.rows("SELECT download_path FROM chapter")
     page_bytes = config.to_local(world.cfg, download).read_bytes()
     (world.library / "Solo Leveling" / "Ch.5.cbz").write_bytes(page_bytes)
-    sql(world, "UPDATE published_file SET pages_in = NULL WHERE id = 2")
+    sql(world, "UPDATE published_file SET pages_in = NULL, reshaped = NULL WHERE id = 2")
     world.run(process)
     stage, status, _file, _took, error = chapter(world)
     assert (stage, status) == ("junk", "done"), "the digest duplicate decides at junk's start, before any take"

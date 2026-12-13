@@ -1107,10 +1107,10 @@ def _number(file: db.Row) -> tuple[int, str]:
 def _joined(conn: db.Connection, row: db.Row) -> None:
     """Make a join's first file chapter N, inside _settle's transaction.
 
-    Its identity and number N; page count, junk, strip length and page hashes the files' sums (none when a file has
-    none), its median width the smallest, its bits per pixel the page-weighted mean; the parts it holds; no original
-    and no junk chapter (its pages come from several downloads). The chapters naming the other files name it; their
-    rows go.
+    Its identity and number N; page count, reshaped count, junk, strip length and page hashes the files' sums (none
+    when a file has none), its median width the smallest, its bits per pixel the page-weighted mean; the parts it
+    holds; no original and no junk chapter (its pages come from several downloads). The chapters naming the other
+    files name it; their rows go.
     """
     ids = [row["id"], *row["pending_parts"]]
     files = conn.execute("SELECT * FROM published_file WHERE id = ANY(%s)", (ids,)).fetchall()
@@ -1119,10 +1119,12 @@ def _joined(conn: db.Connection, row: db.Row) -> None:
     top = max(int(_number(f)[1]) for f in files if f["id"] != row["id"])  # the other files are parts N.j
     conn.execute(
         """UPDATE published_file f SET identity = %(identity)s, comicinfo_number = %(whole)s, joined_parts = %(top)s,
-            pages_in = s.pages_in, junk = s.junk, strip_length = s.strip_length, median_page_width = s.width,
+            pages_in = s.pages_in, reshaped = s.reshaped, junk = s.junk, strip_length = s.strip_length,
+            median_page_width = s.width,
             page_phashes = s.phashes, bpp = s.bpp, pages_out = NULL, original = NULL, junk_chapter = NULL
         FROM (SELECT
                 CASE WHEN bool_and(pages_in IS NOT NULL) THEN sum(pages_in) END AS pages_in,
+                CASE WHEN bool_and(reshaped IS NOT NULL) THEN sum(reshaped) END AS reshaped,
                 CASE WHEN bool_and(junk IS NOT NULL) THEN sum(junk) END AS junk,
                 CASE WHEN bool_and(strip_length IS NOT NULL) THEN sum(strip_length) END AS strip_length,
                 CASE WHEN bool_and(median_page_width IS NOT NULL) THEN min(median_page_width) END AS width,

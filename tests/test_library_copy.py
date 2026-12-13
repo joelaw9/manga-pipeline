@@ -5,6 +5,7 @@ or doubtful.
 """
 
 import argparse
+import dataclasses
 import io
 import json
 import random
@@ -70,20 +71,22 @@ def published_copy(  # noqa: PLR0913  # 1 published_file row's varied columns
     bpp=None,
     junk=None,
     origin="pipeline",
+    reshaped=0,
 ):
     """Add a published file of the series (a pipeline one by default) with its stored original measurements."""
     path = world.library / "Solo Leveling" / (name or "Ch.5.cbz")
     path.write_bytes(data or cbz(seed="published 5"))
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
         conn.execute(
-            """INSERT INTO published_file (library_path, series_id, identity, source, state, pages_in,
+            """INSERT INTO published_file (library_path, series_id, identity, source, state, pages_in, reshaped,
                 median_page_width, strip_length, origin, bpp, junk, cover_state)
-            VALUES (%s, 1, %s, %s, 'confirmed', %s, %s, %s, %s, %s, %s, 'none')""",
+            VALUES (%s, 1, %s, %s, 'confirmed', %s, %s, %s, %s, %s, %s, %s, 'none')""",
             (
                 config.to_stored(world.cfg, path),
                 json.dumps(["grp", season, "", "5", ""]),
                 source,
                 pages_in,
+                None if pages_in is None else reshaped,
                 width,
                 strip,
                 origin,
@@ -774,19 +777,21 @@ def test_an_earlier_copy_better_than_a_busy_file_is_held_then_takes_it_on_retry(
 
 def our_copy(width: int = 940, bpp: float = 1.0, junk: float = 0, rating: int = 1) -> library_copy.Copy[float]:
     """Return our copy, its junk decided: 10 pages, strip length 20000, with these measures (bpp always measured)."""
-    return library_copy.Copy(library_copy.Measures(10, width, 20000, bpp), rating, junk)
+    return library_copy.Copy(library_copy.Measures(10, width, 20000, bpp), rating, junk, 10)
 
 
 def their_copy(
     width: int = 940, bpp: float | None = 1.0, junk: float | None = 0, *, length: float = 10, junk_out: bool = True
 ) -> library_copy.PublishedCopy:
     """Return a published copy, untagged: an original of 10 pages, strip length 20000; length, junk_out as compared."""
-    return library_copy.PublishedCopy(library_copy.Measures(10, width, 20000, bpp), 1, junk, length, junk_out)
+    return library_copy.PublishedCopy(
+        library_copy.Measures(10, width, 20000, bpp), 1, junk, 10, length, junk_out, shaped=True
+    )
 
 
 def longer(pages: int, length: int, junk: float = 0) -> library_copy.Copy[float]:
     """Return our copy of the default measures with another page count and strip length."""
-    return library_copy.Copy(library_copy.Measures(pages, 940, length, 1.0), 1, junk)
+    return library_copy.Copy(library_copy.Measures(pages, 940, length, 1.0), 1, junk, pages)
 
 
 @budget(load="pure")
@@ -795,6 +800,11 @@ def longer(pages: int, length: int, junk: float = 0) -> library_copy.Copy[float]
     [
         (longer(13, 20000), their_copy(), library_copy.NotSameChapter("pages_in after junk 13 against 10")),
         (longer(13, 20000), their_copy(junk_out=False), library_copy.NotSameChapter("pages_in 13 against 10")),
+        (
+            library_copy.Copy(library_copy.Measures(5, 940, 20000, 1.0), 1, 0, 10),
+            dataclasses.replace(their_copy(), shaped=False),
+            library_copy.Duplicate("no better in width, bits per pixel or junk"),
+        ),
         (
             longer(13, 20000, junk=3),
             their_copy(),
@@ -818,6 +828,7 @@ def longer(pages: int, length: int, junk: float = 0) -> library_copy.Copy[float]
     ids=[
         "not-the-same-chapter",
         "not-the-same-chapter-junk-in",
+        "as-served-against-a-file-as-served",
         "the-same-chapter-after-junk",
         "higher-rating",
         "lower-rating",
@@ -839,7 +850,7 @@ def test_the_better_copy_rule_on_2_copies(ours, theirs, want):
 def test_the_better_copy_rule_needs_our_junk():
     with pytest.raises(ValueError, match="junk is not decided"):
         library_copy.decide(
-            library_copy.Copy(library_copy.Measures(10, 940, 20000, 1.0), 1, None), their_copy(), "pages"
+            library_copy.Copy(library_copy.Measures(10, 940, 20000, 1.0), 1, None, 10), their_copy(), "pages"
         )
 
 
@@ -928,7 +939,7 @@ def test_copies_are_the_same_chapter_after_junk_though_not_before(world):
     """Chapter 134: the official copy, no junk, strip 22,576; the converted file's original 26,952, junk included."""
     world.run(intake)  # the series' row
     published_copy(world, pages_in=40, width=800, strip=26952, junk=4376)  # a converted adopted file: junk stored
-    ours = library_copy.Copy(library_copy.Measures(36, 800, 22576, 1.0), 1, 0.0)
+    ours = library_copy.Copy(library_copy.Measures(36, 800, 22576, 1.0), 1, 0.0, 36)
     ctx, row = chapter_5_file(world)
     try:
         theirs = library_copy.published_copy(ctx, row, "strip")
@@ -1157,4 +1168,74 @@ def test_a_strip_copy_is_the_same_chapter_after_junk_and_takes_its_file(tmp_path
     ((stage, status, file_id),) = world.rows("SELECT stage, status, published_file_id FROM chapter")
     assert (stage, status, file_id) == ("comicinfo", "ready", 2), (
         "4500 against 5850 less 1350: the same chapter after junk (not before), and less junk removed: better"
+    )
+
+
+def sliver_cbz(seed):
+    """Return a CBZ of 4 pages of 160 x 240, each served as 2 images: the page's top 225 rows and a 15-row sliver.
+
+    As MangaK 162343 serves series 980's 1,602 px pages as 1,500 + 102; the junk stage's slice repair joins them.
+    """
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for i in range(4):
+            page = fx.manga_page((160, 240), seed=seed * 10 + i, noise=4)
+            for k, box in enumerate(((0, 0, 160, 225), (0, 225, 160, 240))):
+                z.writestr(f"{i + 1:03}-{k}.png", fx.png(page.crop(box)))
+    return data.getvalue()
+
+
+def through_junk_served(world, data, copy, *, ended=False):
+    """Take a download of Chapter 5 served as `data` to junk, with the published copy (published_copy keywords).
+
+    ended: the copy is named by a done chapter, as a dropped conversion leaves an adopted file (conversion_ended).
+    """
+    world.download(world.manga_id, "Chapter 5", data=data)
+    world.run(intake)
+    world.rows("UPDATE series_conversion SET page_aspect = '[1.5]' RETURNING series_id")
+    made = published_copy(world, **copy)
+    if ended:
+        conversion_ended(world, made)
+    world.run(process)
+
+
+@budget(load="db", seconds=4)
+@pytest.mark.parametrize(
+    ("copy", "ended"),
+    [
+        ({"pages_in": 4, "width": 160, "strip": 6000, "junk": 0}, False),
+        ({"pages_in": 8, "reshaped": 4, "width": 160, "strip": 6000, "junk": 0}, False),
+        ({"pages_in": 8, "reshaped": None, "width": 160, "strip": 6000, "junk": 0}, False),
+        ({"pages_in": None, "width": None, "strip": None, "origin": "library", "data": sliver_cbz(2)}, True),
+    ],
+    ids=[
+        "whole-pages",
+        "published-from-slivers",
+        "published-before-its-reshape-was-recorded",
+        "adopted-file-of-slivers",
+    ],
+)
+def test_a_copy_served_as_pages_and_slivers_is_the_same_chapter_on_its_joined_page_count(world, copy, ended):
+    """8 images, 4 pages: each sliver the junk edit joins is no page (SPEC "Library copies").
+
+    A stored original counts the pages its conversion made; one published before that was recorded, and an adopted file
+    not converted, hold their slivers as served, and both are compared as served.
+    """
+    through_junk_served(world, sliver_cbz(1), copy, ended=ended)
+    stage, status, error = outcome(world)
+    assert (stage, status) == ("junk", "done"), f"SPEC 'Library copies': the same chapter, judged: {error}"
+    assert error.endswith("no better in width, bits per pixel or junk"), "a duplicate, not held as another chapter"
+
+
+@budget(load="db", seconds=8)
+def test_a_download_of_pages_and_slivers_is_published_with_the_pages_its_conversion_joined(world):
+    """Its page count as served, and how many fewer pages its conversion made (SPEC "Library copies")."""
+    world.download(world.manga_id, "Chapter 5", data=sliver_cbz(1))
+    world.run(intake)
+    world.run(process)
+    decide_junk(world.cfg, "keep")  # a page offered as a candidate, if any
+    for part in (process, export):
+        world.run(part)
+    assert world.rows("SELECT pages_in, reshaped FROM published_file WHERE origin = 'pipeline'") == [(8, 4)], (
+        "8 images served, 4 slivers joined: 4 pages"
     )
