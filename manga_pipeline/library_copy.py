@@ -444,14 +444,16 @@ def published_copy(ctx: workflow.Context, published: db.Row, layout: str) -> Pub
     """
     m = original(ctx, published)
     junk, stars, served = published["junk"], rating(published["source_name"]), m.pages_in
-    if published["pages_in"] is not None:  # a stored original
+    length: float
+    if published["pages_in"] is not None:  # a stored original: its junk is in it
         reshaped = published["reshaped"] if layout == "pages" else 0
         shaped, junk_out = reshaped is not None, junk is not None
         if reshaped is not None:
             m = dataclasses.replace(m, pages_in=served - reshaped)
-    else:
+        length = (m.strip_length if layout == "strip" else m.pages_in) - (junk if junk is not None else 0)
+    else:  # measured from the library file: a bulk or pipeline file's junk is out of it already
         shaped = junk_out = published["origin"] != "library"
-    length = (m.strip_length if layout == "strip" else m.pages_in) - (junk if junk_out and junk is not None else 0)
+        length = m.strip_length if layout == "strip" else m.pages_in
     return PublishedCopy(m, stars, junk, served, length, junk_out=junk_out, shaped=shaped)
 
 

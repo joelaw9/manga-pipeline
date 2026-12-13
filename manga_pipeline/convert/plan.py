@@ -355,8 +355,8 @@ def series_layout(conn: db.Connection, series_id: int) -> SeriesLayout:
         "SELECT layout, page_aspect FROM series_conversion WHERE series_id = %s", (series_id,)
     ).fetchone()
     if row is None:
-        msg = f"series {series_id} has no layout (series_conversion): its copies cannot be compared"
-        raise ValueError(msg)
+        msg = f"series {series_id} has no layout (series_conversion)"
+        raise RuntimeError(msg)
     aspect = None if row["page_aspect"] is None else read_page_aspect(series_id, row["page_aspect"])
     return SeriesLayout(row["layout"], aspect)
 

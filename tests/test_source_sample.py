@@ -168,7 +168,7 @@ def candidate_pages(lines, file_id):
     """Return the page count the candidate row of 1 file's sample prints."""
     start = lines.index(file_line(lines, file_id)) + 1
     row = next(line for line in lines[start:] if line.startswith("  candidate: "))
-    return int(row.removeprefix("  candidate: pages ").split(",")[0])
+    return int(row.removeprefix("  candidate: pages ").split()[0].rstrip(","))
 
 
 @budget(load="db", seconds=5)
