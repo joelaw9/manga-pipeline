@@ -20,7 +20,7 @@ def world(tmp_path, monkeypatch):
 def store_measures(w, series_id, width, bpp):
     """Give a series' files stored measures, as publishing stores them: 3 pages, this width and bits per pixel."""
     w.rows(
-        "UPDATE published_file SET pages_in = 3, median_page_width = %s, strip_length = 4500, bpp = %s"
+        "UPDATE published_file SET pages_in = 3, reshaped = 0, median_page_width = %s, strip_length = 4500, bpp = %s"
         " WHERE series_id = %s RETURNING id",
         width,
         bpp,

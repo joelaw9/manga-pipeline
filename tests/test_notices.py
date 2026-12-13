@@ -41,8 +41,8 @@ def published(world, pages, numbers):
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
         for n in numbers:
             conn.execute(
-                """INSERT INTO published_file (library_path, series_id, identity, state, pages_in, origin)
-                VALUES (%s, 1, %s, 'confirmed', %s, 'pipeline')""",
+                """INSERT INTO published_file (library_path, series_id, identity, state, pages_in, reshaped, origin)
+                VALUES (%s, 1, %s, 'confirmed', %s, 0, 'pipeline')""",
                 (f"/lib/Ch.{n}.cbz", json.dumps(["grp", None, "", str(n), ""]), pages),
             )
 

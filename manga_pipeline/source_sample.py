@@ -16,7 +16,6 @@ from manga_pipeline import (
     db,
     images,
     library_copy,
-    measures,
     redownload,
     source_review,
     validation,
@@ -38,7 +37,7 @@ class Sampling:
 
     ctx: workflow.Context
     series: db.Row
-    layout: str
+    layout: plan.SeriesLayout  # the series' layout and page aspects
     folder: Path  # this sample's folder
     files: list[db.Row]  # the series' confirmed published files, in chapter order
     listed: list[suwayomi_replies.Chapter]  # the manga's chapters
@@ -55,10 +54,10 @@ def sample(ctx: workflow.Context, series_id: int, manga_id: int, n: int) -> list
         msg = f"--chapters must be at least 1, got {n}"
         raise workflow.Refused(msg)
     series = source_review.reviewed(ctx, series_id)
-    layout = source_review.layout(ctx.conn, series_id)
-    if layout is None:
+    if source_review.layout(ctx.conn, series_id) is None:
         msg = f"series {series_id} has no layout yet"
         raise workflow.Refused(msg)
+    layout = plan.series_layout(ctx.conn, series_id)
     found, _ = source_review.manga(ctx, manga_id)
     files = source_review.published(ctx.conn, series_id)
     picked = source_review.sample_files(files, n)
@@ -73,7 +72,7 @@ def sample(ctx: workflow.Context, series_id: int, manga_id: int, n: int) -> list
     try:
         listed = source_review.chapters(ctx, found)
         s = Sampling(ctx, series, layout, folder, files, listed, _known(ctx.conn, series_id, files))
-        out = [f"series {series_id} {series['name']} ({layout}) against manga {manga_id} {found['title']}"]
+        out = [f"series {series_id} {series['name']} ({layout.kind}) against manga {manga_id} {found['title']}"]
         for row in picked:
             out += judge(s, row)
     finally:
@@ -122,17 +121,19 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
     applied = _junk(s, paths, verdict.pages)
     if applied.problem:
         return [f"{head}: its junk edit is refused ({applied.problem}): a person decides"]
-    candidate = library_copy.Copy(
-        library_copy.measured(head, measures.summary(verdict.pages), measures.bits_per_pixel(verdict.pages)),
-        library_copy.rating(suwayomi.chapter_file(hit["scanlator"], hit["name"]).removesuffix(".cbz")),
-        measures.junk(applied.edit, s.layout, measures.summary(verdict.pages)["median_page_width"] or 0),
-    )
-    published = library_copy.published_copy(s.ctx, row, s.layout)
-    outcome = library_copy.decide(candidate, published, s.layout)
+    name = suwayomi.chapter_file(hit["scanlator"], hit["name"]).removesuffix(".cbz")
+    try:
+        candidate = library_copy.our_copy(head, verdict.pages, applied.edit, s.layout, name)
+    except plan.NeedsHuman as e:
+        return [f"{head}: its junk edit is refused ({e}): a person decides"]
+    published = library_copy.published_copy(s.ctx, row, s.layout.kind)
+    outcome = library_copy.decide(candidate, published, s.layout.kind)
+    # the page count the rule compared: after its junk edit's joins and splits, or as served against a file as served
+    compared = candidate.measures.pages_in if published.shaped else candidate.served
     out = [
         f"{head}: {_outcome(outcome)}",
-        f"  candidate: {_copy_text(candidate.measures, candidate.junk, candidate.rating)}",
-        f"  published: {_copy_text(published.measures, published.junk, published.rating)}",
+        f"  candidate: {_copy_text(candidate, compared)}",
+        f"  published: {_copy_text(published, published.measures.pages_in)}",
         *(f"  note: {note}" for note in verdict.notes),
     ]
     out += [f"  note: {note}" for note in _cut_notes(applied.edit, len(verdict.pages))]
@@ -171,7 +172,7 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
     extracted = chapter_scan.Extracted(paths, [p.name for p in paths], [(m["width"], m["height"]) for m in pages])
     sc: chapter_scan.Scan
     junk = s.ctx.cfg["junk"]
-    if s.layout == "strip":
+    if s.layout.kind == "strip":
         sc = chapter_scan.scan_strip(extracted, decisions, junk["ocr_device"], junk["ocr_workers"])
     else:
         aspects, _ = chapter_scan.page_aspects(conn, s.series["id"], extracted.sizes)
@@ -216,10 +217,13 @@ def _outcome(verdict: library_copy.Better | library_copy.Duplicate | library_cop
             return f"not the same chapter: a person decides ({reason})"
 
 
-def _copy_text[B: float | None](m: library_copy.Measures[B], junk: float | None, rating: int) -> str:
+def _copy_text[B: float | None](copy: library_copy.Copy[B], pages: int) -> str:
+    """Return a copy's measures as printed: pages, the count compared (its count as served beside it when other)."""
+    m = copy.measures
     bpp = "-" if m.bpp is None else f"{m.bpp:.2f}"
-    junk_text = "-" if junk is None else f"{junk:.4g}"
+    junk_text = "-" if copy.junk is None else f"{copy.junk:.4g}"
+    served = "" if pages == copy.served else f" ({copy.served} served)"
     return (
-        f"pages {m.pages_in}, width {m.median_page_width}, strip length {m.strip_length}, bits per pixel {bpp}, "
-        f"junk {junk_text}, rating {rating}"
+        f"pages {pages}{served}, width {m.median_page_width}, strip length {m.strip_length}, bits per pixel {bpp}, "
+        f"junk {junk_text}, rating {copy.rating}"
     )

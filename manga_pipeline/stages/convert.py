@@ -113,18 +113,6 @@ def _edit(conn: db.Connection, chapter_id: int) -> plan.ChapterEdit:
     return plan.check_edit(row[0])
 
 
-def _layout(conn: db.Connection, series_id: int) -> plan.SeriesLayout:
-    """Return the series' plan.SeriesLayout (series_conversion; page_aspect is JSON text)."""
-    row = conn.execute(
-        "SELECT layout, page_aspect FROM series_conversion WHERE series_id = %s", (series_id,)
-    ).fetchone()
-    if row is None:
-        msg = f"series {series_id} has no layout (series_conversion)"
-        raise RuntimeError(msg)
-    aspect = None if row["page_aspect"] is None else plan.read_page_aspect(series_id, row["page_aspect"])
-    return plan.SeriesLayout(row["layout"], aspect)
-
-
 def _samples_wanted(row: calibrate.Group | None, chapter_id: int) -> bool:
     """Return whether this group takes samples from this chapter.
 
@@ -197,7 +185,7 @@ def _spread(
     try:
         result = calibration_spread.calibrate_series(
             series_files,
-            _layout(ctx.conn, series_id),
+            plan.series_layout(ctx.conn, series_id),
             enc,
             work,
             lambda: preflight.share_present(ctx.cfg),
@@ -286,7 +274,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         edit = _edit(ctx.conn, chapter["id"])
     except plan.EditError as e:
         return workflow.NeedsHuman(str(e))
-    layout = _layout(ctx.conn, chapter["series_id"])
+    layout = plan.series_layout(ctx.conn, chapter["series_id"])
     scratch = config.abs_path(cfg["paths"]["scratch"]) / workflow.claim_name(chapter)
     try:
         return _convert(ctx, chapter, edit, layout, scratch=scratch)
