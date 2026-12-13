@@ -259,7 +259,7 @@ def _needs_human(conn: db.Connection) -> list[str]:
         "SELECT id, name, status_reason, origin, admitted_at FROM series WHERE status = 'needs_human' ORDER BY id"
     ).fetchall()
     chapters = conn.execute(
-        """SELECT c.id, c.identity, c.stage, c.published_file_id, c.last_error, s.name
+        """SELECT c.id, c.identity, c.stage, c.published_file_id, c.staged_path, c.last_error, s.name
         FROM chapter c JOIN series s ON s.id = c.series_id
         WHERE c.status = 'needs_human' ORDER BY c.id"""
     ).fetchall()

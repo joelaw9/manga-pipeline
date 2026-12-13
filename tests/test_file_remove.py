@@ -248,3 +248,21 @@ def test_the_command_prints_the_series_holds_and_exits_1_when_a_file_is_listed(w
     out = capsys.readouterr().out
     assert f"chapter {held} " in out, "the series' needs_human chapter is printed for retry"
     assert cli.main(["--config", path, "file", "remove", str(file_id), "--yes"]) == 1, "listed: exit 1"
+
+
+@budget(load="db")
+def test_drop_own_conversion_deletes_the_chapters_junk_scan(world):
+    """Removing a file whose own held conversion has a junk_scan row deletes that junk_scan row."""
+    file_id = world.file()
+    conversion = world.conversion(file_id, last_error="drops every page")
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
+            ' VALUES (%s, %s, \'d1\', \'{"layout": "strip", "marks": [], "short": []}\', %s)',
+            (conversion, world.series, db.now(conn)),
+        )
+    removed, listed = world.run(file_id)
+    assert (len(removed), listed) == (1, []), "the file and its held conversion are removed"
+    assert world.one_row("SELECT 1 FROM junk_scan WHERE chapter_id = %s", conversion) is None, (
+        "drop_own_conversion leaves no junk_scan row"
+    )

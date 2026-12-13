@@ -50,14 +50,18 @@ SCOPE = sql.SQL("""(s.kavita_library_id IS NULL OR s.kavita_library_id = %(scope
 ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
 # A junk-stage chapter {c} holds a current junk scan (SPEC "Junk decisions"): same series, same content digest, made
 # with logo detection (a scan without "marks" is not current), for an unsplit page scan with halved pairs (one without
-# "halves" is not current), for a strip scan with short blocks (one without "short" is not current), and under the
-# series' layout (SPEC "State": an override file may change it). The one test of a current scan. Fill {c} with
+# "halves" is not current), for a stitched page scan with offered pages with its content-page list (one without
+# offers.content is not current), for a strip scan with short blocks (one without "short" is not current), and under
+# the series' layout (SPEC "State": an override file may change it). The one test of a current scan. Fill {c} with
 # sql.Identifier(alias): a plain str becomes a quoted literal.
 SCANNED = sql.SQL("""EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
     JOIN series_conversion sc ON sc.series_id = js.series_id
     WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
     AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout
     AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' = 'true' OR jsonb_typeof(j.doc -> 'halves') = 'array')
+    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' <> 'true'
+        OR coalesce(jsonb_array_length(j.doc -> 'offers' -> 'edges'), 0) = 0
+        OR jsonb_typeof(j.doc -> 'offers' -> 'content') = 'array')
     AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array'))""")
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
 LINK_FOLDER = config.LINK_FOLDER
@@ -778,7 +782,7 @@ def needs_human(conn: db.Connection, kind: Literal["chapter", "series"], item_id
             """UPDATE chapter c SET status = 'needs_human', claimed_by = NULL, waiting_on = NULL, wait_data = NULL,
                 last_error = %s, updated_at = %s
             FROM series s WHERE c.id = %s AND s.id = c.series_id
-            RETURNING c.id, c.identity, c.stage, c.published_file_id, s.name""",
+            RETURNING c.id, c.identity, c.stage, c.published_file_id, c.staged_path, s.name""",
             (reason, db.now(conn), item_id),
         )
     else:
@@ -797,7 +801,7 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
 
     The fix is the command that clears it, and the others that settle a chapter at its stage (SPEC "Bad downloads");
     empty for a new series whose reason already names it. row: a chapter's id, identity, stage, optional
-    published_file_id and series name, or a series' id, name, origin and admitted_at.
+    published_file_id, optional staged_path and series name, or a series' id, name, origin and admitted_at.
     """
     if kind == "chapter":
         fix = f"retry {row['id']}"
@@ -806,7 +810,11 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
         if row["stage"] == "junk" and reason.startswith(COPY_HELD):
             fix += f", chapter take {row['id']}"
         cols = row.keys()
-        if may_drop(row["stage"], row["published_file_id"] if "published_file_id" in cols else None):
+        if may_drop(
+            row["stage"],
+            row["published_file_id"] if "published_file_id" in cols else None,
+            row["staged_path"] if "staged_path" in cols else None,
+        ):
             fix += f", chapter drop {row['id']}"
         return f"chapter {row['id']} ({row['name']} / {row['identity']}, at {row['stage']}): {reason}", fix
     fix = f"retry --series {row['id']}"
@@ -1402,53 +1410,74 @@ def take_chapter(conn: db.Connection, chapter_id: int, file_id: int) -> None:
 def droppable(conn: db.Connection, chapter_id: int) -> db.Row:
     """Return the row of a chapter a person may drop; Refused otherwise.
 
-    It may be dropped when needs_human at a DROPPABLE stage, with no removal or download of its re-download
-    outstanding.
+    It may be dropped when needs_human at a DROPPABLE stage, at convert with nothing staged, or at any stage when it
+    names its file, with no removal or download of its re-download outstanding.
     """
-    with db.transaction(conn):
-        row = _refuse_unless_human(conn, chapter_id, _droppable_stages(conn, chapter_id))
-        state = None if row["redownload"] is None else read_redownload(row["redownload"])
-        pending = (
-            []
-            if state is None or "original" not in state
-            else [r["path"] for r in state["remove"]] + ([state["expected"]["path"]] if state["expected"] else [])
-        )
-        if pending:
+    row = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
+    if row is None:
+        msg = f"no chapter {chapter_id}"
+        raise Refused(msg)
+    if row["status"] != "needs_human":
+        stages = tuple(s for s in STAGES if may_drop(s, row["published_file_id"], row["staged_path"]))
+        msg = f"chapter {chapter_id} is {row['status']} at {row['stage']}, not needs_human at {' or '.join(stages)}"
+        raise Refused(msg)
+    if not may_drop(row["stage"], row["published_file_id"], row["staged_path"]):
+        if row["stage"] == "convert" and row["staged_path"] is not None:
             msg = (
-                f"chapter {chapter_id} still has re-download work outstanding ({', '.join(pending)}): "
-                f"retry {chapter_id} lets intake finish it"
+                f"chapter {chapter_id} at convert has a staged file ({row['staged_path']}); "
+                "cannot drop a download once staged"
             )
-            raise Refused(msg)
-        return row
+        else:
+            stages = tuple(s for s in STAGES if may_drop(s, row["published_file_id"], None))
+            msg = f"chapter {chapter_id} is {row['status']} at {row['stage']}, not needs_human at {' or '.join(stages)}"
+        raise Refused(msg)
+    state = None if row["redownload"] is None else read_redownload(row["redownload"])
+    pending = (
+        []
+        if state is None or "original" not in state
+        else [r["path"] for r in state["remove"]] + ([state["expected"]["path"]] if state["expected"] else [])
+    )
+    if pending:
+        msg = (
+            f"chapter {chapter_id} still has re-download work outstanding ({', '.join(pending)}): "
+            f"retry {chapter_id} lets intake finish it"
+        )
+        raise Refused(msg)
+    return row
 
 
-def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Connection], object]) -> None:
+def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Connection, db.Row], object]) -> None:
     """Drop a needs_human chapter for a person (chapter drop): done where it stands.
 
-    record(conn) (its handled row) runs in the same transaction. The caller removes its download first.
+    Re-reads the chapter and re-runs every droppable check inside the transaction before calling record(conn, row)
+    (which performs file acts and records any handled row), marking the chapter done and deleting its junk_scan row.
     """
     with db.transaction(conn):
-        _refuse_unless_human(conn, chapter_id, _droppable_stages(conn, chapter_id))
+        row = droppable(conn, chapter_id)
+        record(conn, row)
         conn.execute(
             sql.SQL("UPDATE chapter SET {drop} WHERE id = %s").format(drop=_DROPPED),
             (DROPPED_BY_PERSON, db.now(conn), chapter_id),
         )
-        record(conn)
+        conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
 
 
 def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
     """End published file file_id's own conversion held for a person (OWN_CONVERSION) as chapter drop ends a chapter.
 
-    Runs in the caller's transaction, nothing recorded as handled; returns its staged paths, for the caller to remove.
+    Runs in the caller's transaction, deleting its junk_scan row and recording nothing as handled; returns its staged
+    paths, for the caller to remove.
     """
     db.require_transaction(conn, "drop_own_conversion")
     rows = conn.execute(
         sql.SQL(
             """UPDATE chapter c SET {drop} FROM published_file f WHERE f.id = %s AND {own}
-            RETURNING c.staged_path"""
+            RETURNING c.id, c.staged_path"""
         ).format(drop=_DROPPED, own=OWN_CONVERSION.format(c=sql.Identifier("c"), p=sql.Identifier("f"))),
         (DROPPED_BY_PERSON, db.now(conn), file_id),
     ).fetchall()
+    if rows:
+        conn.execute("DELETE FROM junk_scan WHERE chapter_id = ANY(%s)", ([r["id"] for r in rows],))
     return [r["staged_path"] for r in rows if r["staged_path"]]
 
 
@@ -1456,20 +1485,14 @@ def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
 _DROPPED = sql.SQL("status = 'done', last_error = %s, redownload = NULL, notes = NULL, updated_at = %s")
 
 
-def may_drop(stage: str, published_file_id: int | None) -> bool:
+def may_drop(stage: str, published_file_id: int | None, staged_path: str | None) -> bool:
     """Return whether `chapter drop` may drop a needs_human chapter at stage.
 
-    It may at a DROPPABLE stage, and at any stage when it names its file: a chapter naming its file is a rewrite, or a
-    better copy (SPEC "Retroactive updates"), and holds the file's 1 open-chapter place.
+    It may at a DROPPABLE stage, at convert when nothing is staged (staged_path is None), and at any stage when it names
+    its file: a chapter naming its file is a rewrite, or a better copy (SPEC "Retroactive updates"), and holds the
+    file's 1 open-chapter place.
     """
-    return stage in DROPPABLE or published_file_id is not None
-
-
-def _droppable_stages(conn: db.Connection, chapter_id: int) -> tuple[str, ...]:
-    """Return the stages at which the chapter may be dropped (may_drop)."""
-    row = conn.execute("SELECT published_file_id FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
-    file_id = None if row is None else row["published_file_id"]
-    return tuple(s for s in STAGES if may_drop(s, file_id))
+    return stage in DROPPABLE or (stage == "convert" and staged_path is None) or published_file_id is not None
 
 
 def _refuse_unless_human(conn: db.Connection, chapter_id: int, stages: Collection[str]) -> db.Row:
@@ -1556,6 +1579,8 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
             needs_human(ctx.conn, "chapter", chapter["id"], outcome.reason)
         elif limit_reason is not None:
             needs_human(ctx.conn, "chapter", chapter["id"], limit_reason)
+        if isinstance(outcome, Dropped):
+            ctx.conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
         if isinstance(outcome, RECORDED) and outcome.record:
             outcome.record(ctx.conn)
     return True

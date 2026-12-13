@@ -12,7 +12,7 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from manga_pipeline import config, db, errors, workflow
+from manga_pipeline import config, db, errors, status, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates
 from manga_pipeline.metadata import sources as metadata_sources
@@ -966,6 +966,7 @@ def test_workflow_pure_helpers_after_claim_owner_scope_unusable_and_human_line(m
     assert workflow.unusable_here("downloads/Src/A:B/ch1.cbz") is False
 
     # human_line: chapter validate (droppable + use), convert with published_file_id (droppable), convert plain
+    # (droppable when unstaged, not once staged), comicinfo plain (not droppable)
     _, fix_val = workflow.human_line(
         "chapter",
         db.row(id=5, name="S", identity="ch1", stage="validate", published_file_id=None),
@@ -982,10 +983,24 @@ def test_workflow_pure_helpers_after_claim_owner_scope_unusable_and_human_line(m
 
     _, fix_conv_plain = workflow.human_line(
         "chapter",
-        db.row(id=7, name="S", identity="ch3", stage="convert", published_file_id=None),
+        db.row(id=7, name="S", identity="ch3", stage="convert", published_file_id=None, staged_path=None),
         "err",
     )
-    assert fix_conv_plain == "retry 7"
+    assert fix_conv_plain == "retry 7, chapter drop 7"
+
+    _, fix_conv_staged = workflow.human_line(
+        "chapter",
+        db.row(id=8, name="S", identity="ch4", stage="convert", published_file_id=None, staged_path="staging/a.cbz"),
+        "err",
+    )
+    assert fix_conv_staged == "retry 8"
+
+    _, fix_comicinfo_plain = workflow.human_line(
+        "chapter",
+        db.row(id=9, name="S", identity="ch5", stage="comicinfo", published_file_id=None, staged_path="staging/b.cbz"),
+        "err",
+    )
+    assert fix_comicinfo_plain == "retry 9"
 
     # human_line: series new unadmitted (with/without 'series new' in reason), admitted new, kavita
     _, fix_new = workflow.human_line("series", db.row(id=8, name="S", origin="new", admitted_at=None), "needs link")
@@ -1026,11 +1041,19 @@ def test_is_dropped_and_not_dropped_agree(tmp_path, last_error, dropped):
 @budget(load="pure")
 @pytest.mark.parametrize(
     ("stage", "file_id", "want"),
-    [("junk", None, True), ("convert", None, False), ("convert", 7, True), ("confirm", 7, True)],
-    ids=["droppable-stage", "later-stage", "names-its-file", "names-its-file-at-confirm"],
+    [
+        ("junk", None, True),
+        ("convert", None, True),
+        ("comicinfo", None, False),
+        ("convert", 7, True),
+        ("confirm", 7, True),
+    ],
+    ids=["droppable-stage", "convert-unstaged", "later-stage", "names-its-file", "names-its-file-at-confirm"],
 )
 def test_may_drop_at_a_droppable_stage_or_any_stage_naming_its_file(stage, file_id, want):
-    assert workflow.may_drop(stage, file_id) is want, "DROPPABLE stages, and every stage for a chapter naming its file"
+    assert workflow.may_drop(stage, file_id, None) is want, (
+        "DROPPABLE stages, convert with nothing staged, and every stage for a chapter naming its file"
+    )
 
 
 @budget(load="db")
@@ -1250,3 +1273,75 @@ def test_stage_lock_timeout_and_operational_error_propagate_without_charging_an_
         0,
         None,
     ), "a lock timeout or operational error inside a stage propagates without charging an attempt"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("stage", "file_id", "staged_path", "want"),
+    [
+        ("junk", None, None, True),
+        ("convert", None, None, True),
+        ("convert", None, "staging/abc-1-1.cbz", False),
+        ("convert", 7, "staging/abc-1-1.cbz", True),
+        ("comicinfo", None, None, False),
+        ("confirm", 7, "staging/abc-1-1.cbz", True),
+    ],
+    ids=[
+        "junk-plain",
+        "convert-plain-unstaged",
+        "convert-plain-staged",
+        "convert-file-staged",
+        "comicinfo-plain",
+        "confirm-file",
+    ],
+)
+def test_may_drop_allows_convert_only_without_staged_file_for_plain_downloads(stage, file_id, staged_path, want):
+    """may_drop accepts a plain download at convert only when staged_path is None."""
+    assert workflow.may_drop(stage, file_id, staged_path) is want, (
+        "plain downloads are droppable at discover/validate/junk, or convert with nothing staged"
+    )
+
+
+@budget(load="db")
+def test_dropped_outcome_deletes_junk_scan(ctx):
+    """Recording any Dropped outcome deletes the chapter's junk_scan row."""
+    row = claimed(ctx)
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
+            ' VALUES (%s, %s, \'d1\', \'{"layout": "strip", "marks": [], "short": []}\', %s)',
+            (row["id"], row["series_id"], db.now(ctx.conn)),
+        )
+    workflow.work(ctx, row, returns(Dropped("duplicate")))
+    assert one(ctx.conn, "SELECT count(*) FROM junk_scan WHERE chapter_id = %s", (row["id"],)) == 0, (
+        "a Dropped outcome leaves no junk_scan row"
+    )
+
+
+@budget(load="db")
+def test_status_report_and_needs_human_include_chapter_drop_at_convert_only_when_unstaged(ctx):
+    """Both workflow.needs_human notifications and status.report include chapter drop at convert only when unstaged."""
+    sid = add_series(ctx.conn, "Alpha")
+    unstaged = add_chapter(ctx.conn, sid, '["",null,"","1",""]', "convert")
+    staged = add_chapter(ctx.conn, sid, '["",null,"","2",""]', "convert", staged_path="staging/abc-2-1.cbz")
+    with db.transaction(ctx.conn):
+        workflow.needs_human(ctx.conn, "chapter", unstaged, "drops every page")
+        workflow.needs_human(ctx.conn, "chapter", staged, "staged error")
+    notes = {
+        r["item_id"]: r["fix"]
+        for r in ctx.conn.execute("SELECT item_id, fix FROM notification WHERE kind = 'chapter'").fetchall()
+    }
+    assert notes[unstaged] == f"retry {unstaged}, chapter drop {unstaged}", (
+        "needs_human queues chapter drop for an unstaged plain download at convert"
+    )
+    assert notes[staged] == f"retry {staged}", (
+        "needs_human omits chapter drop for a plain download at convert once staged_path is set"
+    )
+    report = "\n".join(status.report(ctx.conn, ctx.cfg["workflow"]["attempt_limit"]))
+    assert f"-> retry {unstaged}, chapter drop {unstaged}" in report, (
+        "status.report shows chapter drop for an unstaged plain download at convert"
+    )
+    assert f"-> retry {staged}\n" in report + "\n", (
+        "status.report omits chapter drop for a plain download at convert once staged_path is set"
+    )
+    assert f"chapter drop {staged}" not in report, "staged plain download at convert never offers chapter drop"

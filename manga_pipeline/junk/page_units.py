@@ -165,13 +165,14 @@ class PageScan(TypedDict):
 class SplitOffers(TypedDict):
     """A stitched chapter's offered units (with_offers), page indexes as download indexes, text in its keys.
 
-    The units of the images a person offered (`junk offer`), {image: [the band `junk cut --band` cut off it]}, and each
-    banded image's size [w, h].
+    The units of the images a person offered (`junk offer`), {image: [the band `junk cut --band` cut off it]}, each
+    banded image's size [w, h], and the chapter's content page indexes (absent in scans stored before it was recorded).
     """
 
     edges: list[EdgeUnit]
     bands: dict[str, list[Band]]
     sizes: dict[str, list[int]]
+    content: NotRequired[list[int]]
 
 
 class SplitScan(TypedDict):
@@ -245,10 +246,14 @@ class BandUnit(TypedDict):
 
 
 class PageDecision(TypedDict):
-    """What decisions make of a page-format scan (decide): the chapter edit's page-layout keys, the undecided units."""
+    """What decisions make of a page-format scan (decide): the chapter edit's page-layout keys, the undecided units.
+
+    kept_problem: why the edit is refused (every content page dropped), else None.
+    """
 
     edit: plan.PageLayoutEdit
     undecided: list[PageUnit | BandUnit]
+    kept_problem: str | None
 
 
 # ---------------------------------------------------------------- page measurements
@@ -827,7 +832,7 @@ def _split_offers(
             found[str(i)], sizes[str(i)] = [band], list(page(i).size)
     if not edges and not found:
         return sc
-    return {**sc, "offers": {"edges": edges, "bands": found, "sizes": sizes}}
+    return {**sc, "offers": {"edges": edges, "bands": found, "sizes": sizes, "content": list(content)}}
 
 
 def scan_edges(sc: PageScan | SplitScan) -> list[EdgeUnit]:
@@ -1111,6 +1116,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
     content, sizes = sc["content"], [(w, h) for w, h in sc["sizes"]]
     edge = _edge_pass(sc["edges"], decide_unit)
     drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
+    problem = plan.DROPS_EVERY_PAGE if content and set(content) <= drops else None
     band = _band_pass(sc, drops, decide_unit, words)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
     # a halved pair is 1 image: rejoined (once: a band cropped off its second half can make slice repair find it too)
@@ -1137,6 +1143,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
             "join": joins,
         },
         "undecided": undecided + band.units,
+        "kept_problem": problem,
     }
 
 
@@ -1145,10 +1152,12 @@ def _split_decide(sc: SplitScan, decide_unit: store.DecideUnit) -> PageDecision:
 
     A junk image is dropped; each band on an image not dropped is decided as any band (_page_band_hits, offered: a
     person's candidate), a junk one cropped off. White ends, joins and the size and text reasons do not apply: a
-    stitched image is no page of the series' shape.
+    stitched image is no page of the series' shape. Dropping every content image sets kept_problem.
     """
     offers = sc.get("offers") or {"edges": [], "bands": {}, "sizes": {}}
     edge = _edge_pass(offers["edges"], decide_unit)
+    content = offers.get("content")
+    problem = plan.DROPS_EVERY_PAGE if content and set(content) <= edge.drops else None
     crops: dict[int, list[int]] = {}
     units: list[BandUnit] = []
     for key, listed in offers["bands"].items():
@@ -1173,4 +1182,4 @@ def _split_decide(sc: SplitScan, decide_unit: store.DecideUnit) -> PageDecision:
         "bands": [{"page": i, "box": crops[i]} for i in sorted(crops)],
         "join": [],
     }
-    return {"edit": edit, "undecided": [*pages, *units]}
+    return {"edit": edit, "undecided": [*pages, *units], "kept_problem": problem}

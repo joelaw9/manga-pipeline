@@ -213,7 +213,7 @@ class Applied(NamedTuple):
 
     Its chapter edit, the watermark keys to remember, the units left undecided (the layout's, then the logos'; the ones
     candidates.select would offer are the review's candidates), why the edit is refused (the chains that should have
-    matched and did not, else strip_units' kept_problem; None when it is not), and a strip's remnant gaps
+    matched and did not, else strip_units' or page_units' kept_problem; None when it is not), and a strip's remnant gaps
     (strip_units.rest_members' input; none for pages or a refused edit).
     """
 
@@ -262,6 +262,8 @@ def apply(sc: Scan, decide_unit: store.DecideUnit, opts: ApplyOptions | None = N
         rest = got["rest"]
     else:
         got = page_units.decide(sc, decide_unit, words)
+        if got["kept_problem"]:
+            return Applied(edit, [], [], got["kept_problem"], [])
         edit = {**edit, **got["edit"]}
         logos = logo_units.decide(sc["marks"], logo_units.page_survives(edit), decide_unit)
         undecided = [*got["undecided"], *logos["undecided"]]

@@ -16,6 +16,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import db, images, strip
+from manga_pipeline.convert import plan
 from manga_pipeline.junk import chapter_scan, frames, marks, ocr, page_units, store
 from manga_pipeline.stages import junk as junk_stage
 
@@ -760,6 +761,7 @@ def test_a_stitched_chapter_is_only_split():
     assert out == {
         "edit": {"split": True, "split_pages": None, "drop_pages": [], "bands": [], "join": []},
         "undecided": [],
+        "kept_problem": None,
     }, "a stitched chapter is only split"
 
 
@@ -1294,7 +1296,9 @@ STITCHED_EDIT = {"split": True, "split_pages": None, "drop_pages": [], "bands": 
 def test_a_stitched_chapter_with_no_offer_is_scanned_and_decided_as_before(tmp_path):
     sc = stitched_scan(tmp_path)
     assert sc == {"layout": "pages", "split": True, "pages": None, "marks": []}, "no offer: the scan as it was"
-    assert page_units.decide(sc, decider({})) == {"edit": STITCHED_EDIT, "undecided": []}, "the edit as it was"
+    assert page_units.decide(sc, decider({})) == {"edit": STITCHED_EDIT, "undecided": [], "kept_problem": None}, (
+        "the edit as it was"
+    )
     assert chapter_scan.seen_units(sc) == [], "nothing seen"
 
 
@@ -1310,7 +1314,9 @@ def test_an_offered_image_of_a_stitched_chapter_is_a_page_unit_and_a_junk_decisi
         {"kind": "page", "key": unit["sig"], "page": 0, "reasons": [page_units.OFFERED], "offered": True}
     ], "undecided, it is a page candidate with the offered reason"
     dropped = page_units.decide(sc, decider({("page", unit["sig"]): row(1, "junk")}))
-    assert dropped == {"edit": {**STITCHED_EDIT, "drop_pages": [0]}, "undecided": []}, "junk: the image is dropped"
+    assert dropped == {"edit": {**STITCHED_EDIT, "drop_pages": [0]}, "undecided": [], "kept_problem": None}, (
+        "junk: the image is dropped"
+    )
     assert chapter_scan.seen_units(sc) == [("page", unit["sig"])], "the offered image is recorded as seen"
     assert chapter_scan.offer_problems(sc, ["001.png", "002.png"], [0], {}) == [], "the offer is a unit"
 
@@ -1541,3 +1547,60 @@ def test_a_cropped_last_page_stays_out_of_the_end_text_rule():
     del sc["bands"]["5"]
     sc["sizes"][5] = list(STORY)
     assert reasons_of(sc)[5] == ["text"], "the same page unbanded is a credits page"
+
+
+@budget(2.0, load="fs")
+def test_dropping_every_content_page_refuses_the_page_edit(tmp_path):
+    """A page edit dropping every content page (cover-named pages excluded) is refused at junk."""
+    ims = [art(seed=1), art(seed=2)]
+    sc = scan_of(tmp_path, ims)
+    sigs = [edge(sc, 0)["sig"], edge(sc, 1)["sig"]]
+    one_dropped = page_units.decide(sc, decider({("page", sigs[0]): row(1, "junk")}))
+    assert one_dropped["kept_problem"] is None, "leaving 1 content page is not refused"
+    both_junk = decider({("page", sigs[0]): row(1, "junk"), ("page", sigs[1]): row(2, "junk")})
+    all_dropped = page_units.decide(sc, both_junk)
+    assert all_dropped["kept_problem"] == plan.DROPS_EVERY_PAGE, "dropping every content page is refused"
+    applied = chapter_scan.apply(sc, both_junk)
+    assert applied.problem == plan.DROPS_EVERY_PAGE, "chapter_scan.apply surfaces the all-pages refusal"
+
+    cover_dir = tmp_path / "with-cover"
+    cover_dir.mkdir()
+    paths = [cover_dir / "000_cover.png", cover_dir / "001.png"]
+    for p, im in zip(paths, ims, strict=True):
+        im.save(p)
+    cover_sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False, False], [ASPECT])
+    assert cover_sc["split"] is False, "1 content page with cover is unsplit"
+    content_sig = edge(cover_sc, 1)["sig"]
+    cover_only = page_units.decide(cover_sc, decider({("page", content_sig): row(3, "junk")}))
+    assert cover_only["kept_problem"] == plan.DROPS_EVERY_PAGE, "a cover-named page does not count as a content page"
+
+
+@budget(2.0, load="fs")
+def test_dropping_every_content_image_of_a_stitched_chapter_refuses_the_edit(tmp_path):
+    """A stitched split edit whose drops cover every content image (cover-named excluded) is refused at junk."""
+    sc = stitched_scan(tmp_path, {0, 1})
+    u0, u1 = page_units.scan_edges(sc)
+    one_dropped = page_units.decide(sc, decider({("page", u0["sig"]): row(1, "junk")}))
+    assert one_dropped["kept_problem"] is None, "dropping 1 of 2 stitched images keeps the other"
+    both_junk = decider({("page", u0["sig"]): row(1, "junk"), ("page", u1["sig"]): row(2, "junk")})
+    all_dropped = page_units.decide(sc, both_junk)
+    assert all_dropped["kept_problem"] == plan.DROPS_EVERY_PAGE, "dropping every stitched image is refused"
+    applied = chapter_scan.apply(sc, both_junk)
+    assert applied.problem == plan.DROPS_EVERY_PAGE, "chapter_scan.apply surfaces the split all-pages refusal"
+
+    cover_dir = tmp_path / "stitched-cover"
+    cover_dir.mkdir()
+    stitched_im = Image.fromarray(np.vstack([np.asarray(art(seed=10 + s)) for s in range(3)]))
+    cover_im = art(seed=99)
+    paths = [cover_dir / "000_cover.png", cover_dir / "001.png"]
+    cover_im.save(paths[0])
+    stitched_im.save(paths[1])
+    raw = page_units.scan(paths, [p.name for p in paths], [cover_im.size, stitched_im.size], [False, False], [ASPECT])
+    assert raw["split"] is True, "the single tall content image is stitched"
+    offered = cast(
+        "page_units.SplitScan",
+        page_units.with_offers(raw, paths, [1], [False, False], page_units.PageOffers({1})),
+    )
+    (only_unit,) = page_units.scan_edges(offered)
+    cover_only = page_units.decide(offered, decider({("page", only_unit["sig"]): row(3, "junk")}))
+    assert cover_only["kept_problem"] == plan.DROPS_EVERY_PAGE, "a cover-named page does not save a stitched chapter"

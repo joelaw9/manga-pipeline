@@ -72,7 +72,10 @@ def test_status_reports_while_every_part_runs(tmp_path, seeded, capsys):
         "  bulk_conversion    1",
         f"  Alpha (series {ok}): 1 chapter(s)",
         f"  series {held} (Beta): source ids disagree -> retry --series {held}",
-        f"  chapter {ids['stuck']} (Alpha / c1, at convert): bad page 3 -> retry {ids['stuck']}",
+        (
+            f"  chapter {ids['stuck']} (Alpha / c1, at convert): bad page 3"
+            f" -> retry {ids['stuck']}, chapter drop {ids['stuck']}"
+        ),
     ):
         assert line in out.splitlines(), f"status shows {line!r}"
 
