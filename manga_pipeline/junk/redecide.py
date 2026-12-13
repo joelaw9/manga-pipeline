@@ -36,10 +36,8 @@ class Step(NamedTuple):
     retire: bool
 
 
-def _checked(
-    conn: db.Connection, ids: Sequence[int], verdict: str, *, global_only: bool, copies: bool = False
-) -> list[db.Row]:
-    """Return the decisions ids, active, of the other verdict (and global, when global_only); Refused otherwise.
+def _checked(conn: db.Connection, ids: Sequence[int], verdict: str, *, copies: bool = False) -> list[db.Row]:
+    """Return the decisions ids, active, of the other verdict; Refused otherwise.
 
     copies: a series decision of the verdict is allowed too (--series copies it into the series named).
     """
@@ -56,9 +54,6 @@ def _checked(
             raise Refused(msg)
         if row["verdict"] == verdict and not (copies and row["series_key"] != store.GLOBAL):
             msg = f"junk decision {row['id']} is {verdict} already"
-            raise Refused(msg)
-        if global_only and row["series_key"] != store.GLOBAL:
-            msg = f"junk decision {row['id']} is series {row['series_key']!r}'s: --retire is for a global one"
             raise Refused(msg)
     return rows
 
@@ -94,7 +89,7 @@ def redecide(conn: db.Connection, ids: Sequence[int], verdict: str, at: str) -> 
     A series decision is retired and 1 of verdict written in its place. A global junk gets keeps in every series whose
     sightings it decides and is retired; a global keep is retired.
     """
-    rows = _checked(conn, ids, verdict, global_only=False)
+    rows = _checked(conn, ids, verdict)
     plan = {
         row["id"]: Step([row["series_key"]], retire=True)
         if row["series_key"] != store.GLOBAL
@@ -115,7 +110,7 @@ def redecide_in(conn: db.Connection, ids: Sequence[int], verdict: str, series: S
     if len(set(series)) != len(series):
         msg = f"a series is named twice: {list(series)}"
         raise Refused(msg)
-    rows = _checked(conn, ids, verdict, global_only=False, copies=True)
+    rows = _checked(conn, ids, verdict, copies=True)
     for row in rows:
         if row["series_key"] == store.GLOBAL:
             continue
@@ -137,9 +132,9 @@ def redecide_in(conn: db.Connection, ids: Sequence[int], verdict: str, series: S
     return _apply(conn, command, verdict, at, plan)
 
 
-def retire_global(conn: db.Connection, ids: Sequence[int], verdict: str, at: str) -> int:
-    """Retire global decisions (--retire): no decision is written, and their units become candidates again."""
-    rows = _checked(conn, ids, verdict, global_only=True)
+def retire(conn: db.Connection, ids: Sequence[int], verdict: str, at: str) -> int:
+    """Retire series or global decisions (--retire): nothing is written, and their units are decided again or reopen."""
+    rows = _checked(conn, ids, verdict)
     plan = {row["id"]: Step([], retire=True) for row in rows}
     return _apply(conn, " ".join(["junk redecide", *map(str, ids), verdict, "--retire"]), verdict, at, plan)
 
