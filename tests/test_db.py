@@ -1129,3 +1129,33 @@ def test_step_0101_fills_each_stored_page_counts_reshape_from_its_junk_chapters_
     )
     assert versions == [4, 4, 4, None], "a stored version gets its own junk chapter's, so a restore brings it back"
     assert queued == 4, "a queued copy gets its junk chapter's, so its settle records it"
+
+
+@budget(load="db")
+def test_in_transaction_and_transaction_on_closed_connection_raise_operational_error(tmp_path):
+    """Closed connection raises OperationalError in in_transaction, transaction, snapshot and require_transaction."""
+    conn = db.connect(db_cfg(tmp_path))
+    conn.close()
+    with pytest.raises(psycopg.OperationalError, match="closed"):
+        db.in_transaction(conn)
+    with pytest.raises(psycopg.OperationalError, match="closed"), db.transaction(conn):
+        pass
+    with pytest.raises(psycopg.OperationalError, match="closed"), db.snapshot(conn):
+        pass
+    with pytest.raises(psycopg.OperationalError, match="closed"):
+        db.require_transaction(conn, "caller")
+
+
+@budget(load="db")
+def test_in_transaction_on_broken_connection_raises_operational_error(tmp_path):
+    """A server-terminated (broken) connection raises OperationalError from in_transaction and transaction."""
+    cfg = db_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn, closing(db.connect(cfg)) as admin:
+        pid = one(conn, "SELECT pg_backend_pid()")
+        admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        with pytest.raises(psycopg.OperationalError):
+            conn.execute("SELECT 1")
+        with pytest.raises(psycopg.OperationalError):
+            db.in_transaction(conn)
+        with pytest.raises(psycopg.OperationalError), db.transaction(conn):
+            pass

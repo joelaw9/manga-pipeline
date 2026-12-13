@@ -183,6 +183,8 @@ class Context:
     discord: discord_client.Discord | None
     # Chapters that failed in this run: tried again by a later run, so 1 run never spends all their attempts.
     failed: set[int] = field(default_factory=set)
+    # Chapters left ready for the next run (RecordRetryError): not claimed again in this run.
+    deferred: set[int] = field(default_factory=set)
     # {stage: service} for the stages whose service was unreachable in this run: not claimed again until a later run.
     unreachable: dict[str, str] = field(default_factory=dict)
     # Outcomes of this run by kind: done, waiting, failed.
@@ -233,12 +235,16 @@ class Waiting:
 
 @dataclass(frozen=True)
 class Ready:
-    """The chapter stays ready at its stage, with no attempt, and may be claimed again in this run.
+    """The chapter stays ready at its stage, with no attempt.
 
-    The junk stage after a scan (SPEC "Chapter stages").
+    When `reclaim` is true (the junk stage after a scan), it may be claimed again in this run; when false (an outcome's
+    record raised RecordRetryError), it waits for the next run so a repeating conflict cannot loop (SPEC "Chapter
+    stages").
     """
 
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
+    reason: str = "scanned"
+    reclaim: bool = True
 
 
 @dataclass(frozen=True)
@@ -363,7 +369,8 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
     """Claim the next ready chapter at one of stages, by priority.
 
     A chapter that replaces an adopted file (REPLACES_ADOPTED) after every other, then series Kavita knows before new
-    series, then the oldest discovery, then id. Chapters of a needs_human series, out of scope, failed in this run, or
+    series, then the oldest discovery, then id. Chapters of a needs_human series, out of scope, failed or deferred in
+    this run, or
     at a stage whose service was unreachable in this run are not picked; nor is a convert-stage chapter while its
     series has a ready junk-stage chapter (a series' junk is decided before any of it converts), nor a scanned
     junk-stage chapter while its series has a ready junk-stage chapter not yet scanned (every one is scanned before any
@@ -386,7 +393,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
             ctx,
             stages=stages,
             series_id=series_id,
-            failed=sorted(ctx.failed),
+            failed=sorted(ctx.failed | ctx.deferred),
             part_stages=list(PART_STAGES[ctx.part]),
             windows=_is_windows(),
             unusable=WINDOWS_UNUSABLE,
@@ -522,8 +529,10 @@ def work(ctx: Context, chapter: db.Row, stage: Stage) -> OUTCOMES | ClaimLost | 
 
     Any exception from the stage is Failed, except Unreachable (and a share error, a full disk included, which is
     Unreachable("share"): share_errors): that leaves the chapter ready with its attempts unchanged, and the chapter's
-    stage is not claimed again in this run. Returns the outcome (the Unreachable for that case). An outcome dropped
-    because a person changed the row meanwhile is neither logged as an outcome nor counted.
+    stage is not claimed again in this run; and except database lock timeouts and broken connections
+    (db.LockNotAvailable, db.OperationalError), which propagate so the run ends without charging an attempt. Returns the
+    outcome (the Unreachable for that case). An outcome dropped because a person changed the row meanwhile is neither
+    logged as an outcome nor counted.
     """
     if db.in_transaction(ctx.conn):
         msg = "a stage must run with no transaction open"
@@ -546,6 +555,8 @@ def work(ctx: Context, chapter: db.Row, stage: Stage) -> OUTCOMES | ClaimLost | 
             chapter["stage"],
         )
         return e
+    except (db.LockNotAvailable, db.OperationalError):
+        raise
     except Exception as e:  # noqa: BLE001  # the stage boundary: whatever a stage raises is its chapter's failure
         outcome = Failed(f"{type(e).__name__}: {e}")
     checked = _checked_outcome(outcome, stage)
@@ -566,10 +577,19 @@ def _checked_outcome(outcome: object, stage: Stage) -> OUTCOMES:
 def _record_outcome(ctx: Context, chapter: db.Row, outcome: OUTCOMES) -> tuple[OUTCOMES, bool]:
     """Record the outcome; return (the outcome recorded, whether it was: false when dropped).
 
-    An outcome whose own writes fail is recorded as Failed in its place.
+    Lock timeouts and broken connections propagate so the run ends without charging an attempt; RecordRetryError from an
+    outcome's own writes leaves the chapter ready with no attempt; any other error from an outcome's own writes is
+    recorded as Failed in its place.
     """
     try:
         return outcome, _finish(ctx, chapter, outcome)
+    except (db.LockNotAvailable, db.OperationalError):
+        raise
+    except errors.RecordRetryError as e:
+        if not (isinstance(outcome, RECORDED) and outcome.record):
+            raise
+        ready = Ready(reason=e.reason, reclaim=False)
+        return ready, _finish(ctx, chapter, ready)
     except Exception as e:
         if not (isinstance(outcome, RECORDED) and outcome.record):
             raise
@@ -593,8 +613,10 @@ def _count(ctx: Context, chapter: db.Row, outcome: OUTCOMES, elapsed: float) -> 
         ctx.counts["needs_human"] += 1
         log.info("%s: %s needs_human elapsed=%.2fs", ctx.part, _name(chapter), elapsed)
     elif isinstance(outcome, Ready):
+        if not outcome.reclaim:
+            ctx.deferred.add(chapter["id"])
         ctx.counts["ready"] += 1
-        log.info("%s: %s scanned, ready again elapsed=%.2fs", ctx.part, _name(chapter), elapsed)
+        log.info("%s: %s %s, ready again elapsed=%.2fs", ctx.part, _name(chapter), outcome.reason, elapsed)
     else:
         ctx.counts["done"] += 1
         log.info("%s: %s done elapsed=%.2fs", ctx.part, _name(chapter), elapsed)

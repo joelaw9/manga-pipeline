@@ -18,11 +18,11 @@ import time
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import ClassVar, NotRequired, TypedDict
 
 from PIL import Image
 
-from manga_pipeline import config, db, images, strip, workflow
+from manga_pipeline import config, db, errors, images, strip, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import logo_units, ocr, page_units, store, strip_units
 from manga_pipeline.replies import Json
@@ -70,11 +70,13 @@ class Candidate(TypedDict):
     recurring: NotRequired[bool]
 
 
-class Gone(RuntimeError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
+class Gone(errors.RecordRetryError):
     """A candidate the chapter meant to join was deleted meanwhile.
 
-    The chapter fails, and its retry writes the images anew.
+    The chapter stays ready with no attempt, and the next claim writes the images anew.
     """
+
+    reason: ClassVar[str] = "its candidates changed"
 
 
 def folder_name(series_key: str, kind: str, key: str, chapter: db.Row) -> str:

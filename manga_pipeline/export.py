@@ -64,7 +64,8 @@ def _work(ctx: workflow.Context) -> None:
         retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
     clear_kept_scans(ctx)
     # The comparison (SPEC "Retroactive updates"): rewrite chapters for comicinfo and publish below
-    rewrite.compare(ctx)
+    with workflow.share_errors():
+        rewrite.compare(ctx)
     joins.queue(ctx)  # SPEC "Split chapters": under the same cap
     workflow.drain(ctx, {"comicinfo": _comicinfo})
     for series_id in workflow.series_with_ready(ctx, ("publish",)):

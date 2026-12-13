@@ -41,6 +41,8 @@ WORKFLOW_TABLES = ("page", "chapter", "unmatched_download", "junk_candidate", "s
 MAINTENANCE_DATABASE = "postgres"  # where a missing database is created from
 
 Error = psycopg.Error  # any database error, for callers that report one without importing the driver
+OperationalError = psycopg.OperationalError
+LockNotAvailable = psycopg.errors.LockNotAvailable
 PORT_MAX = 65535  # the highest TCP port
 
 
@@ -337,7 +339,10 @@ def snapshot(conn: Connection) -> Generator[Connection]:
 
 
 def in_transaction(conn: Connection) -> bool:
-    """Return whether the connection is inside a transaction (its status is not idle)."""
+    """Return whether the connection is inside a transaction; OperationalError when closed or broken."""
+    if conn.closed or conn.broken or conn.info.transaction_status == TransactionStatus.UNKNOWN:
+        msg = "the database connection is closed or broken"
+        raise OperationalError(msg)
     return conn.info.transaction_status != TransactionStatus.IDLE
 
 

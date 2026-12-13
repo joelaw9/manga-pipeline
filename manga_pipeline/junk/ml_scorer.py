@@ -285,7 +285,7 @@ def open_bundle(folder: Path, want_id: str) -> Bundle:
             raise ValueError(msg)
     try:
         return _sessions(m, folder, clip_path, head_path)
-    except _ORT_ERRORS as e:
+    except (*_ORT_ERRORS, IndexError) as e:
         msg = f"ML model in {folder} does not load or run: {type(e).__name__}: {e}"
         raise ValueError(msg) from e
 
@@ -340,7 +340,7 @@ def _load(cfg: config.Config) -> Bundle:
         raise errors.Unreachable(SERVICE, _failed[folder])
     try:
         bundle = open_bundle(folder, cfg["junk"]["ml_model"].strip())
-    except (OSError, ValueError, RuntimeError) as e:
+    except (OSError, ValueError, RuntimeError, IndexError) as e:
         _failed[folder] = str(e)
         raise errors.Unreachable(SERVICE, str(e)) from e
     _loaded[:] = [bundle]
@@ -388,7 +388,7 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
                     sess.get_inputs()[0].name,
                     "image_embeds" if "image_embeds" in out_names else out_names[0],
                 )
-            except (OSError, ValueError, RuntimeError, *_ORT_ERRORS) as e:
+            except (OSError, ValueError, RuntimeError, IndexError, *_ORT_ERRORS) as e:
                 raise errors.Unreachable(SERVICE, str(e)) from e
             _batch_clip[cache_key] = cached
         clip, clip_in, clip_out = cached
@@ -444,7 +444,10 @@ def score(
             f"embedding bank has {bank.matrix.shape[0]} row(s) (< {MIN_BANK}) for CLIP {b.manifest['clip_sha256'][:12]}"
         )
         raise errors.Unreachable(SERVICE, msg)
-    emb = _embed_with_bundle(b, inp.rgb)
+    try:
+        emb = _embed_with_bundle(b, inp.rgb)
+    except _ORT_ERRORS as e:
+        raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
     logit = float(np.dot(emb, b.lin_w)) + b.lin_b
     lin_prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
     phash = ml_features.phash_features(inp.kind, inp.key, inp.series_key, index)
@@ -454,7 +457,10 @@ def score(
     )
     knn = ml_features.knn_features(emb, inp.series_key, bank)
     full = np.concatenate([tab, np.array([lin_prob], dtype=np.float32), knn])
-    prob = _head_prob(b, full)
+    try:
+        prob = _head_prob(b, full)
+    except _ORT_ERRORS as e:
+        raise errors.Unreachable(SERVICE, f"ML head run: {type(e).__name__}: {e}") from e
     verdict: Literal["junk", "keep"] | None = None
     if prob >= b.manifest["junk_threshold"]:
         verdict = "junk"

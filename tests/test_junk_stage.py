@@ -1085,7 +1085,10 @@ def test_a_renamed_series_folder_keeps_its_junk_decisions_and_sightings(site):
 
 
 @budget(load="db", seconds=10)
-def test_a_chapter_joining_a_candidate_cleaned_up_meanwhile_fails_once_then_writes_its_images(site, monkeypatch):
+def test_a_chapter_joining_a_candidate_cleaned_up_meanwhile_stays_ready_then_writes_its_images(
+    site, monkeypatch, caplog
+):
+    """A candidate deleted between decide and record leaves the chapter ready at no attempt, retried next run."""
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()  # chapter 2 opens the credit page's candidate and waits on it
     site.download("Alpha", 3, cbz(credit=True))
@@ -1096,18 +1099,19 @@ def test_a_chapter_joining_a_candidate_cleaned_up_meanwhile_fails_once_then_writ
         return real(conn, series_key, picks, at)
 
     monkeypatch.setattr(candidates, "join", cleaned_up_first)
-    site.parts()
-    (third,) = site.rows("SELECT attempts, last_error FROM chapter WHERE identity LIKE '%%\"3\"%%'")
-    assert third[0] == 1, "the chapter fails once"
-    assert "cleaned up meanwhile" in third[1], "the chapter fails once"
+    with caplog.at_level("INFO", logger="manga_pipeline.workflow"):
+        site.parts()
+    (third,) = site.rows(
+        "SELECT status, attempts, last_error, retry_after FROM chapter WHERE identity LIKE '%%\"3\"%%'"
+    )
+    assert third == ("ready", 0, None, None), "a deleted candidate leaves the chapter ready with no attempt or pause"
+    assert "its candidates changed, ready again" in caplog.text, "logs the candidate-change retry reason"
     monkeypatch.setattr(candidates, "join", real)
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE chapter SET retry_after = NULL")  # the retry pause is over
     site.parts()
     assert [c[1:] for c in site.chapters()] == [("waiting", "junk_decision")] * 2, "both wait on the candidate again"
     (cand,) = open_candidates(site)
     images = config.abs_path(site.cfg["paths"]["candidates"]) / cand["folder"]
-    assert (images / "unit.png").is_file(), "the retry wrote the candidate's images anew"
+    assert (images / "unit.png").is_file(), "the next run wrote the candidate's images anew"
 
 
 # ---------------------------------------------------------------- an override's layout change (SPEC "State")

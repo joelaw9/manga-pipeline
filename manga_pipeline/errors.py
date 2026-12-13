@@ -1,11 +1,12 @@
 """Errors the program raises below the command layer (SPEC "Parts", "Services").
 
-A service unreachable (handled by the workflow), a refusal (exit 2) and a command failure (exit 1, handled by
-the entry point).
+A service unreachable (handled by the workflow), a record retry (leaves a chapter ready at no attempt), a refusal
+(exit 2) and a command failure (exit 1, handled by the entry point).
 """
 
 import errno
 from pathlib import Path
+from typing import ClassVar
 
 # A share path failing with these is the share being unreachable, not the chapter failing; a full disk (ENOSPC) is
 # classed with them: no chapter can be worked until space is freed, whichever disk it is.
@@ -37,6 +38,15 @@ class Refused(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the E
 
 class CommandError(Exception):
     """A command failed in a way it reports: exit 1 with its message."""
+
+
+class RecordRetryError(RuntimeError):
+    """An outcome's record callback could not commit because state changed meanwhile: leave the chapter ready.
+
+    Subclasses override `reason` to name what changed in the workflow's log line (`"<reason>, ready again"`).
+    """
+
+    reason: ClassVar[str] = "its state changed"
 
 
 def dropped_share(error: BaseException) -> bool:

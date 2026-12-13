@@ -9,10 +9,12 @@ import socket
 from contextlib import closing
 from datetime import timedelta
 
+import psycopg
 import pytest
 
-from manga_pipeline import config, db, workflow
+from manga_pipeline import config, db, errors, workflow
 from manga_pipeline.db import sql
+from manga_pipeline.junk import candidates
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.workflow import Done, Dropped, Failed, NeedsHuman, Waiting
 
@@ -1128,3 +1130,123 @@ def test_rewind_publish_moves_ready_publish_chapters_to_comicinfo_and_clears_met
         (cover_rw, "comicinfo", "ready", "staging/cover.cbz", 300, "library/Alpha/Vol.1 Ch.3.cbz", "Alpha", "main"),
         (untouched, "confirm", "waiting", "staging/done.cbz", 400, "library/Alpha/Ch.4.cbz", "Alpha", "main"),
     ]
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    "error",
+    [
+        psycopg.errors.LockNotAvailable("canceling statement due to lock timeout"),
+        psycopg.OperationalError("server closed the connection unexpectedly"),
+    ],
+    ids=["lock_not_available", "operational_error"],
+)
+def test_record_lock_timeout_and_operational_error_propagate_without_charging_an_attempt(ctx, error):
+    """_record_outcome re-raises LockNotAvailable and OperationalError with the chapter's attempts unchanged."""
+    row = claimed(ctx)
+
+    def fail_record(_conn):
+        raise error
+
+    with pytest.raises(type(error), match=str(error)):
+        workflow.work(ctx, row, returns(Done(record=fail_record)))
+    after = chapter(ctx.conn, row["id"])
+    assert (after["stage"], after["status"], after["attempts"], after["last_error"]) == (
+        "junk",
+        "claimed",
+        0,
+        None,
+    ), "a lock timeout or operational error while recording rolls back and charges no attempt"
+
+
+@budget(load="db")
+def test_record_integrity_error_is_still_a_failed_attempt(ctx):
+    """Deterministic database errors from record still fail the chapter and count an attempt."""
+    row = claimed(ctx)
+
+    def fail_record(_conn):
+        msg = "constraint violated"
+        raise psycopg.errors.IntegrityError(msg)
+
+    outcome = workflow.work(ctx, row, returns(Done(record=fail_record)))
+    assert isinstance(outcome, Failed), "deterministic record errors stay Failed so they can reach needs_human"
+    after = chapter(ctx.conn, row["id"])
+    assert (after["stage"], after["status"], after["attempts"]) == ("junk", "ready", 1)
+    assert after["last_error"] == "recording the outcome: IntegrityError: constraint violated"
+
+
+@budget(load="db")
+def test_record_candidates_gone_leaves_chapter_ready_with_no_attempt_and_logs_reason(ctx, caplog):
+    """candidates.Gone subclasses errors.RecordRetryError and makes the chapter ready again at no attempt."""
+    assert issubclass(candidates.Gone, errors.RecordRetryError), "candidates.Gone subclasses errors.RecordRetryError"
+    row = claimed(ctx)
+
+    def gone_record(_conn):
+        msg = "junk candidate for page 1234 was cleaned up meanwhile"
+        raise candidates.Gone(msg)
+
+    with caplog.at_level("INFO", logger="manga_pipeline.workflow"):
+        outcome = workflow.work(ctx, row, returns(Waiting("junk_decision", record=gone_record)))
+    assert isinstance(outcome, workflow.Ready), "RecordRetryError turns the outcome into Ready"
+    after = chapter(ctx.conn, row["id"])
+    assert (after["stage"], after["status"], after["attempts"], after["claimed_by"], after["last_error"]) == (
+        "junk",
+        "ready",
+        0,
+        None,
+        None,
+    ), "candidates.Gone leaves the chapter ready with no attempt charged"
+    assert "its candidates changed, ready again" in caplog.text, "logs the candidate-change retry reason"
+    assert ctx.counts["ready"] == 1, "RecordRetryError is counted as ready"
+    assert row["id"] not in ctx.failed, "RecordRetryError is not added to the run's failed set"
+
+
+@budget(load="db")
+def test_drain_defers_repeating_record_retry_until_next_run(ctx):
+    """Drain claims a chapter whose record raises RecordRetryError once per run; a fresh Context claims it next run."""
+    cid = add_chapter(ctx.conn, add_series(ctx.conn, "S"), "c1", "junk", number=1)
+    calls = 0
+
+    def gone_record(_conn):
+        msg = "junk candidate was cleaned up meanwhile"
+        raise candidates.Gone(msg)
+
+    def stage(_ctx, _ch):
+        nonlocal calls
+        calls += 1
+        return Waiting("junk_decision", record=gone_record)
+
+    assert workflow.drain(ctx, {"junk": stage}) == 0, "RecordRetryError ends the chapter's work in this run"
+    assert calls == 1, "drain must not spin on a repeating RecordRetryError in the same run"
+    after = chapter(ctx.conn, cid)
+    assert (after["status"], after["attempts"], after["retry_after"]) == ("ready", 0, None), (
+        "deferred chapter stays ready with no attempt and no retry pause"
+    )
+    assert cid in ctx.deferred, "deferred chapter is tracked in ctx.deferred"
+    assert cid not in ctx.failed, "deferred chapter is not marked failed"
+
+    next_run = workflow.context(ctx.cfg, ctx.conn, "process")
+    assert workflow.drain(next_run, {"junk": returns(Done())}) == 1, "a fresh Context claims and finishes it next run"
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    "error",
+    [
+        psycopg.errors.LockNotAvailable("canceling statement due to lock timeout"),
+        psycopg.OperationalError("server closed the connection unexpectedly"),
+    ],
+    ids=["lock_not_available", "operational_error"],
+)
+def test_stage_lock_timeout_and_operational_error_propagate_without_charging_an_attempt(ctx, error):
+    """workflow.work re-raises LockNotAvailable and OperationalError raised inside a stage without charging."""
+    row = claimed(ctx)
+    with pytest.raises(type(error), match=str(error)):
+        workflow.work(ctx, row, raises(error))
+    after = chapter(ctx.conn, row["id"])
+    assert (after["stage"], after["status"], after["attempts"], after["last_error"]) == (
+        "junk",
+        "claimed",
+        0,
+        None,
+    ), "a lock timeout or operational error inside a stage propagates without charging an attempt"
