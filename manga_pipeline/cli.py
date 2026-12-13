@@ -543,14 +543,15 @@ def rewrite_restore(cfg: config.Config, args: argparse.Namespace) -> None:
 def rewrite_remove_pages(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Queue the removal of named pages from a published file (`rewrite remove-pages`); print what was queued.
 
-    --dry-run writes the pages and their neighbours as PNG and queues nothing. errors.CommandError (exit 1)
-    when it is not queued.
+    --dry-run writes the pages and their neighbours as PNG and queues nothing; with --decide it also prints each named
+    page's decision judgement without writing. --decide records series-scoped page junk decisions for later downloads
+    in the queuing transaction. errors.CommandError (exit 1) when it is not queued.
     """
     locked = locked_connection(conn)
     if args.dry_run:
-        _lines(page_removal.preview(cfg, locked, args.file_id, args.pages))
+        _lines(page_removal.preview(cfg, locked, args.file_id, args.pages, decide=args.decide))
         return
-    print(page_removal.run(workflow.context(cfg, locked, "export"), args.file_id, args.pages))
+    _lines(page_removal.run(workflow.context(cfg, locked, "export"), args.file_id, args.pages, decide=args.decide))
 
 
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1208,6 +1209,11 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     )
     remove_pages.add_argument(
         "--dry-run", action="store_true", help="write the pages and their neighbours as PNG; queue nothing"
+    )
+    remove_pages.add_argument(
+        "--decide",
+        action="store_true",
+        help="also record series-scoped page junk decisions for later downloads (with --dry-run: judgements only)",
     )
     remove_pages.set_defaults(command="rewrite remove-pages")
 
