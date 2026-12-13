@@ -424,13 +424,11 @@ def _middle_sigs(blocks: Iterable[strip.Rows], height: int, render: Callable[[in
 def scan(
     st: strip.Strip,
     ocr_texts: Callable[[Sequence[Image.Image]], list[str]] | None = None,
-    undecided: Callable[[images.Signature], bool] = lambda _sig: True,
 ) -> StripScan:
     """Scan a Strip (strip.make_strip over the chapter's non-cover pages).
 
     ocr_texts(images) -> their texts in order, called once with the image of every edge block and non-uniform
-    hard-join piece whose signature `undecided(sig)` (no stored decision) says so; None: no OCR. Its ocr.OcrError
-    fails the scan naming the unit's rows. Returns a JSON-able dict.
+    hard-join piece; None: no OCR. Its ocr.OcrError fails the scan naming the unit's rows. Returns a JSON-able dict.
     """
     gaps = strip.find_gaps(st)
     spans = strip.spans(st)
@@ -439,7 +437,7 @@ def scan(
     to_read: list[tuple[Piece, Image.Image]] = []
 
     def want(u: Piece, im: Image.Image) -> None:
-        if ocr_texts is not None and undecided(images.sig_from_str(u["sig"])):
+        if ocr_texts is not None:
             to_read.append((u, im))
 
     edge = _edge_blocks(blocks_all, st.height, render, want)

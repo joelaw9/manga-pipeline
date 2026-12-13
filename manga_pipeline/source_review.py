@@ -945,8 +945,8 @@ def fill(
     """Return (the listed chapters the series is missing, those not queued with why): SPEC "Source review", step 9.
 
     1 per key, the first in the source's order; reads the database only. Missing: its key held by no published file,
-    chapter or handled chapter (refresh.held_keys), its season and side label a published file's, and, while a later
-    season is published, not above the highest published number of its season and side label (none: no top), and
+    unfinished chapter or handled chapter (refresh.held_keys), its season and side label a published file's, and, while
+    a later season is published, not above the highest published number of its season and side label (none: no top), and
     no part of a part run N.1 … N.k (parts.listed_runs) of a chapter N the series holds.
     """
     held = refresh.held_keys(conn, series_id)
@@ -1003,6 +1003,7 @@ def _refuse_busy(
     held = ctx.conn.execute(
         """SELECT id FROM chapter WHERE series_id = %(series)s AND status <> 'done'
             AND (suwayomi_chapter_id = ANY(%(ids)s)
+            OR (redownload::jsonb ->> 'chosen')::bigint = ANY(%(ids)s)
             OR (redownload::jsonb #>> '{expected,chapter_id}')::bigint = ANY(%(ids)s)
             OR (redownload::jsonb #>> '{expected,manga_id}')::bigint = %(manga)s) ORDER BY id""",
         {"series": series_id, "ids": ids, "manga": manga_id},

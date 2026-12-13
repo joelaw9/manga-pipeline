@@ -474,7 +474,9 @@ def lossless_page(task: LosslessJob) -> LosslessPage:
     grayed = gray and fmt in (images.JPEG, images.PNG)
     if out.stat().st_size >= src.stat().st_size:  # optimisation did not help: keep the original bytes
         shutil.copyfile(src, out)
-        mode, grayed = "exact", False
+        mode = "exact"
+        if src_mode not in images.GRAY_MODES:
+            grayed = False
     return {
         "name": src.name,
         "src": str(src),

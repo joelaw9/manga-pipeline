@@ -689,6 +689,72 @@ def test_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monk
 
 
 @budget(load="db", seconds=5)
+def test_page_band_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
+    """A NUL in page-band OCR text holds the chapter needs_human at once without storing the scan."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
+    site.download("Alpha", 2, band_cbz("n2", on=3))
+    site.parts()
+    ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
+    assert (status, attempts) == ("needs_human", 0), "no attempt can store the text: held at once, no attempt spent"
+    assert "NUL" in reason, f"the reason names NUL: {reason}"
+    assert "band" in reason, f"the reason names the page band: {reason}"
+    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "nothing is stored"
+
+
+@budget(load="db", seconds=5)
+def test_strip_block_decided_at_scan_time_keeps_ocr_text_after_undo(site, monkeypatch):
+    """D5(b): strip OCR reads edge blocks already decided at scan time so undoing the decision leaves OCR text."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    # Chapter 2 discovers the edge block signature; record an active decision under a junk_act that undo can retire.
+    site.download("Long", 2, strip_cbz("shared-block"))
+    site.parts()
+    ((cand_id, block_sig),) = site.rows("SELECT id, key FROM junk_candidate WHERE kind = 'block' LIMIT 1")
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        at = db.now(conn)
+        conn.execute("DELETE FROM junk_candidate WHERE id = %s", (cand_id,))
+        act_id = store.new_act(conn, "ml", at)
+        store.write(
+            conn,
+            [
+                {
+                    "series_key": "Long",
+                    "kind": "block",
+                    "key": block_sig,
+                    "verdict": "junk",
+                    "decider": "ml",
+                    "decided_at": at,
+                    "source": "ml",
+                }
+            ],
+            act_id,
+        )
+    # Chapter 3 has the same edge block while the decision is active; scan stores its junk_scan.
+    site.download("Long", 3, strip_cbz("shared-block"))
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = site.world.context(conn, "process")
+        ch3 = present(workflow.claim(ctx, ("junk",)))
+        assert isinstance(workflow.work(ctx, ch3, junk_stage.run), workflow.Ready), "first junk run scans chapter 3"
+    # Undo the decision; the kept junk_scan stays current and must still hold OCR text on the block.
+    with closing(db.connect(site.cfg)) as conn:
+        redecide.undo(conn, act_id, db.now(conn))
+    ((scan_text,),) = site.rows("SELECT scan FROM junk_scan WHERE chapter_id = %s", ch3["id"])
+    sc = json.loads(scan_text)
+    decided_block = next(b for b in sc["blocks"] if b["sig"] == block_sig)
+    assert decided_block.get("text") == KEYWORD_TEXT, (
+        "edge block decided at scan time must still have OCR text stored in junk_scan"
+    )
+    run_part(site.cfg, process)
+    cands = site.rows(
+        "SELECT reason FROM junk_candidate WHERE kind = 'block' AND key = %s AND closed_at IS NULL", block_sig
+    )
+    assert cands, "after undo, next decide offers the undecided block as a candidate"
+    assert KEYWORD_TEXT in cands[0][0], f"candidate reason cites the stored OCR keyword text: {cands}"
+
+
+@budget(load="db", seconds=5)
 def test_a_failed_ocr_read_fails_the_scan_naming_the_units_rows_and_stores_nothing(site, monkeypatch):
     def fail(_im, _device):
         msg = "CUDA out of memory"

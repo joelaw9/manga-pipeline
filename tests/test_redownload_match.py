@@ -128,6 +128,42 @@ def test_fewer_than_3_neighbours_are_not_enough():
 
 
 @budget(load="pure")
+def test_duplicate_uploads_of_one_neighbour_key_count_as_one_neighbour():
+    """3 uploads of 1 neighbour key are deduplicated to 1 neighbour, below MIN_NEIGHBOURS."""
+    ours = rows([("GrpA", "Chapter 4"), ("GrpB", "Chapter 4"), ("GrpC", "Chapter 4"), ("GrpA", "Chapter 5")])
+    other = rows(["Chapter 4", "Chapter 5"], start=100)
+    assert redownload.pick_chapter(*chapter_of("Chapter 5"), reference(ours), other) is None, (
+        "3 uploads of 1 neighbour key must not satisfy MIN_NEIGHBOURS"
+    )
+
+
+@budget(load="pure")
+def test_untitled_upload_on_neighbour_key_does_not_bypass_conflicting_title():
+    """When both sides have a titled upload for a neighbour key, an untitled upload does not force agreement."""
+    ours = rows(
+        [
+            ("GrpA", "Chapter 2 - Dawn"),
+            ("GrpB", "Chapter 2"),
+            ("GrpA", "Chapter 3 - Noon"),
+            ("GrpA", "Chapter 4 - Dusk"),
+            ("GrpA", "Chapter 5"),
+        ]
+    )
+    other = rows(
+        [
+            "Chapter 2 - Completely Different",
+            "Chapter 3 - Noon",
+            "Chapter 4 - Dusk",
+            "Chapter 5",
+        ],
+        start=100,
+    )
+    assert redownload.pick_chapter(*chapter_of("Chapter 5"), reference(ours), other) is None, (
+        "only 2 of 3 neighbours agree when Chapter 2's titles conflict despite an untitled upload"
+    )
+
+
+@budget(load="pure")
 def test_another_season_with_the_same_number_is_not_ours():
     ours = rows([f"S2 Chapter {n}" for n in range(1, 21)])
     other = rows([f"S1 Chapter {n}" for n in range(1, 21)], start=100)

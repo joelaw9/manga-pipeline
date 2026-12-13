@@ -113,6 +113,8 @@ def series_for(ctx: workflow.Context, manga: suwayomi_replies.Manga) -> db.Row |
     if by_source_id:
         rows = _by_source_id(conn, metadata_ids.suwayomi_ids(manga))
         if len(rows) > 1:
+            if not workflow.in_scope(cfg, [manga["title"]], None):
+                return OUT_OF_SCOPE
             candidates = ", ".join(f"{r['name']} (series {r['id']})" for r in rows)
             return _store_held_series(
                 conn, subject, f"{subject.label} has a source id of 2 or more series: {candidates}"

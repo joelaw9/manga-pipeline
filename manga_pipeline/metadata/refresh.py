@@ -58,7 +58,7 @@ def held_keys(conn: db.Connection, series_id: int) -> set[ChapterKey]:
     """Return the chapter keys of the series' published files, unfinished chapters and handled chapters."""
     rows = conn.execute(
         """SELECT identity FROM published_file WHERE series_id = %(id)s
-        UNION ALL SELECT identity FROM chapter WHERE series_id = %(id)s AND identity IS NOT NULL
+        UNION ALL SELECT identity FROM chapter WHERE series_id = %(id)s AND status <> 'done' AND identity IS NOT NULL
         UNION ALL SELECT identity FROM handled_chapter WHERE series_id = %(id)s""",
         {"id": series_id},
     )

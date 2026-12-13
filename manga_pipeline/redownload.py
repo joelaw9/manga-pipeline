@@ -500,27 +500,31 @@ def pick_chapter(
     by_key: dict[tuple[str | None, ...], list[str | None]] = {}
     for _, ident, _ in parsed:
         by_key.setdefault(tuple(ident[1:4]), []).append(ident[4])
-    neighbours: list[list[str | None]] = []
+    neighbours: dict[tuple[str | None, ...], list[str | None]] = {}
     for their_identity, n in ours:
         ident = names.read_identity(their_identity)
-        same_run = tuple(ident[1:3]) == key[:2] and tuple(ident[1:4]) != key  # same season and side label, not ours
+        nkey = tuple(ident[1:4])
+        same_run = nkey[:2] == key[:2] and nkey != key  # same season and side label, not ours
         if n is not None and same_run and abs(n - number) <= NEIGHBOURS:
-            neighbours.append(ident)
+            neighbours.setdefault(nkey, []).append(ident[4])
     if len(neighbours) < MIN_NEIGHBOURS:
         return None
-    agree = sum(_agrees(ident, by_key.get(tuple(ident[1:4]), ())) for ident in neighbours)
+    agree = sum(_agrees(titles, by_key.get(nkey, ())) for nkey, titles in neighbours.items())
     return mine if agree >= AGREE_SHARE * len(neighbours) else None
 
 
-def _agrees(ident: list[str | None], their_titles: Sequence[str | None]) -> bool:
+def _agrees(our_titles: Sequence[str | None], their_titles: Sequence[str | None]) -> bool:
     """Return whether a neighbour chapter is listed on the other source under its key.
 
-    Its title must be like theirs where both have one.
+    Its title must be like theirs where both sides have at least 1 non-empty title.
     """
     if not their_titles:
         return False
-    title = ident[4]
-    return any(not title or not t or fuzz.ratio(title, t) >= NEIGHBOUR_TITLE_MIN for t in their_titles)
+    our_titled = [t for t in our_titles if t]
+    their_titled = [t for t in their_titles if t]
+    if not our_titled or not their_titled:
+        return True
+    return any(fuzz.ratio(o, t) >= NEIGHBOUR_TITLE_MIN for o in our_titled for t in their_titled)
 
 
 def enqueue(

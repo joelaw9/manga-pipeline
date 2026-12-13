@@ -174,7 +174,7 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
     sc: chapter_scan.Scan
     junk = s.ctx.cfg["junk"]
     if s.layout.kind == "strip":
-        sc = chapter_scan.scan_strip(extracted, decisions, junk["ocr_device"], junk["ocr_workers"])
+        sc = chapter_scan.scan_strip(extracted, junk["ocr_device"], junk["ocr_workers"])
     else:
         aspects, _ = chapter_scan.page_aspects(conn, s.series["id"], extracted.sizes)
         sc = chapter_scan.scan_pages(

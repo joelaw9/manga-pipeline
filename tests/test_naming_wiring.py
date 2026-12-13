@@ -10,9 +10,10 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import baseline, chapter_names, config, db, export, intake, names, process, workflow
+from manga_pipeline import baseline, chapter_names, config, db, discovery, export, intake, names, process, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import covers, episodes, naming, platforms
+from manga_pipeline.stages import discover as discover_stage
 from manga_pipeline.stages import publish
 
 from tests.builders import add_series, episode_record, platform_list
@@ -133,6 +134,41 @@ def test_a_volume_cover_an_open_chapter_holds_is_not_taken_by_a_lower_chapter(wo
         "volume 2's cover stays with chapter 4, which took it first; chapter 3 takes none"
     )
     assert world.rows("SELECT stage, status FROM chapter WHERE id = %s", ch3) == [("junk", "ready")]
+
+
+@budget(load="db", seconds=4)
+def test_validate_rechecks_volume_cover_taken_inside_record(world, monkeypatch):
+    """A rival volume_cover inserted between _volume_cover and record leaves only 1 holder for the volume."""
+    manga = mangadex_series(world)
+    world.run(intake)
+    world.download(manga, "Chapter 3", scanlator="Grp")
+    world.download(manga, "Chapter 4", scanlator="Grp")
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "intake")
+        discovery.scan(ctx)
+        while (ch := workflow.claim(ctx, ("discover",))) is not None:
+            workflow.work(ctx, ch, discover_stage.run)
+    (_ch3, ch4) = (r[0] for r in world.rows("SELECT id FROM chapter ORDER BY id"))
+    real_fetch = covers.volume_cover
+    raced = []
+
+    def fetch_then_rival(ctx, series_id, volume):
+        got = real_fetch(ctx, series_id, volume)
+        if got is not None and not raced:
+            raced.append(True)
+            with db.transaction(ctx.conn):
+                ctx.conn.execute(
+                    "INSERT INTO volume_cover (chapter_id, path, sha256, volume) VALUES (%s, %s, %s, %s)",
+                    (ch4, got[0], got[1], names.fmt_num(volume)),
+                )
+        return got
+
+    monkeypatch.setattr(covers, "volume_cover", fetch_then_rival)
+    world.run(intake)
+    assert raced, "test setup: volume_cover fetched a cover and inserted a rival before record"
+    assert world.rows("SELECT chapter_id, volume FROM volume_cover ORDER BY chapter_id") == [(ch4, "2")], (
+        "record re-checks taken under the write lock so only the rival keeps volume 2's cover"
+    )
 
 
 @budget(load="db", seconds=4)

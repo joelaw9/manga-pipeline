@@ -392,14 +392,10 @@ def _extracted(ch: Scanned, cbz: Path, pages: Sequence[tuple[str, bytes]], work:
     return chapter_scan.Extracted(paths, names, sizes)
 
 
-def _in_hand(cfg: config.Config, ch: Scanned, pages: chapter_scan.Extracted, decisions: store.Decisions) -> Strip:
+def _in_hand(cfg: config.Config, ch: Scanned, pages: chapter_scan.Extracted) -> Strip:
     """Return a chapter's strip from its extracted pages: its current scan, else the strip scanned again (in memory)."""
     junk = cfg["junk"]
-    sc = (
-        ch.scan
-        if ch.scan is not None
-        else chapter_scan.scan_strip(pages, decisions, junk["ocr_device"], junk["ocr_workers"])
-    )
+    sc = ch.scan if ch.scan is not None else chapter_scan.scan_strip(pages, junk["ocr_device"], junk["ocr_workers"])
     layout = an.Layout(sc["height"], sc["width"], sc["spans"], sc["gaps"])
     return Strip(ch.row, sc, layout, chapter_scan.renderer(pages))
 
@@ -421,7 +417,7 @@ def _named_strip(cfg: config.Config, inp: Inputs, chapter: int, work: Path) -> S
     if pages is None:
         msg = f"chapter {chapter}: its pages cannot be read ({cbz.name} is no readable archive)"
         raise workflow.Refused(msg)
-    return _in_hand(cfg, ch, _extracted(ch, cbz, pages, work), _rules(inp).decisions)
+    return _in_hand(cfg, ch, _extracted(ch, cbz, pages, work))
 
 
 def _waiting_strips(cfg: config.Config, inp: Inputs, work: Path) -> Generator[Strip]:
@@ -431,14 +427,13 @@ def _waiting_strips(cfg: config.Config, inp: Inputs, work: Path) -> Generator[St
 
     Only those with a content digest and a usable, readable download; the others are passed over.
     """
-    decisions = _rules(inp).decisions
     for chapter in inp.waiting:
         ch = inp.loaded[chapter]
         cbz = _download(cfg, ch.row) if ch.row["content_digest"] else None
         pages = _read(cbz) if cbz is not None else None
         if cbz is None or pages is None:
             continue
-        yield _in_hand(cfg, ch, _extracted(ch, cbz, pages, work), decisions)
+        yield _in_hand(cfg, ch, _extracted(ch, cbz, pages, work))
 
 
 @contextlib.contextmanager
@@ -1205,7 +1200,7 @@ def _check(cfg: config.Config, p: Plan, work: Path, dest: Path | None) -> Checke
         if cbz is None or pages is None:
             unusable += 1  # missing, or an archive it cannot read: no usable download here
             continue
-        s = _in_hand(cfg, ch, _extracted(ch, cbz, pages, work), today.decisions)
+        s = _in_hand(cfg, ch, _extracted(ch, cbz, pages, work))
         before = _decide(s, today)
         outcomes.append(outcome(p, s, before, _decide(s, proposed)))
         if dest is not None:

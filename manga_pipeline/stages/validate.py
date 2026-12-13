@@ -87,7 +87,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         if verdict.kind == "ok":
             return _done(ctx, chapter, verdict)
         if verdict.kind == "human":
-            return workflow.NeedsHuman(verdict.reason)
+            return _held(ctx, chapter, verdict)
         state = _reject(ctx, chapter, redownload.new_state(ctx, chapter, None), _own(chapter), verdict.reason)
     elif "original" not in state:
         state = _first_choice(ctx, chapter, state)
@@ -356,11 +356,7 @@ def _candidate(
     if verdict.kind == "bad":
         _reject(ctx, chapter, state, expected, verdict.reason)
         return None
-    digest = (
-        archive.sha1s_digest([p["sha1"] for p in verdict.pages])
-        if verdict.pages
-        else archive.digest_or_none(config.to_local(ctx.cfg, expected["path"]))
-    )
+    digest = _verdict_digest(ctx.cfg, expected["path"], verdict)
     adopted: Adopted = {
         "download_path": expected["path"],
         "suwayomi_chapter_id": expected["chapter_id"],
@@ -375,6 +371,31 @@ def _candidate(
             redownload.save_in(ctx, chapter, None, notes=None, **adopted)
         return workflow.NeedsHuman(f"the re-download from {expected['source']}: {verdict.reason}")
     return _done(ctx, chapter, verdict, adopted)
+
+
+def _verdict_digest(cfg: config.Config, path: str, verdict: validation.Verdict) -> str | None:
+    """Return the content digest of the download validated as `verdict`."""
+    return (
+        archive.sha1s_digest([p["sha1"] for p in verdict.pages])
+        if verdict.pages
+        else archive.digest_or_none(config.to_local(cfg, path))
+    )
+
+
+def _held(
+    ctx: workflow.Context, chapter: db.Row, verdict: validation.Verdict, reason: str | None = None
+) -> workflow.NeedsHuman:
+    """Return NeedsHuman recording validate's content_digest and download_comicinfo for the download in hand."""
+    digest = _verdict_digest(ctx.cfg, chapter["download_path"], verdict)
+    comicinfo_json = json.dumps(verdict.comicinfo_fields)
+
+    def record(conn: db.Connection) -> None:
+        conn.execute(
+            "UPDATE chapter SET content_digest = %s, download_comicinfo = %s WHERE id = %s",
+            (digest, comicinfo_json, chapter["id"]),
+        )
+
+    return workflow.NeedsHuman(verdict.reason if reason is None else reason, record)
 
 
 def _done(
@@ -395,7 +416,10 @@ def _done(
         if adopted:  # the replacement becomes the chapter's own download, as for a held verdict
             with db.transaction(ctx.conn):
                 redownload.save_in(ctx, chapter, None, notes=None, **adopted)
-        return workflow.NeedsHuman(str(e))
+            return workflow.NeedsHuman(str(e))
+        return _held(ctx, chapter, verdict, str(e))
+    digest = _verdict_digest(ctx.cfg, chapter["download_path"], verdict) if adopted is None else None
+    comicinfo_json = json.dumps(verdict.comicinfo_fields) if adopted is None else None
 
     def record(conn: db.Connection) -> None:
         kept = (
@@ -406,7 +430,9 @@ def _done(
         merged = [*kept, *verdict.notes]
         notes = json.dumps(merged) if merged else None
         columns: dict[str, object] = (
-            {"notes": notes} if adopted is None else {**adopted, "notes": notes, "redownload": None}
+            {"content_digest": digest, "download_comicinfo": comicinfo_json, "notes": notes}
+            if adopted is None
+            else {**adopted, "notes": notes, "redownload": None}
         )
         conn.execute(
             sql.SQL("UPDATE chapter SET {} WHERE id = %s").format(
@@ -415,7 +441,9 @@ def _done(
             (*columns.values(), chapter["id"]),
         )
         page_store.save(conn, chapter["id"], verdict.pages)
-        if cover:
+        if cover and (
+            chapter["published_file_id"] is not None or not _cover_taken(conn, chapter["series_id"], cover[2])
+        ):
             conn.execute(
                 """INSERT INTO volume_cover (chapter_id, path, sha256, volume) VALUES (%s, %s, %s, %s)
                 ON CONFLICT (chapter_id) DO NOTHING""",
@@ -439,6 +467,20 @@ def bulk_conversion_over(ctx: workflow.Context, chapter: db.Row) -> bool:
     return True
 
 
+def _cover_taken(conn: db.Connection, series_id: int, volume: str) -> bool:
+    """Return whether an open chapter or published file of the series already holds `volume`'s cover."""
+    taken = conn.execute(
+        """SELECT 1 FROM volume_cover v JOIN chapter c ON c.id = v.chapter_id
+        WHERE c.series_id = %(series)s AND v.volume = %(volume)s AND c.status != 'done'
+        UNION ALL SELECT 1 FROM published_file WHERE series_id = %(series)s
+            AND (cover_state IN ('volume:' || %(volume)s, 'stale:' || %(volume)s)
+                OR pending_cover IN ('volume:' || %(volume)s, 'stale:' || %(volume)s))
+        LIMIT 1""",
+        {"series": series_id, "volume": volume},
+    ).fetchone()
+    return taken is not None
+
+
 def _volume_cover(
     ctx: workflow.Context, chapter: db.Row, override: Mapping[int, chapter_names.DownloadOverride]
 ) -> tuple[str, str, str] | None:
@@ -457,16 +499,7 @@ def _volume_cover(
     if named is None or (covered := named.covered_volume) is None:
         return None
     volume = names.fmt_num(covered)  # the chapter's volume
-    taken = ctx.conn.execute(
-        """SELECT 1 FROM volume_cover v JOIN chapter c ON c.id = v.chapter_id
-        WHERE c.series_id = %(series)s AND v.volume = %(volume)s AND c.status != 'done'
-        UNION ALL SELECT 1 FROM published_file WHERE series_id = %(series)s
-            AND (cover_state IN ('volume:' || %(volume)s, 'stale:' || %(volume)s)
-                OR pending_cover IN ('volume:' || %(volume)s, 'stale:' || %(volume)s))
-        LIMIT 1""",
-        {"series": chapter["series_id"], "volume": volume},
-    ).fetchone()
-    if taken:  # an open chapter of that volume, or a published file, took its cover first: it keeps it
+    if _cover_taken(ctx.conn, chapter["series_id"], volume):
         return None
     found = covers.volume_cover(ctx, chapter["series_id"], covered)
     return found and (*found, volume)

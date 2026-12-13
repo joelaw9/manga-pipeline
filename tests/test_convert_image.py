@@ -1288,3 +1288,26 @@ def test_reshaped_counts_the_pages_convert_renders_less_than_its_images(tmp_path
     assert len(ch.measured) - plan.reshaped(ch.measured, full, [1.4]) - dropped == pages_out, (
         "reshaped: the images less the pages convert renders of them"
     )
+
+
+@budget(load="fs")
+def test_lossless_page_records_grayed_true_for_unshrunk_one_channel_gray_png(tmp_path):
+    """A kept 1-channel L PNG that oxipng cannot shrink still records grayed=True."""
+    src = tmp_path / "001.png"
+    out = tmp_path / "out.png"
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    src.write_bytes(png(gray((64, 64))))
+    task: image.LosslessJob = {
+        "src": str(src),
+        "out": str(out),
+        "tmp": str(tmp),
+        "fmt": images.PNG,
+        "cls": images.GRAY,
+        "jpeg_gray": False,
+        "grayable": True,
+        "tools": {"avifenc": "avifenc", "jpegtran": "jpegtran", "oxipng": "oxipng"},
+    }
+    res = image.lossless_page(task)
+    assert res["verify"] == "exact", "unshrunk PNG keeps the original bytes"
+    assert res["grayed"] is True, "a kept 1-channel L PNG is already gray so grayed stays True"

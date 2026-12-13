@@ -709,3 +709,23 @@ def test_an_id_a_human_value_overrides_matches_no_series(world, human):
     world.download(manga, "Chapter 1")
     scan(world)
     assert (sid,) not in linked_series(world, manga), "a human value for the source wins over the import id"
+
+
+@budget(load="db", seconds=4)
+def test_step_2_double_hit_outside_scope_stores_nothing(world):
+    """A step-2 source-id double hit for a title outside series.only stores no held series row or link."""
+    world.kavita_series("Series One")
+    world.kavita_series("Series Two")
+    world.run(intake)
+    sids = [r[0] for r in world.rows("SELECT id FROM series ORDER BY id")]
+    for sid in sids:
+        world.rows("INSERT INTO series_source_id VALUES (%s, 'anilist', 'import', '188747') RETURNING 1", sid)
+    world.cfg["series"]["only"] = ["Series One"]
+    manga = world.manga("Out Of Scope Title")
+    world.suwayomi.add_tracker(manga, 2, 188747)
+    world.download(manga, "Chapter 1")
+    scan(world)
+    assert world.rows("SELECT id FROM series WHERE name = 'Out Of Scope Title'") == [], (
+        "an out-of-scope step-2 double hit stores no held series row"
+    )
+    assert linked_series(world, manga) == [], "an out-of-scope step-2 double hit stores no manga link"

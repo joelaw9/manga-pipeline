@@ -123,15 +123,39 @@ def test_a_malformed_volume_starts_is_an_override_error_naming_the_problem(tmp_p
         ('volumes: {1: "9-2"}\n', "runs backwards"),
         ('volumes: {1: "a-b"}\n', "not a chapter range"),
         ("- a\n", "overrides must be a YAML mapping"),
+        ("[]\n", "overrides must be a YAML mapping"),
+        ("false\n", "overrides must be a YAML mapping"),
+        ("0\n", "overrides must be a YAML mapping"),
+        ('""\n', "overrides must be a YAML mapping"),
         ("volumes: {1: [\n", "while parsing"),
         ("layout: webtoon\n", "overrides layout must be"),
     ],
-    ids=["not-a-mapping", "bad-volume", "backwards", "bad-range", "file-not-a-mapping", "bad-yaml", "bad-layout"],
+    ids=[
+        "not-a-mapping",
+        "bad-volume",
+        "backwards",
+        "bad-range",
+        "file-not-a-mapping",
+        "empty-list",
+        "false-scalar",
+        "zero-scalar",
+        "empty-string",
+        "bad-yaml",
+        "bad-layout",
+    ],
 )
 def test_a_malformed_override_is_an_override_error(tmp_path, text, match):
     write_override(tmp_path, "Solo Leveling", text)
     with pytest.raises(volumes.OverrideError, match=match):
         volumes.override_file(tmp_path, "Solo Leveling")
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("text", ["", "# only a comment\n", "{}\n"], ids=["empty", "comment", "empty-mapping"])
+def test_an_empty_override_file_reads_as_empty_mapping(tmp_path, text):
+    """An empty file, comment-only YAML, or empty mapping reads as no overrides."""
+    write_override(tmp_path, "Solo Leveling", text)
+    assert volumes.override_file(tmp_path, "Solo Leveling") == {}
 
 
 @budget(load="fs")

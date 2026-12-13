@@ -493,6 +493,19 @@ def test_retire_is_refused_while_a_re_download_expects_a_chapter_of_its_manga(wo
 
 
 @budget(load="db", seconds=3)
+def test_retire_is_refused_while_a_re_download_chose_a_chapter_of_its_manga(world, capsys):
+    """Refuse source retire when an unfinished chapter's redownload state holds chosen pointing at the manga."""
+    _, new, chapters = two_sources(world)
+    chosen = f'{{"chosen": {chapters[4]}}}'
+    with closing(db.connect(world.cfg)) as conn:
+        add_chapter(conn, 1, '["grp", null, "", "4", ""]', "validate", redownload=chosen)
+    ran = main(world, capsys, "source", "retire", "1", str(new), "--yes")
+    assert ran.code == 2
+    assert "unfinished chapters hold or expect" in ran.err
+    assert world.suwayomi.manga_rows[new]["inLibrary"]
+
+
+@budget(load="db", seconds=3)
 def test_retire_on_a_dropped_share_changes_nothing(world, capsys, monkeypatch):
     old, _, _ = two_sources(world)
 
@@ -726,7 +739,7 @@ def filled(w, manga):
 
 
 @budget(load="db", seconds=3)
-def test_fill_skips_published_open_done_handled_unnumbered_and_new_season_keys(world):
+def test_fill_skips_published_open_handled_unnumbered_and_new_season_keys(world):
     manga = hit(world, SERIES, ())
     order = [*((n, f"Chapter {n}") for n in (1, 6, 7, 8, 9, 10)), (12, "Notice"), (13, "S2 Chapter 1")]
     order.append((11, "Chapter 11"))
@@ -738,7 +751,9 @@ def test_fill_skips_published_open_done_handled_unnumbered_and_new_season_keys(w
     for number, outcome in ((8, "dropped"), (9, "rejected"), (10, "duplicate")):
         handled(world, number, outcome)
     queue, skipped = filled(world, manga)
-    assert queue == [chapters[11]], f"only key 11, once, the first listed (not {second}): {queue}"
+    assert queue == [chapters[7], chapters[11]], (
+        f"done key 7 (not handled) and missing key 11, once, the first listed (not {second}): {queue}"
+    )
     assert skipped == [("Notice", "no number"), ("S2 Chapter 1", "a season or side label no published file has")]
 
 

@@ -1,7 +1,7 @@
 """OCR text of a strip unit and its keyword test (SPEC "Junk decisions", candidates).
 
 Copied from the bulk converter's optimizer/ocr.py and junk.text_hits; its process pool is a thread pool here, over 1
-chapter's units (only a chapter's unmatched edge blocks and probes are read). RapidOCR with its bundled PP-OCR models
+chapter's units (every edge block and non-uniform hard-join piece is read). RapidOCR with its bundled PP-OCR models
 on onnxruntime, on device `junk.ocr_device`:
 
 - cpu: onnxruntime (CI, any machine);

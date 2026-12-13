@@ -47,6 +47,8 @@ VP8X_HEAD, VP8_HEAD, VP8L_HEAD = 30, 30, 25
 VP8L_SIGNATURE = 0x2F  # a lossless bitstream's first byte
 CHANNEL_MAX = 255  # an 8-bit channel's top value (opaque, for alpha)
 RGB_CHANNELS = 3  # an RGB pixel's channels (r, g, b)
+INT_GRAY_MODES = ("I;16", "I;16L", "I;16B", "I;16N", "I")  # Pillow multi-byte integer grayscale modes
+GRAY_MODES = ("1", "L", "LA", *INT_GRAY_MODES)  # Pillow grayscale modes with no colour channels
 
 type Box = tuple[int, int, int, int]  # (x0, y0, x1, y1) in px, end-exclusive
 
@@ -197,7 +199,7 @@ def from_loaded(im: Image.Image) -> tuple[Image.Image, bool]:
     space = profile.xcolor_space.strip() if profile else None
     if im.mode == "CMYK" and profile is not None and space == "CMYK":
         im = _to_srgb(im, profile)
-    elif im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
+    elif im.mode in INT_GRAY_MODES:
         a = np.asarray(im).astype(np.uint32)
         shift = 8 if a.max() > CHANNEL_MAX else 0
         im = Image.fromarray((a >> shift).astype(np.uint8), "L")
