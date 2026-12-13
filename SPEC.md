@@ -53,7 +53,7 @@ A Suwayomi manga, or a hand-placed folder, is matched to a series by a stored li
 
 ## Source review
 
-The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand, or list a series' candidate manga, sample the chosen one and `migrate` to it (retire, switch and the missing chapters queued in 1 step); a story's 2nd edition becomes a series of its own with `source new`. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
+The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand, or list a series' candidate manga, sample the chosen one and `migrate` to it (retire, switch and the missing chapters queued in 1 step); a story's 2nd edition becomes a series of its own with `source new`; a weekly script queues Weeb Central's official copies of published fan chapters through `replace`. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
 
 ## Services
 

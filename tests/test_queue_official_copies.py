@@ -9,8 +9,13 @@ from scripts import queue_official_copies
 from tests.timing import budget
 
 
-def published(file_id, number, source_name):
-    return db.row(id=file_id, identity=json.dumps(["unknown", None, "", number, ""]), source_name=source_name)
+def published(file_id, number, source_name, take_chapter=None):
+    return db.row(
+        id=file_id,
+        identity=json.dumps(["unknown", None, "", number, ""]),
+        source_name=source_name,
+        take_chapter=take_chapter,
+    )
 
 
 def chapter(chapter_id, number, scanlator):
@@ -46,12 +51,48 @@ def test_only_fan_files_with_an_official_match_are_listed():
 
 
 @budget(load="pure")
-def test_a_chapter_whose_official_copy_was_handled_is_not_queued_again():
+def test_a_chapter_with_an_official_copy_chapter_is_not_queued_again():
     rows = [published(n, str(n), f"Unknown_Chapter {n}") for n in range(1, 6)]
     listed = [chapter(n, n, "Official") for n in range(1, 6)]
-    tried = [
-        json.dumps(["official", None, "", "2", ""]),  # its official copy was judged a duplicate: not again
-        json.dumps(["unknown", None, "", "3", ""]),  # a fan copy handled: no bearing
+    chapters = [
+        json.dumps(["official", None, "", "2", ""]),  # its official copy came (in flight, or put aside): not again
+        json.dumps(["unknown", None, "", "3", ""]),  # a fan copy's chapter: no bearing
     ]
-    got = queue_official_copies.official_matches(rows, listed, tried)
-    assert got == [1, 3, 4, 5], "a chapter whose official copy was already handled is left out"
+    got = queue_official_copies.official_matches(rows, listed, chapters)
+    assert got == [1, 3, 4, 5], "a chapter whose official copy has a chapter row is left out"
+
+
+@budget(load="pure")
+def test_a_file_with_a_chosen_copy_is_left_to_the_person():
+    rows = [published(n, str(n), f"Unknown_Chapter {n}", take_chapter=99 if n == 2 else None) for n in range(1, 6)]
+    listed = [chapter(n, n, "Official") for n in range(1, 6)]
+    got = queue_official_copies.official_matches(rows, listed, [])
+    assert got == [1, 3, 4, 5], "a replace without --take would clear a person's chosen copy: that file is left out"
+
+
+def found(series_id):
+    return queue_official_copies.Found(series_id, series_id, "s", [1])
+
+
+@budget(load="pure")
+def test_a_replace_that_cannot_run_stops_the_run():
+    ran = []
+
+    def run(f):
+        ran.append(f.series_id)
+        return 3 if f.series_id == 2 else 0
+
+    code = queue_official_copies.queue_all([found(1), found(2), found(3)], run)
+    assert (code, ran) == (3, [1, 2]), "a lock held stops the run with its exit code; the rest wait for the next run"
+
+
+@budget(load="pure")
+def test_a_failed_replace_does_not_stop_the_others():
+    ran = []
+
+    def run(f):
+        ran.append(f.series_id)
+        return 1 if f.series_id == 1 else 0
+
+    code = queue_official_copies.queue_all([found(1), found(2)], run)
+    assert (code, ran) == (1, [1, 2]), "1 series' failure is reported as exit 1 after the others ran"
