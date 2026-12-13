@@ -592,11 +592,15 @@ def inked(p: ClassedPiece) -> SignedPiece | None:
     """Return a tail piece that is no W1 blank, else None (W1 blank).
 
     W1 blank: a gap, all blank rows (BlankPiece), uniform or unsignable (an UnsignedPiece, as measure_piece writes it;
-    a signed one's flags are read too), or flat (luma std < BLANK_STD and ink <= BLANK_INK).
+    a signed one's flags and signature are read too, so pre-deploy scans drop near-uniform pieces as fresh scans do), or
+    flat (luma std < BLANK_STD and ink <= BLANK_INK).
     """
     match p:
         case {"gap": False, "sig": str()} if not (
-            p["uniform"] or p["unsignable"] or (p["std"] < BLANK_STD and p["ink"] <= BLANK_INK)
+            p["uniform"]
+            or p["unsignable"]
+            or images.unsignable(images.sig_from_str(p["sig"]))
+            or (p["std"] < BLANK_STD and p["ink"] <= BLANK_INK)
         ):
             return p
         case _:

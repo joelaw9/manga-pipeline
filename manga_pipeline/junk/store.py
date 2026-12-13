@@ -7,8 +7,8 @@ A series key is the series' rules key (series.rules_key: the name of the first f
 decision of every series. A key is a unit's signature text (images.sig_to_str), for a frame frames.key_text, for a logo
 marks.Template.key_text.
 
-An unsignable key (a signature whose every tile is a uniform image's) would match any blank or flat rows: a unit
-with one matches no decision, and no decision is written on one.
+An unsignable key (a signature whose every tile is within Hamming 6 of a uniform image's) would match any blank or flat
+rows: a unit with one matches no decision, stored decisions on one are ignored, and no decision is written on one.
 
 Other series agree on a unit when 2 or more of them (AGREE_SERIES) hold active decisions of the kinds that act on it
 that match it, all of 1 verdict (SPEC "Junk decisions", decisions): Decisions.decide returns a stand-in row for it
@@ -222,17 +222,23 @@ class Index:
             if row["kind"] == "cut":
                 self._cuts.setdefault(row["series_key"], []).append(row)
                 continue
-            self._own.setdefault(row["series_key"], []).append((row, key))
             if row["kind"] in SIGNATURE_KINDS and is_signature(key):
+                if images.unsignable(key):
+                    continue
+                self._own.setdefault(row["series_key"], []).append((row, key))
                 tiles, aspect = key
                 entry = _Binned(row, key, row["series_key"], row["verdict"])
                 self._bins.setdefault((row["kind"], len(tiles), _aspect_bin(aspect)), []).append(entry)
             else:
+                self._own.setdefault(row["series_key"], []).append((row, key))
                 self._plain.setdefault(row["kind"], []).append((row, key))
         for cut_rows in self._cuts.values():
             cut_rows.sort(key=lambda r: (r["decided_at"], r["id"]))
         for row in unsure:
-            self._unsure.setdefault(row["series_key"], []).append((row["kind"], parse_key(row["kind"], row["key"])))
+            parsed = parse_key(row["kind"], row["key"])
+            if row["kind"] in SIGNATURE_KINDS and is_signature(parsed) and images.unsignable(parsed):
+                continue
+            self._unsure.setdefault(row["series_key"], []).append((row["kind"], parsed))
 
     def unsure(self, key: str) -> list[tuple[str, ParsedKey]]:
         """Return (kind, parsed key) of unsure candidates in series key `key`."""

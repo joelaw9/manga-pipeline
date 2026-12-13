@@ -399,7 +399,12 @@ def _check_drops(drops: list[Json]) -> None:
 
 
 def _signature(x: Json) -> bool:
-    """Return whether x is a unit's signature text: as images.sig_to_str writes it, a finite aspect > 0, signable."""
+    """Return whether x is a unit's signature text: as images.sig_to_str writes it, a finite aspect > 0, not uniform.
+
+    Historical chapter_edit rows may carry near-uniform hashes written before unsignable widened to PHASH_THRESHOLD, so
+    reading an edit refuses exact uniform tiles only; new edits never write near-uniform hashes (store.Decisions.decide
+    skips unsignable units).
+    """
     if not isinstance(x, str):
         return False
     try:
@@ -412,7 +417,7 @@ def _signature(x: Json) -> bool:
         and all(0 <= t < 1 << 64 for t in tiles)
         and math.isfinite(aspect)
         and aspect > 0
-        and not images.unsignable(sig)
+        and not (set(tiles) <= images.uniform_tiles())
     )
 
 

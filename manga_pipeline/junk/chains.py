@@ -90,18 +90,25 @@ def _height(x: Json) -> float:
     return x
 
 
-def _tiles(x: Json) -> str:
+def _tiles(x: Json, *, allow_near_uniform: bool = False) -> str:
     parts = x.split(":") if isinstance(x, str) else []
     if not parts or not all(len(p) == TILE_HEX and set(p) <= HEX for p in parts):
         msg = f"tiles {x!r}: not lowercase 16-hex hashes, ':'-separated"
         raise ValueError(msg)
-    if images.unsignable(images.sig_from_str(f"{x}|1.0")):
+    sig = images.sig_from_str(f"{x}|1.0")
+    if set(sig[0]) <= images.uniform_tiles():
         msg = f"tiles {x!r}: a uniform image's (unsignable: they match any blank or flat rows)"
+        raise ValueError(msg)
+    if not allow_near_uniform and images.unsignable(sig):
+        msg = (
+            f"tiles {x!r}: within Hamming {images.PHASH_THRESHOLD} of a uniform image's"
+            " (unsignable: they match any blank or flat rows)"
+        )
         raise ValueError(msg)
     return str(x)
 
 
-def _segment(s: Json) -> Segment:
+def _segment(s: Json, *, allow_near_uniform: bool = False) -> Segment:
     if not isinstance(s, Mapping):
         msg = f"segment {s!r}: not an object"
         raise ValueError(msg)
@@ -114,7 +121,11 @@ def _segment(s: Json) -> Segment:
     if kind not in ("cut", "keep") or set(s) - {"exact"} != {"kind", "h", "tiles"}:
         msg = f"segment {s!r}: not {{kind: cut|keep, h, tiles, exact?}} or {{kind: edge}}"
         raise ValueError(msg)
-    span: Span = {"kind": "cut" if kind == "cut" else "keep", "h": _height(s["h"]), "tiles": _tiles(s["tiles"])}
+    span: Span = {
+        "kind": "cut" if kind == "cut" else "keep",
+        "h": _height(s["h"]),
+        "tiles": _tiles(s["tiles"], allow_near_uniform=allow_near_uniform),
+    }
     if "exact" in s:
         if s["exact"] is not True:
             msg = f"segment {s!r}: exact is true or absent"
@@ -188,7 +199,7 @@ def _source(s: Json) -> Source | None:
     raise ValueError(msg)
 
 
-def _version(v: Json) -> Version:
+def _version(v: Json, *, allow_near_uniform: bool = False) -> Version:
     if not (isinstance(v, Mapping) and set(v) == {"segments", "ref", "src"}):
         msg = f"version {v!r}: keys are not exactly segments, ref, src"
         raise ValueError(msg)
@@ -199,7 +210,7 @@ def _version(v: Json) -> Version:
     if not (isinstance(refs, Sequence) and not isinstance(refs, str) and refs):
         msg = f"version {v!r}: ref is not a non-empty list"
         raise ValueError(msg)
-    segments = [_segment(s) for s in raw]
+    segments = [_segment(s, allow_near_uniform=allow_near_uniform) for s in raw]
     kinds = [s["kind"] for s in segments]
     if "cut" not in kinds and "edge" not in kinds:
         msg = f"version {v!r}: holds no cut or edge segment"
@@ -213,8 +224,13 @@ def _version(v: Json) -> Version:
     return {"segments": segments, "ref": [_ref(o) for o in refs], "src": _source(v["src"])}
 
 
-def parse(stored: str) -> Chain:
-    """Return the chain of a stored text; ValueError unless it is a valid chain in canonical text."""
+def parse(stored: str, *, allow_near_uniform: bool = True) -> Chain:
+    """Return the chain of a stored text; ValueError unless it is a valid chain in canonical text.
+
+    Permissive on read for historical chains carrying near-uniform spans written before unsignable widened to
+    PHASH_THRESHOLD (exact uniform tiles are still refused); write checks (check_unit, check_cut) pass
+    allow_near_uniform=False to refuse all unsignable spans.
+    """
     try:
         value: Json = json.loads(stored)
     except ValueError:
@@ -240,7 +256,7 @@ def parse(stored: str) -> Chain:
         if len({text(v) for v in raw}) != len(raw):
             msg = f"chain {stored!r}: side {side} repeats a version"
             raise ValueError(msg)
-        chain[side] = [_version(v) for v in raw]
+        chain[side] = [_version(v, allow_near_uniform=allow_near_uniform) for v in raw]
     if text(value) != stored:
         msg = f"chain {stored!r}: not canonical (expected {text(value)!r})"
         raise ValueError(msg)
@@ -281,7 +297,7 @@ def without_edges(stored: str) -> str | None:
 
 def check_unit(stored: str) -> Chain:
     """Return a block or probe decision's chain (its card's extent: versions without a source); ValueError otherwise."""
-    chain = parse(stored)
+    chain = parse(stored, allow_near_uniform=False)
     if any(v["src"] is not None for _, v in versions(chain)):
         msg = "a unit's chain version with a source (a unit's chain has none)"
         raise ValueError(msg)
@@ -290,7 +306,7 @@ def check_unit(stored: str) -> Chain:
 
 def check_cut(key: str, stored: str) -> Chain:
     """Return a cut decision's chain: 1 side, every version with its source, no edge, key = key span; ValueError."""
-    chain = parse(stored)
+    chain = parse(stored, allow_near_uniform=False)
     found = [v for _, v in versions(chain)]
     if len(sides(chain)) != 1:
         msg = f"a cut chain of {len(sides(chain))} sides (exactly 1)"

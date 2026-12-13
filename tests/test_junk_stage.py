@@ -38,7 +38,7 @@ from manga_pipeline.stages import convert as convert_stage
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import pages as fx
-from tests.builders import config_file, one, present, run_part
+from tests.builders import config_file, one, present, run_part, site_cfg
 from tests.convert_pages import gray, jpeg
 from tests.fakes.suwayomi import page as fake_page
 from tests.test_reslice import PAGES_28, recut
@@ -1054,6 +1054,57 @@ def test_a_candidate_deleted_under_a_waiting_chapter_ends_its_wait(site):
     assert page in json.loads(before), "decided again: the gone one is not listed"
     assert page not in json.loads(after), "decided again: the gone one is not listed"
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "it waits on the page and band offered again"
+
+
+@budget(load="db")
+def test_a_pre_deploy_near_uniform_candidate_is_closed_and_ends_wait(tmp_path):
+    """A pre-deploy near-uniform candidate is treated as closed: open_rows skips it and wait_state ends the wait."""
+    cfg = site_cfg(tmp_path)
+    near_key = "c000000000000000|0.002"
+    signable_key = "c00000000000003f|0.002"
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            sid = one(
+                conn,
+                """INSERT INTO series (name, origin, folder, rules_key)
+                VALUES ('Alpha', 'new', 'f', 'Alpha') RETURNING id""",
+            )
+            cid = one(
+                conn,
+                """INSERT INTO chapter
+                (series_id, kind, identity, number, stage, status, waiting_on, content_digest,
+                 discovered_at, updated_at)
+                VALUES (%s, 'download', 'c1', 1, 'junk', 'waiting', 'junk_decision', 'd1',
+                    '2026-11-01T00:00:00+00:00', '2026-11-01T00:00:00+00:00') RETURNING id""",
+                (sid,),
+            )
+            cand_id = one(
+                conn,
+                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
+                VALUES ('Alpha', 'piece', %s, 'tail piece', 'f-1', '2026-11-01T00:00:00+00:00') RETURNING id""",
+                (near_key,),
+            )
+            conn.execute(
+                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates, bundles)
+                VALUES (%s, %s, 'd1', '{}', '2026-11-01T00:00:00+00:00', %s, '[]')""",
+                (cid, sid, json.dumps([cand_id])),
+            )
+        cand_row = present(conn.execute("SELECT * FROM junk_candidate WHERE id = %s", (cand_id,)).fetchone())
+        scan_row = present(
+            conn.execute("SELECT candidates, bundles FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone()
+        )
+        assert not candidates.is_open(conn, cand_row), "a pre-deploy near-uniform candidate is not open"
+        assert candidates.open_rows(conn) == [], "open_rows skips a pre-deploy near-uniform candidate"
+        assert candidates.find(conn, store.Decisions(conn, "Alpha"), "piece", signable_key) is None, (
+            "a signable unit must not join a pre-deploy near-uniform candidate"
+        )
+        assert junk_stage.wait_state(conn, scan_row, cfg["junk"]["review_limit"]) is True, (
+            "wait_state ends the chapter wait when a waited candidate has an unsignable key"
+        )
+        candidates.cleanup(cfg, conn)
+        assert one(conn, "SELECT closed_at FROM junk_candidate WHERE id = %s", (cand_id,)) is not None, (
+            "cleanup stamps a pre-deploy near-uniform candidate closed even while a chapter still lists it"
+        )
 
 
 # ---------------------------------------------------------------- series-wide watermarks

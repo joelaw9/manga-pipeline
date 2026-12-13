@@ -690,7 +690,7 @@ def test_candidates_a_download_waits_on_are_listed_before_conversion_candidates(
                     conn,
                     """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
                     VALUES ('S', 'page', %s, 'r', %s, '2026-01-01T00:00:00+00:00') RETURNING id""",
-                    (f"{chapter_id:016x}|0.7", f"c-{chapter_id}"),
+                    (f"{0x0123456789ABCDE0 + chapter_id:016x}|0.7", f"c-{chapter_id}"),
                 )
                 conn.execute(
                     """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)

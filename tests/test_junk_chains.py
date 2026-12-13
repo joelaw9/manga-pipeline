@@ -106,6 +106,22 @@ def test_a_uniform_images_tiles_are_refused():
 
 
 @budget(load="pure")
+def test_parse_reads_historical_near_uniform_span_while_write_checks_refuse_it():
+    """chains.parse reads pre-deploy near-uniform spans, while check_unit and check_cut refuse writing new ones."""
+    near = "000000000000003f"  # Hamming 6 from 0: unsignable on write, allowed on read of historical chains
+    unit_chain = chains.text({"above": [version(seg(tiles=near))]})
+    cut_chain = chains.text({"below": [version(seg(tiles=near), src=SRC)]})
+    parsed = chains.parse(unit_chain)
+    assert chains.versions(parsed)[0][1]["segments"][0] == seg(tiles=near), (
+        "historical near-uniform chain parses cleanly"
+    )
+    with pytest.raises(ValueError, match=r"Hamming 6.*uniform"):
+        chains.check_unit(unit_chain)
+    with pytest.raises(ValueError, match=r"Hamming 6.*uniform"):
+        chains.check_cut(f"{near}|0.6778", cut_chain)
+
+
+@budget(load="pure")
 def test_a_cut_key_is_its_first_cut_segment_as_signature_text():
     assert chains.key_span(chains.check_cut(CUT_KEY, CUT)) == CUT_KEY
 
