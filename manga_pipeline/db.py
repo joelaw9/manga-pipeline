@@ -6,7 +6,11 @@ A schema step is a SQL file in schema/, applied in name order and recorded in sc
 branches are both applied whatever order they merge in.
 """
 
+import contextlib
 import functools
+import inspect
+import logging
+import time
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -19,6 +23,7 @@ from psycopg.rows import RowMaker
 
 from manga_pipeline import config
 
+log = logging.getLogger(__name__)
 SCHEMA = Path(__file__).with_name("schema")
 # The login's password file: a path under this module's own file cannot exist, so libpq reads none and warns of
 # none (it warns of a path that exists but is not a plain file, such as /dev/null on Linux).
@@ -32,6 +37,9 @@ KEEPALIVES_COUNT = 3
 LOCK_TIMEOUT = "30s"
 # Cap idle-in-transaction sessions so a stalled client cannot pin locks indefinitely; wide enough for NFS/ZIP snapshots.
 IDLE_IN_TRANSACTION_TIMEOUT = "5min"
+# A write transaction holding the write lock longer than this logs a warning naming its caller (SPEC "State").
+SLOW_TRANSACTION_S = 10.0
+_CONTEXTLIB_FILE = contextlib.__file__
 # The key of the database-wide advisory lock every write transaction takes first (SPEC "State").
 WRITE_LOCK = 0x6D616E6761
 # Workflow-state tables, emptied by `state reset` in this order (children first). A step adding one adds it here,
@@ -313,18 +321,44 @@ def peek_id(cfg: config.Config) -> str:
         return database_id(conn)
 
 
+def _caller() -> str:
+    """Return path:line function of the caller outside db.transaction and contextlib, or 'unknown'."""
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            name = frame.f_code.co_name
+            if filename != _CONTEXTLIB_FILE and not (filename == __file__ and name in ("_caller", "transaction")):
+                path = Path(filename)
+                where = path.relative_to(config.ROOT).as_posix() if path.is_relative_to(config.ROOT) else filename
+                return f"{where}:{frame.f_lineno} {name}"
+            frame = frame.f_back
+        return "unknown"
+    finally:
+        del frame
+
+
 @contextmanager
 def transaction(conn: Connection) -> Generator[Connection]:
     """Run 1 write transaction: committed when the block ends, rolled back when it raises.
 
-    It takes the database-wide write lock first, so write transactions never overlap (SPEC "State").
+    It takes the database-wide write lock first, so write transactions never overlap (SPEC "State"). Logs a warning
+    naming the caller when the write lock is held longer than SLOW_TRANSACTION_S.
     """
     if in_transaction(conn):
         msg = "a transaction is already open on this connection"
         raise RuntimeError(msg)
-    with conn.transaction():
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (WRITE_LOCK,))
-        yield conn
+    acquired: float | None = None
+    try:
+        with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (WRITE_LOCK,))
+            acquired = time.monotonic()
+            yield conn
+    finally:
+        if acquired is not None:
+            held = time.monotonic() - acquired
+            if held > SLOW_TRANSACTION_S:
+                log.warning("write transaction held %.1fs by %s", held, _caller())
 
 
 @contextmanager

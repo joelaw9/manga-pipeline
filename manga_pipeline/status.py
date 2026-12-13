@@ -171,14 +171,22 @@ def _rewrites(conn: db.Connection, limit: int) -> list[str]:
     rows = conn.execute(
         """SELECT id, library_path, pending_path, pending_step, pending_error, pending_attempts, indexed_since
         FROM published_file
-        WHERE pending_path IS NOT NULL OR indexed_since IS NOT NULL OR pending_error IS NOT NULL ORDER BY id"""
+        WHERE pending_path IS NOT NULL OR indexed_since IS NOT NULL OR pending_error IS NOT NULL
+            OR carry_cover IS TRUE
+        ORDER BY id"""
     ).fetchall()
     open_rewrites = rewrite.open_count(conn)
     if open_rewrites:
         lines.append(f"  rewrite chapters open: {open_rewrites}")
-    unknown = db.one_row(conn, "SELECT count(DISTINCT series_id) FROM published_file WHERE cover_state IS NULL")[0]
-    if unknown:  # read by export's next comparison; a series whose files cannot be read stays here, logged
-        lines.append(f"  series with published files whose cover is not known yet: {unknown}")
+    unknown = conn.execute(
+        """SELECT p.id, p.series_id, s.name, p.library_path FROM published_file p
+        JOIN series s ON s.id = p.series_id
+        WHERE p.cover_state IS NULL ORDER BY p.series_id, p.id"""
+    ).fetchall()
+    if unknown:  # read by export's next comparison; an unreadable file stays here, logged
+        series_count = len({r["series_id"] for r in unknown})
+        lines.append(f"  series with published files whose cover is not known yet: {series_count}")
+        lines += [f"    series {r['series_id']} ({r['name']}): {r['library_path']}" for r in unknown]
     given_up = conn.execute(
         """SELECT w.series_id, s.name, w.volume, w.last_error FROM volume_cover_wanted w
         JOIN series s ON s.id = w.series_id WHERE w.attempts >= %s ORDER BY w.series_id, w.volume""",
@@ -250,7 +258,9 @@ def _rewrite_file(r: db.Row, limit: int) -> str:
         return f"  file {r['id']} ({r['library_path']}): {r['pending_error']} -> {fix}"
     if r["pending_path"]:
         return f"  file {r['id']} ({r['library_path']}): queued as {r['pending_path']}"
-    return f"  file {r['id']} ({r['library_path']}): waiting for Kavita since {r['indexed_since']}"
+    if r["indexed_since"]:
+        return f"  file {r['id']} ({r['library_path']}): waiting for Kavita since {r['indexed_since']}"
+    return f"  file {r['id']} ({r['library_path']}): waiting for Kavita cover refresh"
 
 
 def _needs_human(conn: db.Connection) -> list[str]:

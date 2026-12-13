@@ -160,7 +160,7 @@ SPEC = {
     "junk redecide": (set(), None, []),
     "junk undo": (set(), None, []),
     "junk backup": (set(), None, []),
-    "junk cut": ({"idle"}, None, [*LOCKED, "scratch space", "OCR device"]),
+    "junk cut": ({"idle"}, None, [*LOCKED, "fleet version", "scratch space", "OCR device"]),
     "file remove": ({"idle"}, None, [*LOCKED, "workflow settings", "share ownership"]),
     "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
     "junk offer": (set(), None, []),
@@ -907,3 +907,85 @@ def test_set_id_takes_exactly_one_of_an_id_and_none(argv, error, capsys):
         cli.main(argv)
     assert exit_.value.code == 2, "a usage error"
     assert error in capsys.readouterr().err, "argparse names the conflict"
+
+
+@budget(load="db", seconds=5)
+def test_state_doctor_rereads_reported_ids_in_fresh_snapshot_and_drops_deleted_rows(tmp_path, monkeypatch, capsys):
+    """A library row and file deleted between the initial snapshot and print are dropped on re-read."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    lib_root = config.abs_path(cfg["paths"]["library"])
+    cbz = lib_root / "Alpha" / "Ch.1.cbz"
+    cbz.parent.mkdir(parents=True, exist_ok=True)
+    cbz.write_bytes(b"ok")
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+                VALUES (%s, 'library/Alpha/Ch.1.cbz', '["",null,null,1,""]', 'pipeline', 'confirmed')
+                RETURNING id""",
+                (sid,),
+            )[0]
+
+    real_exists = errors.exists
+
+    def delete_concurrently(path):
+        if path == cbz and cbz.exists():
+            cbz.unlink()
+            with closing(db.connect(cfg)) as conn, db.transaction(conn):
+                conn.execute("DELETE FROM published_file WHERE id = %s", (fid,))
+        return real_exists(path)
+
+    monkeypatch.setattr(errors, "exists", delete_concurrently)
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 0, (
+        "a row deleted after the initial snapshot is dropped on re-read"
+    )
+    out = capsys.readouterr().out
+    assert "doctor: ok" in out
+    assert "Ch.1.cbz" not in out
+
+
+@budget(load="db", seconds=5)
+def test_state_doctor_reports_missing_staged_files_for_open_comicinfo_and_publish_chapters(
+    tmp_path, monkeypatch, capsys
+):
+    """Open chapters at comicinfo or publish with missing staged files are reported; others are ignored."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    staging = config.abs_path(cfg["paths"]["staging"])
+    (staging / "present.cbz").write_bytes(b"ok")
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        c_ci = add_chapter(conn, sid, "c1", "comicinfo", number=1, staged_path="staging/missing-ci.cbz")
+        c_pub = add_chapter(conn, sid, "c2", "publish", number=2, staged_path="staging/missing-pub.cbz")
+        add_chapter(conn, sid, "c3", "comicinfo", number=3, staged_path="staging/present.cbz")
+        add_chapter(conn, sid, "c4", "comicinfo", number=4, kind="rewrite", staged_path=None)
+        c_done = add_chapter(conn, sid, "c5", "publish", number=5, staged_path="staging/done-pub.cbz")
+        add_chapter(conn, sid, "c6", "convert", number=6, staged_path="staging/at-conv.cbz")
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET status = 'done' WHERE id = %s", (c_done,))
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "state", "doctor"]) == 1
+    out = capsys.readouterr().out
+    assert f"missing staged file (chapter {c_ci}, at comicinfo): staging/missing-ci.cbz" in out
+    assert f"missing staged file (chapter {c_pub}, at publish): staging/missing-pub.cbz" in out
+    assert "present.cbz" not in out
+    assert "done-pub.cbz" not in out
+    assert "at-conv.cbz" not in out
+
+
+@budget(load="db", seconds=5)
+def test_junk_cut_with_stale_fleet_digest_exits_4(tmp_path, monkeypatch, capsys):
+    """Junk cut requires FLEET_VERSION: a stale fleet digest stops at preflight with exit 4."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        fleet.store(conn, cfg, built={"program": "stale"})
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "junk", "cut", "--spans", "1"]) == 4, (
+        "junk cut must stop with exit 4 when the fleet digest is stale"
+    )
+    assert "fleet version" in capsys.readouterr().err

@@ -168,7 +168,7 @@ def share_folders(cfg: config.Config) -> str | None:
 
 
 def workflow_settings(cfg: config.Config) -> str | None:
-    """Check the workflow settings' minimums, complete_months above recent_months, and series.only names as text."""
+    """Check the workflow settings' minimums, complete_months above recent_months, and list element types."""
     problems: list[str] = []
     for key, low in (
         ("workflow.attempt_limit", 1),
@@ -178,6 +178,7 @@ def workflow_settings(cfg: config.Config) -> str | None:
         ("export.retention_days", 0),
         ("export.rewrites_open", 0),
         ("convert.workers", 1),
+        ("sources.download_timeout_hours", 1),
         ("junk.review_limit", 1),
         ("junk.review_batch", 1),
         ("junk.review_min", 0),
@@ -190,8 +191,17 @@ def workflow_settings(cfg: config.Config) -> str | None:
     metadata = cfg["metadata"]
     if metadata["complete_months"] <= metadata["recent_months"]:
         problems.append("metadata.complete_months must be above metadata.recent_months")
-    if not all(_is_str(name) for name in cfg["series"]["only"]):  # scope compares names as text
-        problems.append(f"series.only must list series names as text, got {cfg['series']['only']!r}")
+    for key, label, items in (
+        ("series.only", "series names", cfg["series"]["only"]),
+        ("sources.ranking", "source names", cfg["sources"]["ranking"]),
+        ("validate.non_chapter_names", "names", cfg["validate"]["non_chapter_names"]),
+        ("junk.keywords", "terms", cfg["junk"]["keywords"]),
+        ("junk.weak", "terms", cfg["junk"]["weak"]),
+        ("junk.paired", "terms", cfg["junk"]["paired"]),
+        ("junk.suppress", "terms", cfg["junk"]["suppress"]),
+    ):
+        if not all(_is_str(item) for item in items):
+            problems.append(f"{key} must list {label} as text, got {items!r}")
     return "; ".join(problems) or None
 
 
