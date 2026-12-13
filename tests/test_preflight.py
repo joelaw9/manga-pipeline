@@ -487,6 +487,30 @@ def test_share_folders_need_retention_on_the_downloads_filesystem(tmp_path, monk
     assert "same filesystem" in problem_text(preflight.share_folders(cfg)), "a download moves to retention by rename"
 
 
+@budget(load="fs")
+def test_share_folders_need_staging_present_and_on_retentions_filesystem(tmp_path, monkeypatch):
+    """share_folders refuses a missing paths.staging or one on a different filesystem from paths.retention."""
+    cfg = site_cfg(tmp_path)
+    (tmp_path / "share" / "staging").rmdir()
+    assert "paths.staging" in problem_text(preflight.share_folders(cfg)), "paths.staging must exist"
+
+    (tmp_path / "share" / "staging").mkdir()
+    assert preflight.share_folders(cfg) is None
+    real_stat = os.stat
+    staging = str(config.abs_path(cfg["paths"]["staging"]))
+
+    def staging_other_device(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        return os.stat_result((*st[:2], st.st_dev + 1, *st[3:])) if str(path) == staging else st
+
+    monkeypatch.setattr(os, "stat", staging_other_device)
+    problem = problem_text(preflight.share_folders(cfg))
+    assert "same filesystem" in problem, (
+        "paths.staging must share retention's filesystem so renames and hard links never cross devices"
+    )
+    assert "paths.staging" in problem, "problem must name paths.staging"
+
+
 @budget(load="pure")
 @pytest.mark.parametrize("inside", ["downloads", "library"])
 def test_folder_layout_refuses_retention_overlapping_a_share_folder(tmp_path, inside):

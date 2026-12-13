@@ -8,7 +8,7 @@ extracted under. Copied from the bulk converter's optimizer/image.py (jpeg_feed)
 import io
 from collections import Counter
 from collections.abc import Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 from numpy.typing import NDArray
@@ -204,12 +204,15 @@ def _order_kept(names: list[str]) -> bool:
 def name_problems(names: list[str]) -> list[str]:
     """Return why target names cannot stand for the pages ([] when they can).
 
-    2 stems equal ignoring case (their outputs would share 1 name), an order the names do not keep, or names whose
-    natural and plain orders differ (a cover inside the chapter, 001-Ch1_cover after 001: the post-check would refuse
-    the output).
+    2 stems equal ignoring case (their outputs would share 1 name), a name carrying a drive or root anchor or `:` (e.g.
+    `C:cover.jpg` or `000-C:cover.jpg`), an order the names do not keep, or names whose natural and plain orders differ
+    (a cover inside the chapter, 001-Ch1_cover after 001: the post-check would refuse the output).
     """
     stems = Counter(PurePosixPath(n).stem.lower() for n in names)
     out: list[str] = []
+    anchored = sorted(n for n in names if PureWindowsPath(n).anchor or ":" in n)
+    if anchored:
+        out.append(f"page name has a drive/root anchor or ':': {', '.join(anchored[:5])}")
     dup = sorted(n for n in names if stems[PurePosixPath(n).stem.lower()] > 1)
     if dup:
         out.append(f"2 pages share a name stem: {', '.join(dup[:5])}")

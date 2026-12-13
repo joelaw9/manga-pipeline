@@ -4,6 +4,7 @@ import base64
 import json
 import math
 import shutil
+from typing import Any
 
 import numpy as np
 import psycopg
@@ -1197,3 +1198,191 @@ def test_ml_decider_upsert_precedence_and_embedding_bank_cache(conn):
     # Retiring the decision excludes it from embeddings immediately
     retired_by_an_act(conn, one(conn, "SELECT id FROM junk_decision WHERE superseded_by IS NULL"))
     assert store.embeddings(conn, "m1").matrix.shape == (0, 0)
+
+
+@budget(load="db")
+def test_ml_act_leaves_embedding_cache_unchanged_without_reload(conn, caplog):
+    """An ML auto-junk act (and undoing it) keeps the cached embedding bank without reloading or logging."""
+    vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes()
+    put(conn, {**decision("S", "block", sig(), "junk", decider="claude"), "images": "img-c"})
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s)",
+            ("img-c", "m1", vec),
+        )
+    first = store.embeddings(conn, "m1")
+    assert first.matrix.shape == (1, 4), "initial bank holds the active non-ML embedding"
+
+    caplog.set_level("INFO", logger=store.__name__)
+    caplog.clear()
+    at = "2026-12-12T00:00:00+00:00"
+    with db.transaction(conn):
+        ml_act = store.new_act(conn, "ml auto-junk chapter 1", at)
+        ml_ids = store.write(
+            conn,
+            [{**decision("S", "block", sig((flip(T, 20),)), "junk", decider=store.ML, at=at), "images": "img-ml"}],
+            ml_act,
+        )
+    after_ml = store.embeddings(conn, "m1")
+    assert after_ml is first, "an ML auto-junk act must leave the cached embedding bank unchanged"
+
+    with db.transaction(conn):
+        undo_act = store.new_act(conn, f"junk undo {ml_act}", at, undoes=ml_act)
+        store.retire(conn, ml_ids, undo_act)
+    after_ml_undo = store.embeddings(conn, "m1")
+    assert after_ml_undo is first, "undoing an ML act must leave the cached embedding bank unchanged"
+    assert caplog.records == [], "cache hits after ML acts must not log a bank reload"
+
+
+@budget(load="db")
+def test_non_ml_acts_invalidate_embedding_cache_and_reload(conn, caplog):
+    """A new non-ML decision, retirement, or restore invalidates the embedding cache; a later ML act does not."""
+    vec_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes()
+    vec_b = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float16).tobytes()
+    put(conn, {**decision("S", "block", sig(), "junk", decider="claude"), "images": "img-1"})
+    first_id = one(conn, "SELECT id FROM junk_decision")
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s), (%s, %s, %s)",
+            ("img-1", "m1", vec_a, "img-2", "m1", vec_b),
+        )
+    first = store.embeddings(conn, "m1")
+    assert first.matrix.shape == (1, 4), "initial bank holds 1 active non-ML decision"
+
+    caplog.set_level("INFO", logger=store.__name__)
+    caplog.clear()
+    put(conn, {**decision("S", "block", sig((flip(T, 20),)), "keep", decider="human"), "images": "img-2"})
+    after_insert = store.embeddings(conn, "m1")
+    assert after_insert is not first, "a new non-ML decision must invalidate the cached embedding bank"
+    assert after_insert.matrix.shape == (2, 4), "the reloaded bank includes the new non-ML decision"
+    assert len(caplog.records) == 1, "reloading after a new non-ML decision logs 1 INFO line"
+    assert "reloaded" in caplog.records[0].message, "invalidation reload is logged as reloaded"
+
+    caplog.clear()
+    at = "2026-12-12T00:00:00+00:00"
+    with db.transaction(conn):
+        retire_act = store.new_act(conn, "redecide", at)
+        store.retire(conn, [first_id], retire_act)
+    after_retire = store.embeddings(conn, "m1")
+    assert after_retire is not after_insert, "retiring a non-ML decision must invalidate the cached embedding bank"
+    assert after_retire.matrix.shape == (1, 4), "the retired non-ML decision is removed on reload"
+    assert len(caplog.records) == 1, "reloading after a non-ML retirement logs 1 INFO line"
+    assert "reloaded" in caplog.records[0].message, "retirement reload is logged as reloaded"
+
+    caplog.clear()
+    with db.transaction(conn):
+        restore_act = store.new_act(conn, f"junk undo {retire_act}", at, undoes=retire_act)
+        store.restore(conn, [first_id], restore_act)
+    after_restore = store.embeddings(conn, "m1")
+    assert after_restore is not after_retire, "restoring a non-ML decision must invalidate the cached embedding bank"
+    assert after_restore.matrix.shape == (2, 4), "the restored non-ML decision returns on reload"
+    assert len(caplog.records) == 1, "reloading after a non-ML restore logs 1 INFO line"
+    assert "reloaded" in caplog.records[0].message, "restore reload is logged as reloaded"
+
+    caplog.clear()
+    with db.transaction(conn):
+        ml_act = store.new_act(conn, "ml auto-junk chapter 2", at)
+        store.write(
+            conn,
+            [{**decision("S", "block", sig((flip(T, 30),)), "junk", decider=store.ML, at=at), "images": "img-ml"}],
+            ml_act,
+        )
+    after_ml = store.embeddings(conn, "m1")
+    assert after_ml is after_restore, "an ML act after a non-ML act must still leave the cached bank unchanged"
+    assert caplog.records == [], "cache hit after a later ML act logs no reload"
+
+
+@budget(load="db")
+def test_embedding_reload_logs_info_row_count_once_per_reload(conn, caplog, monkeypatch):
+    """First bank load logs 'loaded', cache hits log nothing, and version-change reloads log 'reloaded'."""
+    monkeypatch.setattr(store, "_emb_cached", [])
+    vecs = [
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes(),
+        np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float16).tobytes(),
+        np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float16).tobytes(),
+    ]
+    put(
+        conn,
+        {**decision("S1", "block", sig(), "junk", decider="claude"), "images": "img-3"},
+        {**decision("S2", "block", sig((flip(T, 20),)), "keep", decider="claude"), "images": "img-2"},
+        {**decision("S3", "block", sig((flip(T, 30),)), "junk", decider="human"), "images": "img-1"},
+    )
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding)"
+            " VALUES (%s, %s, %s), (%s, %s, %s), (%s, %s, %s)",
+            ("img-3", "m1", vecs[0], "img-2", "m1", vecs[1], "img-1", "m1", vecs[2]),
+        )
+    caplog.set_level("INFO", logger=store.__name__)
+    caplog.clear()
+    bank = store.embeddings(conn, "m1")
+    assert len(caplog.records) == 1, "initial load logs exactly 1 INFO line"
+    assert caplog.records[0].levelname == "INFO", "the embedding load log uses INFO level"
+    assert "loaded" in caplog.records[0].message, "a process's first load logs 'loaded'"
+    assert "reloaded" not in caplog.records[0].message, "first load is distinct from a cache-invalidation reload"
+    assert "3" in caplog.records[0].message, "the load log line names the loaded row count"
+    assert store.embeddings(conn, "m1") is bank, "a repeated read at the same version returns the cached bank"
+    assert len(caplog.records) == 1, "a cache hit emits no reload log line"
+
+    retired_by_an_act(conn, one(conn, "SELECT min(id) FROM junk_decision"))
+    reloaded = store.embeddings(conn, "m1")
+    assert reloaded is not bank, "a version change reloads the bank"
+    assert len(caplog.records) == 2, "version-change reload logs 1 new INFO line"
+    assert caplog.records[1].levelname == "INFO", "the embedding reload log uses INFO level"
+    assert "reloaded" in caplog.records[1].message, "a subsequent version-change reload logs 'reloaded'"
+    assert "2" in caplog.records[1].message, "the reload log line names the reloaded row count"
+
+
+@budget(load="db")
+def test_embedding_bank_sorts_by_decision_id_in_python_without_sql_order_by(conn):
+    """The embedding query drops SQL ORDER BY and sorts fetched rows deterministically by d.id in Python."""
+    vecs = [
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes(),
+        np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float16).tobytes(),
+        np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float16).tobytes(),
+    ]
+    put(
+        conn,
+        {**decision("S1", "block", sig(), "junk", decider="claude"), "images": "img-3"},
+        {**decision("S2", "block", sig((flip(T, 20),)), "keep", decider="claude"), "images": "img-2"},
+        {**decision("S3", "block", sig((flip(T, 30),)), "junk", decider="human"), "images": "img-1"},
+    )
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding)"
+            " VALUES (%s, %s, %s), (%s, %s, %s), (%s, %s, %s)",
+            ("img-3", "m1", vecs[0], "img-2", "m1", vecs[1], "img-1", "m1", vecs[2]),
+        )
+
+    seen_bank_sql: list[str] = []
+
+    class _ReversedCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def fetchall(self):
+            return sorted(self._inner.fetchall(), key=lambda r: int(r[0]), reverse=True)
+
+    class _ReversedBankConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def execute(self, query, params=None):
+            cur = self._inner.execute(query, params)
+            rendered = query.as_string(self._inner) if isinstance(query, sql.Composable) else str(query)
+            if "JOIN junk_decision d ON d.images = e.images" in rendered:
+                seen_bank_sql.append(rendered)
+                return _ReversedCursor(cur)
+            return cur
+
+    proxy: Any = _ReversedBankConn(conn)
+    bank = store.embeddings(proxy, "m1")
+    assert len(seen_bank_sql) == 1, "the bank SELECT query ran once"
+    assert "order by" not in seen_bank_sql[0].lower(), "the bank SELECT query must not do SQL ORDER BY"
+    assert bank.series.tolist() == ["S1", "S2", "S3"], "rows are sorted deterministically by d.id in Python"
+    assert bank.y.tolist() == [1, 0, 1], "verdict labels follow d.id order"
+    want_matrix = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=np.float32)
+    assert np.array_equal(bank.matrix, want_matrix), "embedding vectors follow d.id order"

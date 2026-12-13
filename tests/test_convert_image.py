@@ -1186,6 +1186,29 @@ def test_target_names_name_problems_and_extract_members_edge_cases(tmp_path):
 
 
 @budget(load="pure")
+@pytest.mark.parametrize(
+    "bad_name",
+    ["C:cover.jpg", "c:cover.jpg", "C:/cover.jpg", "/cover.jpg", "\\cover.jpg"],
+    ids=["drive-rel", "drive-rel-lower", "drive-abs", "posix-root", "win-root"],
+)
+def test_name_problems_refuses_drive_and_root_anchors(bad_name):
+    """name_problems refuses any page name carrying a drive or root anchor."""
+    probs = pages.name_problems(["001.jpg", bad_name])
+    assert probs, f"page name {bad_name!r} carries an anchor and must be refused"
+    assert any("anchor" in p for p in probs), f"problem must name the anchor rule: {probs}"
+
+
+@budget(load="pure")
+def test_target_names_prefixed_drive_anchor_is_refused_by_name_problems():
+    """A drive-anchored cover prefixed by target_names (000-C:cover.jpg) is still refused by name_problems."""
+    names = pages.target_names([("C:cover.jpg", images.JPEG), ("z.jpg", images.JPEG)])
+    assert names == ["000-C:cover.jpg", "001.jpg"], "target_names prefixes an out-of-order cover with its index"
+    probs = pages.name_problems(names)
+    assert probs, f"prefixed colon name {names!r} must still be refused"
+    assert any("anchor" in p for p in probs), f"problem must name the anchor/colon rule: {probs}"
+
+
+@budget(load="pure")
 def test_tools_run_and_tool_error_formatting_and_timeout(monkeypatch):
     """Checks ToolError.__str__ (bytes/str/None) and tools.run subprocess args, exit, and TimeoutExpired."""
     assert "bad\ufffd" in str(tools.ToolError(1, ["x"], b"", b"bad\xff"))

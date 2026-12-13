@@ -22,7 +22,7 @@ from PIL._imagingcms import CmsProfile
 
 from manga_pipeline import archive
 
-Image.MAX_IMAGE_PIXELS = None  # webtoon strips exceed Pillow's bomb guard legitimately (set once, for every module)
+Image.MAX_IMAGE_PIXELS = 125_000_000  # Pillow warns above 1x and raises DecompressionBombError above 2x (250 MP)
 # registers JPEG XL with Pillow, for every module that decodes (SPEC "Conversion")
 importlib.import_module("pillow_jxl")
 

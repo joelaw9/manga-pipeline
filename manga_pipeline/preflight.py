@@ -182,20 +182,21 @@ def staging_folder(cfg: config.Config) -> str | None:
 
 
 def share_folders(cfg: config.Config) -> str | None:
-    """Check that the share folders exist and paths.retention is on the filesystem of paths.downloads and paths.library.
+    """Check that the share folders exist and paths.retention shares a filesystem with downloads, library and staging.
 
-    The folders: paths.downloads and its Suwayomi mangas folder, paths.library, paths.retention, paths.candidates and
-    paths.covers.
+    The folders: paths.downloads and its Suwayomi mangas folder, paths.library, paths.staging, paths.retention,
+    paths.candidates and paths.covers.
     """
     missing = _missing_folders(
-        cfg, ("downloads", ("downloads", suwayomi.MANGAS_FOLDER), "library", "retention", "candidates", "covers")
+        cfg,
+        ("downloads", ("downloads", suwayomi.MANGAS_FOLDER), "library", "staging", "retention", "candidates", "covers"),
     )
     if missing:
         return missing
-    # A download is moved to retention by a rename, and a rewritten library file kept there by a hard link (SPEC
-    # "Retroactive updates"): neither crosses filesystems.
+    # Downloads move to retention by rename, staged CBZs rename into the library, and library files or adopted links
+    # hard-link between retention, staging and the library (SPEC "Retroactive updates"): none crosses filesystems.
     retention = config.abs_path(cfg["paths"]["retention"])
-    for key in ("downloads", "library"):
+    for key in ("downloads", "library", "staging"):
         try:
             if config.abs_path(cfg["paths"][key]).stat().st_dev != retention.stat().st_dev:
                 return f"paths.retention is not on the same filesystem as paths.{key}"

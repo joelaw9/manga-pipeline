@@ -6,6 +6,8 @@ Ported from the bulk converter's tests/test_formats.py and tests/test_alpha_page
 """
 
 import io
+import struct
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -732,3 +734,23 @@ def test_measure_pages_rejects_mismatched_known_page_count(tmp_path):
     known1 = {0: measured2[0]}
     with pytest.raises(ValueError, match="known page indexes"):
         images.measure_pages(cbz2, known=known1)
+
+
+def _png_header(width: int, height: int) -> bytes:
+    """Return a minimal PNG carrying only an IHDR of (width, height) and IEND."""
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+
+
+@budget(load="pure")
+def test_decompression_bomb_header_raises_decompression_bomb_error():
+    """A 16000x16000 (256 MP) PNG header exceeds Pillow's 2x pixel cap (250 MP) and raises DecompressionBombError."""
+    assert Image.MAX_IMAGE_PIXELS == 125_000_000, "Pillow pixel limit must be 125 MP (bomb error above 250 MP)"
+    bomb = _png_header(16_000, 16_000)
+    with pytest.raises(Image.DecompressionBombError):
+        images.open_image(bomb)

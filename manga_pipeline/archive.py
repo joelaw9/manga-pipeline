@@ -4,14 +4,15 @@ Which members are pages and in what order, the content digest, and the determini
 bulk converter's optimizer/formats.py
 (archive half), pipeline.repack and record.pages_digest.
 
-A file on the share is written as <name>.part, renamed over its target, then tested (size and zip test), so a reader
-never sees half a file.
+A file on the share is written as <name>.part, fsynced and tested, then renamed over its target (and the parent folder
+fsynced on POSIX), so a reader never sees half a file and a failed write leaves any existing target untouched.
 """
 
 import hashlib
 import os
 import re
 import struct
+import sys
 import zipfile
 import zlib
 from collections.abc import Iterable
@@ -107,17 +108,20 @@ def sha1(data: bytes) -> str:
     return hashlib.sha1(data, usedforsecurity=False).hexdigest()
 
 
-def pages_digest(cbz: Path) -> str:
+def pages_digest(cbz: Path) -> str | None:
     r"""Return the content digest (SPEC "Bad downloads"): sha256 of the ordered page sha1 list, "\n"-joined.
 
-    The bulk converter's record.pages_digest exactly, so its records' `pages_digest` compare with it.
+    None when the archive holds no pages (same value as an unreadable archive). The bulk converter's
+    record.pages_digest exactly, so its records' `pages_digest` compare with it.
     """
     with zipfile.ZipFile(cbz) as z:
         return sha1s_digest([sha1(z.read(n)) for n in archive_pages(z.namelist())])
 
 
-def sha1s_digest(sha1s: list[str]) -> str:
-    r"""Return the content digest of pages by their ordered sha1s: sha256 of the list, "\n"-joined."""
+def sha1s_digest(sha1s: list[str]) -> str | None:
+    r"""Return the content digest of pages by their ordered sha1s: sha256 of the list, "\n"-joined, or None if empty."""
+    if not sha1s:
+        return None
     return hashlib.sha256("\n".join(sha1s).encode()).hexdigest()
 
 
@@ -170,33 +174,50 @@ def _zip_info(name: str) -> zipfile.ZipInfo:
     return info
 
 
-def _write_zip(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
-    with zipfile.ZipFile(dest, "w", zipfile.ZIP_STORED) as z:
-        for name, data in members:
-            z.writestr(_zip_info(name), data)
+def fsync_dir(path: Path) -> None:
+    """Flush directory entries of path to disk on POSIX; no-op on Windows."""
+    if sys.platform == "win32":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_zip(dest: Path, members: Iterable[tuple[str, bytes]], *, sync: bool = True) -> int:
+    with dest.open("wb") as f:
+        with zipfile.ZipFile(f, "w", zipfile.ZIP_STORED) as z:
+            for name, data in members:
+                z.writestr(_zip_info(name), data)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
     return dest.stat().st_size
 
 
 def write_local(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
     """Write a store-mode CBZ in local scratch directly (caller runs post-check before streaming to staging)."""
-    return _write_zip(Path(dest), members)
+    return _write_zip(Path(dest), members, sync=False)
 
 
 def write(dest: Path, members: Iterable[tuple[str, bytes]]) -> int:
     """Write a store-mode CBZ of members ([(name, bytes)], stored in that order) at dest; return dest's size.
 
-    Fixed date, attributes and system, so the same members give byte-identical archives. Written as dest.part, renamed
-    over dest, then tested; a write that raises before the rename removes dest.part.
+    Fixed date, attributes and system, so the same members give byte-identical archives. Written, fsynced and tested as
+    dest.part, then renamed over dest (and the parent folder fsynced on POSIX); a write or test that raises removes
+    dest.part and leaves any existing dest untouched.
     """
     dest = Path(dest)
     part = dest.with_name(dest.name + ".part")
     try:
         size = _write_zip(part, members)
+        test(part, size)
         part.replace(dest)
     except BaseException:
         part.unlink(missing_ok=True)
         raise
-    test(dest, size)
+    fsync_dir(dest.parent)
     return size
 
 
@@ -215,7 +236,10 @@ def _verify_copy(dest: Path, expected_size: int, expected_sha256: str) -> None:
 
 
 def stream_copy(src: Path, dest: Path) -> int:
-    """Stream src to dest via dest.part and verify dest by size and 1 sequential SHA-256 read; return dest's size."""
+    """Stream src to dest via dest.part, verifying dest.part by size and SHA-256 before renaming; return dest's size.
+
+    Flushes and fsyncs dest.part before verification, then fsyncs dest's parent folder on POSIX after renaming.
+    """
     src, dest = Path(src), Path(dest)
     part = dest.with_name(dest.name + ".part")
     expected = hashlib.sha256()
@@ -226,15 +250,14 @@ def stream_copy(src: Path, dest: Path) -> int:
                 out.write(chunk)
                 expected.update(chunk)
                 size += len(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        _verify_copy(part, size, expected.hexdigest())
         part.replace(dest)
     except BaseException:
         part.unlink(missing_ok=True)
         raise
-    try:
-        _verify_copy(dest, size, expected.hexdigest())
-    except BaseException:
-        dest.unlink(missing_ok=True)
-        raise
+    fsync_dir(dest.parent)
     return size
 
 
@@ -353,6 +376,7 @@ def append_member(cbz: Path, name: str, data: bytes) -> int:
             out.flush()
             os.fsync(out.fileno())
         bak_part.replace(bak)
+        fsync_dir(bak.parent)
     except BaseException:
         bak_part.unlink(missing_ok=True)
         raise
