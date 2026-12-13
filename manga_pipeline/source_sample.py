@@ -198,7 +198,8 @@ def _cut_notes(edit: plan.ChapterEdit, n: int) -> list[str]:
         notes.append(f"cut pages: {joined} of {n} pages are the rest of the page before (convert joins them)")
     if edit["split_pages"] is not None:
         notes.append(
-            f"re-sliced pages: its {n} images are {edit['split_pages']} pages cut otherwise (convert cuts them back)"
+            f"re-sliced pages: its {n} images are {edit['split_pages']} pages sliced at other heights "
+            "(convert cuts them back)"
         )
     elif edit["split"]:
         notes.append(f"stitched pages: its {n} images hold whole pages joined (convert cuts them apart)")
