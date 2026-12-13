@@ -5,16 +5,21 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from PIL import Image
 
 from manga_pipeline import config, intake, process, source_sample, validation
+from manga_pipeline.junk import chapter_scan
 
 from tests.builders import settle
 from tests.source_world import FILES, candidate, link, main, make_world, pages, zipped
 from tests.timing import budget
 from tests.world import credit_page, decide_junk
+
+if TYPE_CHECKING:
+    from manga_pipeline.convert import plan
 
 
 @pytest.fixture
@@ -233,3 +238,36 @@ def test_measure_and_sample_read_the_library_under_a_windows_share_root(world, c
     assert ran.code == 0, ran
     assert file_line(ran.lines, 5).endswith(": better: would replace")
     assert "  published: pages 3, width 16," in ran.lines[3], "the library file read under the root"
+
+
+@budget(load="db", seconds=4)
+def test_strip_sample_uses_strip_junk_width_not_median_width(world, monkeypatch, capsys):
+    """Computes sampled strip junk with strip.junk_width (mode 1000) rather than all-page median width (900)."""
+    world.rows("UPDATE series_conversion SET layout = 'strip' WHERE series_id = 1 RETURNING series_id")
+
+    def mixed_pages(seed):
+        out = []
+        for i, (width, height) in enumerate([(600, 900), (800, 1200), (1000, 1500), (1000, 1500)]):
+            buf = io.BytesIO()
+            Image.new("RGB", (width, height), (30 + i * 40 + int(seed), 80, 180)).save(buf, "PNG")
+            out.append(buf.getvalue())
+        return out
+
+    manga, _ = offered(world, mixed_pages)
+    edit: plan.ChapterEdit = {
+        "drop_pages": [],
+        "bands": [],
+        "join": [],
+        "split": False,
+        "split_pages": None,
+        "strip_removed": [{"start": 0, "end": 100, "why": "credit"}],
+        "blank": [],
+    }
+    monkeypatch.setattr(source_sample, "_junk", lambda _s, _p, _m: chapter_scan.Applied(edit, [], [], None, []))
+    ran = sample(world, capsys, manga, "--chapters", "1")
+    assert ran.code == 0, ran
+    cand_line = next(line for line in ran.lines if line.startswith("  candidate: "))
+    assert "width 900," in cand_line, "candidate width stays median_page_width (900)"
+    assert "junk 100," in cand_line, (
+        "sampled strip junk uses strip.junk_width (mode 1000 -> 100), not median width (900 -> 111.1)"
+    )

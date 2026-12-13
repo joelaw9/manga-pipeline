@@ -19,6 +19,7 @@ from manga_pipeline import (
     measures,
     redownload,
     source_review,
+    strip,
     validation,
     workflow,
 )
@@ -124,7 +125,7 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
     candidate = library_copy.Copy(
         library_copy.measured(head, measures.summary(verdict.pages), measures.bits_per_pixel(verdict.pages)),
         library_copy.rating(suwayomi.chapter_file(hit["scanlator"], hit["name"]).removesuffix(".cbz")),
-        measures.junk(applied.edit, s.layout, measures.summary(verdict.pages)["median_page_width"] or 0),
+        strip.junk_of(applied.edit, s.layout, verdict.pages),
     )
     published = library_copy.published_copy(s.ctx, row, s.layout)
     outcome = library_copy.decide(candidate, published, s.layout)

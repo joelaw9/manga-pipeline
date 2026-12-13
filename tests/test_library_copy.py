@@ -25,16 +25,17 @@ from manga_pipeline import (
     intake,
     library_copy,
     measures,
+    page_store,
     process,
     retention,
     workflow,
 )
 from manga_pipeline.junk import ocr, review
-from manga_pipeline.stages import junk
+from manga_pipeline.stages import junk, publish
 
 from tests import pages as fx
 from tests import test_rewrites as rewrites
-from tests.builders import add_chapter, present
+from tests.builders import add_chapter, add_series, present, site_cfg
 from tests.fakes.suwayomi import page as fake_page
 from tests.timing import budget
 from tests.world import World, cbz, decide_junk
@@ -1157,4 +1158,105 @@ def test_a_strip_copy_is_the_same_chapter_after_junk_and_takes_its_file(tmp_path
     ((stage, status, file_id),) = world.rows("SELECT stage, status, published_file_id FROM chapter")
     assert (stage, status, file_id) == ("comicinfo", "ready", 2), (
         "4500 against 5850 less 1350: the same chapter after junk (not before), and less junk removed: better"
+    )
+
+
+def _measured_strip_pages() -> list[images.MeasuredPage]:
+    """Return 4 measured strip pages where cover.jpg + mixed widths make median (900) differ from strip mode (1000)."""
+    specs = [("cover.jpg", 500, 800), ("001.jpg", 800, 1200), ("002.jpg", 1000, 1500), ("003.jpg", 1000, 1500)]
+    return [
+        {
+            "index": i,
+            "name": name,
+            "bytes": w * h // 8,
+            "sha1": f"{i:040x}",
+            "width": w,
+            "height": h,
+            "format": "jpg",
+            "blank": False,
+            "phash": f"{i:016x}",
+            "junk_signature": None,
+            "colour_class": "colour",
+            "chroma": "420",
+        }
+        for i, (name, w, h) in enumerate(specs)
+    ]
+
+
+@budget(load="db")
+def test_publish_row_values_uses_strip_junk_width_not_median_width(tmp_path):
+    """Stores strip junk using content mode width (1000) while keeping median_page_width over all pages (900)."""
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Solo Leveling")
+        cid = add_chapter(
+            conn,
+            sid,
+            json.dumps(["grp", None, "", "5", ""]),
+            stage="publish",
+            status="ready",
+            download_path="downloads/Src/Solo Leveling/Ch 5.cbz",
+            staged_size=1024,
+            comicinfo_series="Solo Leveling",
+            comicinfo_number="5",
+            convert_result=json.dumps({"cover": None}),
+        )
+        edit = {
+            "drop_pages": [],
+            "bands": [],
+            "join": [],
+            "split": False,
+            "split_pages": None,
+            "strip_removed": [{"start": 0, "end": 100, "why": "credit"}],
+            "blank": [],
+        }
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'computed')", (sid,)
+            )
+            conn.execute("UPDATE chapter SET naming_kind = 'main', naming_volume_source = 'none' WHERE id = %s", (cid,))
+            page_store.save(conn, cid, _measured_strip_pages())
+            conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, %s)", (cid, json.dumps(edit)))
+        chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        values = publish.row_values(conn, chapter)
+    assert values["median_page_width"] == 900, "median_page_width stays the median over all pages"
+    assert values["junk"] == 100.0, "strip junk divides removed rows by strip.junk_width (1000), not median (900)"
+
+
+@budget(load="db")
+def test_library_copy_after_junk_uses_strip_junk_width_not_median_width(tmp_path):
+    """Judges a strip copy's junk at content mode width (1000) so less-junk comparison is not skewed by median (900)."""
+    cfg = site_cfg(tmp_path)
+    lib_file = config.abs_path(cfg["paths"]["library"]) / "Solo Leveling" / "Ch.5.cbz"
+    lib_file.parent.mkdir(parents=True, exist_ok=True)
+    lib_file.write_bytes(cbz(seed="published 5"))
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Solo Leveling")
+        cid = add_chapter(
+            conn,
+            sid,
+            json.dumps(["grp", None, "", "5", ""]),
+            stage="junk",
+            status="claimed",
+            claimed_by="process",
+            download_path="downloads/Src/Solo Leveling/Ch 5.cbz",
+        )
+        # 4 pages: strip_length = 1600 + 1500 + 1500 + 1500 = 6100; at mode width 1000, 1000 removed rows -> junk
+        # 1000.0 (at median width 900 it would be 1111.11). Against published junk 1550.0, 1000.0 < 1550 - 500 -> Take.
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'computed')", (sid,)
+            )
+            conn.execute(
+                """INSERT INTO published_file (library_path, series_id, identity, source, state, pages_in,
+                    median_page_width, strip_length, origin, bpp, junk, cover_state)
+                VALUES (%s, %s, %s, %s, 'confirmed', 4, 900, 6650, 'pipeline', 1.0, 1550.0, 'none')""",
+                (config.to_stored(cfg, lib_file), sid, json.dumps(["grp", None, "", "5", ""]), BEST),
+            )
+            page_store.save(conn, cid, _measured_strip_pages())
+        chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": [{"start": 0, "end": 1000, "why": "credit"}]}
+        verdict = library_copy.after_junk(workflow.context(cfg, conn, "process"), chapter, edit)
+    assert isinstance(verdict, library_copy.Take), (
+        "at strip.junk_width 1000, junk is 1000.0 (< 1550 - 500), so the copy is better; at median 900 it would drop"
     )

@@ -29,6 +29,7 @@ from manga_pipeline import (
     page_store,
     retention,
     rewrite_covers,
+    strip,
     validation,
     volumes,
     workflow,
@@ -352,7 +353,7 @@ def _copy_of(
     ours = dataclasses.replace(  # as publish.row_values stores them: only the lengths leave a 000_cover page out
         measured(what, measures.summary(pages), bpp), pages_in=lengths.pages_in, strip_length=lengths.strip_length
     )
-    junk = measures.junk(edit, layout, ours.median_page_width)
+    junk = strip.junk_of(edit, layout, pages)
     ours_copy = Copy(ours, rating(PurePosixPath(chapter["download_path"]).stem), junk)
     return ours_copy, published_copy(ctx, published, layout), layout
 

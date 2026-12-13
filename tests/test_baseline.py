@@ -1097,3 +1097,16 @@ def test_record_covers_skips_invalid_volumes_and_chapter_junk_reraises_share_err
     monkeypatch.setattr("zipfile.ZipFile", share_io_error)
     with pytest.raises(workflow.Unreachable), workflow.share_errors():
         baseline.chapter_junk(tmp_path, chapter, "strip")
+
+
+@budget(load="fs")
+def test_chapter_junk_ignores_cover_named_pages_and_uses_strip_mode_width(tmp_path):
+    """Excludes cover.jpg and uses strip.junk_width over content pages for bulk strip records."""
+    cbz_path = tmp_path / "Ch.1.cbz"
+    cbz_path.write_bytes(_zip_pages([("cover.jpg", (1200, 1800)), ("001.png", (800, 2000))]))
+    chapter = _strip_chapter([{"start": 0, "end": 400, "why": "credit"}])
+    assert baseline.chapter_junk(tmp_path, chapter, "strip") == 500.0, (
+        "cover.jpg (1200 px) is excluded so 400 removed rows divide by content width 800 (-> 500.0), not median 1000"
+    )
+    cbz_path.write_bytes(_zip_pages([("cover.jpg", (1200, 1800))]))
+    assert baseline.chapter_junk(tmp_path, chapter, "strip") is None, "a strip CBZ with only cover pages gives None"

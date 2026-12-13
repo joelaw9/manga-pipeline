@@ -81,7 +81,7 @@ def bits_per_pixel(pages: Sequence[StoredPage]) -> float:
 def junk(edit: JunkEdit, layout: str, width: int) -> float:
     """Return how much junk an edit removes (SPEC "Library copies").
 
-    Pages dropped (layout pages), or strip rows removed per 1000 px of the page width (layout strip; the gutter
+    Pages dropped (layout pages), or strip rows removed per 1000 px of the strip width (layout strip; the gutter
     rule's join rows left out).
     """
     if layout == "pages":
