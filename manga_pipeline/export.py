@@ -19,6 +19,7 @@ from manga_pipeline import (
     kavita_link,
     notify,
     preflight,
+    rename,
     retention,
     rewrite,
     workflow,
@@ -206,13 +207,16 @@ def _in_kavita(ctx: workflow.Context, series_id: int) -> bool:
 def folder_moved(ctx: workflow.Context, series_id: int) -> bool:
     """Return whether a Kavita series' files lie elsewhere than its recorded folder (or in no single folder).
 
-    Then the series is needs_human, naming both, and nothing is published into it. A new series (no Kavita id) is not
+    Then the series is needs_human, naming both, and nothing is published into it. When Kavita's folder is the series'
+    `series rename` target (override-file share read wrapped in `workflow.share_errors`), ready chapters at publish are
+    rewound to comicinfo so `retry --series` then `series rename` can finish it. A new series (no Kavita id) is not
     checked, nor one Kavita no longer holds (confirm reports that, with its fix).
     """
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (series_id,))
     kid = series["kavita_series_id"]
-    if kid is None or ctx.kavita.series(kid) is None:
+    if kid is None or (kavita := ctx.kavita.series(kid)) is None:
         return False
+    is_target = False
     try:
         found = kavita_link.library_folder(ctx.cfg, ctx.kavita.series_folder(kid))
     except (kavita_client.FolderError, config.PathError, ValueError) as e:  # ValueError: a path under no map prefix
@@ -221,9 +225,19 @@ def folder_moved(ctx: workflow.Context, series_id: int) -> bool:
         if found == series["folder"]:
             return False
         reason = f"its folder is {series['folder']}, but Kavita holds its files in {found}"
-    reason += ": nothing is published into it (series link, then retry --series)"
+        with workflow.share_errors():
+            is_target = rename.target_folder(ctx.cfg, ctx.conn, series, kavita) == found
+    hint = "retry --series, then series rename" if is_target else "series link, then retry --series"
+    reason += f": nothing is published into it ({hint})"
+    stale: list[str] = []
     with db.transaction(ctx.conn):
+        if is_target:
+            stale = workflow.rewind_publish(ctx.conn, series_id)
         workflow.needs_human(ctx.conn, "series", series_id, reason)
+    if stale:
+        with workflow.share_errors():
+            for path in stale:
+                config.to_local(ctx.cfg, path).unlink(missing_ok=True)
     log.warning("%s: series %s (%s): %s", ctx.part, series_id, series["name"], reason)
     return True
 

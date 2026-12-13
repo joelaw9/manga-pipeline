@@ -1029,3 +1029,79 @@ def test_is_dropped_and_not_dropped_agree(tmp_path, last_error, dropped):
 )
 def test_may_drop_at_a_droppable_stage_or_any_stage_naming_its_file(stage, file_id, want):
     assert workflow.may_drop(stage, file_id) is want, "DROPPABLE stages, and every stage for a chapter naming its file"
+
+
+@budget(load="db")
+def test_rewind_publish_moves_ready_publish_chapters_to_comicinfo_and_clears_metadata_rewrite_staging(tmp_path):
+    """Rewinds ready publish chapters to comicinfo and clears staging only for metadata rewrites."""
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, name="Alpha")
+        dl = add_chapter(
+            conn,
+            sid,
+            '["",null,null,1,""]',
+            stage="publish",
+            status="ready",
+            staged_path="staging/dl.cbz",
+            staged_size=100,
+            library_path="library/Alpha/Ch.1.cbz",
+            comicinfo_series="Alpha",
+            naming_kind="main",
+        )
+        meta_rw = add_chapter(
+            conn,
+            sid,
+            '["",null,null,2,""]',
+            kind="rewrite",
+            stage="publish",
+            status="ready",
+            staged_path="staging/meta.cbz",
+            staged_size=200,
+            library_path="library/Alpha/Vol.1 Ch.2.cbz",
+            comicinfo_series="Alpha",
+            naming_kind="main",
+        )
+        cover_rw = add_chapter(
+            conn,
+            sid,
+            '["",null,null,3,""]',
+            kind="rewrite",
+            stage="publish",
+            status="ready",
+            staged_path="staging/cover.cbz",
+            staged_size=300,
+            library_path="library/Alpha/Vol.1 Ch.3.cbz",
+            comicinfo_series="Alpha",
+            naming_kind="main",
+            convert_result='{"action":"insert","volume":"1","cover_sha256":"abc","delta":1}',
+        )
+        untouched = add_chapter(
+            conn,
+            sid,
+            '["",null,null,4,""]',
+            stage="confirm",
+            status="waiting",
+            waiting_on="kavita_scan",
+            staged_path="staging/done.cbz",
+            staged_size=400,
+            library_path="library/Alpha/Ch.4.cbz",
+            comicinfo_series="Alpha",
+            naming_kind="main",
+        )
+        with pytest.raises(RuntimeError, match="rewind_publish"):
+            workflow.rewind_publish(conn, sid)
+        with db.transaction(conn):
+            stale = workflow.rewind_publish(conn, sid)
+        assert stale == ["staging/meta.cbz"], "only metadata-rewrite staging paths (convert_result IS NULL) are cleared"
+        rows = conn.execute(
+            """SELECT id, stage, status, staged_path, staged_size, library_path, comicinfo_series, naming_kind
+            FROM chapter WHERE series_id = %s ORDER BY id""",
+            (sid,),
+        ).fetchall()
+    assert [tuple(r) for r in rows] == [
+        (dl, "comicinfo", "ready", "staging/dl.cbz", 100, None, None, None),
+        (meta_rw, "comicinfo", "ready", None, None, "library/Alpha/Vol.1 Ch.2.cbz", "Alpha", "main"),
+        (cover_rw, "comicinfo", "ready", "staging/cover.cbz", 300, "library/Alpha/Vol.1 Ch.3.cbz", "Alpha", "main"),
+        (untouched, "confirm", "waiting", "staging/done.cbz", 400, "library/Alpha/Ch.4.cbz", "Alpha", "main"),
+    ]

@@ -30,10 +30,11 @@ RESCAN_MINUTES = 10  # a scan requested while one runs does not work: request ag
 POLL_SECONDS = 30
 # A folder rename the share denies right after the folder's files were rewritten is tried again once, after this
 FOLDER_RETRY_SECONDS = 10
-# A series a rename may act on: status ok, Kavita holds it, a folder, its check completed, a baseline or admitted new.
-ELIGIBLE = sql.SQL("""(s.status = 'ok' AND s.kavita_series_id IS NOT NULL AND s.folder IS NOT NULL
+# A series a rename may act on: Kavita holds it, a folder, its check completed, a baseline or admitted new; status ok.
+_ELIGIBLE_SERIES = sql.SQL("""(s.kavita_series_id IS NOT NULL AND s.folder IS NOT NULL
     AND (s.baseline_at IS NOT NULL OR s.origin = 'new')
     AND EXISTS (SELECT 1 FROM series_check k WHERE k.series_id = s.id AND k.data_version > 0))""")
+ELIGIBLE = sql.SQL("(s.status = 'ok' AND {})").format(_ELIGIBLE_SERIES)
 # Archive kinds Kavita reads as chapters (name endings, any case): a file of these in a series folder must have its
 # row, as it is rewritten
 ARCHIVES = (".cbz", ".cbr", ".cb7", ".cbt", ".zip", ".rar", ".7z", ".7zip", ".tar.gz")
@@ -210,21 +211,30 @@ def read_db(
     )
 
 
+def _override_name(cfg: config.Config, rules_key: str) -> str | None:
+    """Return the override file's `name` (None when unset); _LeftError for a malformed or unreadable file.
+
+    A share error raises as it is: the share's, not the file's.
+    """
+    try:
+        return volumes.override_name(config.abs_path(cfg["paths"]["naming_overrides"]), rules_key)
+    except volumes.OverrideError as e:
+        raise _LeftError(str(e)) from e
+    except OSError as e:
+        if errors.is_share_error(e):
+            raise  # the share's, not the file's: the caller's to report
+        msg = f"its override file cannot be read: {e}"
+        raise _LeftError(msg) from e
+
+
 def with_override(cfg: config.Config, one: Planned) -> Planned:
     """Return the plan with its override file's name, or why it cannot be read (a share read: outside any snapshot)."""
     if one.problem:
         return one
     try:
-        return replace(
-            one,
-            override=volumes.override_name(config.abs_path(cfg["paths"]["naming_overrides"]), one.series["rules_key"]),
-        )
-    except volumes.OverrideError as e:
+        return replace(one, override=_override_name(cfg, one.series["rules_key"]))
+    except _LeftError as e:
         return replace(one, problem=str(e))
-    except OSError as e:
-        if errors.is_share_error(e):
-            raise  # the share's, not the file's: the caller's to report
-        return replace(one, problem=f"its override file cannot be read: {e}")
 
 
 def _own_keys(series: db.Row) -> set[str]:
@@ -232,11 +242,23 @@ def _own_keys(series: db.Row) -> set[str]:
     return {series_name.series_key(series["id"]), series_name.kavita_key(series["kavita_series_id"])}
 
 
+def _kavita_own(series: db.Row, kavita: Series) -> series_name.Own:
+    """Return a series' own names from Kavita's record and its stored ComicInfo.xml name."""
+    return series_name.Own(
+        kavita["name"], kavita.get("localizedName"), kavita.get("originalName"), series["comicinfo_series"]
+    )
+
+
+def _chosen(series: db.Row, own: series_name.Own, records: SeriesRecords, override: str | None) -> series_name.Chosen:
+    """Return the rule's chosen names for a series from its own names, stored records and override file."""
+    return series_name.chosen(own, records, override or series["admit_name"])
+
+
 def _names(
     one: Planned, own: series_name.Own, kavita_localized: str | None, holders: Sequence[series_name.Holders]
 ) -> Planned:
     """Return the plan with the rule's names (a taken romanized name left out) and what is due."""
-    chosen = series_name.chosen(own, one.records, one.override or one.series["admit_name"])
+    chosen = _chosen(one.series, own, one.records, one.override)
     if chosen.romaji and series_name.taken(chosen.romaji, holders, _own_keys(one.series)):
         log.info("series %s: its romanized name %r is taken: left out", one.series["id"], chosen.romaji)
         chosen = replace(chosen, romaji="")
@@ -306,9 +328,7 @@ def _decide(
     kavita = listing.get(series["kavita_series_id"])
     if kavita is None:
         return replace(one, problem=f"Kavita does not list series {series['kavita_series_id']}")
-    own = series_name.Own(
-        kavita["name"], kavita.get("localizedName"), kavita.get("originalName"), series["comicinfo_series"]
-    )
+    own = _kavita_own(series, kavita)
     one = _names(replace(one, kavita=kavita, folder=series["folder"]), own, kavita.get("localizedName"), holders)
     if not one.due.any():
         return one
@@ -325,24 +345,26 @@ class _LeftError(Exception):
     """The series is left as it is: the message says why."""
 
 
+def _target(stored: str, name: str) -> str:
+    """Return the stored folder a rename to `name` moves `stored` to; _LeftError when `name` leaves no folder name."""
+    safe = names.folder_name(name)
+    if not safe:
+        msg = "its name leaves no folder name once made safe"
+        raise _LeftError(msg)
+    return str(PurePosixPath(stored).parent / safe)
+
+
 def _folders(cfg: config.Config, one: Planned) -> Planned:
     """Return the plan with its folder (where its files are now) and target; _LeftError when they do not fit.
 
     The parent folder is listed once and names compared exactly, so a case-only rename is seen on a share that ignores
-    case too. After a stop past the folder rename, the old folder is gone and the target holds every published name.
-    When files are rewritten, the folder must hold no archive (ARCHIVES) the series has no row for: it would keep the
-    old name.
+    case too. Every published name must be in the folder (after a stop past the folder rename, the old folder is gone
+    and the target holds every published name). When files are rewritten, the folder must hold no archive (ARCHIVES)
+    the series has no row for: it would keep the old name.
     """
     stored = one.series["folder"]
     parent = PurePosixPath(stored).parent
-    if one.due.folder:
-        safe = names.folder_name(one.chosen.name)
-        if not safe:
-            msg = "its name leaves no folder name once made safe"
-            raise _LeftError(msg)
-        target = str(parent / safe)
-    else:
-        target = stored
+    target = _target(stored, one.chosen.name) if one.due.folder else stored
     old, new = config.to_local(cfg, stored), config.to_local(cfg, target)
     if not errors.exists(old.parent):
         msg = f"its parent folder {parent} is missing"
@@ -350,26 +372,51 @@ def _folders(cfg: config.Config, one: Planned) -> Planned:
     there = {p.name for p in old.parent.iterdir()}
     published = {PurePosixPath(f.path).name for f in one.files}
     if old.name not in there:
-        if target != stored and new.name in there and published and published <= {p.name for p in new.iterdir()}:
-            one = replace(one, folder=target, target=target)
-        else:
+        now_names: set[str] = (
+            {p.name for p in new.iterdir()} if target != stored and new.name in there and published else set()
+        )
+        if not (published and published <= now_names):
             msg = f"its folder {stored} is missing"
             raise _LeftError(msg)
-    elif target != stored:
-        others = [n for n in there if n != old.name]  # a listing holds the names as they are: no case-only twin
-        if taken := series_name.folder_taken(one.chosen.name, others):
+        one = replace(one, folder=target, target=target)
+    else:
+        if target != stored and (
+            taken := series_name.folder_taken(one.chosen.name, [n for n in there if n != old.name])
+        ):
             msg = f"the folder name is taken by {parent / taken}"
             raise _LeftError(msg)
         one = replace(one, target=target)
-    else:
-        one = replace(one, target=target)
-    if one.due.files or one.due.marked:
-        now = config.to_local(cfg, one.folder)
-        stray = sorted(p.name for p in now.iterdir() if p.name.lower().endswith(ARCHIVES) and p.name not in published)
-        if stray:
-            msg = f"{one.folder} holds files the series has no row for: {', '.join(stray[:3])}"
+        now_names = {p.name for p in old.iterdir()}
+        if missing := sorted(published - now_names):
+            msg = f"{one.folder} is missing published files: {', '.join(missing[:3])}"
             raise _LeftError(msg)
+    if (one.due.files or one.due.marked) and (
+        stray := sorted(n for n in now_names if n.lower().endswith(ARCHIVES) and n not in published)
+    ):
+        msg = f"{one.folder} holds files the series has no row for: {', '.join(stray[:3])}"
+        raise _LeftError(msg)
     return one
+
+
+def target_folder(cfg: config.Config, conn: db.Connection, series: db.Row, kavita: Series) -> str | None:
+    """Return the stored folder `series rename` would move the series to, or None when none is eligible or due.
+
+    An unreadable or malformed override file gives None (a share error raises).
+    """
+    if (
+        conn.execute(
+            sql.SQL("SELECT 1 FROM series s WHERE s.id = %s AND {}").format(_ELIGIBLE_SERIES), (series["id"],)
+        ).fetchone()
+        is None
+    ):
+        return None
+    try:
+        override = _override_name(cfg, series["rules_key"])
+        chosen = _chosen(series, _kavita_own(series, kavita), merge.stored_records(conn, series["id"]), override)
+        target = _target(series["folder"], chosen.name)
+    except _LeftError:
+        return None
+    return None if target == series["folder"] else target
 
 
 def _moved(one: Planned, path: str) -> str:
