@@ -611,7 +611,7 @@ def _rewrite_file(cfg: config.Config, stored: str, chosen: series_name.Chosen) -
     part = file.with_name(f"{file.name}.part")
     part.unlink(missing_ok=True)  # a stopped run's leftover
     retention.put_library(cfg, file)
-    rewrite.copy_replacing(file, part, archive.COMICINFO, data)
+    rewrite.copy_replacing(file, part, data)
     part.replace(file)
 
 

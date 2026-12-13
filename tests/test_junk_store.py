@@ -1446,3 +1446,25 @@ def test_embedding_bank_sorts_by_decision_id_in_python_without_sql_order_by(conn
     assert bank.y.tolist() == [1, 0, 1], "verdict labels follow d.id order"
     want_matrix = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=np.float32)
     assert np.array_equal(bank.matrix, want_matrix), "embedding vectors follow d.id order"
+
+
+@budget(load="pure")
+def test_decisions_of_rows_include_ml_false_excludes_own_ml_and_exposes_shadowed_keeps():
+    """include_ml=False filters active own-series ml rows while preserving global and agreement keeps."""
+    rows = [
+        stored(1, "S", "block", sig(), "junk", decider="ml"),
+        stored(2, store.GLOBAL, "block", sig(), "keep", decider="human"),
+        stored(3, "S", "block", sig((FAR_TILES[0],)), "junk", decider="ml"),
+        stored(4, "Other A", "block", sig((FAR_TILES[0],)), "keep", decider="human"),
+        stored(5, "Other B", "block", sig((FAR_TILES[0],)), "keep", decider="human"),
+    ]
+    idx = store.index_of(rows)
+    with_ml = store.Decisions.of_rows(idx, "S", [])
+    without_ml = store.Decisions.of_rows(idx, "S", [], include_ml=False)
+    assert present(with_ml.decide("block", UNIT))["id"] == 1, "with ml enabled, own ml row wins"
+    assert present(without_ml.decide("block", UNIT))["id"] == 2, "with include_ml=False, global keep is exposed"
+    far_unit = ((FAR_TILES[0],), 1.0)
+    assert present(with_ml.decide("block", far_unit))["id"] == 3, "with ml enabled, own ml row shadows agreement"
+    agreed = present(without_ml.decide("block", far_unit))
+    assert agreed["decider"] == store.AGREEMENT, "with include_ml=False, agreement keep is exposed"
+    assert agreed["verdict"] == "keep", "agreement verdict is keep"

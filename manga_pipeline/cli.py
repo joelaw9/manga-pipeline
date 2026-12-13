@@ -52,6 +52,7 @@ from manga_pipeline import (
     source_sample,
     state,
     status,
+    strip_cut,
     volumes,
     workflow,
 )
@@ -556,6 +557,31 @@ def rewrite_remove_pages(cfg: config.Config, args: argparse.Namespace, conn: db.
     _lines(page_removal.run(workflow.context(cfg, locked, "export"), args.file_id, args.pages, decide=args.decide))
 
 
+def _cut_strip_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    """Return flag-conditional preflight checks for `rewrite cut-strip`."""
+    checks: list[preflight.Check] = []
+    if not args.dry_run:
+        checks.extend((preflight.IMAGE_TOOLS, preflight.SCORER))
+    if args.decide:
+        checks.append(preflight.FLEET_VERSION)
+    return tuple(checks)
+
+
+def rewrite_cut_strip(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Queue cutting row ranges out of a published strip file (`rewrite cut-strip`); print what was queued.
+
+    --dry-run writes 1 ruled PNG per merged range and queues nothing; with --decide it also prints per-block verdicts
+    without writing. --decide records series-scoped block junk decisions for later downloads in the queuing
+    transaction. errors.CommandError (exit 1) when it is not queued; workflow.Refused (exit 2) for bad ranges or
+    export.retention_days 0.
+    """
+    locked = locked_connection(conn)
+    if args.dry_run:
+        _lines(strip_cut.preview(cfg, locked, args.file_id, args.ranges, decide=args.decide))
+        return
+    _lines(strip_cut.run(workflow.context(cfg, locked, "export"), args.file_id, args.ranges, decide=args.decide))
+
+
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
     """Have the next export try a failed rewrite again from its next step (`rewrite retry`)."""
     with _database(cfg, "retry a rewrite in") as conn:
@@ -1035,6 +1061,14 @@ COMMANDS = {
         rewrite_remove_pages,
         extra_checks=lambda args: (preflight.FLEET_VERSION,) if args.decide else (),
     ),
+    "rewrite cut-strip": Command(
+        (),
+        S,
+        None,
+        REMOVE_PAGES_CHECKS,
+        rewrite_cut_strip,
+        extra_checks=_cut_strip_extra_checks,
+    ),
     "junk list": Command((), None, None, (), _unlocked(junk_list)),
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
@@ -1227,6 +1261,23 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
         help="also record series-scoped page junk decisions for later downloads (with --dry-run: judgements only)",
     )
     remove_pages.set_defaults(command="rewrite remove-pages")
+    cut_strip = rewrites.add_parser("cut-strip", help="cut row ranges out of a published strip file")
+    cut_strip.add_argument("file_id", type=int, metavar="FILE_ID", help="published file id")
+    cut_strip.add_argument(
+        "ranges",
+        nargs="+",
+        metavar="RANGE",
+        help="strip rows to cut: head:N, tail:N or A:B (0-indexed, end exclusive)",
+    )
+    cut_strip.add_argument(
+        "--dry-run", action="store_true", help="write 1 ruled PNG per merged range with cut lines; queue nothing"
+    )
+    cut_strip.add_argument(
+        "--decide",
+        action="store_true",
+        help="also record series-scoped block junk decisions for later downloads (with --dry-run: judgements only)",
+    )
+    cut_strip.set_defaults(command="rewrite cut-strip")
 
 
 def _junk_commands(command: argparse.ArgumentParser) -> None:

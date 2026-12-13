@@ -191,7 +191,7 @@ def _bad_page_entry(world, row):
     path = path_of(world, row)
     xml = archive.read_comicinfo(path)
     assert xml is not None
-    rewrite.copy_replacing(path, path.with_suffix(".x"), archive.COMICINFO, xml.replace(b'Image="1"', b'Image="x"'))
+    rewrite.copy_replacing(path, path.with_suffix(".x"), xml.replace(b'Image="1"', b'Image="x"'))
     path.with_suffix(".x").replace(path)
 
 
@@ -1056,3 +1056,30 @@ def test_edge_pages_excludes_cover_respects_shift_and_returns_empty_for_reshaped
     assert page_removal.edge_pages(pages, db.row(pages_in=6, reshaped=-1, junk=0.0, previous=None)) == set(), (
         "negative reshaped returns empty set"
     )
+
+
+@budget(load="db", seconds=60)
+@pytest.mark.parametrize("case", ["global-page-keep", "agreement-page-keep", "global-frame-keep"], ids=lambda x: x)
+def test_decide_refuses_when_retiring_ml_exposes_global_or_agreement_keep(world, textured_file, case):
+    """An own-series `ml` row must not shadow a global or agreement keep when `--decide` judges a page."""
+    rk = rules_key_of(world, textured_file)
+    sig, frame_key = page_sig_and_frame(page_bytes(path_of(world, textured_file))[1])
+    assert sig is not None, "fixture page carries sig"
+    assert frame_key is not None, "fixture page carries frame"
+    put_decision(world, rk, ("page", sig), "junk", decider="ml")
+    if case == "global-page-keep":
+        keep_id = put_decision(world, store.GLOBAL, ("page", sig), "keep", decider="human")
+        want = f"decision {keep_id}"
+    elif case == "agreement-page-keep":
+        k1 = put_decision(world, "Other Series A", ("page", sig), "keep", decider="human")
+        put_decision(world, "Other Series B", ("page", sig), "keep", decider="human")
+        want = f"junk redecide {k1} junk --series {rk}"
+    else:
+        keep_id = put_decision(world, store.GLOBAL, ("frame", frame_key), "keep", decider="human")
+        want = f"decision {keep_id}"
+    acts_before = world.rows("SELECT id FROM junk_act")
+    with pytest.raises(errors.CommandError, match=want):
+        remove(world, textured_file["id"], 1, decide=True)
+    assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued when ml shadows a keep"
+    assert world.rows("SELECT id FROM junk_act") == acts_before, "no act written when ml shadows a keep"
+    assert staged_removals(world) == [], "no staged file written when ml shadows a keep"

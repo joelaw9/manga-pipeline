@@ -59,6 +59,7 @@ ARGV = {
     "rewrite rebuild": ["rewrite", "rebuild", "1"],
     "rewrite restore": ["rewrite", "restore", "1"],
     "rewrite remove-pages": ["rewrite", "remove-pages", "1", "0"],
+    "rewrite cut-strip": ["rewrite", "cut-strip", "1", "head:500"],
     "junk list": ["junk", "list"],
     "junk show": ["junk", "show", "1"],
     "junk decide": ["junk", "decide", "1", "keep"],
@@ -150,6 +151,20 @@ SPEC = {
         {"idle"},
         None,
         [*LOCKED, "workflow settings", "share ownership", "share free space", "service settings", "scratch space"],
+    ),
+    "rewrite cut-strip": (
+        {"idle"},
+        None,
+        [
+            *LOCKED,
+            "workflow settings",
+            "share ownership",
+            "share free space",
+            "service settings",
+            "scratch space",
+            "image tools",
+            "scorer",
+        ],
     ),
     "junk list": (set(), None, []),
     "junk show": (set(), None, []),
@@ -1007,3 +1022,28 @@ def test_rewrite_remove_pages_adds_fleet_version_only_with_decide(site, monkeypa
     assert seen == [base, [*base, "fleet version"]], (
         "extra_checks adds fleet version to rewrite remove-pages only with --decide"
     )
+
+
+@budget(load="fs")
+def test_rewrite_cut_strip_extra_checks_gate_tools_on_not_dry_run_and_fleet_on_decide(site, monkeypatch):
+    """`rewrite cut-strip` checks image tools/scorer unless --dry-run, and fleet version only with --decide."""
+    seen: list[list[str]] = []
+    monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
+    monkeypatch.setitem(
+        cli.COMMANDS,
+        "rewrite cut-strip",
+        dataclasses.replace(cli.COMMANDS["rewrite cut-strip"], handler=lambda *_a: None),
+    )
+    prefix = [a for item in site for a in ("--set", item)]
+    argv = ARGV["rewrite cut-strip"]
+    assert cli.main([*prefix, *argv]) == 0
+    assert cli.main([*prefix, *argv, "--dry-run"]) == 0
+    assert cli.main([*prefix, *argv, "--decide"]) == 0
+    assert cli.main([*prefix, *argv, "--dry-run", "--decide"]) == 0
+    base = SPEC["rewrite remove-pages"][2]
+    assert seen == [
+        [*base, "image tools", "scorer"],
+        base,
+        [*base, "image tools", "scorer", "fleet version"],
+        [*base, "fleet version"],
+    ], "extra_checks gates image tools/scorer on not --dry-run and fleet version on --decide"

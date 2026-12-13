@@ -17,7 +17,8 @@ import math
 import shutil
 import uuid
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -54,14 +55,33 @@ class PageKeys(NamedTuple):
     frame: str | None
 
 
-class Verdict(NamedTuple):
-    """How `--decide` judges 1 named library page (`_judge`).
+class JudgedUnit[U](NamedTuple):
+    """Outcome of judging 1 unit against today's decisions (`judge_units`).
 
-    kind: "new" (writes a human page junk row; `retire_ml` names any exact-key own-series ml row to retire),
-    "decided" (already decided by own-series non-ml junk row `deciding`), "same_key" (covered by an earlier named
-    page's proposed row in the same run), "no_key" (uniform or unsignable), or "refused" (kept by `deciding`).
-    deciding: the pre-layering `page_units.page_decision` row on this page, or None.
+    kind: "new" (writes a human junk row; `retire_ml` names any exact-key own-series ml row to retire), "decided"
+    (already decided by own-series non-ml junk row `deciding`), "same_key" (covered by an earlier unit's proposed row
+    in the same run), "no_key" (uniform or unsignable), or "refused" (kept by `deciding`).
     """
+
+    unit: U
+    kind: VerdictKind
+    key: str | None
+    deciding: db.Row | None
+    retire_ml: int | None
+
+
+@dataclass(frozen=True)
+class JudgeSpec[U]:
+    """What `judge_units` and `write_decisions` need for 1 unit kind: kind, source, key extractor and lookup."""
+
+    kind: str
+    source: str
+    key_of: Callable[[U], str | None]
+    lookup: Callable[[U, store.DecideUnit], db.Row | None]
+
+
+class Verdict(NamedTuple):
+    """How `--decide` judges 1 named library page (`_judge`)."""
 
     page: int
     name: str
@@ -80,6 +100,50 @@ class _Plan(NamedTuple):
     keys: list[PageKeys]
 
 
+@dataclass(frozen=True)
+class PendingEdit:
+    """Inputs to `build_pending` for a page removal or strip cut."""
+
+    staged: Path
+    size: int
+    all_pages: Sequence[str]
+    removed: Sequence[int]
+    rebuilt_idx: Collection[int] = ()
+    junk: float | None = None
+
+
+def build_pending(
+    cfg: config.Config,
+    now: db.Row,
+    seen: kavita_client.SeriesFile,
+    edit: PendingEdit,
+) -> rewrite.Pending:
+    """Build a `rewrite.Pending` for a page removal or strip cut (shared by `page_removal` and `strip_cut`)."""
+    removed = sorted(edit.removed)
+    rebuilt = set(edit.rebuilt_idx)
+    new_cover = 0 in removed or 0 in rebuilt or any(archive.is_cover_name(edit.all_pages[i]) for i in removed)
+    read = seen["pages_read"]
+    return rewrite.Pending(
+        path=now["library_path"],
+        staged=config.to_stored(cfg, edit.staged),
+        size=edit.size,
+        volume=now["comicinfo_volume"],
+        volume_source=now["volume_source"],
+        cover=None,
+        pages_read=read,
+        old_pages=seen["pages"],
+        new_pages=len(edit.all_pages) - len(removed),
+        page_shift=-sum(1 for p in removed if p < read),
+        kavita_modified=seen["modified"],
+        carry_cover=new_cover,
+        copy=None,
+        title=now["comicinfo_title"],
+        unedited=None if now["unedited"] is None else json.dumps(now["unedited"]),
+        removed=removed,
+        junk=edit.junk,
+    )
+
+
 def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bool = False) -> list[str]:
     """Queue the removal of pages from a published file; return the output lines.
 
@@ -92,14 +156,14 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
         msg = "export.retention_days is 0: the version a removal replaces would not be kept"
         raise workflow.Refused(msg)
     cfg, conn = ctx.cfg, ctx.conn
-    first = _checked(cfg, conn, file_id)
-    series_key = _series_key(first) if decide else ""
+    first = checked(cfg, conn, file_id)
+    key = series_key(first) if decide else ""
     source = config.to_local(cfg, first["library_path"])
     with workflow.share_errors():
         plan = _plan(source, pages, read_keys=decide)
     if decide:
-        _check_refused(_judge(store.index(conn), series_key, plan.keys), series_key)
-    seen = _listed(ctx, first, source)
+        _check_refused(_judge(store.index(conn), key, plan.keys), key)
+    seen = listed(ctx, first, source)
     if seen["pages"] != len(plan.pages):
         msg = f"Kavita lists {seen['pages']} pages, the library file holds {len(plan.pages)}: let Kavita read it first"
         raise errors.CommandError(msg)
@@ -111,42 +175,33 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
     written_ids: dict[int, int] = {}
     try:
         with workflow.share_errors():
-            size = rewrite.copy_replacing(source, staged, archive.COMICINFO, plan.xml, omit=set(plan.removed))
+            size = rewrite.copy_replacing(source, staged, plan.xml, omit=set(plan.removed))
         with db.transaction(conn):
-            now = _rechecked(cfg, conn, first)
+            now = rechecked(cfg, conn, first)
+            judged: list[JudgedUnit[PageKeys]] = []
             if decide:
-                series_key = _series_key(now)
-                verdicts = _judge(store.index(conn), series_key, plan.keys)
-                _check_refused(verdicts, series_key)
+                key = series_key(now)
+                judged = judge_units(store.index(conn), key, plan.keys, _PAGE_SPEC)
+                verdicts = [_to_verdict(j) for j in judged]
+                _check_refused(verdicts, key)
                 edges = edge_pages(plan.pages, now)
             decided = sum(1 for v in verdicts if v.kind in ("new", "decided", "same_key") and v.page in edges)
-            new_cover = 0 in removed or any(archive.is_cover_name(n) for n in plan.removed)
-            read = seen["pages_read"]
-            rewrite.queue_pending(
-                conn,
-                now["id"],
-                rewrite.Pending(
-                    path=now["library_path"],
-                    staged=config.to_stored(cfg, staged),
+            pending = build_pending(
+                cfg,
+                now,
+                seen,
+                PendingEdit(
+                    staged=staged,
                     size=size,
-                    volume=now["comicinfo_volume"],
-                    volume_source=now["volume_source"],
-                    cover=None,
-                    pages_read=read,
-                    old_pages=seen["pages"],
-                    new_pages=len(plan.pages) - len(removed),
-                    page_shift=-sum(1 for p in removed if p < read),
-                    kavita_modified=seen["modified"],
-                    carry_cover=new_cover,
-                    copy=None,
-                    title=now["comicinfo_title"],
-                    unedited=None if now["unedited"] is None else json.dumps(now["unedited"]),
+                    all_pages=plan.pages,
                     removed=removed,
                     junk=float(decided) if decided else None,
                 ),
             )
+            rewrite.queue_pending(conn, now["id"], pending)
             if decide:
-                act, written_ids = _write_decisions(conn, series_key, verdicts, _command_text(file_id, pages))
+                act, written_pairs = write_decisions(conn, key, judged, _PAGE_SPEC, _command_text(file_id, pages))
+                written_ids = {u.page: did for u, did in written_pairs}
     except BaseException:
         with contextlib.suppress(OSError):  # a share that dropped: the orphan goes at clean_staging's 24 h
             staged.unlink(missing_ok=True)
@@ -155,7 +210,7 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
     lines = [f"file {file_id}: removing {len(removed)} page(s): {', '.join(plan.removed)}"]
     if decide:
         lines.extend(
-            _format_verdict(v, series_key, written_id=written_ids.get(v.page), edge=v.page in edges) for v in verdicts
+            _format_verdict(v, key, written_id=written_ids.get(v.page), edge=v.page in edges) for v in verdicts
         )
         if act is not None:
             lines.append(f"junk act {act}: undo it with junk undo {act}")
@@ -170,8 +225,8 @@ def preview(
     1 line per page written: its index, member name and PNG path, a named page marked `*`. With `decide=True`, appends
     1 judgement line per named page, keeps that would refuse it included. Queues nothing and writes no decision.
     """
-    file = _checked(cfg, conn, file_id)
-    series_key = _series_key(file) if decide else ""
+    file = checked(cfg, conn, file_id)
+    key = series_key(file) if decide else ""
     source = config.to_local(cfg, file["library_path"])
     out = config.abs_path(cfg["paths"]["scratch"]) / "remove-pages" / str(file_id)
     with workflow.share_errors():  # the share's reads; the PNGs go to the local scratch folder
@@ -188,8 +243,8 @@ def preview(
         lines.append(f"{'*' if i in pages else ' '} {i} {plan.pages[i]} {png}")
     if decide:
         edges = edge_pages(plan.pages, file)
-        verdicts = _judge(store.index(conn), series_key, plan.keys)
-        lines.extend(_format_verdict(v, series_key, edge=v.page in edges) for v in verdicts)
+        verdicts = _judge(store.index(conn), key, plan.keys)
+        lines.extend(_format_verdict(v, key, edge=v.page in edges) for v in verdicts)
     return lines
 
 
@@ -225,7 +280,7 @@ def page_keys(page: int, name: str, data: bytes) -> PageKeys:
 
 
 def _decide_unit(decisions: store.Decisions) -> store.DecideUnit:
-    """Adapt a series' Decisions to page_units.page_decision's (kind, key text) callback."""
+    """Adapt a series' Decisions to a (kind, key text) -> deciding row callback."""
 
     def decide(kind: str, text: str) -> db.Row | None:
         return decisions.decide(kind, store.parse_key(kind, text))
@@ -233,17 +288,17 @@ def _decide_unit(decisions: store.Decisions) -> store.DecideUnit:
     return decide
 
 
-def _proposed_row(series_key: str, key: str, row_id: int) -> store.Keyed:
-    """Return a synthetic active human page-junk row for layering in _judge (negative id: never a stored id)."""
+def _proposed_row(series_key_: str, kind: str, key: str, source: str, row_id: int) -> store.Keyed:
+    """Return a synthetic active human junk row for layering in judge_units (negative id: never a stored id)."""
     row = db.row(
         id=row_id,
-        series_key=series_key,
-        kind="page",
+        series_key=series_key_,
+        kind=kind,
         key=key,
         verdict="junk",
         decider="human",
         decided_at=cut.NEW_ADDED,
-        source=SOURCE,
+        source=source,
         images=None,
         chain=None,
         credit=False,
@@ -252,56 +307,81 @@ def _proposed_row(series_key: str, key: str, row_id: int) -> store.Keyed:
         retired_by=None,
         written_by=None,
     )
-    return row, store.parse_key("page", key)
+    return row, store.parse_key(kind, key)
 
 
-def _ml_on_key(idx: store.Index, series_key: str, key: str) -> int | None:
-    """Return the id of an active own-series `ml` page decision on the exact key text, or None."""
+def _ml_on_key(idx: store.Index, series_key_: str, kind: str, key: str) -> int | None:
+    """Return the id of an active own-series `ml` decision of `kind` on the exact key text, or None."""
     return next(
         (
             r["id"]
-            for r, _ in idx.ordered(series_key)
-            if r["kind"] == "page" and r["decider"] == store.ML and r["key"] == key
+            for r, _ in idx.ordered(series_key_)
+            if r["kind"] == kind and r["decider"] == store.ML and r["key"] == key
         ),
         None,
     )
 
 
-def _judge(idx: store.Index, series_key: str, pages: Sequence[PageKeys]) -> list[Verdict]:
-    """Judge each named library page against today's decisions for `series_key` (pure over `idx`).
+def judge_units[U](idx: store.Index, series_key_: str, units: Sequence[U], spec: JudgeSpec[U]) -> list[JudgedUnit[U]]:
+    """Judge units against today's decisions for `series_key_` (pure over `idx`, shared by remove-pages & cut-strip).
 
-    Pre-layering `page_units.page_decision` runs first on each page (recorded on Verdict.deciding):
-      - uniform or unsignable key -> no_key (removed, no decision)
-      - keep (series page/frame, global page/frame, or agreement) -> refused
+    Pre-layering lookup runs first on each unit:
+      - uniform or unsignable key -> no_key (removed/cut, no decision)
+      - keep (series, global, or agreement) -> refused
+      - own-series `ml` row shadowing a global or agreement keep -> refused (retiring `ml` must not bypass a keep)
       - own-series non-`ml` junk -> decided
-      - otherwise, checked against earlier named pages' proposed rows layered on `idx`:
+      - otherwise, checked against earlier units' proposed rows layered on `idx`:
         - covered by an earlier proposed row -> same_key (1 decision for both)
-        - else -> new (layered for later pages; any active own-series `ml` page row on exact `key` listed to retire)
+        - else -> new (layered for later units; any active own-series `ml` row of `spec.kind` on exact key retired)
     """
-    base = store.Decisions.of_rows(idx, series_key, [])
-    base_decide = _decide_unit(base)
+    base_decide = _decide_unit(store.Decisions.of_rows(idx, series_key_, []))
+    no_ml_decide: store.DecideUnit | None = None
     proposed: list[store.Keyed] = []
-    verdicts: list[Verdict] = []
-    for p in pages:
-        if p.sig is None or store.unsignable("page", p.sig):
-            verdicts.append(Verdict(p.page, p.name, "no_key", None, None, None))
+    out: list[JudgedUnit[U]] = []
+    for u in units:
+        sig = spec.key_of(u)
+        if sig is None or store.unsignable(spec.kind, sig):
+            out.append(JudgedUnit(u, "no_key", None, None, None))
             continue
-        unit: page_units.EdgeUnit = {"page": p.page, "sig": p.sig, "frame": p.frame}
-        hit = page_units.page_decision(unit, base_decide)
+        hit = spec.lookup(u, base_decide)
         if hit is not None and hit["verdict"] == "keep":
-            verdicts.append(Verdict(p.page, p.name, "refused", p.sig, hit, None))
+            out.append(JudgedUnit(u, "refused", sig, hit, None))
             continue
-        if hit is not None and hit["series_key"] == series_key and hit["decider"] not in (store.ML, store.AGREEMENT):
-            verdicts.append(Verdict(p.page, p.name, "decided", p.sig, hit, None))
+        if hit is not None and hit["series_key"] == series_key_ and hit["decider"] == store.ML:
+            if no_ml_decide is None:
+                no_ml_decide = _decide_unit(store.Decisions.of_rows(idx, series_key_, [], include_ml=False))
+            under = spec.lookup(u, no_ml_decide)
+            if under is not None and under["verdict"] == "keep":
+                out.append(JudgedUnit(u, "refused", sig, under, None))
+                continue
+        if hit is not None and hit["series_key"] == series_key_ and hit["decider"] not in (store.ML, store.AGREEMENT):
+            out.append(JudgedUnit(u, "decided", sig, hit, None))
             continue
         if proposed:
-            prev_hit = page_units.page_decision(unit, _decide_unit(store.Decisions.of_rows(idx, series_key, proposed)))
+            prev_hit = spec.lookup(u, _decide_unit(store.Decisions.of_rows(idx, series_key_, proposed)))
             if prev_hit is not None and prev_hit["id"] < 0:
-                verdicts.append(Verdict(p.page, p.name, "same_key", p.sig, hit, None))
+                out.append(JudgedUnit(u, "same_key", sig, hit, None))
                 continue
-        proposed.append(_proposed_row(series_key, p.sig, -1 - len(proposed)))
-        verdicts.append(Verdict(p.page, p.name, "new", p.sig, hit, _ml_on_key(idx, series_key, p.sig)))
-    return verdicts
+        proposed.append(_proposed_row(series_key_, spec.kind, sig, spec.source, -1 - len(proposed)))
+        out.append(JudgedUnit(u, "new", sig, hit, _ml_on_key(idx, series_key_, spec.kind, sig)))
+    return out
+
+
+_PAGE_SPEC: JudgeSpec[PageKeys] = JudgeSpec(
+    kind="page",
+    source=SOURCE,
+    key_of=lambda p: p.sig,
+    lookup=lambda p, d: page_units.page_decision({"page": p.page, "sig": p.sig, "frame": p.frame}, d),
+)
+
+
+def _to_verdict(j: JudgedUnit[PageKeys]) -> Verdict:
+    return Verdict(j.unit.page, j.unit.name, j.kind, j.key, j.deciding, j.retire_ml)
+
+
+def _judge(idx: store.Index, series_key_: str, pages: Sequence[PageKeys]) -> list[Verdict]:
+    """Judge each named library page against today's decisions for `series_key_` (pure over `idx`)."""
+    return [_to_verdict(j) for j in judge_units(idx, series_key_, pages, _PAGE_SPEC)]
 
 
 def _format_verdict(v: Verdict, series_key: str, *, written_id: int | None = None, edge: bool = True) -> str:
@@ -340,36 +420,40 @@ def _command_text(file_id: int, pages: Sequence[int]) -> str:
     return " ".join(["rewrite remove-pages", str(file_id), *map(str, pages), "--decide"])
 
 
-def _write_decisions(
-    conn: db.Connection, series_key: str, verdicts: Sequence[Verdict], command: str
-) -> tuple[int | None, dict[int, int]]:
-    """Write new page junk decisions and retire exact-key `ml` rows in 1 act; return (act or None, {page: id})."""
+def write_decisions[U](
+    conn: db.Connection,
+    series_key_: str,
+    verdicts: Sequence[JudgedUnit[U]],
+    spec: JudgeSpec[U],
+    command: str,
+) -> tuple[int | None, list[tuple[U, int]]]:
+    """Write new human junk decisions and retire exact-key `ml` rows in 1 act; return (act or None, [(unit, id)])."""
     new_verdicts = [v for v in verdicts if v.kind == "new" and v.key is not None]
     if not new_verdicts:
-        return None, {}
+        return None, []
     at = db.now(conn)
     act = store.new_act(conn, command, at)
     retire_ids = [v.retire_ml for v in new_verdicts if v.retire_ml is not None]
     store.retire(conn, retire_ids, act)
     rows: list[store.Decision] = [
         {
-            "series_key": series_key,
-            "kind": "page",
+            "series_key": series_key_,
+            "kind": spec.kind,
             "key": v.key,
             "verdict": "junk",
             "decider": "human",
             "decided_at": at,
-            "source": SOURCE,
+            "source": spec.source,
             "images": None,
         }
         for v in new_verdicts
         if v.key is not None
     ]
     ids = store.write(conn, rows, act)
-    return act, {v.page: did for v, did in zip(new_verdicts, ids, strict=True)}
+    return act, [(v.unit, did) for v, did in zip(new_verdicts, ids, strict=True)]
 
 
-def _series_key(file: db.Row) -> str:
+def series_key(file: db.Row) -> str:
     """Return the file's series key, else raise errors.CommandError."""
     if not file["rules_key"]:
         msg = f"series {file['series_id_']} has no folder yet: it has no series key"
@@ -377,7 +461,7 @@ def _series_key(file: db.Row) -> str:
     return store.series_key(db.row(id=file["series_id_"], rules_key=file["rules_key"]))
 
 
-def _checked(cfg: config.Config, conn: db.Connection, file_id: int) -> db.Row:
+def checked(cfg: config.Config, conn: db.Connection, file_id: int, *, layout: str = "pages") -> db.Row:
     """Return the file's row with its series' fields once the database checks pass, else raise errors.CommandError."""
     file = conn.execute(
         sql.SQL("""SELECT f.*, s.id AS series_id_, s.rules_key, s.status AS series_status,
@@ -390,32 +474,32 @@ def _checked(cfg: config.Config, conn: db.Connection, file_id: int) -> db.Row:
     if file is None:
         msg = "no such published file"
         raise errors.CommandError(msg)
-    why = _why(file)
+    why = _why(file, layout=layout)
     if why is not None:
         raise errors.CommandError(why)
     return file
 
 
-def _rechecked(cfg: config.Config, conn: db.Connection, first: db.Row) -> db.Row:
+def rechecked(cfg: config.Config, conn: db.Connection, first: db.Row, *, layout: str = "pages") -> db.Row:
     """Return the file's row read again inside the queuing transaction, checked as at first and unchanged since.
 
     A replace settled meanwhile leaves the file busy (its Kavita wait, rewrite.BUSY); the size is a backstop. The idle
     lock keeps series rename and state reset out meanwhile.
     """
-    now = _checked(cfg, conn, first["id"])
+    now = checked(cfg, conn, first["id"], layout=layout)
     if any(now[c] != first[c] for c in UNCHANGED):
         msg = "changed since it was read (a rewrite settled meanwhile): name it again"
         raise errors.CommandError(msg)
     return now
 
 
-def _why(file: db.Row) -> str | None:
-    """Return why the file's pages cannot be removed now, from the database alone; None when they can."""
-    return _file_why(file) or _series_why(file)
+def _why(file: db.Row, *, layout: str = "pages") -> str | None:
+    """Return why the file cannot be edited now, from the database alone; None when it can."""
+    return _file_why(file) or _series_why(file, layout=layout)
 
 
 def _file_why(file: db.Row) -> str | None:
-    """Return why the file itself stops a removal now, else None."""
+    """Return why the file itself stops an edit now, else None."""
     if file["state"] != "confirmed":
         return "not confirmed yet"
     if file["origin"] not in ORIGINS:
@@ -425,14 +509,15 @@ def _file_why(file: db.Row) -> str | None:
     return None
 
 
-def _series_why(file: db.Row) -> str | None:
-    """Return why the file's series stops a removal now, else None."""
+def _series_why(file: db.Row, *, layout: str = "pages") -> str | None:
+    """Return why the file's series stops an edit now, else None."""
     if file["series_status"] != "ok" or not file["in_scope"]:
         return f"its series is {file['series_status']}" if file["in_scope"] else "its series is out of scope"
     if file["kid"] is None:
         return "its series is not in Kavita"
-    if file["layout"] != "pages":
-        return f"its series' layout is {file['layout']}, not pages: junk cut cuts strips"
+    if file["layout"] != layout:
+        hint = "rewrite cut-strip cuts strips" if layout == "pages" else "rewrite remove-pages removes pages"
+        return f"its series' layout is {file['layout']}, not {layout}: {hint}"
     return None
 
 
@@ -513,7 +598,7 @@ def renumbered(entries: list[dict[str, str]], gone: set[int]) -> list[dict[str, 
     return out
 
 
-def _listed(ctx: workflow.Context, file: db.Row, source: Path) -> kavita_client.SeriesFile:
+def listed(ctx: workflow.Context, file: db.Row, source: Path) -> kavita_client.SeriesFile:
     """Return Kavita's entry of the file, else raise errors.CommandError. Unreachable stops the command."""
     try:
         listing = ctx.kavita.series_files(file["kid"])

@@ -504,6 +504,53 @@ def phash(thumb: NDArray[np.uint8]) -> int:
 # ---------------------------------------------------------------- chroma (bulk converter's optimizer/image.py)
 JPEG_CHROMA = {0: "444", 1: "422", 2: "420"}  # Pillow's get_sampling values; -1 is any other sampling (4:4:0, 4:1:1)
 GRAY_JPEG_MODE = "L"  # single component: no chroma, get_sampling returns -1 for it
+_ISO_BOX_HEADER = 8  # ISOBMFF box header: 4-byte size + 4-byte type
+_ISO_LARGE_HEADER = 16  # 8-byte header + 8-byte extended size when size == 1
+_ISO_FULLBOX_FIELDS = 4  # ISOBMFF FullBox version + flags bytes (meta)
+_AV1C_VERSION = 0x81  # av1C byte 0: marker(1)=1 + version(7)=1
+_AV1C_MIN_PAYLOAD = 4  # AV1CodecConfigurationRecord fixed header bytes
+_AV1C_CHROMA = {(1, 1): "420", (1, 0): "422", (0, 0): "444"}
+
+
+def _find_box(data: bytes, start: int, end: int, target: bytes) -> tuple[int, int] | None:
+    """Return (payload_start, payload_end) of the first ISOBMFF box of type `target` in data[start:end], else None."""
+    pos = start
+    while pos + _ISO_BOX_HEADER <= end:
+        size = struct.unpack(">I", data[pos : pos + 4])[0]
+        box_type = data[pos + 4 : pos + 8]
+        hdr = _ISO_BOX_HEADER
+        if size == 1:
+            if pos + _ISO_LARGE_HEADER > end:
+                return None
+            size = struct.unpack(">Q", data[pos + 8 : pos + 16])[0]
+            hdr = _ISO_LARGE_HEADER
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            return None
+        if box_type == target:
+            return pos + hdr, pos + size
+        pos += size
+    return None
+
+
+def avif_chroma(data: bytes) -> str | None:
+    """Return an AVIF's chroma subsampling ('400', '420', '422', '444') from the first av1C box in ipco, else None.
+
+    Walks the ISOBMFF meta -> iprp -> ipco container to read its first av1C box (without pitm/ipma lookup).
+    """
+    start, end = 0, len(data)
+    for box, skip in ((b"meta", _ISO_FULLBOX_FIELDS), (b"iprp", 0), (b"ipco", 0), (b"av1C", 0)):
+        found = _find_box(data, start, end, box)
+        if found is None or found[0] + skip > found[1]:
+            return None
+        start, end = found[0] + skip, found[1]
+    if end - start < _AV1C_MIN_PAYLOAD or data[start] != _AV1C_VERSION:
+        return None
+    flags = data[start + 2]
+    if (flags >> 4) & 1:
+        return "400"
+    return _AV1C_CHROMA.get(((flags >> 3) & 1, (flags >> 2) & 1))
 
 
 def _jpeg_sampling(data: bytes) -> tuple[str, int]:
