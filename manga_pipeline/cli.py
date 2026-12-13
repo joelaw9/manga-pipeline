@@ -836,14 +836,14 @@ def junk_row(cfg: config.Config, args: argparse.Namespace) -> None:
 def junk_redecide(cfg: config.Config, args: argparse.Namespace) -> None:
     """Re-decide decisions in 1 act (`junk redecide`): default, --series S… or --retire."""
     if args.series and args.retire:
-        msg = "--series and --retire go apart: name series to opt out, or retire the global decision"
+        msg = "--series and --retire go apart: name series to opt out, or retire the decision"
         raise workflow.Refused(msg)
     with _junk_db(cfg) as conn:
         at = db.now(conn)
         if args.series:
             act = redecide.redecide_in(conn, args.ids, args.verdict, args.series, at)
         elif args.retire:
-            act = redecide.retire_global(conn, args.ids, args.verdict, at)
+            act = redecide.retire(conn, args.ids, args.verdict, at)
         else:
             act = redecide.redecide(conn, args.ids, args.verdict, at)
     print(f"junk act {act}: undo it with junk undo {act}")
@@ -1266,7 +1266,7 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
         help="a global decision: decide it so in these series only; a series decision: these other series get their"
         " own decision of the verdict (opting out of an agreement it is part of)",
     )
-    redecide_.add_argument("--retire", action="store_true", help="a global decision: retire it, write nothing")
+    redecide_.add_argument("--retire", action="store_true", help="retire the decisions, write nothing")
     redecide_.set_defaults(command="junk redecide")
     undo = junk.add_parser("undo", help="reverse a junk act exactly")
     undo.add_argument("act", type=int, help="the act's id, as junk redecide printed it")

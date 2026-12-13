@@ -81,7 +81,9 @@ def deciding(conn, series_key, tile):
 
 
 @budget(load="db")
-@pytest.mark.parametrize("how", ["claude row", "import row", "global with series", "global by sightings", "retire"])
+@pytest.mark.parametrize(
+    "how", ["claude row", "import row", "global with series", "global by sightings", "retire", "retire series"]
+)
 def test_undo_of_a_redecide_restores_the_rows_exactly(site, how):
     _cfg, conn = site
     if how == "claude row":
@@ -101,10 +103,14 @@ def test_undo_of_a_redecide_restores_the_rows_exactly(site, how):
         seen(conn, "S", FAR[0] ^ 1, "c1")
         before = active(conn)
         act = redecide.redecide(conn, [row], "keep", AT)
-    else:
+    elif how == "retire":
         row = decide(conn, "", FAR[0], "junk", "import")
         before = active(conn)
-        act = redecide.retire_global(conn, [row], "keep", AT)
+        act = redecide.retire(conn, [row], "keep", AT)
+    else:
+        row = decide(conn, "S", FAR[0], "keep", "import")
+        before = active(conn)
+        act = redecide.retire(conn, [row], "junk", AT)
     assert active(conn) != before, "the act changed the active decisions"
     redecide.undo(conn, act, AT)
     assert active(conn) == before, "undo restores the active rows exactly: ids, deciders and every column"
@@ -153,7 +159,7 @@ def test_redecide_global_with_series_writes_series_rows_and_keeps_the_global(sit
 def test_redecide_global_retire_reopens_its_units_as_candidates(site):
     _cfg, conn = site
     g = decide(conn, "", FAR[0], "junk", "import")
-    redecide.retire_global(conn, [g], "keep", AT)
+    redecide.retire(conn, [g], "keep", AT)
     assert deciding(conn, "S", FAR[0]) is None, "retired: nothing decides its units, so they become candidates"
 
 
@@ -279,8 +285,6 @@ def test_redecide_refuses_an_unknown_a_twice_named_or_a_same_verdict_decision(si
     g = decide(conn, "", FAR[1], "junk", "import")
     with pytest.raises(errors.Refused, match="series is named twice"):
         redecide.redecide_in(conn, [g], "keep", ["S", "S"], AT)
-    with pytest.raises(errors.Refused, match="--retire is for a global one"):
-        redecide.retire_global(conn, [row], "keep", AT)
 
 
 @budget(load="db")
@@ -658,3 +662,127 @@ def test_junk_undo_reverts_an_ml_act_cleanly_without_creating_a_keep(site):
     assert deciding(conn, "S", FAR[0]) == "junk"
     redecide.undo(conn, act, AT)
     assert deciding(conn, "S", FAR[0]) is None, "undoing an ml act leaves the key undecided, not kept"
+
+
+@budget(load="db")
+def test_retire_series_keep_through_cli_writes_nothing_reopens_unit_and_undo_restores_it(site, tmp_path, capsys):
+    """CLI junk redecide --retire retires a series keep without writing; rows shows it and undo restores it."""
+    cfg, conn = site
+    row = decide(conn, "S", FAR[0], "keep", "import")
+    before = active(conn)
+    path = str(config_file(tmp_path, cfg))
+    capsys.readouterr()
+    assert cli.main(["--config", path, "junk", "redecide", str(row), "junk", "--retire"]) == 0, (
+        "retiring a series keep succeeds"
+    )
+    act = capsys.readouterr().out.split()[2].rstrip(":")
+    assert one(conn, "SELECT count(*) FROM junk_decision") == 1, "nothing is written"
+    assert deciding(conn, "S", FAR[0]) is None, "retired keep leaves the unit undecided so it becomes a candidate"
+    assert cli.main(["--config", path, "junk", "rows", "S"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 1, "only the retired row exists"
+    assert lines[0].split("\t")[7:9] == [f"retired by act {act}", f"acts: retired {act}"], (
+        "junk rows shows the row retired by the act"
+    )
+    assert cli.main(["--config", path, "junk", "undo", act]) == 0, "junk undo reverses the retire act"
+    assert active(conn) == before, "undo restores the retired series keep exactly"
+
+
+@budget(load="db")
+def test_retire_series_keep_lets_other_series_agreement_decide_again(site):
+    """Retiring a series keep lets other series' agreement decide the key again until undo."""
+    _cfg, conn = site
+    more_series(conn, "U")
+    decide(conn, "T", FAR[0], "junk")
+    decide(conn, "U", FAR[0], "junk")
+    own = decide(conn, "S", FAR[0], "keep", "import")
+    assert deciding(conn, "S", FAR[0]) == "keep", "series keep ranks first before retire"
+    act = redecide.retire(conn, [own], "junk", AT)
+    hit = store.Decisions(conn, "S").decide("block", store.parse_key("block", key(FAR[0])))
+    assert hit is not None, "agreement decides the key once the series keep is retired"
+    assert (hit["verdict"], hit["decider"]) == ("junk", store.AGREEMENT), "agreed junk decides the retired key"
+    redecide.undo(conn, act, AT)
+    assert deciding(conn, "S", FAR[0]) == "keep", "undo puts the series keep back on top"
+
+
+@budget(load="db")
+def test_retire_series_keep_lets_global_decision_decide_again(site):
+    """Retiring a series keep lets a global decision decide the key again until undo."""
+    _cfg, conn = site
+    decide(conn, "", FAR[0], "junk", "import")
+    own = decide(conn, "S", FAR[0], "keep", "import")
+    assert deciding(conn, "S", FAR[0]) == "keep", "series keep ranks first before retire"
+    act = redecide.retire(conn, [own], "junk", AT)
+    hit = store.Decisions(conn, "S").decide("block", store.parse_key("block", key(FAR[0])))
+    assert hit is not None, "global decision decides the key once the series keep is retired"
+    assert (hit["verdict"], hit["series_key"]) == ("junk", store.GLOBAL), "global junk decides the retired key"
+    redecide.undo(conn, act, AT)
+    assert deciding(conn, "S", FAR[0]) == "keep", "undo puts the series keep back on top"
+
+
+@budget(load="db")
+def test_retire_series_ml_row_stops_ml_auto_junk_on_matching_keys(site):
+    """Retiring a series ml decision leaves the key undecided and records it for ml_retired_matching."""
+    _cfg, conn = site
+    with db.transaction(conn):
+        ml_act = store.new_act(conn, "ml auto-junk chapter 1", AT)
+        ml_row = store.write(
+            conn,
+            [
+                {
+                    "series_key": "S",
+                    "kind": "block",
+                    "key": key(FAR[0]),
+                    "verdict": "junk",
+                    "decider": "ml",
+                    "decided_at": AT,
+                    "source": None,
+                }
+            ],
+            ml_act,
+        )[0]
+    assert not store.ml_retired_matching(conn, "S", "block", key(FAR[0] ^ 1)), "active ml row is not retired"
+    redecide.retire(conn, [ml_row], "keep", AT)
+    assert deciding(conn, "S", FAR[0]) is None, "retired ml row no longer decides the key"
+    assert store.ml_retired_matching(conn, "S", "block", key(FAR[0] ^ 1)), (
+        "retired ml row stops ML auto-junk on matching keys"
+    )
+
+
+@budget(load="db")
+def test_retire_refuses_cut_inactive_unknown_same_verdict_twice_named_and_series_option(site, tmp_path, capsys):
+    """Retiring a series decision keeps every refusal: cut, inactive, unknown, same verdict, duplicate, --series."""
+    cfg, conn = site
+    row = decide(conn, "S", FAR[0], "keep", "import")
+    inactive = decide(conn, "S", FAR[1], "keep", "import")
+    redecide.retire(conn, [inactive], "junk", AT)
+    cut: store.Decision = {
+        "series_key": "S",
+        "kind": "cut",
+        "key": "c1d84387cf25a7a5|0.5",
+        "verdict": "junk",
+        "decider": "import",
+        "decided_at": AT,
+        "source": None,
+        "chain": '{"below":[{"ref":[["S","c",0]],"segments":[{"h":0.5,"kind":"cut","tiles":"c1d84387cf25a7a5"}],'
+        '"src":{"file":"a.cbz","sha256":"' + "ab" * 32 + '"}}]}',
+    }
+    with db.transaction(conn):
+        cut_row = store.write(conn, [cut], store.new_act(conn, "test", AT))[0]
+    with pytest.raises(errors.Refused, match="is a cut decision"):
+        redecide.retire(conn, [cut_row], "keep", AT)
+    with pytest.raises(errors.Refused, match=f"{inactive} is not active"):
+        redecide.retire(conn, [inactive], "junk", AT)
+    with pytest.raises(errors.Refused, match="no junk decision 999"):
+        redecide.retire(conn, [999], "junk", AT)
+    with pytest.raises(errors.Refused, match="is keep already"):
+        redecide.retire(conn, [row], "keep", AT)
+    with pytest.raises(errors.Refused, match="named twice"):
+        redecide.retire(conn, [row, row], "junk", AT)
+    path = str(config_file(tmp_path, cfg))
+    capsys.readouterr()
+    args = ["--config", path, "junk", "redecide", str(row), "junk", "--series", "T", "--retire"]
+    assert cli.main(args) == 2, "--series with --retire on a series row is refused"
+    err = capsys.readouterr().err
+    assert "go apart" in err, "the refusal explains that --series and --retire go apart"
+    assert "global" not in err.lower(), "the refusal message no longer restricts --retire to global decisions"
