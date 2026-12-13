@@ -19,7 +19,6 @@ from manga_pipeline import (
     export,
     intake,
     library_copy,
-    measures,
     process,
     retention,
     rewrite,
@@ -28,6 +27,7 @@ from manga_pipeline import (
 from manga_pipeline import comicinfo as comicinfo_xml
 
 from tests.builders import one
+from tests.convert_pages import NO_EDIT
 from tests.test_cover_rewrites import bulk_file, recorded_covers, refreshes
 from tests.test_rewrites import SERIES, crash_after, files, progress, read, scan
 from tests.timing import budget
@@ -283,8 +283,7 @@ def test_better_copy_writes_published_file_id_atomically_in_done_record_and_layo
     with closing(db.connect(world.cfg)) as conn:
         ctx = world.context(conn, "process")
         ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
-        empty_edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": []}
-        outcome = library_copy.after_junk(ctx, ch, empty_edit)
+        outcome = library_copy.after_junk(ctx, ch, NO_EDIT)
         assert isinstance(outcome, library_copy.Take), f"expected Take, got {outcome!r}"
         assert one(conn, "SELECT published_file_id FROM chapter WHERE id = %s", (cid,)) is None, (
             "after_junk must not write published_file_id before Done.record commits"
@@ -359,8 +358,7 @@ def test_take_record_raises_and_rolls_back_when_file_becomes_busy_mid_junk(world
     with closing(db.connect(world.cfg)) as conn:
         ctx = world.context(conn, "process")
         ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
-        empty_edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": []}
-        outcome = library_copy.after_junk(ctx, ch, empty_edit)
+        outcome = library_copy.after_junk(ctx, ch, NO_EDIT)
         assert isinstance(outcome, library_copy.Take)
         with db.transaction(conn):
             conn.execute(

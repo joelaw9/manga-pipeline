@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, final
 
-from manga_pipeline import archive, images, strip
+from manga_pipeline import archive, db, images, strip
 from manga_pipeline.convert import pages as page_reads
 from manga_pipeline.replies import Json
 
@@ -87,22 +87,27 @@ class ChapterEdit(PageLayoutEdit):
     blank: list[Blank]
 
 
-class PlanPage(TypedDict):
+class EditPage(TypedDict):
+    """A page as an edit names it: its name, download index, (w, h) and whether it is cover-named."""
+
+    name: str
+    index: int
+    size: strip.Size
+    cover: bool
+
+
+class PlanPage(EditPage):
     """A plan's page (page_entry): its measured fields, what the plan reads from its file, its (w, h), cover-named.
 
     jpeg_feed and jpeg_gray (pages.jpeg_feed / jpeg_gray) are False for a page that is not a JPEG.
     """
 
-    name: str
-    index: int
     sha1: str
     format: str
     chroma: str
     jpeg_feed: bool
     jpeg_gray: bool
-    size: strip.Size
     bytes: int
-    cover: bool
 
 
 class Drop(TypedDict):
@@ -341,6 +346,21 @@ def read_page_aspect(series_id: int, text: str) -> list[float]:
     return aspect
 
 
+def series_layout(conn: db.Connection, series_id: int) -> SeriesLayout:
+    """Return the series' layout and page aspects (series_conversion), the 1 reader of both.
+
+    What convert plans a chapter with, and so what our copy's page count is planned with.
+    """
+    row = conn.execute(
+        "SELECT layout, page_aspect FROM series_conversion WHERE series_id = %s", (series_id,)
+    ).fetchone()
+    if row is None:
+        msg = f"series {series_id} has no layout (series_conversion)"
+        raise RuntimeError(msg)
+    aspect = None if row["page_aspect"] is None else read_page_aspect(series_id, row["page_aspect"])
+    return SeriesLayout(row["layout"], aspect)
+
+
 def _check_page_aspect(series_id: int, aspect: Json) -> None:
     if not isinstance(aspect, list) or not aspect or not all(isinstance(a, (int, float)) for a in aspect):
         msg = f"series {series_id} page_aspect must be a non-empty list of numbers, got {aspect!r}"
@@ -514,7 +534,7 @@ def route(fmts: Iterable[str]) -> str:
     return "untouched-flag"  # GIF / AVIF / unknown mixed with something else (a JXL page renders: build)
 
 
-def _edits(entries: list[PlanPage], edit: ChapterEdit, layout: SeriesLayout, files: list[Path]) -> PlannedEdits:
+def _edits(entries: Sequence[EditPage], edit: ChapterEdit, layout: SeriesLayout, files: Sequence[Path]) -> PlannedEdits:
     """Return the edit in page names (the bulk converter's planned-edit shape).
 
     Drops and bands first, then join and split (page layout); a strip chapter's strip spec over its non-cover pages with
@@ -561,7 +581,7 @@ def _edits(entries: list[PlanPage], edit: ChapterEdit, layout: SeriesLayout, fil
     return out
 
 
-def _strip_spec(content: list[PlanPage], edit: ChapterEdit, x_dir: Path) -> StripSpec:
+def _strip_spec(content: list[EditPage], edit: ChapterEdit, x_dir: Path) -> StripSpec:
     """Return a strip chapter's strip spec ({"width", "pages", "kept", "cuts"}) over its non-cover pages (1 or more).
 
     The edit's removed rows taken out; x_dir: the folder of the pages' files. Raises EditError for rows past the strip,
@@ -590,7 +610,7 @@ def _strip_spec(content: list[PlanPage], edit: ChapterEdit, x_dir: Path) -> Stri
     }
 
 
-def _check_banded(entries: list[PlanPage], edit: ChapterEdit, by_index: dict[int, PlanPage]) -> None:
+def _check_banded(entries: Sequence[EditPage], edit: ChapterEdit, by_index: dict[int, EditPage]) -> None:
     """Check that drops and bands spare cover-named pages.
 
     Bands name a page once, never a dropped one, with the box inside it.
@@ -609,7 +629,7 @@ def _check_banded(entries: list[PlanPage], edit: ChapterEdit, by_index: dict[int
             raise EditError(msg)
 
 
-def _check_joined(entries: list[PlanPage], edit: ChapterEdit) -> None:
+def _check_joined(entries: Sequence[EditPage], edit: ChapterEdit) -> None:
     """Join pairs chain each page to 1 sliver, spare dropped and cover-named pages, and never form a cycle."""
     pages_, slivers = [a for a, _ in edit["join"]], [b for _, b in edit["join"]]
     if len(set(pages_)) < len(pages_) or len(set(slivers)) < len(slivers) or any(a == b for a, b in edit["join"]):
@@ -631,7 +651,7 @@ def _check_joined(entries: list[PlanPage], edit: ChapterEdit) -> None:
 
 
 def _split_spec(
-    content: list[PlanPage], edit: ChapterEdit, edits: PlannedEdits, page_aspect: list[float] | None
+    content: list[EditPage], edit: ChapterEdit, edits: PlannedEdits, page_aspect: list[float] | None
 ) -> StripSpec:
     """Return a split chapter's spec ({"width", "pages", "kept", "cuts", "irregular", "resliced"}).
 
@@ -686,7 +706,7 @@ def _split_spec(
     }
 
 
-def _blanks(entries: list[PlanPage], edit: ChapterEdit, name: Callable[[int, str], str]) -> list[PlannedBlank]:
+def _blanks(entries: Sequence[EditPage], edit: ChapterEdit, name: Callable[[int, str], str]) -> list[PlannedBlank]:
     """Return the edit's logo blanks in page names, checked.
 
     At most 1 per page, never on a dropped or cover-named page, the box inside its page (end-exclusive) and the fill 1
@@ -931,3 +951,28 @@ def build(
 def edit_renders(edits: PlannedEdits) -> bool:
     """Return whether a planned edit reshapes pages, so its chapter renders: crops, joins, a split or a strip."""
     return bool(edits["crop"] or edits["join"] or edits["split"] or edits["strip"])
+
+
+def reshaped(pages: Sequence[images.MeasuredPage], edit: ChapterEdit, page_aspect: list[float] | None) -> int:
+    """Return how many fewer pages a page-layout edit's joins and split make than the images they are made of.
+
+    pages: a download's measured pages (page rows), in order; edit: check_edit's dict; page_aspect: the series'. A
+    join's sliver is no page; a split chapter's kept images become its cut pages (a stitched one's more pages than
+    images: negative). Drops and crops change no count here (SPEC "Library copies"). Through _edits, as convert plans
+    it: EditError for an edit convert would refuse, NeedsHuman for one that drops every image.
+    """
+    entries: list[EditPage] = [
+        {
+            "name": p["name"],
+            "index": p["index"],
+            "size": (p["width"], p["height"]),
+            "cover": archive.is_cover_name(p["name"]),
+        }
+        for p in pages
+    ]
+    split = _edits(entries, edit, SeriesLayout("pages", page_aspect), [])["split"]
+    if split is None:
+        return len(edit["join"])
+    dropped = set(edit["drop_pages"])
+    kept = sum(not q["cover"] and q["index"] not in dropped for q in entries)
+    return kept - (len(split["cuts"]) - 1)

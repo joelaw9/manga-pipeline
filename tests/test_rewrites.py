@@ -991,7 +991,7 @@ def test_publish_refuses_to_reuse_a_gone_files_busy_row(world):
             content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
             naming_volume_source, convert_result, discovered_at, updated_at)
         VALUES (%s, 'download', '["",null,null,3,""]', 3, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.3.cbz',
-            'digest3', 'staging/new-ch3.cbz', %s, %s, %s, '3', 'main', 'none', '{"cover":null}',
+            'digest3', 'staging/new-ch3.cbz', %s, %s, %s, '3', 'main', 'none', '{"cover":null,"reshape":null}',
             '2026-01-01', '2026-01-01')
         RETURNING id""",
         sid,
@@ -1035,7 +1035,7 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
             content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
             naming_volume_source, convert_result, discovered_at, updated_at)
         VALUES (%s, 'download', '["",null,null,3,""]', 3, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.3.cbz',
-            'digest-fresh3', 'staging/fresh-ch3.cbz', %s, %s, %s, '3', 'main', 'none', '{"cover":null}',
+            'digest-fresh3', 'staging/fresh-ch3.cbz', %s, %s, %s, '3', 'main', 'none', '{"cover":null,"reshape":null}',
             '2026-01-01', '2026-01-01')
         RETURNING id""",
         sid,

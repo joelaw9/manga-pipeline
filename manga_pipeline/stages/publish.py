@@ -25,6 +25,7 @@ class FileValues(TypedDict):
     strip_length: int | None
     page_phashes: str | None  # JSON text
     pages_in: int | None
+    reshaped: int | None  # how many fewer pages convert's reshape made than its images (SPEC "Library copies")
     bpp: float | None
     junk: float | None
     pages_out: None
@@ -49,12 +50,14 @@ def row_values(conn: db.Connection, chapter: db.Row) -> FileValues:
 
     A better copy's are applied to its file's row (SPEC "Retroactive updates"). The values: its identity, source, names
     and the original measurements a later copy of the chapter is judged against (SPEC "Library copies": none for a
-    chapter with no page rows; its lengths, page count and strip length, leave a 000_cover page out).
+    chapter with no page rows; its lengths, page count and strip length, leave a 000_cover page out; reshaped, how many
+    fewer pages convert made of its images, from convert_result's reshape).
     """
     pages = list(page_store.load(conn, chapter["id"]).values())
     m = measures.summary(pages)
     lengths = measures.summary(rewrite_covers.content_pages(pages))
-    cover = convert.read_result(chapter["convert_result"])["cover"]
+    result = convert.read_result(chapter["convert_result"])
+    cover, reshape = result["cover"], result["reshape"]
     edit = conn.execute("SELECT edit FROM chapter_edit WHERE chapter_id = %s", (chapter["id"],)).fetchone()
     layout = conn.execute(
         "SELECT layout FROM series_conversion WHERE series_id = %s", (chapter["series_id"],)
@@ -71,6 +74,11 @@ def row_values(conn: db.Connection, chapter: db.Row) -> FileValues:
         "strip_length": lengths["strip_length"],
         "page_phashes": None if m["page_phashes"] is None else json.dumps(m["page_phashes"]),
         "pages_in": lengths["pages_in"],
+        "reshaped": None
+        if lengths["pages_in"] is None
+        else reshape["pages_in"] - reshape["pages_out"]
+        if reshape
+        else 0,
         "bpp": measures.bits_per_pixel(pages) if pages else None,
         "junk": junk,
         "pages_out": None,

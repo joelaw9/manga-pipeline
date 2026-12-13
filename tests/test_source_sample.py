@@ -79,7 +79,8 @@ def test_a_wider_copy_would_replace_its_files_and_the_sample_touches_no_download
 @budget(load="db", seconds=4)
 def test_a_recompressed_copy_is_a_duplicate(world, capsys):
     world.rows(
-        "UPDATE published_file SET pages_in = 3, median_page_width = 16, strip_length = 4500, bpp = 50 RETURNING id"
+        "UPDATE published_file SET pages_in = 3, reshaped = 0, median_page_width = 16, strip_length = 4500, bpp = 50"
+        " RETURNING id"
     )
     manga, _ = offered(world, lambda n: pages(16, seed=str(n)))
     ran = sample(world, capsys, manga, "--chapters", "1")
@@ -168,6 +169,13 @@ def test_a_copy_with_2_extra_credit_pages_gets_the_outcome_a_download_of_it_gets
     assert reason.endswith("pages_in after junk 5 against 3"), "the same rule, the same measures"
 
 
+def candidate_pages(lines, file_id):
+    """Return the page count the candidate row of 1 file's sample prints."""
+    start = lines.index(file_line(lines, file_id)) + 1
+    row = next(line for line in lines[start:] if line.startswith("  candidate: "))
+    return int(row.removeprefix("  candidate: pages ").split()[0].rstrip(","))
+
+
 def notes_of(lines, file_id):
     """Return the note lines of 1 file's sample."""
     start = lines.index(file_line(lines, file_id)) + 1
@@ -176,11 +184,11 @@ def notes_of(lines, file_id):
 
 
 @budget(load="db", seconds=5)
-def test_a_copy_whose_pages_are_cut_in_2_is_noted_and_a_whole_copy_is_not(world, capsys):
-    """Pages served as other images are noted: a page and its sliver, 2 equal halves, 2 pages in 1; whole ones are not.
+def test_a_copy_whose_pages_are_cut_in_2_is_noted_and_judged_on_the_pages_its_junk_edit_makes(world, capsys):
+    """Pages served as other images are noted and judged on their 4 pages; whole ones are not noted.
 
     A page and its sliver (MangaK 162343: every 1,602 px page as 1,500 + 102) slice repair joins; 2 equal halves are a
-    re-sliced chapter; 2 pages stacked in 1 image a stitched one.
+    re-sliced chapter; 2 pages stacked in 1 image a stitched one, cut at the series' page aspect.
     """
     cuts = {5: (225, 240), 4: (120, 240)}  # chapter: the rows each page is cut at
 
@@ -193,6 +201,10 @@ def test_a_copy_whose_pages_are_cut_in_2_is_noted_and_a_whole_copy_is_not(world,
         cut, h = cuts[n]
         return [fx.png(im.crop(box)) for im in whole for box in ((0, 0, 160, cut), (0, cut, 160, h))]
 
+    world.rows(  # each file as the pipeline publishes one: 4 pages served whole, no junk
+        """UPDATE published_file SET origin = 'pipeline', pages_in = 4, reshaped = 0, junk = 0, median_page_width = 160,
+            strip_length = 6000 RETURNING id"""
+    )
     world.rows("UPDATE series_conversion SET page_aspect = '[1.5]' WHERE series_id = 1 RETURNING series_id")
     manga, _ = offered(world, served)
     ran = sample(world, capsys, manga, "--chapters", "4")
@@ -207,13 +219,18 @@ def test_a_copy_whose_pages_are_cut_in_2_is_noted_and_a_whole_copy_is_not(world,
     assert notes_of(ran.lines, 2) == [
         "  note: stitched pages: its 2 images hold whole pages joined (convert cuts them apart)"
     ], ran.lines
+    for file_id in (2, 3, 4, 5):
+        assert "not the same chapter" not in file_line(ran.lines, file_id), ran.lines
+        assert candidate_pages(ran.lines, file_id) == 4, (
+            "SPEC 'Library copies': a page count is of the pages the junk edit makes of the images"
+        )
 
 
 @budget(load="db", seconds=4)
 def test_source_sample_compares_a_bulk_file_as_measured_and_a_pipeline_file_after_its_junk(world, capsys):
     world.rows(  # file 5 as the pipeline publishes one: an original of 5 pages, 2 of them junk its download lost
-        "UPDATE published_file SET origin = 'pipeline', pages_in = 5, median_page_width = 16, strip_length = 7500,"
-        " junk = 2 WHERE id = 5 RETURNING id"
+        "UPDATE published_file SET origin = 'pipeline', pages_in = 5, reshaped = 0, median_page_width = 16,"
+        " strip_length = 7500, junk = 2 WHERE id = 5 RETURNING id"
     )
     padded = [*pages(16, seed="4"), credit_page("a"), credit_page("b")]
     manga, _ = offered(world, lambda n: padded if n == 4 else pages(16, seed=str(n)))
