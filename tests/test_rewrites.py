@@ -7,9 +7,11 @@ export, restored once Kavita has re-read it.
 
 import io
 import os
+import sys
 import time
 import zipfile
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -1569,3 +1571,112 @@ def test_diff_orders_hand_edits_and_skips_unconfirmed_or_busy_files(world):
     queued_paths = [q[0] for q in queued]
     assert f"library/{SERIES}/Vol.1 Ch.2.cbz" not in queued_paths, "unconfirmed file excluded"
     assert f"library/{SERIES}/Ch.3.cbz" not in queued_paths, "busy file excluded"
+
+
+def _track_posix_dir_fsync(monkeypatch, folder: Path) -> list[tuple[str, Path]]:
+    """Patch POSIX platform and os/Path hooks to record replace and parent-folder fsync events."""
+    events: list[tuple[str, Path]] = []
+    real_platform = sys.platform
+    real_replace = Path.replace
+    real_open = os.open
+    real_fsync = os.fsync
+    real_close = os.close
+    dir_fds: set[int] = set()
+
+    def track_replace(self, target):
+        events.append(("replace", Path(target)))
+        return real_replace(self, target)
+
+    def track_open(path, flags, *args, **kwargs):
+        if Path(path) == folder:
+            fd = 9101 if real_platform == "win32" else real_open(path, flags, *args, **kwargs)
+            dir_fds.add(fd)
+            return fd
+        return real_open(path, flags, *args, **kwargs)
+
+    def track_fsync(fd):
+        if fd in dir_fds:
+            events.append(("dir_fsync", folder))
+            if real_platform != "win32":
+                real_fsync(fd)
+            return
+        real_fsync(fd)
+
+    def track_close(fd):
+        if fd in dir_fds:
+            dir_fds.discard(fd)
+            if real_platform != "win32":
+                real_close(fd)
+            return
+        real_close(fd)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "replace", track_replace)
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    monkeypatch.setattr(os, "close", track_close)
+    return events
+
+
+@budget(load="db", seconds=15)
+def test_publish_and_rewrite_finish_fsync_parent_folder_after_replace(world, monkeypatch):
+    """publish.run and rewrite.finish fsync the series folder on POSIX after renaming a CBZ into the library."""
+    library(world)
+    ((sid, fid, lib_path),) = world.rows(
+        "SELECT series_id, id, library_path FROM published_file WHERE library_path = %s",
+        f"library/{SERIES}/Ch.3.cbz",
+    )
+    series_dir = world.library / SERIES
+    events = _track_posix_dir_fsync(monkeypatch, series_dir)
+
+    # 1. publish.run
+    staged_pub = config.abs_path(world.cfg["paths"]["staging"]) / "pub-ch4.cbz"
+    staged_pub.write_bytes(cbz(pages=4, seed="pub4"))
+    target_pub = series_dir / "Ch.4.cbz"
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
+            naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,4,""]', 4, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.4.cbz',
+            'digest4', 'staging/pub-ch4.cbz', %s, %s, %s, '4', 'main', 'none', '{"cover":null}',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        staged_pub.stat().st_size,
+        f"library/{SERIES}/Ch.4.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        outcome = publish.run(ctx, chapter)
+    assert isinstance(outcome, workflow.Done)
+    assert events == [("replace", target_pub), ("dir_fsync", series_dir)], (
+        "publish.run must fsync the series folder after renaming the staged CBZ into the library"
+    )
+
+    # 2. rewrite.finish
+    events.clear()
+    staged_rw = config.abs_path(world.cfg["paths"]["staging"]) / "rw-ch3.cbz"
+    staged_rw.write_bytes(cbz(pages=4, seed="rw3", comicinfo=comicinfo(Series=SERIES, Number=3, Volume=2)))
+    target_rw = series_dir / "Ch.3.cbz"
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = %s, pending_staged = %s, pending_size = %s,
+                    pending_volume = '2', pending_step = %s
+                WHERE id = %s""",
+                (
+                    lib_path,
+                    config.to_stored(world.cfg, staged_rw),
+                    staged_rw.stat().st_size,
+                    rewrite.STEP_RETAINED,
+                    fid,
+                ),
+            )
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        rewrite.finish(world.context(conn, "export"), row)
+    assert events == [("replace", target_rw), ("dir_fsync", series_dir)], (
+        "rewrite.finish must fsync the series folder after replacing the library file"
+    )

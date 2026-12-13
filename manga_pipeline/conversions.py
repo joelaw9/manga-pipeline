@@ -335,7 +335,10 @@ def _offered_pages(original: Path, offers: Sequence[int]) -> tuple[str, str | No
                 return "", f"offered page {p} is out of range (0..{len(pages) - 1}): nothing queued"
             if p not in content:
                 return "", f"offered page {p} is a cover page, never junk-checked: nothing queued"
-        return archive.sha1s_digest([archive.sha1(z.read(n)) for n in pages]), None
+        digest = archive.sha1s_digest([archive.sha1(z.read(n)) for n in pages])
+        if digest is None:
+            return "", "its original holds no pages: nothing queued"
+        return digest, None
 
 
 def _lasting(file: db.Row) -> str | None:

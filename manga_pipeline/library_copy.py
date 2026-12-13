@@ -113,7 +113,11 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow
         return published
     # only a file measured from the library gives its pages' digest (a stored original's file was re-encoded)
     path = _file_path(ctx.cfg, published)
-    if published["pages_in"] is None and archive.pages_digest(path) == chapter["content_digest"]:
+    if (
+        published["pages_in"] is None
+        and chapter["content_digest"] is not None
+        and archive.pages_digest(path) == chapter["content_digest"]
+    ):
         return _duplicate(ctx, chapter, published, "the same pages")
     if chapter["take_file"] is None and awaits_conversion(ctx.cfg, ctx.conn, published["id"]):
         return workflow.Waiting("open_copy", {"file_id": published["id"]})
