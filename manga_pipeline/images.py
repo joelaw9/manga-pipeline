@@ -441,6 +441,11 @@ def is_uniform(im: Image.Image, tolerance: int = UNIFORM_TOLERANCE) -> bool:
     return all(hi - lo <= tolerance for lo, hi in rgb_extrema(im))
 
 
+def junk_key(im: Image.Image) -> str | None:
+    """Return a page's whole-page junk signature text, or None when it is uniform (as _measure_decoded records it)."""
+    return None if is_uniform(im) else sig_to_str(signature(im))
+
+
 @functools.cache
 def uniform_tiles() -> frozenset[int]:
     """Return the tile hashes of uniform images (the pHash of every gray level)."""
@@ -619,7 +624,7 @@ def _measure_decoded(data: bytes) -> Decoded:
         "height": rgb.height,
         "blank": blank,
         "phash": None if blank else f"{phash(thumb):016x}",
-        "junk_signature": None if is_uniform(rgb) else sig_to_str(signature(rgb)),
+        "junk_signature": junk_key(rgb),
         "colour_class": classify(np.asarray(rgb), COLOUR_BLOCK, TINT_P99, MARK_LIMITS)[0],
     }
 

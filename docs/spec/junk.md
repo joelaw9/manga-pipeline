@@ -112,6 +112,8 @@ A recorded cut covers no candidate: a chapter waiting on a candidate the cut lie
 
 `junk backup DIR` writes the junk knowledge (the decisions, history included, the acts and their log, the sightings and the watermarks), each table with its column list, from 1 snapshot, into a new folder `junk-<UTC time>` in DIR; `junk_decision_embedding` is excluded (derived from `decided/` images and the active CLIP model). `junk restore DIR` writes a backup back, ids kept, into a database whose junk tables are all empty and have those columns, building the database when none is; it runs under the "nothing else is running" lock exclusive, before any part has run on a new database (a part's baseline would fill the decisions). After `junk restore` when `junk.ml_model` is set, the embedding bank is empty (`< 1000` rows), so `process` treats the ML model as `Unreachable` and skips the `junk` stage (for chapters with an ML-eligible pick to score) until `scripts/backfill_junk_embeddings.py` (recommended first) or the next `junk review` fills `junk_decision_embedding`.
 
+`rewrite remove-pages --decide` records page decisions from a published file's pages (SPEC "Retroactive updates").
+
 ### The chapter edit
 
 A decided chapter's edit is 1 JSON object, read by convert. It always holds all 7 keys; a key that does not apply to the chapter's layout holds its empty value. Page indexes are integers: the download's pages in archive order (`archive.archive_pages`); a cover-named page is never in any of them.
