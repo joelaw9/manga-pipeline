@@ -11,6 +11,7 @@ from PIL import Image
 
 from manga_pipeline import config, intake, process, source_sample, validation
 
+from tests import pages as fx
 from tests.builders import settle
 from tests.source_world import FILES, candidate, link, main, make_world, pages, zipped
 from tests.timing import budget
@@ -160,6 +161,48 @@ def test_a_copy_with_2_extra_credit_pages_gets_the_outcome_a_download_of_it_gets
     assert status == "needs_human"
     assert "not the same chapter" in reason
     assert reason.endswith("pages_in after junk 5 against 3"), "the same rule, the same measures"
+
+
+def png_of(im):
+    data = io.BytesIO()
+    im.save(data, "PNG")
+    return data.getvalue()
+
+
+def notes_of(lines, file_id):
+    """Return the note lines of 1 file's sample."""
+    start = lines.index(file_line(lines, file_id)) + 1
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("  ")), len(lines))
+    return [line for line in lines[start:end] if line.startswith("  note: ")]
+
+
+@budget(load="db", seconds=5)
+def test_a_copy_whose_pages_are_cut_in_2_is_noted_and_a_whole_copy_is_not(world, capsys):
+    """Each page served as 2 images is noted: a page and its sliver, or 2 equal halves; a whole copy is not.
+
+    A page and its sliver (MangaK 162343: every 1,602 px page as 1,500 + 102) slice repair joins; 2 equal halves are a
+    re-sliced chapter.
+    """
+    cuts = {5: (225, 240), 4: (120, 240)}  # chapter: the rows each page is cut at
+
+    def served(n):
+        whole = [fx.manga_page((160, 240), seed=n * 10 + i, noise=4) for i in range(3)]
+        if n not in cuts:
+            return [png_of(im) for im in whole]
+        cut, h = cuts[n]
+        return [png_of(im.crop(box)) for im in whole for box in ((0, 0, 160, cut), (0, cut, 160, h))]
+
+    world.rows("UPDATE series_conversion SET page_aspect = '[1.5]' WHERE series_id = 1 RETURNING series_id")
+    manga, _ = offered(world, served)
+    ran = sample(world, capsys, manga)
+    assert ran.code == 0, ran
+    assert notes_of(ran.lines, 5) == [
+        "  note: cut pages: 3 of 6 pages are the rest of the page before (convert joins them)"
+    ], ran.lines
+    assert notes_of(ran.lines, 4) == [
+        "  note: re-sliced pages: its 6 images are 3 pages cut otherwise (convert cuts them back)"
+    ], ran.lines
+    assert notes_of(ran.lines, 3) == [], "a whole copy is not noted"
 
 
 @budget(load="db", seconds=4)
