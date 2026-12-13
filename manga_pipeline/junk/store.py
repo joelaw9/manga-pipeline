@@ -24,6 +24,7 @@ its old index.
 """
 
 import itertools
+import logging
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import NamedTuple, NotRequired, TypedDict, TypeIs
@@ -34,6 +35,8 @@ from numpy.typing import NDArray
 from manga_pipeline import db, images
 from manga_pipeline.db import sql
 from manga_pipeline.junk import chains, frames, marks
+
+log = logging.getLogger(__name__)
 
 GLOBAL = ""
 KINDS = ("block", "probe", "piece", "page", "band", "frame", "logo", "cut")  # cut: a cut decision (junk.chains)
@@ -334,12 +337,13 @@ _EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_i
     (SELECT count(*) FROM junk_decision_embedding WHERE clip_sha256 = %s),
     (SELECT coalesce(max(images), '') FROM junk_decision_embedding WHERE clip_sha256 = %s),
     (SELECT max(id) FROM junk_decision WHERE decider <> %s),
-    (SELECT max(id) FROM junk_act)""")
+    (SELECT r.act FROM junk_act_row r JOIN junk_decision d ON d.id = r.decision
+        WHERE d.decider <> %s ORDER BY r.act DESC LIMIT 1)""")
 _emb_cached: list[tuple[EmbeddingVersion, EmbeddingBank]] = []
 
 
 def _emb_version(conn: db.Connection, clip_sha256: str) -> EmbeddingVersion:
-    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION, (clip_sha256, clip_sha256, ML))
+    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION, (clip_sha256, clip_sha256, ML, ML))
     return db_id, clip_sha256, int(count), str(max_img), dec_id, act_id
 
 
@@ -347,26 +351,33 @@ def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> Em
     now = _emb_version(conn, clip_sha256)
     if _emb_cached and _emb_cached[0][0] == now:
         return _emb_cached[0][1]
+    was_cached = bool(_emb_cached)
     rows = conn.execute(
-        sql.SQL("""SELECT e.embedding, d.verdict, d.series_key
+        sql.SQL("""SELECT d.id, e.embedding, d.verdict, d.series_key
             FROM junk_decision_embedding e
             JOIN junk_decision d ON d.images = e.images
             WHERE e.clip_sha256 = %s AND d.superseded_by IS NULL AND d.retired_by IS NULL
-              AND d.decider <> %s AND d.kind = ANY(%s)
-            ORDER BY d.id"""),
+              AND d.decider <> %s AND d.kind = ANY(%s)"""),
         (clip_sha256, ML, list(SIGNATURE_KINDS)),
     ).fetchall()
+    rows.sort(key=lambda r: int(r[0]))
     if rows:
-        vecs = [np.frombuffer(bytes(r[0]), dtype=np.float16).astype(np.float32) for r in rows]
+        vecs = [np.frombuffer(bytes(r[1]), dtype=np.float16).astype(np.float32) for r in rows]
         matrix = np.vstack(vecs)
-        y = np.array([1 if r[1] == "junk" else 0 for r in rows], dtype=np.int8)
-        series = np.array([str(r[2]) for r in rows], dtype=object)
+        y = np.array([1 if r[2] == "junk" else 0 for r in rows], dtype=np.int8)
+        series = np.array([str(r[3]) for r in rows], dtype=object)
     else:
         matrix = np.zeros((0, 0), dtype=np.float32)
         y, series = np.zeros(0, dtype=np.int8), np.zeros(0, dtype=object)
     built = EmbeddingBank(matrix, y, series, *series_codes(series))
     if keep:
         _emb_cached[:] = [(now, built)]
+    log.info(
+        "junk embedding bank %s: %d row(s) (clip %s)",
+        "reloaded" if was_cached else "loaded",
+        len(rows),
+        clip_sha256[:12],
+    )
     return built
 
 
