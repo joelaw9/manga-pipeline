@@ -506,10 +506,11 @@ def rewrite_drop(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def rewrite_rebuild(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Give each named file a rebuild from its original (`rewrite rebuild`); print what was queued and each file not.
+    """Give each named pipeline file a rebuild from its original, or each dropped adopted file another conversion.
 
-    --offer PAGE records a `junk offer` of each rebuild chapter's page as it is queued. errors.CommandError
-    (exit 1) when a file is listed; a negative or repeated PAGE is refused (exit 2) before anything is read.
+    `rewrite rebuild` prints what was queued and each file not. --offer PAGE records a `junk offer` of each rebuild
+    chapter's page as it is queued. errors.CommandError (exit 1) when a file is listed; a negative or repeated PAGE is
+    refused (exit 2) before anything is read.
     """
     offers: list[int] = args.offer or []
     if any(p < 0 for p in offers) or len(set(offers)) != len(offers):
@@ -1188,14 +1189,16 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     retry_rewrite = rewrites.add_parser("retry", help="try a failed rewrite again from its next step")
     retry_rewrite.add_argument("file_id", type=int, help="published file id")
     retry_rewrite.set_defaults(command="rewrite retry")
-    rebuild = rewrites.add_parser("rebuild", help="rebuild pipeline files from their originals in retention")
+    rebuild = rewrites.add_parser(
+        "rebuild", help="rebuild pipeline files from their originals, or dropped adopted files"
+    )
     rebuild.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")
     rebuild.add_argument(
         "--offer",
         type=int,
         action="append",
         metavar="PAGE",
-        help="offer this page of each original (from 0, archive order) as a junk candidate (junk offer)",
+        help="offer this page of each source file (from 0, archive order) as a junk candidate (junk offer)",
     )
     rebuild.set_defaults(command="rewrite rebuild")
     restore_ = rewrites.add_parser("restore", help="put files' previous versions back from retention")

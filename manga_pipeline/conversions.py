@@ -8,9 +8,10 @@ A conversion's download is a hard link to its library file, <paths.staging>/adop
 `link` makes it for the discover stage, before the download is read; `clean_links` removes the link folders no open
 chapter's download is in. Only `intake` runs them, on the LXC, where staging and the library are 1 filesystem.
 
-`rebuild` gives a pipeline file (or a converted adopted one) a rebuild: the same chapter, whose download is a hard link
-to the file's original in retention, named as that download was (<source name><suffix>), so discover parses the
-identity its first publish had. `download_chapters` finds a file's download chapters by name.
+`rebuild` gives a pipeline file (or a converted adopted one) a rebuild, or an adopted file whose every chapter ended
+"dropped by a person" another conversion: a download chapter whose download is a hard link to the file's original in
+retention named as that download was (<source name><suffix>), or (for an adopted file) to its library file under its
+own name. `download_chapters` finds a file's download chapters by name.
 """
 
 import logging
@@ -83,6 +84,19 @@ def queue(cfg: config.Config, conn: db.Connection) -> Queued:
     return Queued(queued, left)
 
 
+def _conversion_chapter(cfg: config.Config, file: db.Row) -> workflow.NewChapter:
+    """Build the download chapter for an adopted file's conversion."""
+    return workflow.NewChapter(
+        file["series_id"],
+        file["identity"],
+        config.to_stored(cfg, link_path(cfg, file)),
+        suwayomi_chapter_id=None,
+        source=None,
+        source_url=None,
+        published_file_id=file["id"],
+    )
+
+
 def _insert(cfg: config.Config, conn: db.Connection, file_id: int, params: dict[str, object]) -> int:
     """Insert the file's conversion chapter if it is still a candidate; return 1 when inserted, else 0."""
     row = conn.execute(
@@ -92,16 +106,7 @@ def _insert(cfg: config.Config, conn: db.Connection, file_id: int, params: dict[
     ).fetchone()
     if row is None:  # taken, converted or held meanwhile
         return 0
-    new = workflow.NewChapter(
-        row["series_id"],
-        row["identity"],
-        config.to_stored(cfg, link_path(cfg, row)),
-        suwayomi_chapter_id=None,
-        source=None,
-        source_url=None,
-        published_file_id=row["id"],
-    )
-    return int(workflow.add_chapter(conn, new) is not None)
+    return int(workflow.add_chapter(conn, _conversion_chapter(cfg, row)) is not None)
 
 
 def link_path(cfg: config.Config, file: db.Row) -> Path:
@@ -211,8 +216,20 @@ REBUILD_TAKES = sql.SQL("""f.origin = 'pipeline' AND f.state = 'confirmed' AND f
     AND NOT {busy} AND s.status = 'ok' AND {scope}""").format(
     busy=rewrite.BUSY.format(p=sql.Identifier("f")), scope=workflow.SCOPE
 )
+# An adopted file f of series s whose every chapter ended "dropped by a person" (SPEC "Retroactive updates").
+_DROPPED_ADOPTED = sql.SQL("""f.origin = 'library' AND f.state = 'confirmed' AND f.joined_parts IS NULL
+    AND NOT {busy} AND s.status = 'ok' AND {scope}
+    AND EXISTS (SELECT 1 FROM chapter c WHERE c.published_file_id = f.id)
+    AND NOT EXISTS (SELECT 1 FROM chapter c WHERE c.published_file_id = f.id
+        AND (c.status <> 'done' OR c.last_error IS DISTINCT FROM {dropped}))""").format(
+    busy=rewrite.BUSY.format(p=sql.Identifier("f")),
+    scope=workflow.SCOPE,
+    dropped=sql.Literal(workflow.DROPPED_BY_PERSON),
+)
 # A file f of series s a rebuild may take now (SPEC "Retroactive updates").
-REBUILDABLE = sql.SQL("f.original IS NOT NULL AND {}").format(REBUILD_TAKES)
+REBUILDABLE = sql.SQL("((f.original IS NOT NULL AND {takes}) OR ({adopted}))").format(
+    takes=REBUILD_TAKES, adopted=_DROPPED_ADOPTED
+)
 
 
 def rebuild(
@@ -258,46 +275,90 @@ def _rebuild_one(
     why = None if file is None else _lasting(file)
     if file is None or why is not None:
         return None, why or "no such published file"
-    original = config.to_local(cfg, file["original"])
-    digest, why = _read_original(original, file, offers)
+    adopted = file["origin"] == "library"
+    source = config.to_local(cfg, file["library_path"] if adopted else file["original"])
+    digest, why = _read_adopted(source, file, offers) if adopted else _read_original(source, file, offers)
     if why is not None:
         return None, why
-    sid = file["series_id"]
-    if sid not in chapters_cache:
-        chapters_cache[sid] = download_chapters(conn, sid)
-    named = [c for c in chapters_cache[sid].get(file["source_name"], []) if c["source"] == file["source"]]
-    chapter = named[0] if named else None
-    params: dict[str, object] = {**workflow.scope_params(cfg), "file": file_id, "original": file["original"]}
+    new = _rebuild_chapter(cfg, conn, file, chapters_cache)
+    params: dict[str, object] = {
+        **workflow.scope_params(cfg),
+        "file": file_id,
+        "origin": file["origin"],
+        "original": file["original"],
+        "library_path": file["library_path"],
+    }
     with db.transaction(conn):
         ok = conn.execute(
             sql.SQL("""SELECT 1 FROM published_file f JOIN series s ON s.id = f.series_id
-            WHERE f.id = %(file)s AND f.original = %(original)s AND {rebuildable}""").format(rebuildable=REBUILDABLE),
+            WHERE f.id = %(file)s AND f.origin = %(origin)s
+                AND f.original IS NOT DISTINCT FROM %(original)s
+                AND f.library_path = %(library_path)s
+                AND {rebuildable}""").format(rebuildable=REBUILDABLE),
             params,
         ).fetchone()
         if ok is None:
             return None, _passing(cfg, conn, file_id, offers)
         if offers and offer.series_layout(conn, file["series_id"]) == "strip":
             return None, "its series is a strip: junk cut cuts strips (no page is offered)"
-        new = workflow.NewChapter(
-            file["series_id"],
-            file["identity"],
-            config.to_stored(cfg, rebuild_link_path(cfg, file)),
-            suwayomi_chapter_id=None if chapter is None else chapter["suwayomi_chapter_id"],
-            source=file["source"],
-            source_url=None if chapter is None else chapter["source_url"],
-            published_file_id=file_id,
-        )
         chapter_id = workflow.add_chapter(conn, new)
         if chapter_id is None:
             return None, "queued"
         for page in offers:  # a new chapter: no junk scan to delete
             offer.write_page_offer(conn, chapter_id, digest, page, None)
+    if not adopted:
+        _touch_original(source)
+    return chapter_id, ""
+
+
+def _rebuild_chapter(
+    cfg: config.Config,
+    conn: db.Connection,
+    file: db.Row,
+    chapters_cache: dict[int, dict[str, list[db.Row]]],
+) -> workflow.NewChapter:
+    """Build the chapter to queue for a pipeline rebuild or a dropped adopted file's conversion."""
+    if file["origin"] == "library":
+        return _conversion_chapter(cfg, file)
+    sid = file["series_id"]
+    if sid not in chapters_cache:
+        chapters_cache[sid] = download_chapters(conn, sid)
+    named = [c for c in chapters_cache[sid].get(file["source_name"], []) if c["source"] == file["source"]]
+    chapter = named[0] if named else None
+    return workflow.NewChapter(
+        file["series_id"],
+        file["identity"],
+        config.to_stored(cfg, rebuild_link_path(cfg, file)),
+        suwayomi_chapter_id=None if chapter is None else chapter["suwayomi_chapter_id"],
+        source=file["source"],
+        source_url=None if chapter is None else chapter["source_url"],
+        published_file_id=file["id"],
+    )
+
+
+def _touch_original(original: Path) -> None:
+    """Refresh a retained original's modified time so its retention period restarts."""
     try:
         with workflow.share_errors():
             os.utime(original)
     except OSError as e:
         log.warning("rebuild: could not refresh retention mtime of %s: %s", original, e)
-    return chapter_id, ""
+
+
+def _read_adopted(source: Path, file: db.Row, offers: Sequence[int]) -> tuple[str, str | None]:
+    """Read an adopted file for its rebuild; return (its content digest when offers, else "", why not or None)."""
+    digest = ""
+    with workflow.share_errors():
+        if not errors.exists(source):
+            return digest, f"its library file {file['library_path']} is missing"
+        if offers:
+            try:
+                digest, bad = _offered_pages(source, offers, "its library file")
+            except archive.UNREADABLE as e:
+                return digest, f"its library file cannot be read ({e}): nothing queued"
+            if bad:
+                return digest, bad
+    return digest, None
 
 
 def _read_original(original: Path, file: db.Row, offers: Sequence[int]) -> tuple[str, str | None]:
@@ -321,14 +382,16 @@ def _read_original(original: Path, file: db.Row, offers: Sequence[int]) -> tuple
     return digest, None
 
 
-def _offered_pages(original: Path, offers: Sequence[int]) -> tuple[str, str | None]:
-    """Return (the original's content digest, why an offered page can be no unit (out of range, cover-named) or None).
+def _offered_pages(source: Path, offers: Sequence[int], what: str = "its original") -> tuple[str, str | None]:
+    """Return (the archive's content digest, why an offered page can be no unit (out of range, cover-named) or None).
 
-    The digest is the rebuild's own (its download is a link of the original), as discover will store it.
+    The digest is the rebuild's own (its download is a link of the archive), as discover will store it.
     archive.UNREADABLE for an archive that cannot be read.
     """
-    with zipfile.ZipFile(original) as z:
+    with zipfile.ZipFile(source) as z:
         pages = archive.archive_pages(z.namelist())
+        if not pages:
+            return "", f"{what} holds no pages: nothing queued"
         content = set(strip.content_indexes(pages))
         for p in offers:
             if p >= len(pages):
@@ -337,40 +400,46 @@ def _offered_pages(original: Path, offers: Sequence[int]) -> tuple[str, str | No
                 return "", f"offered page {p} is a cover page, never junk-checked: nothing queued"
         digest = archive.sha1s_digest([archive.sha1(z.read(n)) for n in pages])
         if digest is None:
-            return "", "its original holds no pages: nothing queued"
+            return "", f"{what} holds no pages: nothing queued"
         return digest, None
 
 
 def _lasting(file: db.Row) -> str | None:
     """Return why a file can never be rebuilt as it is, else None."""
-    if file["origin"] != "pipeline":
-        return f"origin {file['origin']}: only a pipeline file is rebuilt"
+    if file["origin"] not in ("pipeline", "library"):
+        return f"origin {file['origin']}: only a pipeline or dropped adopted file is rebuilt"
     if file["state"] != "confirmed":
         return "not confirmed yet"
     if file["joined_parts"] is not None:
         return "a joined file: no single original"
-    if file["original"] is None:
-        return "no original recorded"
-    if file["source_name"] is None:
-        return "no source name recorded: its download's name is unknown"
+    if file["origin"] == "pipeline":
+        if file["original"] is None:
+            return "no original recorded"
+        if file["source_name"] is None:
+            return "no source name recorded: its download's name is unknown"
     return None
 
 
 def _passing(cfg: config.Config, conn: db.Connection, file_id: int, offers: Sequence[int]) -> str:
     """Return why a file a rebuild could take is not taken now (its row re-read in the caller's transaction).
 
-    With offers, an open rebuild is named: its offers are made with `junk offer` once discover read it.
+    With offers, an open rebuild or conversion is named: its offers are made with `junk offer` once discover read it.
     """
+    linked = workflow.LINKED.format(c=sql.Identifier("c"))
     row = conn.execute(
         sql.SQL("""SELECT f.*, s.status AS series_status, {scope} AS in_scope,
             (SELECT min(c.id) FROM chapter c WHERE c.published_file_id = f.id AND c.status <> 'done'
-                AND {rebuild}) AS rebuilding,
+                AND {linked}) AS rebuilding,
             (SELECT c.stage FROM chapter c WHERE c.published_file_id = f.id AND c.status <> 'done'
-                AND {rebuild} ORDER BY c.id LIMIT 1) AS rebuilding_stage,
+                AND {linked} ORDER BY c.id LIMIT 1) AS rebuilding_stage,
+            (SELECT count(*) FROM chapter c WHERE c.published_file_id = f.id) AS chapters,
+            EXISTS (SELECT 1 FROM chapter c WHERE c.published_file_id = f.id
+                AND (c.status <> 'done' OR c.last_error IS DISTINCT FROM {dropped})) AS not_all_dropped,
             {busy} AS busy
         FROM published_file f JOIN series s ON s.id = f.series_id WHERE f.id = %(file)s""").format(
             scope=workflow.SCOPE,
-            rebuild=workflow.REBUILD.format(c=sql.Identifier("c")),
+            linked=linked,
+            dropped=sql.Literal(workflow.DROPPED_BY_PERSON),
             busy=rewrite.BUSY.format(p=sql.Identifier("f")),
         ),
         {**workflow.scope_params(cfg), "file": file_id},
@@ -383,7 +452,20 @@ def _passing(cfg: config.Config, conn: db.Connection, file_id: int, offers: Sequ
         return f"its series is {row['series_status']}" if row["in_scope"] else "its series is out of scope"
     if row["busy"]:
         return "busy"
-    return _lasting(row) or "changed since it was read: name it again"
+    return _lasting(row) or _adopted_why(row) or "changed since it was read: name it again"
+
+
+def _adopted_why(row: db.Row) -> str | None:
+    """Return why an adopted file is not eligible for rebuild, else None."""
+    if row["origin"] != "library":
+        return None
+    if row["chapters"] == 0:
+        return "an adopted file not dropped before: intake queues its conversion"
+    if row["not_all_dropped"]:
+        if row["previous"] is not None:
+            return "a restored adopted file: not rebuilt"
+        return "an adopted file with a chapter not dropped by a person"
+    return None
 
 
 def _open_rebuild(row: db.Row) -> str:

@@ -68,6 +68,7 @@ LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no
 # download (a rewrite, a join) is not one: false, never null.
 _LINKED = f"starts_with(coalesce({{c}}.download_path, ''), 'staging/{LINK_FOLDER}/')"
+LINKED = sql.SQL(_LINKED)
 _ADOPTED_FILE = """EXISTS (SELECT 1 FROM published_file adopted_file
     WHERE adopted_file.id = {c}.published_file_id AND adopted_file.origin = 'library')"""
 # A chapter {c} that replaces an adopted file, or a rebuild (SPEC "State"): it names a published file of origin

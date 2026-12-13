@@ -1,5 +1,6 @@
 """Rebuilds (SPEC "Retroactive updates"; plan phase-10-9d): a pipeline file rebuilt from its original in retention."""
 
+import argparse
 import os
 import shutil
 import time
@@ -8,9 +9,23 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import archive, cli, comicinfo, config, conversions, db, export, intake, process, status, workflow
+from manga_pipeline import (
+    archive,
+    cli,
+    comicinfo,
+    config,
+    conversions,
+    db,
+    export,
+    intake,
+    process,
+    restore,
+    rewrite,
+    status,
+    workflow,
+)
 from manga_pipeline.db import sql
-from manga_pipeline.junk import redecide, review
+from manga_pipeline.junk import late, redecide, review
 
 from tests import base_cfg
 from tests.builders import config_file
@@ -146,7 +161,7 @@ def test_each_file_a_rebuild_cannot_take_is_listed_and_the_rest_queued(world):
     assert listed == [
         "file 999999: no such published file",
         f"file {row['id']}: named twice",
-        f"file {bulk}: origin bulk: only a pipeline file is rebuilt",
+        f"file {bulk}: origin bulk: only a pipeline or dropped adopted file is rebuilt",
     ]
     assert rebuild(world, row["id"]) == (0, [f"file {row['id']}: queued"]), "its rebuild is open already"
 
@@ -512,3 +527,298 @@ def test_an_offer_on_a_file_whose_rebuild_is_past_junk_says_to_rebuild_again(wor
     queued, listed = rebuild_offering(world, [row["id"]], [0])
     want = f"a rebuild is open past junk: chapter {chapter_id} (rebuild again with --offer once it is done)"
     assert (queued, listed) == ([], [f"file {row['id']}: {want}"])
+
+
+# ---------------------------------------------------------------- dropped adopted files (SPEC "Retroactive updates")
+
+
+def drop_open(world, file_id):
+    """Hold the file's open conversion chapter and drop it as a person (`chapter drop`)."""
+    ((chapter_id,),) = world.rows(
+        "SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'",
+        file_id,
+    )
+    world.rows(
+        "UPDATE chapter SET status = 'needs_human', last_error = 'held' WHERE id = %s RETURNING id",
+        chapter_id,
+    )
+    cli.chapter_drop(world.cfg, argparse.Namespace(chapter=chapter_id))
+    return chapter_id
+
+
+def dropped_adopted(world, name="Ch.1.cbz", data=None):
+    """Adopt 1 file, queue its conversion and drop it via `chapter drop`; return its published_file row."""
+    adopt(world, {name: data or cbz(seed="a1", pages=4)})
+    set_cap(world, 1)
+    with closing(db.connect(world.cfg)) as conn:
+        assert conversions.queue(world.cfg, conn).queued == 1, "set up: queued"
+    ((file_id,),) = world.rows("SELECT id FROM published_file")
+    drop_open(world, file_id)
+    return file_row(world, file_id)
+
+
+@budget(load="db", seconds=40)
+def test_a_dropped_adopted_file_is_rebuilt_and_converted_end_to_end(world):
+    before = dropped_adopted(world)
+    assert rebuild(world, before["id"]) == (1, []), "a dropped adopted file is accepted"
+    ((path, suwayomi_id, source, source_url),) = world.rows(
+        "SELECT download_path, suwayomi_chapter_id, source, source_url FROM chapter WHERE status <> 'done'"
+    )
+    assert path == f"staging/adopted/{before['id']}/Ch.1.cbz", "linked under staging/adopted/<id>/<filename>"
+    assert (suwayomi_id, source, source_url) == (None, None, None), "queued as conversions._insert queues it"
+    run_rebuild(world)
+    after = file_row(world, before["id"])
+    assert after["origin"] == "pipeline", "converted end-to-end into a pipeline file"
+    assert after["previous"] is not None, "the replaced library file is kept in retention"
+    assert after["original"] is not None, "the adopted bytes are recorded as its original"
+    assert after["library_path"] == before["library_path"], "same library path"
+    assert world.rows("SELECT count(*) FROM chapter WHERE status <> 'done'") == [(0,)], "nothing left open"
+
+
+@budget(load="db", seconds=20)
+def test_an_adopted_file_dropped_twice_is_still_rebuilt(world):
+    before = dropped_adopted(world)
+    assert rebuild(world, before["id"]) == (1, []), "first rebuild accepted"
+    drop_open(world, before["id"])
+    rows = world.rows("SELECT status, last_error FROM chapter WHERE published_file_id = %s ORDER BY id", before["id"])
+    assert rows == [("done", workflow.DROPPED_BY_PERSON), ("done", workflow.DROPPED_BY_PERSON)], (
+        "set up: 2 chapters both dropped by a person"
+    )
+    assert rebuild(world, before["id"]) == (1, []), "every chapter ended dropped by a person: accepted again"
+
+
+@budget(load="db", seconds=20)
+def test_an_untouched_adopted_file_is_refused_by_rebuild(world, tmp_path, capsys):
+    adopt(world, {"Ch.1.cbz": cbz(seed="a1", pages=4)})
+    ((file_id,),) = world.rows("SELECT id FROM published_file")
+    path = str(config_file(tmp_path, world.cfg))
+    assert cli.main(["--config", path, "rewrite", "rebuild", str(file_id)]) == 1, "untouched adopted file is refused"
+    out = capsys.readouterr().out
+    assert "rebuilds queued 0, listed 1" in out, out
+    assert f"file {file_id}: an adopted file not dropped before: intake queues its conversion" in out, out
+    assert world.rows("SELECT count(*) FROM chapter") == [(0,)], "no chapter queued"
+
+
+@budget(load="db", seconds=45)
+def test_a_restored_adopted_file_is_refused_even_if_an_earlier_chapter_was_dropped(world):
+    before = dropped_adopted(world)
+    assert rebuild(world, before["id"]) == (1, []), "set up: convert after first drop"
+    run_rebuild(world)
+    world.kavita.run_scans()
+    scan(world)
+    world.run(export)  # Kavita re-read the converted file: no longer busy
+    with closing(db.connect(world.cfg)) as conn:
+        queued, listed = restore.run(world.context(conn, "export"), [before["id"]])
+    assert (queued, listed) == (1, []), "set up: restore back to adopted"
+    world.run(export)
+    world.kavita.run_scans()
+    scan(world)
+    world.run(export)  # Kavita re-read the restored file: no longer busy
+    restored = file_row(world, before["id"])
+    assert restored["origin"] == "library", "set up: restored back to library origin"
+    assert restored["indexed_since"] is None, "set up: not busy"
+    assert world.rows(
+        "SELECT status, last_error FROM chapter WHERE published_file_id = %s ORDER BY id", before["id"]
+    ) == [("done", workflow.DROPPED_BY_PERSON), ("done", None)], "set up: 1 dropped chapter and 1 published chapter"
+    assert rebuild(world, before["id"]) == (0, [f"file {before['id']}: a restored adopted file: not rebuilt"]), (
+        "a restored adopted file has a non-dropped done chapter and is refused"
+    )
+
+
+@budget(load="db", seconds=20)
+def test_an_adopted_file_with_a_non_person_dropped_chapter_is_refused(world):
+    before = dropped_adopted(world)
+    world.rows(
+        "UPDATE chapter SET last_error = 'dropped: a duplicate' WHERE published_file_id = %s RETURNING id",
+        before["id"],
+    )
+    assert rebuild(world, before["id"]) == (
+        0,
+        [f"file {before['id']}: an adopted file with a chapter not dropped by a person"],
+    ), "only chapters dropped by a person qualify"
+
+
+@budget(load="db", seconds=20)
+@pytest.mark.parametrize("status_", ["ready", "needs_human"])
+def test_an_adopted_file_with_an_open_conversion_is_refused_and_names_it_with_offer(world, status_):
+    adopt(world, {"Ch.1.cbz": pages_cbz(1)})
+    set_cap(world, 1)
+    with closing(db.connect(world.cfg)) as conn:
+        assert conversions.queue(world.cfg, conn).queued == 1
+    ((file_id,),) = world.rows("SELECT id FROM published_file")
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s", file_id)
+    if status_ == "needs_human":
+        world.rows(
+            "UPDATE chapter SET status = 'needs_human', last_error = 'held' WHERE id = %s RETURNING id", chapter_id
+        )
+    assert rebuild(world, file_id) == (0, [f"file {file_id}: queued"]), "an open conversion is not queued again"
+    queued, listed = rebuild_offering(world, [file_id], [0])
+    want = f"a rebuild is open: chapter {chapter_id} (junk offer {chapter_id} PAGE once discover read it)"
+    assert (queued, listed) == ([], [f"file {file_id}: {want}"]), "names the open conversion chapter for --offer"
+    assert offers_of(world) == [], "no offer written on an already-open conversion"
+    assert world.rows("SELECT count(*) FROM chapter") == [(1,)], "no second chapter inserted"
+
+
+@budget(load="db", seconds=20)
+def test_a_dropped_adopted_file_missing_on_disk_is_refused(world):
+    before = dropped_adopted(world)
+    config.to_local(world.cfg, before["library_path"]).unlink()
+    assert rebuild(world, before["id"]) == (
+        0,
+        [f"file {before['id']}: its library file {before['library_path']} is missing"],
+    ), "a missing library file is refused before queuing"
+
+
+@budget(load="db", seconds=45)
+def test_an_offer_on_a_dropped_adopted_file_uses_the_library_files_digest(world):
+    before = dropped_adopted(world, data=pages_cbz(1))
+    queued, listed = rebuild_offering(world, [before["id"]], [1, 0])
+    ((chapter_id,),) = world.rows(
+        "SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", before["id"]
+    )
+    assert (queued, listed) == ([f"file {before['id']}: rebuild chapter {chapter_id}, offered pages 0, 1"], [])
+    digest = archive.pages_digest(config.to_local(world.cfg, before["library_path"]))
+    assert offers_of(world) == [(chapter_id, 0, digest), (chapter_id, 1, digest)], (
+        "each offered page records the library file's content digest"
+    )
+    for part in (intake, process):
+        world.run(part)
+    ((stage, status_, waits),) = world.rows("SELECT stage, status, waiting_on FROM chapter WHERE id = %s", chapter_id)
+    assert (stage, status_, waits) == ("junk", "waiting", "junk_decision"), "waits on its offered pages"
+    with closing(db.connect(world.cfg)) as conn:
+        rows = review.listing(conn, world.cfg, everything=True)
+    assert sorted((c["kind"], c["offered"]) for c in rows) == [("page", True), ("page", True)], (
+        "each offered page becomes an offered page candidate"
+    )
+
+
+@budget(load="db", seconds=20)
+@pytest.mark.parametrize(
+    ("page", "cover", "strip_", "why"),
+    [
+        (8, False, False, "offered page 8 is out of range (0..7)"),
+        (0, True, False, "offered page 0 is a cover page"),
+        (0, False, True, "its series is a strip: junk cut cuts strips (no page is offered)"),
+    ],
+    ids=["out-of-range", "cover", "strip"],
+)
+def test_an_invalid_offer_or_strip_series_on_a_dropped_adopted_file_is_refused(world, page, cover, strip_, why):
+    before = dropped_adopted(world, data=pages_cbz(1, cover=cover))
+    if strip_:
+        world.rows("UPDATE series_conversion SET layout = 'strip' RETURNING 1")
+    queued, listed = rebuild_offering(world, [before["id"]], [page])
+    assert queued == []
+    assert len(listed) == 1
+    assert why in listed[0], listed
+    assert world.rows("SELECT 1 FROM chapter WHERE status <> 'done'") == [], "nothing is queued"
+    assert offers_of(world) == [], "nothing is offered"
+
+
+@budget(load="db", seconds=20)
+def test_rebuild_does_not_touch_a_dropped_adopted_files_mtime(world, monkeypatch):
+    before = dropped_adopted(world)
+    library_file = config.to_local(world.cfg, before["library_path"])
+    old = time.time() - 30 * 86400
+    os.utime(library_file, (old, old))
+
+    def no_utime(*_args, **_kwargs):
+        pytest.fail("rebuild must not call os.utime on an adopted library file")
+
+    monkeypatch.setattr(conversions.os, "utime", no_utime)
+    assert rebuild(world, before["id"]) == (1, [])
+    assert abs(library_file.stat().st_mtime - old) < 2, "library file mtime is unchanged"
+
+
+@budget(load="db", seconds=20)
+def test_junk_late_ignores_a_dropped_adopted_file(world):
+    before = dropped_adopted(world, data=pages_cbz(1))
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s", before["id"])
+    world.rows(
+        """INSERT INTO chapter_edit (chapter_id, edit, scan, scan_at)
+        VALUES (%s, '{}', '{"layout": "pages"}', '2026-01-01T00:00:00+00:00')
+        RETURNING chapter_id""",
+        chapter_id,
+    )
+    world.rows("UPDATE published_file SET junk_chapter = %s WHERE id = %s RETURNING 1", chapter_id, before["id"])
+    with closing(db.read_only(world.cfg)) as conn:
+        lines = late.run(world.cfg, conn)
+    assert lines == ["files with a kept scan 0, listed 0"], "REBUILD_TAKES still excludes adopted files"
+
+
+@budget(load="db", seconds=20)
+def test_a_dropped_adopted_file_changed_while_read_is_listed(world, monkeypatch):
+    before = dropped_adopted(world)
+    exists = conversions.errors.exists
+
+    def renaming(path):
+        with closing(db.connect(world.cfg)) as other:
+            other.execute(
+                "UPDATE published_file SET library_path = %s WHERE id = %s",
+                (before["library_path"].replace("Ch.1", "Ch.1-moved"), before["id"]),
+            )
+        return exists(path)
+
+    monkeypatch.setattr(conversions.errors, "exists", renaming)
+    assert rebuild(world, before["id"]) == (
+        0,
+        [f"file {before['id']}: changed since it was read: name it again"],
+    ), "re-checks library_path inside the queuing transaction"
+
+
+@budget(load="db", seconds=20)
+def test_a_dropped_adopted_file_with_an_open_rebuild_is_not_never_converted(world):
+    before = dropped_adopted(world)
+    with closing(db.connect(world.cfg)) as conn:
+        assert rewrite.never_converted(conn, before["series_id"]) == {before["id"]}, (
+            "set up: a dropped adopted file with no open chapter is treated as never converted"
+        )
+    assert rebuild(world, before["id"]) == (1, [])
+    with closing(db.connect(world.cfg)) as conn:
+        assert rewrite.never_converted(conn, before["series_id"]) == set(), (
+            "once its rebuild is open, the adopted file is still being converted"
+        )
+
+
+@budget(load="db", seconds=45)
+def test_an_adopted_file_dropped_after_discover_is_rebuilt_end_to_end_despite_handled_digest(world):
+    adopt(world, {"Ch.1.cbz": cbz(seed="a1", pages=4)})
+    set_cap(world, 1)
+    world.run(intake)  # queues, links, discovers and validates the adopted file
+    ((file_id,),) = world.rows("SELECT id FROM published_file")
+    library_file = config.to_local(world.cfg, file_row(world, file_id)["library_path"])
+    link = config.abs_path(world.cfg["paths"]["staging"]) / "adopted" / str(file_id) / "Ch.1.cbz"
+    assert link.exists(), "set up: discover made the link"
+    drop_open(world, file_id)
+    assert not link.exists(), "set up: chapter drop moved the link into retention"
+    assert world.rows("SELECT outcome, content_digest FROM handled_chapter") == [
+        ("dropped", archive.pages_digest(library_file))
+    ], "set up: handled_chapter holds the dropped digest"
+    assert rebuild(world, file_id) == (1, []), "rebuilt despite handled_chapter recording the dropped digest"
+    run_rebuild(world)
+    after = file_row(world, file_id)
+    assert after["origin"] == "pipeline", "converted end-to-end without discover putting it aside as handled"
+    assert after["previous"] is not None, "the replaced library file is kept"
+    assert after["original"] is not None, "the adopted bytes are recorded as original"
+    assert world.rows("SELECT count(*) FROM chapter WHERE status <> 'done'") == [(0,)], "nothing left open"
+
+
+@budget(load="db", seconds=20)
+def test_an_unreadable_adopted_file_with_an_offer_is_refused(world):
+    before = dropped_adopted(world)
+    config.to_local(world.cfg, before["library_path"]).write_bytes(b"not a zip")
+    queued, listed = rebuild_offering(world, [before["id"]], [0])
+    assert queued == []
+    assert len(listed) == 1
+    assert listed[0].startswith(f"file {before['id']}: its library file cannot be read"), listed
+    assert world.rows("SELECT 1 FROM chapter WHERE status <> 'done'") == [], "nothing is queued"
+    assert offers_of(world) == [], "nothing is offered"
+
+
+@budget(load="db", seconds=20)
+def test_a_zero_page_adopted_file_with_an_offer_is_refused(world):
+    before = dropped_adopted(world)
+    config.to_local(world.cfg, before["library_path"]).write_bytes(archive_of({"ComicInfo.xml": b"<ComicInfo/>"}))
+    queued, listed = rebuild_offering(world, [before["id"]], [0])
+    assert (queued, listed) == ([], [f"file {before['id']}: its library file holds no pages: nothing queued"])
+    assert world.rows("SELECT 1 FROM chapter WHERE status <> 'done'") == [], "nothing is queued"
+    assert offers_of(world) == [], "nothing is offered"

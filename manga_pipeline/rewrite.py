@@ -309,7 +309,7 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
 
     An adopted file (origin library) is never changed: it keeps the volume and cover it holds. For choosing a volume's
     cover file, one still to be converted counts at the volume its conversion will publish it in, and holds that
-    volume's cover where it is until then; one never to be converted (_never_converted) is no volume's cover file.
+    volume's cover where it is until then; one never to be converted (never_converted) is no volume's cover file.
     """
     conn, sid = ctx.conn, series["id"]
     rows, overrides, mangadex, platform = chapter_names.inputs(ctx, series)
@@ -356,7 +356,7 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
             )
         }
         shas = {v: r["sha256"] for v, r in images.items()}
-        never = _never_converted(conn, sid)
+        never = never_converted(conn, sid)
         pending = adopted - never  # adopted files still to be converted
         now = rewrite_plan.moved_rows(rows, moved | {i: v for i, v in resolved.items() if i in pending})
         covered = naming.covered_volumes(basis, now, overrides or {}, mangadex)
@@ -388,17 +388,19 @@ def _plan(ctx: workflow.Context, series: db.Row) -> tuple[dict[int, Change], set
     return todo, wants, unknown, files
 
 
-def _never_converted(conn: db.Connection, series_id: int) -> set[int]:
-    """Return the series' adopted files never to be converted: named by a done chapter, no replace queued on them.
+def never_converted(conn: db.Connection, series_id: int) -> set[int]:
+    """Return the series' adopted files never to be converted: a done chapter, no open chapter or queued replace.
 
-    A dropped or given-up conversion, or a restore (conversions.CANDIDATE never takes them again); a conversion that
-    published queues its replace on the file (pending_path) and is done before the file's origin changes.
+    A dropped or given-up conversion, or a restore (conversions.CANDIDATE never takes them again); an open chapter
+    (such as a dropped adopted file's rebuild) or a queued replace (pending_path, before the file's origin changes)
+    means the file is still being converted.
     """
     return {
         r[0]
         for r in conn.execute(
             """SELECT DISTINCT p.id FROM published_file p JOIN chapter c ON c.published_file_id = p.id
-            WHERE p.series_id = %s AND p.origin = 'library' AND p.pending_path IS NULL AND c.status = 'done'""",
+            WHERE p.series_id = %s AND p.origin = 'library' AND p.pending_path IS NULL AND c.status = 'done'
+                AND NOT EXISTS (SELECT 1 FROM chapter o WHERE o.published_file_id = p.id AND o.status <> 'done')""",
             (series_id,),
         )
     }
@@ -467,7 +469,7 @@ def _hash(ctx: workflow.Context, series: db.Row) -> str:
         [tuple(r) for r in wanted],
         [tuple(r) for r in taken],
         [tuple(r) for r in edits],
-        sorted(_never_converted(conn, sid)),
+        sorted(never_converted(conn, sid)),
     ]
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
 
