@@ -659,3 +659,41 @@ def test_ping_is_sent_once_more_at_once_and_marks_unreachable(monkeypatch):
         s2.search_source("7", "T")
     assert len(transport2.requests) == 3, "1 source timeout + 2 pings"
     assert clock2.sleeps == [0], "the source timeout is not retried, the ping's resend does not wait"
+
+
+@budget(load="pure")
+def test_suwayomi_answering_500_twice_in_a_run_costs_1_wait_cycle(monkeypatch):
+    """After a 500 exhausts Suwayomi's waits, the service is marked down so later calls fail fast with no wait."""
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    urlopen = scripted_500s(monkeypatch, 12)
+    s = suwayomi.Suwayomi("http://suwayomi.invalid")
+    with pytest.raises(http.HttpError) as first:
+        s.library_size()
+    assert first.value.status == 500, "first call still raises HttpError after exhausting waits"
+    with pytest.raises(Unreachable, match="HTTP 500"):
+        s.sources()
+    assert len(urlopen.requests) == len(suwayomi.WAITS) + 1, "second call sends no HTTP request"
+    assert clock.sleeps == list(suwayomi.WAITS), "2 calls against a 500 Suwayomi cost 1 wait cycle, not 2"
+
+    # A thumbnail 500 (even with Retry-After > 0) must not mark Suwayomi down for later calls.
+    clock2 = Clock()
+    monkeypatch.setattr(http, "time", clock2)
+    transport = Transport(http_error(500, header_values={"Retry-After": "5"}), http_error(500), Reply(PING))
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    s2 = suwayomi.Suwayomi("http://suwayomi.invalid")
+    assert s2.thumbnail(9) is None, "missing source thumbnail returns None"
+    assert s2.library_size() == 758, "a 500 thumbnail never marks Suwayomi unreachable"
+
+
+@budget(load="pure")
+def test_source_page_500_does_not_mark_suwayomi_unreachable(monkeypatch):
+    """A source-proxied 500 in page() raises SourceUnavailableError without marking Suwayomi down."""
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    transport = Transport(*[http_error(500) for _ in range(len(http.WAITS) + 1)], Reply(PING))
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    s = suwayomi.Suwayomi("http://suwayomi.invalid")
+    with pytest.raises(suwayomi.SourceUnavailableError):
+        s.page("/api/v1/manga/9/chapter/3/page/0")
+    assert s.library_size() == 758, "a failing download source does not mark Suwayomi unreachable"

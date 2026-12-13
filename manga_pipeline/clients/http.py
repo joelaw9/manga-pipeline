@@ -154,14 +154,17 @@ class Service:
         retry_timeout: bool = True,
         waits: tuple[float, ...] = WAITS,
         min_gap: float | None = None,
+        mark_down_on_5xx: bool = False,
     ) -> Response:
         """Send 1 request, retried as SPEC "Services" says, and return its Response.
 
         Raises Unreachable (and marks the service), HttpError, or HttpTimeoutError for a timeout when retry_timeout is
-        false. waits are the seconds before each retry; waits=() sends it once: a 5xx reply other than
-        UNREACHABLE_STATUS is then an HttpError. min_gap, when
-        given, replaces the service's gap before this request (a call the service limits more). ValueError for a URL
-        that is not http or https: a wrong setting, never retried.
+        false. waits are the seconds before each retry; a 5xx reply other than UNREACHABLE_STATUS raises HttpError and,
+        when mark_down_on_5xx is true (service-wide calls) and any retry actually waited (> 0 s), also marks the service
+        unreachable so later calls in the run do not wait again. waits=() sends it once: a 5xx reply other than
+        UNREACHABLE_STATUS is then an HttpError without marking the service. min_gap, when given, replaces the service's
+        gap before this request (a call the service limits more). ValueError for a URL that is not http or https: a
+        wrong setting, never retried.
         """
         if self._down is not None:
             raise Unreachable(self.name, self._down)
@@ -169,6 +172,7 @@ class Service:
         failed: tuple[int, bytes] | None = None  # bound here: the checker cannot see the loop runs
         problem = ""  # bound here for the same reason
         retries = len(waits)
+        waited = False
         for attempt in range(retries + 1):
             self._wait_for_gap(self.min_gap if min_gap is None else min_gap)
             wait = waits[attempt] if attempt < retries else 0
@@ -190,11 +194,19 @@ class Service:
             if attempt < retries:
                 retry = f"retry {attempt + 1} of {retries} in {wait} s"
                 log.info("%s: %s from %s; %s", self.name, problem, prepared.shown, retry)
+                waited |= wait > 0
                 time.sleep(wait)
-        if failed is not None and failed[0] not in UNREACHABLE_STATUS:
-            raise HttpError(failed[0], prepared.shown, failed[1])
         msg = f"{problem} from {prepared.shown} after {retries} retries"
-        raise self.mark_unreachable(msg)
+        raise self._exhausted(failed, prepared.shown, msg, mark_down=mark_down_on_5xx and waited)
+
+    def _exhausted(
+        self, failed: tuple[int, bytes] | None, shown: str, msg: str, *, mark_down: bool
+    ) -> HttpError | Unreachable:
+        if failed is not None and failed[0] not in UNREACHABLE_STATUS:
+            if mark_down:
+                self.mark_unreachable(msg)
+            return HttpError(failed[0], shown, failed[1])
+        return self.mark_unreachable(msg)
 
     def _prepare(
         self, method: str, url: str, headers: Mapping[str, str] | None, json: Mapping[str, object] | None

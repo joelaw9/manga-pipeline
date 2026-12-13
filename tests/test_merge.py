@@ -150,3 +150,11 @@ def test_find_duplicates_strips_rating_tags_before_digit_comparison():
         {"series_id": 4, "library_id": 1, "name": "Other Part 2", "ids": {"anilist": "77"}},
     ]
     assert merge.find_duplicates(entries) == {1, 2}
+
+
+@budget(load="pure")
+def test_declined_anilist_sets_kavita_anilist_id_to_0(rules):
+    """A declined AniList source (human --none) yields aniListId 0 so Kavita clears its stored AniList id and links."""
+    got = merge.fields(series_records(), {}, rules, declined={"anilist"})
+    assert got.kavita_ids["aniListId"] == 0, "declined AniList maps to aniListId 0"
+    assert merge.fields(series_records(), {}, rules).kavita_ids["aniListId"] is None, "unknown AniList stays None"

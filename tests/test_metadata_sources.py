@@ -9,7 +9,7 @@ import pytest
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import search, sources
 
-from tests.fakes.http import CannedService, Each
+from tests.fakes.http import CannedService, Clock, Each, Reply, Transport, http_error
 from tests.timing import budget
 
 MU_ID = int("04gtb06", 36)  # a MangaUpdates id whose base-36 form starts with 0
@@ -511,3 +511,39 @@ def test_webtoons_episodes_and_app_only_handle_pagination_utc_dates_canvas_and_m
     assert client.app_only("canvas:123") is True
     assert svc.headers == {"Accept": "text/html"}
     assert client.app_only("webtoon:456") is False
+
+
+@budget(load="pure")
+def test_webtoons_app_only_500_does_not_mark_webtoons_unreachable(monkeypatch):
+    """A 500 on Webtoons' HTML app_only check returns None without marking Webtoons down for episodes()."""
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    ep_reply = {
+        "success": True,
+        "result": {
+            "episodeList": [{"episodeNo": 1, "episodeTitle": "Ep 1", "exposureDateMillis": None}],
+            "nextCursor": None,
+        },
+    }
+    transport = Transport(*[http_error(500) for _ in range(len(http.WAITS) + 1)], Reply(ep_reply))
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    client = sources.Webtoons()
+    assert client.app_only("webtoon:456") is None, "app_only 500 returns None"
+    assert client.episodes("webtoon:456") == [(1, "Ep 1", None, None)], "episodes() still succeeds after app_only 500"
+
+
+@budget(load="pure")
+def test_per_series_metadata_source_500_does_not_mark_source_unreachable(monkeypatch):
+    """A 500 on one series at a metadata source fails that call without marking the source down for other series."""
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    transport = Transport(
+        *[http_error(500) for _ in range(len(http.WAITS) + 1)],
+        Reply({"data": {"id": 2, "title": "Next Series"}}),
+    )
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    client = sources.MangaBaka()
+    with pytest.raises(http.HttpError) as err:
+        client.series("1")
+    assert err.value.status == 500
+    assert client.series("2") == {"id": 2, "title": "Next Series"}, "later series still fetched"

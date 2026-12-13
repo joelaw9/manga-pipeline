@@ -19,13 +19,14 @@ import logging
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path, PurePath
-from typing import Literal, NamedTuple, TypedDict
+from typing import IO, Literal, NamedTuple, TypedDict
 
 import yaml
 
@@ -168,6 +169,9 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
         claude,
         "-p",
         "--no-session-persistence",  # the transcript file is the one copy: Claude's own grows by GBs a day
+        "--strict-mcp-config",  # ignore any host MCP servers not passed on this command line
+        "--setting-sources",
+        "",  # ignore user/project/local settings and hooks (OAuth token arrives via env)
         "--output-format",
         "stream-json",
         "--verbose",  # stream-json needs it: every assistant message, with its usage
@@ -360,6 +364,48 @@ def _stderr_tail(path: Path, token: str = "") -> str:
     return " ".join(text.splitlines())
 
 
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill `proc` and, on POSIX, every process in its session/process group."""
+    if sys.platform != "win32":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+    else:
+        proc.kill()
+
+
+def _run_claude(
+    call: _ClaudeCall,
+    prompt_bytes: bytes,
+    *,
+    stdout: IO[bytes],
+    stderr: IO[bytes],
+    cwd: Path,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run Claude in its own process group (POSIX) so a timeout kills its Bash children too."""
+    with subprocess.Popen(
+        call.cmd,
+        stdin=subprocess.PIPE,
+        stdout=stdout,
+        stderr=stderr,
+        env=call.env,
+        cwd=cwd,
+        start_new_session=sys.platform != "win32",
+    ) as proc:
+        try:
+            proc.communicate(input=prompt_bytes, timeout=TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            proc.communicate()
+            raise
+        except BaseException:
+            _kill_group(proc)
+            proc.wait()
+            raise
+        return subprocess.CompletedProcess(call.cmd, proc.returncode)
+
+
 def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
     """Run Claude; returns `("ok: ..." | "error: ...", ran)` where `ran` is True on ok or permission denials only."""
     token = call.env.get("CLAUDE_CODE_OAUTH_TOKEN", "")
@@ -375,16 +421,7 @@ def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
     done: subprocess.CompletedProcess[bytes] | None = None
     with out.open("wb") as stdout, err.open("wb") as stderr:
         try:
-            done = subprocess.run(
-                call.cmd,
-                input=prompt.encode("utf-8"),
-                stdout=stdout,
-                stderr=stderr,
-                env=call.env,
-                cwd=cwd,
-                timeout=TIMEOUT_S,
-                check=False,  # the exit is judged below
-            )
+            done = _run_claude(call, prompt.encode("utf-8"), stdout=stdout, stderr=stderr, cwd=cwd)
         except subprocess.TimeoutExpired:
             pass  # judged below, with what Claude printed before it was killed
         finally:  # the timeout and a SIGTERM's SystemExit keep the transcript too

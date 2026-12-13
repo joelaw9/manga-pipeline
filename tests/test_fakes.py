@@ -9,7 +9,7 @@ import os
 
 import pytest
 
-from manga_pipeline.clients import kavita, suwayomi
+from manga_pipeline.clients import http, kavita, suwayomi
 
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.suwayomi import FakeSuwayomi, cbz
@@ -408,3 +408,24 @@ def test_uploaded_cover_answers_as_the_client_does(kav, cover_image, body, expec
         kav.covers[7] = body
     assert kav.uploaded_cover(7) == expected, "the client's rule: named series<id>.<ext>, served non-empty"
     assert kav.has_uploaded_cover(7) is (expected is not None), "has_uploaded_cover is uploaded_cover's answer"
+
+
+@budget(load="pure")
+def test_update_metadata_refuses_changing_more_than_1_list_in_1_request(kav):
+    """FakeKavita.update_metadata mirrors real Kavita by failing when >1 list field changes in a single request."""
+    sid = 7
+    kav.metadata_rows[sid] = {"seriesId": sid, "webLinks": "", "genres": [], "tags": []}
+    # Changing 1 list field at a time succeeds.
+    meta = kav.metadata(sid)
+    meta["genres"] = [{"id": 0, "title": "Action"}]
+    kav.update_metadata(meta)
+    meta = kav.metadata(sid)
+    meta["tags"] = [{"id": 0, "title": "Revenge"}]
+    kav.update_metadata(meta)
+    # Changing 2 list fields in 1 request fails with HTTP 500.
+    combined = kav.metadata(sid)
+    combined["genres"] = [{"id": 0, "title": "Fantasy"}]
+    combined["tags"] = [{"id": 0, "title": "Nobility"}]
+    with pytest.raises(http.HttpError, match="Could not update metadata") as err:
+        kav.update_metadata(combined)
+    assert err.value.status == 500, "real Kavita returns HTTP 500 when >1 list changes in one metadata update"

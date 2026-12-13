@@ -7,8 +7,10 @@ import copy
 import json
 import os
 import shutil
+import signal
 import sys
-from contextlib import closing
+import time
+from contextlib import closing, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -726,7 +728,7 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
         kw["stderr"].write(f"warning {tok}\n".encode())
         return review_run.subprocess.CompletedProcess(["claude"], 0)
 
-    monkeypatch.setattr(review_run.subprocess, "run", printed)
+    monkeypatch.setattr(review_run, "_run_claude", printed)
     with closing(db.connect(world.cfg)) as conn:
         review_run.run(world.cfg, conn)
     text = path.read_text(encoding="utf-8")
@@ -760,7 +762,7 @@ def test_a_timed_out_review_keeps_its_transcript_and_no_empty_stderr(world, tmp_
         kw["stdout"].write(b'{"type":"assistant","message":{"id":"m1","content":[]}}\n')
         raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
 
-    monkeypatch.setattr(review_run.subprocess, "run", write_then_timeout)
+    monkeypatch.setattr(review_run, "_run_claude", write_then_timeout)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
         review_run.run(world.cfg, conn)
     assert [list(r)[1] for r in records(path)] == ["prompt", "line"], "a run killed at the time limit keeps its lines"
@@ -785,7 +787,7 @@ def test_timeout_with_zero_json_lines_counts_no_review(world, tmp_path, monkeypa
     def raise_timeout(*_a, **_kw):
         raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
 
-    monkeypatch.setattr(review_run.subprocess, "run", raise_timeout)
+    monkeypatch.setattr(review_run, "_run_claude", raise_timeout)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
         review_run.run(world.cfg, conn)
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], "0 reviews counted"
@@ -802,7 +804,7 @@ def test_timeout_after_json_lines_counts_no_review(world, tmp_path, monkeypatch)
         kw["stderr"].write(b"timed out stderr\n")
         raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
 
-    monkeypatch.setattr(review_run.subprocess, "run", write_then_timeout)
+    monkeypatch.setattr(review_run, "_run_claude", write_then_timeout)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="timed out stderr"):
         review_run.run(world.cfg, conn)
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], (
@@ -823,7 +825,7 @@ def test_is_error_and_stderr_capture_do_not_burn_review_limit(world, tmp_path, m
         kw["stderr"].write(b"anthropic 429 rate limited\n")
         return review_run.subprocess.CompletedProcess(["claude"], 0)
 
-    monkeypatch.setattr(review_run.subprocess, "run", fake_is_error)
+    monkeypatch.setattr(review_run, "_run_claude", fake_is_error)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="rate_limit"):
         review_run.run(world.cfg, conn)
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], (
@@ -836,7 +838,7 @@ def test_is_error_and_stderr_capture_do_not_burn_review_limit(world, tmp_path, m
         kw["stderr"].write(b"fatal: OAuth token expired\n")
         return review_run.subprocess.CompletedProcess(["claude"], 2)
 
-    monkeypatch.setattr(review_run.subprocess, "run", fake_crash_stderr)
+    monkeypatch.setattr(review_run, "_run_claude", fake_crash_stderr)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="OAuth token expired"):
         review_run.run(world.cfg, conn)
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)]
@@ -863,7 +865,7 @@ def test_claude_token_scrubbed_across_boundary_straddling_stderr_denials_and_sub
         kw["stderr"].write(raw_err)
         return review_run.subprocess.CompletedProcess(["claude"], 0)
 
-    monkeypatch.setattr(review_run.subprocess, "run", fake_err)
+    monkeypatch.setattr(review_run, "_run_claude", fake_err)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError) as exc:
         review_run.run(world.cfg, conn)
     msg = str(exc.value)
@@ -879,7 +881,7 @@ def test_claude_token_scrubbed_across_boundary_straddling_stderr_denials_and_sub
         )
         return review_run.subprocess.CompletedProcess(["claude"], 0)
 
-    monkeypatch.setattr(review_run.subprocess, "run", fake_denied)
+    monkeypatch.setattr(review_run, "_run_claude", fake_denied)
     with (
         caplog.at_level("WARNING"),
         closing(db.connect(world.cfg)) as conn,
@@ -896,7 +898,7 @@ def test_claude_token_scrubbed_across_boundary_straddling_stderr_denials_and_sub
         kw["stderr"].write(b"plain failure message\n")
         return review_run.subprocess.CompletedProcess(["claude"], 2)
 
-    monkeypatch.setattr(review_run.subprocess, "run", fake_plain)
+    monkeypatch.setattr(review_run, "_run_claude", fake_plain)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="plain failure message"):
         review_run.run(world.cfg, conn)
 
@@ -926,3 +928,99 @@ def test_review_run_coalesces_null_json_fields():
     assert review_run.acts(lines, "p") == "reads 0, shown 0"
     reply = json.loads('{"type": "result", "usage": null, "modelUsage": null, "duration_ms": null}')
     assert review_run.usage(lines, reply) == "0 s, 0 tokens, start 0, peak 0 of 0"
+
+
+@budget(load="pure")
+def test_claude_command_isolates_mcp_config_and_setting_sources(tmp_path):
+    """review_run.command passes --strict-mcp-config and --setting-sources "" so host MCPs/settings do not load."""
+    exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
+    exe.write_text("", encoding="utf-8")
+    exe.chmod(0o755)
+    cfg = config.load()
+    cfg["junk"]["claude_path"] = str(exe)
+    argv = review_run.command(cfg, "p")
+    assert "--strict-mcp-config" in argv, f"missing --strict-mcp-config in {argv!r}"
+    assert "--setting-sources" in argv, f"missing --setting-sources in {argv!r}"
+    assert argv[argv.index("--setting-sources") + 1] == "", f"expected empty --setting-sources value in {argv!r}"
+
+
+@budget(load="db", seconds=15)
+def test_run_claude_starts_new_session_and_kills_process_group_on_posix_timeout(world, tmp_path, monkeypatch):
+    """On POSIX, review_run starts claude in its own session and kills the whole process group on timeout."""
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
+    monkeypatch.setattr(review_run.sys, "platform", "linux")
+    killed: list[tuple[int, int]] = []
+    started: list[dict[str, object]] = []
+    monkeypatch.setattr(review_run.os, "killpg", lambda pid, sig: killed.append((pid, sig)), raising=False)
+    monkeypatch.setattr(review_run.signal, "SIGKILL", 9, raising=False)
+
+    class FakePopen:
+        pid = 4242
+        returncode = -9
+
+        def __init__(self, cmd, **kwargs):
+            self.cmd = cmd
+            started.append(kwargs)
+            self.calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def communicate(self, *_args, timeout=None, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise review_run.subprocess.TimeoutExpired(self.cmd, timeout or 1)
+            return None, None
+
+        def wait(self):
+            return self.returncode
+
+    monkeypatch.setattr(review_run.subprocess, "Popen", FakePopen)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
+        review_run.run(world.cfg, conn)
+    assert started, "claude must be spawned via Popen, not subprocess.run"
+    assert started[0].get("start_new_session") is True, "POSIX claude must start in its own session/process group"
+    assert killed == [(4242, 9)], "timeout must SIGKILL the entire process group via os.killpg"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@budget(load="subprocess", seconds=20)
+def test_timeout_kills_sleeping_child_in_claudes_process_group(world, tmp_path, monkeypatch):
+    """A timed-out fake claude spawning a sleeping child leaves no surviving child process on POSIX."""
+    pid_file = tmp_path / "child.pid"
+    script = tmp_path / "slow_claude.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"tmp = Path({str(pid_file) + '.part'!r})\n"
+        "tmp.write_text(str(child.pid), encoding='utf-8')\n"
+        f"tmp.replace({str(pid_file)!r})\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "claude"
+    exe.write_bytes(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n'.encode())
+    exe.chmod(0o755)
+    world.cfg["junk"]["claude_path"] = str(exe)
+    monkeypatch.setattr(review_run, "TIMEOUT_S", 3)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after 3 s"):
+        review_run.run(world.cfg, conn)
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    try:
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"sleeping child {child_pid} survived claude's timeout"
+    finally:
+        with suppress(OSError):
+            os.kill(child_pid, getattr(signal, "SIGKILL", signal.SIGTERM))

@@ -849,3 +849,21 @@ def test_set_id_myanimelist_urgent_wait_and_novel_anilist_advance_kavita_writes(
     assert after_ver > before_ver, "novel aniListId added in Kavita must bump data_version"
     world.run(export)
     assert world.kavita.series_rows[kid].get("aniListId") == 0
+
+
+@budget(5.0, load="db")
+def test_set_id_anilist_none_clears_kavita_anilist_id_to_0_and_removes_links(world):
+    """`series set-id anilist --none` writes aniListId 0 to Kavita and removes existing AniList webLinks."""
+    kavita_id = world.kavita_series("Solo Leveling")
+    anilist_in_kavita(world, kavita_id, 1)
+    world.sources.anilist.records[("media", "1")] = {"id": 1, "format": "MANGA"}
+    world.run(intake)
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, series_id(world, kavita_id), "anilist", None)
+    world.run(intake)
+    world.run(export)
+    assert world.kavita.series_rows[kavita_id]["aniListId"] == 0, "aniListId cleared to 0 after --none"
+    assert anilist_links(world, kavita_id) == [], "AniList links removed after --none"
+    before = len(field_writes(world))
+    world.run(export)
+    assert len(field_writes(world)) == before, "nothing written again once cleared"

@@ -5,9 +5,11 @@ image replaces the stored one, and the published files holding the old one take 
 volume) through the cover rewrite.
 """
 
+import zlib
 from contextlib import closing
 
 import pytest
+from PIL import Image
 
 from manga_pipeline import db, export, intake, process, rewrite_covers, workflow
 from manga_pipeline.clients import http
@@ -269,3 +271,39 @@ def test_a_cover_of_no_whole_volume_follows_no_stored_image(world, state):
                " RETURNING chapter_id", chapter, state.removeprefix("volume:"))  # fmt: skip
     with closing(db.connect(world.cfg)) as conn:
         assert rewrite_covers.current_state(conn, chapter, series_id(world), state) == state
+
+
+@budget(load="db", seconds=15)
+def test_truncated_volume_cover_is_refused_at_fetch(world):
+    """A truncated cover image with a valid header is rejected during fetch by decoding it via image.load()."""
+    library(world)
+    sid = series_id(world)
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, sid, "mangadex", MD)
+    valid_png = png(900)
+    truncated = valid_png[: len(valid_png) // 2]
+    mangadex(world, "trunc.png", truncated)
+    check_now(world)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(covers.NotAnImageError, match="not an image"):
+        covers.volume_cover(world.context(conn, "intake"), sid, 2)
+    assert stored(world) == [], "a truncated cover must not be stored in series_volume_cover"
+
+
+@budget(load="db", seconds=15)
+@pytest.mark.parametrize("error", [SyntaxError("bad header"), zlib.error("bad stream")], ids=["syntax", "zlib"])
+def test_corrupt_cover_decode_error_is_refused_at_fetch(world, monkeypatch, error):
+    """Non-OSError Pillow decode failures (SyntaxError, zlib.error, etc.) are rejected as NotAnImageError."""
+    library(world)
+    sid = series_id(world)
+    with closing(db.connect(world.cfg)) as conn:
+        human.set_id(conn, sid, "mangadex", MD)
+    mangadex(world, "corrupt.png", png(900))
+    check_now(world)
+
+    def fail_load(_self):
+        raise error
+
+    monkeypatch.setattr(Image.Image, "load", fail_load)
+    with closing(db.connect(world.cfg)) as conn, pytest.raises(covers.NotAnImageError, match="not an image"):
+        covers.volume_cover(world.context(conn, "intake"), sid, 2)
+    assert stored(world) == [], "a cover whose decode fails must not be stored"

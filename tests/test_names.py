@@ -600,3 +600,26 @@ def test_a_hyphen_part_followed_by_a_decimal_is_not_the_chapter_s_part():
     """The hyphen-part look-ahead refuses a digit or a dot after the part: "172-5.5" is chapter 172, title "5.5"."""
     item = names.parse("Chapter 172-5.5")
     assert (item.number, item.title) == ("172", "5.5"), item
+
+
+@budget(load="pure")
+def test_folder_name_caps_at_200_utf8_bytes_on_character_boundary():
+    """Caps long series folder names at 200 UTF-8 bytes without splitting multi-byte chars or leaving trailing dots."""
+    long_ascii = names.folder_name("x" * 300)
+    assert len(long_ascii.encode("utf-8")) <= 200, "ASCII folder name capped at 200 UTF-8 bytes"
+    assert long_ascii == "x" * 200, "exact 200-byte ASCII name kept whole"
+
+    multibyte = names.folder_name("あ" * 100)  # 300 UTF-8 bytes (3 bytes/char)
+    assert len(multibyte.encode("utf-8")) <= 200, "3-byte UTF-8 name capped at 200 UTF-8 bytes"
+    assert multibyte == "あ" * 66, "cut cleanly on a character boundary (66 * 3 = 198 bytes)"
+
+    emoji = names.folder_name("x" + "😀" * 60)  # 1 + 240 bytes
+    assert len(emoji.encode("utf-8")) <= 200, "4-byte UTF-8 name capped at 200 UTF-8 bytes"
+    assert emoji == "x" + "😀" * 49, "cut cleanly on a 4-byte boundary (1 + 49 * 4 = 197 bytes)"
+
+    dotted = names.folder_name("x" * 198 + ". . tail")
+    assert dotted == "x" * 198, "trailing dots and spaces exposed by the byte cap are trimmed"
+    unicode_space = names.folder_name("x" * 197 + "\u3000tail")
+    assert unicode_space == "x" * 197, "trailing Unicode whitespace exposed by the byte cap is trimmed"
+    assert names.folder_name("Short Title\u3000.") == "Short Title", "short names also trim trailing Unicode space/dots"
+    assert names.folder_name("Short: Title.") == "Short_ Title", "names under 200 bytes keep existing rules"

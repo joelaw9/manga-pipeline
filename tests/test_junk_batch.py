@@ -563,7 +563,7 @@ class Claude:
         self.exe.write_text("", encoding="utf-8")
         self.exe.chmod(0o755)
         self.starts = 0
-        monkeypatch.setattr(review_run.subprocess, "run", self.run)
+        monkeypatch.setattr(review_run, "_run_claude", self.run)
 
     def run(self, *_a, **kw):
         """Count a start; write 1 ok result line to Claude's stdout file."""

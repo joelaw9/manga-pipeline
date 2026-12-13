@@ -69,3 +69,16 @@ def test_no_webhook_means_no_client():
     cfg = base_cfg()
     assert discord.from_config({**cfg, "notify": {"discord_webhook": None}}) is None, "Discord off"
     assert isinstance(discord.from_config({**cfg, "notify": {"discord_webhook": WEBHOOK}}), discord.Discord)
+
+
+@budget(load="pure")
+def test_discord_500_exhausting_waits_marks_discord_unreachable(transport):
+    """A 500 on Discord webhook marks Discord down so later posts in the run fail fast."""
+    sent = transport(http_error(500), http_error(500), Reply(b"", status=204))
+    client = discord.Discord(WEBHOOK)
+    with pytest.raises(http.HttpError) as err:
+        client.post("first")
+    assert err.value.status == 500
+    with pytest.raises(Unreachable, match="HTTP 500"):
+        client.post("second")
+    assert len(sent.requests) == 2, "second post sends no HTTP request"

@@ -449,6 +449,7 @@ TITLE_MARKERS = (
 )
 ILLEGAL = re.compile(r'[\\/:*?"<>|]')
 MAX_TITLE = 80
+MAX_FOLDER_BYTES = 200  # UTF-8 bytes; well under SMB / ext4's 255-byte component limit
 
 
 def to_volume(v: object) -> int | float | None:
@@ -515,9 +516,12 @@ def safe_title(title: str, limit: int = MAX_TITLE) -> str:
 def folder_name(series_name: str) -> str:
     """Return a new series' folder name (SPEC "Series identification"); "" when nothing is left.
 
-    Windows-illegal characters replaced, trailing dots and spaces trimmed.
+    Windows-illegal characters replaced, trailing dots and spaces trimmed, capped at MAX_FOLDER_BYTES UTF-8 bytes.
     """
-    return ILLEGAL.sub("_", series_name).strip().rstrip(". ")
+    name = re.sub(r"[\s.]+$", "", ILLEGAL.sub("_", series_name).strip())
+    if len(name.encode("utf-8")) <= MAX_FOLDER_BYTES:
+        return name
+    return re.sub(r"[\s.]+$", "", name.encode("utf-8")[:MAX_FOLDER_BYTES].decode("utf-8", errors="ignore"))
 
 
 def file_name(
