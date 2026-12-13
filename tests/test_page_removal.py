@@ -18,6 +18,7 @@ from manga_pipeline import (
     db,
     errors,
     export,
+    fleet,
     images,
     intake,
     page_removal,
@@ -29,7 +30,7 @@ from manga_pipeline.errors import Unreachable
 from manga_pipeline.junk import frames, page_units, redecide, store
 
 from tests.builders import config_file
-from tests.test_better_copies import library
+from tests.test_better_copies import library, through
 from tests.test_rebuilds import file_row, manga, published
 from tests.test_restore import restore
 from tests.test_rewrites import crash_after, progress, read, scan
@@ -710,16 +711,21 @@ def test_dry_run_decide_prints_new_and_keep_refused_verdicts_exits_0_and_writes_
     assert world.rows("SELECT id FROM junk_decision") == [(keep_id,)], "dry run writes no decision"
 
 
-def _cbz_with_page0(base_cbz, first_page):
-    """Return a copy of `base_cbz` with its first page replaced by `first_page`."""
+def _cbz_replacing_page(base_cbz, index, page_data):
+    """Return a copy of `base_cbz` with page `index` replaced by `page_data`."""
     with zipfile.ZipFile(io.BytesIO(base_cbz)) as z:
         names = archive.archive_pages(z.namelist())
-        members = [(n, first_page if i == 0 else z.read(n)) for i, n in enumerate(names)]
+        members = [(n, page_data if i == index else z.read(n)) for i, n in enumerate(names)]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
         for n, d in members:
             z.writestr(n, d)
     return buf.getvalue()
+
+
+def _cbz_with_page0(base_cbz, first_page):
+    """Return a copy of `base_cbz` with its first page replaced by `first_page`."""
+    return _cbz_replacing_page(base_cbz, 0, first_page)
 
 
 @budget(load="db", seconds=60)
@@ -766,3 +772,287 @@ def test_page_keys_match_junk_scan_edge_unit(tmp_path):
     assert edges[0]["sig"] is not None, "framed page exercises sig"
     assert edges[0]["frame"] is not None, "framed page exercises frame"
     assert (edges[1]["sig"], edges[1]["frame"]) == (None, None), "uniform page exercises None sig and frame"
+
+
+def _sized_textured_cbz(seed, count, width, height):
+    """Return a CBZ of `count` distinct `width`x`height` RGB noise PNGs."""
+    rng = np.random.default_rng(seed)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        for i in range(count):
+            pixels = rng.integers(40, 200, (height, width, 3), dtype=np.uint8)
+            z.writestr(f"{i + 1:03d}.png", png_bytes(Image.fromarray(pixels)))
+    return buf.getvalue()
+
+
+@budget(load="db", seconds=60)
+def test_decide_settled_removal_lets_wider_later_download_replace_as_better(world):
+    """After --decide removes a credit page and settles, a wider later download dropping that page is Better."""
+    orig_data = textured_cbz(seed=1, count=8)
+    row = published(world, name="Chapter 3", data=orig_data)
+    assert row["junk"] == 0.0, "initially published with 0 junk"
+    assert row["median_page_width"] == 100, "initial published file width is 100 px"
+    remove(world, row["id"], 0, decide=True)
+    settled(world)
+    after_remove = file_row(world, row["id"])
+    with zipfile.ZipFile(io.BytesIO(orig_data)) as z:
+        orig_p0 = z.read(archive.archive_pages(z.namelist())[0])
+    wider_data = _cbz_with_page0(_sized_textured_cbz(seed=2, count=8, width=120, height=180), orig_p0)
+    world.download(manga(world), "Chapter 3", scanlator="BetterGrp", data=wider_data)
+    through(world)
+    replaced = file_row(world, row["id"])
+    assert replaced["median_page_width"] == 120, (
+        "wider later download dropping the same decided page must be judged Better and replace the file"
+    )
+    assert after_remove["junk"] == 1.0, "settled --decide removal adds the 1 decided page to published_file.junk"
+    assert replaced["junk"] == 1.0, "replacement records the 1 dropped junk page"
+
+
+@budget(load="db", seconds=60)
+def test_decide_counts_only_decided_pages_in_junk_and_restore_puts_old_junk_back(world, textured_file):
+    """--decide with 1 decided + 1 uniform no-key page adds 1 to junk (not 2), and restore puts old junk back."""
+    before_junk = textured_file["junk"]
+    white = png_bytes(Image.new("RGB", (100, 150), (255, 255, 255)))
+    replace_pages(world, textured_file, {1: white})
+    remove(world, textured_file["id"], 0, 1, decide=True)
+    queued = file_row(world, textured_file["id"])
+    assert queued["pending_junk"] == 1.0, "only the 1 decided page enters pending_junk, not the uniform no-key page"
+    settled(world)
+    after = file_row(world, textured_file["id"])
+    assert after["junk"] == before_junk + 1.0, "settle adds only the 1 decided page to published_file.junk"
+    assert after["pending_junk"] is None, "settle clears pending_junk"
+    assert restore(world, textured_file["id"]) == (1, []), "removal is restorable"
+    settled(world)
+    restored = file_row(world, textured_file["id"])
+    assert restored["junk"] == before_junk, "rewrite restore puts the pre-removal junk back"
+
+
+@budget(load="db", seconds=60)
+def test_decide_counts_same_key_and_already_decided_pages_in_pending_junk(world, textured_file):
+    """--decide counts new, same_key, and already-decided own-series pages in pending_junk and settled junk."""
+    before_junk = textured_file["junk"]
+    rk = rules_key_of(world, textured_file)
+    pages_raw = page_bytes(path_of(world, textured_file))
+    sig1, _ = page_sig_and_frame(pages_raw[1])
+    put_decision(world, rk, ("page", sig1), "junk", decider="human")
+    replace_pages(world, textured_file, {2: pages_raw[0]})
+    remove(world, textured_file["id"], 0, 1, 2, decide=True)
+    assert file_row(world, textured_file["id"])["pending_junk"] == 3.0, (
+        "new (page 0), decided (page 1), and same_key (page 2) all enter pending_junk"
+    )
+    settled(world)
+    assert file_row(world, textured_file["id"])["junk"] == before_junk + 3.0, (
+        "settle adds all 3 decided pages to published_file.junk"
+    )
+
+
+@budget(load="db", seconds=60)
+def test_removal_without_decide_leaves_junk_unchanged_and_pending_junk_none(world, textured_file):
+    """Without --decide, pending_junk is None and settling leaves published_file.junk unchanged."""
+    before_junk = textured_file["junk"]
+    remove(world, textured_file["id"], 1)
+    assert file_row(world, textured_file["id"])["pending_junk"] is None, "no --decide queues pending_junk NULL"
+    settled(world)
+    after = file_row(world, textured_file["id"])
+    assert after["junk"] == before_junk, "settling a removal without --decide leaves published_file.junk unchanged"
+    assert after["pending_junk"] is None, "pending_junk remains NULL after settle"
+
+
+@budget(load="db", seconds=60)
+def test_pending_junk_constraint_and_rewrite_drop_clears_it(world, textured_file):
+    """published_file_pending_whole rejects pending_junk with pending_path NULL, and rewrite drop clears it."""
+    with pytest.raises(psycopg.errors.CheckViolation, match="published_file_pending_whole"):
+        world.rows("UPDATE published_file SET pending_junk = 1.0 WHERE id = %s RETURNING id", textured_file["id"])
+    remove(world, textured_file["id"], 0, decide=True)
+    assert file_row(world, textured_file["id"])["pending_junk"] == 1.0, "queued --decide removal stores pending_junk"
+    with pytest.raises(psycopg.errors.CheckViolation, match="pending_junk"):
+        world.rows("UPDATE published_file SET pending_junk = -1.0 WHERE id = %s RETURNING id", textured_file["id"])
+    limit = world.cfg["workflow"]["attempt_limit"]
+    world.rows(
+        "UPDATE published_file SET pending_attempts = %s WHERE id = %s RETURNING id",
+        limit,
+        textured_file["id"],
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.drop(conn, textured_file["id"], limit)
+    after = file_row(world, textured_file["id"])
+    assert (after["pending_path"], after["pending_removed"], after["pending_junk"]) == (None, None, None), (
+        "rewrite drop clears pending_junk alongside the other pending columns"
+    )
+
+
+@budget(load="db", seconds=60)
+def test_cli_remove_pages_decide_requires_fleet_version_and_plain_does_not(
+    world, textured_file, tmp_path, monkeypatch, capsys
+):
+    """--decide exits 4 on missing or mismatched fleet version; plain rewrite remove-pages does not require it."""
+    world.rows("DELETE FROM meta WHERE key = %s RETURNING key", fleet.META_KEY)
+    code, _, err = run_cli(world, tmp_path, monkeypatch, capsys, textured_file["id"], 1, "--decide")
+    assert code == 4, "missing fleet version stops --decide at preflight with exit 4"
+    assert "fleet version" in err, err
+    code, _, err = run_cli(world, tmp_path, monkeypatch, capsys, textured_file["id"], 1, "--dry-run", "--decide")
+    assert code == 4, "missing fleet version stops --dry-run --decide at preflight with exit 4"
+    assert "fleet version" in err, err
+    assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued on missing fleet version"
+    assert world.rows("SELECT id FROM junk_act") == [], "no act written on missing fleet version"
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        fleet.store(conn, world.cfg, built={"program": "stale"})
+    code, _, err = run_cli(world, tmp_path, monkeypatch, capsys, textured_file["id"], 1, "--decide")
+    assert code == 4, "mismatched fleet version stops --decide at preflight with exit 4"
+    assert "fleet version" in err, err
+    code, _, err = run_cli(world, tmp_path, monkeypatch, capsys, textured_file["id"], 1, "--dry-run", "--decide")
+    assert code == 4, "mismatched fleet version stops --dry-run --decide at preflight with exit 4"
+    assert "fleet version" in err, err
+    assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued on stale fleet version"
+    code, out, _ = run_cli(world, tmp_path, monkeypatch, capsys, textured_file["id"], 1)
+    assert code == 0, "plain rewrite remove-pages without --decide does not require fleet version"
+    assert f"file {textured_file['id']}: removing 1 page(s)" in out, out
+    assert file_row(world, textured_file["id"])["pending_removed"] == [1], "plain removal still queues"
+
+
+@budget(load="db", seconds=60)
+def test_decide_on_middle_page_writes_decision_leaves_junk_unchanged_and_same_width_copy_is_duplicate(world):
+    """Middle-page --decide writes the decision, notes it, keeps junk at 0, and a same-width copy is Duplicate."""
+    orig_data = textured_cbz(seed=1, count=8)
+    row = published(world, name="Chapter 3", data=orig_data)
+    preview_lines = preview(world, row["id"], 3, decide=True)
+    assert any("not counted in this file's junk" in line for line in preview_lines), preview_lines
+    lines = remove(world, row["id"], 3, decide=True)
+    assert any("not counted in this file's junk" in line for line in lines), lines
+    assert len(world.rows("SELECT id FROM junk_decision")) == 1, "middle page still writes its page junk decision"
+    assert file_row(world, row["id"])["pending_junk"] is None, "middle page is not counted in pending_junk"
+    settled(world)
+    after_remove = file_row(world, row["id"])
+    assert after_remove["junk"] == 0.0, "settling a middle-page removal leaves published_file.junk unchanged"
+    assert len(page_bytes(path_of(world, after_remove))) == 7, "middle page 3 removed from library file"
+    with zipfile.ZipFile(io.BytesIO(orig_data)) as z:
+        orig_p3 = z.read(archive.archive_pages(z.namelist())[3])
+    same_width = _cbz_replacing_page(_sized_textured_cbz(seed=2, count=8, width=100, height=150), 3, orig_p3)
+    world.download(manga(world), "Chapter 3", scanlator="OtherGrp", data=same_width)
+    through(world)
+    after_copy = file_row(world, row["id"])
+    assert after_copy["source_name"] == row["source_name"], "same-width later copy must not replace the file"
+    assert len(page_bytes(path_of(world, after_copy))) == 7, "removed middle page must not be brought back"
+    ((stage, status, error),) = world.rows(
+        "SELECT stage, status, last_error FROM chapter WHERE identity LIKE '%%othergrp%%'"
+    )
+    assert (stage, status) == ("junk", "done"), "same-width later copy is dropped at junk"
+    assert "a duplicate" in error, error
+
+
+@budget(load="db", seconds=60)
+def test_decide_on_file_with_null_junk_preserves_null_on_settle(world):
+    """Settling a --decide edge-page removal on a file with junk IS NULL keeps published_file.junk NULL."""
+    library(world)
+    ((row,),) = world.rows("SELECT to_jsonb(p) FROM published_file p WHERE library_path LIKE '%%Vol.1 Ch.2.cbz'")
+    assert row["origin"] == "bulk"
+    with zipfile.ZipFile(io.BytesIO(textured_cbz(seed=9, count=1))) as z:
+        textured_p0 = z.read(archive.archive_pages(z.namelist())[0])
+    replace_pages(world, row, {0: textured_p0})
+    world.rows("UPDATE published_file SET junk = NULL WHERE id = %s RETURNING id", row["id"])
+    remove(world, row["id"], 0, decide=True)
+    assert file_row(world, row["id"])["pending_junk"] == 1.0, "decided edge page sets pending_junk"
+    settled(world)
+    after = file_row(world, row["id"])
+    assert after["junk"] is None, "NULL + pending_junk preserves NULL on settle (never coalesces to 0)"
+    assert after["pending_junk"] is None, "settle clears pending_junk"
+
+
+def _publish_10_page_with_tail_junk(world, orig_data):
+    """Publish a 10-page download whose page 9 is pre-decided junk, yielding pages_in=10, junk=1.0, 9 library pages."""
+    library(world)
+    ((rk,),) = world.rows("SELECT rules_key FROM series")
+    with zipfile.ZipFile(io.BytesIO(orig_data)) as z:
+        orig_p9 = z.read(archive.archive_pages(z.namelist())[9])
+    sig9, _ = page_sig_and_frame(orig_p9)
+    put_decision(world, rk, ("page", sig9), "junk", decider="human")
+    world.download(manga(world), "Chapter 3", data=orig_data)
+    through(world)
+    scan(world)
+    world.run(export)
+    ((row,),) = world.rows("SELECT to_jsonb(p) FROM published_file p WHERE origin = 'pipeline' AND state = 'confirmed'")
+    assert (row["pages_in"], row["junk"]) == (10, 1.0), "published with 10 input pages and 1 dropped tail page"
+    assert len(page_bytes(path_of(world, row))) == 9, "library file holds 9 pages (0..8)"
+    return row, orig_p9
+
+
+@budget(load="db", seconds=60)
+def test_decide_on_shifted_file_skips_unshifted_tail_slot_and_same_width_copy_stays_duplicate(world):
+    """On a 10-page file with junk=1.0 (9 pages), page 6 is not guaranteed download-edge so junk stays 1.0."""
+    orig_data = textured_cbz(seed=1, count=10)
+    row, orig_p9 = _publish_10_page_with_tail_junk(world, orig_data)
+    with zipfile.ZipFile(io.BytesIO(orig_data)) as z:
+        orig_p6 = z.read(archive.archive_pages(z.namelist())[6])
+    lines = remove(world, row["id"], 6, decide=True)
+    assert any("not counted in this file's junk" in line for line in lines), lines
+    assert len(world.rows("SELECT id FROM junk_decision")) == 2, "page 6's decision is still written"
+    assert file_row(world, row["id"])["pending_junk"] is None, "shifted page 6 is not a guaranteed download edge"
+    settled(world)
+    after = file_row(world, row["id"])
+    assert after["junk"] == 1.0, "published_file.junk stays 1.0 after settling shifted non-edge removal"
+    later = _cbz_replacing_page(
+        _cbz_replacing_page(_sized_textured_cbz(seed=2, count=10, width=100, height=150), 9, orig_p9),
+        6,
+        orig_p6,
+    )
+    world.download(manga(world), "Chapter 3", scanlator="SameWidth", data=later)
+    through(world)
+    after_copy = file_row(world, row["id"])
+    assert after_copy["source_name"] == row["source_name"], "same-width later copy must not replace the file"
+    assert len(page_bytes(path_of(world, after_copy))) == 8, "removed page 6 must not be brought back"
+    ((stage, status, error),) = world.rows(
+        "SELECT stage, status, last_error FROM chapter WHERE identity LIKE '%%samewidth%%'"
+    )
+    assert (stage, status) == ("junk", "done"), "same-width later copy is dropped at junk"
+    assert "a duplicate" in error, error
+
+
+@budget(load="db", seconds=60)
+def test_decide_on_shifted_file_counts_guaranteed_tail_edge_page(world):
+    """On a 10-page file with junk=1.0 (9 pages), page 8 is within 3 - 1 = 2 tail slots so junk grows to 2.0."""
+    orig_data = textured_cbz(seed=1, count=10)
+    row, _ = _publish_10_page_with_tail_junk(world, orig_data)
+    lines = remove(world, row["id"], 8, decide=True)
+    assert not any("not counted in this file's junk" in line for line in lines), lines
+    assert file_row(world, row["id"])["pending_junk"] == 1.0, "guaranteed tail page 8 enters pending_junk"
+    settled(world)
+    assert file_row(world, row["id"])["junk"] == 2.0, "settle grows published_file.junk from 1.0 to 2.0"
+
+
+@budget(load="db", seconds=60)
+def test_decide_on_reshaped_file_writes_decision_and_leaves_pending_junk_none(world, textured_file):
+    """On a reshaped file (reshaped != 0), --decide writes the decision, notes it, and keeps pending_junk None."""
+    world.rows("UPDATE published_file SET reshaped = 1 WHERE id = %s RETURNING id", textured_file["id"])
+    lines = remove(world, textured_file["id"], 0, decide=True)
+    assert any("not counted in this file's junk" in line for line in lines), lines
+    assert len(world.rows("SELECT id FROM junk_decision")) == 1, "reshaped file still writes the page decision"
+    assert file_row(world, textured_file["id"])["pending_junk"] is None, "reshaped file has no guaranteed edge pages"
+    settled(world)
+    assert file_row(world, textured_file["id"])["junk"] == 0.0, "junk stays unchanged on settle"
+
+
+@budget(load="pure")
+def test_edge_pages_excludes_cover_respects_shift_and_returns_empty_for_reshaped():
+    """`edge_pages` excludes 000_cover, narrows by prior drops, and returns empty for reshaped or replaced bulk."""
+    pages = ["000_cover.avif", "001.avif", "002.avif", "003.avif", "004.avif", "005.avif", "006.avif"]
+    assert page_removal.edge_pages(pages, db.row(pages_in=6, reshaped=0, junk=0.0, previous=None)) == {1, 2, 4, 5, 6}, (
+        "excludes 000_cover (0) and middle content page (3); includes 2nd content page (2) and last 3 (4, 5, 6)"
+    )
+    assert page_removal.edge_pages(pages, db.row(pages_in=7, reshaped=0, junk=1.0, previous=None)) == {1, 5, 6}, (
+        "shift=1 narrows head to 1 (index 1) and tail to 2 (indexes 5, 6)"
+    )
+    assert page_removal.edge_pages(pages, db.row(pages_in=None, reshaped=None, junk=1.0, previous=None)) == {1, 5, 6}, (
+        "without pages_in and no prior replace, falls back to ceil(junk) for shift"
+    )
+    assert (
+        page_removal.edge_pages(
+            pages, db.row(pages_in=None, reshaped=None, junk=0.0, previous="retention/library-files/old.cbz")
+        )
+        == set()
+    ), "without pages_in, an earlier replace makes prior drops unknown so no page is guaranteed an edge"
+    assert page_removal.edge_pages(pages, db.row(pages_in=6, reshaped=1, junk=0.0, previous=None)) == set(), (
+        "positive reshaped returns empty set"
+    )
+    assert page_removal.edge_pages(pages, db.row(pages_in=6, reshaped=-1, junk=0.0, previous=None)) == set(), (
+        "negative reshaped returns empty set"
+    )

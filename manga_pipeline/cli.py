@@ -180,6 +180,7 @@ class Command:
     handler: Callable[[config.Config, argparse.Namespace, db.Connection | None], None]
     builds: bool = False  # creates the database when the server has none, and builds one holding no schema record
     automated: bool = False  # the timers and tasks start it (--scheduled), so the automation's pause stops it
+    extra_checks: Callable[[argparse.Namespace], tuple[preflight.Check, ...]] | None = None
 
     @property
     def locked(self) -> bool:
@@ -1026,7 +1027,14 @@ COMMANDS = {
     "rewrite retry": Command((), None, None, (), _unlocked(rewrite_retry)),
     "rewrite rebuild": Command((), None, None, REBUILD_CHECKS, _unlocked(rewrite_rebuild)),
     "rewrite restore": Command((), None, None, RESTORE_CHECKS, _unlocked(rewrite_restore)),
-    "rewrite remove-pages": Command((), S, None, REMOVE_PAGES_CHECKS, rewrite_remove_pages),
+    "rewrite remove-pages": Command(
+        (),
+        S,
+        None,
+        REMOVE_PAGES_CHECKS,
+        rewrite_remove_pages,
+        extra_checks=lambda args: (preflight.FLEET_VERSION,) if args.decide else (),
+    ),
     "junk list": Command((), None, None, (), _unlocked(junk_list)),
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
@@ -1559,7 +1567,7 @@ def _run(
 ) -> int:
     """Run the command's preflight checks, schema steps and handler; return its exit code (main's docstring)."""
     try:
-        preflight.run(cfg, command.checks)
+        preflight.run(cfg, (*command.checks, *(command.extra_checks(args) if command.extra_checks else ())))
         if conn is not None:
             db.apply_steps(conn)
         command.handler(cfg, args, conn)

@@ -989,3 +989,21 @@ def test_junk_cut_with_stale_fleet_digest_exits_4(tmp_path, monkeypatch, capsys)
         "junk cut must stop with exit 4 when the fleet digest is stale"
     )
     assert "fleet version" in capsys.readouterr().err
+
+
+@budget(load="fs")
+def test_rewrite_remove_pages_adds_fleet_version_only_with_decide(site, monkeypatch):
+    """`rewrite remove-pages` runs fleet version preflight only when --decide is passed."""
+    seen: list[list[str]] = []
+    monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
+    monkeypatch.setitem(
+        cli.COMMANDS,
+        "rewrite remove-pages",
+        dataclasses.replace(cli.COMMANDS["rewrite remove-pages"], handler=lambda *_a: None),
+    )
+    assert run(site, "rewrite remove-pages") == 0
+    assert cli.main([*(a for item in site for a in ("--set", item)), *ARGV["rewrite remove-pages"], "--decide"]) == 0
+    base = SPEC["rewrite remove-pages"][2]
+    assert seen == [base, [*base, "fleet version"]], (
+        "extra_checks adds fleet version to rewrite remove-pages only with --decide"
+    )
