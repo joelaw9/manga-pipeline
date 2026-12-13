@@ -49,7 +49,7 @@ def test_link_fixes_a_near_hit_and_retry_releases_its_chapters(world):
         )
     ], "link stores the fix; retry --series clears needs_human"
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_series(conn, series_id)
+        workflow.retry_series(world.cfg, conn, series_id)
     world.run(intake)
     assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")]
 

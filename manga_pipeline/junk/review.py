@@ -6,7 +6,7 @@ Claude) is review_run. A frame junk decision's overriding page keeps (A24: page_
 """
 
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from manga_pipeline import config, db
 from manga_pipeline.db import sql
@@ -89,19 +89,34 @@ def listed_bundles(rows: Sequence[db.Row], bundles: Sequence[Sequence[int]]) -> 
 
 
 def listing(
-    conn: db.Connection, cfg: config.Config, review_id: str | None = None, *, everything: bool = False
+    conn: db.Connection,
+    cfg: config.Config,
+    review_id: str | None = None,
+    *,
+    everything: bool = False,
+    unsure: bool = False,
 ) -> list[db.Row]:
-    """Return the candidates `junk list` prints: listable ones, or (everything) every open candidate.
+    """Return the candidates `junk list` prints: listable, every open (`everything`), or open unsure (`unsure`).
 
     With a review id, each listed candidate records it (counted once when that review ends), and a review lists once:
     a later list under its id returns what it listed that is still open and not unsure, and marks nothing new, so what
-    --keep-rest keeps is what the review was shown. `everything` is refused under a review id.
+    --keep-rest keeps is what the review was shown. `everything` and `unsure` are refused in a review and together.
     """
+    if everything and unsure:
+        msg = "junk list takes --all or --unsure, not both"
+        raise Refused(msg)
     if everything and review_id:
         msg = "junk list --all is for a person; it is refused inside a review"
         raise Refused(msg)
+    if unsure and review_id:
+        msg = "junk list --unsure is for a person; it is refused inside a review"
+        raise Refused(msg)
     if not review_id:
-        return candidates.open_rows(conn) if everything else listable(conn, cfg)
+        if everything:
+            return candidates.open_rows(conn)
+        if unsure:
+            return [r for r in candidates.open_rows(conn) if r["verdict"] == "unsure"]
+        return listable(conn, cfg)
     with db.transaction(conn):  # read and mark together: cleanup cannot delete a candidate in between
         shown = {
             r[0]
@@ -111,6 +126,11 @@ def listing(
         }
         if shown:
             return [r for r in candidates.open_rows(conn) if r["id"] in shown and r["verdict"] is None]
+        if conn.execute(
+            "SELECT 1 FROM junk_candidate WHERE review_id = %s AND review_open = 0 LIMIT 1", (review_id,)
+        ).fetchone():
+            msg = "this review has ended"
+            raise Refused(msg)
         rows = listable(conn, cfg)
         if rows:
             conn.execute(
@@ -126,7 +146,7 @@ def format_listing(
     rows: Sequence[db.Row],
     review_id: str | None,
     *,
-    everything: bool = False,
+    mode: Literal["default", "all", "unsure"] = "default",
 ) -> list[str]:
     """Format `junk list` lines for `rows` and, under a review id, write group and bundle sheets."""
     near = groups.near_groups(rows) if review_id else []
@@ -138,13 +158,18 @@ def format_listing(
     for n, members in enumerate(bundled, 1):
         for r in members:
             labels.setdefault(r["id"], []).append(f"bundle {n}")
-    counts = waiting_counts(conn, [int(r["id"]) for r in rows])
+    cids = [int(r["id"]) for r in rows]
+    held_by = waiting_chapters(conn, cids) if mode == "unsure" else {}
+    counts = {cid: len(ch) for cid, ch in held_by.items()} if mode == "unsure" else waiting_counts(conn, cids)
     out: list[str] = []
     for r in rows:
+        cid = int(r["id"])
         folder = candidates.folder(cfg, r["folder"])
-        fields: list[str] = [str(r["id"]), r["series_key"], r["kind"], f"chapters {counts.get(int(r['id']), 0)}"]
-        if everything:
+        fields: list[str] = [str(r["id"]), r["series_key"], r["kind"], f"chapters {counts.get(cid, 0)}"]
+        if mode == "all":
             fields += [f"reviews {r['reviews']}", f"verdict {r['verdict'] or '-'}"]
+        elif mode == "unsure":
+            fields.append(f"held {','.join(map(str, held_by.get(cid, ()))) or '-'}")
         fields += labels.get(r["id"], [])
         out.append("\t".join([*fields, str(folder / "unit.png"), str(folder / "context.png")]))
     if review_id:
@@ -158,18 +183,24 @@ def format_listing(
     return out
 
 
-def waiting_counts(conn: db.Connection, candidate_ids: Sequence[int]) -> dict[int, int]:
-    """Return {candidate_id: waiting chapter count} for all candidate_ids in 1 query."""
+def waiting_chapters(conn: db.Connection, candidate_ids: Sequence[int]) -> dict[int, list[int]]:
+    """Return {candidate_id: sorted waiting chapter ids} for all candidate_ids in 1 query."""
     if not candidate_ids:
         return {}
     query = sql.SQL(
-        """SELECT cid::bigint, count(DISTINCT w.chapter_id) FROM (SELECT js.chapter_id, js.candidates FROM {}) w
+        """SELECT cid::bigint, array_agg(DISTINCT w.chapter_id ORDER BY w.chapter_id)
+        FROM (SELECT js.chapter_id, js.candidates FROM {}) w
         CROSS JOIN LATERAL jsonb_array_elements_text(w.candidates::jsonb) AS cid
         WHERE cid::bigint = ANY(%s)
         GROUP BY cid::bigint"""
     ).format(candidates.WAITING_SCANS)
     rows = conn.execute(query, (list(candidate_ids),)).fetchall()
-    return {int(cid): int(n) for cid, n in rows}
+    return {int(cid): [int(c) for c in cids] for cid, cids in rows}
+
+
+def waiting_counts(conn: db.Connection, candidate_ids: Sequence[int]) -> dict[int, int]:
+    """Return {candidate_id: waiting chapter count} for all candidate_ids in 1 query."""
+    return {cid: len(chapters) for cid, chapters in waiting_chapters(conn, candidate_ids).items()}
 
 
 def get_open(conn: db.Connection, candidate_id: int, review_id: str | None) -> db.Row:

@@ -146,7 +146,7 @@ def test_a_fuzzy_near_hit_is_held_and_series_new_admits_it(world):
     assert "nearly matches: Solo Leveling" in reason, "ratio >= 90 is a near hit (D7.18)"
     assert world.rows("SELECT status FROM chapter") == [("ready",)], "its chapter is recorded and held"
     with closing(db.connect(world.cfg)) as conn, pytest.raises(workflow.Refused, match="series new"):
-        workflow.retry_series(conn, sid)
+        workflow.retry_series(world.cfg, conn, sid)
     with closing(db.connect(world.cfg)) as conn:
         human.new_series(conn, sid)
     world.run(intake)
@@ -163,7 +163,7 @@ def test_a_name_clash_holds_the_series_and_series_new_name_admits_it(world):
     assert "already has a folder" in reason
     assert f"series new {sid} --name" in reason
     with closing(db.connect(world.cfg)) as conn, pytest.raises(workflow.Refused, match="series new"):
-        workflow.retry_series(conn, sid)
+        workflow.retry_series(world.cfg, conn, sid)
     with closing(db.connect(world.cfg)) as conn:
         human.new_series(conn, sid, "Brand New Thing (2024)")
     world.run(intake)

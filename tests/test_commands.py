@@ -12,7 +12,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from manga_pipeline import cli, config, db, intake, preflight, process, status
+from manga_pipeline import cli, config, db, intake, preflight, process, status, workflow
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import backup
@@ -498,3 +498,425 @@ def test_series_set_id_none_stores_a_human_none(tmp_path):
     assert rows(cfg, "SELECT source, origin, source_id FROM series_source_id WHERE series_id = %s", sid) == [
         ("anilist", "human", "none")
     ], "a human none is stored for the source"
+
+
+# --- retry on a lost staged file
+
+
+@budget(load="db")
+def test_retry_at_comicinfo_with_missing_staged_file_sends_chapter_back_to_convert(tmp_path):
+    """A needs_human chapter at comicinfo with missing staged file goes back to convert with staged columns cleared."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "comicinfo",
+            status="needs_human",
+            attempts=3,
+            last_error="FileNotFoundError: missing staged",
+            staged_path="staging/gone-1-1.cbz",
+            staged_size=1234,
+            convert_result='{"outcome": "avif"}',
+            output_pages='[{"index": 0}]',
+            number=1,
+        )
+    assert main(tmp_path, cfg, "retry", str(cid)) == 0
+    got = rows(
+        cfg,
+        "SELECT stage, status, attempts, staged_path, staged_size, convert_result, output_pages"
+        " FROM chapter WHERE id = %s",
+        cid,
+    )
+    assert got == [("convert", "ready", 0, None, None, None, None)], (
+        "missing staged file at comicinfo rewinds to convert and clears staged columns"
+    )
+
+
+@budget(load="db")
+def test_retry_at_publish_with_missing_staged_file_sends_chapter_back_to_convert(tmp_path):
+    """A needs_human download at publish with missing staged file and no published file rewinds to convert."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "publish",
+            status="needs_human",
+            attempts=3,
+            last_error="FileNotFoundError: missing staged",
+            staged_path="staging/gone-1-1.cbz",
+            staged_size=1234,
+            convert_result='{"outcome": "avif"}',
+            output_pages='[{"index": 0}]',
+            library_path="library/Alpha/Ch.1.cbz",
+            comicinfo_series="Alpha",
+            comicinfo_volume="1",
+            comicinfo_number="1",
+            comicinfo_title="Chapter 1",
+            comicinfo_date="2026-01-01",
+            naming_kind="main",
+            naming_volume_source="filename",
+            number=1,
+        )
+    assert main(tmp_path, cfg, "retry", str(cid)) == 0
+    got = rows(
+        cfg,
+        "SELECT stage, status, attempts, staged_path, staged_size, convert_result, output_pages,"
+        " library_path, comicinfo_series, comicinfo_volume, comicinfo_number, comicinfo_title,"
+        " comicinfo_date, naming_kind, naming_volume_source FROM chapter WHERE id = %s",
+        cid,
+    )
+    assert got == [("convert", "ready", 0, None, None, None, None, None, None, None, None, None, None, None, None)], (
+        "missing staged file at publish rewinds to convert and clears staged and comicinfo columns"
+    )
+
+
+@budget(load="db")
+@pytest.mark.parametrize("stage", ["comicinfo", "publish"])
+def test_retry_at_comicinfo_or_publish_with_present_staged_file_stays_at_stage(tmp_path, stage):
+    """When the staged file is present on disk, retry keeps the chapter at comicinfo or publish."""
+    cfg = adopted(tmp_path)
+    staged_file = config.abs_path(cfg["paths"]["staging"]) / "present-1-1.cbz"
+    staged_file.write_bytes(b"zip-bytes")
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            stage,
+            status="needs_human",
+            attempts=3,
+            last_error="transient error",
+            staged_path="staging/present-1-1.cbz",
+            staged_size=9,
+            convert_result='{"outcome": "avif"}',
+            output_pages='[{"index": 0}]',
+            number=1,
+        )
+    assert main(tmp_path, cfg, "retry", str(cid)) == 0
+    got = rows(cfg, "SELECT stage, status, attempts, staged_path FROM chapter WHERE id = %s", cid)
+    assert got == [(stage, "ready", 0, "staging/present-1-1.cbz")], "present staged file stays at its stage on retry"
+
+
+@budget(load="db")
+@pytest.mark.parametrize("reason_case", ["queued-replace", "junk-chapter-replace", "new-file-published"])
+def test_retry_at_publish_with_lost_staged_file_refused_when_publish_already_happened(tmp_path, capsys, reason_case):
+    """Retry at publish with lost staged file is refused when its published_file row shows it published."""
+    cfg = adopted(tmp_path)
+    staged_rel = "staging/gone-1-1.cbz"
+    lib_rel = "library/Alpha/Ch.1.cbz"
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        pf_id = None
+        if reason_case in ("queued-replace", "junk-chapter-replace"):
+            with db.transaction(conn):
+                pf_id = one(
+                    conn,
+                    """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                    VALUES (%s, %s, '["", null, "", "1", ""]', 'confirmed', 'library') RETURNING id""",
+                    (lib_rel, sid),
+                )
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "publish",
+            status="needs_human",
+            attempts=3,
+            last_error="staged missing",
+            staged_path=staged_rel,
+            staged_size=9,
+            convert_result='{"outcome": "avif"}',
+            library_path=lib_rel,
+            published_file_id=pf_id,
+            number=1,
+        )
+        with db.transaction(conn):
+            if reason_case == "queued-replace":
+                conn.execute(
+                    "UPDATE published_file SET pending_path = %s, pending_staged = %s, pending_step = 0 WHERE id = %s",
+                    (lib_rel, staged_rel, pf_id),
+                )
+            elif reason_case == "junk-chapter-replace":
+                conn.execute("UPDATE published_file SET junk_chapter = %s WHERE id = %s", (cid, pf_id))
+            elif reason_case == "new-file-published":
+                conn.execute(
+                    """INSERT INTO published_file (library_path, series_id, identity, state, origin, junk_chapter)
+                    VALUES (%s, %s, '["", null, "", "1", ""]', 'unconfirmed', 'pipeline', %s)""",
+                    (lib_rel, sid, cid),
+                )
+    before = rows(cfg, "SELECT stage, status, staged_path FROM chapter WHERE id = %s", cid)
+    assert main(tmp_path, cfg, "retry", str(cid)) == 2, f"{reason_case}: must refuse when publish already happened"
+    assert "already" in capsys.readouterr().err
+    assert rows(cfg, "SELECT stage, status, staged_path FROM chapter WHERE id = %s", cid) == before, (
+        "refused retry leaves chapter untouched"
+    )
+
+
+@budget(load="db")
+@pytest.mark.parametrize("folder_case", ["target-already-renamed", "relocated-folder"])
+def test_retry_at_publish_with_lost_staged_file_stays_ready_when_target_already_placed(tmp_path, folder_case):
+    """When staged is gone and target is placed at staged_size with no file row yet, retry stays ready at publish."""
+    cfg = adopted(tmp_path)
+    staged_rel = "staging/gone-1-1.cbz"
+    lib_rel = "library/Alpha/Ch.1.cbz"
+    folder = "library/Alpha Moved" if folder_case == "relocated-folder" else "library/Alpha"
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET folder = %s WHERE id = %s", (folder, sid))
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "publish",
+            status="needs_human",
+            attempts=3,
+            last_error="crash after rename",
+            staged_path=staged_rel,
+            staged_size=9,
+            convert_result='{"outcome": "avif"}',
+            library_path=lib_rel,
+            number=1,
+        )
+    target = config.to_local(cfg, f"{folder}/Ch.1.cbz")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"123456789")
+    assert main(tmp_path, cfg, "retry", str(cid)) == 0, f"{folder_case}: must stay ready so publish finishes recording"
+    assert rows(cfg, "SELECT stage, status, attempts, staged_path FROM chapter WHERE id = %s", cid) == [
+        ("publish", "ready", 0, staged_rel)
+    ], "staged_path is preserved so stages/publish.py can recover and record the placed library file"
+
+
+@budget(load="db")
+def test_retry_at_comicinfo_with_empty_staging_mount_lacking_owner_file_is_refused(tmp_path, capsys):
+    """When paths.staging exists as an empty directory lacking .pipeline-owner, retry refuses without rewinding."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "comicinfo",
+            status="needs_human",
+            attempts=3,
+            staged_path="staging/x-1-1.cbz",
+            staged_size=10,
+            number=1,
+        )
+    preflight.owner_file(cfg).unlink()
+    assert config.abs_path(cfg["paths"]["staging"]).is_dir(), "empty mount point still exists"
+    assert main(tmp_path, cfg, "retry", str(cid)) == 2
+    assert "not mounted" in capsys.readouterr().err
+    assert rows(cfg, "SELECT stage, status FROM chapter WHERE id = %s", cid) == [("comicinfo", "needs_human")]
+
+
+@budget(load="db")
+def test_retry_lost_staged_same_size_metadata_rewrite_rewinds_without_false_refusal(tmp_path):
+    """Equal-size same-path metadata rewrite (even with unrelated indexed_since) rewinds to comicinfo."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            pf_id = one(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, size, indexed_since)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '["", null, "", "1", ""]', 'confirmed', 'pipeline', 99,
+                    '2026-01-01T00:00:00+00:00')
+                RETURNING id""",
+                (sid,),
+            )
+            cid = one(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, stage, status, attempts, published_file_id,
+                    staged_path, staged_size, library_path, comicinfo_series, comicinfo_number,
+                    discovered_at, updated_at)
+                VALUES (%s, 'rewrite', '["", null, "", "1", ""]', 'publish', 'needs_human', 3, %s,
+                    'staging/gone-rw.cbz', 99, 'library/Alpha/Ch.1.cbz', 'Alpha', '1', 't', 't')
+                RETURNING id""",
+                (sid, pf_id),
+            )
+    assert main(tmp_path, cfg, "retry", str(cid)) == 0
+    assert rows(cfg, "SELECT stage, status, staged_path FROM chapter WHERE id = %s", cid) == [
+        ("comicinfo", "ready", None)
+    ], "equal-size same-path metadata rewrite with lost staged file is rewound, not falsely refused"
+
+
+@budget(load="db")
+def test_retry_at_publish_with_windows_unusable_library_path_refuses_cleanly(tmp_path, monkeypatch, capsys):
+    """On Windows, a lost-staged chapter at publish whose library_path is unusable here refuses instead of rewinding."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET folder = 'library/Alpha?' WHERE id = %s", (sid,))
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "publish",
+            status="needs_human",
+            attempts=3,
+            staged_path="staging/gone-1-1.cbz",
+            staged_size=99,
+            library_path="library/Alpha?/Ch.1.cbz",
+            number=1,
+        )
+    monkeypatch.setattr(workflow, "_is_windows", lambda: True)
+    assert main(tmp_path, cfg, "retry", str(cid)) == 2
+    assert "cannot verify" in capsys.readouterr().err
+    assert rows(cfg, "SELECT stage, status FROM chapter WHERE id = %s", cid) == [("publish", "needs_human")]
+
+
+@budget(load="db")
+def test_retry_series_rewinds_lost_staged_chapter_and_clears_series(tmp_path):
+    """`retry --series` rewinds a needs_human chapter with a lost staged file and marks the series ok."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha", status="needs_human")
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "comicinfo",
+            status="needs_human",
+            attempts=3,
+            staged_path="staging/gone-1-1.cbz",
+            staged_size=100,
+            convert_result='{"outcome": "avif"}',
+            number=1,
+        )
+    assert main(tmp_path, cfg, "retry", "--series", str(sid)) == 0
+    assert rows(cfg, "SELECT status FROM series WHERE id = %s", sid) == [("ok",)]
+    assert rows(cfg, "SELECT stage, status, staged_path, convert_result FROM chapter WHERE id = %s", cid) == [
+        ("convert", "ready", None, None)
+    ]
+
+
+@budget(load="db")
+def test_retry_series_refuses_atomically_when_one_chapter_was_already_published(tmp_path, capsys):
+    """`retry --series` refuses atomically when any chapter's lost staged file was already published."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha", status="needs_human")
+        other = add_chapter(conn, sid, '["", null, "", "1", ""]', "junk", status="needs_human", attempts=3, number=1)
+        published = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "2", ""]',
+            "publish",
+            status="needs_human",
+            attempts=3,
+            staged_path="staging/gone-2-1.cbz",
+            staged_size=9,
+            library_path="library/Alpha/Ch.2.cbz",
+            number=2,
+        )
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, junk_chapter)
+                VALUES ('library/Alpha/Ch.2.cbz', %s, '["", null, "", "2", ""]', 'unconfirmed', 'pipeline', %s)""",
+                (sid, published),
+            )
+    assert main(tmp_path, cfg, "retry", "--series", str(sid)) == 2
+    assert "already" in capsys.readouterr().err
+    assert rows(cfg, "SELECT status FROM series WHERE id = %s", sid) == [("needs_human",)], "series untouched"
+    assert rows(cfg, "SELECT id, stage, status FROM chapter ORDER BY id") == [
+        (other, "junk", "needs_human"),
+        (published, "publish", "needs_human"),
+    ], "refusal rolls back atomically; no sibling chapter is changed"
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("stage", "convert_result", "want_stage"),
+    [
+        ("comicinfo", '{"cover": null, "cover_state": "none"}', "convert"),
+        ("publish", None, "comicinfo"),
+    ],
+    ids=["cover-rewrite-to-convert", "metadata-rewrite-to-comicinfo"],
+)
+def test_retry_lost_staged_rewrite_keeps_its_naming_columns(tmp_path, stage, convert_result, want_stage):
+    """A rewrite chapter with missing staged file rewinds to convert (if converted) or comicinfo, keeping naming."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            pf_id = one(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '["", null, "", "1", ""]', 'confirmed', 'pipeline')
+                RETURNING id""",
+                (sid,),
+            )
+            cid = one(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, stage, status, attempts, published_file_id,
+                    staged_path, staged_size, convert_result, library_path, comicinfo_series, comicinfo_number,
+                    discovered_at, updated_at)
+                VALUES (%s, 'rewrite', '["", null, "", "1", ""]', %s, 'needs_human', 3, %s,
+                    'staging/gone-rw.cbz', 99, %s, 'library/Alpha/Vol.1 Ch.1.cbz', 'Alpha', '1', 't', 't')
+                RETURNING id""",
+                (sid, stage, pf_id, convert_result),
+            )
+    assert main(tmp_path, cfg, "retry", str(cid)) == 0
+    got = rows(
+        cfg,
+        "SELECT stage, status, attempts, staged_path, staged_size, convert_result, library_path, comicinfo_series"
+        " FROM chapter WHERE id = %s",
+        cid,
+    )
+    assert got == [(want_stage, "ready", 0, None, None, None, "library/Alpha/Vol.1 Ch.1.cbz", "Alpha")], (
+        "rewrite keeps pre-populated library_path and comicinfo columns while clearing staged columns"
+    )
+
+
+@budget(load="db")
+@pytest.mark.parametrize("mutation", ["staged_path", "series_folder"])
+def test_retry_refuses_when_staged_row_changes_between_disk_check_and_transaction(tmp_path, monkeypatch, mutation):
+    """If staged_path or series_folder changes after the pre-tx disk check, retry refuses without modifying the row."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET folder = 'library/Alpha' WHERE id = %s", (sid,))
+        cid = add_chapter(
+            conn,
+            sid,
+            '["", null, "", "1", ""]',
+            "publish",
+            status="needs_human",
+            attempts=3,
+            staged_path="staging/gone-1-1.cbz",
+            staged_size=9,
+            library_path="library/Alpha/Ch.1.cbz",
+            number=1,
+        )
+        real_to_local = config.to_local
+        mutated = False
+
+        def to_local_then_mutate(check_cfg, stored):
+            nonlocal mutated
+            result = real_to_local(check_cfg, stored)
+            if not mutated and stored == "staging/gone-1-1.cbz":
+                mutated = True
+                with closing(db.connect(cfg)) as other, db.transaction(other):
+                    if mutation == "staged_path":
+                        other.execute("UPDATE chapter SET staged_path = 'staging/new-1-1.cbz' WHERE id = %s", (cid,))
+                    else:
+                        other.execute("UPDATE series SET folder = 'library/Alpha Moved' WHERE id = %s", (sid,))
+            return result
+
+        monkeypatch.setattr(config, "to_local", to_local_then_mutate)
+        with pytest.raises(workflow.Refused, match="changed during retry; run retry again"):
+            workflow.retry_chapter(cfg, conn, cid)
+    assert rows(cfg, "SELECT stage, status FROM chapter WHERE id = %s", cid) == [("publish", "needs_human")], (
+        "staleness guard refuses before modifying the chapter"
+    )

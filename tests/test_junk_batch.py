@@ -685,3 +685,85 @@ def test_review_min_0_starts_a_review_for_1_new_candidate(site, tmp_path, monkey
     claude = Claude(tmp_path, monkeypatch)
     review_run.run(gated(cfg, claude, 0), conn)
     assert claude.starts == 1, "junk.review_min 0 sets no minimum"
+
+
+# --- junk list --unsure
+
+
+@budget(load="db")
+def test_junk_list_unsure_shows_only_open_unsure_candidates_with_held_chapters(site, tmp_path, capsys):
+    """`junk list --unsure` lists only open unsure candidates with held chapters; default and --all stay unchanged."""
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    undecided = a.candidate(FAR[0])
+    unsure_cid = a.candidate(FAR[1])
+    stuck_cid = a.candidate(FAR[2])
+    closed_unsure = a.candidate(FAR[3])
+    # Add a second chapter (needs_human at junk) also held by unsure_cid.
+    ch2 = add_chapter(
+        conn, one(conn, "SELECT series_id FROM chapter WHERE id = %s", (a.chapter,)), "c2", "junk", number=2
+    )
+    with db.transaction(conn):
+        conn.execute("UPDATE chapter SET status = 'needs_human', last_error = 'unsure' WHERE id = %s", (ch2,))
+        conn.execute(
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)"
+            " VALUES (%s, %s, 'd2', %s, %s, %s)",
+            (
+                ch2,
+                one(conn, "SELECT series_id FROM chapter WHERE id = %s", (a.chapter,)),
+                EMPTY_STRIP,
+                AT,
+                json.dumps([unsure_cid]),
+            ),
+        )
+        conn.execute("UPDATE junk_candidate SET verdict = 'unsure' WHERE id = ANY(%s)", ([unsure_cid, closed_unsure],))
+        conn.execute("UPDATE junk_candidate SET reviews = %s WHERE id = %s", (cfg["junk"]["review_limit"], stuck_cid))
+        # Close closed_unsure by recording a decision covering its key.
+        closed_key = one(conn, "SELECT key FROM junk_candidate WHERE id = %s", (closed_unsure,))
+        conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
+            VALUES ('A', 'block', %s, 'keep', 'human', %s, 'test')""",
+            (closed_key, AT),
+        )
+
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "junk", "list", "--unsure"]) == 0
+    unsure_lines = capsys.readouterr().out.splitlines()
+    assert len(unsure_lines) == 1, f"only the 1 open unsure candidate is listed: {unsure_lines}"
+    fields = unsure_lines[0].split("\t")
+    assert fields[:5] == [str(unsure_cid), "A", "block", "chapters 2", f"held {a.chapter},{ch2}"], (
+        "unsure line lists id, series, kind, count, and sorted held chapter ids"
+    )
+    assert fields[-2].endswith("unit.png")
+    assert fields[-1].endswith("context.png")
+
+    # Plain `junk list` and `junk list --all` print identically to today (no `held ...` column).
+    assert cli.main(["--config", cfg_path, "junk", "list"]) == 0
+    plain_lines = capsys.readouterr().out.splitlines()
+    assert [ln.split("\t")[:4] for ln in plain_lines] == [[str(undecided), "A", "block", "chapters 1"]], (
+        "plain junk list prints only reviewable candidates as today"
+    )
+    assert all("held " not in ln for ln in plain_lines)
+
+    assert cli.main(["--config", cfg_path, "junk", "list", "--all"]) == 0
+    all_lines = capsys.readouterr().out.splitlines()
+    assert {int(ln.split("\t")[0]) for ln in all_lines} == {undecided, unsure_cid, stuck_cid}, (
+        "junk list --all prints every open candidate as today"
+    )
+    assert all("held " not in ln for ln in all_lines)
+    assert all("\treviews " in ln and "\tverdict " in ln for ln in all_lines)
+
+
+@budget(load="db")
+def test_junk_list_unsure_is_refused_inside_review_and_with_all(site, tmp_path):
+    """--unsure is refused inside a review and mutually exclusive with --all."""
+    cfg, conn = site
+    Series(cfg, conn, "A").candidate(FAR[0])
+    with pytest.raises(errors.Refused, match="refused inside a review"):
+        review.listing(conn, cfg, "r1", unsure=True)
+    with pytest.raises(errors.Refused, match="not both"):
+        review.listing(conn, cfg, None, everything=True, unsure=True)
+    cfg_path = str(config_file(tmp_path, cfg))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--config", cfg_path, "junk", "list", "--all", "--unsure"])
+    assert exc.value.code == 2, "--all and --unsure are mutually exclusive"
