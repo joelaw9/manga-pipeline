@@ -328,11 +328,74 @@ def test_a_file_that_cannot_be_read_skips_its_series_and_the_run_goes_on(world):
     override(world, {1: "1-2", 2: "3-"})
     world.run(export)
     assert rewrites(world) == [], "not compared: its covers are unknown"
-    assert world.rows("SELECT count(*) FROM series_naming") == [(0,)], "no hash stored: compared again next run"
-    with db.read_only(world.cfg) as conn:
-        assert "whose cover is not known yet: 1" in " | ".join(
-            status.report(conn, base_cfg()["workflow"]["attempt_limit"])
+    assert world.rows("SELECT naming_hash, dirty FROM series_naming") == [("", True)], (
+        "no hash stored: compared again next run"
+    )
+    with closing(db.read_only(world.cfg)) as conn:
+        report = " | ".join(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
+    assert "whose cover is not known yet: 1" in report
+    assert f"series 1 ({SERIES}): library/{SERIES}/Vol.1 Ch.1.cbz" in report
+    assert "Vol.1 Ch.2.cbz" not in report
+
+
+@budget(load="db")
+def test_status_names_the_series_and_file_of_an_unreadable_fill_states_file(world):
+    """Status names the series and file of an unreadable fill_states file, not readable ones."""
+    folder = world.library / SERIES
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "Vol.1 Ch.1.cbz").write_bytes(b"not a zip")
+    (folder / "Vol.1 Ch.2.cbz").write_bytes(bulk_file("Vol.1 Ch.2.cbz", 2))
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            sid = one(
+                conn, "INSERT INTO series (name, origin, status) VALUES (%s, 'kavita', 'ok') RETURNING id", (SERIES,)
+            )
+            conn.execute(
+                """INSERT INTO published_file (series_id, library_path, identity, origin, state, comicinfo_volume)
+                VALUES (%s, %s, '["",null,null,1,""]', 'bulk', 'confirmed', '1'),
+                       (%s, %s, '["",null,null,2,""]', 'bulk', 'confirmed', '1')""",
+                (sid, f"library/{SERIES}/Vol.1 Ch.1.cbz", sid, f"library/{SERIES}/Vol.1 Ch.2.cbz"),
+            )
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (sid,))
+        assert not rewrite_covers.fill_states(world.context(conn, "export"), series)
+    with closing(db.read_only(world.cfg)) as conn:
+        report = "\n".join(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
+    assert "whose cover is not known yet: 1" in report
+    assert SERIES in report, f"status must name the series of an unreadable fill_states file:\n{report}"
+    assert f"library/{SERIES}/Vol.1 Ch.1.cbz" in report, f"status must name the unreadable fill_states file:\n{report}"
+    assert "Vol.1 Ch.2.cbz" not in report, "readable files were filled and are not listed as unknown"
+
+
+@budget(load="db")
+def test_status_lists_files_with_carry_cover_set(world):
+    """Status lists files waiting for Kavita cover refresh (carry_cover set), and prints none once cleared."""
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        sid = one(conn, "INSERT INTO series (name, origin, status) VALUES (%s, 'kavita', 'ok') RETURNING id", (SERIES,))
+        fid1 = one(
+            conn,
+            """INSERT INTO published_file (
+                series_id, library_path, identity, origin, state, cover_state, carry_cover
+            ) VALUES (%s, %s, '["",null,null,1,""]', 'pipeline', 'confirmed', 'volume:1', true)
+            RETURNING id""",
+            (sid, f"library/{SERIES}/Vol.1 Ch.1.cbz"),
         )
+        conn.execute(
+            """INSERT INTO published_file (
+                series_id, library_path, identity, origin, state, cover_state
+            ) VALUES (%s, %s, '["",null,null,2,""]', 'pipeline', 'confirmed', 'none')""",
+            (sid, f"library/{SERIES}/Vol.1 Ch.2.cbz"),
+        )
+    with closing(db.read_only(world.cfg)) as conn:
+        report = "\n".join(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
+    assert f"file {fid1} (library/{SERIES}/Vol.1 Ch.1.cbz): waiting for Kavita cover refresh" in report, (
+        f"status must list files with carry_cover set:\n{report}"
+    )
+    assert "Vol.1 Ch.2.cbz" not in report, "files without carry_cover are not listed"
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE published_file SET carry_cover = NULL WHERE id = %s", (fid1,))
+    with closing(db.read_only(world.cfg)) as conn:
+        cleared = "\n".join(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))
+    assert "Rewrites (queued, waiting for Kavita, failed):\n  none" in cleared, "none once carry_cover clears"
 
 
 # --- the pure parts

@@ -27,7 +27,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, TypeIs
 
 import numpy as np
 from numpy.typing import NDArray
@@ -325,15 +325,21 @@ def _pattern(term: str) -> re.Pattern[str]:
     return re.compile(prefix + re.escape(core) + suffix)
 
 
+def _is_str(value: object) -> TypeIs[str]:
+    return isinstance(value, str)
+
+
 def word_list_problem(words: WordLists) -> str | None:
     """Return what is wrong with config `junk`'s word lists, or None.
 
     A weak or a paired term only restricts when a keyword counts, so each must be a keyword; every term across all 4
-    lists must be non-empty, carry no interior or standalone `*`, and any `.tld` term must have an ASCII alnum TLD.
+    lists must be non-empty text, carry no interior or standalone `*`, and any `.tld` term must have an ASCII alnum
+    TLD.
     """
     problems: list[str] = []
+    keywords = [t for t in words["keywords"] if _is_str(t)]
     for key, terms in (("weak", words["weak"]), ("paired", words["paired"])):
-        stray = sorted(set(terms) - set(words["keywords"]))
+        stray = sorted({t for t in terms if _is_str(t)} - set(keywords))
         if stray:
             problems.append(f"junk.{key} terms not in junk.keywords: {stray}")
     for key, terms in (
@@ -342,7 +348,10 @@ def word_list_problem(words: WordLists) -> str | None:
         ("paired", words["paired"]),
         ("suppress", words["suppress"]),
     ):
-        bad = [t for t in terms if _bad_term(t)]
+        non_text = [t for t in terms if not _is_str(t)]
+        if non_text:
+            problems.append(f"junk.{key} must list terms as text, got {non_text!r}")
+        bad = [t for t in terms if _is_str(t) and _bad_term(t)]
         if bad:
             problems.append(f"junk.{key} malformed terms: {bad}")
     return "; ".join(problems) or None

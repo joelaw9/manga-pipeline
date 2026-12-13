@@ -13,7 +13,7 @@ from manga_pipeline import cli, db, export, incidents, intake, notify, pause, pr
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.errors import Unreachable
 
-from tests.builders import add_chapter, add_series, config_file, running, site_cfg
+from tests.builders import add_chapter, add_series, config_file, loaded_cfg, running, site_cfg
 from tests.fakes.discord import FakeDiscord
 from tests.timing import budget
 from tests.world import World
@@ -591,3 +591,68 @@ def test_a_retried_item_that_fails_again_is_reported_again(cfg, discord, tmp_pat
     assert rows(cfg, "SELECT count(*) FROM notification WHERE starts_with(text, 'rewrite stuck')") == [(0,)], (
         "`rewrite drop` ends the file's sent incident"
     )
+
+
+@budget(load="db")
+def test_watch_reports_series_with_metadata_check_overdue_over_48h_once(cfg, discord):
+    """D4 (a): overdue in-scope ok series (> 48 h) queue 1 consolidated incident keyed on the oldest."""
+    library_id = cfg["kavita"]["library_id"]
+    with closing(db.connect(cfg)) as conn:
+        overdue = add_series(conn, "Overdue", origin="kavita", kavita_library_id=library_id)
+        recent = add_series(conn, "Recent", origin="kavita", kavita_library_id=library_id)
+        held = add_series(conn, "Held", origin="kavita", status="needs_human", kavita_library_id=library_id)
+        other_lib = add_series(conn, "OtherLib", origin="kavita", kavita_library_id=library_id + 1)
+        no_date = add_series(conn, "NoDate", origin="new")
+        with db.transaction(conn):
+            for idx, sid in enumerate((overdue, recent, held, other_lib), start=1):
+                conn.execute("UPDATE series SET kavita_series_id = %s WHERE id = %s", (100 + idx, sid))
+            due_old = ago(conn, 52)
+            due_recent = ago(conn, 47)
+            conn.execute(
+                """INSERT INTO series_check (series_id, data_version, next_check_at)
+                VALUES (%s, 1, %s), (%s, 1, %s), (%s, 1, %s), (%s, 1, %s), (%s, 0, NULL)""",
+                (overdue, due_old, recent, due_recent, held, due_old, other_lib, due_old, no_date),
+            )
+    watch(cfg)
+    watch(cfg)
+    assert len(discord.posts) == 1, f"only the overdue in-scope ok series alerts, once: {discord.posts}"
+    assert f"oldest: series {overdue} (Overdue) since {due_old}" in discord.posts[0]
+    assert rows(cfg, "SELECT item_id FROM notification WHERE kind = 'incident'") == [(0,)], (
+        "consolidated overdue incident uses item_id 0"
+    )
+    # Additional later series passing 48 h stay consolidated under the same oldest incident (0 extra posts).
+    with closing(db.connect(cfg)) as conn:
+        later1 = add_series(conn, "LaterOne", origin="kavita", kavita_library_id=library_id)
+        later2 = add_series(conn, "LaterTwo", origin="new")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET kavita_series_id = 201 WHERE id = %s", (later1,))
+            due_later1 = ago(conn, 50)
+            due_later2 = ago(conn, 49)
+            conn.execute(
+                """INSERT INTO series_check (series_id, data_version, next_check_at)
+                VALUES (%s, 1, %s), (%s, 1, %s)""",
+                (later1, due_later1, later2, due_later2),
+            )
+    watch(cfg)
+    assert len(discord.posts) == 1, f"additional overdue series must not flood Discord: {discord.posts}"
+    # Once the old incident clears and a newer overdue timestamp becomes oldest, watch alerts again.
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        conn.execute("DELETE FROM series_check WHERE series_id IN (%s, %s)", (later1, later2))
+        due_again = ago(conn, 49)
+        conn.execute("UPDATE series_check SET next_check_at = %s WHERE series_id = %s", (due_again, overdue))
+    watch(cfg)
+    assert len(discord.posts) == 2, "a later overdue next_check_at after recovery alerts again"
+    assert due_again in discord.posts[1]
+
+
+@budget(load="db")
+def test_watch_skips_overdue_check_and_still_reports_stalls_when_series_only_has_non_text(
+    cfg, discord, tmp_path, caplog
+):
+    """Watch skips WORKFLOW_SETTINGS preflight, so non-text series.only warns and never blocks stall incidents."""
+    stamp = succeeded(cfg, "export", 25)
+    bad_cfg = loaded_cfg(tmp_path, {**cfg, "series": {"only": ["Alpha", 86]}})
+    with caplog.at_level("WARNING", logger="manga_pipeline.incidents"):
+        watch(bad_cfg)
+    assert discord.posts == [stall("export", stamp)], "stall incident must still be queued and sent"
+    assert "overdue metadata check skipped" in caplog.text

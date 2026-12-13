@@ -51,8 +51,18 @@ class Junk:
         if not self._allowed(text):
             self.denials.append({"tool_name": "Bash", "tool_input": {"command": text}})
             return None, ""
-        # the cli writes UTF-8 (cli.main reconfigures stdout); the locale code page cannot decode Hangul on Windows
-        done = subprocess.run([*self.prefix, *args], capture_output=True, encoding="utf-8", check=False)
+        # the cli writes UTF-8 (cli.main reconfigures stdout); the locale code page cannot decode Hangul on Windows;
+        # install the fake image tools in the subprocess so FLEET_VERSION (junk cut) matches the test DB's digest
+        runner = (
+            "import sys; from manga_pipeline import cli; from tests.fakes import convert; "
+            "convert.install(setattr); sys.exit(cli.main(sys.argv[1:]))"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", runner, *self.prefix[3:], *args],
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+        )
         return done.returncode, done.stdout
 
 

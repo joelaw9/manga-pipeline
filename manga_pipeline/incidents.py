@@ -1,18 +1,19 @@
-"""Incidents (SPEC "Needs human"): stalls, unmatched downloads, key refusal, stuck rewrites, covers, reviews, pause.
+"""Incidents (SPEC "Needs human"): stalls, downloads, key refusal, rewrites, covers, reviews, pause, ML, checks.
 
 Each is queued as a report of kind `incident` (notify), whose text names the incident's start where it has one, so the
-queue's unique key sends it once while it lasts. `watch` finds the 6 DB-checked incidents every hour and sends what is
-queued (while paused, `--scheduled watch` still checks long pauses via `watch_paused`); intake and export queue the key
-incident and intake's metadata step removes it, once sent, when Kavita answers.
+queue's unique key sends it once while it lasts. `watch` finds the 8 watch-checked incidents every hour and sends what
+is queued (while paused, `--scheduled watch` still checks long pauses via `watch_paused`); intake and export queue the
+key incident and intake's metadata step removes it, once sent, when Kavita answers.
 """
 
 import logging
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 
-from manga_pipeline import config, db, notify, pause, preflight, rewrite
+from manga_pipeline import config, db, notify, pause, preflight, rewrite, workflow
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
+from manga_pipeline.db import sql
 from manga_pipeline.junk import ml_embeddings, ml_scorer
 
 log = logging.getLogger(__name__)
@@ -20,8 +21,10 @@ log = logging.getLogger(__name__)
 STALL = timedelta(hours=24)  # a part with no successful run for longer is stalled
 UNMATCHED = timedelta(hours=24)  # a download not taken for longer is reported
 PAUSE_MAX = timedelta(hours=24)  # an automation pause open for longer is reported
+METADATA_OVERDUE = timedelta(hours=48)  # a series whose metadata check is overdue for longer is reported
 ML_RETRAIN_DECISIONS = 10_000  # new non-ML signature image decisions since trained_at before watch alerts
 ML_RETRAIN_FIX = "retrain ML head, deploy new model_id, then state version --yes"
+METADATA_OVERDUE_FIX = "check intake.log on the LXC"
 SUCCESS = ".last_success"  # meta: <owner>.last_success, written by every run that ended ok
 FIRST_START = ".first_start"  # meta: <owner>.first_start, set on first start and cleared on first success
 STALL_FIX = "status (Runs), then the part's log on its machine"
@@ -38,7 +41,7 @@ KEY_FIX = (
 
 
 def watch(cfg: config.Config, conn: db.Connection) -> None:
-    """Queue all watch incidents (stalls, unmatched downloads, stuck rewrites, failed covers, review errors, pause).
+    """Queue all watch incidents (stalls, downloads, rewrites, covers, reviews, pause, ML retrain, overdue checks).
 
     Then send what is queued (`watch`). Each open incident is logged, the key incident (queued by intake or export)
     included.
@@ -52,6 +55,7 @@ def watch(cfg: config.Config, conn: db.Connection) -> None:
         + queue_review_errors(conn)
         + queue_long_pause(conn)
         + queue_ml_retrain(cfg, conn)
+        + queue_overdue_checks(cfg, conn)
         + _key_open(conn)
     )
     for text in found:
@@ -92,6 +96,32 @@ def queue_ml_retrain(cfg: config.Config, conn: db.Connection) -> list[str]:
             f"ML model {model_id} has >= {ML_RETRAIN_DECISIONS:,} new decisions since {trained_at[:10]} (retrain due)"
         )
         notify.queue(conn, "incident", 0, text, ML_RETRAIN_FIX)
+    return [text]
+
+
+def _is_str(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def queue_overdue_checks(cfg: config.Config, conn: db.Connection) -> list[str]:
+    """Queue 1 consolidated incident when any in-scope ok series has next_check_at overdue past METADATA_OVERDUE."""
+    if not all(_is_str(name) for name in cfg["series"]["only"]):
+        log.warning("overdue metadata check skipped: series.only holds a non-text entry")
+        return []
+    cutoff = (datetime.fromisoformat(db.now(conn)) - METADATA_OVERDUE).isoformat(timespec="seconds")
+    row = conn.execute(
+        sql.SQL("""SELECT s.id, s.name, k.next_check_at FROM series s
+        JOIN series_check k ON k.series_id = s.id
+        WHERE s.status = 'ok' AND (s.kavita_series_id IS NOT NULL OR s.origin = 'new')
+            AND k.next_check_at IS NOT NULL AND k.next_check_at < %(cutoff)s AND {scope}
+        ORDER BY k.next_check_at, s.id LIMIT 1""").format(scope=workflow.SCOPE),
+        {**workflow.scope_params(cfg), "cutoff": cutoff},
+    ).fetchone()
+    if row is None:
+        return []
+    text = f"metadata checks overdue (oldest: series {row['id']} ({row['name']}) since {row['next_check_at']})"
+    with db.transaction(conn):
+        notify.queue(conn, "incident", 0, text, METADATA_OVERDUE_FIX)
     return [text]
 
 

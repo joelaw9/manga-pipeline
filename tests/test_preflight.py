@@ -671,3 +671,31 @@ def test_ocr_device_check_passes_1_worker_on_dml(monkeypatch):
     monkeypatch.setattr(ocr, "provider_problem", lambda _device: None)
     cfg: config.Config = {**base_cfg(), "junk": {**base_cfg()["junk"], "ocr_device": "dml", "ocr_workers": 1}}
     assert preflight.ocr_device(cfg) is None, "dml reads serially on 1 engine"
+
+
+@budget(load="fs")
+def test_workflow_settings_refuse_download_timeout_hours_below_1(tmp_path):
+    cfg = loaded_cfg(tmp_path, {**base_cfg(), "sources": {**base_cfg()["sources"], "download_timeout_hours": 0}})
+    assert preflight.workflow_settings(cfg) == "sources.download_timeout_hours must be at least 1, got 0"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("section", "key", "bad_list"),
+    [
+        ("sources", "ranking", ["Weeb Central (EN)", 42]),
+        ("validate", "non_chapter_names", ["Notice", 7]),
+        ("junk", "keywords", ["discord", 404]),
+        ("junk", "weak", [".com", False]),
+        ("junk", "paired", ["clean*", 1]),
+        ("junk", "suppress", ["viz media", None]),
+    ],
+    ids=["ranking", "non_chapter_names", "keywords", "weak", "paired", "suppress"],
+)
+def test_workflow_settings_refuse_non_text_elements_in_list_keys(tmp_path, section, key, bad_list):
+    cfg = loaded_cfg(tmp_path, {**base_cfg(), section: {**base_cfg()[section], key: bad_list}})
+    problem = problem_text(preflight.workflow_settings(cfg))
+    assert f"{section}.{key}" in problem, f"preflight must report non-text elements in {section}.{key}: {problem}"
+    if section == "junk":
+        word_problem = problem_text(preflight.junk_word_lists(cfg))
+        assert f"junk.{key}" in word_problem, f"junk_word_lists must report non-text elements cleanly: {word_problem}"

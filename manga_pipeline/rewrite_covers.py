@@ -189,8 +189,8 @@ def member_state(members: list[str], volume: str | None) -> str:
 def fill_states(ctx: workflow.Context, series: db.Row) -> bool:
     """Fill the cover_state of the series' published files that have none, from each file's member list.
 
-    Returns whether every state is known; a file that cannot be read leaves them unknown and is logged (a share error
-    raises Unreachable).
+    Returns whether every state is known; readable files are recorded and each file that cannot be read stays unknown
+    and is logged (a share error raises Unreachable).
     """
     conn, cfg = ctx.conn, ctx.cfg
     rows = conn.execute(
@@ -200,25 +200,31 @@ def fill_states(ctx: workflow.Context, series: db.Row) -> bool:
     ).fetchall()
     if not rows:
         return True
-    try:
-        with workflow.share_errors():
-            states = _read_states(cfg, rows)
-    except workflow.Unreachable:
-        raise
-    except Exception as e:  # noqa: BLE001  # this series' file: not compared this run; the run goes on
-        log.warning("%s: series %s (%s): covers not read: %s", ctx.part, series["id"], series["name"], e)
-        return False
-    with db.transaction(conn):
-        db.executemany(conn, "UPDATE published_file SET cover_state = %s WHERE id = %s AND cover_state IS NULL", states)
-    return True
-
-
-def _read_states(cfg: config.Config, rows: list[db.Row]) -> list[tuple[str, int]]:
-    out: list[tuple[str, int]] = []
+    states: list[tuple[str, int]] = []
+    failed = False
     for r in rows:
-        with zipfile.ZipFile(config.to_local(cfg, r["library_path"])) as z:
-            out.append((member_state(z.namelist(), r["comicinfo_volume"]), r["id"]))
-    return out
+        try:
+            with workflow.share_errors(), zipfile.ZipFile(config.to_local(cfg, r["library_path"])) as z:
+                states.append((member_state(z.namelist(), r["comicinfo_volume"]), r["id"]))
+        except workflow.Unreachable:
+            raise
+        except (*archive.UNREADABLE, OSError) as e:
+            log.warning(
+                "%s: series %s (%s): cover not read for file %s (%s): %s",
+                ctx.part,
+                series["id"],
+                series["name"],
+                r["id"],
+                r["library_path"],
+                e,
+            )
+            failed = True
+    if states:
+        with db.transaction(conn):
+            db.executemany(
+                conn, "UPDATE published_file SET cover_state = %s WHERE id = %s AND cover_state IS NULL", states
+            )
+    return not failed
 
 
 # --- the rewrite chapter's convert

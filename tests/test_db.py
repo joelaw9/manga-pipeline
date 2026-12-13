@@ -6,6 +6,7 @@ read_only's 1 snapshot, rows that read as sqlite3.Row does (SPEC "State", "Confi
 """
 
 import json
+import logging
 import secrets
 import shutil
 import sqlite3
@@ -1159,3 +1160,31 @@ def test_in_transaction_on_broken_connection_raises_operational_error(tmp_path):
             db.in_transaction(conn)
         with pytest.raises(psycopg.OperationalError), db.transaction(conn):
             pass
+
+
+@budget(load="db")
+def test_transaction_logs_warning_with_caller_only_when_held_over_10s(tmp_path, monkeypatch, caplog):
+    """A write transaction held past 10 s logs 1 warning naming its caller; one within 10 s logs nothing."""
+    ticks = iter([100.0, 112.5, 200.0, 209.5, 300.0, 310.0])
+
+    def slow_writer(conn):
+        with db.transaction(conn):
+            conn.execute("SELECT 1")
+
+    def fast_writer(conn):
+        with db.transaction(conn):
+            conn.execute("SELECT 1")
+
+    with (
+        closing(db.connect(db_cfg(tmp_path))) as conn,
+        caplog.at_level(logging.WARNING, logger="manga_pipeline.db"),
+        monkeypatch.context() as mp,
+    ):
+        mp.setattr(time, "monotonic", lambda: next(ticks))
+        slow_writer(conn)
+        fast_writer(conn)
+        fast_writer(conn)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1, f"only the transaction held over 10 s logs a warning: {warnings}"
+    assert "slow_writer" in warnings[0], f"warning must name its caller: {warnings[0]}"
+    assert "12.5s" in warnings[0], f"warning must report the held duration: {warnings[0]}"
