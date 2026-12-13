@@ -159,10 +159,10 @@ def staging_folder(cfg: config.Config) -> str | None:
 
 
 def share_folders(cfg: config.Config) -> str | None:
-    """Check that the share folders exist and paths.retention is on the filesystem of paths.downloads and paths.library.
+    """Check that the share folders exist and paths.retention shares a filesystem with downloads, library and staging.
 
-    The folders: paths.downloads and its Suwayomi mangas folder, paths.library, paths.retention, paths.candidates and
-    paths.covers.
+    The folders: paths.downloads and its Suwayomi mangas folder, paths.library, paths.staging, paths.retention,
+    paths.candidates and paths.covers.
     """
     return config.share_folders(cfg, suwayomi.MANGAS_FOLDER)
 

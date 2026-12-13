@@ -1,0 +1,10 @@
+[Unit]
+Description=manga-pipeline queue Weeb Central official copies weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 03:07
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

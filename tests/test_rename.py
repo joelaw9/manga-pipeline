@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import archive, cli, comicinfo, config, db, intake, rename, status, workflow
+from manga_pipeline import archive, cli, comicinfo, config, db, export, intake, process, rename, status, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.metadata import check, series_name, step
@@ -890,3 +890,183 @@ def test_waiting_reports_localized_name_when_localized_is_due(world):
     with closing(db.connect(world.cfg)) as conn:
         lines = rename.waiting(world.cfg, rename.read_db(world.cfg, conn, None, for_status=True))
     assert any(line.endswith(": localized name") for line in lines)
+
+
+@budget(load="db", seconds=10)
+def test_a_folder_only_rename_refuses_a_missing_published_file_without_moving_the_folder(world):
+    """Folder-only rename checks every published name in the old folder before moving it."""
+    bulk = (*BULK, ("Ch.2.cbz", "Grp_Chapter 2", "2"))
+    sid = checked(world, "Solo Leveling", name="Solo Leveling", folder="Solo Leveling (old)", bulk=bulk)
+    old_folder = world.library / "Solo Leveling (old)"
+    missing = min(old_folder.glob("*.cbz"))
+    missing.unlink()
+    done, left = renamed(world, sid)
+    assert done == [], "missing published file refuses the rename"
+    assert len(left) == 1, f"expected 1 left line: {left}"
+    assert missing.name in left[0], f"listed naming the missing file: {left}"
+    assert old_folder.is_dir(), "the old folder was not moved"
+    assert not (world.library / "Solo Leveling").exists(), "the target folder was not created"
+    assert world.rows("SELECT folder FROM series WHERE id = %s", sid) == [("library/Solo Leveling (old)",)], (
+        "the series row stays on the old folder"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_a_names_only_rename_refuses_a_missing_published_file_before_writing_kavita(world):
+    """Names-only rename (target == stored) also refuses a missing published file before writing Kavita."""
+    sid = checked(world, "Solo Leveling", romaji="Ore Dake", name="Solo Leveling")
+    kid, _ = kavita(world, sid)
+    world.kavita.series_rows[kid]["localizedName"] = "Something Else"
+    missing = min((world.library / "Solo Leveling").glob("*.cbz"))
+    missing.unlink()
+    writes = len(world.kavita.writes)
+    done, left = renamed(world, sid)
+    assert done == [], "missing published file refuses a names-only rename too"
+    assert len(left) == 1, f"expected 1 left line: {left}"
+    assert missing.name in left[0], f"listed naming the missing file: {left}"
+    assert [w for w in world.kavita.writes[writes:] if w[0] != "scan_library"] == [], (
+        "Kavita is not written before the missing file is caught"
+    )
+    assert kavita(world, sid)[1][1] == "Something Else", "Kavita localizedName untouched"
+
+
+@budget(load="db", seconds=15)
+def test_folder_moved_names_series_rename_when_kavita_folder_is_the_rename_target(world, monkeypatch):
+    """Rewinds publish chapters and names retry --series then series rename when Kavita follows a rename target."""
+    sid = checked(world, "Solo Leveling", romaji="Ore Dake Level Up")
+    world.download(world.manga("Ore Dake"), "Chapter 2")
+    world.run(intake)
+    world.run(process)
+    assert world.rows("SELECT stage, status FROM chapter WHERE series_id = %s", sid) == [("comicinfo", "ready")], (
+        "setup: converted download waiting at comicinfo does not block series rename"
+    )
+
+    def stops(*_args):
+        msg = "stopped"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as m:
+        m.setattr(rename, "_store", stops)
+        with pytest.raises(RuntimeError, match="stopped"):
+            renamed(world, sid)
+    world.kavita.scan_library(world.cfg["kavita"]["library_id"])
+    world.kavita.run_scans()
+
+    world.run(export)
+    status_, reason = world.rows("SELECT status, status_reason FROM series WHERE id = %s", sid)[0]
+    assert status_ == "needs_human"
+    assert "library/Ore Dake" in reason, reason
+    assert "library/Solo Leveling" in reason, reason
+    assert "(retry --series, then series rename)" in reason, (
+        "when Kavita's folder is the rename target, the hold names retry --series then series rename"
+    )
+    assert "series link" not in reason, reason
+    assert world.rows("SELECT stage, status FROM chapter WHERE series_id = %s", sid) == [("comicinfo", "ready")], (
+        "ready publish chapters are rewound to comicinfo so series rename is not blocked by RENAME_BUSY"
+    )
+    assert not list((world.library / "Solo Leveling").glob("Ch.2*")), "nothing published while held"
+
+    with closing(db.connect(world.cfg)) as conn:
+        workflow.retry_series(world.cfg, conn, sid)
+    done, left = renamed(world, sid)
+    assert ([p.series["id"] for p in done], left) == ([sid], []), "retry --series then series rename finishes it"
+    assert world.rows("SELECT folder, comicinfo_series, localized_name FROM series WHERE id = %s", sid) == [
+        ("library/Solo Leveling", "Solo Leveling", "Ore Dake Level Up")
+    ]
+
+    world.run(export)
+    published = list((world.library / "Solo Leveling").glob("Ch.2*.cbz"))
+    assert len(published) == 1, f"export publishes Chapter 2 into the renamed folder: {published}"
+    ci = comicinfo.read_all(archive.read_comicinfo(published[0]) or b"<ComicInfo/>")
+    assert (ci.get("Series"), ci.get("LocalizedSeries")) == ("Solo Leveling", "Ore Dake Level Up"), (
+        "rewound chapter re-runs comicinfo under the renamed series before publishing"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_folder_moved_keeps_series_link_hint_when_kavita_folder_is_not_the_rename_target(world):
+    """export.folder_moved keeps the series link hint when Kavita's folder is not the series' rename target."""
+    sid = checked(world, "Solo Leveling", romaji="Ore Dake Level Up")
+    (world.library / "Ore Dake").rename(world.library / "Moved By Hand")
+    world.kavita.scan_library(world.cfg["kavita"]["library_id"])
+    world.kavita.run_scans()
+    with closing(db.connect(world.cfg)) as conn:
+        assert export.folder_moved(world.context(conn, "export"), sid) is True
+    status_, reason = world.rows("SELECT status, status_reason FROM series WHERE id = %s", sid)[0]
+    assert status_ == "needs_human"
+    assert "library/Ore Dake" in reason, reason
+    assert "library/Moved By Hand" in reason, reason
+    assert "(series link, then retry --series)" in reason, (
+        "when Kavita's folder is not the rename target, the hold keeps the series link hint"
+    )
+    assert "series rename" not in reason, reason
+
+
+@budget(load="db", seconds=10)
+def test_folder_moved_keeps_series_link_hint_when_series_is_not_rename_eligible(world):
+    """export.folder_moved keeps the series link hint when the series is not eligible for series rename."""
+    sid = checked(world, "Solo Leveling", name="Solo Leveling", folder="Solo Leveling (old)")
+    (world.library / "Solo Leveling (old)").rename(world.library / "Solo Leveling")
+    world.kavita.scan_library(world.cfg["kavita"]["library_id"])
+    world.kavita.run_scans()
+    world.rows("UPDATE series_check SET data_version = 0 WHERE series_id = %s RETURNING series_id", sid)
+    with closing(db.connect(world.cfg)) as conn:
+        assert export.folder_moved(world.context(conn, "export"), sid) is True
+    status_, reason = world.rows("SELECT status, status_reason FROM series WHERE id = %s", sid)[0]
+    assert status_ == "needs_human"
+    assert "(series link, then retry --series)" in reason, (
+        "an ineligible series cannot be finished by series rename, so the hold keeps the series link hint"
+    )
+    assert "series rename" not in reason, reason
+
+
+@budget(load="db", seconds=10)
+def test_folder_moved_names_series_rename_for_override_target(world):
+    """export.folder_moved checks the naming override file when matching the rename target."""
+    sid = checked(world, "Solo Leveling", name="Ore Dake")
+    ((rules_key,),) = world.rows("SELECT rules_key FROM series WHERE id = %s", sid)
+    overrides = config.abs_path(world.cfg["paths"]["naming_overrides"])
+    overrides.mkdir(parents=True, exist_ok=True)
+    (overrides / f"{rules_key}.yaml").write_text("name: Custom Title\n", encoding="utf-8")
+    (world.library / "Ore Dake").rename(world.library / "Custom Title")
+    world.kavita.scan_library(world.cfg["kavita"]["library_id"])
+    world.kavita.run_scans()
+    with closing(db.connect(world.cfg)) as conn:
+        assert export.folder_moved(world.context(conn, "export"), sid) is True
+    _, reason = world.rows("SELECT status, status_reason FROM series WHERE id = %s", sid)[0]
+    assert "(retry --series, then series rename)" in reason, (
+        "an override file's name sets the rename target recognized by folder_moved"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_folder_moved_unlinks_stale_staging_file_for_rewound_metadata_rewrite(world):
+    """Unlinks a metadata-rewrite chapter's stale staged file when folder_moved rewinds it from publish."""
+    sid = checked(world, "Solo Leveling", romaji="Ore Dake Level Up")
+    ((file_id, identity, library_path),) = world.rows(
+        "SELECT id, identity, library_path FROM published_file WHERE series_id = %s ORDER BY id LIMIT 1", sid
+    )
+    stale = config.abs_path(world.cfg["paths"]["staging"]) / "meta-rewrite.cbz"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_bytes(b"zip")
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, stage, status, published_file_id, library_path,
+            staged_path, staged_size, comicinfo_series, naming_kind, discovered_at, updated_at)
+        VALUES (%s, 'rewrite', %s, 'publish', 'ready', %s, %s, %s, %s, 'Ore Dake', 'main',
+            '2026-01-01', '2026-01-01') RETURNING id""",
+        sid,
+        identity,
+        file_id,
+        library_path,
+        config.to_stored(world.cfg, stale),
+        3,
+    )
+    (world.library / "Ore Dake").rename(world.library / "Solo Leveling")
+    world.kavita.scan_library(world.cfg["kavita"]["library_id"])
+    world.kavita.run_scans()
+    with closing(db.connect(world.cfg)) as conn:
+        assert export.folder_moved(world.context(conn, "export"), sid) is True
+    assert world.rows("SELECT stage, status, staged_path, staged_size FROM chapter WHERE id = %s", cid) == [
+        ("comicinfo", "ready", None, None)
+    ], "metadata-rewrite chapter is rewound to comicinfo with staging columns cleared"
+    assert not stale.exists(), "stale staged file of the rewound metadata rewrite is unlinked on disk"

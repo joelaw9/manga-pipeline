@@ -75,10 +75,15 @@ def reviewed(ctx: workflow.Context, series_id: int) -> db.Row:
     if series["kavita_series_id"] is None or not published(ctx.conn, series_id):
         msg = f"series {series_id} ({series['name']}) is not in Kavita yet: run once it is published"
         raise workflow.Refused(msg)
-    if series["kavita_library_id"] != ctx.cfg["kavita"]["library_id"] or not workflow.row_in_scope(ctx.cfg, series):
+    if not in_scope(ctx.cfg, series):
         msg = f"series {series_id} ({series['name']}) is not in scope (kavita.library_id, series.only)"
         raise workflow.Refused(msg)
     return series
+
+
+def in_scope(cfg: config.Config, series: db.Row) -> bool:
+    """Return whether a series row is in a review's scope: in kavita.library_id and series.only."""
+    return series["kavita_library_id"] == cfg["kavita"]["library_id"] and workflow.row_in_scope(cfg, series)
 
 
 def published(conn: db.Connection, series_id: int) -> list[db.Row]:

@@ -17,7 +17,6 @@ from manga_pipeline.replies.suwayomi import Chapter, ChapterPages, DownloadStatu
 
 PAGE_SIZE = 50  # library manga per query: the whole library in 1 query times out
 SOURCE_TIMEOUT = 120  # seconds; a source search or chapter fetch waits on the source's site
-SITE_STATUS = "HTTP error "  # how Suwayomi's path-less error names the source site's HTTP status (seen 2026-12-12)
 # Suwayomi's own calls: its library update starves its 6-connection database pool for minutes at a time (up to ~35 min
 # seen, 2026-11-14), and it then answers late or not at all. A call that reaches a source keeps http.WAITS.
 WAITS = (10, 20, 60, 180, 300)
@@ -152,10 +151,11 @@ class _Pages(TypedDict):
 class GraphQLError(Exception):
     """Suwayomi answered a query with errors (HTTP 200 with `errors`)."""
 
-    def __init__(self, errors: list[ErrorEntry]) -> None:
-        """Store the reply's errors; the message joins their messages."""
+    def __init__(self, errors: list[ErrorEntry], *, ran: bool = False) -> None:
+        """Store the reply's errors and whether it carries non-null `data` (the query ran); the message joins theirs."""
         super().__init__("; ".join(str(e.get("message")) for e in errors))
         self.errors = errors
+        self.ran = ran
 
 
 class SourceUnavailableError(Exception):
@@ -402,15 +402,16 @@ class Suwayomi:
     def _source_call[T](self, query: str, read: Callable[[bytes], Reply[T]], variables: Mapping[str, object]) -> T:
         """Send a call Suwayomi answers from a source's site; return its `data`.
 
-        An error raised while the query ran (it carries a `path`) is the source's, and so is the source site's HTTP
-        status, which Suwayomi reports without a path (`HTTP error 404` for a manga the site no longer has); any other
-        error without a path (the query is wrong) is a GraphQLError.
+        An error raised while the query ran is the source's: it carries a `path`, or the reply carries non-null `data`
+        (Suwayomi reports the source's own answers without a path: `HTTP error 404` for a manga the site no longer has,
+        `No chapters found`); an error without a path in a reply with no or null `data` (the query is wrong) is a
+        GraphQLError.
         """
         reply = self._from_source("POST", f"{self.base}/api/graphql", json=_body(query, variables))
         try:
             return _data(reply, read)
         except GraphQLError as e:
-            if all("path" in error or error["message"].startswith(SITE_STATUS) for error in e.errors):
+            if e.ran or all("path" in error for error in e.errors):
                 raise SourceUnavailableError(str(e)) from None
             raise
 
@@ -452,7 +453,7 @@ def _body(query: str, variables: Mapping[str, object] | None) -> dict[str, objec
 def _data[T](reply: http.Response, read: Callable[[bytes], Reply[T]]) -> T:
     payload = reply.parse(read)
     if errors := payload.get("errors"):
-        raise GraphQLError(errors)
+        raise GraphQLError(errors, ran=payload.get("data") is not None)
     return payload["data"]
 
 

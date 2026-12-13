@@ -1,0 +1,30 @@
+{
+ "data": {
+  "fetchMangaAndChapters": {
+   "manga": {
+    "id": 170636,
+    "title": "Behold the Perfect Villainess",
+    "status": "UNKNOWN",
+    "url": "01a05ae0-ebae-73d1-bd0d-974b2909f956",
+    "description": null,
+    "inLibrary": false,
+    "sourceId": "4024736764982024684",
+    "source": {
+     "id": "4024736764982024684",
+     "name": "Kagane",
+     "lang": "en",
+     "displayName": "Kagane (EN)"
+    },
+    "trackRecords": {
+     "nodes": []
+    }
+   },
+   "chapters": []
+  }
+ },
+ "errors": [
+  {
+   "message": "No chapters found"
+  }
+ ]
+}

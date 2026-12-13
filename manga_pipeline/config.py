@@ -566,16 +566,16 @@ def missing_folders(cfg: Config, keys: Iterable[FolderKey | tuple[FolderKey, str
 
 
 def share_folders(cfg: Config, mangas_folder: str) -> str | None:
-    """Check that the share folders exist and paths.retention is on the filesystem of downloads and library."""
+    """Check share folders exist and paths.retention shares a filesystem with downloads, library and staging."""
     missing = missing_folders(
-        cfg, ("downloads", ("downloads", mangas_folder), "library", "retention", "candidates", "covers")
+        cfg, ("downloads", ("downloads", mangas_folder), "library", "staging", "retention", "candidates", "covers")
     )
     if missing:
         return missing
-    # A download is moved to retention by a rename, and a rewritten library file kept there by a hard link (SPEC
-    # "Retroactive updates"): neither crosses filesystems.
+    # Downloads move to retention by rename, staged CBZs rename into the library, and library files or adopted links
+    # hard-link between retention, staging and the library (SPEC "Retroactive updates"): none crosses filesystems.
     retention = abs_path(cfg["paths"]["retention"])
-    for key in ("downloads", "library"):
+    for key in ("downloads", "library", "staging"):
         try:
             if abs_path(cfg["paths"][key]).stat().st_dev != retention.stat().st_dev:
                 return f"paths.retention is not on the same filesystem as paths.{key}"
