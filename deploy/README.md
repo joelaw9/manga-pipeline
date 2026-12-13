@@ -1,13 +1,13 @@
 # Deploy (LXC and Windows)
 
-Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the 3 secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
+Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"; `official-copies`: `scripts/queue_official_copies.py` weekly, SPEC "Source review"). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the 3 secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
 
 ## Install
 
 Link the units (1 command per line in the LXC shell):
 
 ```bash
-systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch}.{service,timer}
+systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}
 ```
 
 ```bash
@@ -17,7 +17,7 @@ systemctl daemon-reload
 Start the timers (only at the plan's start step):
 
 ```bash
-systemctl enable --now manga-pipeline-{intake,process,export,junk-review,watch}.timer
+systemctl enable --now manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.timer
 ```
 
 Every unit starts its command with `--scheduled`: while the automation is paused (`state pause`) the run ends at once, doing nothing (SPEC "Parts"). A command run by hand never passes it, so it works during a pause.
