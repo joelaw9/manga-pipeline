@@ -127,6 +127,50 @@ def test_unnumbered_download_with_comicinfo_date_places_between_neighbours_and_r
     assert (m_stage, m_status) == ("discover", "needs_human"), "undated unnumbered download stays needs_human"
 
 
+@budget(5.0, load="db")
+@pytest.mark.parametrize(
+    "s1_prefix",
+    ["Grp_S1 Chapter", "Grp_Chapter"],
+    ids=["tagged-s1", "untagged-s1"],
+)
+def test_unnumbered_download_date_placement_filters_to_its_season(world, s1_prefix):
+    """An unnumbered 'S2 - Interlude' dated between S2 1 and S2 2 places as S2 1.5, ignoring S1 1-3."""
+    world.kavita_series(
+        "Seasonal Story",
+        bulk=(
+            ("Vol.1 Ch.1.cbz", f"{s1_prefix} 1", "1"),
+            ("Vol.1 Ch.2.cbz", f"{s1_prefix} 2", "2"),
+            ("Vol.1 Ch.3.cbz", f"{s1_prefix} 3", "3"),
+            ("Vol.2 Ch.1.cbz", "Grp_S2 - Chapter 1", "1"),
+            ("Vol.2 Ch.2.cbz", "Grp_S2 - Chapter 2", "2"),
+        ),
+    )
+    manga_id = world.manga("Seasonal Story")
+    world.download(manga_id, "S2 - Chapter 3", data=cbz(seed="s2ch3"))
+    world.run(intake)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        for path_part, date in (
+            ("Vol.1 Ch.1.cbz", "2024-01-01"),
+            ("Vol.1 Ch.2.cbz", "2024-01-08"),
+            ("Vol.1 Ch.3.cbz", "2024-01-15"),
+            ("Vol.2 Ch.1.cbz", "2024-02-01"),
+            ("Vol.2 Ch.2.cbz", "2024-02-15"),
+        ):
+            conn.execute(
+                "UPDATE published_file SET comicinfo_date = %s WHERE library_path LIKE %s",
+                (date, f"%{path_part}"),
+            )
+    interlude_ci = b"<ComicInfo><Title>Interlude</Title><Year>2024</Year><Month>2</Month><Day>8</Day></ComicInfo>"
+    world.download(manga_id, "S2 - Interlude", data=cbz(seed="interlude", comicinfo=interlude_ci))
+    world.run(intake)
+    ((stage, status_val, number, identity),) = world.rows(
+        "SELECT stage, status, number, identity FROM chapter WHERE download_path LIKE '%Interlude%'"
+    )
+    assert (stage, status_val) == ("junk", "ready"), "placed S2 unnumbered chapter passes discover and validate"
+    assert number == 1.5, "placed at 1.5 between S2 1 and S2 2, not 4 after S1 3"
+    assert names.read_identity(identity)[1] == "2", "placed chapter keeps season 2"
+
+
 # ---------------------------------------------------------------- A5: volume and numbering gaps
 
 

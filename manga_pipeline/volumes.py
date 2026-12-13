@@ -199,7 +199,7 @@ def override_file(overrides: Path, folder_name: str) -> Overrides | None:
     raw, file_key = loaded
     try:
         data = yaml.safe_load(raw)
-        if not data:  # an empty file: no overrides
+        if data is None:  # an empty file: no overrides
             _store_override(path, file_key, {})
             return {}
         _mapping(data)

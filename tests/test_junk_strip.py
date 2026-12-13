@@ -200,13 +200,12 @@ def test_an_unmatched_edge_block_carries_its_banner_probe_with_its_text():
 
 
 @budget(load="fs")
-def test_a_unit_with_a_stored_decision_is_not_read():
-    """ocr_texts reads only units `undecided` says have no stored decision: the decided banner piece gets no text."""
-    banner = images.signature(Image.open(BANNER).convert("RGB").crop((0, 0, 360, 166)))
-    sc = su.scan(strip_of([BANNER]), lambda ims: ["read"] * len(ims), lambda sig: not images.matches(sig, banner))
+def test_ocr_reads_every_edge_block_and_join_piece():
+    """D5(b): ocr_texts reads every edge block and non-uniform hard-join piece."""
+    sc = su.scan(strip_of([BANNER]), lambda ims: ["read"] * len(ims))
     (block,) = sc["blocks"]
     assert block.get("text") == "read", block["joins"]
-    assert "text" not in block["joins"][0], block["joins"]
+    assert block["joins"][0].get("text") == "read", block["joins"]
 
 
 def glued_block(where) -> su.EdgeBlock:

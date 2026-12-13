@@ -245,6 +245,57 @@ def test_season_tag_before_the_number(stem, want):
 
 
 @budget(load="pure")
+@pytest.mark.parametrize(
+    ("stem", "want"),
+    [
+        ("S2 - Interlude", ("", "2", "Interlude")),
+        ("[Season 2] Interlude", ("", "2", "Interlude")),
+        ("(S2) Interlude", ("", "2", "Interlude")),
+        ("Grp_S2 - Interlude", ("Grp", "2", "Interlude")),
+        ("Season 2 - Interlude", ("", "2", "Interlude")),
+        ("_S2 - Interlude", ("", "2", "Interlude")),
+        ("_S2_ Interlude", ("", "2", "Interlude")),
+        ("_[Season 2] Interlude", ("", "2", "Interlude")),
+        ("S2_ Interlude", ("", "2", "Interlude")),
+        ("Season 2_ Interlude", ("", "2", "Interlude")),
+        ("S2 _ Interlude", ("", "2", "Interlude")),
+        ("S2 - Interlude_ Part 1", ("", "2", "Interlude_ Part 1")),
+        ("Grp_S2_ Interlude", ("Grp", "2", "Interlude")),
+        ("S2_Interlude", ("S2", None, "Interlude")),
+        ("[S2] Interlude", ("", None, "[S2] Interlude")),
+        ("S2: Interlude", ("", None, "S2: Interlude")),
+        ("Vikija_Season 1 Finale _ A Priceless Gift", ("Vikija", None, "Season 1 Finale _ A Priceless Gift")),
+        ("S2 Finale", ("", None, "S2 Finale")),
+    ],
+    ids=[
+        "s2-dash",
+        "bracket-season",
+        "paren-s2",
+        "group-s2-dash",
+        "season-dash",
+        "empty-scanlator-s2-dash",
+        "empty-scanlator-s2-underscore",
+        "empty-scanlator-bracket-season",
+        "s2-underscore",
+        "season-underscore",
+        "s2-spaced-underscore",
+        "s2-dash-with-title-underscore",
+        "group-s2-underscore",
+        "s2-underscore-no-space",
+        "bracket-s2-not-a-tag",
+        "s2-colon-not-a-tag",
+        "bare-season-finale-stays-title",
+        "bare-s2-stays-title",
+    ],
+)
+def test_delimited_or_bracketed_season_tag_on_unnumbered_name(stem, want):
+    """An unnumbered name peels a bracketed or delimited season tag, leaving bare phrases like 'Season 1 Finale'."""
+    it = parse_name(stem, None, NAMES)
+    assert (it.group, it.season, it.title) == want, "(group, season, title)"
+    assert it.number is None, "remains unnumbered"
+
+
+@budget(load="pure")
 def test_label_word_without_a_number_is_a_title():
     assert p("Story of a Knight").title == "Story of a Knight", "Story / Day / Page / # are labels only before a number"
 

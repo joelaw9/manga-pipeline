@@ -42,14 +42,18 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     return _settle(ctx, chapter)
 
 
-def _existing_dated(conn: db.Connection, series_id: int, exclude_chapter_id: int) -> list[tuple[float, str | None]]:
-    """Return [(chapter number, ISO date or None)] of a series' published and open main chapters (for R8 placement)."""
+def _existing_dated(
+    conn: db.Connection, series_id: int, exclude_chapter_id: int, season: str | None
+) -> list[tuple[float, str | None]]:
+    """Return [(chapter number, ISO date or None)] of a series' published and open main chapters in `season`."""
     out: list[tuple[float, str | None]] = []
     for r in conn.execute(
-        """SELECT comicinfo_number, comicinfo_date FROM published_file
+        """SELECT identity, comicinfo_number, comicinfo_date FROM published_file
         WHERE series_id = %s AND comicinfo_number IS NOT NULL AND kind = 'main'""",
         (series_id,),
     ):
+        if names.read_identity(r["identity"])[1] != season:
+            continue
         try:
             num = float(r["comicinfo_number"])
         except ValueError:
@@ -64,7 +68,8 @@ def _existing_dated(conn: db.Connection, series_id: int, exclude_chapter_id: int
             AND (naming_kind IS NULL OR naming_kind <> 'side')""",
         (series_id, exclude_chapter_id),
     ):
-        if names.read_identity(r["identity"])[2]:
+        ident = names.read_identity(r["identity"])
+        if ident[1] != season or ident[2]:
             continue
         ci = r["download_comicinfo"] if isinstance(r["download_comicinfo"], dict) else None
         out.append((float(r["number"]), names.ci_date(ci)))
@@ -101,7 +106,8 @@ def _place_unnumbered(
         wait = _wait_for_r8_context(ctx, chapter)
         if wait is not None:
             return wait
-        placed = names.place_by_date(_existing_dated(ctx.conn, chapter["series_id"], chapter["id"]), date)
+        season = names.fmt_num(item.season) if item.season is not None else None
+        placed = names.place_by_date(_existing_dated(ctx.conn, chapter["series_id"], chapter["id"], season), date)
     else:
         placed = None
     if placed is None:

@@ -6,16 +6,31 @@ import random
 import struct
 import zipfile
 import zlib
+from contextlib import closing
 
 import pytest
 from PIL import Image
 
-from manga_pipeline import errors, images, intake, measures, rewrite_covers, validation, volumes
+from manga_pipeline import (
+    archive,
+    db,
+    discovery,
+    errors,
+    images,
+    intake,
+    measures,
+    rewrite_covers,
+    validation,
+    volumes,
+    workflow,
+)
+from manga_pipeline.stages import discover as discover_stage
 from manga_pipeline.stages import validate as validate_stage
 
 from tests.pages import ZERO_BYTE, cbz, crc_bad_comicinfo, jpeg, jxl_of_jpeg, manga_page, png
 from tests.timing import budget
 from tests.world import World
+from tests.world import comicinfo as world_comicinfo
 
 KEY = (None, "", "5")
 
@@ -636,3 +651,45 @@ def test_validate_stage_mislabelled_note_names_published_library_path(tmp_path):
         "mislabelled: 3 of 3 non-blank pages repeat pages of other published chapters"
         " (most: library/Solo Leveling/Ch.2.cbz, 3 page(s))"
     )
+
+
+@budget(5.0, load="db")
+@pytest.mark.parametrize("verdict_kind", ["ok", "human-rotated", "human-unknown"])
+def test_validate_stores_content_digest_and_comicinfo_when_download_changed_after_discover(tmp_path, verdict_kind):
+    """A download modified between discover and validate stores validate's digest and ComicInfo for ok and human."""
+    world = World(tmp_path)
+    world.kavita_series("Solo Leveling", bulk=(("Ch.1.cbz", "Grp_Chapter 1", "1"),))
+    manga_id = world.manga("Solo Leveling")
+    world.run(intake)  # baseline and metadata check settled
+    old_members = {**pages(n=2, seed=10), "ComicInfo.xml": world_comicinfo(Number="2", Title="Before")}
+    _, dl_path = world.download(manga_id, "Chapter 2", data=cbz(tmp_path / "old.cbz", old_members).read_bytes())
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "intake")
+        discovery.scan(ctx)
+        ch = workflow.claim(ctx, ("discover",))
+        assert ch is not None
+        workflow.work(ctx, ch, discover_stage.run)
+    old_digest = archive.digest_or_none(dl_path)
+    assert world.rows("SELECT content_digest FROM chapter") == [(old_digest,)], "discover recorded the old digest"
+
+    if verdict_kind == "ok":
+        new_members = {**pages(n=2, seed=99), "ComicInfo.xml": world_comicinfo(Number="2", Title="After")}
+    elif verdict_kind == "human-rotated":
+        exif = Image.Exif()
+        exif[274] = 6
+        rotated = jpeg(manga_page(seed=99), exif=exif.tobytes())
+        new_members = {"001.jpg": rotated, "ComicInfo.xml": world_comicinfo(Number="2", Title="After")}
+    else:
+        new_members = {"001.jpg": b"not-an-image-bytes", "ComicInfo.xml": world_comicinfo(Number="2", Title="After")}
+    cbz(dl_path, new_members)
+    new_digest = archive.digest_or_none(dl_path)
+    assert new_digest != old_digest, "test setup: replacement bytes must yield a distinct digest"
+
+    world.run(intake)
+    ((stage, status, stored_digest, stored_ci),) = world.rows(
+        "SELECT stage, status, content_digest, download_comicinfo FROM chapter"
+    )
+    want_stage, want_status = ("junk", "ready") if verdict_kind == "ok" else ("validate", "needs_human")
+    assert (stage, status) == (want_stage, want_status)
+    assert stored_digest == new_digest, "validate stores the validated download's content_digest"
+    assert stored_ci.get("Title") == "After", "validate stores the validated download's ComicInfo fields"

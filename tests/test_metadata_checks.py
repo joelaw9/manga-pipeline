@@ -12,8 +12,9 @@ import pytest
 
 from manga_pipeline import db, export, intake
 from manga_pipeline.clients import http
-from manga_pipeline.metadata import check, human, ids, records, search
+from manga_pipeline.metadata import check, human, ids, records, refresh, search
 
+from tests.builders import add_chapter
 from tests.fakes.sources import FakeMangaUpdates
 from tests.pages import solid_png
 from tests.timing import budget
@@ -224,6 +225,24 @@ def test_a_completed_series_queues_only_the_new_chapters_it_lacks(world):
     queued = [world.suwayomi.chapter_rows[e["chapter"]]["name"] for e in world.suwayomi.queue]
     assert queued == ["Chapter 3"], "only the added chapter the series lacks is downloaded"
     assert json.dumps(world.suwayomi.downloader) == '"STARTED"'
+
+
+@budget(load="db")
+def test_completed_manga_refresh_ignores_done_chapters_keys(world):
+    """Completed-manga refresh counts only unfinished chapters, not done ones (SPEC 'Suwayomi')."""
+    world.kavita_series("Solo Leveling", bulk=(("Ch.1.cbz", "Grp_Chapter 1", "1"),))
+    manga = world.suwayomi.add_manga("Solo Leveling", world.source, status="COMPLETED")
+    world.run(intake)
+    ((sid,),) = world.rows("SELECT id FROM series")
+    # Record a done chapter for Chapter 3 (no published file and no handled_chapter row).
+    with closing(db.connect(world.cfg)) as conn:
+        add_chapter(conn, sid, '["grp", null, "", "3", ""]', stage="discover", status="done")
+        assert (None, "", "3") not in refresh.held_keys(conn, sid), "a done chapter's key is not counted as held"
+    world.suwayomi.add_chapter(manga, "Chapter 3", listed=False)
+    execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
+    world.run(intake)
+    queued = [world.suwayomi.chapter_rows[e["chapter"]]["name"] for e in world.suwayomi.queue]
+    assert queued == ["Chapter 3"], "refresh queues a chapter whose only chapter row is done"
 
 
 @budget(load="db")

@@ -52,8 +52,8 @@ class Extracted(NamedTuple):
     sizes: list[strip.Size]
 
 
-def scan_strip(pages: Extracted, decisions: store.Decisions, device: str, workers: int) -> StoredStripScan:
-    """Scan a strip chapter's content pages: its units, OCR on the edge blocks no decision covers, its logos.
+def scan_strip(pages: Extracted, device: str, workers: int) -> StoredStripScan:
+    """Scan a strip chapter's content pages: its units, OCR on every edge block and join piece, its logos.
 
     OCR runs on `device`, `workers` units at once (ocr.texts).
     """
@@ -71,11 +71,7 @@ def scan_strip(pages: Extracted, decisions: store.Decisions, device: str, worker
     st = strip.make_strip(cpaths, [pages.sizes[i] for i in content], rows)
     placed = dict(zip(content, st.pages, strict=True))
     marks = [_strip_logo(logo, placed[logo["page"]]) for logo in logos]
-    units = strip_units.scan(
-        st,
-        lambda ims: ocr.texts(ims, device, workers),
-        lambda sig: (row := decisions.decide("block", sig)) is None or bool(store.agreeing(row)),
-    )
+    units = strip_units.scan(st, lambda ims: ocr.texts(ims, device, workers))
     return {**units, "marks": marks}
 
 
@@ -101,7 +97,7 @@ def scan_pages(
     aspects: Sequence[float],
     offers: page_units.PageOffers | None = None,
     ocr_bands: Callable[[Sequence[Image.Image]], list[str]] | None = None,
-) -> Scan:
+) -> page_units.PageScan | page_units.SplitScan:
     """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
 
     offers: the pages a person offered (`junk offer`) and bands `junk cut --band` cut: units of the scan

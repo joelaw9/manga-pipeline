@@ -53,11 +53,17 @@ VOLUME_ONLY = re.compile(
 )  # "Volume 1"
 CI_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?")  # ComicInfo Number
 NUM_DOT = re.compile(r"^(?P<num>[0-9]+(?:\.[0-9]+)?)\.\s+(?P<rest>\S.*)$")  # "64. Title"
+_SEASON_BRACKETED = r"\[\s*season\s*([0-9]+)\s*\]|\(\s*s(?:eason)?\s*([0-9]+)\s*\)"
 # leading season tags: "S1 - Chapter 1", "S1 Episode 29", "(S2) Episode 100", "[Season 2] Chapter 2"; a "_" before
 # the space is Suwayomi's ":" ("Season 2_ Chapter 3")
 SEASON_TAG = re.compile(
-    r"^\s*(?:\[\s*season\s*([0-9]+)\s*\]|\(\s*s(?:eason)?\s*([0-9]+)\s*\)|s([0-9]+)(?:\s*[-_])?(?=\s)|"
-    r"season\s*([0-9]+)\s*[-:_]?(?=\s))\s*",
+    rf"^\s*(?:{_SEASON_BRACKETED}|s([0-9]+)(?:\s*[-_])?(?=\s)|season\s*([0-9]+)\s*[-:_]?(?=\s))\s*",
+    re.IGNORECASE,
+)
+# bracketed or explicitly delimited leading season tag on an unnumbered title ("S2 - Interlude", "[Season 2] Interlude",
+# "(S2) Interlude"), strict subset of SEASON_TAG so bare prose like "Season 1 Finale" stays untagged
+DELIMITED_SEASON_TAG = re.compile(
+    rf"^\s*(?:{_SEASON_BRACKETED}|s([0-9]+)\s*[-_](?=\s)|season\s*([0-9]+)\s*[-:_](?=\s))\s*",
     re.IGNORECASE,
 )
 LEAD_TAG = re.compile(r"^\s*[\[({〖【][^\])}〗】]*[\])}〗】]\s*")
@@ -208,7 +214,7 @@ def split_group(stem: str) -> tuple[str, str]:
     if m and not _match(stem):
         return m.group("group"), stem[m.end() :]
     m = re.match(r"^(?P<group>[^_]+)_(?P<rest>.+)$", stem)
-    if m and not _match(stem):
+    if m and not _match(stem) and not DELIMITED_SEASON_TAG.match(stem):
         return m.group("group"), m.group("rest")
     return "", stem
 
@@ -231,7 +237,13 @@ def parse_name(stem: str, ci: Mapping[str, str] | None = None, non_chapter_names
     if hit:
         _read_shape(item, stem, hit)
     else:
-        item.title = clean_title(body)
+        unmatched = body.lstrip("_").lstrip()
+        m = DELIMITED_SEASON_TAG.match(unmatched)
+        if m and (title := clean_title(unmatched[m.end() :])):
+            item.season = next(g for g in m.groups() if g)
+            item.title = title
+        else:
+            item.title = clean_title(body)
     _number_from_comicinfo(item, (ci or {}).get("Number") or "")
     item.kind = _kind(item, [item.title] if hit else [item.title, body], non_chapter_names)
     return item

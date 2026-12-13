@@ -7,13 +7,13 @@ chapter that names its published file (an adopted file's conversion, a better co
 put-aside check and the notice judgement: its file's pages are already published.
 
 A chapter with no current scan is scanned (pages extracted to its scratch folder, measured, its units keyed, OCR on
-the strip units no decision covers, every content page's logo measured) and stays ready (Ready), so every ready junk
-chapter of a series is scanned before any is decided. A chapter with a current scan is decided from it, its download
-extracted again (once per decide, removed when it ends) only when a chain or a cut decision is tried or candidate
-images are written: done with its chapter edit, waiting on junk_decision with its candidates (their images written
-first), or needs_human (a chain or cut decision that should apply and does not; a removal that would leave too little;
-a candidate Claude was unsure of or past the review limit). Done keeps the scan and the watermark keys its decide used
-on the chapter's edit row (SPEC "Junk decisions"). A strip chapter's rest-of-card bundle (W5,
+every strip edge block and non-uniform join piece, every content page's logo measured) and stays ready (Ready), so
+every ready junk chapter of a series is scanned before any is decided. A chapter with a current scan is decided from
+it, its download extracted again (once per decide, removed when it ends) only when a chain or a cut decision is tried
+or candidate images are written: done with its chapter edit, waiting on junk_decision with its candidates (their images
+written first), or needs_human (a chain or cut decision that should apply and does not; a removal that would leave too
+little; a candidate Claude was unsure of or past the review limit). Done keeps the scan and the watermark keys its
+decide used on the chapter's edit row (SPEC "Junk decisions"). A strip chapter's rest-of-card bundle (W5,
 strip_units.rest_members) is recorded with the candidates it waits on (junk_scan.bundles); a bundle whose members'
 decisions differ gives the chapter a note at Done. A decide that ends the stage logs the units other series' agreement
 removed or kept (agreed_units); a watermark an agreement removed is not remembered.
@@ -308,7 +308,7 @@ def _aspects(ctx: workflow.Context, series: db.Row, sizes: Sequence[strip.Size])
 def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> workflow.OUTCOMES:
     """Scan the chapter's pages by the series' layout and record the scan; the chapter stays ready (Ready).
 
-    The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, strip OCR
+    The pages are extracted to the claim's scratch folder, removed afterwards. A malformed override file, OCR
     text holding a NUL character, or a page a person offered (`junk offer`, offers) that the scan cannot make a unit
     (chapter_scan.offer_problems) or that a keep decision decides (_kept_offers) is needs_human.
     """
@@ -326,7 +326,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         sc: chapter_scan.Scan
         if layout == "strip":
             junk = ctx.cfg["junk"]
-            sc = chapter_scan.scan_strip(pages, store.Decisions(ctx.conn, key), junk["ocr_device"], junk["ocr_workers"])
+            sc = chapter_scan.scan_strip(pages, junk["ocr_device"], junk["ocr_workers"])
             nul = _nul_rows(sc)
             if nul:  # PostgreSQL's jsonb cannot hold it: storing the scan would fail every claim query
                 rows = ", ".join(f"{s}-{e}" for s, e in nul)
@@ -334,13 +334,18 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         else:
             junk = ctx.cfg["junk"]
             uniform = [m["junk_signature"] is None for m in measured]
-            sc = chapter_scan.scan_pages(
+            page_sc = chapter_scan.scan_pages(
                 pages,
                 uniform,
                 _aspects(ctx, series, sizes),
                 page_units.PageOffers(offered.pages, offered.bands),
                 ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
             )
+            nul_bands = _nul_bands(page_sc)
+            if nul_bands:  # PostgreSQL's jsonb cannot hold it: storing the scan would fail every claim query
+                bands = ", ".join(f"page {p} {where}" for p, where in nul_bands)
+                return workflow.NeedsHuman(f"OCR text of band {bands} holds a NUL character: it cannot be stored")
+            sc = page_sc
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
     problems = [
@@ -420,6 +425,16 @@ def _nul_rows(sc: strip_units.StripScan) -> list[tuple[int, int]]:
     """
     units = [u for b in sc["blocks"] for u in (b, *b["joins"])]
     return [(u["start"], u["end"]) for u in units if "\x00" in u.get("text", "")]
+
+
+def _nul_bands(sc: page_units.PageScan | page_units.SplitScan) -> list[tuple[str, str]]:
+    """Return [(page, edge)] of the page bands whose OCR text holds a NUL."""
+    return [
+        (page, b["where"])
+        for page, listed in page_units.scan_bands(sc).items()
+        for b in listed
+        if (meta := b.get("meta")) is not None and "\x00" in meta["ocr_text"]
+    ]
 
 
 # ---------------------------------------------------------------- decide
