@@ -156,7 +156,7 @@ def test_a_series_needs_human_again_for_the_same_reason_sends_nothing_new(conn):
     for _ in range(2):
         with db.transaction(conn):
             workflow.needs_human(conn, "series", series, "Kavita no longer holds series 7")
-        workflow.retry_series(conn, series)
+        workflow.retry_series(base_cfg(), conn, series)
     workflow.reset(conn)
     with db.transaction(conn):
         workflow.needs_human(conn, "series", series, "Kavita no longer holds series 7")

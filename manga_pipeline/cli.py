@@ -19,6 +19,7 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from manga_pipeline import (
     archive,
@@ -190,10 +191,10 @@ def retry(cfg: config.Config, args: argparse.Namespace) -> None:
     """Make a needs_human chapter, or a series and its needs_human chapters, ready again (`retry`)."""
     with _database(cfg, "retry") as conn:
         if args.series is None:
-            workflow.retry_chapter(conn, args.chapter)
+            workflow.retry_chapter(cfg, conn, args.chapter)
             log.info("chapter %s is ready again", args.chapter)
         else:
-            workflow.retry_series(conn, args.series)
+            workflow.retry_series(cfg, conn, args.series)
             log.info("series %s and its needs_human chapters are ready again", args.series)
 
 
@@ -228,15 +229,31 @@ def _unbuilt_refused(cfg: config.Config, what: str) -> db.Connection:
         raise _no_database(cfg, what) from None
 
 
-def state_pause(cfg: config.Config, _args: argparse.Namespace) -> None:
-    """Pause the automation, then return once no scheduled run is left (`state pause`, SPEC "Run lock")."""
+def state_pause(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Pause the automation, then return once no scheduled run is left (`state pause`, SPEC "Run lock").
+
+    With `--stop-runs`, ends sessions holding a part's run lock and records each as stopped first.
+    """
     if not cfg["lock"]["enabled"]:
         msg = "lock.enabled is false: with no locks, state pause cannot tell when the scheduled runs have ended"
         raise workflow.Refused(msg)
     with closing(_unbuilt_refused(cfg, "pause")) as conn:
         print(f"automation paused since {pause.set_pause(conn)}")
+        signalled: set[str] = set()
+        if args.stop_runs:
+            stopped = pause.stop_runs(conn)
+            if stopped:
+                signalled.update(stopped)
+                print(f"stopped {len(stopped)} run(s): {', '.join(stopped)}")
         looks = 0
         while running := pause.waiting(conn):
+            if args.stop_runs:
+                stopped = pause.stop_runs(conn)
+                newly_stopped = [o for o in stopped if o not in signalled]
+                if newly_stopped:
+                    signalled.update(newly_stopped)
+                    print(f"stopped {len(newly_stopped)} run(s): {', '.join(newly_stopped)}")
+                    continue
             if looks % PAUSE_REPORT == 0:
                 print(f"waiting for {running} scheduled run(s) to end")
             looks += 1
@@ -648,15 +665,17 @@ def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print the open junk candidates to decide, 1 line each with its image paths (`junk list`; --all: every one).
+    """Print the open junk candidates to decide, 1 line each with its image paths (`junk list`).
 
+    `--all` prints every open candidate; `--unsure` prints only open unsure candidates with the chapters each holds.
     A candidate's line names its rest-of-card bundles (`bundle N`, each listed bundle of more than 1 member). Inside a
     review, then 1 line per group of near candidates and 1 per bundle: its ids and its sheets.
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
+    mode: Literal["default", "all", "unsure"] = "all" if args.all else "unsure" if args.unsure else "default"
     with _junk_db(cfg) as conn:
-        rows = review.listing(conn, cfg, review_id, everything=args.all)
-        _lines(review.format_listing(cfg, conn, rows, review_id, everything=args.all))
+        rows = review.listing(conn, cfg, review_id, everything=args.all, unsure=args.unsure)
+        _lines(review.format_listing(cfg, conn, rows, review_id, mode=mode))
 
 
 def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1182,9 +1201,7 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
 def _junk_commands(command: argparse.ArgumentParser) -> None:
     """Add the junk command's actions to its parser."""
     junk = command.add_subparsers(dest="junk_command", required=True, metavar="ACTION")
-    list_ = junk.add_parser("list", help="the open junk candidates to decide")
-    list_.add_argument("--all", action="store_true", help="every open candidate, stuck and unsure ones included")
-    list_.set_defaults(command="junk list")
+    _junk_list_command(junk.add_parser("list", help="the open junk candidates to decide"))
     show = junk.add_parser("show", help="candidates' images, OCR text and reason")
     show.add_argument("ids", type=int, nargs="+", metavar="ID", help="candidate ids")
     show.set_defaults(command="junk show")
@@ -1263,6 +1280,14 @@ def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> N
     check_ = add_parser("check", help="what retry or the next wait pass would make of chapters at junk (read only)")
     check_.add_argument("chapters", nargs="+", type=int, metavar="CHAPTER", help="chapter id")
     check_.set_defaults(command="junk check")
+
+
+def _junk_list_command(list_: argparse.ArgumentParser) -> None:
+    """Add the `junk list` arguments to its subparser."""
+    mode = list_.add_mutually_exclusive_group()
+    mode.add_argument("--all", action="store_true", help="every open candidate, stuck and unsure ones included")
+    mode.add_argument("--unsure", action="store_true", help="only open unsure candidates, with the chapters held")
+    list_.set_defaults(command="junk list")
 
 
 def _junk_settle_command(settle_: argparse.ArgumentParser) -> None:
@@ -1374,9 +1399,13 @@ def _state_commands(command: argparse.ArgumentParser) -> None:
     for sub, name in ((reset, "state reset"), (adopt_, "state adopt"), (version, "state version")):
         sub.add_argument("--yes", action="store_true", required=True, help="confirm")
         sub.set_defaults(command=name)
-    state.add_parser("pause", help="pause the timers' and tasks' runs; returns once none is running").set_defaults(
-        command="state pause"
+    pause_cmd = state.add_parser("pause", help="pause the timers' and tasks' runs; returns once none is running")
+    pause_cmd.add_argument(
+        "--stop-runs",
+        action="store_true",
+        help="end the database sessions of runs holding a part's run lock and record each as stopped",
     )
+    pause_cmd.set_defaults(command="state pause")
     state.add_parser("resume", help="end the pause").set_defaults(command="state resume")
     retire = state.add_parser("retire-owner", help="remove a retired host/part owner's run records from meta")
     retire.add_argument("owner", help="owner name (e.g. process@old-host)")

@@ -17,6 +17,8 @@ from manga_pipeline.db import sql
 NAMESPACE = 0x6D70  # "mp"
 IDLE = "nothing-else-running"
 AUTOMATION = "automation"  # held shared by every run the timers and tasks start (--scheduled); state pause polls it
+SOURCE = "source"  # held exclusive by manual source commands (some also hold "intake")
+PART_LOCKS = ("intake", "export", "junk-review")  # fixed part/automated run lock names; process uses process@<host>
 SHARED, EXCLUSIVE = "shared", "exclusive"
 
 
@@ -97,3 +99,40 @@ def _granted_here(name: sql.Composable) -> sql.Composed:
         AND l.classid = {namespace} AND l.objid::bigint = (hashtext({name})::bigint & 4294967295)""").format(
         namespace=sql.Literal(NAMESPACE), name=name
     )
+
+
+def run_lock_holders(conn: db.Connection, known_owners: Iterable[str]) -> list[tuple[int, str]]:
+    """Return (pid, owner) for every other session holding an exclusive run lock in `known_owners` in this database.
+
+    Excludes sessions holding SOURCE exclusive (manual source commands, which may also hold intake).
+    """
+    rows = conn.execute(
+        sql.SQL("""WITH here AS (
+            SELECT l.pid, l.objid::bigint AS objid, l.mode
+            FROM pg_locks l
+            WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2
+                AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                AND l.classid = {namespace}
+                AND l.pid <> pg_backend_pid()
+        ),
+        source_pids AS (
+            SELECT DISTINCT pid FROM here
+            WHERE mode = 'ExclusiveLock'
+                AND objid = (hashtext({source})::bigint & 4294967295)
+        ),
+        known AS (
+            SELECT owner, (hashtext(owner)::bigint & 4294967295) AS objid
+            FROM unnest(%s::text[]) AS owner
+        )
+        SELECT DISTINCT h.pid, k.owner
+        FROM here h
+        JOIN known k ON k.objid = h.objid
+        WHERE h.mode = 'ExclusiveLock'
+            AND h.pid NOT IN (SELECT pid FROM source_pids)
+        ORDER BY h.pid, k.owner""").format(
+            namespace=sql.Literal(NAMESPACE),
+            source=sql.Literal(SOURCE),
+        ),
+        (list(dict.fromkeys(known_owners)),),
+    ).fetchall()
+    return [(int(row[0]), str(row[1])) for row in rows]

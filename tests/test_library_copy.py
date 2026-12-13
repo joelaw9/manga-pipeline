@@ -760,7 +760,7 @@ def test_an_earlier_copy_better_than_a_busy_file_is_held_then_takes_it_on_retry(
     rewrites.scan(world)
     world.run(export)
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_chapter(conn, chapter_id(world, earlier))
+        workflow.retry_chapter(world.cfg, conn, chapter_id(world, earlier))
     for part in (process, export):
         world.run(part)
     assert library_files(world) == ["Ch.1.cbz"], "1 file of chapter 1"

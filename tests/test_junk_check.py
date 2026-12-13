@@ -71,7 +71,7 @@ def as_needs_human(site, chapter_id):
 
 def retry_and_process(site, chapter_id):
     with closing(db.connect(site.cfg)) as conn:
-        workflow.retry_chapter(conn, chapter_id)
+        workflow.retry_chapter(site.cfg, conn, chapter_id)
     run_part(site.cfg, process)
 
 

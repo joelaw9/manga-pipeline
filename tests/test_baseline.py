@@ -80,7 +80,7 @@ def test_a_record_that_does_not_parse_makes_the_series_need_a_human(world):
     assert world.rows("SELECT count(*) FROM published_file") == [(0,)], "a series with a record is never adopted"
     world.write_record("Solo Leveling", bulk_record("Solo Leveling", kavita_id, []))
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_series(conn, one(conn, "SELECT id FROM series"))
+        workflow.retry_series(world.cfg, conn, one(conn, "SELECT id FROM series"))
     world.run(intake)
     assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")], "the fixed record, retried, ends it"
 

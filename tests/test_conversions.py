@@ -349,7 +349,7 @@ def test_a_retried_missing_file_chapter_is_relinked_and_converted(world):
     assert converting(world) == [("Ch.1.cbz", "discover", "needs_human")], "set up"
     (world.library / SERIES / "Ch.1.cbz").write_bytes(data)
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_chapter(conn, chapter_of(world, "Ch.1.cbz"))
+        workflow.retry_chapter(world.cfg, conn, chapter_of(world, "Ch.1.cbz"))
     for part in (intake, process, export):
         world.run(part)
     assert converting(world) == [("Ch.1.cbz", "publish", "done")]
@@ -371,7 +371,7 @@ def test_a_retry_during_an_intake_run_is_linked_and_not_dropped(world, monkeypat
         """Run the queue; then a person retries the chapter while the run drains."""
         done = queued(cfg, conn)
         with closing(db.connect(world.cfg)) as other:
-            workflow.retry_chapter(other, chapter_id)
+            workflow.retry_chapter(world.cfg, other, chapter_id)
         return done
 
     monkeypatch.setattr(intake.conversions, "queue", retry_meanwhile)

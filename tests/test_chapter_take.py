@@ -92,7 +92,7 @@ def test_a_taken_copy_of_a_busy_file_waits_for_a_retry_that_still_takes(world):
     assert "busy with a change" in error, "the busy hold decides first"
     sql(world, "UPDATE published_file SET pending_error = NULL WHERE id = 2")
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_chapter(conn, 1)
+        workflow.retry_chapter(world.cfg, conn, 1)
     world.run(process)
     assert chapter(world)[:3] == ("comicinfo", "ready", 2), "retry keeps the take"
 
@@ -225,7 +225,7 @@ def test_retry_and_a_layout_change_keep_the_take(world):
     take(world)
     sql(world, "UPDATE chapter SET status = 'needs_human'")
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_chapter(conn, 1)
+        workflow.retry_chapter(world.cfg, conn, 1)
         with db.transaction(conn):
             workflow.layout_changed(conn, 1)
     assert world.rows("SELECT take_file FROM chapter") == [(2,)]

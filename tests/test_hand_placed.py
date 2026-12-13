@@ -108,7 +108,7 @@ def test_a_near_hit_folder_is_held_and_series_link_folder_settles_it(world):
     assert 'series link --folder "Local/Kaiju No. 8" KAVITA_SERIES_ID' in reason
     assert link(world, kavita_id, "Local/Kaiju No. 8") == series_id, "the folder's held row is the one linked"
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_series(conn, series_id)
+        workflow.retry_series(world.cfg, conn, series_id)
     world.run(intake)
     assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")]
 
@@ -161,7 +161,7 @@ def test_a_bad_hand_placed_chapter_of_a_series_with_no_suwayomi_manga_needs_a_hu
         "no source searched, nothing deleted through Suwayomi"
     )
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_chapter(conn, 1)
+        workflow.retry_chapter(world.cfg, conn, 1)
     world.run(intake)
     assert world.rows("SELECT status FROM chapter") == [("needs_human",)], "retry never asks Suwayomi for chapter None"
 

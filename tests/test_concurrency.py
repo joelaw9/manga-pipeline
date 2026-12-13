@@ -139,13 +139,14 @@ def test_killed_process_run_is_finished_by_the_next_run(world, tmp_path, monkeyp
 
 
 def outcome_lines(text, outcome):
-    """(chapter id, stage) of each per-outcome log line "<part>: chapter N (series S, identity, at STAGE) <outcome>"."""
+    """(chapter id, stage) of each outcome log line "<part>: chapter N (..., at STAGE) <outcome> elapsed=..."."""
     found = []
     for line in text.splitlines():
         _head, sep, tail = line.partition(": chapter ")
-        if not sep or not tail.endswith(f") {outcome}"):
+        body, _, _ = tail.rpartition(" elapsed=")
+        if not sep or not body.endswith(f") {outcome}"):
             continue
-        chapter_id, _, rest = tail.partition(" (")
+        chapter_id, _, rest = body.partition(" (")
         found.append((int(chapter_id), rest.rpartition(", at ")[2].removesuffix(f") {outcome}")))
     return found
 
