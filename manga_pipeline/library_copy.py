@@ -29,6 +29,7 @@ from manga_pipeline import (
     page_store,
     retention,
     rewrite_covers,
+    strip,
     validation,
     volumes,
     workflow,
@@ -388,7 +389,7 @@ def our_copy(
         pages_in=lengths.pages_in - shape,
         strip_length=lengths.strip_length,
     )
-    return Copy(m, rating(name), measures.junk(edit, layout.kind, m.median_page_width), lengths.pages_in)
+    return Copy(m, rating(name), strip.junk_of(edit, layout.kind, pages), lengths.pages_in)
 
 
 def copy_file(cfg: config.Config, conn: db.Connection, chapter: db.Row) -> db.Row | workflow.NeedsHuman | None:

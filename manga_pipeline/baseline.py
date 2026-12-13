@@ -22,6 +22,7 @@ from manga_pipeline import (
     measures,
     names,
     rewrite_covers,
+    strip,
     workflow,
 )
 from manga_pipeline.clients import http
@@ -253,7 +254,7 @@ def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str
     """Return measures.junk for a bulk record chapter, or None when unknown or its strip CBZ cannot be read.
 
     Pages and zero-removal strip chapters compute junk from the record alone; strip chapters with non-join removed rows
-    read median_page_width from the library CBZ headers (excluding 000_cover). Share errors re-raise.
+    read strip.junk_width from the library CBZ headers (content pages only). Share errors re-raise.
     """
     edits = chapter.get("edits")
     if not isinstance(edits, dict):
@@ -267,11 +268,9 @@ def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str
     path = folder / chapter["output"]
     try:
         with zipfile.ZipFile(path) as z:
-            sizes = [
-                images.dimensions(z.read(n))
-                for n in archive.archive_pages(z.namelist())
-                if not rewrite_covers.is_cover(n)
-            ]
+            page_names = archive.archive_pages(z.namelist())
+            content_names = [page_names[i] for i in strip.content_indexes(page_names)]
+            sizes = [images.dimensions(z.read(n)) for n in content_names]
     except (*archive.UNREADABLE, OSError) as e:
         if isinstance(e, OSError) and errors.is_share_error(e):
             raise
@@ -281,8 +280,8 @@ def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str
     if not sizes or len(known) < len(sizes):
         log.warning("bulk junk width not read for %s: page sizes cannot be read", path)
         return None
-    width = measures.summary([{"width": w, "height": h, "phash": None} for w, h in known])["median_page_width"]
-    return None if width is None else measures.junk(edit, layout, width)
+    width = strip.junk_width(known, content_names)
+    return measures.junk(edit, layout, width) if width else None
 
 
 class _RecordBaseline(NamedTuple):

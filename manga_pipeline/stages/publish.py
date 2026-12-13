@@ -8,7 +8,7 @@ import json
 from pathlib import PurePosixPath
 from typing import Literal, TypedDict
 
-from manga_pipeline import archive, config, db, errors, handled, measures, page_store, rewrite_covers, workflow
+from manga_pipeline import archive, config, db, errors, handled, measures, page_store, rewrite_covers, strip, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
@@ -63,8 +63,8 @@ def row_values(conn: db.Connection, chapter: db.Row) -> FileValues:
         "SELECT layout FROM series_conversion WHERE series_id = %s", (chapter["series_id"],)
     ).fetchone()
     junk = None
-    if (width := m["median_page_width"]) is not None and edit is not None and layout is not None:
-        junk = measures.junk(plan.check_edit(edit["edit"]), layout["layout"], width)
+    if pages and edit is not None and layout is not None:
+        junk = strip.junk_of(plan.check_edit(edit["edit"]), layout["layout"], pages)
     return {
         "series_id": chapter["series_id"],
         "identity": chapter["identity"],

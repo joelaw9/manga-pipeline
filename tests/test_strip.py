@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import db, images, strip
+from manga_pipeline import db, images, measures, strip
 
 from tests import pages as fx
 from tests.builders import add_series, present, site_cfg
@@ -1317,3 +1317,45 @@ def test_strip_layout_and_find_gaps_handle_empty_page_list():
     assert strip.strip_layout([], width=800) == (800, [], 0)
     empty = strip.make_strip([], [], [])
     assert strip.find_gaps(empty) == []
+
+
+@budget(load="pure")
+def test_junk_width_uses_mode_width_over_non_cover_pages_matching_strip_scan():
+    """Checks strip.junk_width excludes cover-named pages and uses strip_layout's mode width for measures.junk."""
+    names = ["000_cover.png", "cover.jpg", "001.jpg", "002.jpg", "003.jpg"]
+    sizes = [(600, 900), (500, 800), (800, 1200), (1000, 1500), (1000, 1500)]
+    scan_width = strip.strip_layout([sizes[i] for i in strip.content_indexes(names)])[0]
+    assert scan_width == 1000, "scan lays content pages out at their mode width (1000), ignoring cover pages"
+    got_width = strip.junk_width(sizes, names)
+    assert got_width == scan_width, "junk_width matches the strip scan's width over content_indexes"
+    edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": [{"start": 0, "end": 100, "why": "credit"}]}
+    assert measures.junk(edit, "strip", got_width) == 100.0, (
+        "measures.junk of a strip with cover.jpg and another cover equals removed rows * 1000 / scan width"
+    )
+    assert strip.junk_width([(800, 1200), (1000, 1500)], ["001.jpg", "002.jpg"]) == 800, (
+        "ties pick the first mode width seen, matching strip_layout"
+    )
+    assert strip.junk_width([(1200, 1600)], ["cover.jpg"]) == 0, "no content pages gives width 0"
+    assert strip.junk_width([], []) == 0, "empty page list gives width 0"
+    with pytest.raises(ValueError, match="same length"):
+        strip.junk_width([(800, 1200)], ["001.jpg", "002.jpg"])
+    measured: list[images.MeasuredPage] = [
+        {
+            "index": i,
+            "name": name,
+            "bytes": 100,
+            "sha1": "0" * 40,
+            "width": w,
+            "height": h,
+            "format": "jpg",
+            "blank": False,
+            "phash": None,
+            "junk_signature": None,
+            "colour_class": "colour",
+            "chroma": "420",
+        }
+        for i, (name, (w, h)) in enumerate(zip(names, sizes, strict=True))
+    ]
+    assert strip.junk_of(edit, "strip", measured) == 100.0, "junk_of divides strip rows by junk_width (1000)"
+    pages_edit: measures.JunkEdit = {"drop_pages": [0, 2], "strip_removed": []}
+    assert strip.junk_of(pages_edit, "pages", measured) == 2, "junk_of counts dropped pages for layout pages"
