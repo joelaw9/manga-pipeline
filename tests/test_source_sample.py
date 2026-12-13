@@ -171,9 +171,16 @@ def candidate_pages(lines, file_id):
     return int(row.removeprefix("  candidate: pages ").split()[0].rstrip(","))
 
 
+def notes_of(lines, file_id):
+    """Return the note lines of 1 file's sample."""
+    start = lines.index(file_line(lines, file_id)) + 1
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("  ")), len(lines))
+    return [line for line in lines[start:end] if line.startswith("  note: ")]
+
+
 @budget(load="db", seconds=5)
-def test_a_copy_served_as_cut_or_stitched_images_is_judged_on_the_pages_its_junk_edit_makes(world, capsys):
-    """A page and its sliver, 2 equal halves, 2 pages in 1 image: each judged on its 4 pages, not its images.
+def test_a_copy_whose_pages_are_cut_in_2_is_noted_and_judged_on_the_pages_its_junk_edit_makes(world, capsys):
+    """Pages served as other images are noted and judged on their 4 pages; whole ones are not noted.
 
     A page and its sliver (MangaK 162343: every 1,602 px page as 1,500 + 102) slice repair joins; 2 equal halves are a
     re-sliced chapter; 2 pages stacked in 1 image a stitched one, cut at the series' page aspect.
@@ -197,6 +204,16 @@ def test_a_copy_served_as_cut_or_stitched_images_is_judged_on_the_pages_its_junk
     manga, _ = offered(world, served)
     ran = sample(world, capsys, manga, "--chapters", "4")
     assert ran.code == 0, ran
+    assert notes_of(ran.lines, 5) == [
+        "  note: cut pages: 4 of 8 pages are the rest of the page before (convert joins them)"
+    ], ran.lines
+    assert notes_of(ran.lines, 4) == [
+        "  note: re-sliced pages: its 8 images are 4 pages sliced at other heights (convert cuts them back)"
+    ], ran.lines
+    assert notes_of(ran.lines, 3) == [], "a whole copy is not noted"
+    assert notes_of(ran.lines, 2) == [
+        "  note: stitched pages: its 2 images hold whole pages joined (convert cuts them apart)"
+    ], ran.lines
     for file_id in (2, 3, 4, 5):
         assert "not the same chapter" not in file_line(ran.lines, file_id), ran.lines
         assert candidate_pages(ran.lines, file_id) == 4, (

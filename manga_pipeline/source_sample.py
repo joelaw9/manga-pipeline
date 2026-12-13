@@ -136,6 +136,7 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
         f"  published: {_copy_text(published, published.measures.pages_in)}",
         *(f"  note: {note}" for note in verdict.notes),
     ]
+    out += [f"  note: {note}" for note in _cut_notes(applied.edit, len(verdict.pages))]
     picks = candidates.select(
         s.ctx.conn, store.series_key(s.series), applied.undecided, ocr.word_lists(s.ctx.cfg["junk"])
     )
@@ -186,6 +187,24 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
     render = chapter_scan.renderer(extracted) if sc["layout"] == "strip" else None
     opts = chapter_scan.ApplyOptions(inputs.watermarks, inputs.cuts, render, ocr.word_lists(junk))
     return chapter_scan.apply(sc, inputs.decide_unit, opts)
+
+
+def _cut_notes(edit: plan.ChapterEdit, n: int) -> list[str]:
+    """Return why a sample's page count is not its pages': images its junk edit joins or cuts back into pages.
+
+    n: the sample's page count.
+    """
+    notes: list[str] = []
+    if joined := len(edit["join"]):
+        notes.append(f"cut pages: {joined} of {n} pages are the rest of the page before (convert joins them)")
+    if edit["split_pages"] is not None:
+        notes.append(
+            f"re-sliced pages: its {n} images are {edit['split_pages']} pages sliced at other heights "
+            "(convert cuts them back)"
+        )
+    elif edit["split"]:
+        notes.append(f"stitched pages: its {n} images hold whole pages joined (convert cuts them apart)")
+    return notes
 
 
 def _outcome(verdict: library_copy.Better | library_copy.Duplicate | library_copy.NotSameChapter) -> str:
