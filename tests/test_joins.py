@@ -169,7 +169,7 @@ def test_a_reset_or_a_dropped_join_leaves_no_file_busy(world):
     with closing(db.connect(world.cfg)) as conn:
         with db.transaction(conn):
             conn.execute("UPDATE chapter SET status = 'needs_human' WHERE id = %s", (join_cid,))
-        workflow.drop_chapter(conn, join_cid, lambda _c: None)
+        workflow.drop_chapter(conn, join_cid, lambda _c, _r: None)
     assert world.rows(busy)[0][0] == 0, "dropping the join chapter frees both files"
 
     # 2. rewrite.drop on a queued join (pending_parts IS NOT NULL) frees both files

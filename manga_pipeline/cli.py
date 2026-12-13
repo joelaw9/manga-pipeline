@@ -326,34 +326,48 @@ def chapter_take(cfg: config.Config, args: argparse.Namespace) -> None:
     log.info("chapter %s will replace %s (file %s)", args.chapter, file["library_path"], file["id"])
 
 
-def chapter_drop(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Give a needs_human chapter up: its download goes the retention way first, then the chapter is done.
+def _drop_chapter_files(
+    cfg: config.Config,
+    conn: db.Connection,
+    row: db.Row,
+    pre_download: str | None,
+    pre_digest: str | None,
+) -> None:
+    """Check renamed, remove staged/download files, and record a dropped chapter inside drop_chapter's transaction."""
+    renamed = handled.renamed(cfg, conn, row)
+    if renamed:  # a drop records its digest, and junk would then put the renamed copy aside
+        msg = f"chapter {row['id']}: {renamed}: retry {row['id']} closes it and keeps that copy"
+        raise workflow.Refused(msg)
+    if row["staged_path"]:  # a rewrite or better copy held past convert: its staged file goes too
+        config.to_local(cfg, row["staged_path"]).unlink(missing_ok=True)
+    if row["kind"] == "rewrite":  # no download, nothing handled: the published file stays as it is
+        return
+    digest = row["content_digest"]
+    if row["download_path"]:
+        download = config.to_local(cfg, row["download_path"])
+        if not download.is_dir():  # a directory: a conversion's link error, which intake removes once done
+            if digest is None and errors.exists(download):  # held at discover, before its digest was settled
+                digest = pre_digest if row["download_path"] == pre_download else archive.digest_or_none(download)
+            retention.put(cfg, download)
+    handled.record(conn, row["series_id"], row["identity"], "dropped", digest)
 
-    A crash between leaves it needs_human, and the next drop finds its download already gone.
+
+def chapter_drop(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Give a needs_human chapter up: its download goes the retention way, then the chapter is done.
+
+    Pre-checks outside the write lock (and hashes an undigested discover download there so the lock is not held over a
+    full CBZ read), then re-checks every droppable rule inside drop_chapter's transaction before moving files.
     """
     with _database(cfg, "drop") as conn:
-        row = workflow.droppable(conn, args.chapter)
-        renamed = handled.renamed(cfg, conn, row)
-        if renamed:  # a drop records its digest, and junk would then put the renamed copy aside
-            msg = f"chapter {args.chapter}: {renamed}: retry {args.chapter} closes it and keeps that copy"
-            raise workflow.Refused(msg)
-        if row["kind"] == "rewrite":  # no download, nothing handled: its staged file goes; the file stays as it is
-            if row["staged_path"]:
-                config.to_local(cfg, row["staged_path"]).unlink(missing_ok=True)
-            workflow.drop_chapter(conn, args.chapter, lambda _c: None)
-            log.info("chapter %s dropped", args.chapter)
-            return
-        digest = row["content_digest"]
-        if row["staged_path"]:  # a better copy held past convert: its staged file goes too
-            config.to_local(cfg, row["staged_path"]).unlink(missing_ok=True)
-        if row["download_path"]:
-            download = config.to_local(cfg, row["download_path"])
-            if not download.is_dir():  # a directory: a conversion's link error, which intake removes once done
-                if digest is None and errors.exists(download):  # held at discover, before its digest was settled
-                    digest = archive.digest_or_none(download)
-                retention.put(cfg, download)
+        pre = workflow.droppable(conn, args.chapter)
+        pre_digest = pre["content_digest"]
+        pre_download = pre["download_path"]
+        if pre["kind"] != "rewrite" and pre_digest is None and pre_download:
+            path = config.to_local(cfg, pre_download)
+            if not path.is_dir() and errors.exists(path):
+                pre_digest = archive.digest_or_none(path)
         workflow.drop_chapter(
-            conn, args.chapter, lambda c: handled.record(c, row["series_id"], row["identity"], "dropped", digest)
+            conn, args.chapter, lambda c, row: _drop_chapter_files(cfg, c, row, pre_download, pre_digest)
         )
     log.info("chapter %s dropped", args.chapter)
 

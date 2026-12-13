@@ -992,3 +992,121 @@ def test_download_volume_accepts_unnumbered_download(tmp_path):
     p.write_bytes(cbz())
     stored = config.to_stored(cfg, p)
     assert chapter_names.download_volume(cfg, stored, fields={"Volume": "3"}) == 3
+
+
+@budget(load="db")
+def test_chapter_drop_takes_a_download_at_convert_when_nothing_is_staged(world):
+    """A plain download held needs_human at convert with no staged file is droppable and clears its junk_scan."""
+    _, path = world.download(world.manga_id, "Chapter 12", data=cbz())
+    world.run(intake)
+    with WorldConn(world) as conn:
+        ch_row = db.one_row(conn, "SELECT series_id, content_digest FROM chapter WHERE id = 1")
+        sid, digest = ch_row["series_id"], ch_row["content_digest"]
+        conn.execute(
+            "UPDATE chapter SET stage = 'convert', status = 'needs_human', last_error = 'drops every page' WHERE id = 1"
+        )
+        conn.execute(
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
+            ' VALUES (1, %s, %s, \'{"layout": "strip", "marks": [], "short": []}\', %s)',
+            (sid, digest, db.now(conn)),
+        )
+    command(cli.chapter_drop, world, chapter=1)
+    assert not path.exists(), "download is moved out of downloads"
+    assert retained(world, path).exists(), "download is kept in retention"
+    assert world.rows("SELECT status, last_error FROM chapter WHERE id = 1") == [("done", "dropped by a person")]
+    assert world.rows("SELECT outcome FROM handled_chapter WHERE outcome = 'dropped'") == [("dropped",)]
+    assert world.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = 1") == [(0,)], (
+        "chapter drop deletes the chapter's junk_scan row"
+    )
+
+
+@budget(load="db")
+def test_chapter_drop_refuses_a_download_at_convert_with_a_staged_file(world):
+    """A plain download held needs_human at convert with a staged file already set is refused by chapter drop."""
+    _, path = world.download(world.manga_id, "Chapter 12", data=cbz())
+    world.run(intake)
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / "abc-1-1.cbz"
+    staged.write_bytes(b"staged")
+    with WorldConn(world) as conn:
+        conn.execute(
+            "UPDATE chapter SET stage = 'convert', status = 'needs_human', staged_path = %s, last_error = 'err'"
+            " WHERE id = 1",
+            (config.to_stored(world.cfg, staged),),
+        )
+    with pytest.raises(workflow.Refused, match="staged"):
+        command(cli.chapter_drop, world, chapter=1)
+    assert path.exists(), "refused drop keeps the download"
+    assert staged.exists(), "refused drop keeps the staged file"
+    assert world.rows("SELECT status FROM chapter WHERE id = 1") == [("needs_human",)]
+
+
+@budget(load="db")
+def test_chapter_drop_rechecks_staged_path_inside_its_transaction(world, monkeypatch):
+    """A chapter given a staged file between droppable() and drop_chapter() is not dropped and keeps its files."""
+    _, path = world.download(world.manga_id, "Chapter 12", data=cbz())
+    world.run(intake)
+    with WorldConn(world) as conn:
+        conn.execute(
+            "UPDATE chapter SET stage = 'convert', status = 'needs_human', last_error = 'drops every page' WHERE id = 1"
+        )
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / "race-1-1.cbz"
+    real_droppable = workflow.droppable
+    raced = False
+
+    def racing_droppable(conn, chapter_id):
+        nonlocal raced
+        row = real_droppable(conn, chapter_id)
+        if not raced:
+            raced = True
+            staged.write_bytes(b"staged by racing worker")
+            with closing(db.connect(world.cfg)) as other, db.transaction(other):
+                other.execute(
+                    "UPDATE chapter SET staged_path = %s WHERE id = %s",
+                    (config.to_stored(world.cfg, staged), chapter_id),
+                )
+        return row
+
+    monkeypatch.setattr(workflow, "droppable", racing_droppable)
+    with pytest.raises(workflow.Refused, match="staged"):
+        command(cli.chapter_drop, world, chapter=1)
+    assert path.exists(), "download is not moved when the drop re-check refuses"
+    assert staged.exists(), "staged file is not unlinked when the drop re-check refuses"
+    assert world.rows("SELECT status FROM chapter WHERE id = 1") == [("needs_human",)]
+    assert world.rows("SELECT count(*) FROM handled_chapter WHERE outcome = 'dropped'") == [(0,)]
+
+
+@budget(load="db")
+def test_chapter_drop_rechecks_pending_redownload_inside_its_transaction(world, monkeypatch):
+    """A chapter that gains pending re-download work between droppable() and drop_chapter() is not dropped."""
+    _, path = world.download(world.manga_id, "Chapter 12", data=_cbz_with(b"\x00 unknown format"))
+    world.run(intake)
+    real_droppable = workflow.droppable
+    raced = False
+
+    def racing_droppable(conn, chapter_id):
+        nonlocal raced
+        row = real_droppable(conn, chapter_id)
+        if not raced:
+            raced = True
+            pending = json.dumps(
+                {
+                    "defect": "bad",
+                    "original": {"source": None, "manga_id": None, "chapter_id": None},
+                    "rejected": [],
+                    "tried": [],
+                    "same_source_done": False,
+                    "expected": None,
+                    "chosen": None,
+                    "remove": [{"path": "downloads/x.cbz", "chapter_id": None, "dequeue": False}],
+                }
+            )
+            with closing(db.connect(world.cfg)) as other, db.transaction(other):
+                other.execute("UPDATE chapter SET redownload = %s WHERE id = %s", (pending, chapter_id))
+        return row
+
+    monkeypatch.setattr(workflow, "droppable", racing_droppable)
+    with pytest.raises(workflow.Refused, match="outstanding"):
+        command(cli.chapter_drop, world, chapter=1)
+    assert path.exists(), "download is not moved when the re-check finds pending re-download work"
+    assert world.rows("SELECT status FROM chapter WHERE id = 1") == [("needs_human",)]
+    assert world.rows("SELECT count(*) FROM handled_chapter WHERE outcome = 'dropped'") == [(0,)]

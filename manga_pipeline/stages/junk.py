@@ -87,12 +87,8 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         msg = f"chapter {chapter['id']} has no content digest: discovery sets it before junk"
         raise ValueError(msg)
     why = handled.renamed(ctx.cfg, ctx.conn, chapter)
-    if why:  # a scan it made before its file went goes with it, so no candidate counts it
-
-        def forget_scan(conn: db.Connection) -> None:
-            conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
-
-        return workflow.Dropped(why, record=forget_scan)
+    if why:
+        return workflow.Dropped(why)
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
     names_file = chapter["published_file_id"] is not None
     why = not names_file and handled.put_aside(ctx, chapter, chapter["content_digest"])
@@ -113,10 +109,11 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 
 
 def current_scan(conn: db.Connection, chapter: db.Row) -> db.Row | None:
-    """Return the chapter's junk_scan row when it is current, else None.
+    """Return the chapter's junk_scan row when it is current (workflow.SCANNED), else None.
 
-    Current: same series, same content digest, holding logos (a scan made before logo detection holds none), for an
-    unsplit page scan holding halved pairs (one made before them holds none), made under the series' layout.
+    Current: same series, same content digest, holding logos (marks), for an unsplit page scan holding halved pairs
+    (halves), for a stitched page scan with offered pages holding offers.content, for a strip scan holding short blocks
+    (short), and made under the series' layout.
     """
     current = workflow.SCANNED.format(c=sql.Identifier("c"))
     query = sql.SQL("SELECT s.* FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id WHERE c.id = %s AND {}")
@@ -472,8 +469,6 @@ def _copy_closed(
     def closed(conn: db.Connection) -> None:
         _remember(conn, watermarks)
         _refill(conn, chapter, key, 0)  # no candidate: the copy check decides it
-        if isinstance(copy, workflow.Dropped):  # a held copy keeps its scan for its retry
-            conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
         if copy.record:
             copy.record(conn)
 

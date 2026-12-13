@@ -121,6 +121,44 @@ def test_retry_closes_a_stranded_chapter_held_for_a_person_and_frees_its_new_fil
     assert handled_of(world, stranded) == [(0,)], "nothing is recorded as handled"
 
 
+@budget(load="db", seconds=10)
+def test_retry_closes_a_stranded_chapter_held_at_convert_and_frees_its_new_file(world):
+    """A download held needs_human at convert (unstaged) whose file was renamed is dropped on retry and frees twin."""
+    suwayomi_chapter, old = world.download(world.manga_id, "Chapter 5", "Valir Scans", data=cbz(seed="v5"))
+    world.run(intake)
+    new = rename(world, suwayomi_chapter, "admins")
+    stranded = by_path(world, old)[0]
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        ch_row = db.one_row(conn, "SELECT series_id, content_digest FROM chapter WHERE id = %s", (stranded,))
+        conn.execute(
+            "UPDATE chapter SET stage = 'convert', status = 'needs_human', staged_path = NULL,"
+            " last_error = 'the chapter edit drops every page' WHERE id = %s",
+            (stranded,),
+        )
+        conn.execute(
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
+            ' VALUES (%s, %s, %s, \'{"layout": "strip", "marks": [], "short": []}\', %s)',
+            (stranded, ch_row["series_id"], ch_row["content_digest"], db.now(conn)),
+        )
+    world.run(intake)
+    world.run(process)
+    assert by_path(world, new)[1:4] == ("junk", "waiting", "open_copy"), "set up: the held convert chapter blocks twin"
+    with closing(db.connect(world.cfg)) as conn:
+        with pytest.raises(workflow.Refused, match="download renamed"):
+            cli.chapter_drop(world.cfg, argparse.Namespace(chapter=stranded))
+        workflow.retry_chapter(world.cfg, conn, stranded)
+    world.run(process)
+    _, stage, status, _, error = by_path(world, old)
+    assert (stage, status) == ("convert", "done"), "retry: convert drops the renamed download"
+    assert error.startswith("dropped: download renamed: chapter"), "reason names the chapter holding its pages"
+    assert world.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = %s", stranded) == [(0,)], (
+        "convert's Dropped outcome deletes any leftover junk_scan row"
+    )
+    assert handled_of(world, stranded) == [(0,)], "nothing is recorded as handled"
+    world.run(process)
+    assert by_path(world, new)[1:3] == ("comicinfo", "ready"), "the twin is unblocked and converts"
+
+
 # --- the rule's conditions
 
 

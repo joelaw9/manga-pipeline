@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, errors, export, identify, intake, process, state, workflow
+from manga_pipeline import cli, config, db, errors, export, identify, images, intake, process, state, workflow
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.convert import plan
@@ -2324,4 +2324,199 @@ def test_junk_stage_pure_helpers_held_reason_rest_note_seen_kind_and_removed_lab
         "rest of card 2 3: judge them together (junk decide 2 3 junk|keep), or for junk among content "
         "junk cut CHAPTER:A:B --record DIGEST and keep the content members"
         " -> junk decide ID junk|keep, then retry"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_a_page_edit_dropping_every_content_page_holds_needs_human_at_junk(site):
+    """Unsplit and stitched page chapters whose drops cover every content page hold needs_human at junk."""
+    page_im = fx.manga_page((600, 852), seed=1, noise=3)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        pbuf = io.BytesIO()
+        page_im.save(pbuf, format="PNG")
+        z.writestr("001.png", pbuf.getvalue())
+    single_cbz = buf.getvalue()
+    site.download("Alpha", 2, single_cbz)
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE series_conversion SET layout = 'pages', page_aspect = '[1.42]'")
+        sig = images.sig_to_str(images.signature(page_im))
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": "Alpha",
+                    "kind": "page",
+                    "key": sig,
+                    "verdict": "junk",
+                    "decider": "human",
+                    "decided_at": db.now(conn),
+                    "source": "test",
+                }
+            ],
+        )
+        did = one(conn, "SELECT id FROM junk_decision")
+    run_part(site.cfg, process)
+    assert site.rows("SELECT stage, status, last_error FROM chapter") == [
+        ("junk", "needs_human", plan.DROPS_EVERY_PAGE)
+    ], "dropping every content page holds needs_human at junk instead of advancing to convert"
+    assert site.rows("SELECT count(*) FROM junk_scan") == [(1,)], "junk_scan is kept so redecide + retry works"
+    (cid,) = site.rows("SELECT id FROM chapter")[0]
+    with closing(db.connect(site.cfg)) as conn:
+        redecide.redecide(conn, [did], "keep", db.now(conn))
+        workflow.retry_chapter(site.cfg, conn, cid)
+    run_part(site.cfg, process)
+    assert site.rows("SELECT stage, status FROM chapter")[0][0] != "junk", (
+        "after junk redecide + retry at junk, the chapter advances"
+    )
+
+
+@budget(load="db", seconds=10)
+def test_a_stitched_chapter_dropping_every_content_image_holds_needs_human_at_junk(site):
+    """A stitched page chapter whose offered images are all decided junk holds needs_human at junk."""
+    stitched = Image.fromarray(
+        np.vstack([np.asarray(fx.manga_page((600, 852), seed=20 + s, noise=3)) for s in range(3)])
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        pbuf = io.BytesIO()
+        stitched.save(pbuf, format="PNG")
+        z.writestr("001.png", pbuf.getvalue())
+    site.download("Alpha", 2, buf.getvalue())
+    run_part(site.cfg, intake)
+    (cid,) = site.rows("SELECT id FROM chapter")[0]
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE series_conversion SET layout = 'pages', page_aspect = '[1.42]'")
+        digest = one(conn, "SELECT content_digest FROM chapter WHERE id = %s", (cid,))
+        conn.execute(
+            "INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) VALUES (%s, 0, %s, %s)",
+            (cid, digest, db.now(conn)),
+        )
+        sig = images.sig_to_str(images.signature(stitched))
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": "Alpha",
+                    "kind": "page",
+                    "key": sig,
+                    "verdict": "junk",
+                    "decider": "human",
+                    "decided_at": db.now(conn),
+                    "source": "test",
+                }
+            ],
+        )
+    run_part(site.cfg, process)
+    assert site.rows("SELECT stage, status, last_error FROM chapter") == [
+        ("junk", "needs_human", plan.DROPS_EVERY_PAGE)
+    ], "dropping every stitched content image holds needs_human at junk"
+    assert site.rows("SELECT count(*) FROM junk_scan") == [(1,)], "junk_scan is kept for redecide + retry"
+
+
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize("path_kind", ["put_aside", "notice"], ids=["put-aside", "notice"])
+def test_junk_stage_drops_delete_junk_scan(site, path_kind):
+    """A junk-stage drop (put_aside or numbered notice) deletes any existing junk_scan row."""
+    if path_kind == "put_aside":
+        site.download("Alpha", 2, cbz(credit=True))
+    else:
+        site.cfg["validate"]["non_chapter_names"] = ["hiatus notice"]
+        site.world.kavita_series("Alpha")
+        mid = site.world.manga("Alpha")
+        site.world.download(mid, "Chapter 2 - Hiatus Notice", data=cbz(seed="n2"))
+    run_part(site.cfg, intake)
+    (cid,) = site.rows("SELECT id FROM chapter")[0]
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        ch_row = db.one_row(conn, "SELECT series_id, content_digest FROM chapter WHERE id = %s", (cid,))
+        sid, digest = ch_row["series_id"], ch_row["content_digest"]
+        conn.execute(
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            (cid, sid, digest, '{"layout": "strip", "marks": [], "short": []}', db.now(conn)),
+        )
+        if path_kind == "put_aside":
+            conn.execute(
+                "INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)"
+                ' VALUES (%s, \'["",null,"","1",""]\', \'published\', %s, %s)',
+                (sid, digest, db.now(conn)),
+            )
+        else:
+            for n in (10, 11, 12):
+                conn.execute(
+                    """INSERT INTO published_file
+                    (library_path, series_id, identity, state, origin, pages_in, pages_out)
+                    VALUES (%s, %s, %s, 'confirmed', 'pipeline', 20, 20)""",
+                    (f"library/Alpha/Ch.{n}.cbz", sid, f'["",null,"","{n}",""]'),
+                )
+    run_part(site.cfg, process)
+    status_row = site.rows("SELECT status, last_error FROM chapter WHERE id = %s", cid)[0]
+    assert status_row[0] == "done", f"{path_kind} drop finishes the chapter"
+    assert workflow.is_dropped(status_row[1]), f"{path_kind} sets a dropped last_error: {status_row[1]}"
+    assert site.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = %s", cid) == [(0,)], (
+        f"junk stage {path_kind} drop leaves no junk_scan row"
+    )
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("scan_doc", "want_current"),
+    [
+        (
+            {
+                "layout": "pages",
+                "split": True,
+                "pages": None,
+                "marks": [],
+                "offers": {"edges": [{"page": 0, "sig": "s", "frame": None}], "bands": {}, "sizes": {}},
+            },
+            False,
+        ),
+        ({"layout": "pages", "split": True, "pages": None, "marks": []}, True),
+        (
+            {
+                "layout": "pages",
+                "split": True,
+                "pages": None,
+                "marks": [],
+                "offers": {"edges": [], "bands": {"0": []}, "sizes": {"0": [100, 142]}},
+            },
+            True,
+        ),
+        (
+            {
+                "layout": "pages",
+                "split": True,
+                "pages": None,
+                "marks": [],
+                "offers": {
+                    "edges": [{"page": 0, "sig": "s", "frame": None}],
+                    "bands": {},
+                    "sizes": {},
+                    "content": [0, 1],
+                },
+            },
+            True,
+        ),
+    ],
+    ids=["legacy-edges-no-content", "no-offers", "empty-edges-band-only", "edges-with-content"],
+)
+def test_current_scan_requires_content_only_for_stitched_scans_with_offered_pages(site, scan_doc, want_current):
+    """current_scan marks a stitched scan stale only when offers.edges is non-empty and offers.content is absent."""
+    site.download("Alpha", 2, cbz(seed="s2"))
+    run_part(site.cfg, intake)
+    (cid,) = site.rows("SELECT id FROM chapter")[0]
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            ch_row = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+            conn.execute("UPDATE series_conversion SET layout = 'pages' WHERE series_id = %s", (ch_row["series_id"],))
+            conn.execute(
+                "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                (cid, ch_row["series_id"], ch_row["content_digest"], json.dumps(scan_doc), db.now(conn)),
+            )
+        found = junk_stage.current_scan(conn, ch_row)
+    assert (found is not None) is want_current, (
+        "SCANNED requires offers.content only for stitched scans with non-empty offers.edges"
     )

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
-from manga_pipeline import archive, calibration_spread, config, db, images, page_store, preflight, workflow
+from manga_pipeline import archive, calibration_spread, config, db, handled, images, page_store, preflight, workflow
 from manga_pipeline.convert import calibrate, check, covers, image, notes, pages, plan, tools, vship
 
 log = logging.getLogger(__name__)
@@ -267,9 +267,12 @@ def _post_check(staged: Path, rec: image.ChapterRecord, chapter_plan: plan.Chapt
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     """Convert the chapter's download into its staged CBZ in its own scratch folder, removed whatever the outcome.
 
-    A missing or malformed edit, a page that cannot be taken or an edit that drops every page is needs_human.
+    A download renamed away is dropped first (handled.renamed). A missing or malformed edit, a page that cannot be
+    taken or an edit that drops every page is needs_human.
     """
     cfg = ctx.cfg
+    if why := handled.renamed(cfg, ctx.conn, chapter):
+        return workflow.Dropped(why)
     try:
         edit = _edit(ctx.conn, chapter["id"])
     except plan.EditError as e:
