@@ -257,11 +257,13 @@ class PublishedCopy(Copy[float | None]):
     """A published file as the better-copy rule compares a copy with it (published_copy).
 
     length: what the same-chapter test compares our length with (a page count, layout pages, or a strip length, layout
-    strip); junk_out: whether our length is compared less our junk.
+    strip); junk_out: whether our length is compared less our junk; shaped: whether its page count is after its
+    conversion's joins and splits (its measures' pages_in; else as served, and ours is compared as served).
     """
 
     length: float
     junk_out: bool
+    shaped: bool
 
 
 @dataclass(frozen=True)
@@ -286,22 +288,25 @@ class NotSameChapter:
 def decide(ours: Copy[float], theirs: PublishedCopy, layout: str) -> Better | Duplicate | NotSameChapter:
     """Apply the better-copy rule (SPEC "Library copies") to our copy, its junk decided, against the published file.
 
-    In order: not the same chapter (our length less our junk where theirs.junk_out, else our served page count or
-    strip length, beyond SAME_CHAPTER of theirs.length); a higher edition rating is Better, a lower one a Duplicate; a
-    page width, or bits per pixel where theirs is known, below NOT_WORSE of theirs is a Duplicate. Else Better when no
-    more junk (strip: by more than JUNK_ROWS; only where theirs is known) and at least 1 of: width WIDER, bits per
-    pixel BPP_BETTER, less junk; else a Duplicate. Pure; ValueError when our junk is not known.
+    In order: not the same chapter (our strip length, or our page count where theirs.shaped and else our served one,
+    less our junk where theirs.junk_out, beyond SAME_CHAPTER of theirs.length); a higher edition rating is Better, a
+    lower one a Duplicate; a page width, or bits per pixel where theirs is known, below NOT_WORSE of theirs is a
+    Duplicate. Else Better when no more junk (strip: by more than JUNK_ROWS; only where theirs is known) and at least 1
+    of: width WIDER, bits per pixel BPP_BETTER, less junk; else a Duplicate. Pure; ValueError when our junk is not
+    known.
     """
     if ours.junk is None:
         msg = "our copy's junk is not decided: the better-copy rule judges a copy after its junk"
         raise ValueError(msg)
     mine, its = ours.measures, theirs.measures
     strip = layout == "strip"
-    length: float = mine.strip_length if strip else mine.pages_in if theirs.junk_out else ours.served
+    shaped = strip or theirs.shaped
+    length: float = mine.strip_length if strip else mine.pages_in if shaped else ours.served
     if theirs.junk_out:
         length -= ours.junk
     if abs(length - theirs.length) > SAME_CHAPTER * theirs.length:
-        measure = ("strip_length" if strip else "pages_in") + (" after junk" if theirs.junk_out else "")
+        measure = ("strip_length" if strip else "pages_in") + ("" if shaped else " as served")
+        measure += " after junk" if theirs.junk_out else ""
         return NotSameChapter(f"{measure} {length:.0f} against {theirs.length:.0f}")
     if ours.rating != theirs.rating:
         return Better() if ours.rating > theirs.rating else Duplicate("a lower edition rating")
@@ -355,7 +360,7 @@ def _copy_of(
     if not pages:
         msg = f"chapter {chapter['id']} has no page rows: validate stores them"
         raise ValueError(msg)
-    layout = series_layout(ctx.conn, chapter["series_id"])
+    layout = plan.series_layout(ctx.conn, chapter["series_id"])
     ours = our_copy(f"chapter {chapter['id']}", pages, edit, layout, PurePosixPath(chapter["download_path"]).stem)
     return ours, published_copy(ctx, published, layout.kind), layout.kind
 
@@ -427,29 +432,27 @@ def published_copy(ctx: workflow.Context, published: db.Row, layout: str) -> Pub
     """Return a published file as the better-copy rule compares a copy with it (SPEC "Library copies").
 
     Its original's measures (original), its edition rating, the junk its download lost (stored on the row), and the
-    length the same-chapter test compares (a 000_cover page never counted):
-    - a stored original whose junk is known: its page count less the pages its convert's reshape took (layout pages:
-      the row's reshaped), less its junk, against ours less ours;
-    - a stored original whose junk is not known: as stored (as served), against ours as served with its junk in;
-    - measured from the library file of a bulk or pipeline file (its junk removed already): as measured, against ours
-      less ours;
-    - measured from an adopted file (origin library; its junk not known): as measured, against ours with its junk in
-      (judge makes a download wait while the file is still to be converted: this is a file whose conversion ended
-      without converting it, or in source sample); its pages are as served, compared with ours as served.
+    length the same-chapter test compares (a 000_cover page never counted), less its junk where known (junk_out):
+    - a stored original: its page count less the pages its conversion's reshape took (layout pages: the row's
+      reshaped), against ours; where reshaped is not known (published before it was recorded), as served, against
+      ours as served;
+    - measured from the library file of a bulk or pipeline file (its junk removed, its pages reshaped already): as
+      measured, against ours less ours;
+    - measured from an adopted file (origin library; its junk not known): as measured and as served, against ours as
+      served with its junk in (judge makes a download wait while the file is still to be converted: this is a file
+      whose conversion ended without converting it, or in source sample).
     """
     m = original(ctx, published)
-    junk, stars = published["junk"], rating(published["source_name"])
-    length = m.strip_length if layout == "strip" else m.pages_in
+    junk, stars, served = published["junk"], rating(published["source_name"]), m.pages_in
     if published["pages_in"] is not None:  # a stored original
-        if junk is not None:
-            if layout == "pages":
-                if published["reshaped"] is None:
-                    msg = f"published file {published['id']}: a stored page count with no reshaped count"
-                    raise ValueError(msg)
-                length -= published["reshaped"]
-            return PublishedCopy(m, stars, junk, m.pages_in, length - junk, junk_out=True)
-        return PublishedCopy(m, stars, junk, m.pages_in, length, junk_out=False)
-    return PublishedCopy(m, stars, junk, m.pages_in, length, junk_out=published["origin"] != "library")
+        reshaped = published["reshaped"] if layout == "pages" else 0
+        shaped, junk_out = reshaped is not None, junk is not None
+        if reshaped is not None:
+            m = dataclasses.replace(m, pages_in=served - reshaped)
+    else:
+        shaped = junk_out = published["origin"] != "library"
+    length = (m.strip_length if layout == "strip" else m.pages_in) - (junk if junk_out and junk is not None else 0)
+    return PublishedCopy(m, stars, junk, served, length, junk_out=junk_out, shaped=shaped)
 
 
 def _bpp_compared(
@@ -470,18 +473,6 @@ def measured[B: float | None](what: str, summary: measures.Summary | db.Row, bpp
         msg = f"{what}: no page measurements"
         raise ValueError(msg)
     return Measures(pages_in, width, length, bpp)
-
-
-def series_layout(conn: db.Connection, series_id: int) -> plan.SeriesLayout:
-    """Return the series' layout and page aspects (series_conversion): what our copy's page count is planned with."""
-    row = conn.execute(
-        "SELECT layout, page_aspect FROM series_conversion WHERE series_id = %s", (series_id,)
-    ).fetchone()
-    if row is None:
-        msg = f"series {series_id} has no layout (series_conversion): its copies cannot be compared"
-        raise ValueError(msg)
-    aspect = None if row["page_aspect"] is None else plan.read_page_aspect(series_id, row["page_aspect"])
-    return plan.SeriesLayout(row["layout"], aspect)
 
 
 def held_part(

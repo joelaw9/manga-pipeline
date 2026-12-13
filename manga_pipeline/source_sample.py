@@ -57,7 +57,7 @@ def sample(ctx: workflow.Context, series_id: int, manga_id: int, n: int) -> list
     if source_review.layout(ctx.conn, series_id) is None:
         msg = f"series {series_id} has no layout yet"
         raise workflow.Refused(msg)
-    layout = library_copy.series_layout(ctx.conn, series_id)
+    layout = plan.series_layout(ctx.conn, series_id)
     found, _ = source_review.manga(ctx, manga_id)
     files = source_review.published(ctx.conn, series_id)
     picked = source_review.sample_files(files, n)
@@ -128,10 +128,12 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
         return [f"{head}: its junk edit is refused ({e}): a person decides"]
     published = library_copy.published_copy(s.ctx, row, s.layout.kind)
     outcome = library_copy.decide(candidate, published, s.layout.kind)
+    # the page count the rule compared: after its junk edit's joins and splits, or as served against a file as served
+    compared = candidate.measures.pages_in if published.shaped else candidate.served
     out = [
         f"{head}: {_outcome(outcome)}",
-        f"  candidate: {_copy_text(candidate.measures, candidate.junk, candidate.rating)}",
-        f"  published: {_copy_text(published.measures, published.junk, published.rating)}",
+        f"  candidate: {_copy_text(candidate, compared)}",
+        f"  published: {_copy_text(published, published.measures.pages_in)}",
         *(f"  note: {note}" for note in verdict.notes),
     ]
     picks = candidates.select(
@@ -196,10 +198,13 @@ def _outcome(verdict: library_copy.Better | library_copy.Duplicate | library_cop
             return f"not the same chapter: a person decides ({reason})"
 
 
-def _copy_text[B: float | None](m: library_copy.Measures[B], junk: float | None, rating: int) -> str:
+def _copy_text[B: float | None](copy: library_copy.Copy[B], pages: int) -> str:
+    """Return a copy's measures as printed: pages, the count compared (its count as served beside it when other)."""
+    m = copy.measures
     bpp = "-" if m.bpp is None else f"{m.bpp:.2f}"
-    junk_text = "-" if junk is None else f"{junk:.4g}"
+    junk_text = "-" if copy.junk is None else f"{copy.junk:.4g}"
+    served = "" if pages == copy.served else f" ({copy.served} served)"
     return (
-        f"pages {m.pages_in}, width {m.median_page_width}, strip length {m.strip_length}, bits per pixel {bpp}, "
-        f"junk {junk_text}, rating {rating}"
+        f"pages {pages}{served}, width {m.median_page_width}, strip length {m.strip_length}, bits per pixel {bpp}, "
+        f"junk {junk_text}, rating {copy.rating}"
     )

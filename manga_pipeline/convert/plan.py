@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, final
 
-from manga_pipeline import archive, images, strip
+from manga_pipeline import archive, db, images, strip
 from manga_pipeline.convert import pages as page_reads
 from manga_pipeline.replies import Json
 
@@ -344,6 +344,21 @@ def read_page_aspect(series_id: int, text: str) -> list[float]:
     aspect = json.loads(text)
     _check_page_aspect(series_id, aspect)
     return aspect
+
+
+def series_layout(conn: db.Connection, series_id: int) -> SeriesLayout:
+    """Return the series' layout and page aspects (series_conversion), the 1 reader of both.
+
+    What convert plans a chapter with, and so what our copy's page count is planned with.
+    """
+    row = conn.execute(
+        "SELECT layout, page_aspect FROM series_conversion WHERE series_id = %s", (series_id,)
+    ).fetchone()
+    if row is None:
+        msg = f"series {series_id} has no layout (series_conversion): its copies cannot be compared"
+        raise ValueError(msg)
+    aspect = None if row["page_aspect"] is None else read_page_aspect(series_id, row["page_aspect"])
+    return SeriesLayout(row["layout"], aspect)
 
 
 def _check_page_aspect(series_id: int, aspect: Json) -> None:

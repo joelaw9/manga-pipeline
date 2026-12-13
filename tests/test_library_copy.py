@@ -5,6 +5,7 @@ or doubtful.
 """
 
 import argparse
+import dataclasses
 import io
 import json
 import random
@@ -783,7 +784,9 @@ def their_copy(
     width: int = 940, bpp: float | None = 1.0, junk: float | None = 0, *, length: float = 10, junk_out: bool = True
 ) -> library_copy.PublishedCopy:
     """Return a published copy, untagged: an original of 10 pages, strip length 20000; length, junk_out as compared."""
-    return library_copy.PublishedCopy(library_copy.Measures(10, width, 20000, bpp), 1, junk, 10, length, junk_out)
+    return library_copy.PublishedCopy(
+        library_copy.Measures(10, width, 20000, bpp), 1, junk, 10, length, junk_out, shaped=True
+    )
 
 
 def longer(pages: int, length: int, junk: float = 0) -> library_copy.Copy[float]:
@@ -797,6 +800,11 @@ def longer(pages: int, length: int, junk: float = 0) -> library_copy.Copy[float]
     [
         (longer(13, 20000), their_copy(), library_copy.NotSameChapter("pages_in after junk 13 against 10")),
         (longer(13, 20000), their_copy(junk_out=False), library_copy.NotSameChapter("pages_in 13 against 10")),
+        (
+            library_copy.Copy(library_copy.Measures(5, 940, 20000, 1.0), 1, 0, 10),
+            dataclasses.replace(their_copy(), shaped=False),
+            library_copy.Duplicate("no better in width, bits per pixel or junk"),
+        ),
         (
             longer(13, 20000, junk=3),
             their_copy(),
@@ -820,6 +828,7 @@ def longer(pages: int, length: int, junk: float = 0) -> library_copy.Copy[float]
     ids=[
         "not-the-same-chapter",
         "not-the-same-chapter-junk-in",
+        "as-served-against-a-file-as-served",
         "the-same-chapter-after-junk",
         "higher-rating",
         "lower-rating",
@@ -1196,20 +1205,26 @@ def through_junk_served(world, data, copy, *, ended=False):
     [
         ({"pages_in": 4, "width": 160, "strip": 6000, "junk": 0}, False),
         ({"pages_in": 8, "reshaped": 4, "width": 160, "strip": 6000, "junk": 0}, False),
+        ({"pages_in": 8, "reshaped": None, "width": 160, "strip": 6000, "junk": 0}, False),
         ({"pages_in": None, "width": None, "strip": None, "origin": "library", "data": sliver_cbz(2)}, True),
     ],
-    ids=["whole-pages", "published-from-slivers", "adopted-file-of-slivers"],
+    ids=[
+        "whole-pages",
+        "published-from-slivers",
+        "published-before-its-reshape-was-recorded",
+        "adopted-file-of-slivers",
+    ],
 )
 def test_a_copy_served_as_pages_and_slivers_is_the_same_chapter_on_its_joined_page_count(world, copy, ended):
     """8 images, 4 pages: each sliver the junk edit joins is no page (SPEC "Library copies").
 
-    A stored original counts the pages its conversion made; an adopted file not converted holds its slivers, and both
-    are compared as served.
+    A stored original counts the pages its conversion made; one published before that was recorded, and an adopted file
+    not converted, hold their slivers as served, and both are compared as served.
     """
     through_junk_served(world, sliver_cbz(1), copy, ended=ended)
     stage, status, error = outcome(world)
-    assert "not the same chapter" not in error, "SPEC 'Library copies': a page count is of the pages the edit makes"
-    assert (stage, status) != ("junk", "needs_human"), error
+    assert (stage, status) == ("junk", "done"), f"SPEC 'Library copies': the same chapter, judged: {error}"
+    assert error.endswith("no better in width, bits per pixel or junk"), "a duplicate, not held as another chapter"
 
 
 @budget(load="db", seconds=8)

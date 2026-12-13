@@ -1077,7 +1077,11 @@ def test_a_read_only_snapshot_reads_1_snapshot_and_is_closed_after(tmp_path):
 
 @budget(BUILD, load="db")
 def test_step_0101_fills_each_stored_page_counts_reshape_from_its_junk_chapters_conversion(tmp_path, monkeypatch):
-    """A row, a queued copy and a stored version get their junk chapter's reshape; none recorded is 0, no count NULL."""
+    """A row, a queued copy and a stored version get their junk chapter's reshape.
+
+    0 where its conversion rendered nothing; NULL where no page count is stored or its junk chapter is not known
+    (compared as served).
+    """
     older = tmp_path / "schema"
     older.mkdir()
     for step in SHIPPED.glob("*.sql"):
@@ -1085,6 +1089,7 @@ def test_step_0101_fills_each_stored_page_counts_reshape_from_its_junk_chapters_
             shutil.copy(step, older)
     cfg = db_cfg(tmp_path, built=False)
     joined = {"pages_in": 8, "junk_chapter": 1}  # a version of chapter 1: 8 images, 4 joined slivers
+    bulk = {"pages_in": None, "junk_chapter": None}  # a version measured from the library: no page count stored
     with monkeypatch.context() as m:
         m.setattr(db, "SCHEMA", older)
         with closing(db.connect(cfg)) as conn, db.transaction(conn):
@@ -1096,19 +1101,31 @@ def test_step_0101_fills_each_stored_page_counts_reshape_from_its_junk_chapters_
                     VALUES (1, 'download', '["", null, "", "1", ""]', 1, 'confirm', 'done', %s, 't', 't')""",
                     (json.dumps(result),),
                 )
-            for n, (pages_in, chapter) in enumerate(((8, 1), (3, 2), (5, None), (None, None)), 1):
+            for n, (pages_in, chapter, before) in enumerate(
+                ((8, 1, joined), (3, 2, joined), (5, None, joined), (None, None, bulk)), 1
+            ):
                 conn.execute(
                     """INSERT INTO published_file (series_id, identity, library_path, state, origin, kind,
                         cover_state, volume_source, comicinfo_series, comicinfo_number, pages_in, junk_chapter,
                         previous_values)
                     VALUES (1, '["", null, "", "1", ""]', %s, 'confirmed', 'pipeline', 'main', 'none', 'none', 'S',
                         '1', %s, %s, %s::jsonb)""",
-                    (f"library/S/Ch.{n}.cbz", pages_in, chapter, json.dumps({"before": joined, "after": {}})),
+                    (f"library/S/Ch.{n}.cbz", pages_in, chapter, json.dumps({"before": before, "after": {}})),
                 )
+            conn.execute(  # file 4 with a better copy of chapter 1 queued
+                """UPDATE published_file SET pending_staged = 'staging/s.cbz', pending_path = library_path,
+                    pending_size = 10, pending_cover = 'none', pending_volume_source = 'none', pending_step = %s,
+                    pending_copy = %s::jsonb WHERE id = 4""",
+                (rewrite.STEP_OLD_REMOVED, json.dumps({"values": joined, "digest": "d", "original": None})),
+            )
     with closing(db.connect(cfg)) as conn:
         rows = [tuple(r) for r in conn.execute("SELECT pages_in, reshaped FROM published_file ORDER BY id")]
-        versions = [r[0] for r in conn.execute("SELECT previous_values #> '{before,reshaped}' FROM published_file")]
-    assert rows == [(8, 4), (3, 0), (5, 0), (None, None)], (
+        versions = [
+            r[0] for r in conn.execute("SELECT previous_values #> '{before,reshaped}' FROM published_file ORDER BY id")
+        ]
+        queued = one(conn, "SELECT pending_copy #> '{values,reshaped}' FROM published_file WHERE id = 4")
+    assert rows == [(8, 4), (3, 0), (5, None), (None, None)], (
         "SPEC 'Library copies': how many fewer pages its conversion made, recorded beside its page count"
     )
-    assert versions == [4, 4, 4, 4], "a stored version gets its own junk chapter's, so a restore brings it back"
+    assert versions == [4, 4, 4, None], "a stored version gets its own junk chapter's, so a restore brings it back"
+    assert queued == 4, "a queued copy gets its junk chapter's, so its settle records it"
