@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageCms, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, strip, workflow
 from manga_pipeline.db import sql
@@ -34,7 +34,7 @@ RULER_W = 56  # the row ruler's column (px): a tick every RULER_STEP rows, a row
 RULER_STEP = 50
 SHADE = (255, 0, 0)  # the band's tint
 SHADE_ALPHA = 0.35
-DECODE_ERRORS = (*archive.UNREADABLE, SyntaxError, OSError)
+DECODE_ERRORS = (*archive.UNREADABLE, SyntaxError, OSError, Image.DecompressionBombError, ImageCms.PyCMSError)
 
 
 class BandArgs(NamedTuple):

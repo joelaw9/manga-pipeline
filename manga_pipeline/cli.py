@@ -73,6 +73,7 @@ from manga_pipeline.junk import (
     settle,
     show,
     store,
+    sweep,
     where,
 )
 from manga_pipeline.metadata import human, naming
@@ -686,6 +687,12 @@ def junk_check(cfg: config.Config, args: argparse.Namespace) -> None:
         _lines(check.run(cfg, conn, args.chapters))
 
 
+def junk_sweep(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Print a series' published files whose units today's junk decisions remove (`junk sweep`, read only)."""
+    with _read_only(cfg, "sweep") as conn:
+        _lines(sweep.run(cfg, conn, args.series_id, args.file or None))
+
+
 def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
     """Draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (`junk inspect`, read only)."""
     if not db.built(cfg):
@@ -1083,6 +1090,7 @@ COMMANDS = {
     "junk settle": Command((), None, None, (), _unlocked(junk_settle)),
     "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
+    "junk sweep": Command((), None, None, LATE_CHECKS, _unlocked(junk_sweep)),
     "junk restore": Command(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
     ),
@@ -1356,12 +1364,26 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
 
 
 def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add the read-only junk reports `junk late` and `junk check` (add_parser: the junk subparsers' add_parser)."""
+    """Add the read-only junk reports `junk late`, `junk check` and `junk sweep`."""
     late_ = add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
     late_.set_defaults(command="junk late")
     check_ = add_parser("check", help="what retry or the next wait pass would make of chapters at junk (read only)")
     check_.add_argument("chapters", nargs="+", type=int, metavar="CHAPTER", help="chapter id")
     check_.set_defaults(command="junk check")
+    sweep_ = add_parser(
+        "sweep", help="published files of a series whose units today's junk decisions remove (read only)"
+    )
+    sweep_.add_argument("series_id", type=int, metavar="SERIES_ID", help="series id (as status shows it)")
+    sweep_.add_argument(
+        "--file",
+        action="extend",
+        nargs="+",
+        type=int,
+        default=[],
+        metavar="ID",
+        help="only these confirmed published file ids of the series",
+    )
+    sweep_.set_defaults(command="junk sweep")
 
 
 def _junk_list_command(list_: argparse.ArgumentParser) -> None:
