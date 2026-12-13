@@ -729,6 +729,23 @@ def test_w1_drops_gaps_blank_uniform_and_unsignable_pieces():
 
 
 @budget(load="pure")
+def test_w1_drops_cached_piece_with_near_uniform_signature():
+    """A pre-deploy cached scan piece marked unsignable=False with a near-uniform sig is classified W1 blank."""
+    cached: su.SignedPiece = {
+        "start": 100,
+        "end": 102,
+        "gap": False,
+        "blank": False,
+        "uniform": False,
+        "unsignable": False,
+        "std": 30.0,
+        "ink": 200,
+        "sig": "c000000000000000|0.002",
+    }
+    assert su.inked(cached) is None, "a cached piece with a near-uniform signature must be dropped as W1 blank"
+
+
+@budget(load="pure")
 def test_w3_reads_the_nearest_non_blank_neighbours():
     """W3 reads the nearest non-blank neighbours (This Girl Is A Little Wild ch9).
 
@@ -911,19 +928,22 @@ def test_a_key_the_series_knows_as_a_watermark_is_one_here_too():
 
 @budget(load="pure")
 def test_an_unsignable_middle_block_makes_no_watermark():
-    flat, near_flat = images.sig_to_str(((0,), 1.0)), images.sig_to_str(((7,), 1.0))
+    """A flat or near-uniform middle block matches no removed tail band as a watermark."""
+    flat = images.sig_to_str(((0,), 1.0))
+    near_flat = images.sig_to_str(((0x3F,), 1.0))  # 6 bits from 0: unsignable, 1 bit from signable
+    signable = images.sig_to_str(((0x7F,), 1.0))  # 7 bits from 0: signable
     band: su.Removed = {
         "start": 0,
         "end": 0,
         "where": "tail",
         "decision": 9,
         "why": "match",
-        "key": near_flat,
+        "key": signable,
         "chain": None,
         "added": DECIDED,
-        "sig": near_flat,
+        "sig": signable,
     }
-    assert su.watermarks([band], [flat]) == set(), "a flat middle block matches nothing"
+    assert su.watermarks([band], [flat, near_flat]) == set(), "flat and near-uniform middle blocks match nothing"
 
 
 @budget(load="pure")

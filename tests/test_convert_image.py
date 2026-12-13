@@ -197,6 +197,24 @@ def test_a_malformed_edit_is_refused_naming_what_is_wrong(edit, match):
 
 
 @budget(load="pure")
+def test_check_edit_accepts_historical_near_uniform_hash_and_rejects_exact_uniform():
+    """Reading a persisted chapter_edit allows pre-deploy near-uniform hashes while rejecting exact uniform ones."""
+    historical = {
+        **NO_EDIT,
+        "strip_removed": [{"start": 1, "end": 4, "why": "match", "decision": 9, "hash": "c000000000000000|0.002"}],
+    }
+    assert plan.check_edit(json.dumps(historical)) == historical, (
+        "historical edits written before unsignable widened to PHASH_THRESHOLD must still read cleanly"
+    )
+    exact_uniform = {
+        **NO_EDIT,
+        "strip_removed": [{"start": 1, "end": 4, "why": "match", "decision": 9, "hash": "0000000000000000|0.002"}],
+    }
+    with pytest.raises(plan.EditError, match="entries"):
+        plan.check_edit(json.dumps(exact_uniform))
+
+
+@budget(load="pure")
 def test_a_stored_page_aspect_is_read_as_its_numbers():
     assert plan.read_page_aspect(1, "[1.422, 1.5, 2]") == [1.422, 1.5, 2], "series_conversion.page_aspect as stored"
 

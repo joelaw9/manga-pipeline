@@ -1041,7 +1041,7 @@ def test_status_ml_audit_counts(tmp_path):
         "junk": {**base["junk"], "ml_model": "clip_a", "ml_auto_junk": True},
     }
     before, after = "2026-12-11T10:00:00+00:00", "2026-12-11T11:00:00+00:00"
-    keys = [f"{i:016x}|1.0" for i in range(1, 11)]
+    keys = [f"{0x0123456789ABCDE0 + i:016x}|1.0" for i in range(1, 11)]
 
     def decision(key: str, verdict: str, decider: str = "claude") -> store.Decision:
         return {

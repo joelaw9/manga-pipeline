@@ -199,6 +199,39 @@ def test_is_uniform_reads_each_channels_range_in_every_page_mode(mode):
     assert not images.is_uniform(marked.convert(mode)), f"a {mode} page with a dark corner is not"
 
 
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("tiles", "want"),
+    [
+        ((0x0000000000000000,), True),
+        ((0x8000000000000000,), True),
+        ((0xC000000000000000,), True),
+        ((0x000000000000003F,), True),
+        ((0x800000000000003F,), True),
+        ((0x000000000000003F, 0xC000000000000000), True),
+        ((0x000000000000007F,), False),
+        ((0x800000000000007F,), False),
+        ((0x000000000000003F, 0x000000000000007F), False),
+    ],
+    ids=[
+        "exact-zero",
+        "exact-high-bit",
+        "near-high-bit-d1",
+        "near-zero-d6",
+        "near-high-bit-d6",
+        "multi-tile-all-near",
+        "signable-zero-d7",
+        "signable-high-bit-d7",
+        "multi-tile-one-signable",
+    ],
+)
+def test_unsignable_rejects_tiles_within_phash_threshold_of_uniform(tiles, want):
+    """A signature is unsignable iff every tile lies within PHASH_THRESHOLD (6) bits of a uniform tile."""
+    assert images.unsignable((tiles, 0.002)) is want, (
+        "every tile within PHASH_THRESHOLD of a uniform tile is unsignable; PHASH_THRESHOLD + 1 is signable"
+    )
+
+
 # ---------------------------------------------------------------- chroma
 
 

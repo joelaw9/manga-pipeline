@@ -567,16 +567,18 @@ FLAT = 0  # the pHash tile of a uniform image (images.uniform_tiles)
 
 @budget(load="db")
 def test_a_unit_with_an_unsignable_key_matches_no_decision_and_is_near_none(conn):
-    """A junk decision within the match tolerance of a flat image decides a signable unit as near, never a flat one.
+    """A signable junk decision near the unsignable edge decides a signable unit, never an unsignable one.
 
-    That key would stand for any blank or flat rows.
+    A flat or near-uniform key would stand for any blank or flat rows.
     """
-    put(conn, decision("S", "block", sig((flip(FLAT, 3),)), "junk"))
+    put(conn, decision("S", "block", sig((flip(FLAT, 7),)), "junk"))
     decisions = store.Decisions(conn, "S")
-    assert decisions.decide("block", ((flip(FLAT, 4),), 1.0)) is not None, "a signable unit within reach is decided"
+    assert decisions.decide("block", ((flip(FLAT, 8),), 1.0)) is not None, "a signable unit within reach is decided"
+    assert decisions.decide("block", ((flip(FLAT, 6),), 1.0)) is None, "a near-uniform unit matches nothing"
     assert decisions.decide("block", ((FLAT,), 1.0)) is None, "a flat unit matches nothing"
     other = store.Decisions(conn, "T")
-    assert other.near(((flip(FLAT, 4),), 1.0), "block") is not None, "a signable unit of another series is near"
+    assert other.near(((flip(FLAT, 8),), 1.0), "block") is not None, "a signable unit of another series is near"
+    assert other.near(((flip(FLAT, 6),), 1.0), "block") is None, "a near-uniform unit is near nothing"
     assert other.near(((FLAT,), 1.0), "block") is None, "a flat unit is near nothing"
 
 
@@ -585,6 +587,64 @@ def test_a_decision_on_an_unsignable_key_is_refused(conn):
     with pytest.raises(ValueError, match="unsignable"):
         put(conn, decision("S", "band", sig((FLAT, 0x8000000000000000)), "junk", decider="human"))
     assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "nothing is written"
+
+
+@budget(load="db")
+def test_a_near_uniform_sliver_decision_is_refused(conn):
+    """A 1-tile sliver within PHASH_THRESHOLD of a uniform tile cannot be written as a decision."""
+    with pytest.raises(ValueError, match="unsignable"):
+        put(conn, decision("S", "piece", sig((0xC000000000000000,), 0.002), "junk", decider="human"))
+    assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "nothing is written for a near-uniform sliver"
+
+
+@budget(load="db")
+def test_a_near_uniform_sliver_matches_no_decision_and_opens_no_candidate(conn):
+    """A near-uniform sliver within reach of a signable decision neither matches nor opens a piece candidate."""
+    signable_tile = flip(FLAT, images.PHASH_THRESHOLD + 1)  # 7 bits from 0: signable
+    near_uniform_tile = flip(FLAT, images.PHASH_THRESHOLD)  # 6 bits from 0: unsignable, 1 bit from signable_tile
+    put(conn, decision("S", "piece", sig((signable_tile,), 0.002), "junk"))
+    decisions = store.Decisions(conn, "S")
+    assert decisions.decide("piece", ((flip(FLAT, images.PHASH_THRESHOLD + 2),), 0.002)) is not None, (
+        "a signable sliver within reach is decided"
+    )
+    assert decisions.decide("piece", ((near_uniform_tile,), 0.002)) is None, (
+        "a near-uniform sliver matches no decision even within 1 bit of a signable one"
+    )
+    sliver: strip_units.PieceUnit = {
+        "kind": "piece",
+        "sig": sig((0xC000000000000000,), 0.002),
+        "start": 100,
+        "end": 102,
+        "where": "tail",
+    }
+    assert candidates.select(conn, "S", [sliver], word_lists()) == [], "a near-uniform sliver opens no piece candidate"
+
+
+@budget(load="db")
+def test_a_pre_deploy_near_uniform_decision_is_ignored_by_the_store_index(conn):
+    """Pre-deploy stored decisions on near-uniform keys never decide, judge, or near-match signable units."""
+    stored_key = sig((0xC000000000000000,), 0.002)  # d=1 from 0x8000...: unsignable
+    signable_unit = ((0xC00000000000003F,), 0.002)  # d=7 from 0x8000..., d=6 from stored_key: signable and in reach
+    assert not images.unsignable(signable_unit), "control: the query unit is signable"
+    assert images.matches(images.sig_from_str(stored_key), signable_unit), (
+        "control: the query unit is within live match reach of the stored near-uniform key"
+    )
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at)
+            VALUES ('S', 'block', %s, 'junk', 'claude', '2026-11-01T00:00:00+00:00'),
+                   ('S', 'piece', %s, 'keep', 'claude', '2026-11-01T00:00:00+00:00')""",
+            (stored_key, stored_key),
+        )
+    assert store.Decisions(conn, "S").decide("block", signable_unit) is None, (
+        "a pre-deploy near-uniform decision must not match a signable unit"
+    )
+    assert store.Decisions(conn, "S").judged_keep(signable_unit) is False, (
+        "a pre-deploy near-uniform keep must not judge a signable piece"
+    )
+    assert store.Decisions(conn, "T").near(signable_unit, "block") is None, (
+        "a pre-deploy near-uniform junk must not near-match a signable unit"
+    )
 
 
 @budget(load="pure")

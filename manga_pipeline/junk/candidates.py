@@ -312,6 +312,8 @@ def find(conn: db.Connection, decisions: store.Decisions, kind: str, key: str) -
         "SELECT * FROM junk_candidate WHERE series_key = %s AND kind = %s ORDER BY id", (decisions.series_key, kind)
     ):
         stored = store.parse_key(kind, row["key"])
+        if kind in store.SIGNATURE_KINDS and store.is_signature(stored) and images.unsignable(stored):
+            continue
         if store.matches(stored, parsed) and decisions.decide(kind, stored) is None:
             return row
     return None
@@ -412,7 +414,7 @@ def covering(decisions: Callable[[str], store.Decisions], row: db.Row) -> db.Row
 
 
 def _undecided(decisions: Callable[[str], store.Decisions], row: db.Row) -> bool:
-    return covering(decisions, row) is None
+    return not store.unsignable(row["kind"], row["key"]) and covering(decisions, row) is None
 
 
 def is_open(conn: db.Connection, row: db.Row, decisions: Callable[[str], store.Decisions] | None = None) -> bool:

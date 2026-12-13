@@ -1256,6 +1256,8 @@ def wait_state(conn: db.Connection, row: db.Row, limit: int) -> bool | workflow.
         c = by_id.get(cid)
         if c is None:
             return True  # cleaned up: it was closed
+        if store.unsignable(c["kind"], c["key"]):
+            return True  # pre-deploy unsignable candidate: closed, re-decide without it
         if decisions(c["series_key"]).decide(c["kind"], store.parse_key(c["kind"], c["key"])) is not None:
             return True
         if c["verdict"] == "unsure" or candidates.stuck(c, limit):

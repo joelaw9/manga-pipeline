@@ -448,8 +448,12 @@ def uniform_tiles() -> frozenset[int]:
 
 
 def unsignable(sig: Signature) -> bool:
-    """Return whether every tile of a signature is a uniform image's: it would match any blank or flat rows."""
-    return set(sig[0]) <= uniform_tiles()
+    """Return whether every tile of a signature is within PHASH_THRESHOLD of a uniform image's.
+
+    Such a signature would match blank or flat rows under the live match rule.
+    """
+    uniform = uniform_tiles()
+    return all(any((t ^ u).bit_count() <= PHASH_THRESHOLD for u in uniform) for t in sig[0])
 
 
 def _tiles_str(tiles: Sequence[int]) -> str:

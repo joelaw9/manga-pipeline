@@ -409,13 +409,21 @@ def test_the_rule_on_the_bulk_converters_cached_pieces_gives_its_members():
 
 @budget(load="pure")
 def test_judged_keep_judges_no_unsignable_piece():
-    """A keep within reach of a flat image's tile (0) judges a signable piece near it, never a flat one."""
-    near_flat = f"{0x7:016x}|1.0"  # 3 bits from the flat tile
+    """A signable keep near the unsignable edge judges a signable piece near it, never a flat or near-uniform one."""
+    signable_near_edge = f"{0x7F:016x}|1.0"  # 7 bits from the flat tile: signable, 1 bit from 0x3F
     row = db_row(
-        id=1, series_key="S", kind="piece", key=near_flat, verdict="keep", decider="import", decided_at=AT, bundle=False
+        id=1,
+        series_key="S",
+        kind="piece",
+        key=signable_near_edge,
+        verdict="keep",
+        decider="import",
+        decided_at=AT,
+        bundle=False,
     )
     decisions = store.Decisions.of_rows(store.index_of([row]), "S", [])
-    assert decisions.judged_keep(((0xF,), 1.0)), "a signable piece within reach is judged"
+    assert decisions.judged_keep(((0xFF,), 1.0)), "a signable piece within reach is judged"
+    assert not decisions.judged_keep(((0x3F,), 1.0)), "a near-uniform piece within reach is judged by none"
     assert not decisions.judged_keep(((0,), 1.0)), "a flat piece is judged by none, as decide decides it by none"
 
 

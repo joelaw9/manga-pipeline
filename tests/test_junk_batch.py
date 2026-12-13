@@ -117,9 +117,9 @@ def with_batch(cfg: config.Config, n: int) -> config.Config:
 def test_listing_takes_whole_series_until_the_batch(site):
     cfg, conn = site
     a, b, c = Series(cfg, conn, "A"), Series(cfg, conn, "B"), Series(cfg, conn, "C")
-    ids_a = [a.candidate(0x1000 + i) for i in range(2)]
-    ids_b = [b.candidate(0x2000 + i) for i in range(3)]
-    [c.candidate(0x3000 + i) for i in range(2)]
+    ids_a = [a.candidate(0x0F0F_1000 + i) for i in range(2)]
+    ids_b = [b.candidate(0x0F0F_2000 + i) for i in range(3)]
+    [c.candidate(0x0F0F_3000 + i) for i in range(2)]
     assert listed(with_batch(cfg, 5), conn) == ids_a + ids_b, "whole series, in order, until the batch is full; C waits"
 
 
@@ -127,9 +127,9 @@ def test_listing_takes_whole_series_until_the_batch(site):
 def test_listing_skips_a_series_that_does_not_fit_and_goes_on(site):
     cfg, conn = site
     a, b, c = Series(cfg, conn, "A"), Series(cfg, conn, "B"), Series(cfg, conn, "C")
-    ids_a = [a.candidate(0x1000 + i) for i in range(2)]
-    [b.candidate(0x2000 + i) for i in range(3)]
-    ids_c = [c.candidate(0x3000 + i) for i in range(2)]
+    ids_a = [a.candidate(0x0F0F_1000 + i) for i in range(2)]
+    [b.candidate(0x0F0F_2000 + i) for i in range(3)]
+    ids_c = [c.candidate(0x0F0F_3000 + i) for i in range(2)]
     assert listed(with_batch(cfg, 4), conn) == ids_a + ids_c, "B (3) does not fit the room left (2): C (2) does"
 
 
@@ -138,7 +138,7 @@ def test_a_series_larger_than_the_batch_is_cut_at_the_batch(site):
     cfg, conn = site
     a, b = Series(cfg, conn, "A"), Series(cfg, conn, "B")
     ids_a = [a.candidate(FAR[0])]
-    ids_b = [b.candidate(0x2000 + i) for i in range(5)]
+    ids_b = [b.candidate(0x0F0F_2000 + i) for i in range(5)]
     assert listed(with_batch(cfg, 3), conn) == ids_a + ids_b[:2], "a series over the batch fills the room left"
 
 
@@ -601,7 +601,7 @@ def review_meta(conn):
 def test_fewer_new_candidates_than_review_min_start_no_claude(site, tmp_path, monkeypatch):
     cfg, conn = site
     a = Series(cfg, conn, "A")
-    [a.candidate(0x1000 + i) for i in range(2)]
+    [a.candidate(0x0F0F_1000 + i) for i in range(2)]
     made_now(conn)
     claude = Claude(tmp_path, monkeypatch)
     review_run.run(gated(cfg, claude, 3), conn)
@@ -618,7 +618,7 @@ def test_fewer_new_candidates_than_review_min_start_no_claude(site, tmp_path, mo
 def test_exactly_review_min_new_candidates_start_a_review(site, tmp_path, monkeypatch):
     cfg, conn = site
     a = Series(cfg, conn, "A")
-    [a.candidate(0x1000 + i) for i in range(3)]
+    [a.candidate(0x0F0F_1000 + i) for i in range(3)]
     made_now(conn)
     claude = Claude(tmp_path, monkeypatch)
     review_run.run(gated(cfg, claude, 3), conn)
@@ -629,8 +629,8 @@ def test_exactly_review_min_new_candidates_start_a_review(site, tmp_path, monkey
 def test_the_minimum_counts_every_reviewable_candidate_not_the_packed_listing(site, tmp_path, monkeypatch):
     cfg, conn = site
     a, b = Series(cfg, conn, "A"), Series(cfg, conn, "B")
-    [a.candidate(0x1000 + i) for i in range(2)]
-    [b.candidate(0x2000 + i) for i in range(2)]
+    [a.candidate(0x0F0F_1000 + i) for i in range(2)]
+    [b.candidate(0x0F0F_2000 + i) for i in range(2)]
     made_now(conn)
     claude = Claude(tmp_path, monkeypatch)
     run_cfg = gated(cfg, claude, 3, batch=3)
@@ -643,7 +643,7 @@ def test_the_minimum_counts_every_reviewable_candidate_not_the_packed_listing(si
 def test_unsure_and_stuck_candidates_do_not_count_toward_the_minimum(site, tmp_path, monkeypatch):
     cfg, conn = site
     a = Series(cfg, conn, "A")
-    ids = [a.candidate(0x1000 + i) for i in range(4)]
+    ids = [a.candidate(0x0F0F_1000 + i) for i in range(4)]
     made_now(conn)
     with db.transaction(conn):
         conn.execute("UPDATE junk_candidate SET verdict = 'unsure' WHERE id = %s", (ids[2],))
@@ -658,7 +658,7 @@ def test_unsure_and_stuck_candidates_do_not_count_toward_the_minimum(site, tmp_p
 def test_the_oldest_candidate_past_the_max_wait_starts_a_review_under_the_minimum(site, tmp_path, monkeypatch):
     cfg, conn = site
     a = Series(cfg, conn, "A")
-    old, new = a.candidate(0x1000), a.candidate(0x1001)  # old keeps its created_at, far past 60 minutes
+    old, new = a.candidate(0x0F0F_1000), a.candidate(0x0F0F_1001)  # old keeps its created_at, far past 60 minutes
     made_now(conn, new)
     with db.transaction(conn):  # 1 review already: old sorts after new in open_rows
         conn.execute("UPDATE junk_candidate SET reviews = 1 WHERE id = %s", (old,))
@@ -680,7 +680,7 @@ def test_no_reviewable_candidate_under_a_minimum_is_nothing_to_review(site, tmp_
 @budget(load="db")
 def test_review_min_0_starts_a_review_for_1_new_candidate(site, tmp_path, monkeypatch):
     cfg, conn = site
-    Series(cfg, conn, "A").candidate(0x1000)
+    Series(cfg, conn, "A").candidate(0x0F0F_1000)
     made_now(conn)
     claude = Claude(tmp_path, monkeypatch)
     review_run.run(gated(cfg, claude, 0), conn)
