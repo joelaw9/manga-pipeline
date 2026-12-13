@@ -22,7 +22,8 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
                 ctx.conn,
                 "series",
                 series["id"],
-                f"Kavita no longer holds series {series['kavita_series_id']} -> series link MANGA_ID KAVITA_SERIES_ID",
+                f"Kavita no longer holds series {series['kavita_series_id']} "
+                "(intake re-points a recreated Kavita series; retry --series after)",
             )
         return workflow.Waiting("kavita_scan", {"why": "series gone from Kavita"})
     indexed = _indexed(ctx, series, chapter)

@@ -76,29 +76,25 @@ def _restore_one(ctx: workflow.Context, file_id: int, listings: Listings) -> str
         why = _why(conn, _read(cfg, conn, file_id), first)
         if why is not None:
             return why
-        conn.execute(
-            """UPDATE published_file SET pending_path = %s, pending_staged = %s, pending_size = %s,
-                pending_volume = %s, pending_volume_source = %s, pending_cover = %s, pending_step = 0,
-                pending_attempts = 0, carry_pages_read = %s, carry_old_pages = %s, carry_new_pages = %s,
-                carry_page_shift = %s, carry_kavita_modified = %s, carry_cover = TRUE, pending_copy = %s,
-                pending_title = %s, pending_unedited = %s
-            WHERE id = %s""",
-            (
-                _target(first),
-                config.to_stored(cfg, staged),
-                size,
-                before["comicinfo_volume"],
-                before["volume_source"],
-                before["cover_state"],
-                seen["pages_read"],
-                seen["pages"],
-                new_pages,
-                rewrite.copy_shift(seen["pages_read"], seen["pages"], new_pages),
-                seen["modified"],
-                json.dumps({"values": before, "previous": first["previous"], "restore": True}),
-                before["comicinfo_title"],
-                None if before["unedited"] is None else json.dumps(before["unedited"]),
-                file_id,
+        rewrite.queue_pending(
+            conn,
+            file_id,
+            rewrite.Pending(
+                path=_target(first),
+                staged=config.to_stored(cfg, staged),
+                size=size,
+                volume=before["comicinfo_volume"],
+                volume_source=before["volume_source"],
+                cover=before["cover_state"],
+                pages_read=seen["pages_read"],
+                old_pages=seen["pages"],
+                new_pages=new_pages,
+                page_shift=rewrite.copy_shift(seen["pages_read"], seen["pages"], new_pages),
+                kavita_modified=seen["modified"],
+                carry_cover=True,
+                copy=json.dumps({"values": before, "previous": first["previous"], "restore": True}),
+                title=before["comicinfo_title"],
+                unedited=None if before["unedited"] is None else json.dumps(before["unedited"]),
             ),
         )
     previous_local = config.to_local(cfg, first["previous"])

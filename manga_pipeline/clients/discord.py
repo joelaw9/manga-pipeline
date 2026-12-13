@@ -38,6 +38,7 @@ class Discord:
             json={"content": text, "allowed_mentions": NO_MENTIONS, "flags": SUPPRESS_EMBEDS},
             timeout=TIMEOUT,
             waits=WAITS,
+            mark_down_on_5xx=True,
         )
 
 

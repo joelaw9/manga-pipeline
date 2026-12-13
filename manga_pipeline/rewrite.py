@@ -14,6 +14,7 @@ import logging
 import os
 import zipfile
 from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -713,38 +714,89 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     def record(c: db.Connection) -> None:
         _assert_target_free(c, file["series_id"], chapter["library_path"], file["id"], target)
         now = cover and rewrite_covers.current_state(c, chapter["id"], chapter["series_id"], cover)
-        db.one_row(
+        queue_pending(
             c,
-            """UPDATE published_file SET pending_path = %s, pending_staged = %s, pending_size = %s,
-                pending_volume = %s, pending_volume_source = %s, pending_cover = %s, pending_step = 0,
-                pending_attempts = 0, carry_pages_read = %s, carry_old_pages = %s, carry_new_pages = %s,
-                carry_page_shift = %s, carry_kavita_modified = %s, carry_cover = %s, pending_copy = %s,
-                pending_title = %s, pending_unedited = %s, pending_parts = %s
-            WHERE id = %s AND pending_path IS NULL RETURNING id""",
-            (
-                chapter["library_path"],
-                chapter["staged_path"],
-                chapter["staged_size"],
-                chapter["comicinfo_volume"],
-                chapter["naming_volume_source"],
-                now,
-                read,
-                files[0]["pages"] if not joined else old_pages,
-                new_pages,
-                shift,
-                max((f["modified"] for f in files), key=datetime.fromisoformat),
-                copy or (bool(converted) and converted["cover_state"] != file["cover_state"]),  # a copy's page 1 is new
-                pending_copy,
-                chapter["comicinfo_title"],
-                _json(_unedited(chapter, file)),
-                joined or None,
-                file["id"],
+            file["id"],
+            Pending(
+                path=chapter["library_path"],
+                staged=chapter["staged_path"],
+                size=chapter["staged_size"],
+                volume=chapter["comicinfo_volume"],
+                volume_source=chapter["naming_volume_source"],
+                cover=now,
+                pages_read=read,
+                old_pages=files[0]["pages"] if not joined else old_pages,
+                new_pages=new_pages,
+                page_shift=shift,
+                kavita_modified=max((f["modified"] for f in files), key=datetime.fromisoformat),
+                carry_cover=copy or (bool(converted) and converted["cover_state"] != file["cover_state"]),
+                copy=pending_copy,
+                title=chapter["comicinfo_title"],
+                unedited=_json(_unedited(chapter, file)),
+                parts=joined or None,
             ),
         )
         if copy:
             handled.record(c, chapter["series_id"], chapter["identity"], "published", chapter["content_digest"])
 
     return workflow.Done(record)
+
+
+@dataclass(frozen=True)
+class Pending:
+    """The pending_* and carry_* columns written onto a published_file row when queuing a rewrite or restore."""
+
+    path: str
+    staged: str
+    size: int
+    volume: str | None
+    volume_source: str | None
+    cover: str | None
+    pages_read: int
+    old_pages: int
+    new_pages: int
+    page_shift: int
+    kavita_modified: str
+    carry_cover: bool
+    copy: str | None
+    title: str | None
+    unedited: str | None
+    parts: list[int] | None = None
+    removed: list[int] | None = None
+
+
+def queue_pending(conn: db.Connection, file_id: int, pending: Pending) -> None:
+    """Queue a rewrite, better copy, join, restore or page removal on `file_id`; inside the caller's transaction."""
+    db.require_transaction(conn, "queue_pending")
+    db.one_row(
+        conn,
+        """UPDATE published_file SET pending_path = %s, pending_staged = %s, pending_size = %s,
+            pending_volume = %s, pending_volume_source = %s, pending_cover = %s, pending_step = 0,
+            pending_attempts = 0, carry_pages_read = %s, carry_old_pages = %s, carry_new_pages = %s,
+            carry_page_shift = %s, carry_kavita_modified = %s, carry_cover = %s, pending_copy = %s,
+            pending_title = %s, pending_unedited = %s, pending_parts = %s, pending_removed = %s
+        WHERE id = %s AND pending_path IS NULL RETURNING id""",
+        (
+            pending.path,
+            pending.staged,
+            pending.size,
+            pending.volume,
+            pending.volume_source,
+            pending.cover,
+            pending.pages_read,
+            pending.old_pages,
+            pending.new_pages,
+            pending.page_shift,
+            pending.kavita_modified,
+            pending.carry_cover,
+            pending.copy,
+            pending.title,
+            pending.unedited,
+            pending.parts,
+            pending.removed,
+            file_id,
+        ),
+    )
 
 
 def _path_of(conn: db.Connection, file_id: int) -> str:

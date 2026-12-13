@@ -458,3 +458,19 @@ def test_confirm_treats_a_missing_file_with_the_owner_file_gone_as_an_unmounted_
         "share unmount never marks needs_human"
     )
     assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: share",)]
+
+
+@budget(load="db", seconds=3)
+def test_confirm_hint_names_intake_and_retry_series_when_kavita_no_longer_holds_series(world, solo):
+    """When Kavita drops a series, confirm's needs_human reason points to intake + retry --series, not series link."""
+    kavita_id, manga = solo
+    world.download(manga, "Chapter 2")
+    through(world)
+    del world.kavita.series_rows[kavita_id]
+    world.run(export)
+    ((status, reason),) = world.rows("SELECT status, status_reason FROM series")
+    assert status == "needs_human", "series dropped from Kavita is marked needs_human"
+    assert f"Kavita no longer holds series {kavita_id}" in reason, reason
+    assert "intake" in reason, f"hint must explain intake re-points a recreated series: {reason!r}"
+    assert "retry --series" in reason, f"hint must name retry --series: {reason!r}"
+    assert "series link" not in reason, f"hint must not name series link (refused for rows with chapters): {reason!r}"

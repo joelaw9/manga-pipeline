@@ -113,9 +113,17 @@ class FakeKavita(kavita.Kavita):
         return copy.deepcopy(self.metadata_rows.setdefault(series_id, {"seriesId": series_id, "webLinks": ""}))
 
     def update_metadata(self, metadata):
-        """As Kavita: the whole metadata replaced; a list entry's id 0 gets an id."""
+        """As Kavita: the whole metadata replaced; >1 changed list field fails; a list entry's id 0 gets an id."""
         self._asked("update_metadata")
         metadata = copy.deepcopy(metadata)
+        stored = self.metadata_rows.get(metadata["seriesId"], {})
+        list_keys = {
+            k for k in (*stored, *metadata) if isinstance(stored.get(k), list) or isinstance(metadata.get(k), list)
+        }
+        changed_lists = [k for k in sorted(list_keys) if (stored.get(k) or []) != (metadata.get(k) or [])]
+        if len(changed_lists) > 1:
+            msg = f"Could not update metadata: changed {len(changed_lists)} lists ({', '.join(changed_lists)})"
+            raise http.HttpError(500, "http://kavita.invalid/api/Series/metadata", msg.encode())
         for value in metadata.values():
             for entry in value if isinstance(value, list) else []:
                 if isinstance(entry, dict) and entry.get("id") == 0:

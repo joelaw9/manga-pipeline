@@ -183,7 +183,9 @@ class Suwayomi:
         waits: tuple[int, ...] = WAITS,
     ) -> T:
         """Return the `data` of 1 query or mutation, its reply read by `read`. GraphQLError when it carries errors."""
-        reply = self._service.request("POST", f"{self.base}/api/graphql", json=_body(query, variables), waits=waits)
+        reply = self._service.request(
+            "POST", f"{self.base}/api/graphql", json=_body(query, variables), waits=waits, mark_down_on_5xx=True
+        )
         return _data(reply, read)
 
     # --- reads

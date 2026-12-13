@@ -112,8 +112,19 @@ class CannedService(http.Service):
         self.min_gaps = []
 
     def request(  # noqa: PLR0913  # mirrors the real Service.request signature
-        self, method, url, *, headers=None, json=None, timeout=60, retry_timeout=True, waits=http.WAITS, min_gap=None
+        self,
+        method,
+        url,
+        *,
+        headers=None,
+        json=None,
+        timeout=60,
+        retry_timeout=True,
+        waits=http.WAITS,
+        min_gap=None,
+        mark_down_on_5xx=False,
     ):
+        del mark_down_on_5xx
         if self._down is not None:
             raise Unreachable(self.name, self._down)
         self._prepare(method, url, headers, json)

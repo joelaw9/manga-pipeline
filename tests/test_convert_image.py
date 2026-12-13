@@ -1252,6 +1252,22 @@ def test_tools_run_and_tool_error_formatting_and_timeout(monkeypatch):
         assert str(err).endswith(f"stderr: {expected_tail}")
 
 
+@budget(load="pool")
+def test_gray_jpeg_lossless_page_is_reencoded_grayscale_smaller_with_grayed_true(tmp_path):
+    """Fake jpegtran -grayscale writes a smaller 1-channel L JPEG so lossless_page keeps grayed=True and mode=luma."""
+    fake.SCORE[0] = lambda _ref, _dec: 50.0
+    ch = Chapter(tmp_path, [("001.jpg", jpeg(gray().convert("RGB")))])
+    rec = ch.run(ch.plan())
+    assert rec["outcome"] == "lossless"
+    assert rec["gray"] is True
+    (page_rec,) = present(rec.get("lossless_pages"))
+    assert page_rec["grayed"] is True, "fake jpegtran -grayscale must shrink the JPEG so grayed stays True"
+    assert page_rec["verify"] == "luma", "grayed JPEG keeps luma verification"
+    assert page_rec["bytes_out"] < page_rec["bytes_in"], "1-channel grayscale JPEG is smaller than YCbCr input"
+    with Image.open(ch.out / "001.jpg") as im:
+        assert im.mode == "L", "output JPEG is actually 1-channel grayscale"
+
+
 @pytest.mark.parametrize(
     ("edit", "pages_out"),
     [

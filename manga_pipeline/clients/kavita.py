@@ -112,7 +112,7 @@ class Kavita:
 
     def libraries(self) -> list[Library]:
         """GET /api/Library/libraries: every library with its id, name and folders (Kavita paths)."""
-        return self._call("GET", "/api/Library/libraries").parse(_libraries)
+        return self._call("GET", "/api/Library/libraries", mark_down_on_5xx=True).parse(_libraries)
 
     def series_in_library(self, library_id: int) -> list[Series]:
         """Return every series DTO of 1 library (POST /api/Series/all-v2).
@@ -131,9 +131,9 @@ class Kavita:
         out: list[Series] = []
         page = 1
         while True:
-            batch = self._call("POST", f"/api/Series/all-v2?PageNumber={page}&PageSize={PAGE_SIZE}", body).parse(
-                _series_page
-            )
+            batch = self._call(
+                "POST", f"/api/Series/all-v2?PageNumber={page}&PageSize={PAGE_SIZE}", body, mark_down_on_5xx=True
+            ).parse(_series_page)
             out += batch
             if len(batch) < PAGE_SIZE:
                 self._library_series_cache[lid] = copy.deepcopy(out)
@@ -419,16 +419,25 @@ class Kavita:
         self._metadata_cache.clear()
         self._cover_cache.clear()
         self._library_series_cache.pop(int(library_id), None)
-        self._call("POST", f"/api/Library/scan?libraryId={int(library_id)}&force=false")
+        self._call("POST", f"/api/Library/scan?libraryId={int(library_id)}&force=false", mark_down_on_5xx=True)
 
     # --- transport
 
-    def _call(self, method: str, path: str, json: Mapping[str, object] | None = None) -> http.Response:
+    def _call(
+        self,
+        method: str,
+        path: str,
+        json: Mapping[str, object] | None = None,
+        *,
+        mark_down_on_5xx: bool = False,
+    ) -> http.Response:
         """1 authenticated call. A 401 gets 1 new token and 1 more try; a second 401 makes Kavita unreachable."""
         for _ in (1, 2):
             headers = {"Authorization": f"Bearer {self._get_token()}"}
             try:
-                return self._service.request(method, self.base + path, headers=headers, json=json)
+                return self._service.request(
+                    method, self.base + path, headers=headers, json=json, mark_down_on_5xx=mark_down_on_5xx
+                )
             except http.HttpError as e:
                 if e.status != HTTPStatus.UNAUTHORIZED:
                     raise
@@ -440,7 +449,9 @@ class Kavita:
         if self._token is None:
             query = urllib.parse.urlencode({"apiKey": self._api_key, "pluginName": PLUGIN})
             try:
-                reply = self._service.request("POST", f"{self.base}/api/Plugin/authenticate?{query}")
+                reply = self._service.request(
+                    "POST", f"{self.base}/api/Plugin/authenticate?{query}", mark_down_on_5xx=True
+                )
             except http.HttpError as e:
                 if e.status != HTTPStatus.UNAUTHORIZED:
                     raise

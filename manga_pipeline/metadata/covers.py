@@ -9,7 +9,9 @@ in `series_volume_cover`.
 import hashlib
 import io
 import logging
+import struct
 import time
+import zlib
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -227,8 +229,19 @@ def _image(source_url: str, data: bytes | None) -> Candidate | None:
         return None
     try:
         with Image.open(io.BytesIO(data)) as image:
+            image.load()
             found = (image.width, (image.format or "").lower().replace("jpeg", "jpg"))
-    except (UnidentifiedImageError, Image.DecompressionBombError) as e:
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        SyntaxError,
+        ValueError,
+        EOFError,
+        IndexError,
+        struct.error,
+        zlib.error,
+    ) as e:
         log.warning("cover from %s skipped: not an image (%s)", source_url, e)
         return None
     return (source_url, data, found) if found[1] else None

@@ -14,7 +14,7 @@ from manga_pipeline.errors import Unreachable
 
 from tests import base_cfg
 from tests.builders import kavita_series
-from tests.fakes.http import CannedService, Each, reply
+from tests.fakes.http import CannedService, Clock, Each, Reply, Transport, http_error, reply
 from tests.timing import budget
 
 AUTH = "/api/Plugin/authenticate"
@@ -788,3 +788,38 @@ def test_uploaded_cover_is_the_served_image_of_a_cover_named_series_id(cover_ima
     )
     assert kv.uploaded_cover(7) == expected, "uploaded: named series<id>.<ext> by Kavita and served non-empty"
     assert kv.has_uploaded_cover(7) is (expected is not None), "has_uploaded_cover is uploaded_cover's answer"
+
+
+@budget(load="pure")
+def test_per_series_500_does_not_mark_kavita_unreachable_while_library_500_does(monkeypatch):
+    """Per-series 500s leave Kavita usable for later calls; server/library-level 500s mark Kavita down."""
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    # Per-series write (update_metadata) 500 x 5 raises HttpError, then scan_library still runs.
+    transport = Transport(
+        Reply({"token": "tok"}),
+        *[http_error(500, b"Could not update metadata") for _ in range(len(http.WAITS) + 1)],
+        Reply({}),
+    )
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport)
+    kv = kavita.Kavita("http://kavita.invalid", "secret", {ROOT: "/local"})
+    with pytest.raises(http.HttpError) as err:
+        kv.update_metadata({"seriesId": 7, "webLinks": ""})
+    assert err.value.status == 500
+    kv.scan_library(4)
+    assert len(transport.requests) == 1 + len(http.WAITS) + 1 + 1, "subsequent scan_library still runs"
+
+    # Library-level call (libraries) 500 x 5 raises HttpError and marks Kavita unreachable for later calls.
+    transport2 = Transport(
+        Reply({"token": "tok"}),
+        *[http_error(500, b"boom") for _ in range(len(http.WAITS) + 1)],
+        Reply(LIBRARIES),
+    )
+    monkeypatch.setattr(http.urllib3.PoolManager, "request", transport2)
+    kv2 = kavita.Kavita("http://kavita.invalid", "secret", {ROOT: "/local"})
+    with pytest.raises(http.HttpError) as err2:
+        kv2.libraries()
+    assert err2.value.status == 500
+    with pytest.raises(Unreachable, match="HTTP 500"):
+        kv2.libraries()
+    assert len(transport2.requests) == 1 + len(http.WAITS) + 1, "second libraries() sends no HTTP request"

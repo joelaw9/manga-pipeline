@@ -9,6 +9,7 @@ as a restore is queued (`restore`). `rewrite.finish` swaps it in and `rewrite._s
 """
 
 import contextlib
+import json
 import logging
 import shutil
 import uuid
@@ -35,21 +36,6 @@ UNCHANGED = (
     "unedited",
     "previous",
 )
-
-
-class _Queued(NamedTuple):
-    """A removal as queued on its file's row: the staged file, its size, Kavita's entry, the pages and the new count.
-
-    new_cover: Kavita's cover image changes (page 0 or a page named as Kavita's cover goes); a library scan keeps a
-    re-read chapter's old one (rewrite.refresh_covers).
-    """
-
-    staged: str
-    size: int
-    seen: kavita_client.SeriesFile
-    removed: list[int]
-    new_pages: int
-    new_cover: bool
 
 
 class _Plan(NamedTuple):
@@ -86,10 +72,29 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int]) -> str:
         with db.transaction(conn):
             now = _rechecked(cfg, conn, first)
             new_cover = 0 in removed or any(archive.is_cover_name(n) for n in plan.removed)
-            queued = _Queued(
-                config.to_stored(cfg, staged), size, seen, removed, len(plan.pages) - len(removed), new_cover
+            read = seen["pages_read"]
+            rewrite.queue_pending(
+                conn,
+                now["id"],
+                rewrite.Pending(
+                    path=now["library_path"],
+                    staged=config.to_stored(cfg, staged),
+                    size=size,
+                    volume=now["comicinfo_volume"],
+                    volume_source=now["volume_source"],
+                    cover=None,
+                    pages_read=read,
+                    old_pages=seen["pages"],
+                    new_pages=len(plan.pages) - len(removed),
+                    page_shift=-sum(1 for p in removed if p < read),
+                    kavita_modified=seen["modified"],
+                    carry_cover=new_cover,
+                    copy=None,
+                    title=now["comicinfo_title"],
+                    unedited=None if now["unedited"] is None else json.dumps(now["unedited"]),
+                    removed=removed,
+                ),
             )
-            _queue(conn, now["id"], queued)
     except BaseException:
         with contextlib.suppress(OSError):  # a share that dropped: the orphan goes at clean_staging's 24 h
             staged.unlink(missing_ok=True)
@@ -253,29 +258,3 @@ def _listed(ctx: workflow.Context, file: db.Row, source: Path) -> kavita_client.
         msg = "Kavita does not list it"
         raise errors.CommandError(msg)
     return seen
-
-
-def _queue(conn: db.Connection, file_id: int, q: _Queued) -> None:
-    """Write the queued removal on the file's row (rewrite.publish_run's columns), inside the caller's transaction."""
-    read = q.seen["pages_read"]
-    db.one_row(
-        conn,
-        """UPDATE published_file SET pending_path = library_path, pending_staged = %s, pending_size = %s,
-            pending_volume = comicinfo_volume, pending_volume_source = volume_source, pending_cover = NULL,
-            pending_step = 0, pending_attempts = 0, carry_pages_read = %s, carry_old_pages = %s,
-            carry_new_pages = %s, carry_page_shift = %s, carry_kavita_modified = %s, carry_cover = %s,
-            pending_title = comicinfo_title, pending_unedited = unedited, pending_removed = %s
-        WHERE id = %s AND pending_path IS NULL RETURNING id""",
-        (
-            q.staged,
-            q.size,
-            read,
-            q.seen["pages"],
-            q.new_pages,
-            -sum(1 for p in q.removed if p < read),
-            q.seen["modified"],
-            q.new_cover,
-            q.removed,
-            file_id,
-        ),
-    )

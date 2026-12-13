@@ -150,7 +150,8 @@ def test_these_statuses_after_the_retries_are_unreachable(monkeypatch, status):
 
 @budget(load="pure")
 @pytest.mark.usefixtures("clock")
-def test_http_500_after_the_retries_is_a_failure_not_unreachable(monkeypatch):
+def test_http_500_after_waits_marks_service_unreachable_while_no_wait_does_not(monkeypatch):
+    """Default 500 does not mark down; mark_down_on_5xx=True marks down after waits, not waits=()/(0,)."""
     urlopen = scripted(monkeypatch, *[http_error(500, b"boom") for _ in range(5)])
     service = http.Service("svc")
     with pytest.raises(http.HttpError) as e:
@@ -158,7 +159,26 @@ def test_http_500_after_the_retries_is_a_failure_not_unreachable(monkeypatch):
     assert (e.value.status, e.value.body) == (500, b"boom")
     assert len(urlopen.requests) == 5
     scripted(monkeypatch, Reply())
-    assert service.request("GET", URL).status == 200, "a failed request does not mark the service unreachable"
+    assert service.request("GET", URL).status == 200, "default mark_down_on_5xx=False leaves the service usable"
+
+    svc_down = http.Service("svc-down")
+    scripted(monkeypatch, *[http_error(500, b"boom") for _ in range(5)])
+    with pytest.raises(http.HttpError) as e2:
+        svc_down.request("GET", URL, mark_down_on_5xx=True)
+    assert (e2.value.status, e2.value.body) == (500, b"boom")
+    followup = scripted(monkeypatch, Reply())
+    with pytest.raises(Unreachable, match="HTTP 500"):
+        svc_down.request("GET", URL)
+    assert followup.requests == [], "mark_down_on_5xx=True after waits marks the service unreachable for later calls"
+
+    for waits in ((), (0,)):
+        svc = http.Service("svc-nowait")
+        scripted(monkeypatch, *[http_error(500, b"boom") for _ in range(len(waits) + 1)])
+        with pytest.raises(http.HttpError) as err:
+            svc.request("GET", URL, waits=waits, mark_down_on_5xx=True)
+        assert err.value.status == 500
+        scripted(monkeypatch, Reply())
+        assert svc.request("GET", URL).status == 200, f"waits={waits!r} does not mark the service unreachable"
 
 
 @budget(load="pure")
@@ -534,3 +554,25 @@ def test_service_default_timeout_is_60_and_sub_second_min_gap_sleeps(monkeypatch
     svc.request("GET", URL)
     assert urlopen.timeouts == [60, 60]
     assert clock.sleeps == [0.5]
+
+
+@budget(load="pure")
+def test_http_500_respects_mark_down_on_5xx_and_retry_after_waits(monkeypatch, clock):
+    """Retry-After > 0 on waits=(0,) counts as waited and marks down only when mark_down_on_5xx=True."""
+    svc = http.Service("svc-default")
+    scripted(monkeypatch, http_error(500, header_values={"Retry-After": "5"}), http_error(500))
+    with pytest.raises(http.HttpError) as err:
+        svc.request("GET", URL, waits=(0,))
+    assert err.value.status == 500
+    assert clock.sleeps == [5], "Retry-After waited 5 s"
+    scripted(monkeypatch, Reply())
+    assert svc.request("GET", URL).status == 200, "default mark_down_on_5xx=False keeps service up even after wait"
+
+    clock.sleeps.clear()
+    svc2 = http.Service("svc-ra")
+    scripted(monkeypatch, http_error(500, header_values={"Retry-After": "5"}), http_error(500))
+    with pytest.raises(http.HttpError):
+        svc2.request("GET", URL, waits=(0,), mark_down_on_5xx=True)
+    assert clock.sleeps == [5], "Retry-After waited 5 s"
+    with pytest.raises(Unreachable, match="HTTP 500"):
+        svc2.request("GET", URL)

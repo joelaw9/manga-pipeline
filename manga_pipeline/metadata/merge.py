@@ -104,12 +104,14 @@ class SeriesFields:
     writers: tuple[str, ...]
     pencillers: tuple[str, ...]
     links: tuple[str, ...]  # series page URLs, 1 per source
-    # {"aniListId", "malId", "mangaBakaId"}: ints, None when unknown; aniListId 0 when the AniList id has no record
+    # {"aniListId", "malId", "mangaBakaId"}: ints, None when unknown; aniListId 0 when AniList has no record or --none
     kavita_ids: dict[str, int | None]
 
 
-def fields(records: SeriesRecords, agreed: Mapping[str, str], rules: tags.Rules) -> SeriesFields:
-    """Return the series' fields from its records and agreed ids ({source: id})."""
+def fields(
+    records: SeriesRecords, agreed: Mapping[str, str], rules: tags.Rules, *, declined: Collection[str] = ()
+) -> SeriesFields:
+    """Return the series' fields from its records, agreed ids ({source: id}) and declined sources (`--none`)."""
     mb, mu = records["mangabaka"], records["mangaupdates"]
     md, al = records["mangadex"], records["anilist"]
     md_attr = (md or {}).get("attributes") or {}
@@ -128,7 +130,9 @@ def fields(records: SeriesRecords, agreed: Mapping[str, str], rules: tags.Rules)
         pencillers=tuple(dict.fromkeys(name for role, name in staff if role in PENCILLER_ROLES and name)),
         links=tuple(_links(agreed, mb, mu, md, al)),
         kavita_ids={
-            "aniListId": _int(agreed.get("anilist")) if al else (0 if agreed.get("anilist") else None),
+            "aniListId": (
+                _int(agreed.get("anilist")) if al else (0 if agreed.get("anilist") or "anilist" in declined else None)
+            ),
             "malId": _int(agreed.get("myanimelist")),
             "mangaBakaId": _int(agreed.get("mangabaka")) if mb else None,
         },
@@ -172,8 +176,9 @@ def stored(conn: db.Connection, series_id: int, rules: tags.Rules) -> SeriesFiel
     known = conn.execute(
         "SELECT source, origin, source_id FROM series_source_id WHERE series_id = %s", (series_id,)
     ).fetchall()
-    agreed, _ = ids.resolve([tuple(r) for r in known])
-    return fields(records, agreed, rules)
+    rows = [tuple(r) for r in known]
+    agreed, _ = ids.resolve(rows)
+    return fields(records, agreed, rules, declined=ids.declined(rows))
 
 
 def _status(mb: MangaBakaSeries | None, al: AniListMedia | None, md_attr: MangaDexAttributes) -> int | None:
