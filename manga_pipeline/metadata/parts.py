@@ -1,6 +1,6 @@
 """Split chapter runs (SPEC "Retroactive updates", Split chapters): what a run is, and the parts a joined file holds.
 
-Pure: the callers read the published files and pass them in.
+Pure: the callers read the published files, or a source's listing, and pass them in.
 """
 
 from collections.abc import Iterable
@@ -119,6 +119,25 @@ def _top(held_parts: set[int]) -> int:
         top += 1
     beyond = held_parts - set(range(1, top + 1))
     return top if not beyond or (beyond == {EXTRA} and top in EXTRA_BESIDE) else 0
+
+
+def listed_runs(keys: Iterable[Key]) -> dict[Key, Key]:
+    """Return each part of a listing's part runs, by its key, with its whole chapter N's key.
+
+    A part run: of 1 season and side label, parts N.1 … N.k (k ≥ 2, every number from .1 to .k) as `runs` reads them:
+    beside 2 or 3 parts an N.5 is an extra chapter, not a part; any other part beyond .k leaves the numbers as they are.
+    """
+    groups: dict[Key, dict[int, Key]] = {}
+    for key in keys:
+        season, side, number = key
+        if (p := _part(number)) is not None:
+            groups.setdefault((season, side, str(p[0])), {})[p[1]] = key
+    out: dict[Key, Key] = {}
+    for whole, by_part in groups.items():
+        top = _top(set(by_part))
+        if top >= MIN_PARTS:
+            out |= {by_part[j]: whole for j in range(1, top + 1)}
+    return out
 
 
 def held(season: str | None, number: str | None, joined: int | None) -> set[Key]:
