@@ -98,6 +98,7 @@ def _known(conn: db.Connection, series_id: int, files: list[db.Row]) -> list[val
             "key": validation.chapter_key(r["identity"]),
             "page_phashes": phashes.get(r["id"]),
             "strip_length": r["strip_length"],
+            "file": r["library_path"],
         }
         for r in files
     ]

@@ -30,11 +30,12 @@ type ChapterKey = tuple[str | None, str | None, str | None]
 
 
 class Published(TypedDict):
-    """What the checks read of a published file of the series: its chapter key and its measurements."""
+    """What the checks read of a published file of the series: its chapter key, measurements and file label."""
 
     key: ChapterKey
     page_phashes: list[str] | None
     strip_length: int | None
+    file: str
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,10 @@ def _rotated(members: list[tuple[str, bytes]]) -> str | None:
 
 
 class HammingIndex:
-    """Exact radius search over 64-bit hashes by multi-index hashing (pigeonhole over radius + 1 bit bands)."""
+    """Exact radius search over 64-bit hashes by multi-index hashing (pigeonhole over radius + 1 bit bands).
+
+    Tracks the file labels added for each hash so `matches(h)` returns every file holding a hash within `radius` bits.
+    """
 
     def __init__(self, radius: int) -> None:
         """Partition 64 bits into radius + 1 bands for exact Hamming search up to radius."""
@@ -125,29 +129,32 @@ class HammingIndex:
         cuts = [round(i * 64 / (radius + 1)) for i in range(radius + 2)]
         self._bands = [(lo, (1 << (hi - lo)) - 1) for lo, hi in itertools.pairwise(cuts)]
         self._tables: list[dict[int, list[int]]] = [{} for _ in self._bands]
-        self._seen: set[int] = set()
+        self._files: dict[int, set[str]] = {}
 
-    def add(self, h: int) -> None:
-        """Insert a 64-bit integer hash into the index (idempotent)."""
-        if h in self._seen:
-            return
-        self._seen.add(h)
+    def add(self, h: int, file: str) -> None:
+        """Insert a 64-bit integer hash for `file` into the index (idempotent per (h, file))."""
+        owners = self._files.get(h)
+        if owners is None:
+            self._files[h] = {file}
+            for (lo, mask), table in zip(self._bands, self._tables, strict=True):
+                table.setdefault((h >> lo) & mask, []).append(h)
+        else:
+            owners.add(file)
+
+    def matches(self, h: int) -> set[str]:
+        """Return all file labels holding an added hash within self._radius bits of h."""
+        found: set[str] = set()
         for (lo, mask), table in zip(self._bands, self._tables, strict=True):
-            table.setdefault((h >> lo) & mask, []).append(h)
-
-    def matches(self, h: int) -> bool:
-        """Return whether any added hash is within self._radius bits of h."""
-        return any(
-            (h ^ c).bit_count() <= self._radius
-            for (lo, mask), table in zip(self._bands, self._tables, strict=True)
-            for c in table.get((h >> lo) & mask, ())
-        )
+            for c in table.get((h >> lo) & mask, ()):
+                if (h ^ c).bit_count() <= self._radius:
+                    found.update(self._files[c])
+        return found
 
 
 def _mislabelled[P: Published](
     pages: list[images.MeasuredPage], key: ChapterKey, published: Sequence[P], same: Callable[[P], bool]
 ) -> str | None:
-    """Why the pages look like another chapter's, or None."""
+    """Why the pages look like another chapter's (naming the top matched published file and its count), or None."""
     measured = [(p, phashes) for p in published if (phashes := p["page_phashes"])]  # [] for no content page
     if len(measured) < MIN_PUBLISHED:
         return None
@@ -160,14 +167,24 @@ def _mislabelled[P: Published](
         if p["key"] == key and same(p):
             continue
         for o in phashes:
-            index.add(int(o, 16))
+            index.add(int(o, 16), p["file"])
             has_other = True
     if not has_other:
         return None
-    matched = sum(index.matches(int(h, 16)) for h in ours)
+    matched = 0
+    by_file: Counter[str] = Counter()
+    for h in ours:
+        hits = index.matches(int(h, 16))
+        if hits:
+            matched += 1
+            by_file.update(hits)
     if matched < MISLABEL_SHARE * len(ours):
         return None
-    return f"mislabelled: {matched} of {len(ours)} non-blank pages repeat pages of other published chapters"
+    top_file, top_count = min(by_file.items(), key=lambda item: (-item[1], item[0]))
+    return (
+        f"mislabelled: {matched} of {len(ours)} non-blank pages repeat pages of other published chapters"
+        f" (most: {top_file}, {top_count} page(s))"
+    )
 
 
 def _duplicates(pages: list[images.MeasuredPage]) -> list[str]:

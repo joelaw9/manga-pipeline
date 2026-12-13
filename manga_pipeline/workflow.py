@@ -12,14 +12,16 @@ import logging
 import os
 import re
 import socket
+import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal, TypedDict, final
+from pathlib import PurePosixPath
+from typing import Literal, NamedTuple, TypedDict, final
 
-from manga_pipeline import config, db, lock, notify, strip
+from manga_pipeline import config, db, errors, lock, notify, strip
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
@@ -526,6 +528,7 @@ def work(ctx: Context, chapter: db.Row, stage: Stage) -> OUTCOMES | ClaimLost | 
     if db.in_transaction(ctx.conn):
         msg = "a stage must run with no transaction open"
         raise RuntimeError(msg)
+    start = time.monotonic()
     try:
         with share_errors():
             outcome = stage(ctx, chapter)
@@ -548,7 +551,7 @@ def work(ctx: Context, chapter: db.Row, stage: Stage) -> OUTCOMES | ClaimLost | 
     checked = _checked_outcome(outcome, stage)
     outcome, recorded = _record_outcome(ctx, chapter, checked)
     if recorded:  # else _finish logged that it was dropped
-        _count(ctx, chapter, outcome)
+        _count(ctx, chapter, outcome, time.monotonic() - start)
     return outcome
 
 
@@ -574,26 +577,27 @@ def _record_outcome(ctx: Context, chapter: db.Row, outcome: OUTCOMES) -> tuple[O
         return failed, _finish(ctx, chapter, failed)
 
 
-def _count(ctx: Context, chapter: db.Row, outcome: OUTCOMES) -> None:
+def _count(ctx: Context, chapter: db.Row, outcome: OUTCOMES, elapsed: float) -> None:
     """Count a recorded outcome in the run and log its 1 line (needs_human logged its own reason)."""
     if isinstance(outcome, Failed):
         ctx.failed.add(chapter["id"])
         ctx.counts["failed"] += 1
-        log.warning("%s: %s failed: %s", ctx.part, _name(chapter), outcome.error)
+        log.warning("%s: %s failed: %s elapsed=%.2fs", ctx.part, _name(chapter), outcome.error, elapsed)
     elif isinstance(outcome, Waiting):
         ctx.counts["waiting"] += 1
-        log.info("%s: %s waits on %s", ctx.part, _name(chapter), outcome.on)
+        log.info("%s: %s waits on %s elapsed=%.2fs", ctx.part, _name(chapter), outcome.on, elapsed)
     elif isinstance(outcome, Dropped):
         ctx.counts["dropped"] += 1
-        log.info("%s: %s dropped: %s", ctx.part, _name(chapter), outcome.reason)
+        log.info("%s: %s dropped: %s elapsed=%.2fs", ctx.part, _name(chapter), outcome.reason, elapsed)
     elif isinstance(outcome, NeedsHuman):
-        ctx.counts["needs_human"] += 1  # needs_human logged the reason
+        ctx.counts["needs_human"] += 1
+        log.info("%s: %s needs_human elapsed=%.2fs", ctx.part, _name(chapter), elapsed)
     elif isinstance(outcome, Ready):
         ctx.counts["ready"] += 1
-        log.info("%s: %s scanned, ready again", ctx.part, _name(chapter))
+        log.info("%s: %s scanned, ready again elapsed=%.2fs", ctx.part, _name(chapter), elapsed)
     else:
         ctx.counts["done"] += 1
-        log.info("%s: %s done", ctx.part, _name(chapter))
+        log.info("%s: %s done elapsed=%.2fs", ctx.part, _name(chapter), elapsed)
 
 
 def _name(chapter: db.Row) -> str:
@@ -789,17 +793,197 @@ def human_line(kind: Literal["chapter", "series"], row: db.Row, reason: str) -> 
     return f"series {row['id']} ({row['name']}): {reason}", fix
 
 
-def retry_chapter(conn: db.Connection, chapter_id: int) -> None:
-    """Make a needs_human chapter ready again at the stage where it stopped, with its attempts at 0."""
+_STAGED_COLUMNS = ("staged_path", "staged_size", "convert_result", "output_pages")
+_COMICINFO_COLUMNS = (
+    "library_path",
+    "comicinfo_series",
+    "comicinfo_volume",
+    "comicinfo_number",
+    "comicinfo_title",
+    "comicinfo_date",
+    "naming_kind",
+    "naming_volume_source",
+    "naming_unedited",
+)
+_RETRY_CHAPTER_QUERY = (
+    "SELECT c.id, c.kind, c.stage, c.status, c.staged_path, c.staged_size, c.library_path,"
+    " c.published_file_id, c.convert_result, s.folder AS series_folder"
+    " FROM chapter c JOIN series s ON s.id = c.series_id WHERE c.id = %s"
+)
+_RETRY_SERIES_QUERY = (
+    "SELECT c.id, c.kind, c.stage, c.status, c.staged_path, c.staged_size, c.library_path,"
+    " c.published_file_id, c.convert_result, s.folder AS series_folder"
+    " FROM chapter c JOIN series s ON s.id = c.series_id"
+    " WHERE c.series_id = %s AND c.status = 'needs_human' ORDER BY c.id"
+)
+
+
+def _staged_disk_state(cfg: config.Config, row: db.Row) -> tuple[bool, bool]:
+    """Return (staged_missing, target_placed) on disk; Refused when the share is unmounted or unreadable."""
+    try:
+        if not config.share_present(cfg, suwayomi_client.MANGAS_FOLDER):
+            msg = (
+                f"the share is not mounted (share folders or {config.OWNER_FILE} missing):"
+                f" cannot check staged file for chapter {row['id']}"
+            )
+            raise Refused(msg)
+        staged = config.to_local(cfg, row["staged_path"])
+        staged_missing = not errors.exists(staged)
+        target_placed = False
+        if (
+            staged_missing
+            and row["stage"] == "publish"
+            and row["published_file_id"] is None
+            and row["library_path"] is not None
+        ):
+            target_stored = (
+                f"{row['series_folder']}/{PurePosixPath(row['library_path']).name}"
+                if row["series_folder"] is not None
+                else row["library_path"]
+            )
+            if unusable_here(target_stored):
+                msg = (
+                    f"chapter {row['id']}: cannot verify whether the library file {target_stored} was already"
+                    " placed from this machine"
+                )
+                raise Refused(msg)
+            target = config.to_local(cfg, target_stored)
+            try:
+                target_placed = target.stat().st_size == row["staged_size"]
+            except FileNotFoundError as e:
+                if errors.dropped_share(e):
+                    raise
+                target_placed = False
+    except OSError as e:
+        if is_share_error(e):
+            msg = f"cannot check staged file for chapter {row['id']}: {e}"
+            raise Refused(msg) from e
+        raise
+    return staged_missing, target_placed
+
+
+class _StagedCheck(NamedTuple):
+    stage: str
+    staged_path: str | None
+    staged_size: int | None
+    library_path: str | None
+    series_folder: str | None
+    staged_missing: bool
+    target_placed: bool
+
+
+def _check_staged(cfg: config.Config, row: db.Row) -> _StagedCheck:
+    staged_missing, target_placed = _staged_disk_state(cfg, row)
+    return _StagedCheck(
+        row["stage"],
+        row["staged_path"],
+        row["staged_size"],
+        row["library_path"],
+        row["series_folder"],
+        staged_missing,
+        target_placed,
+    )
+
+
+def _same_staged_row(row: db.Row, checked: _StagedCheck) -> bool:
+    return (
+        row["stage"] == checked.stage
+        and row["staged_path"] == checked.staged_path
+        and row["staged_size"] == checked.staged_size
+        and row["library_path"] == checked.library_path
+        and row["series_folder"] == checked.series_folder
+    )
+
+
+def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
+    """Return why a lost-staged chapter at publish was already published or queued (by its file row), else None."""
+    if row["published_file_id"] is not None:
+        pf = conn.execute(
+            "SELECT pending_path, pending_staged, junk_chapter FROM published_file WHERE id = %s",
+            (row["published_file_id"],),
+        ).fetchone()
+        if pf is not None:
+            if pf["pending_staged"] == row["staged_path"] and pf["pending_path"] == row["library_path"]:
+                return (
+                    f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
+                    " already has it queued"
+                )
+            if pf["junk_chapter"] == row["id"]:
+                return (
+                    f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
+                    " was already replaced"
+                )
+        return None
+    pf = conn.execute("SELECT id FROM published_file WHERE junk_chapter = %s LIMIT 1", (row["id"],)).fetchone()
+    if pf is not None:
+        return f"chapter {row['id']}: staged file is gone, but published file {pf['id']} was already published"
+    return None
+
+
+def _rewind_lost_staged(conn: db.Connection, row: db.Row) -> None:
+    """Send a chapter whose staged file is missing back to convert (or comicinfo for a non-converted rewrite)."""
+    if row["kind"] == "rewrite" and row["convert_result"] is None:
+        target_stage = "comicinfo"
+        clear_cols: tuple[str, ...] = ("staged_path", "staged_size")
+    else:
+        target_stage = "convert"
+        clear_cols = (*_STAGED_COLUMNS, *_COMICINFO_COLUMNS) if row["kind"] == "download" else _STAGED_COLUMNS
+    clears = sql.SQL(", ").join(sql.SQL("{} = NULL").format(sql.Identifier(c)) for c in clear_cols)
+    conn.execute(
+        sql.SQL("""UPDATE chapter SET stage = %s, status = 'ready', attempts = 0, retry_after = NULL,
+            updated_at = %s, {clears}
+        WHERE id = %s""").format(clears=clears),
+        (target_stage, db.now(conn), row["id"]),
+    )
+    log.info("chapter %s: staged file %s is missing; returning to %s", row["id"], row["staged_path"], target_stage)
+
+
+def _needs_staged_check(row: db.Row) -> bool:
+    return row["stage"] in ("comicinfo", "publish") and row["staged_path"] is not None
+
+
+def _retry_one(conn: db.Connection, row: db.Row, checked: _StagedCheck | None) -> None:
+    """Make 1 needs_human chapter ready (or rewind it when its staged file is missing); inside a transaction."""
+    if _needs_staged_check(row):
+        if checked is None or not _same_staged_row(row, checked):
+            msg = f"chapter {row['id']} changed during retry; run retry again"
+            raise Refused(msg)
+        if checked.staged_missing:
+            if row["stage"] == "publish":
+                if why := _publish_already_happened(conn, row):
+                    raise Refused(why)
+                if checked.target_placed:
+                    _ready_again(conn, sql.SQL("id = %s"), int(row["id"]))
+                    return
+            _rewind_lost_staged(conn, row)
+            return
+    _ready_again(conn, sql.SQL("id = %s"), int(row["id"]))
+
+
+def retry_chapter(cfg: config.Config, conn: db.Connection, chapter_id: int) -> None:
+    """Make a needs_human chapter ready again at the stage where it stopped, with its attempts at 0.
+
+    A chapter at comicinfo or publish whose staged file is missing on disk goes back to convert (or comicinfo for a
+    non-converted rewrite) with its staged columns cleared, unless its published file row shows the publish already
+    happened (Refused) or its library file is already in place at the staged size (stays ready at publish).
+    """
+    pre = conn.execute(_RETRY_CHAPTER_QUERY, (chapter_id,)).fetchone()
+    if pre is None:
+        msg = f"no chapter {chapter_id}"
+        raise Refused(msg)
+    if pre["status"] != "needs_human":
+        msg = f"chapter {chapter_id} is {pre['status']}, not needs_human"
+        raise Refused(msg)
+    checked = _check_staged(cfg, pre) if _needs_staged_check(pre) else None
     with db.transaction(conn):
-        row = conn.execute("SELECT status FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
+        row = conn.execute(_RETRY_CHAPTER_QUERY, (chapter_id,)).fetchone()
         if row is None:
             msg = f"no chapter {chapter_id}"
             raise Refused(msg)
         if row["status"] != "needs_human":
             msg = f"chapter {chapter_id} is {row['status']}, not needs_human"
             raise Refused(msg)
-        _ready_again(conn, sql.SQL("id = %s"), chapter_id)
+        _retry_one(conn, row, checked)
 
 
 def ready_junk(conn: db.Connection, chapter_ids: Sequence[int]) -> list[int]:
@@ -822,27 +1006,49 @@ def ready_junk(conn: db.Connection, chapter_ids: Sequence[int]) -> list[int]:
     return sorted([r["id"] for r in held] + [r["id"] for r in waited])
 
 
-def retry_series(conn: db.Connection, series_id: int) -> None:
+def _check_series_retryable(row: db.Row | None, series_id: int) -> db.Row:
+    if row is None:
+        msg = f"no series {series_id}"
+        raise Refused(msg)
+    if row["origin"] == "new" and row["admitted_at"] is None:
+        msg = (
+            f"series {series_id} is a new series not yet admitted: series link {series_id}'s manga or folder to a "
+            f"Kavita series, or series new {series_id} [--name NAME]"
+        )
+        raise Refused(msg)
+    return row
+
+
+def retry_series(cfg: config.Config, conn: db.Connection, series_id: int) -> None:
     """Make a series ok (reason cleared), and its needs_human chapters ready again at their stages, attempts 0.
 
+    Each needs_human chapter at comicinfo or publish is checked for a lost staged file as retry_chapter checks it:
+    rewound when missing, or refusing the whole command atomically when already published or the share is unmounted.
     Refused when neither the series nor any of its chapters is needs_human, and for a new series not yet admitted
     (SPEC "Series identification": `series link` or `series new` settles it).
     """
+    pre_series = _check_series_retryable(
+        conn.execute("SELECT status, origin, admitted_at FROM series WHERE id = %s", (series_id,)).fetchone(),
+        series_id,
+    )
+    pre_chapters = conn.execute(_RETRY_SERIES_QUERY, (series_id,)).fetchall()
+    if pre_series["status"] != "needs_human" and not pre_chapters:
+        msg = f"series {series_id} is {pre_series['status']} and has no needs_human chapter"
+        raise Refused(msg)
+    checked: dict[int, _StagedCheck] = {
+        int(ch["id"]): _check_staged(cfg, ch) for ch in pre_chapters if _needs_staged_check(ch)
+    }
     with db.transaction(conn):
-        row = conn.execute("SELECT status, origin, admitted_at FROM series WHERE id = %s", (series_id,)).fetchone()
-        if row is None:
-            msg = f"no series {series_id}"
-            raise Refused(msg)
-        if row["origin"] == "new" and row["admitted_at"] is None:
-            msg = (
-                f"series {series_id} is a new series not yet admitted: series link {series_id}'s manga or folder to a "
-                f"Kavita series, or series new {series_id} [--name NAME]"
-            )
-            raise Refused(msg)
-        chapters = _ready_again(conn, sql.SQL("series_id = %s AND status = 'needs_human'"), series_id)
+        row = _check_series_retryable(
+            conn.execute("SELECT status, origin, admitted_at FROM series WHERE id = %s", (series_id,)).fetchone(),
+            series_id,
+        )
+        chapters = conn.execute(_RETRY_SERIES_QUERY, (series_id,)).fetchall()
         if row["status"] != "needs_human" and not chapters:
             msg = f"series {series_id} is {row['status']} and has no needs_human chapter"
             raise Refused(msg)
+        for ch in chapters:
+            _retry_one(conn, ch, checked.get(int(ch["id"])))
         conn.execute("UPDATE series SET status = 'ok', status_reason = NULL WHERE id = %s", (series_id,))
         conn.execute("DELETE FROM meta WHERE key = 'intake.baseline_pass_at'")
 

@@ -23,7 +23,7 @@ Validate reads every page of the download in full, in archive order, in this ord
 | an archive that cannot be read (broken, truncated, CRC error, encrypted), no pages, a zero-byte page, a page of a known format that does not decode (including one above Pillow's 250 MP decompression-bomb limit, `Image.MAX_IMAGE_PIXELS = 125_000_000`) | bad download: re-downloaded (above) |
 | a page of unknown format (by its first bytes) | `needs_human` |
 | a page with an EXIF orientation that turns or mirrors it (2 to 8) | `needs_human` |
-| mislabelled: at least 90 % of its non-blank pages within pHash Hamming distance 6 of a non-blank page of the series' published files of other chapters (another season, side label or number, or another volume where the volume tells chapters apart: Library copies) | `needs_human` |
+| mislabelled: at least 90 % of its non-blank pages within pHash Hamming distance 6 of a non-blank page of the series' published files of other chapters (another season, side label or number, or another volume where the volume tells chapters apart: Library copies); the note names the published file with the most matched pages and its count | `needs_human` |
 | a `ComicInfo.xml` that cannot be read or does not parse (an empty one included) | noted (`status`), kept: its fields are ignored, as by every reader (discover takes no number from it; the comicinfo stage writes a new one) |
 | the same page bytes twice | noted (`status`), kept |
 | blank pages (luma deviation below 3 on a 64 × 64 thumbnail), cover-named pages left out | noted (`status`), kept |

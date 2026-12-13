@@ -9,10 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import cli, db, lock, pause, preflight, status
+from manga_pipeline import cli, db, lock, pause, preflight, status, workflow
+from manga_pipeline.junk import review
 
 from tests import base_cfg, pg
-from tests.builders import running
+from tests.builders import add_chapter, add_series, chapter, one, present, running
 from tests.test_cli import adopt, log_files, make_site, site_cfg
 from tests.timing import budget
 
@@ -258,3 +259,248 @@ def test_every_unit_runs_its_command_scheduled(command):
     assert words[1:] == ["-m", "manga_pipeline.cli", "--scheduled", *command.replace("-", " ").split()], (
         "SPEC 'Parts': the timers start each command with --scheduled"
     )
+
+
+# --- state pause --stop-runs
+
+
+@budget(load="db", seconds=2)
+def test_state_pause_stop_runs_ends_held_part_locks_and_records_stopped(site, capsys):
+    """--stop-runs sets the pause, terminates sessions holding part run locks, and records them as stopped."""
+    adopt(site)
+    cfg = site_cfg(site)
+    with closing(db.connect(cfg)) as setup, db.transaction(setup):
+        workflow.set_meta(setup, "intake.last_start", "2026-01-01T00:00:00+00:00")
+        workflow.set_meta(setup, "process@win.local.last_start", "2026-01-01T00:05:00+00:00")
+    intake_conn = db.open_database(cfg, builds=False)
+    proc_conn = db.open_database(cfg, builds=False)
+    try:
+        with (
+            lock.held(intake_conn, cfg, ("intake",), lock.SHARED, automation=True),
+            lock.held(proc_conn, cfg, ("process@win.local",), lock.SHARED, automation=True),
+        ):
+            assert main(site, "state", "pause", "--stop-runs") == 0, "--stop-runs exits 0 after stopping runs"
+            out = capsys.readouterr().out
+            assert "automation paused since" in out
+            assert "no scheduled run is running" in out
+            with closing(db.connect(cfg)) as check:
+                assert pause.paused(check) is not None, "the pause is recorded"
+                assert pause.waiting(check) == 0, "no scheduled run holds AUTOMATION after --stop-runs"
+                for owner in ("intake", "process@win.local"):
+                    assert not one(check, db.sql.SQL("SELECT {}").format(lock.held_sql(db.sql.Literal(owner)))), (
+                        f"{owner}'s run lock is released once its session is terminated"
+                    )
+                    assert workflow.get_meta(check, f"{owner}.last_result") == "stopped", (
+                        f"{owner} is recorded as stopped"
+                    )
+                    assert workflow.get_meta(check, f"{owner}.last_end") is not None, (
+                        f"{owner} has a last_end timestamp"
+                    )
+    finally:
+        intake_conn.close()
+        proc_conn.close()
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("locks", "idle"),
+    [(("intake", "source"), lock.SHARED), ((), lock.EXCLUSIVE), (("custom-future-lock",), lock.SHARED)],
+    ids=["source-switch", "exclusive-idle", "unknown-lock"],
+)
+def test_state_pause_stop_runs_does_not_terminate_non_part_commands(site, locks, idle):
+    """Non-part locks (source, exclusive IDLE, unknown future locks) are left alone by --stop-runs."""
+    adopt(site)
+    cfg = site_cfg(site)
+    with closing(db.open_database(cfg, builds=False)) as other, lock.held(other, cfg, locks, idle):
+        assert main(site, "state", "pause", "--stop-runs") == 0
+        assert one(other, "SELECT 1") == 1, "non-part session stays alive"
+
+
+@budget(load="db")
+def test_state_pause_stop_runs_twice_waits_like_plain_state_pause(site, monkeypatch, capsys):
+    """A second --stop-runs finds no run lock held, keeps the pause, and waits on remaining scheduled runs."""
+    adopt(site)
+    cfg = site_cfg(site)
+    with (
+        closing(db.open_database(cfg, builds=False)) as intake_conn,
+        lock.held(intake_conn, cfg, ("intake",), lock.SHARED, automation=True),
+    ):
+        assert main(site, "state", "pause", "--stop-runs") == 0
+    with closing(db.open_database(cfg, builds=False)) as check:
+        first_pause = pause.paused(check)
+    sleeps = []
+    with ExitStack() as watch_run:
+        conn = watch_run.enter_context(closing(db.open_database(cfg, builds=False)))
+        watch_run.enter_context(lock.held(conn, cfg, (), automation=True))
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            assert len(sleeps) < 3, "never hang"
+            watch_run.close()
+
+        monkeypatch.setattr(cli.time, "sleep", sleep)
+        capsys.readouterr()
+        assert main(site, "state", "pause", "--stop-runs") == 0
+    assert sleeps == [cli.PAUSE_POLL], "with no part run lock held, --stop-runs waits just like state pause"
+    out = capsys.readouterr().out
+    assert "stopped " not in out, "no part run was stopped on the second call"
+    with closing(db.open_database(cfg, builds=False)) as check:
+        assert pause.paused(check) == first_pause, "the existing pause timestamp is kept"
+
+
+@budget(load="db")
+def test_state_pause_without_stop_runs_leaves_part_session_alive(site, monkeypatch):
+    """Plain `state pause` waits without terminating a session holding a part's run lock."""
+    adopt(site)
+    cfg = site_cfg(site)
+    still_held = []
+    with ExitStack() as run:
+        conn = run.enter_context(closing(db.open_database(cfg, builds=False)))
+        run.enter_context(lock.held(conn, cfg, ("intake",), lock.SHARED, automation=True))
+
+        def sleep(_seconds):
+            with closing(db.connect(cfg)) as check:
+                still_held.append(one(check, db.sql.SQL("SELECT {}").format(lock.held_sql(db.sql.Literal("intake")))))
+            run.close()
+
+        monkeypatch.setattr(cli.time, "sleep", sleep)
+        assert main(site, "state", "pause") == 0
+    assert still_held == [True], "plain state pause does not terminate a held part run lock"
+
+
+@budget(load="db", seconds=2)
+def test_claim_held_by_stopped_run_is_freed_as_dead_claim_on_next_claim(site):
+    """A chapter claimed by a run stopped via --stop-runs is freed as a dead owner's claim on the next claim."""
+    adopt(site)
+    cfg = site_cfg(site)
+    with closing(db.connect(cfg)) as setup:
+        sid = add_series(setup, "Alpha")
+        cid = add_chapter(setup, sid, "c1", "convert", number=1)
+        with db.transaction(setup):
+            setup.execute(
+                "UPDATE chapter SET status = 'claimed', claimed_by = 'process@remote', claim_count = 1 WHERE id = %s",
+                (cid,),
+            )
+    remote = db.open_database(cfg, builds=False)
+    try:
+        with lock.held(remote, cfg, ("process@remote",), lock.SHARED, automation=True):
+            assert main(site, "state", "pause", "--stop-runs") == 0
+    finally:
+        remote.close()
+    with closing(db.connect(cfg)) as conn:
+        ctx = workflow.context(cfg, conn, "process")
+        reclaimed = present(workflow.claim(ctx, ("convert",)))
+        assert reclaimed["id"] == cid, "dead claim from the stopped run is freed and claimed by the next run"
+        assert chapter(conn, cid)["claimed_by"] == ctx.owner
+
+
+@budget(load="db", seconds=2)
+def test_state_pause_stop_runs_stops_run_acquiring_part_lock_during_wait(site, monkeypatch):
+    """A scheduled run that takes its part lock after the initial stop_runs pass is caught inside the wait loop."""
+    adopt(site)
+    cfg = site_cfg(site)
+    late = db.open_database(cfg, builds=False)
+    real_stop = pause.stop_runs
+    calls = 0
+
+    def stop_with_late_arrival(conn):
+        nonlocal calls
+        calls += 1
+        result = real_stop(conn)
+        if calls == 1:
+            # Simulate a scheduled run that already held AUTOMATION taking its part lock right after pass 1.
+            late.execute("SELECT pg_try_advisory_lock(%s, hashtext(%s))", (lock.NAMESPACE, "export"))
+        return result
+
+    try:
+        with lock.held(late, cfg, (), automation=True):
+            monkeypatch.setattr(pause, "stop_runs", stop_with_late_arrival)
+            assert main(site, "state", "pause", "--stop-runs") == 0
+        assert calls == 2, "second stop_runs inside the wait loop catches and terminates the late lock holder"
+        with closing(db.connect(cfg)) as check:
+            assert workflow.get_meta(check, "export.last_result") == "stopped"
+    finally:
+        late.close()
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("still_alive", "want_stopped"),
+    [(True, ["intake"]), (False, [])],
+    ids=["slow-teardown-still-in-pg-stat-activity", "already-gone-before-signal"],
+)
+def test_stop_runs_records_stopped_only_when_false_terminate_backend_is_still_alive(
+    site, monkeypatch, still_alive, want_stopped
+):
+    """When pg_terminate_backend returns False, stop_runs records stopped iff the pid is still in pg_stat_activity."""
+    adopt(site)
+    cfg = site_cfg(site)
+    with closing(db.connect(cfg)) as conn:
+        live_pid = one(conn, "SELECT pg_backend_pid()")
+        pid = live_pid if still_alive else -1
+        monkeypatch.setattr(lock, "run_lock_holders", lambda _conn, _owners: [(pid, "intake")])
+        real_one_row = db.one_row
+
+        def fake_one_row(c, query, params=()):
+            if "pg_terminate_backend" in str(query):
+                return db.row(pg_terminate_backend=False)
+            return real_one_row(c, query, params)
+
+        monkeypatch.setattr(db, "one_row", fake_one_row)
+        stopped = pause.stop_runs(conn)
+        assert stopped == want_stopped
+        if want_stopped:
+            assert workflow.get_meta(conn, "intake.last_result") == "stopped"
+            assert workflow.get_meta(conn, "intake.last_end") is not None
+        else:
+            assert workflow.get_meta(conn, "intake.last_result") is None
+
+
+@budget(load="db")
+def test_state_pause_stop_runs_clears_review_open_when_stopping_junk_review(site):
+    """Stopping a junk-review run also clears review_open so in-flight Claude junk commands are refused at once."""
+    adopt(site)
+    cfg = site_cfg(site)
+    with closing(db.connect(cfg)) as setup, db.transaction(setup):
+        setup.execute(
+            """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at, review_id, review_open)
+            VALUES ('alpha', 'page', 'k1', 'ocr', 'f1', 't', 'rev1', 1)"""
+        )
+    review_conn = db.open_database(cfg, builds=False)
+    try:
+        with lock.held(review_conn, cfg, ("junk-review",), lock.SHARED, automation=True):
+            assert main(site, "state", "pause", "--stop-runs") == 0
+    finally:
+        review_conn.close()
+    with closing(db.connect(cfg)) as check:
+        assert workflow.get_meta(check, "junk-review.last_result") == "stopped"
+        assert one(check, "SELECT count(*) FROM junk_candidate WHERE review_open = 1") == 0, (
+            "stopping junk-review must clear review_open immediately"
+        )
+        with pytest.raises(workflow.Refused, match="this review has ended"):
+            review.listing(check, cfg, "rev1")
+        assert one(check, "SELECT count(*) FROM junk_candidate WHERE review_open = 1") == 0, (
+            "a stopped review_id must not re-open review_open on a later junk list"
+        )
+
+
+@budget(load="db")
+def test_state_pause_stop_runs_sleeps_instead_of_spinning_on_slow_teardown(site, monkeypatch, capsys):
+    """If an already-signalled run is still tearing down, state pause --stop-runs sleeps instead of busy-spinning."""
+    adopt(site)
+    sleeps = []
+    waiting_calls = 0
+
+    def fake_waiting(_conn):
+        nonlocal waiting_calls
+        waiting_calls += 1
+        return 1 if waiting_calls <= 2 else 0
+
+    monkeypatch.setattr(pause, "waiting", fake_waiting)
+    monkeypatch.setattr(pause, "stop_runs", lambda _conn: ["intake"])
+    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    assert main(site, "state", "pause", "--stop-runs") == 0
+    assert sleeps == [cli.PAUSE_POLL, cli.PAUSE_POLL], "already-signalled owner falls through to PAUSE_POLL sleep"
+    out = capsys.readouterr().out
+    assert out.count("stopped 1 run(s): intake") == 1, "each signalled owner is printed once"
+    assert "waiting for 1 scheduled run(s) to end" in out

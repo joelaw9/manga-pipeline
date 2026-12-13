@@ -113,7 +113,7 @@ def test_retry_closes_a_stranded_chapter_held_for_a_person_and_frees_its_new_fil
     with closing(db.connect(world.cfg)) as conn:
         with pytest.raises(workflow.Refused, match="download renamed"):
             cli.chapter_drop(world.cfg, argparse.Namespace(chapter=stranded))
-        workflow.retry_chapter(conn, stranded)
+        workflow.retry_chapter(world.cfg, conn, stranded)
     world.run(process)
     assert by_path(world, old)[1:3] == ("junk", "done"), "retry: the next process drops it"
     world.run(process)

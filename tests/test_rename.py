@@ -967,7 +967,7 @@ def test_folder_moved_names_series_rename_when_kavita_folder_is_the_rename_targe
     assert not list((world.library / "Solo Leveling").glob("Ch.2*")), "nothing published while held"
 
     with closing(db.connect(world.cfg)) as conn:
-        workflow.retry_series(conn, sid)
+        workflow.retry_series(world.cfg, conn, sid)
     done, left = renamed(world, sid)
     assert ([p.series["id"] for p in done], left) == ([sid], []), "retry --series then series rename finishes it"
     assert world.rows("SELECT folder, comicinfo_series, localized_name FROM series WHERE id = %s", sid) == [

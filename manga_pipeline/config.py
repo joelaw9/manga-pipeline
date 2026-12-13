@@ -9,17 +9,24 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date
 from pathlib import Path, PurePath
-from typing import TypedDict, overload
+from typing import Literal, TypedDict, overload
 
 import yaml
+
+from manga_pipeline import errors
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "config.yaml"
 EXAMPLE = ROOT / "config.yaml.example"
 ENV_PREFIX = "MANGA_PIPELINE"
 LINK_FOLDER = "adopted"  # under paths.staging: hard links for adopted conversions and rebuilds
+OWNER_FILE = ".pipeline-owner"  # in paths.staging: holds the owning database's id (SPEC "State")
 INT = re.compile(r"-?[0-9]+")
 DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
+# A paths.<key> that names a folder (paths.kavita_path_map is a mapping)
+type FolderKey = Literal[
+    "downloads", "library", "staging", "retention", "scratch", "covers", "candidates", "naming_overrides", "ml_models"
+]
 
 
 # A YAML value as yaml.safe_load builds it (PyYAML's SafeConstructor): a scalar (a timestamp is a date or datetime,
@@ -533,3 +540,50 @@ def _kind(value: Yaml) -> str:
 
 def _dotted(parts: KeyPath) -> str:
     return ".".join(str(k) for k in parts)
+
+
+def owner_file(cfg: Config) -> Path:
+    """Return the share's owner file: it holds the id of the database that owns the share (SPEC "State")."""
+    return abs_path(cfg["paths"]["staging"]) / OWNER_FILE
+
+
+def missing_folders(cfg: Config, keys: Iterable[FolderKey | tuple[FolderKey, str]]) -> str | None:
+    """Return the problem text when any configured folder (or subfolder) does not exist, else None."""
+    problems: list[str] = []
+    for entry in keys:
+        key, sub = entry if isinstance(entry, tuple) else (entry, None)
+        folder = abs_path(cfg["paths"][key])
+        name = f"paths.{key}" if sub is None else f"the {sub} folder of paths.{key}"
+        folder = folder if sub is None else folder / sub
+        try:
+            if not folder.is_dir():
+                problems.append(f"{name} {folder} is not an existing folder")
+        except OSError as e:
+            problems.append(f"cannot read {name} {folder}: {e}")
+    if problems:
+        return f"{'; '.join(problems)} (the share is not mounted, or the folder was never made)"
+    return None
+
+
+def share_folders(cfg: Config, mangas_folder: str) -> str | None:
+    """Check share folders exist and paths.retention shares a filesystem with downloads, library and staging."""
+    missing = missing_folders(
+        cfg, ("downloads", ("downloads", mangas_folder), "library", "staging", "retention", "candidates", "covers")
+    )
+    if missing:
+        return missing
+    # Downloads move to retention by rename, staged CBZs rename into the library, and library files or adopted links
+    # hard-link between retention, staging and the library (SPEC "Retroactive updates"): none crosses filesystems.
+    retention = abs_path(cfg["paths"]["retention"])
+    for key in ("downloads", "library", "staging"):
+        try:
+            if abs_path(cfg["paths"][key]).stat().st_dev != retention.stat().st_dev:
+                return f"paths.retention is not on the same filesystem as paths.{key}"
+        except OSError as e:
+            return f"cannot read the filesystem of paths.{key} or paths.retention: {e}"
+    return None
+
+
+def share_present(cfg: Config, mangas_folder: str) -> bool:
+    """Return whether the share is mounted: its folders there and its owner file present (SPEC "Parts")."""
+    return share_folders(cfg, mangas_folder) is None and errors.exists(owner_file(cfg))

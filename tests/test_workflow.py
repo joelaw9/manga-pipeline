@@ -926,7 +926,7 @@ def test_retry_series_and_reset_clear_baseline_pass_at(ctx):
     with db.transaction(ctx.conn):
         workflow.needs_human(ctx.conn, "series", sid, "bad baseline")
         workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
-    workflow.retry_series(ctx.conn, sid)
+    workflow.retry_series(ctx.cfg, ctx.conn, sid)
     assert workflow.get_meta(ctx.conn, "intake.baseline_pass_at") is None
     with db.transaction(ctx.conn):
         workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
@@ -1029,6 +1029,29 @@ def test_is_dropped_and_not_dropped_agree(tmp_path, last_error, dropped):
 )
 def test_may_drop_at_a_droppable_stage_or_any_stage_naming_its_file(stage, file_id, want):
     assert workflow.may_drop(stage, file_id) is want, "DROPPABLE stages, and every stage for a chapter naming its file"
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("outcome", "snippet"),
+    [
+        (Done(), "done elapsed=1.25s"),
+        (Waiting("junk_decision"), "waits on junk_decision elapsed=1.25s"),
+        (Dropped("duplicate"), "dropped: duplicate elapsed=1.25s"),
+        (Failed("boom"), "failed: boom elapsed=1.25s"),
+        (NeedsHuman("held"), "needs_human elapsed=1.25s"),
+        (workflow.Ready(), "scanned, ready again elapsed=1.25s"),
+    ],
+    ids=["done", "waiting", "dropped", "failed", "needs_human", "ready"],
+)
+def test_work_outcome_log_lines_include_elapsed_seconds(ctx, monkeypatch, caplog, outcome, snippet):
+    """workflow.work logs elapsed=<seconds>s on every recorded outcome line."""
+    row = claimed(ctx)
+    ticks = iter([10.0, 11.25])
+    with monkeypatch.context() as mp, caplog.at_level("INFO", logger="manga_pipeline.workflow"):
+        mp.setattr(workflow.time, "monotonic", lambda: next(ticks, 11.25))
+        workflow.work(ctx, row, returns(outcome))
+    assert snippet in caplog.text, f"expected {snippet!r} in log output: {caplog.text!r}"
 
 
 @budget(load="db")

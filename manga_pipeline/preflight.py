@@ -9,15 +9,14 @@ import logging
 import shutil
 import sys
 import urllib.parse
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from PIL import features as pil_features
 
-from manga_pipeline import config, db, errors, fleet
+from manga_pipeline import config, db, fleet
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.convert import tools, vship
 from manga_pipeline.junk import ml_scorer, ocr
@@ -28,12 +27,8 @@ if sys.platform == "win32":
 log = logging.getLogger(__name__)
 HARD, SOFT = "hard", "soft"
 MIB = 1024 * 1024
-OWNER_FILE = ".pipeline-owner"
+OWNER_FILE = config.OWNER_FILE
 LONG_PATHS_KEY = r"SYSTEM\CurrentControlSet\Control\FileSystem"
-# A paths.<key> that names a folder (paths.kavita_path_map is a mapping)
-type FolderKey = Literal[
-    "downloads", "library", "staging", "retention", "scratch", "covers", "candidates", "naming_overrides", "ml_models"
-]
 
 
 @dataclass(frozen=True)
@@ -51,7 +46,7 @@ class PreflightError(RuntimeError):
 
 def owner_file(cfg: config.Config) -> Path:
     """Return the share's owner file: it holds the id of the database that owns the share (SPEC "State")."""
-    return config.abs_path(cfg["paths"]["staging"]) / OWNER_FILE
+    return config.owner_file(cfg)
 
 
 def share_present(cfg: config.Config) -> bool:
@@ -59,7 +54,7 @@ def share_present(cfg: config.Config) -> bool:
 
     paths.library can be the mount point itself, which is there while the share is not mounted; the owner file is not.
     """
-    return share_folders(cfg) is None and errors.exists(owner_file(cfg))
+    return config.share_present(cfg, suwayomi.MANGAS_FOLDER)
 
 
 def python_version(_cfg: config.Config, version: tuple[int | str, ...] = sys.version_info) -> str | None:
@@ -158,27 +153,9 @@ def folder_layout(cfg: config.Config) -> str | None:
     return "; ".join(problems) or None
 
 
-def _missing_folders(cfg: config.Config, keys: Iterable[FolderKey | tuple[FolderKey, str]]) -> str | None:
-    """keys: paths.<key> names, or (key, subfolder) for a folder below one."""
-    problems: list[str] = []
-    for entry in keys:
-        key, sub = entry if isinstance(entry, tuple) else (entry, None)
-        folder = config.abs_path(cfg["paths"][key])
-        name = f"paths.{key}" if sub is None else f"the {sub} folder of paths.{key}"
-        folder = folder if sub is None else folder / sub
-        try:
-            if not folder.is_dir():
-                problems.append(f"{name} {folder} is not an existing folder")
-        except OSError as e:
-            problems.append(f"cannot read {name} {folder}: {e}")
-    if problems:
-        return f"{'; '.join(problems)} (the share is not mounted, or the folder was never made)"
-    return None
-
-
 def staging_folder(cfg: config.Config) -> str | None:
     """Check that paths.staging is an existing folder."""
-    return _missing_folders(cfg, ("staging",))
+    return config.missing_folders(cfg, ("staging",))
 
 
 def share_folders(cfg: config.Config) -> str | None:
@@ -187,22 +164,7 @@ def share_folders(cfg: config.Config) -> str | None:
     The folders: paths.downloads and its Suwayomi mangas folder, paths.library, paths.staging, paths.retention,
     paths.candidates and paths.covers.
     """
-    missing = _missing_folders(
-        cfg,
-        ("downloads", ("downloads", suwayomi.MANGAS_FOLDER), "library", "staging", "retention", "candidates", "covers"),
-    )
-    if missing:
-        return missing
-    # Downloads move to retention by rename, staged CBZs rename into the library, and library files or adopted links
-    # hard-link between retention, staging and the library (SPEC "Retroactive updates"): none crosses filesystems.
-    retention = config.abs_path(cfg["paths"]["retention"])
-    for key in ("downloads", "library", "staging"):
-        try:
-            if config.abs_path(cfg["paths"][key]).stat().st_dev != retention.stat().st_dev:
-                return f"paths.retention is not on the same filesystem as paths.{key}"
-        except OSError as e:
-            return f"cannot read the filesystem of paths.{key} or paths.retention: {e}"
-    return None
+    return config.share_folders(cfg, suwayomi.MANGAS_FOLDER)
 
 
 def workflow_settings(cfg: config.Config) -> str | None:
@@ -376,7 +338,7 @@ def junk_word_lists(cfg: config.Config) -> str | None:
 
 def naming_overrides(cfg: config.Config) -> str | None:
     """Check that paths.naming_overrides is an existing folder."""
-    return _missing_folders(cfg, ("naming_overrides",))
+    return config.missing_folders(cfg, ("naming_overrides",))
 
 
 def long_paths_value() -> int | None:

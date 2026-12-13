@@ -177,7 +177,7 @@ def test_unsure_makes_the_chapter_needs_human_until_decided_and_retried(site):
     assert site.chapters() == [("junk", "needs_human", None)], "unsure: a person decides"
     with closing(db.connect(site.cfg)) as conn:
         review.decide(conn, [cand["id"]], "keep", None, db.now(conn))
-        workflow.retry_chapter(conn, site.rows("SELECT id FROM chapter")[0][0])
+        workflow.retry_chapter(site.cfg, conn, site.rows("SELECT id FROM chapter")[0][0])
     run_part(site.cfg, process)
     assert site.chapters()[0][0] != "junk", "decided and retried, the chapter goes on"
 
@@ -1199,7 +1199,7 @@ def test_a_layout_change_keeps_a_needs_human_chapters_candidate_open_until_decid
     with closing(db.connect(site.cfg)) as conn:
         assert cand["id"] in [r["id"] for r in candidates.open_rows(conn)], "its candidate stays open"
         review.decide(conn, [cand["id"]], "keep", None, db.now(conn))
-        workflow.retry_chapter(conn, 1)
+        workflow.retry_chapter(site.cfg, conn, 1)
     seen = decided_from(monkeypatch)
     run_part(site.cfg, process)
     assert [layout for chapter, layout in seen if chapter == 1] == ["strip"], (
@@ -1687,7 +1687,7 @@ def test_a_held_bundle_member_records_the_bundle_names_it_and_a_rescan_drops_a_s
         conn.execute("""UPDATE junk_scan SET content_digest = 'stale', bundles = '[{"ids": [999], "size": 5}]'""")
         conn.execute("UPDATE junk_candidate SET verdict = NULL")
     with closing(db.connect(site.cfg)) as conn:
-        workflow.retry_chapter(conn, site.rows("SELECT id FROM chapter")[0][0])
+        workflow.retry_chapter(site.cfg, conn, site.rows("SELECT id FROM chapter")[0][0])
     run_part(site.cfg, process)
     ((bundles,),) = site.rows("SELECT bundles FROM junk_scan")
     assert json.loads(bundles) == [{"ids": [p1, p2], "size": 2}], "rescanned: the stale record is gone"
@@ -1969,7 +1969,7 @@ def test_an_agreed_card_that_misses_holds_the_chapter_until_the_series_takes_the
     assert f"by agreement: give this series its own with junk redecide {x} junk --series Long" in reason, reason
     with closing(db.connect(site.cfg)) as conn:
         redecide.redecide_in(conn, [x], "junk", ["Long"], db.now(conn))
-        workflow.retry_chapter(conn, site.rows("SELECT id FROM chapter")[0][0])
+        workflow.retry_chapter(site.cfg, conn, site.rows("SELECT id FROM chapter")[0][0])
     for _ in range(2):
         decide_junk(site.cfg, "keep")
         run_part(site.cfg, process)

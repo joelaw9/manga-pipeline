@@ -28,7 +28,7 @@ def measured(tmp_path, key, members, name="m.cbz") -> validation.Published:
     """Return a published file of chapter key, with the measurements of a CBZ built from members."""
     path = cbz(tmp_path / name, members)
     m = measures.summary(images.measure_pages(path))
-    return {"key": key, "page_phashes": m["page_phashes"], "strip_length": m["strip_length"]}
+    return {"key": key, "page_phashes": m["page_phashes"], "strip_length": m["strip_length"], "file": name}
 
 
 @budget(load="fs")
@@ -159,7 +159,7 @@ def test_the_mislabel_check_waits_for_3_measured_published_files_and_skips_the_s
     assert validation.check(copy, KEY, series[:2]).kind == "ok", "2 measured files are too few to judge"
     unmeasured: list[validation.Published] = [
         *series[:2],
-        {"key": (None, "", "99"), "page_phashes": None, "strip_length": None},
+        {"key": (None, "", "99"), "page_phashes": None, "strip_length": None, "file": "p99.cbz"},
     ]
     assert validation.check(copy, KEY, unmeasured).kind == "ok", "a file with no stored measurements does not count"
     assert validation.check(copy, (None, "", "11"), series).kind == "ok", (
@@ -333,8 +333,8 @@ def test_hamming_index_matches_brute_force_at_exact_boundary():
     idx = validation.HammingIndex(validation.MISLABEL_HAMMING)
     base = 0x0123456789ABCDEF
     assert not idx.matches(base), "empty index matches nothing"
-    idx.add(base)
-    idx.add(base)  # duplicate add is idempotent
+    idx.add(base, "f.cbz")
+    idx.add(base, "f.cbz")  # duplicate add is idempotent
     assert idx.matches(base), "exact 0-bit match"
     # Flip 6 bits spread across distinct bands -> still within radius 6.
     six_bits = base ^ (1 << 0) ^ (1 << 10) ^ (1 << 20) ^ (1 << 30) ^ (1 << 40) ^ (1 << 55)
@@ -350,7 +350,7 @@ def test_hamming_index_matches_brute_force_at_exact_boundary():
     pool = [rng.getrandbits(64) for _ in range(500)]
     rand_idx = validation.HammingIndex(validation.MISLABEL_HAMMING)
     for h in pool:
-        rand_idx.add(h)
+        rand_idx.add(h, "f.cbz")
     queries = [rng.getrandbits(64) for _ in range(50)]
     for i in range(50):
         target = pool[i * 10]
@@ -361,7 +361,7 @@ def test_hamming_index_matches_brute_force_at_exact_boundary():
         queries.append(target ^ mask)
     for q in queries:
         want = any((q ^ p).bit_count() <= validation.MISLABEL_HAMMING for p in pool)
-        assert rand_idx.matches(q) == want, f"index disagrees with brute force on {q:#x}"
+        assert bool(rand_idx.matches(q)) == want, f"index disagrees with brute force on {q:#x}"
 
 
 @budget(2.0, load="fs")
@@ -577,3 +577,62 @@ def test_validate_skips_a_published_file_whose_stat_fails(tmp_path, monkeypatch)
     assert by_name == {"Ch.1.cbz": True, "Ch.2.cbz": False}, "a file whose stat fails is skipped, the other stored"
     ((stage, status),) = world.rows("SELECT stage, status FROM chapter")
     assert (stage, status) == ("junk", "ready"), "a non-share stat error on a published file does not stop validate"
+
+
+@budget(load="pure")
+def test_hamming_index_matching_returns_all_files_within_radius():
+    """HammingIndex tracks file labels per hash and returns every file within radius bits."""
+    idx = validation.HammingIndex(validation.MISLABEL_HAMMING)
+    h1 = 0x0123456789ABCDEF
+    h2 = 0xFEDCBA9876543210
+    idx.add(h1, "p0.cbz")
+    idx.add(h1, "p1.cbz")
+    idx.add(h2, "p1.cbz")
+    assert idx.matches(h1) == {"p0.cbz", "p1.cbz"}, "shared hash returns every file that holds it"
+    near_h2 = h2 ^ (1 << 0) ^ (1 << 15) ^ (1 << 40)
+    assert idx.matches(near_h2) == {"p1.cbz"}, "within radius returns the matching file"
+    assert idx.matches(0x0) == set(), "distant hash returns no files"
+
+
+@budget(load="fs")
+def test_mislabelled_reason_names_top_matched_file_and_count(tmp_path):
+    """The mislabelled hold note names the published file with the most matched pages and its count."""
+    small = (120, 160)
+    series = [
+        measured(tmp_path, (None, "", str(10 + i)), pages(seed=100 * (i + 1), size=small), f"p{i}.cbz")
+        for i in range(3)
+    ]
+    p0 = pages(n=3, seed=100, size=small)
+    p1 = pages(n=3, seed=200, size=small)
+    mixed = {"001.jpg": p1["001.jpg"], "002.jpg": p1["002.jpg"], "003.jpg": p0["001.jpg"]}
+    verdict = validation.check(cbz(tmp_path / "mixed.cbz", mixed), KEY, series)
+    assert verdict.kind == "human"
+    assert verdict.reason == (
+        "mislabelled: 3 of 3 non-blank pages repeat pages of other published chapters (most: p1.cbz, 2 page(s))"
+    ), "SPEC 'Validation': the note names the published file with the most matched pages and its count"
+
+
+@budget(5.0, load="db")
+def test_validate_stage_mislabelled_note_names_published_library_path(tmp_path):
+    """End-to-end validate records the top matched published file's library_path and count on the held chapter."""
+    world = World(tmp_path)
+    world.kavita_series(
+        "Solo Leveling",
+        bulk=(
+            ("Ch.1.cbz", "Grp_Chapter 1", "1"),
+            ("Ch.2.cbz", "Grp_Chapter 2", "2"),
+            ("Ch.3.cbz", "Grp_Chapter 3", "3"),
+        ),
+    )
+    manga_id = world.manga("Solo Leveling")
+    folder = world.library / "Solo Leveling"
+    for i, seed in ((1, 100), (2, 200), (3, 300)):
+        cbz(folder / f"Ch.{i}.cbz", pages(n=3, seed=seed))
+    copy_bytes = cbz(tmp_path / "copy.cbz", pages(n=3, seed=200)).read_bytes()
+    world.download(manga_id, "Chapter 4", data=copy_bytes)
+    world.run(intake)
+    ((reason,),) = world.rows("SELECT last_error FROM chapter")
+    assert reason == (
+        "mislabelled: 3 of 3 non-blank pages repeat pages of other published chapters"
+        " (most: library/Solo Leveling/Ch.2.cbz, 3 page(s))"
+    )

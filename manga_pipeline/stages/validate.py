@@ -268,6 +268,7 @@ def _check(ctx: workflow.Context, chapter: db.Row, path: str, *, allow_date_plac
                 "key": validation.chapter_key(row["identity"]),
                 "page_phashes": phashes,
                 "strip_length": length,
+                "file": row["library_path"],
                 "volume": row["comicinfo_volume"],
                 "volume_source": row["volume_source"],
             }

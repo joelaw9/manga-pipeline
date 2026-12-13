@@ -265,7 +265,7 @@ def test_retry_ends_the_pause_at_once(fleet):
     workflow.work(a, present(workflow.claim(a, ("junk",))), returns(Failed("bad page")))
     with db.transaction(fleet.conn):
         fleet.conn.execute("UPDATE chapter SET status = 'needs_human' WHERE id = %s", (c1,))
-    workflow.retry_chapter(fleet.conn, c1)
+    workflow.retry_chapter(fleet.cfg, fleet.conn, c1)
     assert fleet.row(c1)["retry_after"] is None
     assert present(workflow.claim(fleet.machine("b"), ("junk",)))["id"] == c1
 
