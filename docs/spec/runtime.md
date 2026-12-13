@@ -33,7 +33,7 @@ Each key comes from, in rising priority: `config.yaml`, an environment variable,
 | `paths.scratch` | scratch folder for the chapter in hand (local disk) |
 | `paths.covers` | folder of fetched cover images (on the share); a volume cover's path is relative to it (SPEC "Conversion") |
 | `paths.candidates` | folder of the open junk candidates' images (on the share; SPEC "Junk decisions") |
-| `paths.ml_models` | folder of versioned local ML junk model bundles (string path on the share, outside `paths.candidates`; machine-local; SPEC "Junk decisions") |
+| `paths.ml_models` | folder of versioned local ML junk model bundles (string path on the share, outside `paths.staging`, `paths.scratch` and `paths.candidates`; machine-local; SPEC "Junk decisions") |
 | `paths.kavita_path_map` | Kavita path prefix to local path prefix, for the paths Kavita reports (SPEC "Services"); not empty |
 | `workflow.attempt_limit` | failed attempts after which a chapter is `needs_human` |
 | `intake.settle_minutes` | minutes a download's modified time must lie in the past before `intake` takes it (SPEC "Suwayomi") |
