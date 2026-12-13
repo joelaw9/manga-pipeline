@@ -33,6 +33,7 @@ Each key comes from, in rising priority: `config.yaml`, an environment variable,
 | `paths.scratch` | scratch folder for the chapter in hand (local disk) |
 | `paths.covers` | folder of fetched cover images (on the share); a volume cover's path is relative to it (SPEC "Conversion") |
 | `paths.candidates` | folder of the open junk candidates' images (on the share; SPEC "Junk decisions") |
+| `paths.ml_models` | folder of versioned local ML junk model bundles (string path on the share, outside `paths.staging`, `paths.scratch` and `paths.candidates`; machine-local; SPEC "Junk decisions") |
 | `paths.kavita_path_map` | Kavita path prefix to local path prefix, for the paths Kavita reports (SPEC "Services"); not empty |
 | `workflow.attempt_limit` | failed attempts after which a chapter is `needs_human` |
 | `intake.settle_minutes` | minutes a download's modified time must lie in the past before `intake` takes it (SPEC "Suwayomi") |
@@ -64,6 +65,8 @@ Each key comes from, in rising priority: `config.yaml`, an environment variable,
 | `junk.review_max_wait_minutes` | how old the oldest reviewable candidate may get before a review starts below `junk.review_min` |
 | `junk.ocr_device` | where OCR runs: `cpu`, `dml` (DirectML, Windows) or `cuda` (NVIDIA, Linux) |
 | `junk.ocr_workers` | OCR engines reading a chapter's units at once: an integer >= 1; 1 reads serially |
+| `junk.ml_model` | versioned ML bundle name (string) under `paths.ml_models`; empty string disables local ML (shared: every machine the same; SPEC "Junk decisions") |
+| `junk.ml_auto_junk` | boolean: true enables ML Auto-JUNK (`decider = 'ml'`), false runs Auto-JUNK in shadow mode (log only) (shared: every machine the same; SPEC "Junk decisions") |
 | `junk.keywords`, `junk.weak`, `junk.paired`, `junk.suppress` | the OCR keyword lists (SPEC "Junk decisions") |
 
 Every key is machine-local or shared. Machine-local keys may differ between the machines that run the pipeline: `logging.*`, `preflight.*`, `database.*`, every `paths.*` key, `tools.*`, `intake.settle_minutes`, `metadata.*` (each of its 6 keys), `sources.ranking`, `sources.download_timeout_hours`, `convert.workers`, `convert.min_scratch_free_mb`, `export.rewrites_open`, `junk.ocr_device`, `junk.ocr_workers`, `junk.claude_path`, `junk.claude_model`, `junk.review_batch`, `junk.review_min`, `junk.review_max_wait_minutes`, `suwayomi.url`, `kavita.url`, `kavita.rescan_after_minutes`, and every secret (a key whose example value is null: `junk.claude_token`, `kavita.api_key`, `notify.discord_webhook`). Every other key is shared: its value enters the fleet's digest (SPEC "State"), so a machine whose value differs does not run. A setting is also machine-local when only commands that run on 1 machine read it (intake, export, `junk review`: the LXC) or hand commands that only read; if a second machine ever runs one of those commands, its values there are not compared with the LXC's. A machine that runs only `process` reaches no service, so its service URLs and Kavita key may be the example's; its shared keys (`kavita.library_id`, which the scope reads, among them) are the fleet's.

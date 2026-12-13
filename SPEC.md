@@ -37,7 +37,7 @@ AVIF quality per series and encode group: taken from the bulk-converter record, 
 
 ## Needs human
 
-A chapter or series that needs a person, or a series title changed at the sources, is reported 3 ways (log, `status`, 1 Discord message per item and reason, queued with the change and sent by `export`); `retry` clears a needs_human item. Stalled parts, downloads not taken for 24 hours, Kavita refusing the key, stuck rewrites, failed volume cover fetches, failing `junk review` runs, and long automation pauses are incidents: 1 Discord message each while they last, never in a digest, found by the hourly `watch`, which also sends. Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#needs-human)
+A chapter or series that needs a person, or a series title changed at the sources, is reported 3 ways (log, `status`, 1 Discord message per item and reason, queued with the change and sent by `export`); `retry` clears a needs_human item. Stalled parts, downloads not taken for 24 hours, Kavita refusing the key, stuck rewrites, failed volume cover fetches, failing `junk review` runs, long automation pauses, and an active ML model due for retraining are incidents: 1 Discord message each while they last, never in a digest, found by the hourly `watch`, which also sends. Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#needs-human)
 
 ## Bad downloads
 
@@ -53,7 +53,7 @@ A Suwayomi manga, or a hand-placed folder, is matched to a series by a stored li
 
 ## Source review
 
-The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand, or list a series' candidate manga, sample the chosen one and `migrate` to it (retire, switch and the missing chapters queued in 1 step); a story's 2nd edition becomes a series of its own with `source new`. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
+The `source` commands take a library series, step by step, to a better source in Suwayomi: survey, measure, search, sample (pages through the reader API, judged by the better-copy rule, nothing stored), then switch, replace and retire by hand, or list a series' candidate manga, sample the chosen one and `migrate` to it (retire, switch and the missing chapters queued in 1 step); a story's 2nd edition becomes a series of its own with `source new`; a weekly script queues Weeb Central's official copies of published fan chapters through `replace`. Rules: [docs/spec/downloads.md](docs/spec/downloads.md#source-review)
 
 ## Services
 
