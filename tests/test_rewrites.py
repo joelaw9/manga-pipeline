@@ -5,6 +5,7 @@ re-encoded, with the Kavita series id and the reader's progress kept; queued on 
 export, restored once Kavita has re-read it.
 """
 
+import errno
 import io
 import os
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from manga_pipeline import (
+    archive,
     chapter_names,
     config,
     db,
@@ -1680,3 +1682,29 @@ def test_publish_and_rewrite_finish_fsync_parent_folder_after_replace(world, mon
     assert events == [("replace", target_rw), ("dir_fsync", series_dir)], (
         "rewrite.finish must fsync the series folder after replacing the library file"
     )
+
+
+@budget(load="db", seconds=15)
+def test_export_compare_turns_share_error_into_unreachable(world, monkeypatch):
+    """A share OSError during export's rewrite.compare is turned into Unreachable('share')."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, download_path,
+            discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,4,""]', 4, 'validate', 'ready', 'downloads/Src/S/Ch.4.cbz',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+    )
+    override(world, {2: "2-"})
+
+    def fail_share(_cbz):
+        raise OSError(errno.EIO, "stale share handle")
+
+    monkeypatch.setattr(archive, "read_comicinfo", fail_share)
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        with pytest.raises(workflow.Unreachable, match="stale share handle") as exc:
+            export.work(ctx)
+    assert exc.value.service == workflow.SHARE, "share errors during rewrite.compare raise Unreachable('share')"

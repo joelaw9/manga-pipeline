@@ -11,12 +11,12 @@ import pytest
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
-from manga_pipeline import config, db, errors, incidents, status, strip
+from manga_pipeline import config, db, errors, incidents, status, strip, workflow
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
 
-from tests.builders import site_cfg
+from tests.builders import add_chapter, add_series, chapter, present, site_cfg
 from tests.test_junk_stage import KEYWORD_TEXT, Site, panels_cbz
 from tests.timing import budget
 
@@ -1154,3 +1154,177 @@ def test_incidents_queue_ml_retrain_deduplicates(tmp_path, monkeypatch):
         queued = conn.execute("SELECT text FROM notification WHERE kind = 'incident'").fetchall()
         assert len(queued) == 1, "deduplicated to 1 incident notification"
         assert "clip_watch" in queued[0][0]
+
+
+@budget(load="db")
+@pytest.mark.parametrize("failing", ["clip", "head"])
+def test_ml_score_ort_session_error_is_unreachable_and_costs_no_attempt(tmp_path, monkeypatch, failing):
+    """An ORT session error during score() raises Unreachable('ml_model') and costs no chapter attempt."""
+    base = site_cfg(tmp_path)
+    models_dir = tmp_path / "ml-models"
+    model_id = f"clip_ort_score_{failing}"
+    _make_bundle(models_dir, model_id=model_id)
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": model_id},
+    }
+
+    class _FailOnSecondClip(_FakeClipSession):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run(self, _outs: Any, feed: Any) -> list[object]:
+            self.calls += 1
+            if self.calls > 1:
+                msg = "clip session crashed"
+                raise ort_errors.RuntimeException(msg)
+            return super().run(_outs, feed)
+
+    class _FailOnSecondHead(_FakeHeadSession):
+        def __init__(self) -> None:
+            super().__init__(0.5)
+            self.calls = 0
+
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[object]:
+            self.calls += 1
+            if self.calls > 1:
+                msg = "head session crashed"
+                raise ort_errors.RuntimeException(msg)
+            return super().run(_outs, feed)
+
+    clip_sess = _FailOnSecondClip() if failing == "clip" else _FakeClipSession()
+    head_sess = _FailOnSecondHead() if failing == "head" else _FakeHeadSession(0.5)
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: clip_sess if path.name == "clip.onnx" else head_sess,
+    )
+    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
+    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    with closing(db.connect(cfg)) as conn:
+        ctx = workflow.context(cfg, conn, "process")
+        cid = add_chapter(conn, add_series(conn, "S"), "c1", "junk", number=1)
+        row = present(workflow.claim(ctx, ("junk",)))
+        assert row["id"] == cid
+
+        def stage(_ctx, _ch):
+            ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp)
+            return workflow.Done()
+
+        outcome = workflow.work(ctx, row, stage)
+        after = chapter(conn, cid)
+    assert isinstance(outcome, errors.Unreachable), "ORT session errors during score() must be Unreachable"
+    assert outcome.service == ml_scorer.SERVICE
+    assert f"{failing} session crashed" in str(outcome)
+    assert (after["status"], after["attempts"]) == ("ready", 0), "ORT session error costs no attempt"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("empty", ["clip_outputs", "clip_inputs", "head_inputs"])
+def test_ml_load_catches_index_error_on_empty_model_io(tmp_path, monkeypatch, empty):
+    """_load turns IndexError from a model with empty inputs or outputs into Unreachable('ml_model')."""
+    base = config.load()
+    model_id = f"clip_empty_{empty}"
+    _make_bundle(tmp_path, model_id=model_id)
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(tmp_path)},
+        "junk": {**base["junk"], "ml_model": model_id},
+    }
+
+    class _EmptyClip(_FakeClipSession):
+        def get_inputs(self) -> list[_FakeArg]:
+            return [] if empty == "clip_inputs" else super().get_inputs()
+
+        def get_outputs(self) -> list[_FakeArg]:
+            return [] if empty == "clip_outputs" else super().get_outputs()
+
+    class _EmptyHead(_FakeHeadSession):
+        def get_inputs(self) -> list[_FakeArg]:
+            return [] if empty == "head_inputs" else super().get_inputs()
+
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _EmptyClip() if path.name == "clip.onnx" else _EmptyHead(0.5),
+    )
+    with pytest.raises(errors.Unreachable) as exc:
+        ml_scorer.clip_sha256(cfg)
+    assert exc.value.service == ml_scorer.SERVICE, "empty ONNX inputs/outputs must raise Unreachable, not IndexError"
+
+
+@budget(load="db")
+def test_ml_score_nan_probability_stays_failed(tmp_path, monkeypatch):
+    """A NaN probability from _head_prob raises ValueError so workflow records Failed, not Unreachable."""
+    base = site_cfg(tmp_path)
+    models_dir = tmp_path / "ml-models"
+    model_id = "clip_nan_score"
+    _make_bundle(models_dir, model_id=model_id)
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": model_id},
+    }
+
+    class _NanOnSecondHead(_FakeHeadSession):
+        def __init__(self) -> None:
+            super().__init__(0.5)
+            self.calls = 0
+
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[object]:
+            self.calls += 1
+            if self.calls > 1:
+                return [np.array([1]), np.array([[0.1, np.nan]], dtype=np.float32)]
+            return super().run(_outs, feed)
+
+    head_sess = _NanOnSecondHead()
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else head_sess,
+    )
+    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
+    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    with closing(db.connect(cfg)) as conn:
+        ctx = workflow.context(cfg, conn, "process")
+        cid = add_chapter(conn, add_series(conn, "S"), "c1", "junk", number=1)
+        row = present(workflow.claim(ctx, ("junk",)))
+
+        def stage(_ctx, _ch):
+            ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp)
+            return workflow.Done()
+
+        outcome = workflow.work(ctx, row, stage)
+        after = chapter(conn, cid)
+    assert isinstance(outcome, workflow.Failed), "a unit's own NaN probability stays Failed, not Unreachable"
+    assert "ValueError" in outcome.error, "NaN probability error preserves ValueError"
+    assert "out of [0, 1]" in outcome.error, "NaN probability error states out-of-range reason"
+    assert (after["status"], after["attempts"]) == ("ready", 1), "NaN probability counts 1 attempt"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("empty", ["clip_outputs", "clip_inputs", "head_inputs"])
+def test_ml_open_bundle_raises_value_error_on_empty_model_io(tmp_path, monkeypatch, empty):
+    """open_bundle turns IndexError from empty ONNX inputs/outputs into ValueError naming the bundle folder."""
+    model_id = f"clip_open_empty_{empty}"
+    folder = _make_bundle(tmp_path, model_id=model_id)
+
+    class _EmptyClip(_FakeClipSession):
+        def get_inputs(self) -> list[_FakeArg]:
+            return [] if empty == "clip_inputs" else super().get_inputs()
+
+        def get_outputs(self) -> list[_FakeArg]:
+            return [] if empty == "clip_outputs" else super().get_outputs()
+
+    class _EmptyHead(_FakeHeadSession):
+        def get_inputs(self) -> list[_FakeArg]:
+            return [] if empty == "head_inputs" else super().get_inputs()
+
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _EmptyClip() if path.name == "clip.onnx" else _EmptyHead(0.5),
+    )
+    with pytest.raises(ValueError, match=model_id):
+        ml_scorer.open_bundle(folder, model_id)
