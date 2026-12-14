@@ -339,12 +339,18 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 uniform,
                 _aspects(ctx, series, sizes),
                 page_units.PageOffers(offered.pages, offered.bands),
-                ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
+                ocr_texts=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
             )
             nul_bands = _nul_bands(page_sc)
             if nul_bands:  # PostgreSQL's jsonb cannot hold it: storing the scan would fail every claim query
                 bands = ", ".join(f"page {p} {where}" for p, where in nul_bands)
                 return workflow.NeedsHuman(f"OCR text of band {bands} holds a NUL character: it cannot be stored")
+            nul_edges = _nul_edge_pages(page_sc)
+            if nul_edges:
+                edge_pages = ", ".join(nul_edges)
+                return workflow.NeedsHuman(
+                    f"OCR text of edge page {edge_pages} holds a NUL character: it cannot be stored"
+                )
             sc = page_sc
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
@@ -435,6 +441,14 @@ def _nul_bands(sc: page_units.PageScan | page_units.SplitScan) -> list[tuple[str
         for b in listed
         if (meta := b.get("meta")) is not None and "\x00" in meta["ocr_text"]
     ]
+
+
+def _nul_edge_pages(sc: page_units.PageScan | page_units.SplitScan) -> list[str]:
+    """Return sorted page numbers of the edge/reserve pages whose `edge_ocr` text holds a NUL."""
+    if sc["split"] is True:
+        return []
+    pages = sorted({int(key.split(":", 1)[0]) for key, txt in sc.get("edge_ocr", {}).items() if "\x00" in txt})
+    return [str(p) for p in pages]
 
 
 # ---------------------------------------------------------------- decide
@@ -622,7 +636,9 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     new = [p for p, r in zip(picks, rows, strict=True) if r is None]
     if new:
         to_draw = [p for p in new if id(p) not in cached_drawn]
-        drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, pages, applied.edit["strip_removed"])}
+        drawn_list = list(draw_candidates(to_draw, pages, applied.edit["strip_removed"]))
+        _ocr_drawn_pieces(ctx.cfg, drawn_list)
+        drawn_new = {id(d.pick): d for d in drawn_list}
         rendered = {**cached_drawn, **drawn_new}
         write_images(ctx, chapter, key, [rendered[id(p)] for p in new])
     at = db.now(ctx.conn)
@@ -760,7 +776,9 @@ def _ml_score_picks(
     if not elig:
         return [], cached
     to_draw = [p for p in elig if id(p) not in cached]
-    drawn_new = {id(d.pick): d for d in draw_candidates(to_draw, ml.pages, v.applied.edit["strip_removed"])}
+    drawn_list = list(draw_candidates(to_draw, ml.pages, v.applied.edit["strip_removed"]))
+    _ocr_drawn_pieces(ml.ctx.cfg, drawn_list)
+    drawn_new = {id(d.pick): d for d in drawn_list}
     rendered = {**cached, **drawn_new}
     bank = store.embeddings(ml.ctx.conn, ml_scorer.clip_sha256(ml.ctx.cfg))
     idx = store.index(ml.ctx.conn)
@@ -1147,7 +1165,10 @@ def _agreed_pages(sc: page_units.PageScan | page_units.SplitScan, edit: plan.Cha
     out: list[str] = []
     skipped = set(edit["drop_pages"])
     cropped = {b["page"] for b in edit["bands"]}  # a page whose junk bands would leave too little is not
+    active_head: set[int] = page_units.active_head_pages(sc["content"], skipped) if sc["split"] is False else set()
     for u in page_units.scan_edges(sc):
+        if u.get("reserve") and u["page"] not in active_head:
+            continue
         row = page_units.page_decision(u, lookup)
         if row is not None:
             out += _named(f"{row['kind']} of page {u['page']}", row)
@@ -1319,6 +1340,25 @@ def draw_candidates(
             if "box" in unit:
                 position |= {"where": unit["where"], "box": unit["box"]}
         yield Drawn(p, unit_im, context_im, position, near)
+
+
+def _ocr_drawn_pieces(cfg: config.Config, drawn: Sequence[Drawn]) -> None:
+    """Populate lazy OCR `text` on drawn tail `piece` units lacking it (0 scan cost when no tail piece opens)."""
+    todo = [d for d in drawn if d.pick["kind"] == "piece" and "text" not in d.pick["unit"]]
+    if not todo:
+        return
+    junk = cfg["junk"]
+    try:
+        texts = ocr.texts([d.unit for d in todo], junk["ocr_device"], junk["ocr_workers"])
+    except ocr.OcrError as e:
+        u = todo[e.index].pick["unit"]
+        span = f"{u['start']}-{u['end']}" if "start" in u else "?"
+        msg = f"OCR of tail piece rows {span} failed: {type(e.cause).__name__}: {e.cause}"
+        raise RuntimeError(msg) from e
+    for d, txt in zip(todo, texts, strict=True):
+        u = d.pick["unit"]
+        if "kind" in u and u["kind"] == "piece":  # narrows Unit | ProbeUnit union for strict pyright
+            u["text"] = txt
 
 
 def write_images(ctx: workflow.Context, chapter: db.Row, key: str, drawn: Iterable[Drawn]) -> None:

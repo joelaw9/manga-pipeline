@@ -6,7 +6,7 @@ aspect and its confirmed files; the series' naming override layout is checked ou
 is read once (skipped when the series has no files), all before any share/CBZ read.
 
 Page-layout files are extracted to `<paths.scratch>/junk-sweep/<pid>/<file id>/` (removed after each file) and judged
-through `chapter_scan.scan_pages(..., ocr_bands=None)` and `page_units.decide(..., words=None)`; each dropped page and
+through `chapter_scan.scan_pages(..., ocr_texts=None)` and `page_units.decide(..., words=None)`; each dropped page and
 cropped band is attributed to its deciding row (white ends are omitted, `DROPS_EVERY_PAGE` is listed as a problem).
 Strip-layout files are scanned in memory over edge slices (`strip_cut.read_strip(..., require_comicinfo=False)`,
 `strip_cut.scan_edges`) and matched through `strip_units.match_blocks` (junk rows only) with
@@ -314,7 +314,7 @@ def _sweep_pages(
         if stored_aspects is not None
         else (strip.page_aspect([[extracted.sizes[i] for i in content]]) or [])
     )
-    sc = chapter_scan.scan_pages(extracted, uniform, aspects, offers=None, ocr_bands=None)
+    sc = chapter_scan.scan_pages(extracted, uniform, aspects, offers=None, ocr_texts=None)
     decided = page_units.decide(sc, decide_unit, words=None)
     if decided["kept_problem"] is not None:
         return SweepEntry(file, problem=decided["kept_problem"])

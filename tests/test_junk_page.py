@@ -17,7 +17,7 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import chapter_scan, frames, marks, ocr, page_units, store
+from manga_pipeline.junk import candidates, chapter_scan, frames, marks, ocr, page_units, store
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import pages as fx
@@ -1350,13 +1350,15 @@ def offered_scan(tmp_path, offered) -> page_units.PageScan:
 
 @budget(2.0, load="fs")
 def test_an_offered_middle_page_is_a_page_unit_offered_by_its_signature(tmp_path):
-    sc = offered_scan(tmp_path, {3})
-    assert [u["page"] for u in sc["edges"]] == [0, 1, 3, 5, 6, 7], "the offered middle page joins the units, in order"
-    unit = edge(sc, 3)
+    sc = offered_scan(tmp_path, {4})
+    assert [u["page"] for u in sc["edges"]] == [0, 1, 2, 3, 4, 5, 6, 7], (
+        "the offered middle page joins the edge and reserve units, in order"
+    )
+    unit = edge(sc, 4)
     assert unit.get("offered") is True, "it is marked offered"
     assert unit["sig"], "it is keyed by its signature"
-    (got,) = [u for u in page_units.decide(sc, decider({}))["undecided"] if u["page"] == 3]
-    assert got == {"kind": "page", "key": unit["sig"], "page": 3, "reasons": [page_units.OFFERED], "offered": True}, (
+    (got,) = [u for u in page_units.decide(sc, decider({}))["undecided"] if u["page"] == 4]
+    assert got == {"kind": "page", "key": unit["sig"], "page": 4, "reasons": [page_units.OFFERED], "offered": True}, (
         "undecided, it is a page unit with the offered reason"
     )
 
@@ -1422,7 +1424,7 @@ def test_band_auto_rules_crop_credit_band_suppress_art_band_and_obey_series_keep
         im.save(p)
         paths.append(p)
     sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False] * len(ims), [560 / 400])
-    page_units.attach_band_meta(sc, paths, lambda b_ims: ["Join our Discord!" for _ in b_ims])
+    page_units.attach_page_ocr(sc, paths, lambda b_ims: ["Join our Discord!" for _ in b_ims])
     assert sc["split"] is False
     assert "4" in sc["bands"]
     sig = sc["bands"]["4"][0]["sig"]
@@ -1604,3 +1606,406 @@ def test_dropping_every_content_image_of_a_stitched_chapter_refuses_the_edit(tmp
     (only_unit,) = page_units.scan_edges(offered)
     cover_only = page_units.decide(offered, decider({("page", only_unit["sig"]): row(3, "junk")}))
     assert cover_only["kept_problem"] == plan.DROPS_EVERY_PAGE, "a cover-named page does not save a stitched chapter"
+
+
+# ---------------------------------------------------------------- band-kept exemption & reserve head pages
+
+
+@budget(load="pure")
+def test_band_kept_off_size_edge_page_is_judged_by_page_candidates():
+    """An edge page whose bands are all decided keep is still judged by page_candidates at its uncropped size."""
+    sc = cropped_scan([(1200, 2223), *[STORY] * 5], {0: [("top", 500)]})
+    out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "keep")}))
+    reasons = {u["page"]: u["reasons"] for u in out["undecided"] if u["kind"] != "band"}
+    assert out["edit"]["bands"] == [], "kept band is not cropped"
+    assert reasons[0] == ["tall"], "band-kept tall edge page is no longer exempt from page_candidates"
+
+
+@budget(load="pure")
+def test_band_art_keep_suppressed_off_size_edge_page_is_judged_by_page_candidates():
+    """An off-size edge page whose band is suppressed by band-art-keep (reasons == []) is still judged by size."""
+    sc = cropped_scan([(1200, 2223), *[STORY] * 5], {0: [("top", 500)]})
+    sc["bands"]["0"][0]["meta"] = {
+        "plain_frac": 0.40,
+        "seam_ink": 0.45,
+        "max_seam_ink": 0.60,
+        "ocr_text": "",
+        "qr_urls": [],
+    }
+    words = ocr.word_lists({"keywords": ["discord"], "weak": [], "paired": [], "suppress": []})
+    out = page_units.decide(sc, decider({}), words=words)
+    page_reasons = {u["page"]: u["reasons"] for u in out["undecided"] if u["kind"] != "band"}
+    band_reasons = [u["reasons"] for u in out["undecided"] if u["kind"] == "band"]
+    assert band_reasons == [[]], "band-art-keep suppresses the band unit to recurrence-only"
+    assert page_reasons[0] == ["tall"], "suppressed band does not exempt its tall edge page from page_candidates"
+
+
+@budget(2.0, load="fs")
+def test_reserve_head_pages_stay_inactive_until_leading_drop_and_skip_frame_and_seen(tmp_path):
+    """Positions 2 and 3 sit in edges marked reserve with frame=None, absent from seen_units, activating on p0 drop."""
+    ims = [art(seed=i + 1) for i in range(8)]
+    ims[2] = fx.manga_page((450, 852), seed=99, noise=3)  # narrower p2 so activation surfaces a "width" reason
+    sc = scan_of(tmp_path, ims)
+    by_page = {u["page"]: u for u in sc["edges"]}
+    assert set(by_page) == {0, 1, 2, 3, 5, 6, 7}, "edges holds normal edges plus reserve positions 2 and 3"
+    assert by_page[2].get("reserve") is True, "p2 is a reserve unit"
+    assert by_page[2]["frame"] is None, "p2 reserve unit has no frame key"
+    assert by_page[3].get("reserve") is True, "p3 is a reserve unit"
+    assert by_page[3]["frame"] is None, "p3 reserve unit has no frame key"
+    seen_keys = {k for _, k in chapter_scan.seen_units(sc)}
+    assert by_page[2]["sig"] not in seen_keys, "reserve p2 skips junk_seen"
+    assert by_page[3]["sig"] not in seen_keys, "reserve p3 skips junk_seen"
+
+    idle = page_units.decide(sc, decider({}))
+    assert {u["page"] for u in idle["undecided"]} == {0, 1, 5, 6, 7}, "no drop leaves reserve pages inactive"
+
+    p0_junk = decider({("page", by_page[0]["sig"]): row(1, "junk")})
+    after_p0 = page_units.decide(sc, p0_junk)
+    assert after_p0["edit"]["drop_pages"] == [0]
+    undec = {u["page"]: u["reasons"] for u in after_p0["undecided"]}
+    assert set(undec) == {1, 2, 5, 6, 7}, "dropping p0 activates p2 while p3 stays inactive"
+    assert undec[2] == ["width"], "activated reserve p2 is judged by page_candidates"
+
+    both_junk = decider({("page", by_page[0]["sig"]): row(1, "junk"), ("page", by_page[2]["sig"]): row(2, "junk")})
+    after_p0_p2 = page_units.decide(sc, both_junk)
+    assert after_p0_p2["edit"]["drop_pages"] == [0, 2], "activated reserve p2 can be dropped by page decisions"
+    assert {u["page"] for u in after_p0_p2["undecided"]} == {1, 3, 5, 6, 7}, "dropping p2 cascades to activate p3"
+
+
+@budget(2.0, load="fs")
+def test_keeping_p0_and_dropping_p1_activates_reserve_p2(tmp_path):
+    """When p0 is kept and p1 is dropped, p2 shifts into published page 2 and activates."""
+    ims = [art(seed=i + 1) for i in range(8)]
+    sc = scan_of(tmp_path, ims)
+    by_page = {u["page"]: u for u in sc["edges"]}
+    out = page_units.decide(
+        sc, decider({("page", by_page[0]["sig"]): row(1, "keep"), ("page", by_page[1]["sig"]): row(2, "junk")})
+    )
+    assert out["edit"]["drop_pages"] == [1]
+    assert {u["page"] for u in out["undecided"]} == {2, 5, 6, 7}, "p2 activates so 2 non-dropped head pages stand"
+
+
+@budget(2.0, load="fs")
+def test_dropping_p0_and_p1_with_white_end_cascade_activates_p2_and_p3(tmp_path):
+    """White-end drops and page-decision drops iterate to a fixed point over p0..p3."""
+    white = Image.new("RGB", (600, 852), (255, 255, 255))
+    ims = [white, art(seed=2), white, art(seed=4), art(seed=5), art(seed=6), art(seed=7), art(seed=8)]
+    sc = scan_of(tmp_path, ims)
+    by_page = {u["page"]: u for u in sc["edges"]}
+    out = page_units.decide(
+        sc, decider({("page", by_page[1]["sig"]): row(1, "junk"), ("page", by_page[3]["sig"]): row(2, "junk")})
+    )
+    assert out["edit"]["drop_pages"] == [0, 1, 2, 3], "p0 white, p1 junk, p2 white, p3 junk all drop in 1 decide"
+
+
+@budget(2.0, load="fs")
+@pytest.mark.parametrize("n_pages", [1, 2, 3, 4, 5, 6], ids=lambda n: f"{n}p")
+def test_short_chapters_never_duplicate_tail_pages_as_reserve(tmp_path, n_pages):
+    """Chapters with 1..6 content pages never emit duplicate edge entries or mark tail pages as reserve."""
+    ims = [art(seed=i + 1) for i in range(n_pages)]
+    sc = scan_of(tmp_path, ims)
+    pages = [u["page"] for u in sc["edges"]]
+    assert len(pages) == len(set(pages)), f"duplicate edge pages for {n_pages}-page chapter: {pages}"
+    edge_set = set(strip.edge_indexes(n_pages))
+    reserves = [u["page"] for u in sc["edges"] if u.get("reserve")]
+    assert set(reserves).isdisjoint(edge_set), f"tail/edge pages must never be marked reserve: {reserves}"
+
+
+@budget(load="pure")
+def test_short_chapter_modal_width_ignores_dropped_wide_head_pages():
+    """Dropping 2 wide credit pages on a 4-page chapter computes modal width from surviving story pages."""
+    wide = (1200, 1723)
+    story = (800, 1148)
+    sc = cropped_scan([wide, wide, story, story], {}, edges=(0, 1, 2, 3))
+    out = page_units.decide(sc, decider({("page", "s0"): row(1, "junk"), ("page", "s1"): row(2, "junk")}))
+    assert out["edit"]["drop_pages"] == [0, 1]
+    reasons = {u["page"]: u["reasons"] for u in out["undecided"]}
+    assert reasons == {2: [], 3: []}, "surviving story pages are not falsely tagged 'width'"
+
+
+@budget(2.0, load="fs")
+def test_with_offers_on_reserve_page_clears_reserve_without_duplicating(tmp_path):
+    """Offering reserve page 2 via junk offer clears reserve, keeps 1 unit (offered=True, frame=None), always active."""
+    ims = [art(seed=i + 1) for i in range(8)]
+    paths = [tmp_path / f"{i:03d}.png" for i in range(len(ims))]
+    for p, im in zip(paths, ims, strict=True):
+        im.save(p)
+    sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False] * len(ims), [ASPECT])
+    assert sc["split"] is False
+    assert any(u["page"] == 2 and u.get("reserve") for u in sc["edges"]), "p2 starts as a reserve unit"
+    offered = page_units.with_offers(sc, paths, sc["content"], [False] * len(ims), page_units.PageOffers({2}))
+    assert offered["split"] is False
+    p2_units = [u for u in offered["edges"] if u["page"] == 2]
+    assert len(p2_units) == 1, "no duplicate edge unit when offering a reserve page"
+    assert p2_units[0].get("offered") is True
+    assert p2_units[0]["frame"] is None
+    assert not p2_units[0].get("reserve"), "offered page is always active, never reserve"
+    out = page_units.decide(offered, decider({}))
+    p2_undec = [u for u in out["undecided"] if u["page"] == 2]
+    assert len(p2_undec) == 1
+    assert page_units.OFFERED in p2_undec[0]["reasons"]
+
+
+@budget(load="pure")
+def test_agreed_pages_omits_unactivated_reserve_pages():
+    """_agreed_pages skips unactivated reserve units and logs activated reserve units decided by agreement."""
+    sc = cropped_scan([STORY] * 8, {}, edges=(0, 1, 2, 5, 6, 7))
+    sc["edges"][2]["reserve"] = True
+    ag_p2 = db_row(
+        id=42,
+        kind="page",
+        verdict="keep",
+        decider=store.AGREEMENT,
+        decided_at="2026-01-01T00:00:00+00:00",
+        series_key="Other",
+        agreeing=(42, 43),
+    )
+    ag_p0 = db_row(
+        id=10,
+        kind="page",
+        verdict="junk",
+        decider=store.AGREEMENT,
+        decided_at="2026-01-01T00:00:00+00:00",
+        series_key="Other",
+        agreeing=(10, 11),
+    )
+    idle_edit: plan.ChapterEdit = {
+        "split": False,
+        "split_pages": None,
+        "drop_pages": [],
+        "bands": [],
+        "join": [],
+        "strip_removed": [],
+        "blank": [],
+    }
+    idle_applied = chapter_scan.Applied(idle_edit, [], [], None, [])
+    assert junk_stage.agreed_units(sc, idle_applied, {("page", "s2"): ag_p2}) == [], "inactive reserve p2 is not logged"
+    active_edit: plan.ChapterEdit = {**idle_edit, "drop_pages": [0]}
+    active_applied = chapter_scan.Applied(active_edit, [], [], None, [])
+    got = junk_stage.agreed_units(sc, active_applied, {("page", "s0"): ag_p0, ("page", "s2"): ag_p2})
+    assert any("page 2" in line for line in got), f"activated reserve p2 must be logged: {got}"
+
+
+@budget(load="pure")
+def test_legacy_scan_without_reserve_or_edge_ocr_decides_unchanged():
+    """Guard: historical PageScan dicts lacking reserve flags and edge_ocr decide without error."""
+    sc = cropped_scan([(709, 1259), *[STORY] * 5], {})
+    out = page_units.decide(sc, decider({}))
+    reasons = {u["page"]: u["reasons"] for u in out["undecided"]}
+    assert reasons[0] == ["width"]
+    assert reasons[1] == []
+
+
+# ---------------------------------------------------------------- edge-page OCR & head keyword trigger
+
+
+def _words() -> ocr.WordLists:
+    return ocr.word_lists(
+        {
+            "keywords": ["discord", "translat*", "read on", ".com", ".io"],
+            "weak": [".com", ".io"],
+            "paired": [],
+            "suppress": ["official english"],
+        }
+    )
+
+
+def _select_page_reasons(out: page_units.PageDecision, words: ocr.WordLists) -> dict[int, list[str]]:
+    """Run candidates.text_reason over undecided page/frame units (pure stand-in without DB recurrence)."""
+    got: dict[int, list[str]] = {}
+    for u in out["undecided"]:
+        if u["kind"] not in ("page", "frame"):
+            continue
+        reasons = list(u["reasons"])
+        if (h := u.get("ocr_height")) is not None and (txt := u.get("ocr_text")):
+            why = candidates.text_reason(txt, h, words)
+            if why is not None:
+                reasons.append(why)
+        got[u["page"]] = reasons
+    return got
+
+
+@budget(load="pure")
+def test_head_page_ocr_keyword_offers_candidate_with_text_for_page_and_frame():
+    """Same-size head page and frame units with OCR keywords get text_reason and text, without auto-drop."""
+    sc = cropped_scan([STORY] * 6, {}, edges=(0, 1, 3, 4, 5))
+    sc["edges"][1]["frame"] = "frame-p1"
+    sc["edge_ocr"] = {"0": "Translations on Art Lapsa", "1": "Join our Discord server"}
+    out = page_units.decide(sc, decider({}), words=_words())
+    assert out["edit"]["drop_pages"] == [], "page OCR never triggers a deterministic auto-drop"
+    by_page = {u["page"]: u for u in out["undecided"] if u["kind"] in ("page", "frame")}
+    assert by_page[0]["kind"] == "page"
+    assert by_page[0].get("text") == "Translations on Art Lapsa"
+    assert by_page[0].get("ocr_height") == STORY[1]
+    assert by_page[1]["kind"] == "frame"
+    assert by_page[1].get("text") == "Join our Discord server"
+    assert by_page[1].get("ocr_height") == STORY[1]
+    reasons = _select_page_reasons(out, _words())
+    assert any("translat*" in r for r in reasons[0]), reasons[0]
+    assert any("discord" in r for r in reasons[1]), reasons[1]
+
+
+@budget(load="pure")
+def test_band_cropped_credit_page_uses_kept_crop_ocr_and_clean_crop_stays_clean():
+    """Band-cropped head page reads OCR from its kept crop box, not the removed credit band."""
+    sc = cropped_scan([(1200, 2223), *[STORY] * 5], {0: [("top", 500)]})
+    # Uncropped held the removed band's Discord text; kept crop box [0,500,1200,2223] is clean story art
+    sc["edge_ocr"] = {"0": "Join our Discord!", "0:0,500,1200,2223": "Chapter 1 begins"}
+    clean_out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "junk")}), words=_words())
+    assert _select_page_reasons(clean_out, _words())[0] == [], "removed band text does not flag a clean story crop"
+
+    # Now the kept crop itself still contains credit text (e.g. truncated SirenScans page)
+    sc["edge_ocr"]["0:0,500,1200,2223"] = "Read on our Discord"
+    dirty_out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "junk")}), words=_words())
+    dirty_u = next(u for u in dirty_out["undecided"] if u["page"] == 0 and u["kind"] != "band")
+    assert dirty_u.get("ocr_height") == 2223 - 500
+    assert any("discord" in r for r in _select_page_reasons(dirty_out, _words())[0])
+
+
+@budget(load="pure")
+def test_band_kept_and_suppressed_head_pages_use_uncropped_ocr():
+    """Band-kept and band-art-keep head pages read uncropped edge_ocr and emit ocr_height."""
+    sc = cropped_scan([STORY] * 6, {0: [("top", 100)]})
+    sc["edge_ocr"] = {"0": "Join our Discord"}
+    kept = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "keep")}), words=_words())
+    assert any("discord" in r for r in _select_page_reasons(kept, _words())[0])
+
+    sc["bands"]["0"][0]["meta"] = {
+        "plain_frac": 0.40,
+        "seam_ink": 0.45,
+        "max_seam_ink": 0.60,
+        "ocr_text": "",
+        "qr_urls": [],
+    }
+    sup = page_units.decide(sc, decider({}), words=_words())
+    assert any("discord" in r for r in _select_page_reasons(sup, _words())[0])
+
+
+@budget(load="pure")
+def test_activated_reserve_head_triggers_ocr_while_tail_populates_text_without_keyword_trigger():
+    """Activated reserve p2 gets ocr_height (head trigger); tail p5 gets text (ML parity) but no ocr_height."""
+    sc = cropped_scan([STORY] * 8, {}, edges=(0, 1, 2, 5, 6, 7))
+    sc["edges"][2]["reserve"] = True
+    sc["edge_ocr"] = {"2": "Translations by Group", "7": "Join our Discord"}
+    out = page_units.decide(sc, decider({("page", "s0"): row(1, "junk")}), words=_words())
+    by_page = {u["page"]: u for u in out["undecided"] if u["kind"] == "page"}
+    assert by_page[2].get("text") == "Translations by Group"
+    assert by_page[2].get("ocr_height") == STORY[1]
+    assert by_page[7].get("text") == "Join our Discord", "tail page keeps text for Claude/ML train-serve parity"
+    assert "ocr_height" not in by_page[7], "tail page never triggers the head-only OCR keyword rule"
+    reasons = _select_page_reasons(out, _words())
+    assert any("translat*" in r for r in reasons[2])
+    assert reasons[7] == []
+
+
+@budget(load="pure")
+def test_head_page_ocr_weak_domain_ignored_on_full_page():
+    """Guard: story page > 800 px tall carrying only weak domains (.com / .io) produces 0 OCR reason."""
+    sc = cropped_scan([STORY] * 6, {}, edges=(0, 1, 3, 4, 5))
+    sc["edge_ocr"] = {"0": "artlapsa.com likemanga.io"}
+    out = page_units.decide(sc, decider({}), words=_words())
+    assert _select_page_reasons(out, _words())[0] == []
+
+
+@budget(load="pure")
+def test_joined_sliver_under_800px_skips_head_ocr_trigger():
+    """Guard: joined halved/sliver head page <= 800 px carrying a weak domain gets no ocr_height trigger."""
+    sc = cropped_scan([(600, 500), (600, 500), *[STORY] * 4], {}, edges=(0, 1, 3, 4, 5))
+    sc["halves"] = [[0, 1]]
+    sc["edge_ocr"] = {"0": "likemanga.io", "1": "artlapsa.com"}
+    out = page_units.decide(sc, decider({}), words=_words())
+    by_page = {u["page"]: u for u in out["undecided"] if u["kind"] == "page"}
+    assert "ocr_height" not in by_page[0], "joined page 0 skips head OCR trigger"
+    assert "ocr_height" not in by_page[1], "joined page 1 skips head OCR trigger"
+    assert _select_page_reasons(out, _words())[0] == []
+    assert _select_page_reasons(out, _words())[1] == []
+
+
+@budget(load="pure")
+def test_band_unit_carries_meta_ocr_text_for_claude_and_ml():
+    """An undecided band copies its scan-time meta.ocr_text onto BandUnit['text'] with 0 extra OCR calls."""
+    sc = cropped_scan([(1200, 2223), *[STORY] * 5], {0: [("top", 500)]})
+    sc["bands"]["0"][0]["meta"] = {
+        "plain_frac": 0.50,
+        "seam_ink": 0.10,
+        "max_seam_ink": 0.15,
+        "ocr_text": "Visit ExampleScans",
+        "qr_urls": [],
+    }
+    out = page_units.decide(sc, decider({}))
+    (band_u,) = [u for u in out["undecided"] if u["kind"] == "band"]
+    assert band_u.get("text") == "Visit ExampleScans"
+
+
+@budget(load="pure")
+def test_short_chapter_shape_ignores_dropped_different_aspect_head_pages():
+    """Dropping 2 head pages of another page-like aspect does not skew chapter_shape onto surviving story pages."""
+    sc = cropped_scan([(800, 1400), (800, 1400), (800, 1120), (800, 1120)], {}, edges=(0, 1, 2, 3))
+    sc["aspects"] = [1.4]
+    out = page_units.decide(sc, decider({("page", "s0"): row(1, "junk"), ("page", "s1"): row(2, "junk")}))
+    assert out["edit"]["drop_pages"] == [0, 1]
+    reasons = {u["page"]: u["reasons"] for u in out["undecided"]}
+    assert reasons == {2: [], 3: []}, "surviving story pages keep the series shape instead of being tagged 'short'"
+
+
+@budget(2.0, load="fs")
+def test_attach_page_ocr_round_trip_on_banded_page_matches_decide_keys_and_uncropped_text(tmp_path):
+    """Real attach_page_ocr -> decide round-trip: text matches uncropped unit.png while ocr_text reads kept crop."""
+    band_page = fx.stack(fx.warning_banner(), (40, 600), art(840))
+    ims = [band_page, art(seed=2), art(seed=3), art(seed=4), art(seed=5), art(seed=6)]
+    paths = [tmp_path / f"{i:03d}.png" for i in range(len(ims))]
+    for p, im in zip(paths, ims, strict=True):
+        im.save(p)
+    sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False] * len(ims), [ASPECT])
+    assert sc["split"] is False
+    assert "0" in sc["bands"]
+
+    def fake_ocr(batch):
+        # Differentiate band crop, full page 0, and cropped page 0 by height
+        return [f"h={im.height}" for im in batch]
+
+    page_units.attach_page_ocr(sc, paths, fake_ocr)
+    band = sc["bands"]["0"][0]
+    out = page_units.decide(sc, decider({("band", band["sig"]): row(1, "junk")}), words=_words())
+    (p0,) = [u for u in out["undecided"] if u["page"] == 0 and u["kind"] != "band"]
+    kept_h = band_page.height - band["cut"]
+    assert p0.get("text") == f"h={band_page.height}", "PageUnit['text'] matches uncropped unit.png for ML/Claude"
+    assert p0.get("ocr_text") == f"h={kept_h}", "PageUnit['ocr_text'] matches the kept crop box produced by scan"
+    assert p0.get("ocr_height") == kept_h
+
+
+@budget(2.0, load="fs")
+def test_attach_page_ocr_maps_ocr_error_to_runtime_error_naming_band_or_page(tmp_path):
+    """OcrError inside attach_page_ocr raises RuntimeError naming the failing band or edge page."""
+    band_page = fx.stack(fx.warning_banner(), (40, 600), art(840))
+    ims = [band_page, art(seed=2), art(seed=3), art(seed=4)]
+    paths = [tmp_path / f"{i:03d}.png" for i in range(len(ims))]
+    for p, im in zip(paths, ims, strict=True):
+        im.save(p)
+    sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False] * len(ims), [ASPECT])
+    assert sc["split"] is False
+
+    def fail_band(_batch):
+        raise ocr.OcrError(0, RuntimeError("bad band"))
+
+    with pytest.raises(RuntimeError, match="OCR of page 0 top band failed: RuntimeError: bad band"):
+        page_units.attach_page_ocr(sc, paths, fail_band)
+
+    def fail_edge(_batch):
+        raise ocr.OcrError(1, RuntimeError("bad edge"))
+
+    with pytest.raises(RuntimeError, match="OCR of edge page 0 failed: RuntimeError: bad edge"):
+        page_units.attach_page_ocr(sc, paths, fail_edge)
+
+
+@budget(2.0, load="fs")
+def test_attach_page_ocr_reads_framed_page_even_when_page_signature_is_unsignable(tmp_path):
+    """An edge page with a content frame and unsignable page signature still gets edge_ocr text."""
+    p = tmp_path / "000.png"
+    art(seed=1).save(p)
+    uniform_sig = images.sig_to_str(images.signature(Image.new("RGB", (600, 852), (128, 128, 128))))
+    sc = cropped_scan([(600, 852)], {}, edges=(0,))
+    sc["edges"][0]["sig"] = uniform_sig
+    sc["edges"][0]["frame"] = "framed-border-key"
+    page_units.attach_page_ocr(sc, [p], lambda batch: ["Framed Credits" for _ in batch])
+    assert sc.get("edge_ocr") == {"0": "Framed Credits"}

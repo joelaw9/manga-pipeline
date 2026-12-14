@@ -31,7 +31,7 @@ from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import image
 from manga_pipeline.db import sql
-from manga_pipeline.junk import band_cut, candidates, cut, frames, page_units, store
+from manga_pipeline.junk import band_cut, candidates, cut, frames, ocr, page_units, store
 from manga_pipeline.stages import junk as junk_stage
 
 log = logging.getLogger(__name__)
@@ -260,16 +260,25 @@ def _queue_removal(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -
     return _QueueOutcome(key, act, verdicts, written_ids, edges, used_folders)
 
 
-def _build_media(plan: _Plan, series_key_: str, verdicts: Sequence[Verdict]) -> dict[str, DecidedMedia]:
-    """Build in-memory unit/context images and `CandidateInfo` for every `"new"` page verdict."""
+def _build_media(
+    cfg: config.Config, plan: _Plan, series_key_: str, verdicts: Sequence[Verdict]
+) -> dict[str, DecidedMedia]:
+    """Build in-memory unit/context images and `CandidateInfo` (with RapidOCR text) for every `"new"` page verdict."""
+    new_items = [(v.key, v) for v in verdicts if v.kind == "new" and v.key is not None]
+    if not new_items:
+        return {}
+    unit_ims = [plan.decoded[v.page] for _, v in new_items]
+    try:
+        texts = ocr.texts(unit_ims, cfg["junk"]["ocr_device"], cfg["junk"]["ocr_workers"])
+    except ocr.OcrError as e:
+        _, v = new_items[e.index]
+        msg = f"OCR of page {v.page} failed: {type(e.cause).__name__}: {e.cause}"
+        raise errors.CommandError(msg) from e
     media: dict[str, DecidedMedia] = {}
-    for v in verdicts:
-        if v.kind != "new" or v.key is None:
-            continue
-        page_rgb = plan.decoded[v.page]
+    for (key, v), page_rgb, txt in zip(new_items, unit_ims, texts, strict=True):
         context_im = page_context_image(plan.raw_by_page, len(plan.pages), v.page, page_rgb)
-        info = candidates.decided_info(series_key_, "page", SOURCE, "", {"page": v.page})
-        media[v.key] = DecidedMedia(page_rgb, context_im, info)
+        info = candidates.decided_info(series_key_, "page", SOURCE, txt, {"page": v.page})
+        media[key] = DecidedMedia(page_rgb, context_im, info)
     return media
 
 
@@ -298,7 +307,7 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
     if seen["pages"] != len(plan.pages):
         msg = f"Kavita lists {seen['pages']} pages, the library file holds {len(plan.pages)}: let Kavita read it first"
         raise errors.CommandError(msg)
-    media_by_key = _build_media(plan, key, pre_verdicts) if decide else {}
+    media_by_key = _build_media(cfg, plan, key, pre_verdicts) if decide else {}
     staged = config.abs_path(cfg["paths"]["staging"]) / f"remove-{file_id}-{uuid.uuid4().hex}.cbz"
     removed = sorted(pages)
     staged_images: dict[str, str] = {}

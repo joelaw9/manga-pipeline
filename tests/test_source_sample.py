@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import config, intake, process, source_sample, validation
-from manga_pipeline.junk import chapter_scan
+from manga_pipeline.junk import chapter_scan, ocr
 
 from tests import pages as fx
 from tests.builders import settle
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
     return make_world(tmp_path, monkeypatch)
 
 

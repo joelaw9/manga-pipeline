@@ -39,7 +39,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import calibrate
-from manga_pipeline.junk import band_cut, candidates, chapter_scan, page_units, sheet_draw, store
+from manga_pipeline.junk import band_cut, candidates, chapter_scan, ocr, page_units, sheet_draw, store
 
 log = logging.getLogger(__name__)
 
@@ -479,25 +479,32 @@ def _summary_lines(file_id: int, pages_work: Sequence[_PageWork]) -> list[str]:
 
 
 def _build_media(
+    cfg: config.Config,
     plan: _FilePlan,
     series_key_: str,
     verdicts: Sequence[page_removal.JudgedUnit[DecidableBand]],
 ) -> dict[str, page_removal.DecidedMedia]:
-    """Build in-memory band unit/context images and `CandidateInfo` for every `"new"` band verdict."""
+    """Build in-memory band unit/context images and `CandidateInfo` (with RapidOCR text) for `"new"` band verdicts."""
+    new_items = [(v.key, v.unit) for v in verdicts if v.kind == "new" and v.key is not None]
+    if not new_items:
+        return {}
     rgb_by_page = {pw.page: pw.rgb for pw in plan.pages}
+    unit_ims = [rgb_by_page[b.page].crop(b.box) for _, b in new_items]
+    try:
+        texts = ocr.texts(unit_ims, cfg["junk"]["ocr_device"], cfg["junk"]["ocr_workers"])
+    except ocr.OcrError as e:
+        _, b = new_items[e.index]
+        msg = f"OCR of page {b.page} {b.where} band failed: {type(e.cause).__name__}: {e.cause}"
+        raise errors.CommandError(msg) from e
     media: dict[str, page_removal.DecidedMedia] = {}
-    for v in verdicts:
-        if v.kind != "new" or v.key is None:
-            continue
-        b = v.unit
+    for (key, b), unit_im, txt in zip(new_items, unit_ims, texts, strict=True):
         page_rgb = rgb_by_page[b.page]
-        unit_im = page_rgb.crop(b.box)
         box_list = list(b.box)
         context_im = page_removal.page_context_image(plan.raw_by_page, len(plan.all_pages), b.page, page_rgb, box_list)
         info = candidates.decided_info(
-            series_key_, "band", SOURCE, "", {"page": b.page, "where": b.where, "box": box_list}
+            series_key_, "band", SOURCE, txt, {"page": b.page, "where": b.where, "box": box_list}
         )
-        media[v.key] = page_removal.DecidedMedia(unit_im, context_im, info)
+        media[key] = page_removal.DecidedMedia(unit_im, context_im, info)
     return media
 
 
@@ -571,7 +578,7 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
             "let Kavita read it first"
         )
         raise errors.CommandError(msg)
-    media_by_key = _build_media(plan, key, pre_verdicts) if decide else {}
+    media_by_key = _build_media(cfg, plan, key, pre_verdicts) if decide else {}
     members = [
         rebuild_encode.RebuiltMember(
             archive_index=pw.page,

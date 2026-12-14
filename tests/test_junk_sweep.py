@@ -836,3 +836,23 @@ def test_cli_exits_0_with_or_without_junk_and_handles_missing_and_unreadable_str
     code, out, err = _run_cli(world, tmp_path, capsys, str(sid), "--file", str(f_clean))
     assert code == 0, f"clean sweep must exit 0, got {code} (err={err!r})"
     assert out.strip().splitlines() == [f"files 1, with junk 0, busy 0, adopted 0, unreadable 0; {TOTAL_SUFFIX}"]
+
+
+@budget(load="db", seconds=15)
+def test_sweep_attributes_dropped_reserve_page_when_leading_page_drops(world):
+    """Dropping p0 activates reserve p2; sweep attributes both dropped pages to their deciding rows."""
+    sid = _create_series(world, PAGE_SERIES, layout="pages", page_aspect=[1.4], rules_key=PAGE_SERIES)
+    ims = [_textured(960 + i, 200, 280) for i in range(8)]
+    sig0, sig2 = images.junk_key(ims[0]), images.junk_key(ims[2])
+    assert sig0 is not None
+    assert sig2 is not None
+    id0 = _add_decision(world, PAGE_SERIES, "page", sig0)
+    id2 = _add_decision(world, PAGE_SERIES, "page", sig2)
+    fid = _add_file(
+        world, sid, PAGE_SERIES, _make_cbz(_numbered([_png(im) for im in ims]), series=PAGE_SERIES, number="1")
+    )
+    lines = _sweep(world, sid)
+    assert len(lines) == 2, lines
+    assert f"file {fid} " in lines[0], lines[0]
+    assert f"page 0 (page junk #{id0}, human, series)" in lines[0], lines[0]
+    assert f"page 2 (page junk #{id2}, human, series)" in lines[0], lines[0]

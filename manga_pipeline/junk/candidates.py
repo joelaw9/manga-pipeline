@@ -187,6 +187,14 @@ def chapters_showing(
     return len(identities_showing(conn, series_key, kind, key, cache=cache))
 
 
+def text_reason(text: str, height: int, words: ocr.WordLists) -> str | None:
+    """Return the candidate reason for OCR keyword hits on `text` at `height` px, or None."""
+    terms = ocr.text_hits(text, height, words)
+    if not terms:
+        return None
+    return f'text {", ".join(repr(t) for t in terms)}: "{ocr.normalize(text)[:160]}"'
+
+
 def strip_reasons(
     decisions: store.Decisions, unit: strip_units.Piece, kind: str, words: ocr.WordLists
 ) -> tuple[list[str], list[int]]:
@@ -201,10 +209,8 @@ def strip_reasons(
         row, d, diff = hit
         out.append(f"near decision {row['id']} ({row['series_key'] or 'global'}) distance {d}, aspect {diff:.1%}")
         cited.append(int(row["id"]))
-    if text := unit.get("text"):
-        terms = ocr.text_hits(text, unit["end"] - unit["start"], words)
-        if terms:
-            out.append(f'text {", ".join(repr(t) for t in terms)}: "{ocr.normalize(text)[:160]}"')
+    if (text := unit.get("text")) and (why := text_reason(text, unit["end"] - unit["start"], words)) is not None:
+        out.append(why)
     return out, cited
 
 
@@ -298,6 +304,13 @@ def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], word
             reasons: list[str] = (
                 ["tail piece after a credit band"] if kind == "piece" else [*u.get("reasons", []), *recur]
             )
+            if (
+                u["kind"] in ("page", "frame")
+                and (ocr_h := u.get("ocr_height")) is not None
+                and (txt := u.get("ocr_text"))
+                and (why := text_reason(txt, ocr_h, words)) is not None
+            ):
+                reasons.append(why)
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)} if reasons else None
             if found is not None and recur:
                 found["recurring"] = True

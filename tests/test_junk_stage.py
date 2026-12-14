@@ -86,6 +86,7 @@ class Site:
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
     return Site(tmp_path, monkeypatch)
 
 
@@ -701,6 +702,87 @@ def test_page_band_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(
     assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "nothing is stored"
 
 
+def _textured_pages_cbz(seed: str, n: int = 6, size: tuple[int, int] = (400, 560)) -> bytes:
+    """Return `n` same-size textured (signable, non-uniform) pages with no size or band anomaly."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for i in range(1, n + 1):
+            z.writestr(f"{i:03}.png", noise(f"{seed}-{i}", size=size))
+    return data.getvalue()
+
+
+@budget(load="db", seconds=5)
+def test_edge_page_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
+    """A NUL in edge-page OCR text holds the chapter needs_human at once without storing the scan."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
+    site.download("Alpha", 2, _textured_pages_cbz("edge-nul"))
+    site.parts()
+    ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
+    assert (status, attempts) == ("needs_human", 0), "no attempt can store the text: held at once, no attempt spent"
+    assert "NUL" in reason, f"the reason names NUL: {reason}"
+    assert "edge page" in reason, f"the reason names the edge page: {reason}"
+    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "nothing is stored"
+
+
+@budget(load="db", seconds=5)
+def test_head_page_ocr_keyword_opens_candidate_with_info_json_text(site, monkeypatch):
+    """A same-size head page with an OCR keyword opens a page/frame candidate carrying info.json['text']."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    site.download("Alpha", 2, _textured_pages_cbz("head-ocr"))
+    site.parts()
+    assert site.chapters() == [("junk", "waiting", "junk_decision")]
+    cands = open_candidates(site)
+    assert any(c["kind"] in ("page", "frame") and "text " in c["reason"] for c in cands), cands
+    cand = next(c for c in cands if c["kind"] in ("page", "frame") and "text " in c["reason"])
+    info = candidates.read_info(candidates.folder(site.cfg, cand["folder"]))
+    assert info["text"] == KEYWORD_TEXT
+
+
+@budget(load="db", seconds=10)
+def test_tail_piece_candidate_runs_lazy_ocr_into_info_json_text(site, monkeypatch):
+    """An open strip tail piece runs lazy OCR when drawn and writes its text into info.json."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    # 2 trailing panels: first becomes a decided credit block (setting credit start), second becomes a tail piece.
+    cbz_bytes = panels_cbz(["p1", "p2", "p3", "p4", "credit-start", "tail-after"])
+    site.download("Long", 2, cbz_bytes)
+    site.parts()
+    # Mark the credit-start edge block junk so tail-after opens as a tail `piece` candidate on re-decide.
+    with closing(db.connect(site.cfg)) as conn:
+        sc_row = conn.execute("SELECT scan FROM junk_scan").fetchone()
+        assert sc_row is not None
+        sc = junk_stage.read_scan(sc_row["scan"])
+        assert sc["layout"] == "strip"
+        tail_blocks = [b for b in sc["blocks"] if b["where"] == "tail"]
+        credit_block = tail_blocks[-2]
+        at = db.now(conn)
+        with db.transaction(conn):
+            act = store.new_act(conn, "t", at)
+            store.write(
+                conn,
+                [
+                    {
+                        "series_key": "Long",
+                        "kind": "block",
+                        "key": credit_block["sig"],
+                        "verdict": "junk",
+                        "decider": "human",
+                        "decided_at": at,
+                        "source": "t",
+                    }
+                ],
+                act,
+            )
+            conn.execute("UPDATE chapter SET status = 'ready', waiting_on = NULL")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "Tail Piece Credit Text")
+    run_part(site.cfg, process)
+    piece_cands = [c for c in open_candidates(site) if c["kind"] == "piece"]
+    assert len(piece_cands) == 1, open_candidates(site)
+    info = candidates.read_info(candidates.folder(site.cfg, piece_cands[0]["folder"]))
+    assert info["text"] == "Tail Piece Credit Text"
+
+
 @budget(load="db", seconds=5)
 def test_strip_block_decided_at_scan_time_keeps_ocr_text_after_undo(site, monkeypatch):
     """D5(b): strip OCR reads edge blocks already decided at scan time so undoing the decision leaves OCR text."""
@@ -883,6 +965,20 @@ def test_a_page_scan_made_before_halved_pairs_is_scanned_again(site):
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter is held again"
     (scan,) = site.rows("SELECT scan FROM junk_scan")
     assert json.loads(scan[0])["halves"] == [], "its new scan records its halved pairs (none)"
+
+
+@budget(load="db", seconds=10)
+def test_a_page_scan_made_before_edge_ocr_is_scanned_again(site):
+    """An unsplit page scan lacking edge_ocr fails workflow.SCANNED and rescans automatically."""
+    site.download("Alpha", 2, logo_cbz("o3"))
+    site.parts()
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'edge_ocr')::text, candidates = '[]'")
+        conn.execute("DELETE FROM junk_candidate")
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter is held again"
+    (scan,) = site.rows("SELECT scan FROM junk_scan")
+    assert isinstance(json.loads(scan[0])["edge_ocr"], dict), "its new scan records edge_ocr"
 
 
 def strip_logo_cbz(seed):

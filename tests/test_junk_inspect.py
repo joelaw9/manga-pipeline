@@ -12,9 +12,10 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, retention
-from manga_pipeline.junk import candidates, groups, inspect_pages, review, sheet_draw
+from manga_pipeline import cli, config, db, images, retention
+from manga_pipeline.junk import candidates, groups, inspect_pages, review, sheet_draw, store
 
+from tests import pages as fx
 from tests.builders import config_file, site_cfg
 from tests.test_junk_stage import Site, band_cbz, open_candidates
 from tests.timing import budget
@@ -300,3 +301,42 @@ def test_a_scratch_folder_sweeps_other_calls_old_folders_only(tmp_path):
     assert not old.exists(), "another call's folder over SCRATCH_AGE is removed"
     assert young.is_dir(), "a younger one is kept"
     assert stray.exists(), "only folders are swept"
+
+
+@budget(load="pool", seconds=30)
+def test_inspect_draws_and_tags_open_candidate_on_activated_reserve_page(site):
+    """When p0 drops and activates reserve p2 as an open candidate, `junk inspect` draws and tags page 2."""
+    ims = [fx.manga_page((600, 852), seed=i + 1, noise=3) for i in range(8)]
+    ims[2] = fx.manga_page((450, 852), seed=99, noise=3)  # off-width reserve p2
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for i, im in enumerate(ims):
+            b = io.BytesIO()
+            im.save(b, format="PNG")
+            z.writestr(f"{i:03d}.png", b.getvalue())
+    site.download("Alpha", 2, buf.getvalue())
+    p0_sig = images.junk_key(ims[0])
+    assert p0_sig is not None
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        at = db.now(conn)
+        act = store.new_act(conn, "test", at)
+        store.write(
+            conn,
+            [
+                {
+                    "series_key": "Alpha",
+                    "kind": "page",
+                    "key": p0_sig,
+                    "verdict": "junk",
+                    "decider": "human",
+                    "decided_at": at,
+                    "source": "t",
+                }
+            ],
+            act,
+        )
+    site.parts()
+    ((ch_id,),) = site.rows("SELECT id FROM chapter")
+    (cand,) = open_candidates(site)
+    lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
+    assert any(f"page 2: 450x852 #{cand['id']}" in line for line in lines), lines
