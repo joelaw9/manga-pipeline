@@ -13,14 +13,27 @@ Strip-layout files are scanned in memory over edge slices (`strip_cut.read_strip
 `strip_units.kept_problem` checked over settled removals. Cut chains, tail pieces and logos are not swept.
 """
 
+import contextlib
 import os
 import shutil
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from manga_pipeline import archive, config, db, errors, images, rewrite, strip, strip_cut, volumes, workflow
+from manga_pipeline import (
+    archive,
+    config,
+    db,
+    errors,
+    images,
+    page_removal,
+    rewrite,
+    strip,
+    strip_cut,
+    volumes,
+    workflow,
+)
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import anchored as an
@@ -28,34 +41,44 @@ from manga_pipeline.junk import band_cut, chapter_scan, page_units, store, strip
 
 FOLDER = "junk-sweep"  # below paths.scratch: each run's folder, <pid>
 NOT_SWEPT = "not swept: cut chains, tail pieces, logos"
+MatchedUnit = strip_cut.MatchedUnit
+_FILE_COLS = tuple(dict.fromkeys(("id", "series_id", "origin", "state", *page_removal.UNCHANGED)))
 
 
-class _File(NamedTuple):
-    """1 confirmed published file as the sweep's snapshot read it."""
+class SweepFile(NamedTuple):
+    """1 confirmed published file as the sweep's snapshot read it, with its `UNCHANGED` row snapshot."""
 
     id: int
     library_path: str
     origin: str
     busy: bool
+    row: db.Row
 
 
-class _Series(NamedTuple):
-    """1 series as the sweep's snapshot read it: id, name, layout, rules key, stored aspects and confirmed files."""
+class SeriesInfo(NamedTuple):
+    """1 series as the sweep's snapshot read it: id, name, Kavita id, layout, rules key, aspects and files."""
 
     id: int
     name: str
+    kavita_series_id: int | None
     layout: str
     rules_key: str
     aspects: list[float] | None
-    files: list[_File]
+    files: list[SweepFile]
 
 
-class _FileOutcome(NamedTuple):
-    """Outcome of sweeping 1 readable file: removable junk items, a kept problem, or an unreadable error."""
+class SweepEntry(NamedTuple):
+    """Structured outcome of sweeping 1 file, carrying both display strings and exact edit payloads."""
 
-    items: tuple[str, ...] = ()
-    problem: str | None = None
+    file: SweepFile
+    unusable: bool = False
     unreadable: str | None = None
+    problem: str | None = None
+    items: tuple[str, ...] = ()
+    drop_pages: tuple[int, ...] = ()
+    band_crops: tuple[tuple[int, images.Box], ...] = ()
+    cut_ranges: tuple[strip.Rows, ...] = ()
+    matched_units: tuple[MatchedUnit, ...] = ()
 
 
 def _decider(idx: store.Index, series_key: str) -> store.DecideUnit:
@@ -71,30 +94,20 @@ def _decider(idx: store.Index, series_key: str) -> store.DecideUnit:
     return decide_unit
 
 
-def _file_line(
-    cfg: config.Config,
-    series: _Series,
-    file: _File,
-    decide_unit: store.DecideUnit,
-    file_work: Path,
-) -> tuple[str | None, bool, bool]:
-    """Sweep 1 file; return (output line or None, has_junk, is_unreadable).
-
-    An unusable path is listed with `[unusable]` without opening and is not counted in `unreadable`.
-    """
-    if workflow.unusable_here(file.library_path):
-        return _format_line(file, "cannot be opened on this machine", unusable=True), False, False
-    outcome = _sweep_file(cfg, series, file, decide_unit, file_work)
-    if outcome.unreadable is not None:
-        return _format_line(file, f"unreadable: {outcome.unreadable}"), False, True
-    if outcome.problem is not None:
-        return _format_line(file, f"problem: {outcome.problem}"), False, False
-    if outcome.items:
-        return _format_line(file, "; ".join(outcome.items)), True, False
-    return None, False, False
+def format_entry(entry: SweepEntry) -> str | None:
+    """Format 1 `SweepEntry` as a 4a output line, or `None` when the file is clean."""
+    if entry.unusable:
+        return _format_line(entry.file, "cannot be opened on this machine", unusable=True)
+    if entry.unreadable is not None:
+        return _format_line(entry.file, f"unreadable: {entry.unreadable}")
+    if entry.problem is not None:
+        return _format_line(entry.file, f"problem: {entry.problem}")
+    if entry.items:
+        return _format_line(entry.file, "; ".join(entry.items))
+    return None
 
 
-def _check_override_layout(cfg: config.Config, series: _Series) -> None:
+def _check_override_layout(cfg: config.Config, series: SeriesInfo) -> None:
     """Refuse when the series' override file is malformed or names another layout than stored."""
     try:
         with workflow.share_errors():
@@ -109,6 +122,49 @@ def _check_override_layout(cfg: config.Config, series: _Series) -> None:
         raise workflow.Refused(msg)
 
 
+def open_sweep(
+    cfg: config.Config,
+    conn: db.Connection,
+    series_id: int,
+    file_ids: Sequence[int] | None = None,
+    *,
+    require_kavita: bool = False,
+) -> tuple[SeriesInfo, Generator[SweepEntry]]:
+    """Validate series/files/override layout and load `store.index` synchronously; return `(series, lazy entries)`.
+
+    Runs its DB read inside `db.snapshot(conn)` (repeatable-read read-only without taking `WRITE_LOCK`), skips
+    `store.index` when the series has no files, and returns a generator yielding 1 `SweepEntry` per file lazily
+    (cleaning `<paths.scratch>/junk-sweep/<pid>/` in `finally`).
+    """
+    requested = list(file_ids) if file_ids else []
+    if len(set(requested)) != len(requested):
+        msg = f"file id named twice: {requested}"
+        raise workflow.Refused(msg)
+    with db.snapshot(conn):
+        series = _read(cfg, conn, series_id, requested, require_kavita=require_kavita)
+    _check_override_layout(cfg, series)
+    if not series.files:
+
+        def _empty() -> Generator[SweepEntry]:
+            yield from ()
+
+        return series, _empty()
+    decide_unit = _decider(store.index(conn), series.rules_key)
+    work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid())
+
+    def _entries() -> Generator[SweepEntry]:
+        try:
+            for f in series.files:
+                if workflow.unusable_here(f.library_path):
+                    yield SweepEntry(f, unusable=True)
+                    continue
+                yield _sweep_file(cfg, series, f, decide_unit, work / str(f.id))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    return series, _entries()
+
+
 def run(
     cfg: config.Config,
     conn: db.Connection,
@@ -120,30 +176,21 @@ def run(
     workflow.Refused (exit 2) for an invalid series, override-layout mismatch or `--file` selection;
     errors.Unreachable when the share drops.
     """
-    requested = list(file_ids) if file_ids else []
-    if len(set(requested)) != len(requested):
-        msg = f"file id named twice: {requested}"
-        raise workflow.Refused(msg)
-    with conn.transaction():
-        series = _read(cfg, conn, series_id, requested)
-    _check_override_layout(cfg, series)
+    series, entries = open_sweep(cfg, conn, series_id, file_ids, require_kavita=False)
     if not series.files:
+        entries.close()
         return [f"files 0, with junk 0, busy 0, adopted 0, unreadable 0; {NOT_SWEPT}"]
-    decide_unit = _decider(store.index(conn), series.rules_key)
-    work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid())
     out: list[str] = []
     with_junk = unreadable = 0
     busy = sum(1 for f in series.files if f.busy)
     adopted = sum(1 for f in series.files if f.origin == "library")
-    try:
-        for f in series.files:
-            line, is_junk, is_unreadable = _file_line(cfg, series, f, decide_unit, work / str(f.id))
+    with contextlib.closing(entries):
+        for entry in entries:
+            line = format_entry(entry)
             if line is not None:
                 out.append(line)
-            with_junk += is_junk
-            unreadable += is_unreadable
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+            with_junk += bool(entry.items)
+            unreadable += entry.unreadable is not None
     total = (
         f"files {len(series.files)}, with junk {with_junk}, busy {busy}, adopted {adopted},"
         f" unreadable {unreadable}; {NOT_SWEPT}"
@@ -151,7 +198,14 @@ def run(
     return [*out, total]
 
 
-def _read(cfg: config.Config, conn: db.Connection, series_id: int, requested: Sequence[int]) -> _Series:
+def _read(
+    cfg: config.Config,
+    conn: db.Connection,
+    series_id: int,
+    requested: Sequence[int],
+    *,
+    require_kavita: bool = False,
+) -> SeriesInfo:
     """Read and validate the series, its layout/page_aspect, and its confirmed files inside the caller's snapshot."""
     row = conn.execute(
         """SELECT s.*, c.layout, c.page_aspect
@@ -174,32 +228,37 @@ def _read(cfg: config.Config, conn: db.Connection, series_id: int, requested: Se
     if row["layout"] is None:
         msg = f"series {series_id} ({row['name']}) has no layout yet"
         raise workflow.Refused(msg)
+    if require_kavita and row["kavita_series_id"] is None:
+        msg = f"series {series_id} ({row['name']}) is not in Kavita"
+        raise workflow.Refused(msg)
     aspects = None if row["page_aspect"] is None else plan.read_page_aspect(series_id, row["page_aspect"])
     files = _read_files(conn, series_id, requested)
-    return _Series(series_id, row["name"], row["layout"], store.series_key(row), aspects, files)
+    return SeriesInfo(
+        series_id, row["name"], row["kavita_series_id"], row["layout"], store.series_key(row), aspects, files
+    )
 
 
-def _read_files(conn: db.Connection, series_id: int, requested: Sequence[int]) -> list[_File]:
+def _read_files(conn: db.Connection, series_id: int, requested: Sequence[int]) -> list[SweepFile]:
     """Read all confirmed files of `series_id`, or validate and return the requested `--file` subset."""
+    cols_sql = sql.SQL(", ").join(sql.SQL("f.{}").format(sql.Identifier(c)) for c in _FILE_COLS)
     busy_sql = rewrite.BUSY.format(p=sql.Identifier("f"))
     if not requested:
         rows = conn.execute(
             sql.SQL(
-                "SELECT f.id, f.library_path, f.origin, {busy} AS busy "
+                "SELECT {cols}, {busy} AS busy "
                 "FROM published_file f WHERE f.series_id = %s AND f.state = 'confirmed' ORDER BY f.id"
-            ).format(busy=busy_sql),
+            ).format(cols=cols_sql, busy=busy_sql),
             (series_id,),
         ).fetchall()
-        return [_File(r["id"], r["library_path"], r["origin"], bool(r["busy"])) for r in rows]
+        return [SweepFile(r["id"], r["library_path"], r["origin"], bool(r["busy"]), r) for r in rows]
     rows = conn.execute(
-        sql.SQL(
-            "SELECT f.id, f.series_id, f.library_path, f.origin, f.state, {busy} AS busy "
-            "FROM published_file f WHERE f.id = ANY(%s)"
-        ).format(busy=busy_sql),
+        sql.SQL("SELECT {cols}, {busy} AS busy FROM published_file f WHERE f.id = ANY(%s)").format(
+            cols=cols_sql, busy=busy_sql
+        ),
         (list(requested),),
     ).fetchall()
     by_id = {r["id"]: r for r in rows}
-    files: list[_File] = []
+    files: list[SweepFile] = []
     for fid in requested:
         r = by_id.get(fid)
         if r is None:
@@ -211,17 +270,17 @@ def _read_files(conn: db.Connection, series_id: int, requested: Sequence[int]) -
         if r["state"] != "confirmed":
             msg = f"file {fid} is {r['state']}, not confirmed"
             raise workflow.Refused(msg)
-        files.append(_File(r["id"], r["library_path"], r["origin"], bool(r["busy"])))
+        files.append(SweepFile(r["id"], r["library_path"], r["origin"], bool(r["busy"]), r))
     return files
 
 
 def _sweep_file(
     cfg: config.Config,
-    series: _Series,
-    file: _File,
+    series: SeriesInfo,
+    file: SweepFile,
     decide_unit: store.DecideUnit,
     file_work: Path,
-) -> _FileOutcome:
+) -> SweepEntry:
     """Dispatch 1 readable file by series layout, cleaning its scratch folder when done."""
     if series.layout == "strip":
         return _sweep_strip(cfg, file, decide_unit)
@@ -233,22 +292,22 @@ def _sweep_file(
 
 def _sweep_pages(
     cfg: config.Config,
-    file: _File,
+    file: SweepFile,
     stored_aspects: list[float] | None,
     decide_unit: store.DecideUnit,
     file_work: Path,
-) -> _FileOutcome:
+) -> SweepEntry:
     """Extract, scan, decide and attribute 1 page-layout file without OCR or word lists."""
     try:
         cbz = config.to_local(cfg, file.library_path)
         with workflow.share_errors():
             if not errors.exists(cbz):
-                return _FileOutcome(unreadable=f"missing ({file.library_path})")
+                return SweepEntry(file, unreadable=f"missing ({file.library_path})")
         names, content, decoded = _read_page_cbz(cbz)
     except band_cut.DECODE_ERRORS as e:
-        return _FileOutcome(unreadable=str(e))
+        return SweepEntry(file, unreadable=str(e))
     if not content:
-        return _FileOutcome(unreadable="no content pages")
+        return SweepEntry(file, unreadable="no content pages")
     extracted, uniform = _write_extracted(names, decoded, file_work)
     aspects = (
         stored_aspects
@@ -258,10 +317,11 @@ def _sweep_pages(
     sc = chapter_scan.scan_pages(extracted, uniform, aspects, offers=None, ocr_bands=None)
     decided = page_units.decide(sc, decide_unit, words=None)
     if decided["kept_problem"] is not None:
-        return _FileOutcome(problem=decided["kept_problem"])
+        return SweepEntry(file, problem=decided["kept_problem"])
     if sc["split"] is True:
-        return _FileOutcome()
-    return _FileOutcome(items=_page_items(sc, decided["edit"], decide_unit))
+        return SweepEntry(file)
+    items, drop_pages, band_crops = _page_items(sc, decided["edit"], decide_unit)
+    return SweepEntry(file, items=items, drop_pages=drop_pages, band_crops=band_crops)
 
 
 def _read_page_cbz(cbz: Path) -> tuple[list[str], list[int], list[tuple[bytes, strip.Size, bool] | None]]:
@@ -312,31 +372,51 @@ def _page_items(
     sc: page_units.PageScan,
     edit: plan.PageLayoutEdit,
     decide_unit: store.DecideUnit,
-) -> tuple[str, ...]:
-    """Attribute each dropped page and each cropped band in `edit` to its deciding junk row."""
+) -> tuple[tuple[str, ...], tuple[int, ...], tuple[tuple[int, images.Box], ...]]:
+    """Attribute each dropped page and each cropped band in `edit` to its deciding junk row; return edit payloads."""
     edges = {u["page"]: u for u in sc["edges"]}
     found: list[tuple[int, int, str]] = []
+    drop_pages: list[int] = []
     for p in edit["drop_pages"]:
         unit = edges.get(p)
         if unit is None:
             continue
         row = page_units.page_decision(unit, decide_unit)
         if row is not None and row["verdict"] == "junk":
+            drop_pages.append(p)
             found.append((p, 0, f"page {p} ({_describe(row['kind'], row)})"))
+    band_crops: list[tuple[int, images.Box]] = []
     for crop in edit["bands"]:
         p = crop["page"]
+        page_bands: list[tuple[int, str]] = []
         for order, b in enumerate(sc["bands"].get(str(p), ()), start=1):
             if store.unsignable("band", b["sig"]):
                 continue
             row = decide_unit("band", b["sig"])
             if row is not None and row["verdict"] == "junk":
                 y0, y1 = b["box"][1], b["box"][3]
-                found.append((p, order, f"page {p} {b['where']} band rows {y0}:{y1} ({_describe('band', row)})"))
+                page_bands.append((order, f"page {p} {b['where']} band rows {y0}:{y1} ({_describe('band', row)})"))
+        if page_bands:
+            band_crops.append((p, images.as_box(crop["box"])))
+            for order, text in page_bands:
+                found.append((p, order, text))
     found.sort()
-    return tuple(text for _, _, text in found)
+    return tuple(text for _, _, text in found), tuple(drop_pages), tuple(band_crops)
 
 
-def _sweep_strip(cfg: config.Config, file: _File, decide_unit: store.DecideUnit) -> _FileOutcome:
+def _enclosing_block(
+    m: strip_units.Matched[tuple[str, db.Row]],
+    blocks: Sequence[strip_units.EdgeBlock],
+) -> strip.Rows:
+    """Return the enclosing edge block's `(start, end)` for `m`, or `(m['start'], m['end'])` for a short block."""
+    s, e = m["start"], m["end"]
+    for b in blocks:
+        if b["start"] <= s and e <= b["end"]:
+            return b["start"], b["end"]
+    return s, e
+
+
+def _sweep_strip(cfg: config.Config, file: SweepFile, decide_unit: store.DecideUnit) -> SweepEntry:
     """Scan a strip-layout file's edge slices in memory and match edge/short blocks and probes."""
     try:
         cbz = config.to_local(cfg, file.library_path)
@@ -344,7 +424,7 @@ def _sweep_strip(cfg: config.Config, file: _File, decide_unit: store.DecideUnit)
             laid = strip_cut.read_strip(cbz, require_comicinfo=False)
             sc = strip_cut.scan_edges(cbz, laid)
     except (errors.CommandError, config.PathError, OSError) as e:
-        return _FileOutcome(unreadable=str(e))
+        return SweepEntry(file, unreadable=str(e))
 
     def approve(kind: str, sig: str) -> tuple[str, db.Row] | None:
         row = decide_unit(kind, sig)
@@ -352,7 +432,7 @@ def _sweep_strip(cfg: config.Config, file: _File, decide_unit: store.DecideUnit)
 
     found, _ = strip_units.match_blocks(sc["blocks"], approve, sc["short"])
     if not found:
-        return _FileOutcome()
+        return SweepEntry(file)
     ranges: list[strip_units.Range] = [
         {
             "start": m["start"],
@@ -368,8 +448,13 @@ def _sweep_strip(cfg: config.Config, file: _File, decide_unit: store.DecideUnit)
     final = strip_units.settle(layout, ranges, strip_units.gutter(layout.width))
     problem = strip_units.kept_problem(layout, final) if final else None
     if problem is not None:
-        return _FileOutcome(problem=problem)
-    return _FileOutcome(items=_strip_items(found))
+        return SweepEntry(file, problem=problem)
+    cut_ranges = tuple(an.merged([(r["start"], r["end"]) for r in final]))
+    ordered = sorted(found, key=lambda m: (m["start"], m["end"]))
+    matched_units = tuple(
+        MatchedUnit(m["start"], m["end"], *_enclosing_block(m, sc["blocks"])) for m in ordered if m["why"] == "match"
+    )
+    return SweepEntry(file, items=_strip_items(found), cut_ranges=cut_ranges, matched_units=matched_units)
 
 
 def _strip_items(found: Sequence[strip_units.Matched[tuple[str, db.Row]]]) -> tuple[str, ...]:
@@ -393,7 +478,7 @@ def _describe(row_kind: str, row: db.Row) -> str:
     return f"{row_kind} junk #{row['id']}, {row['decider']}, {scope}"
 
 
-def _format_line(file: _File, body: str, *, unusable: bool = False) -> str:
+def _format_line(file: SweepFile, body: str, *, unusable: bool = False) -> str:
     """Format 1 output line with optional status markers (`busy`, `adopted`, `unusable`)."""
     marks = [
         *(["busy"] if file.busy else []),

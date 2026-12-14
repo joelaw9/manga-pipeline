@@ -15,9 +15,11 @@ import json
 import logging
 import math
 import shutil
+import struct
 import uuid
 import zipfile
-from collections.abc import Callable, Collection, Sequence
+import zlib
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -25,6 +27,7 @@ from typing import Literal, NamedTuple
 from manga_pipeline import archive, comicinfo, config, db, errors, images, rewrite, rewrite_covers, strip, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
+from manga_pipeline.convert import image
 from manga_pipeline.db import sql
 from manga_pipeline.junk import band_cut, cut, frames, page_units, store
 
@@ -32,6 +35,26 @@ log = logging.getLogger(__name__)
 
 ORIGINS = ("pipeline", "bulk")  # an adopted file (origin library) is replaced by its conversion
 SOURCE = "rewrite remove-pages"  # junk_decision.source written by --decide
+_COPY_READ_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, struct.error)
+
+
+def stage_copy(
+    source: Path,
+    staged: Path,
+    xml: bytes,
+    *,
+    omit: Collection[str] = (),
+    replace: Mapping[str, bytes] | None = None,
+) -> int:
+    """Copy `source` to `staged` via `rewrite.copy_replacing`, turning unreadable-archive errors into CommandError."""
+    try:
+        with workflow.share_errors():
+            return rewrite.copy_replacing(source, staged, xml, omit=omit, replace=replace)
+    except _COPY_READ_ERRORS as e:
+        msg = f"its library file {source} cannot be read: {e}"
+        raise errors.CommandError(msg) from e
+
+
 # What a replace or rewrite settled between the command's reads changes (a store-mode rewrite may keep the size)
 UNCHANGED = (
     "library_path",
@@ -112,6 +135,16 @@ class PendingEdit:
     junk: float | None = None
 
 
+@dataclass(frozen=True)
+class SweepBatch:
+    """Per-sweep shared context passed by `rewrite sweep` to `queue_from_sweep` / `run_boxes`."""
+
+    swept_row: db.Row
+    listing: Mapping[Path, kavita_client.SeriesFile] | None
+    cap: int
+    get_encoder: Callable[[], image.Encoder] | None = None
+
+
 def build_pending(
     cfg: config.Config,
     now: db.Row,
@@ -174,8 +207,7 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
     verdicts: list[Verdict] = []
     written_ids: dict[int, int] = {}
     try:
-        with workflow.share_errors():
-            size = rewrite.copy_replacing(source, staged, plan.xml, omit=set(plan.removed))
+        size = stage_copy(source, staged, plan.xml, omit=set(plan.removed))
         with db.transaction(conn):
             now = rechecked(cfg, conn, first)
             judged: list[JudgedUnit[PageKeys]] = []
@@ -215,6 +247,63 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
         if act is not None:
             lines.append(f"junk act {act}: undo it with junk undo {act}")
     return lines
+
+
+def queue_from_sweep(
+    ctx: workflow.Context,
+    file_id: int,
+    pages: Sequence[int],
+    batch: SweepBatch,
+) -> list[str]:
+    """Queue removal of decided junk pages from a swept file without writing new junk decisions.
+
+    Verifies `UNCHANGED` against `batch.swept_row`, reuses `batch.listing` when provided, enforces `batch.cap` inside
+    the queuing transaction (`rewrite.CapReachedError`, unlinking the staged copy), and records `pending_junk` over
+    guaranteed download edge pages (`edge_pages`).
+    """
+    if ctx.cfg["export"]["retention_days"] == 0:
+        msg = "export.retention_days is 0: the version a removal replaces would not be kept"
+        raise workflow.Refused(msg)
+    if batch.swept_row["id"] != file_id:
+        msg = f"swept_row id {batch.swept_row['id']} does not match file_id {file_id}"
+        raise ValueError(msg)
+    cfg, conn = ctx.cfg, ctx.conn
+    first = checked_swept(cfg, conn, batch.swept_row, layout="pages")
+    source = config.to_local(cfg, first["library_path"])
+    with workflow.share_errors():
+        plan = _plan(source, pages, read_keys=False)
+    seen = listed(ctx, first, source, listing=batch.listing)
+    if seen["pages"] != len(plan.pages):
+        msg = f"Kavita lists {seen['pages']} pages, the library file holds {len(plan.pages)}: let Kavita read it first"
+        raise errors.CommandError(msg)
+    staged = config.abs_path(cfg["paths"]["staging"]) / f"remove-{file_id}-{uuid.uuid4().hex}.cbz"
+    removed = sorted(pages)
+    try:
+        size = stage_copy(source, staged, plan.xml, omit=set(plan.removed))
+        with db.transaction(conn):
+            now = rechecked(cfg, conn, first)
+            rewrite.check_cap(conn, batch.cap)
+            edges = edge_pages(plan.pages, now)
+            decided = sum(1 for p in removed if p in edges)
+            pending = build_pending(
+                cfg,
+                now,
+                seen,
+                PendingEdit(
+                    staged=staged,
+                    size=size,
+                    all_pages=plan.pages,
+                    removed=removed,
+                    junk=float(decided) if decided else None,
+                ),
+            )
+            rewrite.queue_pending(conn, now["id"], pending)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
+        raise
+    log.info("remove-pages (sweep): %s: pages %s queued for removal", first["library_path"], removed)
+    return [f"file {file_id}: removing {len(removed)} page(s): {', '.join(plan.removed)}"]
 
 
 def preview(
@@ -480,6 +569,11 @@ def checked(cfg: config.Config, conn: db.Connection, file_id: int, *, layout: st
     return file
 
 
+def checked_swept(cfg: config.Config, conn: db.Connection, swept_row: db.Row, *, layout: str = "pages") -> db.Row:
+    """Return the checked file row after verifying `UNCHANGED` still matches `swept_row` from `open_sweep`."""
+    return rechecked(cfg, conn, swept_row, layout=layout)
+
+
 def rechecked(cfg: config.Config, conn: db.Connection, first: db.Row, *, layout: str = "pages") -> db.Row:
     """Return the file's row read again inside the queuing transaction, checked as at first and unchanged since.
 
@@ -598,14 +692,23 @@ def renumbered(entries: list[dict[str, str]], gone: set[int]) -> list[dict[str, 
     return out
 
 
-def listed(ctx: workflow.Context, file: db.Row, source: Path) -> kavita_client.SeriesFile:
-    """Return Kavita's entry of the file, else raise errors.CommandError. Unreachable stops the command."""
-    try:
-        listing = ctx.kavita.series_files(file["kid"])
-    except http.HttpError as e:
-        msg = f"Kavita refused its series {file['kid']}: {e}"
-        raise errors.CommandError(msg) from e
-    seen = next((f for f in listing if f["path"] == source), None)
+def listed(
+    ctx: workflow.Context,
+    file: db.Row,
+    source: Path,
+    *,
+    listing: Mapping[Path, kavita_client.SeriesFile] | None = None,
+) -> kavita_client.SeriesFile:
+    """Return Kavita's entry of the file (reusing `listing` when given), else raise errors.CommandError."""
+    if listing is not None:
+        seen = listing.get(source)
+    else:
+        try:
+            files = ctx.kavita.series_files(file["kid"])
+        except http.HttpError as e:
+            msg = f"Kavita refused its series {file['kid']}: {e}"
+            raise errors.CommandError(msg) from e
+        seen = next((f for f in files if f["path"] == source), None)
     if seen is None:
         msg = "Kavita does not list it"
         raise errors.CommandError(msg)

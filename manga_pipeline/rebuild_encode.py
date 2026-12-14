@@ -9,10 +9,11 @@ pages). Owns the single format guard (`detect_format`, `check_format`) and per-f
 - Lossless WebP (`VP8L` / `VP8X`+`VP8L`) through Pillow lossless, and lossy WebP (`VP8 `) at `covers.WEBP_QUALITY` (90).
 """
 
+import contextlib
 import io
 import shutil
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -48,12 +49,13 @@ class RebuiltMember:
 
 @dataclass(frozen=True)
 class EncodeOptions:
-    """Caller options for `encode_rebuilt`: file id, unit label, scratch dir prefix, and allowed formats."""
+    """Caller options for `encode_rebuilt`: file id, unit label, scratch dir prefix, allowed formats, lazy encoder."""
 
     file_id: int
     unit_label: str
     scratch_prefix: str
     allowed_formats: Collection[str]
+    get_encoder: Callable[[], image.Encoder] | None = None
 
 
 class _ToolTasks(NamedTuple):
@@ -238,7 +240,9 @@ def _encode_tool_members(
     try:
         tasks = _prepare_tool_tasks(members, cal_q, work_dir, opts.unit_label)
         try:
-            with convert.encoder(cfg) as enc:
+            with (
+                contextlib.nullcontext(opts.get_encoder()) if opts.get_encoder is not None else convert.encoder(cfg)
+            ) as enc:
                 if tasks.avif_tasks:
                     recs, failed = enc.avif_pages(tasks.avif_tasks, stop_on_fail=True)
                     if failed is not None or any(not r["ok"] for r in recs):

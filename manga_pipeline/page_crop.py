@@ -110,6 +110,7 @@ class _QueueInputs:
     decidable: list[DecidableBand]
     decide: bool
     cmd_text: str
+    cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -467,6 +468,8 @@ def _summary_lines(file_id: int, pages_work: Sequence[_PageWork]) -> list[str]:
 def _queue_crop(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _QueueOutcome:
     with db.transaction(conn):
         now = page_removal.rechecked(cfg, conn, inp.first, layout="pages")
+        if inp.cap is not None:
+            rewrite.check_cap(conn, inp.cap)
         key = ""
         verdicts: list[page_removal.JudgedUnit[DecidableBand]] = []
         if inp.decide:
@@ -546,8 +549,7 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
     staged = config.abs_path(cfg["paths"]["staging"]) / f"crop-page-{file_id}-{uuid.uuid4().hex}.cbz"
     rebuilt_idx = {pw.page for pw in plan.pages}
     try:
-        with workflow.share_errors():
-            size = rewrite.copy_replacing(source, staged, new_xml, replace=replaced_bytes)
+        size = page_removal.stage_copy(source, staged, new_xml, replace=replaced_bytes)
         outcome = _queue_crop(
             cfg,
             conn,
@@ -578,6 +580,139 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
         if outcome.act is not None:
             lines.append(f"junk act {outcome.act}: undo it with junk undo {outcome.act}")
     return lines
+
+
+def _validate_box(page: int, name: str, box: images.Box, size: strip.Size) -> None:
+    """Validate an exact vertical crop box against a decoded page's `(width, height)`."""
+    w, h = size
+    x0, y0, x1, y1 = box
+    if x0 != 0 or x1 != w or not (0 <= y0 < y1 <= h):
+        msg = f"page {page} ({name}): crop box {box} is invalid for {w}x{h} page"
+        raise errors.CommandError(msg)
+    if y1 - y0 < page_units.BAND["band_min_px"]:
+        msg = f"page {page} ({name}): crop box {box} leaves fewer than {page_units.BAND['band_min_px']} rows"
+        raise errors.CommandError(msg)
+    if y0 == 0 and y1 == h:
+        msg = f"page {page} ({name}): crop box {box} leaves the page unchanged"
+        raise errors.CommandError(msg)
+
+
+def _read_boxes_plan(
+    source: Path,
+    boxes: Mapping[int, images.Box],
+) -> tuple[list[str], dict[str, str], list[dict[str, str]], list[rebuild_encode.RebuiltMember]]:
+    """Read a library CBZ and build exact-box `RebuiltMember` crops preserving alpha, without `offered_band`."""
+    if not errors.exists(source):
+        msg = f"its library file {source} is missing"
+        raise errors.CommandError(msg)
+    try:
+        with zipfile.ZipFile(source) as z:
+            all_pages = archive.archive_pages(z.namelist())
+            old_xml = archive.read_comicinfo_zip(z)
+            if old_xml is None:
+                msg = f"its library file {source} holds no ComicInfo.xml"
+                raise errors.CommandError(msg)
+            old_fields, old_entries = _parse_comicinfo(old_xml)
+            members: list[rebuild_encode.RebuiltMember] = []
+            for page in sorted(boxes):
+                if not 0 <= page < len(all_pages):
+                    msg = f"page {page} outside 0..{len(all_pages) - 1}"
+                    raise errors.CommandError(msg)
+                name = all_pages[page]
+                if archive.is_cover_name(name):
+                    msg = f"page {page} ({name}) is a volume cover: covers are the cover rewrite's"
+                    raise errors.CommandError(msg)
+                raw = z.read(name)
+                fmt = rebuild_encode.detect_format(raw)
+                rebuild_encode.check_format(page, name, fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page")
+                try:
+                    decoded, _ = images.open_image(raw)
+                except band_cut.DECODE_ERRORS as e:
+                    if errors.is_share_error(e):
+                        raise
+                    msg = f"page {page} ({name}) cannot be decoded: {e}"
+                    raise errors.CommandError(msg) from e
+                box = boxes[page]
+                _validate_box(page, name, box, decoded.size)
+                members.append(
+                    rebuild_encode.RebuiltMember(
+                        archive_index=page,
+                        name=name,
+                        image=decoded.crop(box),
+                        fmt=fmt,
+                        raw_source=raw,
+                    )
+                )
+    except archive.UNREADABLE as e:
+        msg = f"its library file {source} cannot be read: {e}"
+        raise errors.CommandError(msg) from e
+    return all_pages, old_fields, old_entries, members
+
+
+def run_boxes(
+    ctx: workflow.Context,
+    file_id: int,
+    boxes: Mapping[int, images.Box],
+    batch: page_removal.SweepBatch,
+) -> list[str]:
+    """Queue cropping pages of a swept file at exact `boxes` without calling `offered_band` or writing decisions.
+
+    Verifies `UNCHANGED` against `batch.swept_row`, reuses `batch.listing` and `batch.get_encoder` when provided, and
+    enforces `batch.cap` inside the queuing transaction (`rewrite.CapReachedError`, unlinking the staged copy).
+    """
+    if ctx.cfg["export"]["retention_days"] == 0:
+        msg = "export.retention_days is 0: the version a page crop replaces would not be kept"
+        raise workflow.Refused(msg)
+    if batch.swept_row["id"] != file_id:
+        msg = f"swept_row id {batch.swept_row['id']} does not match file_id {file_id}"
+        raise ValueError(msg)
+    if not boxes:
+        msg = "no crop boxes named"
+        raise errors.CommandError(msg)
+    cfg, conn = ctx.cfg, ctx.conn
+    first = page_removal.checked_swept(cfg, conn, batch.swept_row, layout="pages")
+    source = config.to_local(cfg, first["library_path"])
+    with workflow.share_errors():
+        all_pages, old_fields, old_entries, members = _read_boxes_plan(source, boxes)
+    seen = page_removal.listed(ctx, first, source, listing=batch.listing)
+    if seen["pages"] != len(all_pages):
+        msg = f"Kavita lists {seen['pages']} pages, the library file holds {len(all_pages)}: let Kavita read it first"
+        raise errors.CommandError(msg)
+    cal_q = calibrate.quality(calibrate.rows(conn, first["series_id"]))
+    opts = rebuild_encode.EncodeOptions(
+        file_id=file_id,
+        unit_label="page",
+        scratch_prefix="crop-page-work-",
+        allowed_formats=rebuild_encode.PAGE_FORMATS,
+        get_encoder=batch.get_encoder,
+    )
+    replaced_bytes, rebuilt_meta = rebuild_encode.encode_rebuilt(cfg, members, cal_q, opts)
+    new_xml = _build_comicinfo(old_fields, old_entries, rebuilt_meta, len(all_pages))
+    staged = config.abs_path(cfg["paths"]["staging"]) / f"crop-page-{file_id}-{uuid.uuid4().hex}.cbz"
+    try:
+        size = page_removal.stage_copy(source, staged, new_xml, replace=replaced_bytes)
+        _queue_crop(
+            cfg,
+            conn,
+            _QueueInputs(
+                first=first,
+                all_pages=all_pages,
+                rebuilt_idx=set(boxes),
+                seen=seen,
+                staged=staged,
+                size=size,
+                decidable=[],
+                decide=False,
+                cmd_text="",
+                cap=batch.cap,
+            ),
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
+        raise
+    log.info("crop-page (sweep): %s: %d page(s) queued", first["library_path"], len(boxes))
+    return [f"file {file_id}: cropping {len(boxes)} page(s)"]
 
 
 def preview(
