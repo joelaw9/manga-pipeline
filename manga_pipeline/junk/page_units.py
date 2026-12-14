@@ -445,6 +445,24 @@ def offered_band(im: Image.Image, offer: BandOffer, cfg: BandSettings = BAND) ->
     return None if band is None else {**band, "offered": True}
 
 
+def same_band_gutter(im: Image.Image, aspect: float, offer: BandOffer, cfg: BandSettings = BAND) -> bool:
+    """Return whether `find_band` and `offered_band` pick the same unrefined gutter for `offer.where`.
+
+    Used by `rewrite crop-page --decide` so a gap band named inside the same gutter as `find_band` matches even when
+    `_band_cut` tightens `find_band`'s band-facing edge via `_sharpest_row` (`cut != naive`).
+    """
+    w, h = im.size
+    page_h = w * aspect
+    if h <= page_h * (1 + cfg["band_tolerance"]):
+        return False
+    _, a, step = _analysis(im, cfg)
+    gutters = list(_gutters(strip.blank_rows(a, cfg), step))
+    find_naive = h - page_h if offer.where == "top" else page_h
+    gap_a = _nearest_gutter(gutters, find_naive, cfg["band_search"] * page_h, h)
+    gap_b = _nearest_gutter(gutters, offer.at, band_reach(im.size, cfg), h)
+    return gap_a is not None and gap_b is not None and gap_a[1] == gap_b[1]
+
+
 def cut_points(im: Image.Image, cfg: BandSettings = BAND) -> CutPoints:
     """Return a page's gutters and seams (_band_cut's rules, over the whole page): where `junk cut --band` can cut.
 
