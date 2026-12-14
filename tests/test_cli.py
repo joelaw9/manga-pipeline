@@ -1060,7 +1060,7 @@ def test_rewrite_remove_pages_adds_fleet_version_only_with_decide(site, monkeypa
 @budget(load="fs")
 @pytest.mark.parametrize("cmd", ["rewrite cut-strip", "rewrite crop-page"], ids=["cut-strip", "crop-page"])
 def test_rewrite_cut_strip_and_crop_page_extra_checks_gate_tools_and_fleet(site, monkeypatch, cmd):
-    """`rewrite cut-strip` and `crop-page` check image tools/scorer unless --dry-run, and fleet version on --decide."""
+    """`rewrite cut-strip` and `crop-page` gate tools/scorer on not --dry-run, fleet on --decide, OCR on cut-strip."""
     seen: list[list[str]] = []
     monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
     monkeypatch.setitem(
@@ -1075,9 +1075,12 @@ def test_rewrite_cut_strip_and_crop_page_extra_checks_gate_tools_and_fleet(site,
     assert cli.main([*prefix, *argv, "--decide"]) == 0
     assert cli.main([*prefix, *argv, "--dry-run", "--decide"]) == 0
     base = SPEC["rewrite remove-pages"][2]
+    decide_live = [*base, "image tools", "scorer", "fleet version"]
+    if cmd == "rewrite cut-strip":
+        decide_live.append("OCR device")
     assert seen == [
         [*base, "image tools", "scorer"],
         base,
-        [*base, "image tools", "scorer", "fleet version"],
+        decide_live,
         [*base, "fleet version"],
-    ], "extra_checks gates image tools/scorer on not --dry-run and fleet version on --decide"
+    ], "extra_checks gates tools/scorer on not --dry-run, fleet on --decide, and OCR device on live cut-strip --decide"

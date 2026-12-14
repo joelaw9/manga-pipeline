@@ -19,17 +19,20 @@ import struct
 import uuid
 import zipfile
 import zlib
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
+
+from PIL import Image
 
 from manga_pipeline import archive, comicinfo, config, db, errors, images, rewrite, rewrite_covers, strip, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import image
 from manga_pipeline.db import sql
-from manga_pipeline.junk import band_cut, cut, frames, page_units, store
+from manga_pipeline.junk import band_cut, candidates, cut, frames, page_units, store
+from manga_pipeline.stages import junk as junk_stage
 
 log = logging.getLogger(__name__)
 
@@ -115,12 +118,55 @@ class Verdict(NamedTuple):
 
 
 class _Plan(NamedTuple):
-    """What the library file says of a removal: its page names, the removed ones, the new ComicInfo.xml and keys."""
+    """What the library file says of a removal: pages, removed names, new ComicInfo.xml, keys, and optional media."""
 
     pages: list[str]
     removed: list[str]
     xml: bytes
     keys: list[PageKeys]
+    decoded: dict[int, Image.Image]
+    raw_by_page: dict[int, bytes]
+
+
+class DecidedMedia(NamedTuple):
+    """Prepared media for 1 newly decided unit: its unit image, context image, and `info.json` payload."""
+
+    unit: Image.Image
+    context: Image.Image
+    info: candidates.CandidateInfo
+
+
+@dataclass(frozen=True)
+class DecisionAct[U]:
+    """Inputs to `write_decisions`: series key, judge spec, act command text, and pre-staged decided folders."""
+
+    series_key: str
+    spec: JudgeSpec[U]
+    command: str
+    images_by_key: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class _QueueInputs:
+    first: db.Row
+    plan: _Plan
+    seen: kavita_client.SeriesFile
+    staged: Path
+    size: int
+    removed: list[int]
+    decide: bool
+    cmd_text: str
+    images_by_key: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class _QueueOutcome:
+    key: str
+    act: int | None
+    verdicts: list[Verdict]
+    written_ids: dict[int, int]
+    edges: set[int]
+    used_folders: set[str]
 
 
 @dataclass(frozen=True)
@@ -177,13 +223,64 @@ def build_pending(
     )
 
 
+def _queue_removal(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _QueueOutcome:
+    with db.transaction(conn):
+        now = rechecked(cfg, conn, inp.first)
+        key = ""
+        judged: list[JudgedUnit[PageKeys]] = []
+        verdicts: list[Verdict] = []
+        edges: set[int] = set()
+        if inp.decide:
+            key = series_key(now)
+            judged = judge_units(store.index(conn), key, inp.plan.keys, _PAGE_SPEC)
+            verdicts = [_to_verdict(j) for j in judged]
+            _check_refused(verdicts, key)
+            edges = edge_pages(inp.plan.pages, now)
+        decided = sum(1 for v in verdicts if v.kind in ("new", "decided", "same_key") and v.page in edges)
+        pending = build_pending(
+            cfg,
+            now,
+            inp.seen,
+            PendingEdit(
+                staged=inp.staged,
+                size=inp.size,
+                all_pages=inp.plan.pages,
+                removed=inp.removed,
+                junk=float(decided) if decided else None,
+            ),
+        )
+        rewrite.queue_pending(conn, now["id"], pending)
+        act: int | None = None
+        written_ids: dict[int, int] = {}
+        used_folders: set[str] = set()
+        if inp.decide:
+            act_info = DecisionAct(key, _PAGE_SPEC, inp.cmd_text, inp.images_by_key)
+            act, written_pairs, used_folders = write_decisions(conn, judged, act_info)
+            written_ids = {u.page: did for u, did in written_pairs}
+    return _QueueOutcome(key, act, verdicts, written_ids, edges, used_folders)
+
+
+def _build_media(plan: _Plan, series_key_: str, verdicts: Sequence[Verdict]) -> dict[str, DecidedMedia]:
+    """Build in-memory unit/context images and `CandidateInfo` for every `"new"` page verdict."""
+    media: dict[str, DecidedMedia] = {}
+    for v in verdicts:
+        if v.kind != "new" or v.key is None:
+            continue
+        page_rgb = plan.decoded[v.page]
+        context_im = page_context_image(plan.raw_by_page, len(plan.pages), v.page, page_rgb)
+        info = candidates.decided_info(series_key_, "page", SOURCE, "", {"page": v.page})
+        media[v.key] = DecidedMedia(page_rgb, context_im, info)
+    return media
+
+
 def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bool = False) -> list[str]:
     """Queue the removal of pages from a published file; return the output lines.
 
     With `decide=True`, judges the named pages as the junk stage judges edge pages (`_judge`), pre-checks before Kavita
-    and staging copy, re-judges inside the queuing transaction, and writes new series-scoped `page` junk decisions in 1
-    junk act (retiring any exact-key own-series `ml` row). workflow.Refused at export.retention_days 0;
-    errors.CommandError with why when not queued; Unreachable from the share or Kavita stops it with nothing queued.
+    and staging copy, re-judges inside the queuing transaction, and writes new series-scoped `page` junk decisions with
+    kept images under `<paths.candidates>/decided/` in 1 junk act (retiring any exact-key own-series `ml` row).
+    workflow.Refused at export.retention_days 0; errors.CommandError with why when not queued; Unreachable from the
+    share or Kavita stops it with nothing queued.
     """
     if ctx.cfg["export"]["retention_days"] == 0:
         msg = "export.retention_days is 0: the version a removal replaces would not be kept"
@@ -193,59 +290,52 @@ def run(ctx: workflow.Context, file_id: int, pages: Sequence[int], *, decide: bo
     key = series_key(first) if decide else ""
     source = config.to_local(cfg, first["library_path"])
     with workflow.share_errors():
-        plan = _plan(source, pages, read_keys=decide)
+        plan = _plan(source, pages, read_keys=decide, read_media=decide)
+    pre_verdicts = _judge(store.index(conn), key, plan.keys) if decide else []
     if decide:
-        _check_refused(_judge(store.index(conn), key, plan.keys), key)
+        _check_refused(pre_verdicts, key)
     seen = listed(ctx, first, source)
     if seen["pages"] != len(plan.pages):
         msg = f"Kavita lists {seen['pages']} pages, the library file holds {len(plan.pages)}: let Kavita read it first"
         raise errors.CommandError(msg)
+    media_by_key = _build_media(plan, key, pre_verdicts) if decide else {}
     staged = config.abs_path(cfg["paths"]["staging"]) / f"remove-{file_id}-{uuid.uuid4().hex}.cbz"
     removed = sorted(pages)
-    edges: set[int] = set()
-    act: int | None = None
-    verdicts: list[Verdict] = []
-    written_ids: dict[int, int] = {}
+    staged_images: dict[str, str] = {}
     try:
+        if media_by_key:
+            staged_images = stage_decision_images(cfg, key, file_id, "page", media_by_key)
         size = stage_copy(source, staged, plan.xml, omit=set(plan.removed))
-        with db.transaction(conn):
-            now = rechecked(cfg, conn, first)
-            judged: list[JudgedUnit[PageKeys]] = []
-            if decide:
-                key = series_key(now)
-                judged = judge_units(store.index(conn), key, plan.keys, _PAGE_SPEC)
-                verdicts = [_to_verdict(j) for j in judged]
-                _check_refused(verdicts, key)
-                edges = edge_pages(plan.pages, now)
-            decided = sum(1 for v in verdicts if v.kind in ("new", "decided", "same_key") and v.page in edges)
-            pending = build_pending(
-                cfg,
-                now,
-                seen,
-                PendingEdit(
-                    staged=staged,
-                    size=size,
-                    all_pages=plan.pages,
-                    removed=removed,
-                    junk=float(decided) if decided else None,
-                ),
-            )
-            rewrite.queue_pending(conn, now["id"], pending)
-            if decide:
-                act, written_pairs = write_decisions(conn, key, judged, _PAGE_SPEC, _command_text(file_id, pages))
-                written_ids = {u.page: did for u, did in written_pairs}
+        outcome = _queue_removal(
+            cfg,
+            conn,
+            _QueueInputs(
+                first=first,
+                plan=plan,
+                seen=seen,
+                staged=staged,
+                size=size,
+                removed=removed,
+                decide=decide,
+                cmd_text=_command_text(file_id, pages),
+                images_by_key=staged_images,
+            ),
+        )
     except BaseException:
         with contextlib.suppress(OSError):  # a share that dropped: the orphan goes at clean_staging's 24 h
             staged.unlink(missing_ok=True)
+        cleanup_decision_images(cfg, staged_images.values())
         raise
+    cleanup_decision_images(cfg, set(staged_images.values()) - outcome.used_folders)
     log.info("remove-pages: %s: pages %s queued for removal", first["library_path"], removed)
     lines = [f"file {file_id}: removing {len(removed)} page(s): {', '.join(plan.removed)}"]
     if decide:
         lines.extend(
-            _format_verdict(v, key, written_id=written_ids.get(v.page), edge=v.page in edges) for v in verdicts
+            _format_verdict(v, outcome.key, written_id=outcome.written_ids.get(v.page), edge=v.page in outcome.edges)
+            for v in outcome.verdicts
         )
-        if act is not None:
-            lines.append(f"junk act {act}: undo it with junk undo {act}")
+        if outcome.act is not None:
+            lines.append(f"junk act {outcome.act}: undo it with junk undo {outcome.act}")
     return lines
 
 
@@ -358,9 +448,9 @@ def edge_pages(pages: Sequence[str], file: db.Row) -> set[int]:
     return {content[i] for i in (*range(min(head, n)), *range(max(0, n - tail), n))}
 
 
-def page_keys(page: int, name: str, data: bytes) -> PageKeys:
+def page_keys(page: int, name: str, data: bytes, *, image: Image.Image | None = None) -> PageKeys:
     """Return a library page's whole-page key and frame key as the junk stage reads them."""
-    im = images.open_flat(data)[0].convert("RGB")
+    im = images.open_flat(data)[0].convert("RGB") if image is None else image
     sig = images.junk_key(im)
     if sig is None:
         return PageKeys(page, name, None, None)
@@ -509,37 +599,96 @@ def _command_text(file_id: int, pages: Sequence[int]) -> str:
     return " ".join(["rewrite remove-pages", str(file_id), *map(str, pages), "--decide"])
 
 
+def page_context_image(
+    raw_by_page: Mapping[int, bytes],
+    total_pages: int,
+    page: int,
+    page_rgb: Image.Image,
+    box: Sequence[int] | None = None,
+) -> Image.Image:
+    """Render `page` among its neighbours (`page - 1`, `page`, `page + 1`) boxed red; CommandError on bad neighbour."""
+    lo, hi = max(0, page - 1), min(total_pages, page + 2)
+    near_raw = [raw_by_page[j] for j in range(lo, hi)]
+    try:
+        return junk_stage.page_context(near_raw, page - lo, box, page=page_rgb)
+    except band_cut.DECODE_ERRORS as e:
+        if errors.is_share_error(e):
+            raise
+        msg = f"page {page} neighbour cannot be decoded: {e}"
+        raise errors.CommandError(msg) from e
+
+
+def cleanup_decision_images(cfg: config.Config, folders: Iterable[str]) -> None:
+    """Remove pre-staged `paths.candidates/decided/<name>` folders, suppressing share OSError."""
+    decided = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED
+    for name in folders:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(decided / name, ignore_errors=True)
+
+
+def stage_decision_images(
+    cfg: config.Config,
+    series_key_: str,
+    file_id: int,
+    kind: str,
+    media_by_key: Mapping[str, DecidedMedia],
+) -> dict[str, str]:
+    """Write pre-staged `decided/` folders for each `(key, media)` pair; roll back all written folders on failure."""
+    written: dict[str, str] = {}
+    try:
+        with workflow.share_errors():
+            for key, media in media_by_key.items():
+                tag = f"f{file_id}-{uuid.uuid4().hex[:8]}"
+                name = candidates.decided_folder_name(series_key_, kind, key, tag)
+                candidates.write_decided_images(cfg, name, media.unit, media.context, media.info)
+                written[key] = name
+    except BaseException:
+        cleanup_decision_images(cfg, written.values())
+        raise
+    return written
+
+
 def write_decisions[U](
     conn: db.Connection,
-    series_key_: str,
     verdicts: Sequence[JudgedUnit[U]],
-    spec: JudgeSpec[U],
-    command: str,
-) -> tuple[int | None, list[tuple[U, int]]]:
-    """Write new human junk decisions and retire exact-key `ml` rows in 1 act; return (act or None, [(unit, id)])."""
+    act_info: DecisionAct[U],
+) -> tuple[int | None, list[tuple[U, int]], set[str]]:
+    """Write new human junk decisions with kept images and retire exact-key `ml` rows in 1 act.
+
+    Returns (act or None, [(unit, id)], used decided folder names). Raises `errors.CommandError` if a concurrent change
+    caused a unit with no pre-staged folder to become `"new"`.
+    """
     new_verdicts = [v for v in verdicts if v.kind == "new" and v.key is not None]
     if not new_verdicts:
-        return None, []
+        return None, [], set()
+    if any(v.key not in act_info.images_by_key for v in new_verdicts if v.key is not None):
+        msg = "junk decisions changed since read: run the command again"
+        raise errors.CommandError(msg)
     at = db.now(conn)
-    act = store.new_act(conn, command, at)
+    act = store.new_act(conn, act_info.command, at)
     retire_ids = [v.retire_ml for v in new_verdicts if v.retire_ml is not None]
     store.retire(conn, retire_ids, act)
-    rows: list[store.Decision] = [
-        {
-            "series_key": series_key_,
-            "kind": spec.kind,
-            "key": v.key,
-            "verdict": "junk",
-            "decider": "human",
-            "decided_at": at,
-            "source": spec.source,
-            "images": None,
-        }
-        for v in new_verdicts
-        if v.key is not None
-    ]
+    used: set[str] = set()
+    rows: list[store.Decision] = []
+    for v in new_verdicts:
+        if v.key is None:
+            continue
+        folder = act_info.images_by_key[v.key]
+        used.add(folder)
+        rows.append(
+            {
+                "series_key": act_info.series_key,
+                "kind": act_info.spec.kind,
+                "key": v.key,
+                "verdict": "junk",
+                "decider": "human",
+                "decided_at": at,
+                "source": act_info.spec.source,
+                "images": folder,
+            }
+        )
     ids = store.write(conn, rows, act)
-    return act, [(v.unit, did) for v, did in zip(new_verdicts, ids, strict=True)]
+    return act, [(v.unit, did) for v, did in zip(new_verdicts, ids, strict=True)], used
 
 
 def series_key(file: db.Row) -> str:
@@ -615,8 +764,8 @@ def _series_why(file: db.Row, *, layout: str = "pages") -> str | None:
     return None
 
 
-def _plan(source: Path, pages: Sequence[int], *, read_keys: bool = False) -> _Plan:
-    """Read the library file: page names, the removed ones, the ComicInfo.xml without them and (when asked) keys."""
+def _plan(source: Path, pages: Sequence[int], *, read_keys: bool = False, read_media: bool = False) -> _Plan:
+    """Read the library file: page names, removed names, rebuilt ComicInfo.xml, and (when asked) keys and media."""
     if not errors.exists(source):
         msg = f"its library file {source} is missing"
         raise errors.CommandError(msg)
@@ -631,7 +780,15 @@ def _plan(source: Path, pages: Sequence[int], *, read_keys: bool = False) -> _Pl
                 msg = f"its library file {source} holds no ComicInfo.xml"
                 raise errors.CommandError(msg)
             ordered = sorted(pages)
-            keys = _read_keys(z, names, ordered) if read_keys else []
+            keys, decoded, raw_by_page = (
+                _read_keys(z, names, ordered, keep_media=read_media) if read_keys else ([], {}, {})
+            )
+            if read_media:
+                neighbours = {
+                    j for i in ordered for j in (i - 1, i + 1) if 0 <= j < len(names) and j not in raw_by_page
+                }
+                for j in sorted(neighbours):
+                    raw_by_page[j] = z.read(names[j])
     except archive.UNREADABLE as e:
         msg = f"its library file {source} cannot be read: {e}"
         raise errors.CommandError(msg) from e
@@ -643,21 +800,30 @@ def _plan(source: Path, pages: Sequence[int], *, read_keys: bool = False) -> _Pl
     except comicinfo.UNPARSEABLE as e:
         msg = f"its ComicInfo.xml cannot be rebuilt: {e}"
         raise errors.CommandError(msg) from e
-    return _Plan(names, [names[i] for i in ordered], xml, keys)
+    return _Plan(names, [names[i] for i in ordered], xml, keys, decoded, raw_by_page)
 
 
-def _read_keys(z: zipfile.ZipFile, names: Sequence[str], ordered: Sequence[int]) -> list[PageKeys]:
-    """Decode each named page in `ordered` and return its whole-page and frame keys; errors.CommandError on failure."""
+def _read_keys(
+    z: zipfile.ZipFile, names: Sequence[str], ordered: Sequence[int], *, keep_media: bool = False
+) -> tuple[list[PageKeys], dict[int, Image.Image], dict[int, bytes]]:
+    """Decode each named page in `ordered` and return (keys, decoded RGB map, raw bytes map); CommandError on error."""
     keys: list[PageKeys] = []
+    decoded: dict[int, Image.Image] = {}
+    raw_by_page: dict[int, bytes] = {}
     for i in ordered:
         try:
-            keys.append(page_keys(i, names[i], z.read(names[i])))
+            raw = z.read(names[i])
+            im = images.open_flat(raw)[0].convert("RGB")
+            keys.append(page_keys(i, names[i], raw, image=im))
+            if keep_media:
+                decoded[i] = im
+                raw_by_page[i] = raw
         except band_cut.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             msg = f"page {i} ({names[i]}) cannot be decoded: {e}"
             raise errors.CommandError(msg) from e
-    return keys
+    return keys, decoded, raw_by_page
 
 
 def _bad_pages(names: list[str], pages: Sequence[int]) -> str | None:

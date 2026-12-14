@@ -24,7 +24,8 @@ from manga_pipeline import (
     rewrite,
     workflow,
 )
-from manga_pipeline.junk import chapter_scan, page_units, redecide, store
+from manga_pipeline.junk import candidates, chapter_scan, page_units, redecide, store
+from scripts import train_junk_ml
 
 from tests.builders import add_series, config_file
 from tests.test_page_removal import put_decision
@@ -441,7 +442,34 @@ def test_decide_writes_band_decision_and_later_download_crops_band_at_junk(world
     ((kind, verdict, decider, source, imgs),) = world.rows(
         "SELECT kind, verdict, decider, source, images FROM junk_decision"
     )
-    assert (kind, verdict, decider, source, imgs) == ("band", "junk", "human", page_crop.SOURCE, None)
+    assert (kind, verdict, decider, source) == ("band", "junk", "human", page_crop.SOURCE)
+    assert isinstance(imgs, str), "band decision must record its decided image folder"
+    assert imgs, "band decision folder name must be non-empty"
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    folder_path = decided_root / imgs
+    assert (folder_path / "unit.png").is_file()
+    assert (folder_path / "context.png").is_file()
+    expected_band = page_units.find_band(banded, 1.4, "bottom")
+    assert expected_band is not None
+    info = candidates.read_info(folder_path)
+    assert info == {
+        "series": SERIES,
+        "kind": "band",
+        "reason": page_crop.SOURCE,
+        "text": "",
+        "chapters": 1,
+        "position": {"page": 1, "where": "bottom", "box": list(expected_band["box"])},
+        "removed": [],
+        "cited": [],
+    }
+    ((dec_id,),) = world.rows("SELECT id FROM junk_decision")
+    prepped = train_junk_ml.prep_row(db.row(id=dec_id, images=imgs), decided_root)
+    assert prepped is not None
+    assert prepped.unit.has_info is True
+    assert prepped.unit.where == "bottom"
+    assert prepped.unit.text == ""
+    bx0, by0, bx1, by1 = expected_band["box"]
+    assert (prepped.unit.pix.width, prepped.unit.pix.height) == (bx1 - bx0, by1 - by0)
     assert world.rows("SELECT chapter_id FROM junk_offer") == [], "no junk_offer written"
 
     # End-to-end: a later download carrying a tall page with the same bottom credit band
@@ -785,9 +813,13 @@ def test_in_transaction_refusal_unlinks_staged_and_writes_nothing(world, monkeyp
     assert found is not None
     real_copy = rewrite.copy_replacing
 
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+
     def copy_then_race(source, dest, xml, **kwargs):
         size = real_copy(source, dest, xml, **kwargs)
         assert dest.exists(), "staged CBZ must exist before in-transaction refusal tests cleanup"
+        assert decided_root.is_dir(), "decided folder must exist before in-transaction refusal tests rollback"
+        assert len(list(decided_root.iterdir())) == 1, "1 pre-staged band folder must exist before rollback"
         if case == "concurrent-keep":
             put_decision(world, SERIES, ("band", found["sig"]), "keep", decider="human")
         else:
@@ -799,6 +831,7 @@ def test_in_transaction_refusal_unlinks_staged_and_writes_nothing(world, monkeyp
     with pytest.raises(errors.CommandError, match=want):
         crop_run(world, row["id"], "1:bottom:575", decide=True)
     assert staged_crops(world) == [], "staged CBZ must be unlinked on in-transaction refusal"
+    assert not decided_root.is_dir() or list(decided_root.iterdir()) == [], "decided folder must be rolled back"
     assert file_row(world, row["id"])["pending_path"] is None, "nothing queued"
     assert world.rows("SELECT id FROM junk_act WHERE command LIKE 'rewrite crop-page%%'") == [], "no crop-page act"
 
@@ -823,3 +856,55 @@ def test_crop_without_pages_xml_leaves_pages_absent_and_updates_metadata(world):
     fields = comicinfo.read_all(xml)
     assert fields["PageCount"] == "2"
     assert fields["Series"] == SERIES
+
+
+@budget(load="db", seconds=60)
+def test_decide_on_adjacent_banded_pages_writes_both_decided_folders(world):
+    """Cropping bands on adjacent pages (0 and 1) builds context.png for both and writes 2 distinct decided folders."""
+    b0 = _banded_page((400, 560), bottom_band=(140, 30, 160), art_seed=161)
+    b1 = _banded_page((400, 560), bottom_band=(140, 30, 162), art_seed=163)
+    row, _ = _seed_page_file(
+        world, [("001.png", _png(b0)), ("002.png", _png(b1)), ("003.png", _png(_textured(164, 400, 560)))]
+    )
+    crop_run(world, row["id"], "0:bottom:575", "1:bottom:575", decide=True)
+    imgs = [r[0] for r in world.rows("SELECT images FROM junk_decision ORDER BY id")]
+    assert len(imgs) == 2
+    assert all(imgs)
+    assert len(set(imgs)) == 2
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    for name in imgs:
+        assert (decided_root / name / "unit.png").is_file()
+        assert (decided_root / name / "context.png").is_file()
+
+
+@budget(load="db", seconds=60)
+def test_decide_dry_run_writes_no_decided_images(world):
+    """`rewrite crop-page --dry-run --decide` writes nothing under `paths.candidates/decided/`."""
+    banded = _banded_page((400, 560), bottom_band=(140, 30, 170), art_seed=171)
+    row, _ = _seed_page_file(world, [("001.png", _png(_textured(172, 400, 560))), ("002.png", _png(banded))])
+    with closing(db.connect(world.cfg)) as conn:
+        page_crop.preview(world.cfg, conn, row["id"], ["1:bottom:575"], decide=True)
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    assert not decided_root.is_dir() or list(decided_root.iterdir()) == []
+
+
+@budget(load="db", seconds=60)
+def test_decide_refuses_on_corrupt_neighbour_page_with_command_error(world):
+    """A corrupt neighbour page needed for band context.png fails with CommandError and leaves no staged files."""
+    banded = _banded_page((400, 560), bottom_band=(140, 30, 180), art_seed=181)
+    row, _ = _seed_page_file(world, [("001.png", _png(_textured(182, 400, 560))), ("002.png", _png(banded))])
+    cbz_path = path_of(world, row)
+    with zipfile.ZipFile(cbz_path) as zin:
+        entries = [(info.filename, zin.read(info.filename)) for info in zin.infolist()]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zout:
+        for name, data in entries:
+            zout.writestr(name, b"corrupt-neighbour" if name == "001.png" else data)
+    cbz_path.write_bytes(buf.getvalue())
+    world.rows("UPDATE published_file SET size = %s WHERE id = %s RETURNING id", cbz_path.stat().st_size, row["id"])
+    with pytest.raises(errors.CommandError, match="neighbour cannot be decoded"):
+        crop_run(world, row["id"], "1:bottom:575", decide=True)
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    assert not decided_root.is_dir() or list(decided_root.iterdir()) == []
+    assert staged_crops(world) == []
+    assert file_row(world, row["id"])["pending_path"] is None

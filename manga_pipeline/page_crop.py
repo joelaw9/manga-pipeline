@@ -39,7 +39,7 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import calibrate
-from manga_pipeline.junk import band_cut, chapter_scan, page_units, sheet_draw, store
+from manga_pipeline.junk import band_cut, candidates, chapter_scan, page_units, sheet_draw, store
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +70,7 @@ class DecidableBand(NamedTuple):
     name: str
     where: str
     sig: str
+    box: images.Box
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,7 @@ class _FilePlan:
     old_entries: list[dict[str, str]]
     pages: list[_PageWork]
     shape: float | None
+    raw_by_page: dict[int, bytes]
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,7 @@ class _QueueInputs:
     decidable: list[DecidableBand]
     decide: bool
     cmd_text: str
+    images_by_key: Mapping[str, str]
     cap: int | None = None
 
 
@@ -119,6 +122,7 @@ class _QueueOutcome:
     act: int | None
     verdicts: list[page_removal.JudgedUnit[DecidableBand]]
     written_ids: dict[tuple[int, str], int]
+    used_folders: set[str]
 
 
 _BAND_SPEC: page_removal.JudgeSpec[DecidableBand] = page_removal.JudgeSpec(
@@ -291,6 +295,7 @@ def _plan_page(
 class _ReadOpts:
     decide: bool
     allow_missing_band: bool
+    read_media: bool = False
 
 
 def _read_plan(
@@ -328,10 +333,18 @@ def _read_plan(
                 pages_work.append(pw)
                 known_sizes[page] = pw.rgb.size
             shape = _series_shape(conn, series_id, z, all_pages, known_sizes) if opts.decide else None
+            raw_by_page: dict[int, bytes] = {}
+            if opts.read_media:
+                raw_by_page = {pw.page: pw.raw for pw in pages_work}
+                neighbours = {
+                    j for p in by_page for j in (p - 1, p + 1) if 0 <= j < len(all_pages) and j not in raw_by_page
+                }
+                for j in sorted(neighbours):
+                    raw_by_page[j] = z.read(all_pages[j])
     except archive.UNREADABLE as e:
         msg = f"its library file {source} cannot be read: {e}"
         raise errors.CommandError(msg) from e
-    return _FilePlan(all_pages, old_fields, old_entries, pages_work, shape)
+    return _FilePlan(all_pages, old_fields, old_entries, pages_work, shape, raw_by_page)
 
 
 # ---------------------------------------------------------------- --decide matching & formatting
@@ -364,7 +377,7 @@ def _collect_decidable(pages_work: Sequence[_PageWork], shape: float) -> tuple[l
                 and offered["how"] == "gap"
                 and page_units.same_band_gutter(pw.rgb, shape, page_units.BandOffer(sp.where, sp.at))
             ):
-                decidable.append(DecidableBand(pw.page, pw.name, sp.where, found["sig"]))
+                decidable.append(DecidableBand(pw.page, pw.name, sp.where, found["sig"], images.as_box(found["box"])))
             else:
                 notes.append(
                     f"page {pw.page} ({pw.name}) {sp.where}: stage scan would cut it elsewhere "
@@ -465,6 +478,29 @@ def _summary_lines(file_id: int, pages_work: Sequence[_PageWork]) -> list[str]:
     return lines
 
 
+def _build_media(
+    plan: _FilePlan,
+    series_key_: str,
+    verdicts: Sequence[page_removal.JudgedUnit[DecidableBand]],
+) -> dict[str, page_removal.DecidedMedia]:
+    """Build in-memory band unit/context images and `CandidateInfo` for every `"new"` band verdict."""
+    rgb_by_page = {pw.page: pw.rgb for pw in plan.pages}
+    media: dict[str, page_removal.DecidedMedia] = {}
+    for v in verdicts:
+        if v.kind != "new" or v.key is None:
+            continue
+        b = v.unit
+        page_rgb = rgb_by_page[b.page]
+        unit_im = page_rgb.crop(b.box)
+        box_list = list(b.box)
+        context_im = page_removal.page_context_image(plan.raw_by_page, len(plan.all_pages), b.page, page_rgb, box_list)
+        info = candidates.decided_info(
+            series_key_, "band", SOURCE, "", {"page": b.page, "where": b.where, "box": box_list}
+        )
+        media[v.key] = page_removal.DecidedMedia(unit_im, context_im, info)
+    return media
+
+
 def _queue_crop(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _QueueOutcome:
     with db.transaction(conn):
         now = page_removal.rechecked(cfg, conn, inp.first, layout="pages")
@@ -492,10 +528,12 @@ def _queue_crop(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _
         rewrite.queue_pending(conn, now["id"], pending)
         act: int | None = None
         written_ids: dict[tuple[int, str], int] = {}
+        used_folders: set[str] = set()
         if inp.decide:
-            act, written_pairs = page_removal.write_decisions(conn, key, verdicts, _BAND_SPEC, inp.cmd_text)
+            act_info = page_removal.DecisionAct(key, _BAND_SPEC, inp.cmd_text, inp.images_by_key)
+            act, written_pairs, used_folders = page_removal.write_decisions(conn, verdicts, act_info)
             written_ids = {(u.page, u.where): did for u, did in written_pairs}
-    return _QueueOutcome(key=key, act=act, verdicts=verdicts, written_ids=written_ids)
+    return _QueueOutcome(key=key, act=act, verdicts=verdicts, written_ids=written_ids, used_folders=used_folders)
 
 
 def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide: bool = False) -> list[str]:
@@ -513,12 +551,19 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
     key = page_removal.series_key(first) if decide else ""
     source = config.to_local(cfg, first["library_path"])
     with workflow.share_errors():
-        plan = _read_plan(source, specs, conn, first["series_id"], _ReadOpts(decide=decide, allow_missing_band=False))
+        plan = _read_plan(
+            source,
+            specs,
+            conn,
+            first["series_id"],
+            _ReadOpts(decide=decide, allow_missing_band=False, read_media=decide),
+        )
     decidable, skip_notes = (
         _collect_decidable(plan.pages, plan.shape) if decide and plan.shape is not None else ([], [])
     )
+    pre_verdicts = page_removal.judge_units(store.index(conn), key, decidable, _BAND_SPEC) if decide else []
     if decide:
-        _check_refused(page_removal.judge_units(store.index(conn), key, decidable, _BAND_SPEC), key)
+        _check_refused(pre_verdicts, key)
     seen = page_removal.listed(ctx, first, source)
     if seen["pages"] != len(plan.all_pages):
         msg = (
@@ -526,6 +571,7 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
             "let Kavita read it first"
         )
         raise errors.CommandError(msg)
+    media_by_key = _build_media(plan, key, pre_verdicts) if decide else {}
     members = [
         rebuild_encode.RebuiltMember(
             archive_index=pw.page,
@@ -548,7 +594,10 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
     new_xml = _build_comicinfo(plan.old_fields, plan.old_entries, rebuilt_meta, len(plan.all_pages))
     staged = config.abs_path(cfg["paths"]["staging"]) / f"crop-page-{file_id}-{uuid.uuid4().hex}.cbz"
     rebuilt_idx = {pw.page for pw in plan.pages}
+    staged_images: dict[str, str] = {}
     try:
+        if media_by_key:
+            staged_images = page_removal.stage_decision_images(cfg, key, file_id, "band", media_by_key)
         size = page_removal.stage_copy(source, staged, new_xml, replace=replaced_bytes)
         outcome = _queue_crop(
             cfg,
@@ -563,12 +612,15 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
                 decidable=decidable,
                 decide=decide,
                 cmd_text=_command_text(file_id, specs_raw),
+                images_by_key=staged_images,
             ),
         )
     except BaseException:
         with contextlib.suppress(OSError):
             staged.unlink(missing_ok=True)
+        page_removal.cleanup_decision_images(cfg, staged_images.values())
         raise
+    page_removal.cleanup_decision_images(cfg, set(staged_images.values()) - outcome.used_folders)
     log.info("crop-page: %s: %d page(s) queued", first["library_path"], len(plan.pages))
     lines = _summary_lines(file_id, plan.pages)
     if decide:
@@ -704,6 +756,7 @@ def run_boxes(
                 decidable=[],
                 decide=False,
                 cmd_text="",
+                images_by_key={},
                 cap=batch.cap,
             ),
         )
