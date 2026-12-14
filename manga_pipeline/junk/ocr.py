@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 WIDTH = 1000  # px: a unit is scaled to this width before OCR (old junk_ocr.width)
 TILE_PX = 1800  # tile height at WIDTH ...
 TILE_OVERLAP = 150  # ... overlapping so a line cut by one tile is whole in the next
+MIN_OCR_PX = 10  # scaled height below which no legible text exists (skip without invoking RapidOCR)
+MIN_DET_PX = 128  # vertical pad floor bounding RapidOCR's min_side_len=30 preprocess and Det limit_side_len=736
 MAX_WEAK_PX = 800  # a weak keyword counts only on a unit at most this tall (strip px; old junk_ocr.max_weak_px)
 PROVIDERS = {"cpu": "CPUExecutionProvider", "dml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider"}
 # explicit thread counts of every session: onnxruntime otherwise logs an affinity error per session in an LXC
@@ -220,18 +222,36 @@ def _take[R](pool: dict[str, _Engines[R]], device: str, make: Callable[[str], R]
     return engines.idle.get()
 
 
+def _pad_for_det(im: Image.Image) -> tuple[Image.Image, int]:
+    """Pad a thin scaled RGB image vertically to MIN_DET_PX with its border median; returns (image, top_pad)."""
+    if im.height >= MIN_DET_PX:
+        return im, 0
+    arr = np.asarray(im)
+    med = np.median(np.concatenate([arr[0], arr[-1]], axis=0), axis=0)
+    fill = (int(med[0]), int(med[1]), int(med[2]))
+    top_pad = (MIN_DET_PX - im.height) // 2
+    canvas = Image.new("RGB", (im.width, MIN_DET_PX), fill)
+    canvas.paste(im, (0, top_pad))
+    return canvas, top_pad
+
+
 def text(im: Image.Image, device: str) -> str:
     """Return the lines read in im (scaled to WIDTH) on `device`, newline-joined; "" when none.
 
-    Read on 1 engine of the device, which no other read uses meanwhile.
+    Read on 1 engine of the device, which no other read uses meanwhile. Slivers under MIN_OCR_PX tall after scaling
+    cannot hold legible text and return "" without invoking RapidOCR; thin strips under MIN_DET_PX are vertically
+    padded so RapidOCR's min-side preprocess and detector upscaling stay bounded.
     """
     _check_device(device)
     im = scale(im)
+    if im.height < MIN_OCR_PX:
+        return ""
+    padded, _ = _pad_for_det(im)
     read = _take(_engines, device, _new_reader)
     try:
         t0 = time.perf_counter()
         lines: list[str] = []
-        for t in tiles(im):
+        for t in tiles(padded):
             lines += read(np.asarray(t))
     finally:
         _engines[device].idle.put(read)
@@ -246,16 +266,20 @@ def lines(im: Image.Image, device: str) -> list[Line]:
     """
     _check_device(device)
     scaled = scale(im, LINE_WIDTH)
+    if scaled.height < MIN_OCR_PX:
+        return []
     ratio = im.height / scaled.height
+    padded, top_pad = _pad_for_det(scaled)
     read = _take(_line_engines, device, _new_line_reader)
     out: list[Line] = []
     try:
         y = 0
-        for t in tiles(scaled):
+        for t in tiles(padded):
             for top, bottom, txt in read(np.asarray(t)):
-                a = min(im.height, max(0, round((y + top) * ratio)))
-                b = min(im.height, max(a, round((y + bottom) * ratio)))
-                out.append((a, b, txt.replace("\0", "")))
+                a = min(im.height, max(0, round((y + top - top_pad) * ratio)))
+                b = min(im.height, max(a, round((y + bottom - top_pad) * ratio)))
+                if b > a:
+                    out.append((a, b, txt.replace("\0", "")))
             y += TILE_PX - TILE_OVERLAP
     finally:
         _line_engines[device].idle.put(read)

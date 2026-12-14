@@ -175,13 +175,14 @@ class BlockUnit(LeftBlock):
 
 
 class PieceUnit(TypedDict):
-    """An undecided tail piece: its rows [start, end), its edge ("tail") and its signature text."""
+    """An undecided tail piece: its rows [start, end), its edge ("tail"), its signature text, and lazy OCR text."""
 
     kind: Literal["piece"]
     start: int
     end: int
     where: str
     sig: str
+    text: NotRequired[str]
 
 
 class Removed(TypedDict):

@@ -96,17 +96,17 @@ def scan_pages(
     uniform: Sequence[bool],
     aspects: Sequence[float],
     offers: page_units.PageOffers | None = None,
-    ocr_bands: Callable[[Sequence[Image.Image]], list[str]] | None = None,
+    ocr_texts: Callable[[Sequence[Image.Image]], list[str]] | None = None,
 ) -> page_units.PageScan | page_units.SplitScan:
     """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
 
     offers: the pages a person offered (`junk offer`) and bands `junk cut --band` cut: units of the scan
     (page_units.with_offers).
-    ocr_bands: optional batched OCR reader for signable bands (`ocr.texts`).
+    ocr_texts: optional batched OCR reader for signable bands and edge/reserve pages (`ocr.texts`).
     """
     sc = page_units.scan(pages.paths, pages.names, pages.sizes, uniform, aspects)
-    if ocr_bands is not None:
-        page_units.attach_band_meta(sc, pages.paths, ocr_bands)
+    if ocr_texts is not None:
+        page_units.attach_page_ocr(sc, pages.paths, ocr_texts)
     content = strip.content_indexes(pages.names)
     return page_units.with_offers(sc, pages.paths, content, uniform, offers or page_units.PageOffers())
 
@@ -189,6 +189,8 @@ def seen_units(sc: Scan) -> list[tuple[str, str]]:
         return [("block", b["sig"]) for b in sc["blocks"]]
     out: list[tuple[str, str]] = []
     for u in page_units.scan_edges(sc):
+        if u.get("reserve"):
+            continue
         if u["frame"]:
             out.append(("frame", u["frame"]))
         if u["sig"]:

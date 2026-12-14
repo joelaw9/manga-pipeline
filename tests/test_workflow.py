@@ -576,17 +576,27 @@ def test_charge_waits_skips_chapters_of_out_of_scope_and_needs_human_series(ctx)
     )
 
 
-CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": []}'
+CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}}'
 
 
 @budget(load="db")
 @pytest.mark.parametrize(
     "old_scan",
-    [None, '{"layout": "pages", "split": false, "halves": []}', '{"marks": [], "layout": "pages", "split": false}'],
-    ids=["current-scan", "scan-before-logos", "page-scan-before-halved-pairs"],
+    [
+        None,
+        '{"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}',
+        '{"marks": [], "layout": "pages", "split": false, "edge_ocr": {}}',
+        '{"marks": [], "layout": "pages", "split": false, "halves": []}',
+    ],
+    ids=[
+        "current-scan",
+        "scan-before-logos",
+        "page-scan-before-halved-pairs",
+        "page-scan-before-edge-ocr",
+    ],
 )
 def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(ctx, old_scan):
-    """A scan without logos ("marks"), or an unsplit page scan without halved pairs ("halves"), is no current scan.
+    """A scan without marks, or an unsplit page scan without halves or edge_ocr, is no current scan.
 
     So its chapter is claimed (to be scanned) before the scanned one is decided.
     """

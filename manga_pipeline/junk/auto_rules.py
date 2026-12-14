@@ -139,7 +139,10 @@ def band_verdict(
     if domain_or_qr_junk(text, meta["qr_urls"], words, domains) is not None:
         return "junk"
     hits = ocr.text_hits(text, height, words) if text else []
-    if hits and meta["plain_frac"] >= BAND_JUNK_PLAIN_MIN:
+    if (
+        any(h not in words["weak"] and h not in words["paired"] for h in hits)
+        and meta["plain_frac"] >= BAND_JUNK_PLAIN_MIN
+    ):
         return "junk"
     if not hits and meta["seam_ink"] > BAND_KEEP_SEAM_MIN:
         return "keep"

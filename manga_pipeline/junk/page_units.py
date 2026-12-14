@@ -77,6 +77,7 @@ TEXT_MID_LUMA = (40, 215)
 TEXT_CHROMA = 40  # ... chroma: channel spread (max - min) above this
 CREDIT_MIN_PAGES = 2  # the last page and 1 other to compare it with
 BOTH_BANDS = 2  # a page's top and bottom band
+HEAD_RESERVE = 2  # reserve head positions scanned after END_HEAD (content indexes 2 and 3)
 
 
 class Band(TypedDict):
@@ -129,8 +130,9 @@ class EdgeUnit(TypedDict):
     """An edge page's unit (scan).
 
     Its page (download index), whole-page signature text (None when uniform), frame key text (None when uniform or the
-    frame has no content), its text features (tail pages only), and whether a person offered it (`junk offer`: a unit
-    whatever its place, with no frame key: with_offers).
+    frame has no content), its text features (tail pages only), whether a person offered it (`junk offer`: a unit
+    whatever its place, with no frame key: with_offers), and whether it is a reserve head unit (positions 2 and 3,
+    frame=None, skipped by seen_units and inactive until head drops shift it into the first END_HEAD surviving pages).
     """
 
     page: int
@@ -138,15 +140,17 @@ class EdgeUnit(TypedDict):
     frame: str | None
     text: NotRequired[TextFeatures]
     offered: NotRequired[bool]
+    reserve: NotRequired[bool]
 
 
 class PageScan(TypedDict):
     """A page-format chapter's scan (scan), JSON-able; page indexes are download indexes, text in its keys.
 
-    The content pages, every page's size [w, h], the edge pages' units, the white pages, {page: its bands}, the halved
-    pairs that gave a band ([first, second], strip.halved_pairs; rejoined by decide unless 1 is dropped), {box key:
-    packed edge rows} of the content pages whole and as each band crop leaves them, the series' page aspects, and the
-    content pages' logos.
+    The content pages, every page's size [w, h], the edge pages' units (including reserve head positions 2 and 3),
+    the white pages, {page: its bands}, the halved pairs that gave a band ([first, second], strip.halved_pairs;
+    rejoined by decide unless 1 is dropped), {box key: packed edge rows} of the content pages whole and as each band
+    crop leaves them, the series' page aspects, the content pages' logos, and {box key: OCR text} of signable edge
+    and reserve pages (uncropped and per band crop box).
     """
 
     layout: Literal["pages"]
@@ -160,6 +164,7 @@ class PageScan(TypedDict):
     rows: dict[str, list[str]]
     aspects: list[float]
     marks: list[logo_units.Logo]
+    edge_ocr: NotRequired[dict[str, str]]
 
 
 class SplitOffers(TypedDict):
@@ -220,7 +225,9 @@ CUT_BAND = "cut by junk cut at row"  # a `junk cut --band` band's candidate reas
 class PageUnit(TypedDict):
     """An undecided edge page: its kind ("page" by its signature, "frame" by its frame), key text, page, reasons.
 
-    offered: a person offered the page (`junk offer`).
+    offered: a person offered the page (`junk offer`). text: OCR text of the uncropped page (matching unit.png and
+    fit_unit_rgb for Claude and ml_scorer). ocr_text / ocr_height: kept-crop OCR text and pixel height on active edge
+    pages eligible for the OCR keyword candidate rule (candidates.select).
     """
 
     kind: Literal["page", "frame"]
@@ -228,10 +235,13 @@ class PageUnit(TypedDict):
     page: int
     reasons: list[str]
     offered: bool
+    text: NotRequired[str]
+    ocr_text: NotRequired[str]
+    ocr_height: NotRequired[int]
 
 
 class BandUnit(TypedDict):
-    """An undecided band: its key (signature text), page, edge, box [x0, y0, x1, y1] and reasons.
+    """An undecided band: its key (signature text), page, edge, box [x0, y0, x1, y1], reasons, and optional OCR text.
 
     offered: `junk cut --band` cut it (its decision undone): a person's candidate, never a review's.
     """
@@ -243,6 +253,7 @@ class BandUnit(TypedDict):
     box: list[int]
     reasons: list[str]
     offered: NotRequired[bool]
+    text: NotRequired[str]
 
 
 class PageDecision(TypedDict):
@@ -516,39 +527,56 @@ def _unpack_edges(packed: Sequence[str]) -> strip.EdgeRows:
 # ---------------------------------------------------------------- size and text rules (no decode)
 
 
+class SizeScope(NamedTuple):
+    """Optional overrides for `page_candidates`: edge indexes, middle exclusions, dropped, and crop sizes."""
+
+    edge: Sequence[int] | None = None
+    mid_exclude: Container[int] | None = None
+    dropped: Container[int] = ()
+    cropped: Mapping[int, strip.Size] = MappingProxyType({})
+
+
 def page_candidates(
     sizes: Sequence[strip.Size],
     aspects: Sequence[float] | None,
     banded: Container[int],
     joined: Container[int],
-    cropped: Mapping[int, strip.Size] | None = None,
+    scope: SizeScope | None = None,
 ) -> list[tuple[int, str]]:
     """Return the edge pages (of the content pages, `sizes` in order) whose size no middle page of the chapter has.
 
     Another width ("width") or an aspect outside the middle pages' range ("tall" / "short"); with no middle page, the
-    range is the chapter's own shape (strip.chapter_shape), else the series'. Never: band pages, joined pages, spreads.
-    cropped: {content index: size} of edge pages judged by their band crop's size; the range and the modal width come
-    from `sizes` alone. Returns [(content index, why)].
+    range is the chapter's own shape (strip.chapter_shape), else the series'. Never: exempt band pages, joined pages,
+    spreads. `scope` overrides active edge positions, middle-range exclusions, dropped positions (excluded from modal
+    width and middle range), and {content index: crop size} for cropped edge pages. Returns [(content index, why)].
     """
     if not sizes:
         return []
-    shape = strip.chapter_shape(sizes) or strip.series_shape(aspects)
-    width = Counter(w for w, _ in sizes).most_common(1)[0][0]
+    sc = scope or SizeScope()
+    edge = strip.edge_indexes(len(sizes)) if sc.edge is None else sc.edge
+    mid_exclude = banded if sc.mid_exclude is None else sc.mid_exclude
+    kept_sizes = [sizes[i] for i in range(len(sizes)) if i not in sc.dropped] or list(sizes)
+    shape = strip.chapter_shape(kept_sizes) or strip.series_shape(aspects)
+    width = Counter(w for w, _ in kept_sizes).most_common(1)[0][0]
     wtol, margin = BAND["page_review_width_tolerance"], BAND["page_review_aspect_margin"]
     spread_tolerance = END_PAGES["spread_tolerance"]
-    edge = strip.edge_indexes(len(sizes))
+    edge_set = set(edge)
     mid = [
         i
         for i in range(len(sizes))
-        if i not in edge and i not in banded and i not in joined and abs(sizes[i][0] / width - 1) <= wtol
+        if i not in edge_set
+        and i not in mid_exclude
+        and i not in joined
+        and i not in sc.dropped
+        and abs(sizes[i][0] / width - 1) <= wtol
     ]
     mid_a = [sizes[i][1] / sizes[i][0] for i in mid] or [shape]
     lo, hi = min(mid_a) * (1 - margin), max(mid_a) * (1 + margin)
     out: list[tuple[int, str]] = []
     for i in edge:
-        if i in banded or i in joined:
+        if i in banded or i in joined or i in sc.dropped:
             continue
-        w, h = (cropped or {}).get(i, sizes[i])
+        w, h = sc.cropped.get(i, sizes[i])
         a, wr = h / w, w / width
         spread = SPREAD_WIDTH[0] <= wr <= SPREAD_WIDTH[1] or (wr > WIDE_SHORT[0] and a < WIDE_SHORT[1] * lo)
         if spread and min(mid_a) * (1 - spread_tolerance) <= 2 * a <= max(mid_a) * (1 + spread_tolerance):
@@ -607,20 +635,26 @@ class _OnePage:
         return self.opened[i]
 
 
-def _edge_unit(i: int, im: Image.Image, *, uniform: bool, tail: bool) -> EdgeUnit:
+def _edge_unit(i: int, im: Image.Image, *, uniform: bool, tail: bool, reserve: bool = False) -> EdgeUnit:
     """Return an edge page's unit.
 
-    {"page", "sig" (whole page; None when uniform), "frame" (None when uniform or the frame has no content), "text"
-    (text_features; tail pages only)}.
+    {"page", "sig" (whole page; None when uniform), "frame" (None when uniform, reserve, or the frame has no content),
+    "text" (text_features; tail pages only), "reserve" (True for reserve head pages)}.
     """
-    f = frames.frame(im)
+    frame_key: str | None = None
+    if not uniform and not reserve:
+        f = frames.frame(im)
+        if frames.has_content(f):
+            frame_key = frames.key_text(f)
     unit: EdgeUnit = {
         "page": i,
         "sig": None if uniform else images.sig_to_str(images.signature(im)),
-        "frame": frames.key_text(f) if not uniform and frames.has_content(f) else None,
+        "frame": frame_key,
     }
     if tail:
         unit["text"] = text_features(im)
+    if reserve:
+        unit["reserve"] = True
     return unit
 
 
@@ -703,15 +737,10 @@ def _page_rows(i: int, im: Image.Image, found: Sequence[Band], size: strip.Size)
     return rows
 
 
-def attach_band_meta(
-    sc: PageScan | SplitScan,
-    paths: Sequence[Path],
-    ocr_bands: Callable[[Sequence[Image.Image]], list[str]],
-) -> None:
-    """Measure band_metrics, QR URLs and OCR text on signable bands of `sc`, attaching `meta` in place."""
-    if sc["split"] is True or not sc["bands"]:
-        return
-    page = _OnePage(paths)
+def _collect_band_ocr(
+    sc: PageScan, page: _OnePage
+) -> list[tuple[Band, Image.Image, auto_rules.BandMetrics, list[str]]]:
+    """Return signable band crops with their metrics and QR URLs, ready for batched OCR."""
     todo: list[tuple[Band, Image.Image, auto_rules.BandMetrics, list[str]]] = []
     for key, listed in sc["bands"].items():
         i = int(key)
@@ -722,11 +751,62 @@ def attach_band_meta(
             crop = page(i).crop((x0, y0, x1, y1))
             rgb = np.asarray(crop)
             todo.append((b, crop, auto_rules.band_metrics(rgb), auto_rules.qr_urls(rgb)))
-    if not todo:
+    return todo
+
+
+def _collect_edge_ocr(sc: PageScan, page: _OnePage) -> list[tuple[str, Image.Image]]:
+    """Return `(box_key, image)` for signable edge/reserve pages (uncropped and per band crop box)."""
+    todo: list[tuple[str, Image.Image]] = []
+    seen_keys: set[str] = set()
+    for u in sc["edges"]:
+        sig = u["sig"]
+        if sig is None or (not u["frame"] and store.unsignable("page", sig)):
+            continue
+        i = u["page"]
+        full_im = page(i)
+        found = [b for b in sc["bands"].get(str(i), ()) if not store.unsignable("band", b["sig"])]
+        boxes: list[list[int] | None] = [None]
+        if found:
+            boxes.extend(_crop_boxes(found, (sc["sizes"][i][0], sc["sizes"][i][1])))
+        for box in boxes:
+            k = _box_key(i, box)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                todo.append((k, full_im if box is None else full_im.crop(images.as_box(box))))
+    return todo
+
+
+def attach_page_ocr(
+    sc: PageScan | SplitScan,
+    paths: Sequence[Path],
+    ocr_texts: Callable[[Sequence[Image.Image]], list[str]],
+) -> None:
+    """Attach band metrics/QR/OCR (`meta`) and edge/reserve page OCR (`edge_ocr`) in 1 batched OCR call."""
+    if sc["split"] is True:
         return
-    read = ocr_bands([im for _, im, _, _ in todo])
-    for (b, _, metrics, urls), txt in zip(todo, read, strict=True):
+    page = _OnePage(paths)
+    band_todo = _collect_band_ocr(sc, page)
+    edge_todo = _collect_edge_ocr(sc, page)
+    if not band_todo and not edge_todo:
+        sc["edge_ocr"] = {}
+        return
+    n_bands = len(band_todo)
+    try:
+        read = ocr_texts([im for _, im, _, _ in band_todo] + [im for _, im in edge_todo])
+    except ocr.OcrError as e:
+        if e.index < n_bands:
+            b = band_todo[e.index][0]
+            where = next(
+                (f"page {p} {b['where']} band" for p, listed in sc["bands"].items() if any(x is b for x in listed)),
+                f"{b['where']} band",
+            )
+        else:
+            where = f"edge page {edge_todo[e.index - n_bands][0]}"
+        msg = f"OCR of {where} failed: {type(e.cause).__name__}: {e.cause}"
+        raise RuntimeError(msg) from e
+    for (b, _, metrics, urls), txt in zip(band_todo, read[:n_bands], strict=True):
         b["meta"] = {**metrics, "ocr_text": txt, "qr_urls": urls}
+    sc["edge_ocr"] = {key: txt for (key, _), txt in zip(edge_todo, read[n_bands:], strict=True)}
 
 
 def scan(
@@ -749,11 +829,22 @@ def scan(
     if split is not None:
         return {"layout": "pages", "split": True, "pages": split.pages, "marks": []}
     shape = strip.series_shape(aspects)
-    tail_k = range(max(0, len(content) - strip.END_TAIL), len(content))
-    edges = [
-        _edge_unit(content[k], page(content[k]), uniform=uniform[content[k]], tail=k in tail_k)
-        for k in strip.edge_indexes(len(content))
+    edge_ks = strip.edge_indexes(len(content))
+    edge_set = set(edge_ks)
+    reserve_ks = [
+        k for k in range(strip.END_HEAD, min(strip.END_HEAD + HEAD_RESERVE, len(content))) if k not in edge_set
     ]
+    tail_k = range(max(0, len(content) - strip.END_TAIL), len(content))
+    edges = sorted(
+        [
+            *[_edge_unit(content[k], page(content[k]), uniform=uniform[content[k]], tail=k in tail_k) for k in edge_ks],
+            *[
+                _edge_unit(content[k], page(content[k]), uniform=uniform[content[k]], tail=False, reserve=True)
+                for k in reserve_ks
+            ],
+        ],
+        key=lambda u: u["page"],
+    )
     white = [i for i in content if uniform[i] and is_white(page(i))]
     bands = _band_pages(names, content, csizes, shape, page)
     halved, halves = _halved_bands(content, csizes, shape, page)
@@ -778,6 +869,7 @@ def scan(
         "rows": rows,
         "aspects": list(aspects or []),
         "marks": logos,
+        "edge_ocr": {},
     }
 
 
@@ -814,6 +906,7 @@ def with_offers(
         if u["page"] in offered:
             u["offered"] = True
             u["frame"] = None
+            u.pop("reserve", None)
     found = {k: list(v) for k, v in sc["bands"].items()}
     rows = dict(sc["rows"])
     for i, offer in sorted(bands.items()):
@@ -975,6 +1068,8 @@ def _band_unit(i: int, b: Band, others: Iterable[Band], *, own_shape: bool) -> B
     if b.get("offered", False):
         unit["reasons"] = [f"{CUT_BAND} {b['cut']}"]
         unit["offered"] = True
+    if (meta := b.get("meta")) is not None and meta["ocr_text"]:
+        unit["text"] = meta["ocr_text"]
     return unit
 
 
@@ -1090,29 +1185,82 @@ def _joins(
     return [[keep[j["page"]], keep[j["sliver"]]] for j in strip.find_slices(ksizes, edges) if j["join"]]
 
 
-def _reasons(sc: PageScan, band: _BandPass, joined: set[int]) -> dict[int, list[str]]:
-    """Return the per-chapter candidate reasons of a scan's edge pages (SPEC "Junk decisions", candidates).
+def active_head_pages(content: Sequence[int], drops: Container[int]) -> set[int]:
+    """Return the active head download-page indexes (SPEC "Junk decisions", Units: Pages).
+
+    Walks content positions 0 .. END_HEAD + HEAD_RESERVE - 1 until END_HEAD non-dropped head pages stand or the slice
+    is exhausted. Every visited position (dropped or standing) is active.
+    """
+    active: set[int] = set()
+    kept = 0
+    for i in content[: strip.END_HEAD + HEAD_RESERVE]:
+        active.add(i)
+        if i not in drops:
+            kept += 1
+            if kept >= strip.END_HEAD:
+                break
+    return active
+
+
+def _active_edge_pass(sc: PageScan, decide_unit: store.DecideUnit) -> tuple[_EdgePass, set[int], set[int]]:
+    """Run `_edge_pass` and `_white_ends` to a fixed point as head drops activate reserve pages."""
+    content = sc["content"]
+    white = set(sc["white"])
+    drops: set[int] = set()
+    active_head: set[int] = set()
+    edge = _EdgePass(set(), {})
+    for _ in range(HEAD_RESERVE + 1):
+        active_head = active_head_pages(content, drops)
+        active_units = [u for u in sc["edges"] if not u.get("reserve") or u["page"] in active_head]
+        edge = _edge_pass(active_units, decide_unit)
+        next_drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], white)
+        if next_drops == drops:
+            break
+        drops = next_drops
+    # On the final pass (HEAD_RESERVE + 1), active_head already covers all 0..END_HEAD+HEAD_RESERVE-1 head slots.
+    return edge, drops, active_head
+
+
+def _reasons(
+    sc: PageScan, band: _BandPass, joined: set[int], drops: Collection[int], active_head: Container[int]
+) -> dict[int, list[str]]:
+    """Return the per-chapter candidate reasons of a scan's active edge pages (SPEC "Junk decisions", candidates).
 
     {page: [reason]}: size, else text (end_text_page; never a banded or joined page). An edge page whose bands are all
-    decided and whose junk bands are cropped is judged by its crop's size (a band crop does not hide an ad page of
-    another width); a banded page with an undecided band is offered by its band unit alone.
+    decided (`junk` or `keep`, none `too_much` or `junk cut --band`) or suppressed (`reasons == []`) is judged by its
+    kept crop's size (or uncropped size when no band is cropped); a page with an offered undecided band is offered by
+    its band unit alone.
     """
     content = sc["content"]
     position = {i: k for k, i in enumerate(content)}
-    open_bands = {u["page"] for u in band.units}
-    edge = {content[k] for k in strip.edge_indexes(len(content))}  # not sc["edges"]: it holds offered middle pages
+    offered_bands = {u["page"] for u in band.units if u["reasons"]}
+    head_k = [
+        k
+        for k in range(min(strip.END_HEAD + HEAD_RESERVE, len(content)))
+        if content[k] in active_head and content[k] not in drops
+    ]
+    tail_k = [k for k in range(max(0, len(content) - strip.END_TAIL), len(content)) if content[k] not in drops]
+    active_edge_k = sorted(set(head_k) | set(tail_k))
+    active_edge_pages = {content[k] for k in active_edge_k}
     person_cut = {int(p) for p, found in sc["bands"].items() if any(b.get("offered", False) for b in found)}
-    cropped = edge & set(band.crops) - open_bands - person_cut  # a person's band cut keeps the rest of the page
+    edge_exempt = band.banded & (offered_bands | person_cut | band.too_much)
+    cropped = active_edge_pages & set(band.crops) - offered_bands - person_cut - band.too_much
     csizes = [(w, h) for w, h in (sc["sizes"][i] for i in content)]
     boxes = {position[i]: band.crops[i] for i in cropped}
+    scope = SizeScope(
+        edge=active_edge_k,
+        mid_exclude={position[i] for i in band.banded if i in position},
+        dropped={position[i] for i in drops if i in position},
+        cropped={k: (b[2] - b[0], b[3] - b[1]) for k, b in boxes.items()},
+    )
     reasons = {
         content[k]: [why]
         for k, why in page_candidates(
             csizes,
             sc["aspects"],
-            {position[i] for i in band.banded - cropped},
+            {position[i] for i in edge_exempt if i in position},
             {position[i] for i in joined if i in position},
-            {k: (b[2] - b[0], b[3] - b[1]) for k, b in boxes.items()},
+            scope,
         )
     }
     texts = {position[u["page"]]: u["text"] for u in sc["edges"] if "text" in u}
@@ -1132,26 +1280,40 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
     if sc["split"] is True:
         return _split_decide(sc, decide_unit)
     content, sizes = sc["content"], [(w, h) for w, h in sc["sizes"]]
-    edge = _edge_pass(sc["edges"], decide_unit)
-    drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], set(sc["white"]))
+    edge, drops, active_head = _active_edge_pass(sc, decide_unit)
     problem = plan.DROPS_EVERY_PAGE if content and set(content) <= drops else None
     band = _band_pass(sc, drops, decide_unit, words)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
     # a halved pair is 1 image: rejoined (once: a band cropped off its second half can make slice repair find it too)
     joins += [p for p in sc["halves"] if not drops & set(p) and p not in joins]
     joined = {i for pair in joins for i in pair}
-    reasons = _reasons(sc, band, joined)
-    # "band" for an edge page whose junk bands would leave too little (undecided bands are offered by their own units)
-    band_pages = band.too_much
-    for i in sorted(band_pages & {u["page"] for u in sc["edges"]}):
+    reasons = _reasons(sc, band, joined, drops, active_head)
+    active_pages = {u["page"] for u in sc["edges"] if not u.get("reserve") or u["page"] in active_head}
+    # "band" for an active edge page whose junk bands would leave too little (undecided bands are offered by own units)
+    for i in sorted(band.too_much & active_pages):
         reasons.setdefault(i, []).append("band")
     offered = {u["page"] for u in sc["edges"] if u.get("offered")}
+    offered_bands = {u["page"] for u in band.units if u["reasons"]}
+    person_cut = {int(p) for p, found in sc["bands"].items() if any(b.get("offered", False) for b in found)}
+    ocr_exempt = person_cut | offered_bands | joined | band.too_much
+    edge_ocr = sc.get("edge_ocr", {})
     undecided: list[PageUnit] = []
     for i, (kind, key) in sorted(edge.undecided.items()):
         if i in drops:
             continue
         why = reasons.get(i, []) + ([OFFERED] if i in offered else [])
-        undecided.append({"kind": kind, "key": key, "page": i, "reasons": why, "offered": i in offered})
+        unit: PageUnit = {"kind": kind, "key": key, "page": i, "reasons": why, "offered": i in offered}
+        # Uncropped page text matches unit.png / fit_unit_rgb for Claude and ml_scorer train-serve parity.
+        full_txt = edge_ocr.get(_box_key(i, None), "")
+        if full_txt:
+            unit["text"] = full_txt
+        if i not in ocr_exempt:
+            crop_box = band.crops.get(i)
+            kept_txt = edge_ocr.get(_box_key(i, crop_box), "")
+            if kept_txt:
+                unit["ocr_text"] = kept_txt
+                unit["ocr_height"] = (crop_box[3] - crop_box[1]) if crop_box is not None else sizes[i][1]
+        undecided.append(unit)
     return {
         "edit": {
             "split": False,

@@ -181,7 +181,7 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
             extracted,
             [m["junk_signature"] is None for m in pages],
             aspects,
-            ocr_bands=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
+            ocr_texts=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
         )
 
     inputs = junk_stage.decide_inputs(conn, decisions)

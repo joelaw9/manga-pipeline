@@ -24,7 +24,7 @@ from manga_pipeline import (
     rewrite,
     workflow,
 )
-from manga_pipeline.junk import candidates, chapter_scan, page_units, redecide, store
+from manga_pipeline.junk import candidates, chapter_scan, ocr, page_units, redecide, store
 from scripts import train_junk_ml
 
 from tests.builders import add_series, config_file
@@ -39,7 +39,8 @@ SERIES = "Banded Tales"
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "texts", lambda ims, _dev, _workers: [""] * len(ims))
     return World(tmp_path)
 
 
@@ -908,3 +909,25 @@ def test_decide_refuses_on_corrupt_neighbour_page_with_command_error(world):
     assert not decided_root.is_dir() or list(decided_root.iterdir()) == []
     assert staged_crops(world) == []
     assert file_row(world, row["id"])["pending_path"] is None
+
+
+@budget(load="db", seconds=60)
+def test_decide_writes_band_ocr_text_into_info_json_and_maps_ocr_error(world, monkeypatch):
+    """`rewrite crop-page --decide` stores RapidOCR text in info.json and maps OcrError to CommandError."""
+    normal = _textured(75, 400, 560)
+    banded = _banded_page((400, 560), bottom_band=(140, 30, 77), art_seed=76)
+    row, _ = _seed_page_file(world, [("001.png", _png(normal)), ("002.png", _png(banded))])
+
+    def fail_ocr(*_a, **_kw):
+        raise ocr.OcrError(0, RuntimeError("engine boom"))
+
+    monkeypatch.setattr(ocr, "texts", fail_ocr)
+    with pytest.raises(errors.CommandError, match="OCR of page 1 bottom band failed"):
+        crop_run(world, row["id"], "1:bottom:575", decide=True)
+
+    monkeypatch.setattr(ocr, "texts", lambda ims, _dev, _workers: ["Read on ExampleScans" for _ in ims])
+    crop_run(world, row["id"], "1:bottom:575", decide=True)
+    ((imgs,),) = world.rows("SELECT images FROM junk_decision")
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    info = candidates.read_info(decided_root / imgs)
+    assert info["text"] == "Read on ExampleScans"

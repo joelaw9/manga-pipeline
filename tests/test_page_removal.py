@@ -29,7 +29,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.errors import Unreachable
-from manga_pipeline.junk import candidates, frames, ml_embeddings, ml_scorer, page_units, redecide, store
+from manga_pipeline.junk import candidates, frames, ml_embeddings, ml_scorer, ocr, page_units, redecide, store
 from scripts import train_junk_ml
 
 from tests.builders import config_file
@@ -42,7 +42,8 @@ from tests.world import World
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "texts", lambda ims, _dev, _workers: [""] * len(ims))
     return World(tmp_path)
 
 
@@ -1307,6 +1308,26 @@ def test_decide_refuses_with_command_error_on_corrupt_neighbour_page(world, text
     assert decided_folders(world) == [], "no decided folder written on corrupt neighbour"
     assert staged_removals(world) == [], "no staged CBZ written on corrupt neighbour"
     assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued"
+
+
+@budget(load="db", seconds=10)
+def test_decide_writes_ocr_text_into_info_json_and_maps_ocr_error(world, textured_file, monkeypatch):
+    """`rewrite remove-pages --decide` stores RapidOCR text in info.json and maps OcrError to CommandError."""
+
+    def fail_ocr(*_a, **_kw):
+        raise ocr.OcrError(0, RuntimeError("engine boom"))
+
+    monkeypatch.setattr(ocr, "texts", fail_ocr)
+    with pytest.raises(errors.CommandError, match="OCR of page 0 failed"):
+        remove(world, textured_file["id"], 0, decide=True)
+    assert decided_folders(world) == [], "OCR failure leaves no decided folders"
+
+    monkeypatch.setattr(ocr, "texts", lambda ims, _dev, _workers: ["Join our Discord" for _ in ims])
+    remove(world, textured_file["id"], 0, decide=True)
+    ((folder_name,),) = world.rows("SELECT images FROM junk_decision")
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    info = candidates.read_info(decided_root / folder_name)
+    assert info["text"] == "Join our Discord"
 
 
 @budget(load="fs")
