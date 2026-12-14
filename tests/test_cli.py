@@ -75,6 +75,7 @@ ARGV = {
     "junk offer": ["junk", "offer", "1", "3"],
     "junk late": ["junk", "late"],
     "junk check": ["junk", "check", "1"],
+    "junk sweep": ["junk", "sweep", "1"],
     "junk restore": ["junk", "restore", "bak"],
     "junk review": ["junk", "review"],
     "source survey": ["source", "survey"],
@@ -185,6 +186,7 @@ SPEC = {
         None,
         ["workflow settings", "share folders", "scratch space", "junk word lists", "naming overrides"],
     ),
+    "junk sweep": (set(), None, ["workflow settings", "share folders", "scratch space"]),
     "junk restore": ({"idle", "idle exclusive"}, None, []),
     "junk review": (
         {"junk-review", "idle"},

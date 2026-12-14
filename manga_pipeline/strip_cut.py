@@ -226,18 +226,21 @@ def _slice_size(arch_idx: int, name: str, data: bytes) -> tuple[int, int]:
         raise errors.CommandError(msg) from e
 
 
-def read_strip(source: Path) -> StripLayout:
-    """Read a library strip CBZ's content slices (headers 1 member at a time) and ComicInfo.xml."""
+def read_strip(source: Path, *, require_comicinfo: bool = True) -> StripLayout:
+    """Read a library strip CBZ's content slices (headers 1 member at a time) and optional ComicInfo.xml."""
     if not errors.exists(source):
         msg = f"its library file {source} is missing"
         raise errors.CommandError(msg)
     try:
         with zipfile.ZipFile(source) as z:
             all_pages = archive.archive_pages(z.namelist())
-            old_xml = archive.read_comicinfo_zip(z)
-            if old_xml is None:
-                msg = f"its library file {source} holds no ComicInfo.xml"
-                raise errors.CommandError(msg)
+            if require_comicinfo:
+                old_xml = archive.read_comicinfo_zip(z)
+                if old_xml is None:
+                    msg = f"its library file {source} holds no ComicInfo.xml"
+                    raise errors.CommandError(msg)
+            else:
+                old_xml = b""
             content_idx = strip.content_indexes(all_pages)
             if not content_idx:
                 msg = f"its library file {source} holds no content slices (cover-only or empty)"
@@ -408,18 +411,19 @@ def scan_edges(source: Path, layout: StripLayout | None = None) -> strip_units.S
                 for s in laid.slices:
                     if s.archive_index not in decoded:
                         decoded[s.archive_index] = _decode_slice_at_width(z, s, w)
-                full_im = _stack_slices(laid.slices, decoded, w, 0, h)
-                st = strip.make_strip(["whole"], [(w, h)], [strip.page_rows(full_im)])
-
-                def render_full(start: int, end: int) -> Image.Image:
-                    return full_im.crop((0, start, w, end))
-
-                return strip_units.scan(st, ocr_texts=None, render=render_full, include_middle=False)
-            head_im = _stack_slices(laid.slices[: head_idx + 1], decoded, w, 0, head_end)
-            tail_im = _stack_slices(laid.slices[tail_idx:], decoded, w, tail_start, h)
     except archive.UNREADABLE as e:
         msg = f"its library file {source} cannot be read: {e}"
         raise errors.CommandError(msg) from e
+    if head_end >= tail_start:
+        full_im = _stack_slices(laid.slices, decoded, w, 0, h)
+        st = strip.make_strip(["whole"], [(w, h)], [strip.page_rows(full_im)])
+
+        def render_full(start: int, end: int) -> Image.Image:
+            return full_im.crop((0, start, w, end))
+
+        return strip_units.scan(st, ocr_texts=None, render=render_full, include_middle=False)
+    head_im = _stack_slices(laid.slices[: head_idx + 1], decoded, w, 0, head_end)
+    tail_im = _stack_slices(laid.slices[tail_idx:], decoded, w, tail_start, h)
     mid_h = tail_start - head_end
     mid_n = max(1, round(mid_h * strip.RESTITCH["analysis_width"] / w))
     st = strip.make_strip(
