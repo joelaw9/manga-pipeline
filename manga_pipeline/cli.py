@@ -48,6 +48,7 @@ from manga_pipeline import (
     restore,
     retention,
     rewrite,
+    rewrite_sweep,
     smoke,
     source_review,
     source_sample,
@@ -159,6 +160,8 @@ RESTORE_CHECKS = (*REBUILD_CHECKS, preflight.SERVICE_SETTINGS)
 # rewrite remove-pages writes the copy into staging (as file remove writes on the share), reads Kavita, and its
 # --dry-run writes PNGs into the scratch folder.
 REMOVE_PAGES_CHECKS = (*REMOVE_CHECKS, preflight.SHARE_SPACE, preflight.SERVICE_SETTINGS, preflight.SCRATCH_SPACE)
+# rewrite sweep runs junk sweep's scan (naming overrides, scratch) and queues re-encoded cuts/crops (tools, scorer).
+SWEEP_CHECKS = (*REMOVE_PAGES_CHECKS, preflight.NAMING_OVERRIDES, preflight.IMAGE_TOOLS, preflight.SCORER)
 # source sample reads library files and runs the junk stage's scan and OCR in the scratch folder.
 SAMPLE_CHECKS = (
     *LOCKED_CHECKS,
@@ -597,6 +600,12 @@ def rewrite_crop_page(cfg: config.Config, args: argparse.Namespace, conn: db.Con
         _lines(page_crop.preview(cfg, locked, args.file_id, args.specs, decide=args.decide))
         return
     _lines(page_crop.run(workflow.context(cfg, locked, "export"), args.file_id, args.specs, decide=args.decide))
+
+
+def rewrite_sweep_cmd(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Sweep a series' published files and queue junk removals, crops or cuts (`rewrite sweep`)."""
+    locked = locked_connection(conn)
+    _lines(rewrite_sweep.run(workflow.context(cfg, locked, "export"), args.series_id, args.file or None))
 
 
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1100,6 +1109,7 @@ COMMANDS = {
         rewrite_crop_page,
         extra_checks=_reencode_extra_checks,
     ),
+    "rewrite sweep": Command((), S, None, SWEEP_CHECKS, rewrite_sweep_cmd),
     "junk list": Command((), None, None, (), _unlocked(junk_list)),
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
@@ -1329,6 +1339,18 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
         help="also record series-scoped band junk decisions for later downloads (with --dry-run: judgements only)",
     )
     crop_page.set_defaults(command="rewrite crop-page")
+    sweep_ = rewrites.add_parser("sweep", help="sweep a series' published files and queue junk removals, crops or cuts")
+    sweep_.add_argument("series_id", type=int, metavar="SERIES_ID", help="series id (as status shows it)")
+    sweep_.add_argument(
+        "--file",
+        action="extend",
+        nargs="+",
+        type=int,
+        default=[],
+        metavar="ID",
+        help="only these confirmed published file ids of the series",
+    )
+    sweep_.set_defaults(command="rewrite sweep")
 
 
 def _junk_commands(command: argparse.ArgumentParser) -> None:

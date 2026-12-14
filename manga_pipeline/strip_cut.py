@@ -20,7 +20,7 @@ import math
 import shutil
 import uuid
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -44,7 +44,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.convert import calibrate
+from manga_pipeline.convert import calibrate, image
 from manga_pipeline.junk import anchored as an
 from manga_pipeline.junk import band_cut, groups, sheet_draw, store, strip_units
 
@@ -138,6 +138,15 @@ class CutBlock(NamedTuple):
     end: int
     where: str
     sig: str
+
+
+class MatchedUnit(NamedTuple):
+    """1 matched strip unit (`why == "match"`): cut rows `[start, end)` and enclosing edge block bounds."""
+
+    start: int
+    end: int
+    block_start: int
+    block_end: int
 
 
 _BLOCK_SPEC: page_removal.JudgeSpec[CutBlock] = page_removal.JudgeSpec(
@@ -564,12 +573,25 @@ def _crop_slice(im: Image.Image, spans: Sequence[strip.Rows]) -> Image.Image:
     return cropped
 
 
+def _encode_opts(
+    file_id: int,
+    get_encoder: Callable[[], image.Encoder] | None = None,
+) -> rebuild_encode.EncodeOptions:
+    return rebuild_encode.EncodeOptions(
+        file_id=file_id,
+        unit_label="slice",
+        scratch_prefix="cut-strip-work-",
+        allowed_formats=rebuild_encode.STRIP_FORMATS,
+        get_encoder=get_encoder,
+    )
+
+
 def _encode_rebuilt(
     cfg: config.Config,
     source: Path,
     rebuilt: Sequence[RebuiltSlice],
     cal_q: Mapping[str, int],
-    file_id: int,
+    opts: rebuild_encode.EncodeOptions,
 ) -> tuple[dict[str, bytes], dict[int, tuple[int, int, int]]]:
     """Crop and re-encode every boundary slice via `rebuild_encode.encode_rebuilt`."""
     if not rebuilt:
@@ -600,12 +622,6 @@ def _encode_rebuilt(
                 raw_source=orig,
             )
         )
-    opts = rebuild_encode.EncodeOptions(
-        file_id=file_id,
-        unit_label="slice",
-        scratch_prefix="cut-strip-work-",
-        allowed_formats=rebuild_encode.STRIP_FORMATS,
-    )
     return rebuild_encode.encode_rebuilt(cfg, members, cal_q, opts)
 
 
@@ -725,6 +741,8 @@ class _QueueInputs:
     blocks: list[CutBlock]
     decide: bool
     cmd_text: str
+    matched_units: Sequence[MatchedUnit] = ()
+    cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -739,6 +757,8 @@ class _QueueOutcome:
 def _queue_cut(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _QueueOutcome:
     with db.transaction(conn):
         now = page_removal.rechecked(cfg, conn, inp.first, layout="strip")
+        if inp.cap is not None:
+            rewrite.check_cap(conn, inp.cap)
         key = ""
         verdicts: list[page_removal.JudgedUnit[CutBlock]] = []
         margin = 0
@@ -753,6 +773,14 @@ def _queue_cut(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _Q
                 for v in verdicts
                 if v.kind in ("new", "decided", "same_key")
                 and in_guaranteed_edge(v.unit.start, v.unit.end, inp.layout.height, margin)
+            )
+            pending_junk = (guaranteed_rows * _NORM_WIDTH / inp.layout.width) if guaranteed_rows > 0 else None
+        elif inp.matched_units:
+            margin = guaranteed_edge(now, inp.layout.width, inp.layout.height, inp.layout.strip_length)
+            guaranteed_rows = sum(
+                u.end - u.start
+                for u in inp.matched_units
+                if in_guaranteed_edge(u.block_start, u.block_end, inp.layout.height, margin)
             )
             pending_junk = (guaranteed_rows * _NORM_WIDTH / inp.layout.width) if guaranteed_rows > 0 else None
         pending = page_removal.build_pending(
@@ -777,6 +805,85 @@ def _queue_cut(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _Q
     return _QueueOutcome(key=key, act=act, verdicts=verdicts, written_ids=written_ids, margin=margin)
 
 
+def _check_cut_ranges(cut_ranges: Sequence[strip.Rows], height: int) -> None:
+    """Validate sweep-supplied strip ranges: non-empty, within `[0, height]`, sorted and strictly disjoint."""
+    if not cut_ranges:
+        msg = "no cut ranges"
+        raise errors.CommandError(msg)
+    prev_end: int | None = None
+    for s, e in cut_ranges:
+        if not (0 <= s < e <= height):
+            msg = f"range {s}:{e} is outside strip rows 0..{height}"
+            raise errors.CommandError(msg)
+        if prev_end is not None and s <= prev_end:
+            msg = f"ranges must be sorted and strictly disjoint: {prev_end} vs {s}:{e}"
+            raise errors.CommandError(msg)
+        prev_end = e
+
+
+@dataclass(frozen=True)
+class _StagePlan:
+    first: db.Row
+    source: Path
+    layout: StripLayout
+    cut_plan: CutPlan
+    old_fields: Mapping[str, str]
+    old_entries: Sequence[dict[str, str]]
+    blocks: list[CutBlock]
+    decide: bool
+    cmd_text: str
+    matched_units: Sequence[MatchedUnit] = ()
+    listing: Mapping[Path, kavita_client.SeriesFile] | None = None
+    cap: int | None = None
+    get_encoder: Callable[[], image.Encoder] | None = None
+
+
+def _stage_and_queue(ctx: workflow.Context, file_id: int, plan: _StagePlan) -> _QueueOutcome:
+    """Verify Kavita page count, re-encode boundary slices, stage CBZ, and queue atomically."""
+    cfg, conn = ctx.cfg, ctx.conn
+    seen = page_removal.listed(ctx, plan.first, plan.source, listing=plan.listing)
+    if seen["pages"] != len(plan.layout.all_pages):
+        msg = (
+            f"Kavita lists {seen['pages']} pages, the library file holds {len(plan.layout.all_pages)}: "
+            "let Kavita read it first"
+        )
+        raise errors.CommandError(msg)
+    cal_q = calibrate.quality(calibrate.rows(conn, plan.first["series_id"]))
+    replaced_bytes, rebuilt_meta = _encode_rebuilt(
+        cfg, plan.source, plan.cut_plan.rebuilt, cal_q, _encode_opts(file_id, plan.get_encoder)
+    )
+    new_page_count = len(plan.layout.all_pages) - len(plan.cut_plan.omitted_idx)
+    new_xml = _build_comicinfo(
+        plan.old_fields, plan.old_entries, plan.cut_plan.omitted_idx, rebuilt_meta, new_page_count
+    )
+    staged = config.abs_path(cfg["paths"]["staging"]) / f"cut-strip-{file_id}-{uuid.uuid4().hex}.cbz"
+    try:
+        size = page_removal.stage_copy(
+            plan.source, staged, new_xml, omit=plan.cut_plan.omitted_names, replace=replaced_bytes
+        )
+        return _queue_cut(
+            cfg,
+            conn,
+            _QueueInputs(
+                first=plan.first,
+                layout=plan.layout,
+                cut_plan=plan.cut_plan,
+                seen=seen,
+                staged=staged,
+                size=size,
+                blocks=plan.blocks,
+                decide=plan.decide,
+                cmd_text=plan.cmd_text,
+                matched_units=plan.matched_units,
+                cap=plan.cap,
+            ),
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
+        raise
+
+
 def run(ctx: workflow.Context, file_id: int, ranges: Sequence[str], *, decide: bool = False) -> list[str]:
     """Queue cutting row ranges out of a published strip file; return the output lines.
 
@@ -799,40 +906,21 @@ def run(ctx: workflow.Context, file_id: int, ranges: Sequence[str], *, decide: b
         blocks, skip_notes = decide_blocks(scan_edges(source, layout), cut_ranges) if decide else ([], [])
     if decide:
         _check_refused(page_removal.judge_units(store.index(conn), key, blocks, _BLOCK_SPEC), key)
-    seen = page_removal.listed(ctx, first, source)
-    if seen["pages"] != len(layout.all_pages):
-        msg = (
-            f"Kavita lists {seen['pages']} pages, the library file holds {len(layout.all_pages)}: "
-            "let Kavita read it first"
-        )
-        raise errors.CommandError(msg)
-    cal_q = calibrate.quality(calibrate.rows(conn, first["series_id"]))
-    replaced_bytes, rebuilt_meta = _encode_rebuilt(cfg, source, cut_plan.rebuilt, cal_q, file_id)
-    new_page_count = len(layout.all_pages) - len(cut_plan.omitted_idx)
-    new_xml = _build_comicinfo(old_fields, old_entries, cut_plan.omitted_idx, rebuilt_meta, new_page_count)
-    staged = config.abs_path(cfg["paths"]["staging"]) / f"cut-strip-{file_id}-{uuid.uuid4().hex}.cbz"
-    try:
-        with workflow.share_errors():
-            size = rewrite.copy_replacing(source, staged, new_xml, omit=cut_plan.omitted_names, replace=replaced_bytes)
-        outcome = _queue_cut(
-            cfg,
-            conn,
-            _QueueInputs(
-                first=first,
-                layout=layout,
-                cut_plan=cut_plan,
-                seen=seen,
-                staged=staged,
-                size=size,
-                blocks=blocks,
-                decide=decide,
-                cmd_text=_command_text(file_id, ranges),
-            ),
-        )
-    except BaseException:
-        with contextlib.suppress(OSError):
-            staged.unlink(missing_ok=True)
-        raise
+    outcome = _stage_and_queue(
+        ctx,
+        file_id,
+        _StagePlan(
+            first=first,
+            source=source,
+            layout=layout,
+            cut_plan=cut_plan,
+            old_fields=old_fields,
+            old_entries=old_entries,
+            blocks=blocks,
+            decide=decide,
+            cmd_text=_command_text(file_id, ranges),
+        ),
+    )
     log.info(
         "cut-strip: %s: ranges %s queued (%d omitted, %d rebuilt)",
         first["library_path"],
@@ -855,6 +943,65 @@ def run(ctx: workflow.Context, file_id: int, ranges: Sequence[str], *, decide: b
         if outcome.act is not None:
             lines.append(f"junk act {outcome.act}: undo it with junk undo {outcome.act}")
     return lines
+
+
+def queue_from_sweep(
+    ctx: workflow.Context,
+    file_id: int,
+    cut_ranges: Sequence[strip.Rows],
+    matched_units: Sequence[MatchedUnit],
+    batch: page_removal.SweepBatch,
+) -> list[str]:
+    """Queue cutting settled strip ranges from a swept file without writing new junk decisions.
+
+    Verifies `UNCHANGED` against `batch.swept_row`, reuses `batch.listing` and `batch.get_encoder` when provided,
+    enforces `batch.cap` inside the queuing transaction (`rewrite.CapReachedError`, unlinking the staged copy), and
+    records `pending_junk` over guaranteed-edge `matched_units` (checked by enclosing edge block bounds).
+    """
+    if ctx.cfg["export"]["retention_days"] == 0:
+        msg = "export.retention_days is 0: the version a strip cut replaces would not be kept"
+        raise workflow.Refused(msg)
+    if batch.swept_row["id"] != file_id:
+        msg = f"swept_row id {batch.swept_row['id']} does not match file_id {file_id}"
+        raise ValueError(msg)
+    if not cut_ranges:
+        msg = "no cut ranges"
+        raise errors.CommandError(msg)
+    cfg, conn = ctx.cfg, ctx.conn
+    first = page_removal.checked_swept(cfg, conn, batch.swept_row, layout="strip")
+    source = config.to_local(cfg, first["library_path"])
+    with workflow.share_errors():
+        layout = read_strip(source)
+        _check_cut_ranges(cut_ranges, layout.height)
+        cut_plan = plan_slice_cuts(layout, cut_ranges)
+        old_fields, old_entries = _parse_comicinfo(layout.old_xml, cut_plan.omitted_idx)
+    _stage_and_queue(
+        ctx,
+        file_id,
+        _StagePlan(
+            first=first,
+            source=source,
+            layout=layout,
+            cut_plan=cut_plan,
+            old_fields=old_fields,
+            old_entries=old_entries,
+            blocks=[],
+            decide=False,
+            cmd_text="",
+            matched_units=matched_units,
+            listing=batch.listing,
+            cap=batch.cap,
+            get_encoder=batch.get_encoder,
+        ),
+    )
+    log.info(
+        "cut-strip (sweep): %s: ranges %s queued (%d omitted, %d rebuilt)",
+        first["library_path"],
+        cut_ranges,
+        len(cut_plan.omitted_idx),
+        len(cut_plan.rebuilt),
+    )
+    return _summary_lines(file_id, cut_ranges, cut_plan)
 
 
 def preview(

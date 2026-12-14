@@ -4,9 +4,9 @@
 convert, for a cover, is rewrite_covers'), `finish` (the file acts, recorded step by step on the row), and the progress
 restore once Kavita has re-read the file.
 
-A rewrite never re-encodes pages (except `rewrite cut-strip`, which re-encodes only cropped boundary slices in their own
-format), and the library never lacks the chapter's file. Only `export` (1 at a time fleet-wide: its run lock) acts on a
-queued row.
+A rewrite never re-encodes pages (except `rewrite cut-strip`, `rewrite crop-page` and `rewrite sweep`, which re-encode
+only cropped boundary slices or pages in their own format), and the library never lacks the chapter's file. Only
+`export` (1 at a time fleet-wide: its run lock) acts on a queued row.
 """
 
 import hashlib
@@ -109,9 +109,30 @@ def is_restore(row: db.Row) -> bool:
 # --- the comparison
 
 
+class CapReachedError(Exception):
+    """Raised inside a queuing transaction when `in_flight_count` has reached `export.rewrites_open`."""
+
+
 def open_count(conn: db.Connection) -> int:
     """Return how many rewrite / better-copy chapters are currently open (under export.rewrites_open)."""
     return db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN_REWRITES))[0]
+
+
+def in_flight_count(conn: db.Connection) -> int:
+    """Return open rewrite/copy chapters plus files with a pending rewrite in 1 query (single MVCC snapshot)."""
+    return db.one_row(
+        conn,
+        sql.SQL(
+            "SELECT (SELECT count(*) FROM chapter WHERE {})"
+            " + (SELECT count(*) FROM published_file WHERE pending_path IS NOT NULL)"
+        ).format(OPEN_REWRITES),
+    )[0]
+
+
+def check_cap(conn: db.Connection, cap: int) -> None:
+    """Raise `CapReachedError` when `in_flight_count(conn)` has reached `cap`."""
+    if in_flight_count(conn) >= cap:
+        raise CapReachedError
 
 
 def _overrides_stat(cfg: config.Config) -> str:
