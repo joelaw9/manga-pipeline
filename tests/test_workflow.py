@@ -623,6 +623,39 @@ def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(c
     )
 
 
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("other_scan", "want_other_first"),
+    [
+        (CURRENT_PAGE_SCAN, True),  # missing clip_sha -> stale
+        ('{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "clip_sha": "old"}', True),
+        ('{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "clip_sha": "want"}', False),
+        ('{"marks": [], "layout": "pages", "split": true, "pages": null}', False),  # split page scan needs no clip_sha
+    ],
+    ids=["missing-clip-sha", "mismatched-clip-sha", "matching-clip-sha", "split-page-scan"],
+)
+def test_claim_with_clip_sha_treats_missing_or_mismatched_scan_as_unscanned_except_split(
+    ctx, other_scan, want_other_first
+):
+    """When clip_sha is set, non-split scans missing or mismatching clip_sha are unscanned; split scans stay current."""
+    series = scan_series(ctx, "S")
+    scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
+    other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
+    good = '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "clip_sha": "want"}'
+    with db.transaction(ctx.conn):
+        db.executemany(
+            ctx.conn,
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at) VALUES"
+            " (%s, %s, %s, %s, 't')",
+            [(scanned, series, "d1", good), (other, series, "d2", other_scan)],
+        )
+    assert present(workflow.claim(ctx, ("junk",), clip_sha="want"))["id"] == (other if want_other_first else scanned)
+    # Without clip_sha (ML disabled), both scans are current so the older chapter is claimed first
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL")
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned
+
+
 def scan_series(ctx, name):
     """Add a series with a computed pages layout: its junk chapters' scans are current under it."""
     series = add_series(ctx.conn, name)

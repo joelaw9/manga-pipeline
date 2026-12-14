@@ -1005,3 +1005,59 @@ def test_domain_and_qr_rules_remove_unjoined_small_block_only_and_obey_series_ke
     keep_row = db_row(id=99, verdict="keep", key=sig_a, chain=None, decided_at=DECIDED, decider="human")
     kept = su.decide(sc, lambda k, s: keep_row if k == "block" and s == sig_a else None, opts)
     assert kept["removed"] == [], "series keep overrides rule:domain-junk"
+
+
+@budget(2.0, load="fs")
+def test_strip_scan_clip_embed_filters_unjoined_signable_blocks_and_propagates_without_probes(tmp_path):
+    """Scan embeds only signable unjoined <= 1600 px edge blocks, tags clip_sha, and match_blocks excludes probes."""
+    head_ok = fx.manga_page((800, 950), seed=1)  # 801..1600 px unjoined -> embedded
+    head_tall = fx.manga_page((800, 1800), seed=2)  # > 1600 px -> excluded
+    mid_art = fx.manga_page((800, 3000), seed=3)
+    tail_joined = fx.stack(fx.manga_page((800, 500), seed=4), fx.warning_banner(width=800, height=200))
+    st_im = fx.stack(head_ok, (60, 800), head_tall, (60, 800), mid_art, (60, 800), tail_joined)
+    p = tmp_path / "000.png"
+    st_im.save(p)
+    st = strip.make_strip([p], [st_im.size], [strip.page_rows(st_im)])
+
+    # Without embed: no clip_sha and no clip on any block
+    plain = su.scan(st, include_middle=False)
+    assert "clip_sha" not in plain
+    assert all("clip" not in b for b in plain["blocks"])
+
+    seen_heights: list[int] = []
+    embed = su.ml_scorer.ClipEmbed(
+        "a" * 64,
+        lambda ims: [seen_heights.append(im.height) or f"vec-{i}" for i, im in enumerate(ims)],
+    )
+    sc = su.scan(st, include_middle=False, embed=embed)
+    assert sc.get("clip_sha") == "a" * 64
+    assert len(seen_heights) == 1, "only the unjoined <= 1600 px block is embedded (not 1800 px or joined block)"
+    assert 945 <= seen_heights[0] <= 960
+    ok_block = next(b for b in sc["blocks"] if b["end"] - b["start"] == seen_heights[0])
+    tall_block = next(b for b in sc["blocks"] if b["end"] - b["start"] > 1700)
+    assert ok_block.get("clip") == "vec-0"
+    assert "clip" not in tall_block, "> 1600 px block gets no clip"
+    joined_b = next(b for b in sc["blocks"] if b["joins"])
+    assert "clip" not in joined_b, "joined block gets no clip"
+
+    # match_blocks propagates clip onto LeftBlock only for unjoined whole blocks, never onto probes
+    _, left = su.match_blocks(sc["blocks"], lambda _k, _s: None, sc["short"])
+    left_ok = next(u for u in left if u["end"] - u["start"] == seen_heights[0])
+    assert left_ok.get("clip") == "vec-0"
+    assert all("clip" not in pr for u in left for pr in u["probes"])
+
+    # Even if a joined block somehow carries clip in legacy/corrupt data, match_blocks never propagates it
+    fake_joined: su.EdgeBlock = {**joined_b, "clip": "stale"}
+    _, left_j = su.match_blocks([fake_joined], lambda _k, _s: None)
+    assert "clip" not in left_j[0]
+
+    # When 0 blocks qualify (all > 1600 px), clip_sha is still stamped so scanned_sql stays current
+    tall_only = fx.stack(fx.manga_page((800, 1800), seed=5), (60, 800), fx.manga_page((800, 1800), seed=6))
+    p2 = tmp_path / "001.png"
+    tall_only.save(p2)
+    st2 = strip.make_strip([p2], [tall_only.size], [strip.page_rows(tall_only)])
+    called: list[int] = []
+    empty_embed = su.ml_scorer.ClipEmbed("b" * 64, lambda ims: called.append(len(ims)) or [])
+    sc2 = su.scan(st2, include_middle=False, embed=empty_embed)
+    assert sc2.get("clip_sha") == "b" * 64
+    assert called == [], "embed callback is skipped when 0 blocks qualify"

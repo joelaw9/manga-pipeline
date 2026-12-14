@@ -1,7 +1,9 @@
 """Unit tests for local ML junk feature extraction, ONNX scorer, manifest validation, and embedding sync."""
 
 import hashlib
+import io
 import json
+import zipfile
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -9,9 +11,9 @@ from typing import Any
 import numpy as np
 import pytest
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from manga_pipeline import config, db, errors, incidents, status, strip, workflow
+from manga_pipeline import config, db, errors, incidents, process, status, strip, workflow
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
@@ -98,7 +100,8 @@ def _bank(n: int = ml_scorer.MIN_BANK) -> store.EmbeddingBank:
     """Return a bank of n rows of other series (scoring needs MIN_BANK)."""
     matrix = np.tile(np.array([[0.0, 0.0, 1.0, 0.0]], dtype=np.float32), (n, 1))
     series = np.array(["Other"] * n, dtype=object)
-    return store.EmbeddingBank(matrix, np.zeros(n, dtype=np.int8), series, *store.series_codes(series))
+    ids = np.arange(1, n + 1, dtype=np.int64)
+    return store.EmbeddingBank(matrix, np.zeros(n, dtype=np.int8), series, *store.series_codes(series), ids)
 
 
 @budget(load="pure")
@@ -126,6 +129,7 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
         np.array([1, 1, 0], dtype=np.int8),
         np.array(["Own", "Other", "Other2"], dtype=object),
         *store.series_codes(np.array(["Own", "Other", "Other2"], dtype=object)),
+        np.array([10, 20, 30], dtype=np.int64),
     )
     emb = np.array([1.0, 0.0], dtype=np.float32)
     knn = ml_features.knn_features(emb, "Own", bank)
@@ -338,9 +342,20 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
         assert any("junk ml:shadow-junk" in r.message for r in caplog.records)
     else:
         assert site.chapters() == [("comicinfo", "ready", None)], "Active Auto-JUNK removes junk and clears process"
-        ml_rows = site.rows("SELECT decider, verdict, written_by, images FROM junk_decision WHERE decider = 'ml'")
+        ml_rows = site.rows(
+            "SELECT d.decider, d.verdict, d.written_by, d.images, d.source, a.command"
+            " FROM junk_decision d JOIN junk_act a ON a.id = d.written_by WHERE d.decider = 'ml'"
+        )
         assert ml_rows, "ml decisions recorded"
-        assert all(r[0] == "ml" and r[1] == "junk" and r[2] is not None and r[3] for r in ml_rows)
+        assert all(
+            r[0] == "ml"
+            and r[1] == "junk"
+            and r[2] is not None
+            and r[3]
+            and r[4] == "clip_test"
+            and "clip_test" in r[5]
+            for r in ml_rows
+        ), "ML Auto-JUNK records model_id in junk_decision.source and junk_act.command"
         assert any("junk ml:auto-junk" in r.message for r in caplog.records)
 
 
@@ -638,7 +653,8 @@ def test_ml_passes_store_both_passes_and_first_prediction_per_key(tmp_path, monk
     monkeypatch.setattr(junk_stage, "_ml_record_junk", record)
     applied: Any = type("A", (), {"problem": None})()
     v2: Any = junk_stage.Verdict(applied, [], [keep_b2, audit_j2, near_j2], [None, None, None], [])
-    monkeypatch.setattr(junk_stage, "decide_inputs", lambda *_: None)
+    no_inputs: Any = type("Inputs", (), {"semantic": None})()
+    monkeypatch.setattr(junk_stage, "decide_inputs", lambda *_a, **_kw: no_inputs)
     monkeypatch.setattr(junk_stage, "verdict", lambda *_: v2)
     monkeypatch.setattr(junk_stage.store, "Decisions", lambda *_: None)
     with closing(db.connect(cfg)) as conn:
@@ -646,7 +662,6 @@ def test_ml_passes_store_both_passes_and_first_prediction_per_key(tmp_path, monk
         sc: Any = {"layout": "pages"}
         chapter: Any = {"id": 7}
         pages: Any = type("P", (), {"render": None})()
-        no_inputs: Any = None
         ml: Any = junk_stage.MlContext(ctx, chapter, "S", sc, pages)
         v1: Any = junk_stage.Verdict(applied, [], [junk_b, audit_j, near_j, keep_b, keep_gone], [None] * 5, [])
         out_v, _inputs, _cached = junk_stage.ml_gate(ml, v1, no_inputs)
@@ -1328,3 +1343,405 @@ def test_ml_open_bundle_raises_value_error_on_empty_model_io(tmp_path, monkeypat
     )
     with pytest.raises(ValueError, match=model_id):
         ml_scorer.open_bundle(folder, model_id)
+
+
+def _unit_vec(x: float, y: float) -> np.ndarray:
+    v = np.array([x, y, 0.0, 0.0], dtype=np.float32)
+    return (v / np.linalg.norm(v)).astype(np.float32)
+
+
+def _make_semantic_bank(rows: list[tuple[int, str, int, np.ndarray]]) -> store.EmbeddingBank:
+    if not rows:
+        series = np.zeros(0, dtype=object)
+        return store.EmbeddingBank(
+            np.zeros((0, 0), dtype=np.float32),
+            np.zeros(0, dtype=np.int8),
+            series,
+            *store.series_codes(series),
+            np.zeros(0, dtype=np.int64),
+        )
+    matrix = np.vstack([r[3] for r in rows]).astype(np.float32)
+    y = np.array([r[2] for r in rows], dtype=np.int8)
+    series = np.array([r[1] for r in rows], dtype=object)
+    ids = np.array([r[0] for r in rows], dtype=np.int64)
+    return store.EmbeddingBank(matrix, y, series, *store.series_codes(series), ids)
+
+
+@budget(load="pure")
+def test_encode_and_decode_embedding_round_trip_and_rejects_corrupt_inputs():
+    """encode_embedding / decode_embedding round-trip L2-normalized float16 and fail fast on invalid inputs."""
+    raw = _unit_vec(0.8, 0.6).astype(np.float16).tobytes()
+    b64 = ml_scorer.encode_embedding(raw)
+    got = ml_scorer.decode_embedding(b64)
+    assert got.shape == (4,)
+    assert pytest.approx(float(np.linalg.norm(got)), abs=1e-4) == 1.0
+    assert pytest.approx(float(got[0]), abs=1e-3) == 0.8
+
+    for bad in ("", "!!!not-base64!!!", "AA=="):
+        with pytest.raises(ValueError, match="CLIP embedding"):
+            ml_scorer.decode_embedding(bad)
+    # Odd byte length (3 bytes)
+    with pytest.raises(ValueError, match="byte length"):
+        ml_scorer.decode_embedding("AAAA")
+    # Zero vector
+    zero_b64 = ml_scorer.encode_embedding(np.zeros(4, dtype=np.float16).tobytes())
+    with pytest.raises(ValueError, match="zero norm"):
+        ml_scorer.decode_embedding(zero_b64)
+    # NaN vector
+    nan_b64 = ml_scorer.encode_embedding(np.array([np.nan, 1.0, 0.0, 0.0], dtype=np.float16).tobytes())
+    with pytest.raises(ValueError, match="non-finite"):
+        ml_scorer.decode_embedding(nan_b64)
+
+
+@budget(load="pure")
+def test_semantic_match_other_own_cold_start_global_empty_and_page_linear():
+    """semantic_match enforces margin, all_max_keep cold-start guard, global scope, empty bank, and page-only linear."""
+    q = _unit_vec(1.0, 0.0)
+    spec_zero = ml_scorer.SemanticSpec("clip_test", CLIP_SHA, np.zeros(4, dtype=np.float32), 0.0)
+
+    # 1. Other-series hit (>= 0.85, margin >= 0.03) cites decision id & series (and 'global' for '')
+    bank_other = _make_semantic_bank(
+        [
+            (49712, "", 1, _unit_vec(0.92, 0.3919)),  # global junk, sim = 0.92
+            (49713, "OtherKeep", 0, _unit_vec(0.80, 0.60)),  # other keep, sim = 0.80 -> margin +0.12
+        ]
+    )
+    hit = ml_scorer.semantic_match(q, "MySeries", "block", bank_other, spec_zero)
+    assert hit is not None
+    assert hit.cited == [49712]
+    assert not hit.own_series
+    assert "CLIP similarity to decision 49712 (global)" in hit.reasons[0]
+
+    # 2. Below margin (< 0.03) does not trigger (thin-strip squashing guard)
+    bank_squash = _make_semantic_bank(
+        [
+            (101, "OtherA", 1, _unit_vec(0.96, 0.28)),
+            (102, "OtherB", 0, _unit_vec(0.95, 0.3122)),  # margin = 0.01 < 0.03
+        ]
+    )
+    assert ml_scorer.semantic_match(q, "MySeries", "block", bank_squash, spec_zero) is None
+
+    # 3. Own-series hit (>= 0.95, own_max_junk - all_max_keep >= 0.03) sets own_series=True
+    bank_own = _make_semantic_bank(
+        [
+            (53054, "MySeries", 1, _unit_vec(0.97, 0.2431)),  # own junk, sim = 0.97
+            (53055, "MySeries", 0, _unit_vec(0.85, 0.5268)),  # own keep, sim = 0.85
+            (53056, "OtherSeries", 0, _unit_vec(0.92, 0.3919)),  # other keep, sim = 0.92 -> margin +0.05
+        ]
+    )
+    own_hit = ml_scorer.semantic_match(q, "MySeries", "block", bank_own, spec_zero)
+    assert own_hit is not None
+    assert own_hit.own_series
+    assert own_hit.cited == [53054]
+    assert "CLIP similarity to own decision 53054" in own_hit.reasons[0]
+
+    # 4. Cold-start (0 own keeps) + high other_max_keep blocks false positive (all_max_keep guard, e.g. file 41444)
+    bank_cold = _make_semantic_bank(
+        [
+            (60001, "MySeries", 1, _unit_vec(0.952, 0.3061)),  # own junk 0.952
+            (60002, "OtherKeep", 0, _unit_vec(0.968, 0.2510)),  # other keep 0.968 > own junk!
+        ]
+    )
+    assert ml_scorer.semantic_match(q, "MySeries", "block", bank_cold, spec_zero) is None
+
+    # 5. series_key == "" never treats global rows as own_series
+    bank_global_only = _make_semantic_bank([(70001, "", 1, _unit_vec(0.99, 0.1411))])
+    g_hit = ml_scorer.semantic_match(q, "", "block", bank_global_only, spec_zero)
+    assert g_hit is not None
+    assert not g_hit.own_series
+
+    # 6. Page linear probe triggers on 'page' only, never on 'block', and works on empty (0, 0) bank
+    empty_bank = _make_semantic_bank([])
+    spec_high = ml_scorer.SemanticSpec("clip_v2", CLIP_SHA, np.array([4.0, 0.0, 0.0, 0.0], dtype=np.float32), 0.0)
+    assert ml_scorer.semantic_match(q, "MySeries", "block", empty_bank, spec_high) is None
+    page_hit = ml_scorer.semantic_match(q, "MySeries", "page", empty_bank, spec_high)
+    assert page_hit is not None
+    assert not page_hit.own_series
+    assert page_hit.cited == []
+    assert any("CLIP linear score" in r and "(clip_v2)" in r for r in page_hit.reasons)
+
+    # 7. Wrong embedding dim raises ValueError
+    with pytest.raises(ValueError, match="invalid CLIP embedding shape"):
+        ml_scorer.semantic_match(np.array([1.0, 0.0], dtype=np.float32), "MySeries", "page", empty_bank, spec_zero)
+
+
+@budget(load="db")
+def test_make_semantic_lookup_is_manifest_only_and_lazy_until_first_call(tmp_path, monkeypatch):
+    """make_semantic_lookup never loads ONNX and touches the bank (enforcing MIN_BANK) only on first lookup."""
+    site = Site(tmp_path, monkeypatch)
+    _make_bundle(Path(site.cfg["paths"]["ml_models"]), model_id="clip_lazy")
+    site.cfg["junk"]["ml_model"] = "clip_lazy"
+
+    def boom(*_args, **_kwargs):
+        msg = "ONNX session must not be loaded by make_semantic_lookup"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ml_scorer, "_load", boom)
+    emb_b64 = ml_scorer.encode_embedding(_unit_vec(1.0, 0.0).astype(np.float16).tobytes())
+    with closing(db.connect(site.cfg)) as conn:
+        got = ml_scorer.make_semantic_lookup(site.cfg, conn, "MySeries")
+        assert got is not None
+        sha, lookup = got
+        assert sha == CLIP_SHA
+        # Bank is empty (< MIN_BANK), so the first actual lookup raises Unreachable("ml_model")
+        with pytest.raises(errors.Unreachable, match="embedding bank"):
+            lookup(emb_b64, "block")
+
+
+def _seed_bank_row(
+    site: Site,
+    series_key: str,
+    verdict: str,
+    vec: np.ndarray,
+    *,
+    images_folder: str = "seed-folder-1",
+) -> int:
+    """Insert 1 active non-ML junk_decision and its CLIP embedding row; return decision id."""
+    at = "2026-01-01T00:00:00+00:00"
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        cur = conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source, images)
+            VALUES (%s, 'block', 'aaaaaaaaaaaaaaaa|1.0', %s, 'claude', %s, 'seed', %s) RETURNING id""",
+            (series_key, verdict, at, images_folder),
+        )
+        row = cur.fetchone()
+        assert row is not None
+        did = int(row[0])
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s)",
+            (images_folder, CLIP_SHA, vec.astype(np.float16).tobytes()),
+        )
+        return did
+
+
+@budget(load="pool", seconds=30)
+def test_semantic_clip_strip_candidate_never_auto_junks_and_records_cited(tmp_path, monkeypatch):
+    """Semantic-only strip candidate cites bank decision in info.json and is held (never Auto-JUNK'd)."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # 0 OCR keywords
+    site = Site(tmp_path, monkeypatch)
+    _make_bundle(Path(site.cfg["paths"]["ml_models"]))
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 1)
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    site.cfg["junk"]["ml_auto_junk"] = True
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.995),
+    )
+    # _FakeClipSession emits unit vector (0.6, 0.8, 0, 0)
+    did = _seed_bank_row(site, series_key="OtherSeries", verdict="junk", vec=_unit_vec(0.6, 0.8))
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    site.parts()
+
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "semantic-only pick is NEVER Auto-JUNK'd"
+    assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
+    cands = site.rows("SELECT folder, reason FROM junk_candidate")
+    assert cands, "semantic CLIP opened candidate(s)"
+    assert all(f"CLIP similarity to decision {did} (OtherSeries)" in r[1] for r in cands)
+    info_path = Path(site.cfg["paths"]["candidates"]) / cands[0][0] / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    assert did in info["cited"]
+    preds = site.rows("SELECT DISTINCT verdict, outcome, model_id FROM junk_ml_prediction")
+    assert preds == [("junk", "held", "clip_test")], "semantic-only junk prediction is logged as held for calibration"
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("own_series", [True, False], ids=["own-protected", "other-auto-keep"])
+def test_semantic_clip_own_series_protected_from_auto_keep_while_other_series_fp_auto_keeps(
+    tmp_path, monkeypatch, own_series
+):
+    """own_semantic hits are held from Auto-KEEP (other-series head); other-series semantic-only FPs still Auto-KEEP."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    site = Site(tmp_path, monkeypatch)
+    _make_bundle(Path(site.cfg["paths"]["ml_models"]))
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 1)
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.01),
+    )
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    # Seed own-series vs other-series matching junk vector in bank (rules_key of 'Long' is 'Long')
+    _seed_bank_row(
+        site,
+        series_key="Long" if own_series else "OtherSeries",
+        verdict="junk",
+        vec=_unit_vec(0.6, 0.8),
+        images_folder=f"seed-{'own' if own_series else 'other'}",
+    )
+    site.parts()
+    preds = site.rows("SELECT DISTINCT verdict, outcome FROM junk_ml_prediction")
+    if own_series:
+        assert site.chapters() == [("junk", "waiting", "junk_decision")], "own_semantic is protected from Auto-KEEP"
+        assert preds == [("keep", "held")]
+    else:
+        assert site.chapters() == [("comicinfo", "ready", None)], "other-series semantic-only FP is Auto-KEEP'd"
+        assert preds == [("keep", "acted")]
+
+
+@budget(load="pool", seconds=30)
+def test_semantic_clip_page_linear_probe_triggers_and_clean_chapters_skip_small_bank(tmp_path, monkeypatch):
+    """Page linear probe triggers on unframed uncropped edge pages (never Auto-JUNK'd) and clean scans skip MIN_BANK."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    site = Site(tmp_path, monkeypatch)
+    folder = _make_bundle(Path(site.cfg["paths"]["ml_models"]), model_id="clip_page")
+    # Make linear probe fire >= 0.95 on _FakeClipSession's (0.6, 0.8, 0, 0) vector: dot = 5*0.6 + 5*0.8 = 7.0
+    mpath = folder / ml_scorer.MANIFEST_NAME
+    m = json.loads(mpath.read_text(encoding="utf-8"))
+    m["linear_weights"] = [5.0, 5.0, 0.0, 0.0]
+    m["linear_bias"] = 0.0
+    mpath.write_text(json.dumps(m), encoding="utf-8")
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)
+    site.cfg["junk"]["ml_model"] = "clip_page"
+    site.cfg["junk"]["ml_auto_junk"] = True
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.995),
+    )
+    site.world.kavita_series("Book", layout="pages")
+    site.mangas["Book"] = site.world.manga("Book")
+    # Build 6 same-size white-bordered unframed pages so size/text/frame/OCR triggers do NOT fire
+    pages_data: list[tuple[str, bytes]] = []
+    for i in range(6):
+        im = Image.new("RGB", (600, 840), (255, 255, 255))
+        draw = ImageDraw.Draw(im)
+        for k in range(5):
+            y = 140 + k * 110 + (i * 11) % 30
+            draw.rectangle((120 + (i * 17) % 60, y, 480 - (k * 13) % 50, y + 60), fill=(40 + k * 25, 50, 60))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        pages_data.append((f"{i + 1:03d}.png", buf.getvalue()))
+    cbz_buf = io.BytesIO()
+    with zipfile.ZipFile(cbz_buf, "w") as zf:
+        for name, raw in pages_data:
+            zf.writestr(name, raw)
+    site.download("Book", 2, cbz_buf.getvalue())
+    site.parts()
+
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "linear probe opens candidate, never Auto-JUNKs"
+    cands = site.rows("SELECT kind, reason FROM junk_candidate")
+    assert cands
+    assert all(k == "page" and "CLIP linear score" in r and "(clip_page)" in r for k, r in cands)
+    assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
+
+    # Decide all open page candidates keep, restore MIN_BANK=1000 with empty bank: already-decided chapter still clears!
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        for (cid,) in conn.execute("SELECT id FROM junk_candidate").fetchall():
+            row = conn.execute("SELECT series_key, kind, key FROM junk_candidate WHERE id = %s", (cid,)).fetchone()
+            assert row is not None
+            conn.execute(
+                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
+                VALUES (%s, %s, %s, 'keep', 'human', '2026-01-01T00:00:00+00:00', 't')""",
+                (row[0], row[1], row[2]),
+            )
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 1000)
+    site.parts()
+    assert site.chapters() == [("comicinfo", "ready", None)], "already-decided chapter never touches small bank"
+
+
+@budget(load="pool", seconds=30)
+def test_hybrid_ocr_plus_semantic_candidate_is_not_semantic_only_and_can_auto_junk(tmp_path, monkeypatch):
+    """A hybrid OCR+semantic block has semantic_only=False and Auto-JUNKs, while pure semantic siblings stay held."""
+    calls = 0
+
+    def ocr_first(_im: Any, _device: str) -> str:
+        nonlocal calls
+        calls += 1
+        return KEYWORD_TEXT if calls == 1 else ""
+
+    monkeypatch.setattr(ocr, "text", ocr_first)
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    site = Site(tmp_path, monkeypatch)
+    _make_bundle(Path(site.cfg["paths"]["ml_models"]))
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 1)
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    site.cfg["junk"]["ml_auto_junk"] = True
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.995),
+    )
+    _seed_bank_row(site, series_key="OtherSeries", verdict="junk", vec=_unit_vec(0.6, 0.8), images_folder="seed-hyb")
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    site.parts()
+    assert site.rows("SELECT decider, source FROM junk_decision WHERE decider = 'ml'") == [("ml", "clip_test")], (
+        "only the 1 hybrid OCR+semantic block Auto-JUNKs; semantic-only siblings remain held"
+    )
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "remaining semantic-only blocks wait for Claude"
+    outcomes = {o for (o,) in site.rows("SELECT outcome FROM junk_ml_prediction")}
+    assert outcomes == {"acted", "held"}
+
+
+@budget(load="db")
+def test_process_work_broken_manifest_records_service_and_keeps_convert_and_open_copy(tmp_path, monkeypatch):
+    """Broken ML manifest sets ctx.unreachable['junk'] == SERVICE while convert and open_copy waits still run."""
+    cfg = site_cfg(tmp_path)
+    cfg["junk"]["ml_model"] = "missing_bundle"
+    called_stages: list[str] = []
+    open_copy_checked: list[int] = []
+
+    monkeypatch.setattr(process, "clean_scratch", lambda _cfg: None)
+    monkeypatch.setattr(process, "clean_staging", lambda _ctx: None)
+    monkeypatch.setattr(
+        junk_stage,
+        "open_copy_over",
+        lambda _ctx, ch: open_copy_checked.append(int(ch["id"])) or True,
+    )
+    monkeypatch.setattr(
+        process,
+        "STAGES",
+        {
+            "junk": lambda _ctx, _ch: called_stages.append("junk") or workflow.Done(),
+            "convert": lambda _ctx, _ch: called_stages.append("convert") or workflow.Done(),
+        },
+    )
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        sid2 = add_series(conn, "S2")
+        add_chapter(conn, sid, "c-junk-wait", "junk", status="waiting", waiting_on="junk_decision", number=1)
+        oc_id = add_chapter(conn, sid, "c-open-copy", "junk", status="waiting", waiting_on="open_copy", number=2)
+        add_chapter(conn, sid2, "c-convert", "convert", number=1)
+        ctx = workflow.context(cfg, conn, "process")
+        process.work(ctx)
+        assert ctx.unreachable == {"junk": ml_scorer.SERVICE}, "stores e.service (not str(e)) for status reporting"
+        assert open_copy_checked == [oc_id], "open_copy wait pass still runs when junk is unreachable"
+        assert called_stages == ["convert"], "convert drains while junk is skipped"
+
+
+@budget(load="db")
+def test_junk_decision_over_wakes_waiting_chapter_missing_clip_sha(tmp_path):
+    """A waiting chapter whose stored scan predates clip_sha wakes up on the next wait pass to rescan."""
+    base = site_cfg(tmp_path)
+    models_dir = tmp_path / "ml-models"
+    _make_bundle(models_dir, model_id="clip_wait")
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": "clip_wait"},
+    }
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        cid = add_chapter(
+            conn, sid, "c1", "junk", status="waiting", waiting_on="junk_decision", content_digest="d1", number=1
+        )
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (sid,)
+            )
+            conn.execute(
+                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
+                VALUES (%s, %s, 'd1', %s, '2026-01-01T00:00:00+00:00', '[]')""",
+                (cid, sid, '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}}'),
+            )
+        ctx = workflow.context(cfg, conn, "process")
+        ch = chapter(conn, cid)
+        assert junk_stage.junk_decision_over(ctx, ch) is True, "scan missing clip_sha is stale -> wakes to rescan"

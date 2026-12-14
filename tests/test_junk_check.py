@@ -5,17 +5,20 @@ import json
 import os
 import zipfile
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 
 from manga_pipeline import config, db, errors, process, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import chapter_scan, check, ocr, review
+from manga_pipeline.junk import chapter_scan, check, ml_scorer, ocr, review
 from manga_pipeline.stages import junk as junk_stage
 
 from tests.builders import run_part
 from tests.test_junk_cut import Cli, digest_of, oracle, real_head
+from tests.test_junk_ml import CLIP_SHA, _make_bundle, _unit_vec
 from tests.test_junk_stage import KEYWORD_TEXT, Site, edits, open_candidates, strip_cbz
 from tests.timing import budget
 from tests.world import cbz, decide_junk
@@ -273,4 +276,67 @@ def test_a_stored_scan_the_decide_cannot_read_fails_naming_its_chapter(site, mon
         # current (layout, marks, short) but its blocks gone: what the decide reads is missing
         conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'blocks')::text")
     with pytest.raises(errors.CommandError, match=f"chapter {chapter_id}: "):
+        lines(site, chapter_id)
+
+
+@budget(load="db", seconds=20)
+def test_junk_check_predicts_semantic_clip_wait_without_loading_onnx(site, monkeypatch):
+    """Junk check checks clip_sha currency and evaluates semantic CLIP triggers via manifest+bank with zero ONNX."""
+    chapter_id = strip_waiting(site, monkeypatch)
+    # Decide all existing candidates keep so the chapter would otherwise report 'clears'
+    assert decide_junk(site.cfg, "keep") >= 1
+    _make_bundle(Path(site.cfg["paths"]["ml_models"]), model_id="clip_check")
+    site.cfg["junk"]["ml_model"] = "clip_check"
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 1)
+
+    def boom(*_args, **_kwargs):
+        msg = "junk check must never load ONNX"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ml_scorer, "_load", boom)
+
+    # 1. Pre-CLIP scan (no clip_sha) reports rescans when junk.ml_model is set
+    stale = lines(site, chapter_id)
+    assert "rescans:" in stale[0], stale
+
+    # 2. Stamp clip_sha + clip embedding on an undecided block and add matching bank decision
+    vec = _unit_vec(1.0, 0.0)
+    clip_b64 = ml_scorer.encode_embedding(vec.astype(np.float16).tobytes())
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        ((raw_scan,),) = conn.execute("SELECT scan FROM junk_scan WHERE chapter_id = %s", (chapter_id,)).fetchall()
+        sc = json.loads(raw_scan)
+        sc["clip_sha"] = CLIP_SHA
+        # Replace first block's signature with a fresh undecided signable signature and attach clip
+        sc["blocks"][0]["sig"] = "0f0f0f0f0f0f0f0f|1.0"
+        sc["blocks"][0]["joins"] = []
+        sc["blocks"][0]["text"] = ""
+        sc["blocks"][0]["clip"] = clip_b64
+        conn.execute("UPDATE junk_scan SET scan = %s WHERE chapter_id = %s", (json.dumps(sc), chapter_id))
+        cur = conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source, images)
+            VALUES ('OtherSeries', 'block', 'f0f0f0f0f0f0f0f0|1.0', 'junk', 'claude', '2026-01-01T00:00:00+00:00',
+                    'seed', 'check-seed') RETURNING id"""
+        )
+        row = cur.fetchone()
+        assert row is not None
+        did = int(row[0])
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES ('check-seed', %s, %s)",
+            (CLIP_SHA, vec.astype(np.float16).tobytes()),
+        )
+        conn.execute("UPDATE chapter SET status = 'ready', waiting_on = NULL WHERE id = %s", (chapter_id,))
+
+    got = lines(site, chapter_id)
+    assert "waits on 1 candidates" in got[0], got
+    assert any(f"CLIP similarity to decision {did} (OtherSeries)" in line for line in got), got
+
+    # 3. Bank below MIN_BANK reports 'waits:' per chapter without crashing the command
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 1000)
+    small = lines(site, chapter_id)
+    assert "waits:" in small[0]
+    assert "embedding bank" in small[0]
+
+    # 4. Missing/broken manifest raises CommandError cleanly (no raw Unreachable traceback)
+    site.cfg["junk"]["ml_model"] = "no_such_model"
+    with pytest.raises(errors.CommandError, match="ML model unavailable"):
         lines(site, chapter_id)

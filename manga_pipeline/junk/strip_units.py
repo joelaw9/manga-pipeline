@@ -38,7 +38,7 @@ from PIL import Image
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import anchored as an
-from manga_pipeline.junk import auto_rules, ocr, store
+from manga_pipeline.junk import auto_rules, ml_scorer, ocr, store
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +83,7 @@ class EdgeBlock(Piece):
     where: str
     joins: list[Join]
     qr_urls: NotRequired[list[str]]
+    clip: NotRequired[str]
 
 
 class ShortBlock(TypedDict):
@@ -139,6 +140,7 @@ class StripScan(TypedDict):
     short: list[ShortBlock]
     measured: dict[str, PieceMeasure]
     middle: list[str]
+    clip_sha: NotRequired[str]
 
 
 class Matched[R](TypedDict):
@@ -165,6 +167,7 @@ class LeftBlock(Piece):
     probes: list[Piece]
     rest: NotRequired[bool]
     short: NotRequired[bool]
+    clip: NotRequired[str]
 
 
 class BlockUnit(LeftBlock):
@@ -368,6 +371,7 @@ def _edge_blocks(
     height: int,
     render: Callable[[int, int], Image.Image],
     want: _Want,
+    want_clip: Callable[[EdgeBlock, Image.Image], None] | None = None,
 ) -> _Edges:
     """Return the edge blocks among a strip's content blocks [(start, end)].
 
@@ -401,6 +405,8 @@ def _edge_blocks(
         block: EdgeBlock = {**_unit(s, e, im), "where": where, "joins": joins}
         _attach_qr(block, im, joins, e - s)
         want(block, im)
+        if want_clip is not None:
+            want_clip(block, im)
         edge.append(block)
     return _Edges(edge, short, measured)
 
@@ -422,19 +428,30 @@ def _middle_sigs(blocks: Iterable[strip.Rows], height: int, render: Callable[[in
     return middle
 
 
+def _embed_blocks(to_embed: list[tuple[EdgeBlock, Image.Image]], embed: ml_scorer.ClipEmbed | None) -> None:
+    """Attach scan-time CLIP embeddings in-place on collected eligible edge blocks."""
+    if embed is None or not to_embed:
+        return
+    vecs = embed.embed([im for _, im in to_embed])
+    for (b, _), vec in zip(to_embed, vecs, strict=True):
+        b["clip"] = vec
+
+
 def scan(
     st: strip.Strip,
     ocr_texts: Callable[[Sequence[Image.Image]], list[str]] | None = None,
     *,
     render: Callable[[int, int], Image.Image] | None = None,
     include_middle: bool = True,
+    embed: ml_scorer.ClipEmbed | None = None,
 ) -> StripScan:
     """Scan a Strip (strip.make_strip over the chapter's non-cover pages).
 
     ocr_texts(images) -> their texts in order, called once with the image of every edge block and non-uniform
     hard-join piece; None: no OCR. Its ocr.OcrError fails the scan naming the unit's rows. Optional `render` overrides
     strip.render_rows (e.g. an in-memory edge-chunk renderer); `include_middle=False` skips decoding middle blocks.
-    Returns a JSON-able dict.
+    Optional `embed` computes scan-time CLIP embeddings once over signable unjoined edge blocks up to
+    `SEMANTIC_BLOCK_MAX_PX` and records `clip_sha` on the scan. Returns a JSON-able dict.
     """
     gaps = strip.find_gaps(st)
     spans = strip.spans(st)
@@ -443,12 +460,21 @@ def scan(
         functools.partial(strip.render_rows, st.pages, st.width, cache={}) if render is None else render
     )
     to_read: list[tuple[Piece, Image.Image]] = []
+    to_embed: list[tuple[EdgeBlock, Image.Image]] = []
 
     def want(u: Piece, im: Image.Image) -> None:
         if ocr_texts is not None:
             to_read.append((u, im))
 
-    edge = _edge_blocks(blocks_all, st.height, render_fn, want)
+    def want_clip(b: EdgeBlock, im: Image.Image) -> None:
+        if (
+            not b["joins"]
+            and b["end"] - b["start"] <= ml_scorer.SEMANTIC_BLOCK_MAX_PX
+            and not store.unsignable("block", b["sig"])
+        ):
+            to_embed.append((b, im))
+
+    edge = _edge_blocks(blocks_all, st.height, render_fn, want, want_clip if embed is not None else None)
     if ocr_texts is not None:
         try:
             read = ocr_texts([im for _, im in to_read])
@@ -458,7 +484,8 @@ def scan(
             raise RuntimeError(msg) from e
         for (u, _), t in zip(to_read, read, strict=True):
             u["text"] = t
-    return {
+    _embed_blocks(to_embed, embed)
+    out: StripScan = {
         "layout": "strip",
         "width": st.width,
         "height": st.height,
@@ -469,6 +496,9 @@ def scan(
         "measured": edge.measured,
         "middle": _middle_sigs(blocks_all, st.height, render_fn) if include_middle else [],
     }
+    if embed is not None:
+        out["clip_sha"] = embed.clip_sha
+    return out
 
 
 # ---------------------------------------------------------------- decide (no decode)
@@ -503,7 +533,10 @@ def match_blocks[R](
         split = next(((j, h) for j in b["joins"] for h in [approve("probe", j["sig"])] if h is not None), None)
         if split is None:
             probes = [_piece(j) for j in b["joins"] if not j["uniform"]]
-            left.append({**_piece(b), "where": b["where"], "probes": probes})
+            left_block: LeftBlock = {**_piece(b), "where": b["where"], "probes": probes}
+            if not b["joins"] and "clip" in b:
+                left_block["clip"] = b["clip"]
+            left.append(left_block)
             continue
         j, row = split
         gone(j, row, b["where"])
