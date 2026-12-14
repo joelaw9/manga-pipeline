@@ -19,13 +19,13 @@ import time
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import ClassVar, NotRequired, TypedDict
+from typing import ClassVar, NamedTuple, NotRequired, TypedDict
 
 from PIL import Image
 
 from manga_pipeline import config, db, errors, images, strip, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import logo_units, ocr, page_units, store, strip_units
+from manga_pipeline.junk import logo_units, ml_scorer, ocr, page_units, store, strip_units
 from manga_pipeline.replies import Json
 
 log = logging.getLogger(__name__)
@@ -69,6 +69,8 @@ class Candidate(TypedDict):
     folder: NotRequired[str]
     offered: NotRequired[bool]
     recurring: NotRequired[bool]
+    own_semantic: NotRequired[bool]
+    semantic_only: NotRequired[bool]
 
 
 class Gone(errors.RecordRetryError):
@@ -243,79 +245,137 @@ def _flagged_probe(decisions: store.Decisions, block: strip_units.BlockUnit, wor
     return {"kind": "probe", "key": probe["sig"], "unit": unit, "reason": "; ".join(why), "cited": cited}
 
 
-def _block_candidate(
-    conn: db.Connection,
-    decisions: store.Decisions,
-    block: strip_units.BlockUnit,
-    words: ocr.WordLists,
-    cache: SeenCache,
-) -> Candidate | None:
+class _SelectCtx(NamedTuple):
+    """Per-chapter lookup state shared across candidate selection helpers."""
+
+    conn: db.Connection
+    decisions: store.Decisions
+    words: ocr.WordLists
+    cache: SeenCache
+    semantic: ml_scorer.SemanticLookup | None
+
+
+def _apply_semantic(
+    sctx: _SelectCtx,
+    kind: str,
+    clip: str | None,
+    reasons: list[str],
+    cited: list[int],
+) -> tuple[bool, bool]:
+    """Append semantic CLIP hit reasons/cited in-place; return `(own_semantic, semantic_only)`."""
+    had_other = bool(reasons)
+    if sctx.semantic is None or not clip:
+        return False, False
+    hit = sctx.semantic(clip, kind)
+    if hit is None:
+        return False, False
+    reasons.extend(hit.reasons)
+    for cid in hit.cited:
+        if cid not in cited:
+            cited.append(cid)
+    return hit.own_series, not had_other
+
+
+def _block_candidate(sctx: _SelectCtx, block: strip_units.BlockUnit) -> Candidate | None:
     """Return a strip edge block's candidate, or None.
 
     Its flagged probe, else the block when its key is signable and it is near, has a keyword, is the rest of a block
-    whose edge piece is junk, recurs, or lies beside removed junk; else None.
+    whose edge piece is junk, recurs, lies beside removed junk, or triggers semantic CLIP similarity; else None.
     """
-    probe = _flagged_probe(decisions, block, words)
+    probe = _flagged_probe(sctx.decisions, block, sctx.words)
     if probe is not None:
         return probe
     key = _key(block)
     if store.unsignable("block", key):
         return None
-    reasons, cited = strip_reasons(decisions, block, "block", words)
+    reasons, cited = strip_reasons(sctx.decisions, block, "block", sctx.words)
     if block.get("rest"):
         reasons.append(REST_REASON)
-    recur = _recurrence(conn, decisions.series_key, "block", key, cache=cache)
+    recur = _recurrence(sctx.conn, sctx.decisions.series_key, "block", key, cache=sctx.cache)
     reasons += recur
     if block.get("beside"):
         reasons.append("beside removed junk")
+    clip = None if block.get("short") or block.get("rest") else block.get("clip")
+    own_semantic, semantic_only = _apply_semantic(sctx, "block", clip, reasons, cited)
     if not reasons:
         return None
     cand: Candidate = {"kind": "block", "key": key, "unit": block, "reason": "; ".join(reasons), "cited": cited}
     if recur:
         cand["recurring"] = True
+    if own_semantic:
+        cand["own_semantic"] = True
+    if semantic_only:
+        cand["semantic_only"] = True
     return cand
 
 
-def select(conn: db.Connection, series_key: str, undecided: Iterable[Unit], words: ocr.WordLists) -> list[Candidate]:
+def _other_candidate(
+    sctx: _SelectCtx,
+    u: strip_units.PieceUnit | page_units.PageUnit | page_units.BandUnit,
+) -> Candidate | None:
+    """Return the candidate for a piece, page, frame, or band undecided unit, or None."""
+    kind, key = u["kind"], _key(u)
+    recur = [] if kind == "piece" else _recurrence(sctx.conn, sctx.decisions.series_key, kind, key, cache=sctx.cache)
+    reasons: list[str] = ["tail piece after a credit band"] if kind == "piece" else [*u.get("reasons", []), *recur]
+    if (
+        u["kind"] in ("page", "frame")
+        and (ocr_h := u.get("ocr_height")) is not None
+        and (txt := u.get("ocr_text"))
+        and (why := text_reason(txt, ocr_h, sctx.words)) is not None
+    ):
+        reasons.append(why)
+    cited: list[int] = []
+    clip = u.get("clip") if u["kind"] == "page" and not u.get("offered", False) else None
+    own_semantic, semantic_only = _apply_semantic(sctx, "page", clip, reasons, cited)
+    if not reasons:
+        return None
+    found: Candidate = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)}
+    if cited:
+        found["cited"] = cited
+    if recur:
+        found["recurring"] = True
+    if u["kind"] in ("page", "band") and u.get("offered", False):
+        found["offered"] = True
+    if own_semantic:
+        found["own_semantic"] = True
+    if semantic_only:
+        found["semantic_only"] = True
+    return found
+
+
+def select(
+    conn: db.Connection,
+    series_key: str,
+    undecided: Iterable[Unit],
+    words: ocr.WordLists,
+    *,
+    semantic: ml_scorer.SemanticLookup | None = None,
+) -> list[Candidate]:
     """Return the candidates among a chapter's undecided units: [{"kind", "key", "reason", "unit"}].
 
     Strip edge blocks: the first probe from the chapter edge that is near or has a keyword is offered instead of its
-    block; else the block when it is near, has a keyword, recurs, is the rest of a block whose edge piece is junk, or
-    lies beside removed junk (strip_units marks it; a short block is undecided only then). Tail pieces always.
-    Pages, frames and bands: their per-chapter reasons, or recurrence. Logos always; a logo variant
-    offers the first of its representatives' keys that an existing candidate matches, else its first. Never a unit with
-    an unsignable key (no decision could be written on it), a block's probe included.
+    block; else the block when it is near, has a keyword, recurs, is the rest of a block whose edge piece is junk,
+    lies beside removed junk (strip_units marks it; a short block is undecided only then), or triggers semantic CLIP.
+    Tail pieces always. Pages, frames and bands: their per-chapter reasons, OCR keywords, recurrence, or (for unframed
+    uncropped non-offered pages) semantic CLIP. Logos always; a logo variant offers the first of its representatives'
+    keys that an existing candidate matches, else its first. Never a unit with an unsignable key (no decision could be
+    written on it), a block's probe included.
     """
     decisions = store.Decisions(conn, series_key)
-    seen_cache: SeenCache = {}
+    sctx = _SelectCtx(conn, decisions, words, {}, semantic)
     out: list[Candidate] = []
     for u in undecided:
         kind, key = u["kind"], _key(u)
         found: Candidate | None
         if u["kind"] == "block":
-            found = _block_candidate(conn, decisions, u, words, seen_cache)
+            found = _block_candidate(sctx, u)
         elif store.unsignable(kind, key):
             continue
         elif u["kind"] == "logo":
             key = next((k for k in u["keys"] if find(conn, decisions, kind, k) is not None), u["keys"][0])
             found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(u["reasons"])}
         else:
-            recur = [] if kind == "piece" else _recurrence(conn, series_key, kind, key, cache=seen_cache)
-            reasons: list[str] = (
-                ["tail piece after a credit band"] if kind == "piece" else [*u.get("reasons", []), *recur]
-            )
-            if (
-                u["kind"] in ("page", "frame")
-                and (ocr_h := u.get("ocr_height")) is not None
-                and (txt := u.get("ocr_text"))
-                and (why := text_reason(txt, ocr_h, words)) is not None
-            ):
-                reasons.append(why)
-            found = {"kind": kind, "key": key, "unit": u, "reason": "; ".join(reasons)} if reasons else None
-            if found is not None and recur:
-                found["recurring"] = True
-            if found is not None and u["kind"] in ("page", "band") and u.get("offered", False):
-                found["offered"] = True
+            found = _other_candidate(sctx, u)
         if found is not None:
             out.append(found)
     return out

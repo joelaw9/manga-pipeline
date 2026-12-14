@@ -431,8 +431,8 @@ def test_a_range_a_decision_removes_beside_a_new_candidate_is_washed_and_recorde
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
     select = candidates.select
 
-    def citing(*args):  # every candidate's reason cites decision 4242
-        return [{**p, "cited": [4242]} for p in select(*args)]
+    def citing(*args, **kwargs):  # every candidate's reason cites decision 4242
+        return [{**p, "cited": [4242]} for p in select(*args, **kwargs)]
 
     monkeypatch.setattr(candidates, "select", citing)
     site.world.kavita_series("Long", layout="strip")
@@ -548,7 +548,7 @@ def test_show_lists_a_blocks_waiting_chapters_with_rows_its_sightings_and_its_ci
 ):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
     select = candidates.select
-    monkeypatch.setattr(candidates, "select", lambda *a: [{**p, "cited": [777777]} for p in select(*a)])
+    monkeypatch.setattr(candidates, "select", lambda *a, **kw: [{**p, "cited": [777777]} for p in select(*a, **kw)])
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     for n in (2, 3):

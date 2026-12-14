@@ -2035,3 +2035,65 @@ def test_attach_page_ocr_reads_framed_page_even_when_page_signature_is_unsignabl
     sc["edges"][0]["frame"] = "framed-border-key"
     page_units.attach_page_ocr(sc, [p], lambda batch: ["Framed Credits" for _ in batch])
     assert sc.get("edge_ocr") == {"0": "Framed Credits"}
+
+
+@budget(2.0, load="fs")
+def test_attach_page_clip_and_decide_exclude_framed_cropped_offered_and_share_decode_cache(tmp_path, monkeypatch):
+    """CLIP scan embeds uncropped non-framed edge/reserve pages via 1 cache; decide gates clip strictly."""
+    band_page = fx.stack(fx.warning_banner(), (40, 600), art(840))
+    ims = [band_page, art(seed=2), art(seed=3), art(seed=4), art(seed=5), art(seed=6)]
+    paths = [tmp_path / f"{i:03d}.png" for i in range(len(ims))]
+    for p, im in zip(paths, ims, strict=True):
+        im.save(p)
+    sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False] * len(ims), [ASPECT])
+    assert sc["split"] is False
+    # Set explicit frame/offered flags: page 1 framed, page 4 offered, pages 0/2/5 unframed
+    for u in sc["edges"]:
+        if u["page"] == 1:
+            u["frame"] = "fake-frame-key"
+        elif u["page"] == 4:
+            u["frame"] = None
+            u["offered"] = True
+        else:
+            u["frame"] = None
+
+    opens: list[Path] = []
+    real_open = page_units.images.open_image
+
+    def counted_open(path: Path) -> tuple[Image.Image, bool]:
+        opens.append(path)
+        return real_open(path)
+
+    monkeypatch.setattr(page_units.images, "open_image", counted_open)
+    embed_heights: list[int] = []
+    embed = page_units.ml_scorer.ClipEmbed(
+        "c" * 64,
+        lambda batch: [embed_heights.append(im.height) or f"clip-{i}" for i, im in enumerate(batch)],
+    )
+    page_units.attach_page_ocr(sc, paths, lambda batch: ["" for _ in batch], embed=embed)
+    assert sc.get("clip_sha") == "c" * 64
+    edge_clip = sc.get("edge_clip") or {}
+    assert "0" in edge_clip
+    assert "2" in edge_clip
+    assert "5" in edge_clip
+    assert "1" not in edge_clip, "framed edge page is excluded from edge_clip"
+    assert "4" not in edge_clip, "offered edge page is excluded from edge_clip"
+    assert len(opens) == len(set(opens)), "attach_page_ocr + embed reuses 1 _OnePage cache (no double decode)"
+    assert embed_heights[0] == band_page.height, "edge_clip embeds uncropped whole page (unit.png parity)"
+
+    # Decide with page 0's band marked junk (band.crops[0]): page 0 must NOT carry clip (uncropped parity)
+    band = sc["bands"]["0"][0]
+    out = page_units.decide(sc, decider({("band", band["sig"]): row(1, "junk")}), words=_words())
+    by_page = {u["page"]: u for u in out["undecided"] if u["kind"] != "band"}
+    assert "clip" not in by_page[0], "band-cropped page excluded from semantic CLIP trigger"
+    assert "clip" not in by_page[1], "framed page excluded from semantic CLIP trigger"
+    assert "clip" not in by_page[4], "offered page excluded from semantic CLIP trigger"
+    assert 2 not in by_page, "inactive reserve page excluded until head drops activate it"
+    assert by_page[5].get("clip") == edge_clip["5"], "active unframed uncropped edge page carries clip"
+
+    # Standalone attach_page_clip on an all-uniform scan still stamps clip_sha + empty edge_clip
+    sc_empty = cropped_scan([(600, 852)], {}, edges=(0,))
+    sc_empty["edges"][0]["sig"] = None
+    page_units.attach_page_clip(sc_empty, [paths[1]], page_units.ml_scorer.ClipEmbed("d" * 64, lambda _b: []))
+    assert sc_empty.get("clip_sha") == "d" * 64
+    assert sc_empty.get("edge_clip") == {}

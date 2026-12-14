@@ -337,6 +337,7 @@ class EmbeddingBank(NamedTuple):
     series: NDArray[np.object_]  # each row's series key
     codes: NDArray[np.int64]  # each row's series as an integer (code_of)
     code_of: dict[str, int]  # series key -> its code
+    ids: NDArray[np.int64]  # each row's junk_decision.id (for semantic trigger citations)
 
 
 _EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'),
@@ -372,10 +373,12 @@ def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> Em
         matrix = np.vstack(vecs)
         y = np.array([1 if r[2] == "junk" else 0 for r in rows], dtype=np.int8)
         series = np.array([str(r[3]) for r in rows], dtype=object)
+        ids = np.array([int(r[0]) for r in rows], dtype=np.int64)
     else:
         matrix = np.zeros((0, 0), dtype=np.float32)
         y, series = np.zeros(0, dtype=np.int8), np.zeros(0, dtype=object)
-    built = EmbeddingBank(matrix, y, series, *series_codes(series))
+        ids = np.zeros(0, dtype=np.int64)
+    built = EmbeddingBank(matrix, y, series, *series_codes(series), ids)
     if keep:
         _emb_cached[:] = [(now, built)]
     log.info(

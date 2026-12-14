@@ -19,7 +19,7 @@ from PIL import Image
 from manga_pipeline import archive, config, db, errors, images, page_store, strip, volumes, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chapter_scan, store
+from manga_pipeline.junk import candidates, chapter_scan, ml_scorer, store
 from manga_pipeline.stages import junk as junk_stage
 
 FOLDER = "junk-check"  # below paths.scratch: each run's folder, <pid>
@@ -46,11 +46,18 @@ def run(cfg: config.Config, conn: db.Connection, chapter_ids: Sequence[int]) -> 
     Unreachable when the share drops.
     """
     store.index(conn)  # read once, outside the snapshots: each chapter's snapshot reuses it while no decision changes
+    try:
+        clip_sha = junk_stage.want_clip_sha(cfg)
+    except errors.Unreachable as e:
+        if e.service == ml_scorer.SERVICE:
+            msg = f"ML model unavailable: {e}"
+            raise errors.CommandError(msg) from e
+        raise
     work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid())
     out: list[str] = []
     try:
         for chapter_id in chapter_ids:
-            out += _chapter(cfg, conn, chapter_id, work / str(chapter_id))
+            out += _chapter(cfg, conn, chapter_id, work / str(chapter_id), clip_sha=clip_sha)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return [*out, NOT_PREDICTED]
@@ -65,7 +72,7 @@ class _Ready(NamedTuple):
     known: Mapping[int, images.KnownPage]
 
 
-def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Path) -> list[str]:
+def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Path, *, clip_sha: str = "") -> list[str]:
     """Return 1 chapter's lines: a refusal, or its verdict with what applies and what holds.
 
     work: the folder a strip's download is extracted into on a render, removed when the chapter is done.
@@ -81,15 +88,21 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Pat
         return [f"{head}: {early}"]
     try:
         with conn.transaction():
-            ready = _before_decide(cfg, conn, row)
+            ready = _before_decide(cfg, conn, row, clip_sha=clip_sha)
         if isinstance(ready, str):
             return [f"{head}: {ready}"]
+        semantic = ml_scorer.make_semantic_lookup(cfg, conn, store.series_key(row))
+        inputs = ready.inputs._replace(semantic=semantic)
         strip_layout = ready.scan["layout"] == "strip"
         render = _Render(cfg, row, ready.known, work).rows if strip_layout else None
-        got = junk_stage.verdict(conn, cfg, ready.scan, ready.inputs, render)
+        got = junk_stage.verdict(conn, cfg, ready.scan, inputs, render)
     except _UnreadableError as e:
         return [f"{head}: {e}"]
-    except (workflow.Unreachable, db.Error):
+    except errors.Unreachable as e:
+        if e.service == ml_scorer.SERVICE:
+            return [f"{head}: waits: {e}"]
+        raise
+    except db.Error:
         raise
     except Exception as e:
         msg = f"chapter {chapter_id}: its stored scan or decisions cannot be decided: {e!r}"
@@ -110,12 +123,12 @@ def _not_taken(row: db.Row) -> str | None:
     return None
 
 
-def _before_decide(cfg: config.Config, conn: db.Connection, row: db.Row) -> str | _Ready:
+def _before_decide(cfg: config.Config, conn: db.Connection, row: db.Row, *, clip_sha: str = "") -> str | _Ready:
     """Return the verdict reached before the decide (rescans, a wait), else the decide's inputs.
 
     Inside the caller's snapshot.
     """
-    scan = junk_stage.current_scan(conn, row)
+    scan = junk_stage.current_scan(conn, row, clip_sha=clip_sha)
     if scan is None:
         return "rescans: no current scan, the decide is not predicted"
     if row["status"] == "waiting":

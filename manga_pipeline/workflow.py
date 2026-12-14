@@ -54,7 +54,7 @@ ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
 # content-page list (one without offers.content is not current), for a strip scan with short blocks (one without
 # "short" is not current), and under the series' layout (SPEC "State": an override file may change it). The one test
 # of a current scan. Fill {c} with sql.Identifier(alias): a plain str becomes a quoted literal.
-SCANNED = sql.SQL("""EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
+_SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
     JOIN series_conversion sc ON sc.series_id = js.series_id
     WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
     AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout
@@ -63,7 +63,21 @@ SCANNED = sql.SQL("""EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELE
     AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' <> 'true'
         OR coalesce(jsonb_array_length(j.doc -> 'offers' -> 'edges'), 0) = 0
         OR jsonb_typeof(j.doc -> 'offers' -> 'content') = 'array')
-    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array'))""")
+    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array')"""
+SCANNED = sql.SQL(_SCANNED_HEAD + ")")
+_SCANNED_CLIP = sql.SQL(
+    _SCANNED_HEAD
+    + " AND ((j.doc ->> 'layout' = 'pages' AND j.doc ->> 'split' = 'true') OR j.doc ->> 'clip_sha' = {clip_sha}))"
+)
+
+
+def scanned_sql(c: sql.Identifier, clip_sha: str = "") -> sql.Composable:
+    """Return the SQL predicate for chapter `c` holding a current junk scan (plus `clip_sha` when non-empty)."""
+    if not clip_sha:
+        return SCANNED.format(c=c)
+    return _SCANNED_CLIP.format(c=c, clip_sha=sql.Literal(clip_sha))
+
+
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
 LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no
@@ -371,7 +385,7 @@ def add_chapter(conn: db.Connection, new: NewChapter) -> int | None:
     return None if row is None else row[0]
 
 
-def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> db.Row | None:
+def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, clip_sha: str = "") -> db.Row | None:
     """Claim the next ready chapter at one of stages, by priority.
 
     A chapter that replaces an adopted file (REPLACES_ADOPTED) after every other, then series Kavita knows before new
@@ -461,8 +475,8 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None) -> 
                 j_not_paused=NOT_PAUSED.format(c=sql.Identifier("j")),
                 d_at_discover=AT_DISCOVER.format(c=sql.Identifier("d")),
                 u_not_paused=NOT_PAUSED.format(c=sql.Identifier("u")),
-                c_scanned=SCANNED.format(c=sql.Identifier("c")),
-                u_scanned=SCANNED.format(c=sql.Identifier("u")),
+                c_scanned=scanned_sql(sql.Identifier("c"), clip_sha),
+                u_scanned=scanned_sql(sql.Identifier("u"), clip_sha),
             ),
             params,
         ).fetchone()
@@ -639,6 +653,7 @@ def drain(
     series_id: int | None = None,
     *,
     between: Callable[[], bool] | None = None,
+    clip_sha: str = "",
 ) -> int:
     """Work chapters until none is ready at the stages of `stages` ({stage: stage function}).
 
@@ -649,7 +664,7 @@ def drain(
     while True:
         if between is not None and not between():
             return done
-        if not (chapter := claim(ctx, tuple(stages), series_id)):
+        if not (chapter := claim(ctx, tuple(stages), series_id, clip_sha=clip_sha)):
             return done
         done += isinstance(work(ctx, chapter, stages[chapter["stage"]]), Done)
 

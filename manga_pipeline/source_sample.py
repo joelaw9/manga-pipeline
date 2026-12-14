@@ -8,8 +8,11 @@ stored decisions, writing nothing, and judged by the better-copy rule. Returns t
 import logging
 import shutil
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from PIL import Image
 
 from manga_pipeline import (
     config,
@@ -177,11 +180,15 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
         sc = chapter_scan.scan_strip(extracted, junk["ocr_device"], junk["ocr_workers"])
     else:
         aspects, _ = chapter_scan.page_aspects(conn, s.series["id"], extracted.sizes)
+
+        def read_ocr(ims: Sequence[Image.Image]) -> list[str]:
+            return ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"])
+
         sc = chapter_scan.scan_pages(
             extracted,
             [m["junk_signature"] is None for m in pages],
             aspects,
-            ocr_texts=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
+            chapter_scan.PageScanOptions(ocr_texts=read_ocr),
         )
 
     inputs = junk_stage.decide_inputs(conn, decisions)

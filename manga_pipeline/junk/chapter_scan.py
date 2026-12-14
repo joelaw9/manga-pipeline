@@ -14,7 +14,7 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import candidates, logo_units, ocr, page_units, store, strip_units
+from manga_pipeline.junk import candidates, logo_units, ml_scorer, ocr, page_units, store, strip_units
 
 if TYPE_CHECKING:
     import numpy as np
@@ -52,10 +52,17 @@ class Extracted(NamedTuple):
     sizes: list[strip.Size]
 
 
-def scan_strip(pages: Extracted, device: str, workers: int) -> StoredStripScan:
+def scan_strip(
+    pages: Extracted,
+    device: str,
+    workers: int,
+    *,
+    embed: ml_scorer.ClipEmbed | None = None,
+) -> StoredStripScan:
     """Scan a strip chapter's content pages: its units, OCR on every edge block and join piece, its logos.
 
-    OCR runs on `device`, `workers` units at once (ocr.texts).
+    OCR runs on `device`, `workers` units at once (ocr.texts). Optional `embed` computes scan-time CLIP embeddings
+    once over eligible unjoined edge blocks.
     """
     content = strip.content_indexes(pages.names)
     cpaths = [pages.paths[i] for i in content]
@@ -71,7 +78,7 @@ def scan_strip(pages: Extracted, device: str, workers: int) -> StoredStripScan:
     st = strip.make_strip(cpaths, [pages.sizes[i] for i in content], rows)
     placed = dict(zip(content, st.pages, strict=True))
     marks = [_strip_logo(logo, placed[logo["page"]]) for logo in logos]
-    units = strip_units.scan(st, lambda ims: ocr.texts(ims, device, workers))
+    units = strip_units.scan(st, lambda ims: ocr.texts(ims, device, workers), embed=embed)
     return {**units, "marks": marks}
 
 
@@ -91,24 +98,37 @@ def renderer(pages: Extracted) -> Callable[[int, int], Image.Image]:
     return render
 
 
+class PageScanOptions(NamedTuple):
+    """Optional inputs to `scan_pages`: human offers, batched OCR reader, and scan-time CLIP embedder."""
+
+    offers: page_units.PageOffers | None = None
+    ocr_texts: Callable[[Sequence[Image.Image]], list[str]] | None = None
+    embed: ml_scorer.ClipEmbed | None = None
+
+
 def scan_pages(
     pages: Extracted,
     uniform: Sequence[bool],
     aspects: Sequence[float],
-    offers: page_units.PageOffers | None = None,
-    ocr_texts: Callable[[Sequence[Image.Image]], list[str]] | None = None,
+    opts: PageScanOptions | None = None,
 ) -> page_units.PageScan | page_units.SplitScan:
     """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
 
-    offers: the pages a person offered (`junk offer`) and bands `junk cut --band` cut: units of the scan
+    opts.offers: the pages a person offered (`junk offer`) and bands `junk cut --band` cut: units of the scan
     (page_units.with_offers).
-    ocr_texts: optional batched OCR reader for signable bands and edge/reserve pages (`ocr.texts`).
+    opts.ocr_texts: optional batched OCR reader for signable bands and edge/reserve pages (`ocr.texts`).
+    opts.embed: optional scan-time CLIP embedder for signable non-framed uncropped edge/reserve pages.
     """
+    offers, ocr_texts, embed = opts or PageScanOptions()
+    resolved_offers = offers or page_units.PageOffers()
+    skip_clip = set(resolved_offers.pages) | set(resolved_offers.bands)
     sc = page_units.scan(pages.paths, pages.names, pages.sizes, uniform, aspects)
     if ocr_texts is not None:
-        page_units.attach_page_ocr(sc, pages.paths, ocr_texts)
+        page_units.attach_page_ocr(sc, pages.paths, ocr_texts, embed=embed, skip_clip=skip_clip)
+    elif embed is not None:
+        page_units.attach_page_clip(sc, pages.paths, embed, skip_clip=skip_clip)
     content = strip.content_indexes(pages.names)
-    return page_units.with_offers(sc, pages.paths, content, uniform, offers or page_units.PageOffers())
+    return page_units.with_offers(sc, pages.paths, content, uniform, resolved_offers)
 
 
 def offer_problems(
