@@ -38,6 +38,7 @@ from manga_pipeline import (
     library_copy,
     lock,
     logs,
+    page_crop,
     page_removal,
     pause,
     preflight,
@@ -558,8 +559,8 @@ def rewrite_remove_pages(cfg: config.Config, args: argparse.Namespace, conn: db.
     _lines(page_removal.run(workflow.context(cfg, locked, "export"), args.file_id, args.pages, decide=args.decide))
 
 
-def _cut_strip_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
-    """Return flag-conditional preflight checks for `rewrite cut-strip`."""
+def _reencode_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    """Return flag-conditional preflight checks for `rewrite cut-strip` and `rewrite crop-page`."""
     checks: list[preflight.Check] = []
     if not args.dry_run:
         checks.extend((preflight.IMAGE_TOOLS, preflight.SCORER))
@@ -581,6 +582,21 @@ def rewrite_cut_strip(cfg: config.Config, args: argparse.Namespace, conn: db.Con
         _lines(strip_cut.preview(cfg, locked, args.file_id, args.ranges, decide=args.decide))
         return
     _lines(strip_cut.run(workflow.context(cfg, locked, "export"), args.file_id, args.ranges, decide=args.decide))
+
+
+def rewrite_crop_page(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Queue cropping credit bands off named pages of a published page file (`rewrite crop-page`).
+
+    --dry-run writes 1 ruled PNG per named page with cut lines and cut points and queues nothing; with --decide it also
+    prints per-band verdicts without writing. --decide records series-scoped band junk decisions for later downloads in
+    the queuing transaction. errors.CommandError (exit 1) when it is not queued; workflow.Refused (exit 2) for bad
+    specs or export.retention_days 0.
+    """
+    locked = locked_connection(conn)
+    if args.dry_run:
+        _lines(page_crop.preview(cfg, locked, args.file_id, args.specs, decide=args.decide))
+        return
+    _lines(page_crop.run(workflow.context(cfg, locked, "export"), args.file_id, args.specs, decide=args.decide))
 
 
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1074,7 +1090,15 @@ COMMANDS = {
         None,
         REMOVE_PAGES_CHECKS,
         rewrite_cut_strip,
-        extra_checks=_cut_strip_extra_checks,
+        extra_checks=_reencode_extra_checks,
+    ),
+    "rewrite crop-page": Command(
+        (),
+        S,
+        None,
+        REMOVE_PAGES_CHECKS,
+        rewrite_crop_page,
+        extra_checks=_reencode_extra_checks,
     ),
     "junk list": Command((), None, None, (), _unlocked(junk_list)),
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
@@ -1286,6 +1310,25 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
         help="also record series-scoped block junk decisions for later downloads (with --dry-run: judgements only)",
     )
     cut_strip.set_defaults(command="rewrite cut-strip")
+    crop_page = rewrites.add_parser("crop-page", help="crop credit bands off named pages of a published page file")
+    crop_page.add_argument("file_id", type=int, metavar="FILE_ID", help="published file id")
+    crop_page.add_argument(
+        "specs",
+        nargs="+",
+        metavar="SPEC",
+        help="band to crop: PAGE:top|bottom:ROW (PAGE from 0 in archive order, ROW > 0)",
+    )
+    crop_page.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="write 1 ruled PNG per named page with cut lines and cut points; queue nothing",
+    )
+    crop_page.add_argument(
+        "--decide",
+        action="store_true",
+        help="also record series-scoped band junk decisions for later downloads (with --dry-run: judgements only)",
+    )
+    crop_page.set_defaults(command="rewrite crop-page")
 
 
 def _junk_commands(command: argparse.ArgumentParser) -> None:

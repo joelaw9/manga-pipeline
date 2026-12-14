@@ -38,15 +38,15 @@ from manga_pipeline import (
     images,
     measures,
     page_removal,
+    rebuild_encode,
     rewrite,
     strip,
     workflow,
 )
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.convert import calibrate, image, pages, plan, tools, vship
+from manga_pipeline.convert import calibrate
 from manga_pipeline.junk import anchored as an
 from manga_pipeline.junk import band_cut, groups, sheet_draw, store, strip_units
-from manga_pipeline.stages import convert
 
 log = logging.getLogger(__name__)
 
@@ -249,7 +249,7 @@ def read_strip(source: Path, *, require_comicinfo: bool = True) -> StripLayout:
             for arch_idx in content_idx:
                 name = all_pages[arch_idx]
                 data = z.read(name)
-                fmt = images.detect(data)
+                fmt = rebuild_encode.detect_format(data)
                 w, h = _slice_size(arch_idx, name, data)
                 raw_info.append((arch_idx, name, fmt, w, h))
     except archive.UNREADABLE as e:
@@ -310,12 +310,13 @@ def plan_slice_cuts(layout: StripLayout, cut_ranges: Sequence[strip.Rows]) -> Cu
         msg = "cut ranges would not remove any native rows"
         raise errors.CommandError(msg)
     for r in rebuilt:
-        if r.slice.fmt not in (images.AVIF, images.PNG):
-            msg = (
-                f"slice {r.slice.archive_index} ({r.slice.name}) has format {r.slice.fmt}: "
-                "only AVIF and PNG boundary slices can be re-encoded"
-            )
-            raise errors.CommandError(msg)
+        rebuild_encode.check_format(
+            r.slice.archive_index,
+            r.slice.name,
+            r.slice.fmt,
+            allowed=rebuild_encode.STRIP_FORMATS,
+            unit_label="slice",
+        )
     return CutPlan(omitted, rebuilt, untouched)
 
 
@@ -548,98 +549,19 @@ def _check_refused(verdicts: Sequence[page_removal.JudgedUnit[CutBlock]], series
 # ---------------------------------------------------------------- boundary slice cropping & re-encoding
 
 
-def _crop_slice(im: Image.Image, spans: Sequence[strip.Rows], *, alpha: bool) -> tuple[Image.Image, bool]:
-    """Crop `im` to native-row spans [(lo, hi)], stack vertically, and re-check whether real alpha remains."""
+def _crop_slice(im: Image.Image, spans: Sequence[strip.Rows]) -> Image.Image:
+    """Crop `im` to native-row spans [(lo, hi)] and stack vertically."""
     w = im.width
     if len(spans) == 1:
         lo, hi = spans[0]
-        cropped = im.crop((0, lo, w, hi))
-    else:
-        total_h = sum(hi - lo for lo, hi in spans)
-        cropped = Image.new(im.mode, (w, total_h))
-        y = 0
-        for lo, hi in spans:
-            cropped.paste(im.crop((0, lo, w, hi)), (0, y))
-            y += hi - lo
-    has_alpha = alpha and int(np.asarray(cropped.getchannel("A")).min()) < images.CHANNEL_MAX
-    if "A" in cropped.getbands() and not has_alpha:
-        cropped = cropped.convert("L" if cropped.mode == "LA" else "RGB")
-    return cropped, has_alpha
-
-
-class _PreparedTasks(NamedTuple):
-    avif_tasks: list[image.PageTask]
-    avif_slices: list[tuple[RebuiltSlice, Path, tuple[int, int]]]
-    png_tasks: list[image.LosslessTask]
-    png_slices: list[tuple[RebuiltSlice, Path, tuple[int, int]]]
-
-
-def _prepare_encode_tasks(
-    raw_by_name: Mapping[str, bytes],
-    rebuilt: Sequence[RebuiltSlice],
-    cal_q: Mapping[str, int],
-    work_dir: Path,
-) -> _PreparedTasks:
-    """Decode, crop, classify, and write intermediate PNGs for each boundary slice; build AVIF and PNG tasks."""
-    avif_tasks: list[image.PageTask] = []
-    avif_slices: list[tuple[RebuiltSlice, Path, tuple[int, int]]] = []
-    png_tasks: list[image.LosslessTask] = []
-    png_slices: list[tuple[RebuiltSlice, Path, tuple[int, int]]] = []
-    for idx, r in enumerate(rebuilt):
-        orig = raw_by_name[r.slice.name]
-        try:
-            im, alpha = images.open_image(orig)
-        except band_cut.DECODE_ERRORS as e:
-            if errors.is_share_error(e):
-                raise
-            msg = f"slice {r.slice.archive_index} ({r.slice.name}) cannot be decoded: {e}"
-            raise errors.CommandError(msg) from e
-        cropped, has_alpha = _crop_slice(im, r.kept_native, alpha=alpha)
-        flat_rgb = np.asarray(images.flatten(cropped, alpha=has_alpha)[0].convert("RGB"))
-        cls = images.page_class(flat_rgb, images.COLOUR_BLOCK, images.TINT_P99, images.MARK_LIMITS)
-        slice_dir = work_dir / f"s{idx:03d}"
-        slice_dir.mkdir(parents=True, exist_ok=True)
-        src_png = slice_dir / f"slice_{idx:03d}.png"
-        images.save_png(cropped.convert("RGBA" if has_alpha else "RGB"), src_png)
-        if r.slice.fmt == images.AVIF:
-            src_chroma = images.avif_chroma(orig)
-            if src_chroma is None:
-                msg = f"slice {r.slice.archive_index} ({r.slice.name}): cannot read AVIF chroma from av1C box"
-                raise errors.CommandError(msg)
-            if src_chroma == "400":
-                src_chroma = "420"
-            yuv = plan.yuv_for(cls, src_chroma)
-            out_avif = slice_dir / f"slice_{idx:03d}.avif"
-            avif_tasks.append(
-                {
-                    "src": str(src_png),
-                    "out": str(out_avif),
-                    "tmp": str(slice_dir),
-                    "fmt": image.RENDERED_FMT,
-                    "cls": cls,
-                    "yuv": yuv,
-                    "jpeg_feed": False,
-                    "q": cal_q[plan.quality_group(yuv)],
-                    "retry_q": image.RETRY_QUALITY,
-                }
-            )
-            avif_slices.append((r, out_avif, cropped.size))
-        else:
-            out_png = slice_dir / f"slice_{idx:03d}.out.png"
-            grayable = cls == images.GRAY and not pages.has_colour(pages.Page(src_png.read_bytes()))
-            png_tasks.append(
-                {
-                    "src": str(src_png),
-                    "out": str(out_png),
-                    "tmp": str(slice_dir),
-                    "fmt": images.PNG,
-                    "cls": cls,
-                    "jpeg_gray": False,
-                    "grayable": grayable,
-                }
-            )
-            png_slices.append((r, out_png, cropped.size))
-    return _PreparedTasks(avif_tasks, avif_slices, png_tasks, png_slices)
+        return im.crop((0, lo, w, hi))
+    total_h = sum(hi - lo for lo, hi in spans)
+    cropped = Image.new(im.mode, (w, total_h))
+    y = 0
+    for lo, hi in spans:
+        cropped.paste(im.crop((0, lo, w, hi)), (0, y))
+        y += hi - lo
+    return cropped
 
 
 def _encode_rebuilt(
@@ -649,7 +571,7 @@ def _encode_rebuilt(
     cal_q: Mapping[str, int],
     file_id: int,
 ) -> tuple[dict[str, bytes], dict[int, tuple[int, int, int]]]:
-    """Crop and re-encode every boundary slice in its own format; return ({name: bytes}, {arch_idx: (bytes, w, h)})."""
+    """Crop and re-encode every boundary slice via `rebuild_encode.encode_rebuilt`."""
     if not rebuilt:
         return {}, {}
     with workflow.share_errors():
@@ -659,46 +581,32 @@ def _encode_rebuilt(
         except archive.UNREADABLE as e:
             msg = f"its library file {source} cannot be read: {e}"
             raise errors.CommandError(msg) from e
-    work_dir = config.abs_path(cfg["paths"]["scratch"]) / f"cut-strip-work-{file_id}-{uuid.uuid4().hex}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        tasks = _prepare_encode_tasks(raw_by_name, rebuilt, cal_q, work_dir)
-        replaced: dict[str, bytes] = {}
-        meta: dict[int, tuple[int, int, int]] = {}
+    members: list[rebuild_encode.RebuiltMember] = []
+    for r in rebuilt:
+        orig = raw_by_name[r.slice.name]
         try:
-            with convert.encoder(cfg) as enc:
-                if tasks.avif_tasks:
-                    recs, failed = enc.avif_pages(tasks.avif_tasks, stop_on_fail=True)
-                    if failed is not None or any(not r["ok"] for r in recs):
-                        bad_rec = failed if failed is not None else next(r for r in recs if not r["ok"])
-                        by_src_name = {
-                            Path(task["src"]).name: s.slice
-                            for task, (s, _, _) in zip(tasks.avif_tasks, tasks.avif_slices, strict=True)
-                        }
-                        bad_slice = by_src_name[bad_rec["name"]]
-                        msg = (
-                            f"AVIF re-encode of slice {bad_slice.archive_index} ({bad_slice.name}) failed "
-                            f"SSIMULACRA2 ({bad_rec['score']} < {image.SCORE_FLOOR} at q{bad_rec['q']})"
-                        )
-                        raise errors.CommandError(msg)
-                    for r, out_path, (cw, ch) in tasks.avif_slices:
-                        data = out_path.read_bytes()
-                        replaced[r.slice.name] = data
-                        meta[r.slice.archive_index] = (len(data), cw, ch)
-                if tasks.png_tasks:
-                    enc.lossless_pages(tasks.png_tasks)
-                    for r, out_path, (cw, ch) in tasks.png_slices:
-                        data = out_path.read_bytes()
-                        replaced[r.slice.name] = data
-                        meta[r.slice.archive_index] = (len(data), cw, ch)
-        except (tools.ToolError, vship.VshipError, RuntimeError, *band_cut.DECODE_ERRORS) as e:
+            im, _ = images.open_image(orig)
+        except band_cut.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
-            msg = f"slice re-encode failed: {e}"
+            msg = f"slice {r.slice.archive_index} ({r.slice.name}) cannot be decoded: {e}"
             raise errors.CommandError(msg) from e
-        return replaced, meta
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        members.append(
+            rebuild_encode.RebuiltMember(
+                archive_index=r.slice.archive_index,
+                name=r.slice.name,
+                image=_crop_slice(im, r.kept_native),
+                fmt=r.slice.fmt,
+                raw_source=orig,
+            )
+        )
+    opts = rebuild_encode.EncodeOptions(
+        file_id=file_id,
+        unit_label="slice",
+        scratch_prefix="cut-strip-work-",
+        allowed_formats=rebuild_encode.STRIP_FORMATS,
+    )
+    return rebuild_encode.encode_rebuilt(cfg, members, cal_q, opts)
 
 
 # ---------------------------------------------------------------- ComicInfo rebuild
