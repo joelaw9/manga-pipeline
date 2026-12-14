@@ -30,8 +30,9 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.convert import tools
-from manga_pipeline.junk import redecide, store, strip_units
+from manga_pipeline.junk import candidates, ml_features, ocr, redecide, store, strip_units
 from manga_pipeline.stages import convert
+from scripts import train_junk_ml
 
 from tests.builders import add_series, config_file
 from tests.fakes import convert as fake_convert
@@ -47,7 +48,8 @@ SERIES = "Tower Climb"
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "texts", lambda ims, _dev, _workers: [""] * len(ims))
     return World(tmp_path)
 
 
@@ -1220,3 +1222,180 @@ def test_bulk_file_decide_cut_grows_junk_and_wider_later_download_is_better(worl
     through(world)
     replaced = file_row(world, row["id"])
     assert replaced["median_page_width"] == 240, "wider later download dropping the card replaces bulk file as Better"
+
+
+def _decided_folders(world) -> list[str]:
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    return sorted(p.name for p in decided_root.iterdir()) if decided_root.is_dir() else []
+
+
+@budget(load="db", seconds=60)
+def test_decide_writes_decided_images_with_ocr_text_and_strip_position(world, monkeypatch):
+    """`cut-strip --decide` runs batched OCR on new blocks, writes decided images, and feeds train_junk_ml.prep_row."""
+    card = _textured_block(201, 200, 300)
+    s1 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s1.paste(card, (0, 0))
+    s1.paste(_textured_block(202, 200, 660), (0, 340))
+    s2 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s2.paste(_textured_block(203, 200, 960), (0, 40))
+    row, _ = _seed_strip_file(world, [("001.avif", _avif_bytes(s1)), ("002.avif", _avif_bytes(s2))])
+
+    seen_sizes: list[tuple[int, int]] = []
+
+    def fake_ocr(ims, _dev, _workers):
+        seen_sizes.extend(im.size for im in ims)
+        return ["join our discord" for _ in ims]
+
+    monkeypatch.setattr(ocr, "texts", fake_ocr)
+    cut_run(world, row["id"], "head:340", decide=True)
+    assert seen_sizes == [(200, 300)], "OCR must receive the exact new block crop"
+    ((dec_id, folder_name),) = world.rows("SELECT id, images FROM junk_decision")
+    assert isinstance(folder_name, str)
+    assert folder_name
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    folder_path = decided_root / folder_name
+    assert (folder_path / "unit.png").is_file()
+    assert (folder_path / "context.png").is_file()
+    info = candidates.read_info(folder_path)
+    assert info == {
+        "series": SERIES,
+        "kind": "block",
+        "reason": strip_cut.SOURCE,
+        "text": "join our discord",
+        "chapters": 1,
+        "position": {"where": "head", "rows": [0, 300], "height": 2000},
+        "removed": [],
+        "cited": [],
+    }
+    prepped = train_junk_ml.prep_row(db.row(id=dec_id, images=folder_name), decided_root)
+    assert prepped is not None
+    assert prepped.unit.has_info is True
+    assert prepped.unit.where == "head"
+    assert prepped.unit.text == "join our discord"
+    assert prepped.unit.span == 300
+    assert ml_features.scorable("block", prepped.unit.span, rest=False) is True
+
+
+@budget(load="db", seconds=60)
+def test_decide_skips_ocr_and_decided_images_when_zero_new_blocks(world, monkeypatch):
+    """When every cut block is already decided by own-series junk, OCR is skipped and 0 decided folders are written."""
+    card = _textured_block(211, 200, 300)
+    s1 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s1.paste(card, (0, 0))
+    s1.paste(_textured_block(212, 200, 660), (0, 340))
+    s2 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s2.paste(_textured_block(213, 200, 960), (0, 40))
+    row, _ = _seed_strip_file(world, [("001.avif", _avif_bytes(s1)), ("002.avif", _avif_bytes(s2))])
+    sig = _block_sig_at(path_of(world, row), 0, 300)
+    put_decision(world, SERIES, ("block", sig), "junk", decider="human")
+
+    def boom(*_a, **_kw):
+        msg = "OCR must not run when 0 blocks are new"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ocr, "texts", boom)
+    cut_run(world, row["id"], "head:340", decide=True)
+    assert _decided_folders(world) == []
+
+
+@budget(load="db", seconds=60)
+def test_decide_maps_ocr_error_to_command_error_with_no_staged_files(world, monkeypatch):
+    """`ocr.OcrError` becomes `errors.CommandError` naming the block rows, leaving no staged CBZ or decided folders."""
+    card = _textured_block(221, 200, 300)
+    s1 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s1.paste(card, (0, 0))
+    s1.paste(_textured_block(222, 200, 660), (0, 340))
+    s2 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s2.paste(_textured_block(223, 200, 960), (0, 40))
+    row, _ = _seed_strip_file(world, [("001.avif", _avif_bytes(s1)), ("002.avif", _avif_bytes(s2))])
+
+    def fail_ocr(*_a, **_kw):
+        raise ocr.OcrError(0, RuntimeError("engine boom"))
+
+    monkeypatch.setattr(ocr, "texts", fail_ocr)
+    with pytest.raises(errors.CommandError, match=r"OCR of strip rows 0-300 failed: RuntimeError: engine boom"):
+        cut_run(world, row["id"], "head:340", decide=True)
+    assert _decided_folders(world) == []
+    assert staged_cuts(world) == []
+    assert file_row(world, row["id"])["pending_path"] is None
+
+
+@budget(load="db", seconds=60)
+def test_decide_rolls_back_decided_folders_on_transaction_failure(world, monkeypatch):
+    """An in-transaction file change rolls back the DB, staged CBZ, and pre-staged decided folders."""
+    card = _textured_block(231, 200, 300)
+    s1 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s1.paste(card, (0, 0))
+    s1.paste(_textured_block(232, 200, 660), (0, 340))
+    s2 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s2.paste(_textured_block(233, 200, 960), (0, 40))
+    row, _ = _seed_strip_file(world, [("001.avif", _avif_bytes(s1)), ("002.avif", _avif_bytes(s2))])
+    real_copy = rewrite.copy_replacing
+
+    def copy_then_change(source, dest, xml, **kwargs):
+        size = real_copy(source, dest, xml, **kwargs)
+        assert _decided_folders(world), "decided folder must exist before failure tests rollback"
+        world.rows("UPDATE published_file SET size = size + 1 WHERE id = %s RETURNING id", row["id"])
+        return size
+
+    monkeypatch.setattr(rewrite, "copy_replacing", copy_then_change)
+    with pytest.raises(errors.CommandError, match="changed since it was read"):
+        cut_run(world, row["id"], "head:340", decide=True)
+    assert _decided_folders(world) == []
+    assert staged_cuts(world) == []
+    assert file_row(world, row["id"])["pending_path"] is None
+
+
+@budget(load="db", seconds=60)
+def test_decide_dry_run_skips_ocr_and_writes_no_decided_images(world, monkeypatch):
+    """`rewrite cut-strip --dry-run --decide` never calls OCR and writes nothing under `decided/`."""
+    card = _textured_block(241, 200, 300)
+    s1 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s1.paste(card, (0, 0))
+    s1.paste(_textured_block(242, 200, 660), (0, 340))
+    s2 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s2.paste(_textured_block(243, 200, 960), (0, 40))
+    row, _ = _seed_strip_file(world, [("001.avif", _avif_bytes(s1)), ("002.avif", _avif_bytes(s2))])
+
+    def boom(*_a, **_kw):
+        msg = "dry-run must not run OCR"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ocr, "texts", boom)
+    with closing(db.connect(world.cfg)) as conn:
+        strip_cut.preview(world.cfg, conn, row["id"], ["head:340"], decide=True)
+    assert _decided_folders(world) == []
+
+
+@budget(load="db", seconds=60)
+def test_decide_runs_ocr_only_on_new_blocks_when_mixed_with_decided(world, monkeypatch):
+    """Cutting 1 decided head block and 1 new tail block runs OCR and saves images for the new block only."""
+    head_card = _textured_block(251, 200, 300)
+    tail_card = _textured_block(252, 200, 360)
+    s1 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s1.paste(head_card, (0, 0))
+    s1.paste(_textured_block(253, 200, 660), (0, 340))
+    s2 = Image.new("RGB", (200, 1000), (255, 255, 255))
+    s2.paste(_textured_block(254, 200, 560), (0, 40))
+    s2.paste(tail_card, (0, 640))
+    row, _ = _seed_strip_file(world, [("001.avif", _avif_bytes(s1)), ("002.avif", _avif_bytes(s2))])
+    head_sig = _block_sig_at(path_of(world, row), 0, 300)
+    put_decision(world, SERIES, ("block", head_sig), "junk", decider="human")
+
+    seen_sizes: list[tuple[int, int]] = []
+
+    def fake_ocr(ims, _dev, _workers):
+        seen_sizes.extend(im.size for im in ims)
+        return ["tail credit" for _ in ims]
+
+    monkeypatch.setattr(ocr, "texts", fake_ocr)
+    cut_run(world, row["id"], "head:340", "tail:400", decide=True)
+    assert seen_sizes == [(200, 360)], (
+        "OCR must receive only the new tail block crop, not the already-decided head block"
+    )
+    ((folder_name,),) = world.rows("SELECT images FROM junk_decision WHERE source = %s", strip_cut.SOURCE)
+    assert _decided_folders(world) == [folder_name]
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    info = candidates.read_info(decided_root / folder_name)
+    assert info["text"] == "tail credit"
+    assert info.get("position") == {"where": "tail", "rows": [1640, 2000], "height": 2000}

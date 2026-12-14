@@ -1,7 +1,9 @@
 """Page removal (SPEC "Retroactive updates", page removal): named pages taken out of a published file."""
 
+import errno
 import io
 import json
+import shutil
 import zipfile
 from contextlib import closing
 
@@ -27,7 +29,8 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.errors import Unreachable
-from manga_pipeline.junk import frames, page_units, redecide, store
+from manga_pipeline.junk import candidates, frames, ml_embeddings, ml_scorer, page_units, redecide, store
+from scripts import train_junk_ml
 
 from tests.builders import config_file
 from tests.test_better_copies import library, through
@@ -473,10 +476,31 @@ def test_decide_on_two_pages_writes_two_human_page_junk_rows_in_one_act_and_undo
         "FROM junk_decision ORDER BY id"
     )
     rk = rules_key_of(world, textured_file)
-    assert rows == [
-        (rk, "page", "junk", "human", "rewrite remove-pages", None, act_id, None),
-        (rk, "page", "junk", "human", "rewrite remove-pages", None, act_id, None),
-    ], "2 series-scoped human page junk decisions with no kept images, both written by the act"
+    assert [(r[0], r[1], r[2], r[3], r[4], r[6], r[7]) for r in rows] == [
+        (rk, "page", "junk", "human", "rewrite remove-pages", act_id, None),
+        (rk, "page", "junk", "human", "rewrite remove-pages", act_id, None),
+    ], "2 series-scoped human page junk decisions, both written by the act"
+    img_names = [r[5] for r in rows]
+    assert all(isinstance(n, str) and n for n in img_names), f"expected decided image folders, got {img_names}"
+    assert len(set(img_names)) == 2, "distinct decided folders per decision"
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    for page_idx, folder_name in zip((0, 2), img_names, strict=True):
+        folder_path = decided_root / folder_name
+        assert (folder_path / "unit.png").is_file(), f"missing unit.png for page {page_idx}"
+        assert (folder_path / "context.png").is_file(), f"missing context.png for page {page_idx}"
+        info = candidates.read_info(folder_path)
+        assert info == {
+            "series": rk,
+            "kind": "page",
+            "reason": page_removal.SOURCE,
+            "text": "",
+            "chapters": 1,
+            "position": {"page": page_idx},
+            "removed": [],
+            "cited": [],
+        }, f"info.json must match serving contract for page {page_idx}"
+        kept = candidates.kept_images(world.cfg, folder_name)
+        assert kept == f"{folder_path / 'unit.png'}\t{folder_path / 'context.png'}"
     assert file_row(world, textured_file["id"])["pending_removed"] == [0, 2], "removal queued in the same transaction"
     with closing(db.connect(world.cfg)) as conn:
         undo_act = redecide.undo(conn, act_id, db.now(conn))
@@ -1083,3 +1107,217 @@ def test_decide_refuses_when_retiring_ml_exposes_global_or_agreement_keep(world,
     assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued when ml shadows a keep"
     assert world.rows("SELECT id FROM junk_act") == acts_before, "no act written when ml shadows a keep"
     assert staged_removals(world) == [], "no staged file written when ml shadows a keep"
+
+
+def decided_folders(world) -> list[str]:
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    return sorted(p.name for p in decided_root.iterdir()) if decided_root.is_dir() else []
+
+
+@budget(load="fs")
+def test_write_decided_images_cleans_up_partial_folder_on_error(world, monkeypatch):
+    """If writing fails mid-folder after unit.png, `_write_folder` removes the partial folder before re-raising."""
+    real_save = images.save_png
+    calls = 0
+
+    def fail_on_context(im, path):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError(errno.EIO, "share dropped mid-folder")
+        real_save(im, path)
+
+    monkeypatch.setattr(images, "save_png", fail_on_context)
+    im = Image.new("RGB", (60, 80), (120, 130, 140))
+    info: candidates.CandidateInfo = {
+        "series": "S",
+        "kind": "page",
+        "reason": page_removal.SOURCE,
+        "text": "",
+        "chapters": 1,
+        "position": {"page": 0},
+        "removed": [],
+        "cited": [],
+    }
+    with pytest.raises(OSError, match="share dropped mid-folder"):
+        candidates.write_decided_images(world.cfg, "partial-test", im, im, info)
+    assert decided_folders(world) == [], "partial folder must be cleaned up on mid-folder write failure"
+
+
+@budget(load="db", seconds=60)
+def test_decide_on_adjacent_pages_writes_both_folders_readable_by_trainer_and_embeddings(
+    world, textured_file, monkeypatch
+):
+    """Naming adjacent pages (0 1) writes both decided folders and feeds train_junk_ml.prep_row and sync_missing."""
+    remove(world, textured_file["id"], 0, 1, decide=True)
+    rows = world.rows("SELECT id, images FROM junk_decision ORDER BY id")
+    assert len(rows) == 2
+    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
+    assert decided_folders(world) == sorted(r[1] for r in rows)
+    for row_id, folder_name in rows:
+        prepped = train_junk_ml.prep_row(db.row(id=row_id, images=folder_name), decided_root)
+        assert prepped is not None, f"train_junk_ml.prep_row must read decided folder {folder_name}"
+        assert prepped.unit.has_info is True
+        assert prepped.unit.where == ""
+        assert prepped.unit.text == ""
+        assert prepped.unit.pix.width <= candidates.UNIT_WIDTH
+    world.cfg["junk"]["ml_model"] = "clip_test"
+    clip_sha = "a" * 64
+    monkeypatch.setattr(
+        ml_scorer, "read_meta", lambda _cfg: ml_scorer.Meta("2026-12-11T00:00:00+00:00", clip_sha, None)
+    )
+    monkeypatch.setattr(
+        ml_scorer,
+        "embed_rgb_batch",
+        lambda _cfg, rgbs, **_kw: [np.zeros(512, dtype=np.float16).tobytes() for _ in rgbs],
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        inserted = ml_embeddings.sync_missing(world.cfg, conn)
+    assert inserted == 2, "both rewrite --decide page images must be embedded by sync_missing"
+
+
+@budget(load="db", seconds=60)
+def test_decide_dry_run_writes_no_decided_images(world, textured_file):
+    """`--dry-run --decide` writes preview PNGs to scratch only and writes nothing under `decided/`."""
+    with closing(db.connect(world.cfg)) as conn:
+        page_removal.preview(world.cfg, conn, textured_file["id"], [0, 1], decide=True)
+    assert decided_folders(world) == [], "dry-run must not write decided folders"
+
+
+@budget(load="db", seconds=60)
+def test_decide_rolls_back_decided_folders_on_share_error_mid_stage(world, textured_file, monkeypatch):
+    """Share drop while writing the 2nd decided folder removes the 1st and raises Unreachable with no DB writes."""
+    real_write = candidates.write_decided_images
+    calls = 0
+
+    def fail_second(cfg, name, unit_im, context_im, info):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError(errno.EIO, "share dropped")
+        return real_write(cfg, name, unit_im, context_im, info)
+
+    monkeypatch.setattr(candidates, "write_decided_images", fail_second)
+    with pytest.raises(Unreachable):
+        remove(world, textured_file["id"], 0, 2, decide=True)
+    assert decided_folders(world) == [], "1st decided folder must be removed when 2nd fails"
+    assert staged_removals(world) == [], "staged CBZ must not remain"
+    assert world.rows("SELECT id FROM junk_decision") == [], "no decision written"
+
+
+@budget(load="db", seconds=60)
+def test_decide_rolls_back_decided_folders_on_transaction_failure(world, textured_file, monkeypatch):
+    """An in-transaction failure (concurrent keep) rolls back the DB, staged CBZ, and pre-staged decided folders."""
+    rk = rules_key_of(world, textured_file)
+    sig, _ = page_sig_and_frame(page_bytes(path_of(world, textured_file))[0])
+    real_copy = rewrite.copy_replacing
+
+    def copy_then_keep(source, dest, xml, **kwargs):
+        size = real_copy(source, dest, xml, **kwargs)
+        assert decided_folders(world), "decided folder must exist before transaction failure tests cleanup"
+        put_decision(world, rk, ("page", sig), "keep", decider="human")
+        return size
+
+    monkeypatch.setattr(rewrite, "copy_replacing", copy_then_keep)
+    with pytest.raises(errors.CommandError, match="kept:"):
+        remove(world, textured_file["id"], 0, decide=True)
+    assert decided_folders(world) == [], "pre-staged decided folder must be cleaned up on rollback"
+    assert staged_removals(world) == [], "staged CBZ must be unlinked on rollback"
+    assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued"
+
+
+@budget(load="db", seconds=60)
+def test_decide_cleans_up_unused_decided_folder_when_concurrent_junk_covers_key(world, textured_file, monkeypatch):
+    """If another writer decides page 2 before the transaction, page 2's unused pre-staged folder is deleted."""
+    rk = rules_key_of(world, textured_file)
+    sig2, _ = page_sig_and_frame(page_bytes(path_of(world, textured_file))[2])
+    real_copy = rewrite.copy_replacing
+
+    def copy_then_decide_p2(source, dest, xml, **kwargs):
+        size = real_copy(source, dest, xml, **kwargs)
+        assert len(decided_folders(world)) == 2, "both pages pre-staged before concurrent decision"
+        put_decision(world, rk, ("page", sig2), "junk", decider="human")
+        return size
+
+    monkeypatch.setattr(rewrite, "copy_replacing", copy_then_decide_p2)
+    remove(world, textured_file["id"], 0, 2, decide=True)
+    written = world.rows("SELECT images FROM junk_decision WHERE source = %s", page_removal.SOURCE)
+    assert len(written) == 1, "only page 0 written by remove-pages"
+    assert written[0][0] is not None, "page 0 decision must carry its decided folder"
+    assert decided_folders(world) == [written[0][0]], "page 2 unused pre-staged folder must be cleaned up"
+
+
+@budget(load="db", seconds=60)
+def test_decide_refuses_and_cleans_up_when_concurrent_undo_turns_decided_key_new(world, textured_file, monkeypatch):
+    """Concurrent junk undo turning an already-decided page into 'new' fails cleanly and rolls back."""
+    rk = rules_key_of(world, textured_file)
+    sig0, _ = page_sig_and_frame(page_bytes(path_of(world, textured_file))[0])
+    assert sig0 is not None
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        at = db.now(conn)
+        prior_act = store.new_act(conn, "prior decide", at)
+        store.write(
+            conn,
+            [
+                {
+                    "series_key": rk,
+                    "kind": "page",
+                    "key": sig0,
+                    "verdict": "junk",
+                    "decider": "human",
+                    "decided_at": at,
+                    "source": "test",
+                    "images": None,
+                }
+            ],
+            prior_act,
+        )
+    real_copy = rewrite.copy_replacing
+
+    def copy_then_undo(source, dest, xml, **kwargs):
+        size = real_copy(source, dest, xml, **kwargs)
+        with closing(db.connect(world.cfg)) as conn:
+            redecide.undo(conn, prior_act, db.now(conn))
+        return size
+
+    monkeypatch.setattr(rewrite, "copy_replacing", copy_then_undo)
+    with pytest.raises(errors.CommandError, match="junk decisions changed since read"):
+        remove(world, textured_file["id"], 0, 2, decide=True)
+    assert decided_folders(world) == [], "pre-staged folder for page 2 must be cleaned up on concurrency refusal"
+    assert staged_removals(world) == [], "staged CBZ must be unlinked on concurrency refusal"
+    assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued"
+
+
+@budget(load="db", seconds=60)
+def test_decide_refuses_with_command_error_on_corrupt_neighbour_page(world, textured_file):
+    """A corrupt neighbour page needed for context.png fails with CommandError before touching staging or decided/."""
+    cbz_path = path_of(world, textured_file)
+    with zipfile.ZipFile(cbz_path) as zin:
+        entries = [(info.filename, zin.read(info.filename)) for info in zin.infolist()]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zout:
+        for name, data in entries:
+            zout.writestr(name, b"not-a-valid-image" if name == entries[1][0] else data)
+    cbz_path.write_bytes(buf.getvalue())
+    world.rows(
+        "UPDATE published_file SET size = %s WHERE id = %s RETURNING id", cbz_path.stat().st_size, textured_file["id"]
+    )
+    with pytest.raises(errors.CommandError, match="neighbour cannot be decoded"):
+        remove(world, textured_file["id"], 0, decide=True)
+    assert decided_folders(world) == [], "no decided folder written on corrupt neighbour"
+    assert staged_removals(world) == [], "no staged CBZ written on corrupt neighbour"
+    assert file_row(world, textured_file["id"])["pending_path"] is None, "nothing queued"
+
+
+@budget(load="fs")
+def test_cleanup_decision_images_suppresses_share_oserror(world, monkeypatch):
+    """`cleanup_decision_images` suppresses `OSError` from `shutil.rmtree` so cleanup never masks errors or fails."""
+    seen: list[str] = []
+
+    def fail_rmtree(path, **_kw):
+        seen.append(path.name)
+        raise OSError(errno.EIO, "share dropped during cleanup")
+
+    monkeypatch.setattr(shutil, "rmtree", fail_rmtree)
+    page_removal.cleanup_decision_images(world.cfg, ["folder-a", "folder-b"])
+    assert seen == ["folder-a", "folder-b"], "attempted cleanup of every folder without propagating OSError"

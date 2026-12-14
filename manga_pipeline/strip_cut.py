@@ -46,7 +46,8 @@ from manga_pipeline import (
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import calibrate, image
 from manga_pipeline.junk import anchored as an
-from manga_pipeline.junk import band_cut, groups, sheet_draw, store, strip_units
+from manga_pipeline.junk import band_cut, candidates, groups, ocr, sheet_draw, store, strip_units
+from manga_pipeline.stages import junk as junk_stage
 
 log = logging.getLogger(__name__)
 
@@ -741,6 +742,7 @@ class _QueueInputs:
     blocks: list[CutBlock]
     decide: bool
     cmd_text: str
+    images_by_key: Mapping[str, str]
     matched_units: Sequence[MatchedUnit] = ()
     cap: int | None = None
 
@@ -752,6 +754,56 @@ class _QueueOutcome:
     verdicts: list[page_removal.JudgedUnit[CutBlock]]
     written_ids: dict[strip.Rows, int]
     margin: int
+    used_folders: set[str]
+
+
+def _build_media(
+    cfg: config.Config,
+    source: Path,
+    layout: StripLayout,
+    series_key_: str,
+    verdicts: Sequence[page_removal.JudgedUnit[CutBlock]],
+) -> dict[str, page_removal.DecidedMedia]:
+    """Decode overlapping slices once, build unit/context images, and run batched OCR for `"new"` cut blocks."""
+    new_items = [(v.key, v.unit) for v in verdicts if v.kind == "new" and v.key is not None]
+    if not new_items:
+        return {}
+    windows = [
+        (max(0, b.start - candidates.CONTEXT_PX), min(layout.height, b.end + candidates.CONTEXT_PX))
+        for _, b in new_items
+    ]
+    overlapping = [s for s in layout.slices if any(s.top < hi and s.top + s.th > lo for lo, hi in windows)]
+    with workflow.share_errors():
+        try:
+            with zipfile.ZipFile(source) as z:
+                decoded = {s.archive_index: _decode_slice_at_width(z, s, layout.width) for s in overlapping}
+        except archive.UNREADABLE as e:
+            msg = f"its library file {source} cannot be read: {e}"
+            raise errors.CommandError(msg) from e
+    unit_ims: list[Image.Image] = []
+    context_ims: list[Image.Image] = []
+    for (_, b), (lo, hi) in zip(new_items, windows, strict=True):
+        near_slices = [s for s in overlapping if s.top < hi and s.top + s.th > lo]
+        ctx_strip = _stack_slices(near_slices, decoded, layout.width, lo, hi)
+        unit_ims.append(ctx_strip.crop((0, b.start - lo, layout.width, b.end - lo)))
+        context_ims.append(junk_stage.strip_context(ctx_strip, (lo, hi), (b.start, b.end), []))
+    try:
+        texts = ocr.texts(unit_ims, cfg["junk"]["ocr_device"], cfg["junk"]["ocr_workers"])
+    except ocr.OcrError as e:
+        _, b = new_items[e.index]
+        msg = f"OCR of strip rows {b.start}-{b.end} failed: {type(e.cause).__name__}: {e.cause}"
+        raise errors.CommandError(msg) from e
+    media: dict[str, page_removal.DecidedMedia] = {}
+    for (key, b), unit_im, context_im, txt in zip(new_items, unit_ims, context_ims, texts, strict=True):
+        info = candidates.decided_info(
+            series_key_,
+            "block",
+            SOURCE,
+            txt,
+            {"where": b.where, "rows": [b.start, b.end], "height": layout.height},
+        )
+        media[key] = page_removal.DecidedMedia(unit_im, context_im, info)
+    return media
 
 
 def _queue_cut(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _QueueOutcome:
@@ -799,10 +851,14 @@ def _queue_cut(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _Q
         rewrite.queue_pending(conn, now["id"], pending)
         act: int | None = None
         written_ids: dict[strip.Rows, int] = {}
+        used_folders: set[str] = set()
         if inp.decide:
-            act, written_pairs = page_removal.write_decisions(conn, key, verdicts, _BLOCK_SPEC, inp.cmd_text)
+            act_info = page_removal.DecisionAct(key, _BLOCK_SPEC, inp.cmd_text, inp.images_by_key)
+            act, written_pairs, used_folders = page_removal.write_decisions(conn, verdicts, act_info)
             written_ids = {(u.start, u.end): did for u, did in written_pairs}
-    return _QueueOutcome(key=key, act=act, verdicts=verdicts, written_ids=written_ids, margin=margin)
+    return _QueueOutcome(
+        key=key, act=act, verdicts=verdicts, written_ids=written_ids, margin=margin, used_folders=used_folders
+    )
 
 
 def _check_cut_ranges(cut_ranges: Sequence[strip.Rows], height: int) -> None:
@@ -832,6 +888,8 @@ class _StagePlan:
     blocks: list[CutBlock]
     decide: bool
     cmd_text: str
+    series_key: str = ""
+    pre_verdicts: Sequence[page_removal.JudgedUnit[CutBlock]] = ()
     matched_units: Sequence[MatchedUnit] = ()
     listing: Mapping[Path, kavita_client.SeriesFile] | None = None
     cap: int | None = None
@@ -839,7 +897,7 @@ class _StagePlan:
 
 
 def _stage_and_queue(ctx: workflow.Context, file_id: int, plan: _StagePlan) -> _QueueOutcome:
-    """Verify Kavita page count, re-encode boundary slices, stage CBZ, and queue atomically."""
+    """Verify Kavita page count, build decide media, re-encode slices, stage CBZ + images, and queue atomically."""
     cfg, conn = ctx.cfg, ctx.conn
     seen = page_removal.listed(ctx, plan.first, plan.source, listing=plan.listing)
     if seen["pages"] != len(plan.layout.all_pages):
@@ -848,6 +906,9 @@ def _stage_and_queue(ctx: workflow.Context, file_id: int, plan: _StagePlan) -> _
             "let Kavita read it first"
         )
         raise errors.CommandError(msg)
+    media_by_key = (
+        _build_media(cfg, plan.source, plan.layout, plan.series_key, plan.pre_verdicts) if plan.decide else {}
+    )
     cal_q = calibrate.quality(calibrate.rows(conn, plan.first["series_id"]))
     replaced_bytes, rebuilt_meta = _encode_rebuilt(
         cfg, plan.source, plan.cut_plan.rebuilt, cal_q, _encode_opts(file_id, plan.get_encoder)
@@ -857,11 +918,14 @@ def _stage_and_queue(ctx: workflow.Context, file_id: int, plan: _StagePlan) -> _
         plan.old_fields, plan.old_entries, plan.cut_plan.omitted_idx, rebuilt_meta, new_page_count
     )
     staged = config.abs_path(cfg["paths"]["staging"]) / f"cut-strip-{file_id}-{uuid.uuid4().hex}.cbz"
+    staged_images: dict[str, str] = {}
     try:
+        if media_by_key:
+            staged_images = page_removal.stage_decision_images(cfg, plan.series_key, file_id, "block", media_by_key)
         size = page_removal.stage_copy(
             plan.source, staged, new_xml, omit=plan.cut_plan.omitted_names, replace=replaced_bytes
         )
-        return _queue_cut(
+        outcome = _queue_cut(
             cfg,
             conn,
             _QueueInputs(
@@ -874,6 +938,7 @@ def _stage_and_queue(ctx: workflow.Context, file_id: int, plan: _StagePlan) -> _
                 blocks=plan.blocks,
                 decide=plan.decide,
                 cmd_text=plan.cmd_text,
+                images_by_key=staged_images,
                 matched_units=plan.matched_units,
                 cap=plan.cap,
             ),
@@ -881,7 +946,10 @@ def _stage_and_queue(ctx: workflow.Context, file_id: int, plan: _StagePlan) -> _
     except BaseException:
         with contextlib.suppress(OSError):
             staged.unlink(missing_ok=True)
+        page_removal.cleanup_decision_images(cfg, staged_images.values())
         raise
+    page_removal.cleanup_decision_images(cfg, set(staged_images.values()) - outcome.used_folders)
+    return outcome
 
 
 def run(ctx: workflow.Context, file_id: int, ranges: Sequence[str], *, decide: bool = False) -> list[str]:
@@ -904,8 +972,9 @@ def run(ctx: workflow.Context, file_id: int, ranges: Sequence[str], *, decide: b
         cut_plan = plan_slice_cuts(layout, cut_ranges)
         old_fields, old_entries = _parse_comicinfo(layout.old_xml, cut_plan.omitted_idx)
         blocks, skip_notes = decide_blocks(scan_edges(source, layout), cut_ranges) if decide else ([], [])
+    pre_verdicts = page_removal.judge_units(store.index(conn), key, blocks, _BLOCK_SPEC) if decide else []
     if decide:
-        _check_refused(page_removal.judge_units(store.index(conn), key, blocks, _BLOCK_SPEC), key)
+        _check_refused(pre_verdicts, key)
     outcome = _stage_and_queue(
         ctx,
         file_id,
@@ -919,6 +988,8 @@ def run(ctx: workflow.Context, file_id: int, ranges: Sequence[str], *, decide: b
             blocks=blocks,
             decide=decide,
             cmd_text=_command_text(file_id, ranges),
+            series_key=key,
+            pre_verdicts=pre_verdicts,
         ),
     )
     log.info(

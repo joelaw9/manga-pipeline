@@ -563,12 +563,20 @@ def rewrite_remove_pages(cfg: config.Config, args: argparse.Namespace, conn: db.
 
 
 def _reencode_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
-    """Return flag-conditional preflight checks for `rewrite cut-strip` and `rewrite crop-page`."""
+    """Return flag-conditional preflight checks shared by `rewrite crop-page` and `rewrite cut-strip`."""
     checks: list[preflight.Check] = []
     if not args.dry_run:
         checks.extend((preflight.IMAGE_TOOLS, preflight.SCORER))
     if args.decide:
         checks.append(preflight.FLEET_VERSION)
+    return tuple(checks)
+
+
+def _cut_strip_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    """Return preflight checks for `rewrite cut-strip` (adds OCR_DEVICE on live `--decide`)."""
+    checks = list(_reencode_extra_checks(args))
+    if args.decide and not args.dry_run:
+        checks.append(preflight.OCR_DEVICE)
     return tuple(checks)
 
 
@@ -1099,7 +1107,7 @@ COMMANDS = {
         None,
         REMOVE_PAGES_CHECKS,
         rewrite_cut_strip,
-        extra_checks=_reencode_extra_checks,
+        extra_checks=_cut_strip_extra_checks,
     ),
     "rewrite crop-page": Command(
         (),

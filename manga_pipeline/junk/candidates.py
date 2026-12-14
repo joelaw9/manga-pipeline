@@ -10,6 +10,7 @@ junk review cleans up (SPEC "Junk decisions"): candidates closed for an hour go,
 rest-of-card bundle (W5) is recorded beside its candidates (junk_scan.bundles: their ids and its member count).
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -79,13 +80,22 @@ class Gone(errors.RecordRetryError):
     reason: ClassVar[str] = "its candidates changed"
 
 
+def _unit_hash(series_key: str, kind: str, key: str) -> str:
+    """Return the 16-hex prefix identifying a unit across candidate and decided folder names."""
+    return hashlib.sha1(f"{series_key}|{kind}|{key}".encode(), usedforsecurity=False).hexdigest()[:16]
+
+
 def folder_name(series_key: str, kind: str, key: str, chapter: db.Row) -> str:
     """Return the folder name of a new candidate: its unit (hashed) and the chapter claim that writes it.
 
     The claim's name is workflow.claim_name.
     """
-    unit = hashlib.sha1(f"{series_key}|{kind}|{key}".encode(), usedforsecurity=False).hexdigest()[:16]
-    return f"{unit}-{workflow.claim_name(chapter)}"
+    return f"{_unit_hash(series_key, kind, key)}-{workflow.claim_name(chapter)}"
+
+
+def decided_folder_name(series_key: str, kind: str, key: str, tag: str) -> str:
+    """Return the folder name of a directly stored decided image folder under `paths.candidates/decided/`."""
+    return f"{_unit_hash(series_key, kind, key)}-{tag}"
 
 
 class Position(TypedDict):
@@ -516,6 +526,22 @@ def fit(im: Image.Image, width: int = UNIT_WIDTH) -> Image.Image:
     return im.resize((width, max(1, round(im.height * width / im.width))))
 
 
+def _write_folder(dest: Path, unit_im: Image.Image, context_im: Image.Image, info: CandidateInfo) -> Path:
+    """Write `unit.png`, `context.png`, and `info.json` into `dest`, removing partial output on any failure."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    try:
+        images.save_png(fit(unit_im), dest / "unit.png")
+        images.save_png(fit(context_im), dest / "context.png")
+        (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return dest
+
+
 def write_images(
     cfg: config.Config, name: str, unit_im: Image.Image, context_im: Image.Image, info: CandidateInfo
 ) -> Path:
@@ -523,14 +549,34 @@ def write_images(
 
     Replaces an older folder of the same name whole.
     """
-    dest = folder(cfg, name)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    images.save_png(fit(unit_im), dest / "unit.png")
-    images.save_png(fit(context_im), dest / "context.png")
-    (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
-    return dest
+    return _write_folder(folder(cfg, name), unit_im, context_im, info)
+
+
+def decided_info(
+    series_key: str,
+    kind: str,
+    reason: str,
+    text: str,
+    position: Position,
+) -> CandidateInfo:
+    """Return a serving-compatible `CandidateInfo` payload for a decision written directly to `decided/`."""
+    return {
+        "series": series_key,
+        "kind": kind,
+        "reason": reason,
+        "text": text,
+        "chapters": 1,
+        "position": position,
+        "removed": [],
+        "cited": [],
+    }
+
+
+def write_decided_images(
+    cfg: config.Config, name: str, unit_im: Image.Image, context_im: Image.Image, info: CandidateInfo
+) -> Path:
+    """Write a decision's folder directly under `paths.candidates/decided/<name>/`."""
+    return _write_folder(config.abs_path(cfg["paths"]["candidates"]) / DECIDED / name, unit_im, context_im, info)
 
 
 def read_info(dest: Path) -> CandidateInfo:
