@@ -8,9 +8,9 @@ from manga_pipeline.junk import auto_rules, junk_domains, ocr
 from tests.timing import budget
 
 WORDS: ocr.WordLists = {
-    "keywords": ["discord", "repost*", ".com", "*scans"],
-    "weak": [".com", "*scans"],
-    "paired": [],
+    "keywords": ["discord", "repost*", "clean*", "next chapter preview", ".com", ".top", ".me", "*scans"],
+    "weak": [".com", ".top", ".me", "*scans"],
+    "paired": ["clean*"],
     "suppress": ["yen press", "all rights reserved"],
 }
 
@@ -57,6 +57,27 @@ def test_band_verdict_auto_junks_credit_band_and_auto_keeps_art_slice():
         "qr_urls": ["https://discord.gg/abc123"],
     }
     assert auto_rules.band_verdict(suppressed_meta, 100, WORDS) is None, "junk.suppress cancels auto-junk"
+
+    for weak_text in ("Trust.me", "Trust.me, I will clean it", "on.top", "Visit example.com"):
+        weak_meta: auto_rules.BandMeta = {
+            "plain_frac": 0.90,
+            "seam_ink": 0.0,
+            "max_seam_ink": 0.0,
+            "ocr_text": weak_text,
+            "qr_urls": [],
+        }
+        assert auto_rules.band_verdict(weak_meta, 100, WORDS) is None, (
+            f"weak-only hit {weak_text!r} must not auto-crop without review"
+        )
+
+    preview_meta: auto_rules.BandMeta = {
+        "plain_frac": 0.85,
+        "seam_ink": 0.0,
+        "max_seam_ink": 0.0,
+        "ocr_text": "NEXT CHAPTER PREVIEW",
+        "qr_urls": [],
+    }
+    assert auto_rules.band_verdict(preview_meta, 100, WORDS) == "junk"
 
 
 @budget()

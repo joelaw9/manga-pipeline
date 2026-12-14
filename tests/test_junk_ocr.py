@@ -53,6 +53,11 @@ def test_keyword_hits_follow_the_weak_paired_and_suppress_rules(text, height, hi
         ("hello a.company there", 300, []),
         ("wait...com now", 300, []),
         ("read at sub.mysite.ink/ch1", 800, [".ink"]),
+        ("MANHUAGOLD.TOP", 800, [".top"]),
+        ("MANHUAGOLD.TOP", 801, []),
+        ("1STKISSMANGA.ME", 800, [".me"]),
+        ("mangasite.xyz", 800, [".xyz"]),
+        ("NEXT CHAPTER PREVIEW", 1400, ["next chapter preview"]),
         ("AsuraScans", 800, ["*scans"]),
         ("scanstation", 800, []),
         ("Scanlation by Cleaner Bob", 300, ["scanlat*", "clean*"]),
@@ -71,6 +76,11 @@ def test_keyword_hits_follow_the_weak_paired_and_suppress_rules(text, height, hi
         "tld-mid-word-no-hit",
         "bare-dots-tld-no-hit",
         "ink-domain-weak",
+        "top-domain-weak",
+        "top-domain-tall-no-hit",
+        "me-domain-weak",
+        "xyz-domain-weak",
+        "next-chapter-preview-tall",
         "suffix-scans-compound",
         "suffix-scans-mid-word-no-hit",
         "prefix-stems-match-inflections",
@@ -84,6 +94,48 @@ def test_keyword_hits_follow_the_weak_paired_and_suppress_rules(text, height, hi
 def test_boundary_matching_handles_stems_domains_gg_and_cjk(text, height, hits):
     """Boundary-aware matching rejects mid-word/bad-TLD false positives and keeps stems, domains, gg/ and CJK."""
     assert ocr.text_hits(text, height, words()) == hits, "boundary-aware matching applies to keywords and suppress"
+
+
+@budget(load="pure")
+def test_text_skips_ultra_thin_sliver_and_pads_thin_strip_for_det(monkeypatch):
+    """Slivers under MIN_OCR_PX return '' without calling RapidOCR; thin strips pad vertically to MIN_DET_PX."""
+    seen: list[tuple[int, int, tuple[int, int, int]]] = []
+
+    def record(arr):
+        seen.append((int(arr.shape[0]), int(arr.shape[1]), (int(arr[0, 0, 0]), int(arr[0, 0, 1]), int(arr[0, 0, 2]))))
+        return ["READ ME"]
+
+    fresh_engines(monkeypatch, record)
+    assert ocr.text(Image.new("RGB", (800, 2), (20, 30, 40)), "cpu") == "", "2 px sliver skipped without OCR"
+    assert seen == []
+
+    assert ocr.text(Image.new("RGB", (1000, 22), (20, 30, 40)), "cpu") == "READ ME"
+    assert seen == [(ocr.MIN_DET_PX, ocr.WIDTH, (20, 30, 40))], "thin strip padded to MIN_DET_PX with border median"
+
+
+@budget(load="pure")
+def test_lines_skips_ultra_thin_sliver_and_subtracts_top_pad(monkeypatch):
+    """ocr.lines skips < MIN_OCR_PX slivers, maps padded boxes back to source rows, and drops padding-only boxes."""
+    seen: list[tuple[int, int]] = []
+    # For a 750x10 image scaled to LINE_WIDTH=1500 -> 1500x20, top_pad = (128 - 20) // 2 = 54, ratio = 0.5.
+    top_pad = (ocr.MIN_DET_PX - 20) // 2
+
+    def fake_line_reader(arr):
+        seen.append((int(arr.shape[0]), int(arr.shape[1])))
+        return [
+            (0, 10, "IN_TOP_PAD"),
+            (top_pad + 4, top_pad + 16, "REAL_LINE"),
+            (ocr.MIN_DET_PX - 5, ocr.MIN_DET_PX, "IN_BOT_PAD"),
+        ]
+
+    monkeypatch.setattr(ocr, "_line_engines", {})
+    monkeypatch.setattr(ocr, "_new_line_reader", lambda _device: fake_line_reader)
+    assert ocr.lines(Image.new("RGB", (1500, 4)), "cpu") == [], "4 px sliver skipped without line OCR"
+    assert seen == []
+
+    got = ocr.lines(Image.new("RGB", (750, 10)), "cpu")
+    assert seen == [(ocr.MIN_DET_PX, ocr.LINE_WIDTH)]
+    assert got == [(2, 8, "REAL_LINE")], "padded coordinates map back to source rows and drop padding-only boxes"
 
 
 @budget(load="pure")

@@ -1802,7 +1802,7 @@ def test_legacy_scan_without_reserve_or_edge_ocr_decides_unchanged():
 def _words() -> ocr.WordLists:
     return ocr.word_lists(
         {
-            "keywords": ["discord", "translat*", "read on", ".com", ".io"],
+            "keywords": ["discord", "translat*", "read on", "next chapter preview", ".com", ".io"],
             "weak": [".com", ".io"],
             "paired": [],
             "suppress": ["official english"],
@@ -1882,20 +1882,47 @@ def test_band_kept_and_suppressed_head_pages_use_uncropped_ocr():
 
 
 @budget(load="pure")
-def test_activated_reserve_head_triggers_ocr_while_tail_populates_text_without_keyword_trigger():
-    """Activated reserve p2 gets ocr_height (head trigger); tail p5 gets text (ML parity) but no ocr_height."""
+def test_activated_reserve_head_and_tail_pages_both_trigger_ocr_keywords():
+    """Activated reserve p2 and tail p7 both get text, ocr_text, ocr_height and trigger OCR keywords."""
     sc = cropped_scan([STORY] * 8, {}, edges=(0, 1, 2, 5, 6, 7))
     sc["edges"][2]["reserve"] = True
     sc["edge_ocr"] = {"2": "Translations by Group", "7": "Join our Discord"}
     out = page_units.decide(sc, decider({("page", "s0"): row(1, "junk")}), words=_words())
     by_page = {u["page"]: u for u in out["undecided"] if u["kind"] == "page"}
     assert by_page[2].get("text") == "Translations by Group"
+    assert by_page[2].get("ocr_text") == "Translations by Group"
     assert by_page[2].get("ocr_height") == STORY[1]
-    assert by_page[7].get("text") == "Join our Discord", "tail page keeps text for Claude/ML train-serve parity"
-    assert "ocr_height" not in by_page[7], "tail page never triggers the head-only OCR keyword rule"
+    assert by_page[7].get("text") == "Join our Discord"
+    assert by_page[7].get("ocr_text") == "Join our Discord"
+    assert by_page[7].get("ocr_height") == STORY[1]
     reasons = _select_page_reasons(out, _words())
     assert any("translat*" in r for r in reasons[2])
-    assert reasons[7] == []
+    assert any("discord" in r for r in reasons[7])
+
+
+@budget(load="pure")
+def test_band_cropped_tail_page_uses_kept_crop_ocr_and_clean_crop_stays_clean():
+    """Band-cropped tail page reads OCR from its kept crop box so a removed bottom credit band does not flag it."""
+    sc = cropped_scan([*[STORY] * 5, (1200, 2223)], {5: [("bottom", 1723)]}, edges=(0, 1, 3, 4, 5))
+    sc["edge_ocr"] = {"5": "Join our Discord!", "5:0,0,1200,1723": ""}
+    empty_out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "junk")}), words=_words())
+    empty_u = next(u for u in empty_out["undecided"] if u["page"] == 5 and u["kind"] != "band")
+    assert empty_u.get("text") == "Join our Discord!", "uncropped text stays for Claude/ML parity"
+    assert "ocr_text" not in empty_u, "empty kept crop omits ocr_text"
+    assert "ocr_height" not in empty_u, "empty kept crop omits ocr_height"
+    assert _select_page_reasons(empty_out, _words())[5] == []
+
+    sc["edge_ocr"]["5:0,0,1200,1723"] = "To be continued"
+    clean_out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "junk")}), words=_words())
+    assert _select_page_reasons(clean_out, _words())[5] == [], "removed tail band text does not flag a clean crop"
+
+    sc["edge_ocr"]["5:0,0,1200,1723"] = "Next Chapter Preview"
+    dirty_out = page_units.decide(sc, decider({("band", CROP_SIG): row(1, "junk")}), words=_words())
+    dirty_u = next(u for u in dirty_out["undecided"] if u["page"] == 5 and u["kind"] != "band")
+    assert dirty_u.get("text") == "Join our Discord!"
+    assert dirty_u.get("ocr_text") == "Next Chapter Preview"
+    assert dirty_u.get("ocr_height") == 1723
+    assert any("next chapter preview" in r for r in _select_page_reasons(dirty_out, _words())[5])
 
 
 @budget(load="pure")
@@ -1908,17 +1935,16 @@ def test_head_page_ocr_weak_domain_ignored_on_full_page():
 
 
 @budget(load="pure")
-def test_joined_sliver_under_800px_skips_head_ocr_trigger():
-    """Guard: joined halved/sliver head page <= 800 px carrying a weak domain gets no ocr_height trigger."""
-    sc = cropped_scan([(600, 500), (600, 500), *[STORY] * 4], {}, edges=(0, 1, 3, 4, 5))
-    sc["halves"] = [[0, 1]]
-    sc["edge_ocr"] = {"0": "likemanga.io", "1": "artlapsa.com"}
+def test_joined_sliver_under_800px_skips_edge_ocr_trigger():
+    """Guard: joined halved/sliver head or tail pages <= 800 px carrying a weak domain get no ocr_height trigger."""
+    sc = cropped_scan([(600, 500), (600, 500), STORY, STORY, (600, 500), (600, 500)], {}, edges=(0, 1, 3, 4, 5))
+    sc["halves"] = [[0, 1], [4, 5]]
+    sc["edge_ocr"] = {"0": "likemanga.io", "1": "artlapsa.com", "4": "likemanga.io", "5": "artlapsa.com"}
     out = page_units.decide(sc, decider({}), words=_words())
     by_page = {u["page"]: u for u in out["undecided"] if u["kind"] == "page"}
-    assert "ocr_height" not in by_page[0], "joined page 0 skips head OCR trigger"
-    assert "ocr_height" not in by_page[1], "joined page 1 skips head OCR trigger"
-    assert _select_page_reasons(out, _words())[0] == []
-    assert _select_page_reasons(out, _words())[1] == []
+    for p in (0, 1, 4, 5):
+        assert "ocr_height" not in by_page[p], f"joined page {p} skips edge OCR trigger"
+        assert _select_page_reasons(out, _words())[p] == []
 
 
 @budget(load="pure")

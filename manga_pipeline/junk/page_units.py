@@ -226,7 +226,7 @@ class PageUnit(TypedDict):
     """An undecided edge page: its kind ("page" by its signature, "frame" by its frame), key text, page, reasons.
 
     offered: a person offered the page (`junk offer`). text: OCR text of the uncropped page (matching unit.png and
-    fit_unit_rgb for Claude and ml_scorer). ocr_text / ocr_height: kept-crop OCR text and pixel height on active head
+    fit_unit_rgb for Claude and ml_scorer). ocr_text / ocr_height: kept-crop OCR text and pixel height on active edge
     pages eligible for the OCR keyword candidate rule (candidates.select).
     """
 
@@ -1307,12 +1307,12 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
         full_txt = edge_ocr.get(_box_key(i, None), "")
         if full_txt:
             unit["text"] = full_txt
-        if i in active_head and i not in ocr_exempt:
+        if i not in ocr_exempt:
             crop_box = band.crops.get(i)
             kept_txt = edge_ocr.get(_box_key(i, crop_box), "")
             if kept_txt:
                 unit["ocr_text"] = kept_txt
-            unit["ocr_height"] = (crop_box[3] - crop_box[1]) if crop_box is not None else sizes[i][1]
+                unit["ocr_height"] = (crop_box[3] - crop_box[1]) if crop_box is not None else sizes[i][1]
         undecided.append(unit)
     return {
         "edit": {
