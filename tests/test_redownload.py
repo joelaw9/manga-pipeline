@@ -704,6 +704,43 @@ def test_same_source_refresh_filters_multi_group_ties_by_scanlator(world):
 
 
 @budget(load="db")
+def test_same_source_refresh_falls_back_to_dominant_scanlator_when_original_gone(world):
+    """When the original scanlator disappears on refresh, same-source refresh picks the dominant remaining group."""
+    old_id, _ = world.download(world.manga_id, "Chapter 12", scanlator="AlphaScans", data=BAD)
+    world.run(intake)
+    world.suwayomi.chapter_rows.pop(world.other_chapters[12])
+    world.suwayomi.fail_download(old_id)
+    world.run(intake)
+    del world.suwayomi.chapter_rows[old_id]
+    world.suwayomi.add_chapter(world.manga_id, "Chapter 12", scanlator="MinorGroup", listed=False)
+    want_id = world.suwayomi.add_chapter(world.manga_id, "Chapter 12", scanlator="DominantGroup", listed=False)
+    for n in (1, 2, 3):
+        world.suwayomi.add_chapter(world.manga_id, f"Chapter {n}", scanlator="DominantGroup", listed=False)
+    command(cli.retry, world, chapter=1, series=None)
+    world.run(intake)
+    assert state(world)["expected"]["chapter_id"] == want_id, (
+        "same-source refresh falls back to dominant scanlator when original scanlator is absent"
+    )
+
+
+@budget(load="db")
+def test_cross_source_redownload_picks_dominant_scanlator_on_multi_scanlator_fallback(world):
+    """Bad-download fallback picks the dominant scanlator on a multi-scanlator source instead of skipping it."""
+    old_id, _ = world.download(world.manga_id, "Chapter 12", scanlator="OrigGroup", data=BAD)
+    for cid in world.other_chapters.values():
+        world.suwayomi.chapter_rows[cid]["scanlator"] = "DominantGroup"
+    minor_id = world.suwayomi.add_chapter(world.other, "Chapter 12", scanlator="MinorGroup")
+    # Put MinorGroup before DominantGroup in FakeSuwayomi's sourceOrder sorting
+    world.suwayomi.chapter_rows[minor_id]["sourceOrder"] = 0
+    world.run(intake)  # bad download -> queues same source
+    world.suwayomi.fail_download(old_id)
+    world.run(intake)  # same source fails -> picks fallback source's dominant scanlator
+    assert state(world)["expected"]["chapter_id"] == world.other_chapters[12], (
+        "cross-source fallback must pick the dominant scanlator on a multi-scanlator manga"
+    )
+
+
+@budget(load="db")
 def test_same_source_refresh_source_unavailable_stays_retryable_and_fails(world):
     old_id = exhausted(world)
     del world.suwayomi.chapter_rows[old_id]

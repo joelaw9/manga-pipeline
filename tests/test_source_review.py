@@ -270,7 +270,7 @@ def switched(w, capsys, numbers=range(1, FILES + 1)):
 @budget(load="db", seconds=4)
 def test_replace_queues_the_named_files_chapters_and_skips_a_busy_file_an_unfinished_key_and_no_match(world, capsys):
     manga, chapters = switched(world, capsys)
-    world.suwayomi.add_chapter(manga, "Chapter 5", scanlator="Other")  # 2 groups list key 5, neither the file's
+    world.suwayomi.add_chapter(manga, "Chapter 5", scanlator=SOURCE)  # 2 rows under 1 scanlator: ambiguous
     world.rows("UPDATE published_file SET pending_error = 'rename failed' WHERE id = 1 RETURNING id")  # busy
     with closing(db.connect(world.cfg)) as conn:
         add_chapter(conn, 1, '["grp", null, "", "2", ""]', "junk")  # an unfinished chapter of key 2
@@ -286,6 +286,19 @@ def test_replace_queues_the_named_files_chapters_and_skips_a_busy_file_an_unfini
     ]
     assert [e["chapter"] for e in world.suwayomi.queue] == [chapters[3], chapters[4]]
     assert world.suwayomi.downloader == "STARTED"
+
+
+@budget(load="db", seconds=3)
+def test_replace_picks_dominant_scanlator_over_earlier_minority_group(world, capsys):
+    """On a multi-scanlator manga, replace queues the dominant scanlator even if a minority group appears first."""
+    source = world.suwayomi.add_source(SOURCE)
+    manga = world.suwayomi.add_manga(SERIES, source, in_library=False)
+    world.suwayomi.add_chapter(manga, "Chapter 3", scanlator="MinorGroup")
+    dominant = {n: world.suwayomi.add_chapter(manga, f"Chapter {n}", scanlator="Dominant") for n in range(1, FILES + 1)}
+    assert main(world, capsys, "source", "switch", "1", str(manga), "--yes")[0] == 0
+    code, lines, _ = main(world, capsys, "source", "replace", "1", str(manga), "--file", "3", "--yes")
+    assert code == 0, lines
+    assert [e["chapter"] for e in world.suwayomi.queue] == [dominant[3]], lines
 
 
 @budget(load="db", seconds=3)
@@ -755,6 +768,32 @@ def test_fill_skips_published_open_handled_unnumbered_and_new_season_keys(world)
         f"done key 7 (not handled) and missing key 11, once, the first listed (not {second}): {queue}"
     )
     assert skipped == [("Notice", "no number"), ("S2 Chapter 1", "a season or side label no published file has")]
+
+
+@budget(load="db", seconds=3)
+def test_fill_prefers_dominant_scanlator_and_keeps_chapter_order(world):
+    """Fill queues the dominant scanlator (consistent on equal-coverage ties) in first-appearance chapter order."""
+    manga = hit(world, SERIES, ())
+    # Chapter 6 appears first via Minor, while dom6 appears AFTER dom7 (distinguishing key order from winning-row order)
+    world.suwayomi.add_chapter(manga, "Chapter 6", scanlator="Minor")
+    dom7 = world.suwayomi.add_chapter(manga, "Chapter 7", scanlator="Dominant")
+    dom6 = world.suwayomi.add_chapter(manga, "Chapter 6", scanlator="Dominant")
+    world.suwayomi.add_chapter(manga, "Chapter 7", scanlator="Minor")
+    dom8 = world.suwayomi.add_chapter(manga, "Chapter 8", scanlator="Dominant")
+    queue, skipped = filled(world, manga)
+    assert queue == [dom6, dom7, dom8], (
+        "dominant scanlator wins over earlier minority row while keeping first-appearance chapter key order"
+    )
+    assert skipped == []
+
+    # Equal-coverage tie: manga-wide first_seen picks GroupA even when GroupB is listed first on Chapter 7
+    tied = hit(world, f"{SERIES} Tied", ())
+    a6 = world.suwayomi.add_chapter(tied, "Chapter 6", scanlator="GroupA")
+    world.suwayomi.add_chapter(tied, "Chapter 6", scanlator="GroupB")
+    world.suwayomi.add_chapter(tied, "Chapter 7", scanlator="GroupB")
+    a7 = world.suwayomi.add_chapter(tied, "Chapter 7", scanlator="GroupA")
+    queue_tied, _ = filled(world, tied)
+    assert queue_tied == [a6, a7], "equal-coverage scanlators stay consistent across chapters"
 
 
 @budget(load="db", seconds=3)

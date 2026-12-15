@@ -944,14 +944,16 @@ def fill(
 ) -> tuple[list[suwayomi_replies.Chapter], list[tuple[suwayomi_replies.Chapter, str]]]:
     """Return (the listed chapters the series is missing, those not queued with why): SPEC "Source review", step 9.
 
-    1 per key, the first in the source's order; reads the database only. Missing: its key held by no published file,
-    unfinished chapter or handled chapter (refresh.held_keys), its season and side label a published file's, and, while
-    a later season is published, not above the highest published number of its season and side label (none: no top), and
-    no part of a part run N.1 … N.k (parts.listed_runs) of a chapter N the series holds.
+    1 per key, preferring the manga's dominant scanlator (redownload.preferred_by_key), ordered by each key's first
+    appearance in the source's order; reads the database only. Missing: its key held by no published file, unfinished
+    chapter or handled chapter (refresh.held_keys), its season and side label a published file's, and, while a later
+    season is published, not above the highest published number of its season and side label (none: no top), and no
+    part of a part run N.1 … N.k (parts.listed_runs) of a chapter N the series holds.
     """
     held = refresh.held_keys(conn, series_id)
     has = frozenset(held)  # the series' own: a chapter this fill queues holds no part run
     keyed = [(chapter, refresh.key(chapter)) for chapter in listed]
+    preferred = redownload.preferred_by_key(listed)
     part_runs = parts.listed_runs(key for _, key in keyed)
     runs: set[tuple[str | None, str | None]] = set()
     tops: dict[tuple[str | None, str | None], float] = {}  # (season, side label): its highest published number
@@ -977,7 +979,7 @@ def fill(
             skipped.append((chapter, "above its run's highest published number while a later season is published"))
         else:
             held.add(key)
-            queue.append(chapter)
+            queue.append(preferred[key])
     return queue, skipped
 
 

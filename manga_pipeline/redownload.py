@@ -10,13 +10,13 @@ remove: [{path, chapter_id, dequeue}]}; a target is {source, manga_id, chapter_i
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Literal
 
 from rapidfuzz import fuzz
 
-from manga_pipeline import config, db, errors, names, retention, workflow
+from manga_pipeline import config, db, errors, names, retention, validation, workflow
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
 from manga_pipeline.metadata import merge
@@ -303,8 +303,8 @@ def _refresh_same_source(ctx: workflow.Context, chapter: db.Row, manga_id: int) 
     """Refresh the original manga's chapter list once when the original chapter id disappeared.
 
     Skips when the manga or its source is no longer installed. Propagates SourceUnavailableError so pick() keeps
-    same_source retryable and records the source as down. Matches uniquely by chapter key, filtering by original
-    scanlator on multi-group ties.
+    same_source retryable and records the source as down. Matches by chapter key, preferring the original scanlator
+    on multi-scanlator ties else the manga's dominant scanlator, and refuses multiple rows under 1 scanlator.
     """
     manga = ctx.suwayomi.manga(manga_id)
     if manga is None or manga["source"] is None:
@@ -312,7 +312,7 @@ def _refresh_same_source(ctx: workflow.Context, chapter: db.Row, manga_id: int) 
     fetched = ctx.suwayomi_cache.fetched_chapters
     if manga_id not in fetched:
         fetched[manga_id] = ctx.suwayomi.fetch_manga_and_chapters(manga_id)["chapters"]
-    row = _one_by_key(chapter["identity"], fetched[manga_id])
+    row = _pick_by_key(chapter["identity"], _parse_rows(fetched[manga_id]))
     return None if row is None else target(ctx, row["id"])
 
 
@@ -465,19 +465,83 @@ def numbering(row: suwayomi_replies.Chapter) -> tuple[str, float | None]:
     return names.identity(item), (None if item.number is None else float(item.number))
 
 
-def _parsed(row: suwayomi_replies.Chapter) -> tuple[list[str | None], float | None]:
-    """(identity list, number as float or None) of a Suwayomi chapter row, parsed as its download file's stem."""
-    identity, number = numbering(row)
-    return names.read_identity(identity), number
+type _ParsedRow = tuple[suwayomi_replies.Chapter, validation.ChapterKey, str | None, str, str]
 
 
-def _one_by_key(identity: str, rows: Sequence[suwayomi_replies.Chapter]) -> suwayomi_replies.Chapter | None:
-    """Return the 1 row whose chapter key is identity's, filtering by its scanlator on ties; None when not 1."""
-    me = names.read_identity(identity)
-    found = [row for row in rows if tuple(_parsed(row)[0][1:4]) == tuple(me[1:4])]
-    if len(found) > 1:
-        found = [row for row in found if _parsed(row)[0][0] == me[0]]
-    return found[0] if len(found) == 1 else None
+def _scanlator_key(row: suwayomi_replies.Chapter) -> str:
+    """Normalised scanlator key from Suwayomi's structured scanlator field (never the chapter title)."""
+    return names.key(row["scanlator"] or "")
+
+
+def _parse_rows(rows: Sequence[suwayomi_replies.Chapter]) -> list[_ParsedRow]:
+    """Parse each Suwayomi chapter row once into (row, (season, side, number), title, scanlator_key, parsed_scan)."""
+    out: list[_ParsedRow] = []
+    for row in rows:
+        parsed_scan, season, side, number, title = names.read_identity(numbering(row)[0])
+        out.append((row, (season, side, number), title, _scanlator_key(row), parsed_scan or ""))
+    return out
+
+
+def _scanlator_rank(parsed: Sequence[_ParsedRow]) -> Callable[[str], tuple[int, int]]:
+    """Return a manga-wide rank key per scanlator: (distinct numbered keys covered, -earliest numbered row index)."""
+    keys_by_scan: dict[str, set[validation.ChapterKey]] = {}
+    first_seen: dict[str, int] = {}
+    for idx, (_, key, _, scan_key, _) in enumerate(parsed):
+        if key[2] is None:
+            continue
+        first_seen.setdefault(scan_key, idx)
+        keys_by_scan.setdefault(scan_key, set()).add(key)
+    fallback = len(parsed)
+    return lambda s: (len(keys_by_scan.get(s, ())), -first_seen.get(s, fallback))
+
+
+def _pick_by_key(identity: str, parsed: Sequence[_ParsedRow]) -> suwayomi_replies.Chapter | None:
+    """Return the 1 row whose chapter key is identity's, resolving multi-scanlator ties deterministically.
+
+    Prefers an exact non-empty scanlator match; otherwise, for a numbered key, picks the manga's dominant scanlator
+    (most distinct numbered chapter keys listed, then earliest first numbered appearance in source order). Refuses
+    multiple rows under 1 scanlator (exact match or winning scanlator) and multi-row unnumbered ties.
+    """
+    our_scan, season, side, number, _ = names.read_identity(identity)
+    key: validation.ChapterKey = (season, side, number)
+    found = [(row, scan_key, parsed_scan) for row, rkey, _, scan_key, parsed_scan in parsed if rkey == key]
+    if len(found) <= 1:
+        return found[0][0] if found else None
+    if our_scan:
+        same = [row for row, sk, _ in found if sk == our_scan]
+        if same:
+            return same[0] if len(same) == 1 else None
+        # Colon/replaced-char prefixes before "Chapter N" fold into identity[0] (e.g. "Fan Group" + "Arc 1: Chapter 12")
+        by_parsed = [(row, sk) for row, sk, pscan in found if sk and pscan == our_scan]
+        if len(by_parsed) == 1 and sum(1 for _, sk, _ in found if sk == by_parsed[0][1]) == 1:
+            return by_parsed[0][0]
+    if number is None:
+        return None
+    rank = _scanlator_rank(parsed)
+    winner = max({sk for _, sk, _ in found}, key=rank)
+    chosen = [row for row, sk, _ in found if sk == winner]
+    return chosen[0] if len(chosen) == 1 else None
+
+
+def preferred_by_key(
+    rows: Sequence[suwayomi_replies.Chapter],
+) -> dict[validation.ChapterKey, suwayomi_replies.Chapter]:
+    """Return the preferred upload per numbered chapter key on a manga (SPEC "Source review", migrate).
+
+    Uses the same manga-wide dominant-scanlator ranking as pick_chapter, breaking remaining ties by first row in
+    `rows` order.
+    """
+    parsed = _parse_rows(rows)
+    rank = _scanlator_rank(parsed)
+    by_key: dict[validation.ChapterKey, list[tuple[suwayomi_replies.Chapter, str]]] = {}
+    for row, key, _, scan_key, _ in parsed:
+        if key[2] is not None:
+            by_key.setdefault(key, []).append((row, scan_key))
+    out: dict[validation.ChapterKey, suwayomi_replies.Chapter] = {}
+    for key, entries in by_key.items():
+        winner = max({sk for _, sk in entries}, key=rank)
+        out[key] = next(row for row, sk in entries if sk == winner)
+    return out
 
 
 def pick_chapter(
@@ -492,21 +556,22 @@ def pick_chapter(
     reference: (names.identity JSON, number or None) of each chapter it must agree with (the original source's
     chapters, numbering; or a series' published files).
     """
-    mine = _one_by_key(identity, other)
+    parsed = _parse_rows(other)
+    mine = _pick_by_key(identity, parsed)
     if mine is None:
         return None
-    key = tuple(names.read_identity(identity)[1:4])
-    parsed = [(row, *_parsed(row)) for row in other]
-    by_key: dict[tuple[str | None, ...], list[str | None]] = {}
-    for _, ident, _ in parsed:
-        by_key.setdefault(tuple(ident[1:4]), []).append(ident[4])
-    neighbours: dict[tuple[str | None, ...], list[str | None]] = {}
+    _, season, side, num, _ = names.read_identity(identity)
+    key: validation.ChapterKey = (season, side, num)
+    by_key: dict[validation.ChapterKey, list[str | None]] = {}
+    for _, rkey, title, _, _ in parsed:
+        by_key.setdefault(rkey, []).append(title)
+    neighbours: dict[validation.ChapterKey, list[str | None]] = {}
     for their_identity, n in ours:
-        ident = names.read_identity(their_identity)
-        nkey = tuple(ident[1:4])
+        _, tseason, tside, tnum, ttitle = names.read_identity(their_identity)
+        nkey: validation.ChapterKey = (tseason, tside, tnum)
         same_run = nkey[:2] == key[:2] and nkey != key  # same season and side label, not ours
         if n is not None and same_run and abs(n - number) <= NEIGHBOURS:
-            neighbours.setdefault(nkey, []).append(ident[4])
+            neighbours.setdefault(nkey, []).append(ttitle)
     if len(neighbours) < MIN_NEIGHBOURS:
         return None
     agree = sum(_agrees(titles, by_key.get(nkey, ())) for nkey, titles in neighbours.items())
