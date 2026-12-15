@@ -72,10 +72,10 @@ def test_run_backfill_updates_text_preserves_fields_and_journals_write_ahead(tmp
     )
     assert stats == bf.BackfillStats(processed=3, changed=2, gained_hangul=1, skipped=0)
 
-    # Write-ahead: journal entry for f1 was flushed BEFORE f1's info.json was replaced
+    # Write-ahead: done=False entry for f1 was flushed BEFORE f1's info.json was replaced, then done=True after
     assert events[0] == ("journal_lines_before_write", 1)
     assert events[1] == ("wrote", "f1")
-    assert events[2] == ("journal_lines_before_write", 2)
+    assert events[2] == ("journal_lines_before_write", 3)
     assert events[3] == ("wrote", "f2")
 
     got1 = candidates.read_info(decided / "f1")
@@ -86,10 +86,72 @@ def test_run_backfill_updates_text_preserves_fields_and_journals_write_ahead(tmp
 
     entries = bf.read_journal(journal)
     assert entries == [
-        bf.JournalEntry("f1", "", "원작작화"),
-        bf.JournalEntry("f2", "", "ENGLISH"),
-        bf.JournalEntry("f3", "KEEP ME", "KEEP ME"),
+        bf.JournalEntry("f1", "", "원작작화", done=False),
+        bf.JournalEntry("f1", "", "원작작화", done=True),
+        bf.JournalEntry("f2", "", "ENGLISH", done=False),
+        bf.JournalEntry("f2", "", "ENGLISH", done=True),
+        bf.JournalEntry("f3", "KEEP ME", "KEEP ME", done=True),
     ]
+
+
+@budget(load="db")
+def test_failed_write_is_retried_on_resume_and_restored_by_rollback(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path)
+    decided = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED
+    with closing(db.connect(cfg)) as conn:
+        for i, name in enumerate(("f1", "f2"), 1):
+            _make_decided(decided, name, {"series": "s1", "kind": "block", "reason": "r", "text": "OLD", "chapters": 1})
+            _insert_decision(conn, f"k{i}", name)
+
+    cfg_path = config_file(tmp_path, cfg)
+    journal = tmp_path / "cp.jsonl"
+    monkeypatch.setattr(ocr, "provider_problem", lambda _dev: None)
+    monkeypatch.setattr(ocr, "texts", lambda ims, _dev, _w: ["원작작화"] * len(ims))
+
+    real_write = bf._write_info_atomic  # noqa: SLF001
+    failed_once = []
+
+    def fail_on_f2(img_dir, info):
+        if img_dir.name == "f2" and not failed_once:
+            failed_once.append(1)
+            raise OSError(errno.EIO, "share dropped mid-write")
+        real_write(img_dir, info)
+
+    monkeypatch.setattr(bf, "_write_info_atomic", fail_on_f2)
+
+    # First run writes f1, flushes done=False for f2, then fails on f2's SMB write -> exit 1.
+    assert bf.main(["--config", str(cfg_path), "--checkpoint", str(journal)]) == 1
+    assert candidates.read_info(decided / "f1")["text"] == "원작작화"
+    assert candidates.read_info(decided / "f2")["text"] == "OLD", "f2 was not replaced on failed write"
+
+    # Resume skips committed f1 and retries uncommitted f2.
+    assert bf.main(["--config", str(cfg_path), "--checkpoint", str(journal)]) == 0
+    assert candidates.read_info(decided / "f2")["text"] == "원작작화", "uncommitted folder is retried on resume"
+
+    # Rollback still restores both f1 and f2 to their first recorded old text.
+    assert bf.main(["--config", str(cfg_path), "--rollback", str(journal)]) == 0
+    assert candidates.read_info(decided / "f1")["text"] == "OLD"
+    assert candidates.read_info(decided / "f2")["text"] == "OLD"
+
+
+@budget(load="db")
+def test_ocr_error_names_the_failing_folder(tmp_path, monkeypatch, capsys):
+    cfg = site_cfg(tmp_path)
+    decided = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED
+    with closing(db.connect(cfg)) as conn:
+        for i, name in enumerate(("a_good", "b_bad"), 1):
+            _make_decided(decided, name, {"series": "s1", "kind": "block", "reason": "r", "text": "", "chapters": 1})
+            _insert_decision(conn, f"k{i}", name)
+
+    cfg_path = config_file(tmp_path, cfg)
+    monkeypatch.setattr(ocr, "provider_problem", lambda _dev: None)
+
+    def fail_second(_ims, _dev, _w):
+        raise ocr.OcrError(1, RuntimeError("bad tile"))
+
+    monkeypatch.setattr(ocr, "texts", fail_second)
+    assert bf.main(["--config", str(cfg_path)]) == 1
+    assert "OCR of b_bad failed: RuntimeError: bad tile" in capsys.readouterr().err
 
 
 @budget(load="fs")
@@ -146,9 +208,9 @@ def test_rollback_restores_first_recorded_old_value_and_skips_ocr_and_db(tmp_pat
     journal.write_text(
         "\n".join(
             [
-                json.dumps({"folder": "f1", "old": "ORIG1", "new": "NEW1"}),
-                json.dumps({"folder": "f1", "old": "NEW1", "new": "NEW2"}),
-                json.dumps({"folder": "f2", "old": "SAME", "new": "SAME"}),
+                json.dumps({"folder": "f1", "old": "ORIG1", "new": "NEW1", "done": False}),
+                json.dumps({"folder": "f1", "old": "NEW1", "new": "NEW2", "done": True}),
+                json.dumps({"folder": "f2", "old": "SAME", "new": "SAME", "done": True}),
             ]
         )
         + "\n",
@@ -188,7 +250,21 @@ def test_cli_dry_run_limit_and_checkpoint_resume(tmp_path, monkeypatch, capsys):
         for i, name in enumerate(("a1", "a2", "a3"), 1):
             _make_decided(decided, name, {"series": "s1", "kind": "block", "reason": "r", "text": "", "chapters": 1})
             _insert_decision(conn, f"k{i}", name)
-        # Inactive / ML / non-scored rows must not be selected.
+        # Superseded, retired, ML, and non-scored rows must not be selected.
+        active_id = db.one_row(conn, "SELECT id FROM junk_decision WHERE key = 'k1'")[0]
+        act_id = db.one_row(
+            conn, "INSERT INTO junk_act (command, at) VALUES ('redecide', '2026-01-01T00:00:00Z') RETURNING id"
+        )[0]
+        conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, images, superseded_by)
+            VALUES ('s1', 'block', 'ksup', 'junk', 'claude', '2026-01-01T00:00:00Z', 'skip_sup', %s)""",
+            (active_id,),
+        )
+        conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, images, retired_by)
+            VALUES ('s1', 'block', 'kret', 'junk', 'claude', '2026-01-01T00:00:00Z', 'skip_ret', %s)""",
+            (act_id,),
+        )
         _insert_decision(conn, "kml", "skip_ml", decider="ml")
         _insert_decision(conn, "kfr", "skip_frame", kind="frame")
 

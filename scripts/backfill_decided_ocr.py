@@ -8,7 +8,6 @@ Supports `--dry-run`, `--limit`, write-ahead JSONL `--checkpoint` for resume, an
 import argparse
 import json
 import logging
-import re
 import sys
 import time
 from collections.abc import Sequence
@@ -23,7 +22,6 @@ from manga_pipeline.junk import candidates, ml_features, ocr
 log = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 64
-_HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
 ACTIVE_FOLDERS = """
 SELECT DISTINCT images
 FROM junk_decision
@@ -47,11 +45,12 @@ class LoadedFolder(NamedTuple):
 
 
 class JournalEntry(NamedTuple):
-    """One write-ahead journal entry recording pre- and post-backfill OCR text."""
+    """One write-ahead journal entry recording pre- and post-backfill OCR text and commit state."""
 
     folder: str
     old: str
     new: str
+    done: bool
 
 
 class BackfillOptions(NamedTuple):
@@ -106,18 +105,24 @@ def read_journal(path: Path) -> list[JournalEntry]:
         if not _is_obj_dict(parsed):
             msg = f"{path}:{lineno}: expected JSON object"
             raise ValueError(msg)
-        folder, old, new = parsed.get("folder"), parsed.get("old"), parsed.get("new")
-        if not isinstance(folder, str) or not isinstance(old, str) or not isinstance(new, str):
-            msg = f"{path}:{lineno}: entry must hold string fields folder, old, new"
+        folder, old, new, done = parsed.get("folder"), parsed.get("old"), parsed.get("new"), parsed.get("done")
+        if (
+            not isinstance(folder, str)
+            or not isinstance(old, str)
+            or not isinstance(new, str)
+            or not isinstance(done, bool)
+        ):
+            msg = f"{path}:{lineno}: entry must hold string fields folder, old, new and bool done"
             raise ValueError(msg)
-        entries.append(JournalEntry(folder, old, new))
+        entries.append(JournalEntry(folder, old, new, done))
     return entries
 
 
 def _append_journal(fh: IO[str] | None, entry: JournalEntry) -> None:
     if fh is None:
         return
-    fh.write(json.dumps({"folder": entry.folder, "old": entry.old, "new": entry.new}, ensure_ascii=False) + "\n")
+    payload = {"folder": entry.folder, "old": entry.old, "new": entry.new, "done": entry.done}
+    fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
     fh.flush()
 
 
@@ -180,20 +185,28 @@ def _run_batch(
     workers: int,
     journal_fh: IO[str] | None,
 ) -> tuple[int, int]:
-    """OCR one batch, write-ahead journal every entry before replace, and return `(changed, gained_hangul)`."""
+    """OCR one batch, write-ahead journal before replace + commit after, and return `(changed, gained_hangul)`."""
     if not items:
         return 0, 0
-    new_texts = ocr.texts([item.image for item in items], device, workers)
+    try:
+        new_texts = ocr.texts([item.image for item in items], device, workers)
+    except ocr.OcrError as e:
+        folder = items[e.index].folder
+        msg = f"OCR of {folder} failed: {type(e.cause).__name__}: {e.cause}"
+        raise RuntimeError(msg) from e
     changed = 0
     gained_hangul = 0
     for item, new_text in zip(items, new_texts, strict=True):
-        _append_journal(journal_fh, JournalEntry(item.folder, item.old_text, new_text))
         if new_text != item.old_text:
+            _append_journal(journal_fh, JournalEntry(item.folder, item.old_text, new_text, done=False))
             item.info["text"] = new_text
             _write_info_atomic(item.img_dir, item.info)
+            _append_journal(journal_fh, JournalEntry(item.folder, item.old_text, new_text, done=True))
             changed += 1
-            if _HANGUL_RE.search(new_text) and not _HANGUL_RE.search(item.old_text):
+            if ocr.HANGUL_RE.search(new_text) and not ocr.HANGUL_RE.search(item.old_text):
                 gained_hangul += 1
+        else:
+            _append_journal(journal_fh, JournalEntry(item.folder, item.old_text, new_text, done=True))
     return changed, gained_hangul
 
 
@@ -323,7 +336,9 @@ def _main_backfill(cfg: config.Config, decided_root: Path, args: argparse.Namesp
         sys.stderr.write(f"{e}\n")
         return 4
     try:
-        seen: set[str] = {e.folder for e in read_journal(args.checkpoint)} if args.checkpoint is not None else set()
+        seen: set[str] = (
+            {e.folder for e in read_journal(args.checkpoint) if e.done} if args.checkpoint is not None else set()
+        )
         all_folders = active_folders(cfg)
     except (db.NoDatabaseError, db.CannotConnectError, db.SchemaError, OSError, ValueError) as e:
         sys.stderr.write(f"{e}\n")
@@ -344,7 +359,7 @@ def _main_backfill(cfg: config.Config, decided_root: Path, args: argparse.Namesp
     try:
         with workflow.share_errors():
             stats = run_backfill(decided_root, target, opts)
-    except (workflow.Unreachable, ocr.OcrError, OSError, ValueError) as e:
+    except (workflow.Unreachable, ocr.OcrError, RuntimeError, OSError, ValueError) as e:
         sys.stderr.write(f"{e}\n")
         return 1
     _out(

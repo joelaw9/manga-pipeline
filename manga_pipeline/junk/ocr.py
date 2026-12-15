@@ -64,7 +64,7 @@ type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 Korean engine: 
 KOREAN_MODEL = Path(__file__).resolve().parents[2] / "models" / "korean_PP-OCRv5_rec_mobile.onnx"
 LINE_WIDTH = 1500  # px: `lines` scales to this width (Korean credit lines read best there, plan junk-cut-credit-rows)
 KOREAN_MIN_HANGUL = 2  # minimum Hangul syllables required to adopt Korean fallback output
-_HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
+HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{3,}")
 
@@ -260,7 +260,7 @@ def _read_korean(chunks: Sequence[NDArray[np.uint8]], device: str) -> str:
 def text(im: Image.Image, device: str) -> str:
     """Return the lines read in im (scaled to WIDTH) on `device`, newline-joined; "" when none.
 
-    Read on 1 engine of the device, which no other read uses meanwhile. Slivers under MIN_OCR_PX tall after scaling
+    Each engine it uses is held by no other read meanwhile. Slivers under MIN_OCR_PX tall after scaling
     cannot hold legible text and return "" without invoking RapidOCR; thin strips under MIN_DET_PX are vertically
     padded so RapidOCR's min-side preprocess and detector upscaling stay bounded. When the primary recognizer's text
     contains no Kana and no 3 consecutive ASCII letters, the same tiles are read sequentially with the vendored Korean
@@ -284,7 +284,7 @@ def text(im: Image.Image, device: str) -> str:
     used_ko = False
     if _needs_korean_fallback(out):
         korean = _read_korean(chunks, device)
-        if len(_HANGUL_RE.findall(korean)) >= KOREAN_MIN_HANGUL:
+        if len(HANGUL_RE.findall(korean)) >= KOREAN_MIN_HANGUL:
             out = korean
             used_ko = True
     log.debug(

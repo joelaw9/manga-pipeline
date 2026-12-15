@@ -12,7 +12,7 @@ from manga_pipeline import config, db
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
 from scripts import train_junk_ml as tr
 
-from tests.builders import site_cfg
+from tests.builders import config_file, site_cfg
 from tests.timing import budget
 
 KEY = "c1d84387cf25a7a5|1.0"
@@ -195,6 +195,32 @@ def test_cached_rows_rebuild_reloads_updated_info_json(tmp_path, monkeypatch):
     assert rebuilt.text.tolist() == ["원작작화"], "rebuild=True re-reads updated info.json and replaces cache"
     reloaded = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx")
     assert reloaded.text.tolist() == ["원작작화"], "replaced cache holds updated text on subsequent loads"
+
+
+@budget(load="fs", seconds=2.0)
+def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path, built=False)
+    cfg_path = config_file(tmp_path, cfg)
+    clip_path = tmp_path / "clip.onnx"
+    clip_path.write_bytes(b"fake")
+    seen_rebuild = []
+    rows = [_row(1, "s1", "junk", images="u1")]
+    c = _cached(np.array([1], dtype=np.int64), np.ones((1, DIM), dtype=np.float32))
+
+    monkeypatch.setattr(tr, "hf_hub_download", lambda **_kw: str(clip_path))
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
+
+    def fake_cached_rows(_cfg, _rows, _cache_dir, _clip, *, rebuild=False):
+        seen_rebuild.append(rebuild)
+        return c
+
+    monkeypatch.setattr(tr, "cached_rows", fake_cached_rows)
+    monkeypatch.setattr(tr, "tabular", lambda *_a: np.zeros((1, 32), dtype=np.float32))
+    monkeypatch.setattr(tr, "evaluate", lambda *_a: None)
+
+    assert tr.main(["--config", str(cfg_path), "--cache", str(tmp_path / "cache")]) == 0
+    assert tr.main(["--config", str(cfg_path), "--cache", str(tmp_path / "cache"), "--rebuild-cache"]) == 0
+    assert seen_rebuild == [False, True], "CLI --rebuild-cache wires through main() to cached_rows"
 
 
 def _row(i, series, verdict, **cols):
