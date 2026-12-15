@@ -6,8 +6,8 @@ on onnxruntime, on device `junk.ocr_device`:
 
 - cpu: onnxruntime (CI, any machine);
 - dml: onnxruntime-directml (Windows GPU); DirectML crashes when 2 threads run sessions at once: 1 engine only
-  (a process may also hold 1 Korean engine for `lines`, which `junk cut` uses one read at a time, never beside
-  `texts`);
+  (`text` runs its primary read and any Korean fallback sequentially on the same thread; `junk cut`'s `lines` runs
+  one read at a time, never beside `texts`);
 - cuda: onnxruntime-gpu with its CUDA wheels (Linux NVIDIA); onnxruntime.preload_dlls() finds the wheel libraries.
 
 `text` scales the image to WIDTH and reads it in overlapping tiles (a tall unit is otherwise shrunk until its text is
@@ -59,9 +59,14 @@ type Reader = Callable[[NDArray[np.uint8]], list[str]]  # 1 engine: a tile's tex
 
 type Line = tuple[int, int, str]  # a text line: its top and bottom row (bottom exclusive) and its text
 type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 Korean engine: a tile's lines with their rows
-# the Korean recognizer `lines` reads with (RapidOCR's korean_PP-OCRv5_rec_mobile, vendored: the wheel lacks it)
+# the Korean recognizer `lines` and `text`'s Korean fallback read with (RapidOCR's korean_PP-OCRv5_rec_mobile,
+# vendored: the wheel lacks it)
 KOREAN_MODEL = Path(__file__).resolve().parents[2] / "models" / "korean_PP-OCRv5_rec_mobile.onnx"
 LINE_WIDTH = 1500  # px: `lines` scales to this width (Korean credit lines read best there, plan junk-cut-credit-rows)
+KOREAN_MIN_HANGUL = 2  # minimum Hangul syllables required to adopt Korean fallback output
+HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z]{3,}")
 
 
 @dataclass
@@ -74,7 +79,7 @@ class _Engines[R]:
 
 
 _engines: dict[str, _Engines[Reader]] = {}
-_line_engines: dict[str, _Engines[LineReader]] = {}  # `lines`' engines: 1 per device, reads are 1 at a time
+_line_engines: dict[str, _Engines[LineReader]] = {}  # Korean engines (`lines` and `text` fallback; cap scales in texts)
 _making = threading.Lock()  # guards both pools and makes 1 engine at a time
 
 
@@ -110,6 +115,8 @@ def provider_problem(device: str) -> str | None:
     """
     if device not in PROVIDERS:
         return f"junk.ocr_device {device!r} is not one of {sorted(PROVIDERS)}"
+    if not KOREAN_MODEL.is_file():
+        return f"OCR Korean model missing: {KOREAN_MODEL}"
     try:
         import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
 
@@ -235,28 +242,61 @@ def _pad_for_det(im: Image.Image) -> tuple[Image.Image, int]:
     return canvas, top_pad
 
 
+def _needs_korean_fallback(text_: str) -> bool:
+    """Return whether primary OCR text lacks Kana and any 3 consecutive ASCII letters (eligible for Korean fallback)."""
+    return not _KANA_RE.search(text_) and not _ASCII_WORD_RE.search(text_)
+
+
+def _read_korean(chunks: Sequence[NDArray[np.uint8]], device: str) -> str:
+    """Read already-tiled RGB arrays with the Korean recognizer on `device`, newline-joined and NUL-stripped."""
+    read = _take(_line_engines, device, _new_line_reader)
+    try:
+        ko_lines = [txt for chunk in chunks for _, _, txt in read(chunk)]
+    finally:
+        _line_engines[device].idle.put(read)
+    return "\n".join(ko_lines).replace("\x00", "")
+
+
 def text(im: Image.Image, device: str) -> str:
     """Return the lines read in im (scaled to WIDTH) on `device`, newline-joined; "" when none.
 
-    Read on 1 engine of the device, which no other read uses meanwhile. Slivers under MIN_OCR_PX tall after scaling
+    Each engine it uses is held by no other read meanwhile. Slivers under MIN_OCR_PX tall after scaling
     cannot hold legible text and return "" without invoking RapidOCR; thin strips under MIN_DET_PX are vertically
-    padded so RapidOCR's min-side preprocess and detector upscaling stay bounded.
+    padded so RapidOCR's min-side preprocess and detector upscaling stay bounded. When the primary recognizer's text
+    contains no Kana and no 3 consecutive ASCII letters, the same tiles are read sequentially with the vendored Korean
+    recognizer and adopted iff it returns at least KOREAN_MIN_HANGUL Hangul syllables.
     """
     _check_device(device)
     im = scale(im)
     if im.height < MIN_OCR_PX:
         return ""
     padded, _ = _pad_for_det(im)
+    chunks = [np.asarray(t) for t in tiles(padded)]
+    t0 = time.perf_counter()
     read = _take(_engines, device, _new_reader)
     try:
-        t0 = time.perf_counter()
-        lines: list[str] = []
-        for t in tiles(padded):
-            lines += read(np.asarray(t))
+        primary_lines: list[str] = []
+        for chunk in chunks:
+            primary_lines += read(chunk)
     finally:
         _engines[device].idle.put(read)
-    log.debug("ocr %s %dx%d -> %d line(s) %.3fs", device, im.width, im.height, len(lines), time.perf_counter() - t0)
-    return "\n".join(lines).replace("\x00", "")
+    out = "\n".join(primary_lines).replace("\x00", "")
+    used_ko = False
+    if _needs_korean_fallback(out):
+        korean = _read_korean(chunks, device)
+        if len(HANGUL_RE.findall(korean)) >= KOREAN_MIN_HANGUL:
+            out = korean
+            used_ko = True
+    log.debug(
+        "ocr %s %dx%d -> %d char(s)%s %.3fs",
+        device,
+        im.width,
+        im.height,
+        len(out),
+        " (ko)" if used_ko else "",
+        time.perf_counter() - t0,
+    )
+    return out
 
 
 def lines(im: Image.Image, device: str) -> list[Line]:
@@ -299,6 +339,8 @@ def texts(images: Sequence[Image.Image], device: str, workers: int) -> list[str]
     with _making:
         engines = _engines.setdefault(device, _Engines())
         engines.cap = max(engines.cap, workers)
+        ko_engines = _line_engines.setdefault(device, _Engines())
+        ko_engines.cap = max(ko_engines.cap, workers)
     with ThreadPoolExecutor(workers) as pool:
         futures = [pool.submit(text, im, device) for im in images]
         try:

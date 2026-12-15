@@ -9,7 +9,8 @@ scores (`ml_features.scorable`), and with `--out` writes a bundle (`ml_scorer.Ma
 in `<out>.part/`, loaded by `ml_scorer.open_bundle` as the program loads it, then renamed. The model id is the
 `--out` folder's name. Read only, no lock. Needs the `train` dependency group.
 
-python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--out DIR] [--keep-oof-target F] [--junk-oof-target F]
+python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--rebuild-cache] [--out DIR]
+                                [--keep-oof-target F] [--junk-oof-target F]
 """
 
 import argparse
@@ -586,10 +587,12 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     out(f"Wrote bundle to {dest}: junk_t={junk_t:.4f}, keep_t={keep_t:.4f}")
 
 
-def cached_rows(cfg: config.Config, train_rows: Sequence[db.Row], cache_dir: Path, clip: Path) -> Cached:
-    """Return the cache of these training rows, building it (and deleting older caches) when absent."""
+def cached_rows(
+    cfg: config.Config, train_rows: Sequence[db.Row], cache_dir: Path, clip: Path, *, rebuild: bool = False
+) -> Cached:
+    """Return the cache of these training rows, building it (and deleting older caches) when absent or `rebuild`."""
     cache_file = cache_dir / cache_name(train_rows)
-    if cache_file.exists():
+    if not rebuild and cache_file.exists():
         out(f"Loading cache {cache_file}...")
         return load_cache(cache_file)
     opts = ort.SessionOptions()
@@ -612,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=None, help="Path to config.yaml")
     ap.add_argument("--cache", type=Path, default=None, help=f"Cache folder (default {CACHE_DEFAULT})")
+    ap.add_argument("--rebuild-cache", action="store_true", help="Ignore existing cache and rebuild from decided/")
     ap.add_argument("--out", type=Path, default=None, help="New bundle folder; its name is the model id")
     ap.add_argument("--keep-oof-target", type=float, default=0.95)
     ap.add_argument("--junk-oof-target", type=float, default=0.995)
@@ -634,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     out(f"CLIP ONNX ready: {clip} ({clip.stat().st_size / 1e6:.1f} MB)")
     rows = load_rows(cfg)
     train_rows = [r for r in rows if r["images"] is not None]
-    cp = corpus(cached_rows(cfg, train_rows, cache_dir, clip), train_rows)
+    cp = corpus(cached_rows(cfg, train_rows, cache_dir, clip, rebuild=args.rebuild_cache), train_rows)
     words = ocr.word_lists(cfg["junk"])
     test_series = set(cp.series[cp.is_test].tolist())
     try:

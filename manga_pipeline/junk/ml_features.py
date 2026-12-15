@@ -21,7 +21,6 @@ KINDS = ("block", "probe", "band", "page", "piece")
 KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(KINDS)}
 SCORED_KINDS = ("block", "band", "page", "piece")  # the kinds the ML gate scores: never a probe
 
-_KOREAN_RE = re.compile(r"[\uac00-\ud7a3]")
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _HIST_BINS = 32
 _CHROMA_SPREAD = 40
@@ -109,7 +108,7 @@ def text_features(text: str, height: int, words: ocr.WordLists) -> tuple[float, 
     n_words = float(len(text.split())) if text else 0.0
     ascii_chars = sum(1 for c in text if c.isascii() and c.isalnum())
     ascii_ratio = ascii_chars / max(len(text), 1) if text else 0.0
-    has_korean = 1.0 if _KOREAN_RE.search(text) else 0.0
+    has_korean = 1.0 if ocr.HANGUL_RE.search(text) else 0.0
     has_cjk = 1.0 if _CJK_RE.search(text) else 0.0
     has_kw = 1.0 if (text and ocr.text_hits(text, height, words)) else 0.0
     has_sup = 1.0 if (text and ocr.is_suppressed(text, words)) else 0.0
