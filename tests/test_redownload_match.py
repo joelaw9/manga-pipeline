@@ -173,7 +173,7 @@ def test_another_season_with_the_same_number_is_not_ours():
 
 
 @budget(load="pure")
-def test_an_aggregator_row_per_group_picks_our_scanlator_or_none():
+def test_an_aggregator_row_per_group_prefers_our_scanlator_else_dominant_group():
     groups = [(g, f"Chapter {n}") for n in range(1, 21) for g in ("Official", "Fan Group")]
     other = rows(groups, start=100)
     found = present(
@@ -183,10 +183,172 @@ def test_an_aggregator_row_per_group_picks_our_scanlator_or_none():
             other,
         )
     )
-    assert (found["scanlator"], found["name"]) == ("Fan Group", "Chapter 12")
-    assert redownload.pick_chapter(*chapter_of("Other_Chapter 12"), reference(ORIGINAL), other) is None, (
-        "2 groups, neither ours"
+    assert (found["scanlator"], found["name"]) == ("Fan Group", "Chapter 12"), "exact non-empty scanlator wins"
+    fallback = present(redownload.pick_chapter(*chapter_of("Other_Chapter 12"), reference(ORIGINAL), other))
+    assert (fallback["scanlator"], fallback["name"]) == ("Official", "Chapter 12"), (
+        "tied coverage breaks by earliest first numbered appearance in source order"
     )
+
+
+@budget(load="pure")
+def test_dominant_scanlator_beats_earlier_minority_and_ignores_unnumbered_rows():
+    """A scanlator covering more numbered keys wins over an earlier minority group, and notices do not inflate count."""
+    other = rows(
+        [
+            ("Minor", "Notice 1"),
+            ("Minor", "Notice 2"),
+            ("Minor", "Notice 3"),
+            ("Minor", "Notice 4"),
+            ("Minor", "Notice 5"),
+            ("Minor", "Chapter 12"),
+            *[("Major", f"Chapter {n}") for n in range(1, 21)],
+        ],
+        start=100,
+    )
+    found = present(redownload.pick_chapter(*chapter_of("Other_Chapter 12"), reference(ORIGINAL), other))
+    assert (found["scanlator"], found["name"]) == ("Major", "Chapter 12"), (
+        "dominant scanlator by distinct numbered keys beats earlier minority group despite its unnumbered notices"
+    )
+
+
+@budget(load="pure")
+def test_equal_coverage_tie_uses_manga_wide_first_seen_not_per_chapter_order():
+    """Two equal-coverage scanlators pick the same winner on every chapter even when upload order flips."""
+    chaps = []
+    for n in range(1, 21):
+        pair = [("Violet", f"Chapter {n}"), ("Valir", f"Chapter {n}")]
+        chaps.extend(pair if n % 2 else reversed(pair))
+    other = rows(chaps, start=100)
+    odd = present(redownload.pick_chapter(*chapter_of("Other_Chapter 11"), reference(ORIGINAL), other))
+    even = present(redownload.pick_chapter(*chapter_of("Other_Chapter 12"), reference(ORIGINAL), other))
+    assert (odd["scanlator"], even["scanlator"]) == ("Violet", "Violet"), (
+        "manga-wide first_seen keeps equal-coverage winner consistent instead of alternating per chapter"
+    )
+
+
+@budget(load="pure")
+def test_empty_our_scanlator_uses_dominant_scanlator_not_stray_unattributed_upload():
+    """An unattributed source chapter (empty scanlator) picks the dominant group over a 1-chapter None upload."""
+    other = rows(
+        [(None, "Chapter 12"), *[("Delta", f"Chapter {n}") for n in range(1, 21)]],
+        start=100,
+    )
+    found = present(redownload.pick_chapter(*chapter_of("Chapter 12"), reference(ORIGINAL), other))
+    assert (found["scanlator"], found["name"]) == ("Delta", "Chapter 12"), (
+        "empty scanlator falls through to dominant scanlator rather than matching a stray scanlator=None row"
+    )
+
+
+@budget(load="pure")
+def test_same_scanlator_ambiguity_and_volume_prefixes_are_refused():
+    """Multiple rows under 1 scanlator (exact, dominant, or single-scanlator colon prefixes) return None."""
+    # Single scanlator with colon-prefixed volume restarts (scanlator=None)
+    vol_restarts = rows(
+        [
+            *[f"Chapter {n}" for n in range(1, 12)],
+            "Vol. 1: Chapter 12",
+            "Vol. 2: Chapter 12",
+            *[f"Chapter {n}" for n in range(13, 21)],
+        ],
+        start=100,
+    )
+    assert redownload.pick_chapter(*chapter_of("Other_Chapter 12"), reference(ORIGINAL), vol_restarts) is None, (
+        "single-scanlator Vol. 1 / Vol. 2 prefixes must not be mistaken for 2 distinct scanlators"
+    )
+
+    # Exact scanlator match with 2 rows (e.g. KSBD pages or split parts)
+    same_exact = rows(
+        [
+            *[("Grp", f"Chapter {n}") for n in range(1, 21)],
+            ("Grp", "Chapter 12 - Part B"),
+        ],
+        start=100,
+    )
+    assert redownload.pick_chapter(*chapter_of("Grp_Chapter 12"), reference(ORIGINAL), same_exact) is None, (
+        "2 rows under our own scanlator stay ambiguous"
+    )
+
+    # Winning dominant scanlator itself has 2 rows alongside a minority scanlator
+    dominant_dup = rows(
+        [
+            *[("Lily", f"Chapter {n}") for n in range(1, 21)],
+            ("Lily", "Chapter 12 - Extra"),
+            ("Other", "Chapter 12"),
+        ],
+        start=100,
+    )
+    assert redownload.pick_chapter(*chapter_of("Foreign_Chapter 12"), reference(ORIGINAL), dominant_dup) is None, (
+        "2 rows under the winning dominant scanlator stay refused even when a minority group also lists the key"
+    )
+
+
+@budget(load="pure")
+def test_unnumbered_multi_row_key_returns_none_without_keyerror():
+    """Unnumbered multi-row ties return None even when a scanlator lists only unnumbered rows."""
+    other = rows(
+        [
+            ("NoticeOnly", "Notice"),
+            ("Main", "Notice"),
+            *[("Main", f"Chapter {n}") for n in range(1, 10)],
+        ],
+        start=100,
+    )
+    unnumbered_id = names.identity(names.parse("Notice"))
+    assert redownload.pick_chapter(unnumbered_id, 0.0, reference(ORIGINAL), other) is None, (
+        "multi-row unnumbered keys must return None without KeyError"
+    )
+
+
+@budget(load="pure")
+def test_exact_scanlator_match_handles_colon_prefixed_chapter_names():
+    """A non-dominant scanlator with a colon prefix before Chapter N still matches its own identity."""
+    other = rows(
+        [
+            *[("Dominant", f"Chapter {n}") for n in range(1, 21)],
+            ("Fan Group", "Arc 1: Chapter 12"),
+        ],
+        start=100,
+    )
+    ours_id, ours_num = redownload.numbering(rows([("Fan Group", "Arc 1: Chapter 12")])[0])
+    found = present(redownload.pick_chapter(ours_id, present(ours_num), reference(ORIGINAL), other))
+    assert (found["scanlator"], found["name"]) == ("Fan Group", "Arc 1: Chapter 12"), (
+        "colon-prefixed chapter name still matches its own non-dominant scanlator"
+    )
+
+
+@budget(load="pure")
+def test_preferred_by_key_matches_dominant_scanlator_ranking():
+    """preferred_by_key applies all 3 tie-breakers (coverage, manga-wide first_seen, first row) and skips notices."""
+    chaps = rows(
+        [
+            ("Minor", "Chapter 1"),
+            ("Major", "Chapter 1"),  # id 101: first Major upload for Ch. 1
+            ("Major", "Chapter 1"),  # id 102: duplicate Major upload for Ch. 1
+            ("Major", "Chapter 2"),
+            ("Minor", "Notice"),
+        ],
+        start=100,
+    )
+    pref = redownload.preferred_by_key(chaps)
+    assert set(pref) == {(None, "", "1"), (None, "", "2")}, "only numbered keys are included"
+    assert (pref[(None, "", "1")]["scanlator"], pref[(None, "", "1")]["id"]) == ("Major", 101), (
+        "dominant scanlator beats earlier minority row, and duplicate rows under the winner keep first in source order"
+    )
+
+    tied = rows(
+        [
+            ("GroupA", "Chapter 1"),
+            ("GroupB", "Chapter 1"),
+            ("GroupB", "Chapter 2"),
+            ("GroupA", "Chapter 2"),
+        ],
+        start=200,
+    )
+    pref_tied = redownload.preferred_by_key(tied)
+    assert (pref_tied[(None, "", "1")]["scanlator"], pref_tied[(None, "", "2")]["scanlator"]) == (
+        "GroupA",
+        "GroupA",
+    ), "equal-coverage scanlators break ties consistently by manga-wide first appearance"
 
 
 @budget(load="pure")

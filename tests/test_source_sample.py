@@ -15,7 +15,7 @@ from manga_pipeline.junk import chapter_scan, ocr
 
 from tests import pages as fx
 from tests.builders import settle
-from tests.source_world import FILES, candidate, link, main, make_world, pages, zipped
+from tests.source_world import FILES, SOURCE, candidate, link, main, make_world, pages, zipped
 from tests.timing import budget
 from tests.world import credit_page, decide_junk
 
@@ -125,12 +125,28 @@ def test_a_rotated_page_and_a_file_with_no_match_are_left_out(world, capsys):
         return out
 
     manga, _ = offered(world, rotated)
-    world.suwayomi.add_chapter(manga, "Chapter 4", scanlator="Other")  # 2 groups list key 4, neither the file's
+    world.suwayomi.add_chapter(manga, "Chapter 4", scanlator=SOURCE)  # 2 rows under 1 scanlator: ambiguous
     ran = sample(world, capsys, manga)
     assert ran.code == 0, ran
     assert file_line(ran.lines, 3).endswith(": better: would replace")
     assert file_line(ran.lines, 4) == "file 4 #4: no match on the manga: left out"
     assert file_line(ran.lines, 5).endswith("has EXIF orientation 6 (not upright): left out"), ran.lines
+
+
+@budget(load="db", seconds=4)
+def test_sample_picks_dominant_scanlator_on_multi_scanlator_manga(world, capsys):
+    """A candidate manga with multiple scanlators samples the dominant scanlator rather than leaving files out."""
+    manga, chapters = offered(world, lambda n: pages(24, seed=str(n)))
+    for n in (3, 4, 5):
+        other_id = world.suwayomi.add_chapter(manga, f"Chapter {n}", scanlator="MinorGroup")
+        world.suwayomi.chapter_rows[other_id]["sourceOrder"] = -n  # earlier than SOURCE in sourceOrder
+        world.suwayomi.set_pages(other_id, pages(12, seed=f"minor-{n}"))  # narrower: would be duplicate if picked
+    ran = sample(world, capsys, manga)
+    assert ran.code == 0, ran
+    for file_id in (3, 4, 5):
+        line = file_line(ran.lines, file_id)
+        assert f"/ chapter {chapters[file_id]} " in line, line
+        assert line.endswith(": better: would replace"), line
 
 
 @budget(load="db", seconds=4)
