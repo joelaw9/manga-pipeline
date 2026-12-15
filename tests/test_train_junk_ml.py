@@ -12,6 +12,7 @@ from manga_pipeline import config, db
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
 from scripts import train_junk_ml as tr
 
+from tests.builders import site_cfg
 from tests.timing import budget
 
 KEY = "c1d84387cf25a7a5|1.0"
@@ -170,6 +171,30 @@ def test_save_cache_deletes_older_caches(tmp_path):
     assert not old.exists(), "an older cache is deleted"
     assert other.exists(), "a file that is no cache stays"
     assert (tmp_path / "full_dataset_new.npz").exists(), "the new cache stays"
+
+
+@budget(load="fs", seconds=2.0)
+def test_cached_rows_rebuild_reloads_updated_info_json(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path, built=False)
+    decided = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED
+    decided.mkdir(parents=True, exist_ok=True)
+    _folder(decided, "u1", json.dumps({"text": ""}).encode("utf-8"))
+    rows = [db.row(id=1, verdict="junk", images="u1")]
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    monkeypatch.setattr(tr.ort, "InferenceSession", lambda *_a, **_kw: _FakeClip())
+
+    first = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx")
+    assert first.text.tolist() == [""]
+
+    (decided / "u1" / "info.json").write_bytes(json.dumps({"text": "원작작화"}).encode("utf-8"))
+    stale = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx")
+    assert stale.text.tolist() == [""], "without rebuild, existing cache is reused"
+
+    rebuilt = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx", rebuild=True)
+    assert rebuilt.text.tolist() == ["원작작화"], "rebuild=True re-reads updated info.json and replaces cache"
+    reloaded = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx")
+    assert reloaded.text.tolist() == ["원작작화"], "replaced cache holds updated text on subsequent loads"
 
 
 def _row(i, series, verdict, **cols):

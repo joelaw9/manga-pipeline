@@ -276,7 +276,7 @@ def numbered(n):
     return [Image.new("RGB", (10, i + 1)) for i in range(n)]
 
 
-def fresh_engines(monkeypatch, reader):
+def fresh_engines(monkeypatch, reader, ko_reader=None):
     """Start the process's engines anew; every engine made reads with `reader`. Returns the list of devices made."""
     made = []
 
@@ -284,8 +284,11 @@ def fresh_engines(monkeypatch, reader):
         made.append(device)
         return reader
 
+    ko = ko_reader if ko_reader is not None else (lambda _arr: [])
     monkeypatch.setattr(ocr, "_engines", {})
     monkeypatch.setattr(ocr, "_new_reader", new_reader)
+    monkeypatch.setattr(ocr, "_line_engines", {})
+    monkeypatch.setattr(ocr, "_new_line_reader", lambda _device: ko)
     return made
 
 
@@ -429,3 +432,108 @@ def test_a_failed_read_fails_the_strip_scan_naming_the_units_rows():
 
     with pytest.raises(RuntimeError, match=f"strip rows {last['start']}-{last['end']} failed: RuntimeError: bad tile"):
         su.scan(st, fail_last)
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("primary", "korean", "want"),
+    [
+        ([], [(0, 10, "다음화에계속")], "다음화에계속"),
+        (["()"], [(0, 10, "저작권법의 보호를 받는")], "저작권법의 보호를 받는"),
+        (["今"], [(0, 10, "원작봄한방울")], "원작봄한방울"),
+        (["PD 召"], [(0, 10, "담당PD김예지")], "담당PD김예지"),
+    ],
+    ids=["empty", "punctuation", "hanzi-only", "two-ascii-plus-hanzi"],
+)
+def test_text_korean_fallback_triggers_on_empty_symbol_and_hanzi_only(monkeypatch, primary, korean, want):
+    fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: list(korean))
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == want, "Korean fallback replaces trigger text with >= 2 Hangul"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    "primary",
+    [
+        ["READ AT MANGASITE.COM"],
+        ["abc123"],
+        ["ノロマ魔法"],
+        ["第3話 こんにちは"],
+    ],
+    ids=["english", "three-ascii-in-token", "katakana", "hiragana"],
+)
+def test_text_korean_fallback_skips_kana_and_ascii_words(monkeypatch, primary):
+    ko_called = []
+    fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: ko_called.append(1) or [(0, 10, "원작")])
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == "\n".join(primary)
+    assert ko_called == [], "Korean fallback must not run when primary has Kana or 3 consecutive ASCII letters"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("primary", "korean", "want"),
+    [
+        (["原著/史上最帅作者"], [(0, 10, "/")], "原著/史上最帅作者"),
+        (["校居"], [(0, 10, "연")], "校居"),
+        ([], [(0, 10, "육")], ""),
+        ([], [], ""),
+    ],
+    ids=["chinese-zero-hangul", "hanzi-one-hangul", "empty-one-hangul", "empty-empty"],
+)
+def test_text_korean_fallback_keeps_primary_below_two_hangul(monkeypatch, primary, korean, want):
+    fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: list(korean))
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == want, "fallback requires at least KOREAN_MIN_HANGUL syllables"
+
+
+@budget(load="pure")
+def test_text_korean_fallback_strips_nul_and_returns_engine_on_error(monkeypatch):
+    calls = []
+
+    def flaky_ko(_arr):
+        calls.append(1)
+        if len(calls) == 1:
+            msg = "ko boom"
+            raise RuntimeError(msg)
+        return [(0, 10, "원작\x00작화")]
+
+    ko_made = []
+    fresh_engines(monkeypatch, lambda _arr: [])
+    monkeypatch.setattr(ocr, "_new_line_reader", lambda dev: ko_made.append(dev) or flaky_ko)
+    with pytest.raises(RuntimeError, match="ko boom"):
+        ocr.text(Image.new("RGB", (20, 20)), "cpu")
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == "원작작화", (
+        "NUL stripped and Korean engine returned after error"
+    )
+    assert ko_made == ["cpu"], "no Korean engine leaked on error"
+
+
+@budget()
+def test_texts_scales_korean_engine_pool_to_workers(monkeypatch):
+    both = threading.Barrier(2, timeout=5)
+    ko_made = []
+
+    def ko_read(_arr):
+        both.wait()
+        return [(0, 10, "원작작화")]
+
+    fresh_engines(monkeypatch, lambda _arr: [])
+    monkeypatch.setattr(ocr, "_new_line_reader", lambda dev: ko_made.append(dev) or ko_read)
+    assert ocr.texts(numbered(4), "cpu", 2) == ["원작작화"] * 4
+    assert ko_made == ["cpu", "cpu"], "2 workers run Korean fallback on 2 engines concurrently"
+
+
+@budget(load="pure")
+def test_provider_problem_reports_missing_korean_model(monkeypatch, tmp_path):
+    missing = tmp_path / "missing_korean.onnx"
+    monkeypatch.setattr(ocr, "KOREAN_MODEL", missing)
+    assert "OCR Korean model missing" in problem_text(ocr.provider_problem("cpu"))
+
+
+@budget(load="fs", seconds=30.0)
+def test_cpu_ocr_reads_korean_credit_card():
+    """Real CPU OCR falls back to the vendored Korean model on the pure-Korean top block of DC_CARD."""
+    card = JUNK_FIX / "s5_2_real_head_c0003" / "strip.png"
+    with Image.open(card) as im:
+        crop = im.crop((0, 0, im.width, 320))
+        got = ocr.text(crop, "cpu")
+    assert "총괄" in got, f"expected Korean staff credit role 총괄, got {got!r}"
+    assert "유통" in got, f"expected Korean staff credit role 유통, got {got!r}"

@@ -1,7 +1,7 @@
 # Vendored models
 
 `korean_PP-OCRv5_rec_mobile.onnx`: RapidOCR's Korean text recognizer (PaddleOCR PP-OCRv5 mobile, Apache License 2.0),
-read by `manga_pipeline/junk/ocr.py` (`lines`, `junk cut`'s official staff-credit rows). The `rapidocr` wheel ships
+read by `manga_pipeline/junk/ocr.py` (`text`'s Korean fallback and `lines`, `junk cut`'s official staff-credit rows). The `rapidocr` wheel ships
 without it and downloads it on first use, so it is kept here instead (plan junk-cut-credit-rows, D1).
 
 - Source: https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/korean_PP-OCRv5_rec_mobile.onnx
