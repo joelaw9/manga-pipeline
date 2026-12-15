@@ -1,0 +1,905 @@
+"""Tests for the E2E regression pack archiver and isolated E2E runner."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import zipfile
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from manga_pipeline import archive, config, db, images, names
+from manga_pipeline.junk import backup, frames, ml_scorer, ocr, store
+from scripts import archive_regression_packs as archiver
+
+from tests import base_cfg, builders, e2e_regression
+from tests.fakes import sources as fake_sources_mod
+from tests.fakes import suwayomi as fake_suwayomi
+from tests.timing import budget
+from tests.world import cbz as world_cbz
+from tests.world import credit_page
+
+
+def _seed_source_series(
+    cfg: config.Config,
+    conn: db.Connection,
+    *,
+    with_override: bool = True,
+    cbz_bytes: bytes | None = None,
+    oracle: tuple[str, str] = ("page", "0f0f0f0f0f0f0f0f|0.7"),
+) -> tuple[int, int, Path]:
+    """Seed 1 confirmed series + retention CBZ + source/fetched + active junk decisions; return (sid, pf_id, cbz)."""
+    name = "Brand New Thing"
+    rules_key = "Old Rules Key"  # intentionally distinct from admitted AniList English title "The Brand New Thing"
+    retention_name = "Chapter 1 (2).cbz"
+    sid = builders.add_series(conn, name, origin="new", kavita_library_id=4)
+    conn.execute(
+        "UPDATE series SET rules_key = %s, comicinfo_series = %s, admitted_at = %s WHERE id = %s",
+        (rules_key, "The Brand New Thing", "2026-01-01T00:00:00Z", sid),
+    )
+    conn.execute(
+        "INSERT INTO series_conversion (series_id, layout, page_aspect, origin) VALUES (%s, 'pages', %s, 'computed')",
+        (sid, json.dumps([16 / 24])),
+    )
+    conn.execute(
+        "INSERT INTO series_source_id (series_id, source, origin, source_id) VALUES (%s, 'anilist', 'suwayomi', '101')",
+        (sid,),
+    )
+    al_payload = {
+        "id": 101,
+        "format": "MANGA",
+        "title": {"romaji": name, "english": "The Brand New Thing", "native": None},
+    }
+    conn.execute(
+        """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
+        VALUES (%s, 'anilist', 'media', %s::jsonb, 'h1', '2026-01-01T00:00:00Z')""",
+        (sid, json.dumps(al_payload)),
+    )
+
+    ret_file = Path(cfg["paths"]["retention"]) / "Source (EN)" / rules_key / retention_name
+    ret_file.parent.mkdir(parents=True, exist_ok=True)
+    ret_file.write_bytes(fake_suwayomi.cbz(pages=3) if cbz_bytes is None else cbz_bytes)
+    stored_orig = config.to_stored(cfg, ret_file)
+    ident = names.identity(names.parse(archiver.clean_suwayomi_name(retention_name)))
+    pf_row = conn.execute(
+        """INSERT INTO published_file
+            (series_id, identity, library_path, size, state, origin, original, pages_in, pages_out, junk)
+        VALUES (%s, %s, %s, %s, 'confirmed', 'pipeline', %s, 3, 2, 1)
+        RETURNING id""",
+        (sid, ident, "library/Sample/Ch.1.cbz", ret_file.stat().st_size, stored_orig),
+    ).fetchone()
+    assert pf_row is not None
+    pf_id = int(pf_row["id"])
+
+    if with_override:
+        override = Path(cfg["paths"]["naming_overrides"]) / f"{rules_key}.yaml"
+        override.write_text("source_titles: false\n", encoding="utf-8")
+
+    with db.transaction(conn):
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": rules_key,
+                    "kind": oracle[0],
+                    "key": oracle[1],
+                    "verdict": "junk",
+                    "decider": "claude",
+                    "decided_at": "2026-01-01T00:00:00Z",
+                    "source": "review",
+                },
+                {
+                    "series_key": rules_key,
+                    "kind": "page",
+                    "key": "f0f0f0f0f0f0f0f0|0.7",
+                    "verdict": "junk",
+                    "decider": "ml",
+                    "decided_at": "2026-01-01T00:00:00Z",
+                    "source": "ml:clip_b32_v2",
+                },
+                {
+                    "series_key": "Unrelated Series",
+                    "kind": "page",
+                    "key": "aaaa5555aaaa5555|0.7",
+                    "verdict": "keep",
+                    "decider": "claude",
+                    "decided_at": "2026-01-01T00:00:00Z",
+                    "source": "review",
+                },
+            ],
+        )
+    return sid, pf_id, ret_file
+
+
+def _archive_synthetic_credit_pack(
+    tmp_path: Path,
+    *,
+    with_credit: bool = True,
+    must_catch_page: int | None = 3,
+    clear_oracle: bool = False,
+) -> tuple[Path, int]:
+    """Build a synthetic 1-series renamed page regression archive in `tmp_path/regression`; return `(reg_dir, sid)`."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    credit_im = Image.open(io.BytesIO(credit_page()))
+    frame_key = frames.key_text(frames.frame(credit_im))
+    assert images.junk_key(credit_im) is not None
+    data = world_cbz(pages=3, seed="e2e-ch1", credit=with_credit)
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, _ = _seed_source_series(src_cfg, conn, cbz_bytes=data, oracle=("frame", frame_key))
+
+    mc: tuple[archiver.MustCatch, ...] = (
+        ({"orig_pf_id": pf_id, "kind": "page", "page": must_catch_page, "note": "synthetic target"},)
+        if must_catch_page is not None
+        else ()
+    )
+    spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), mc)
+    reg_dir = tmp_path / "regression"
+    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,))
+    if clear_oracle:
+        oracle_path = reg_dir / "knowledge" / archiver.ORACLE_FILE
+        oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
+        oracle["series"][str(sid)]["series_decisions"] = []
+        oracle["series"][str(sid)]["series_ml_decisions"] = []
+        oracle_path.write_text(json.dumps(oracle), encoding="utf-8")
+    return reg_dir, sid
+
+
+# --- Part 1: archiver unit tests
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("Chapter 1.cbz", "Chapter 1"),
+        ("Chapter 1 (2).cbz", "Chapter 1"),
+        ("Group_Ch.12 (14).cbz", "Group_Ch.12"),
+        ("Chapter 1 (Extra).cbz", "Chapter 1 (Extra)"),
+    ],
+    ids=["plain", "dedup-single-digit", "dedup-two-digits", "non-dedup-parens"],
+)
+def test_clean_suwayomi_name_strips_extension_and_dedup_suffix(filename, expected):
+    """Checks retention dedup suffix stripping without mangling non-numeric parenthetical titles."""
+    assert archiver.clean_suwayomi_name(filename) == expected
+
+
+@budget(3.0, load="db")
+def test_archive_packs_writes_manifest_originals_override_and_restorable_knowledge(tmp_path):
+    """Archives 1 synthetic series from PG and proves originals, override, oracle, and backup.restore work."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, ret_file = _seed_source_series(src_cfg, conn)
+
+    spec = archiver.SeriesSpec(
+        sid,
+        ("diverse",),
+        "pages",
+        (pf_id,),
+        ({"orig_pf_id": pf_id, "kind": "page", "page": 0, "note": "sample target"},),
+    )
+    out_dir = tmp_path / "regression"
+    manifest = archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
+
+    assert manifest["schema_version"] == archiver.SCHEMA_VERSION
+    assert manifest["ml_model_id"] == ""
+    assert manifest["clip_sha256"] == ""
+    assert manifest["packs"] == {"diverse": [sid]}
+    assert len(manifest["series"]) == 1
+    entry = manifest["series"][0]
+    assert entry["prod_series_id"] == sid
+    assert entry["has_override"] is True
+    assert (out_dir / "overrides" / f"s{sid}.yaml").read_text(encoding="utf-8") == "source_titles: false\n"
+    assert len(entry["chapters"]) == 1
+    ch = entry["chapters"][0]
+    assert ch["suwayomi_name"] == "Chapter 1"
+    assert ch["filename"] == "Chapter 1.cbz"
+    assert ch["number"] == 1.0
+    assert ch["sha256"] == archiver.sha256_file(ret_file)
+    assert ch["pages_digest"] == archive.digest_or_none(ret_file)
+    assert len(entry["source_ids"]) == 1
+    assert len(entry["fetched"]) == 1
+
+    # knowledge/columns.txt holds strictly backup.TABLES and restores cleanly into a fresh DB
+    dst_cfg = builders.site_cfg(tmp_path / "dst")
+    with closing(db.connect(dst_cfg)) as dst_conn:
+        restored = backup.restore(dst_conn, out_dir / "knowledge")
+    assert restored["junk_decision"] == 3
+    assert (out_dir / "knowledge" / archiver.EMBEDDING_COLUMNS_FILE).is_file()
+    assert (out_dir / "knowledge" / archiver.EMBEDDING_COPY_FILE).is_file()
+
+    oracle = json.loads((out_dir / "knowledge" / archiver.ORACLE_FILE).read_text(encoding="utf-8"))
+    ser_oracle = oracle["series"][str(sid)]
+    assert [d["decider"] for d in ser_oracle["series_decisions"]] == ["claude"]
+    assert [d["decider"] for d in ser_oracle["series_ml_decisions"]] == ["ml"]
+    assert ser_oracle["expected_new"] == []
+
+    assert archiver.verify(out_dir) == []
+
+
+@budget(load="db")
+def test_archive_packs_preserves_existing_expected_new_on_rearchive(tmp_path):
+    """Re-archiving into an existing folder preserves hand-curated expected_new verdicts in oracle.json."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
+
+    spec = archiver.SeriesSpec(sid, ("targets",), "pages", (pf_id,), ())
+    out_dir = tmp_path / "regression"
+    archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
+
+    oracle_path = out_dir / "knowledge" / archiver.ORACLE_FILE
+    oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
+    curated = {
+        "kind": "page",
+        "key": "1111111111111111|0.7",
+        "verdict": "junk",
+        "decider": "human",
+        "chain": None,
+        "credit": False,
+        "bundle": False,
+        "note": "PR271 new hit",
+    }
+    oracle["series"][str(sid)]["expected_new"].append(curated)
+    oracle_path.write_text(json.dumps(oracle), encoding="utf-8")
+
+    archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
+    after = json.loads(oracle_path.read_text(encoding="utf-8"))
+    assert after["series"][str(sid)]["expected_new"] == [curated]
+
+
+@budget(load="db")
+def test_verify_detects_corrupted_original_cbz(tmp_path):
+    """Corrupting an archived CBZ causes verify() to report the SHA-256 and digest mismatch."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
+
+    spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ())
+    out_dir = tmp_path / "regression"
+    archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
+
+    archived = out_dir / "originals" / f"s{sid}" / "Chapter 1.cbz"
+    archived.write_bytes(b"corrupted-cbz")
+    problems = archiver.verify(out_dir)
+    assert any("sha256 mismatch" in p for p in problems), f"expected sha256 mismatch in {problems}"
+
+
+@budget(load="db")
+def test_archive_packs_refuses_missing_requested_published_file(tmp_path):
+    """Requesting a published_file id not in the DB fails fast naming the missing id."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, _, _ = _seed_source_series(src_cfg, conn, with_override=False)
+
+    spec = archiver.SeriesSpec(sid, ("targets",), "pages", (999999,), ())
+    with pytest.raises(ValueError, match="999999"):
+        archiver.archive_packs(src_cfg, tmp_path / "regression", ml_model="", specs=(spec,))
+
+
+# --- Part 2: E2E runner unit & offline synthetic end-to-end tests
+
+
+@budget(load="pure")
+def test_select_series_by_pack_and_tokens():
+    """Checks series selection by pack name, s<id> tokens, and rejection of unknown inputs."""
+    manifest = {
+        "packs": {"diverse": [105, 469], "targets": [469, 452]},
+        "series": [
+            {"prod_series_id": 105},
+            {"prod_series_id": 469},
+            {"prod_series_id": 452},
+        ],
+    }
+    assert [s["prod_series_id"] for s in e2e_regression.select_series(manifest, pack="diverse")] == [105, 469]
+    assert [s["prod_series_id"] for s in e2e_regression.select_series(manifest, pack="all")] == [105, 469, 452]
+    assert [s["prod_series_id"] for s in e2e_regression.select_series(manifest, series_tokens=("s452", "105"))] == [
+        105,
+        452,
+    ]
+    with pytest.raises(ValueError, match="unknown pack"):
+        e2e_regression.select_series(manifest, pack="nope")
+    with pytest.raises(ValueError, match="999"):
+        e2e_regression.select_series(manifest, series_tokens=("s999",))
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("removed", "span", "expected"),
+    [
+        ([{"start": 400, "end": 800}], [435, 703], True),
+        ([{"start": 100, "end": 160}, {"start": 150, "end": 200}], [100, 200], True),
+        ([{"start": 100, "end": 150}], [100, 200], False),
+        ([], [100, 200], False),
+    ],
+    ids=["enclosed-by-cut", "covered-by-split-probe-and-block", "only-half-covered", "empty"],
+)
+def test_strip_span_covered_merges_intervals_against_threshold(removed, span, expected):
+    """Checks interval-union coverage for strip must_catch spans removed by cuts or probe+block splits."""
+    assert e2e_regression.strip_span_covered(removed, span) is expected
+
+
+@budget(load="db")
+def test_check_semantic_only_safety_rejects_ml_auto_junk(tmp_path):
+    """Any captured semantic_only key written as a decider='ml' decision fails the safety check."""
+    cfg = builders.site_cfg(tmp_path)
+    key = "0f0f0f0f0f0f0f0f|0.7"
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "Series A",
+                        "kind": "page",
+                        "key": key,
+                        "verdict": "junk",
+                        "decider": "ml",
+                        "decided_at": "2026-01-01T00:00:00Z",
+                        "source": "ml:clip_b32_v2",
+                    }
+                ],
+            )
+        with pytest.raises(e2e_regression.E2EAssertionError, match="Auto-JUNKed by ML"):
+            e2e_regression.check_semantic_only_safety(conn, {("Series A", "page", key)})
+
+
+@budget(15.0, load="pool")
+def test_e2e_runs_renamed_page_series_with_credit_oracle_and_must_catch(tmp_path):
+    """Runs real intake->process->oracle->export on a renamed page series with a credit page and must_catch."""
+    reg_dir, _ = _archive_synthetic_credit_pack(tmp_path, with_credit=True, must_catch_page=3)
+    opts = e2e_regression.RunOptions(
+        pack="diverse",
+        ml_model="",
+        fast_convert=True,
+        db_name=f"mp_test_e2e_u1_{os.getpid()}",
+        enforce_network_guard=False,
+    )
+    report = e2e_regression.run_e2e(reg_dir, base_cfg(), opts)
+    assert report["passed"] is True
+    assert len(report["series"]) == 1
+    ser = report["series"][0]
+    assert ser["chapters"] == 1
+    assert ser["junk"] == 1
+    assert ser["pages_out"] == 3
+
+
+@budget(15.0, load="pool")
+def test_e2e_fails_fast_and_writes_sidecar_on_unmatched_candidate(tmp_path):
+    """An open candidate with no oracle match fails fast and writes diagnostics when record_oracle_path is set."""
+    reg_dir, sid = _archive_synthetic_credit_pack(tmp_path, with_credit=True, must_catch_page=3, clear_oracle=True)
+    sidecar = tmp_path / "unmatched.json"
+    opts = e2e_regression.RunOptions(
+        pack="diverse",
+        ml_model="",
+        fast_convert=True,
+        record_oracle_path=sidecar,
+        db_name=f"mp_test_e2e_u2_{os.getpid()}",
+        enforce_network_guard=False,
+    )
+    with pytest.raises(e2e_regression.UnmatchedCandidateError, match=f"s{sid}"):
+        e2e_regression.run_e2e(reg_dir, base_cfg(), opts)
+    recorded = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert len(recorded["unmatched"]) == 1
+    assert recorded["unmatched"][0]["prod_series_id"] == sid
+
+
+@budget(15.0, load="pool")
+def test_e2e_fails_fast_when_must_catch_page_passes_clean(tmp_path):
+    """A chapter whose must_catch target page is neither dropped nor cropped fails the post-run check."""
+    reg_dir, _ = _archive_synthetic_credit_pack(tmp_path, with_credit=False, must_catch_page=0)
+    opts = e2e_regression.RunOptions(
+        pack="diverse",
+        ml_model="",
+        fast_convert=True,
+        db_name=f"mp_test_e2e_u3_{os.getpid()}",
+        enforce_network_guard=False,
+    )
+    with pytest.raises(e2e_regression.E2EAssertionError, match="target page 0 passed clean"):
+        e2e_regression.run_e2e(reg_dir, base_cfg(), opts)
+
+
+def _synthetic_strip_cbz() -> tuple[bytes, str, list[int]]:
+    """Build a synthetic 4-slice long-strip CBZ (4/4 tall slices, 3220px content + 40px white gap + 240px banner)."""
+    rng = np.random.default_rng(42)
+    slices = [Image.fromarray(rng.integers(20, 220, (900, 400, 3), dtype=np.uint8)) for _ in range(3)]
+    # 4th slice (400x800, aspect 2.0): 520px content + 40px white gutter + 240px noisy tail banner
+    tail_arr = np.full((800, 400, 3), 255, dtype=np.uint8)
+    tail_arr[:520, :, :] = rng.integers(30, 230, (520, 400, 3), dtype=np.uint8)
+    tail_arr[560:, :, :] = rng.integers(0, 200, (240, 400, 3), dtype=np.uint8)
+    slices.append(Image.fromarray(tail_arr))
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for idx, im in enumerate(slices, start=1):
+            pbuf = io.BytesIO()
+            im.save(pbuf, "PNG")
+            zf.writestr(f"{idx:03d}.png", pbuf.getvalue())
+    cbz_bytes = buf.getvalue()
+
+    banner_sig = images.junk_key(Image.fromarray(tail_arr[560:, :, :]))
+    assert banner_sig is not None
+    return cbz_bytes, banner_sig, [3260, 3500]
+
+
+def _seed_strip_series(
+    cfg: config.Config,
+    conn: db.Connection,
+    cbz_bytes: bytes,
+    banner_sig: str,
+) -> tuple[int, int]:
+    """Seed 1 confirmed strip series + 1 unrelated near-decision so the tail banner opens as a block candidate."""
+    name = "Synthetic Strip Saga"
+    rules_key = name
+    sid = builders.add_series(conn, name, origin="new", kavita_library_id=4)
+    conn.execute(
+        "UPDATE series SET rules_key = %s, comicinfo_series = %s, admitted_at = %s WHERE id = %s",
+        (rules_key, name, "2026-01-01T00:00:00Z", sid),
+    )
+    conn.execute(
+        "INSERT INTO series_conversion (series_id, layout, page_aspect, origin) VALUES (%s, 'strip', NULL, 'computed')",
+        (sid,),
+    )
+    conn.execute(
+        "INSERT INTO series_source_id (series_id, source, origin, source_id) VALUES (%s, 'anilist', 'suwayomi', '202')",
+        (sid,),
+    )
+    al_payload = {
+        "id": 202,
+        "format": "MANGA",
+        "title": {"romaji": name, "english": name, "native": None},
+    }
+    conn.execute(
+        """INSERT INTO fetched (series_id, source, kind, payload, payload_hash, fetched_at)
+        VALUES (%s, 'anilist', 'media', %s::jsonb, 'h2', '2026-01-01T00:00:00Z')""",
+        (sid, json.dumps(al_payload)),
+    )
+    ret_file = Path(cfg["paths"]["retention"]) / "Source (EN)" / rules_key / "Chapter 1.cbz"
+    ret_file.parent.mkdir(parents=True, exist_ok=True)
+    ret_file.write_bytes(cbz_bytes)
+    stored_orig = config.to_stored(cfg, ret_file)
+    ident = names.identity(names.parse("Chapter 1"))
+    pf_row = conn.execute(
+        """INSERT INTO published_file
+            (series_id, identity, library_path, size, state, origin, original, pages_in, pages_out, junk)
+        VALUES (%s, %s, %s, %s, 'confirmed', 'pipeline', %s, 3, 2, 240.0)
+        RETURNING id""",
+        (sid, ident, "library/Synthetic Strip Saga/Ch.1.cbz", ret_file.stat().st_size, stored_orig),
+    ).fetchone()
+    assert pf_row is not None
+    pf_id = int(pf_row["id"])
+    with db.transaction(conn):
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": rules_key,
+                    "kind": "block",
+                    "key": banner_sig,
+                    "verdict": "junk",
+                    "decider": "claude",
+                    "decided_at": "2026-01-01T00:00:00Z",
+                    "source": "review",
+                },
+                {
+                    "series_key": "Other Strip Series",
+                    "kind": "block",
+                    "key": banner_sig,
+                    "verdict": "junk",
+                    "decider": "claude",
+                    "decided_at": "2026-01-01T00:00:00Z",
+                    "source": "review",
+                },
+            ],
+        )
+    return sid, pf_id
+
+
+@budget(15.0, load="pool")
+def test_e2e_runs_strip_series_with_block_oracle_and_row_span_must_catch(tmp_path, monkeypatch):
+    """Runs real intake->process->oracle->export on a synthetic strip series with block removal and row_span check."""
+    monkeypatch.setattr(ocr, "texts", lambda ims, *_args, **_kw: [""] * len(ims))
+    cbz_bytes, banner_sig, row_span = _synthetic_strip_cbz()
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id = _seed_strip_series(src_cfg, conn, cbz_bytes, banner_sig)
+
+    mc: tuple[archiver.MustCatch, ...] = (
+        {
+            "orig_pf_id": pf_id,
+            "kind": "block",
+            "row_span": row_span,
+            "where": "tail",
+            "note": "synthetic strip tail banner",
+        },
+    )
+    spec = archiver.SeriesSpec(sid, ("diverse",), "strip", (pf_id,), mc)
+    reg_dir = tmp_path / "regression"
+    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,))
+
+    opts = e2e_regression.RunOptions(
+        pack="diverse",
+        ml_model="",
+        fast_convert=True,
+        db_name=f"mp_test_e2e_strip_{os.getpid()}",
+        enforce_network_guard=False,
+    )
+    report = e2e_regression.run_e2e(reg_dir, base_cfg(), opts)
+    assert report["passed"] is True
+    assert report["series"][0]["layout"] == "strip"
+    assert report["junk_stats"]["removed_summary"]["strip_pixels_removed"] >= 240
+    by_km = {(r["kind"], r["method"]): r["count"] for r in report["junk_stats"]["removed_by_kind_and_method"]}
+    assert by_km.get(("strip:block", "oracle"), 0) >= 1
+
+
+@budget(15.0, load="pool")
+def test_e2e_main_writes_markdown_and_json_reports_on_pass_and_fail(tmp_path, monkeypatch):
+    """CLI main() writes Markdown + JSON reports (stage times, ML model, junk breakdown) on both PASS and FAIL."""
+    reg_dir, _ = _archive_synthetic_credit_pack(tmp_path / "pass", with_credit=True, must_catch_page=3)
+    cfg_path = tmp_path / "machine.yaml"
+    cfg_path.write_text((config.ROOT / "tests" / "test_config.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(e2e_regression, "block_network", lambda _patch: None)
+
+    pass_md = tmp_path / "reports" / "pass_run.md"
+    rc = e2e_regression.main(
+        [
+            "--pack",
+            "diverse",
+            "--regression-dir",
+            str(reg_dir),
+            "--config",
+            str(cfg_path),
+            "--ml-model",
+            "",
+            "--fast-convert",
+            "--report",
+            str(pass_md),
+        ]
+    )
+    assert rc == 0
+    assert pass_md.is_file()
+    pass_json = pass_md.with_suffix(".json")
+    assert pass_json.is_file()
+    md_text = pass_md.read_text(encoding="utf-8")
+    assert "# E2E Regression Report — PASS" in md_text
+    assert "## Stage Wall Times" in md_text
+    assert "## Junk Detected & Removed" in md_text
+    assert "`frame`" in md_text
+    assert "`oracle`" in md_text
+    data = json.loads(pass_json.read_text(encoding="utf-8"))
+    assert data["passed"] is True
+    assert "seed_seconds" in data["stage_times"]
+    assert "process_seconds" in data["stage_times"]
+    assert data["junk_stats"]["removed_summary"]["pages_dropped"] == 1
+
+    fail_dir, _ = _archive_synthetic_credit_pack(tmp_path / "fail", with_credit=False, must_catch_page=0)
+    fail_md = tmp_path / "reports" / "fail_run.md"
+    rc_fail = e2e_regression.main(
+        [
+            "--pack",
+            "diverse",
+            "--regression-dir",
+            str(fail_dir),
+            "--config",
+            str(cfg_path),
+            "--ml-model",
+            "",
+            "--fast-convert",
+            "--report",
+            str(fail_md),
+        ]
+    )
+    assert rc_fail == 1
+    assert fail_md.is_file()
+    assert "# E2E Regression Report — FAIL" in fail_md.read_text(encoding="utf-8")
+    fail_data = json.loads(fail_md.with_suffix(".json").read_text(encoding="utf-8"))
+    assert fail_data["passed"] is False
+    assert "target page 0 passed clean" in fail_data["error"]
+
+
+@budget(load="db")
+def test_check_semantic_only_safety_rejects_non_held_ml_prediction(tmp_path):
+    """Any captured semantic_only key with a non-held junk_ml_prediction outcome fails the safety check."""
+    cfg = builders.site_cfg(tmp_path)
+    key = "0f0f0f0f0f0f0f0f|0.7"
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO junk_ml_prediction
+                    (series_key, kind, key, model_id, prob, verdict, outcome, chapter, predicted_at)
+                VALUES (%s, 'page', %s, 'clip_b32_v2', 0.05, 'keep', 'acted', 1, '2026-01-01T00:00:00Z')""",
+                ("Series A", key),
+            )
+        with pytest.raises(e2e_regression.E2EAssertionError, match="non-held ML prediction"):
+            e2e_regression.check_semantic_only_safety(conn, {("Series A", "page", key)})
+
+
+@budget(load="db")
+def test_archive_packs_fails_fast_on_malformed_oracle_json(tmp_path):
+    """Malformed existing oracle.json raises ValueError instead of silently dropping curated verdicts."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
+
+    out_dir = tmp_path / "regression"
+    oracle_path = out_dir / "knowledge" / archiver.ORACLE_FILE
+    oracle_path.parent.mkdir(parents=True, exist_ok=True)
+    oracle_path.write_text(json.dumps({"series": {str(sid): {"expected_new": [{"bad": True}]}}}), encoding="utf-8")
+
+    spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ())
+    with pytest.raises(ValueError, match="malformed"):
+        archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
+
+
+@budget(load="db")
+def test_verify_detects_invalid_pgcopy_header(tmp_path):
+    """Corrupting a knowledge .copy file header causes verify() to flag an invalid PGCOPY header."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
+
+    out_dir = tmp_path / "regression"
+    spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ())
+    archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
+    (out_dir / "knowledge" / "junk_decision.copy").write_bytes(b"not-a-pgcopy-file")
+    problems = archiver.verify(out_dir)
+    assert any("invalid PGCOPY binary header" in p for p in problems), f"unexpected problems: {problems}"
+
+
+@budget(load="pure")
+def test_verify_clip_sha_rejects_mismatch(monkeypatch):
+    """Mismatched manifest vs live clip_sha256 fails fast at startup before seeding."""
+    monkeypatch.setattr(ml_scorer, "clip_sha256", lambda _cfg: "live-sha-999")
+    with pytest.raises(ValueError, match="CLIP SHA-256 mismatch"):
+        e2e_regression.verify_clip_sha(base_cfg(), {"clip_sha256": "archive-sha-111"}, "clip_b32_v2")
+
+
+@budget(load="pure")
+def test_drop_database_refuses_non_test_db_name():
+    """drop_database refuses any database name that does not start with 'mp_test_'."""
+    cfg = base_cfg()
+    bad_cfg: config.Config = {**cfg, "database": {**cfg["database"], "name": "manga_pipeline"}}
+    with pytest.raises(ValueError, match="non-test database"):
+        e2e_regression.drop_database(bad_cfg)
+
+
+@budget(load="pure")
+def test_wire_platforms_populates_tapas_and_webtoons_fakes():
+    """Frozen Tapas and Webtoons PlatformList payloads reconstruct the exact FakeTapas/FakeWebtoons records."""
+    srcs = fake_sources_mod.fake_sources()
+    fetched_map = {
+        ("tapas", "episodes"): {
+            "name": "tapas",
+            "ref": "my-slug",
+            "series_id": "12345",
+            "episodes": [{"number": 1, "raw_title": "Ep. 1", "date": "2025-01-01", "id": 99}],
+            "coverage": {"status": "complete", "reason": None},
+        },
+        ("webtoons", "episodes"): {
+            "name": "webtoons",
+            "ref": "webtoon:777",
+            "episodes": [{"number": 1, "raw_title": "Episode 1", "date": "2025-01-02", "id": 100}],
+            "coverage": {"status": "partial", "reason": "app-only"},
+        },
+    }
+    e2e_regression.wire_platforms(srcs, fetched_map)
+    assert srcs.tapas.series_id("my-slug") == "12345"
+    assert srcs.tapas.episodes("12345") == ([(1, "Ep. 1", "2025-01-01", 99)], 1)
+    assert srcs.webtoons.episodes("webtoon:777") == [(1, "Episode 1", "2025-01-02", 100)]
+    assert srcs.webtoons.app_only("webtoon:777") is True
+
+
+# --- Part 3: Report statistics, attribution & formatting unit tests
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("row", "chapter_sk", "mode", "expected"),
+    [
+        (None, "Series A", "oracle", "unknown"),
+        ({"decider": store.AGREEMENT, "series_key": "Series B"}, "Series A", "oracle", "cross_series_agreement"),
+        ({"decider": "human", "series_key": "Series B"}, "Series A", "oracle", "cross_series_agreement"),
+        ({"decider": "claude", "series_key": store.GLOBAL}, "Series A", "oracle", "global_rule"),
+        ({"decider": store.ML, "series_key": "Series A"}, "Series A", "oracle", "ml_auto_junk"),
+        ({"decider": "human", "series_key": "Series A"}, "Series A", "oracle", "oracle"),
+        ({"decider": "claude", "series_key": "Series A"}, "Series A", "claude", "claude"),
+    ],
+    ids=["none", "standin-agreement", "cross-target-agreement", "global", "ml", "oracle", "claude"],
+)
+def test_method_from_row_distinguishes_own_global_and_cross_target_agreement(row, chapter_sk, mode, expected):
+    """Checks decision method attribution including cross-series agreement between two target series."""
+    assert e2e_regression.method_from_row(row, chapter_sk, mode) == expected
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("clause", "expected"),
+    [
+        ("width", "page_size"),
+        ("tall", "page_size"),
+        ("short", "page_size"),
+        ("text", "page_text"),
+        ("text 'discord': \"join our discord\"", "ocr_keyword"),
+        ("offered", "offered"),
+        ("offered by a person", "offered"),
+        ("CLIP similarity 0.91 to decision 42", "clip_similarity"),
+        ("CLIP linear score 0.88", "clip_linear"),
+        ("near decision 12 (global) distance 3, aspect 1.0%", "near_decision"),
+        ("seen in 3 chapters", "recurrence"),
+        ("beside removed junk", "beside_junk"),
+        ("tail piece after a credit band", "tail_piece"),
+        ("something novel", "other"),
+    ],
+    ids=[
+        "width",
+        "tall",
+        "short",
+        "exact-text",
+        "ocr-keyword",
+        "offered-exact",
+        "offered-phrase",
+        "clip-sim",
+        "clip-linear",
+        "near",
+        "recur",
+        "beside",
+        "tail-piece",
+        "other",
+    ],
+)
+def test_classify_trigger_covers_page_strip_ocr_and_clip_reasons(clause, expected):
+    """Checks candidate trigger categorization across page-size, text, OCR, CLIP, and strip rules."""
+    assert e2e_regression.classify_trigger(clause) == expected
+
+
+@budget(load="db")
+def test_tally_page_edit_handles_split_scan_white_pages_and_deterministic_band_rules(tmp_path):
+    """Checks SplitScan offers lookup, white-edge rule, deterministic band-ocr-junk, and 2-band count consistency."""
+    cfg = builders.site_cfg(tmp_path)
+    page_sig = "0f0f0f0f0f0f0f0f|0.7"
+    band_sig_decided = "5555aaaa5555aaaa|0.12"
+    band_sig_rule = "aaaa5555aaaa5555|0.12"
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "Split Series",
+                        "kind": "page",
+                        "key": page_sig,
+                        "verdict": "junk",
+                        "decider": "human",
+                        "decided_at": "2026-01-01T00:00:00Z",
+                        "source": "e2e-oracle",
+                    },
+                    {
+                        "series_key": "Split Series",
+                        "kind": "band",
+                        "key": band_sig_decided,
+                        "verdict": "junk",
+                        "decider": "ml",
+                        "decided_at": "2026-01-01T00:00:00Z",
+                        "source": "clip_b32_v2",
+                    },
+                ],
+            )
+        decisions = store.Decisions(conn, "Split Series")
+        tally = e2e_regression.EditTally(
+            review_mode="oracle",
+            decisions_by_id={},
+            words=ocr.word_lists(cfg["junk"]),
+        )
+        split_scan = {
+            "layout": "pages",
+            "split": True,
+            "pages": None,
+            "white": [0],
+            "marks": [],
+            "offers": {
+                "edges": [{"page": 1, "sig": page_sig, "frame": None, "offered": True}],
+                "bands": {
+                    "2": [
+                        {
+                            "where": "top",
+                            "cut": 100,
+                            "height": 100,
+                            "how": "gap",
+                            "sig": band_sig_decided,
+                            "box": [0, 0, 800, 100],
+                        },
+                        {
+                            "where": "bottom",
+                            "cut": 1100,
+                            "height": 100,
+                            "how": "gap",
+                            "sig": band_sig_rule,
+                            "box": [0, 1100, 800, 1200],
+                            "meta": {
+                                "ocr_text": "Join our discord.gg/test scans",
+                                "qr_urls": [],
+                                "plain_frac": 0.9,
+                                "text_box_count": 2,
+                                "width_frac": 1.0,
+                            },
+                        },
+                    ]
+                },
+                "sizes": {"2": [800, 1200]},
+            },
+        }
+        edit = {
+            "split": True,
+            "split_pages": None,
+            "drop_pages": [0, 1],
+            "bands": [{"page": 2, "box": [0, 100, 800, 1100]}],
+            "join": [],
+            "strip_removed": [],
+            "blank": [],
+        }
+        e2e_regression.tally_page_edit(edit, split_scan, decisions, tally)
+
+    assert tally.pages_dropped == 2
+    assert tally.bands_cropped == 2
+    assert tally.removed_counts[("white_page", "white_edge_rule")] == 1
+    assert tally.removed_counts[("page", "oracle")] == 1
+    assert tally.removed_counts[("band", "ml_auto_junk")] == 1
+    assert tally.removed_counts[("band", "heuristic_rule")] == 1
+
+
+@budget(load="pure")
+def test_format_report_markdown_escapes_pipes_and_renders_multiline_errors():
+    """Markdown report renders multi-line errors in a code block and escapes '|' inside series table cells."""
+    report = {
+        "passed": False,
+        "started_at": "2026-12-15T00:00:00+00:00",
+        "selection": "pack-targets",
+        "ml_model": "clip_b32_v2",
+        "clip_sha256": "abcdef1234567890",
+        "ml_auto_junk": True,
+        "fast_convert": True,
+        "mode": "oracle",
+        "error": "must_catch failures:\n  s452 pf=57650 not removed",
+        "stage_times": {"seed_seconds": 1.2, "total_seconds": 3.4},
+        "junk_stats": {},
+        "series": [
+            {
+                "prod_series_id": 452,
+                "name": "Title | With Pipe",
+                "layout": "strip",
+                "chapters": 1,
+                "pages_in": 10,
+                "pages_out": 8,
+                "junk": 120.0,
+            }
+        ],
+    }
+    md = e2e_regression.format_report_markdown(report)
+    assert "# E2E Regression Report — FAIL" in md
+    assert "```text\nmust_catch failures:\n  s452 pf=57650 not removed\n```" in md
+    assert r"Title \| With Pipe" in md
+
+
+@budget(load="pure")
+def test_write_report_files_path_rules(tmp_path):
+    """Checks .md, .json, and non-md/json suffix handling in write_report_files."""
+    sample = {"passed": True, "stage_times": {}, "junk_stats": {}, "series": []}
+
+    md1, js1 = e2e_regression.write_report_files(sample, tmp_path / "run.json", "pack-all")
+    assert (md1.name, js1.name) == ("run.md", "run.json")
+    assert md1.is_file()
+    assert js1.is_file()
+
+    md2, js2 = e2e_regression.write_report_files(sample, tmp_path / "out.v1", "pack-all")
+    assert (md2.name, js2.name) == ("out.v1.md", "out.v1.json")
+    assert md2.is_file()
+    assert js2.is_file()
+
+    md3, js3 = e2e_regression.write_report_files(sample, tmp_path / "plain", "pack-all")
+    assert (md3.name, js3.name) == ("plain.md", "plain.json")
+    assert md3.is_file()
+    assert js3.is_file()

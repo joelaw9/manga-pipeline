@@ -29,7 +29,7 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import auto_rules, frames, logo_units, ocr, store
+from manga_pipeline.junk import auto_rules, frames, logo_units, ml_scorer, ocr, store
 
 log = logging.getLogger(__name__)
 
@@ -165,6 +165,8 @@ class PageScan(TypedDict):
     aspects: list[float]
     marks: list[logo_units.Logo]
     edge_ocr: NotRequired[dict[str, str]]
+    clip_sha: NotRequired[str]
+    edge_clip: NotRequired[dict[str, str]]
 
 
 class SplitOffers(TypedDict):
@@ -238,6 +240,7 @@ class PageUnit(TypedDict):
     text: NotRequired[str]
     ocr_text: NotRequired[str]
     ocr_height: NotRequired[int]
+    clip: NotRequired[str]
 
 
 class BandUnit(TypedDict):
@@ -776,12 +779,68 @@ def _collect_edge_ocr(sc: PageScan, page: _OnePage) -> list[tuple[str, Image.Ima
     return todo
 
 
+def _collect_edge_clip(
+    sc: PageScan,
+    page: _OnePage,
+    decoded: Mapping[str, Image.Image] = MappingProxyType({}),
+    skip_clip: Container[int] = (),
+) -> list[tuple[str, Image.Image]]:
+    """Return `(page_key, uncropped_image)` for signable non-framed non-offered edge/reserve pages."""
+    todo: list[tuple[str, Image.Image]] = []
+    seen_pages: set[int] = set()
+    for u in sc["edges"]:
+        sig = u["sig"]
+        i = u["page"]
+        if sig is None or u["frame"] is not None or u.get("offered") or i in skip_clip:
+            continue
+        if store.unsignable("page", sig):
+            continue
+        if i not in seen_pages:
+            seen_pages.add(i)
+            key = str(i)
+            todo.append((key, decoded[key] if key in decoded else page(i)))
+    return todo
+
+
+def _attach_clip(
+    sc: PageScan,
+    page: _OnePage,
+    embed: ml_scorer.ClipEmbed,
+    decoded: Mapping[str, Image.Image] = MappingProxyType({}),
+    skip_clip: Container[int] = (),
+) -> None:
+    """Attach scan-time CLIP embeddings (`edge_clip`) and `clip_sha`, reusing already-decoded edge images."""
+    todo = _collect_edge_clip(sc, page, decoded, skip_clip)
+    vecs = embed.embed([im for _, im in todo]) if todo else []
+    sc["edge_clip"] = {key: vec for (key, _), vec in zip(todo, vecs, strict=True)}
+    sc["clip_sha"] = embed.clip_sha
+
+
+def attach_page_clip(
+    sc: PageScan | SplitScan,
+    paths: Sequence[Path],
+    embed: ml_scorer.ClipEmbed,
+    *,
+    skip_clip: Container[int] = (),
+) -> None:
+    """Attach scan-time CLIP embeddings (`edge_clip`, `clip_sha`) to an unsplit page scan."""
+    if sc["split"] is True:
+        return
+    _attach_clip(sc, _OnePage(paths), embed, skip_clip=skip_clip)
+
+
 def attach_page_ocr(
     sc: PageScan | SplitScan,
     paths: Sequence[Path],
     ocr_texts: Callable[[Sequence[Image.Image]], list[str]],
+    *,
+    embed: ml_scorer.ClipEmbed | None = None,
+    skip_clip: Container[int] = (),
 ) -> None:
-    """Attach band metrics/QR/OCR (`meta`) and edge/reserve page OCR (`edge_ocr`) in 1 batched OCR call."""
+    """Attach band metrics/QR/OCR (`meta`), edge/reserve page OCR (`edge_ocr`), and optional CLIP embeddings.
+
+    Reuses 1 `_OnePage(paths)` decode cache across band OCR, edge OCR, and scan-time CLIP embedding.
+    """
     if sc["split"] is True:
         return
     page = _OnePage(paths)
@@ -789,24 +848,26 @@ def attach_page_ocr(
     edge_todo = _collect_edge_ocr(sc, page)
     if not band_todo and not edge_todo:
         sc["edge_ocr"] = {}
-        return
-    n_bands = len(band_todo)
-    try:
-        read = ocr_texts([im for _, im, _, _ in band_todo] + [im for _, im in edge_todo])
-    except ocr.OcrError as e:
-        if e.index < n_bands:
-            b = band_todo[e.index][0]
-            where = next(
-                (f"page {p} {b['where']} band" for p, listed in sc["bands"].items() if any(x is b for x in listed)),
-                f"{b['where']} band",
-            )
-        else:
-            where = f"edge page {edge_todo[e.index - n_bands][0]}"
-        msg = f"OCR of {where} failed: {type(e.cause).__name__}: {e.cause}"
-        raise RuntimeError(msg) from e
-    for (b, _, metrics, urls), txt in zip(band_todo, read[:n_bands], strict=True):
-        b["meta"] = {**metrics, "ocr_text": txt, "qr_urls": urls}
-    sc["edge_ocr"] = {key: txt for (key, _), txt in zip(edge_todo, read[n_bands:], strict=True)}
+    else:
+        n_bands = len(band_todo)
+        try:
+            read = ocr_texts([im for _, im, _, _ in band_todo] + [im for _, im in edge_todo])
+        except ocr.OcrError as e:
+            if e.index < n_bands:
+                b = band_todo[e.index][0]
+                where = next(
+                    (f"page {p} {b['where']} band" for p, listed in sc["bands"].items() if any(x is b for x in listed)),
+                    f"{b['where']} band",
+                )
+            else:
+                where = f"edge page {edge_todo[e.index - n_bands][0]}"
+            msg = f"OCR of {where} failed: {type(e.cause).__name__}: {e.cause}"
+            raise RuntimeError(msg) from e
+        for (b, _, metrics, urls), txt in zip(band_todo, read[:n_bands], strict=True):
+            b["meta"] = {**metrics, "ocr_text": txt, "qr_urls": urls}
+        sc["edge_ocr"] = {key: txt for (key, _), txt in zip(edge_todo, read[n_bands:], strict=True)}
+    if embed is not None:
+        _attach_clip(sc, page, embed, dict(edge_todo), skip_clip)
 
 
 def scan(
@@ -1297,6 +1358,7 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
     person_cut = {int(p) for p, found in sc["bands"].items() if any(b.get("offered", False) for b in found)}
     ocr_exempt = person_cut | offered_bands | joined | band.too_much
     edge_ocr = sc.get("edge_ocr", {})
+    edge_clip = sc.get("edge_clip", {})
     undecided: list[PageUnit] = []
     for i, (kind, key) in sorted(edge.undecided.items()):
         if i in drops:
@@ -1313,6 +1375,8 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
             if kept_txt:
                 unit["ocr_text"] = kept_txt
                 unit["ocr_height"] = (crop_box[3] - crop_box[1]) if crop_box is not None else sizes[i][1]
+            if kind == "page" and crop_box is None and i not in offered and (clip_b64 := edge_clip.get(str(i))):
+                unit["clip"] = clip_b64
         undecided.append(unit)
     return {
         "edit": {

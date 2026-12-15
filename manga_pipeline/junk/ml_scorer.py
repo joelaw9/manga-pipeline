@@ -5,11 +5,13 @@ Loads a versioned model bundle from `<paths.ml_models>/<junk.ml_model>/` lazily 
 hashes on load, and exposes `embed_rgb_batch` and `score`.
 """
 
+import base64
+import binascii
 import hashlib
 import json
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
@@ -20,7 +22,7 @@ from numpy.typing import NDArray
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
-from manga_pipeline import config, errors
+from manga_pipeline import config, db, errors
 from manga_pipeline.junk import ml_features, ocr, store
 
 log = logging.getLogger(__name__)
@@ -32,6 +34,13 @@ MIN_BANK = 1000  # scoring refuses below this many bank rows: the kNN features w
 # and 1 in AUDIT_JUNK_EVERY of the junk hits Auto-JUNK would write stay candidates for review (plan ml-audit, D2).
 AUDIT_KEEP_EVERY = 10
 AUDIT_JUNK_EVERY = 20
+# Semantic CLIP candidate trigger thresholds (SPEC "Junk decisions", Candidates): candidate sourcing only, never direct
+# auto-junk. Strip blocks are capped at SEMANTIC_BLOCK_MAX_PX (unjoined only) so tall multi-panel chunks never squash.
+SEMANTIC_OTHER_MIN = 0.85
+SEMANTIC_OWN_MIN = 0.95
+SEMANTIC_MARGIN_MIN = 0.03
+SEMANTIC_PAGE_LIN_MIN = 0.95
+SEMANTIC_BLOCK_MAX_PX = 1600
 _CLIP_SIZE = 224
 # What onnxruntime raises when it cannot load or run a model: a bundle defect, made `ValueError` at the load.
 _ORT_ERRORS = (
@@ -86,6 +95,33 @@ class Score(NamedTuple):
 
     prob: float
     verdict: Literal["junk", "keep"] | None
+
+
+class SemanticHit(NamedTuple):
+    """Result of semantic CLIP candidate triggering on 1 undecided unit."""
+
+    reasons: list[str]
+    cited: list[int]
+    own_series: bool
+
+
+class SemanticSpec(NamedTuple):
+    """Manifest-only inputs needed for decide-time semantic CLIP matching (no ONNX session loaded)."""
+
+    model_id: str
+    clip_sha: str
+    lin_w: NDArray[np.float32]
+    lin_b: float
+
+
+class ClipEmbed(NamedTuple):
+    """Scan-time CLIP embedder bundle: the model's `clip_sha256` and batched image->base64-float16 encoder."""
+
+    clip_sha: str
+    embed: Callable[[Sequence[Image.Image]], list[str]]
+
+
+type SemanticLookup = Callable[[str, str], SemanticHit | None]  # (clip_b64, kind) -> SemanticHit | None
 
 
 class Bundle(NamedTuple):
@@ -228,6 +264,167 @@ def read_meta(cfg: config.Config) -> Meta:
     if m["model_id"] != want_id:
         return Meta(None, None, f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}")
     return Meta(m.get("trained_at"), m["clip_sha256"], None)
+
+
+def read_semantic_spec(cfg: config.Config) -> SemanticSpec | None:
+    """Return manifest-only semantic matching parameters, or None when `junk.ml_model` is empty.
+
+    Reads only `manifest.json` (no ONNX load, no 89 MB hash). Raises `Unreachable("ml_model")` if the configured
+    bundle's manifest is missing, unreadable, invalid, or mismatched.
+    """
+    folder = bundle_dir(cfg)
+    if folder is None:
+        return None
+    want_id = cfg["junk"]["ml_model"].strip()
+    if _loaded and _loaded[0].folder == folder and _loaded[0].manifest["model_id"] == want_id:
+        b = _loaded[0]
+        return SemanticSpec(b.manifest["model_id"], b.manifest["clip_sha256"], b.lin_w, b.lin_b)
+    try:
+        m = read_manifest(folder / MANIFEST_NAME)
+    except (OSError, ValueError) as e:
+        raise errors.Unreachable(SERVICE, str(e)) from e
+    if m["model_id"] != want_id:
+        raise errors.Unreachable(SERVICE, f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}")
+    return SemanticSpec(
+        m["model_id"], m["clip_sha256"], np.asarray(m["linear_weights"], dtype=np.float32), m["linear_bias"]
+    )
+
+
+def encode_embedding(raw_f16: bytes) -> str:
+    """Encode raw float16 embedding bytes into an ASCII base64 string for `junk_scan` storage."""
+    if not raw_f16 or len(raw_f16) % 2 != 0:
+        msg = f"float16 embedding byte length must be positive and even, got {len(raw_f16)}"
+        raise ValueError(msg)
+    return base64.b64encode(raw_f16).decode("ascii")
+
+
+def decode_embedding(encoded: str) -> NDArray[np.float32]:
+    """Decode an ASCII base64 float16 embedding into a validated L2-normalized float32 vector."""
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as e:
+        msg = f"invalid base64 CLIP embedding: {e}"
+        raise ValueError(msg) from e
+    if not raw or len(raw) % 2 != 0:
+        msg = f"invalid float16 CLIP embedding byte length: {len(raw)}"
+        raise ValueError(msg)
+    vec = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+    if not np.all(np.isfinite(vec)):
+        msg = "CLIP embedding contains non-finite values"
+        raise ValueError(msg)
+    norm = float(np.linalg.norm(vec))
+    if not math.isfinite(norm) or norm <= 0.0:
+        msg = "CLIP embedding has zero norm"
+        raise ValueError(msg)
+    return (vec / norm).astype(np.float32)
+
+
+def _lin_prob(emb: NDArray[np.float32], lin_w: NDArray[np.float32], lin_b: float) -> float:
+    logit = float(np.dot(emb, lin_w)) + lin_b
+    return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
+
+
+def _semantic_knn_hits(
+    emb: NDArray[np.float32],
+    series_key: str,
+    bank: store.EmbeddingBank,
+) -> tuple[list[str], list[int], bool]:
+    """Evaluate other-series and own-series CLIP kNN candidate triggers against `bank`."""
+    reasons: list[str] = []
+    cited: list[int] = []
+    own_series = False
+    sims = emb @ bank.matrix.T
+    code = bank.code_of.get(series_key, -1) if series_key else -1
+    other = bank.codes != code
+    own = (bank.codes == code) if code >= 0 else np.zeros(bank.matrix.shape[0], dtype=bool)
+    junk = bank.y == 1
+    keep = bank.y == 0
+
+    other_j = other & junk
+    if np.any(other_j):
+        oj = np.where(other_j, sims, np.float32(-np.inf))
+        best_oj = int(np.argmax(oj))
+        other_max_junk = float(oj[best_oj])
+        other_k = other & keep
+        other_max_keep = float(np.max(sims[other_k])) if np.any(other_k) else -1.0
+        other_margin = other_max_junk - other_max_keep
+        if other_max_junk >= SEMANTIC_OTHER_MIN and other_margin >= SEMANTIC_MARGIN_MIN:
+            cid = int(bank.ids[best_oj])
+            ser = str(bank.series[best_oj]) or "global"
+            reasons.append(
+                f"CLIP similarity to decision {cid} ({ser}) {other_max_junk:.3f}, margin {other_margin:+.3f}"
+            )
+            cited.append(cid)
+
+    own_j = own & junk
+    if np.any(own_j):
+        own_scores = np.where(own_j, sims, np.float32(-np.inf))
+        best_own = int(np.argmax(own_scores))
+        own_max_junk = float(own_scores[best_own])
+        all_max_keep = float(np.max(sims[keep])) if np.any(keep) else -1.0
+        own_margin = own_max_junk - all_max_keep
+        if own_max_junk >= SEMANTIC_OWN_MIN and own_margin >= SEMANTIC_MARGIN_MIN:
+            cid = int(bank.ids[best_own])
+            reasons.append(f"CLIP similarity to own decision {cid} {own_max_junk:.3f}, margin {own_margin:+.3f}")
+            if cid not in cited:
+                cited.append(cid)
+            own_series = True
+
+    return reasons, cited, own_series
+
+
+def semantic_match(
+    emb: NDArray[np.float32],
+    series_key: str,
+    kind: str,
+    bank: store.EmbeddingBank,
+    spec: SemanticSpec,
+) -> SemanticHit | None:
+    """Evaluate semantic CLIP candidate triggers on 1 undecided unit; pure over embedding, bank, and linear probe."""
+    if emb.ndim != 1 or emb.shape[0] != spec.lin_w.shape[0] or not np.all(np.isfinite(emb)):
+        msg = f"invalid CLIP embedding shape {emb.shape} for linear weights {spec.lin_w.shape}"
+        raise ValueError(msg)
+    reasons: list[str] = []
+    cited: list[int] = []
+    own_series = False
+    if bank.matrix.shape[0] > 0:
+        if bank.matrix.shape[1] != emb.shape[0]:
+            msg = f"CLIP embedding dim {emb.shape[0]} != bank dim {bank.matrix.shape[1]}"
+            raise ValueError(msg)
+        reasons, cited, own_series = _semantic_knn_hits(emb, series_key, bank)
+    if kind == "page":
+        prob = _lin_prob(emb, spec.lin_w, spec.lin_b)
+        if prob >= SEMANTIC_PAGE_LIN_MIN:
+            reasons.append(f"CLIP linear score {prob:.3f} ({spec.model_id})")
+    return SemanticHit(reasons, cited, own_series) if reasons else None
+
+
+def make_semantic_lookup(
+    cfg: config.Config,
+    conn: db.Connection,
+    series_key: str,
+) -> tuple[str, SemanticLookup] | None:
+    """Return `(clip_sha, lookup)` for decide-time semantic CLIP candidate triggering, or None when ML is disabled.
+
+    Reads only `manifest.json` upfront (zero ONNX session load) and loads `store.embeddings` lazily on the first
+    undecided unit that carries a scan-time CLIP vector, enforcing `MIN_BANK` there.
+    """
+    spec = read_semantic_spec(cfg)
+    if spec is None:
+        return None
+    cached_bank: list[store.EmbeddingBank] = []
+
+    def lookup(clip_b64: str, kind: str) -> SemanticHit | None:
+        if not cached_bank:
+            bank = store.embeddings(conn, spec.clip_sha)
+            if bank.matrix.shape[0] < MIN_BANK:
+                msg = f"embedding bank has {bank.matrix.shape[0]} row(s) (< {MIN_BANK}) for CLIP {spec.clip_sha[:12]}"
+                raise errors.Unreachable(SERVICE, msg)
+            cached_bank.append(bank)
+        emb = decode_embedding(clip_b64)
+        return semantic_match(emb, series_key, kind, cached_bank[0], spec)
+
+    return spec.clip_sha, lookup
 
 
 def check_bundle(cfg: config.Config) -> str | None:
@@ -448,8 +645,7 @@ def score(
         emb = _embed_with_bundle(b, inp.rgb)
     except _ORT_ERRORS as e:
         raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
-    logit = float(np.dot(emb, b.lin_w)) + b.lin_b
-    lin_prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
+    lin_prob = _lin_prob(emb, b.lin_w, b.lin_b)
     phash = ml_features.phash_features(inp.kind, inp.key, inp.series_key, index)
     tab = ml_features.tabular_vector(
         ml_features.TabularInput(inp.kind, ml_features.pixels(inp.rgb), inp.where, inp.is_joined, inp.text, phash),

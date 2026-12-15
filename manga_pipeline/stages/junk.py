@@ -104,18 +104,41 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         _sync_override_layout(ctx, series["id"], series["rules_key"])
     except volumes.VolumeError as e:
         return workflow.NeedsHuman(str(e))
-    row = current_scan(ctx.conn, chapter)
+    row = current_scan(ctx.conn, chapter, clip_sha=want_clip_sha(ctx.cfg))
     return scan(ctx, chapter, series, key) if row is None else decide(ctx, chapter, key, row)
 
 
-def current_scan(conn: db.Connection, chapter: db.Row) -> db.Row | None:
-    """Return the chapter's junk_scan row when it is current (workflow.SCANNED), else None.
+def want_clip_sha(cfg: config.Config) -> str:
+    """Return the configured ML bundle's CLIP sha256 (manifest-only), or '' when `junk.ml_model` is empty."""
+    spec = ml_scorer.read_semantic_spec(cfg)
+    return "" if spec is None else spec.clip_sha
+
+
+def _clip_embedder(cfg: config.Config) -> ml_scorer.ClipEmbed | None:
+    """Return the scan-time CLIP embedder for `cfg`, or None when `junk.ml_model` is empty.
+
+    Loads the bundle upfront so a missing/corrupt bundle fails fast as `Unreachable("ml_model")` before extracting the
+    download from the share.
+    """
+    if not cfg["junk"]["ml_model"].strip():
+        return None
+    sha = ml_scorer.clip_sha256(cfg)
+
+    def embed(ims: Sequence[Image.Image]) -> list[str]:
+        raw = ml_scorer.embed_rgb_batch(cfg, [fit_unit_rgb(im) for im in ims])
+        return [ml_scorer.encode_embedding(b) for b in raw]
+
+    return ml_scorer.ClipEmbed(sha, embed)
+
+
+def current_scan(conn: db.Connection, chapter: db.Row, *, clip_sha: str = "") -> db.Row | None:
+    """Return the chapter's junk_scan row when it is current (workflow.scanned_sql), else None.
 
     Current: same series, same content digest, holding logos (marks), for an unsplit page scan holding halved pairs
-    (halves), for a stitched page scan with offered pages holding offers.content, for a strip scan holding short blocks
-    (short), and made under the series' layout.
+    (halves) and edge OCR (edge_ocr), for a stitched page scan with offered pages holding offers.content, for a strip
+    scan holding short blocks (short), made under the series' layout, and matching `clip_sha` when non-empty.
     """
-    current = workflow.SCANNED.format(c=sql.Identifier("c"))
+    current = workflow.scanned_sql(sql.Identifier("c"), clip_sha)
     query = sql.SQL("SELECT s.* FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id WHERE c.id = %s AND {}")
     return conn.execute(query.format(current), (chapter["id"],)).fetchone()
 
@@ -313,6 +336,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
     (chapter_scan.offer_problems) or that a keep decision decides (_kept_offers) is needs_human.
     """
     offered = offers(ctx.conn, chapter)
+    embed = _clip_embedder(ctx.cfg)
     work = _scratch(ctx, chapter)
     try:
         cbz = config.to_local(ctx.cfg, chapter["download_path"])
@@ -326,7 +350,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         sc: chapter_scan.Scan
         if layout == "strip":
             junk = ctx.cfg["junk"]
-            sc = chapter_scan.scan_strip(pages, junk["ocr_device"], junk["ocr_workers"])
+            sc = chapter_scan.scan_strip(pages, junk["ocr_device"], junk["ocr_workers"], embed=embed)
             nul = _nul_rows(sc)
             if nul:  # PostgreSQL's jsonb cannot hold it: storing the scan would fail every claim query
                 rows = ", ".join(f"{s}-{e}" for s, e in nul)
@@ -334,12 +358,19 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         else:
             junk = ctx.cfg["junk"]
             uniform = [m["junk_signature"] is None for m in measured]
+
+            def read_ocr(ims: Sequence[Image.Image]) -> list[str]:
+                return ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"])
+
             page_sc = chapter_scan.scan_pages(
                 pages,
                 uniform,
                 _aspects(ctx, series, sizes),
-                page_units.PageOffers(offered.pages, offered.bands),
-                ocr_texts=lambda ims: ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"]),
+                chapter_scan.PageScanOptions(
+                    page_units.PageOffers(offered.pages, offered.bands),
+                    read_ocr,
+                    embed,
+                ),
             )
             nul_bands = _nul_bands(page_sc)
             if nul_bands:  # PostgreSQL's jsonb cannot hold it: storing the scan would fail every claim query
@@ -596,7 +627,8 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     """
     sc = read_scan(row["scan"])
     decisions = store.Decisions(ctx.conn, key)
-    inputs = decide_inputs(ctx.conn, decisions)
+    semantic = ml_scorer.make_semantic_lookup(ctx.cfg, ctx.conn, key)
+    inputs = decide_inputs(ctx.conn, decisions, semantic=semantic)
     memo = inputs.memo
     render = pages.render if sc["layout"] == "strip" else None
     v = verdict(ctx.conn, ctx.cfg, sc, inputs, render)
@@ -667,9 +699,15 @@ class DecideInputs(NamedTuple):
     watermarks: list[str]
     cuts: list[db.Row]
     decisions: store.Decisions
+    semantic: tuple[str, ml_scorer.SemanticLookup] | None = None
 
 
-def decide_inputs(conn: db.Connection, decisions: store.Decisions) -> DecideInputs:
+def decide_inputs(
+    conn: db.Connection,
+    decisions: store.Decisions,
+    *,
+    semantic: tuple[str, ml_scorer.SemanticLookup] | None = None,
+) -> DecideInputs:
     """Return a decide's inputs over a series' decisions, read now (its watermark keys)."""
     memo: Memo = {}
 
@@ -681,7 +719,7 @@ def decide_inputs(conn: db.Connection, decisions: store.Decisions) -> DecideInpu
     known = conn.execute(
         "SELECT key FROM junk_watermark WHERE series_key = %s ORDER BY key", (decisions.series_key,)
     ).fetchall()
-    return DecideInputs(decide_unit, memo, [r["key"] for r in known], decisions.cuts(), decisions)
+    return DecideInputs(decide_unit, memo, [r["key"] for r in known], decisions.cuts(), decisions, semantic)
 
 
 class Verdict(NamedTuple):
@@ -721,7 +759,8 @@ def verdict(
     members = strip_units.rest_members(applied.rest, lambda sig: decisions.judged_keep(images.sig_from_str(sig)))
     if applied.problem:
         return Verdict(applied, members, [], [], [])
-    picks = candidates.select(conn, decisions.series_key, applied.undecided, words)
+    lookup = inputs.semantic[1] if inputs.semantic is not None and sc.get("clip_sha") == inputs.semantic[0] else None
+    picks = candidates.select(conn, decisions.series_key, applied.undecided, words, semantic=lookup)
     limit = cfg["junk"]["review_limit"]
     rows = [candidates.find(conn, decisions, p["kind"], p["key"]) for p in picks]
     held = [r for r in rows if r is not None and (r["verdict"] == "unsure" or candidates.stuck(r, limit))]
@@ -825,6 +864,7 @@ def _ml_record_junk(ml: MlContext, hits: Sequence["Drawn"], bundle_spans: set[tu
             seen_keys.add(pair)
             unique.append(d)
     write_images(ml.ctx, ml.chapter, ml.key, unique)
+    model_id = ml.ctx.cfg["junk"]["ml_model"].strip()
     at = db.now(ml.ctx.conn)
     with db.transaction(ml.ctx.conn):
         workflow.holds_claim(ml.ctx, ml.chapter)
@@ -836,7 +876,7 @@ def _ml_record_junk(ml: MlContext, hits: Sequence["Drawn"], bundle_spans: set[tu
                 "verdict": "junk",
                 "decider": store.ML,
                 "decided_at": at,
-                "source": None,
+                "source": model_id,
                 "images": d.pick.get("folder"),
                 "bundle": (d.pick["kind"], d.pick["key"]) in bundled_keys,
             }
@@ -846,7 +886,7 @@ def _ml_record_junk(ml: MlContext, hits: Sequence["Drawn"], bundle_spans: set[tu
         ]
         if not rows:
             return set()
-        act = store.new_act(ml.ctx.conn, f"ml auto-junk chapter {ml.chapter['id']}", at)
+        act = store.new_act(ml.ctx.conn, f"ml auto-junk {model_id} chapter {ml.chapter['id']}", at)
         store.write(ml.ctx.conn, rows, act)
     log.info("junk ml:auto-junk: chapter %s act %d (%d unit(s))", ml.chapter["id"], act, len(rows))
     return {(r["kind"], r["key"]) for r in rows}
@@ -872,7 +912,7 @@ def ml_keep_outcomes(
     keeps = [(d.pick, s) for d, s in scored if s.verdict == "keep"]
     would: list[tuple[candidates.Candidate, ml_scorer.Score]] = []
     for p, s in keeps:
-        if p.get("recurring"):
+        if p.get("recurring") or p.get("own_semantic"):
             continue
         n_ch = candidates.chapters_showing(ml.ctx.conn, ml.key, seen_kind(p["kind"]), p["key"], cache=seen_cache)
         if n_ch < candidates.RECUR_CHAPTERS:
@@ -971,21 +1011,41 @@ def _log_ml(tag: str, ml: MlContext, p: candidates.Candidate, s: ml_scorer.Score
     log.info("junk ml:%s: chapter %s %s %s (p=%.4f)", tag, ml.chapter["id"], p["kind"], p["key"], s.prob)
 
 
+def _hold_semantic_only(
+    junk_hits: Sequence[tuple["Drawn", ml_scorer.Score]],
+    preds: dict[tuple[str, str], MlPrediction],
+) -> list[tuple["Drawn", ml_scorer.Score]]:
+    """Record semantic-only junk hits as `held` (never Auto-JUNK'd) and return the remaining eligible hits."""
+    eligible: list[tuple[Drawn, ml_scorer.Score]] = []
+    for d, s in junk_hits:
+        if d.pick.get("semantic_only"):
+            _note(preds, d.pick, s, "held")
+        else:
+            eligible.append((d, s))
+    return eligible
+
+
 def _ml_junk_step(
     ml: MlContext,
     v: Verdict,
     junk_hits: Sequence[tuple["Drawn", ml_scorer.Score]],
     preds: dict[tuple[str, str], MlPrediction],
 ) -> set[tuple[str, str]]:
-    """Log shadow hits, or hold back the audit sample and write the rest as `ml` junk; return the keys written."""
+    """Log shadow hits, or hold back the audit sample and write the rest as `ml` junk; return the keys written.
+
+    Semantic-only candidates are always held (never Auto-JUNK'd) while still recording predictions for calibration.
+    """
+    eligible = _hold_semantic_only(junk_hits, preds)
+    if not eligible:
+        return set()
     if not ml.ctx.cfg["junk"]["ml_auto_junk"]:
-        for d, s in junk_hits:
+        for d, s in eligible:
             _note(preds, d.pick, s, "shadow")
             _log_ml("shadow-junk", ml, d.pick, s)
         return set()
     to_write: list[tuple[Drawn, ml_scorer.Score]] = []
     audit: list[store.ParsedKey] = []
-    for d, s in junk_hits:
+    for d, s in eligible:
         if store.ml_retired_matching(ml.ctx.conn, ml.key, d.pick["kind"], d.pick["key"]):
             _note(preds, d.pick, s, "held")  # a person undid ML junk on a unit like it
         elif ml_scorer.audited(ml.key, d.pick["kind"], d.pick["key"], "junk"):
@@ -1022,7 +1082,7 @@ def _ml_passes(
     junk_hits = [(d, s) for d, s in scored if s.verdict == "junk"]
     if junk_hits and _ml_junk_step(ml, v, junk_hits, preds):
         render = ml.pages.render if ml.sc["layout"] == "strip" else None
-        inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key))
+        inputs = decide_inputs(ml.ctx.conn, store.Decisions(ml.ctx.conn, ml.key), semantic=inputs.semantic)
         v = verdict(ml.ctx.conn, ml.ctx.cfg, ml.sc, inputs, render)
         if v.applied.problem or v.held or not v.picks:
             _note_held_keeps(preds, first)  # no keep step after a re-decide that leaves no pick
@@ -1254,7 +1314,7 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
         sql.SQL(
             "SELECT s.candidates, s.bundles FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id"
             " WHERE c.id = %s AND {}"
-        ).format(workflow.SCANNED.format(c=sql.Identifier("c"))),
+        ).format(workflow.scanned_sql(sql.Identifier("c"), want_clip_sha(ctx.cfg))),
         (chapter["id"],),
     ).fetchone()
     if row is None:

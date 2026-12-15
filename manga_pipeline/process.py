@@ -60,14 +60,20 @@ def work(ctx: workflow.Context) -> None:
             last = _clock()
         return True
 
-    workflow.drain(ctx, STAGES, between=between)
+    try:
+        clip_sha = junk.want_clip_sha(ctx.cfg)
+    except errors.Unreachable as e:
+        log.warning("process: skipping junk: %s", e)
+        ctx.unreachable["junk"] = e.service
+        clip_sha = ""
+    workflow.drain(ctx, STAGES, between=between, clip_sha=clip_sha)
 
 
 def wait_pass(ctx: workflow.Context) -> None:
     """End the junk decision and open copy waits that are over; a pass the share cannot serve is skipped."""
     start = _clock()
     try:
-        decided = workflow.end_waits(ctx, "junk_decision", junk.junk_decision_over)
+        decided = 0 if "junk" in ctx.unreachable else workflow.end_waits(ctx, "junk_decision", junk.junk_decision_over)
         copies = workflow.end_waits(ctx, "open_copy", junk.open_copy_over)
     except errors.Unreachable as e:
         log.warning("process: wait pass skipped: %s", e)
