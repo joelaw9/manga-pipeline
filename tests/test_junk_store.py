@@ -774,9 +774,10 @@ def test_step_0040_names_each_series_by_its_first_folder_and_a_later_folder_leav
         "0040_series_rules_key.sql",
         "0075_junk_refill.sql",
         "0085_sql_audit_indexes.sql",
+        "0106_scan_watermarks_own.sql",
     )
     with monkeypatch.context() as m:
-        schema_without(tmp_path, m, *steps)  # 0075 and 0085 read rules_key
+        schema_without(tmp_path, m, *steps)  # 0075, 0085 and 0106 read rules_key
         old = db.connect(cfg)
         for name, folder in (
             ("win", r"C:\lib\Solo Leveling"),
