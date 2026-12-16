@@ -6,6 +6,7 @@ block under 200 px beside rows a junk decision removed is marked beside (offered
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from manga_pipeline.junk import store as junk_store
 from manga_pipeline.junk import strip_units as su
@@ -158,6 +159,55 @@ def test_the_scan_records_a_signable_short_line_and_no_uniform_one(tmp_path):
     assert [(s["start"], s["end"], s["where"]) for s in sc["short"]] == [(1040, 1070, "head")], sc["short"]
     assert [(b["start"], b["end"]) for b in sc["blocks"]] == [(0, 1000)], "blocks are unchanged (the rest is middle)"
     assert np.asarray(line).std() > 0
+
+
+def flat_run(h, w=200):
+    """Return a faint run: background 220, 1 speck a row (250 or 190) at a moving column.
+
+    Every row has ink (no gap row), the run is not of 1 colour and is signable, but its luma std is under 3 and no pixel
+    is further than 40 from its median: flat.
+    """
+    a = np.full((h, w, 3), 220, np.uint8)
+    for y in range(h):
+        a[y, (y * 37) % w] = 250 if y % 2 else 190
+    return Image.fromarray(a)
+
+
+@budget(3.0, load="fs")
+def test_the_scan_records_no_flat_short_line_and_still_measures_a_tail_one(tmp_path):
+    """A 30 px flat run in the head and in the tail is no short block; the art line still is.
+
+    The tail run's measure stays recorded (the tail rule reads it).
+    """
+    im = fx.stack(
+        fx.webtoon_page((200, 1000), seed=1), (40,), fx.blob(3, (200, 30)), (40,), flat_run(30), (40,),
+        fx.webtoon_page((200, 13000), seed=2), (40,), flat_run(30), (40,), fx.webtoon_page((200, 1000), seed=4),
+    )  # fmt: skip
+    m = su.measure_piece(flat_run(30))
+    assert m["sig"] is not None, f"the run is not uniform and signable (a short block before the change): {m}"
+    assert su.flat(m), f"the run is flat: {m}"
+    sc = su.scan(save_one(tmp_path, im))
+    assert [(s["start"], s["end"]) for s in sc["short"]] == [(1040, 1070)], sc["short"]
+    assert "14220:14250" in sc["measured"], "a tail block is measured, flat or not"
+
+
+@budget(3.0, load="fs")
+def test_a_kept_flat_run_no_longer_stops_the_beside_walk(tmp_path):
+    """A removed block, a flat run, then a 100 px block 70 rows below the removal: the block is beside the removal.
+
+    The flat run is no unit, so a keep decision on its rows stops nothing.
+    """
+    a, b = fx.blob(3, (200, 60)), fx.blob(5, (200, 100))
+    im = fx.stack(
+        fx.webtoon_page((200, 1000), seed=1), (40,), a, (20,), flat_run(30), (20,), b, (40,),
+        fx.webtoon_page((200, 13000), seed=2),
+    )  # fmt: skip
+    sc = su.scan(save_one(tmp_path, im))
+    key = next(x["sig"] for x in sc["blocks"] if x["start"] == 1040)
+    kept = [("block", s["sig"], "keep", 2) for s in sc["short"]]  # today: the flat run, decided keep
+    got = su.decide(sc, store(("block", key, "junk", 1), *kept))
+    assert beside_rows(got)[0] == [(1170, 1270)], got["undecided"]
+    assert all(u["start"] != 1120 for u in got["undecided"]), "the flat run is offered by nothing"
 
 
 @budget(load="pure")

@@ -441,10 +441,13 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_20_and_names_its_show_cut_settle_and_inspect_forms():
-    """Prompt v20 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_21_and_names_its_show_cut_settle_and_inspect_forms():
+    """Prompt v21 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 20" in text, "the version that keeps bundle credits and junks promo rows and notices"
+    assert "prompt version 21" in text, "the version that keeps featureless units and has no sliver rule"
+    assert "A thin sliver" not in text, "no sliver rule: a featureless unit is content"
+    assert "units holding no text, logo or drawing that can be told to be a junk" in text, "Content stays names them"
+    assert 'A featureless unit (see "Content\n   stays") is never unsure' in text, "step 2 never holds them unsure"
     assert "official staff" in text, "and the credit rows and warning"
     forms = (
         "{prefix} show ID [ID ...]",
