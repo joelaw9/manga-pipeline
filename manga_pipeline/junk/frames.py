@@ -74,6 +74,38 @@ def matches(a: Frame, b: Frame) -> bool:
     return abs(a.aspect - b.aspect) <= ASPECT_TOL * max(a.aspect, b.aspect) and distance(a, b) <= RMS_MAX
 
 
+# matches_many's exact form of RMS <= RMS_MAX: the sum of squared differences (an integer) <= RMS_MAX^2 * cells * 3.
+# Every partial sum is an integer below 2^53, so distance's float mean is that sum / (cells * 3) correctly rounded,
+# and its sqrt is <= RMS_MAX exactly when the sum is <= _SUM_MAX.
+_SUM_MAX = RMS_MAX**2 * CELLS * 3
+_BLOCK = 66  # values per block sum (CELLS * 3 = 48 blocks of 66)
+
+
+def block_sums(vecs: NDArray[np.uint8]) -> NDArray[np.int64]:
+    """Return each frame vector's block sums (_BLOCK values each), matches_many's coarse bound's input."""
+    return vecs.reshape(vecs.shape[0], vecs.shape[1] // _BLOCK, _BLOCK).sum(axis=2, dtype=np.int64)
+
+
+def matches_many(
+    vecs: NDArray[np.uint8], sums: NDArray[np.int64], aspects: NDArray[np.float64], f: Frame
+) -> NDArray[np.bool_]:
+    """Return which stored frames match f (matches, row by row): 1 bool per row of vecs.
+
+    sums: block_sums(vecs). A row is dropped first when its aspect fails, then when its block sums prove its squared
+    difference over _SUM_MAX (Cauchy-Schwarz: a block's squared differences sum to at least its sum's difference
+    squared over _BLOCK), then the exact integer sum decides.
+    """
+    out = np.abs(aspects - f.aspect) <= ASPECT_TOL * np.maximum(aspects, f.aspect)
+    q = f.vec.astype(np.int64)
+    pos = np.flatnonzero(out)
+    coarse = ((sums[pos] - block_sums(f.vec[None, :])) ** 2).sum(axis=1)
+    out[pos[coarse > _SUM_MAX * _BLOCK]] = False
+    pos = np.flatnonzero(out)
+    d = vecs[pos].astype(np.int64) - q
+    out[pos[(d * d).sum(axis=1) > _SUM_MAX]] = False
+    return out
+
+
 def from_bytes(blob: bytes, aspect: float) -> Frame:
     """Frame from its stored bytes. A vector of another length was made with other geometry: ValueError."""
     vec = np.frombuffer(blob, np.uint8)
