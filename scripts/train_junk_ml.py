@@ -734,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache", type=Path, default=None, help=f"Cache folder (default {CACHE_DEFAULT})")
     ap.add_argument("--rebuild-cache", action="store_true", help="Ignore existing cache and rebuild from decided/")
     ap.add_argument("--out", type=Path, default=None, help="New bundle folder; its name is the model id")
-    ap.add_argument("--keep-oof-target", type=float, default=0.99)  # D1 of plan ml-context-features, the user's
+    ap.add_argument("--keep-oof-target", type=float, default=0.98)  # D1 of plan ml-context-features, the user's (v6)
     ap.add_argument("--junk-oof-target", type=float, default=0.995)
     args = ap.parse_args(argv)
     try:
