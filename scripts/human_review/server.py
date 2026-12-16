@@ -34,7 +34,7 @@ from manga_pipeline.clients import http, kavita
 from manga_pipeline.junk import candidates, store
 from scripts.human_review import marks, refresh
 
-log = logging.getLogger("scripts.human_review.server")
+log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
 
 REFRESH_MIN = 15
 PORT = 8765
@@ -144,12 +144,14 @@ class Refresher:
             else:
                 kept = conn.execute(refresh.KEPT_SINCE, (self._kept_max,)).fetchall()
         newer = [r for r in kept if r["id"] > self._kept_max]
+        rest = [r for r in bare if r["id"] in self._looked]  # looked at before against the older kept rows
+        if newer and rest:
+            self._twins |= refresh.twins(newer, rest)
+        if newer:
+            self._kept_max = max(r["id"] for r in newer)
         if fresh:
             self._twins |= refresh.twins(kept, fresh)
             self._looked |= {r["id"] for r in fresh}
-        if newer:
-            self._twins |= refresh.twins(newer, [r for r in bare if r["id"] not in {f["id"] for f in fresh}])
-            self._kept_max = max(r["id"] for r in newer)
         units = {refresh.unit_of(r) for r in active}
         self._twins = {u: f for u, f in self._twins.items() if u in units}
         return dict(self._twins)
@@ -175,9 +177,11 @@ class Refresher:
             read = refresh.read(conn, self._state)
         started = time.monotonic()
         reason = None if self._state is None else refresh.stale(self._state, read)
-        if self._state is not None and reason is None:
+        state = self._state
+        full_pass = state is None or reason is not None
+        if state is not None and reason is None:
             try:
-                redone = len(refresh.tick(self._state, read))
+                redone = len(refresh.tick(state, read))
             except Exception:
                 self._state = None  # a tick that failed part way leaves the map neither old nor new: a full pass next
                 raise
@@ -187,12 +191,10 @@ class Refresher:
                 log.warning("refresh: full pass, %s", reason)
                 with db.read_only_snapshot(self.cfg) as conn:
                     read = refresh.read(conn, None)
-            self._state = refresh.full(read)
+            state = self._state = refresh.full(read)
             self._looked, self._kept_max, self._twins = set(), 0, {}
-            self.result = Result(self.result.stats, {}, {}, self.result.baseline, self.result.done, self.result.at)
-            log.info("refresh full pass: %d units in %.0fs", len(self._state.answers), time.monotonic() - started)
-        self._watch = watch
-        texts = dict(self.result.texts)  # read once per folder; a full pass reads all again (a backfill's text)
+            log.info("refresh full pass: %d units in %.0fs", len(state.answers), time.monotonic() - started)
+        texts = {} if full_pass else dict(self.result.texts)  # once per folder; a full pass reads all again
         for row in read.active:
             if row["images"] and row["images"] not in texts:
                 texts[row["images"]] = _read_text(self._root, row["images"])
@@ -201,13 +203,14 @@ class Refresher:
             if folder not in texts:
                 texts[folder] = _read_text(self._root, folder)
         self.result = Result(
-            stats=refresh.stats(self._state, read.active),
+            stats=refresh.stats(state, read.active),
             texts=texts,
             twins=twins,
-            baseline=self._state.max_decision,
+            baseline=state.max_decision,
             done=True,
             at=time.strftime("%Y-%m-%d %H:%M:%S"),
         )
+        self._watch = watch  # last: a refresh that failed is tried again at the next interval
 
     def run(self) -> None:
         """Refresh at once, then every REFRESH_MIN; a failure keeps the last result and shows its error."""
@@ -309,10 +312,11 @@ class App:
             names = dict(conn.execute("SELECT rules_key, name FROM series WHERE rules_key IS NOT NULL").fetchall())
         active = next((r for r in rows if r["superseded_by"] is None and r["retired_by"] is None), None)
         info: dict[str, Json] = {}
-        if active is not None and active["images"]:
+        folder = (active["images"] if active is not None else None) or self.refresher.result.twins.get(unit)
+        if folder:
             for base in (self._root / candidates.DECIDED, self._root):
                 try:
-                    read = candidates.read_info(base / active["images"])
+                    read = candidates.read_info(base / folder)
                 except (OSError, ValueError):
                     continue
                 info = {"text": read.get("text", ""), "reason": read.get("reason", "")}

@@ -255,7 +255,7 @@ def test_a_failed_tick_makes_the_next_refresh_a_full_pass(site, monkeypatch, cap
     with pytest.raises(RuntimeError):
         app.refresher.once()
     monkeypatch.undo()
-    caplog.set_level(logging.INFO, logger="scripts.human_review.server")
+    caplog.set_level(logging.INFO, logger="manga_pipeline.human_review")
     app.refresher.once()
     assert "refresh full pass" in caplog.text, "a map a tick may have left part way is dropped for a full pass"
 
@@ -283,3 +283,20 @@ def test_a_mark_sent_after_a_restart_is_kept(site):
     restarted = server.App(cfg, app.refresher, server.check_folder(cfg), PORT)  # has served no list yet
     status, got = post(restarted, {"units": {item["u"]: item["id"]}, "mark": "later", "note": ""})
     assert (status, got["marks"][item["u"]]["mark"]) == (200, "later"), "a mark names its decision: no list needed"
+
+
+@budget(load="db", seconds=10)
+def test_a_newer_twin_replaces_an_older_one(site):
+    cfg, conn, app, _ = site
+    decide(conn, "T", TWIN, "junk")
+    app.refresher.once()  # T's twin: S's kept images d1
+    folder = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED / "d2"
+    folder.mkdir()
+    (folder / "info.json").write_text(json.dumps({"text": "newer"}), encoding="utf-8")
+    decide(conn, "U", KEY, "junk")
+    with db.transaction(conn):
+        conn.execute("UPDATE junk_decision SET images = 'd2' WHERE series_key = 'U'")
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    twin = next(i for i in data["items"] if i["s"] == "T")
+    assert (twin["img"], twin["t"]) == ("twin", "newer"), "kept images written since are matched and the newest wins"

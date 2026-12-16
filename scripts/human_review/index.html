@@ -909,6 +909,8 @@ function renderItemDetails(unit) {
     return;
   }
   if (d.error) { el.innerHTML = `<span style="color:var(--junk);">${esc(d.error)}</span>`; return; }
+  const ocr = document.getElementById("ocrText");  // the list carries 120 characters; the details the whole text
+  if (ocr && d.info.text) ocr.textContent = d.info.text;
   const ch = c => esc(c[0] || "global") + " / " + esc(c[1]);
   el.innerHTML = `
     <div class="series-list">${d.top.map(s => `<span class="series-tag">${esc(s[0])}<b>${s[1]}</b></span>`).join("") || '<span style="color:var(--muted)">none</span>'}</div>
@@ -1049,7 +1051,7 @@ function renderFocus() {
       <div class="details-grid">
         <div class="detail-box">
           <h3>OCR Text &amp; Candidate Reason</h3>
-          <pre class="ocr-pre">${esc(item.ocr_text || rep.ocr_text || "(no OCR text)")}</pre>
+          <pre class="ocr-pre" id="ocrText">${esc(item.ocr_text || rep.ocr_text || "(no OCR text)")}</pre>
         </div>
         <div class="detail-box">
           <h3>Details (${item.total_series} series)</h3>
