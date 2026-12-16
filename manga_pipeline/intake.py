@@ -22,7 +22,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
 def work(ctx: workflow.Context) -> None:
     """Run 1 intake pass: sync library, discover downloads, check/admit new series, queue conversions, then drain.
 
-    The waits for a re-download, a bulk conversion and a metadata check are ended on the way; the link folders no open
+    The waits for a re-download, a baseline and a metadata check are ended on the way; the link folders no open
     chapter uses are removed before the queue; the chapters go through discover and validate by priority. Kavita
     refusing the API key anywhere in the run queues the key incident at its end (SPEC "Needs human").
     """

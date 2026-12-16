@@ -1,4 +1,4 @@
--- Schema step 0104 (SPEC "State"): the bulk_conversion wait is renamed baseline (a series waits until it has a baseline).
+-- Schema step 0105 (SPEC "State"): the bulk_conversion wait is renamed baseline (a series waits until it has a baseline).
 
 ALTER TABLE chapter DROP CONSTRAINT chapter_waiting_on_check;
 UPDATE chapter SET waiting_on = 'baseline' WHERE waiting_on = 'bulk_conversion';
