@@ -265,6 +265,16 @@ def test_a_decision_near_a_units_key_lists_the_file_and_one_beyond_the_match_dis
 
 
 @budget(load="db", seconds=60)
+def test_a_global_decision_written_after_the_scan_matching_a_unit_lists_the_file(site):
+    file = credit(site, "keep")
+    upsert(site, row(store.GLOBAL, *credit_unit(site), "junk", decided_at=LATER))
+    ((glob,),) = site.rows("SELECT id FROM junk_decision WHERE series_key = %s", store.GLOBAL)
+    (line,) = listed(site)
+    assert line.startswith(f"file {file} "), line
+    assert line.endswith(f": decisions {glob} new"), "a global decision decides the series' units too"
+
+
+@budget(load="db", seconds=60)
 def test_a_changed_layout_is_reported(site):
     credit(site, "keep")
     site.rows("UPDATE series_conversion SET layout = 'strip' RETURNING series_id")
@@ -490,6 +500,75 @@ def test_a_cut_decision_the_edit_names_retired_lists_the_strip_and_one_recorded_
     assert listed(site) == [], "the cut decision active again"
 
 
+@budget(load="pool", seconds=90)
+def test_a_strip_edit_with_a_cut_range_is_listed_for_a_later_global_piece_decision_or_series_block_keep(
+    site, monkeypatch
+):
+    """D8: its decide may have rendered tail pieces the kept scan does not hold; neither decision matches a unit."""
+    data, sc = chained_strip(site, monkeypatch)
+    src = {"file": "c.cbz", "sha256": "a" * 64}
+    text = chain_text("below", span_segment(strip_rows(data), tuple(sc["spans"][-1])), src=src)
+    cut = row("Long", "cut", chains.key_span(chains.parse(text)), "junk", decided_at="2026-11-01T00:00:00+00:00")
+    imported(site.cfg, {**cut, "chain": text, "credit": False})
+    decide_junk(site.cfg, "keep")
+    confirmed(site)
+    ((edit,),) = site.rows("SELECT edit FROM chapter_edit")
+    assert "cut" in {r["why"] for r in json.loads(edit)["strip_removed"]}, "set up: a cut range"
+    upsert(site, row("Beta", "block", FAR, "keep", decided_at=LATER))
+    assert listed(site) == [], "another series' block keep is not the series'"
+    upsert(site, row(store.GLOBAL, "piece", FAR, "junk", decided_at=LATER))
+    ((piece,),) = site.rows("SELECT id FROM junk_decision WHERE kind = 'piece' AND series_key = %s", store.GLOBAL)
+    (line,) = listed(site)
+    assert line.endswith(f": decisions {piece} new"), line
+    upsert(site, row("Long", "block", FAR, "keep", decided_at=LATER))
+    ((keep,),) = site.rows(
+        "SELECT id FROM junk_decision WHERE kind = 'block' AND series_key = 'Long' AND key = %s", FAR
+    )
+    (line,) = listed(site)
+    assert line.endswith(f": decisions {piece} new, {keep} new"), line
+    site.rows(
+        """UPDATE chapter_edit SET edit = jsonb_set(edit::jsonb, '{strip_removed}', (SELECT coalesce(jsonb_agg(x),
+            '[]') FROM jsonb_array_elements(edit::jsonb -> 'strip_removed') x WHERE x ->> 'why' <> 'cut'))::text
+        RETURNING 1"""
+    )
+    assert listed(site) == [], "the cut range taken out: neither decision matches a unit"
+
+
+@budget(load="pool", seconds=90)
+def test_a_strip_edit_whose_match_names_a_chained_decision_is_listed_for_a_later_piece_decision(site, monkeypatch):
+    """D8: a chained decision's match may have rendered tail pieces; the edit's other ranges taken out of it."""
+    _, sc = chained_strip(site, monkeypatch)
+    band = sc["blocks"][-2]  # panel e, in the tail half
+    imported(
+        site.cfg,
+        {
+            **row("Long", "block", band["sig"], "junk", decider="import"),
+            "chain": chain_text("below", {"kind": "edge"}, src=None),
+        },
+    )
+    decide_junk(site.cfg, "keep")
+    confirmed(site)
+    site.rows(
+        """UPDATE chapter_edit SET edit = jsonb_set(edit::jsonb, '{strip_removed}', (SELECT jsonb_agg(x)
+            FROM jsonb_array_elements(edit::jsonb -> 'strip_removed') x WHERE x ->> 'why' = 'match'))::text
+        RETURNING 1"""
+    )
+    ((edit,),) = site.rows("SELECT edit FROM chapter_edit")
+    assert {r["why"] for r in json.loads(edit)["strip_removed"]} == {"match"}, "set up: the chained match alone"
+    assert listed(site) == [], "set up: nothing changed"
+    upsert(site, row(store.GLOBAL, "piece", FAR, "junk", decided_at=LATER))
+    ((piece,),) = site.rows("SELECT id FROM junk_decision WHERE kind = 'piece'")
+    (line,) = listed(site)
+    assert line.endswith(f": decisions {piece} new"), "the named decision's chain counts"
+    site.rows(
+        """UPDATE chapter_edit SET edit = jsonb_set(edit::jsonb, '{strip_removed,0,decision}', '999999')::text
+        RETURNING 1"""
+    )
+    file = file_id(site, "Long")
+    with pytest.raises(errors.CommandError, match=f"file {file}: its edit names junk decision 999999"):
+        late(site)
+
+
 # ---------------------------------------------------------------- the kept scan's clearing and state reset
 
 
@@ -545,7 +624,7 @@ def change(n, *, verdict="junk", decided_at=LATER, active=True, **more):
 
 def kept(units=(), removed=(), **more):
     """Return a strip file's facts: units [(rows, changes)] of key SIG, the edit's removed [(start, end, why)]."""
-    return junk_late.Kept(
+    return junk_late.Facts(
         [(chapter_scan.Unit(more.get("kind", "block"), SIG, rows), list(hits)) for rows, hits in units],
         [(s, e) for s, e, _ in removed],
         {why for _, _, why in removed},

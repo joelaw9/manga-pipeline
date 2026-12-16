@@ -83,7 +83,7 @@ def active_at(change: Change, t: str) -> bool:
     return active
 
 
-class Kept(NamedTuple):
+class Facts(NamedTuple):
     """A candidate file as reasons reads it.
 
     Its units (chapter_scan.unit_keys, then the tail pieces its edit removed), each with the changes matching it; its
@@ -102,7 +102,7 @@ class Kept(NamedTuple):
     layout_now: str | None
 
 
-def reasons(kept: Kept, pieces: Sequence[Change], marks: Collection[str]) -> list[str]:
+def reasons(kept: Facts, pieces: Sequence[Change], marks: Collection[str]) -> list[str]:
     """Return what changed since a file's scan, worded; [] when nothing did.
 
     pieces: the changes of the series' and global piece decisions and of the series' block and probe keeps; marks: the
@@ -126,7 +126,7 @@ def reasons(kept: Kept, pieces: Sequence[Change], marks: Collection[str]) -> lis
     return out
 
 
-def _changed(kept: Kept, pieces: Sequence[Change]) -> dict[int, str]:
+def _changed(kept: Facts, pieces: Sequence[Change]) -> dict[int, str]:
     """Return {decision id: "new" | "gone" | "back"} of the changes that count for a file (reasons)."""
     at = workflow.after(kept.scan_at, -MARGIN)
     strip = kept.layout_then == "strip"
@@ -155,7 +155,7 @@ def _changed(kept: Kept, pieces: Sequence[Change]) -> dict[int, str]:
     return changed
 
 
-def _learned(kept: Kept, marks: Collection[str]) -> int:
+def _learned(kept: Facts, marks: Collection[str]) -> int:
     """Return how many watermark keys learned since the scan match a strip unit or a decision a match range names."""
     keys = [u.key for u, _ in kept.units if u.kind != "logo"] + [k for k, _ in kept.named_matches]
     sigs = [s for s in map(images.sig_from_str, keys) if not images.unsignable(s)]
@@ -251,19 +251,21 @@ def _judge(f: db.Row, series: _Series, named: dict[int, tuple[str, bool]]) -> st
         msg = f"file {f['id']}: its edit cannot be read: {e}"
         raise errors.CommandError(msg) from e
     removed = edit["strip_removed"]
-    try:
+    try:  # the kept scan is unchecked JSON: a missing or mistyped field fails here
         sc = junk_stage.read_scan(f["scan"])
-        units = chapter_scan.unit_keys(sc) + [
-            chapter_scan.Unit("piece", r["hash"], (r["start"], r["end"]))
-            for r in removed
-            if r["why"] == "piece" and "hash" in r
-        ]
-        matched = [(u, _matching(series, u)) for u in units]
+        scanned = [(u, store.parse_key(u.kind, u.key)) for u in chapter_scan.unit_keys(sc)]
         layout = sc["layout"]
-    except Exception as e:
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
         msg = f"file {f['id']}: its kept scan cannot be read: {e!r}"
         raise errors.CommandError(msg) from e
-    kept = Kept(
+    pieces = [
+        chapter_scan.Unit("piece", r["hash"], (r["start"], r["end"]))
+        for r in removed
+        if r["why"] == "piece" and "hash" in r
+    ]
+    units = scanned + [(u, store.parse_key(u.kind, u.key)) for u in pieces]
+    matched = [(u, _matching(series, u, parsed)) for u, parsed in units]
+    kept = Facts(
         matched,
         [(r["start"], r["end"]) for r in removed],
         {r["why"] for r in removed},
@@ -272,7 +274,7 @@ def _judge(f: db.Row, series: _Series, named: dict[int, tuple[str, bool]]) -> st
             for r in removed
             if r["why"] == "cut" and "decision" in r and r["decision"] in series.by_id
         ],
-        [named[r["decision"]] for r in removed if r["why"] == "match" and "decision" in r],
+        [_named(f, named, r["decision"]) for r in removed if r["why"] == "match" and "decision" in r],
         f["scan_at"],
         layout,
         list(f["scan_watermarks"] or []),
@@ -285,9 +287,16 @@ def _judge(f: db.Row, series: _Series, named: dict[int, tuple[str, bool]]) -> st
     return f"file {f['id']} {f['library_path']}: {'; '.join(found)}{original}"
 
 
-def _matching(series: _Series, unit: chapter_scan.Unit) -> list[Change]:
-    """Return the series' and global changes matching a unit's key as the lookup matches (store.Index.matching)."""
-    parsed = store.parse_key(unit.kind, unit.key)
+def _named(f: db.Row, named: dict[int, tuple[str, bool]], decision: int) -> tuple[str, bool]:
+    """Return (key, chained) of the decision a file's match range names; errors.CommandError when there is none."""
+    if decision not in named:
+        msg = f"file {f['id']}: its edit names junk decision {decision}, which does not exist"
+        raise errors.CommandError(msg)
+    return named[decision]
+
+
+def _matching(series: _Series, unit: chapter_scan.Unit, parsed: store.ParsedKey) -> list[Change]:
+    """Return the series' and global changes matching a unit's parsed key as the lookup matches (Index.matching)."""
     if store.is_signature(parsed) and images.unsignable(parsed):
         return []
     return [series.by_id[r["id"]] for r in series.idx.matching(store.AGREE_KINDS[unit.kind], parsed)]
