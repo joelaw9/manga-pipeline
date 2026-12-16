@@ -605,7 +605,7 @@ def test_r8_placement_uses_published_files_waits_for_sibling_and_records_note(wo
     # Sibling still at discover -> Waiting
     waiting = run_stage(world, chapter_id)
     assert isinstance(waiting, workflow.Waiting)
-    assert waiting.on == "bulk_conversion"
+    assert waiting.on == "baseline"
 
     # Once sibling leaves discover, R8 places between published 0 and 2 -> 0.5 and stores placed note
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
@@ -649,7 +649,7 @@ def test_discover_unnumbered_notice_records_content_digest_in_handled(tmp_path):
     [
         ("discover", {}, True),
         ("discover", {"status": "claimed", "claimed_by": "process@x"}, True),
-        ("discover", {"status": "waiting", "waiting_on": "bulk_conversion"}, False),
+        ("discover", {"status": "waiting", "waiting_on": "baseline"}, False),
         ("discover", {"status": "needs_human"}, False),
         ("validate", {}, False),
     ],

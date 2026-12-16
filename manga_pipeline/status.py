@@ -81,7 +81,7 @@ def _report(conn: db.Connection, attempt_limit: int) -> list[str]:
         *_runs(conn),
         *_claims(conn),
         *_waits(conn),
-        *_bulk_waits(conn),
+        *_baseline_waits(conn),
         *_unattached(conn),
         *_rewrites(conn, attempt_limit),
         *_conversions(conn),
@@ -145,11 +145,11 @@ def _waits(conn: db.Connection) -> list[str]:
     return lines + ([f"  {r['waiting_on']:<18} {r['n']}" for r in rows] or ["  none"])
 
 
-def _bulk_waits(conn: db.Connection) -> list[str]:
-    lines = ["Series waiting on bulk_conversion:"]
+def _baseline_waits(conn: db.Connection) -> list[str]:
+    lines = ["Series waiting on baseline:"]
     rows = conn.execute(
         """SELECT s.id, s.name, count(*) AS n FROM chapter c JOIN series s ON s.id = c.series_id
-        WHERE c.status = 'waiting' AND c.waiting_on = 'bulk_conversion' GROUP BY s.id ORDER BY s.name"""
+        WHERE c.status = 'waiting' AND c.waiting_on = 'baseline' GROUP BY s.id ORDER BY s.name"""
     ).fetchall()
     return lines + ([f"  {r['name']} (series {r['id']}): {r['n']} chapter(s)" for r in rows] or ["  none"])
 

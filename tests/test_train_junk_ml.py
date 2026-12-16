@@ -8,7 +8,7 @@ import pytest
 from onnx import TensorProto, helper
 from PIL import Image
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, strip_cut
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
 from scripts import train_junk_ml as tr
 
@@ -45,13 +45,26 @@ def test_thresholds_are_picked_on_eligible_rows_only():
     y = np.concatenate([(np.linspace(0.0, 1.0, 40) > 0.5).astype(np.int8), np.r_[np.ones(100), np.zeros(100)]])
     y = y.astype(np.int8)
     eligible = np.r_[np.ones(40, dtype=bool), np.zeros(200, dtype=bool)]
-    junk_t, keep_t = tr.thresholds(oof, y, eligible, (1.0, 1.0))
+    junk_t, keep_t = tr.thresholds(oof, y, eligible, eligible, (1.0, 1.0))
     want = (tr.pick_threshold_high(oof[:40], y[:40], 1.0), tr.pick_threshold_low(oof[:40], y[:40], 1.0))
     assert (junk_t, keep_t) == want, "the thresholds come from the units the gate scores"
     assert (junk_t, keep_t) != (
         tr.pick_threshold_high(oof, y, 1.0),
         tr.pick_threshold_low(oof, y, 1.0),
     ), "the probes would move them"
+
+
+@budget()
+def test_the_keep_threshold_is_picked_on_acted_like_rows():
+    # 40 acted-like rows (keep below 0.5); 40 more eligible rows recurring in 3+ chapters, all keep up to 0.9
+    oof = np.r_[np.linspace(0.0, 1.0, 40), np.linspace(0.0, 0.9, 40)]
+    y = np.r_[(np.linspace(0.0, 1.0, 40) > 0.5), np.zeros(40)].astype(np.int8)
+    eligible = np.ones(80, dtype=bool)
+    acted_like = np.r_[np.ones(40, dtype=bool), np.zeros(40, dtype=bool)]
+    junk_t, keep_t = tr.thresholds(oof, y, eligible, acted_like, (0.9, 0.9))
+    assert keep_t == tr.pick_threshold_low(oof[:40], y[:40], 0.9), "keep: the rows Auto-KEEP acts on"
+    assert keep_t < tr.pick_threshold_low(oof, y, 0.9), "the recurring keeps would raise it"
+    assert junk_t == tr.pick_threshold_high(oof, y, 0.9), "junk: every eligible row"
 
 
 def _folder(root, name, info):
@@ -67,14 +80,31 @@ def _folder(root, name, info):
     ("info", "want"),
     [
         (
-            {"text": "visit site", "reason": "kw", "position": {"where": "bottom", "rows": [100, 260]}},
-            ("visit site", "bottom", True, 160, False),
+            {
+                "text": "visit site",
+                "reason": "kw",
+                "chapters": 2,
+                "position": {"where": "bottom", "rows": [100, 260], "height": 900},
+                "removed": [{"start": 10, "end": 90, "why": "join"}],
+            },
+            ("visit site", "bottom", True, (100, 260), 900, ((10, 90),), 2, False, False),
         ),
-        ({"text": None, "reason": f"x; {candidates.REST_REASON}"}, ("", "", True, -1, True)),
-        (None, ("", "", False, -1, False)),
-        (b"{not json", ("", "", False, -1, False)),
+        (
+            {"text": None, "reason": f"x; {candidates.REST_REASON}"},
+            ("", "", True, (-1, -1), -1, (), -1, True, False),
+        ),
+        (
+            {"text": "", "reason": f"{ml_scorer.OWN_SEMANTIC_REASON} 12 0.970, margin +0.040", "chapters": 1},
+            ("", "", True, (-1, -1), -1, (), 1, False, True),
+        ),
+        (
+            {"text": "", "reason": strip_cut.SOURCE, "chapters": 1, "position": {"where": "head", "rows": [0, 9]}},
+            ("", "head", True, (0, 9), -1, (), 1, False, True),
+        ),
+        (None, ("", "", False, (-1, -1), -1, (), -1, False, False)),
+        (b"{not json", ("", "", False, (-1, -1), -1, (), -1, False, False)),
     ],
-    ids=["info", "rest-no-position", "missing", "corrupt"],
+    ids=["info", "rest-no-position", "own-semantic", "rewrite-decide", "missing", "corrupt"],
 )
 @budget(load="fs")
 def test_prep_row_reads_the_decided_folder(tmp_path, info, want):
@@ -82,7 +112,8 @@ def test_prep_row_reads_the_decided_folder(tmp_path, info, want):
     got = tr.prep_row(db.row(id=7, images="u1"), tmp_path)
     assert got is not None, "a readable unit is prepped"
     u = got.unit
-    assert (u.text, u.where, u.has_info, u.span, u.rest) == want, "info.json fields as stored"
+    got_fields = (u.text, u.where, u.has_info, u.rows, u.height, u.removed, u.chapters, u.rest, u.keep_skipped)
+    assert got_fields == want, "info.json fields as stored"
     assert u.row_id == 7, "the row's id"
     assert got.clip_in.shape == (1, 3, 224, 224), "CLIP's input batch of 1 (ml_scorer.prep_clip)"
     assert (u.pix.width, u.pix.height) == (32, 48), "the unit's size"
@@ -130,11 +161,14 @@ def test_build_cache_round_trips(tmp_path):
         d.mkdir()
         Image.fromarray(rng.integers(0, 255, (24, 24, 3), dtype=np.uint8)).save(d / "unit.png")
     (tmp_path / "c" / "unit.png").write_bytes(b"broken")
+    info = {"chapters": 2, "position": {"rows": [5, 9], "height": 40}, "removed": [{"start": 1, "end": 4}]}
+    (tmp_path / "a" / "info.json").write_text(json.dumps(info), encoding="utf-8")
     rows = [db.row(id=1, images="a"), db.row(id=2, images="b"), db.row(id=3, images="c")]
     clip = _FakeClip()
     c = tr.build_cache(rows, tmp_path, clip)
     assert clip.shapes == [(2, 3, 224, 224)], "a batch is (n, 3, 224, 224): prep_clip's batches of 1 joined"
     assert c.ids.tolist() == [1, 2], "the unreadable unit is left out"
+    assert c.removed.tolist() == [((1, 4),), ()], "the removed ranges, 1 tuple per row"
     assert np.allclose(np.linalg.norm(c.emb, axis=1), 1.0, atol=1e-3), "embeddings are unit length"
     assert np.array_equal(c.emb, c.emb.astype(np.float16).astype(np.float32)), "rounded to float16, as cached"
     cache = tmp_path / "cache.npz"
@@ -253,10 +287,19 @@ def _cached(ids, emb, *, text=None, span=100):
         np.array(text if text is not None else [""] * n, dtype=object),
         np.array(["tail"] * n, dtype=object),
         np.ones(n, dtype=np.int8),
-        np.full(n, span, dtype=np.int32),
+        _rows([span] * n),
+        np.full(n, 5000, dtype=np.int32),
+        tr.object_array([((0, 10),)] * n),
+        np.ones(n, dtype=np.int32),
+        np.zeros(n, dtype=np.int8),
         np.zeros(n, dtype=np.int8),
         np.asarray(emb, dtype=np.float32),
     )
+
+
+def _rows(spans):
+    """Return stored strip rows [1000, 1000 + span) per span, (-1, -1) for a span of -1."""
+    return np.array([(1000, 1000 + s) if s >= 0 else (-1, -1) for s in spans], dtype=np.int32)
 
 
 @budget()
@@ -279,13 +322,28 @@ def test_corpus_marks_the_units_the_gate_scores():
     kinds = ["block", "block", "block", "probe", "band", "piece"]
     rows = [_row(i, "s1", "junk", images=f"u{i}", kind=k) for i, k in enumerate(kinds)]
     c = _cached(range(6), np.zeros((6, DIM)))
-    c = c._replace(span=np.array([100, 900, -1, 100, -1, 20], dtype=np.int32))
+    c = c._replace(rows=_rows([100, 900, -1, 100, -1, 20]))
     c = c._replace(rest=np.array([0, 0, 0, 0, 0, 0], dtype=np.int8))
     assert tr.corpus(c, rows).eligible.tolist() == [True, False, False, False, True, True], (
         "a block of 40 to 800 rows, never a probe; band and piece always"
     )
     c = c._replace(rest=np.array([1, 0, 0, 0, 0, 0], dtype=np.int8))
     assert not tr.corpus(c, rows).eligible[0], "a rest block is never scored"
+
+
+@budget()
+def test_corpus_marks_the_rows_auto_keep_acts_on():
+    rows = [_row(i, "s1", "keep", images=f"u{i}", kind="piece") for i in range(5)]
+    c = _cached(range(5), np.zeros((5, DIM)))
+    c = c._replace(chapters=np.array([0, 2, 3, -1, 1], dtype=np.int32))
+    c = c._replace(keep_skipped=np.array([0, 0, 0, 0, 1], dtype=np.int8))
+    assert tr.corpus(c, rows).acted_like.tolist() == [True, True, False, False, False], (
+        "shown in fewer than RECUR_CHAPTERS chapters, a stored count, no own-series semantic hit"
+    )
+    c = c._replace(rows=_rows([100, 100, 100, 100, 100]), chapters=np.zeros(5, dtype=np.int32))
+    c = c._replace(keep_skipped=np.zeros(5, dtype=np.int8))
+    blocks = [_row(i, "s1", "keep", images=f"u{i}", kind=k) for i, k in enumerate(["block", "probe"] * 2 + ["band"])]
+    assert tr.corpus(c, blocks).acted_like.tolist() == [True, False, True, False, True], "only eligible rows"
 
 
 def _tiny_clip(path):
@@ -364,6 +422,16 @@ def test_main_writes_a_bundle_the_program_loads(trained):
     assert len(manifest["linear_weights"]) == DIM, "the linear probe's weights, 1 per embedding dimension"
     ml_scorer.open_bundle(out, "clip_b32_v9")  # the program loads it
     assert not out.with_name("clip_b32_v9.part").exists(), "the staging folder was renamed"
+
+
+@budget(seconds=30.0, load="pool")
+def test_the_report_judges_keeps_on_acted_like_rows_beside_todays_rule(trained, capsys):
+    cache = trained[1]
+    assert tr.main(["--cache", str(cache), *SEPARABLE_TARGETS]) == 0, "trains and reports"
+    report = capsys.readouterr().out
+    assert "Auto-KEEP on ACTED-LIKE unseen-series items" in report, "keeps are judged on the acted-like rows"
+    assert f"today {tr.TODAY_KEEP * 100:4.1f}%" in report, "beside today's rule, on the same rows"
+    assert "Acted-like (keep threshold rows): train=" in report, "with the acted-like row counts"
 
 
 @budget(load="fs")
@@ -509,6 +577,30 @@ def test_knn_matrix_edge_banks(bank_ser, bank_y):
     got = ml_features.knn_matrix(q, codes[-1:], bank, np.array(bank_y, dtype=np.int8), codes[:-1])
     want = _old_knn(q[0], "own", bank, ["junk" if v else "keep" for v in bank_y], bank_ser)
     assert np.allclose(got[0], want, atol=1e-6), "the edge cases give the old loop's values"
+
+
+@budget()
+def test_keep_lines_judge_every_threshold_on_the_acted_like_test_rows():
+    # train: 30 acted-like rows (keep below 0.5), 30 more eligible rows all keep up to 0.9 (recurring)
+    oof = np.r_[np.linspace(0.0, 1.0, 30), np.linspace(0.0, 0.9, 30)]
+    y = np.r_[(np.linspace(0.0, 1.0, 30) > 0.5), np.zeros(30)].astype(np.int8)
+    split = tr.KeepSplit(oof, y, np.ones(60, dtype=bool), np.r_[np.ones(30, dtype=bool), np.zeros(30, dtype=bool)])
+    # test: 4 acted-like rows at 0.1 (keep), 0.3 (keep), 0.6 (junk), 0.8 (junk); 2 others at 0.1 (junk)
+    probs = np.array([0.1, 0.3, 0.6, 0.8, 0.1, 0.1])
+    y_te = np.array([0, 0, 1, 1, 1, 1], dtype=np.int8)
+    al_te = np.array([True, True, True, True, False, False])
+    lines = tr.keep_lines(split, probs, y_te, al_te, 0.99)
+    today = lines[-1]
+    assert today.label.startswith("today"), "today's rule comes last"
+    assert today.threshold == tr.pick_threshold_low(oof, y, tr.TODAY_KEEP), "today: picked on every eligible row"
+    run = [line for line in lines if line.run]
+    assert len(run) == 1, "1 line is the run's target"
+    assert run[0].threshold == tr.pick_threshold_low(oof[:30], y[:30], 0.99), "the run: picked on acted-like rows"
+    for line in lines:
+        want = int(((probs <= line.threshold) & al_te).sum())
+        assert line.hits == want, f"{line.label}: hits counted on acted-like test rows only"
+        assert line.ok == int(((probs <= line.threshold) & al_te & (y_te == 0)).sum()), f"{line.label}: keeps"
+    assert today.hits > run[0].hits, "today's looser threshold keeps more of the acted-like rows"
 
 
 @budget(load="db")

@@ -51,7 +51,7 @@ def seeded(tmp_path):
             "stuck": add_chapter(
                 conn, ok, "c1", "convert", status="needs_human", attempts=3, last_error="bad page 3", number=1
             ),
-            "waiting": add_chapter(conn, ok, "c2", "junk", status="waiting", waiting_on="bulk_conversion", number=1),
+            "waiting": add_chapter(conn, ok, "c2", "junk", status="waiting", waiting_on="baseline", number=1),
             "ready": add_chapter(conn, ok, "c3", "junk", number=1),
             "held": add_chapter(conn, held, "c1", "validate", number=1),
         }
@@ -69,7 +69,7 @@ def test_status_reports_while_every_part_runs(tmp_path, seeded, capsys):
         "  junk       ready        1",
         "  junk       waiting      1",
         "  convert    needs_human  1",
-        "  bulk_conversion    1",
+        "  baseline           1",
         f"  Alpha (series {ok}): 1 chapter(s)",
         f"  series {held} (Beta): source ids disagree -> retry --series {held}",
         (

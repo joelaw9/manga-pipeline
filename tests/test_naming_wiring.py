@@ -107,7 +107,7 @@ def test_published_file_without_kind_fails_fast_when_naming(world):
 
 
 @budget(load="db", seconds=3)
-def test_a_bulk_conversion_wait_left_at_junk_ends_with_a_baseline(world, monkeypatch):
+def test_a_baseline_wait_left_at_junk_ends_with_a_baseline(world, monkeypatch):
     kavita_id = world.series_without_record("Solo Leveling")
     world.download(world.manga("Solo Leveling"), "Chapter 2", scanlator="Grp")
     with monkeypatch.context() as m:  # an older version, whose partial record made the chapter wait
@@ -115,7 +115,7 @@ def test_a_bulk_conversion_wait_left_at_junk_ends_with_a_baseline(world, monkeyp
         world.run(intake)
     with closing(db.connect(world.cfg)) as conn:  # as an older version left a chapter waiting past validate
         conn.execute("UPDATE chapter SET stage = 'junk'")
-    assert world.rows("SELECT stage, status, waiting_on FROM chapter") == [("junk", "waiting", "bulk_conversion")]
+    assert world.rows("SELECT stage, status, waiting_on FROM chapter") == [("junk", "waiting", "baseline")]
     world.write_record("Solo Leveling", bulk_record("Solo Leveling", kavita_id, []))
     world.run(intake)
     assert world.rows("SELECT stage, status FROM chapter") == [("junk", "ready")]
