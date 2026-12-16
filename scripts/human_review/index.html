@@ -846,7 +846,7 @@ function prefetchNext() {
   }
 }
 
-// Marks are kept by unit: ids are this list's decision ids; ok -> OK, flag -> Later, clear removes the mark.
+// ids are this list's decision ids: ok -> the reviewed tag, flag -> Later (marks.json), clear removes both.
 async function saveReview(ids, action, note = "", advance = false) {
   const marks = { ok: "ok", flag: "later", clear: "clear" };
   // each unit with the decision shown: the server refuses a mark when the unit's decision changed since (409)
@@ -860,6 +860,10 @@ async function saveReview(ids, action, note = "", advance = false) {
   if (res.status === 409) { alert("Not saved: " + json.error); await reloadDataset(); return; }
   if (!res.ok) { alert("Not saved: " + (json.error || res.status)); return; }
   DATA.marks = json.marks;
+  for (const [id, on] of Object.entries(json.reviewed)) {
+    const d = DATA.decisions[id];
+    d.tags = on ? [...new Set([...d.tags, "reviewed"])] : d.tags.filter(t => t !== "reviewed");
+  }
   STATE = statesOf(DATA);
   if (advance && UI.status === "unreviewed") {
     applyFilters(false);
@@ -919,7 +923,7 @@ function renderItemDetails(unit) {
     <div style="font-size:11px; color:var(--muted);">Edit citations: ${d.cites.map(ch).join(" · ") || "none"}</div>
     <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Verdict</th><th>Decider</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
       ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.verdict)}</td><td>${esc(r.decider)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
-        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.no_train ? " · no-train" : ""}</td></tr>`).join("")}
+        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}</td></tr>`).join("")}
     </tbody></table>`;
 }
 
@@ -1199,7 +1203,7 @@ function adapt(raw) {
     const d = {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
       scope: it.s === "" ? "global" : "series", series_key: it.s, decided_at: it.at, source: it.src,
-      has_chain: it.ch, credit: it.cr, bundle: it.b, no_train: it.nt, written_by: it.wb,
+      has_chain: it.ch, credit: it.cr, bundle: it.b, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0, edit_chapters: it.ec || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
@@ -1227,14 +1231,16 @@ function adapt(raw) {
   return data;
 }
 
-// Marks by decision id: a unit's mark applies to its live decision while the verdict is the one it was made on;
-// a mark made on another verdict shows "changed since" and counts as unreviewed.
+// States by decision id: OK is the decision's reviewed tag (a flip drops it); a unit's Later applies to its live
+// decision while the verdict is the one it was made on, else it shows "changed since" and counts as unreviewed.
 function statesOf(data) {
   const out = {};
   for (const d of Object.values(data.decisions)) {
     const m = data.marks[d.unit];
-    d.changed = m && m.verdict !== d.verdict ? m : null;
-    if (m && !d.changed) out[String(d.id)] = { action: m.mark === "ok" ? "ok" : "flag", note: m.note };
+    d.changed = m && m.mark === "later" && m.verdict !== d.verdict ? m : null;
+    const later = m && m.mark === "later" && !d.changed;
+    const action = later ? "flag" : d.tags.includes("reviewed") ? "ok" : null;
+    if (action || m?.note) out[String(d.id)] = { action, note: m?.note || "" };
   }
   return out;
 }

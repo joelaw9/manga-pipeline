@@ -1,10 +1,13 @@
-"""`junk redecide`, `junk no-train`, `junk undo` (SPEC "Junk decisions", decision commands): each change is an act.
+"""`junk redecide`, `junk no-train`, `junk mixed`, `junk undo` (SPEC "Junk decisions", decision commands).
+
+Each change is an act.
 
 An act writes decisions and retires others in 1 transaction, logged row by row (store.write, store.retire); `junk undo`
 reverses an act exactly: what it wrote is retired, what it retired is active again. No lock; a person's command.
 """
 
-from collections.abc import Sequence
+import shlex
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 from manga_pipeline import db
@@ -12,7 +15,8 @@ from manga_pipeline.errors import Refused
 from manga_pipeline.junk import store, where
 
 VERDICTS = ("junk", "keep")
-NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train marks (junk show)
+NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train tags (junk show)
+MIXED_COMMAND = "junk mixed"  # an act's command starts so when it set or ended mixed marks
 
 
 def _rows(conn: db.Connection, ids: Sequence[int]) -> list[db.Row]:
@@ -45,9 +49,7 @@ def _checked(conn: db.Connection, ids: Sequence[int], verdict: str, *, copies: b
     if verdict not in VERDICTS:
         msg = f"verdict must be one of {VERDICTS}, got {verdict!r}"
         raise Refused(msg)
-    if len(set(ids)) != len(ids):
-        msg = f"a decision is named twice: {list(ids)}"
-        raise Refused(msg)
+    _distinct(ids)
     rows = _rows(conn, ids)
     for row in rows:
         if row["kind"] == "cut":
@@ -69,13 +71,13 @@ def _written(row: db.Row, series_key: str, verdict: str, at: str) -> store.Decis
         "decided_at": at,
         "source": f"redecided decision {row['id']}",
         "images": row["images"],
-        "bundle": row["bundle"],  # the marks carry over to the decision written in its place
-        "no_train": row["no_train"],
+        "bundle": row["bundle"],  # the bundle mark and no-train carry over to the decision written in its place
+        "tags": store.tagged(row["tags"], store.REVIEWED, on=False),  # a review is of the verdict it saw
     }
 
 
-def _copy(row: db.Row, *, no_train: bool) -> store.Decision:
-    """Return decision row exactly as it is but its no-train mark: its decider, time, source and chain stay."""
+def _copy(row: db.Row) -> store.Decision:
+    """Return decision row exactly as it is: its decider, time, source, chain and marks stay."""
     return {
         "series_key": row["series_key"],
         "kind": row["kind"],
@@ -88,40 +90,109 @@ def _copy(row: db.Row, *, no_train: bool) -> store.Decision:
         "chain": row["chain"],
         "credit": row["credit"],
         "bundle": row["bundle"],
-        "no_train": no_train,
+        "tags": row["tags"],
+        "mixed_note": row["mixed_note"],
     }
 
 
-def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = False) -> int:
-    """Set (clear) the no-train mark on active decisions in 1 act, all or none; return the act's id.
-
-    Each is written again as an exact copy with the mark and retired (`junk undo` reverses it). Refused for a repeated,
-    unknown or inactive id, an `ml` or cut decision (neither trains), and one whose mark is already so.
-    """
+def _distinct(ids: Sequence[int]) -> None:
     if len(set(ids)) != len(ids):
         msg = f"a decision is named twice: {list(ids)}"
         raise Refused(msg)
-    mark = not clear
-    for row in _rows(conn, ids):
-        if row["decider"] == store.ML or row["kind"] == "cut":
-            what = "an ml" if row["decider"] == store.ML else "a cut"
-            msg = f"junk decision {row['id']} is {what} decision: it never trains, so it takes no no-train mark"
-            raise Refused(msg)
-        if row["no_train"] == mark:
-            msg = f"junk decision {row['id']} is {'marked' if mark else 'unmarked'} no-train already"
-            raise Refused(msg)
-    command = " ".join([NO_TRAIN_COMMAND, *map(str, ids), *(["--clear"] if clear else [])])
+
+
+def _write_again(
+    conn: db.Connection, command: str, ids: Sequence[int], at: str, new: Callable[[db.Row], store.Decision]
+) -> int:
+    """Retire active decisions ids and write new(row) in each one's place, in 1 act, all or none; return the act."""
     with db.transaction(conn):
         rows = _rows(conn, ids)  # still active now
         act = store.new_act(conn, command, at)
         store.retire(conn, [r["id"] for r in rows], act)
         for r in rows:
             try:
-                store.write(conn, [_copy(r, no_train=mark)], act)
+                store.write(conn, [new(r)], act)
             except ValueError as e:  # an old row today's write checks refuse (store._check)
                 msg = f"junk decision {r['id']} cannot be written again as it is: {e}"
                 raise Refused(msg) from e
     return act
+
+
+def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = False) -> int:
+    """Set (clear) the no-train tag on active decisions in 1 act, all or none; return the act's id.
+
+    Each is written again as an exact copy with the tag and retired (`junk undo` reverses it). Refused for a repeated,
+    unknown or inactive id, an `ml` or cut decision (neither trains), one whose tag is already so, and (clear) one
+    carrying the mixed mark.
+    """
+    _distinct(ids)
+    mark = not clear
+    for row in _rows(conn, ids):
+        if row["decider"] == store.ML or row["kind"] == "cut":
+            what = "an ml" if row["decider"] == store.ML else "a cut"
+            msg = f"junk decision {row['id']} is {what} decision: it never trains, so it takes no no-train tag"
+            raise Refused(msg)
+        if (store.NO_TRAIN in row["tags"]) == mark:
+            msg = f"junk decision {row['id']} is {'marked' if mark else 'unmarked'} no-train already"
+            raise Refused(msg)
+        if clear and row["mixed_note"] is not None:
+            msg = f"junk decision {row['id']} carries the mixed mark: end it first (junk mixed {row['id']} --done)"
+            raise Refused(msg)
+    command = " ".join([NO_TRAIN_COMMAND, *map(str, ids), *(["--clear"] if clear else [])])
+    return _write_again(
+        conn, command, ids, at, lambda r: {**_copy(r), "tags": store.tagged(r["tags"], store.NO_TRAIN, on=mark)}
+    )
+
+
+def mixed(conn: db.Connection, ids: Sequence[int], note: str, at: str) -> int:
+    """Set the mixed mark with note on active decisions in 1 act, all or none (SPEC "Junk decisions"); return the act.
+
+    Each is written again as a person's keep (`_written`: no chain, no reviewed tag) with the no-train tag, the note
+    and source `mixed: <note>`, and retired (`junk undo` reverses it); a keep already takes it too. Refused for an
+    empty note, a repeated, unknown or inactive id, a frame, logo or cut decision, a global one, one with no kept
+    image, and one marked mixed already.
+    """
+    _distinct(ids)
+    if not note.strip() or not note.isprintable():
+        msg = "the mixed mark needs a note on 1 line (no tab or control character): what is junk, what is content"
+        raise Refused(msg)
+    for row in _rows(conn, ids):
+        why = (
+            f"is a {row['kind']} decision: no 1 cut takes its unit out"
+            if row["kind"] in store.UNMIXED_KINDS
+            else "is global: re-decide it in a series first"
+            if row["series_key"] == store.GLOBAL
+            else "has no kept image to show its unit"
+            if row["images"] is None
+            else "is marked mixed already"
+            if row["mixed_note"] is not None
+            else None
+        )
+        if why is not None:
+            msg = f"junk decision {row['id']} {why}"
+            raise Refused(msg)
+    command = " ".join([MIXED_COMMAND, *map(str, ids), "--note", shlex.quote(note)])
+
+    def marked(r: db.Row) -> store.Decision:
+        base = _written(r, r["series_key"], "keep", at)  # a person's keep: its tags as _written leaves them
+        tags = store.tagged(base.get("tags", []), store.NO_TRAIN, on=True)
+        return {**base, "source": f"mixed: {note}", "tags": tags, "mixed_note": note}
+
+    return _write_again(conn, command, ids, at, marked)
+
+
+def mixed_done(conn: db.Connection, ids: Sequence[int], at: str) -> int:
+    """End the mixed mark on active decisions in 1 act, all or none: each written again as it is but the note.
+
+    The verdict and the no-train tag stay. Refused for a repeated, unknown or inactive id, and one with no open mark.
+    """
+    _distinct(ids)
+    for row in _rows(conn, ids):
+        if row["mixed_note"] is None:
+            msg = f"junk decision {row['id']} is not marked mixed"
+            raise Refused(msg)
+    command = " ".join([MIXED_COMMAND, *map(str, ids), "--done"])
+    return _write_again(conn, command, ids, at, lambda r: {**_copy(r), "mixed_note": None})
 
 
 def _discovered(conn: db.Connection, row: db.Row, verdict: str) -> Step:

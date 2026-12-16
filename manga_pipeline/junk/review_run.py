@@ -104,6 +104,7 @@ class ClaudeReply(TypedDict, total=False):
     duration_ms: int
     usage: Usage
     modelUsage: dict[str, ModelUsage]
+    result: str
 
 
 def child_config(cfg: config.Config) -> config.Config:
@@ -159,12 +160,29 @@ def rule_path(path: str | PurePath) -> str:
 
 
 def command(cfg: config.Config, prefix: str) -> list[str]:
-    """Return the claude -p command line; ReviewError when junk.claude_path is no executable."""
+    """Return junk review's claude -p command line; ReviewError when junk.claude_path is no executable."""
+    candidates_dir = config.abs_path(cfg["paths"]["candidates"])
+    allowed = [
+        f"Read({rule_path(candidates_dir)}/**)",
+        f"Bash({prefix} list)",  # exactly: `list --all` is a person's
+        f"Bash({prefix} show *)",
+        f"Bash({prefix} decide *)",
+        f"Bash({prefix} cut *)",
+        f"Bash({prefix} settle *)",
+        f"Bash({prefix} inspect *)",
+    ]
+    return claude_command(cfg, allowed, [candidates_dir])
+
+
+def claude_command(cfg: config.Config, allowed: Sequence[str], add_dirs: Sequence[Path]) -> list[str]:
+    """Return a claude -p command line allowing the tool rules `allowed` and reading `add_dirs`.
+
+    ReviewError when junk.claude_path is no executable.
+    """
     claude = shutil.which(cfg["junk"]["claude_path"])
     if claude is None:
         msg = f"junk.claude_path {cfg['junk']['claude_path']!r} is no executable"
         raise ReviewError(msg)
-    candidates_dir = str(config.abs_path(cfg["paths"]["candidates"]))
     argv = [
         claude,
         "-p",
@@ -180,15 +198,9 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
         "--tools",
         "Read,Bash",
         "--allowedTools",
-        f"Read({rule_path(candidates_dir)}/**)",
-        f"Bash({prefix} list)",  # exactly: `list --all` is a person's
-        f"Bash({prefix} show *)",
-        f"Bash({prefix} decide *)",
-        f"Bash({prefix} cut *)",
-        f"Bash({prefix} settle *)",
-        f"Bash({prefix} inspect *)",
+        *allowed,
         "--add-dir",
-        candidates_dir,
+        *map(str, add_dirs),
     ]
     if model := cfg["junk"]["claude_model"].strip():
         argv.extend(["--model", model])
@@ -217,14 +229,33 @@ def _meta(
             conn.execute("DELETE FROM meta WHERE key = 'junk-review.first_start'")
 
 
-class _ClaudeCall(NamedTuple):
-    """Validated inputs for 1 `claude -p` invocation."""
+class Call(NamedTuple):
+    """1 `claude -p` session's inputs.
+
+    Its command line (claude_command), environment, prompt file (its `{prefix}` replaced by prefix, the manifest
+    appended), its id, the output folder its stdout and stderr files go to, and its working folder.
+    """
 
     cmd: Sequence[str]
     env: Mapping[str, str]
+    prompt: Path
     prefix: str
-    review_id: str
+    session_id: str
     manifest: str
+    out: Path
+    cwd: Path
+
+
+class Outcome(NamedTuple):
+    """How a session ended.
+
+    Its status (`ok: ...` or `error: ...`), whether it ran (ok or refused tool calls: Claude worked), and Claude's
+    final result text (None when it printed no result).
+    """
+
+    status: str
+    ran: bool
+    text: str | None
 
 
 def _build_manifest(cfg: config.Config, conn: db.Connection, rows: Sequence[db.Row], review_id: str) -> str:
@@ -272,8 +303,9 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
     except workflow.Unreachable as e:
         log.warning("junk review: unreachable (%s), review ended", e)
         return f"unreachable: {e.service}", False, True
-    result, ran = _claude(cfg, _ClaudeCall(cmd, env, prefix, review_id, manifest))
-    return result, ran, False
+    cwd = config.abs_path(cfg["paths"]["candidates"])
+    outcome = launch(Call(cmd, env, PROMPT, prefix, review_id, manifest, folder, cwd))
+    return outcome.status, outcome.ran, False
 
 
 def _held(cfg: config.Config, conn: db.Connection) -> str | None:
@@ -376,7 +408,7 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _run_claude(
-    call: _ClaudeCall,
+    call: Call,
     prompt_bytes: bytes,
     *,
     stdout: IO[bytes],
@@ -406,55 +438,53 @@ def _run_claude(
         return subprocess.CompletedProcess(call.cmd, proc.returncode)
 
 
-def _claude(cfg: config.Config, call: _ClaudeCall) -> tuple[str, bool]:
-    """Run Claude; returns `("ok: ..." | "error: ...", ran)` where `ran` is True on ok or permission denials only."""
+def launch(call: Call) -> Outcome:
+    """Run 1 Claude session, its transcript kept (SPEC "Logging"); return how it ended and its final result text."""
     token = call.env.get("CLAUDE_CODE_OAUTH_TOKEN", "")
-    prompt = PROMPT.read_text(encoding="utf-8").replace("{prefix}", call.prefix)
+    prompt = call.prompt.read_text(encoding="utf-8").replace("{prefix}", call.prefix)
     if call.manifest:
         prompt = f"{prompt}\n\n{call.manifest}\n"
-    cwd = config.abs_path(cfg["paths"]["candidates"])
-    cwd.mkdir(parents=True, exist_ok=True)
-    # stdout to a file in the review's scratch: stream-json repeats every image read, too much to hold in memory
-    review_dir = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
-    out = review_dir / f"{call.review_id}.jsonl"
-    err = review_dir / f"{call.review_id}.stderr"
+    call.cwd.mkdir(parents=True, exist_ok=True)
+    call.out.mkdir(parents=True, exist_ok=True)
+    # stdout to a file in the output folder: stream-json repeats every image read, too much to hold in memory
+    out = call.out / f"{call.session_id}.jsonl"
+    err = call.out / f"{call.session_id}.stderr"
     done: subprocess.CompletedProcess[bytes] | None = None
     with out.open("wb") as stdout, err.open("wb") as stderr:
         try:
-            done = _run_claude(call, prompt.encode("utf-8"), stdout=stdout, stderr=stderr, cwd=cwd)
+            done = _run_claude(call, prompt.encode("utf-8"), stdout=stdout, stderr=stderr, cwd=call.cwd)
         except subprocess.TimeoutExpired:
             pass  # judged below, with what Claude printed before it was killed
         finally:  # the timeout and a SIGTERM's SystemExit keep the transcript too
             stdout.flush()  # the files are still open: what was written through them is read below
             stderr.flush()
             # written when Claude ends, as 1 block: a run across midnight stays in 1 day's file
-            _keep(call.review_id, "prompt", _scrub(prompt, token))  # whole: the manifest is what Claude was given
-            lines = _reply(out, call.review_id, token)
+            _keep(call.session_id, "prompt", _scrub(prompt, token))  # whole: the manifest is what Claude was given
+            lines = _reply(out, call.session_id, token)
             if said := _scrub(err.read_bytes().decode("utf-8", errors="replace"), token):
-                _keep(call.review_id, "stderr", said)
+                _keep(call.session_id, "stderr", said)
     tail = _stderr_tail(err, token)
     suffix = f"; stderr: {tail}" if tail else ""
     if done is None:
-        return (
-            f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}",
-            False,
-        )
+        why = f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}"
+        return Outcome(why, ran=False, text=None)
     seen = acts(lines, call.prefix)
     results = [line for line in lines if line.get("type") == "result"]
     reply = results[-1] if results else None
     if reply is None:
         why = f"claude exited {done.returncode}" if done.returncode else "claude printed no JSON result"
-        return f"error: {why}; {contexts(lines)}, {seen}{suffix}", False
+        return Outcome(f"error: {why}; {contexts(lines)}, {seen}{suffix}", ran=False, text=None)
     used = f"{usage(lines, reply)}, {seen}"
+    text = None if (result := reply.get("result")) is None else _scrub(result, token)
     if denials := reply.get("permission_denials"):
-        log.warning("junk review %s: claude was refused %s", call.review_id, _scrub(str(denials), token))
-        return f"error: claude was refused {len(denials)} tool call(s); {used}", True
+        log.warning("claude session %s: claude was refused %s", call.session_id, _scrub(str(denials), token))
+        return Outcome(f"error: claude was refused {len(denials)} tool call(s); {used}", ran=True, text=text)
     if done.returncode != 0:
-        return f"error: claude exited {done.returncode}; {used}{suffix}", False
+        return Outcome(f"error: claude exited {done.returncode}; {used}{suffix}", ran=False, text=text)
     if reply.get("is_error"):
         subtype = _scrub(str(reply.get("subtype")), token)
-        return f"error: claude reported an error ({subtype}); {used}{suffix}", False
-    return f"ok: {reply.get('num_turns')} turn(s), {used}", True
+        return Outcome(f"error: claude reported an error ({subtype}); {used}{suffix}", ran=False, text=text)
+    return Outcome(f"ok: {reply.get('num_turns')} turn(s), {used}", ran=True, text=text)
 
 
 def context(u: Usage) -> int:

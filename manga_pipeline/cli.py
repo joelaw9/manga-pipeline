@@ -852,7 +852,8 @@ def _decision_line(row: db.Row, acts: dict[int, list[str]]) -> str:
         "acts: " + (", ".join(acts.get(row["id"], [])) or "-"),
         "images" if row["images"] else "no images",
         ("chained" if row["chain"] else "no chain") + (", credit" if row["credit"] else ""),
-        "no-train" if row["no_train"] else "trains",
+        ", ".join(row["tags"]) or "no tags",
+        "not mixed" if row["mixed_note"] is None else f"mixed: {row['mixed_note']}",
     ]
     return "\t".join(fields)
 
@@ -927,6 +928,25 @@ def junk_no_train(cfg: config.Config, args: argparse.Namespace) -> None:
         act = redecide.no_train(conn, args.ids, db.now(conn), clear=args.clear)
     print(f"junk act {act}: undo it with junk undo {act}")
     log.info("junk act %s: decision(s) %s no-train %s", act, args.ids, "cleared" if args.clear else "set")
+
+
+def junk_mixed(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Set the mixed mark with a note on decisions, or end it (--done), in 1 act (`junk mixed`)."""
+    with _junk_db(cfg) as conn:
+        at = db.now(conn)
+        act = redecide.mixed_done(conn, args.ids, at) if args.done else redecide.mixed(conn, args.ids, args.note, at)
+    print(f"junk act {act}: undo it with junk undo {act}")
+    log.info("junk act %s: decision(s) %s mixed mark %s", act, args.ids, "ended" if args.done else "set")
+
+
+def junk_mixed_preview(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Write the ruled preview PNGs of a cut of a published file and print them (`junk mixed-preview`, read only).
+
+    The rewrite commands' previews without their service checks: it runs on a config with no Kavita key.
+    """
+    preview = strip_cut.preview if args.how == "cut-strip" else page_crop.preview
+    with _read_only(cfg, "preview") as conn:
+        _lines(preview(cfg, conn, args.file_id, args.specs))
 
 
 def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1137,6 +1157,10 @@ COMMANDS = {
     "junk row": Command((), None, None, (), _unlocked(junk_row)),
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
+    "junk mixed": Command((), None, None, (), _unlocked(junk_mixed)),
+    "junk mixed-preview": Command(
+        (), None, None, (preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE), _unlocked(junk_mixed_preview)
+    ),
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
@@ -1381,6 +1405,27 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
     no_train.set_defaults(command="junk no-train")
 
 
+def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
+    """Add `junk mixed` and `junk mixed-preview`."""
+    mixed = add_parser(
+        "mixed", help="mark decisions whose unit holds junk and content, so its junk part is cut out of the files"
+    )
+    mixed.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids, marked together or not")
+    how = mixed.add_mutually_exclusive_group(required=True)
+    how.add_argument("--note", help="what in the unit is junk and what is content")
+    how.add_argument("--done", action="store_true", help="end the mark (the keep and no-train mark stay)")
+    mixed.set_defaults(command="junk mixed")
+    preview = add_parser(
+        "mixed-preview", help="preview a cut of a published file as ruled PNGs (read only, no service key)"
+    )
+    preview.add_argument("file_id", type=int, metavar="FILE", help="published file id")
+    preview.add_argument("how", choices=("cut-strip", "crop-page"), help="the rewrite command the cut is for")
+    preview.add_argument(
+        "specs", nargs="+", metavar="SPEC", help="cut-strip: head:N, tail:N or A:B; crop-page: PAGE:top|bottom:ROW"
+    )
+    preview.set_defaults(command="junk mixed-preview")
+
+
 def _junk_commands(command: argparse.ArgumentParser) -> None:
     """Add the junk command's actions to its parser."""
     junk = command.add_subparsers(dest="junk_command", required=True, metavar="ACTION")
@@ -1433,6 +1478,7 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
             "no-train", help="mark decisions so their images never train the ML model, in 1 act junk undo reverses"
         )
     )
+    _junk_mixed_commands(junk.add_parser)
     undo = junk.add_parser("undo", help="reverse a junk act exactly")
     undo.add_argument("act", type=int, help="the act's id, as junk redecide printed it")
     undo.set_defaults(command="junk undo")

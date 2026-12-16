@@ -377,7 +377,13 @@ def _junk_refill(conn: db.Connection) -> list[str]:
         (since,),
     ).fetchall()
     held = db.one_row(conn, "SELECT count(*) FROM chapter WHERE stage = 'junk' AND status = 'needs_human'", ())[0]
-    if not (groups or open_now or days or held):
+    mixed = db.one_row(
+        conn,
+        "SELECT count(*) FROM junk_decision WHERE mixed_note IS NOT NULL AND superseded_by IS NULL"
+        " AND retired_by IS NULL",
+        (),
+    )[0]
+    if not (groups or open_now or days or held or mixed):
         return [*lines, "  none"]
     per_day = ", ".join(f"{day} {n}" for day, n in days) or "none"
     return [
@@ -385,6 +391,7 @@ def _junk_refill(conn: db.Connection) -> list[str]:
         f"  open candidates: {open_now}",
         f"  decisions Claude made per day: {per_day}",
         f"  junk chapters that need a human: {held}",
+        f"  open mixed marks: {mixed}",
     ]
 
 

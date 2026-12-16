@@ -576,7 +576,7 @@ def test_charge_waits_skips_chapters_of_out_of_scope_and_needs_human_series(ctx)
     )
 
 
-CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}}'
+CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "real_pages": true}'
 
 
 @budget(load="db")
@@ -587,16 +587,18 @@ CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": 
         '{"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}',
         '{"marks": [], "layout": "pages", "split": false, "edge_ocr": {}}',
         '{"marks": [], "layout": "pages", "split": false, "halves": []}',
+        '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}}',
     ],
     ids=[
         "current-scan",
         "scan-before-logos",
         "page-scan-before-halved-pairs",
         "page-scan-before-edge-ocr",
+        "page-scan-before-real-pages",
     ],
 )
 def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(ctx, old_scan):
-    """A scan without marks, or an unsplit page scan without halves or edge_ocr, is no current scan.
+    """A scan without marks, or an unsplit page scan without halves, edge_ocr or real_pages, is no current scan.
 
     So its chapter is claimed (to be scanned) before the scanned one is decided.
     """
@@ -628,8 +630,8 @@ def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(c
     ("other_scan", "want_other_first"),
     [
         (CURRENT_PAGE_SCAN, True),  # missing clip_sha -> stale
-        ('{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "clip_sha": "old"}', True),
-        ('{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "clip_sha": "want"}', False),
+        (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "old"}', True),
+        (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "want"}', False),
         ('{"marks": [], "layout": "pages", "split": true, "pages": null}', False),  # split page scan needs no clip_sha
     ],
     ids=["missing-clip-sha", "mismatched-clip-sha", "matching-clip-sha", "split-page-scan"],
@@ -641,7 +643,7 @@ def test_claim_with_clip_sha_treats_missing_or_mismatched_scan_as_unscanned_exce
     series = scan_series(ctx, "S")
     scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
     other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
-    good = '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "clip_sha": "want"}'
+    good = CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "want"}'
     with db.transaction(ctx.conn):
         db.executemany(
             ctx.conn,
