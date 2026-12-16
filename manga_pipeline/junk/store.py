@@ -44,6 +44,7 @@ log = logging.getLogger(__name__)
 
 GLOBAL = ""
 KINDS = ("block", "probe", "piece", "page", "band", "frame", "logo", "cut")  # cut: a cut decision (junk.chains)
+UNMIXED_KINDS = ("frame", "logo", "cut")  # kinds that take no mixed mark: no 1 cut takes a watermark over many pages
 # A unit's kind -> the kinds of the decisions that decide it (the bulk converter's junk.UNIT_KINDS).
 DECIDING: dict[str, tuple[str, ...]] = {
     "block": ("block", "probe"),
@@ -131,6 +132,7 @@ class Decision(TypedDict):
     credit: NotRequired[bool]  # a cut decision whose tail ranges are tail bands
     bundle: NotRequired[bool]  # the bundle mark: made on a member of a many-piece rest-of-card bundle (W5)
     tags: NotRequired[list[str]]  # its tags (TAGS), in TAGS order; default none
+    mixed_note: NotRequired[str | None]  # the mixed mark's note: its unit's junk part is to be cut out (None: none)
 
 
 def series_key(series: db.Row) -> str:
@@ -792,7 +794,22 @@ def _check(r: Decision) -> None:
     if NO_TRAIN in tags and (r["decider"] == ML or r["kind"] == "cut"):
         msg = f"an ml or cut decision carries no no-train tag (neither trains): {r}"
         raise ValueError(msg)
+    _check_mixed(r)
     _check_chain(r)
+
+
+def _check_mixed(r: Decision) -> None:
+    """Which decisions carry the mixed mark: a series no-train keep, of a kind that takes it; ValueError otherwise."""
+    note = r.get("mixed_note")
+    if note is None:
+        return
+    if not note.strip() or not note.isprintable():
+        msg = f"mixed_note {note!r}: not a non-empty printable text: {r}"
+        raise ValueError(msg)
+    unmixed = r["kind"] in UNMIXED_KINDS or r["series_key"] == GLOBAL
+    if unmixed or r["verdict"] != "keep" or NO_TRAIN not in r.get("tags", []):
+        msg = f"a mixed decision is a series keep with the no-train tag, of a kind not in {UNMIXED_KINDS}: {r}"
+        raise ValueError(msg)
 
 
 def _check_chain(r: Decision) -> None:
@@ -828,10 +845,19 @@ def _insert(conn: db.Connection, r: Decision, act: int | None = None) -> int:
         conn,
         """INSERT INTO junk_decision
             (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, tags,
-            written_by)
+            mixed_note, written_by)
         VALUES (%(series_key)s, %(kind)s, %(key)s, %(verdict)s, %(decider)s, %(decided_at)s, %(source)s, %(images)s,
-            %(chain)s, %(credit)s, %(bundle)s, %(tags)s, %(act)s) RETURNING id""",
-        {"images": None, "chain": None, "credit": False, "bundle": False, "tags": [], **r, "act": act},
+            %(chain)s, %(credit)s, %(bundle)s, %(tags)s, %(mixed_note)s, %(act)s) RETURNING id""",
+        {
+            "images": None,
+            "chain": None,
+            "credit": False,
+            "bundle": False,
+            "tags": [],
+            "mixed_note": None,
+            **r,
+            "act": act,
+        },
     )[0]
 
 
