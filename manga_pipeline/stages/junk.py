@@ -507,9 +507,10 @@ def _remember(conn: db.Connection, watermarks: Iterable[tuple[str, str]]) -> Non
 
 
 class Kept(NamedTuple):
-    """What Done keeps on the chapter's edit row (SPEC "Junk decisions"): its scan and its decide's watermark keys.
+    """What Done keeps on the chapter's edit row (SPEC "Junk decisions"): its scan and the series' watermark keys.
 
-    scan: the junk_scan row's text; watermarks: the series' known watermark keys the decide was given.
+    scan: the junk_scan row's text; watermarks: the series' known watermark keys the decide was given (Done adds those
+    the decide found: the keys as Done leaves them).
     """
 
     scan: str
@@ -547,6 +548,7 @@ def _done(
     Its rest-of-card note (rest_note) takes the place of an earlier one.
     """
     edit, watermarks = applied.edit, [(key, k) for k in applied.watermarks]
+    left = sorted({*kept.watermarks, *applied.watermarks})  # junk late: no key of its own is learned since
 
     def done(conn: db.Connection) -> None:
         _remember(conn, watermarks)
@@ -555,7 +557,7 @@ def _done(
             """INSERT INTO chapter_edit (chapter_id, edit, scan, scan_watermarks, scan_at) VALUES (%s, %s, %s, %s, %s)
             ON CONFLICT (chapter_id) DO UPDATE SET edit = excluded.edit, scan = excluded.scan,
                 scan_watermarks = excluded.scan_watermarks, scan_at = excluded.scan_at""",
-            (chapter["id"], json.dumps(edit), kept.scan, json.dumps(kept.watermarks), db.now(conn)),
+            (chapter["id"], json.dumps(edit), kept.scan, json.dumps(left), db.now(conn)),
         )
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
         text = db.one_row(conn, "SELECT notes FROM chapter WHERE id = %s", (chapter["id"],))[0]

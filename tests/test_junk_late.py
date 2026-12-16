@@ -467,6 +467,27 @@ def test_a_watermark_learned_since_lists_the_strip(site, monkeypatch):
 
 
 @budget(load="pool", seconds=90)
+def test_a_watermark_the_files_own_decide_found_is_not_listed(site, monkeypatch):
+    """Chapter 2 ends with the mark band twice, decided junk in the review that leads to Done: its own watermark."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    strip_series(site)
+    site.download("Long", 2, panels_cbz(["a2", "b2", "c2", "d2", "mark", "mark"]))
+    site.parts()
+    sig = mark_block(site)["sig"]
+    for _ in range(4):
+        with closing(db.connect(site.cfg)) as conn:
+            rows = review.listing(conn, site.cfg, everything=True)
+            for r in rows:
+                review.decide(conn, [r["id"]], "junk" if r["key"] == sig else "keep", None, db.now(conn))
+        if not rows:
+            break
+        site.world.run(process)
+    confirmed(site)
+    assert site.rows("SELECT count(*) FROM junk_watermark") == [(1,)], "set up: the decide found the watermark"
+    assert late(site) == [counted(1, 0)], "the file's own watermark is no key learned since"
+
+
+@budget(load="pool", seconds=90)
 def test_a_retired_piece_decision_the_edit_names_lists_the_strip(site, monkeypatch):
     """The edit's removed tail pieces are units: their signatures, though the kept scan measured none of them."""
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)

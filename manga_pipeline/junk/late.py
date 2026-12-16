@@ -88,7 +88,8 @@ class Facts(NamedTuple):
 
     Its units (chapter_scan.unit_keys, then the tail pieces its edit removed), each with the changes matching it; its
     strip_removed rows and whys; the changed cut decisions its edit names; the (key, chained) of the decisions its
-    match ranges name; its scan's time, layout and watermark keys; the series' layout now.
+    match ranges name; its scan's time and layout, and the series' watermark keys as its Done left them; the series'
+    layout now.
     """
 
     units: list[tuple[chapter_scan.Unit, list[Change]]]
