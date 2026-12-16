@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from manga_pipeline import db
+from manga_pipeline import db, images
 from manga_pipeline.db import sql
 from manga_pipeline.junk import store
 
@@ -158,17 +158,22 @@ ALL = "\0all"  # the 1 series key _Matching files every row under
 class _Matching:
     """Decision rows of every series, global and `ml` rows included, that match a unit's parsed key (stored first).
 
-    The store's own rule (store.matches over its index's table), its rows filed under 1 series key (ALL) so that 1 table
-    holds them all; store.Index.agreeing_rows leaves global and `ml` rows out.
+    The store's own rule: a signature through the index's bins (store.Index.binned, every row's), a frame or logo
+    through 1 table of the index (its rows filed under 1 series key, ALL); store.Index.agreeing_rows leaves global and
+    `ml` rows out.
     """
 
     def __init__(self, rows: Iterable[db.Row]) -> None:
         """Index these rows (cuts left out, as the store's index leaves them)."""
         filed = [db.row(**{**dict(zip(r.keys(), r, strict=True)), "series_key": ALL}) for r in rows]
-        self._table = store.index_of(filed).table(ALL)
+        self._index = store.index_of(filed)
+        self._table = self._index.table(ALL)
 
     def rows(self, kinds: Iterable[str], key: store.ParsedKey) -> list[db.Row]:
-        """Return the rows of these kinds that match key, in lookup order."""
+        """Return the rows of these kinds that match key, in no set order."""
+        if store.is_signature(key):  # a few binned rows each: a table probe costs every unit a fixed numpy toll
+            tiles, aspect = key
+            return [e.row for e in self._index.binned(kinds, len(tiles), aspect) if images.matches(e.sig, key)]
         return self._table.selected(self._table.of_kinds(tuple(kinds)) & self._table.match(key))
 
 
