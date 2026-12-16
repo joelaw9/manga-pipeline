@@ -119,7 +119,8 @@ def nothing(conn, ids):
 
 # each event: (setup before the map is taken, the write after it)
 EVENTS = {
-    "insert": (nothing, lambda conn, _: decide(conn, "", FAR[2], "junk")),
+    "insert": (nothing, lambda conn, _: decide(conn, "", FAR[2], "junk")),  # a global row
+    "ml insert": (nothing, lambda conn, _: decide(conn, "S", FAR[2], "junk", "ml")),
     # a claude decision on an imported one's key supersedes it
     "supersede": (nothing, lambda conn, _: decide(conn, "S", FAR[0], "keep", "claude")),
     "retire": (nothing, lambda conn, ids: redecide.retire(conn, [ids["own"]], "keep", AT)),
@@ -204,3 +205,23 @@ def test_agreeing_decisions_share_a_cluster_and_its_chapters(site):
     assert (got_t.chapters, got_u.chapters) == (1, 2), "each counts its own chapters"
     assert got_t.cluster_chapters == got_u.cluster_chapters == 2, "a cluster counts its members' chapters once"
     assert got_t.cluster_series == 2, "and their series"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(("series_key", "decider"), [("", "claude"), ("T", "ml")])
+def test_a_global_or_ml_decision_with_images_is_a_twin(series_key, decider):
+    def row(id_, sk, images):
+        return db.row(
+            id=id_,
+            series_key=sk,
+            kind="block",
+            key=key(FAR[0]),
+            verdict="junk",
+            decider=decider if images else "claude",
+            decided_at=AT,
+            images=images,
+        )
+
+    bare = row(1, "S", None)
+    twins = refresh.twins([row(2, series_key, "d2")], [bare])
+    assert twins == {refresh.unit_of(bare): "d2"}, "a twin is any matching row with images, global and ml included"
