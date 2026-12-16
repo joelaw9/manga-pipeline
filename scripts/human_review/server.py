@@ -4,15 +4,17 @@
 
 Binds 127.0.0.1 (a LAN bind with its token comes with plan step 3). 1 daemon thread refreshes the map
 (refresh.py): a full pass at start, then a tick every REFRESH_MIN when the store or the sightings moved. The list reads
-the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. Marks (OK, Later, a
-note) are kept in <paths.review>/marks.json (marks.py). Reads only from the database.
+the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. An OK is the decision's
+reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-tags); Later and a note are kept in
+<paths.review>/marks.json (marks.py). It writes nothing else to the database and never applies a schema step
+(db.open_database, builds=False).
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh it reads both again and
 ends the process on any difference (systemd starts the code now on disk).
 
 Exit 2: refused (paths.review under a folder the program empties or scans; the database's fleet version not this
-program's).
+program's; a marks.json that is no marks file or still holds migrate.py's ok marks: backfill_reviewed.py turns them).
 """
 
 import argparse
@@ -22,6 +24,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +35,7 @@ from urllib.parse import urlparse
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.junk import candidates, store
-from scripts.human_review import marks, refresh
+from scripts.human_review import marks, refresh, reviewed
 
 log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
 
@@ -381,47 +384,74 @@ class App:
                 out["chapter_label"] = local.stem
         return out
 
-    def mark(self, body: object) -> dict[str, marks.Mark]:
-        """Set or clear marks: {units: {unit id: decision id shown}, mark: ok | later | clear, note}.
+    def mark(self, body: object) -> dict[str, Json]:
+        """Mark units: {units: {unit id: decision id shown}, mark: ok | later | clear, note}; return their state.
 
-        TypeError or ValueError for a bad body; StaleError when a unit's active decision is no longer the one shown.
+        ok: each decision shown gets the reviewed tag (reviewed.set_reviewed), the unit's Later goes, its note stays (a
+        note sent replaces it, as for Later);
+        later: a Later mark with the note in marks.json; clear: the tag and the unit's mark and note go. The tags change
+        in 1 write transaction (db.transaction: never beside an act's), checked there first. Returns every mark and the
+        reviewed state of the decisions shown. TypeError or ValueError for a bad body; StaleError when a unit's active
+        decision is no longer the one shown: nothing changes then.
         """
         units, kind, note = (body.get(k) for k in ("units", "mark", "note")) if _is_obj_dict(body) else (None,) * 3
-        if not _is_obj_dict(units) or not units or not all(type(d) is int for d in units.values()):
+        shown = {str(u): d for u, d in units.items() if type(d) is int} if _is_obj_dict(units) else {}
+        if not shown or not _is_obj_dict(units) or len(shown) != len(units):
             msg = "units: {unit id: decision id}"
             raise TypeError(msg)
-        shown = {str(u): d for u, d in units.items()}
-        ids = list(shown)
-        if kind == "clear":
-            return self.marks.clear(ids)
-        if kind not in marks.KINDS or not isinstance(note, str):
+        if kind not in ("ok", "clear", *marks.KINDS) or not isinstance(note, str):
             msg = "mark: ok, later or clear; note: text"
             raise TypeError(msg)
         at = time.strftime("%Y-%m-%dT%H:%M:%S")
-        new: dict[str, marks.Mark] = {}
-        with db.read_only_snapshot(self.cfg) as conn:  # by the decision id shown: works after a server restart too
-            for u in ids:
-                row = conn.execute(
-                    "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, superseded_by, retired_by"
-                    " FROM junk_decision WHERE id = %s",
-                    (shown[u],),
-                ).fetchone()
-                if (
-                    row is None
-                    or not store.is_active(row)
-                    or refresh.unit_id((row["series_key"], row["kind"], row["digest"])) != u
-                ):
-                    msg = f"unit {u}'s decision changed since the page loaded: reload"
-                    raise StaleError(msg)
-                new[u] = marks.Mark(
-                    mark="ok" if kind == "ok" else "later",
-                    verdict=row["verdict"],
-                    decider=row["decider"],
-                    at=at,
-                    note=note,
-                    decision=row["id"],
-                )
-        return self.marks.put(new)
+        with closing(db.open_database(self.cfg, builds=False)) as conn, db.transaction(conn):
+            rows = self._shown(conn, shown)
+            if kind != "later":
+                reviewed.set_reviewed(conn, list(shown.values()), on=kind == "ok")
+
+        def change(now: dict[str, marks.Mark]) -> None:
+            for u, r in rows.items():
+                old = now.pop(u, None)  # Clear: the mark and the note go
+                if kind == "clear":
+                    continue
+                kept = note or (old["note"] if old else "")  # a mark sent with no note keeps the unit's
+                if kind == "later" or kept:
+                    now[u] = marks.Mark(
+                        mark="later" if kind == "later" else None,
+                        verdict=r["verdict"],
+                        decider=r["decider"],
+                        at=at,
+                        note=kept,
+                        decision=r["id"],
+                    )
+
+        # marks.json once the tags are committed: a failed write leaves them set, shown so on reload
+        now = self.marks.apply(change)
+        return {
+            "marks": cast("Json", now),
+            "reviewed": {
+                str(r["id"]): kind == "ok" or (kind == "later" and store.REVIEWED in r["tags"]) for r in rows.values()
+            },
+        }
+
+    @staticmethod
+    def _shown(conn: db.Connection, shown: dict[str, int]) -> dict[str, db.Row]:
+        """Return each unit's decision shown, by unit; StaleError when it is not the unit's active decision now."""
+        rows: dict[str, db.Row] = {}
+        for u, did in shown.items():  # by the decision id shown: works after a server restart too
+            row = conn.execute(
+                "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, tags, superseded_by, retired_by"
+                " FROM junk_decision WHERE id = %s",
+                (did,),
+            ).fetchone()
+            if (
+                row is None
+                or not store.is_active(row)
+                or refresh.unit_id((row["series_key"], row["kind"], row["digest"])) != u
+            ):
+                msg = f"unit {u}'s decision changed since the page loaded: reload"
+                raise StaleError(msg)
+            rows[u] = row
+        return rows
 
 
 class StaleError(Exception):
@@ -518,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             body = json.loads(self._body())
-            self._json({"marks": cast("Json", self.app.mark(body))})
+            self._json(self.app.mark(body))
         except StaleError as e:
             self._json({"error": str(e)}, 409)
         except (ValueError, TypeError) as e:
@@ -532,6 +562,10 @@ def serve(cfg: config.Config, port: int) -> int:
     """Run the server until the refresher finds the code stale (exit 1); RefusedError when it cannot start."""
     review = check_folder(cfg)
     review.mkdir(parents=True, exist_ok=True)
+    try:
+        marks.read(review / marks.FILE)
+    except marks.MarksError as e:
+        raise RefusedError(str(e)) from e
     httpd = ThreadingHTTPServer((HOST, port), Handler)
     refresher = Refresher(cfg, httpd.shutdown)
     Handler.app = App(cfg, refresher, review, port)

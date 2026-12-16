@@ -846,7 +846,7 @@ function prefetchNext() {
   }
 }
 
-// Marks are kept by unit: ids are this list's decision ids; ok -> OK, flag -> Later, clear removes the mark.
+// ids are this list's decision ids: ok -> the reviewed tag, flag -> Later (marks.json), clear removes both.
 async function saveReview(ids, action, note = "", advance = false) {
   const marks = { ok: "ok", flag: "later", clear: "clear" };
   // each unit with the decision shown: the server refuses a mark when the unit's decision changed since (409)
@@ -860,6 +860,10 @@ async function saveReview(ids, action, note = "", advance = false) {
   if (res.status === 409) { alert("Not saved: " + json.error); await reloadDataset(); return; }
   if (!res.ok) { alert("Not saved: " + (json.error || res.status)); return; }
   DATA.marks = json.marks;
+  for (const [id, on] of Object.entries(json.reviewed)) {
+    const d = DATA.decisions[id];
+    d.tags = on ? [...new Set([...d.tags, "reviewed"])] : d.tags.filter(t => t !== "reviewed");
+  }
   STATE = statesOf(DATA);
   if (advance && UI.status === "unreviewed") {
     applyFilters(false);
@@ -1227,14 +1231,16 @@ function adapt(raw) {
   return data;
 }
 
-// Marks by decision id: a unit's mark applies to its live decision while the verdict is the one it was made on;
-// a mark made on another verdict shows "changed since" and counts as unreviewed.
+// States by decision id: OK is the decision's reviewed tag (a flip drops it); a unit's Later applies to its live
+// decision while the verdict is the one it was made on, else it shows "changed since" and counts as unreviewed.
 function statesOf(data) {
   const out = {};
   for (const d of Object.values(data.decisions)) {
     const m = data.marks[d.unit];
-    d.changed = m && m.verdict !== d.verdict ? m : null;
-    if (m && !d.changed) out[String(d.id)] = { action: m.mark === "ok" ? "ok" : "flag", note: m.note };
+    d.changed = m && m.mark === "later" && m.verdict !== d.verdict ? m : null;
+    const later = m && m.mark === "later" && !d.changed;
+    const action = later ? "flag" : d.tags.includes("reviewed") ? "ok" : null;
+    if (action || m?.note) out[String(d.id)] = { action, note: m?.note || "" };
   }
   return out;
 }

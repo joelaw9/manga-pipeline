@@ -65,7 +65,7 @@ def test_a_mark_moves_to_its_unit_with_the_verdict_it_was_made_on(site):
     del act
     old_tool(old, {str(first): {"action": "ok", "note": "n"}})
     migrate.migrate(cfg, old)
-    got = marks.read(config.abs_path(cfg["paths"]["review"]) / marks.FILE)
+    got = marks.read(config.abs_path(cfg["paths"]["review"]) / marks.FILE, old_ok=True)
     assert got[uid()]["verdict"] == "junk", "the mark keeps the verdict of the row it was made on: changed since"
     assert (got[uid()]["mark"], got[uid()]["note"], got[uid()].get("decision")) == ("ok", "n", first)
 
@@ -76,7 +76,7 @@ def test_a_flip_mark_becomes_later_with_its_note(site):
     did = decide(conn, "junk")
     old_tool(old, {str(did): {"action": "flip", "note": "logo"}})
     migrate.migrate(cfg, old)
-    got = marks.read(config.abs_path(cfg["paths"]["review"]) / marks.FILE)[uid()]
+    got = marks.read(config.abs_path(cfg["paths"]["review"]) / marks.FILE, old_ok=True)[uid()]
     assert got["mark"] == "later", "a flip the old tool queued and never ran is kept as Later"
     assert "flip" in got["note"], "the note says it was a flip"
     assert "logo" in got["note"], "the note keeps the person's own note"
@@ -97,7 +97,7 @@ def test_two_ids_of_one_unit_keep_the_newest(site, capsys):
     counts = migrate.migrate(cfg, old)
     review = config.abs_path(cfg["paths"]["review"])
     assert counts == {"marks": 1, "translations": 1, "recovered": 1}, "1 unit: 1 of each"
-    assert marks.read(review / marks.FILE)[uid()]["note"] == "new", "the newest id's mark is kept"
+    assert marks.read(review / marks.FILE, old_ok=True)[uid()]["note"] == "new", "the newest id's mark is kept"
     translations = json.loads((review / migrate.TRANSLATIONS).read_text(encoding="utf-8"))
     assert translations == {uid(): {"english": "b"}}, "the newest id's translation is kept, by unit"
     image = (review / migrate.RECOVERED / uid() / "unit.png").read_bytes()
