@@ -1,11 +1,12 @@
 """`junk late` (SPEC "Junk decisions", decision commands): the published files decided under decisions changed since.
 
 A file is listed when a decision of its series or global whose activity at its kept scan's time differs from now
-(active_at) matches a unit of its kept scan or a tail piece its edit removed, when a strip's rendered tail pieces may
-meet a changed piece decision, when a cut decision its strip edit names is gone, when a watermark key learned since
-matches a strip unit, or when its series' layout changed (reasons, pure). Its files are those `rewrite rebuild` takes
-but for the original (conversions.REBUILD_TAKES) whose junk_chapter has a kept scan. 1 snapshot reads it all, from the
-database alone: no file is read, nothing rendered, no decide run. Read only: it writes nothing and queues nothing.
+(active_at) matches a unit of its kept scan or a tail piece its edit removed, when a strip's tail pieces measured at
+decide may meet a changed piece decision, when a cut decision its strip edit names is gone, when a watermark key
+learned since matches a strip unit, or when its series' layout changed (reasons, pure). Its files are those `rewrite
+rebuild` takes but for the original (conversions.REBUILD_TAKES) whose junk_chapter has a kept scan. 1 snapshot reads it
+all, from the database alone: no file is read, no pixel decoded, no decide run. Read only: it writes nothing and queues
+nothing.
 """
 
 from collections.abc import Collection, Iterable, Sequence
@@ -149,7 +150,7 @@ def _changed(kept: Kept, pieces: Sequence[Change]) -> dict[int, str]:
                 continue  # a keep on a unit the edit removed no row of: its rows stay kept
             count(c)
     if strip and (kept.whys & {"card", "cut"} or any(chained for _, chained in kept.named_matches)):
-        for c in pieces:  # the decide may have rendered tail pieces the kept scan does not hold
+        for c in pieces:  # the decide may have measured tail pieces the kept scan does not hold
             count(c)
     return changed
 
