@@ -1272,8 +1272,9 @@ def test_decide_writes_decided_images_with_ocr_text_and_strip_position(world, mo
     assert prepped.unit.has_info is True
     assert prepped.unit.where == "head"
     assert prepped.unit.text == "join our discord"
-    assert prepped.unit.span == 300
-    assert ml_features.scorable("block", prepped.unit.span, rest=False) is True
+    assert prepped.unit.rows == (0, 300)
+    assert prepped.unit.chapters == 1
+    assert ml_features.scorable("block", prepped.unit.rows[1] - prepped.unit.rows[0], rest=False) is True
 
 
 @budget(load="db", seconds=60)

@@ -4,10 +4,11 @@ Reads the active non-`ml` junk and keep decisions of the scored kinds in 1 snaps
 (`paths.candidates/decided/`) are trained on, all of them are the pHash index, as serving's store index holds them.
 Each readable unit's pixel statistics, `info.json` fields and CLIP embedding go into a cache (`--cache`), named by the
 CLIP revision, the cache layout and the training rows, so a later run on the same rows embeds nothing. The tabular
-features are built after load. Reports held-out precision on the newest 20% of series, on the units the ML gate
-scores (`ml_features.scorable`), and with `--out` writes a bundle (`ml_scorer.Manifest`) trained on every row: built
-in `<out>.part/`, loaded by `ml_scorer.open_bundle` as the program loads it, then renamed. The model id is the
-`--out` folder's name. Read only, no lock. Needs the `train` dependency group.
+features are built after load. Reports held-out precision on the newest 20% of series: junk on the units the ML
+gate scores (`ml_features.scorable`), keep on those of them Auto-KEEP acts on (`Corpus.acted_like`), and with
+`--out` writes a bundle (`ml_scorer.Manifest`) trained on every row: built in `<out>.part/`, loaded by
+`ml_scorer.open_bundle` as the program loads it, then renamed. The model id is the `--out` folder's name.
+Read only, no lock. Needs the `train` dependency group.
 
 python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--rebuild-cache] [--out DIR]
                                 [--keep-oof-target F] [--junk-oof-target F]
@@ -37,8 +38,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupKFold
 
-from manga_pipeline import config, db, status
-from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
+from manga_pipeline import config, db, page_crop, page_removal, status, strip_cut
+from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, page_units, store
 
 CACHE_DEFAULT = "state/ml-cache"
 CLIP_REPO = "Xenova/clip-vit-base-patch32"
@@ -46,7 +47,7 @@ CLIP_HF_FILE = "onnx/vision_model_quantized.onnx"
 CLIP_REVISION = "6b7c523703ae26e39be4b03774966f8571c7f523"  # serves sha256 583fd111…, clip_b32_v1's CLIP
 CLIP_OUT_NAME = "clip_b32_int8.onnx"
 HEAD_OUT_NAME = "junk_head.onnx"
-CACHE_VERSION = 2  # the cache's layout: raise it when the fields it stores change
+CACHE_VERSION = 3  # the cache's layout: raise it when the fields it stores change
 TRAIN_SHARE = 0.80  # the earliest series by first decision train; the rest test
 BATCH_SIZE = 64
 IO_WORKERS = 12
@@ -59,6 +60,15 @@ PARITY_MAX = 1e-5
 MIN_HITS = 20
 JUNK_TARGETS = (0.998, 0.995, 0.99, 0.985)
 KEEP_TARGETS = (0.98, 0.97, 0.96, 0.95)
+KEEP_SKIPPED_REASONS = (  # reasons of units Auto-KEEP never acts on: an own-series semantic hit, a person's
+    ml_scorer.OWN_SEMANTIC_REASON,  # offer or band cut (never scored), a rewrite's --decide (no candidate)
+    page_units.OFFERED,
+    page_units.CUT_BAND,
+    page_crop.SOURCE,
+    page_removal.SOURCE,
+    strip_cut.SOURCE,
+)
+TODAY_KEEP = 0.95  # the keep rule before acted-like picking (eligible rows, 0.95): the report's comparison line
 REPORT_KINDS = ("block", "band", "page", "piece")
 ROWS = """
 SELECT id, series_key, kind, key, verdict, decider, decided_at, images,
@@ -123,8 +133,12 @@ class Unit(NamedTuple):
     text: str
     where: str
     has_info: bool
-    span: int  # the stored strip rows' span, -1 when none is stored
+    rows: tuple[int, int]  # the stored strip rows [start, end), (-1, -1) when none are stored
+    height: int  # the chapter strip's height in rows, -1 when none is stored
+    removed: tuple[tuple[int, int], ...]  # the removed ranges its context shows
+    chapters: int  # the chapters showing the unit when it was a candidate, -1 when none is stored
     rest: bool
+    keep_skipped: bool  # its reason marks a unit Auto-KEEP never acts on (KEEP_SKIPPED_REASONS)
 
 
 class Prepped(NamedTuple):
@@ -143,8 +157,12 @@ class Cached(NamedTuple):
     text: Obj
     where: Obj
     has_info: I8
-    span: I32  # -1: no stored rows
+    rows: I32  # (n, 2) [start, end); -1: none stored
+    height: I32  # -1: none stored
+    removed: Obj  # per row a tuple of (start, end) ranges
+    chapters: I32  # -1: none stored
     rest: I8
+    keep_skipped: I8
     emb: F32
 
 
@@ -157,6 +175,7 @@ class Corpus(NamedTuple):
     series: Obj
     y: I8
     eligible: Mask
+    acted_like: Mask  # eligible rows Auto-KEEP would act on: the keep threshold is picked on these
     is_test: Mask
 
 
@@ -209,7 +228,8 @@ def prep_row(row: db.Row, decided_root: Path) -> Prepped | None:
             rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
     except (OSError, ValueError):
         return None
-    has_info, where, text, span, rest = False, "", "", -1, False
+    has_info, where, text, rest, keep_skipped = False, "", "", False, False
+    rows, height, removed, chapters = (-1, -1), -1, (), -1
     if (img_dir / "info.json").is_file():
         try:
             info = candidates.read_info(img_dir)
@@ -220,12 +240,33 @@ def prep_row(row: db.Row, decided_root: Path) -> Prepped | None:
             pos = info.get("position")
             if pos is not None:
                 where = str(pos.get("where", ""))
-                rows = pos.get("rows")  # a strip unit's [start, end)
-                if rows:
-                    span = int(rows[1]) - int(rows[0])
+                stored = pos.get("rows")  # a strip unit's [start, end)
+                if stored:
+                    rows = (int(stored[0]), int(stored[1]))
             text = str(info.get("text") or "")
-            rest = candidates.REST_REASON in str(info.get("reason") or "")
-    unit = Unit(int(row["id"]), ml_features.pixels(rgb), text, where, has_info, span, rest)
+            reason = str(info.get("reason") or "")
+            rest = candidates.REST_REASON in reason
+            keep_skipped = any(r in reason for r in KEEP_SKIPPED_REASONS)
+            try:
+                removed = tuple((int(e["start"]), int(e["end"])) for e in info.get("removed") or ())
+                chapters = int(info.get("chapters", -1))
+                height = int(pos.get("height", -1)) if pos is not None else -1
+            except (KeyError, TypeError, ValueError) as err:
+                msg = f"{img_dir / 'info.json'}: malformed field ({err!r})"
+                raise ValueError(msg) from err
+    unit = Unit(
+        int(row["id"]),
+        ml_features.pixels(rgb),
+        text,
+        where,
+        has_info,
+        rows,
+        height,
+        removed,
+        chapters,
+        rest,
+        keep_skipped,
+    )
     return Prepped(unit, ml_scorer.prep_clip(rgb))
 
 
@@ -270,10 +311,21 @@ def build_cache(rows: Sequence[db.Row], decided_root: Path, sess: ClipSession) -
         np.array([i.text for i in items], dtype=object),
         np.array([i.where for i in items], dtype=object),
         np.array([i.has_info for i in items], dtype=np.int8),
-        np.array([i.span for i in items], dtype=np.int32),
+        np.array([i.rows for i in items], dtype=np.int32),
+        np.array([i.height for i in items], dtype=np.int32),
+        object_array([i.removed for i in items]),
+        np.array([i.chapters for i in items], dtype=np.int32),
         np.array([i.rest for i in items], dtype=np.int8),
+        np.array([i.keep_skipped for i in items], dtype=np.int8),
         np.stack(embs, axis=0).astype(np.float32),
     )
+
+
+def object_array(values: Sequence[tuple[tuple[int, int], ...]]) -> Obj:
+    """Return a 1-d object array of the tuples (numpy would stack equal-length tuples into a 2-d array)."""
+    arr = np.empty(len(values), dtype=object)
+    arr[:] = values
+    return arr
 
 
 def save_cache(path: Path, c: Cached) -> None:
@@ -288,8 +340,12 @@ def save_cache(path: Path, c: Cached) -> None:
             text=c.text,
             where=c.where,
             has_info=c.has_info,
-            span=c.span,
+            rows=c.rows,
+            height=c.height,
+            removed=c.removed,
+            chapters=c.chapters,
             rest=c.rest,
+            keep_skipped=c.keep_skipped,
             emb=c.emb.astype(np.float16),
         )
     part.replace(path)
@@ -308,8 +364,12 @@ def load_cache(path: Path) -> Cached:
             np.asarray(d["text"], dtype=object),
             np.asarray(d["where"], dtype=object),
             np.asarray(d["has_info"], dtype=np.int8),
-            np.asarray(d["span"], dtype=np.int32),
+            np.asarray(d["rows"], dtype=np.int32),
+            np.asarray(d["height"], dtype=np.int32),
+            np.asarray(d["removed"], dtype=object),
+            np.asarray(d["chapters"], dtype=np.int32),
             np.asarray(d["rest"], dtype=np.int8),
+            np.asarray(d["keep_skipped"], dtype=np.int8),
             np.asarray(d["emb"]).astype(np.float32),
         )
 
@@ -346,12 +406,17 @@ def train_series_of(rows: Sequence[db.Row]) -> set[str]:
 
 
 def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
-    """Return the cached rows joined to their decision rows: kind, key, series, label, eligibility and test flag."""
+    """Return the cached rows joined to their decision rows: kind, key, series, label, eligibility and test flag.
+
+    Acted-like: eligible rows shown in fewer than `candidates.RECUR_CHAPTERS` chapters whose reason is none of
+    `KEEP_SKIPPED_REASONS`, as Auto-KEEP acts (`stages/junk.ml_keep_outcomes`; partial bundles are not stored, so not
+    left out). A row with no stored chapter count (an import) is not acted-like.
+    """
     by_id = {int(r["id"]): r for r in train_rows}
     rows = [by_id[int(i)] for i in c.ids]
     train_series = train_series_of(train_rows)
     kinds = np.array([r["kind"] for r in rows], dtype=object)
-    span = [int(s) if s >= 0 else None for s in c.span.tolist()]
+    span = [int(e) - int(s) if s >= 0 else None for s, e in c.rows.tolist()]
     eligible = np.array(
         [
             ml_features.scorable(k, s, rest=bool(r))
@@ -359,6 +424,7 @@ def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
         ],
         dtype=np.bool_,
     )
+    acted_like = eligible & (c.chapters >= 0) & (c.chapters < candidates.RECUR_CHAPTERS) & (c.keep_skipped == 0)
     return Corpus(
         c,
         kinds,
@@ -366,6 +432,7 @@ def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
         np.array([r["series_key"] for r in rows], dtype=object),
         np.array([1 if r["verdict"] == "junk" else 0 for r in rows], dtype=np.int8),
         eligible,
+        acted_like,
         np.array([r["series_key"] not in train_series for r in rows], dtype=np.bool_),
     )
 
@@ -441,11 +508,14 @@ def oof_head(x: F32, y: I8, groups: Obj) -> F64:
     return oof
 
 
-def thresholds(oof: F64, y: I8, eligible: Mask, targets: tuple[float, float]) -> tuple[float, float]:
-    """Return the (junk, keep) thresholds picked on the eligible rows' OOF at the (junk, keep) precision targets."""
+def thresholds(oof: F64, y: I8, eligible: Mask, acted_like: Mask, targets: tuple[float, float]) -> tuple[float, float]:
+    """Return the (junk, keep) thresholds at the (junk, keep) precision targets.
+
+    Junk is picked on the eligible rows' OOF, keep on the acted-like rows' (`Corpus.acted_like`).
+    """
     return (
         pick_threshold_high(oof[eligible], y[eligible], targets[0]),
-        pick_threshold_low(oof[eligible], y[eligible], targets[1]),
+        pick_threshold_low(oof[acted_like], y[acted_like], targets[1]),
     )
 
 
@@ -481,15 +551,19 @@ def _bound(ok: int, n: int) -> str:
 def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
     """Train on the train series and report held-out precision on the test series' eligible units.
 
-    Thresholds are picked on the eligible train rows' OOF; each line's lower bound is `status.wilson_low`'s, the
-    audit's. targets: the run's (junk, keep) OOF precision targets, marked in each sweep.
+    Junk thresholds are picked on the eligible train rows' OOF, keep thresholds on the acted-like ones and judged on
+    the acted-like test rows; the last keep line is today's rule before acted-like picking, `TODAY_KEEP` on every
+    eligible train row, judged on the same rows. Each line's lower bound is `status.wilson_low`'s, the audit's.
+    targets: the run's (junk, keep) OOF precision targets, marked in each sweep.
     """
     tr, te = ~cp.is_test, cp.is_test
     e = cp.cached.emb
     x_tr, y_tr, g_tr, e_tr = x_tab[tr], cp.y[tr], cp.series[tr], e[tr]
     x_te, y_te, e_te = x_tab[te], cp.y[te], e[te]
     k_te, el_tr, el_te = cp.kinds[te], cp.eligible[tr], cp.eligible[te]
+    al_tr, al_te = cp.acted_like[tr], cp.acted_like[te]
     out(f"Split counts: train={len(y_tr)} (junk={(y_tr == 1).sum()}), test={len(y_te)} (junk={(y_te == 1).sum()})")
+    out(f"Acted-like (keep threshold rows): train={al_tr.sum()} of {el_tr.sum()} eligible, test={al_te.sum()}")
 
     oof_lin = oof_linear(e_tr, y_tr, g_tr)
     prob_lin_te = linear().fit(e_tr, y_tr).predict_proba(e_te)[:, 1].astype(np.float32)
@@ -522,24 +596,67 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
             f"{n_hit - ok:2d} FP) rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 1)}{mark}"
         )
 
-    out("\n--- Auto-KEEP on ELIGIBLE unseen-series items ---")
-    for target in sorted({*KEEP_TARGETS, targets[1]}, reverse=True):
-        t = pick_threshold_low(oof_el, y_el, target)
-        m = (probs_te <= t) & el_te
-        n_hit, ok, tot = int(m.sum()), int((y_te[m] == 0).sum()), int((y_te[el_te] == 0).sum())
-        prec = 100.0 * ok / n_hit if n_hit else 0.0
-        mark = "  <- run target" if target == targets[1] else ""
+    out("\n--- Auto-KEEP on ACTED-LIKE unseen-series items ---")
+    n_al = int(al_te.sum())
+    for line in keep_lines(KeepSplit(oof, y_tr, el_tr, al_tr), probs_te, y_te, al_te, targets[1]):
+        m = (probs_te <= line.threshold) & al_te
+        prec = 100.0 * line.ok / line.hits if line.hits else 0.0
+        mark = "  <- run target" if line.run else ""
         out(
-            f"  OOF>={target * 100:5.1f}% (t={t:.4f}) | {ok:4d}/{n_hit:4d} ({prec:5.2f}%, {_bound(ok, n_hit)}, "
-            f"{n_hit - ok:2d} err) rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 0)}{mark}"
+            f"  {line.label} (t={line.threshold:.4f}) | {line.ok:4d}/{line.hits:4d} ({prec:5.2f}%, "
+            f"{_bound(line.ok, line.hits)}, {line.hits - line.ok:2d} err) share {100 * line.hits / max(n_al, 1):5.1f}% "
+            f"| {_by_kind(m, y_te, k_te, 0)}{mark}"
         )
+
+
+class KeepSplit(NamedTuple):
+    """The train rows' OOF probabilities, labels, and eligible and acted-like masks: what keep thresholds come from."""
+
+    oof: F64
+    y: I8
+    eligible: Mask
+    acted_like: Mask
+
+
+class KeepLine(NamedTuple):
+    """1 held-out Auto-KEEP line: its label, threshold, keeps hit and how many of them are keep, run-target flag."""
+
+    label: str
+    threshold: float
+    hits: int
+    ok: int
+    run: bool
+
+
+def keep_lines(tr: KeepSplit, probs_te: F64, y_te: I8, al_te: Mask, run_target: float) -> list[KeepLine]:
+    """Return the held-out keep lines, all judged on the acted-like test rows (`al_te`).
+
+    1 per target of `KEEP_TARGETS` and `run_target`, its threshold picked on the acted-like train OOF; then today's
+    rule, `TODAY_KEEP` picked on the eligible train OOF.
+    """
+    picks = [
+        (f"OOF>={t * 100:5.1f}%", pick_threshold_low(tr.oof[tr.acted_like], tr.y[tr.acted_like], t), t == run_target)
+        for t in sorted({*KEEP_TARGETS, run_target}, reverse=True)
+    ]
+    picks.append(
+        (
+            f"today {TODAY_KEEP * 100:4.1f}%",
+            pick_threshold_low(tr.oof[tr.eligible], tr.y[tr.eligible], TODAY_KEEP),
+            False,
+        )
+    )
+    lines: list[KeepLine] = []
+    for label, t, run in picks:
+        m = (probs_te <= t) & al_te
+        lines.append(KeepLine(label, t, int(m.sum()), int((y_te[m] == 0).sum()), run))
+    return lines
 
 
 def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float], clip_src: Path) -> None:
     """Train on every row and write the bundle into `<dest>.part/`, load it as the program does, then rename it.
 
-    Thresholds from the eligible rows' OOF; the model id is `dest`'s name. ParityError or BundleError leaves nothing
-    behind. targets: (junk, keep) OOF precision targets.
+    Junk threshold from the eligible rows' OOF, keep from the acted-like rows'; the model id is `dest`'s name.
+    ParityError or BundleError leaves nothing behind. targets: (junk, keep) OOF precision targets.
     """
     model_id = dest.name
     e, y, ser = cp.cached.emb, cp.y, cp.series
@@ -552,7 +669,7 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     clf_final = classifier().fit(x_all_f, y)
     head_bytes = head_onnx(clf_final, x_all_f.shape[1])
     check_parity(head_bytes, x_all_f, clf_final.predict_proba(x_all_f)[:, 1])
-    junk_t, keep_t = thresholds(oof_all, y, cp.eligible, targets)
+    junk_t, keep_t = thresholds(oof_all, y, cp.eligible, cp.acted_like, targets)
 
     part = dest.with_name(f"{dest.name}.part")
     part.mkdir(parents=True)
@@ -617,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache", type=Path, default=None, help=f"Cache folder (default {CACHE_DEFAULT})")
     ap.add_argument("--rebuild-cache", action="store_true", help="Ignore existing cache and rebuild from decided/")
     ap.add_argument("--out", type=Path, default=None, help="New bundle folder; its name is the model id")
-    ap.add_argument("--keep-oof-target", type=float, default=0.95)
+    ap.add_argument("--keep-oof-target", type=float, default=0.99)  # D1 of plan ml-context-features, the user's
     ap.add_argument("--junk-oof-target", type=float, default=0.995)
     args = ap.parse_args(argv)
     try:
