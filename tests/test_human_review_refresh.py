@@ -119,7 +119,8 @@ def nothing(conn, ids):
 
 # each event: (setup before the map is taken, the write after it)
 EVENTS = {
-    "insert": (nothing, lambda conn, _: decide(conn, "", FAR[2], "junk")),
+    "insert": (nothing, lambda conn, _: decide(conn, "", FAR[2], "junk")),  # a global row
+    "ml insert": (nothing, lambda conn, _: decide(conn, "S", FAR[2], "junk", "ml")),
     # a claude decision on an imported one's key supersedes it
     "supersede": (nothing, lambda conn, _: decide(conn, "S", FAR[0], "keep", "claude")),
     "retire": (nothing, lambda conn, ids: redecide.retire(conn, [ids["own"]], "keep", AT)),

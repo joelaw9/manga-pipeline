@@ -152,12 +152,32 @@ def full(read_: Read) -> State:
     )
 
 
+ALL = "\0all"  # the 1 series key _Matching files every row under
+
+
+class _Matching:
+    """Decision rows of every series, global and `ml` rows included, that match a unit's parsed key (stored first).
+
+    The store's own rule (store.matches over its index's table), its rows filed under 1 series key (ALL) so that 1 table
+    holds them all; store.Index.agreeing_rows leaves global and `ml` rows out.
+    """
+
+    def __init__(self, rows: Iterable[db.Row]) -> None:
+        """Index these rows (cuts left out, as the store's index leaves them)."""
+        filed = [db.row(**{**dict(zip(r.keys(), r, strict=True)), "series_key": ALL}) for r in rows]
+        self._table = store.index_of(filed).table(ALL)
+
+    def rows(self, kinds: Iterable[str], key: store.ParsedKey) -> list[db.Row]:
+        """Return the rows of these kinds that match key, in lookup order."""
+        return self._table.selected(self._table.of_kinds(tuple(kinds)) & self._table.match(key))
+
+
 def _matched_by_rows(state: State, rows: list[db.Row]) -> set[Unit]:
-    """Return the map's units some of these decision rows match, of any series (the rows binned: store.index_of)."""
+    """Return the map's units some of these decision rows match, of any series, global and `ml` rows included."""
     if not rows:
         return set()
-    idx = store.index_of(rows)
-    return {u for u, key in state.keys.items() if idx.matching(store.AGREE_KINDS[u[1]], key)}
+    found = _Matching(rows)
+    return {u for u, key in state.keys.items() if found.rows(store.AGREE_KINDS[u[1]], key)}
 
 
 def _matched_by_unsure(state: State, changed: Iterable[Unsure]) -> set[Unit]:
@@ -335,14 +355,14 @@ def twins(kept: Iterable[db.Row], active: Iterable[db.Row]) -> dict[Unit, str]:
     """Return each active decision's unit with no kept images -> a twin's images folder.
 
     A twin is the newest decision (history included) with kept images whose key matches the unit's by the store's rule
-    (store.Index.matching, stored first) in the unit's kind. kept: KEPT's rows.
+    (_Matching) in the unit's kind. kept: KEPT's rows.
     """
-    idx = store.index_of(kept)
+    idx = _Matching(kept)
     out: dict[Unit, str] = {}
     for row in active:
         if row["images"] or row["kind"] == "cut":
             continue
-        found = idx.matching([row["kind"]], store.parse_key(row["kind"], row["key"]))
+        found = idx.rows([row["kind"]], store.parse_key(row["kind"], row["key"]))
         if found:
             out[unit_of(row)] = max(found, key=lambda r: r["id"])["images"]
     return out
