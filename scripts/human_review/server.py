@@ -49,13 +49,13 @@ LIST = store.ACTIVE.join(
     [
         db.sql.SQL(
             "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, decided_at, source,"
-            " chain IS NOT NULL AS chained, credit, bundle, no_train, written_by, images FROM junk_decision WHERE "
+            " chain IS NOT NULL AS chained, credit, bundle, tags, written_by, images FROM junk_decision WHERE "
         ),
         db.sql.SQL(" ORDER BY id"),
     ]
 )
 UNIT_ROWS = (
-    "SELECT id, verdict, decider, decided_at, source, written_by, superseded_by, retired_by, no_train, images"
+    "SELECT id, verdict, decider, decided_at, source, written_by, superseded_by, retired_by, tags, images"
     " FROM junk_decision WHERE series_key = %s AND kind = %s AND md5(key) = %s ORDER BY id"
 )
 # A sample chapter's published file and its series' Kavita ids (the Kavita links of an item).
@@ -276,7 +276,7 @@ class App:
                 "ch": r["chained"],
                 "cr": r["credit"],
                 "b": r["bundle"],
-                "nt": r["no_train"],
+                "tg": r["tags"],
                 "wb": r["written_by"],
                 "img": image,
                 "t": result.texts.get(r["images"] or twin or "", "")[:TEXT_SHOWN],

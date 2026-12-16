@@ -12,7 +12,7 @@ from manga_pipeline.errors import Refused
 from manga_pipeline.junk import store, where
 
 VERDICTS = ("junk", "keep")
-NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train marks (junk show)
+NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train tags (junk show)
 
 
 def _rows(conn: db.Connection, ids: Sequence[int]) -> list[db.Row]:
@@ -69,13 +69,13 @@ def _written(row: db.Row, series_key: str, verdict: str, at: str) -> store.Decis
         "decided_at": at,
         "source": f"redecided decision {row['id']}",
         "images": row["images"],
-        "bundle": row["bundle"],  # the marks carry over to the decision written in its place
-        "no_train": row["no_train"],
+        "bundle": row["bundle"],  # the bundle mark and no-train carry over to the decision written in its place
+        "tags": store.tagged(row["tags"], store.REVIEWED, on=False),  # a review is of the verdict it saw
     }
 
 
 def _copy(row: db.Row, *, no_train: bool) -> store.Decision:
-    """Return decision row exactly as it is but its no-train mark: its decider, time, source and chain stay."""
+    """Return decision row exactly as it is but its no-train tag: its decider, time, source, chain and tags stay."""
     return {
         "series_key": row["series_key"],
         "kind": row["kind"],
@@ -88,15 +88,15 @@ def _copy(row: db.Row, *, no_train: bool) -> store.Decision:
         "chain": row["chain"],
         "credit": row["credit"],
         "bundle": row["bundle"],
-        "no_train": no_train,
+        "tags": store.tagged(row["tags"], store.NO_TRAIN, on=no_train),
     }
 
 
 def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = False) -> int:
-    """Set (clear) the no-train mark on active decisions in 1 act, all or none; return the act's id.
+    """Set (clear) the no-train tag on active decisions in 1 act, all or none; return the act's id.
 
-    Each is written again as an exact copy with the mark and retired (`junk undo` reverses it). Refused for a repeated,
-    unknown or inactive id, an `ml` or cut decision (neither trains), and one whose mark is already so.
+    Each is written again as an exact copy with the tag and retired (`junk undo` reverses it). Refused for a repeated,
+    unknown or inactive id, an `ml` or cut decision (neither trains), and one whose tag is already so.
     """
     if len(set(ids)) != len(ids):
         msg = f"a decision is named twice: {list(ids)}"
@@ -105,9 +105,9 @@ def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = 
     for row in _rows(conn, ids):
         if row["decider"] == store.ML or row["kind"] == "cut":
             what = "an ml" if row["decider"] == store.ML else "a cut"
-            msg = f"junk decision {row['id']} is {what} decision: it never trains, so it takes no no-train mark"
+            msg = f"junk decision {row['id']} is {what} decision: it never trains, so it takes no no-train tag"
             raise Refused(msg)
-        if row["no_train"] == mark:
+        if (store.NO_TRAIN in row["tags"]) == mark:
             msg = f"junk decision {row['id']} is {'marked' if mark else 'unmarked'} no-train already"
             raise Refused(msg)
     command = " ".join([NO_TRAIN_COMMAND, *map(str, ids), *(["--clear"] if clear else [])])

@@ -20,7 +20,10 @@ store's version (database id, largest decision id, largest act id, the open cand
 read again when the version moves. Every writer moves it: a decision is inserted (a new id), or retired or restored by
 an act (a new act id); write transactions never overlap (db.transaction). A script or schema step that changes
 junk_decision rows without a new id or act runs while no part runs (lock.IDLE exclusive), or a running process keeps
-its old index.
+its old index. The 1 exception: the reviewed tag is written in place, without a new id or act, while parts run; no
+version-cached reader (index, embeddings) reads it, and a reader that comes to need it adds a term to its version.
+
+A decision carries a set of tags (TAGS, SPEC "Junk decisions", decisions): facts about how it was made or may be used.
 """
 
 import functools
@@ -74,18 +77,30 @@ PIECE_AGREE_THRESHOLD = 2  # piece junk agrees from >=2 other series at Hamming 
 AGREED_JUNK_ONLY = ("frame", "logo", "piece")  # unit kinds agreement decides only to junk (no agreed keep)
 # An active decision decides units; a superseded or retired one is history (SPEC "Junk decisions", decisions).
 ACTIVE = sql.SQL("superseded_by IS NULL AND retired_by IS NULL")
+# A decision's tags, in the order a row stores them: no-train (its image is out of ML training and the embedding bank;
+# set by junk no-train, carried by every act and supersede), reviewed (a person checked its verdict; written in place,
+# carried by an act's exact copy and by a supersede of the same verdict).
+NO_TRAIN = "no-train"
+REVIEWED = "reviewed"
+TAGS = (NO_TRAIN, REVIEWED)
+
+
+def tagged(tags: Iterable[str], tag: str, *, on: bool) -> list[str]:
+    """Return tags with tag set (on) or removed, in TAGS order."""
+    wanted = (set(tags) | {tag}) if on else (set(tags) - {tag})
+    return [t for t in TAGS if t in wanted]
 
 
 def trains(alias: str) -> sql.Composable:
     """Return the condition that the image of the junk_decision row aliased `alias` may train (SPEC "Junk decisions").
 
-    An image an active decision with the no-train mark names is out of ML training and the embedding bank, whatever
+    An image an active decision with the no-train tag names is out of ML training and the embedding bank, whatever
     other decisions name it; the 1 owner of that rule.
     """
     return sql.SQL(
-        "NOT EXISTS (SELECT 1 FROM junk_decision m WHERE m.images = {a}.images AND m.no_train"
+        "NOT EXISTS (SELECT 1 FROM junk_decision m WHERE m.images = {a}.images AND {t} = ANY(m.tags)"
         " AND m.superseded_by IS NULL AND m.retired_by IS NULL)"
-    ).format(a=sql.Identifier(alias))
+    ).format(a=sql.Identifier(alias), t=sql.Literal(NO_TRAIN))
 
 
 def is_active(row: db.Row) -> bool:
@@ -115,7 +130,7 @@ class Decision(TypedDict):
     chain: NotRequired[str | None]  # canonical chain text (junk.chains), None for none
     credit: NotRequired[bool]  # a cut decision whose tail ranges are tail bands
     bundle: NotRequired[bool]  # the bundle mark: made on a member of a many-piece rest-of-card bundle (W5)
-    no_train: NotRequired[bool]  # the no-train mark: its image is out of ML training and the embedding bank
+    tags: NotRequired[list[str]]  # its tags (TAGS), in TAGS order; default none
 
 
 def series_key(series: db.Row) -> str:
@@ -767,12 +782,15 @@ def _check(r: Decision) -> None:
     if unsignable(r["kind"], r["key"]):
         msg = f"a decision on an unsignable key (it would match any blank or flat rows): {r}"
         raise ValueError(msg)
-    for mark in ("bundle", "no_train"):
-        if type(r.get(mark, False)) is not bool:
-            msg = f"{mark} {r.get(mark)!r}: not a bool: {r}"
-            raise ValueError(msg)
-    if r.get("no_train", False) and (r["decider"] == ML or r["kind"] == "cut"):
-        msg = f"an ml or cut decision carries no no-train mark (neither trains): {r}"
+    if type(r.get("bundle", False)) is not bool:
+        msg = f"bundle {r.get('bundle')!r}: not a bool: {r}"
+        raise ValueError(msg)
+    tags = r.get("tags", [])
+    if tags != [t for t in TAGS if t in tags]:  # also refuses a repeated or unknown tag
+        msg = f"tags {tags!r}: not distinct tags of {TAGS} in that order: {r}"
+        raise ValueError(msg)
+    if NO_TRAIN in tags and (r["decider"] == ML or r["kind"] == "cut"):
+        msg = f"an ml or cut decision carries no no-train tag (neither trains): {r}"
         raise ValueError(msg)
     _check_chain(r)
 
@@ -809,19 +827,25 @@ def _insert(conn: db.Connection, r: Decision, act: int | None = None) -> int:
     return db.one_row(
         conn,
         """INSERT INTO junk_decision
-            (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, no_train,
+            (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, tags,
             written_by)
         VALUES (%(series_key)s, %(kind)s, %(key)s, %(verdict)s, %(decider)s, %(decided_at)s, %(source)s, %(images)s,
-            %(chain)s, %(credit)s, %(bundle)s, %(no_train)s, %(act)s) RETURNING id""",
-        {"images": None, "chain": None, "credit": False, "bundle": False, "no_train": False, **r, "act": act},
+            %(chain)s, %(credit)s, %(bundle)s, %(tags)s, %(act)s) RETURNING id""",
+        {"images": None, "chain": None, "credit": False, "bundle": False, "tags": [], **r, "act": act},
     )[0]
 
 
 def _supersede(conn: db.Connection, old: db.Row, r: Decision) -> None:
-    """Write r in place of the active row old, kept as history superseded by it; old's no-train mark carries."""
+    """Write r in place of the active row old, kept as history superseded by it, with old's tags that carry.
+
+    no-train carries; reviewed carries when r holds old's verdict (a review is of the verdict it saw).
+    """
     conn.execute("UPDATE junk_decision SET superseded_by = id WHERE id = %s", (old["id"],))  # inactive first
-    carried: Decision = {**r, "no_train": True} if old["no_train"] else r  # _keeps: ml never supersedes
-    new = _insert(conn, carried)
+    carried = [t for t in old["tags"] if t == NO_TRAIN or (t == REVIEWED and r["verdict"] == old["verdict"])]
+    tags = r.get("tags", [])
+    for t in carried:
+        tags = tagged(tags, t, on=True)
+    new = _insert(conn, {**r, "tags": tags})  # _keeps: ml never supersedes, so no-train never lands on an ml row
     conn.execute("UPDATE junk_decision SET superseded_by = %s WHERE id = %s", (new, old["id"]))
 
 

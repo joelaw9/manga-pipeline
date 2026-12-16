@@ -12,6 +12,7 @@ import pytest
 
 from manga_pipeline import cli, config, db, errors
 from manga_pipeline.junk import candidates, frames, redecide, review, show, store, where
+from scripts.human_review import reviewed
 
 from tests.builders import add_chapter, add_series, adopted, config_file, one, present
 from tests.timing import budget
@@ -804,9 +805,9 @@ CUT_DECISION: store.Decision = {
 
 
 def columns(conn, decision):
-    """Return a decision's columns but those an act sets: id, written_by, the no-train mark and the history links."""
+    """Return a decision's columns but those an act sets: id, written_by, the tags and the history links."""
     row = conn.execute("SELECT * FROM junk_decision WHERE id = %s", (decision,)).fetchone()
-    drop = {"id", "written_by", "no_train", "superseded_by", "retired_by"}
+    drop = {"id", "written_by", "tags", "superseded_by", "retired_by"}
     return {k: v for k, v in dict(row).items() if k not in drop}
 
 
@@ -839,7 +840,9 @@ def test_no_train_writes_an_exact_copy_with_the_mark_and_undo_restores_it(site):
     assert columns(conn, copy) == columns(conn, row), (
         "every column but the mark is copied: chain, decider, date, source"
     )
-    assert one(conn, "SELECT no_train FROM junk_decision WHERE id = %s", (copy,)), "the copy carries the mark"
+    assert one(conn, "SELECT 'no-train' = ANY(tags) FROM junk_decision WHERE id = %s", (copy,)), (
+        "the copy carries the mark"
+    )
     assert one(conn, "SELECT retired_by FROM junk_decision WHERE id = %s", (row,)) == mark, "the old row is retired"
     assert deciding(conn, "S", FAR[0]) == "junk", "the marked decision still decides its units"
     redecide.undo(conn, mark, AT)
@@ -851,10 +854,12 @@ def test_no_train_clear_writes_an_unmarked_copy(site):
     _cfg, conn = site
     row = decide(conn, "S", FAR[0], "keep")
     redecide.no_train(conn, [row], AT)
-    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    marked = one(conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL")
     cleared = redecide.no_train(conn, [marked], AT, clear=True)
     copy = one(conn, "SELECT id FROM junk_decision WHERE written_by = %s", (cleared,))
-    assert not one(conn, "SELECT no_train FROM junk_decision WHERE id = %s", (copy,)), "--clear writes it unmarked"
+    assert not one(conn, "SELECT 'no-train' = ANY(tags) FROM junk_decision WHERE id = %s", (copy,)), (
+        "--clear writes it unmarked"
+    )
     assert columns(conn, copy) == columns(conn, row), "the rest is the original's"
 
 
@@ -867,7 +872,7 @@ def test_no_train_refuses_ml_cut_already_unknown_inactive_and_repeated_ids(site)
     redecide.redecide(conn, [gone], "keep", AT)
     marked = decide(conn, "T", FAR[0], "keep")
     redecide.no_train(conn, [marked], AT)
-    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    marked = one(conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL")
     with db.transaction(conn):
         cut = store.write(conn, [CUT_DECISION], store.new_act(conn, "test", AT))[0]
     before = active(conn)
@@ -891,13 +896,17 @@ def test_a_decision_written_in_a_marked_ones_place_carries_the_mark(site):
     _cfg, conn = site
     claimed = decide(conn, "S", FAR[0], "junk")
     redecide.no_train(conn, [claimed], AT)
-    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    marked = one(conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL")
     act = redecide.redecide(conn, [marked], "keep", AT)
-    assert one(conn, "SELECT no_train FROM junk_decision WHERE written_by = %s", (act,)), "redecide carries the mark"
+    assert one(conn, "SELECT 'no-train' = ANY(tags) FROM junk_decision WHERE written_by = %s", (act,)), (
+        "redecide carries the mark"
+    )
     imported = decide(conn, "S", FAR[1], "junk", "import")
     redecide.no_train(conn, [imported], AT)  # the copy stays an import, written by the act
     claude = decide(conn, "S", FAR[1], "junk")
-    assert one(conn, "SELECT no_train FROM junk_decision WHERE id = %s", (claude,)), "a superseding decision keeps it"
+    assert one(conn, "SELECT 'no-train' = ANY(tags) FROM junk_decision WHERE id = %s", (claude,)), (
+        "a superseding decision keeps it"
+    )
 
 
 @budget(load="db")
@@ -916,8 +925,119 @@ def test_no_train_through_the_cli_and_row_and_show_name_the_mark(site, tmp_path,
     assert f"no-train set: written again as decision {copy};" in cited[0], "a cited decision names its marked copy"
     assert cli.main(["--config", path, "junk", "no-train", str(copy)]) == 2, "marking a marked decision is refused"
     assert cli.main(["--config", path, "junk", "no-train", str(copy), "--clear"]) == 0
-    cleared = one(conn, "SELECT id FROM junk_decision WHERE no_train IS FALSE AND retired_by IS NULL")
+    cleared = one(conn, "SELECT id FROM junk_decision WHERE NOT 'no-train' = ANY(tags) AND retired_by IS NULL")
     cited = show.cited_lines(cfg, conn, {**info, "cited": [copy]})
     assert f"no-train cleared: written again as decision {cleared};" in cited[0], "a cleared mark is named cleared"
     cited = show.cited_lines(cfg, conn, {**info, "cited": [row]})
     assert "itself changed since" in cited[0], "a copy changed since is not shown as standing"
+
+
+# ---------------------------------------------------------------- tags (plan junk-tags)
+
+
+def tags_of(conn, decision):
+    """Return a decision's tags."""
+    return one(conn, "SELECT tags FROM junk_decision WHERE id = %s", (decision,))
+
+
+def review_tag(conn, ids, *, on=True):
+    """Set or clear the reviewed tag in 1 transaction; return the ids changed."""
+    with db.transaction(conn):
+        return reviewed.set_reviewed(conn, ids, on=on)
+
+
+@budget(load="db")
+def test_set_reviewed_is_in_place_idempotent_per_row_and_moves_no_id_act_or_version(site):
+    _cfg, conn = site
+    first, second = decide(conn, "S", FAR[0], "junk"), decide(conn, "S", FAR[1], "keep")
+    acts, version = one(conn, "SELECT count(*) FROM junk_act"), store.version(conn)
+    assert review_tag(conn, [first]) == [first], "an untagged row is tagged"
+    assert review_tag(conn, [first, second]) == [second], "a partly reviewed set tags the rest, leaving the tagged row"
+    assert tags_of(conn, first) == ["reviewed"], "the tag is written on the row itself"
+    assert review_tag(conn, [first, second]) == [], "tagging tagged rows changes nothing"
+    assert review_tag(conn, [first], on=False) == [first], "clear removes it"
+    assert review_tag(conn, [first], on=False) == [], "clearing an untagged row succeeds and changes nothing"
+    assert one(conn, "SELECT count(*) FROM junk_act") == acts, "no act is written"
+    assert store.version(conn) == version, "no id moves: the store's version stays"
+    assert [r[0] for r in active(conn)] == [first, second], "the decision ids stay"
+
+
+@budget(load="db")
+def test_set_reviewed_refuses_an_inactive_or_unknown_id_and_changes_nothing(site):
+    _cfg, conn = site
+    plain = decide(conn, "S", FAR[0], "junk")
+    gone = decide(conn, "S", FAR[1], "junk")
+    redecide.redecide(conn, [gone], "keep", AT)
+    for ids in ([plain, gone], [plain, 999_999]):
+        with pytest.raises(ValueError, match="not active"):
+            review_tag(conn, ids)
+    assert tags_of(conn, plain) == [], "a refusal tags no row"
+    with pytest.raises(RuntimeError, match="caller's transaction"):
+        reviewed.set_reviewed(conn, [plain], on=True)
+
+
+@budget(load="db")
+def test_each_tag_carries_through_copy_written_and_supersede_by_its_rule(site):
+    _cfg, conn = site
+    row = decide(conn, "S", FAR[0], "junk")
+    review_tag(conn, [row])
+    act = redecide.no_train(conn, [row], AT)  # _copy: an exact copy carries reviewed and sets no-train
+    copy = one(conn, "SELECT id FROM junk_decision WHERE written_by = %s", (act,))
+    assert tags_of(conn, copy) == ["no-train", "reviewed"], "an act's exact copy carries every tag"
+    act = redecide.redecide(conn, [copy], "keep", AT)  # _written: a person's new verdict
+    written = one(conn, "SELECT id FROM junk_decision WHERE written_by = %s", (act,))
+    assert tags_of(conn, written) == ["no-train"], "a redecide carries no-train and drops reviewed"
+    same = decide(conn, "S", FAR[1], "junk", "import")
+    review_tag(conn, [same])
+    assert tags_of(conn, decide(conn, "S", FAR[1], "junk")) == ["reviewed"], "a same-verdict supersede keeps reviewed"
+    flipped = decide(conn, "S", FAR[2], "junk", "import")
+    review_tag(conn, [flipped])
+    assert tags_of(conn, decide(conn, "S", FAR[2], "keep")) == [], "a flipping supersede drops reviewed"
+
+
+@budget(load="db")
+def test_a_write_refuses_an_unknown_repeated_or_misordered_tag_and_no_train_on_ml(site):
+    _cfg, conn = site
+    base: store.Decision = {
+        "series_key": "S",
+        "kind": "block",
+        "key": key(FAR[0]),
+        "verdict": "junk",
+        "decider": "claude",
+        "decided_at": AT,
+        "source": None,
+    }
+    for tags, why in [
+        (["other"], "not distinct tags"),
+        (["reviewed", "reviewed"], "not distinct tags"),
+        (["reviewed", "no-train"], "not distinct tags"),
+    ]:
+        with db.transaction(conn), pytest.raises(ValueError, match=why):
+            store.write(conn, [{**base, "tags": tags}], store.new_act(conn, "test", AT))
+    with db.transaction(conn), pytest.raises(ValueError, match="no no-train tag"):
+        store.write(conn, [{**base, "decider": "ml", "tags": ["no-train"]}], store.new_act(conn, "test", AT))
+
+
+@budget(load="db")
+def test_rows_an_act_writes_are_tagged_reviewed_in_its_transaction(site):
+    """The review tool's acts tag the rows they wrote, in the act's own transaction (plan junk-tags)."""
+    _cfg, conn = site
+    with db.transaction(conn):
+        act = store.new_act(conn, "test", AT)
+        written = store.write(
+            conn,
+            [
+                {
+                    "series_key": "S",
+                    "kind": "block",
+                    "key": key(FAR[0]),
+                    "verdict": "keep",
+                    "decider": "human",
+                    "decided_at": AT,
+                    "source": None,
+                }
+            ],
+            act,
+        )
+        assert reviewed.set_reviewed(conn, written, on=True) == written, "a row written in the transaction is tagged"
+    assert tags_of(conn, written[0]) == ["reviewed"], "the act's row is reviewed once committed"

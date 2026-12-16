@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 from manga_pipeline import config, db, images, strip, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chapter_scan, redecide, strip_units
+from manga_pipeline.junk import candidates, chapter_scan, redecide, store, strip_units
 from manga_pipeline.stages import junk as junk_stage
 
 SHOWN = 5  # a list's first and last items shown
@@ -89,16 +89,16 @@ def cited_lines(cfg: config.Config, conn: db.Connection, info: candidates.Candid
 
 
 def _no_train_copy(conn: db.Connection, d: db.Row) -> tuple[int, bool, bool] | None:
-    """Return the decision a no-train act wrote in place of d, its mark and whether it is active; else None."""
+    """Return the decision a no-train act wrote in place of d, whether it has the tag and whether it is active."""
     if d["retired_by"] is None:
         return None
     row = conn.execute(
-        """SELECT w.id, w.no_train, w.superseded_by IS NULL AND w.retired_by IS NULL FROM junk_act a
+        """SELECT w.id, %s = ANY(w.tags), w.superseded_by IS NULL AND w.retired_by IS NULL FROM junk_act a
         JOIN junk_act_row r ON r.act = a.id AND r.change = 'wrote'
         JOIN junk_decision w ON w.id = r.decision
         WHERE a.id = %s AND a.command LIKE %s
           AND w.series_key = %s AND w.kind = %s AND md5(w.key) = md5(%s)""",
-        (d["retired_by"], redecide.NO_TRAIN_COMMAND + " %", d["series_key"], d["kind"], d["key"]),
+        (store.NO_TRAIN, d["retired_by"], redecide.NO_TRAIN_COMMAND + " %", d["series_key"], d["kind"], d["key"]),
     ).fetchone()
     return None if row is None else (int(row[0]), bool(row[1]), bool(row[2]))
 

@@ -624,7 +624,7 @@ def test_load_rows_leaves_a_marked_image_out_of_training_but_in_every_row(tmp_pa
                 for s, v, img in [("S1", "junk", "shared"), ("S2", "keep", "shared"), ("S3", "junk", "own")]
             ],
         )
-        conn.execute("UPDATE junk_decision SET no_train = TRUE WHERE series_key = 'S1'")
+        conn.execute("UPDATE junk_decision SET tags = '{no-train}' WHERE series_key = 'S1'")
     rows, train_rows = tr.load_rows(cfg)
     assert len(rows) == 3, "every active row is kept for the pHash index"
     assert [r["images"] for r in train_rows] == ["own"], "both rows naming the marked image leave training"

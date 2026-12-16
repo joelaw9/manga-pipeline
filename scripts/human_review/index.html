@@ -919,7 +919,7 @@ function renderItemDetails(unit) {
     <div style="font-size:11px; color:var(--muted);">Edit citations: ${d.cites.map(ch).join(" · ") || "none"}</div>
     <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Verdict</th><th>Decider</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
       ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.verdict)}</td><td>${esc(r.decider)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
-        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.no_train ? " · no-train" : ""}</td></tr>`).join("")}
+        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}</td></tr>`).join("")}
     </tbody></table>`;
 }
 
@@ -1199,7 +1199,7 @@ function adapt(raw) {
     const d = {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
       scope: it.s === "" ? "global" : "series", series_key: it.s, decided_at: it.at, source: it.src,
-      has_chain: it.ch, credit: it.cr, bundle: it.b, no_train: it.nt, written_by: it.wb,
+      has_chain: it.ch, credit: it.cr, bundle: it.b, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0, edit_chapters: it.ec || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
