@@ -64,6 +64,9 @@ NEAR_KINDS = ("block", "band", "probe")  # the junk decisions the near rule comp
 # aspects either rule compares lie in 1 bin or 2 adjacent ones: a query reads its own bin and both neighbours.
 ASPECT_BIN_MARGIN = 1.05
 ASPECT_BIN = ASPECT_BIN_MARGIN * -math.log(1 - max(images.ASPECT_TOLERANCE, images.NEAR_ASPECT_TOLERANCE))
+# rows_matching tests a signature key's binned rows 1 by 1 up to this many, else uses the kind's table: on the live
+# store (2026-12-16) a binned row costs ~0.4 us and a table lookup ~30-80 us, even at 10 rows.
+BIN_SCAN_MAX = 64
 DECIDERS = ("import", "claude", "human", "ml")
 ML = "ml"  # local ML auto-junk decider (series-scoped only; never agrees, never enters kNN bank)
 AGREEMENT = "agreement"  # the decider of a stand-in row: other series' agreement decides (Decisions.decide)
@@ -387,11 +390,26 @@ class Index:
         """
         found: list[db.Row] = []
         for kind in kinds:
-            if kind not in self._kind_tables:
-                self._kind_tables[kind] = _Table(self._by_kind.get(kind, []))
-            tab = self._kind_tables[kind]
-            found += tab.selected(tab.match(key))
+            found += self._kind_matching(kind, key)
         return found
+
+    def _kind_matching(self, kind: str, key: ParsedKey) -> list[db.Row]:
+        """Return the rows of 1 kind that match a unit's parsed key, newest id first.
+
+        A signature key's binned rows, when at most BIN_SCAN_MAX, are tested 1 by 1, else the kind's table answers:
+        the same rows, as the bins hold every signable row of a signature kind and span the live rule's aspect window.
+        """
+        if is_signature(key):
+            tiles, aspect = key
+            b = _aspect_bin(aspect)
+            bins = [self._bins.get((kind, len(tiles), n), []) for n in (b - 1, b, b + 1)]
+            if sum(map(len, bins)) <= BIN_SCAN_MAX:
+                hits = [e.row for entries in bins for e in entries if images.matches(e.sig, key)]
+                return sorted(hits, key=lambda r: r["id"], reverse=True)
+        if kind not in self._kind_tables:
+            self._kind_tables[kind] = _Table(self._by_kind.get(kind, []))
+        tab = self._kind_tables[kind]
+        return tab.selected(tab.match(key))
 
     def agreeing_rows(self, kinds: Iterable[str], key: ParsedKey) -> list[db.Row]:
         """Return the rows of these kinds of every series, but global and `ml` rows, that match a unit's parsed key."""

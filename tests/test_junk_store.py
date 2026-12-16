@@ -1038,6 +1038,23 @@ def test_rows_matching_holds_every_matching_row_of_the_kinds_global_and_ml_too_a
     assert [r["id"] for r in idx.agreeing_rows(("block", "probe"), UNIT)] == [1], "no global or `ml` row agrees"
 
 
+@budget()
+def test_rows_matching_gives_the_same_rows_from_the_bins_and_from_the_kind_table(monkeypatch):
+    """The bins answer a signature key with few binned rows, the kind's table with more: the same rows, in order."""
+    rows = [
+        stored(i, f"S{i % 5}", ("block", "probe", "band")[i % 3], sig((flip(T, i % 14),), aspect), "junk")
+        for i, aspect in enumerate((0.95 + 0.001 * n for n in range(100)), start=1)
+    ]
+    idx = store.index_of(rows)
+    units = [((flip(T, bits),), aspect) for bits in (0, 3, 9) for aspect in (0.94, 0.97, 1.0, 1.03)]
+    answers = {}
+    for scan_max in (0, len(rows)):
+        monkeypatch.setattr(store, "BIN_SCAN_MAX", scan_max)
+        answers[scan_max] = [[r["id"] for r in idx.rows_matching(("block", "probe", "band"), u)] for u in units]
+    assert answers[0] == answers[len(rows)], "bins and tables find the same rows, kind by kind, newest id first"
+    assert sum(map(len, answers[0])) > len(units), "the units match rows: the comparison is not of empty answers"
+
+
 def unit_chain(*segments_of_versions):
     """Return a unit's chain text: 1 below side, 1 version per segment list."""
     versions = [{"segments": list(segs), "ref": [["S", "c.cbz", 0]], "src": None} for segs in segments_of_versions]
