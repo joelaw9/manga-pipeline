@@ -511,6 +511,19 @@ def oof_text(texts: Obj, y: I8, groups: Obj) -> F32:
     return oof
 
 
+def write_text_model(path: Path, model: ml_features.TextModel) -> None:
+    """Write the text model as `ml_scorer.read_text_model` reads it: n-grams by column, idf, coefficients, intercept."""
+    grams = sorted(model.vocab, key=model.vocab.__getitem__)
+    with path.open("wb") as f:
+        np.savez(
+            f,
+            ngrams=np.asarray(grams, dtype=np.str_),
+            idf=np.asarray(model.idf, dtype=np.float64),
+            coef=np.asarray(model.coef, dtype=np.float64),
+            intercept=np.asarray([model.intercept], dtype=np.float64),
+        )
+
+
 def check_text_parity(vec: TfidfVectorizer, lr: LogisticRegression, model: ml_features.TextModel, texts: Obj) -> None:
     """Raise ParityError unless `ml_features.text_score` gives scikit-learn's probabilities within PARITY_MAX."""
     docs = [str(t) for t in texts.tolist() if str(t).strip()]
@@ -802,7 +815,6 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     lr_final = linear().fit(e, y)
     text_vec, text_lr = fit_text(cp.cached.text, y)
     text_final = text_model(text_vec, text_lr)
-    check_text_parity(text_vec, text_lr, text_final, cp.cached.text)
     x_all_f = np.hstack(
         [
             x_tab,
@@ -826,7 +838,8 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
         text_dst = part / TEXT_OUT_NAME
         shutil.copyfile(clip_src, clip_dst)
         head_dst.write_bytes(head_bytes)
-        ml_scorer.write_text_model(text_dst, text_final)
+        write_text_model(text_dst, text_final)
+        check_text_parity(text_vec, text_lr, ml_scorer.read_text_model(text_dst), cp.cached.text)  # the file shipped
         manifest: ml_scorer.Manifest = {
             "model_id": model_id,
             "feature_version": ml_features.FEATURE_VERSION,

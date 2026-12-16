@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import math
+import zipfile
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -542,32 +543,22 @@ def _probe(b: Bundle) -> None:
         raise ValueError(msg)
 
 
-def write_text_model(path: Path, model: ml_features.TextModel) -> None:
-    """Write the text model as `read_text_model` reads it: n-grams in column order, idf, coefficients, intercept."""
-    grams = sorted(model.vocab, key=model.vocab.__getitem__)
-    with path.open("wb") as f:
-        np.savez(
-            f,
-            ngrams=np.asarray(grams, dtype=np.str_),
-            idf=np.asarray(model.idf, dtype=np.float64),
-            coef=np.asarray(model.coef, dtype=np.float64),
-            intercept=np.asarray([model.intercept], dtype=np.float64),
-        )
-
-
 def read_text_model(path: Path) -> ml_features.TextModel:
-    """Read and check the bundle's text model; ValueError for a file the program would refuse.
+    """Read and check the bundle's text model (the trainer's `write_text_model`); ValueError for one it refuses.
 
     The checks: the 4 arrays present, no object arrays, n-grams unique strings, idf and coefficients as long as the
     n-grams, every number finite, the intercept 1 number.
     """
+    if not zipfile.is_zipfile(path):  # np.load reads a lone .npy too
+        msg = f"ML text model {path} is not an .npz archive"
+        raise ValueError(msg)
     try:
         with np.load(path, allow_pickle=False) as z:
             grams = np.asarray(z["ngrams"])
             idf = np.asarray(z["idf"], dtype=np.float64)
             coef = np.asarray(z["coef"], dtype=np.float64)
             intercept = np.asarray(z["intercept"], dtype=np.float64)
-    except (KeyError, ValueError, OSError) as e:
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile) as e:
         msg = f"ML text model {path} unreadable: {type(e).__name__}: {e}"
         raise ValueError(msg) from e
     n = grams.shape[0] if grams.ndim == 1 else -1

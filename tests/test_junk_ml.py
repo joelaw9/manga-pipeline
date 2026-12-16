@@ -41,8 +41,9 @@ class _FakeClipSession:
     def get_outputs(self) -> list[_FakeArg]:
         return [_FakeArg("image_embeds")]
 
-    def run(self, _outs: Any, feed: Any) -> list[object]:
-        n = int(feed["pixel_values"].shape[0])
+    def run(self, output_names: Any, input_feed: Any) -> list[object]:  # onnxruntime's names: the trainer's protocol
+        del output_names
+        n = int(input_feed["pixel_values"].shape[0])
         vec = np.zeros((n, 4), dtype=np.float32)
         vec[:, 0] = 3.0
         vec[:, 1] = 4.0
@@ -82,8 +83,8 @@ def _make_bundle(
     head_bytes = b"fake-head-onnx"
     (folder / "clip.onnx").write_bytes(clip_bytes)
     (folder / "head.onnx").write_bytes(head_bytes)
-    text = ml_features.TextModel({" a": 0, "ab": 1}, np.array([1.0, 1.5]), np.array([0.5, -0.5]), 0.1)
-    ml_scorer.write_text_model(folder / "text.npz", text)
+    text = ml_features.TextModel({"ab": 0, " a": 1}, np.array([1.0, 1.5]), np.array([0.5, -0.5]), 0.1)  # not sorted
+    tr.write_text_model(folder / "text.npz", text)
     manifest = {
         "model_id": model_id,
         "feature_version": ml_features.FEATURE_VERSION,
@@ -153,8 +154,8 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
 @pytest.mark.parametrize(
     ("unit", "want"),
     [
-        # gaps to the nearest removed range above (100 - 90) and below (140 - 130), 70 rows removed, 870 to the end
-        (((100, 130), 1000, [(0, 90), (140, 200)], 2, ""), [10, 10, 150, 870, 100, 2, 0]),
+        # gaps to the nearest removed range above (100 - 90) and below (150 - 130), 140 rows removed, 870 to the end
+        (((100, 130), 1000, [(0, 90), (150, 200)], 2, ""), [10, 20, 140, 870, 100, 2, 0]),
         (((100, 130), 1000, [(120, 300)], 0, ""), [0, 0, 180, 870, 100, 0, 0]),  # an overlapping range: gaps 0
         (((100, 130), None, [], 1, ""), [-1, -1, 0, -1, 100, 1, 0]),  # no range, no height
         ((None, None, [], 3, "visit Site . com"), [-1, -1, 0, -1, -1, 3, 1]),  # a page unit; a spaced domain
@@ -199,7 +200,9 @@ def test_the_text_model_file_is_checked_on_load(tmp_path, monkeypatch):
         lambda path, _t: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
     )
     folder = _make_bundle(tmp_path)
-    assert ml_scorer.open_bundle(folder, "clip_test").text.vocab == {" a": 0, "ab": 1}, "the bundle's text model"
+    loaded = ml_scorer.open_bundle(folder, "clip_test").text
+    assert loaded.vocab == {"ab": 0, " a": 1}, "the bundle's text model, each n-gram at its own column"
+    assert loaded.coef.tolist() == [0.5, -0.5], "with its coefficients in column order"
 
     manifest = json.loads((folder / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
     del manifest["text_file"]
@@ -220,6 +223,13 @@ def test_the_text_model_file_is_checked_on_load(tmp_path, monkeypatch):
     with bad.open("wb") as f:
         np.savez(f, ngrams=np.array(["ab"]), idf=np.array([np.nan]), coef=np.ones(1), intercept=np.zeros(1))
     with pytest.raises(ValueError, match="not finite"):
+        ml_scorer.read_text_model(bad)
+    with bad.open("wb") as f:
+        np.save(f, np.ones(3))  # a lone .npy, which np.load also reads
+    with pytest.raises(ValueError, match=r"not an \.npz"):
+        ml_scorer.read_text_model(bad)
+    bad.write_bytes(b"PK\x03\x04 broken")
+    with pytest.raises(ValueError, match=r"not an \.npz|unreadable"):
         ml_scorer.read_text_model(bad)
 
 
@@ -461,6 +471,32 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
             for r in ml_rows
         ), "ML Auto-JUNK records model_id in junk_decision.source and junk_act.command"
         assert any("junk ml:auto-junk" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("position", "removed"),
+    [
+        ({"where": "tail", "rows": [5000, 5400], "height": 9000}, [(1000, 1200), (6000, 6500), (5200, 5300)]),
+        ({"page": 3, "where": "bottom", "box": [0, 10, 100, 50]}, []),  # a page unit: no rows
+    ],
+)
+@budget(load="fs")
+def test_the_drawn_context_is_what_training_reads_back(tmp_path, position, removed):
+    """Train/serve parity of the context: the gate's inputs from a Drawn, against its info.json fields read back."""
+    im = Image.new("RGB", (20, 10), "white")
+    near: list[candidates.Removed] = [{"start": s, "end": e, "why": "cut"} for s, e in removed]
+    pick: Any = {"kind": "block", "key": "k", "unit": {}, "reason": "r"}
+    d = junk_stage.Drawn(pick, im, im, position, near, 4)
+    served = ml_features.context_vector(**junk_stage.drawn_context(d), text="see x.com")
+    folder = tmp_path / "u"
+    folder.mkdir()
+    im.save(folder / "unit.png")
+    info = {"text": "see x.com", "chapters": d.chapters, "position": d.position, "removed": d.removed}  # as written
+    (folder / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    c = tr.build_cache([db.row(id=1, images="u")], tmp_path, _FakeClipSession())
+    one = np.array(["block"], dtype=object)
+    cp = tr.Corpus(c, one, one, one, np.zeros(1, dtype=np.int8), np.ones(1, bool), np.ones(1, bool), np.zeros(1, bool))
+    assert tr.context(cp)[0].tolist() == served.tolist(), "the 7 context inputs, served and read back, are equal"
 
 
 @budget(load="pool", seconds=30)

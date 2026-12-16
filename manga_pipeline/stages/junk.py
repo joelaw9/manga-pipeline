@@ -26,7 +26,7 @@ import math
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
@@ -834,10 +834,7 @@ def _ml_score_picks(
             where=str(d.position.get("where", "")),
             is_joined=False,
             text=p["unit"].get("text", ""),
-            rows=(rows[0], rows[1]) if (rows := d.position.get("rows")) else None,
-            height=d.position.get("height"),
-            removed=[(r["start"], r["end"]) for r in d.removed],
-            chapters=d.chapters,
+            **drawn_context(d),
         )
         scored.append((d, ml_scorer.score(ml.ctx.cfg, bank, idx, words, inp)))
     return scored, rendered
@@ -1379,6 +1376,30 @@ class Drawn(NamedTuple):
     position: candidates.Position
     removed: list[candidates.Removed]
     chapters: int
+
+
+class DrawnContext(TypedDict):
+    """A drawn unit's context inputs to `ml_scorer.ScoreInput`, from the fields its `info.json` stores."""
+
+    rows: tuple[int, int] | None
+    height: int | None
+    removed: list[tuple[int, int]]
+    chapters: int
+
+
+def drawn_context(d: Drawn) -> DrawnContext:
+    """Return the drawn unit's context inputs, as the trainer reads them back from its `info.json`.
+
+    Its strip rows and the strip's height (None for a page unit), the removed ranges its context shows, the chapters
+    showing it.
+    """
+    rows = d.position.get("rows")
+    return {
+        "rows": (rows[0], rows[1]) if rows else None,
+        "height": d.position.get("height"),
+        "removed": [(r["start"], r["end"]) for r in d.removed],
+        "chapters": d.chapters,
+    }
 
 
 def draw_candidates(
