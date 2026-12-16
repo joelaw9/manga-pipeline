@@ -6,6 +6,7 @@ What Claude's process gets, when Claude is started at all, and how reviews are c
 import copy
 import json
 import os
+import shlex
 import shutil
 import signal
 import sys
@@ -1027,3 +1028,76 @@ def test_timeout_kills_sleeping_child_in_claudes_process_group(world, tmp_path, 
     finally:
         with suppress(OSError):
             os.kill(child_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+# ---------------------------------------------------------------- the shared launcher (plan mixed-review, step 1)
+
+
+@budget(load="subprocess", seconds=20)
+def test_junk_reviews_argv_and_prompt_are_todays(world, tmp_path):
+    """The launcher's change leaves junk review's command line and prompt as they were before it."""
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
+    code, cfg = review_cmd(tmp_path, world.cfg, exe)
+    assert code == 0, dumps(tmp_path / "claude", "log")
+    (argv,) = dumps(tmp_path / "claude", "argv")
+    lister = next(a for a in argv if a.startswith("Bash(") and a.endswith(" list)"))
+    prefix = lister[len("Bash(") : -len(" list)")]
+    child = config.abs_path(cfg["paths"]["scratch"]) / "junk-review" / PurePosixPath(shlex.split(prefix)[-2]).name
+    expected = review_run.join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
+    assert prefix == expected, "the junk commands run on the review's child config"
+    candidates_dir = str(config.abs_path(cfg["paths"]["candidates"]))
+    assert argv == [
+        "-p",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-prompts",
+        "none",
+        "--tools",
+        "Read,Bash",
+        "--allowedTools",
+        f"Read({review_run.rule_path(candidates_dir)}/**)",
+        f"Bash({prefix} list)",
+        f"Bash({prefix} show *)",
+        f"Bash({prefix} decide *)",
+        f"Bash({prefix} cut *)",
+        f"Bash({prefix} settle *)",
+        f"Bash({prefix} inspect *)",
+        "--add-dir",
+        candidates_dir,
+        *(["--model", cfg["junk"]["claude_model"].strip()] if cfg["junk"]["claude_model"].strip() else []),
+    ], "today's argv, the executable aside"
+    prompt = (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes().decode("utf-8")
+    head = review_run.PROMPT.read_text(encoding="utf-8").replace("{prefix}", prefix)
+    assert prompt.startswith(head + "\n\n## Candidates to review\n\n"), "today's prompt, then the manifest"
+    assert prompt.endswith("\n"), "the manifest ends the prompt"
+
+
+@budget(load="subprocess", seconds=20)
+def test_launch_runs_a_session_in_its_folders_and_returns_claudes_final_text(tmp_path):
+    """Any session (prompt file, tools, folders) goes through the launcher, which returns Claude's last result text."""
+    cfg = base_cfg()
+    cfg["paths"]["scratch"] = str(tmp_path / "scratch")
+    scratch = tmp_path / "scratch"
+    (scratch / "junk-review").mkdir(parents=True)
+    (scratch / "junk-review" / "x.yaml").write_bytes(b"{}")  # fake_claude reads a child config there
+    reply = {"is_error": False, "num_turns": 2, "permission_denials": [], "result": '{"files": []}'}
+    exe = fake_claude(tmp_path / "claude", cfg, [], reply=reply)
+    cfg["junk"]["claude_path"] = str(exe)
+    prompt = tmp_path / "prompt.md"
+    prompt.write_bytes(b"run {prefix} now")
+    work, out = tmp_path / "work", tmp_path / "out"
+    cmd = review_run.claude_command(cfg, ["Bash(p preview *)"], [work, tmp_path / "more"])
+    env = review_run.child_env("t", "s1")
+    outcome = review_run.launch(review_run.Call(cmd, env, prompt, "p", "s1", "M", out, work))
+    assert outcome == review_run.Outcome(outcome.status, ran=True, text='{"files": []}'), outcome
+    assert outcome.status.startswith("ok: 2 turn(s)"), outcome
+    (argv,) = dumps(tmp_path / "claude", "argv")
+    assert argv[argv.index("--allowedTools") + 1 : argv.index("--add-dir")] == ["Bash(p preview *)"], argv
+    assert argv[argv.index("--add-dir") + 1 :] == [str(work), str(tmp_path / "more")], "every folder it may read"
+    assert (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes() == b"run p now\n\nM\n", "prompt and manifest"
+    assert (out / "s1.jsonl").is_file(), "its output goes to the output folder"

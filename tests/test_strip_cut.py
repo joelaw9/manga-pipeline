@@ -30,7 +30,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.convert import tools
-from manga_pipeline.junk import candidates, ml_features, ocr, redecide, store, strip_units
+from manga_pipeline.junk import candidates, ml_features, ocr, redecide, review_run, store, strip_units
 from manga_pipeline.stages import convert
 from scripts import train_junk_ml
 
@@ -1400,3 +1400,21 @@ def test_decide_runs_ocr_only_on_new_blocks_when_mixed_with_decided(world, monke
     info = candidates.read_info(decided_root / folder_name)
     assert info["text"] == "tail credit"
     assert info.get("position") == {"where": "tail", "rows": [1640, 2000], "height": 2000}
+
+
+@budget(load="db", seconds=30)
+def test_mixed_preview_writes_the_ruled_png_on_a_config_with_no_secret(world, tmp_path, capsys):
+    """`junk mixed-preview` runs on Claude's child config (kavita.api_key null) and writes the preview, nothing else."""
+    row, _ = _seed_strip_file(world, _five_slice_strip())
+    child = review_run.child_config(world.cfg)
+    assert child["kavita"]["api_key"] is None, "the child config holds no Kavita key"
+    acts_before = world.rows("SELECT id FROM junk_act")
+    path = str(config_file(tmp_path, child))
+    code = cli.main(["--config", path, "junk", "mixed-preview", str(row["id"]), "cut-strip", "120:300"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    pngs = sorted((config.abs_path(world.cfg["paths"]["scratch"]) / "cut-strip" / str(row["id"])).glob("*.png"))
+    assert len(pngs) == 1, f"1 ruled PNG for 1 range, got {pngs}"
+    assert str(pngs[0]) in out, "its path is printed"
+    assert file_row(world, row["id"])["pending_path"] is None, "a preview queues nothing"
+    assert world.rows("SELECT id FROM junk_act") == acts_before, "a preview writes no act"
