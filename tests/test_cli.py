@@ -213,7 +213,7 @@ SPEC = {
     "file remove": ({"idle"}, None, [*LOCKED, "workflow settings", "share ownership"]),
     "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
     "junk offer": (set(), None, []),
-    "junk late": (set(), None, ["workflow settings", "share folders", "scratch space"]),
+    "junk late": (set(), None, ["workflow settings"]),
     "junk check": (
         set(),
         None,

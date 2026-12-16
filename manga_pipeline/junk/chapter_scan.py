@@ -219,6 +219,46 @@ def seen_units(sc: Scan) -> list[tuple[str, str]]:
     return out
 
 
+class Unit(NamedTuple):
+    """A unit a decide of a scan can look up: its kind, its key text and (strip units) its rows [start, end)."""
+
+    kind: str
+    key: str
+    rows: tuple[int, int] | None
+
+
+def unit_keys(sc: Scan) -> list[Unit]:
+    """Return every unit a decide of this scan can look up from the scan alone (`junk late`).
+
+    A strip's edge blocks, their joins (probes) and remainders, its short blocks and its measured tail pieces, with
+    their rows; a page scan's edge pages and frames and its bands (a stitched scan's offered ones); every layout's
+    logos. A tail piece the decide renders (a chain, cut or card hole cut it inside a block) is in no scan.
+    """
+    out: list[Unit] = []
+    if sc["layout"] == "strip":
+        for b in sc["blocks"]:
+            out.append(Unit("block", b["sig"], (b["start"], b["end"])))
+            for j in b["joins"]:
+                out.append(Unit("probe", j["sig"], (j["start"], j["end"])))
+                if j["rest"] is not None:
+                    r = j["rest"]
+                    out.append(Unit("block", r["sig"], (r["start"], r["end"])))
+        out += [Unit("block", s["sig"], (s["start"], s["end"])) for s in sc["short"]]
+        for span, m in sc["measured"].items():
+            start, end = span.split(":")
+            if m["sig"] is not None:
+                out.append(Unit("piece", m["sig"], (int(start), int(end))))
+    else:
+        for u in page_units.scan_edges(sc):
+            if u["sig"]:
+                out.append(Unit("page", u["sig"], None))
+            if u["frame"]:
+                out.append(Unit("frame", u["frame"], None))
+        out += [Unit("band", b["sig"], None) for found in page_units.scan_bands(sc).values() for b in found]
+    out += [Unit("logo", g["template"], None) for g in sc["marks"]]
+    return out
+
+
 def _strip_logo(logo: logo_units.Logo, page: strip.LaidPage) -> logo_units.StripLogo:
     """Return a logo with its tight box's rows in the strip (its page laid there), end exclusive."""
     _, y0, _, y1 = logo["tight"]
