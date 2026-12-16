@@ -5,7 +5,7 @@ downloaded again (redownload.py), and the replacement is validated here, in plac
 
 The stage is a state machine over chapter.redownload; every step can run again after a crash or an unreachable
 Suwayomi, because each lands in the database before the next call. Before any of it, a series Kavita holds gets its
-baseline (waiting on bulk_conversion until it has one; a record that does not parse makes it needs_human), and a
+baseline (waiting on baseline until it has one; a record that does not parse makes it needs_human), and a
 series that has never completed a metadata check waits on metadata_check (a platform-basis series also until the check
 its new chapter made due completes: check.completed): its chapters' names and volume covers need both.
 """
@@ -102,13 +102,13 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 def _prerequisites(ctx: workflow.Context, chapter: db.Row) -> workflow.Waiting | None:
     """Return the wait of a chapter whose series lacks what its names and covers need, else None.
 
-    The baseline of a series Kavita holds (bulk_conversion until it has one), then a completed metadata check.
+    The baseline of a series Kavita holds (baseline until it has one), then a completed metadata check.
     """
     series = _series(ctx, chapter)
     if baseline.needed(series):
         why = baseline.take(ctx, series)
         if why:
-            return workflow.Waiting("bulk_conversion", {"why": why})
+            return workflow.Waiting("baseline", {"why": why})
     if not check.completed(ctx, chapter):
         return workflow.Waiting("metadata_check")
     return None
@@ -453,8 +453,8 @@ def _done(
     return workflow.Done(record)
 
 
-def bulk_conversion_over(ctx: workflow.Context, chapter: db.Row) -> bool:
-    """Return whether the bulk_conversion wait ends: the series has its baseline.
+def baseline_over(ctx: workflow.Context, chapter: db.Row) -> bool:
+    """Return whether the baseline wait ends: the series has its baseline.
 
     The baseline is taken here when its record can be read, so a chapter waiting past validate, left by an older
     version, goes on with one.

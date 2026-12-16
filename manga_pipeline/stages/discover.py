@@ -82,9 +82,9 @@ def _wait_for_r8_context(ctx: workflow.Context, chapter: db.Row) -> workflow.Wai
     if baseline.needed(series):
         why = baseline.take(ctx, series)
         if why:
-            return workflow.Waiting("bulk_conversion", {"why": why})
+            return workflow.Waiting("baseline", {"why": why})
     if sibling_at_discover(ctx.conn, chapter["series_id"], chapter["id"]):
-        return workflow.Waiting("bulk_conversion", {"why": "waiting for sibling chapters to finish discover"})
+        return workflow.Waiting("baseline", {"why": "waiting for sibling chapters to finish discover"})
     return None
 
 

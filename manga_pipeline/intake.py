@@ -42,7 +42,7 @@ def work(ctx: workflow.Context) -> None:
                 admitted = step.checks_and_admit(ctx, ctx.sources)
                 if admitted and pending_new:
                     discovery.record_admitted(ctx, pending_new, admitted)
-            workflow.end_waits(ctx, "bulk_conversion", validate.bulk_conversion_over)
+            workflow.end_waits(ctx, "baseline", validate.baseline_over)
         workflow.end_waits(ctx, "metadata_check", check.completed)
         conversions.clean_links(ctx.cfg, ctx.conn)
         conversions.queue(ctx.cfg, ctx.conn)
