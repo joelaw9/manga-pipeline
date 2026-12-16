@@ -163,3 +163,28 @@ def test_backup_refuses_an_existing_folder_and_no_database(source, tmp_path, mon
         backup.backup(source, tmp_path / "backups")
     with pytest.raises(errors.Refused, match="nothing to back up"):
         backup.backup(site_cfg(tmp_path / "c", built=False), tmp_path / "backups2")
+
+
+@budget(load="db", seconds=10)
+def test_a_backup_made_before_the_no_train_mark_restores_with_it_unset(source, tmp_path):
+    """A backup whose junk_decision lacks no_train (made before schema step 0104) restores, the mark at its default."""
+    folder = backup.backup(source, tmp_path / "backups")
+    columns = folder / backup.COLUMNS_FILE
+    named = next(line for line in columns.read_text(encoding="utf-8").splitlines() if line.startswith("junk_decision:"))
+    older = [c for c in named.split(": ", 1)[1].split(", ") if c != "no_train"]
+    with closing(db.connect(source)) as conn:
+        query = sql.SQL("COPY (SELECT {} FROM junk_decision) TO STDOUT (FORMAT binary)").format(
+            sql.SQL(", ").join(map(sql.Identifier, older))
+        )
+        with (folder / "junk_decision.copy").open("wb") as out, conn.cursor().copy(query) as copy:
+            for data in copy:
+                out.write(data)
+    lines = [
+        f"junk_decision: {', '.join(older)}" if line.startswith("junk_decision:") else line
+        for line in columns.read_text(encoding="utf-8").splitlines()
+    ]
+    columns.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+    target = adopted(tmp_path / "b")
+    with closing(db.connect(target)) as conn:
+        backup.restore(conn, folder)
+        assert one(conn, "SELECT count(*) FROM junk_decision WHERE NOT no_train") == 4, "every row restored unmarked"

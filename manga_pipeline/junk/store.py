@@ -75,6 +75,18 @@ AGREED_JUNK_ONLY = ("frame", "logo", "piece")  # unit kinds agreement decides on
 ACTIVE = sql.SQL("superseded_by IS NULL AND retired_by IS NULL")
 
 
+def trains(alias: str) -> sql.Composable:
+    """Return the condition that the image of the junk_decision row aliased `alias` may train (SPEC "Junk decisions").
+
+    An image an active decision with the no-train mark names is out of ML training and the embedding bank, whatever
+    other decisions name it; the 1 owner of that rule.
+    """
+    return sql.SQL(
+        "NOT EXISTS (SELECT 1 FROM junk_decision m WHERE m.images = {a}.images AND m.no_train"
+        " AND m.superseded_by IS NULL AND m.retired_by IS NULL)"
+    ).format(a=sql.Identifier(alias))
+
+
 def is_active(row: db.Row) -> bool:
     """Return whether a decision row is active (ACTIVE, for a row read already)."""
     return row["superseded_by"] is None and row["retired_by"] is None
@@ -102,6 +114,7 @@ class Decision(TypedDict):
     chain: NotRequired[str | None]  # canonical chain text (junk.chains), None for none
     credit: NotRequired[bool]  # a cut decision whose tail ranges are tail bands
     bundle: NotRequired[bool]  # the bundle mark: made on a member of a many-piece rest-of-card bundle (W5)
+    no_train: NotRequired[bool]  # the no-train mark: its image is out of ML training and the embedding bank
 
 
 def series_key(series: db.Row) -> str:
@@ -364,7 +377,7 @@ def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> Em
             FROM junk_decision_embedding e
             JOIN junk_decision d ON d.images = e.images
             WHERE e.clip_sha256 = %s AND d.superseded_by IS NULL AND d.retired_by IS NULL
-              AND d.decider <> %s AND d.kind = ANY(%s)"""),
+              AND d.decider <> %s AND d.kind = ANY(%s) AND {}""").format(trains("d")),
         (clip_sha256, ML, list(SIGNATURE_KINDS)),
     ).fetchall()
     rows.sort(key=lambda r: int(r[0]))
@@ -637,8 +650,12 @@ def _check(r: Decision) -> None:
     if unsignable(r["kind"], r["key"]):
         msg = f"a decision on an unsignable key (it would match any blank or flat rows): {r}"
         raise ValueError(msg)
-    if type(r.get("bundle", False)) is not bool:
-        msg = f"bundle {r.get('bundle')!r}: not a bool: {r}"
+    for mark in ("bundle", "no_train"):
+        if type(r.get(mark, False)) is not bool:
+            msg = f"{mark} {r.get(mark)!r}: not a bool: {r}"
+            raise ValueError(msg)
+    if r.get("no_train", False) and (r["decider"] == ML or r["kind"] == "cut"):
+        msg = f"an ml or cut decision carries no no-train mark (neither trains): {r}"
         raise ValueError(msg)
     _check_chain(r)
 
@@ -675,17 +692,19 @@ def _insert(conn: db.Connection, r: Decision, act: int | None = None) -> int:
     return db.one_row(
         conn,
         """INSERT INTO junk_decision
-            (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, written_by)
+            (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, no_train,
+            written_by)
         VALUES (%(series_key)s, %(kind)s, %(key)s, %(verdict)s, %(decider)s, %(decided_at)s, %(source)s, %(images)s,
-            %(chain)s, %(credit)s, %(bundle)s, %(act)s) RETURNING id""",
-        {"images": None, "chain": None, "credit": False, "bundle": False, **r, "act": act},
+            %(chain)s, %(credit)s, %(bundle)s, %(no_train)s, %(act)s) RETURNING id""",
+        {"images": None, "chain": None, "credit": False, "bundle": False, "no_train": False, **r, "act": act},
     )[0]
 
 
 def _supersede(conn: db.Connection, old: db.Row, r: Decision) -> None:
-    """Write r in place of the active row old, which is kept as history superseded by it."""
+    """Write r in place of the active row old, kept as history superseded by it; old's no-train mark carries."""
     conn.execute("UPDATE junk_decision SET superseded_by = id WHERE id = %s", (old["id"],))  # inactive first
-    new = _insert(conn, r)
+    carried: Decision = {**r, "no_train": True} if old["no_train"] else r  # _keeps: ml never supersedes
+    new = _insert(conn, carried)
     conn.execute("UPDATE junk_decision SET superseded_by = %s WHERE id = %s", (new, old["id"]))
 
 

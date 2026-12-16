@@ -38,6 +38,7 @@ from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupKFold
 
 from manga_pipeline import config, db, status
+from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
 
 CACHE_DEFAULT = "state/ml-cache"
@@ -322,14 +323,30 @@ def cache_name(train_rows: Sequence[db.Row]) -> str:
     return f"full_dataset_{CLIP_REVISION[:12]}_c{CACHE_VERSION}_{h.hexdigest()[:12]}.npz"
 
 
-def load_rows(cfg: config.Config) -> list[db.Row]:
-    """Return the active non-`ml` junk and keep decisions of the scored kinds, oldest first, in 1 snapshot."""
+def load_rows(cfg: config.Config) -> tuple[list[db.Row], list[db.Row]]:
+    """Return the active non-`ml` junk and keep decisions of the scored kinds, oldest first, and those trained on.
+
+    Trained on: those with images that no no-train mark names (SPEC "Junk decisions", Decisions); both read in 1
+    snapshot. Every row stays in the pHash index, as serving's index holds it.
+    """
     t0 = time.perf_counter()
     with db.read_only_snapshot(cfg) as conn:
         rows = conn.execute(ROWS).fetchall()
-    n_img = sum(1 for r in rows if r["images"] is not None)
-    out(f"Loaded {len(rows)} active non-ML rows ({n_img} with images) in {time.perf_counter() - t0:.1f}s")
-    return rows
+        marked = {
+            r[0]
+            for r in conn.execute(
+                sql.SQL("SELECT DISTINCT d.images FROM junk_decision d WHERE d.images IS NOT NULL AND NOT {}").format(
+                    store.trains("d")
+                )
+            )
+        }
+    with_images = [r for r in rows if r["images"] is not None]
+    train_rows = [r for r in with_images if r["images"] not in marked]
+    out(
+        f"Loaded {len(rows)} active non-ML rows ({len(with_images)} with images, "
+        f"{len(with_images) - len(train_rows)} of them no-train) in {time.perf_counter() - t0:.1f}s"
+    )
+    return rows, train_rows
 
 
 def train_series_of(rows: Sequence[db.Row]) -> set[str]:
@@ -636,8 +653,7 @@ def main(argv: list[str] | None = None) -> int:
     cache_dir.mkdir(parents=True, exist_ok=True)
     clip = Path(hf_hub_download(repo_id=CLIP_REPO, filename=CLIP_HF_FILE, revision=CLIP_REVISION))
     out(f"CLIP ONNX ready: {clip} ({clip.stat().st_size / 1e6:.1f} MB)")
-    rows = load_rows(cfg)
-    train_rows = [r for r in rows if r["images"] is not None]
+    rows, train_rows = load_rows(cfg)
     cp = corpus(cached_rows(cfg, train_rows, cache_dir, clip, rebuild=args.rebuild_cache), train_rows)
     words = ocr.word_lists(cfg["junk"])
     test_series = set(cp.series[cp.is_test].tolist())
