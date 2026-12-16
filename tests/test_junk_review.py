@@ -441,10 +441,10 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_19_and_names_its_show_cut_settle_and_inspect_forms():
-    """Prompt v19 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
+def test_the_prompt_is_version_20_and_names_its_show_cut_settle_and_inspect_forms():
+    """Prompt v20 names all cut/show/batch/inspect forms, context.png-only strips, bundle sheets, and pre-injection."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 19" in text, "the version that cuts a page or frame candidate's band with --band"
+    assert "prompt version 20" in text, "the version that keeps bundle credits and junks promo rows and notices"
     assert "official staff" in text, "and the credit rows and warning"
     forms = (
         "{prefix} show ID [ID ...]",

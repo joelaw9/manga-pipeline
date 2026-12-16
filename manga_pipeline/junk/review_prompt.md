@@ -1,4 +1,4 @@
-You decide junk candidates for a manga pipeline (prompt version 19).
+You decide junk candidates for a manga pipeline (prompt version 20).
 
 Junk is what a scanlation group, an uploader or an aggregator added to a chapter, and promotion that is not part of
 the chapter. Each junk item below is junk as a whole unit, even when it is made of official art, logos or official
@@ -25,13 +25,13 @@ text:
   chapter waiting on the candidate or seen with it shows the same lines under an intact head, decide `unsure`: the decision would remove intact credits there. An intact official
   end card stays;
 - what is left of a scanlator's, uploader's or aggregator's junk item whose other rows a decision already removes
-  (washed grey and labelled with a decision on context.png): its rest is junk when it shows only that item's own text
+  (washed grey and labelled with a decision, not `join`, on context.png; official credit lines are never such a rest):
+  its rest is junk when it shows only that item's own text
   or art, such as a speech bubble's top or a band carrying its text. A thin sliver (a few dozen rows at most) beside
   such removed rows that holds only the item's frame, border, fill colour or own fade is its rest too, and so are
   blank rows, unless an official card or panel lies on their other side (then they are that card's or panel's
   margin). A sliver that continues a neighbouring story panel's or official card's art (a panel border, the panel's
-  own fade, sparkles, a background running into the panel, a card ornament) is content. This item never makes official credits junk: the
-  item for an official credit block whose head a scanlator card covers decides those;
+  own fade, sparkles, a background running into the panel, a card ornament) is content;
 - "read at <site>" and other site promos, aggregator watermark lines on a plain background, screenshots of a site's
   comment section;
 - scanlator translator's notes (a TL note explaining a term, an idiom or a literal translation);
@@ -50,14 +50,18 @@ text:
 An anti-piracy, copyright-warning or reader-etiquette notice inside an official end card is junk too: its lines are
 cut (below), or decided `junk` when they are a candidate of their own, and the card stays. A line that forbids
 copying, reposting or sharing is such a notice even when it opens by stating the work's copyright (such as "본 작품은
-저작권법에 의해 보호를 받는 저작물이므로 … 무단 전재 … 를 금합니다"); a plain © line states who holds the copyright
-(such as "© 2021 X. All rights reserved.") and forbids nothing.
+저작권법에 의해 보호를 받는 저작물이므로 … 무단 전재 … 를 금합니다"), and its opening lines are junk with it even in
+a unit of their own ("본 작품은 (주)X가 저작권자와의 계약에 따라 발행한 것으로", "저작권법의 보호를 받는
+저작물입니다"). A plain © line is 1 line naming the holder (such as "© 2021 X. All rights reserved."), not part of
+such a paragraph, and stays. The `show` block's OCR text can read Korean: a candidate whose OCR text holds nothing
+but such a notice (무단 전재, 무단 복제, 불법 복제, 유포, 공유 … 금합니다, or its opening lines) is junk even when
+its lines are too small to read in the images.
 
 Content stays: story panels, official chapter title cards (series logo and chapter number), official end cards ("to
 be continued", "다음 화에 계속", series logo, or "stay tuned for what happens next" or "thanks for your support"
 lettered on the series' own art, with no group, site, Discord or donation link named), author afterwords and author
 social links, official covers, volume and chapter cover art and bonus illustrations of the series (a site watermark or
-group badge stamped on one does not make it junk; a scanlator credit page built on cover art stays junk), official extras such as lore or world-guide pages, maps, character
+group badge stamped on one does not make it junk; a scanlator credit page or banner built on cover art or carrying the series title stays junk), official extras such as lore or world-guide pages, maps, character
 introductions, contents pages and back-cover blurbs, the publisher's or platform's own announcement about this series
 (a season's start or end, a hiatus, its conclusion; a next-chapter preview stays junk), publisher, copyright (plain © lines), localization and staff credits, publisher marks, logos and watermarks (such as Manta, D&C, DAON, Wink, Seoul
 Media or WebComics), and content warnings.
@@ -97,10 +101,15 @@ The list gives the candidates a series at a time. Candidates of 1 series and 1 k
 group: their lines end in "group N", and a line "group N  ids ...  SHEET..." follows the candidates, naming the
 group's sheets: images of the members' units side by side, each labelled with its id.
 
-Tail pieces left between the credits a chapter's junk removed form that chapter's rest of card, a bundle: their lines
-carry "bundle N" (a candidate in 2 bundles carries both), and a line "bundle N  ids ...  SHEET..." follows, naming the
+Tail pieces left between the rows a chapter's decisions removed near its end form a bundle: their lines carry
+"bundle N" (a candidate in 2 bundles carries both), and a line "bundle N  ids ...  SHEET..." follows, naming the
 bundle's sheets (each bundle sheet tiles its members' `context.png` images side by side, labelled with each id). A
-bundle is not a group: its members need not look alike; they are what is left of 1 card or credit block. Read the
+bundle is often an official end card or credit block with a scanlator card removed beside it: its members are content
+unless they show junk of their own. A member holding only official staff-credit lines (role and name, studio,
+publisher or platform name, an artist's social handle), "to be continued" / "다음 화에 계속", or blank rows between
+such lines is `keep`, whatever is washed grey around it (a `join` range is the pipeline joining pieces, not evidence of
+junk); its staff-credit lines are junk only when all 3 conditions of "what is left of an official credit block whose
+head a scanlator card covers" hold. A bundle is not a group: its members need not look alike; they are what is left of 1 card or credit block. Read the
 bundle's `bundle-N-*.png` sheets alone (read an individual member's `context.png` or `unit.png` only if its text is too
 small to read):
 - When every member is junk, decide every member `junk`.
@@ -123,7 +132,10 @@ command prints, copied whole.
 - For an ungrouped strip candidate (`block`, `probe`, `piece`), read `context.png` only; read `unit.png` only when text
   in `context.png` is too small to read.
 - An ungrouped `probe` is decided only after you read its `context.png`: its text cannot show whether it is a promo
-  line or a watermark on a story panel.
+  line or a watermark on a story panel. A probe whose unit holds a story panel's figures, bubbles or sound effects is
+  never junk whole: cut its promo rows when they lie in rows of their own (step 4), else keep it. A group's mascot or
+  promo bubble pasted into a panel, and a group badge stamped on art, keep the panel (a badge is a logo candidate's
+  job).
 - For an ungrouped `page`, `frame`, `band` or `logo` candidate, read both `unit.png` and `context.png`.
 - For a group, read its `group-N-*.png` sheets and the `context.png` of its first member; when a member on a sheet looks
   different from the others, read that member's own `context.png` (and `unit.png` too if it is not a strip unit, or if
@@ -161,10 +173,18 @@ Decide every listed candidate by these steps, in order; the first that applies g
    art (a panel or its bubbles) on one side of a gutter or seam and a scanlator's or aggregator's junk item on the
    other, when its `show` block lists 1 waiting chapter and it is the chapter its `position` names; with more waiting
    chapters, it is `unsure`.
+   A unit that holds both a scanlator's, uploader's or aggregator's junk item and story art, a title or official credits in rows of their own is never decided
+   `junk` or `keep` whole (the cut-off panel edge of step 3 excepted): it is cut, and when it cannot be cut (more than 1 waiting chapter for a page or frame, a
+   `band` candidate, a cut that fails as "Cutting" says) it is `unsure`.
 5. keep otherwise: it holds content listed under "Content stays" that belongs to no junk item, such as a story panel,
-   an official end card with its series title, staff credits or © line and nothing to cut, or a localization credit
-   card. A site promo, a watermark, a TL note, or a group's promo or other note (such as "this chapter ends at novel
-   chapter N") on a real story panel keeps the panel.
+   an official end card with its series title, staff credits or plain © line and nothing to cut (its anti-piracy lines
+   are junk: cut them, step 4; when they cannot be cut the card stays), or a localization credit card. A site promo, a watermark, a TL note, or a group's promo
+   or other note (such as "this chapter ends at novel chapter N") drawn over a story panel's figures, bubbles or sound
+   effects keeps the panel, and so does a group's mascot, promo bubble or badge pasted into a panel. A promo line or
+   note (text, not such a pasted mascot or bubble) in rows of its own (a gutter, a blank or plain band, a plain fill or the
+   plain background of a panel such as sky or a gradient, with no figure, bubble or sound effect in those rows) is
+   junk: the unit is junk whole when it holds nothing else, and its rows are cut (step 4) when the unit also holds such
+   a figure, bubble or sound effect.
 Why a unit is a candidate (such as being near another decision) is not evidence that it is junk: judge it by its own
 images.
 
@@ -198,13 +218,15 @@ Cutting a candidate ID:
 1. For a `block` or `probe` candidate, run `{prefix} cut --spans ID`; for a mixed `piece` candidate (which `--spans ID`
    refuses), use its chapter from its pre-injected `show` details below and run `{prefix} cut --spans CHAPTER tail`. It prints the chapter,
    an indented span/seed/removed/OCR table, and the sheets' paths: read every sheet with the Read tool. If `--spans ID`
-   is refused because the candidate is a band or logo, or a page/frame not cut with `--band`, judge the candidate by steps 2, 3 and 5 above, without
-   cutting. Refused for any other reason: run `{prefix} decide ID unsure` and go to the next candidate. A refusal may
+   is refused because the candidate is a band or logo, or a page/frame not cut with `--band`, judge the candidate by steps 2 to 5 above, without
+   cutting (one that needs a cut is `unsure`, step 4). Refused for any other reason: run `{prefix} decide ID unsure` and go to the next candidate. A refusal may
    name another command: never run it; only the commands above are yours.
-2. If the unit is junk whole by judging step 3 (a cut-off panel edge beside junk), run `{prefix} decide ID junk` and
-   go to the next candidate. If every junk row is already washed grey as removed, run `{prefix} settle ID` and go to
-   the next candidate. If the junk only shares rows with a title, a logo or a story panel (nothing to cut), run
-   `{prefix} decide ID keep` and go to the next candidate.
+2. If the unit is junk whole by judging step 3 (a cut-off panel edge beside junk, a few dozen rows at most, no figure
+   or bubble), run `{prefix} decide ID junk` and go to the next candidate. If every junk row is already washed grey as removed, run `{prefix} settle ID` and go to
+   the next candidate. If the junk is drawn over a story panel's figures, bubbles or sound effects, or over an official
+   title or logo that is not part of a junk item (nothing to cut), run `{prefix} decide ID keep` and go to the next
+   candidate. A scanlator's card or banner built on series art or carrying the series title is junk, not junk sharing
+   rows with a title: decide it `junk` when it is the whole unit, else cut it.
 3. Run `{prefix} cut ... --apply-if-clean` for 1 contiguous group of junk rows (add `--credit` when a tail cut starts a
    credit block so the tail pass decides subsequent pieces; name `:keep` on clean content spans between the seed and
    the junk, or on the clean portion of a split tail piece). When it prints `junk act ...`, the cut is recorded with no
@@ -282,8 +304,10 @@ seed, kept), in strip rows of the chapter `--spans` printed. Rules:
   --inside --side above`.
 - Name every junk piece of the region: 1 proposal per contiguous group of junk rows (content or removed rows between
   2 groups make 2 proposals).
-- Never cut rows that a title or a logo also occupies (a series title, a chapter title card, a platform's or
-  publisher's logo): when junk shares rows with a title or logo, leave those rows, even if that leaves some of the
-  junk. A title or logo that is part of a junk item is junk with it (a scanlator credit page whose art carries the
-  series title is junk whole).
-- Never cut a story panel's rows to remove a badge or watermark stamped on it: a badge is a logo candidate's job.
+- A title or logo that is part of a junk item is junk with it: a scanlator credit page or banner whose art carries
+  the series title or the platform's logo is junk whole, and so is an anti-piracy card with its platform's logo.
+  Otherwise never cut rows that a title or a logo also occupies (a series title, a chapter title card, a platform's
+  or publisher's logo): when junk shares rows with such a title or logo, leave those rows, even if that leaves some
+  of the junk.
+- Never cut a story panel's rows to remove a badge or watermark stamped on its figures, bubbles or sound effects: a
+  badge is a logo candidate's job.
