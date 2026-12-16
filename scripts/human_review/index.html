@@ -1,0 +1,1305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Prolific Keeps &amp; Junks Review</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --border: #2a303c;
+    --text: #e6e9ef;
+    --muted: #9aa3b2;
+    --keep: #22c55e;
+    --keep-bg: rgba(34, 197, 94, 0.14);
+    --junk: #ef4444;
+    --junk-bg: rgba(239, 68, 68, 0.14);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --accent: #60a5fa;
+    --accent-bg: rgba(96, 165, 250, 0.14);
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.4;
+    transition: background-color 0.18s ease;
+  }
+  body.tone-keep {
+    --bg: #0c1510;
+    --panel: #131f18;
+    --panel-2: #192920;
+    --border: #254032;
+  }
+  body.tone-junk {
+    --bg: #170e10;
+    --panel: #211417;
+    --panel-2: #2b1a1e;
+    --border: #46262d;
+  }
+  body.tone-keep .toolbar { background: #101a14; }
+  body.tone-junk .toolbar { background: #1c1114; }
+  body.tone-keep .action-bar { background: #111c16; }
+  body.tone-junk .action-bar { background: #1d1215; }
+  body.tone-keep .media-grid { background: #09110c; }
+  body.tone-junk .media-grid { background: #120a0c; }
+  body.tone-keep .focus-card { box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.22); }
+  body.tone-junk .focus-card { box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.24); }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    justify-content: space-between;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  .scope-pill {
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 9px;
+    cursor: help;
+  }
+  .stats-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+  .stat-chip {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    padding: 3px 8px;
+    border-radius: 6px;
+    color: var(--muted);
+  }
+  .stat-chip b { color: var(--text); }
+  .stat-chip.ok b { color: var(--keep); }
+  .stat-chip.flip b { color: var(--junk); }
+  .stat-chip.retire b { color: var(--warn); }
+  .stat-chip.ml b { color: var(--purple); }
+
+  .toolbar {
+    background: #13161c;
+    border-bottom: 1px solid var(--border);
+    padding: 10px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .seg button {
+    background: var(--panel);
+    color: var(--muted);
+    border: 0;
+    border-right: 1px solid var(--border);
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .seg button:last-child { border-right: 0; }
+  .seg button.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+  .seg button.active.keep { background: var(--keep-bg); color: var(--keep); }
+  .seg button.active.junk { background: var(--junk-bg); color: var(--junk); }
+
+  select, input[type="text"] {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  input[type="text"] { width: 200px; }
+
+  .btn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn:hover { border-color: #4b5563; background: #262b36; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.primary { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+  .btn.ok { background: var(--keep-bg); border-color: var(--keep); color: var(--keep); }
+  .btn.flip { background: var(--junk-bg); border-color: var(--junk); color: var(--junk); }
+  .btn.retire { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
+  .btn.flag { background: rgba(167, 139, 250, 0.14); border-color: var(--purple); color: var(--purple); }
+  .kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    border: 1px solid currentColor;
+    opacity: 0.75;
+  }
+
+  main { padding: 14px 16px 40px; max-width: 1700px; margin: 0 auto; }
+
+  .focus-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .focus-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .card-head {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: flex-start;
+  }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .badge.keep { background: var(--keep-bg); color: var(--keep); border: 1px solid rgba(34,197,94,0.35); }
+  .badge.junk { background: var(--junk-bg); color: var(--junk); border: 1px solid rgba(239,68,68,0.35); }
+  .badge.meta { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); text-transform: none; font-weight: 500; }
+  .badge.global { background: var(--warn-bg); color: var(--warn); border: 1px solid rgba(245,158,11,0.4); }
+  .badge.cluster { background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(96,165,250,0.4); text-transform: none; }
+  .badge.status-ok { background: var(--keep-bg); color: var(--keep); }
+  .badge.status-flip { background: var(--junk-bg); color: var(--junk); }
+  .badge.status-retire { background: var(--warn-bg); color: var(--warn); }
+  .badge.status-flag { background: rgba(167,139,250,0.18); color: var(--purple); }
+  .badge.img-own { background: rgba(34,197,94,0.1); color: #86efac; text-transform: none; }
+  .badge.img-twin { background: rgba(96,165,250,0.12); color: #93c5fd; text-transform: none; }
+  .badge.img-recovered { background: rgba(167,139,250,0.16); color: #c4b5fd; text-transform: none; }
+  .badge.ml-undecided { background: rgba(245,158,11,0.22); color: #fbbf24; border: 1px solid rgba(245,158,11,0.55); text-transform: none; }
+  .badge.ml-disagrees { background: rgba(236,72,153,0.24); color: #f472b6; border: 1px solid rgba(236,72,153,0.65); text-transform: none; }
+  .badge.ml-agrees { background: rgba(34,197,94,0.1); color: #86efac; border: 1px solid rgba(34,197,94,0.25); text-transform: none; }
+  .badge.ml-muted { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); text-transform: none; }
+  .stat-chip.clickable { cursor: pointer; }
+  .stat-chip.clickable:hover { border-color: var(--accent); }
+  .stat-chip.ml-und b { color: #fbbf24; }
+  .stat-chip.ml-dis b { color: #f472b6; }
+
+  .impact { display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+  .kavita-links {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-left: 8px;
+  }
+  .kavita-links a {
+    color: var(--accent);
+    text-decoration: none;
+    border: 1px solid rgba(96, 165, 250, 0.35);
+    background: var(--accent-bg);
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .kavita-links a:hover { background: rgba(96, 165, 250, 0.25); }
+  .impact .big { font-size: 20px; font-weight: 700; }
+  .impact .sub { font-size: 12px; color: var(--muted); }
+
+  .action-bar {
+    padding: 10px 16px;
+    background: #14171f;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .action-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+  .media-grid {
+    display: grid;
+    grid-template-columns: minmax(300px, 1fr) minmax(300px, 1fr);
+    gap: 12px;
+    padding: 14px 16px;
+    background: #0c0e12;
+  }
+  @media (max-width: 960px) { .media-grid { grid-template-columns: 1fr; } }
+
+  .img-pane {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .img-pane-head {
+    padding: 6px 10px;
+    background: var(--panel-2);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .img-stage {
+    min-height: 260px;
+    max-height: 70vh;
+    overflow: auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 12px;
+    background-image:
+      linear-gradient(45deg, #1a1d24 25%, transparent 25%),
+      linear-gradient(-45deg, #1a1d24 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #1a1d24 75%),
+      linear-gradient(-45deg, transparent 75%, #1a1d24 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    background-color: #13161b;
+  }
+  .img-stage img {
+    max-width: 100%;
+    height: auto;
+    cursor: zoom-in;
+    box-shadow: 0 0 0 1px rgba(255,255,255,0.12);
+  }
+  .img-placeholder {
+    color: var(--muted);
+    text-align: center;
+    padding: 40px 20px;
+    font-size: 13px;
+  }
+
+  .details-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 12px;
+    padding: 12px 16px 16px;
+    border-top: 1px solid var(--border);
+  }
+  @media (max-width: 1180px) { .details-grid { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 820px) { .details-grid { grid-template-columns: 1fr; } }
+  .ko-eng {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 13px;
+    color: #f3f4f6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 130px;
+    overflow: auto;
+    margin-bottom: 6px;
+  }
+  .ko-raw {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 80px;
+    overflow: auto;
+    margin: 0;
+  }
+  .ko-manual {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .ko-manual input { flex: 1; width: auto; font-size: 12px; }
+  .detail-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .detail-box h3 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .ocr-pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: #d1d5db;
+    max-height: 140px;
+    overflow: auto;
+  }
+  .series-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 150px;
+    overflow: auto;
+  }
+  .series-tag {
+    font-size: 11px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 2px 7px;
+  }
+  .series-tag b { color: var(--accent); margin-left: 4px; }
+
+  .members-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    margin-top: 6px;
+  }
+  .members-table th, .members-table td {
+    text-align: left;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .members-table th { color: var(--muted); font-weight: 500; }
+
+  /* Gallery Grid */
+  .gallery-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 12px;
+  }
+  .g-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    cursor: pointer;
+    transition: border-color 0.12s;
+  }
+  .g-card.verdict-keep {
+    background: #131f18;
+    border-color: #254032;
+  }
+  .g-card.verdict-keep .g-thumb { background: #0c1510; }
+  .g-card.verdict-keep .g-actions { border-top-color: #254032; }
+  .g-card.verdict-junk {
+    background: #211417;
+    border-color: #46262d;
+  }
+  .g-card.verdict-junk .g-thumb { background: #160c0e; }
+  .g-card.verdict-junk .g-actions { border-top-color: #46262d; }
+  .g-card:hover { border-color: var(--accent); }
+  .g-card.marked-ok { border-color: rgba(34,197,94,0.5); }
+  .g-card.marked-flip { border-color: rgba(239,68,68,0.7); }
+  .g-card.marked-retire { border-color: rgba(245,158,11,0.7); }
+  .g-thumb {
+    height: 190px;
+    background: #12151b;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    padding: 6px;
+  }
+  .g-thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .g-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+  .g-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .g-actions { display: flex; gap: 4px; padding: 6px 10px 8px; border-top: 1px solid var(--border); }
+  .g-actions button { flex: 1; padding: 4px 6px; font-size: 11px; justify-content: center; }
+
+  .pager {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    margin-top: 16px;
+  }
+
+  /* Modal / Drawer */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.78);
+    z-index: 50;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    width: min(1000px, 96vw);
+    max-height: 90vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-head {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .modal-body { padding: 16px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+  .cmd-block {
+    background: #0c0e12;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+  }
+  .cmd-label { font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .cmd-code {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: #93c5fd;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  .lightbox img { max-width: 95vw; max-height: 92vh; box-shadow: 0 10px 40px rgba(0,0,0,0.8); cursor: zoom-out; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Junk Decisions Review</h1>
+    <span class="scope-pill" id="scopePill" title="">Scope info</span>
+  </div>
+  <div class="stats-row" id="statsRow">Loading dataset...</div>
+</header>
+
+<div class="toolbar">
+  <div class="seg" id="verdictSeg">
+    <button data-v="all" class="active">All</button>
+    <button data-v="keep" class="keep">Keep</button>
+    <button data-v="junk" class="junk">Junk</button>
+  </div>
+  <div class="seg" id="modeSeg">
+    <button data-m="clusters" class="active" title="Deduplicate agreeing multi-series decisions into 1 review item">Clusters</button>
+    <button data-m="individual" title="Show every individual decision row">Individual</button>
+  </div>
+  <div class="seg" id="viewSeg">
+    <button data-vw="focus" class="active">Focus <span class="kbd">G</span></button>
+    <button data-vw="gallery">Gallery</button>
+  </div>
+  <select id="sortSel" title="Sort order">
+    <option value="total_chapters">Sort: Chapters Hit ↓</option>
+    <option value="total_series">Sort: Series Reached ↓</option>
+    <option value="direct_chapters">Sort: Direct Chapters ↓</option>
+    <option value="agreed_chapters">Sort: Agreed Chapters ↓</option>
+    <option value="edit_chapters">Sort: Strip Edits ↓</option>
+    <option value="ml_disagree">Sort: ML Disagreement Strength ↓</option>
+    <option value="ml_prob_desc">Sort: ML P(junk) ↓</option>
+    <option value="ml_prob_asc">Sort: ML P(junk) ↑</option>
+    <option value="ml_uncertain">Sort: ML Most Uncertain</option>
+  </select>
+  <select id="mlSel" title="Filter by ML verdict / uncertainty">
+    <option value="all">ML: All</option>
+    <option value="disagrees">ML: Disagrees only</option>
+    <option value="flagged">ML: Undecided + Disagrees</option>
+    <option value="undecided">ML: Undecided only</option>
+    <option value="agrees">ML: Agrees</option>
+    <option value="no_image">ML: Unscored (no image)</option>
+    <option value="not_scorable">ML: Not scorable (frame/cut)</option>
+  </select>
+  <select id="bandSel" title="Disagreement band thresholds (keep p>=X or junk p<=Y)">
+    <option value="strong">Band: Strong (≥0.80 / ≤0.20)</option>
+    <option value="vstrong">Band: Very Strong (≥0.90 / ≤0.10)</option>
+    <option value="medium">Band: Medium (≥0.70 / ≤0.30)</option>
+    <option value="wide">Band: Wide (≥0.50 / ≤0.50)</option>
+    <option value="strict">Band: Strict Gate (≥0.989 / ≤0.111)</option>
+  </select>
+  <select id="deciderSel" title="Filter by decider">
+    <option value="all">Decider: All</option>
+    <option value="import">import</option>
+    <option value="claude">claude</option>
+    <option value="ml">ml</option>
+    <option value="human">human</option>
+  </select>
+  <select id="scopeSel" title="Filter by scope">
+    <option value="all">Scope: All</option>
+    <option value="global">Global</option>
+    <option value="series">Series</option>
+  </select>
+  <select id="kindSel" title="Filter by unit kind">
+    <option value="all">Kind: All</option>
+    <option value="block">block</option>
+    <option value="probe">probe</option>
+    <option value="piece">piece</option>
+    <option value="page">page</option>
+    <option value="frame">frame</option>
+    <option value="band">band</option>
+    <option value="cut">cut</option>
+  </select>
+  <select id="statusSel" title="Filter by review status">
+    <option value="unreviewed">Status: Unreviewed</option>
+    <option value="all">Status: All</option>
+    <option value="ok">OK</option>
+    <option value="flag">Later</option>
+    <option value="changed">Changed since marked</option>
+  </select>
+  <select id="imgSel" title="Filter by image source">
+    <option value="all">Image: All</option>
+    <option value="own">Own kept images</option>
+    <option value="twin">Twin's kept images</option>
+    <option value="recovered">Recovered</option>
+    <option value="none">No image</option>
+  </select>
+  <input type="text" id="searchInput" placeholder="Search ID, series, OCR..." />
+</div>
+
+<main id="app">Loading...</main>
+
+<div class="modal-backdrop lightbox" id="lightbox">
+  <img id="lightboxImg" src="" alt="Zoomed preview" />
+</div>
+
+<script>
+let DATA = null;
+let STATE = {};
+let ITEM_CACHE = {};
+let KAVITA_CACHE = {};
+let FILTERED = [];
+let IDX = 0;
+let PAGE = 0;
+const PAGE_SIZE = 24;
+
+const UI = {
+  verdict: "all",
+  mode: "clusters",
+  view: "focus",
+  sort: "total_chapters",
+  ml: "all",
+  band: "strong",
+  decider: "all",
+  scope: "all",
+  kind: "all",
+  status: "unreviewed",
+  img: "all",
+  search: "",
+};
+
+const BANDS = {
+  strict: null,
+  vstrong: { keepHi: 0.90, junkLo: 0.10 },
+  strong: { keepHi: 0.80, junkLo: 0.20 },
+  medium: { keepHi: 0.70, junkLo: 0.30 },
+  wide: { keepHi: 0.50, junkLo: 0.50 },
+};
+
+function currentBand() {
+  if (UI.band === "strict" || !BANDS[UI.band]) {
+    return {
+      keepHi: DATA?.ml_meta?.junk_threshold ?? 0.9887,
+      junkLo: DATA?.ml_meta?.keep_threshold ?? 0.1105,
+    };
+  }
+  return BANDS[UI.band];
+}
+
+function disagreeStrength(item) {
+  const m = itemMl(item);
+  if (m.prob === null || m.prob === undefined) return -1;
+  return item.verdict === "keep" ? m.prob : (1 - m.prob);
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function itemIds(item) {
+  return UI.mode === "clusters" ? item.member_ids : [item.id];
+}
+
+function repDecision(item) {
+  return UI.mode === "clusters" ? DATA.decisions[String(item.rep_id)] : item;
+}
+
+function itemReviewStatus(item) {
+  const ids = itemIds(item);
+  const actions = new Set(ids.map(id => STATE[String(id)]?.action || null));
+  if (actions.size === 1) return [...actions][0] || "unreviewed";
+  if (actions.has("flag")) return "flag";
+  if (actions.has("ok")) return "partial";
+  return "unreviewed";
+}
+
+function itemNote(item) {
+  for (const id of itemIds(item)) {
+    if (STATE[String(id)]?.note) return STATE[String(id)].note;
+  }
+  return "";
+}
+
+function itemMl(item) {
+  return (UI.mode === "clusters" ? item.ml : item.ml) || { status: "no_image", ml_verdict: null, prob: null, lin_prob: null };
+}
+
+function mlStatusForDecision(dec) {
+  const m = dec?.ml || { status: "no_image", prob: null };
+  if (m.prob === null || m.prob === undefined) return m.status || "no_image";
+  const b = currentBand();
+  if (dec.verdict === "keep" && m.prob >= b.keepHi) return "disagrees";
+  if (dec.verdict === "junk" && m.prob <= b.junkLo) return "disagrees";
+  const kt = DATA?.ml_meta?.keep_threshold ?? 0.1105;
+  const jt = DATA?.ml_meta?.junk_threshold ?? 0.9887;
+  if (dec.verdict === "keep" && m.prob <= kt) return "agrees";
+  if (dec.verdict === "junk" && m.prob >= jt) return "agrees";
+  return "undecided";
+}
+
+function mlEffectiveStatus(item) {
+  if (UI.mode !== "clusters") return mlStatusForDecision(item);
+  const rep = repDecision(item);
+  const repSt = mlStatusForDecision(rep);
+  if (repSt === "disagrees") return "disagrees";
+  for (const mid of item.member_ids || []) {
+    if (mlStatusForDecision(DATA.decisions[String(mid)]) === "disagrees") return "disagrees";
+  }
+  if (repSt === "undecided") return "undecided";
+  for (const mid of item.member_ids || []) {
+    if (mlStatusForDecision(DATA.decisions[String(mid)]) === "undecided") return "undecided";
+  }
+  return repSt;
+}
+
+function mlBadgeHtml(item) {
+  const m = itemMl(item);
+  const eff = mlEffectiveStatus(item);
+  const rep = repDecision(item);
+  const repSt = mlStatusForDecision(rep);
+  const pStr = m.prob !== null && m.prob !== undefined ? `p=${m.prob.toFixed(3)}` : "";
+  const gateNote = m.scorable_gate === false && m.prob !== null ? " · non-gate" : "";
+  if (eff === "disagrees") {
+    const opp = item.verdict === "keep" ? "JUNK" : "KEEP";
+    const label = repSt === "disagrees"
+      ? `⚑ ML DISAGREES → ${opp} (${pStr}${gateNote})`
+      : `⚑ ML MEMBER DISAGREES (rep ${pStr})`;
+    return `<span class="badge ml-disagrees" title="CLIP lin_prob=${m.lin_prob ?? '-'}">${esc(label)}</span>`;
+  }
+  if (eff === "undecided") {
+    const label = repSt === "undecided"
+      ? `⚑ ML UNDECIDED (${pStr}${gateNote})`
+      : `⚑ ML MEMBER UNDECIDED (rep ${pStr})`;
+    return `<span class="badge ml-undecided" title="Between keep (${DATA.ml_meta?.keep_threshold?.toFixed(4)}) and junk (${DATA.ml_meta?.junk_threshold?.toFixed(4)}) thresholds; CLIP lin=${m.lin_prob ?? '-'}">${esc(label)}</span>`;
+  }
+  if (eff === "agrees") {
+    return `<span class="badge ml-agrees" title="CLIP lin_prob=${m.lin_prob ?? '-'}">ML ${esc(item.verdict)} (${pStr}${gateNote})</span>`;
+  }
+  if (eff === "not_scorable") {
+    return `<span class="badge ml-muted">ML n/a (${esc(rep.kind)})</span>`;
+  }
+  return `<span class="badge ml-muted">ML pending</span>`;
+}
+
+function quickFilterMl(val) {
+  UI.ml = val;
+  document.getElementById("mlSel").value = val;
+  if (val === "disagrees") {
+    UI.sort = "ml_disagree";
+    document.getElementById("sortSel").value = "ml_disagree";
+  }
+  IDX = 0;
+  applyFilters();
+}
+
+function applyFilters(keepCurrentId = false) {
+  const prevKey = keepCurrentId && FILTERED[IDX] ? (UI.mode === "clusters" ? FILTERED[IDX].cluster_id : FILTERED[IDX].id) : null;
+  const sourceList = UI.mode === "clusters" ? DATA.clusters : Object.values(DATA.decisions);
+  const q = UI.search.trim().toLowerCase();
+
+  FILTERED = sourceList.filter(item => {
+    const rep = repDecision(item);
+    if (UI.verdict !== "all" && item.verdict !== UI.verdict) return false;
+    if (UI.ml !== "all") {
+      const eff = mlEffectiveStatus(item);
+      if (UI.ml === "flagged" && eff !== "undecided" && eff !== "disagrees") return false;
+      if (UI.ml !== "flagged" && eff !== UI.ml) return false;
+    }
+    if (UI.decider !== "all") {
+      if (UI.mode === "clusters") { if (!item.deciders.includes(UI.decider)) return false; }
+      else { if (item.decider !== UI.decider) return false; }
+    }
+    if (UI.scope !== "all") {
+      if (UI.mode === "clusters") { if (!item.scopes.includes(UI.scope)) return false; }
+      else { if (item.scope !== UI.scope) return false; }
+    }
+    if (UI.kind !== "all") {
+      if (UI.mode === "clusters") { if (!item.kinds.includes(UI.kind)) return false; }
+      else { if (item.kind !== UI.kind) return false; }
+    }
+    const st = itemReviewStatus(item);
+    if (UI.status === "changed") { if (!itemIds(item).some(id => DATA.decisions[String(id)].changed)) return false; }
+    else if (UI.status !== "all") {
+      if (UI.status === "unreviewed" && st !== "unreviewed" && st !== "partial") return false;
+      if (UI.status !== "unreviewed" && st !== UI.status) return false;
+    }
+    if (UI.img !== "all" && rep.img_source !== UI.img) return false;
+    if (q) {
+      const idsStr = itemIds(item).join(" ");
+      const seriesStr = (item.series_key || "") + " " + (item.top_series || []).map(s => s.series).join(" ");
+      const ocrStr = (item.ocr_text || "") + " " + (rep.ocr_text || "");
+      const hay = (idsStr + " " + seriesStr + " " + ocrStr).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  FILTERED.sort((a, b) => {
+    if (UI.sort === "ml_disagree") {
+      return (disagreeStrength(b) - disagreeStrength(a)) || (b.total_chapters - a.total_chapters);
+    }
+    if (UI.sort === "ml_prob_desc") {
+      const pa = itemMl(a).prob ?? -1, pb = itemMl(b).prob ?? -1;
+      return (pb - pa) || (b.total_chapters - a.total_chapters);
+    }
+    if (UI.sort === "ml_prob_asc") {
+      const pa = itemMl(a).prob ?? 2, pb = itemMl(b).prob ?? 2;
+      return (pa - pb) || (b.total_chapters - a.total_chapters);
+    }
+    if (UI.sort === "ml_uncertain") {
+      const da = itemMl(a).prob !== null && itemMl(a).prob !== undefined ? Math.abs(itemMl(a).prob - 0.5) : 9;
+      const db = itemMl(b).prob !== null && itemMl(b).prob !== undefined ? Math.abs(itemMl(b).prob - 0.5) : 9;
+      return (da - db) || (b.total_chapters - a.total_chapters);
+    }
+    return (b[UI.sort] - a[UI.sort]) || (b.total_chapters - a.total_chapters) || (b.total_series - a.total_series);
+  });
+
+  if (prevKey !== null) {
+    const found = FILTERED.findIndex(it => (UI.mode === "clusters" ? it.cluster_id : it.id) === prevKey);
+    IDX = found >= 0 ? found : Math.min(IDX, Math.max(0, FILTERED.length - 1));
+  } else {
+    IDX = Math.min(IDX, Math.max(0, FILTERED.length - 1));
+  }
+  PAGE = Math.floor(IDX / PAGE_SIZE);
+  render();
+}
+
+function updateHeaderStats() {
+  let ok = 0, later = 0, changed = 0;
+  for (const d of Object.values(DATA.decisions)) {
+    const a = STATE[String(d.id)]?.action;
+    if (a === "ok") ok++;
+    else if (a === "flag") later++;
+    if (d.changed) changed++;
+  }
+  const r = DATA.refresh || {};
+  const refresh = r.error ? `<span class="stat-chip flip" title="${esc(r.error)}">Refresh failed (last ${esc(r.at || "never")})</span>`
+    : r.done ? `<span class="stat-chip">Counts of ${esc(r.at)}</span>` : `<span class="stat-chip flip">Counts pending (first refresh running)</span>`;
+  document.getElementById("statsRow").innerHTML = `
+    <span class="stat-chip">Showing <b>${FILTERED.length}</b> ${UI.mode}</span>
+    <span class="stat-chip ok">OK <b>${ok}</b></span>
+    <span class="stat-chip">Later <b>${later}</b></span>
+    <span class="stat-chip flip">Changed since marked <b>${changed}</b></span>
+    ${refresh}
+  `;
+}
+
+function imgBadgeHtml(rep) {
+  const map = { own: "Own kept images", twin: "Twin's kept images", recovered: "Recovered", none: "No image" };
+  return `<span class="badge img-${esc(rep.img_source)}">${esc(map[rep.img_source] || rep.img_source)}</span>`;
+}
+
+function prefetchNext() {
+  for (const offset of [1, 2]) {
+    const nxt = FILTERED[IDX + offset];
+    if (!nxt) continue;
+    const rep = repDecision(nxt);
+    if (rep.img_source !== "none") {
+      const i1 = new Image(); i1.src = `/api/image/${rep.unit}/unit`;
+      const i2 = new Image(); i2.src = `/api/image/${rep.unit}/context`;
+    }
+  }
+}
+
+// Marks are kept by unit: ids are this list's decision ids; ok -> OK, flag -> Later, clear removes the mark.
+async function saveReview(ids, action, note = "", advance = false) {
+  const marks = { ok: "ok", flag: "later", clear: "clear" };
+  // each unit with the decision shown: the server refuses a mark when the unit's decision changed since (409)
+  const units = Object.fromEntries(ids.map(id => [DATA.decisions[String(id)].unit, id]));
+  const res = await fetch("/api/mark", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ units, mark: marks[action], note }),
+  });
+  const json = await res.json();
+  if (res.status === 409) { alert("Not saved: " + json.error); await reloadDataset(); return; }
+  if (!res.ok) { alert("Not saved: " + (json.error || res.status)); return; }
+  DATA.marks = json.marks;
+  STATE = statesOf(DATA);
+  if (advance && UI.status === "unreviewed") {
+    applyFilters(false);
+  } else if (advance) {
+    IDX = Math.min(FILTERED.length - 1, IDX + 1);
+    render();
+  } else {
+    applyFilters(true);
+  }
+}
+
+// An item's Kavita links (/api/kavita/<unit>): its series, and a sample chapter's file in the reader when found.
+function renderKavitaLinks(unit) {
+  const el = document.getElementById("kavitaLinks");
+  if (!el) return;
+  const k = KAVITA_CACHE[unit];
+  if (!k) {
+    el.innerHTML = `<span style="color:var(--muted); font-size:11px;">Loading Kavita link...</span>`;
+    fetch(`/api/kavita/${unit}`).then(r => r.json()).then(j => {
+      KAVITA_CACHE[unit] = j;
+      if (FILTERED[IDX] && repDecision(FILTERED[IDX]).unit === unit) renderKavitaLinks(unit);
+    }).catch(() => {});
+    return;
+  }
+  const parts = [];
+  if (k.chapter_url) {
+    parts.push(`<a href="${esc(k.chapter_url)}" target="_blank" rel="noopener" title="Open chapter in Kavita reader (Incognito)">📖 Kavita: ${esc(k.chapter_label || "Chapter")}</a>`);
+  }
+  if (k.series_url) {
+    parts.push(`<a href="${esc(k.series_url)}" target="_blank" rel="noopener" title="Open series in Kavita">📚 ${esc(k.series_name || "Series")}</a>`);
+  }
+  if (k.error) parts.push(`<span style="color:var(--muted); font-size:11px;">Kavita: ${esc(k.error)}</span>`);
+  el.innerHTML = parts.join("");
+}
+
+// An item's details (/api/item/<unit>): its decision rows, top series, sample chapters, edit citations, reason.
+function renderItemDetails(unit) {
+  const el = document.getElementById("itemDetails");
+  if (!el) return;
+  const d = ITEM_CACHE[unit];
+  if (!d) {
+    el.innerHTML = `<span style="color:var(--muted); font-size:12px;">Loading details...</span>`;
+    fetch(`/api/item/${unit}`).then(r => r.json()).then(j => {
+      ITEM_CACHE[unit] = j;
+      if (FILTERED[IDX] && repDecision(FILTERED[IDX]).unit === unit) renderItemDetails(unit);
+    }).catch(() => {});
+    return;
+  }
+  if (d.error) { el.innerHTML = `<span style="color:var(--junk);">${esc(d.error)}</span>`; return; }
+  const ch = c => esc(c[0] || "global") + " / " + esc(c[1]);
+  el.innerHTML = `
+    <div class="series-list">${d.top.map(s => `<span class="series-tag">${esc(s[0])}<b>${s[1]}</b></span>`).join("") || '<span style="color:var(--muted)">none</span>'}</div>
+    ${d.info.reason ? `<div style="margin-top:8px; font-size:11px; color:var(--muted);">Reason: ${esc(d.info.reason)}</div>` : ""}
+    <div style="margin-top:8px; font-size:11px; color:var(--muted);">Sample chapters: ${d.samples.map(ch).join(" · ") || "none"}</div>
+    <div style="font-size:11px; color:var(--muted);">Edit citations: ${d.cites.map(ch).join(" · ") || "none"}</div>
+    <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Verdict</th><th>Decider</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
+      ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.verdict)}</td><td>${esc(r.decider)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
+        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.no_train ? " · no-train" : ""}</td></tr>`).join("")}
+    </tbody></table>`;
+}
+
+function renderFocus() {
+  const app = document.getElementById("app");
+  if (!FILTERED.length) {
+    app.innerHTML = `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No items match the current filters. Try switching Status to "All" or clearing Search.</div>`;
+    return;
+  }
+  const item = FILTERED[IDX];
+  const rep = repDecision(item);
+  const ids = itemIds(item);
+  const st = itemReviewStatus(item);
+  const curNote = itemNote(item);
+  const isCluster = UI.mode === "clusters" && ids.length > 1;
+
+  const memberRowsHtml = isCluster
+    ? `<div class="detail-box" style="grid-column: 1 / -1;">
+        <h3>Cluster Members (${ids.length} agreeing decisions — acting above applies to all ${ids.length})</h3>
+        <table class="members-table">
+          <thead><tr><th>ID</th><th>Decider</th><th>Kind</th><th>Scope / Series</th><th>Chapters</th><th>Series</th><th>ML</th><th>Image</th><th>Status</th><th>Individual Override</th></tr></thead>
+          <tbody>
+            ${ids.map(mid => {
+              const md = DATA.decisions[String(mid)];
+              const mst = STATE[String(mid)]?.action || "-";
+              const mml = md.ml || {};
+              const mlCell = mml.prob !== null && mml.prob !== undefined
+                ? `<span class="badge ml-${mml.status}">${mml.status === "agrees" ? mml.ml_verdict : mml.status} (${mml.prob.toFixed(2)})</span>`
+                : `<span style="color:var(--muted)">${esc(mml.status || "-")}</span>`;
+              return `<tr>
+                <td><b>#${mid}</b></td>
+                <td>${esc(md.decider)}</td>
+                <td>${esc(md.kind)}</td>
+                <td>${md.scope === "global" ? '<span class="badge global">global</span>' : esc(md.series_key)}</td>
+                <td>${md.total_chapters} <span style="color:var(--muted)">(d:${md.direct_chapters} a:${md.agreed_chapters} e:${md.edit_chapters})</span></td>
+                <td>${md.total_series}</td>
+                <td>${mlCell}</td>
+                <td>${esc(md.img_source)}</td>
+                <td>${mst !== "-" ? `<span class="badge status-${mst}">${mst}</span>` : "-"}</td>
+                <td style="white-space:nowrap;">
+                  <button class="btn ok" style="padding:2px 6px;font-size:11px;" onclick="saveReview([${mid}], 'ok', '', false)">OK</button>
+                  <button class="btn flag" style="padding:2px 6px;font-size:11px;" onclick="saveReview([${mid}], 'flag', '', false)">Later</button>
+                  <button class="btn" style="padding:2px 6px;font-size:11px;" onclick="saveReview([${mid}], 'clear', '', false)">Clear</button>
+                </td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>`
+    : "";
+
+  const canShowImg = rep.img_source !== "none";
+  const imgArea = canShowImg
+    ? `<div class="media-grid">
+        <div class="img-pane">
+          <div class="img-pane-head"><span>UNIT (decision #${rep.id})</span><span>Click to zoom</span></div>
+          <div class="img-stage">
+            <img src="/api/image/${rep.unit}/unit" alt="unit" onclick="openLightbox(this.src)"
+                 onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract unit image.'}))" />
+          </div>
+        </div>
+        <div class="img-pane">
+          <div class="img-pane-head"><span>CONTEXT</span><span></span></div>
+          <div class="img-stage">
+            <img src="/api/image/${rep.unit}/context" alt="context" onclick="openLightbox(this.src)"
+                 onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract context image.'}))" />
+          </div>
+        </div>
+      </div>`
+    : `<div style="padding:32px; text-align:center; background:#0c0e12;">
+        <p style="color:var(--muted); margin:0;">No kept or recovered image for #${rep.id}.</p>
+      </div>`;
+
+  app.innerHTML = `
+    <div class="focus-nav">
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button class="btn" onclick="step(-1)" ${IDX <= 0 ? "disabled" : ""}>← Prev <span class="kbd">K</span></button>
+        <span style="color:var(--muted); font-size:13px;">Item <b>${IDX + 1}</b> / <b>${FILTERED.length}</b></span>
+        <button class="btn" onclick="step(1)" ${IDX >= FILTERED.length - 1 ? "disabled" : ""}>Next → <span class="kbd">J</span></button>
+      </div>
+      <div style="font-size:12px; color:var(--muted);">
+        Hotkeys: <span class="kbd">A</span> OK · <span class="kbd">S</span> Later · <span class="kbd">U</span> Clear · <span class="kbd">J</span>/<span class="kbd">K</span> Nav · <span class="kbd">G</span> Gallery
+      </div>
+    </div>
+
+    <div class="focus-card">
+      <div class="card-head">
+        <div>
+          <div class="badges" style="margin-bottom:6px;">
+            <span class="badge ${item.verdict}">${item.verdict}</span>
+            ${isCluster ? `<span class="badge cluster">Cluster of ${ids.length} (#${rep.id} + ${ids.length - 1} more)</span>` : `<span class="badge meta">#${rep.id}</span>`}
+            <span class="badge meta">${esc(UI.mode === "clusters" ? item.kinds.join(", ") : item.kind)}</span>
+            <span class="badge meta">${esc(UI.mode === "clusters" ? item.deciders.join(", ") : item.decider)}</span>
+            ${rep.scope === "global" ? `<span class="badge global">GLOBAL</span>` : `<span class="badge meta">${esc(item.series_key)}</span>`}
+            ${rep.has_chain ? `<span class="badge meta">chained</span>` : ""}
+            ${rep.credit ? `<span class="badge meta">credit</span>` : ""}
+            ${imgBadgeHtml(rep)}
+            ${mlBadgeHtml(item)}
+            ${rep.no_train ? `<span class="badge meta">no-train</span>` : ""}
+            ${st !== "unreviewed" ? `<span class="badge status-${st}">Marked: ${st === "flag" ? "later" : st}</span>` : ""}
+            ${rep.changed ? `<span class="badge status-flip" title="Marked ${esc(rep.changed.mark)} on a ${esc(rep.changed.verdict)} decision by ${esc(rep.changed.decider)}; the live decision is ${esc(rep.verdict)}">Changed since marked</span>` : ""}
+          </div>
+          <div style="font-size:12px; color:var(--muted); display:flex; flex-wrap:wrap; align-items:center; gap:4px;">
+            <span>Decided ${esc(rep.decided_at || "")} · Source: ${esc(rep.source || "-")}${rep.kind === "cut" ? ` · Written by act #${rep.written_by}` : ""}</span>
+            <span class="kavita-links" id="kavitaLinks"></span>
+          </div>
+        </div>
+        <div class="impact">
+          ${rep.pending ? `<div class="sub">counts pending</div>` : ""}
+          <div><span class="big">${item.total_chapters.toLocaleString()}</span> <span class="sub">chapters</span></div>
+          <div><span class="big">${item.total_series.toLocaleString()}</span> <span class="sub">series</span></div>
+          <div class="sub">dir ${item.direct_chapters} · agr ${item.agreed_chapters} · edit ${item.edit_chapters}</div>
+        </div>
+      </div>
+
+      <div class="action-bar">
+        <div class="action-group">
+          <button class="btn ok" onclick="act('ok')">✓ OK (Correct) <span class="kbd">A</span></button>
+          <button class="btn flag" onclick="act('flag')">⚑ Later <span class="kbd">S</span></button>
+          <button class="btn" onclick="act('clear')">Clear <span class="kbd">U</span></button>
+        </div>
+        <div class="action-group">
+          <input type="text" id="noteInput" placeholder="Optional note..." value="${esc(curNote)}" style="width:220px;" />
+        </div>
+      </div>
+
+      ${imgArea}
+
+      <div class="details-grid">
+        <div class="detail-box">
+          <h3>OCR Text &amp; Candidate Reason</h3>
+          <pre class="ocr-pre">${esc(item.ocr_text || rep.ocr_text || "(no OCR text)")}</pre>
+        </div>
+        <div class="detail-box">
+          <h3>Details (${item.total_series} series)</h3>
+          <div id="itemDetails"></div>
+        </div>
+        ${memberRowsHtml}
+      </div>
+    </div>
+  `;
+
+  renderItemDetails(rep.unit);
+  renderKavitaLinks(rep.unit);
+  prefetchNext();
+}
+
+async function actGalleryPage(action) {
+  const slice = FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE);
+  if (!slice.length) return;
+  const ids = [...new Set(slice.flatMap(itemIds))];
+  if (action === "flip" || action === "retire") {
+    const verb = action === "flip" ? "Queue FLIP for" : "Queue RETIRE for";
+    if (!confirm(`${verb} all ${slice.length} item(s) (${ids.length} decision ID(s)) on this page?`)) return;
+  }
+  await saveReview(ids, action, "", false);
+  window.scrollTo(0, 0);
+}
+
+function renderGallery() {
+  const app = document.getElementById("app");
+  if (!FILTERED.length) {
+    app.innerHTML = `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No items match the current filters.</div>`;
+    return;
+  }
+  const totalPages = Math.ceil(FILTERED.length / PAGE_SIZE);
+  PAGE = Math.max(0, Math.min(PAGE, totalPages - 1));
+  const slice = FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE);
+  const pageBar = `
+    <div class="focus-nav" style="margin: 0 0 12px;">
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button class="btn" onclick="goPage(PAGE - 1)" ${PAGE <= 0 ? "disabled" : ""}>← Prev Page</button>
+        <span style="color:var(--muted);">Page <b>${PAGE + 1}</b> / <b>${totalPages}</b> (${slice.length} shown of ${FILTERED.length})</span>
+        <button class="btn" onclick="goPage(PAGE + 1)" ${PAGE >= totalPages - 1 ? "disabled" : ""}>Next Page →</button>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <button class="btn ok" onclick="actGalleryPage('ok')">✓ OK All (${slice.length})</button>
+      </div>
+    </div>`;
+
+  app.innerHTML = `
+    ${pageBar}
+    <div class="gallery-grid">
+      ${slice.map((item, i) => {
+        const globalIdx = PAGE * PAGE_SIZE + i;
+        const rep = repDecision(item);
+        const ids = itemIds(item);
+        const st = itemReviewStatus(item);
+        const isCluster = UI.mode === "clusters" && ids.length > 1;
+        return `<div class="g-card verdict-${item.verdict} ${st !== "unreviewed" ? "marked-" + st : ""}" onclick="openFocus(${globalIdx})">
+          <div class="g-thumb">
+            ${rep.img_source !== "none"
+              ? `<img loading="lazy" src="/api/image/${rep.unit}/unit" alt="unit" />`
+              : `<span style="color:var(--muted);font-size:12px;">No image</span>`}
+          </div>
+          <div class="g-body">
+            <div class="badges">
+              <span class="badge ${item.verdict}">${item.verdict}</span>
+              <span class="badge meta">#${rep.id}${isCluster ? ` +${ids.length - 1}` : ""}</span>
+              <span class="badge meta">${esc(rep.kind)}</span>
+              ${mlBadgeHtml(item)}
+              ${st !== "unreviewed" ? `<span class="badge status-${st}">${st}</span>` : ""}
+            </div>
+            <div class="g-title" title="${esc(item.series_key || 'global')}">${rep.scope === "global" ? "GLOBAL" : esc(item.series_key)}</div>
+            <div style="color:var(--muted); font-size:11px;"><b>${item.total_chapters}</b> ch · <b>${item.total_series}</b> ser · ${esc(rep.decider)}</div>
+          </div>
+          <div class="g-actions" onclick="event.stopPropagation()">
+            <button class="btn ok" onclick="saveReview(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
+            <button class="btn flag" onclick="saveReview(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
+          </div>
+        </div>`;
+      }).join("")}
+    </div>
+    <div style="margin-top:14px;">${pageBar}</div>
+  `;
+}
+
+function updatePageTone() {
+  let tone = "";
+  if (UI.view === "focus" && FILTERED[IDX]) {
+    tone = FILTERED[IDX].verdict;
+  } else if (UI.verdict === "keep" || UI.verdict === "junk") {
+    tone = UI.verdict;
+  }
+  document.body.classList.toggle("tone-keep", tone === "keep");
+  document.body.classList.toggle("tone-junk", tone === "junk");
+}
+
+function render() {
+  updateHeaderStats();
+  updatePageTone();
+  if (UI.view === "focus") renderFocus();
+  else renderGallery();
+}
+
+function step(delta) {
+  IDX = Math.max(0, Math.min(FILTERED.length - 1, IDX + delta));
+  render();
+}
+function goPage(p) { PAGE = p; render(); window.scrollTo(0, 0); }
+function openFocus(i) {
+  IDX = i;
+  UI.view = "focus";
+  document.querySelectorAll("#viewSeg button").forEach(b => b.classList.toggle("active", b.dataset.vw === "focus"));
+  render();
+}
+
+// A cluster is a transitive union of agreeing decisions; only the representative's image is shown.
+function confirmClusterAction(ids, action) {
+  return !(UI.mode === "clusters" && ids.length > 1 && (action === "flip" || action === "retire"))
+    || confirm(`Queue ${action.toUpperCase()} for all ${ids.length} members? Only the representative's image is shown; the others may differ.`);
+}
+
+function act(action) {
+  if (!FILTERED.length) return;
+  const item = FILTERED[IDX];
+  const note = document.getElementById("noteInput")?.value || "";
+  const ids = itemIds(item);
+  if (!confirmClusterAction(ids, action)) return;
+  saveReview(ids, action, note, action !== "clear");
+}
+
+function cardAct(ids, action) {
+  if (confirmClusterAction(ids, action)) saveReview(ids, action, "", false);
+}
+
+function openLightbox(src) {
+  document.getElementById("lightboxImg").src = src;
+  document.getElementById("lightbox").classList.add("open");
+}
+
+// The list payload (/api/dataset, short keys) as this page reads it: decisions by id, clusters, marks by id.
+function adapt(raw) {
+  const decisions = {};
+  const groups = {};
+  for (const it of raw.items) {
+    const d = {
+      id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
+      scope: it.s === "" ? "global" : "series", series_key: it.s, decided_at: it.at, source: it.src,
+      has_chain: it.ch, credit: it.cr, bundle: it.b, no_train: it.nt, written_by: it.wb,
+      direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0, edit_chapters: it.ec || 0,
+      total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
+      cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
+      img_source: it.img, ocr_text: it.t, pending: it.p && it.tc === undefined,
+      ml: { status: "no_image", ml_verdict: null, prob: null, lin_prob: null },
+    };
+    decisions[String(d.id)] = d;
+    (groups[d.cluster_id] ||= []).push(d);
+  }
+  const rank = { own: 0, twin: 1, recovered: 2, none: 3 };
+  const clusters = Object.entries(groups).map(([cid, ms]) => {
+    const rep = ms.reduce((a, b) => ((rank[a.img_source] - rank[b.img_source]) || (b.total_chapters - a.total_chapters) || (a.id - b.id)) > 0 ? b : a);
+    return {
+      cluster_id: Number(cid), rep_id: rep.id, member_ids: ms.map(m => m.id).sort((a, b) => a - b),
+      verdict: rep.verdict, kinds: [...new Set(ms.map(m => m.kind))].sort(), deciders: [...new Set(ms.map(m => m.decider))].sort(),
+      scopes: [...new Set(ms.map(m => m.scope))].sort(), series_key: rep.series_key,
+      total_chapters: rep.cluster_chapters, total_series: rep.cluster_series,
+      direct_chapters: ms.reduce((n, m) => n + m.direct_chapters, 0), agreed_chapters: ms.reduce((n, m) => n + m.agreed_chapters, 0),
+      edit_chapters: ms.reduce((n, m) => n + m.edit_chapters, 0), top_series: rep.top_series,
+      img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml,
+    };
+  });
+  const data = { decisions, clusters, marks: raw.marks, refresh: raw.refresh,
+    scope_note: "Every active junk decision, read live; counts from the last refresh (all of junk_seen and chapter_edit citations)." };
+  return data;
+}
+
+// Marks by decision id: a unit's mark applies to its live decision while the verdict is the one it was made on;
+// a mark made on another verdict shows "changed since" and counts as unreviewed.
+function statesOf(data) {
+  const out = {};
+  for (const d of Object.values(data.decisions)) {
+    const m = data.marks[d.unit];
+    d.changed = m && m.verdict !== d.verdict ? m : null;
+    if (m && !d.changed) out[String(d.id)] = { action: m.mark === "ok" ? "ok" : "flag", note: m.note };
+  }
+  return out;
+}
+
+async function reloadDataset() {
+  const res = await fetch("/api/dataset");
+  const raw = await res.json();
+  if (!res.ok) { document.getElementById("app").textContent = "Could not load the list: " + (raw.error || res.status); return; }
+  DATA = adapt(raw);
+  STATE = statesOf(DATA);
+  ITEM_CACHE = {};
+  KAVITA_CACHE = {};
+  document.getElementById("scopePill").title = DATA.scope_note;
+  applyFilters(true);
+}
+
+// Wire controls
+document.querySelectorAll("#verdictSeg button").forEach(b => b.onclick = () => {
+  UI.verdict = b.dataset.v;
+  document.querySelectorAll("#verdictSeg button").forEach(x => x.classList.toggle("active", x === b));
+  IDX = 0; applyFilters();
+});
+document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = () => {
+  UI.mode = b.dataset.m;
+  document.querySelectorAll("#modeSeg button").forEach(x => x.classList.toggle("active", x === b));
+  IDX = 0; applyFilters();
+});
+document.querySelectorAll("#viewSeg button").forEach(b => b.onclick = () => {
+  UI.view = b.dataset.vw;
+  document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x === b));
+  render();
+});
+for (const [id, key] of [
+  ["sortSel", "sort"], ["mlSel", "ml"], ["bandSel", "band"], ["deciderSel", "decider"], ["scopeSel", "scope"],
+  ["kindSel", "kind"], ["statusSel", "status"], ["imgSel", "img"],
+]) {
+  document.getElementById(id).onchange = e => { UI[key] = e.target.value; IDX = 0; applyFilters(); };
+}
+let searchTimer = null;
+document.getElementById("searchInput").oninput = e => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { UI.search = e.target.value; IDX = 0; applyFilters(); }, 180);
+};
+document.getElementById("lightbox").onclick = () => document.getElementById("lightbox").classList.remove("open");
+
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT") return;
+  if (e.key === "Escape") {
+    document.getElementById("lightbox").classList.remove("open");
+    return;
+  }
+  if (document.getElementById("lightbox").classList.contains("open")) return;
+  const k = e.key.toLowerCase();
+  if (k === "g") {
+    UI.view = UI.view === "focus" ? "gallery" : "focus";
+    document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === UI.view));
+    render(); return;
+  }
+  if (UI.view !== "focus") return;
+  if (k === "j" || e.key === "ArrowRight") step(1);
+  else if (k === "k" || e.key === "ArrowLeft") step(-1);
+  else if (k === "a") act("ok");
+  else if (k === "s") act("flag");
+  else if (k === "u") act("clear");
+});
+
+reloadDataset();
+</script>
+</body>
+</html>

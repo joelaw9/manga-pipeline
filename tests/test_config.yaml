@@ -31,6 +31,7 @@ paths:
   candidates: "$TMP/candidates"
   naming_overrides: "$TMP/overrides"
   ml_models: "$TMP/ml-models"
+  review: "$TMP/review"
   kavita_path_map: {"/kavita": "$TMP/share"}
 
 workflow:
@@ -62,6 +63,9 @@ metadata:
 export:
   retention_days: 7
   rewrites_open: 50
+
+review:
+  token: null
 
 notify:
   discord_webhook: null

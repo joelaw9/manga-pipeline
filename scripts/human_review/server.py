@@ -1,0 +1,557 @@
+"""The review tool's server (plan human-review, Plan B, step 1a): the list of every active junk decision, read live.
+
+    python -m scripts.human_review.server [--port 8765] [--config PATH]
+
+Binds 127.0.0.1 (a LAN bind with its token comes with plan step 3). 1 daemon thread refreshes the map
+(refresh.py): a full pass at start, then a tick every REFRESH_MIN when the store or the sightings moved. The list reads
+the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. Marks (OK, Later, a
+note) are kept in <paths.review>/marks.json (marks.py). Reads only from the database.
+
+Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
+start is refused when that version is not this program's: fleet.problem); before each refresh it reads both again and
+ends the process on any difference (systemd starts the code now on disk).
+
+Exit 2: refused (paths.review under a folder the program empties or scans; the database's fleet version not this
+program's).
+"""
+
+import argparse
+import json
+import logging
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import TypeIs, cast
+from urllib.parse import urlparse
+
+from manga_pipeline import config, db, errors, fleet, logs
+from manga_pipeline.clients import http, kavita
+from manga_pipeline.junk import candidates, store
+from scripts.human_review import marks, refresh
+
+log = logging.getLogger("scripts.human_review.server")
+
+REFRESH_MIN = 15
+PORT = 8765
+HOST = "127.0.0.1"
+INDEX = Path(__file__).with_name("index.html")
+TEXT_SHOWN = 120  # OCR text characters the list carries for search
+TOP_SHOWN = 3  # series names the list carries per item
+# Folders the program empties, purges, scans or lists: paths.review must not be in one (plan B2 F6).
+NOT_UNDER = ("staging", "scratch", "candidates", "retention", "library", "downloads")
+# The list's columns of each active decision (the key's md5 alone: a frame key is 6 KB).
+LIST = store.ACTIVE.join(
+    [
+        db.sql.SQL(
+            "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, decided_at, source,"
+            " chain IS NOT NULL AS chained, credit, bundle, no_train, written_by, images FROM junk_decision WHERE "
+        ),
+        db.sql.SQL(" ORDER BY id"),
+    ]
+)
+UNIT_ROWS = (
+    "SELECT id, verdict, decider, decided_at, source, written_by, superseded_by, retired_by, no_train, images"
+    " FROM junk_decision WHERE series_key = %s AND kind = %s AND md5(key) = %s ORDER BY id"
+)
+# A sample chapter's published file and its series' Kavita ids (the Kavita links of an item).
+CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.library_path
+    FROM series s LEFT JOIN chapter c ON c.series_id = s.id AND c.identity = %s
+    LEFT JOIN published_file pf ON pf.id = c.published_file_id
+    WHERE s.rules_key = %s ORDER BY pf.id DESC NULLS LAST LIMIT 1"""
+WATCH = """SELECT (SELECT count(*) FROM junk_seen), (SELECT count(*) FROM chapter_edit),
+    (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
+
+type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
+
+
+class RefusedError(Exception):
+    """The server cannot start as configured (exit 2)."""
+
+
+def check_folder(cfg: config.Config) -> Path:
+    """Return paths.review; RefusedError when it is in (or is) a folder the program empties, purges, scans or lists."""
+    review = config.abs_path(cfg["paths"]["review"]).resolve()
+    for name in NOT_UNDER:
+        other = config.abs_path(cfg["paths"][name]).resolve()
+        if review.is_relative_to(other):
+            msg = f"paths.review {review} is in paths.{name} ({other}), which the program empties or scans"
+            raise RefusedError(msg)
+    return review
+
+
+@dataclass
+class Result:
+    """The last refresh's output: the map's stats by unit, the OCR texts by images folder, and when and how it ended."""
+
+    stats: dict[refresh.Unit, refresh.Stats] = field(default_factory=dict[refresh.Unit, refresh.Stats])
+    texts: dict[str, str] = field(default_factory=dict[str, str])
+    twins: dict[refresh.Unit, str] = field(default_factory=dict[refresh.Unit, str])  # unit -> a twin's images folder
+    baseline: int = 0  # the map's max decision id: a newer decision's counts are pending
+    done: bool = False
+    at: str = ""
+    error: str = ""
+
+
+def _read_text(root: Path, folder: str) -> str:
+    """Return the OCR text of a decision's kept images (info.json), '' when there is none or it is unreadable."""
+    for base in (root / candidates.DECIDED, root):
+        try:
+            return str(candidates.read_info(base / folder).get("text") or "")
+        except (OSError, ValueError, AttributeError):
+            continue
+    return ""
+
+
+class Refresher:
+    """The refresh thread: the map, its stats and the stale-code guard."""
+
+    def __init__(self, cfg: config.Config, stop: Callable[[], object]) -> None:
+        """Record the code it was loaded with; RefusedError when the database's fleet version is not this program's.
+
+        stop: ends the server (called from this thread) when the code is stale.
+        """
+        self.cfg = cfg
+        self._stop = stop
+        self.stale = False
+        self._root = config.abs_path(cfg["paths"]["candidates"])
+        self.steps = ",".join(sorted(p.stem for p in db.SCHEMA.glob("*.sql")))
+        with db.read_only_snapshot(cfg) as conn:
+            problem = fleet.problem(conn, cfg)
+            if problem:
+                raise RefusedError(problem)
+            _, _, self.fleet, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
+        self.result = Result()
+        self._state: refresh.State | None = None
+        self._watch: tuple[object, ...] = ()
+        # Twins (52 s for all of them on Celestia): each active decision with no images is matched once against every
+        # decision with kept images, and every one again against those kept since (_kept_max): a newer twin wins.
+        self._looked: set[int] = set()
+        self._kept_max = 0
+        self._twins: dict[refresh.Unit, str] = {}
+
+    def _find_twins(self, active: list[db.Row]) -> dict[refresh.Unit, str]:
+        """Return the twins of the active decisions with no images (new ones: all kept images; the rest: newer ones)."""
+        bare = [r for r in active if not r["images"]]
+        fresh = [r for r in bare if r["id"] not in self._looked]
+        with db.read_only_snapshot(self.cfg) as conn:
+            if fresh:
+                kept = conn.execute(refresh.KEPT).fetchall()
+            else:
+                kept = conn.execute(refresh.KEPT_SINCE, (self._kept_max,)).fetchall()
+        newer = [r for r in kept if r["id"] > self._kept_max]
+        if fresh:
+            self._twins |= refresh.twins(kept, fresh)
+            self._looked |= {r["id"] for r in fresh}
+        if newer:
+            self._twins |= refresh.twins(newer, [r for r in bare if r["id"] not in {f["id"] for f in fresh}])
+            self._kept_max = max(r["id"] for r in newer)
+        units = {refresh.unit_of(r) for r in active}
+        self._twins = {u: f for u, f in self._twins.items() if u in units}
+        return dict(self._twins)
+
+    def _guard(self, fleet_version: object, steps: object) -> bool:
+        """Stop the server when the database's fleet version or schema steps are no longer those it started with."""
+        if fleet_version == self.fleet and steps == self.steps:
+            return False
+        log.error("the database's fleet version or schema steps changed since start: stopping for the new code")
+        self.stale = True
+        self._stop()
+        return True
+
+    def once(self) -> None:
+        """Refresh: a full pass with no map or a stale one, else a tick; skipped when nothing moved since."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            seen, edits, fleet_version, steps = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            if self._guard(fleet_version, steps):
+                return
+            watch = (store.version(conn), seen, edits)
+            if self._state is not None and watch == self._watch:
+                return
+            read = refresh.read(conn, self._state)
+        started = time.monotonic()
+        reason = None if self._state is None else refresh.stale(self._state, read)
+        if self._state is not None and reason is None:
+            try:
+                redone = len(refresh.tick(self._state, read))
+            except Exception:
+                self._state = None  # a tick that failed part way leaves the map neither old nor new: a full pass next
+                raise
+            log.info("refresh tick: %d units decided again in %.1fs", redone, time.monotonic() - started)
+        else:
+            if reason is not None:
+                log.warning("refresh: full pass, %s", reason)
+                with db.read_only_snapshot(self.cfg) as conn:
+                    read = refresh.read(conn, None)
+            self._state = refresh.full(read)
+            self._looked, self._kept_max, self._twins = set(), 0, {}
+            self.result = Result(self.result.stats, {}, {}, self.result.baseline, self.result.done, self.result.at)
+            log.info("refresh full pass: %d units in %.0fs", len(self._state.answers), time.monotonic() - started)
+        self._watch = watch
+        texts = dict(self.result.texts)  # read once per folder; a full pass reads all again (a backfill's text)
+        for row in read.active:
+            if row["images"] and row["images"] not in texts:
+                texts[row["images"]] = _read_text(self._root, row["images"])
+        twins = self._find_twins(read.active)
+        for folder in twins.values():
+            if folder not in texts:
+                texts[folder] = _read_text(self._root, folder)
+        self.result = Result(
+            stats=refresh.stats(self._state, read.active),
+            texts=texts,
+            twins=twins,
+            baseline=self._state.max_decision,
+            done=True,
+            at=time.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+    def run(self) -> None:
+        """Refresh at once, then every REFRESH_MIN; a failure keeps the last result and shows its error."""
+        while not self.stale:
+            try:
+                self.once()
+            except Exception as e:
+                log.exception("refresh failed; the last result is kept")
+                self.result = Result(
+                    self.result.stats,
+                    self.result.texts,
+                    self.result.twins,
+                    self.result.baseline,
+                    self.result.done,
+                    self.result.at,
+                    f"{type(e).__name__}: {e}",
+                )
+            time.sleep(REFRESH_MIN * 60)
+
+
+def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
+    return isinstance(value, dict)
+
+
+class App:
+    """What the handlers serve: the live list, an item's details, images and marks."""
+
+    def __init__(self, cfg: config.Config, refresher: Refresher, review: Path, port: int) -> None:
+        """Serve cfg's database, the refresher's result and the marks in review, on port."""
+        self.cfg = cfg
+        self.port = port
+        self.refresher = refresher
+        self.marks = marks.Store(review)
+        self._root = config.abs_path(cfg["paths"]["candidates"])
+        self._recovered = review / "recovered"
+        self._units: dict[str, refresh.Unit] = {}  # unit id -> unit, of the decisions the last list showed
+
+    def dataset(self) -> dict[str, Json]:
+        """Return the live list: every active decision with its unit's stats, the marks and the refresh's state."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            rows = conn.execute(LIST).fetchall()
+            names = dict(conn.execute("SELECT rules_key, name FROM series WHERE rules_key IS NOT NULL").fetchall())
+        result = self.refresher.result
+        recovered = {p.name for p in self._recovered.iterdir()} if self._recovered.is_dir() else set[str]()
+        items: list[Json] = []
+        units: dict[str, refresh.Unit] = {}
+        for r in rows:
+            unit: refresh.Unit = (r["series_key"], r["kind"], r["digest"])
+            uid = refresh.unit_id(unit)
+            units[uid] = unit
+            s = result.stats.get(unit)
+            twin = result.twins.get(unit)
+            image = "own" if r["images"] else "twin" if twin else "recovered" if uid in recovered else "none"
+            item: dict[str, Json] = {
+                "u": uid,
+                "id": r["id"],
+                "s": r["series_key"],
+                "k": r["kind"],
+                "v": r["verdict"],
+                "d": r["decider"],
+                "at": r["decided_at"],
+                "src": r["source"],
+                "ch": r["chained"],
+                "cr": r["credit"],
+                "b": r["bundle"],
+                "nt": r["no_train"],
+                "wb": r["written_by"],
+                "img": image,
+                "t": result.texts.get(r["images"] or twin or "", "")[:TEXT_SHOWN],
+                "p": not result.done or r["id"] > result.baseline,
+            }
+            if s is not None:
+                item |= {
+                    "dc": s.direct,
+                    "ac": s.agreed,
+                    "ec": s.edited,
+                    "tc": s.chapters,
+                    "ts": s.series,
+                    "top": [names.get(sk, sk) for sk, _ in s.top[:TOP_SHOWN]],
+                    "cl": s.cluster,
+                    "cc": s.cluster_chapters,
+                    "cs": s.cluster_series,
+                }
+            items.append(item)
+        self._units = units
+        return {
+            "items": items,
+            "marks": cast("Json", self.marks.all()),
+            "refresh": {"done": result.done, "at": result.at, "error": result.error},
+        }
+
+    def item(self, uid: str) -> dict[str, Json] | None:
+        """Return 1 unit's details: its decision rows (history too), its stats in full and its kept images' info."""
+        unit = self._units.get(uid)
+        if unit is None:
+            return None
+        with db.read_only_snapshot(self.cfg) as conn:
+            rows = conn.execute(UNIT_ROWS, unit).fetchall()
+            names = dict(conn.execute("SELECT rules_key, name FROM series WHERE rules_key IS NOT NULL").fetchall())
+        active = next((r for r in rows if r["superseded_by"] is None and r["retired_by"] is None), None)
+        info: dict[str, Json] = {}
+        if active is not None and active["images"]:
+            for base in (self._root / candidates.DECIDED, self._root):
+                try:
+                    read = candidates.read_info(base / active["images"])
+                except (OSError, ValueError):
+                    continue
+                info = {"text": read.get("text", ""), "reason": read.get("reason", "")}
+                break
+        s = self.refresher.result.stats.get(unit)
+        return {
+            "rows": [dict(zip(r.keys(), r, strict=True)) for r in rows],
+            "info": info,
+            "top": [] if s is None else [[names.get(sk, sk), n] for sk, n in s.top],
+            "samples": [] if s is None else [list(c) for c in s.samples],
+            "cites": [] if s is None else [list(c) for c in s.cites],
+        }
+
+    def image(self, uid: str, which: str) -> Path | None:
+        """Return a unit's image (unit or context): its active decision's kept images, else a recovered one."""
+        unit = self._units.get(uid)
+        if unit is None:
+            return None
+        with db.read_only_snapshot(self.cfg) as conn:
+            row = conn.execute(
+                db.sql.SQL(
+                    "SELECT images FROM junk_decision WHERE series_key = %s AND kind = %s AND md5(key) = %s AND "
+                )
+                + store.ACTIVE,
+                unit,
+            ).fetchone()
+        name: str | None = (None if row is None else row["images"]) or self.refresher.result.twins.get(unit)
+        for base in [self._root / candidates.DECIDED, self._root] if name else []:
+            path = (base / str(name) / f"{which}.png").resolve()
+            if path.is_relative_to(base.resolve()) and path.is_file():
+                return path
+        path = self._recovered / uid / f"{which}.png"
+        return path if path.is_file() else None
+
+    def kavita(self, uid: str) -> dict[str, Json] | None:
+        """Return a unit's Kavita links: its series (its own, else its top series) and a sample chapter's file."""
+        unit = self._units.get(uid)
+        if unit is None:
+            return None
+        s = self.refresher.result.stats.get(unit)
+        series_key = unit[0] or (s.top[0][0] if s and s.top else "")
+        if not series_key:
+            return {"error": "a global decision seen in no series"}
+        identity = next((i for sk, i in s.samples if sk == series_key), "") if s else ""
+        with db.read_only_snapshot(self.cfg) as conn:
+            row = conn.execute(CHAPTER_FILE, (identity, series_key)).fetchone()
+        if row is None or row["kavita_series_id"] is None or row["kavita_library_id"] is None:
+            return {"error": "series not linked in Kavita"}
+        client = kavita.from_config(self.cfg)
+        series_url = f"{client.base}/library/{row['kavita_library_id']}/series/{row['kavita_series_id']}"
+        out: dict[str, Json] = {"series_name": row["name"], "series_url": series_url, "chapter_url": None}
+        if row["library_path"]:
+            try:
+                local = config.to_local(self.cfg, row["library_path"])
+                files = client.series_files(row["kavita_series_id"])
+            except (errors.Unreachable, http.HttpError, http.HttpTimeoutError, config.PathError, ValueError) as e:
+                out["error"] = f"Kavita series files: {e}"
+                return out
+            found = next((f for f in files if f["path"] == local), None)
+            if found is not None:
+                out["chapter_url"] = f"{series_url}/manga/{found['chapter_id']}?incognitoMode=true"
+                out["chapter_label"] = local.stem
+        return out
+
+    def mark(self, body: object) -> dict[str, marks.Mark]:
+        """Set or clear marks: {units: {unit id: decision id shown}, mark: ok | later | clear, note}.
+
+        TypeError or ValueError for a bad body; StaleError when a unit's active decision is no longer the one shown.
+        """
+        units, kind, note = (body.get(k) for k in ("units", "mark", "note")) if _is_obj_dict(body) else (None,) * 3
+        if not _is_obj_dict(units) or not units or not all(type(d) is int for d in units.values()):
+            msg = "units: {unit id: decision id}"
+            raise TypeError(msg)
+        shown = {str(u): d for u, d in units.items()}
+        ids = list(shown)
+        if kind == "clear":
+            return self.marks.clear(ids)
+        if kind not in marks.KINDS or not isinstance(note, str):
+            msg = "mark: ok, later or clear; note: text"
+            raise TypeError(msg)
+        at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        new: dict[str, marks.Mark] = {}
+        with db.read_only_snapshot(self.cfg) as conn:  # by the decision id shown: works after a server restart too
+            for u in ids:
+                row = conn.execute(
+                    "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, superseded_by, retired_by"
+                    " FROM junk_decision WHERE id = %s",
+                    (shown[u],),
+                ).fetchone()
+                if (
+                    row is None
+                    or not store.is_active(row)
+                    or refresh.unit_id((row["series_key"], row["kind"], row["digest"])) != u
+                ):
+                    msg = f"unit {u}'s decision changed since the page loaded: reload"
+                    raise StaleError(msg)
+                new[u] = marks.Mark(
+                    mark="ok" if kind == "ok" else "later",
+                    verdict=row["verdict"],
+                    decider=row["decider"],
+                    at=at,
+                    note=note,
+                    decision=row["id"],
+                )
+        return self.marks.put(new)
+
+
+class StaleError(Exception):
+    """A mark's unit is no longer decided by the decision the page showed (409)."""
+
+
+class Handler(BaseHTTPRequestHandler):
+    """The HTTP side: the page, the list, an item, its images and marks; same-host GETs and same-origin JSON POSTs."""
+
+    app: App  # set on the class by serve()
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        """Log only failed requests, by path (never a query string: it may carry the token)."""
+        del size
+        if str(code)[:1] in "45":
+            log.warning("%s %s", urlparse(self.path).path, code)
+
+    def _json(self, obj: Json, status: int = 200) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _file(self, path: Path, content_type: str) -> None:
+        data = path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _same_host(self) -> bool:
+        """Whether the Host header names this server (refuses DNS-rebound requests)."""
+        port = self.app.port
+        return self.headers.get("Host") in {f"{HOST}:{port}", f"localhost:{port}"}
+
+    def do_GET(self) -> None:
+        """Serve the page, the list, an item's details or an image; a cross-site request is refused."""
+        if not self._same_host() or self.headers.get("Sec-Fetch-Site", "none") not in ("same-origin", "none"):
+            self._json({"error": "forbidden"}, 403)
+            return
+        parts = urlparse(self.path).path.strip("/").split("/")
+        try:
+            self._get(parts)
+        except (db.Error, OSError, RuntimeError, ValueError) as e:  # RuntimeError: the db module's own errors
+            log.exception("GET %s failed", "/".join(parts))
+            self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+    def _get(self, parts: list[str]) -> None:
+        match parts:
+            case [""] | ["index.html"]:
+                self._file(INDEX, "text/html; charset=utf-8")
+            case ["api", "dataset"]:
+                self._json(self.app.dataset())
+            case ["api", "item", uid]:
+                found = self.app.item(uid)
+                self._json(found if found is not None else {"error": "unknown unit: reload"}, 200 if found else 404)
+            case ["api", "kavita", uid]:
+                links = self.app.kavita(uid)
+                self._json(links if links is not None else {"error": "unknown unit: reload"}, 200 if links else 404)
+            case ["api", "image", uid, ("unit" | "context") as which]:
+                path = self.app.image(uid, which)
+                if path is None:
+                    self._json({"error": "no image"}, 404)
+                else:
+                    self._file(path, "image/png")
+            case _:
+                self._json({"error": "not found"}, 404)
+
+    def _body(self) -> bytes:
+        """Return the request's body; ValueError for a Content-Length that is no count of bytes."""
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0:
+            msg = "Content-Length below 0"
+            raise ValueError(msg)
+        return self.rfile.read(length)
+
+    def do_POST(self) -> None:
+        """Set marks: a same-host, same-origin JSON POST only (a cross-origin form cannot send JSON unpreflighted)."""
+        origin = self.headers.get("Origin")
+        if (
+            not self._same_host()
+            or self.headers.get_content_type() != "application/json"
+            or (origin is not None and urlparse(origin).netloc != self.headers.get("Host"))
+        ):
+            self._json({"error": "forbidden: same-origin JSON POST only"}, 403)
+            return
+        if urlparse(self.path).path != "/api/mark":
+            self._json({"error": "not found"}, 404)
+            return
+        try:
+            body = json.loads(self._body())
+            self._json({"marks": cast("Json", self.app.mark(body))})
+        except StaleError as e:
+            self._json({"error": str(e)}, 409)
+        except (ValueError, TypeError) as e:
+            self._json({"error": str(e)}, 400)
+        except (db.Error, OSError, RuntimeError) as e:
+            log.exception("POST /api/mark failed")
+            self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+
+def serve(cfg: config.Config, port: int) -> int:
+    """Run the server until the refresher finds the code stale (exit 1); RefusedError when it cannot start."""
+    review = check_folder(cfg)
+    review.mkdir(parents=True, exist_ok=True)
+    httpd = ThreadingHTTPServer((HOST, port), Handler)
+    refresher = Refresher(cfg, httpd.shutdown)
+    Handler.app = App(cfg, refresher, review, port)
+    threading.Thread(target=refresher.run, name="refresh", daemon=True).start()
+    log.info("serving http://%s:%d/", HOST, port)
+    with httpd:
+        httpd.serve_forever()
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Start the server; exit 2 when refused, 1 when it stopped for new code."""
+    parser = argparse.ArgumentParser(description="The review tool of junk decisions.")
+    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--config", help="config file (default: config.yaml)")
+    args = parser.parse_args(argv)
+    cfg = config.load(args.config)
+    logs.setup(cfg, "human-review")
+    try:
+        return serve(cfg, args.port)
+    except RefusedError as e:
+        sys.stderr.write(f"refused: {e}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
