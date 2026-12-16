@@ -258,7 +258,7 @@ def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
 
 
 def _row(i, series, verdict, **cols):
-    """Return a decision row as ROWS reads it; cols: images, kind, decided_at."""
+    """Return a decision row as ROWS reads it; cols: images, kind, decided_at, source."""
     return db.row(
         id=i,
         series_key=series,
@@ -270,7 +270,7 @@ def _row(i, series, verdict, **cols):
         images=cols.get("images"),
         superseded_by=None,
         retired_by=None,
-        source=None,
+        source=cols.get("source"),
         chain=None,
         credit=False,
         bundle=False,
@@ -344,6 +344,17 @@ def test_corpus_marks_the_rows_auto_keep_acts_on():
     c = c._replace(keep_skipped=np.zeros(5, dtype=np.int8))
     blocks = [_row(i, "s1", "keep", images=f"u{i}", kind=k) for i, k in enumerate(["block", "probe"] * 2 + ["band"])]
     assert tr.corpus(c, blocks).acted_like.tolist() == [True, False, True, False, True], "only eligible rows"
+
+
+@budget(load="pure")
+def test_a_rewrite_decide_rows_context_is_unknown():
+    sources = [None, tr.strip_cut.SOURCE, tr.page_crop.SOURCE, tr.page_removal.SOURCE, "claude review"]
+    rows = [_row(i, "s1", "junk", images=f"u{i}", source=src) for i, src in enumerate(sources)]
+    cp = tr.corpus(_cached(range(5), np.zeros((5, DIM))), rows)
+    assert cp.no_context.tolist() == [False, True, True, True, False], "rows a rewrite's --decide wrote"
+    ctx = tr.context(cp)
+    assert (ctx[1:4] == -1).all(), "their 7 context features are unknown: info.json holds no candidate's context"
+    assert ctx[0].tolist() == ctx[4].tolist() != [-1.0] * ml_features.CONTEXT_DIM, "the others' are their own"
 
 
 def _tiny_clip(path):

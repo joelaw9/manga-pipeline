@@ -495,7 +495,8 @@ def test_the_drawn_context_is_what_training_reads_back(tmp_path, position, remov
     (folder / "info.json").write_text(json.dumps(info), encoding="utf-8")
     c = tr.build_cache([db.row(id=1, images="u")], tmp_path, _FakeClipSession())
     one = np.array(["block"], dtype=object)
-    cp = tr.Corpus(c, one, one, one, np.zeros(1, dtype=np.int8), np.ones(1, bool), np.ones(1, bool), np.zeros(1, bool))
+    no = np.zeros(1, bool)
+    cp = tr.Corpus(c, one, one, one, np.zeros(1, dtype=np.int8), np.ones(1, bool), np.ones(1, bool), no, no)
     assert tr.context(cp)[0].tolist() == served.tolist(), "the 7 context inputs, served and read back, are equal"
 
 
@@ -539,6 +540,7 @@ def test_the_gates_inputs_are_what_training_reads_back_from_info_json(tmp_path, 
         np.zeros(n, dtype=np.int8),
         np.ones(n, dtype=bool),
         np.ones(n, dtype=bool),
+        np.zeros(n, dtype=bool),
         np.zeros(n, dtype=bool),
     )
     text_model = ml_scorer.read_text_model(bundle / "text.npz")

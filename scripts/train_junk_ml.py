@@ -67,20 +67,21 @@ PARITY_MAX = 1e-5
 MIN_HITS = 20
 JUNK_TARGETS = (0.998, 0.995, 0.99, 0.985)
 KEEP_TARGETS = (0.98, 0.97, 0.96, 0.95)
+# junk_decision.source of a rewrite's --decide: its info.json context (chapters 1, nothing removed, a published file's
+# rows) is not a candidate's, so its 7 context features are unknown (-1) in training
+REWRITE_SOURCES = (page_crop.SOURCE, page_removal.SOURCE, strip_cut.SOURCE)
 KEEP_SKIPPED_REASONS = (  # reasons of units Auto-KEEP never acts on: an own-series semantic hit, a person's
     ml_scorer.OWN_SEMANTIC_REASON,  # offer or band cut (never scored), a rewrite's --decide (no candidate)
     page_units.OFFERED,
     page_units.CUT_BAND,
-    page_crop.SOURCE,
-    page_removal.SOURCE,
-    strip_cut.SOURCE,
+    *REWRITE_SOURCES,
 )
 TODAY_KEEP = 0.95  # the keep rule before acted-like picking (eligible rows, 0.95): the report's comparison line
 REPORT_KINDS = ("block", "band", "page", "piece")
 ROWS = """
 SELECT id, series_key, kind, key, verdict, decider, decided_at, images,
        NULL::bigint AS superseded_by, NULL::bigint AS retired_by,
-       NULL::text AS source, NULL::text AS chain, FALSE AS credit, FALSE AS bundle,
+       source, NULL::text AS chain, FALSE AS credit, FALSE AS bundle,
        NULL::bigint AS written_by
 FROM junk_decision
 WHERE superseded_by IS NULL AND retired_by IS NULL
@@ -184,6 +185,7 @@ class Corpus(NamedTuple):
     eligible: Mask
     acted_like: Mask  # eligible rows Auto-KEEP would act on: the keep threshold is picked on these
     is_test: Mask
+    no_context: Mask  # rows written by a rewrite's --decide (REWRITE_SOURCES): context unknown
 
 
 def out(line: str) -> None:
@@ -457,11 +459,15 @@ def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
         eligible,
         acted_like,
         np.array([r["series_key"] not in train_series for r in rows], dtype=np.bool_),
+        np.array([r["source"] in REWRITE_SOURCES for r in rows], dtype=np.bool_),
     )
 
 
 def context(cp: Corpus) -> F32:
-    """Return each row's 7 context features (`ml_features.context_vector`) from its cached `info.json` fields."""
+    """Return each row's 7 context features (`ml_features.context_vector`) from its cached `info.json` fields.
+
+    A `Corpus.no_context` row's are all -1 (unknown).
+    """
     c = cp.cached
     vecs = [
         ml_features.context_vector(
@@ -473,7 +479,9 @@ def context(cp: Corpus) -> F32:
         )
         for i in range(len(cp.y))
     ]
-    return np.stack(vecs, axis=0).astype(np.float32)
+    feats = np.stack(vecs, axis=0).astype(np.float32)
+    feats[cp.no_context] = -1.0
+    return feats
 
 
 def fit_text(texts: Obj, y: I8) -> tuple[TfidfVectorizer, LogisticRegression]:
