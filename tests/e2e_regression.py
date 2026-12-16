@@ -38,6 +38,7 @@ from manga_pipeline import (
     comicinfo,
     config,
     db,
+    errors,
     export,
     fleet,
     intake,
@@ -1770,10 +1771,18 @@ def _init_scratch_db(
 
 
 def verify_clip_sha(cfg: config.Config, manifest: Mapping[str, Any], eff_ml_model: str) -> str:
-    """Verify live `clip_sha256(cfg)` matches `manifest['clip_sha256']` when ML is enabled; return SHA-256."""
+    """Verify live `clip_sha256(cfg)` matches `manifest['clip_sha256']` when ML is enabled; return SHA-256.
+
+    A bundle the program refuses (one of an older feature version, as an archive's `ml_model_id` may name) is a
+    ValueError naming `--ml-model`.
+    """
     if not eff_ml_model:
         return ""
-    live_sha = ml_scorer.clip_sha256(cfg)
+    try:
+        live_sha = ml_scorer.clip_sha256(cfg)
+    except errors.Unreachable as e:
+        msg = f"ml_model={eff_ml_model!r} does not load ({e}): pass --ml-model with a current bundle"
+        raise ValueError(msg) from e
     manifest_sha = str(manifest.get("clip_sha256", ""))
     if not live_sha or manifest_sha != live_sha:
         msg = (
