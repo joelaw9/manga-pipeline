@@ -28,7 +28,7 @@ DEFAULT_IO_WORKERS = 1
 _MISSING_SQL = sql.SQL("""FROM junk_decision d
 LEFT JOIN junk_decision_embedding e ON e.images = d.images AND e.clip_sha256 = %s
 WHERE d.superseded_by IS NULL AND d.retired_by IS NULL AND d.decider <> %s
-  AND d.kind = ANY(%s) AND d.images IS NOT NULL AND e.images IS NULL""")
+  AND d.kind = ANY(%s) AND d.images IS NOT NULL AND e.images IS NULL AND {}""").format(store.trains("d"))
 
 
 def missing_images(conn: db.Connection, clip_sha256: str) -> list[str]:
@@ -56,10 +56,10 @@ def decisions_since(conn: db.Connection, trained_at: str) -> int:
     return int(
         db.one_row(
             conn,
-            """SELECT count(*) FROM junk_decision
-            WHERE superseded_by IS NULL AND retired_by IS NULL
-              AND decider <> %s AND kind = ANY(%s) AND images IS NOT NULL
-              AND decided_at > %s""",
+            sql.SQL("""SELECT count(*) FROM junk_decision d
+            WHERE d.superseded_by IS NULL AND d.retired_by IS NULL
+              AND d.decider <> %s AND d.kind = ANY(%s) AND d.images IS NOT NULL
+              AND d.decided_at > %s AND {}""").format(store.trains("d")),
             (store.ML, list(store.SIGNATURE_KINDS), trained_at),
         )[0]
     )

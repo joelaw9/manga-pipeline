@@ -242,7 +242,7 @@ def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
     c = _cached(np.array([1], dtype=np.int64), np.ones((1, DIM), dtype=np.float32))
 
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_kw: str(clip_path))
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg: (rows, [r for r in rows if r["images"] is not None]))
 
     def fake_cached_rows(_cfg, _rows, _cache_dir, _clip, *, rebuild=False):
         seen_rebuild.append(rebuild)
@@ -403,7 +403,7 @@ def trained(tmp_path, monkeypatch):
     clip = tmp_path / "clip.onnx"
     _tiny_clip(clip)
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_: str(clip))
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg: (rows, [r for r in rows if r["images"] is not None]))
     cache = tmp_path / "cache"
     cache.mkdir()
     tr.save_cache(cache / tr.cache_name([r for r in rows if r["images"] is not None]), c)
@@ -601,3 +601,30 @@ def test_keep_lines_judge_every_threshold_on_the_acted_like_test_rows():
         assert line.hits == want, f"{line.label}: hits counted on acted-like test rows only"
         assert line.ok == int(((probs <= line.threshold) & al_te & (y_te == 0)).sum()), f"{line.label}: keeps"
     assert today.hits > run[0].hits, "today's looser threshold keeps more of the acted-like rows"
+
+
+@budget(load="db")
+def test_load_rows_leaves_a_marked_image_out_of_training_but_in_every_row(tmp_path):
+    """The pHash index takes every row; training drops each row whose image a no-train mark names."""
+    cfg = site_cfg(tmp_path)
+    with db.connect(cfg) as conn, db.transaction(conn):
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": s,
+                    "kind": "block",
+                    "key": KEY,
+                    "verdict": v,
+                    "decider": "claude",
+                    "decided_at": "2026-11-01T00:00:00+00:00",
+                    "source": None,
+                    "images": img,
+                }
+                for s, v, img in [("S1", "junk", "shared"), ("S2", "keep", "shared"), ("S3", "junk", "own")]
+            ],
+        )
+        conn.execute("UPDATE junk_decision SET no_train = TRUE WHERE series_key = 'S1'")
+    rows, train_rows = tr.load_rows(cfg)
+    assert len(rows) == 3, "every active row is kept for the pHash index"
+    assert [r["images"] for r in train_rows] == ["own"], "both rows naming the marked image leave training"

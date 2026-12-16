@@ -1,4 +1,4 @@
-"""`junk redecide` and `junk undo` (SPEC "Junk decisions", decision commands): every change of a decision is an act.
+"""`junk redecide`, `junk no-train`, `junk undo` (SPEC "Junk decisions", decision commands): each change is an act.
 
 An act writes decisions and retires others in 1 transaction, logged row by row (store.write, store.retire); `junk undo`
 reverses an act exactly: what it wrote is retired, what it retired is active again. No lock; a person's command.
@@ -12,6 +12,7 @@ from manga_pipeline.errors import Refused
 from manga_pipeline.junk import store, where
 
 VERDICTS = ("junk", "keep")
+NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train marks (junk show)
 
 
 def _rows(conn: db.Connection, ids: Sequence[int]) -> list[db.Row]:
@@ -68,8 +69,59 @@ def _written(row: db.Row, series_key: str, verdict: str, at: str) -> store.Decis
         "decided_at": at,
         "source": f"redecided decision {row['id']}",
         "images": row["images"],
-        "bundle": row["bundle"],  # the mark carries over to the decision written in its place
+        "bundle": row["bundle"],  # the marks carry over to the decision written in its place
+        "no_train": row["no_train"],
     }
+
+
+def _copy(row: db.Row, *, no_train: bool) -> store.Decision:
+    """Return decision row exactly as it is but its no-train mark: its decider, time, source and chain stay."""
+    return {
+        "series_key": row["series_key"],
+        "kind": row["kind"],
+        "key": row["key"],
+        "verdict": row["verdict"],
+        "decider": row["decider"],
+        "decided_at": row["decided_at"],
+        "source": row["source"],
+        "images": row["images"],
+        "chain": row["chain"],
+        "credit": row["credit"],
+        "bundle": row["bundle"],
+        "no_train": no_train,
+    }
+
+
+def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = False) -> int:
+    """Set (clear) the no-train mark on active decisions in 1 act, all or none; return the act's id.
+
+    Each is written again as an exact copy with the mark and retired (`junk undo` reverses it). Refused for a repeated,
+    unknown or inactive id, an `ml` or cut decision (neither trains), and one whose mark is already so.
+    """
+    if len(set(ids)) != len(ids):
+        msg = f"a decision is named twice: {list(ids)}"
+        raise Refused(msg)
+    mark = not clear
+    for row in _rows(conn, ids):
+        if row["decider"] == store.ML or row["kind"] == "cut":
+            what = "an ml" if row["decider"] == store.ML else "a cut"
+            msg = f"junk decision {row['id']} is {what} decision: it never trains, so it takes no no-train mark"
+            raise Refused(msg)
+        if row["no_train"] == mark:
+            msg = f"junk decision {row['id']} is {'marked' if mark else 'unmarked'} no-train already"
+            raise Refused(msg)
+    command = " ".join([NO_TRAIN_COMMAND, *map(str, ids), *(["--clear"] if clear else [])])
+    with db.transaction(conn):
+        rows = _rows(conn, ids)  # still active now
+        act = store.new_act(conn, command, at)
+        store.retire(conn, [r["id"] for r in rows], act)
+        for r in rows:
+            try:
+                store.write(conn, [_copy(r, no_train=mark)], act)
+            except ValueError as e:  # an old row today's write checks refuse (store._check)
+                msg = f"junk decision {r['id']} cannot be written again as it is: {e}"
+                raise Refused(msg) from e
+    return act
 
 
 def _discovered(conn: db.Connection, row: db.Row, verdict: str) -> Step:

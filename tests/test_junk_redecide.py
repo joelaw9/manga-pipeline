@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from manga_pipeline import cli, config, db, errors
-from manga_pipeline.junk import candidates, frames, redecide, review, store, where
+from manga_pipeline.junk import candidates, frames, redecide, review, show, store, where
 
 from tests.builders import add_chapter, add_series, adopted, config_file, one, present
 from tests.timing import budget
@@ -786,3 +786,138 @@ def test_retire_refuses_cut_inactive_unknown_same_verdict_twice_named_and_series
     err = capsys.readouterr().err
     assert "go apart" in err, "the refusal explains that --series and --retire go apart"
     assert "global" not in err.lower(), "the refusal message no longer restricts --retire to global decisions"
+
+
+# ---------------------------------------------------------------- the no-train mark (plan human-review, Plan A)
+
+CUT_DECISION: store.Decision = {
+    "series_key": "S",
+    "kind": "cut",
+    "key": "c1d84387cf25a7a5|0.5",
+    "verdict": "junk",
+    "decider": "import",
+    "decided_at": AT,
+    "source": None,
+    "chain": '{"below":[{"ref":[["S","c",0]],"segments":[{"h":0.5,"kind":"cut","tiles":"c1d84387cf25a7a5"}],'
+    '"src":{"file":"a.cbz","sha256":"' + "ab" * 32 + '"}}]}',
+}
+
+
+def columns(conn, decision):
+    """Return a decision's columns but those an act sets: id, written_by, the no-train mark and the history links."""
+    row = conn.execute("SELECT * FROM junk_decision WHERE id = %s", (decision,)).fetchone()
+    drop = {"id", "written_by", "no_train", "superseded_by", "retired_by"}
+    return {k: v for k, v in dict(row).items() if k not in drop}
+
+
+@budget(load="db")
+def test_no_train_writes_an_exact_copy_with_the_mark_and_undo_restores_it(site):
+    _cfg, conn = site
+    with db.transaction(conn):
+        act = store.new_act(conn, "test", AT)
+        row = store.write(
+            conn,
+            [
+                {
+                    "series_key": "S",
+                    "kind": "block",
+                    "key": key(FAR[0]),
+                    "verdict": "junk",
+                    "decider": "import",
+                    "decided_at": "2026-10-01T00:00:00+00:00",
+                    "source": "bulk record",
+                    "images": "S-block-1",
+                    "chain": CARD,
+                    "bundle": True,
+                }
+            ],
+            act,
+        )[0]
+    before = active(conn)
+    mark = redecide.no_train(conn, [row], AT)
+    copy = one(conn, "SELECT id FROM junk_decision WHERE written_by = %s", (mark,))
+    assert columns(conn, copy) == columns(conn, row), (
+        "every column but the mark is copied: chain, decider, date, source"
+    )
+    assert one(conn, "SELECT no_train FROM junk_decision WHERE id = %s", (copy,)), "the copy carries the mark"
+    assert one(conn, "SELECT retired_by FROM junk_decision WHERE id = %s", (row,)) == mark, "the old row is retired"
+    assert deciding(conn, "S", FAR[0]) == "junk", "the marked decision still decides its units"
+    redecide.undo(conn, mark, AT)
+    assert active(conn) == before, "undo restores the unmarked decision exactly"
+
+
+@budget(load="db")
+def test_no_train_clear_writes_an_unmarked_copy(site):
+    _cfg, conn = site
+    row = decide(conn, "S", FAR[0], "keep")
+    redecide.no_train(conn, [row], AT)
+    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    cleared = redecide.no_train(conn, [marked], AT, clear=True)
+    copy = one(conn, "SELECT id FROM junk_decision WHERE written_by = %s", (cleared,))
+    assert not one(conn, "SELECT no_train FROM junk_decision WHERE id = %s", (copy,)), "--clear writes it unmarked"
+    assert columns(conn, copy) == columns(conn, row), "the rest is the original's"
+
+
+@budget(load="db")
+def test_no_train_refuses_ml_cut_already_unknown_inactive_and_repeated_ids(site):
+    _cfg, conn = site
+    plain = decide(conn, "S", FAR[0], "junk")
+    ml = decide(conn, "S", FAR[1], "junk", "ml")
+    gone = decide(conn, "S", FAR[2], "junk")
+    redecide.redecide(conn, [gone], "keep", AT)
+    marked = decide(conn, "T", FAR[0], "keep")
+    redecide.no_train(conn, [marked], AT)
+    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    with db.transaction(conn):
+        cut = store.write(conn, [CUT_DECISION], store.new_act(conn, "test", AT))[0]
+    before = active(conn)
+    for ids, clear, why in [
+        ([ml], False, "is an ml decision"),
+        ([cut], False, "is a cut decision"),
+        ([plain, plain], False, "named twice"),
+        ([999_999], False, "no junk decision"),
+        ([gone], False, "is not active"),
+        ([marked], False, "marked no-train already"),
+        ([plain], True, "unmarked no-train already"),
+        ([plain, marked], False, "marked no-train already"),
+    ]:
+        with pytest.raises(errors.Refused, match=why):
+            redecide.no_train(conn, ids, AT, clear=clear)
+    assert active(conn) == before, "a refusal writes nothing"
+
+
+@budget(load="db")
+def test_a_decision_written_in_a_marked_ones_place_carries_the_mark(site):
+    _cfg, conn = site
+    claimed = decide(conn, "S", FAR[0], "junk")
+    redecide.no_train(conn, [claimed], AT)
+    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    act = redecide.redecide(conn, [marked], "keep", AT)
+    assert one(conn, "SELECT no_train FROM junk_decision WHERE written_by = %s", (act,)), "redecide carries the mark"
+    imported = decide(conn, "S", FAR[1], "junk", "import")
+    redecide.no_train(conn, [imported], AT)  # the copy stays an import, written by the act
+    claude = decide(conn, "S", FAR[1], "junk")
+    assert one(conn, "SELECT no_train FROM junk_decision WHERE id = %s", (claude,)), "a superseding decision keeps it"
+
+
+@budget(load="db")
+def test_no_train_through_the_cli_and_row_and_show_name_the_mark(site, tmp_path, capsys):
+    cfg, conn = site
+    row = decide(conn, "S", FAR[0], "junk")
+    path = str(config_file(tmp_path, cfg))
+    capsys.readouterr()
+    assert cli.main(["--config", path, "junk", "no-train", str(row)]) == 0
+    act = capsys.readouterr().out.split()[2].rstrip(":")
+    copy = one(conn, "SELECT id FROM junk_decision WHERE written_by = %s", (int(act),))
+    assert cli.main(["--config", path, "junk", "row", str(copy)]) == 0
+    assert "\tno-train" in capsys.readouterr().out, "junk row prints the mark"
+    info: candidates.CandidateInfo = {"series": "S", "kind": "block", "reason": "", "text": "", "chapters": 1}
+    cited = show.cited_lines(cfg, conn, {**info, "cited": [row]})
+    assert f"no-train set: written again as decision {copy};" in cited[0], "a cited decision names its marked copy"
+    assert cli.main(["--config", path, "junk", "no-train", str(copy)]) == 2, "marking a marked decision is refused"
+    assert cli.main(["--config", path, "junk", "no-train", str(copy), "--clear"]) == 0
+    cleared = one(conn, "SELECT id FROM junk_decision WHERE no_train IS FALSE AND retired_by IS NULL")
+    cited = show.cited_lines(cfg, conn, {**info, "cited": [copy]})
+    assert f"no-train cleared: written again as decision {cleared};" in cited[0], "a cleared mark is named cleared"
+    cited = show.cited_lines(cfg, conn, {**info, "cited": [row]})
+    assert "itself changed since" in cited[0], "a copy changed since is not shown as standing"

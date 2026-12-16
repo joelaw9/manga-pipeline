@@ -850,6 +850,7 @@ def _decision_line(row: db.Row, acts: dict[int, list[str]]) -> str:
         "acts: " + (", ".join(acts.get(row["id"], [])) or "-"),
         "images" if row["images"] else "no images",
         ("chained" if row["chain"] else "no chain") + (", credit" if row["credit"] else ""),
+        "no-train" if row["no_train"] else "trains",
     ]
     return "\t".join(fields)
 
@@ -916,6 +917,14 @@ def junk_redecide(cfg: config.Config, args: argparse.Namespace) -> None:
             act = redecide.redecide(conn, args.ids, args.verdict, at)
     print(f"junk act {act}: undo it with junk undo {act}")
     log.info("junk act %s: decision(s) %s re-decided %s", act, args.ids, args.verdict)
+
+
+def junk_no_train(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Set or clear the no-train mark on decisions in 1 act (`junk no-train`)."""
+    with _junk_db(cfg) as conn:
+        act = redecide.no_train(conn, args.ids, db.now(conn), clear=args.clear)
+    print(f"junk act {act}: undo it with junk undo {act}")
+    log.info("junk act %s: decision(s) %s no-train %s", act, args.ids, "cleared" if args.clear else "set")
 
 
 def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1125,6 +1134,7 @@ COMMANDS = {
     "junk rows": Command((), None, None, (), _unlocked(junk_rows)),
     "junk row": Command((), None, None, (), _unlocked(junk_row)),
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
+    "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
@@ -1362,6 +1372,13 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     sweep_.set_defaults(command="rewrite sweep")
 
 
+def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
+    """Add `junk no-train`'s arguments to its parser."""
+    no_train.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids, marked together or not")
+    no_train.add_argument("--clear", action="store_true", help="clear the mark instead")
+    no_train.set_defaults(command="junk no-train")
+
+
 def _junk_commands(command: argparse.ArgumentParser) -> None:
     """Add the junk command's actions to its parser."""
     junk = command.add_subparsers(dest="junk_command", required=True, metavar="ACTION")
@@ -1409,6 +1426,11 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     )
     redecide_.add_argument("--retire", action="store_true", help="retire the decisions, write nothing")
     redecide_.set_defaults(command="junk redecide")
+    _junk_no_train_command(
+        junk.add_parser(
+            "no-train", help="mark decisions so their images never train the ML model, in 1 act junk undo reverses"
+        )
+    )
     undo = junk.add_parser("undo", help="reverse a junk act exactly")
     undo.add_argument("act", type=int, help="the act's id, as junk redecide printed it")
     undo.set_defaults(command="junk undo")

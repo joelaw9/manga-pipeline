@@ -13,7 +13,18 @@ import pytest
 from manga_pipeline import config, db, images, names
 from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chains, frames, importing, marks, page_units, store, strip_units
+from manga_pipeline.junk import (
+    candidates,
+    chains,
+    frames,
+    importing,
+    marks,
+    ml_embeddings,
+    page_units,
+    redecide,
+    store,
+    strip_units,
+)
 
 from tests import base_cfg
 from tests.builders import db_row, one, present, site_cfg
@@ -1468,3 +1479,36 @@ def test_decisions_of_rows_include_ml_false_excludes_own_ml_and_exposes_shadowed
     agreed = present(without_ml.decide("block", far_unit))
     assert agreed["decider"] == store.AGREEMENT, "with include_ml=False, agreement keep is exposed"
     assert agreed["verdict"] == "keep", "agreement verdict is keep"
+
+
+@budget(load="db")
+def test_an_image_a_no_train_mark_names_leaves_the_bank_the_missing_count_and_the_retrain_count(conn):
+    """Per image: a marked decision takes its image out for every active decision that names it (plan human-review)."""
+    vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes()
+    put(
+        conn,
+        {**decision("S1", "block", sig(), "junk", decider="claude"), "images": "shared"},
+        {**decision("S2", "block", sig(), "keep", decider="claude"), "images": "shared"},
+        {**decision("S3", "block", sig(), "junk", decider="claude"), "images": "other"},
+        {**decision("S4", "block", sig(), "junk", decider="claude"), "images": "unembedded"},
+    )
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, 'm9', %s)",
+            ("shared", vec),
+        )
+    assert len(store.embeddings(conn, "m9").ids) == 2, "both decisions naming the image are in the bank"
+    assert ml_embeddings.count_missing(conn, "m9") == 2, "'other' and 'unembedded' lack their embeddings"
+    assert ml_embeddings.decisions_since(conn, "2026-01-01") == 4, "every decision counts toward a retrain"
+    redecide.no_train(
+        conn, [one(conn, "SELECT id FROM junk_decision WHERE series_key = 'S4'")], "2026-12-01T00:00:00+00:00"
+    )
+    assert ml_embeddings.missing_images(conn, "m9") == ["other"], "a marked image is never embedded"
+    first = one(conn, "SELECT id FROM junk_decision WHERE series_key = 'S1'")
+    redecide.no_train(conn, [first], "2026-12-01T00:00:00+00:00")
+    assert len(store.embeddings(conn, "m9").ids) == 0, "the mark takes the image out for the unmarked S2 keep too"
+    assert ml_embeddings.count_missing(conn, "m9") == 1, "an unmarked image still waits for its embedding"
+    assert ml_embeddings.decisions_since(conn, "2026-01-01") == 1, "a marked image counts toward no retrain"
+    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    redecide.no_train(conn, [marked], "2026-12-02T00:00:00+00:00", clear=True)
+    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL AND series_key = 'S1'")
