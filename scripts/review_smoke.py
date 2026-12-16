@@ -2,11 +2,13 @@
 
 Runs 1 real junk review on fixture chapters, apart from the pipeline: a scratch database on the local test server
 (the test role, which never exists on the pipeline's server) and a scratch share under 1 scratch folder. 1 strip series
-holds 3 chapters at junk, made from synthetic images: story panels of noise, then the same 2 tail blocks, a scanlator
-credit ("join our discord": a keyword reason, junk) and an official localization credit ("translated by" a publisher:
-keyword `translat`, and in all 3 chapters; keep). `process` opens their candidates, then `junk review` runs with the
-real Claude. It passes when the review's result is `ok`, it read at least 2 images, the
-credit is junk and the localization credit keep; a verdict miss runs it once more from scratch, a second miss fails.
+holds 3 chapters at junk, made from synthetic images: a scanlator band at the head that a junk decision made at setup
+removes, a 20 px ornament rule line right below it (a short block beside removed junk, no text: a featureless unit,
+keep), story panels of noise, then the same 2 tail blocks, a scanlator credit ("join our discord": a keyword reason,
+junk) and an official localization credit ("translated by" a publisher: keyword `translat`, and in all 3 chapters;
+keep). `process` opens their candidates, then `junk review` runs with the real Claude. It passes when the review's
+result is `ok`, it read at least 2 images, the credit is junk and the ornament and the localization credit keep; a
+verdict miss runs it once more from scratch, a second miss fails.
 
 The scratch config is config.yaml.example with the test login, every path under the scratch folder, and from this
 machine's config only the Claude executable and model, the OCR device and workers and the image tools. Its Claude token
@@ -37,7 +39,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from manga_pipeline import config, db, fleet, preflight, state
+from manga_pipeline import config, db, fleet, images, preflight, state
 from manga_pipeline.db import sql
 from manga_pipeline.junk import candidates, store
 from scripts import set_config
@@ -46,10 +48,12 @@ TOKEN = f"{config.ENV_PREFIX}_JUNK_CLAUDE_TOKEN"
 DATABASE = "mp_test_smoke"  # on the local test server, as the test role (tests/test_config.yaml's login)
 LOGIN = {"host": "localhost", "port": 5432, "user": "mp_test", "password": "mp_test"}
 SERIES = "Smoke Strip"
+BAND = ("READ AT SMOKE SCANS",)  # junk: decided at setup, so the ornament below it is beside removed junk
 CREDIT = ("JOIN OUR DISCORD", "for early chapters")  # junk
 LOCALIZATION = ("Translated by Lezhin Entertainment", "Lettering by Kim Min")  # keep: an official credit
 MIN_READS, MIN_SHOWN = 2, 0  # 1 context.png read per strip candidate; show is pre-injected into the prompt
 WIDTH, PAGE_H, PAGES = 800, 2000, 3
+BAND_TOP, ORNAMENT = 40, (260, 280)  # page 1 rows: the band (190 px tall), the ornament (within 80 rows below it)
 TOOLS = ("avifenc", "jpegtran", "oxipng", "vship")  # config.ToolsConfig
 Run = Callable[[Path, list[str]], None]  # runs 1 pipeline command with a config file
 
@@ -71,13 +75,34 @@ def text_box(lines: tuple[str, ...]) -> Image.Image:
     return im
 
 
+def ornament() -> Image.Image:
+    """Return an ornament rule line: a coloured bar with end caps on white, 20 px tall (a short block), no text."""
+    im = Image.new("RGB", (WIDTH - 100, ORNAMENT[1] - ORNAMENT[0]), "white")
+    draw = ImageDraw.Draw(im)
+    draw.rectangle((150, 8, 550, 11), fill=(180, 140, 90))
+    for x in (140, 550):
+        draw.rectangle((x, 0, x + 10, im.height - 1), fill=(150, 100, 60))
+    return im
+
+
+def band_key() -> str:
+    """Return the band's block key: its rows at strip width, as the junk scan signs them."""
+    box = text_box(BAND)
+    rows = Image.new("RGB", (WIDTH, box.height), "white")
+    rows.paste(box, (50, 0))
+    return images.sig_to_str(images.signature(rows))
+
+
 def chapter_cbz(n: int) -> bytes:
-    """Return chapter n's CBZ: 3 strip pages, 5 noise panels of its own, then the credit and the localization credit."""
+    """Return chapter n's CBZ: 3 strip pages: the band, the ornament, 5 noise panels, the credit and localization."""
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as z:
         for p in range(1, PAGES + 1):
             im = Image.new("RGB", (WIDTH, PAGE_H), "white")
-            im.paste(noise(100 * n + 2 * p, (WIDTH - 100, 700)), (50, 150))
+            if p == 1:
+                im.paste(text_box(BAND), (50, BAND_TOP))
+                im.paste(ornament(), (50, ORNAMENT[0]))
+            im.paste(noise(100 * n + 2 * p, (WIDTH - 100, 700)), (50, 360 if p == 1 else 150))
             if p < PAGES:
                 im.paste(noise(100 * n + 2 * p + 1, (WIDTH - 100, 700)), (50, 1100))
             else:
@@ -131,6 +156,16 @@ def setup(cfg: config.Config) -> None:
             conn.execute(
                 "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'computed')", (sid,)
             )
+            band: store.Decision = {
+                "series_key": SERIES,
+                "kind": "block",
+                "key": band_key(),
+                "verdict": "junk",
+                "decider": "human",
+                "decided_at": db.now(conn),
+                "source": "review_smoke",
+            }
+            store.upsert(conn, [band])
             for n in (1, 2, 3):
                 cbz = downloads / f"Chapter {n}.cbz"
                 cbz.write_bytes(chapter_cbz(n))
@@ -157,10 +192,19 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
         result = conn.execute("SELECT value FROM meta WHERE key = 'junk-review.last_result'").fetchone()
         rows = conn.execute("SELECT * FROM junk_candidate ORDER BY id").fetchall()
         decisions = store.by_series(conn)
-        verdicts: dict[str, list[str]] = {"credit": [], "localization": [], "other": []}
+        verdicts: dict[str, list[str]] = {"credit": [], "ornament": [], "localization": [], "other": []}
         for row in rows:
-            text = candidates.read_info(candidates.folder(cfg, row["folder"]))["text"].lower()
-            which = "credit" if "discord" in text else "localization" if "translat" in text else "other"
+            info = candidates.read_info(candidates.folder(cfg, row["folder"]))
+            text, rows = info["text"].lower(), (info.get("position") or {}).get("rows")
+            which = (
+                "credit"
+                if "discord" in text
+                else "localization"
+                if "translat" in text
+                else "ornament"
+                if rows == list(ORNAMENT)
+                else "other"
+            )
             d = candidates.covering(decisions, row)
             verdicts[which].append(d["verdict"] if d is not None else row["verdict"] or "undecided")
     line = result["value"] if result is not None else "no review ran"
@@ -170,6 +214,7 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
         f"chapters: {', '.join('/'.join(str(v) for v in c) for c in waiting)}",
         f"review: {line}",
         f"credit: {', '.join(verdicts['credit']) or 'no candidate'}",
+        f"ornament: {', '.join(verdicts['ornament']) or 'no candidate'}",
         f"localization: {', '.join(verdicts['localization']) or 'no candidate'}",
         *([f"other candidates: {', '.join(verdicts['other'])}"] if verdicts["other"] else []),
     ]
@@ -178,10 +223,13 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
         and counts.get("reads", 0) >= MIN_READS
         and counts.get("shown", 0) >= MIN_SHOWN
         and bool(verdicts["credit"])
+        and bool(verdicts["ornament"])
         and bool(verdicts["localization"])
-        and not verdicts["other"]  # the fixture opens exactly the 2
+        and not verdicts["other"]  # the fixture opens exactly the 3
     )
-    right = set(verdicts["credit"]) == {"junk"} and set(verdicts["localization"]) == {"keep"}
+    right = set(verdicts["credit"]) == {"junk"} and set(verdicts["ornament"]) == set(verdicts["localization"]) == {
+        "keep"
+    }
     return lines, acted and right, acted and not right
 
 

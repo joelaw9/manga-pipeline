@@ -20,11 +20,24 @@ OK = "ok: 4 turn(s), 10 s, 42000 tokens, start 12000, peak 16000 of 1000000, rea
 
 
 def unit(cfg, conn, n, text, verdict):
-    """Add a candidate showing text, decided verdict (None: undecided); return its id."""
+    """Add a candidate showing text at strip rows 0-50, decided verdict (None: undecided); return its id."""
+    return placed(cfg, conn, n, (text, (0, 50)), verdict)
+
+
+def placed(cfg, conn, n, shown, verdict):
+    """Add a candidate showing (text, strip rows), decided verdict (None: undecided); return its id."""
+    text, rows = shown
     cid = candidate(conn, review_smoke.SERIES, "block", n)
     folder = candidates.folder(cfg, f"f{n}")
     folder.mkdir(parents=True)
-    info = {"series": review_smoke.SERIES, "kind": "block", "reason": "r", "text": text, "chapters": 3}
+    info = {
+        "series": review_smoke.SERIES,
+        "kind": "block",
+        "reason": "r",
+        "text": text,
+        "chapters": 3,
+        "position": {"where": "head", "rows": list(rows), "height": 6000},
+    }
     (folder / "info.json").write_bytes(json.dumps(info).encode())
     if verdict is not None:
         with db.transaction(conn):
@@ -37,29 +50,30 @@ def unit(cfg, conn, n, text, verdict):
 
 
 @pytest.mark.parametrize(
-    ("result", "credit", "localization", "outcome"),
+    ("result", "verdicts", "outcome"),
     [
-        (OK, "junk", "keep", (True, False)),
-        (OK, "keep", "keep", (False, True)),  # a verdict miss: run again
-        (OK, "junk", None, (False, True)),
-        (OK.replace("reads 2", "reads 1"), "junk", "keep", (False, False)),  # read too few images
-        (OK.replace("ok: 4 turn(s),", "error: claude exited 1;"), "junk", "keep", (False, False)),
+        (OK, ("junk", "keep", "keep"), (True, False)),
+        (OK, ("keep", "keep", "keep"), (False, True)),  # a verdict miss: run again
+        (OK, ("junk", "junk", "keep"), (False, True)),  # a featureless unit junked: a verdict miss
+        (OK, ("junk", "keep", None), (False, True)),
+        (OK, ("junk", None, "keep"), (False, True)),  # the ornament left undecided: a verdict miss
+        (OK.replace("reads 2", "reads 1"), ("junk", "keep", "keep"), (False, False)),  # read too few images
+        (OK.replace("ok: 4 turn(s),", "error: claude exited 1;"), ("junk", "keep", "keep"), (False, False)),
         (
             f"{OK.replace('ok: 4 turn(s),', 'error: claude exited 1;')}; stderr: boom, shown bad",
-            "junk",
-            "keep",
+            ("junk", "keep", "keep"),
             (False, False),
         ),
     ],
 )
 @budget(load="db", seconds=10)
-def test_the_smoke_passes_on_an_ok_review_that_read_both_and_judged_each_right(
-    tmp_path, result, credit, localization, outcome
-):
+def test_the_smoke_passes_on_an_ok_review_that_read_both_and_judged_each_right(tmp_path, result, verdicts, outcome):
+    credit, ornament, localization = verdicts
     cfg = adopted(tmp_path)
     with closing(db.connect(cfg)) as conn:
         unit(cfg, conn, 1, " ".join(review_smoke.CREDIT), credit)
-        unit(cfg, conn, 2, " ".join(review_smoke.LOCALIZATION), localization)
+        placed(cfg, conn, 2, ("", review_smoke.ORNAMENT), ornament)  # the ornament: no text, at its rows
+        unit(cfg, conn, 3, " ".join(review_smoke.LOCALIZATION), localization)
         with db.transaction(conn):
             conn.execute("INSERT INTO meta (key, value) VALUES ('junk-review.last_result', %s)", (result,))
     lines, passed, verdict_miss = review_smoke.judge(cfg)
@@ -81,13 +95,14 @@ def test_an_unexpected_candidate_fails_the_smoke(tmp_path):
     cfg = adopted(tmp_path)
     with closing(db.connect(cfg)) as conn:
         unit(cfg, conn, 1, " ".join(review_smoke.CREDIT), "junk")
-        unit(cfg, conn, 2, " ".join(review_smoke.LOCALIZATION), "keep")
-        unit(cfg, conn, 3, "a noise panel read as text", None)
+        placed(cfg, conn, 2, ("", review_smoke.ORNAMENT), "keep")
+        unit(cfg, conn, 3, " ".join(review_smoke.LOCALIZATION), "keep")
+        unit(cfg, conn, 4, "", "keep")  # textless but not at the ornament's rows: another candidate
         with db.transaction(conn):
             conn.execute("INSERT INTO meta (key, value) VALUES ('junk-review.last_result', %s)", (OK,))
     lines, passed, verdict_miss = review_smoke.judge(cfg)
-    assert (passed, verdict_miss) == (False, False), "the fixture opens exactly its 2 candidates"
-    assert "other candidates: undecided" in lines
+    assert (passed, verdict_miss) == (False, False), "the fixture opens exactly its 3 candidates"
+    assert "other candidates: keep" in lines
 
 
 @budget()

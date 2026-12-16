@@ -87,7 +87,7 @@ class EdgeBlock(Piece):
 
 
 class ShortBlock(TypedDict):
-    """An edge-region content block under strip.MIN_EDGE_BLOCK_PX, not uniform, signable: rows, edge, signature text.
+    """An edge-region content block under strip.MIN_EDGE_BLOCK_PX, not uniform, signable, not flat: rows, edge, sig.
 
     A unit decided by block decisions and offered only beside removed junk (SPEC "Junk decisions": units); no hard
     joins, no OCR.
@@ -377,7 +377,7 @@ def _edge_blocks(
 
     render(start, end) -> image, want(unit, image): each final unit dict (edge block or non-uniform join piece) with
     its image. A uniform block is no unit (a tail one is still measured); one under strip.MIN_EDGE_BLOCK_PX is a short
-    block when signable, else no unit.
+    block when signable and not flat (flat), else no unit.
     """
     edge: list[EdgeBlock]
     short: list[ShortBlock]
@@ -393,9 +393,9 @@ def _edge_blocks(
         if images.is_uniform(im):
             continue
         if e - s < strip.MIN_EDGE_BLOCK_PX:
-            sig = images.signature(im)
-            if not images.unsignable(sig):
-                short.append({"start": s, "end": e, "where": where, "sig": images.sig_to_str(sig)})
+            m = measured[f"{s}:{e}"] if where == "tail" else measure_piece(im)
+            if m["sig"] is not None and not flat(m):
+                short.append({"start": s, "end": e, "where": where, "sig": m["sig"]})
             continue
         joins: list[Join] = []
         for piece, rest in _hard_join_pieces(im, s, e, where):
@@ -634,18 +634,20 @@ def inked(p: ClassedPiece) -> SignedPiece | None:
 
     W1 blank: a gap, all blank rows (BlankPiece), uniform or unsignable (an UnsignedPiece, as measure_piece writes it;
     a signed one's flags and signature are read too, so pre-deploy scans drop near-uniform pieces as fresh scans do), or
-    flat (luma std < BLANK_STD and ink <= BLANK_INK).
+    flat (flat).
     """
     match p:
         case {"gap": False, "sig": str()} if not (
-            p["uniform"]
-            or p["unsignable"]
-            or images.unsignable(images.sig_from_str(p["sig"]))
-            or (p["std"] < BLANK_STD and p["ink"] <= BLANK_INK)
+            p["uniform"] or p["unsignable"] or images.unsignable(images.sig_from_str(p["sig"])) or flat(p)
         ):
             return p
         case _:
             return None
+
+
+def flat(m: Measure) -> bool:
+    """Return whether a measured run is flat (SPEC "Junk decisions": units): luma std < BLANK_STD, ink <= BLANK_INK."""
+    return m["std"] < BLANK_STD and m["ink"] <= BLANK_INK
 
 
 def tail_classes(

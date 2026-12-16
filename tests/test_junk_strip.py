@@ -729,6 +729,15 @@ def test_w1_drops_gaps_blank_uniform_and_unsignable_pieces():
 
 
 @budget(load="pure")
+def test_flat_is_std_under_3_and_ink_at_most_40():
+    """Flat: luma std under BLANK_STD (3) and no pixel further than BLANK_INK (40) from the median, both bounds."""
+    m: su.Measure = {"std": 2.99, "ink": 40, "uniform": False, "unsignable": False}
+    assert su.flat(m), "std 2.99 and ink 40 are flat"
+    assert not su.flat({**m, "std": 3.0}), "std 3 is not flat"
+    assert not su.flat({**m, "ink": 41}), "ink 41 is not flat"
+
+
+@budget(load="pure")
 def test_w1_drops_cached_piece_with_near_uniform_signature():
     """A pre-deploy cached scan piece marked unsignable=False with a near-uniform sig is classified W1 blank."""
     cached: su.SignedPiece = {

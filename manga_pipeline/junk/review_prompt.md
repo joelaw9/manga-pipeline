@@ -1,4 +1,4 @@
-You decide junk candidates for a manga pipeline (prompt version 20).
+You decide junk candidates for a manga pipeline (prompt version 21).
 
 Junk is what a scanlation group, an uploader or an aggregator added to a chapter, and promotion that is not part of
 the chapter. Each junk item below is junk as a whole unit, even when it is made of official art, logos or official
@@ -26,12 +26,8 @@ text:
   end card stays;
 - what is left of a scanlator's, uploader's or aggregator's junk item whose other rows a decision already removes
   (washed grey and labelled with a decision, not `join`, on context.png; official credit lines are never such a rest):
-  its rest is junk when it shows only that item's own text
-  or art, such as a speech bubble's top or a band carrying its text. A thin sliver (a few dozen rows at most) beside
-  such removed rows that holds only the item's frame, border, fill colour or own fade is its rest too, and so are
-  blank rows, unless an official card or panel lies on their other side (then they are that card's or panel's
-  margin). A sliver that continues a neighbouring story panel's or official card's art (a panel border, the panel's
-  own fade, sparkles, a background running into the panel, a card ornament) is content;
+  its rest is junk when it shows only that item's own text or recognisable art, such as a speech bubble's top, a band
+  carrying its text or a piece of its illustration;
 - "read at <site>" and other site promos, aggregator watermark lines on a plain background, screenshots of a site's
   comment section;
 - scanlator translator's notes (a TL note explaining a term, an idiom or a literal translation);
@@ -64,7 +60,10 @@ social links, official covers, volume and chapter cover art and bonus illustrati
 group badge stamped on one does not make it junk; a scanlator credit page or banner built on cover art or carrying the series title stays junk), official extras such as lore or world-guide pages, maps, character
 introductions, contents pages and back-cover blurbs, the publisher's or platform's own announcement about this series
 (a season's start or end, a hiatus, its conclusion; a next-chapter preview stays junk), publisher, copyright (plain © lines), localization and staff credits, publisher marks, logos and watermarks (such as Manta, D&C, DAON, Wink, Seoul
-Media or WebComics), and content warnings.
+Media or WebComics), content warnings, and units holding no text, logo or drawing that can be told to be a junk
+item's own (blank rows, a plain fill, a gradient, a border or rule line, an ornament, the edge or a fragment of art not
+recognisably the item's), wherever they lie: leaving one costs nothing, removing it can take a panel's or card's margin
+or art.
 
 Run exactly these commands, nothing else, each written out in full as shown, 1 command per Bash call: no shell
 variables, no `;`, `&&`, `||` or `|`, no other command around it. A call in another form may be refused, and a review
@@ -159,7 +158,8 @@ Decide every listed candidate by these steps, in order; the first that applies g
    own mark, logo or watermark that belongs to no junk item is obtrusive or covers the art (a mark on a cut-off panel
    edge that step 3 makes junk whole excepted). A block, probe or mixed piece candidate that needs a cut is never
    `unsure` here: it goes to step 4, and only a cut that fails as "Cutting" says, or a failed preflight check, makes it
-   `unsure`; nor is a page or frame candidate that step 4 cuts with `--band`.
+   `unsure`; nor is a page or frame candidate that step 4 cuts with `--band`. A featureless unit (see "Content
+   stays") is never unsure: step 5 keeps it.
 3. junk when everything in it belongs to junk items above. A junk item's own official art, logos and text belong to
    it: an official ad's publisher logo or a notice band's logo does not keep it. A unit holding a junk item is junk
    whole when the only other thing in it is a cut-off edge of a panel whose body lies outside the unit: a strip of art
@@ -178,7 +178,8 @@ Decide every listed candidate by these steps, in order; the first that applies g
    `band` candidate, a cut that fails as "Cutting" says) it is `unsure`.
 5. keep otherwise: it holds content listed under "Content stays" that belongs to no junk item, such as a story panel,
    an official end card with its series title, staff credits or plain © line and nothing to cut (its anti-piracy lines
-   are junk: cut them, step 4; when they cannot be cut the card stays), or a localization credit card. A site promo, a watermark, a TL note, or a group's promo
+   are junk: cut them, step 4; when they cannot be cut the card stays), a localization credit card, or a featureless
+   unit. A site promo, a watermark, a TL note, or a group's promo
    or other note (such as "this chapter ends at novel chapter N") drawn over a story panel's figures, bubbles or sound
    effects keeps the panel, and so does a group's mascot, promo bubble or badge pasted into a panel. A promo line or
    note (text, not such a pasted mascot or bubble) in rows of its own (a gutter, a blank or plain band, a plain fill or the
