@@ -1,0 +1,302 @@
+"""The review tool's server (plan human-review, Plan B, step 1a): endpoints, folder check, stale-code guard.
+
+Requests go through the handler in memory: tests open no socket.
+"""
+
+import io
+import json
+import logging
+from contextlib import closing
+from http.client import parse_headers
+
+import pytest
+
+from manga_pipeline import config, db, fleet
+from manga_pipeline.junk import candidates, redecide, store
+from scripts.human_review import marks, server
+
+from tests.builders import add_series, adopted
+from tests.timing import budget
+
+AT = "2026-11-25T00:00:00+00:00"
+KEY = "0f0f0f0f0f0f0f0f|0.7"
+TWIN = "0f0f0f0f0f0f0f0e|0.7"  # 1 bit from KEY: the store's rule matches them
+PORT = 8765
+HOST = f"127.0.0.1:{PORT}"
+
+
+def decide(conn, series_key, key, verdict):
+    with db.transaction(conn):
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": series_key,
+                    "kind": "block",
+                    "key": key,
+                    "verdict": verdict,
+                    "decider": "claude",
+                    "decided_at": AT,
+                    "source": None,
+                }
+            ],
+        )
+
+
+@pytest.fixture
+def site(tmp_path):
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        for name in ("S", "T"):
+            series = add_series(conn, name)
+            with db.transaction(conn):
+                conn.execute("UPDATE series SET folder = %s WHERE id = %s", (f"/lib/{name}", series))
+        decide(conn, "S", KEY, "junk")
+        with db.transaction(conn):
+            conn.execute("UPDATE junk_decision SET images = 'd1'")
+            conn.execute(
+                """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
+                VALUES ('S', 'block', %s, 'c1', %s, 'pipeline')""",
+                (KEY, AT),
+            )
+        folder = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED / "d1"
+        folder.mkdir(parents=True)
+        (folder / "unit.png").write_bytes(b"png")
+        (folder / "info.json").write_text(json.dumps({"text": "scan by x", "reason": "credit"}), encoding="utf-8")
+        stopped: list[bool] = []
+        refresher = server.Refresher(cfg, lambda: stopped.append(True))
+        review = server.check_folder(cfg)
+        review.mkdir()  # as serve() makes it
+        app = server.App(cfg, refresher, review, PORT)
+        yield cfg, conn, app, stopped
+
+
+def request(app, method, path, body=None, **headers):
+    """Send 1 request through the handler; return (status, body bytes)."""
+    handler = server.Handler.__new__(server.Handler)
+    server.Handler.app = app
+    raw = b"" if body is None else json.dumps(body).encode()
+    lines = {"Host": HOST, "Content-Length": str(len(raw))} | {k.replace("_", "-"): v for k, v in headers.items()}
+    handler.headers = parse_headers(io.BytesIO("".join(f"{k}: {v}\r\n" for k, v in lines.items()).encode() + b"\r\n"))
+    handler.path, handler.command, handler.request_version = path, method, "HTTP/1.1"
+    handler.requestline, handler.client_address = f"{method} {path} HTTP/1.1", ("127.0.0.1", 1)
+    handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
+    getattr(handler, f"do_{method}")()
+    head, _, payload = handler.wfile.getvalue().partition(b"\r\n\r\n")
+    status = int(head.split(b" ")[1])
+    return status, payload
+
+
+def api(app, path):
+    """GET a JSON endpoint; return (status, JSON)."""
+    status, payload = request(app, "GET", path)
+    return status, json.loads(payload)
+
+
+def post(app, body):
+    """Send a same-origin JSON mark; return (status, JSON)."""
+    status, payload = request(app, "POST", "/api/mark", body, Content_Type="application/json")
+    return status, json.loads(payload)
+
+
+@budget(load="db", seconds=10)
+def test_the_list_shows_counts_pending_until_the_first_refresh(site):
+    _, _, app, _ = site
+    status, data = api(app, "/api/dataset")
+    (item,) = data["items"]
+    assert status == 200, "the list is served"
+    assert item["p"] is True, "before any refresh a decision's counts are pending"
+    assert "tc" not in item, "no counts before a refresh"
+    assert item["img"] == "own", "a decision with kept images shows its own"
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    (item,) = data["items"]
+    assert (item["p"], item["tc"], item["t"]) == (False, 1, "scan by x"), "a refresh fills counts and OCR text"
+
+
+@budget(load="db", seconds=10)
+def test_an_item_and_its_image_are_served_by_unit(site):
+    _, _, app, _ = site
+    _, data = api(app, "/api/dataset")
+    uid = data["items"][0]["u"]
+    status, item = api(app, f"/api/item/{uid}")
+    assert status == 200, "a listed unit's details are served"
+    assert [r["verdict"] for r in item["rows"]] == ["junk"], "its decision rows"
+    assert item["info"]["reason"] == "credit", "its kept images' info"
+    assert request(app, "GET", f"/api/image/{uid}/unit") == (200, b"png"), "its kept unit image"
+    assert request(app, "GET", f"/api/image/{uid}/context")[0] == 404, "a missing image is not found"
+    assert request(app, "GET", "/api/item/nope")[0] == 404, "an unlisted unit is not found"
+
+
+@budget(load="db", seconds=10)
+def test_a_mark_records_the_verdict_it_was_made_on(site):
+    cfg, _, app, _ = site
+    _, data = api(app, "/api/dataset")
+    uid = data["items"][0]["u"]
+    did = data["items"][0]["id"]
+    status, got = post(app, {"units": {uid: did}, "mark": "ok", "note": "n"})
+    assert status == 200, "a same-origin JSON mark is saved"
+    mark = got["marks"][uid]
+    got_mark = (mark["mark"], mark["verdict"], mark["decider"], mark["note"])
+    assert got_mark == ("ok", "junk", "claude", "n"), "a mark keeps the verdict and decider it was made on"
+    assert marks.read(server.check_folder(cfg) / marks.FILE)[uid]["mark"] == "ok", "kept in marks.json"
+    status, got = post(app, {"units": {uid: did}, "mark": "clear"})
+    assert (status, got["marks"]) == (200, {}), "clear removes it"
+    status, _ = post(app, {"units": {"x": did}, "mark": "ok", "note": ""})
+    assert status == 409, "a unit that is not its decision's is refused"
+
+
+@budget(load="db", seconds=10)
+def test_a_mark_on_a_decision_changed_since_the_page_loaded_is_refused(site):
+    _, conn, app, _ = site
+    _, data = api(app, "/api/dataset")
+    item = data["items"][0]
+    redecide.redecide(conn, [item["id"]], "keep", AT)  # an act writes the unit's decision anew: another id
+    status, got = post(app, {"units": {item["u"]: item["id"]}, "mark": "ok", "note": ""})
+    assert status == 409, "a mark is made only on the decision the person saw"
+    assert "changed since" in got["error"], "it says why"
+
+
+@budget(load="db", seconds=10)
+def test_a_tick_carries_new_sightings_and_an_idle_refresh_is_skipped(site):
+    _, conn, app, _ = site
+    app.refresher.once()
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
+            VALUES ('S', 'block', %s, 'c2', %s, 'pipeline')""",
+            (KEY, AT),
+        )
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    assert data["items"][0]["tc"] == 2, "a tick counts a new chapter's sighting"
+    before = app.refresher.result
+    app.refresher.once()
+    assert app.refresher.result is before, "a refresh with nothing moved since is skipped"
+
+
+@budget(load="db", seconds=10)
+def test_a_decision_with_no_images_shows_its_twins(site):
+    _, conn, app, _ = site
+    decide(conn, "T", TWIN, "junk")
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    twin = next(i for i in data["items"] if i["s"] == "T")
+    assert (twin["img"], twin["t"]) == ("twin", "scan by x"), "a matching decision's kept images stand in"
+    assert request(app, "GET", f"/api/image/{twin['u']}/unit") == (200, b"png"), "and are served for it"
+
+
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize(
+    ("method", "headers"),
+    [
+        ("GET", {"Sec_Fetch_Site": "cross-site"}),
+        ("GET", {"Host": "evil.example:8765"}),
+        ("POST", {"Content_Type": "text/plain"}),
+        ("POST", {"Content_Type": "application/json", "Origin": "http://evil.example"}),
+    ],
+)
+def test_cross_site_requests_are_refused(site, method, headers):
+    _, _, app, _ = site
+    path = "/api/dataset" if method == "GET" else "/api/mark"
+    body = None if method == "GET" else {"units": [], "mark": "clear"}
+    assert request(app, method, path, body, **headers)[0] == 403, "only same-host, same-origin requests are served"
+
+
+@budget(load="db", seconds=10)
+def test_review_folder_in_a_swept_folder_is_refused(site):
+    cfg, _, _, _ = site
+    cfg["paths"]["review"] = str(config.abs_path(cfg["paths"]["candidates"]) / "review")
+    with pytest.raises(server.RefusedError, match=r"paths\.candidates"):
+        server.check_folder(cfg)
+
+
+@budget(load="db", seconds=10)
+def test_a_new_fleet_version_stops_the_server(site):
+    cfg, conn, app, stopped = site
+    with db.transaction(conn):
+        fleet.store(conn, cfg, built={"program": "newer"})
+    app.refresher.once()
+    assert (app.refresher.stale, stopped) == (True, [True]), "new code in the database stops the server for it"
+    with pytest.raises(server.RefusedError):
+        server.Refresher(cfg, lambda: None)
+
+
+@budget(load="db", seconds=10)
+def test_a_twin_kept_later_is_found_on_a_tick(site):
+    _, conn, app, _ = site
+    decide(conn, "T", TWIN, "junk")
+    with db.transaction(conn):
+        conn.execute("UPDATE junk_decision SET images = NULL")  # no kept images anywhere at the first refresh
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    assert {i["img"] for i in data["items"]} == {"none"}, "no twin without kept images"
+    decide(conn, "U", KEY, "junk")
+    with db.transaction(conn):
+        conn.execute("UPDATE junk_decision SET images = 'd1' WHERE series_key = 'U'")
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    twin = next(i for i in data["items"] if i["s"] == "T")
+    assert twin["img"] == "twin", "kept images written later give an older decision its twin"
+
+
+@budget(load="db", seconds=10)
+def test_a_failed_tick_makes_the_next_refresh_a_full_pass(site, monkeypatch, caplog):
+    _, conn, app, _ = site
+    app.refresher.once()
+    decide(conn, "T", TWIN, "junk")
+
+    def broken(state, read):
+        del state, read
+        msg = "tick failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(server.refresh, "tick", broken)
+    with pytest.raises(RuntimeError):
+        app.refresher.once()
+    monkeypatch.undo()
+    caplog.set_level(logging.INFO, logger="manga_pipeline.human_review")
+    app.refresher.once()
+    assert "refresh full pass" in caplog.text, "a map a tick may have left part way is dropped for a full pass"
+
+
+@budget(load="db", seconds=10)
+def test_kavita_links_name_the_series_or_why_not(site):
+    _, conn, app, _ = site
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    uid = data["items"][0]["u"]
+    assert api(app, f"/api/kavita/{uid}") == (200, {"error": "series not linked in Kavita"}), "an unlinked series"
+    with db.transaction(conn):
+        conn.execute("UPDATE series SET kavita_library_id = 2, kavita_series_id = 7 WHERE name = 'S'")
+    status, links = api(app, f"/api/kavita/{uid}")
+    assert status == 200, "a linked series' links are served"
+    assert links["series_url"].endswith("/library/2/series/7"), "the series' page in Kavita"
+    assert links["chapter_url"] is None, "no chapter link without a published file"
+
+
+@budget(load="db", seconds=10)
+def test_a_mark_sent_after_a_restart_is_kept(site):
+    cfg, _, app, _ = site
+    _, data = api(app, "/api/dataset")
+    item = data["items"][0]
+    restarted = server.App(cfg, app.refresher, server.check_folder(cfg), PORT)  # has served no list yet
+    status, got = post(restarted, {"units": {item["u"]: item["id"]}, "mark": "later", "note": ""})
+    assert (status, got["marks"][item["u"]]["mark"]) == (200, "later"), "a mark names its decision: no list needed"
+
+
+@budget(load="db", seconds=10)
+def test_a_newer_twin_replaces_an_older_one(site):
+    cfg, conn, app, _ = site
+    decide(conn, "T", TWIN, "junk")
+    app.refresher.once()  # T's twin: S's kept images d1
+    folder = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED / "d2"
+    folder.mkdir()
+    (folder / "info.json").write_text(json.dumps({"text": "newer"}), encoding="utf-8")
+    decide(conn, "U", KEY, "junk")
+    with db.transaction(conn):
+        conn.execute("UPDATE junk_decision SET images = 'd2' WHERE series_key = 'U'")
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    twin = next(i for i in data["items"] if i["s"] == "T")
+    assert (twin["img"], twin["t"]) == ("twin", "newer"), "kept images written since are matched and the newest wins"

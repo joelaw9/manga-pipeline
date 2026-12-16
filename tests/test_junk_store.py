@@ -13,7 +13,18 @@ import pytest
 from manga_pipeline import config, db, images, names
 from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chains, frames, importing, marks, page_units, store, strip_units
+from manga_pipeline.junk import (
+    candidates,
+    chains,
+    frames,
+    importing,
+    marks,
+    ml_embeddings,
+    page_units,
+    redecide,
+    store,
+    strip_units,
+)
 
 from tests import base_cfg
 from tests.builders import db_row, one, present, site_cfg
@@ -1133,6 +1144,93 @@ def test_page_and_band_expanded_agreement_and_own_series_opt_out():
 
 
 @budget()
+@pytest.mark.parametrize(
+    ("kind", "decider", "want"),
+    [("band", "import", None), ("band", "ml", "junk"), ("piece", "import", None), ("piece", "ml", "junk")],
+)
+def test_an_own_block_junk_suppresses_band_and_piece_agreement_and_an_own_ml_one_does_not(kind, decider, want):
+    agreeing = [stored(1, "A", kind, sig(), "junk"), stored(2, "B", kind, sig(), "junk")]
+    own = stored(3, "S", "block", sig(), "junk", decider=decider)
+    got = of([*agreeing, own]).decide(kind, UNIT)
+    assert (None if got is None else got["decider"]) == (want and store.AGREEMENT), "own non-ml rows opt out"
+
+
+@budget()
+def test_a_unit_is_decided_by_rows_at_either_aspect_limit_and_not_1_ulp_beyond():
+    """The live rule's aspect window, read as 1 slice of the aspect-sorted rows: a(1-t) to a/(1-t), t = 3 %."""
+    a, t = 1.3, images.ASPECT_TOLERANCE
+
+    def edge(x, toward):
+        """Return the last float from x toward `toward` that the rule takes, x itself first nudged into the rule."""
+        while not images.matches(((T,), x), ((T,), a)):
+            x = np.nextafter(x, a)
+        while images.matches(((T,), np.nextafter(x, toward)), ((T,), a)):
+            x = np.nextafter(x, toward)
+        return x
+
+    lo, hi = edge(a * (1 - t), 0), edge(a / (1 - t), 9)
+    edges = (np.nextafter(lo, 0), lo, hi, np.nextafter(hi, 9))
+    rows = [stored(i, "S", "block", sig(aspect=float(e)), "junk") for i, e in enumerate(edges, 1)]
+    for row in rows:
+        want = row["id"] if images.matches(images.sig_from_str(row["key"]), ((T,), a)) else None
+        got = of([row]).decide("block", ((T,), a))
+        assert (None if got is None else got["id"]) == want, f"row {row['id']} decides as the rule says"
+    assert [r["id"] for r in rows if of([r]).decide("block", ((T,), a))] == [2, 3], "both limits in, beyond out"
+
+
+@budget()
+def test_an_unsure_candidate_of_the_series_suppresses_agreement():
+    rows = [stored(1, "A", "block", sig(), "junk"), stored(2, "B", "block", sig(), "junk")]
+    unsure = [db_row(series_key="S", kind="block", key=sig((flip(T, 2),)))]
+    assert of(rows).decide("block", UNIT) is not None, "A and B agree"
+    assert store.Decisions.of_rows(store.index_of(rows, unsure), "S", []).decide("block", UNIT) is None, "unsure: none"
+
+
+@budget()
+def test_each_unit_kind_is_decided_by_its_own_rows_of_a_series_holding_every_kind():
+    vec = np.full(frames.CELLS * 3, 100, np.uint8)
+    rows = [
+        stored(1, "S", "logo", logo().key_text(), "junk"),
+        stored(2, "S", "frame", frames.key_text(frames.Frame(vec, 1.5)), "keep"),
+        stored(3, "S", "piece", sig(), "keep"),
+        stored(4, "S", "block", sig(), "junk"),
+        stored(5, "S", "band", sig(), "keep"),
+        stored(6, "S", "page", sig(), "junk"),
+    ]
+    d = of(rows)
+    got = {
+        k: present(d.decide(k, key))["id"]
+        for k, key in (
+            ("logo", logo()),
+            ("frame", frames.Frame(vec + 3, 1.5)),
+            ("piece", UNIT),
+            ("block", UNIT),
+            ("probe", UNIT),
+            ("band", UNIT),
+            ("page", UNIT),
+        )
+    }
+    assert got == {"logo": 1, "frame": 2, "piece": 3, "block": 4, "probe": 4, "band": 5, "page": 6}, "own kinds"
+
+
+@budget()
+def test_a_layered_row_ranks_with_the_series_rows_and_the_global_series_reads_only_its_own():
+    rows = [stored(1, "S", "block", sig(), "junk"), stored(2, store.GLOBAL, "block", sig(), "keep")]
+    idx = store.index_of(rows)
+    layered = stored(9, "S", "block", sig((flip(T, 1),)), "keep", decider="human")
+    assert (
+        present(
+            store.Decisions.of_rows(idx, "S", [(layered, store.parse_key("block", layered["key"]))]).decide(
+                "block", UNIT
+            )
+        )["id"]
+        == 9
+    ), "a layered keep ranks first"
+    assert present(store.Decisions.of_rows(idx, "S", []).decide("block", UNIT))["id"] == 1, "the index is unchanged"
+    assert present(store.Decisions.of_rows(idx, store.GLOBAL, []).decide("block", UNIT))["id"] == 2, "global's own"
+
+
+@budget()
 def test_frames_and_logos_agree_only_on_junk():
     vec = np.full(frames.CELLS * 3, 100, np.uint8)
     frame = frames.key_text(frames.Frame(vec, 1.5))
@@ -1468,3 +1566,36 @@ def test_decisions_of_rows_include_ml_false_excludes_own_ml_and_exposes_shadowed
     agreed = present(without_ml.decide("block", far_unit))
     assert agreed["decider"] == store.AGREEMENT, "with include_ml=False, agreement keep is exposed"
     assert agreed["verdict"] == "keep", "agreement verdict is keep"
+
+
+@budget(load="db")
+def test_an_image_a_no_train_mark_names_leaves_the_bank_the_missing_count_and_the_retrain_count(conn):
+    """Per image: a marked decision takes its image out for every active decision that names it (plan human-review)."""
+    vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes()
+    put(
+        conn,
+        {**decision("S1", "block", sig(), "junk", decider="claude"), "images": "shared"},
+        {**decision("S2", "block", sig(), "keep", decider="claude"), "images": "shared"},
+        {**decision("S3", "block", sig(), "junk", decider="claude"), "images": "other"},
+        {**decision("S4", "block", sig(), "junk", decider="claude"), "images": "unembedded"},
+    )
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, 'm9', %s)",
+            ("shared", vec),
+        )
+    assert len(store.embeddings(conn, "m9").ids) == 2, "both decisions naming the image are in the bank"
+    assert ml_embeddings.count_missing(conn, "m9") == 2, "'other' and 'unembedded' lack their embeddings"
+    assert ml_embeddings.decisions_since(conn, "2026-01-01") == 4, "every decision counts toward a retrain"
+    redecide.no_train(
+        conn, [one(conn, "SELECT id FROM junk_decision WHERE series_key = 'S4'")], "2026-12-01T00:00:00+00:00"
+    )
+    assert ml_embeddings.missing_images(conn, "m9") == ["other"], "a marked image is never embedded"
+    first = one(conn, "SELECT id FROM junk_decision WHERE series_key = 'S1'")
+    redecide.no_train(conn, [first], "2026-12-01T00:00:00+00:00")
+    assert len(store.embeddings(conn, "m9").ids) == 0, "the mark takes the image out for the unmarked S2 keep too"
+    assert ml_embeddings.count_missing(conn, "m9") == 1, "an unmarked image still waits for its embedding"
+    assert ml_embeddings.decisions_since(conn, "2026-01-01") == 1, "a marked image counts toward no retrain"
+    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    redecide.no_train(conn, [marked], "2026-12-02T00:00:00+00:00", clear=True)
+    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL AND series_key = 'S1'")

@@ -174,6 +174,7 @@ class ConfigChanges(TypedDict, total=False):
     kavita: config.KavitaConfig
     metadata: config.MetadataConfig
     export: config.ExportConfig
+    review: config.ReviewConfig
     notify: config.NotifyConfig
     tools: config.ToolsConfig
     convert: config.ConvertConfig
@@ -205,6 +206,7 @@ def site_cfg(tmp_path, *, built=True, **changes: Unpack[ConfigChanges]) -> confi
             "candidates": str(share / "candidates"),
             "naming_overrides": str(tmp_path / "overrides"),
             "ml_models": str(tmp_path / "ml-models"),
+            "review": str(tmp_path / "review"),
             "kavita_path_map": {"/kavita": str(share)},
         },
     }

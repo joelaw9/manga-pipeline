@@ -93,6 +93,7 @@ def test_the_secrets_are_the_null_keys_of_the_example_s_sections():
         ("junk", "claude_token"),
         ("kavita", "api_key"),
         ("notify", "discord_webhook"),
+        ("review", "token"),
     ], "each secret is a section's key whose example value is null"
 
 

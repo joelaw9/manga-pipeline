@@ -23,6 +23,7 @@ junk_decision rows without a new id or act runs while no part runs (lock.IDLE ex
 its old index.
 """
 
+import functools
 import itertools
 import logging
 import math
@@ -75,6 +76,18 @@ AGREED_JUNK_ONLY = ("frame", "logo", "piece")  # unit kinds agreement decides on
 ACTIVE = sql.SQL("superseded_by IS NULL AND retired_by IS NULL")
 
 
+def trains(alias: str) -> sql.Composable:
+    """Return the condition that the image of the junk_decision row aliased `alias` may train (SPEC "Junk decisions").
+
+    An image an active decision with the no-train mark names is out of ML training and the embedding bank, whatever
+    other decisions name it; the 1 owner of that rule.
+    """
+    return sql.SQL(
+        "NOT EXISTS (SELECT 1 FROM junk_decision m WHERE m.images = {a}.images AND m.no_train"
+        " AND m.superseded_by IS NULL AND m.retired_by IS NULL)"
+    ).format(a=sql.Identifier(alias))
+
+
 def is_active(row: db.Row) -> bool:
     """Return whether a decision row is active (ACTIVE, for a row read already)."""
     return row["superseded_by"] is None and row["retired_by"] is None
@@ -102,6 +115,7 @@ class Decision(TypedDict):
     chain: NotRequired[str | None]  # canonical chain text (junk.chains), None for none
     credit: NotRequired[bool]  # a cut decision whose tail ranges are tail bands
     bundle: NotRequired[bool]  # the bundle mark: made on a member of a many-piece rest-of-card bundle (W5)
+    no_train: NotRequired[bool]  # the no-train mark: its image is out of ML training and the embedding bank
 
 
 def series_key(series: db.Row) -> str:
@@ -201,12 +215,99 @@ def _ordered(rows: list[Keyed]) -> list[Keyed]:
     return [(row, parsed[id(row)]) for row in in_lookup_order(row for row, _ in rows)]
 
 
+class _Table:
+    """1 list of keyed rows as arrays, for decide: which rows match a unit's key, in the list's order.
+
+    Kind, `ml` and keep masks (each built on first use); the signature rows by tile count, sorted by aspect (the
+    live rule's aspect window is 1 slice); the frame rows as 1 uint8 matrix with its block sums; the logo rows as they
+    are.
+    """
+
+    def __init__(self, rows: Sequence[Keyed]) -> None:
+        """Build the arrays of rows (each key a signature, frame or logo template)."""
+        self.rows = rows
+        self._kinds: dict[tuple[str, ...], NDArray[np.bool_]] = {}
+        sigs: dict[int, tuple[list[int], list[tuple[int, ...]], list[float]]] = {}
+        framed: list[tuple[int, frames.Frame]] = []
+        self._logos: list[tuple[int, marks.Template]] = []
+        for i, (_, key) in enumerate(rows):
+            if isinstance(key, frames.Frame):
+                framed.append((i, key))
+            elif isinstance(key, marks.Template):
+                self._logos.append((i, key))
+            else:
+                tiles, aspect = key
+                at, all_tiles, aspects = sigs.setdefault(len(tiles), ([], [], []))
+                at.append(i)
+                all_tiles.append(tiles)
+                aspects.append(aspect)
+        self._sigs: dict[int, tuple[NDArray[np.intp], NDArray[np.uint64], NDArray[np.float64]]] = {}
+        for n, (at, all_tiles, aspects) in sigs.items():
+            by_aspect = np.array(aspects, dtype=np.float64)
+            order = np.argsort(by_aspect, kind="stable")
+            tile_rows = np.array(all_tiles, dtype=np.uint64).reshape(len(at), n)
+            self._sigs[n] = (np.array(at, dtype=np.intp)[order], tile_rows[order], by_aspect[order])
+        self._frames = None
+        if framed:
+            vecs = np.stack([f.vec for _, f in framed])
+            aspects_f = np.array([f.aspect for _, f in framed], dtype=np.float64)
+            self._frames = (np.array([i for i, _ in framed], dtype=np.intp), vecs, frames.block_sums(vecs), aspects_f)
+
+    @functools.cached_property
+    def ml(self) -> NDArray[np.bool_]:
+        """Return which rows are `ml` decisions (built on first use: an agreement table never reads it)."""
+        return np.array([r["decider"] == ML for r, _ in self.rows], dtype=np.bool_)
+
+    @functools.cached_property
+    def keep(self) -> NDArray[np.bool_]:
+        """Return which rows are keeps (built on first use)."""
+        return np.array([r["verdict"] == "keep" for r, _ in self.rows], dtype=np.bool_)
+
+    def of_kinds(self, kinds: tuple[str, ...]) -> NDArray[np.bool_]:
+        """Return which rows are of these kinds (built once per kinds)."""
+        if kinds not in self._kinds:
+            self._kinds[kinds] = np.array([r["kind"] in kinds for r, _ in self.rows], dtype=np.bool_)
+        return self._kinds[kinds]
+
+    def match(self, key: ParsedKey) -> NDArray[np.bool_]:
+        """Return which rows match a unit's parsed key (matches(stored, key), row by row)."""
+        out = np.zeros(len(self.rows), dtype=np.bool_)
+        if isinstance(key, frames.Frame):
+            if self._frames is not None:
+                at, vecs, sums, aspects = self._frames
+                out[at] = frames.matches_many(vecs, sums, aspects, key)
+        elif isinstance(key, marks.Template):
+            for i, stored in self._logos:
+                out[i] = marks.same_variant(stored, key)
+        elif len(key[0]) in self._sigs:
+            at, tiles, aspects = self._sigs[len(key[0])]
+            # a superset of the aspects within ASPECT_TOLERANCE of key's (b within t of max(a, b): a(1-t) <= b <=
+            # a/(1-t)), widened against rounding; matches_many decides inside it
+            t, a = images.ASPECT_TOLERANCE, key[1]
+            lo = int(np.searchsorted(aspects, a * (1 - t) / (1 + 1e-9), side="left"))
+            hi = int(np.searchsorted(aspects, a / (1 - t) * (1 + 1e-9), side="right"))
+            out[at[lo:hi]] = images.matches_many(tiles[lo:hi], aspects[lo:hi], key)
+        return out
+
+    def first(self, mask: NDArray[np.bool_]) -> db.Row | None:
+        """Return the first row mask selects, else None."""
+        if not self.rows:
+            return None
+        i = int(mask.argmax())
+        return self.rows[i][0] if mask[i] else None
+
+    def selected(self, mask: NDArray[np.bool_]) -> list[db.Row]:
+        """Return the rows mask selects, in order."""
+        return [self.rows[i][0] for i in np.flatnonzero(mask).tolist()]
+
+
 class Index:
     """Every active decision, each key parsed (index_of): what every Decisions is built from.
 
     Per series key (GLOBAL included): its rows but cuts, and its cut rows apart, oldest first; the signature rows
-    (SIGNATURE_KINDS) binned by (kind, tile count, aspect bin) for the near rule and agreement; every frame and logo
-    row by kind, for agreement.
+    (SIGNATURE_KINDS) binned by (kind, tile count, aspect bin) for the near rule; decide's tables (_Table), each built
+    on its first use: per series key its rows in lookup order, the global keeps and junk, and per kind the rows that
+    can agree (no global or `ml` row).
     """
 
     def __init__(self, rows: Iterable[db.Row], unsure: Iterable[db.Row] = ()) -> None:
@@ -215,7 +316,10 @@ class Index:
         self._cuts: dict[str, list[db.Row]] = {}
         self._bins: dict[tuple[str, int, int], list[_Binned]] = {}
         self._ordered: dict[str, list[Keyed]] = {}
-        self._plain: dict[str, list[Keyed]] = {}
+        self._agreeing: dict[str, list[Keyed]] = {}
+        self._tables: dict[str, _Table] = {}
+        self._agree_tables: dict[str, _Table] = {}
+        self._globals: tuple[list[Keyed], list[Keyed], _Table, _Table] | None = None
         self._unsure: dict[str, list[tuple[str, ParsedKey]]] = {}
         for row in sorted(rows, key=lambda r: r["id"], reverse=True):  # newest id first: lookup order's tie order
             key = parse_key(row["kind"], row["key"])
@@ -225,13 +329,12 @@ class Index:
             if row["kind"] in SIGNATURE_KINDS and is_signature(key):
                 if images.unsignable(key):
                     continue
-                self._own.setdefault(row["series_key"], []).append((row, key))
                 tiles, aspect = key
                 entry = _Binned(row, key, row["series_key"], row["verdict"])
                 self._bins.setdefault((row["kind"], len(tiles), _aspect_bin(aspect)), []).append(entry)
-            else:
-                self._own.setdefault(row["series_key"], []).append((row, key))
-                self._plain.setdefault(row["kind"], []).append((row, key))
+            self._own.setdefault(row["series_key"], []).append((row, key))
+            if row["series_key"] != GLOBAL and row["decider"] != ML:
+                self._agreeing.setdefault(row["kind"], []).append((row, key))
         for cut_rows in self._cuts.values():
             cut_rows.sort(key=lambda r: (r["decided_at"], r["id"]))
         for row in unsure:
@@ -263,12 +366,30 @@ class Index:
         b = _aspect_bin(aspect)
         return [e for kind in kinds for n in (b - 1, b, b + 1) for e in self._bins.get((kind, tiles, n), [])]
 
-    def matching(self, kinds: Iterable[str], key: ParsedKey) -> list[db.Row]:
-        """Return the rows of these kinds, of every series and global, that match a unit's parsed key (matches)."""
-        if is_signature(key):
-            tiles, aspect = key
-            return [e.row for e in self.binned(kinds, len(tiles), aspect) if images.matches(e.sig, key)]
-        return [row for kind in kinds for row, stored in self._plain.get(kind, []) if matches(stored, key)]
+    def table(self, key: str) -> _Table:
+        """Return the table of series key `key`'s rows in lookup order (ordered)."""
+        if key not in self._tables:
+            self._tables[key] = _Table(self.ordered(key))
+        return self._tables[key]
+
+    def globals(self) -> tuple[list[Keyed], list[Keyed], _Table, _Table]:
+        """Return the global keeps and the global junk in lookup order, and their tables."""
+        if self._globals is None:
+            found = self.ordered(GLOBAL)
+            keep = [x for x in found if x[0]["verdict"] == "keep"]
+            junk = [x for x in found if x[0]["verdict"] != "keep"]
+            self._globals = keep, junk, _Table(keep), _Table(junk)
+        return self._globals
+
+    def agreeing_rows(self, kinds: Iterable[str], key: ParsedKey) -> list[db.Row]:
+        """Return the rows of these kinds of every series, but global and `ml` rows, that match a unit's parsed key."""
+        found: list[db.Row] = []
+        for kind in kinds:
+            if kind not in self._agree_tables:
+                self._agree_tables[kind] = _Table(self._agreeing.get(kind, []))
+            tab = self._agree_tables[kind]
+            found += tab.selected(tab.match(key))
+        return found
 
 
 def index_of(rows: Iterable[db.Row], unsure: Iterable[db.Row] = ()) -> Index:
@@ -364,7 +485,7 @@ def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> Em
             FROM junk_decision_embedding e
             JOIN junk_decision d ON d.images = e.images
             WHERE e.clip_sha256 = %s AND d.superseded_by IS NULL AND d.retired_by IS NULL
-              AND d.decider <> %s AND d.kind = ANY(%s)"""),
+              AND d.decider <> %s AND d.kind = ANY(%s) AND {}""").format(trains("d")),
         (clip_sha256, ML, list(SIGNATURE_KINDS)),
     ).fetchall()
     rows.sort(key=lambda r: int(r[0]))
@@ -496,13 +617,19 @@ class Decisions:
         own = idx.ordered(key)
         self._own = own if include_ml else [(row, k) for row, k in own if row["decider"] != ML]
         # every series row ranks first, then the global keeps, agreement, the global junk (in_lookup_order)
-        found = [] if key == GLOBAL else idx.ordered(GLOBAL)
-        self._global_keep = [x for x in found if x[0]["verdict"] == "keep"]
-        self._global_junk = [x for x in found if x[0]["verdict"] != "keep"]
+        self._global_keep: list[Keyed] = []
+        self._global_junk: list[Keyed] = []
+        self._global_tables: tuple[_Table, _Table] | None = None
+        if key != GLOBAL:
+            self._global_keep, self._global_junk, keep_table, junk_table = idx.globals()
+            self._global_tables = keep_table, junk_table
+        self._shared = self._own is own  # the index's series table serves it; else its own, both built on first decide
+        self._table: _Table | None = None
         if layered:
             added = [row for row, _ in layered if row["kind"] == "cut"]
             self._cuts = sorted([*self._cuts, *added], key=lambda r: (r["decided_at"], r["id"]))
             self._own = _ordered([*self._layered, *self._own])  # layered first: newest on a tie
+            self._shared = False
 
     def _rows(self) -> Iterator[Keyed]:
         """Yield the stored rows but cuts in lookup order: the series', then the global ones."""
@@ -520,30 +647,34 @@ class Decisions:
         """
         if is_signature(key) and images.unsignable(key):
             return None
+        return next((row for row in self._steps(kind, key) if row is not None), None)
+
+    def _steps(self, kind: str, key: ParsedKey) -> Iterator[db.Row | None]:
+        """Yield decide's answer at each step in order, each computed only when the earlier ones gave None."""
         kinds = DECIDING[kind]
-        for row, stored in itertools.chain(self._own, self._global_keep):
-            if row["kind"] in kinds and matches(stored, key):
-                return row
-        agreed = self._agreed(kind, key)
-        if agreed is not None:
-            return agreed
+        if self._table is None:
+            self._table = self._index.table(self.series_key) if self._shared else _Table(self._own)
+        own = self._table
+        hit = own.match(key)
+        yield own.first(hit & own.of_kinds(kinds))
+        if self._global_tables is not None:
+            keep = self._global_tables[0]
+            yield keep.first(keep.match(key) & keep.of_kinds(kinds))
+        yield self._agreed(kind, key, own, hit)
         # An own-series keep across AGREE_KINDS (e.g. from `junk redecide --series`) suppresses agreement AND beats
         # deterministic auto-junk rules by returning that keep row.
         agree_kinds = AGREE_KINDS[kind]
         if agree_kinds != kinds:
-            for row, stored in self._own:
-                if row["verdict"] == "keep" and row["kind"] in agree_kinds and matches(stored, key):
-                    return row
-        for row, stored in self._global_junk:
-            if row["kind"] in kinds and matches(stored, key):
-                return row
-        return None
+            yield own.first(hit & own.keep & own.of_kinds(agree_kinds))
+        if self._global_tables is not None:
+            junk = self._global_tables[1]
+            yield junk.first(junk.match(key) & junk.of_kinds(kinds))
 
-    def _agreed(self, kind: str, key: ParsedKey) -> db.Row | None:
+    def _agreed(self, kind: str, key: ParsedKey, own: _Table, own_hit: NDArray[np.bool_]) -> db.Row | None:
         """Return the stand-in row of other series' agreement on a unit, or None.
 
         Suppressed when this series holds an unsure candidate or its own non-`ml` decision matching across
-        AGREE_KINDS[kind].
+        AGREE_KINDS[kind] (own_hit: which rows of own, the series' table, match the unit).
         """
         agree_kinds = AGREE_KINDS[kind]
         if any(
@@ -551,11 +682,10 @@ class Decisions:
             for cand_kind, cand_key in self._index.unsure(self.series_key)
         ):
             return None
-        if any(
-            row["decider"] != ML and row["kind"] in agree_kinds and matches(stored, key) for row, stored in self._own
-        ):
+        # Where AGREE_KINDS[kind] is DECIDING[kind], an own row that matches has decided before agreement is asked.
+        if agree_kinds != DECIDING[kind] and (own_hit & own.of_kinds(agree_kinds) & ~own.ml).any():
             return None
-        found = self._index.matching(agree_kinds, key)
+        found = self._index.agreeing_rows(agree_kinds, key)
         hits = _qualifying_agreed(
             kind, key, [r for r in found if r["series_key"] not in (self.series_key, GLOBAL) and r["decider"] != ML]
         )
@@ -637,8 +767,12 @@ def _check(r: Decision) -> None:
     if unsignable(r["kind"], r["key"]):
         msg = f"a decision on an unsignable key (it would match any blank or flat rows): {r}"
         raise ValueError(msg)
-    if type(r.get("bundle", False)) is not bool:
-        msg = f"bundle {r.get('bundle')!r}: not a bool: {r}"
+    for mark in ("bundle", "no_train"):
+        if type(r.get(mark, False)) is not bool:
+            msg = f"{mark} {r.get(mark)!r}: not a bool: {r}"
+            raise ValueError(msg)
+    if r.get("no_train", False) and (r["decider"] == ML or r["kind"] == "cut"):
+        msg = f"an ml or cut decision carries no no-train mark (neither trains): {r}"
         raise ValueError(msg)
     _check_chain(r)
 
@@ -675,17 +809,19 @@ def _insert(conn: db.Connection, r: Decision, act: int | None = None) -> int:
     return db.one_row(
         conn,
         """INSERT INTO junk_decision
-            (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, written_by)
+            (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, no_train,
+            written_by)
         VALUES (%(series_key)s, %(kind)s, %(key)s, %(verdict)s, %(decider)s, %(decided_at)s, %(source)s, %(images)s,
-            %(chain)s, %(credit)s, %(bundle)s, %(act)s) RETURNING id""",
-        {"images": None, "chain": None, "credit": False, "bundle": False, **r, "act": act},
+            %(chain)s, %(credit)s, %(bundle)s, %(no_train)s, %(act)s) RETURNING id""",
+        {"images": None, "chain": None, "credit": False, "bundle": False, "no_train": False, **r, "act": act},
     )[0]
 
 
 def _supersede(conn: db.Connection, old: db.Row, r: Decision) -> None:
-    """Write r in place of the active row old, which is kept as history superseded by it."""
+    """Write r in place of the active row old, kept as history superseded by it; old's no-train mark carries."""
     conn.execute("UPDATE junk_decision SET superseded_by = id WHERE id = %s", (old["id"],))  # inactive first
-    new = _insert(conn, r)
+    carried: Decision = {**r, "no_train": True} if old["no_train"] else r  # _keeps: ml never supersedes
+    new = _insert(conn, carried)
     conn.execute("UPDATE junk_decision SET superseded_by = %s WHERE id = %s", (new, old["id"]))
 
 

@@ -10,11 +10,13 @@ no section is ever created, and a key whose value in the file is a mapping or a 
 --remove KEY removes a dotted key config.yaml.example does not have, a key the program no longer reads: its text from
 the start of its line to the line break after its value's last line, that break included (a block list's items and a
 comment on the key's line go with it; comment lines before and after it stay). A key absent from the file, its
-section included, is no edit. Refused: an argument holding `=` (named by its number, never echoed) or an empty key
-part, a key named twice, a key the example has or holds under a value or an empty mapping (`{}` takes any keys, so its
-entries are live), a key whose value in the file is a mapping, a block scalar, a block list ending in one or an alias,
-the only key of its section, a key in a flow-mapping section, and a key that does not start its line. Removals apply
-before the sets.
+section included, is no edit. A top-level KEY (no dot) may be a whole block section config.yaml.example lacks entirely:
+its line through its block's last item goes, comment lines up to that item with it. Refused: an argument holding `=`
+(named by its number, never echoed) or an empty key part, a key named twice, a key the example has or holds under a
+value or an empty mapping (`{}` takes any keys, so its entries are live), a key whose value in the file is a nested
+mapping (only a top-level block section is taken whole), a block scalar, a block list ending in one or an alias, the
+only key of its section (a file's only top-level key included), a key in a flow-mapping section, and a key that does
+not start its line. Removals apply before the sets.
 
 2 checks prove the edited text before it replaces the file, all keys or none. The edit check: the edited file loads as
 the original does with only the removed keys gone and the given keys set to their values, so a duplicate key, an
@@ -248,7 +250,8 @@ def remove(text: str, key: str, parts: list[str]) -> tuple[str, str]:
         raise RefusedError(msg)
     key_node, value = pair
     last = _last(value)
-    if isinstance(value, yaml.MappingNode) or _block_scalar(last):
+    section = len(parts) == 1 and isinstance(value, yaml.MappingNode) and not value.flow_style
+    if (isinstance(value, yaml.MappingNode) and not section) or _block_scalar(last):
         msg = f"{key}: a mapping or a block scalar in the file; edit it by hand"
         raise RefusedError(msg)
     if value.start_mark.index < key_node.end_mark.index:  # an alias: its node's text lies at the anchor
@@ -353,7 +356,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Set and remove config.yaml keys, keeping comments and formatting.")
     parser.add_argument("--config", type=Path, default=config.DEFAULT, help="config file (default: config.yaml)")
     parser.add_argument(
-        "--remove", action="append", default=[], metavar="KEY", help="a dotted key config.yaml.example no longer has"
+        "--remove",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="a dotted key, or top-level section, config.yaml.example no longer has",
     )
     parser.add_argument("items", nargs="*", metavar="KEY=VALUE", help="a dotted key and its YAML value")
     args = parser.parse_intermixed_args(argv)  # --remove before, between or after the KEY=VALUEs

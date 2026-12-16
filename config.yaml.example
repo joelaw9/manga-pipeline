@@ -29,6 +29,7 @@ paths:
   candidates: "/mnt/share/candidates" # open junk candidates' images (on the share: every machine writes them)
   naming_overrides: "/mnt/share/naming" # per-series volume overrides, <series rules key>.yaml (on the share: every part reads them)
   ml_models: "/mnt/share/ml-models"     # versioned local ML junk model bundles (on the share: outside paths.candidates)
+  review: "/mnt/share/review"         # the human review tool's marks, translations and recovered images (scripts/human_review; on the share, outside every folder the program empties or scans)
   kavita_path_map: {}                 # Kavita path prefix -> local path prefix, e.g. {"/manga": "/mnt/share"}; not empty ({} = any keys)
 
 workflow:
@@ -60,6 +61,9 @@ metadata:
 export:
   retention_days: 7   # days a removed download (or a rewritten library file) stays in paths.retention; 0 deletes it at once
   rewrites_open: 50   # at most this many file rewrites open at a time, and apart this many conversions of adopted files and rebuilds; 0 queues neither (SPEC "Retroactive updates", "State")
+
+review:
+  token: null   # the human review tool's access token when bound beyond loopback (at least 32 characters); secret: set MANGA_PIPELINE_REVIEW_TOKEN
 
 notify:
   discord_webhook: null   # Discord webhook URL for needs_human and title-change messages; null = Discord off; secret: set MANGA_PIPELINE_NOTIFY_DISCORD_WEBHOOK

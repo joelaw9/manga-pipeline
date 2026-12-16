@@ -242,7 +242,7 @@ def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
     c = _cached(np.array([1], dtype=np.int64), np.ones((1, DIM), dtype=np.float32))
 
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_kw: str(clip_path))
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg: (rows, [r for r in rows if r["images"] is not None]))
 
     def fake_cached_rows(_cfg, _rows, _cache_dir, _clip, *, rebuild=False):
         seen_rebuild.append(rebuild)
@@ -258,7 +258,7 @@ def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
 
 
 def _row(i, series, verdict, **cols):
-    """Return a decision row as ROWS reads it; cols: images, kind, decided_at."""
+    """Return a decision row as ROWS reads it; cols: images, kind, decided_at, source."""
     return db.row(
         id=i,
         series_key=series,
@@ -270,7 +270,7 @@ def _row(i, series, verdict, **cols):
         images=cols.get("images"),
         superseded_by=None,
         retired_by=None,
-        source=None,
+        source=cols.get("source"),
         chain=None,
         credit=False,
         bundle=False,
@@ -346,6 +346,17 @@ def test_corpus_marks_the_rows_auto_keep_acts_on():
     assert tr.corpus(c, blocks).acted_like.tolist() == [True, False, True, False, True], "only eligible rows"
 
 
+@budget(load="pure")
+def test_a_rewrite_decide_rows_context_is_unknown():
+    sources = [None, tr.strip_cut.SOURCE, tr.page_crop.SOURCE, tr.page_removal.SOURCE, "claude review"]
+    rows = [_row(i, "s1", "junk", images=f"u{i}", source=src) for i, src in enumerate(sources)]
+    cp = tr.corpus(_cached(range(5), np.zeros((5, DIM))), rows)
+    assert cp.no_context.tolist() == [False, True, True, True, False], "rows a rewrite's --decide wrote"
+    ctx = tr.context(cp)
+    assert (ctx[1:4] == -1).all(), "their 7 context features are unknown: info.json holds no candidate's context"
+    assert ctx[0].tolist() == ctx[4].tolist() != [-1.0] * ml_features.CONTEXT_DIM, "the others' are their own"
+
+
 def _tiny_clip(path):
     """Write a real ONNX CLIP stand-in: the first DIM values of each flattened input, named image_embeds."""
     nodes = [
@@ -370,7 +381,10 @@ def _tiny_clip(path):
 
 
 def _synthetic():
-    """Return a separable corpus (rows and cache): N_SERIES series of PER rows with images, half junk, 1 import."""
+    """Return a separable corpus (rows and cache): N_SERIES series of PER rows with images, half junk, 1 import.
+
+    Junk rows' text names a site, keep rows' is a closing line or none.
+    """
     rng = np.random.default_rng(11)
     n = N_SERIES * PER
     y = (np.arange(n) % 2).astype(np.int8)
@@ -388,7 +402,8 @@ def _synthetic():
     e = rng.standard_normal((n, DIM)).astype(np.float32)
     e[:, 0] += 3 * y
     e /= np.linalg.norm(e, axis=1, keepdims=True)
-    c = _cached(np.arange(1, n + 1), e.astype(np.float16).astype(np.float32))
+    texts = ["read more at scans.com" if y[i] else ("the end" if i % 4 else "") for i in range(n)]  # some none
+    c = _cached(np.arange(1, n + 1), e.astype(np.float16).astype(np.float32), text=texts)
     c = c._replace(stats=(c.stats + y[:, None]).astype(np.float32))
     return rows, c
 
@@ -403,7 +418,7 @@ def trained(tmp_path, monkeypatch):
     clip = tmp_path / "clip.onnx"
     _tiny_clip(clip)
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_: str(clip))
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg: rows)
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg: (rows, [r for r in rows if r["images"] is not None]))
     cache = tmp_path / "cache"
     cache.mkdir()
     tr.save_cache(cache / tr.cache_name([r for r in rows if r["images"] is not None]), c)
@@ -420,7 +435,10 @@ def test_main_writes_a_bundle_the_program_loads(trained):
     assert set(manifest) == set(ml_scorer.Manifest.__annotations__), "every manifest field written"
     assert manifest["model_id"] == "clip_b32_v9", "the model id is the folder's name"
     assert len(manifest["linear_weights"]) == DIM, "the linear probe's weights, 1 per embedding dimension"
-    ml_scorer.open_bundle(out, "clip_b32_v9")  # the program loads it
+    assert ml_scorer.open_bundle(out, "clip_b32_v9").head.get_inputs()[0].shape[-1] == ml_features.HEAD_DIM, (
+        "the program loads it; the head takes every input"
+    )
+    assert (out / manifest["text_file"]).is_file(), "with its text model"
     assert not out.with_name("clip_b32_v9.part").exists(), "the staging folder was renamed"
 
 
@@ -432,6 +450,9 @@ def test_the_report_judges_keeps_on_acted_like_rows_beside_todays_rule(trained, 
     assert "Auto-KEEP on ACTED-LIKE unseen-series items" in report, "keeps are judged on the acted-like rows"
     assert f"today {tr.TODAY_KEEP * 100:4.1f}%" in report, "beside today's rule, on the same rows"
     assert "Acted-like (keep threshold rows): train=" in report, "with the acted-like row counts"
+    assert f"RESULTS, {ml_features.HEAD_DIM} inputs" in report, "the head with every input"
+    assert "RESULTS, 40 inputs" in report, "beside the 40-input head, trained on the same split"
+    assert "Equal-count vs the 40-input head: keep errors at" in report, "compared at the 40-input head's counts"
 
 
 @budget(load="fs")
@@ -471,6 +492,30 @@ def test_main_exits_1_on_a_parity_failure(trained, monkeypatch):
 
     monkeypatch.setattr(tr, "check_parity", fail)
     assert tr.main(["--cache", str(cache)]) == 1, "a parity failure exits 1"
+
+
+@budget(seconds=30.0, load="pool")
+def test_main_exits_1_on_a_text_parity_failure(trained, monkeypatch):
+    tmp_path, cache = trained
+    monkeypatch.setattr(tr.ml_features, "text_score", lambda *_: 0.5)  # the scorer drifts from scikit-learn
+    out = tmp_path / "clip_b32_v4"
+    assert tr.main(["--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]) == 1, "a text parity failure exits 1"
+    assert not out.exists(), "no bundle written"
+
+
+@budget(load="pure")
+def test_compare_counts_errors_at_the_base_heads_counts():
+    y = np.array([0, 0, 1, 0, 1, 1, 0, 1], dtype=np.int8)
+    base = np.array([0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9])
+    new = np.array([0.1, 0.2, 0.5, 0.15, 0.6, 0.7, 0.95, 0.9])
+    every = np.ones(8, dtype=bool)
+    line = tr.compare(tr.Compared(new, base, y, every, every), junk_t=0.75, keep_t=0.35)
+    # base: 3 auto-keeps (0.1, 0.2, 0.3: 1 junk), 2 auto-junks (0.8, 0.9: 1 keep); new's 3 lowest are all keep and
+    # its 2 highest (0.95, 0.9) still hold the keep
+    assert line == (
+        "Equal-count vs the 40-input head: keep errors at 3 auto-keeps 0 (40-input 1); "
+        "junk errors at 2 auto-junks 1 (40-input 1)"
+    ), "each head's wrong calls among as many units as the base head acts on"
 
 
 @budget(seconds=30.0, load="pool")
@@ -601,3 +646,30 @@ def test_keep_lines_judge_every_threshold_on_the_acted_like_test_rows():
         assert line.hits == want, f"{line.label}: hits counted on acted-like test rows only"
         assert line.ok == int(((probs <= line.threshold) & al_te & (y_te == 0)).sum()), f"{line.label}: keeps"
     assert today.hits > run[0].hits, "today's looser threshold keeps more of the acted-like rows"
+
+
+@budget(load="db")
+def test_load_rows_leaves_a_marked_image_out_of_training_but_in_every_row(tmp_path):
+    """The pHash index takes every row; training drops each row whose image a no-train mark names."""
+    cfg = site_cfg(tmp_path)
+    with db.connect(cfg) as conn, db.transaction(conn):
+        store.upsert(
+            conn,
+            [
+                {
+                    "series_key": s,
+                    "kind": "block",
+                    "key": KEY,
+                    "verdict": v,
+                    "decider": "claude",
+                    "decided_at": "2026-11-01T00:00:00+00:00",
+                    "source": None,
+                    "images": img,
+                }
+                for s, v, img in [("S1", "junk", "shared"), ("S2", "keep", "shared"), ("S3", "junk", "own")]
+            ],
+        )
+        conn.execute("UPDATE junk_decision SET no_train = TRUE WHERE series_key = 'S1'")
+    rows, train_rows = tr.load_rows(cfg)
+    assert len(rows) == 3, "every active row is kept for the pHash index"
+    assert [r["images"] for r in train_rows] == ["own"], "both rows naming the marked image leave training"

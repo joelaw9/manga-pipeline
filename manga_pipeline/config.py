@@ -25,7 +25,16 @@ INT = re.compile(r"-?[0-9]+")
 DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 # A paths.<key> that names a folder (paths.kavita_path_map is a mapping)
 type FolderKey = Literal[
-    "downloads", "library", "staging", "retention", "scratch", "covers", "candidates", "naming_overrides", "ml_models"
+    "downloads",
+    "library",
+    "staging",
+    "retention",
+    "scratch",
+    "covers",
+    "candidates",
+    "naming_overrides",
+    "ml_models",
+    "review",
 ]
 
 
@@ -94,6 +103,7 @@ class PathsConfig(TypedDict):
     candidates: str
     naming_overrides: str
     ml_models: str
+    review: str
     kavita_path_map: dict[str, str]
 
 
@@ -139,6 +149,12 @@ class MetadataConfig(TypedDict):
     recent_days: int
     quiet_days: int
     complete_days: int
+
+
+class ReviewConfig(TypedDict):
+    """The review section: the human review tool's access token, a secret (scripts/human_review)."""
+
+    token: str | None
 
 
 class NotifyConfig(TypedDict):
@@ -218,6 +234,7 @@ class Config(TypedDict):
     kavita: KavitaConfig
     metadata: MetadataConfig
     export: ExportConfig
+    review: ReviewConfig
     notify: NotifyConfig
     tools: ToolsConfig
     convert: ConvertConfig

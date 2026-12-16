@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 from manga_pipeline import config, db, images, strip, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chapter_scan, strip_units
+from manga_pipeline.junk import candidates, chapter_scan, redecide, strip_units
 from manga_pipeline.stages import junk as junk_stage
 
 SHOWN = 5  # a list's first and last items shown
@@ -67,14 +67,18 @@ def cited_lines(cfg: config.Config, conn: db.Connection, info: candidates.Candid
     for decision in info.get("cited", []):
         d = db.one_row(
             conn,
-            """SELECT id, series_key, verdict, decider, images, retired_by, superseded_by
+            """SELECT id, series_key, kind, key, verdict, decider, images, retired_by, superseded_by
             FROM junk_decision WHERE id = %s""",
             (decision,),
         )
         scope = d["series_key"] or "global"
         kept = candidates.kept_images(cfg, d["images"])
+        copy = _no_train_copy(conn, d)
         status = (
-            f"retired by act {d['retired_by']}; "
+            f"no-train {'set' if copy[1] else 'cleared'}: written again as decision {copy[0]}"
+            f"{'' if copy[2] else ', itself changed since (junk row)'}; "
+            if copy is not None
+            else f"retired by act {d['retired_by']}; "
             if d["retired_by"] is not None
             else f"superseded by decision {d['superseded_by']}; "
             if d["superseded_by"] is not None
@@ -82,6 +86,21 @@ def cited_lines(cfg: config.Config, conn: db.Connection, info: candidates.Candid
         )
         out.append(f"cited decision {d['id']} ({scope}): {d['verdict']} by {d['decider']}; {status}images: {kept}")
     return out
+
+
+def _no_train_copy(conn: db.Connection, d: db.Row) -> tuple[int, bool, bool] | None:
+    """Return the decision a no-train act wrote in place of d, its mark and whether it is active; else None."""
+    if d["retired_by"] is None:
+        return None
+    row = conn.execute(
+        """SELECT w.id, w.no_train, w.superseded_by IS NULL AND w.retired_by IS NULL FROM junk_act a
+        JOIN junk_act_row r ON r.act = a.id AND r.change = 'wrote'
+        JOIN junk_decision w ON w.id = r.decision
+        WHERE a.id = %s AND a.command LIKE %s
+          AND w.series_key = %s AND w.kind = %s AND md5(w.key) = md5(%s)""",
+        (d["retired_by"], redecide.NO_TRAIN_COMMAND + " %", d["series_key"], d["kind"], d["key"]),
+    ).fetchone()
+    return None if row is None else (int(row[0]), bool(row[1]), bool(row[2]))
 
 
 def waiting_line(conn: db.Connection, row: db.Row) -> str:
