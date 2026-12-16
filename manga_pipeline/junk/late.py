@@ -297,7 +297,7 @@ def _named(f: db.Row, named: dict[int, tuple[str, bool]], decision: int) -> tupl
 
 
 def _matching(series: _Series, unit: chapter_scan.Unit, parsed: store.ParsedKey) -> list[Change]:
-    """Return the series' and global changes matching a unit's parsed key as the lookup matches (Index.matching)."""
+    """Return the series' and global changes matching a unit's parsed key (store.Index.rows_matching)."""
     if store.is_signature(parsed) and images.unsignable(parsed):
         return []
-    return [series.by_id[r["id"]] for r in series.idx.matching(store.AGREE_KINDS[unit.kind], parsed)]
+    return [series.by_id[r["id"]] for r in series.idx.rows_matching(store.AGREE_KINDS[unit.kind], parsed)]

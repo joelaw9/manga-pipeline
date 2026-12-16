@@ -1021,6 +1021,23 @@ def test_2_other_series_agreeing_decide_a_unit_of_a_series_with_none(verdict):
     assert present(of(rows).decide("probe", UNIT))["verdict"] == verdict, "block and probe decisions agree on a probe"
 
 
+@budget()
+def test_rows_matching_holds_every_matching_row_of_the_kinds_global_and_ml_too_and_agreeing_rows_drops_those():
+    rows = [
+        stored(1, "A", "block", sig(), "junk"),
+        stored(2, store.GLOBAL, "probe", sig((flip(T, 1),)), "keep"),
+        stored(3, "B", "block", sig(), "junk", decider=store.ML),
+        stored(4, "A", "cut", sig(), "junk"),
+        stored(5, "A", "block", sig(FAR_TILES[:1]), "junk"),
+        stored(6, "A", "page", sig(), "junk"),
+    ]
+    idx = store.index_of(rows)
+    got = [r["id"] for r in idx.rows_matching(("block", "probe"), UNIT)]
+    assert got == [3, 1, 2], "kind by kind, newest id first: the series', the global and the `ml` row; no far key"
+    assert idx.rows_matching(("cut",), UNIT) == [], "a cut row is never looked up by key"
+    assert [r["id"] for r in idx.agreeing_rows(("block", "probe"), UNIT)] == [1], "no global or `ml` row agrees"
+
+
 def unit_chain(*segments_of_versions):
     """Return a unit's chain text: 1 below side, 1 version per segment list."""
     versions = [{"segments": list(segs), "ref": [["S", "c.cbz", 0]], "src": None} for segs in segments_of_versions]
@@ -1142,6 +1159,93 @@ def test_page_and_band_expanded_agreement_and_own_series_opt_out():
     )
     band_keeps = [stored(1, "A", "block", sig(), "keep"), stored(2, "B", "block", sig(), "keep")]
     assert of(band_keeps).decide("band", UNIT) is None, "band agreed keep checks band decisions only"
+
+
+@budget()
+@pytest.mark.parametrize(
+    ("kind", "decider", "want"),
+    [("band", "import", None), ("band", "ml", "junk"), ("piece", "import", None), ("piece", "ml", "junk")],
+)
+def test_an_own_block_junk_suppresses_band_and_piece_agreement_and_an_own_ml_one_does_not(kind, decider, want):
+    agreeing = [stored(1, "A", kind, sig(), "junk"), stored(2, "B", kind, sig(), "junk")]
+    own = stored(3, "S", "block", sig(), "junk", decider=decider)
+    got = of([*agreeing, own]).decide(kind, UNIT)
+    assert (None if got is None else got["decider"]) == (want and store.AGREEMENT), "own non-ml rows opt out"
+
+
+@budget()
+def test_a_unit_is_decided_by_rows_at_either_aspect_limit_and_not_1_ulp_beyond():
+    """The live rule's aspect window, read as 1 slice of the aspect-sorted rows: a(1-t) to a/(1-t), t = 3 %."""
+    a, t = 1.3, images.ASPECT_TOLERANCE
+
+    def edge(x, toward):
+        """Return the last float from x toward `toward` that the rule takes, x itself first nudged into the rule."""
+        while not images.matches(((T,), x), ((T,), a)):
+            x = np.nextafter(x, a)
+        while images.matches(((T,), np.nextafter(x, toward)), ((T,), a)):
+            x = np.nextafter(x, toward)
+        return x
+
+    lo, hi = edge(a * (1 - t), 0), edge(a / (1 - t), 9)
+    edges = (np.nextafter(lo, 0), lo, hi, np.nextafter(hi, 9))
+    rows = [stored(i, "S", "block", sig(aspect=float(e)), "junk") for i, e in enumerate(edges, 1)]
+    for row in rows:
+        want = row["id"] if images.matches(images.sig_from_str(row["key"]), ((T,), a)) else None
+        got = of([row]).decide("block", ((T,), a))
+        assert (None if got is None else got["id"]) == want, f"row {row['id']} decides as the rule says"
+    assert [r["id"] for r in rows if of([r]).decide("block", ((T,), a))] == [2, 3], "both limits in, beyond out"
+
+
+@budget()
+def test_an_unsure_candidate_of_the_series_suppresses_agreement():
+    rows = [stored(1, "A", "block", sig(), "junk"), stored(2, "B", "block", sig(), "junk")]
+    unsure = [db_row(series_key="S", kind="block", key=sig((flip(T, 2),)))]
+    assert of(rows).decide("block", UNIT) is not None, "A and B agree"
+    assert store.Decisions.of_rows(store.index_of(rows, unsure), "S", []).decide("block", UNIT) is None, "unsure: none"
+
+
+@budget()
+def test_each_unit_kind_is_decided_by_its_own_rows_of_a_series_holding_every_kind():
+    vec = np.full(frames.CELLS * 3, 100, np.uint8)
+    rows = [
+        stored(1, "S", "logo", logo().key_text(), "junk"),
+        stored(2, "S", "frame", frames.key_text(frames.Frame(vec, 1.5)), "keep"),
+        stored(3, "S", "piece", sig(), "keep"),
+        stored(4, "S", "block", sig(), "junk"),
+        stored(5, "S", "band", sig(), "keep"),
+        stored(6, "S", "page", sig(), "junk"),
+    ]
+    d = of(rows)
+    got = {
+        k: present(d.decide(k, key))["id"]
+        for k, key in (
+            ("logo", logo()),
+            ("frame", frames.Frame(vec + 3, 1.5)),
+            ("piece", UNIT),
+            ("block", UNIT),
+            ("probe", UNIT),
+            ("band", UNIT),
+            ("page", UNIT),
+        )
+    }
+    assert got == {"logo": 1, "frame": 2, "piece": 3, "block": 4, "probe": 4, "band": 5, "page": 6}, "own kinds"
+
+
+@budget()
+def test_a_layered_row_ranks_with_the_series_rows_and_the_global_series_reads_only_its_own():
+    rows = [stored(1, "S", "block", sig(), "junk"), stored(2, store.GLOBAL, "block", sig(), "keep")]
+    idx = store.index_of(rows)
+    layered = stored(9, "S", "block", sig((flip(T, 1),)), "keep", decider="human")
+    assert (
+        present(
+            store.Decisions.of_rows(idx, "S", [(layered, store.parse_key("block", layered["key"]))]).decide(
+                "block", UNIT
+            )
+        )["id"]
+        == 9
+    ), "a layered keep ranks first"
+    assert present(store.Decisions.of_rows(idx, "S", []).decide("block", UNIT))["id"] == 1, "the index is unchanged"
+    assert present(store.Decisions.of_rows(idx, store.GLOBAL, []).decide("block", UNIT))["id"] == 2, "global's own"
 
 
 @budget()

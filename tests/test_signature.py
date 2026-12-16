@@ -375,3 +375,26 @@ def test_an_undecodable_page_is_refused_by_name(tmp_path):
     cbz = fx.cbz(tmp_path / "c.cbz", {"001.jpg": fx.zero_filled()})
     with pytest.raises(ValueError, match=r"page 0 \(001.jpg\) cannot be measured"):
         images.measure_pages(cbz)
+
+
+# ---------------------------------------------------------------- many rows at once (matches_many)
+
+
+@budget(load="pure")
+def test_many_signatures_match_as_each_does_at_the_tile_and_aspect_limits():
+    """Tiles at 5, 6 and 7 bits; aspects at 3 % of the larger either side, 1 ULP either side; tiles >= 2^63."""
+    t = (0xF123456789ABCDEF, 0x0123456789ABCDEF)
+    up, down = 1 / (1 - images.ASPECT_TOLERANCE), 1 - images.ASPECT_TOLERANCE
+    aspects = [up, np.nextafter(up, 0), np.nextafter(up, 9), down, np.nextafter(down, 0), np.nextafter(down, 9)]
+    stored = [((t[0] ^ ((1 << b) - 1), t[1]), 1.0) for b in (5, 6, 7)] + [(t, a) for a in (1.029, 1.031, *aspects)]
+    tiles = np.array([s[0] for s in stored], dtype=np.uint64)
+    got = images.matches_many(tiles, np.array([s[1] for s in stored]), (t, 1.0)).tolist()
+    assert got == [images.matches(s, (t, 1.0)) for s in stored], "row by row as matches"
+    assert got[:3] == [True, True, False], "6 bits per tile"
+
+
+@budget(load="pure")
+def test_many_signatures_of_another_tile_count_are_refused_and_0_rows_match_none():
+    with pytest.raises(ValueError, match="tiles"):
+        images.matches_many(np.zeros((2, 3), np.uint64), np.ones(2), ((1, 2), 1.0))
+    assert images.matches_many(np.zeros((0, 1), np.uint64), np.ones(0), ((1,), 1.0)).size == 0, "0 rows, 0 answers"

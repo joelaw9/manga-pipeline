@@ -215,3 +215,60 @@ def test_aspect_ratios_match_within_12_percent(k, want):
 def test_aspect_difference_of_exactly_12_percent_matches():
     """Aspects 1.0 and 0.88 differ by exactly 0.12 * max: the tolerance is inclusive."""
     assert frames.matches(tone(10, 1.0), tone(10, 0.88)), "|a - b| == 0.12 * max(a, b) is within tolerance"
+
+
+# ---------------------------------------------------------------- many rows at once (matches_many)
+
+
+def many(stored):
+    vecs = np.stack([f.vec for f in stored])
+    return vecs, frames.block_sums(vecs), np.array([f.aspect for f in stored], dtype=np.float64)
+
+
+def diffs(*last):
+    """Return a frame 100 + d: d is 18 in every value but the last ones, given (squared sum 1,026,432 + change)."""
+    d = np.full(frames.CELLS * 3, 18, np.int64)
+    d[len(d) - len(last) :] = last
+    return frames.Frame((100 + d).astype(np.uint8), 1.4)
+
+
+@budget(load="pure")
+def test_many_frames_match_as_each_does_at_the_rms_limit_and_the_aspect_limit():
+    """RMS 18 is a squared sum of 1,026,432 (18^2 x 3,168); the aspect limit is 12 % of the larger, to 1 ULP."""
+    limit = 1.4 / (1 - frames.ASPECT_TOL)
+    stored = [
+        diffs(31, 3, 1),  # 971 for 3 x 324: squared sum 1,026,431
+        diffs(),  # 1,026,432
+        diffs(30, 8, 3),  # 1,026,433
+        *(
+            frames.Frame(tone(100).vec, a)
+            for a in (limit, np.nextafter(limit, 0), np.nextafter(limit, 9), 1.4 * 0.88, 1.4 * 0.879, 1.4 * 0.881)
+        ),
+    ]
+    unit = tone(100)
+    got = frames.matches_many(*many(stored), unit).tolist()
+    assert got == [frames.matches(f, unit) for f in stored], "row by row as matches"
+    assert got[:3] == [True, True, False], "the squared sum's limit is 1,026,432"
+
+
+@budget(load="pure")
+def test_many_frames_match_as_each_does_on_random_frames_near_the_limit():
+    rng = np.random.default_rng(7)
+    unit = frames.Frame(rng.integers(0, 256, frames.CELLS * 3).astype(np.uint8), 1.4)
+    stored = [
+        frames.Frame(
+            np.clip(unit.vec.astype(np.int64) + rng.integers(-s, s + 1, unit.vec.size), 0, 255).astype(np.uint8), a
+        )
+        for s in (20, 28, 31, 32, 33, 40, 60)
+        for a in (1.25, 1.4, 1.58)
+    ]
+    got = frames.matches_many(*many(stored), unit).tolist()
+    assert got == [frames.matches(f, unit) for f in stored], "row by row as matches"
+    assert any(got), "some match"
+    assert not all(got), "some do not"
+
+
+@budget(load="pure")
+def test_no_frames_match_none():
+    vecs = np.zeros((0, frames.CELLS * 3), np.uint8)
+    assert frames.matches_many(vecs, frames.block_sums(vecs), np.zeros(0), tone(100)).size == 0, "0 rows, 0 answers"

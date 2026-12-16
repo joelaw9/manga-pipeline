@@ -29,6 +29,7 @@ paths:
   candidates: "/mnt/share/candidates" # open junk candidates' images (on the share: every machine writes them)
   naming_overrides: "/mnt/share/naming" # per-series volume overrides, <series rules key>.yaml (on the share: every part reads them)
   ml_models: "/mnt/share/ml-models"     # versioned local ML junk model bundles (on the share: outside paths.candidates)
+  review: "/mnt/share/review"         # the human review tool's marks, translations and recovered images (scripts/human_review; on the share, outside every folder the program empties or scans)
   kavita_path_map: {}                 # Kavita path prefix -> local path prefix, e.g. {"/manga": "/mnt/share"}; not empty ({} = any keys)
 
 workflow:
@@ -60,6 +61,9 @@ metadata:
 export:
   retention_days: 7   # days a removed download (or a rewritten library file) stays in paths.retention; 0 deletes it at once
   rewrites_open: 50   # at most this many file rewrites open at a time, and apart this many conversions of adopted files and rebuilds; 0 queues neither (SPEC "Retroactive updates", "State")
+
+review:
+  token: null   # the human review tool's access token when bound beyond loopback (at least 32 characters); secret: set MANGA_PIPELINE_REVIEW_TOKEN
 
 notify:
   discord_webhook: null   # Discord webhook URL for needs_human and title-change messages; null = Discord off; secret: set MANGA_PIPELINE_NOTIFY_DISCORD_WEBHOOK
@@ -93,7 +97,7 @@ junk:
   ocr_workers: 4       # OCR engines reading a chapter's units at once; 1 reads serially; 1 on dml
   ml_model: ""         # versioned ML bundle name under paths.ml_models; empty = local ML disabled; shared
   ml_auto_junk: false  # true enables ML Auto-JUNK (decider='ml'); false runs Auto-JUNK in shadow mode (log only); shared
-  keywords: [repost*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, fastest, uploading, next chapter preview, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, .com, .net, .org, .io, .ink, .top, .me, .xyz]   # OCR keyword hits: case-insensitive boundary-aware matches
+  keywords: [repost*, artlapsa*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, fastest, uploading, next chapter preview, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, .com, .net, .org, .io, .ink, .top, .me, .xyz]   # OCR keyword hits: case-insensitive boundary-aware matches
   weak: [.com, .net, .org, .io, .ink, .top, .me, .xyz, "*scans"]   # keywords that count only on a unit at most 800 px tall
   paired: [clean*, fastest, recruit*, join us, join our, support us]   # keywords that count only beside another keyword
   suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc, yen press, kodansha, viz media, seven seas, 다음 화에 계속]   # official credits: a text holding one has no hit

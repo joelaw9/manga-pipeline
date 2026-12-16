@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import math
+import zipfile
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -72,6 +73,8 @@ class Manifest(TypedDict):
     clip_sha256: str
     head_file: str
     head_sha256: str
+    text_file: str
+    text_sha256: str
     junk_threshold: float
     keep_threshold: float
     linear_weights: list[float]
@@ -89,6 +92,10 @@ class ScoreInput(NamedTuple):
     where: str
     is_joined: bool
     text: str
+    rows: tuple[int, int] | None  # a strip unit's [start, end); None: a page unit
+    height: int | None  # the chapter strip's rows; None: not known
+    removed: Sequence[tuple[int, int]]  # the removed ranges its context shows
+    chapters: int  # the chapters showing it
 
 
 class Score(NamedTuple):
@@ -137,6 +144,7 @@ class Bundle(NamedTuple):
     head_in: str
     lin_w: NDArray[np.float32]
     lin_b: float
+    text: ml_features.TextModel
 
 
 _loaded: list[Bundle] = []
@@ -233,6 +241,8 @@ def read_manifest(path: Path) -> Manifest:
         "clip_sha256": _req_str(raw, "clip_sha256", path),
         "head_file": _req_str(raw, "head_file", path),
         "head_sha256": _req_str(raw, "head_sha256", path),
+        "text_file": _req_str(raw, "text_file", path),
+        "text_sha256": _req_str(raw, "text_sha256", path),
         "junk_threshold": junk_t,
         "keep_threshold": keep_t,
         "linear_weights": weights,
@@ -429,7 +439,7 @@ def make_semantic_lookup(
 
 
 def check_bundle(cfg: config.Config) -> str | None:
-    """Fast preflight check for `junk.ml_model`: verifies manifest schema and ONNX file presence (no 89 MB hash)."""
+    """Fast preflight check for `junk.ml_model`: verifies manifest schema and the bundle files' presence (no hash)."""
     folder = bundle_dir(cfg)
     if folder is None:
         return None
@@ -442,7 +452,7 @@ def check_bundle(cfg: config.Config) -> str | None:
         return f"invalid ML model manifest: {e}"
     if m["model_id"] != cfg["junk"]["ml_model"].strip():
         return f"ML manifest model_id {m['model_id']!r} != junk.ml_model {cfg['junk']['ml_model']!r}"
-    for key in ("clip_file", "head_file"):
+    for key in ("clip_file", "head_file", "text_file"):
         f = folder / m[key]
         if not f.is_file():
             return f"ML model file missing: {f}"
@@ -467,8 +477,8 @@ def _cpu_session(path: Path, threads: int) -> ort.InferenceSession:
 def open_bundle(folder: Path, want_id: str) -> Bundle:
     """Return the bundle in `folder` loaded and probed; ValueError for anything the program would refuse.
 
-    The checks: the manifest (`read_manifest`), its model_id against `want_id`, the files' sha256, both sessions
-    loading and running, the CLIP embedding's width and the head's input width.
+    The checks: the manifest (`read_manifest`), its model_id against `want_id`, the files' sha256, the text model
+    (`read_text_model`), both sessions loading and running, the CLIP embedding's width and the head's input width.
     """
     m = read_manifest(folder / MANIFEST_NAME)
     if m["model_id"] != want_id:
@@ -476,19 +486,25 @@ def open_bundle(folder: Path, want_id: str) -> Bundle:
         raise ValueError(msg)
     clip_path = folder / m["clip_file"]
     head_path = folder / m["head_file"]
-    for label, path, want in (("clip", clip_path, m["clip_sha256"]), ("head", head_path, m["head_sha256"])):
+    text_path = folder / m["text_file"]
+    for label, path, want in (
+        ("clip", clip_path, m["clip_sha256"]),
+        ("head", head_path, m["head_sha256"]),
+        ("text", text_path, m["text_sha256"]),
+    ):
         got = _sha256(path)
         if got != want:
             msg = f"ML {label} file {path} sha256 {got} != manifest {want}"
             raise ValueError(msg)
+    text = read_text_model(text_path)
     try:
-        return _sessions(m, folder, clip_path, head_path)
+        return _sessions(m, folder, clip_path, head_path, text)
     except (*_ORT_ERRORS, IndexError) as e:
         msg = f"ML model in {folder} does not load or run: {type(e).__name__}: {e}"
         raise ValueError(msg) from e
 
 
-def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> Bundle:
+def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path, text: ml_features.TextModel) -> Bundle:
     clip = _cpu_session(clip_path, 1)
     clip_out_names = [o.name for o in clip.get_outputs()]
     clip_out = "image_embeds" if "image_embeds" in clip_out_names else clip_out_names[0]
@@ -503,13 +519,14 @@ def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path) -> Bu
         head.get_inputs()[0].name,
         np.asarray(m["linear_weights"], dtype=np.float32),
         m["linear_bias"],
+        text,
     )
     _probe(b)
     return b
 
 
 def _probe(b: Bundle) -> None:
-    """Run both models once on dummy input; ValueError when an output does not fit the manifest or the head."""
+    """Run all 3 models once on dummy input; ValueError when an output does not fit the manifest or the head."""
     emb = _embed_with_bundle(b, np.full((_CLIP_SIZE, _CLIP_SIZE, 3), 128, dtype=np.uint8))
     if emb.shape != b.lin_w.shape:
         msg = f"ML CLIP embedding dim {emb.shape} != manifest linear_weights len {b.lin_w.shape[0]}"
@@ -520,6 +537,43 @@ def _probe(b: Bundle) -> None:
         msg = f"ML head input width {head_dim!r} != {ml_features.HEAD_DIM}"
         raise ValueError(msg)
     _head_prob(b, np.zeros(ml_features.HEAD_DIM, dtype=np.float32))
+    p = ml_features.text_score("read on example.com", b.text)
+    if not 0.0 <= p <= 1.0:
+        msg = f"ML text model probability out of [0, 1]: {p!r}"
+        raise ValueError(msg)
+
+
+def read_text_model(path: Path) -> ml_features.TextModel:
+    """Read and check the bundle's text model (the trainer's `write_text_model`); ValueError for one it refuses.
+
+    The checks: the 4 arrays present, no object arrays, n-grams unique strings, idf and coefficients as long as the
+    n-grams, every number finite, the intercept 1 number.
+    """
+    if not zipfile.is_zipfile(path):  # np.load reads a lone .npy too
+        msg = f"ML text model {path} is not an .npz archive"
+        raise ValueError(msg)
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            grams = np.asarray(z["ngrams"])
+            idf = np.asarray(z["idf"], dtype=np.float64)
+            coef = np.asarray(z["coef"], dtype=np.float64)
+            intercept = np.asarray(z["intercept"], dtype=np.float64)
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile) as e:
+        msg = f"ML text model {path} unreadable: {type(e).__name__}: {e}"
+        raise ValueError(msg) from e
+    n = grams.shape[0] if grams.ndim == 1 else -1
+    if grams.dtype.kind != "U" or n < 1 or idf.shape != (n,) or coef.shape != (n,) or intercept.shape != (1,):
+        msg = f"ML text model {path}: arrays do not fit (ngrams {grams.dtype} {grams.shape}, idf {idf.shape}, "
+        msg += f"coef {coef.shape}, intercept {intercept.shape})"
+        raise ValueError(msg)
+    if not (np.isfinite(idf).all() and np.isfinite(coef).all() and np.isfinite(intercept).all()):
+        msg = f"ML text model {path}: a number is not finite"
+        raise ValueError(msg)
+    vocab = {str(g): i for i, g in enumerate(grams.tolist())}
+    if len(vocab) != n:
+        msg = f"ML text model {path}: n-grams repeat"
+        raise ValueError(msg)
+    return ml_features.TextModel(vocab, idf, coef, float(intercept[0]))
 
 
 def clip_sha256(cfg: config.Config) -> str:
@@ -653,7 +707,9 @@ def score(
         words,
     )
     knn = ml_features.knn_features(emb, inp.series_key, bank)
-    full = np.concatenate([tab, np.array([lin_prob], dtype=np.float32), knn])
+    ctx = ml_features.context_vector(inp.rows, inp.height, inp.removed, inp.chapters, inp.text)
+    txt = ml_features.text_score(inp.text, b.text)
+    full = np.concatenate([tab, np.array([lin_prob], dtype=np.float32), knn, ctx, np.array([txt], dtype=np.float32)])
     try:
         prob = _head_prob(b, full)
     except _ORT_ERRORS as e:

@@ -7,7 +7,9 @@ CLIP revision, the cache layout and the training rows, so a later run on the sam
 features are built after load. Reports held-out precision on the newest 20% of series: junk on the units the ML
 gate scores (`ml_features.scorable`), keep on those of them Auto-KEEP acts on (`Corpus.acted_like`), and with
 `--out` writes a bundle (`ml_scorer.Manifest`) trained on every row: built in `<out>.part/`, loaded by
-`ml_scorer.open_bundle` as the program loads it, then renamed. The model id is the `--out` folder's name.
+`ml_scorer.open_bundle` as the program loads it, then renamed. The model id is the `--out` folder's name. The
+held-out report also trains the 40-input head of feature version 1 (no context, no text score) on the same split and
+compares the 2 at its auto-keep and auto-junk counts.
 Read only, no lock. Needs the `train` dependency group.
 
 python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--rebuild-cache] [--out DIR]
@@ -34,6 +36,7 @@ from numpy.typing import NDArray
 from onnxmltools import convert_lightgbm
 from onnxmltools.convert.common.data_types import FloatTensorType
 from PIL import Image
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupKFold
@@ -48,6 +51,7 @@ CLIP_HF_FILE = "onnx/vision_model_quantized.onnx"
 CLIP_REVISION = "6b7c523703ae26e39be4b03774966f8571c7f523"  # serves sha256 583fd111…, clip_b32_v1's CLIP
 CLIP_OUT_NAME = "clip_b32_int8.onnx"
 HEAD_OUT_NAME = "junk_head.onnx"
+TEXT_OUT_NAME = "text_model.npz"
 CACHE_VERSION = 3  # the cache's layout: raise it when the fields it stores change
 TRAIN_SHARE = 0.80  # the earliest series by first decision train; the rest test
 BATCH_SIZE = 64
@@ -56,25 +60,28 @@ PROGRESS_BATCHES = 25
 FOLDS = 5
 LINEAR_ALPHA = 0.5  # 1 / C for C 2.0 (scikit-learn 1.10 replaces C with alpha; same results)
 LINEAR_ITER = 500
+TEXT_MIN_DF = 3  # the text model's n-grams: those in at least 3 training texts
+TEXT_ITER = 2000  # the text model's logistic regression (alpha LINEAR_ALPHA)
 CLS_RANK = 3  # a CLIP output of (batch, tokens, dim): the first token is the image embedding
 PARITY_MAX = 1e-5
 MIN_HITS = 20
 JUNK_TARGETS = (0.998, 0.995, 0.99, 0.985)
 KEEP_TARGETS = (0.98, 0.97, 0.96, 0.95)
+# junk_decision.source of a rewrite's --decide: its info.json context (chapters 1, nothing removed, a published file's
+# rows) is not a candidate's, so its 7 context features are unknown (-1) in training
+REWRITE_SOURCES = (page_crop.SOURCE, page_removal.SOURCE, strip_cut.SOURCE)
 KEEP_SKIPPED_REASONS = (  # reasons of units Auto-KEEP never acts on: an own-series semantic hit, a person's
     ml_scorer.OWN_SEMANTIC_REASON,  # offer or band cut (never scored), a rewrite's --decide (no candidate)
     page_units.OFFERED,
     page_units.CUT_BAND,
-    page_crop.SOURCE,
-    page_removal.SOURCE,
-    strip_cut.SOURCE,
+    *REWRITE_SOURCES,
 )
 TODAY_KEEP = 0.95  # the keep rule before acted-like picking (eligible rows, 0.95): the report's comparison line
 REPORT_KINDS = ("block", "band", "page", "piece")
 ROWS = """
 SELECT id, series_key, kind, key, verdict, decider, decided_at, images,
        NULL::bigint AS superseded_by, NULL::bigint AS retired_by,
-       NULL::text AS source, NULL::text AS chain, FALSE AS credit, FALSE AS bundle,
+       source, NULL::text AS chain, FALSE AS credit, FALSE AS bundle,
        NULL::bigint AS written_by
 FROM junk_decision
 WHERE superseded_by IS NULL AND retired_by IS NULL
@@ -178,6 +185,7 @@ class Corpus(NamedTuple):
     eligible: Mask
     acted_like: Mask  # eligible rows Auto-KEEP would act on: the keep threshold is picked on these
     is_test: Mask
+    no_context: Mask  # rows written by a rewrite's --decide (REWRITE_SOURCES): context unknown
 
 
 def out(line: str) -> None:
@@ -451,7 +459,89 @@ def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
         eligible,
         acted_like,
         np.array([r["series_key"] not in train_series for r in rows], dtype=np.bool_),
+        np.array([r["source"] in REWRITE_SOURCES for r in rows], dtype=np.bool_),
     )
+
+
+def context(cp: Corpus) -> F32:
+    """Return each row's 7 context features (`ml_features.context_vector`) from its cached `info.json` fields.
+
+    A `Corpus.no_context` row's are all -1 (unknown).
+    """
+    c = cp.cached
+    vecs = [
+        ml_features.context_vector(
+            (int(c.rows[i, 0]), int(c.rows[i, 1])) if c.rows[i, 0] >= 0 else None,
+            int(c.height[i]) if c.height[i] > 0 else None,
+            c.removed[i],
+            int(c.chapters[i]) if c.chapters[i] >= 0 else None,
+            str(c.text[i]),
+        )
+        for i in range(len(cp.y))
+    ]
+    feats = np.stack(vecs, axis=0).astype(np.float32)
+    feats[cp.no_context] = -1.0
+    return feats
+
+
+def fit_text(texts: Obj, y: I8) -> tuple[TfidfVectorizer, LogisticRegression]:
+    """Return the text model's vectorizer and logistic regression fitted on the rows with text."""
+    has = [bool(str(t).strip()) for t in texts.tolist()]
+    docs = [str(t) for t, h in zip(texts.tolist(), has, strict=True) if h]
+    lo, hi = ml_features.TEXT_NGRAMS
+    vec = TfidfVectorizer(
+        analyzer="char_wb", ngram_range=(lo, hi), min_df=TEXT_MIN_DF, sublinear_tf=True, lowercase=True
+    )
+    lr = LogisticRegression(alpha=LINEAR_ALPHA, max_iter=TEXT_ITER).fit(vec.fit_transform(docs), y[np.asarray(has)])
+    return vec, lr
+
+
+def text_model(vec: TfidfVectorizer, lr: LogisticRegression) -> ml_features.TextModel:
+    """Return the fitted text model as the bundle stores it and `ml_features.text_score` scores it."""
+    return ml_features.TextModel(
+        dict(vec.vocabulary_),
+        np.asarray(vec.idf_, dtype=np.float64),
+        np.asarray(lr.coef_[0], dtype=np.float64),
+        float(lr.intercept_[0]),
+    )
+
+
+def text_probs(model: ml_features.TextModel, texts: Obj) -> F32:
+    """Return each text's score by `ml_features.text_score` (`ml_features.NO_TEXT` for no text), as serving's."""
+    return np.array([ml_features.text_score(str(t), model) for t in texts.tolist()], dtype=np.float32)
+
+
+def oof_text(texts: Obj, y: I8, groups: Obj) -> F32:
+    """Return the text model's out-of-fold scores by series fold."""
+    oof = np.zeros(len(y), dtype=np.float32)
+    for ti, vi in GroupKFold(n_splits=FOLDS).split(np.zeros((len(y), 1), dtype=np.float32), y, groups):
+        oof[vi] = text_probs(text_model(*fit_text(texts[ti], y[ti])), texts[vi])
+    return oof
+
+
+def write_text_model(path: Path, model: ml_features.TextModel) -> None:
+    """Write the text model as `ml_scorer.read_text_model` reads it: n-grams by column, idf, coefficients, intercept."""
+    grams = sorted(model.vocab, key=model.vocab.__getitem__)
+    with path.open("wb") as f:
+        np.savez(
+            f,
+            ngrams=np.asarray(grams, dtype=np.str_),
+            idf=np.asarray(model.idf, dtype=np.float64),
+            coef=np.asarray(model.coef, dtype=np.float64),
+            intercept=np.asarray([model.intercept], dtype=np.float64),
+        )
+
+
+def check_text_parity(vec: TfidfVectorizer, lr: LogisticRegression, model: ml_features.TextModel, texts: Obj) -> None:
+    """Raise ParityError unless `ml_features.text_score` gives scikit-learn's probabilities within PARITY_MAX."""
+    docs = [str(t) for t in texts.tolist() if str(t).strip()]
+    ref = np.asarray(lr.predict_proba(vec.transform(docs))[:, 1], dtype=np.float64)
+    mine = np.array([ml_features.text_score(d, model) for d in docs], dtype=np.float64)
+    max_diff = float(np.max(np.abs(ref - mine))) if docs else 0.0
+    out(f"Text model parity max |p_score - p_sklearn| = {max_diff:.2e} over {len(docs)} texts (target < 1e-5)")
+    if not max_diff < PARITY_MAX:
+        msg = f"text model parity failed: {max_diff}"
+        raise ParityError(msg)
 
 
 def tabular(cp: Corpus, index: store.Index, words: ocr.WordLists) -> F32:
@@ -570,36 +660,54 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
 
     Junk thresholds are picked on the eligible train rows' OOF, keep thresholds on the acted-like ones and judged on
     the acted-like test rows; the last keep line is today's rule before acted-like picking, `TODAY_KEEP` on every
-    eligible train row, judged on the same rows. Each line's lower bound is `status.wilson_low`'s, the audit's.
+    eligible train row, judged on the same rows. Each line's lower bound is `status.wilson_low`'s, the audit's. The
+    head is trained twice on the same split, with every input (`HEAD_DIM`) and as the 40-input head (no context, no
+    text score), and compared at the 40-input head's run-target counts (`compare`).
     targets: the run's (junk, keep) OOF precision targets, marked in each sweep.
     """
     tr, te = ~cp.is_test, cp.is_test
-    e = cp.cached.emb
-    x_tr, y_tr, g_tr, e_tr = x_tab[tr], cp.y[tr], cp.series[tr], e[tr]
-    x_te, y_te, e_te = x_tab[te], cp.y[te], e[te]
-    k_te, el_tr, el_te = cp.kinds[te], cp.eligible[tr], cp.eligible[te]
-    al_tr, al_te = cp.acted_like[tr], cp.acted_like[te]
+    c = cp.cached
+    e = c.emb
+    y_tr, g_tr, e_tr = cp.y[tr], cp.series[tr], e[tr]
+    y_te, e_te = cp.y[te], e[te]
+    el_tr, al_tr = cp.eligible[tr], cp.acted_like[tr]
     out(f"Split counts: train={len(y_tr)} (junk={(y_tr == 1).sum()}), test={len(y_te)} (junk={(y_te == 1).sum()})")
-    out(f"Acted-like (keep threshold rows): train={al_tr.sum()} of {el_tr.sum()} eligible, test={al_te.sum()}")
+    n_al_te = cp.acted_like[te].sum()
+    out(f"Acted-like (keep threshold rows): train={al_tr.sum()} of {el_tr.sum()} eligible, test={n_al_te}")
 
     oof_lin = oof_linear(e_tr, y_tr, g_tr)
     prob_lin_te = linear().fit(e_tr, y_tr).predict_proba(e_te)[:, 1].astype(np.float32)
     codes, _ = store.series_codes(cp.series)
     c_tr, c_te = codes[tr], codes[te]
-    knn_tr = knn(e_tr, c_tr, e_tr, y_tr, c_tr)
-    knn_te = knn(e_te, c_te, e_tr, y_tr, c_tr)
+    base_tr = np.hstack([x_tab[tr], oof_lin[:, None], knn(e_tr, c_tr, e_tr, y_tr, c_tr)]).astype(np.float32)
+    base_te = np.hstack([x_tab[te], prob_lin_te[:, None], knn(e_te, c_te, e_tr, y_tr, c_tr)]).astype(np.float32)
+    ctx = context(cp)
+    txt_te = text_probs(text_model(*fit_text(c.text[tr], y_tr)), c.text[te])
+    full_tr = np.hstack([base_tr, ctx[tr], oof_text(c.text[tr], y_tr, g_tr)[:, None]]).astype(np.float32)
+    full_te = np.hstack([base_te, ctx[te], txt_te[:, None]]).astype(np.float32)
 
-    x_tr_f = np.hstack([x_tr, oof_lin[:, None], knn_tr]).astype(np.float32)
-    x_te_f = np.hstack([x_te, prob_lin_te[:, None], knn_te]).astype(np.float32)
-    oof = oof_head(x_tr_f, y_tr, g_tr)
-    clf_eval = classifier().fit(x_tr_f, y_tr)
-    probs_te = clf_eval.predict_proba(x_te_f)[:, 1]
-    check_parity(head_onnx(clf_eval, x_tr_f.shape[1]), x_te_f, probs_te)
+    heads: list[tuple[F64, F64]] = []
+    for label, x_tr, x_te in ((f"{ml_features.HEAD_DIM} inputs", full_tr, full_te), ("40 inputs", base_tr, base_te)):
+        oof = oof_head(x_tr, y_tr, g_tr)
+        clf = classifier().fit(x_tr, y_tr)
+        probs_te = clf.predict_proba(x_te)[:, 1]
+        if x_tr.shape[1] == ml_features.HEAD_DIM:
+            check_parity(head_onnx(clf, x_tr.shape[1]), x_te, probs_te)
+        report(label, cp, KeepSplit(oof, y_tr, el_tr, al_tr), probs_te, targets)
+        heads.append((oof, probs_te))
+    (_, probs_full), (oof_base, probs_base) = heads
+    junk_t, keep_t = thresholds(oof_base, y_tr, el_tr, al_tr, targets)
+    out("\n" + compare(Compared(probs_full, probs_base, y_te, cp.eligible[te], cp.acted_like[te]), junk_t, keep_t))
 
-    out(f"\n================ HELD-OUT TEST RESULTS (n={len(y_te)}, eligible={el_te.sum()}) ================")
+
+def report(label: str, cp: Corpus, tr: "KeepSplit", probs_te: F64, targets: tuple[float, float]) -> None:
+    """Print 1 head's held-out lines: ROC-AUC, the Auto-JUNK sweep and the Auto-KEEP lines (`keep_lines`)."""
+    te = cp.is_test
+    y_te, k_te, el_te, al_te = cp.y[te], cp.kinds[te], cp.eligible[te], cp.acted_like[te]
+    out(f"\n================ HELD-OUT TEST RESULTS, {label} (n={len(y_te)}, eligible={el_te.sum()}) ================")
     auc_all, auc_elig = roc_auc_score(y_te, probs_te), roc_auc_score(y_te[el_te], probs_te[el_te])
     out(f"Test ROC-AUC (all): {auc_all:.5f}  |  Eligible: {auc_elig:.5f}")
-    oof_el, y_el = oof[el_tr], y_tr[el_tr]
+    oof_el, y_el = tr.oof[tr.eligible], tr.y[tr.eligible]
 
     out("\n--- Auto-JUNK on ELIGIBLE unseen-series items ---")
     for target in sorted({*JUNK_TARGETS, targets[0]}, reverse=True):
@@ -615,7 +723,7 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
 
     out("\n--- Auto-KEEP on ACTED-LIKE unseen-series items ---")
     n_al = int(al_te.sum())
-    for line in keep_lines(KeepSplit(oof, y_tr, el_tr, al_tr), probs_te, y_te, al_te, targets[1]):
+    for line in keep_lines(tr, probs_te, y_te, al_te, targets[1]):
         m = (probs_te <= line.threshold) & al_te
         prec = 100.0 * line.ok / line.hits if line.hits else 0.0
         mark = "  <- run target" if line.run else ""
@@ -624,6 +732,38 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
             f"{_bound(line.ok, line.hits)}, {line.hits - line.ok:2d} err) share {100 * line.hits / max(n_al, 1):5.1f}% "
             f"| {_by_kind(m, y_te, k_te, 0)}{mark}"
         )
+
+
+class Compared(NamedTuple):
+    """2 heads' held-out probabilities on the same test rows, their labels, and eligible and acted-like masks."""
+
+    new: F64
+    base: F64
+    y: I8
+    eligible: Mask
+    acted_like: Mask
+
+
+def compare(c: Compared, junk_t: float, keep_t: float) -> str:
+    """Return the equal-count line: each head's wrong calls among as many units as the base head acts on.
+
+    The base head's auto-keeps (acted-like rows at or below `keep_t`) and auto-junks (eligible rows at or above
+    `junk_t`) set the counts; each head's lowest (keep) or highest (junk) rows of that count are judged.
+    """
+    n_keep = int(((c.base <= keep_t) & c.acted_like).sum())
+    n_junk = int(((c.base >= junk_t) & c.eligible).sum())
+
+    def wrong(p: F64, mask: Mask, n: int, label: int, *, low: bool) -> int:
+        yy, pp = c.y[mask], p[mask]
+        order = np.argsort(pp if low else -pp, kind="stable")[:n]
+        return int((yy[order] == label).sum())
+
+    keep_new, keep_base = (wrong(p, c.acted_like, n_keep, 1, low=True) for p in (c.new, c.base))
+    junk_new, junk_base = (wrong(p, c.eligible, n_junk, 0, low=False) for p in (c.new, c.base))
+    return (
+        f"Equal-count vs the 40-input head: keep errors at {n_keep} auto-keeps {keep_new} (40-input {keep_base}); "
+        f"junk errors at {n_junk} auto-junks {junk_new} (40-input {junk_base})"
+    )
 
 
 class KeepSplit(NamedTuple):
@@ -681,7 +821,17 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     out(f"\nTraining final deployment bundle on all {len(y)} items -> {dest}")
     oof_lin_all = oof_linear(e, y, ser)
     lr_final = linear().fit(e, y)
-    x_all_f = np.hstack([x_tab, oof_lin_all[:, None], knn(e, codes, e, y, codes)]).astype(np.float32)
+    text_vec, text_lr = fit_text(cp.cached.text, y)
+    text_final = text_model(text_vec, text_lr)
+    x_all_f = np.hstack(
+        [
+            x_tab,
+            oof_lin_all[:, None],
+            knn(e, codes, e, y, codes),
+            context(cp),
+            oof_text(cp.cached.text, y, ser)[:, None],
+        ]
+    ).astype(np.float32)
     oof_all = oof_head(x_all_f, y, ser)
     clf_final = classifier().fit(x_all_f, y)
     head_bytes = head_onnx(clf_final, x_all_f.shape[1])
@@ -693,8 +843,11 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     try:
         clip_dst = part / CLIP_OUT_NAME
         head_dst = part / HEAD_OUT_NAME
+        text_dst = part / TEXT_OUT_NAME
         shutil.copyfile(clip_src, clip_dst)
         head_dst.write_bytes(head_bytes)
+        write_text_model(text_dst, text_final)
+        check_text_parity(text_vec, text_lr, ml_scorer.read_text_model(text_dst), cp.cached.text)  # the file shipped
         manifest: ml_scorer.Manifest = {
             "model_id": model_id,
             "feature_version": ml_features.FEATURE_VERSION,
@@ -702,6 +855,8 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
             "clip_sha256": sha256_file(clip_dst),
             "head_file": HEAD_OUT_NAME,
             "head_sha256": sha256_file(head_dst),
+            "text_file": TEXT_OUT_NAME,
+            "text_sha256": sha256_file(text_dst),
             "junk_threshold": junk_t,
             "keep_threshold": keep_t,
             "linear_weights": [float(v) for v in lr_final.coef_[0].tolist()],

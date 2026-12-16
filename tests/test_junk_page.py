@@ -1944,6 +1944,7 @@ def test_joined_sliver_under_800px_skips_edge_ocr_trigger():
     by_page = {u["page"]: u for u in out["undecided"] if u["kind"] == "page"}
     for p in (0, 1, 4, 5):
         assert "ocr_height" not in by_page[p], f"joined page {p} skips edge OCR trigger"
+        assert "partner" not in by_page[p], f"a halved pair's page {p} is no slice-repair pair: no partner"
         assert _select_page_reasons(out, _words())[p] == []
 
 
@@ -2097,3 +2098,42 @@ def test_attach_page_clip_and_decide_exclude_framed_cropped_offered_and_share_de
     page_units.attach_page_clip(sc_empty, [paths[1]], page_units.ml_scorer.ClipEmbed("d" * 64, lambda _b: []))
     assert sc_empty.get("clip_sha") == "d" * 64
     assert sc_empty.get("edge_clip") == {}
+
+
+# ---------------------------------------------------------------- joined edge pages (plan joined-edge-junk)
+
+
+def sliced_head_scan(tmp_path, ocr_text=None) -> page_units.PageScan:
+    """Scan a chapter whose first page arrives cut into 700 + 152 px (a page and its sliver), then 6 whole pages.
+
+    ocr_text: the first image's edge OCR text, else none.
+    """
+    whole = fx.manga_page((600, 852), seed=9, noise=4)
+    ims = [whole.crop((0, 0, 600, 700)), whole.crop((0, 700, 600, 852)), *[art(seed=s) for s in range(6)]]
+    sc = scan_of(tmp_path, ims)
+    if ocr_text is not None:
+        sc["edge_ocr"] = {"0": ocr_text}
+    return sc
+
+
+@budget(2.0, load="fs")
+def test_a_joined_head_page_reads_its_ocr_and_names_its_partner(tmp_path):
+    """Series 510 Ch.5: a credit card cut in 2 images is joined, yet its OCR keyword still gives it a reason."""
+    sc = sliced_head_scan(tmp_path, "Enjoy more exclusive translations on Art Lapsa")
+    out = page_units.decide(sc, decider({}), words=_words())
+    assert out["edit"]["join"] == [[0, 1]], "precondition: slice repair joins the page and its sliver"
+    by_page = {u["page"]: u for u in out["undecided"] if u["kind"] in ("page", "frame")}
+    assert by_page[0].get("partner") == 1, "a page of a slice-repair pair names the other page"
+    assert by_page[1].get("partner") == 0, "the sliver names its page"
+    assert any("translat*" in r for r in _select_page_reasons(out, _words())[0]), "joined pages read their OCR"
+
+
+@budget(2.0, load="fs")
+def test_a_dropped_half_leaves_its_partner_unjoined(tmp_path):
+    """Once the junk half is dropped the sliver is no longer joined: no partner, and its own size reason applies."""
+    sc = sliced_head_scan(tmp_path)
+    out = page_units.decide(sc, decider({("page", edge(sc, 0)["sig"]): row(1, "junk")}), words=_words())
+    assert out["edit"]["join"] == [], "a dropped half is not joined"
+    sliver = next(u for u in out["undecided"] if u["page"] == 1)
+    assert "partner" not in sliver, "an unjoined page names no partner"
+    assert sliver["reasons"], "the lone sliver is offered by its own size"

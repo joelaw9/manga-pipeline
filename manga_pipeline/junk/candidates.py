@@ -36,6 +36,7 @@ CONTEXT_PX = 700  # px of strip above and below the unit in its context image
 CLOSED_KEEP = timedelta(hours=1)  # a candidate closed this long is deleted with its folder
 ORPHAN_KEEP_S = 24 * 3600  # a folder no row names is removed once this old (another machine may be recording it)
 REST_REASON = "the rest of a block whose edge piece is junk"  # a rest block's reason
+REST_PAGE_REASON = "the rest of a joined page whose other half is a candidate"  # a joined page's partner's reason
 
 # An undecided unit of a chapter's scan: what its layout's decide and the logos' leave undecided.
 type Unit = (
@@ -357,13 +358,16 @@ def select(
     block; else the block when it is near, has a keyword, recurs, is the rest of a block whose edge piece is junk,
     lies beside removed junk (strip_units marks it; a short block is undecided only then), or triggers semantic CLIP.
     Tail pieces always. Pages, frames and bands: their per-chapter reasons, OCR keywords, recurrence, or (for unframed
-    uncropped non-offered pages) semantic CLIP. Logos always; a logo variant offers the first of its representatives'
+    uncropped non-offered pages) semantic CLIP; a joined page whose partner is offered, as the rest of a joined page
+    (both halves judged together). Logos always; a logo variant offers the first of its representatives'
     keys that an existing candidate matches, else its first. Never a unit with an unsignable key (no decision could be
     written on it), a block's probe included.
     """
     decisions = store.Decisions(conn, series_key)
     sctx = _SelectCtx(conn, decisions, words, {}, semantic)
     out: list[Candidate] = []
+    offered: set[int] = set()  # the pages of the page and frame candidates a review judges (not a person's offer)
+    undecided = list(undecided)
     for u in undecided:
         kind, key = u["kind"], _key(u)
         found: Candidate | None
@@ -378,6 +382,16 @@ def select(
             found = _other_candidate(sctx, u)
         if found is not None:
             out.append(found)
+            if (u["kind"] == "page" or u["kind"] == "frame") and not found.get("offered", False):
+                offered.add(u["page"])
+    out.extend(
+        {"kind": u["kind"], "key": u["key"], "unit": u, "reason": REST_PAGE_REASON}
+        for u in undecided
+        if (u["kind"] == "page" or u["kind"] == "frame")
+        and u.get("partner") in offered
+        and u["page"] not in offered
+        and not store.unsignable(u["kind"], u["key"])
+    )
     return out
 
 

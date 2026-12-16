@@ -229,7 +229,8 @@ class PageUnit(TypedDict):
 
     offered: a person offered the page (`junk offer`). text: OCR text of the uncropped page (matching unit.png and
     fit_unit_rgb for Claude and ml_scorer). ocr_text / ocr_height: kept-crop OCR text and pixel height on active edge
-    pages eligible for the OCR keyword candidate rule (candidates.select).
+    pages eligible for the OCR keyword candidate rule (candidates.select). partner: the other page of the slice-repair
+    pair the edit joins this page with (never a halved pair): candidates.select offers both together.
     """
 
     kind: Literal["page", "frame"]
@@ -241,6 +242,7 @@ class PageUnit(TypedDict):
     ocr_text: NotRequired[str]
     ocr_height: NotRequired[int]
     clip: NotRequired[str]
+    partner: NotRequired[int]
 
 
 class BandUnit(TypedDict):
@@ -1345,6 +1347,8 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
     problem = plan.DROPS_EVERY_PAGE if content and set(content) <= drops else None
     band = _band_pass(sc, drops, decide_unit, words)
     joins = _joins([i for i in content if i not in drops], sizes, band.crops, sc["rows"])
+    halved = {i for pair in sc["halves"] if not drops & set(pair) for i in pair}  # rejoined halved pairs
+    partner = {a: b for x, y in joins if not {x, y} & halved for a, b in ((x, y), (y, x))}
     # a halved pair is 1 image: rejoined (once: a band cropped off its second half can make slice repair find it too)
     joins += [p for p in sc["halves"] if not drops & set(p) and p not in joins]
     joined = {i for pair in joins for i in pair}
@@ -1356,7 +1360,8 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
     offered = {u["page"] for u in sc["edges"] if u.get("offered")}
     offered_bands = {u["page"] for u in band.units if u["reasons"]}
     person_cut = {int(p) for p, found in sc["bands"].items() if any(b.get("offered", False) for b in found)}
-    ocr_exempt = person_cut | offered_bands | joined | band.too_much
+    # a slice-repair pair's pages read their OCR (candidates.select offers them together); a halved pair's do not
+    ocr_exempt = person_cut | offered_bands | halved | band.too_much
     edge_ocr = sc.get("edge_ocr", {})
     edge_clip = sc.get("edge_clip", {})
     undecided: list[PageUnit] = []
@@ -1365,6 +1370,8 @@ def decide(sc: PageScan | SplitScan, decide_unit: store.DecideUnit, words: ocr.W
             continue
         why = reasons.get(i, []) + ([OFFERED] if i in offered else [])
         unit: PageUnit = {"kind": kind, "key": key, "page": i, "reasons": why, "offered": i in offered}
+        if i in partner:
+            unit["partner"] = partner[i]
         # Uncropped page text matches unit.png / fit_unit_rgb for Claude and ml_scorer train-serve parity.
         full_txt = edge_ocr.get(_box_key(i, None), "")
         if full_txt:

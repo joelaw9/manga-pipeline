@@ -12,9 +12,10 @@ from PIL import Image
 
 from manga_pipeline import archive, config, db, strip
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chapter_scan, ocr, store
+from manga_pipeline.junk import candidates, chapter_scan, ocr, page_units, store
 
 from tests.builders import add_series, present, site_cfg
+from tests.test_junk_page import sliced_head_scan
 from tests.test_junk_stage import strip_cbz
 from tests.timing import budget
 from tests.world import cbz
@@ -108,3 +109,19 @@ def test_scan_strip_runs_ocr_on_every_edge_block(tmp_path, monkeypatch):
     assert all(b.get("text") == "read at more scans" for b in sc["blocks"]), (
         "every edge block receives OCR text at scan time"
     )
+
+
+@budget(load="db", seconds=5)
+@pytest.mark.parametrize(("text", "want"), [("Translations on Art Lapsa", {0, 1}), (None, set())], ids=["kw", "none"])
+def test_both_halves_of_a_joined_page_are_offered_together(tmp_path, text, want):
+    """A joined head page whose half reads a keyword is offered, its sliver with it as the rest of a joined page."""
+    cfg = site_cfg(tmp_path)
+    sc = sliced_head_scan(tmp_path, text)
+    words = ocr.word_lists({"keywords": ["translat*"], "weak": [], "paired": [], "suppress": []})
+    with closing(db.connect(cfg)) as conn:
+        out = page_units.decide(sc, lambda _kind, _text: None, words=words)
+        picks = candidates.select(conn, "Series", out["undecided"], words)
+    reason = {u["page"]: p["reason"] for p in picks for u in out["undecided"] if p["unit"] is u}
+    assert {i for i in reason if i in (0, 1)} == want, "both halves or neither"
+    if want:
+        assert reason[1] == candidates.REST_PAGE_REASON, "the sliver is offered as the rest of the page"

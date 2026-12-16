@@ -28,6 +28,8 @@ text:
   (washed grey and labelled with a decision, not `join`, on context.png; official credit lines are never such a rest):
   its rest is junk when it shows only that item's own text or recognisable art, such as a speech bubble's top, a band
   carrying its text or a piece of its illustration;
+- a candidate offered as "the rest of a joined page" is the other image of a page cut in 2: judge it with its other
+  half; when that half is junk and this one holds no story art, it is junk too, however thin;
 - "read at <site>" and other site promos, aggregator watermark lines on a plain background, screenshots of a site's
   comment section;
 - scanlator translator's notes (a TL note explaining a term, an idiom or a literal translation);

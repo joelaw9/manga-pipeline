@@ -31,6 +31,7 @@ paths:
   candidates: "$TMP/candidates"
   naming_overrides: "$TMP/overrides"
   ml_models: "$TMP/ml-models"
+  review: "$TMP/review"
   kavita_path_map: {"/kavita": "$TMP/share"}
 
 workflow:
@@ -62,6 +63,9 @@ metadata:
 export:
   retention_days: 7
   rewrites_open: 50
+
+review:
+  token: null
 
 notify:
   discord_webhook: null
@@ -95,7 +99,7 @@ junk:
   ocr_workers: 2
   ml_model: ""
   ml_auto_junk: false
-  keywords: [repost*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, fastest, uploading, next chapter preview, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, .com, .net, .org, .io, .ink, .top, .me, .xyz]
+  keywords: [repost*, artlapsa*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, fastest, uploading, next chapter preview, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, .com, .net, .org, .io, .ink, .top, .me, .xyz]
   weak: [.com, .net, .org, .io, .ink, .top, .me, .xyz, "*scans"]
   paired: [clean*, fastest, recruit*, join us, join our, support us]
   suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc, yen press, kodansha, viz media, seven seas, 다음 화에 계속]

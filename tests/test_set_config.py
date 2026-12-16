@@ -480,3 +480,50 @@ def test_a_run_with_nothing_to_do_is_a_usage_error(cfg_file):
     with pytest.raises(SystemExit) as exit_info:
         run(cfg_file)
     assert exit_info.value.code == 2, "argparse's usage error"
+
+
+SECTION = "old:   # c\n  a: 1   # x\n  # inner\n  b: [1, 2]\n  c:\n    - x\n    - y\n"
+
+
+def with_section(cfg_file):
+    """Write the example with the block section `old` placed before its export section; return (example, written)."""
+    full = cfg_file.read_text(encoding="utf-8")
+    text = full.replace("\nexport:", f"\n{SECTION}export:", 1)
+    assert text != full, "the example has an export section to place it before"
+    cfg_file.write_bytes(text.encode())
+    return full, text
+
+
+@budget(load="fs")
+def test_remove_drops_a_section_the_example_lacks(cfg_file, capsys):
+    full, _ = with_section(cfg_file)
+    assert run(cfg_file, "--remove", "old") == 0
+    assert cfg_file.read_bytes() == full.encode(), (
+        "the section, its comments and items go; the next section stays intact"
+    )
+    assert capsys.readouterr().out == "removed old\n"
+
+
+@budget(load="fs")
+def test_remove_refuses_a_section_the_example_has(cfg_file, capsys):
+    before = cfg_file.read_bytes()
+    assert run(cfg_file, "--remove", "export") == 2, "refused as bad input"
+    assert cfg_file.read_bytes() == before, "the file is untouched"
+    assert "untouched" in capsys.readouterr().err
+
+
+@budget(load="fs")
+def test_remove_section_absent_is_no_edit(cfg_file, capsys):
+    before = cfg_file.stat().st_mtime_ns
+    assert run(cfg_file, "--remove", "old") == 0
+    assert capsys.readouterr().out == "absent old\n"
+    assert cfg_file.stat().st_mtime_ns == before, "nothing to write"
+
+
+@budget(load="fs")
+def test_remove_refuses_a_flow_section(cfg_file, capsys):
+    text = cfg_file.read_text(encoding="utf-8").replace("\nexport:", "\nold: {a: 1}\nexport:", 1)
+    cfg_file.write_bytes(text.encode())
+    assert run(cfg_file, "--remove", "old") == 2, "a flow mapping is edited by hand"
+    assert cfg_file.read_bytes() == text.encode(), "the file is untouched"
+    assert "untouched" in capsys.readouterr().err
