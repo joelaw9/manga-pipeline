@@ -593,7 +593,7 @@ def test_an_edge_page_decided_junk_is_dropped(tmp_path):
     assert out["edit"] == {"split": False, "split_pages": None, "drop_pages": [5], "bands": [], "join": []}, (
         "a junk page is dropped"
     )
-    assert [u["page"] for u in out["undecided"]] == [0, 1, 3, 4], "undecided edge pages are listed, the middle not"
+    assert [u["page"] for u in out["undecided"]] == [0, 1, 2, 3, 4], "the first 3 and last 3 pages are edge units"
 
 
 @budget(2.0, load="fs")
@@ -742,7 +742,8 @@ def test_a_halved_pair_whose_band_is_unsignable_stays_2_pages(tmp_path):
 @budget(4.0, load="fs")
 def test_a_halved_pair_with_no_band_stays_2_pages(tmp_path):
     """Halves of 1 tall art image give no band: no pair is recorded or joined, and the halves keep their size reason."""
-    sc = halved_chapter(tmp_path, card=False)
+    head, tail = art(1292, seed=7), art(1292, seed=8)  # halved_chapter with no card and 1 middle page more
+    sc = scan_of(tmp_path, [*halved(head), art(seed=2), art(seed=3), art(seed=4), *halved(tail)])
     assert (sc["halves"], sc["bands"]) == ([], {}), "no band, no pair"
     out = page_units.decide(sc, decider({}))
     assert out["edit"]["join"] == [], "nothing joined"
@@ -1642,39 +1643,39 @@ def test_band_art_keep_suppressed_off_size_edge_page_is_judged_by_page_candidate
 
 @budget(2.0, load="fs")
 def test_reserve_head_pages_stay_inactive_until_leading_drop_and_skip_frame_and_seen(tmp_path):
-    """Positions 2 and 3 sit in edges marked reserve with frame=None, absent from seen_units, activating on p0 drop."""
-    ims = [art(seed=i + 1) for i in range(8)]
-    ims[2] = fx.manga_page((450, 852), seed=99, noise=3)  # narrower p2 so activation surfaces a "width" reason
+    """Positions 3 and 4 sit in edges marked reserve with frame=None, absent from seen_units, activating on p0 drop."""
+    ims = [art(seed=i + 1) for i in range(9)]
+    ims[3] = fx.manga_page((450, 852), seed=99, noise=3)  # narrower p3 so activation surfaces a "width" reason
     sc = scan_of(tmp_path, ims)
     by_page = {u["page"]: u for u in sc["edges"]}
-    assert set(by_page) == {0, 1, 2, 3, 5, 6, 7}, "edges holds normal edges plus reserve positions 2 and 3"
-    assert by_page[2].get("reserve") is True, "p2 is a reserve unit"
-    assert by_page[2]["frame"] is None, "p2 reserve unit has no frame key"
+    assert set(by_page) == {0, 1, 2, 3, 4, 6, 7, 8}, "edges holds the 3-page head, reserve positions 3 and 4, the tail"
     assert by_page[3].get("reserve") is True, "p3 is a reserve unit"
     assert by_page[3]["frame"] is None, "p3 reserve unit has no frame key"
+    assert by_page[4].get("reserve") is True, "p4 is a reserve unit"
+    assert by_page[4]["frame"] is None, "p4 reserve unit has no frame key"
     seen_keys = {k for _, k in chapter_scan.seen_units(sc)}
-    assert by_page[2]["sig"] not in seen_keys, "reserve p2 skips junk_seen"
     assert by_page[3]["sig"] not in seen_keys, "reserve p3 skips junk_seen"
+    assert by_page[4]["sig"] not in seen_keys, "reserve p4 skips junk_seen"
 
     idle = page_units.decide(sc, decider({}))
-    assert {u["page"] for u in idle["undecided"]} == {0, 1, 5, 6, 7}, "no drop leaves reserve pages inactive"
+    assert {u["page"] for u in idle["undecided"]} == {0, 1, 2, 6, 7, 8}, "no drop leaves reserve pages inactive"
 
     p0_junk = decider({("page", by_page[0]["sig"]): row(1, "junk")})
     after_p0 = page_units.decide(sc, p0_junk)
     assert after_p0["edit"]["drop_pages"] == [0]
     undec = {u["page"]: u["reasons"] for u in after_p0["undecided"]}
-    assert set(undec) == {1, 2, 5, 6, 7}, "dropping p0 activates p2 while p3 stays inactive"
-    assert undec[2] == ["width"], "activated reserve p2 is judged by page_candidates"
+    assert set(undec) == {1, 2, 3, 6, 7, 8}, "dropping p0 activates p3 while p4 stays inactive"
+    assert undec[3] == ["width"], "activated reserve p3 is judged by page_candidates"
 
-    both_junk = decider({("page", by_page[0]["sig"]): row(1, "junk"), ("page", by_page[2]["sig"]): row(2, "junk")})
-    after_p0_p2 = page_units.decide(sc, both_junk)
-    assert after_p0_p2["edit"]["drop_pages"] == [0, 2], "activated reserve p2 can be dropped by page decisions"
-    assert {u["page"] for u in after_p0_p2["undecided"]} == {1, 3, 5, 6, 7}, "dropping p2 cascades to activate p3"
+    both_junk = decider({("page", by_page[0]["sig"]): row(1, "junk"), ("page", by_page[3]["sig"]): row(2, "junk")})
+    after_p0_p3 = page_units.decide(sc, both_junk)
+    assert after_p0_p3["edit"]["drop_pages"] == [0, 3], "activated reserve p3 can be dropped by page decisions"
+    assert {u["page"] for u in after_p0_p3["undecided"]} == {1, 2, 4, 6, 7, 8}, "dropping p3 cascades to activate p4"
 
 
 @budget(2.0, load="fs")
-def test_keeping_p0_and_dropping_p1_activates_reserve_p2(tmp_path):
-    """When p0 is kept and p1 is dropped, p2 shifts into published page 2 and activates."""
+def test_keeping_p0_and_dropping_p1_activates_reserve_p3(tmp_path):
+    """When p0 is kept and p1 is dropped, p3 shifts into published page 3 and activates."""
     ims = [art(seed=i + 1) for i in range(8)]
     sc = scan_of(tmp_path, ims)
     by_page = {u["page"]: u for u in sc["edges"]}
@@ -1682,7 +1683,7 @@ def test_keeping_p0_and_dropping_p1_activates_reserve_p2(tmp_path):
         sc, decider({("page", by_page[0]["sig"]): row(1, "keep"), ("page", by_page[1]["sig"]): row(2, "junk")})
     )
     assert out["edit"]["drop_pages"] == [1]
-    assert {u["page"] for u in out["undecided"]} == {2, 5, 6, 7}, "p2 activates so 2 non-dropped head pages stand"
+    assert {u["page"] for u in out["undecided"]} == {2, 3, 5, 6, 7}, "p3 activates so 3 head pages stand"
 
 
 @budget(2.0, load="fs")
@@ -1725,23 +1726,23 @@ def test_short_chapter_modal_width_ignores_dropped_wide_head_pages():
 
 @budget(2.0, load="fs")
 def test_with_offers_on_reserve_page_clears_reserve_without_duplicating(tmp_path):
-    """Offering reserve page 2 via junk offer clears reserve, keeps 1 unit (offered=True, frame=None), always active."""
+    """Offering reserve page 3 via junk offer clears reserve, keeps 1 unit (offered=True, frame=None), always active."""
     ims = [art(seed=i + 1) for i in range(8)]
     paths = [tmp_path / f"{i:03d}.png" for i in range(len(ims))]
     for p, im in zip(paths, ims, strict=True):
         im.save(p)
     sc = page_units.scan(paths, [p.name for p in paths], [im.size for im in ims], [False] * len(ims), [ASPECT])
     assert sc["split"] is False
-    assert any(u["page"] == 2 and u.get("reserve") for u in sc["edges"]), "p2 starts as a reserve unit"
-    offered = page_units.with_offers(sc, paths, sc["content"], [False] * len(ims), page_units.PageOffers({2}))
+    assert any(u["page"] == 3 and u.get("reserve") for u in sc["edges"]), "p3 starts as a reserve unit"
+    offered = page_units.with_offers(sc, paths, sc["content"], [False] * len(ims), page_units.PageOffers({3}))
     assert offered["split"] is False
-    p2_units = [u for u in offered["edges"] if u["page"] == 2]
+    p2_units = [u for u in offered["edges"] if u["page"] == 3]
     assert len(p2_units) == 1, "no duplicate edge unit when offering a reserve page"
     assert p2_units[0].get("offered") is True
     assert p2_units[0]["frame"] is None
     assert not p2_units[0].get("reserve"), "offered page is always active, never reserve"
     out = page_units.decide(offered, decider({}))
-    p2_undec = [u for u in out["undecided"] if u["page"] == 2]
+    p2_undec = [u for u in out["undecided"] if u["page"] == 3]
     assert len(p2_undec) == 1
     assert page_units.OFFERED in p2_undec[0]["reasons"]
 
@@ -1749,8 +1750,8 @@ def test_with_offers_on_reserve_page_clears_reserve_without_duplicating(tmp_path
 @budget(load="pure")
 def test_agreed_pages_omits_unactivated_reserve_pages():
     """_agreed_pages skips unactivated reserve units and logs activated reserve units decided by agreement."""
-    sc = cropped_scan([STORY] * 8, {}, edges=(0, 1, 2, 5, 6, 7))
-    sc["edges"][2]["reserve"] = True
+    sc = cropped_scan([STORY] * 8, {}, edges=(0, 1, 2, 3, 5, 6, 7))
+    sc["edges"][3]["reserve"] = True
     ag_p2 = db_row(
         id=42,
         kind="page",
@@ -1779,11 +1780,11 @@ def test_agreed_pages_omits_unactivated_reserve_pages():
         "blank": [],
     }
     idle_applied = chapter_scan.Applied(idle_edit, [], [], None, [])
-    assert junk_stage.agreed_units(sc, idle_applied, {("page", "s2"): ag_p2}) == [], "inactive reserve p2 is not logged"
+    assert junk_stage.agreed_units(sc, idle_applied, {("page", "s3"): ag_p2}) == [], "inactive reserve p3 is not logged"
     active_edit: plan.ChapterEdit = {**idle_edit, "drop_pages": [0]}
     active_applied = chapter_scan.Applied(active_edit, [], [], None, [])
-    got = junk_stage.agreed_units(sc, active_applied, {("page", "s0"): ag_p0, ("page", "s2"): ag_p2})
-    assert any("page 2" in line for line in got), f"activated reserve p2 must be logged: {got}"
+    got = junk_stage.agreed_units(sc, active_applied, {("page", "s0"): ag_p0, ("page", "s3"): ag_p2})
+    assert any("page 3" in line for line in got), f"activated reserve p3 must be logged: {got}"
 
 
 @budget(load="pure")
@@ -2089,7 +2090,7 @@ def test_attach_page_clip_and_decide_exclude_framed_cropped_offered_and_share_de
     assert "clip" not in by_page[0], "band-cropped page excluded from semantic CLIP trigger"
     assert "clip" not in by_page[1], "framed page excluded from semantic CLIP trigger"
     assert "clip" not in by_page[4], "offered page excluded from semantic CLIP trigger"
-    assert 2 not in by_page, "inactive reserve page excluded until head drops activate it"
+    assert "clip" in by_page[2], "the 3rd head page is active and carries its clip"
     assert by_page[5].get("clip") == edge_clip["5"], "active unframed uncropped edge page carries clip"
 
     # Standalone attach_page_clip on an all-uniform scan still stamps clip_sha + empty edge_clip
@@ -2137,3 +2138,75 @@ def test_a_dropped_half_leaves_its_partner_unjoined(tmp_path):
     sliver = next(u for u in out["undecided"] if u["page"] == 1)
     assert "partner" not in sliver, "an unjoined page names no partner"
     assert sliver["reasons"], "the lone sliver is offered by its own size"
+
+
+def sliced(whole, at):
+    """Cut a page image into 2 at row `at`: the page and its sliver."""
+    return [whole.crop((0, 0, whole.width, at)), whole.crop((0, at, whole.width, whole.height))]
+
+
+def cover_halves(seed=9):
+    """Cut a page into 700 + 152 px: the page and its sliver, which slice repair joins into 1 real page."""
+    whole = fx.manga_page((600, 852), seed=seed, noise=4)
+    return [whole.crop((0, 0, 600, 700)), whole.crop((0, 700, 600, 852))]
+
+
+@budget(2.0, load="fs")
+def test_the_head_window_counts_a_sliced_page_as_1_real_page(tmp_path):
+    """Series 510 Ch.2: a TL page, a cover in 2 images, then a card: the card is the 3rd real page, active at once."""
+    narrow = fx.manga_page((450, 852), seed=98, noise=3)  # the card: another width, so a size reason shows it active
+    sc = scan_of(tmp_path, [art(seed=1), *cover_halves(), narrow, *[art(seed=s) for s in range(10, 16)]])
+    assert page_units.scan_groups(sc)[:3] == [[0], [1, 2], [3]], "the cover's 2 images are 1 real page"
+    assert sc.get("real_pages") is True, "the scan marks that it chose its edges by real page"
+    assert edge(sc, 3).get("reserve") is True, "the 3rd real page is a reserve unit (no frame key, no sightings)"
+    out = page_units.decide(sc, decider({}))
+    undec = {u["page"]: u["reasons"] for u in out["undecided"]}
+    assert undec[3] == ["width"], "the card is active with no decision"
+
+
+@budget(2.0, load="fs")
+def test_a_4th_real_page_is_scanned_as_reserve_and_activates_once_a_head_page_drops(tmp_path):
+    """A promo cover, a TL page, a cover in 2 images, then a card (the 5th image, the 4th real page)."""
+    narrow = fx.manga_page((450, 852), seed=98, noise=3)
+    ims = [art(seed=1), art(seed=2), *cover_halves(), narrow, *[art(seed=s) for s in range(10, 16)]]
+    sc = scan_of(tmp_path, ims)
+    assert edge(sc, 4).get("reserve") is True, "the 4th real page is scanned as reserve"
+    idle = page_units.decide(sc, decider({}))
+    assert 4 not in {u["page"] for u in idle["undecided"]}, "a reserve page is inactive while 3 head pages stand"
+    out = page_units.decide(sc, decider({("page", edge(sc, 0)["sig"]): row(1, "junk")}))
+    assert {u["page"]: u["reasons"] for u in out["undecided"]}[4] == ["width"], "the promo cover's drop activates it"
+
+
+@budget(2.0, load="fs")
+def test_the_tail_holds_the_last_3_real_pages(tmp_path):
+    """A card cut in 2 images 3rd from the end: both are tail units; end-text features stay on the last 3 images."""
+    sc = scan_of(tmp_path, [*[art(seed=s) for s in range(1, 9)], *cover_halves(), art(seed=20), art(seed=21)])
+    tail = {u["page"] for u in sc["edges"] if u["page"] >= 6}
+    assert tail == {8, 9, 10, 11}, "the last 3 real pages are 4 images"
+    assert {u["page"] for u in sc["edges"] if "text" in u} == {9, 10, 11}, "end-text features stay on the last 3 images"
+
+
+@budget(2.0, load="fs")
+def test_a_white_sliver_goes_with_its_dropped_page(tmp_path):
+    """Series 510 Ch.1: a card cut into 734 + 118 px, the sliver pure white and joined by the source's slice pattern.
+
+    The card's drop takes the white sliver too.
+    """
+    halves = [art(734, seed=30), Image.new("RGB", (600, 118), (255, 255, 255))]
+    story = [im for s in (40, 41, 42) for im in sliced(fx.manga_page((600, 852), seed=s, noise=4), 734)]
+    sc = scan_of(tmp_path, [art(seed=1), *halves, *story, *[art(seed=s) for s in range(10, 14)]])
+    assert page_units.scan_groups(sc)[1] == [1, 2], "precondition: the card and its sliver are 1 real page"
+    assert 2 in sc["white"], "precondition: the sliver is a white page"
+    out = page_units.decide(sc, decider({("page", edge(sc, 1)["sig"]): row(1, "junk")}))
+    assert out["edit"]["drop_pages"] == [1, 2], "the white sliver is dropped with its page"
+
+
+@budget(2.0, load="fs")
+def test_the_first_image_of_a_tail_real_page_keeps_its_size_reason_once_its_sliver_drops(tmp_path):
+    """The 3rd real page from the end is 700 + 152 px; its sliver decided junk, the 700 px page is short and offered."""
+    sc = scan_of(tmp_path, [*[art(seed=s) for s in range(1, 9)], *cover_halves(), art(seed=20), art(seed=21)])
+    out = page_units.decide(sc, decider({("page", edge(sc, 9)["sig"]): row(1, "junk")}))
+    assert out["edit"]["drop_pages"] == [9], "precondition: the sliver is dropped, its page no longer joined"
+    assert {u["page"]: u["reasons"] for u in out["undecided"]}[8] == ["short"], (
+        "a tail real page's image is a tail page"
+    )

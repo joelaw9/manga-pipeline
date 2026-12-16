@@ -135,8 +135,9 @@ def current_scan(conn: db.Connection, chapter: db.Row, *, clip_sha: str = "") ->
     """Return the chapter's junk_scan row when it is current (workflow.scanned_sql), else None.
 
     Current: same series, same content digest, holding logos (marks), for an unsplit page scan holding halved pairs
-    (halves) and edge OCR (edge_ocr), for a stitched page scan with offered pages holding offers.content, for a strip
-    scan holding short blocks (short), made under the series' layout, and matching `clip_sha` when non-empty.
+    (halves), edge OCR (edge_ocr) and edges chosen by real page (real_pages), for a stitched page scan with offered
+    pages holding offers.content, for a strip scan holding short blocks (short), made under the series' layout, and
+    matching `clip_sha` when non-empty.
     """
     current = workflow.scanned_sql(sql.Identifier("c"), clip_sha)
     query = sql.SQL("SELECT s.* FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id WHERE c.id = %s AND {}")
@@ -1226,7 +1227,9 @@ def _agreed_pages(sc: page_units.PageScan | page_units.SplitScan, edit: plan.Cha
     out: list[str] = []
     skipped = set(edit["drop_pages"])
     cropped = {b["page"] for b in edit["bands"]}  # a page whose junk bands would leave too little is not
-    active_head: set[int] = page_units.active_head_pages(sc["content"], skipped) if sc["split"] is False else set()
+    active_head: set[int] = (
+        page_units.active_head_pages(page_units.scan_groups(sc), skipped) if sc["split"] is False else set()
+    )
     for u in page_units.scan_edges(sc):
         if u.get("reserve") and u["page"] not in active_head:
             continue
