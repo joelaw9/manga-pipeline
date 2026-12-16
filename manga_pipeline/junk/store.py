@@ -803,8 +803,8 @@ def _check_mixed(r: Decision) -> None:
     note = r.get("mixed_note")
     if note is None:
         return
-    if not note.strip():
-        msg = f"mixed_note {note!r}: not a non-empty text: {r}"
+    if not note.strip() or not note.isprintable():
+        msg = f"mixed_note {note!r}: not a non-empty printable text: {r}"
         raise ValueError(msg)
     unmixed = r["kind"] in UNMIXED_KINDS or r["series_key"] == GLOBAL
     if unmixed or r["verdict"] != "keep" or NO_TRAIN not in r.get("tags", []):

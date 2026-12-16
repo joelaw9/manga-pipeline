@@ -1146,6 +1146,8 @@ def test_mixed_and_done_refuse_and_write_nothing(site):
     before = active(conn)
     for ids, note, why in [
         ([plain], " ", "needs a note"),
+        ([plain], "credit card\ttitle art", "needs a note on 1 line"),
+        ([plain], "credit card\ntitle art", "needs a note on 1 line"),
         ([cut], NOTE, "is a cut decision"),
         ([glob], NOTE, "is global"),
         ([imageless], NOTE, "no kept image"),
@@ -1163,6 +1165,35 @@ def test_mixed_and_done_refuse_and_write_nothing(site):
     with pytest.raises(errors.Refused, match="carries the mixed mark"):
         redecide.no_train(conn, [marked], AT, clear=True)
     assert active(conn) == before, "a refusal writes nothing"
+
+
+@budget(load="db")
+def test_the_store_refuses_a_mark_on_a_row_that_cannot_carry_it(site):
+    _cfg, conn = site
+    mark: store.Decision = {
+        "series_key": "S",
+        "kind": "block",
+        "key": key(FAR[0]),
+        "verdict": "keep",
+        "decider": "human",
+        "decided_at": AT,
+        "source": None,
+        "images": "x",
+        "tags": ["no-train"],
+        "mixed_note": NOTE,
+    }
+    junk: store.Decision = {**mark, "verdict": "junk"}
+    untagged: store.Decision = {**mark, "tags": []}
+    glob: store.Decision = {**mark, "series_key": store.GLOBAL}
+    two_lines: store.Decision = {**mark, "mixed_note": "a\nb"}
+    for row, why in [
+        (junk, "a mixed decision is a series keep"),
+        (untagged, "a mixed decision is a series keep"),
+        (glob, "a mixed decision is a series keep"),
+        (two_lines, "not a non-empty printable text"),
+    ]:
+        with db.transaction(conn), pytest.raises(ValueError, match=why):
+            store.write(conn, [row], store.new_act(conn, "test", AT))
 
 
 @budget(load="db")

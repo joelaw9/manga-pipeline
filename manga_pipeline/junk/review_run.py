@@ -475,7 +475,7 @@ def launch(call: Call) -> Outcome:
         why = f"claude exited {done.returncode}" if done.returncode else "claude printed no JSON result"
         return Outcome(f"error: {why}; {contexts(lines)}, {seen}{suffix}", ran=False, text=None)
     used = f"{usage(lines, reply)}, {seen}"
-    text = reply.get("result")
+    text = None if (result := reply.get("result")) is None else _scrub(result, token)
     if denials := reply.get("permission_denials"):
         log.warning("claude session %s: claude was refused %s", call.session_id, _scrub(str(denials), token))
         return Outcome(f"error: claude was refused {len(denials)} tool call(s); {used}", ran=True, text=text)

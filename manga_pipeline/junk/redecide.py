@@ -153,8 +153,8 @@ def mixed(conn: db.Connection, ids: Sequence[int], note: str, at: str) -> int:
     image, and one marked mixed already.
     """
     _distinct(ids)
-    if not note.strip():
-        msg = "the mixed mark needs a note: what in the unit is junk and what is content"
+    if not note.strip() or not note.isprintable():
+        msg = "the mixed mark needs a note on 1 line (no tab or control character): what is junk, what is content"
         raise Refused(msg)
     for row in _rows(conn, ids):
         why = (
@@ -172,18 +172,13 @@ def mixed(conn: db.Connection, ids: Sequence[int], note: str, at: str) -> int:
             msg = f"junk decision {row['id']} {why}"
             raise Refused(msg)
     command = " ".join([MIXED_COMMAND, *map(str, ids), "--note", shlex.quote(note)])
-    return _write_again(
-        conn,
-        command,
-        ids,
-        at,
-        lambda r: {
-            **_written(r, r["series_key"], "keep", at),
-            "source": f"mixed: {note}",
-            "tags": store.tagged(store.tagged(r["tags"], store.REVIEWED, on=False), store.NO_TRAIN, on=True),
-            "mixed_note": note,
-        },
-    )
+
+    def marked(r: db.Row) -> store.Decision:
+        base = _written(r, r["series_key"], "keep", at)  # a person's keep: its tags as _written leaves them
+        tags = store.tagged(base.get("tags", []), store.NO_TRAIN, on=True)
+        return {**base, "source": f"mixed: {note}", "tags": tags, "mixed_note": note}
+
+    return _write_again(conn, command, ids, at, marked)
 
 
 def mixed_done(conn: db.Connection, ids: Sequence[int], at: str) -> int:
