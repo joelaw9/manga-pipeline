@@ -394,7 +394,7 @@ def cache_name(train_rows: Sequence[db.Row]) -> str:
 def load_rows(cfg: config.Config) -> tuple[list[db.Row], list[db.Row]]:
     """Return the active non-`ml` junk and keep decisions of the scored kinds, oldest first, and those trained on.
 
-    Trained on: those with images that no no-train mark names (SPEC "Junk decisions", Decisions); both read in 1
+    Trained on: those with images that no no-train tag names (SPEC "Junk decisions", Decisions); both read in 1
     snapshot. Every row stays in the pHash index, as serving's index holds it.
     """
     t0 = time.perf_counter()

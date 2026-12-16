@@ -571,6 +571,30 @@ def test_step_0021_keeps_decisions_and_candidate_ids_and_allows_logos(tmp_path, 
     conn.close()
 
 
+@budget(load="db")
+def test_step_0108_turns_the_no_train_mark_into_the_no_train_tag(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path, built=False)
+    before = tmp_path / "schema"
+    shutil.copytree(db.SCHEMA, before)
+    (before / "0108_junk_tags.sql").unlink()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", before)
+        old = db.connect(cfg)
+        for tile, marked in ((1, True), (2, False)):
+            old.execute(
+                "INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, no_train)"
+                " VALUES ('S', 'block', %s, 'junk', 'claude', 't', %s)",
+                (sig((tile,)), marked),
+            )
+        old.close()
+    conn = db.connect(cfg)
+    tags = [r[0] for r in conn.execute("SELECT tags FROM junk_decision ORDER BY id")]
+    assert tags == [["no-train"], []], "a marked row gets the no-train tag, an unmarked one none"
+    gone = "SELECT 1 FROM information_schema.columns WHERE table_name = 'junk_decision' AND column_name = 'no_train'"
+    assert conn.execute(gone).fetchone() is None, "the no_train column is dropped"
+    conn.close()
+
+
 # ---------------------------------------------------------------- unsignable keys
 
 FLAT = 0  # the pHash tile of a uniform image (images.uniform_tiles)
@@ -1596,6 +1620,8 @@ def test_an_image_a_no_train_mark_names_leaves_the_bank_the_missing_count_and_th
     assert len(store.embeddings(conn, "m9").ids) == 0, "the mark takes the image out for the unmarked S2 keep too"
     assert ml_embeddings.count_missing(conn, "m9") == 1, "an unmarked image still waits for its embedding"
     assert ml_embeddings.decisions_since(conn, "2026-01-01") == 1, "a marked image counts toward no retrain"
-    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL")
+    marked = one(conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL")
     redecide.no_train(conn, [marked], "2026-12-02T00:00:00+00:00", clear=True)
-    marked = one(conn, "SELECT id FROM junk_decision WHERE no_train AND retired_by IS NULL AND series_key = 'S1'")
+    marked = one(
+        conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL AND series_key = 'S1'"
+    )

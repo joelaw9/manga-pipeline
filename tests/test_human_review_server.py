@@ -13,7 +13,7 @@ import pytest
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import candidates, redecide, store
-from scripts.human_review import marks, server
+from scripts.human_review import marks, reviewed, server
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -128,22 +128,71 @@ def test_an_item_and_its_image_are_served_by_unit(site):
     assert request(app, "GET", "/api/item/nope")[0] == 404, "an unlisted unit is not found"
 
 
+def tags(conn):
+    """Return the active decisions' tags by series."""
+    return dict(conn.execute("SELECT series_key, tags FROM junk_decision WHERE retired_by IS NULL").fetchall())
+
+
 @budget(load="db", seconds=10)
-def test_a_mark_records_the_verdict_it_was_made_on(site):
-    cfg, _, app, _ = site
+def test_ok_tags_the_decision_in_place_later_is_a_mark_and_clear_removes_both(site):
+    cfg, conn, app, _ = site
     _, data = api(app, "/api/dataset")
-    uid = data["items"][0]["u"]
-    did = data["items"][0]["id"]
+    uid, did = data["items"][0]["u"], data["items"][0]["id"]
     status, got = post(app, {"units": {uid: did}, "mark": "ok", "note": "n"})
-    assert status == 200, "a same-origin JSON mark is saved"
+    assert (status, got["reviewed"]) == (200, {str(did): True}), "an OK is saved and returned as reviewed"
+    assert tags(conn) == {"S": ["reviewed"]}, "an OK is the decision's reviewed tag, on the same row"
+    assert got["marks"][uid]["mark"] is None, "the note stays in marks.json, as no mark"
+    assert api(app, "/api/dataset")[1]["items"][0]["tg"] == ["reviewed"], "the list carries the tag"
+    status, got = post(app, {"units": {uid: did}, "mark": "later", "note": "look again"})
     mark = got["marks"][uid]
     got_mark = (mark["mark"], mark["verdict"], mark["decider"], mark["note"])
-    assert got_mark == ("ok", "junk", "claude", "n"), "a mark keeps the verdict and decider it was made on"
-    assert marks.read(server.check_folder(cfg) / marks.FILE)[uid]["mark"] == "ok", "kept in marks.json"
-    status, got = post(app, {"units": {uid: did}, "mark": "clear"})
-    assert (status, got["marks"]) == (200, {}), "clear removes it"
+    assert got_mark == ("later", "junk", "claude", "look again"), "a Later keeps the verdict and decider it was made on"
+    assert marks.read(server.check_folder(cfg) / marks.FILE)[uid]["mark"] == "later", "kept in marks.json"
+    status, got = post(app, {"units": {uid: did}, "mark": "later", "note": ""})
+    assert got["marks"][uid]["note"] == "look again", "a Later sent with no note keeps the unit's note"
+    status, got = post(app, {"units": {uid: did}, "mark": "ok", "note": ""})
+    assert (status, got["marks"][uid]["mark"]) == (200, None), "an OK replaces the Later"
+    assert got["marks"][uid]["note"] == "look again", "an OK sent with no note keeps the unit's note"
+    status, got = post(app, {"units": {uid: did}, "mark": "clear", "note": ""})
+    assert (status, got["marks"], got["reviewed"]) == (200, {}, {str(did): False}), "clear removes the tag"
+    assert tags(conn) == {"S": []}, "and the row is untagged"
+    status, _ = post(app, {"units": {uid: did}, "mark": "clear", "note": ""})
+    assert status == 200, "clear on a unit without the tag succeeds"
     status, _ = post(app, {"units": {"x": did}, "mark": "ok", "note": ""})
     assert status == 409, "a unit that is not its decision's is refused"
+    assert tags(conn) == {"S": []}, "a refused mark tags nothing"
+
+
+@budget(load="db", seconds=10)
+def test_ok_on_a_partly_reviewed_cluster_tags_the_rest_without_applying_a_schema_step(site, monkeypatch):
+    _, conn, app, _ = site
+    decide(conn, "T", TWIN, "junk")
+    _, data = api(app, "/api/dataset")
+    units = {i["u"]: i["id"] for i in data["items"]}
+    with db.transaction(conn):
+        reviewed.set_reviewed(conn, [units[data["items"][0]["u"]]], on=True)
+
+    def refused(conn):
+        del conn
+        msg = "the server applies no schema step"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(db, "apply_steps", refused)
+    status, got = post(app, {"units": units, "mark": "ok", "note": ""})
+    assert status == 200, "an OK on a partly reviewed cluster is saved"
+    assert set(got["reviewed"].values()) == {True}, "every member is reviewed"
+    assert tags(conn) == {"S": ["reviewed"], "T": ["reviewed"]}, "the rest are tagged, the tagged one left"
+
+
+@budget(load="db", seconds=10)
+def test_the_server_refuses_to_start_on_migrate_s_ok_marks(site):
+    cfg, _, _, _ = site
+    review = server.check_folder(cfg)
+    mark = {"mark": "ok", "verdict": "junk", "decider": "claude", "at": AT, "note": ""}
+    (review / marks.FILE).write_text(json.dumps({"u1": mark}), encoding="utf-8")
+    with pytest.raises(server.RefusedError, match="backfill_reviewed"):
+        server.serve(cfg, PORT)
+    assert marks.read(review / marks.FILE, old_ok=True)["u1"]["mark"] == "ok", "the backfill alone reads them"
 
 
 @budget(load="db", seconds=10)

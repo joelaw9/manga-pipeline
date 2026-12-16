@@ -850,7 +850,7 @@ def _decision_line(row: db.Row, acts: dict[int, list[str]]) -> str:
         "acts: " + (", ".join(acts.get(row["id"], [])) or "-"),
         "images" if row["images"] else "no images",
         ("chained" if row["chain"] else "no chain") + (", credit" if row["credit"] else ""),
-        "no-train" if row["no_train"] else "trains",
+        ", ".join(row["tags"]) or "no tags",
     ]
     return "\t".join(fields)
 
