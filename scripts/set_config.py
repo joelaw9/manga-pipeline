@@ -11,7 +11,7 @@ no section is ever created, and a key whose value in the file is a mapping or a 
 the start of its line to the line break after its value's last line, that break included (a block list's items and a
 comment on the key's line go with it; comment lines before and after it stay). A key absent from the file, its
 section included, is no edit. A top-level KEY (no dot) may be a whole block section config.yaml.example lacks entirely:
-its line through its block's last line goes, comment lines inside the block with it. Refused: an argument holding `=`
+its line through its block's last item goes, comment lines up to that item with it. Refused: an argument holding `=`
 (named by its number, never echoed) or an empty key part, a key named twice, a key the example has or holds under a
 value or an empty mapping (`{}` takes any keys, so its entries are live), a key whose value in the file is a nested
 mapping (only a top-level block section is taken whole), a block scalar, a block list ending in one or an alias, the
