@@ -41,6 +41,7 @@ SEMANTIC_OWN_MIN = 0.95
 SEMANTIC_MARGIN_MIN = 0.03
 SEMANTIC_PAGE_LIN_MIN = 0.95
 SEMANTIC_BLOCK_MAX_PX = 1600
+OWN_SEMANTIC_REASON = "CLIP similarity to own decision"  # an own-series semantic hit's reason: Auto-KEEP skips it
 _CLIP_SIZE = 224
 # What onnxruntime raises when it cannot load or run a model: a bundle defect, made `ValueError` at the load.
 _ORT_ERRORS = (
@@ -365,7 +366,7 @@ def _semantic_knn_hits(
         own_margin = own_max_junk - all_max_keep
         if own_max_junk >= SEMANTIC_OWN_MIN and own_margin >= SEMANTIC_MARGIN_MIN:
             cid = int(bank.ids[best_own])
-            reasons.append(f"CLIP similarity to own decision {cid} {own_max_junk:.3f}, margin {own_margin:+.3f}")
+            reasons.append(f"{OWN_SEMANTIC_REASON} {cid} {own_max_junk:.3f}, margin {own_margin:+.3f}")
             if cid not in cited:
                 cited.append(cid)
             own_series = True
