@@ -1,4 +1,4 @@
-"""The junk stage's bulk_conversion wait and a series' baseline from its record.
+"""The junk stage's baseline wait and a series' baseline from its record.
 
 SPEC "State", "Bad downloads", "Publishing".
 """
@@ -128,7 +128,7 @@ def test_a_record_that_does_not_parse_holds_the_series_at_validate_too(world):
     world.download(world.manga("Solo Leveling"), "Chapter 2")
     world.run(intake)
     assert world.rows("SELECT status FROM series") == [("needs_human",)], "validate holds the series as the pass does"
-    assert world.rows("SELECT stage, status, waiting_on FROM chapter") == [("validate", "waiting", "bulk_conversion")]
+    assert world.rows("SELECT stage, status, waiting_on FROM chapter") == [("validate", "waiting", "baseline")]
 
 
 @budget(load="db")
@@ -401,7 +401,7 @@ def test_a_record_written_after_adoption_is_ignored(world):
 
 
 @budget(load="db", seconds=3)
-@pytest.mark.parametrize("caller", ["validate", "bulk_conversion_over"])
+@pytest.mark.parametrize("caller", ["validate", "baseline_over"])
 @pytest.mark.parametrize("wait", ["check", "discover"])
 def test_adoption_waits_for_a_completed_check_and_no_chapter_at_discover_reading_no_file(
     world, monkeypatch, caller, wait
@@ -418,17 +418,17 @@ def test_adoption_waits_for_a_completed_check_and_no_chapter_at_discover_reading
         if wait == "discover":
             checked(conn)
             add_chapter(conn, series_id, '["grp", null, "", "9", ""]')
-        stage = "junk" if caller == "bulk_conversion_over" else caller
+        stage = "junk" if caller == "baseline_over" else caller
         path = config.to_stored(world.cfg, world.library / "x.cbz")
         chapter_id = add_chapter(conn, series_id, '["grp", null, "", "4", ""]', stage=stage, download_path=path)
         ctx = world.context(conn, "intake")
         row = builders.chapter(conn, chapter_id)
-        if caller == "bulk_conversion_over":
-            assert not validate.bulk_conversion_over(ctx, row), "the wait goes on"
+        if caller == "baseline_over":
+            assert not validate.baseline_over(ctx, row), "the wait goes on"
         else:
             outcome = validate.run(ctx, row)
             assert isinstance(outcome, workflow.Waiting), "the chapter waits"
-            assert outcome.on == "bulk_conversion"
+            assert outcome.on == "baseline"
             assert ("metadata check" if wait == "check" else "discover") in str(outcome.data["why"]), "it says why"
     assert world.rows("SELECT count(*) FROM published_file") == [(0,)]
     assert world.rows("SELECT baseline_at FROM series") == [(None,)]
@@ -789,7 +789,7 @@ def test_a_kavita_error_reply_leaves_the_chapter_waiting_with_no_attempt_charged
     ((stage, status, waiting_on, attempts, data),) = world.rows(
         "SELECT stage, status, waiting_on, attempts, wait_data FROM chapter"
     )
-    assert (stage, status, waiting_on, attempts) == ("validate", "waiting", "bulk_conversion", 0), "tried again"
+    assert (stage, status, waiting_on, attempts) == ("validate", "waiting", "baseline", 0), "tried again"
     assert "Kavita replied with an error" in json.loads(data)["why"]
     assert world.rows("SELECT status FROM series") == [("ok",)]
 

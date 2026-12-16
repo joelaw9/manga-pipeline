@@ -463,7 +463,7 @@ def test_suwayomi_failure_in_redownload_wait_check_does_not_abort_intake(site, m
         conn.execute("UPDATE chapter SET stage = 'validate', status = 'waiting', waiting_on = 'suwayomi_download'")
 
     called: list[str] = []
-    real_bulk = intake.validate.bulk_conversion_over
+    real_bulk = intake.validate.baseline_over
     real_check = intake.check.completed
     real_queue = intake.conversions.queue
 
@@ -471,7 +471,7 @@ def test_suwayomi_failure_in_redownload_wait_check_does_not_abort_intake(site, m
         raise error
 
     def spy_bulk(ctx, chapter):
-        called.append("bulk_conversion")
+        called.append("baseline")
         return real_bulk(ctx, chapter)
 
     def spy_check(ctx, chapter):
@@ -483,7 +483,7 @@ def test_suwayomi_failure_in_redownload_wait_check_does_not_abort_intake(site, m
         return real_queue(cfg, conn)
 
     monkeypatch.setattr(redownload, "wait_over", boom)
-    monkeypatch.setattr(intake.validate, "bulk_conversion_over", spy_bulk)
+    monkeypatch.setattr(intake.validate, "baseline_over", spy_bulk)
     monkeypatch.setattr(intake.check, "completed", spy_check)
     monkeypatch.setattr(intake.conversions, "queue", spy_queue)
     with closing(db.connect(site.cfg)) as conn:
@@ -491,16 +491,14 @@ def test_suwayomi_failure_in_redownload_wait_check_does_not_abort_intake(site, m
         c_bulk = add_chapter(conn, sid, "b1", "validate", number=1)
         c_meta = add_chapter(conn, sid, "b2", "validate", number=2)
         with db.transaction(conn):
-            conn.execute(
-                "UPDATE chapter SET status = 'waiting', waiting_on = 'bulk_conversion' WHERE id = %s", (c_bulk,)
-            )
+            conn.execute("UPDATE chapter SET status = 'waiting', waiting_on = 'baseline' WHERE id = %s", (c_bulk,))
             conn.execute(
                 "UPDATE chapter SET status = 'waiting', waiting_on = 'metadata_check' WHERE id = %s", (c_meta,)
             )
     run_part(site.cfg, intake)
     got = meta(site.cfg, "intake")
     assert got["intake.last_result"] == "ok", "Suwayomi failure in suwayomi_download wait skips only that wait check"
-    assert {"bulk_conversion", "metadata_check", "conversions.queue"} <= set(called), (
+    assert {"baseline", "metadata_check", "conversions.queue"} <= set(called), (
         "downstream intake steps still run when suwayomi_download wait check fails"
     )
     assert rows(
