@@ -790,7 +790,8 @@ def ml_eligible(
     if r is not None or p.get("offered"):
         return False
     if p["kind"] != "block":
-        return ml_features.scorable(p["kind"], None, rest=False)
+        # a page of a joined pair may hold story above a promo: Claude cuts it (SPEC "Junk decisions", ML gate)
+        return "partner" not in p["unit"] and ml_features.scorable(p["kind"], None, rest=False)
     unit = p["unit"]
     if sc["layout"] != "strip" or "start" not in unit or "end" not in unit:
         return False
