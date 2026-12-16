@@ -427,6 +427,20 @@ def matches(a: Signature, b: Signature, threshold: int = PHASH_THRESHOLD, aspect
     )
 
 
+def matches_many(tiles: NDArray[np.uint64], aspects: NDArray[np.float64], sig: Signature) -> NDArray[np.bool_]:
+    """Return which stored signatures match sig at the live rule (matches, row by row): 1 bool per row.
+
+    tiles: 1 row of tile pHashes per stored signature, as many as sig's (ValueError otherwise); aspects: theirs.
+    """
+    want, aspect = sig
+    if tiles.shape != (aspects.size, len(want)):
+        msg = f"tiles {tiles.shape} and aspects {aspects.shape} are not 1 row of {len(want)} tiles per aspect"
+        raise ValueError(msg)
+    near = np.abs(aspects - aspect) <= ASPECT_TOLERANCE * np.maximum(aspects, aspect)
+    bits = np.bitwise_count(tiles ^ np.array(want, dtype=np.uint64))
+    return near & (bits <= PHASH_THRESHOLD).all(axis=1)
+
+
 def rgb_extrema(im: Image.Image) -> tuple[tuple[int, int], ...]:
     """Return the (min, max) of each channel of im read as RGB; TypeError for a getextrema of another shape."""
     lo_hi = im.convert("RGB").getextrema()
