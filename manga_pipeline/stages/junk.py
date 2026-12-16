@@ -26,7 +26,7 @@ import math
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
@@ -668,7 +668,7 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
     new = [p for p, r in zip(picks, rows, strict=True) if r is None]
     if new:
         to_draw = [p for p in new if id(p) not in cached_drawn]
-        drawn_list = list(draw_candidates(to_draw, pages, applied.edit["strip_removed"]))
+        drawn_list = list(draw_candidates(ctx.conn, key, to_draw, pages, applied.edit["strip_removed"]))
         _ocr_drawn_pieces(ctx.cfg, drawn_list)
         drawn_new = {id(d.pick): d for d in drawn_list}
         rendered = {**cached_drawn, **drawn_new}
@@ -816,7 +816,7 @@ def _ml_score_picks(
     if not elig:
         return [], cached
     to_draw = [p for p in elig if id(p) not in cached]
-    drawn_list = list(draw_candidates(to_draw, ml.pages, v.applied.edit["strip_removed"]))
+    drawn_list = list(draw_candidates(ml.ctx.conn, ml.key, to_draw, ml.pages, v.applied.edit["strip_removed"]))
     _ocr_drawn_pieces(ml.ctx.cfg, drawn_list)
     drawn_new = {id(d.pick): d for d in drawn_list}
     rendered = {**cached, **drawn_new}
@@ -834,6 +834,7 @@ def _ml_score_picks(
             where=str(d.position.get("where", "")),
             is_joined=False,
             text=p["unit"].get("text", ""),
+            **drawn_context(d),
         )
         scored.append((d, ml_scorer.score(ml.ctx.cfg, bank, idx, words, inp)))
     return scored, rendered
@@ -1363,17 +1364,50 @@ def open_copy_over(ctx: workflow.Context, chapter: db.Row) -> bool:
 
 
 class Drawn(NamedTuple):
-    """A new candidate's images, drawn: its unit and context images, its position and the removed ranges shown."""
+    """A new candidate's images, drawn: its unit and context images, its position, the removed ranges shown.
+
+    chapters: how many chapters of the series show it (`candidates.chapters_showing`), its `info.json` count and the
+    ML gate's input.
+    """
 
     pick: candidates.Candidate
     unit: Image.Image
     context: Image.Image
     position: candidates.Position
     removed: list[candidates.Removed]
+    chapters: int
+
+
+class DrawnContext(TypedDict):
+    """A drawn unit's context inputs to `ml_scorer.ScoreInput`, from the fields its `info.json` stores."""
+
+    rows: tuple[int, int] | None
+    height: int | None
+    removed: list[tuple[int, int]]
+    chapters: int
+
+
+def drawn_context(d: Drawn) -> DrawnContext:
+    """Return the drawn unit's context inputs, as the trainer reads them back from its `info.json`.
+
+    Its strip rows and the strip's height (None for a page unit), the removed ranges its context shows, the chapters
+    showing it.
+    """
+    rows = d.position.get("rows")
+    return {
+        "rows": (rows[0], rows[1]) if rows else None,
+        "height": d.position.get("height"),
+        "removed": [(r["start"], r["end"]) for r in d.removed],
+        "chapters": d.chapters,
+    }
 
 
 def draw_candidates(
-    picks: Sequence[candidates.Candidate], pages: Pages, removed: Sequence[plan.RemovedRange]
+    conn: db.Connection,
+    key: str,
+    picks: Sequence[candidates.Candidate],
+    pages: Pages,
+    removed: Sequence[plan.RemovedRange],
 ) -> Iterator[Drawn]:
     """Draw the images of new candidates, 1 at a time (SPEC "Junk decisions", candidates).
 
@@ -1383,6 +1417,7 @@ def draw_candidates(
     """
     paths, names, sizes = pages.files()
     content = strip.content_indexes(names)
+    seen_cache: candidates.SeenCache = {}
     for p in picks:
         unit = p["unit"]
         near: list[candidates.Removed] = []
@@ -1400,7 +1435,8 @@ def draw_candidates(
             position = {"page": unit["page"]}
             if "box" in unit:
                 position |= {"where": unit["where"], "box": unit["box"]}
-        yield Drawn(p, unit_im, context_im, position, near)
+        n_ch = candidates.chapters_showing(conn, key, seen_kind(p["kind"]), p["key"], cache=seen_cache)
+        yield Drawn(p, unit_im, context_im, position, near, n_ch)
 
 
 def _ocr_drawn_pieces(cfg: config.Config, drawn: Sequence[Drawn]) -> None:
@@ -1427,7 +1463,6 @@ def write_images(ctx: workflow.Context, chapter: db.Row, key: str, drawn: Iterab
 
     info.json records where the unit sits, the removed ranges its context shows and the decisions its reason cites.
     """
-    seen_cache: candidates.SeenCache = {}
     for d in drawn:
         p = d.pick
         info: candidates.CandidateInfo = {
@@ -1435,7 +1470,7 @@ def write_images(ctx: workflow.Context, chapter: db.Row, key: str, drawn: Iterab
             "kind": p["kind"],
             "reason": p["reason"],
             "text": p["unit"].get("text", ""),
-            "chapters": candidates.chapters_showing(ctx.conn, key, seen_kind(p["kind"]), p["key"], cache=seen_cache),
+            "chapters": d.chapters,
             "chapter": int(chapter["id"]),
             "position": d.position,
             "removed": d.removed,
