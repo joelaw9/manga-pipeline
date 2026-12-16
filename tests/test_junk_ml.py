@@ -256,6 +256,11 @@ def test_ml_eligible_guards_probe_joined_short_rest_offered_and_open():
     assert junk_stage.ml_eligible(sc_strip, logo, None) is False, "logo excluded"
     assert junk_stage.ml_eligible(sc_strip, offered, None) is False, "offered unit excluded"
     assert junk_stage.ml_eligible(sc_strip, piece, None) is True, "piece eligible (bundled or unbundled)"
+    sc_pages: Any = {"layout": "pages"}
+    page: Any = {"kind": "page", "key": "p", "unit": {"page": 3}, "reason": "width"}
+    half: Any = {"kind": "page", "key": "p", "unit": {"page": 3, "partner": 4}, "reason": "text"}
+    assert junk_stage.ml_eligible(sc_pages, page, None) is True, "an unjoined page candidate is scored"
+    assert junk_stage.ml_eligible(sc_pages, half, None) is False, "a page of a joined pair is never scored"
 
 
 @pytest.mark.parametrize(
