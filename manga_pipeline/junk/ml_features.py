@@ -7,6 +7,7 @@ workflow, or client modules.
 
 import math
 import re
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import numpy as np
@@ -15,8 +16,11 @@ from numpy.typing import NDArray
 from manga_pipeline import images, strip
 from manga_pipeline.junk import auto_rules, junk_domains, ocr, store
 
-FEATURE_VERSION = 1
-HEAD_DIM = 40  # the head's input: 32 tabular, the CLIP linear probability and 7 kNN features
+FEATURE_VERSION = 2
+TABULAR_DIM = 32
+KNN_DIM = 7
+CONTEXT_DIM = 7
+HEAD_DIM = TABULAR_DIM + 1 + KNN_DIM + CONTEXT_DIM + 1  # tabular, CLIP linear probability, kNN, context, text score
 KINDS = ("block", "probe", "band", "page", "piece")
 KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(KINDS)}
 SCORED_KINDS = ("block", "band", "page", "piece")  # the kinds the ML gate scores: never a probe
@@ -32,6 +36,13 @@ _KNN_SIM_COUNT = 0.85
 _KNN_TOP_K = 3
 _KNN_CHUNK = 512  # queries per similarity matrix
 _KNN_NONE = (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)  # no other-series row of either verdict
+_DOMAIN = re.compile(  # the context's domain flag, as measured (plan ml-context-phase2): a frozen model input
+    r"(?i)[a-z0-9-]{2,}\s?\.\s?(?:com|net|org|io|me|gg|xyz|co|to|cc|info|site|online|club|top|moe|fun|ru|tv|link|app)"
+    r"\b|discord|patreon|ko-?fi|scan"
+)
+_WHITE_SPACES = re.compile(r"\s\s+")  # scikit-learn's char_wb whitespace rule
+TEXT_NGRAMS = (2, 4)  # the text model's character n-gram lengths (scikit-learn `char_wb`)
+NO_TEXT = -1.0  # the text score of a unit with no text
 
 
 def scorable(kind: str, span: int | None, *, rest: bool) -> bool:
@@ -231,3 +242,87 @@ def tabular_vector(inp: TabularInput, words: ocr.WordLists) -> NDArray[np.float3
         *inp.phash,
     ]
     return np.asarray(vec, dtype=np.float32)
+
+
+def context_vector(
+    rows: tuple[int, int] | None,
+    height: int | None,
+    removed: Sequence[tuple[int, int]],
+    chapters: int | None,
+    text: str,
+) -> NDArray[np.float32]:
+    """Return a unit's 7 context features, from what its `info.json` stores (SPEC "Junk decisions", the ML gate).
+
+    rows: a strip unit's [start, end) (None: a page unit); height: the chapter strip's rows (None: not known);
+    removed: the removed ranges its context shows; chapters: the chapters showing it (None: not known). Gaps above
+    and below to the nearest removed range (log1p; 0 when one overlaps the unit; -1 when none or no rows), the
+    removed rows (log1p of their sum), rows to the strip's end and from its start (log1p; -1 without rows or height),
+    log1p(chapters) (-1 when not known), and whether the text holds a domain or the word scan, discord, patreon or
+    ko-fi.
+    """
+    feats = [-1.0] * CONTEXT_DIM
+    if rows is not None:
+        start, end = rows
+        above = [start - e for _, e in removed if e <= start]
+        below = [s - end for s, _ in removed if s >= end]
+        overlap = any(s < end and e > start for s, e in removed)
+        feats[0] = 0.0 if overlap else (math.log1p(min(above)) if above else -1.0)
+        feats[1] = 0.0 if overlap else (math.log1p(min(below)) if below else -1.0)
+        feats[4] = math.log1p(start)
+        if height is not None:
+            feats[3] = math.log1p(max(height - end, 0))
+    feats[2] = math.log1p(sum(e - s for s, e in removed))
+    if chapters is not None:
+        feats[5] = math.log1p(chapters)
+    feats[6] = 1.0 if _DOMAIN.search(text) else 0.0
+    return np.asarray(feats, dtype=np.float32)
+
+
+class TextModel(NamedTuple):
+    """The bundle's text model: a character n-gram TF-IDF logistic regression (`text_score`)."""
+
+    vocab: dict[str, int]  # n-gram -> column
+    idf: NDArray[np.float64]
+    coef: NDArray[np.float64]
+    intercept: float
+
+
+def text_ngrams(text: str) -> list[str]:
+    """Return the text's character n-grams as scikit-learn's `char_wb` analyzer does (lowercased)."""
+    lo, hi = TEXT_NGRAMS
+    grams: list[str] = []
+    for word in _WHITE_SPACES.sub(" ", text.lower()).split():
+        w = f" {word} "
+        for n in range(lo, hi + 1):
+            offset = 0
+            grams.append(w[offset : offset + n])
+            while offset + n < len(w):
+                offset += 1
+                grams.append(w[offset : offset + n])
+            if offset == 0:  # a padded word shorter than n: counted once
+                break
+    return grams
+
+
+def text_score(text: str, model: TextModel) -> float:
+    """Return the text model's junk probability of `text` (`NO_TEXT` for whitespace-only text).
+
+    Sublinear tf (1 + log count) times idf, L2-normalised (a text of unknown n-grams only stays 0), dot the
+    coefficients plus the intercept, through the logistic function: scikit-learn's TfidfVectorizer and
+    LogisticRegression, parity-checked against them by the trainer.
+    """
+    if not text.strip():
+        return NO_TEXT
+    counts: dict[int, int] = {}
+    for g in text_ngrams(text):
+        col = model.vocab.get(g)
+        if col is not None:
+            counts[col] = counts.get(col, 0) + 1
+    z = model.intercept
+    if counts:
+        cols = np.fromiter(counts.keys(), dtype=np.int64, count=len(counts))
+        tf = 1.0 + np.log(np.fromiter(counts.values(), dtype=np.float64, count=len(counts)))
+        w = tf * model.idf[cols]
+        w /= float(np.sqrt((w * w).sum()))
+        z += float((w * model.coef[cols]).sum())
+    return 1.0 / (1.0 + math.exp(-z))

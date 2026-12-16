@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, config, db, images, names
+from manga_pipeline import archive, config, db, errors, images, names
 from manga_pipeline.junk import backup, frames, ml_scorer, ocr, store
 from scripts import archive_regression_packs as archiver
 
@@ -656,6 +656,18 @@ def test_verify_clip_sha_rejects_mismatch(monkeypatch):
     monkeypatch.setattr(ml_scorer, "clip_sha256", lambda _cfg: "live-sha-999")
     with pytest.raises(ValueError, match="CLIP SHA-256 mismatch"):
         e2e_regression.verify_clip_sha(base_cfg(), {"clip_sha256": "archive-sha-111"}, "clip_b32_v2")
+
+
+@budget(load="pure")
+def test_verify_clip_sha_names_ml_model_for_a_bundle_that_does_not_load(monkeypatch):
+    """An archived model the program refuses (an older feature version) fails fast, naming --ml-model."""
+
+    def refused(_cfg):
+        raise errors.Unreachable(ml_scorer.SERVICE, "feature_version 1 != 2")
+
+    monkeypatch.setattr(ml_scorer, "clip_sha256", refused)
+    with pytest.raises(ValueError, match="--ml-model"):
+        e2e_regression.verify_clip_sha(base_cfg(), {"clip_sha256": "archive-sha-111"}, "clip_b32_v6")
 
 
 @budget(load="pure")

@@ -12,11 +12,14 @@ import numpy as np
 import pytest
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image, ImageDraw
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
 
 from manga_pipeline import config, db, errors, incidents, process, status, strip, workflow
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
+from scripts import train_junk_ml as tr
 
 from tests.builders import add_chapter, add_series, chapter, present, site_cfg
 from tests.test_junk_stage import KEYWORD_TEXT, Site, panels_cbz
@@ -50,6 +53,7 @@ class _FakeHeadSession:
     def __init__(self, prob: float) -> None:
         self.prob = prob
         self.seen_shape: tuple[int, ...] = ()
+        self.inputs: list[np.ndarray] = []
 
     def get_inputs(self) -> list[_FakeArg]:
         return [_FakeArg("input", (None, ml_features.HEAD_DIM))]
@@ -60,6 +64,7 @@ class _FakeHeadSession:
     def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[object]:
         arr = feed["input"]
         self.seen_shape = arr.shape
+        self.inputs.append(arr.copy())
         return [np.array([1]), np.array([[1.0 - self.prob, self.prob]], dtype=np.float32)]
 
 
@@ -77,6 +82,8 @@ def _make_bundle(
     head_bytes = b"fake-head-onnx"
     (folder / "clip.onnx").write_bytes(clip_bytes)
     (folder / "head.onnx").write_bytes(head_bytes)
+    text = ml_features.TextModel({" a": 0, "ab": 1}, np.array([1.0, 1.5]), np.array([0.5, -0.5]), 0.1)
+    ml_scorer.write_text_model(folder / "text.npz", text)
     manifest = {
         "model_id": model_id,
         "feature_version": ml_features.FEATURE_VERSION,
@@ -84,6 +91,8 @@ def _make_bundle(
         "clip_sha256": "0" * 64 if bad_hash else hashlib.sha256(clip_bytes).hexdigest(),
         "head_file": "head.onnx",
         "head_sha256": hashlib.sha256(head_bytes).hexdigest(),
+        "text_file": "text.npz",
+        "text_sha256": hashlib.sha256((folder / "text.npz").read_bytes()).hexdigest(),
         "junk_threshold": junk_t,
         "keep_threshold": keep_t,
         "linear_weights": [0.5, -0.25, 0.0, 0.0],
@@ -120,7 +129,9 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
         WORDS,
     )
     assert tab.shape == (32,)
-    assert tab.shape[0] + 1 + 7 == ml_features.HEAD_DIM, "the head's input: tabular, linear probability, 7 kNN"
+    assert tab.shape[0] + 1 + 7 + 7 + 1 == ml_features.HEAD_DIM, (
+        "the head's input: tabular, linear probability, 7 kNN, 7 context, text score"
+    )
     assert tab[25] == 1.0, "has_ocr_kw"
     assert tab[18] == 1.0, "where_tail"
 
@@ -139,6 +150,79 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
     assert knn[4] == 1.0, "1 other junk series >= 0.85"
 
 
+@pytest.mark.parametrize(
+    ("unit", "want"),
+    [
+        # gaps to the nearest removed range above (100 - 90) and below (140 - 130), 70 rows removed, 870 to the end
+        (((100, 130), 1000, [(0, 90), (140, 200)], 2, ""), [10, 10, 150, 870, 100, 2, 0]),
+        (((100, 130), 1000, [(120, 300)], 0, ""), [0, 0, 180, 870, 100, 0, 0]),  # an overlapping range: gaps 0
+        (((100, 130), None, [], 1, ""), [-1, -1, 0, -1, 100, 1, 0]),  # no range, no height
+        ((None, None, [], 3, "visit Site . com"), [-1, -1, 0, -1, -1, 3, 1]),  # a page unit; a spaced domain
+        ((None, None, [], None, "Join our Ko-fi"), [-1, -1, 0, -1, -1, -1, 1]),  # no chapter count; a word
+        ((None, None, [], 0, "the end"), [-1, -1, 0, -1, -1, 0, 0]),
+    ],
+)
+@budget(load="pure")
+def test_context_vector(unit, want):
+    """unit: rows, height, removed, chapters, text."""
+    got = ml_features.context_vector(*unit)
+    expect = [v if i == 6 or v < 0 else np.log1p(v) for i, v in enumerate(want)]  # counts as log1p, -1 and the flag
+    assert got.shape == (ml_features.CONTEXT_DIM,), "7 context features"
+    assert np.allclose(got, expect), "gaps, removed rows, rows to the end and from the start, chapters, domain flag"
+
+
+@budget(load="pure")
+def test_text_score_is_scikit_learns_pipeline():
+    docs = ["Read on FLAME.com", "translated by us", "Join our discord", "the end", "Ä B", "x y z"] * 5
+    y = np.array([1, 1, 1, 0, 0, 0] * 5, dtype=np.int8)
+    vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4), min_df=3, sublinear_tf=True, lowercase=True)
+    lr = LogisticRegression(alpha=0.5, max_iter=2000).fit(vec.fit_transform(docs), y)
+    model = ml_features.TextModel(
+        dict(vec.vocabulary_), vec.idf_, lr.coef_[0].astype(np.float64), float(lr.intercept_[0])
+    )
+    probe = [*docs[:6], "a", "qqqq wwww", "READ  on\tflame.COM again"]  # 1 letter, unknown n-grams, odd spacing
+    want = lr.predict_proba(vec.transform(probe))[:, 1]
+    got = [ml_features.text_score(t, model) for t in probe]
+    assert np.allclose(got, want, atol=1e-12), "the same probability as scikit-learn's TF-IDF and regression"
+    assert ml_features.text_score("qqqq", model) == pytest.approx(1 / (1 + np.exp(-model.intercept))), (
+        "unknown n-grams only: the intercept alone, no divide by 0"
+    )
+    assert ml_features.text_score(" \n\t", model) == ml_features.NO_TEXT, "whitespace only: no text"
+    assert ml_features.text_ngrams("a") == [" a", "a ", " a "], "a padded word shorter than 4: its 4-gram is not taken"
+
+
+@budget(load="fs")
+def test_the_text_model_file_is_checked_on_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _t: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+    )
+    folder = _make_bundle(tmp_path)
+    assert ml_scorer.open_bundle(folder, "clip_test").text.vocab == {" a": 0, "ab": 1}, "the bundle's text model"
+
+    manifest = json.loads((folder / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
+    del manifest["text_file"]
+    (folder / ml_scorer.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="text_file"):
+        ml_scorer.open_bundle(folder, "clip_test")
+
+    folder = _make_bundle(tmp_path / "b")
+    (folder / "text.npz").write_bytes(b"altered")
+    with pytest.raises(ValueError, match=r"text file .* sha256"):
+        ml_scorer.open_bundle(folder, "clip_test")
+
+    bad = tmp_path / "bad.npz"
+    with bad.open("wb") as f:
+        np.savez(f, ngrams=np.array(["ab", "cd"]), idf=np.ones(2), coef=np.ones(3), intercept=np.zeros(1))
+    with pytest.raises(ValueError, match="do not fit"):
+        ml_scorer.read_text_model(bad)
+    with bad.open("wb") as f:
+        np.savez(f, ngrams=np.array(["ab"]), idf=np.array([np.nan]), coef=np.ones(1), intercept=np.zeros(1))
+    with pytest.raises(ValueError, match="not finite"):
+        ml_scorer.read_text_model(bad)
+
+
 @budget(load="fs")
 def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch):
     cfg: config.Config = {
@@ -153,6 +237,9 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
 
     _make_bundle(tmp_path, model_id="clip_bad", bad_hash=True)
     assert ml_scorer.check_bundle(cfg_bad) is None, "preflight checks presence/schema only, not 89MB hash"
+    (tmp_path / "clip_bad" / "text.npz").rename(tmp_path / "text.npz")
+    assert "text.npz" in str(ml_scorer.check_bundle(cfg_bad)), "a missing text model fails preflight"
+    (tmp_path / "text.npz").rename(tmp_path / "clip_bad" / "text.npz")
     rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
     with pytest.raises(errors.Unreachable, match="sha256"):
         ml_scorer.embed_rgb_batch(cfg_bad, [rgb])
@@ -167,11 +254,23 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
     )
     bank = _bank()
     idx = store.index_of([])
-    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    inp = ml_scorer.ScoreInput(
+        "block",
+        "0000000000000000|1.0",
+        "S",
+        rgb,
+        "tail",
+        is_joined=False,
+        text="",
+        rows=None,
+        height=None,
+        removed=(),
+        chapters=0,
+    )
     res = ml_scorer.score(cfg_on, bank, idx, WORDS, inp)
     assert res.verdict == "junk"
     assert pytest.approx(res.prob, abs=1e-5) == 0.995
-    assert head.seen_shape == (1, 40)
+    assert head.seen_shape == (1, ml_features.HEAD_DIM)
     assert len(ml_scorer.embed_rgb_batch(cfg_on, [rgb])[0]) == 4 * 2  # 4 float16 values = 8 bytes
 
 
@@ -364,6 +463,60 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
         assert any("junk ml:auto-junk" in r.message for r in caplog.records)
 
 
+@budget(load="pool", seconds=30)
+def test_the_gates_inputs_are_what_training_reads_back_from_info_json(tmp_path, monkeypatch):
+    """Train/serve parity: the gate's inputs are those the trainer builds from the unit's folder.
+
+    Each scored unit's tabular, context and text inputs, against its written candidate folder (unit.png and
+    info.json, read by prep_row into the cache).
+    """
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    texts = iter([KEYWORD_TEXT])
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: next(texts, ""))
+    site = Site(tmp_path, monkeypatch)
+    bundle = _make_bundle(Path(site.cfg["paths"]["ml_models"]))
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    site.cfg["junk"]["ml_auto_junk"] = False  # shadow: the scored units stay candidates with their folders
+    head = _FakeHeadSession(0.995)
+    monkeypatch.setattr(
+        ml_scorer, "_cpu_session", lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else head
+    )
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    site.parts()
+    served = [v[0] for v in head.inputs if v.any()]  # the load's probe is all zeros
+    assert served, "the gate scored units"
+
+    root = Path(site.cfg["paths"]["candidates"])
+    cands = site.rows("SELECT folder, kind, key, series_key FROM junk_candidate ORDER BY id")
+    rows = [db.row(id=i, images=folder) for i, (folder, *_) in enumerate(cands, 1)]
+    c = tr.build_cache(rows, root, _FakeClipSession())
+    assert len(c.ids) == len(cands) == len(served), "every scored unit has its folder, read back"
+    n = len(c.ids)
+    cp = tr.Corpus(
+        c,
+        np.array([r[1] for r in cands], dtype=object),
+        np.array([r[2] for r in cands], dtype=object),
+        np.array([r[3] for r in cands], dtype=object),
+        np.zeros(n, dtype=np.int8),
+        np.ones(n, dtype=bool),
+        np.ones(n, dtype=bool),
+        np.zeros(n, dtype=bool),
+    )
+    text_model = ml_scorer.read_text_model(bundle / "text.npz")
+    tab = tr.tabular(cp, store.index_of([]), ocr.word_lists(site.cfg["junk"]))  # no decisions: an empty index
+    trained = np.hstack([tab, tr.context(cp), tr.text_probs(text_model, c.text)[:, None]])
+    learned = range(ml_features.TABULAR_DIM, ml_features.TABULAR_DIM + 1 + ml_features.KNN_DIM)  # probe and kNN
+    from_info = [i for i in range(ml_features.HEAD_DIM) if i not in learned]
+    assert sorted(map(tuple, trained.tolist())) == sorted(tuple(v[from_info].tolist()) for v in served), (
+        "the tabular, context and text inputs the gate scored with are those training reads back"
+    )
+    tail = ml_features.HEAD_DIM - 1
+    assert any(v[tail] > -1 for v in served), "a unit with text was scored"
+
+
 @budget(load="fs")
 def test_ml_manifest_rejects_nan_and_inverted_thresholds(tmp_path):
     folder = _make_bundle(tmp_path, junk_t=0.95, keep_t=0.05)
@@ -479,7 +632,19 @@ def test_small_bank_is_unreachable(tmp_path, monkeypatch):
         lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
     )
     rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
-    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    inp = ml_scorer.ScoreInput(
+        "block",
+        "0000000000000000|1.0",
+        "S",
+        rgb,
+        "tail",
+        is_joined=False,
+        text="",
+        rows=None,
+        height=None,
+        removed=(),
+        chapters=0,
+    )
     with pytest.raises(errors.Unreachable, match="embedding bank"):
         ml_scorer.score(cfg, _bank(ml_scorer.MIN_BANK - 1), store.index_of([]), WORDS, inp)
     assert ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp).verdict is None
@@ -557,7 +722,7 @@ def test_ml_keep_outcomes_enforce_recurrence_bundles_and_audit(tmp_path, monkeyp
     keep = ml_scorer.Score(0.01, "keep")
 
     def _drawn(pick: Any) -> Any:
-        return junk_stage.Drawn(pick, im, im, {}, [])
+        return junk_stage.Drawn(pick, im, im, {}, [], 0)
 
     def acted(out: dict[int, Any]) -> set[int]:
         return {i for i, o in out.items() if o == "acted"}
@@ -635,16 +800,16 @@ def test_ml_passes_store_both_passes_and_first_prediction_per_key(tmp_path, monk
     passes = iter(
         [
             [
-                (junk_stage.Drawn(junk_b, im, im, {}, []), junk),
-                (junk_stage.Drawn(audit_j, im, im, {}, []), junk),
-                (junk_stage.Drawn(near_j, im, im, {}, []), junk),
-                (junk_stage.Drawn(keep_b, im, im, {}, []), ml_scorer.Score(0.5, None)),
-                (junk_stage.Drawn(keep_gone, im, im, {}, []), keep),
+                (junk_stage.Drawn(junk_b, im, im, {}, [], 0), junk),
+                (junk_stage.Drawn(audit_j, im, im, {}, [], 0), junk),
+                (junk_stage.Drawn(near_j, im, im, {}, [], 0), junk),
+                (junk_stage.Drawn(keep_b, im, im, {}, [], 0), ml_scorer.Score(0.5, None)),
+                (junk_stage.Drawn(keep_gone, im, im, {}, [], 0), keep),
             ],
             [
-                (junk_stage.Drawn(keep_b2, im, im, {}, []), keep),
-                (junk_stage.Drawn(audit_j2, im, im, {}, []), junk),
-                (junk_stage.Drawn(near_j2, im, im, {}, []), keep),
+                (junk_stage.Drawn(keep_b2, im, im, {}, [], 0), keep),
+                (junk_stage.Drawn(audit_j2, im, im, {}, [], 0), junk),
+                (junk_stage.Drawn(near_j2, im, im, {}, [], 0), keep),
             ],
         ]
     )
@@ -725,7 +890,7 @@ def test_undo_of_ml_sticks(tmp_path, monkeypatch):
         monkeypatch.setattr(
             junk_stage,
             "_ml_score_picks",
-            lambda _ml, _v, c: ([(junk_stage.Drawn(hit, im, im, {}, []), ml_scorer.Score(0.995, "junk"))], c),
+            lambda _ml, _v, c: ([(junk_stage.Drawn(hit, im, im, {}, [], 0), ml_scorer.Score(0.995, "junk"))], c),
         )
         written: list[Any] = []
         monkeypatch.setattr(junk_stage, "_ml_record_junk", lambda _ml, hits, _s: written.extend(hits) or set())
@@ -1221,7 +1386,19 @@ def test_ml_score_ort_session_error_is_unreachable_and_costs_no_attempt(tmp_path
         lambda path, _threads: clip_sess if path.name == "clip.onnx" else head_sess,
     )
     rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
-    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    inp = ml_scorer.ScoreInput(
+        "block",
+        "0000000000000000|1.0",
+        "S",
+        rgb,
+        "tail",
+        is_joined=False,
+        text="",
+        rows=None,
+        height=None,
+        removed=(),
+        chapters=0,
+    )
     with closing(db.connect(cfg)) as conn:
         ctx = workflow.context(cfg, conn, "process")
         cid = add_chapter(conn, add_series(conn, "S"), "c1", "junk", number=1)
@@ -1305,7 +1482,19 @@ def test_ml_score_nan_probability_stays_failed(tmp_path, monkeypatch):
         lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else head_sess,
     )
     rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
-    inp = ml_scorer.ScoreInput("block", "0000000000000000|1.0", "S", rgb, "tail", is_joined=False, text="")
+    inp = ml_scorer.ScoreInput(
+        "block",
+        "0000000000000000|1.0",
+        "S",
+        rgb,
+        "tail",
+        is_joined=False,
+        text="",
+        rows=None,
+        height=None,
+        removed=(),
+        chapters=0,
+    )
     with closing(db.connect(cfg)) as conn:
         ctx = workflow.context(cfg, conn, "process")
         cid = add_chapter(conn, add_series(conn, "S"), "c1", "junk", number=1)

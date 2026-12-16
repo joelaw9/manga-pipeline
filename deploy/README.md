@@ -69,7 +69,7 @@ Pass `--config PATH` to use another config file. Exit codes: 0 passed, 1 failed 
 
 ## ML bundle and embedding backfill
 
-Versioned ML bundles live under `<paths.ml_models>/<model_id>/` on the share (`manifest.json`, CLIP ONNX, and LightGBM head ONNX; SPEC "Junk decisions"). Retraining runs read-only with `--group train`:
+Versioned ML bundles live under `<paths.ml_models>/<model_id>/` on the share (`manifest.json`, CLIP ONNX, LightGBM head ONNX, and the text model `.npz`; SPEC "Junk decisions"). Retraining runs read-only with `--group train`:
 
 ```bash
 python -m scripts.train_junk_ml --out <paths.ml_models>/<model_id>

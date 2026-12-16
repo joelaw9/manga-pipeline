@@ -370,7 +370,10 @@ def _tiny_clip(path):
 
 
 def _synthetic():
-    """Return a separable corpus (rows and cache): N_SERIES series of PER rows with images, half junk, 1 import."""
+    """Return a separable corpus (rows and cache): N_SERIES series of PER rows with images, half junk, 1 import.
+
+    Junk rows' text names a site, keep rows' is a closing line or none.
+    """
     rng = np.random.default_rng(11)
     n = N_SERIES * PER
     y = (np.arange(n) % 2).astype(np.int8)
@@ -388,7 +391,8 @@ def _synthetic():
     e = rng.standard_normal((n, DIM)).astype(np.float32)
     e[:, 0] += 3 * y
     e /= np.linalg.norm(e, axis=1, keepdims=True)
-    c = _cached(np.arange(1, n + 1), e.astype(np.float16).astype(np.float32))
+    texts = ["read more at scans.com" if y[i] else ("the end" if i % 4 else "") for i in range(n)]  # some none
+    c = _cached(np.arange(1, n + 1), e.astype(np.float16).astype(np.float32), text=texts)
     c = c._replace(stats=(c.stats + y[:, None]).astype(np.float32))
     return rows, c
 
@@ -420,7 +424,10 @@ def test_main_writes_a_bundle_the_program_loads(trained):
     assert set(manifest) == set(ml_scorer.Manifest.__annotations__), "every manifest field written"
     assert manifest["model_id"] == "clip_b32_v9", "the model id is the folder's name"
     assert len(manifest["linear_weights"]) == DIM, "the linear probe's weights, 1 per embedding dimension"
-    ml_scorer.open_bundle(out, "clip_b32_v9")  # the program loads it
+    assert ml_scorer.open_bundle(out, "clip_b32_v9").head.get_inputs()[0].shape[-1] == ml_features.HEAD_DIM, (
+        "the program loads it; the head takes every input"
+    )
+    assert (out / manifest["text_file"]).is_file(), "with its text model"
     assert not out.with_name("clip_b32_v9.part").exists(), "the staging folder was renamed"
 
 
@@ -432,6 +439,9 @@ def test_the_report_judges_keeps_on_acted_like_rows_beside_todays_rule(trained, 
     assert "Auto-KEEP on ACTED-LIKE unseen-series items" in report, "keeps are judged on the acted-like rows"
     assert f"today {tr.TODAY_KEEP * 100:4.1f}%" in report, "beside today's rule, on the same rows"
     assert "Acted-like (keep threshold rows): train=" in report, "with the acted-like row counts"
+    assert f"RESULTS, {ml_features.HEAD_DIM} inputs" in report, "the head with every input"
+    assert "RESULTS, 40 inputs" in report, "beside the 40-input head, trained on the same split"
+    assert "Equal-count vs the 40-input head: keep errors at" in report, "compared at the 40-input head's counts"
 
 
 @budget(load="fs")
@@ -471,6 +481,30 @@ def test_main_exits_1_on_a_parity_failure(trained, monkeypatch):
 
     monkeypatch.setattr(tr, "check_parity", fail)
     assert tr.main(["--cache", str(cache)]) == 1, "a parity failure exits 1"
+
+
+@budget(seconds=30.0, load="pool")
+def test_main_exits_1_on_a_text_parity_failure(trained, monkeypatch):
+    tmp_path, cache = trained
+    monkeypatch.setattr(tr.ml_features, "text_score", lambda *_: 0.5)  # the scorer drifts from scikit-learn
+    out = tmp_path / "clip_b32_v4"
+    assert tr.main(["--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]) == 1, "a text parity failure exits 1"
+    assert not out.exists(), "no bundle written"
+
+
+@budget(load="pure")
+def test_compare_counts_errors_at_the_base_heads_counts():
+    y = np.array([0, 0, 1, 0, 1, 1, 0, 1], dtype=np.int8)
+    base = np.array([0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9])
+    new = np.array([0.1, 0.2, 0.5, 0.15, 0.6, 0.7, 0.95, 0.9])
+    every = np.ones(8, dtype=bool)
+    line = tr.compare(tr.Compared(new, base, y, every, every), junk_t=0.75, keep_t=0.35)
+    # base: 3 auto-keeps (0.1, 0.2, 0.3: 1 junk), 2 auto-junks (0.8, 0.9: 1 keep); new's 3 lowest are all keep and
+    # its 2 highest (0.95, 0.9) still hold the keep
+    assert line == (
+        "Equal-count vs the 40-input head: keep errors at 3 auto-keeps 0 (40-input 1); "
+        "junk errors at 2 auto-junks 1 (40-input 1)"
+    ), "each head's wrong calls among as many units as the base head acts on"
 
 
 @budget(seconds=30.0, load="pool")
