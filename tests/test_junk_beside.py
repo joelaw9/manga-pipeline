@@ -204,7 +204,9 @@ def test_a_kept_flat_run_no_longer_stops_the_beside_walk(tmp_path):
     )  # fmt: skip
     sc = su.scan(save_one(tmp_path, im))
     key = next(x["sig"] for x in sc["blocks"] if x["start"] == 1040)
-    kept = [("block", s["sig"], "keep", 2) for s in sc["short"]]  # today: the flat run, decided keep
+    kept = [
+        ("block", s["sig"], "keep", 2) for s in sc["short"]
+    ]  # before the change: the flat run, decided keep (now none)
     got = su.decide(sc, store(("block", key, "junk", 1), *kept))
     assert beside_rows(got)[0] == [(1170, 1270)], got["undecided"]
     assert all(u["start"] != 1120 for u in got["undecided"]), "the flat run is offered by nothing"
