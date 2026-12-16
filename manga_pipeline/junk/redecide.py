@@ -147,10 +147,10 @@ def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = 
 def mixed(conn: db.Connection, ids: Sequence[int], note: str, at: str) -> int:
     """Set the mixed mark with note on active decisions in 1 act, all or none (SPEC "Junk decisions"); return the act.
 
-    Each is written again as a person's keep (`_written`: no chain, no reviewed tag) with the no-train tag, the note and source
-    `mixed: <note>`, and retired (`junk undo` reverses it); a keep already takes it too. Refused for an empty note, a
-    repeated, unknown or inactive id, a frame, logo or cut decision, a global one, one with no kept image, and one
-    marked mixed already.
+    Each is written again as a person's keep (`_written`: no chain, no reviewed tag) with the no-train tag, the note
+    and source `mixed: <note>`, and retired (`junk undo` reverses it); a keep already takes it too. Refused for an
+    empty note, a repeated, unknown or inactive id, a frame, logo or cut decision, a global one, one with no kept
+    image, and one marked mixed already.
     """
     _distinct(ids)
     if not note.strip():
@@ -178,9 +178,9 @@ def mixed(conn: db.Connection, ids: Sequence[int], note: str, at: str) -> int:
         ids,
         at,
         lambda r: {
-            **(w := _written(r, r["series_key"], "keep", at)),
+            **_written(r, r["series_key"], "keep", at),
             "source": f"mixed: {note}",
-            "tags": store.tagged(w["tags"], store.NO_TRAIN, on=True),  # _written dropped reviewed
+            "tags": store.tagged(store.tagged(r["tags"], store.REVIEWED, on=False), store.NO_TRAIN, on=True),
             "mixed_note": note,
         },
     )
