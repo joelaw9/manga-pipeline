@@ -5,11 +5,25 @@ The row's key and value keep their meaning in every version: a deploy is paused 
 
 import socket
 
-from manga_pipeline import db, lock
+from manga_pipeline import config, db, errors, lock
 from manga_pipeline.db import sql
 
 KEY = "automation_paused"  # meta key; its value is "<server time> <host>", the pause's start and where it was set
 STOP_TIMEOUT_MS = 5000  # milliseconds pg_terminate_backend waits for each terminated session to exit
+
+
+def check_locks(cfg: config.Config) -> None:
+    """errors.Refused when lock.enabled is false: with no locks, no one can tell when the scheduled runs have ended."""
+    if not cfg["lock"]["enabled"]:
+        msg = "lock.enabled is false: with no locks, state pause cannot tell when the scheduled runs have ended"
+        raise errors.Refused(msg)
+
+
+def resume(conn: db.Connection) -> None:
+    """End the pause; errors.Refused when the automation is not paused."""
+    if not clear(conn):
+        msg = "the automation is not paused"
+        raise errors.Refused(msg)
 
 
 def paused(conn: db.Connection) -> str | None:

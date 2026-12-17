@@ -19,6 +19,7 @@ from manga_pipeline import cli, config, db, errors, export, intake, process, rew
 from manga_pipeline.junk import chains, chapter_scan, ocr, page_units, redecide, review, store, strip_units
 from manga_pipeline.junk import late as junk_late
 from manga_pipeline.stages import junk as junk_stage
+from scripts.human_review import dashboard
 
 from tests import pages as fx
 from tests.builders import config_file, db_row, site_cfg
@@ -309,6 +310,30 @@ def test_a_file_whose_original_was_never_recorded_is_listed_saying_so(site):
     site.rows("UPDATE published_file SET original = NULL WHERE id = %s RETURNING id", file)
     (line,) = listed(site)
     assert line.endswith(" new; no original recorded"), line
+
+
+@budget(load="db", seconds=60)
+def test_the_split_keeps_the_output_and_the_tabs_rows_are_listeds(site):
+    """Plan status-controls: late.run formats late.listed as `junk late` printed before the split."""
+    file = credit(site, "keep")
+    keep = decision(site)
+    redecided(site, [keep], "junk")
+    junk = decision(site)
+    ((path, series_id),) = site.rows("SELECT library_path, series_id FROM published_file WHERE id = %s", file)
+    line = f"file {file} {path}: decisions {keep} gone, {junk} new"
+    assert late(site) == [line, counted(1, 1)], "the old output, word for word"
+    site.rows("UPDATE published_file SET original = NULL WHERE id = %s RETURNING id", file)
+    assert late(site) == [f"{line}; no original recorded", counted(1, 1)]
+    with closing(db.read_only(site.cfg)) as conn:
+        found = junk_late.listed(site.cfg, conn)
+    reasons = [f"decisions {keep} gone, {junk} new"]
+    assert found == junk_late.Listing([junk_late.Late(file, series_id, "Alpha", path, reasons, original=False)], 1)
+    controls = dashboard.Controls(site.cfg, None, lambda: db.open_database(site.cfg, builds=False))
+    result = controls.late()
+    assert result["files"] == [
+        {"id": file, "series_id": series_id, "series": "Alpha", "path": path, "reasons": reasons, "original": False}
+    ], "the tab's rows are listed's"
+    assert result["seen"] == 1
 
 
 @budget(load="db", seconds=60)

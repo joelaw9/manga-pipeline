@@ -533,6 +533,9 @@
   .st-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
   .st-err { color: var(--junk); font-size: 12px; }
   .st-list { margin: 0; padding-left: 16px; font-size: 12px; }
+  .st-ctl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .st-ctl code, .st-line { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
+  .st-late-file td { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -1468,7 +1471,7 @@ function drawStatus() {
       <button class="btn" onclick="renderStatus()">Refresh</button>
       <span class="st-note" style="margin:0">read ${esc(snap.at)} (UTC); charts bucketed by ${esc(charts.bucket)} in the server's local time</span>
     </div>
-    ${now.paused ? `<div class="st-card"><span class="st-pill st-grey">paused</span> Automation paused since ${esc(now.paused)}: state resume ends it</div>` : ""}
+    ${stControls(now)}
     <div class="st-card"><h3>Workers</h3><p class="st-note">running: holds its run lock now; watch has no row</p>${workers}</div>
     <div class="st-card"><h3>Stages (open chapters)</h3>${stages}</div>
     <div class="st-grid">
@@ -1486,6 +1489,155 @@ function drawStatus() {
   </div>`;
   document.querySelectorAll("#rangeSeg button").forEach(b => b.onclick = () => { UI.range = b.dataset.r; PUSH = true; render(); });
   document.querySelectorAll("select[data-chart]").forEach(el => el.onchange = () => { ST_SPLIT[el.dataset.chart] = el.value; drawStatus(); });
+  stLateWire();
+}
+
+// The Status tab's controls (plan status-controls, E2): each button names its CLI line and asks first. Pause, Stop runs
+// and Resume do not wait: Refresh shows the scheduled runs still running. Junk late's result lives in the page only
+// (LATE); Rebuild sends the selected files in chunks of at most rebuild_max ids, 1 after another, and marks the files
+// the database shows with an open rebuild chapter after each chunk.
+let LATE = null;  // {files, seen, opened, rebuild_max, selected: Set, open: Set of series ids, rebuilt: Set, log: []}
+let ST_BUSY = "";  // what runs now: "late" or "rebuild"
+
+function stControls(now) {
+  const state = now.paused
+    ? `<span class="st-pill st-grey">paused</span> since ${esc(now.paused)}; ${now.waiting} scheduled run(s) still running (Refresh to see it fall to 0)`
+    : `<span class="st-pill st-green">running</span> ${now.waiting} scheduled run(s) running now`;
+  const button = (action, label, line, cls = "") => `<button class="btn ${cls}" onclick="stPause('${action}')">${label} <code>${line}</code></button>`;
+  return `<div class="st-card"><h3>Controls</h3>
+    <div class="st-ctl">Automation: ${state}</div>
+    <div class="st-ctl">${button("pause", "Pause", "state pause", "retire")}${button("stop", "Stop runs", "state pause --stop-runs", "flip")}${button("resume", "Resume", "state resume", "ok")}
+      <button class="btn primary" ${ST_BUSY ? "disabled" : ""} onclick="stLate()">${ST_BUSY === "late" ? "Junk late running..." : "Junk late"} <code>junk late</code></button></div>
+    <div id="stBar" class="st-note"></div>
+    ${stLateView()}</div>`;
+}
+
+async function stPost(action, body = {}) {
+  const res = await fetch(`/api/status/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  let json;
+  try { json = await res.json(); } catch (e) { json = { error: String(e) }; }
+  return { res, json };
+}
+
+function stSay(html) {
+  const bar = document.getElementById("stBar");
+  if (bar) bar.innerHTML = html;
+  else alert(html.replace(/<[^>]*>/g, ""));
+}
+
+async function stPause(action) {
+  const now = STATUS.snap.now;
+  const ask = {
+    pause: "Run state pause? Every timer's and task's next run does nothing until state resume; runs going on now finish.",
+    stop: "Run state pause --stop-runs? It pauses, then ends the runs holding a part's run lock now, each recorded stopped.",
+    resume: `Run state resume? It ends the pause ${now.paused ? "set " + now.paused : "(none is shown: refresh first)"}.`,
+  }[action];
+  if (!confirm(ask)) return;
+  let out;
+  try { out = await stPost(action); } catch (e) { stSay("No reply from the server: " + esc(e)); return; }
+  const { res, json } = out;
+  let said;
+  if (!res.ok) said = (res.status === 409 ? "Refused: " : "Failed: ") + esc(json.error || res.status);
+  else if (action === "resume") said = esc(json.did);
+  else {
+    said = `automation paused since ${esc(json.paused)}; ${json.waiting} scheduled run(s) still running`;
+    if (action === "stop") said += json.stopped.length ? `; stopped ${json.stopped.length} run(s): ${esc(json.stopped.join(", "))}` : "; no run to stop";
+  }
+  await renderStatus();
+  stSay(said);
+}
+
+async function stLate() {
+  if (!confirm("Run junk late? It reads the database for about 70 s and lists the files decided under decisions changed since.")) return;
+  ST_BUSY = "late";
+  drawStatus();
+  stSay("junk late is running (about 70 s)...");
+  let out;
+  try { out = await stPost("late"); } catch (e) { out = null; stSay("No reply from the server: " + esc(e)); }
+  ST_BUSY = "";
+  if (out && out.res.ok) LATE = { ...out.json, selected: new Set(), open: new Set(), rebuilt: new Set(), log: [] };
+  if (UI.view === "status") drawStatus();
+  if (out && !out.res.ok) stSay((out.res.status === 409 ? "Refused: " : "junk late failed: ") + esc(out.json.error || out.res.status));
+}
+
+function stLateSeries() {
+  const by = new Map();  // series id -> {name, files}
+  for (const f of LATE.files) {
+    if (!by.has(f.series_id)) by.set(f.series_id, { id: f.series_id, name: f.series, files: [] });
+    by.get(f.series_id).files.push(f);
+  }
+  return [...by.values()];
+}
+
+const stPickable = f => f.original && !LATE.rebuilt.has(f.id);
+
+function stLateView() {
+  if (!LATE) return "";
+  const series = stLateSeries();
+  const rows = series.map(s => {
+    const pick = s.files.filter(stPickable);
+    const all = pick.length && pick.every(f => LATE.selected.has(f.id));
+    const head = `<tr><td><input type="checkbox" data-series="${s.id}" ${all ? "checked" : ""} ${pick.length ? "" : "disabled"}></td>
+      <td><a href="#" data-toggle="${s.id}">${LATE.open.has(s.id) ? "hide" : "show"}</a></td><td>${esc(s.name)} <span class="st-note">(series ${s.id})</span></td>
+      <td>${s.files.length} file(s)${s.files.some(f => LATE.rebuilt.has(f.id)) ? `, ${s.files.filter(f => LATE.rebuilt.has(f.id)).length} rebuilding` : ""}</td></tr>`;
+    if (!LATE.open.has(s.id)) return head;
+    return head + s.files.map(f => `<tr class="st-late-file"><td></td>
+      <td><input type="checkbox" data-file="${f.id}" ${LATE.selected.has(f.id) ? "checked" : ""} ${stPickable(f) ? "" : "disabled"}></td>
+      <td>file ${f.id} ${esc(f.path)}${f.original ? "" : " <b>no original recorded</b>"}${LATE.rebuilt.has(f.id) ? ` <span class="st-pill st-green">rebuild chapter</span>` : ""}</td>
+      <td style="white-space:normal">${esc(f.reasons.join("; "))}</td></tr>`).join("");
+  }).join("");
+  const n = LATE.selected.size;
+  const log = LATE.log.length ? `<pre class="mx-out">${esc(LATE.log.join("\n"))}</pre>` : "";
+  return `<h3>Junk late: ${LATE.files.length} of ${LATE.seen} files with a kept scan listed, in ${series.length} series</h3>
+    <div class="st-ctl"><button class="btn primary" ${n && !ST_BUSY ? "" : "disabled"} onclick="stRebuild()">${ST_BUSY === "rebuild" ? "Rebuilding..." : `Rebuild ${n} selected`} <code>rewrite rebuild ID...</code></button>
+      <span class="st-note" style="margin:0">open conversions and rebuilds: ${LATE.opened.open} of ${LATE.opened.cap} (export.rewrites_open); chunks of at most ${LATE.rebuild_max} ids</span></div>
+    ${log}<table><tbody>${rows}</tbody></table>`;
+}
+
+function stLateWire() {
+  document.querySelectorAll("input[data-series]").forEach(el => el.onchange = () => {
+    const s = stLateSeries().find(x => String(x.id) === el.dataset.series);
+    for (const f of s.files.filter(stPickable)) el.checked ? LATE.selected.add(f.id) : LATE.selected.delete(f.id);
+    drawStatus();
+  });
+  document.querySelectorAll("input[data-file]").forEach(el => el.onchange = () => {
+    const id = Number(el.dataset.file);
+    el.checked ? LATE.selected.add(id) : LATE.selected.delete(id);
+    drawStatus();
+  });
+  document.querySelectorAll("a[data-toggle]").forEach(el => el.onclick = e => {
+    e.preventDefault();
+    const id = Number(el.dataset.toggle);
+    LATE.open.has(id) ? LATE.open.delete(id) : LATE.open.add(id);
+    drawStatus();
+  });
+}
+
+async function stRebuild() {
+  const ids = LATE.files.filter(f => LATE.selected.has(f.id) && stPickable(f)).map(f => f.id);
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += LATE.rebuild_max) chunks.push(ids.slice(i, i + LATE.rebuild_max));
+  const shown = ids.length > 20 ? ids.slice(0, 20).join(" ") + " ..." : ids.join(" ");
+  if (!confirm(`Run rewrite rebuild ${shown}? ${ids.length} file(s) in ${chunks.length} command(s) of at most ${LATE.rebuild_max}; each queues a rebuild chapter (rewrite restore undoes a rebuilt file).`)) return;
+  ST_BUSY = "rebuild";
+  drawStatus();
+  for (const [i, chunk] of chunks.entries()) {
+    stSay(`rewrite rebuild: command ${i + 1} of ${chunks.length} (${chunk.length} files) is running...`);
+    let out;
+    try { out = await stPost("rebuild", { ids: chunk }); } catch (e) { LATE.log.push("no reply from the server: " + e); break; }
+    const { res, json } = out;
+    LATE.log.push(`$ rewrite rebuild ${chunk.join(" ")}`);
+    if (!res.ok) { LATE.log.push((res.status === 409 ? "refused: " : "failed (run Junk late again to see what was queued): ") + (json.error || res.status)); break; }
+    const reported = json.exit === 1 && json.output.startsWith("rebuilds queued ");  // else exit 1 is a failure
+    LATE.log.push(json.output.trimEnd() + `\n(exit ${json.exit === null ? "timed out" : json.exit}${reported ? ": some files not queued" : ""})`);
+    for (const id of json.rebuilt) { LATE.rebuilt.add(id); LATE.selected.delete(id); }
+    LATE.opened = json.opened;
+    if (UI.view === "status") drawStatus();
+    if (json.exit !== 0 && !reported) break;  // timed out or the command failed: the rest wait
+  }
+  ST_BUSY = "";
+  if (UI.view === "status") drawStatus();
+  stSay(`rewrite rebuild ended: ${LATE.rebuilt.size} file(s) now have a rebuild chapter; the command output is below`);
 }
 
 function stChart(name, c, buckets) {
