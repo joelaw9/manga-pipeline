@@ -1,0 +1,120 @@
+"""Badges (SPEC "Junk decisions": units, keys; junk/badges.py).
+
+A person's box made a template, its key, and the matcher on pages. Fixtures are tiny crops of real aggregator marks:
+  badge_likemanga_ink.png  "LikeManga.Ink" in gray on a black band (The Strongest Brave..., ch 138 p6, x 1000..1300)
+  badge_mangastic9.png     "MangaStic9.com" in white with a gray outline on a light page (Serena ch 32)
+"""
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from manga_pipeline import images
+from manga_pipeline.junk import badges
+
+from tests import pages as fx
+from tests.timing import budget
+
+INK_BOX = (55, 0, 298, 50)  # the mark in badge_likemanga_ink.png
+STIC_BOX = (18, 30, 244, 68)  # the upper mark in badge_mangastic9.png
+
+
+def crop(name):
+    return np.asarray(Image.open(fx.PAGE_FIX / name).convert("RGB"))
+
+
+def on_page(mark, size, at, colour):
+    """Return a page of 1 colour with `mark` pasted at `at` (x, y)."""
+    page = np.full((size[1], size[0], 3), colour, np.uint8)
+    x, y = at
+    page[y : y + mark.shape[0], x : x + mark.shape[1]] = mark
+    return page
+
+
+@budget(load="pure")
+def test_key_round_trip():
+    badge = badges.make(crop("badge_likemanga_ink.png"), INK_BOX, 1300, None)
+    back = badges.Badge.from_key(badge.key_text())
+    assert np.array_equal(back.luma, badge.luma), "a key holds the template's luma"
+    assert np.array_equal(back.mask, badge.mask), "a key holds the template's mask"
+    assert (back.width, back.fill) == (1300, None), "a key holds the chapter width and no override"
+    over = badges.Badge.from_key(badges.make(crop("badge_likemanga_ink.png"), INK_BOX, 1300, (1, 2, 3)).key_text())
+    assert over.fill == (1, 2, 3), "a key holds the fill override"
+
+
+@budget(load="pure")
+def test_template_is_the_marks_tight_box():
+    badge = badges.make(crop("badge_likemanga_ink.png"), (0, 0, 300, 80), 1300, None)
+    h, w = badge.luma.shape
+    assert w < 250, f"the named box only selects the mark: template {w} wide, not the box's 300"
+    assert h < 50, f"the named box only selects the mark: template {h} tall, not the box's 80"
+    assert badge.mask[:, 0].any(), "the template starts at the mark's first column"
+    assert badge.mask[0, :].any(), "the template starts at the mark's first row"
+
+
+@pytest.mark.parametrize(
+    ("box", "why"),
+    [((250, 0, 400, 50), "not inside"), ((0, 60, 40, 80), "no mark")],
+)
+@budget(load="pure")
+def test_make_refuses(box, why):
+    with pytest.raises(ValueError, match=why):
+        badges.make(crop("badge_likemanga_ink.png"), box, 1300, None)
+
+
+@budget(load="pure")
+def test_parse_fill_refuses_non_colours():
+    assert badges.parse_fill("0,128,255") == (0, 128, 255), "R,G,B parses"
+    for text in ("1,2", "1,2,256", "a,b,c"):
+        with pytest.raises(ValueError, match="R,G,B"):
+            badges.parse_fill(text)
+
+
+@budget(seconds=1.0, load="pure")
+def test_found_elsewhere_and_blanked_with_its_ring():
+    mark = crop("badge_likemanga_ink.png")
+    badge = badges.make(mark, INK_BOX, 1300, None)
+    page = on_page(mark, (1300, 600), (400, 300), (0, 0, 0))
+    found = badges.find(page, [badge], 1300)
+    assert len(found) == 1, f"the mark pasted elsewhere is found once, got {found}"
+    m = found[0]
+    assert 455 <= m.tight[0] <= 470, f"found where it was pasted (x): {m.tight}"
+    assert 298 <= m.tight[1] <= 306, f"found where it was pasted (y): {m.tight}"
+    assert m.fill == (0, 0, 0), "the fill is the ring's colour"
+    blanked = images.blank(page, m.box, m.fill)
+    assert int(blanked.max()) < 30, "the blank leaves none of the mark"
+
+
+@budget(seconds=1.0, load="pure")
+def test_scaled_with_the_chapter_width():
+    mark = crop("badge_likemanga_ink.png")
+    badge = badges.make(mark, INK_BOX, 1300, None)
+    half = np.asarray(Image.fromarray(mark).resize((mark.shape[1] // 2, mark.shape[0] // 2), Image.Resampling.LANCZOS))
+    page = on_page(half, (650, 400), (100, 100), (0, 0, 0))
+    assert len(badges.find(page, [badge], 650)) == 1, "a chapter half as wide has the mark at half the size"
+
+
+@budget(seconds=1.0, load="pure")
+def test_no_match_on_flat_or_noisy_areas():
+    badge = badges.make(crop("badge_likemanga_ink.png"), INK_BOX, 1300, None)
+    gray = int(np.median(badge.luma[badge.mask]))
+    flat = np.full((600, 1300, 3), gray, np.uint8)
+    assert badges.find(flat, [badge], 1300) == [], "a flat patch of the mark's own colour is no match"
+    rng = np.random.default_rng(7)
+    noise = rng.integers(0, 256, (600, 1300, 1), dtype=np.uint8).repeat(3, axis=2)
+    assert badges.find(noise, [badge], 1300) == [], "noise is no match"
+
+
+@budget(seconds=1.0, load="pure")
+def test_light_mark_two_instances_and_override():
+    mark = crop("badge_mangastic9.png")
+    badge = badges.make(mark, STIC_BOX, 800, None)
+    page = np.full((900, 800, 3), 246, np.uint8)
+    page[100 : 100 + mark.shape[0], 30 : 30 + mark.shape[1]] = mark
+    page[600 : 600 + mark.shape[0], 400 : 400 + mark.shape[1]] = mark
+    found = badges.find(page, [badge], 800)
+    tops = sorted(m.tight[1] for m in found)
+    assert len(found) == 2, f"both copies are found: {[m.tight for m in found]}"
+    assert tops[0] < 200 < tops[1], f"the 2 matches are the 2 copies: {tops}"
+    over = badges.make(mark, STIC_BOX, 800, (10, 20, 30))
+    assert all(m.fill == (10, 20, 30) for m in badges.find(page, [over], 800)), "an override fills every match"
