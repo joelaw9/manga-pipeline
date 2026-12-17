@@ -207,6 +207,8 @@
   .stat-chip.clickable:hover { border-color: var(--accent); }
   .stat-chip.ml-und b { color: #fbbf24; }
   .stat-chip.ml-dis b { color: #f472b6; }
+  .notice { margin: 10px 16px 0; padding: 10px 14px; border: 1px solid var(--warn); border-radius: 8px; background: var(--warn-bg); color: var(--warn); font-size: 13px; }
+  .notice:empty { display: none; }
 
   .impact { display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
   .kavita-links {
@@ -533,6 +535,8 @@
     <option value="flagged">ML: Undecided + Disagrees</option>
     <option value="undecided">ML: Undecided only</option>
     <option value="agrees">ML: Agrees</option>
+    <option value="pending">ML: Not scored yet</option>
+    <option value="error">ML: Scoring failed</option>
     <option value="no_image">ML: Unscored (no image)</option>
     <option value="not_scorable">ML: Not scorable (frame/cut)</option>
   </select>
@@ -580,8 +584,10 @@
     <option value="none">No image</option>
   </select>
   <input type="text" id="searchInput" placeholder="Search ID, series, OCR..." />
+  <button class="btn" id="precacheBtn" title="Recover the images of the next 20 imageless items in this view, in the background">Recover next 20</button>
 </div>
 
+<div class="notice" id="notice"></div>
 <main id="app">Loading...</main>
 
 <div class="modal-backdrop lightbox" id="lightbox">
@@ -593,6 +599,9 @@ let DATA = null;
 let STATE = {};
 let ITEM_CACHE = {};
 let KAVITA_CACHE = {};
+let TRANS = {};  // unit -> its translation (translations.json's entry)
+let IMG_BUST = {};  // unit -> a query string that makes the browser fetch a recovered image again
+let AUTO_KO = localStorage.getItem("review_auto_ko") === "1";
 let FILTERED = [];
 let IDX = 0;
 let PAGE = 0;
@@ -723,7 +732,13 @@ function mlBadgeHtml(item) {
   if (eff === "not_scorable") {
     return `<span class="badge ml-muted">ML n/a (${esc(rep.kind)})</span>`;
   }
-  return `<span class="badge ml-muted">ML pending</span>`;
+  if (eff === "error") {
+    return `<span class="badge ml-muted" title="${esc(m.error || "")}">ML failed (image unreadable)</span>`;
+  }
+  if (eff === "no_image") {
+    return `<span class="badge ml-muted">ML: no image</span>`;
+  }
+  return `<span class="badge ml-muted" title="Scored within ${esc(DATA.ml_meta?.done ? "the next pass (15 min)" : "the first scoring pass, running now")}">ML not scored yet</span>`;
 }
 
 function quickFilterMl(val) {
@@ -820,13 +835,23 @@ function updateHeaderStats() {
   const r = DATA.refresh || {};
   const refresh = r.error ? `<span class="stat-chip flip" title="${esc(r.error)}">Refresh failed (last ${esc(r.at || "never")})</span>`
     : r.done ? `<span class="stat-chip">Counts of ${esc(r.at)}</span>` : `<span class="stat-chip flip">Counts pending (first refresh running)</span>`;
+  const mm = DATA.ml_meta || {};
+  const unscored = Object.values(DATA.decisions).filter(d => d.ml.status === "pending").length;
+  const ml = mm.off ? `<span class="stat-chip">ML scores off</span>`
+    : mm.error ? `<span class="stat-chip flip" title="${esc(mm.error)}">ML scoring failed</span>`
+    : `<span class="stat-chip ml clickable" onclick="quickFilterMl('pending')" title="Model ${esc(mm.model_id || "-")}">ML unscored <b>${unscored}</b>${mm.done ? "" : " (first scoring pass running)"}</span>`;
   document.getElementById("statsRow").innerHTML = `
     <span class="stat-chip">Showing <b>${FILTERED.length}</b> ${UI.mode}</span>
     <span class="stat-chip ok">OK <b>${ok}</b></span>
     <span class="stat-chip">Later <b>${later}</b></span>
     <span class="stat-chip flip">Changed since marked <b>${changed}</b></span>
     ${refresh}
+    ${ml}
+    <span class="stat-chip ml" title="Recovered images of block, probe, page and band decisions not made by ML: ready to backfill into decided/">ML Backfill Ready <b>${DATA.recovered_eligible_count || 0}</b></span>
   `;
+  document.getElementById("notice").textContent = r.done || r.error ? ""
+    : "The first full refresh is running (about 16 minutes). Until it ends there are no chapter or series counts: "
+      + "the list is in decision-id order, not sorted by the chapter or series sorts (the ML sorts work on the scores made so far). This page reloads itself each minute until it ends.";
 }
 
 function imgBadgeHtml(rep) {
@@ -908,7 +933,8 @@ function renderItemDetails(unit) {
     el.innerHTML = `<span style="color:var(--muted); font-size:12px;">Loading details...</span>`;
     fetch(`/api/item/${unit}`).then(r => r.json()).then(j => {
       ITEM_CACHE[unit] = j;
-      if (FILTERED[IDX] && repDecision(FILTERED[IDX]).unit === unit) renderItemDetails(unit);
+      if (j.translation && !TRANS[unit]) TRANS[unit] = j.translation;
+      if (FILTERED[IDX] && repDecision(FILTERED[IDX]).unit === unit) { renderItemDetails(unit); renderKoBox(unit); }
     }).catch(() => {});
     return;
   }
@@ -981,20 +1007,22 @@ function renderFocus() {
         <div class="img-pane">
           <div class="img-pane-head"><span>UNIT (decision #${rep.id})</span><span>Click to zoom</span></div>
           <div class="img-stage">
-            <img src="/api/image/${rep.unit}/unit" alt="unit" onclick="openLightbox(this.src)"
+            <img src="/api/image/${rep.unit}/unit${IMG_BUST[rep.unit] || ""}" alt="unit" onclick="openLightbox(this.src)"
                  onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract unit image.'}))" />
           </div>
         </div>
         <div class="img-pane">
-          <div class="img-pane-head"><span>CONTEXT</span><span></span></div>
+          <div class="img-pane-head"><span>CONTEXT</span><span>${rep.img_source === "recovered" ? `<button class="btn" id="recBtn" style="padding:1px 6px;font-size:11px;" onclick="triggerRecover('${rep.unit}', false)">Recover again</button>` : ""}</span></div>
           <div class="img-stage">
-            <img src="/api/image/${rep.unit}/context" alt="context" onclick="openLightbox(this.src)"
+            <img src="/api/image/${rep.unit}/context${IMG_BUST[rep.unit] || ""}" alt="context" onclick="openLightbox(this.src)"
                  onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract context image.'}))" />
           </div>
         </div>
       </div>`
     : `<div style="padding:32px; text-align:center; background:#0c0e12;">
-        <p style="color:var(--muted); margin:0;">No kept or recovered image for #${rep.id}.</p>
+        <p style="color:var(--muted); margin:0 0 12px;">No kept or recovered image for #${rep.id}.</p>
+        <button class="btn primary" id="recBtn" onclick="triggerRecover('${rep.unit}', false)">Recover from local files</button>
+        <button class="btn" id="suwBtn" onclick="triggerRecover('${rep.unit}', true)">Also try Suwayomi's reader (no library changes)</button>
       </div>`;
 
   app.innerHTML = `
@@ -1058,6 +1086,23 @@ function renderFocus() {
           <pre class="ocr-pre" id="ocrText">${esc(item.ocr_text || rep.ocr_text || "(no OCR text)")}</pre>
         </div>
         <div class="detail-box">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
+            <h3 style="margin:0;">Translation (KO/ZH/JA → EN)</h3>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <label style="font-size:11px; color:var(--muted); display:flex; align-items:center; gap:4px; cursor:pointer;" title="Translate each card as it opens">
+                <input type="checkbox" ${AUTO_KO ? "checked" : ""} onchange="toggleAutoKo(this.checked)" /> Auto
+              </label>
+              <button class="btn primary" id="koBtn" style="padding:3px 8px; font-size:11px;" onclick="translateCurrent(false)" ${rep.img_source === "none" ? "disabled" : ""}>Translate <span class="kbd">T</span></button>
+            </div>
+          </div>
+          <div id="koResult"></div>
+          <div class="ko-manual">
+            <input type="text" id="koManualInput" placeholder="Or paste/type any non-English text..." onkeydown="if(event.key==='Enter') translateManualText()" />
+            <button class="btn" style="padding:4px 8px; font-size:11px;" onclick="translateManualText()">Translate</button>
+          </div>
+          <div id="koManualOut" style="margin-top:5px; font-size:12px; color:#93c5fd;"></div>
+        </div>
+        <div class="detail-box">
           <h3>Details (${item.total_series} series)</h3>
           <div id="itemDetails"></div>
         </div>
@@ -1068,6 +1113,8 @@ function renderFocus() {
 
   renderItemDetails(rep.unit);
   renderKavitaLinks(rep.unit);
+  renderKoBox(rep.unit);
+  if (AUTO_KO && !TRANS[rep.unit] && rep.img_source !== "none") translateCurrent(false);
   prefetchNext();
 }
 
@@ -1195,6 +1242,121 @@ function openLightbox(src) {
   document.getElementById("lightbox").classList.add("open");
 }
 
+// Recover a unit's images (POST /api/recover/<unit>), then reload: the server rescored it.
+async function triggerRecover(unit, suwayomi) {
+  for (const id of ["recBtn", "suwBtn"]) { const b = document.getElementById(id); if (b) b.disabled = true; }
+  const b = document.getElementById(suwayomi ? "suwBtn" : "recBtn");
+  if (b) b.textContent = suwayomi ? "Fetching from Suwayomi..." : "Recovering...";
+  try {
+    const res = await fetch(`/api/recover/${unit}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ suwayomi, force: true }),
+    });
+    const j = await res.json();
+    if (!j.ok) { alert("Recovery failed: " + (j.error || res.status)); return; }
+    if (j.ml_error) alert("Recovered, but scoring it failed: " + j.ml_error);
+    IMG_BUST[unit] = "?v=" + Date.now();
+    delete TRANS[unit];
+    await reloadDataset();
+  } finally {
+    for (const id of ["recBtn", "suwBtn"]) { const b2 = document.getElementById(id); if (b2) b2.disabled = false; }
+  }
+}
+
+// Recover the next 20 imageless items of this view in the background (1 at a time), then reload.
+async function precacheNext() {
+  const units = [];
+  for (let i = IDX; i < FILTERED.length && units.length < 20; i++) {
+    const rep = repDecision(FILTERED[i]);
+    if (rep.img_source === "none") units.push(rep.unit);
+  }
+  if (!units.length) { alert("No imageless items left in this view."); return; }
+  const btn = document.getElementById("precacheBtn");
+  const res = await fetch("/api/precache", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ units }),
+  });
+  const j = await res.json();
+  if (!res.ok) { alert("Not started: " + (j.error || res.status)); return; }
+  if (!j.ok) alert("A recovery run is already going; showing its progress.");
+  btn.disabled = true;
+  const timer = setInterval(async () => {
+    const s = await (await fetch("/api/precache/status")).json();
+    btn.textContent = `Recovering ${s.done}/${s.total} (${s.fail} not found)...`;
+    if (!s.running) {
+      clearInterval(timer);
+      btn.disabled = false;
+      btn.textContent = "Recover next 20";
+      await reloadDataset();
+    }
+  }, 1500);
+}
+
+// Translate the shown item's text (POST /api/translate {unit}): kept in translations.json, read again unless forced.
+async function translateCurrent(force) {
+  if (!FILTERED.length) return;
+  const unit = repDecision(FILTERED[IDX]).unit;
+  const btn = document.getElementById("koBtn");
+  const box = document.getElementById("koResult");
+  if (btn) btn.disabled = true;
+  if (box) box.innerHTML = `<div style="color:var(--muted); font-size:12px;">Reading the text (Korean OCR when needed) and translating...</div>`;
+  try {
+    const res = await fetch("/api/translate", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ unit, force }),
+    });
+    const j = await res.json();
+    if (!res.ok) {
+      if (box) box.innerHTML = `<div style="color:var(--junk); font-size:12px;">${esc(j.error || "Translation failed")}</div>`;
+      return;
+    }
+    TRANS[unit] = j;
+    if (FILTERED[IDX] && repDecision(FILTERED[IDX]).unit === unit) renderKoBox(unit);
+  } finally {
+    const b2 = document.getElementById("koBtn");
+    if (b2) b2.disabled = false;
+  }
+}
+
+async function translateManualText() {
+  const text = document.getElementById("koManualInput")?.value?.trim();
+  if (!text) return;
+  const out = document.getElementById("koManualOut");
+  if (out) out.textContent = "Translating...";
+  const res = await fetch("/api/translate", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+  });
+  const j = await res.json();
+  if (out) out.textContent = res.ok ? ((j.lang ? `[${j.lang}] ` : "") + (j.english || "(empty)")) : ("Error: " + (j.error || res.status));
+}
+
+function toggleAutoKo(checked) {
+  AUTO_KO = checked;
+  localStorage.setItem("review_auto_ko", checked ? "1" : "0");
+  if (checked && FILTERED[IDX]) {
+    const rep = repDecision(FILTERED[IDX]);
+    if (!TRANS[rep.unit] && rep.img_source !== "none") translateCurrent(false);
+  }
+}
+
+function renderKoBox(unit) {
+  const box = document.getElementById("koResult");
+  if (!box) return;
+  const t = TRANS[unit];
+  if (!t) {
+    box.innerHTML = `<div style="color:var(--muted); font-size:12px;">Press <b>T</b> or click <b>Translate</b>.</div>`;
+    return;
+  }
+  if (!t.korean) {
+    box.innerHTML = `<div style="color:var(--muted); font-size:12px;">No text found in the OCR text or by Korean OCR. <a href="#" onclick="translateCurrent(true); return false;">Read again</a></div>`;
+    return;
+  }
+  const srcLabel = { ocr_notes: "from the OCR text", cjk_ocr: "from ZH/JA OCR", korean_ocr: "from Korean OCR" }[t.text_source] || "";
+  const meta = [t.lang, srcLabel].filter(Boolean).join(" · ");
+  box.innerHTML = `
+    ${meta ? `<div style="font-size:11px; color:var(--accent); margin-bottom:4px;">${esc(meta)} · <a href="#" onclick="translateCurrent(true); return false;">again</a></div>` : ""}
+    <div class="ko-eng">${esc(t.english || "(no translation)")}</div>
+    <pre class="ko-raw">${esc(t.korean)}</pre>
+  `;
+}
+
 // The list payload (/api/dataset, short keys) as this page reads it: decisions by id, clusters, marks by id.
 function adapt(raw) {
   const decisions = {};
@@ -1208,7 +1370,7 @@ function adapt(raw) {
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
       img_source: it.img, ocr_text: it.t, pending: it.p && it.tc === undefined,
-      ml: { status: "no_image", ml_verdict: null, prob: null, lin_prob: null },
+      ml: it.ml,
     };
     decisions[String(d.id)] = d;
     (groups[d.cluster_id] ||= []).push(d);
@@ -1226,7 +1388,8 @@ function adapt(raw) {
       img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml,
     };
   });
-  const data = { decisions, clusters, marks: raw.marks, refresh: raw.refresh,
+  const data = { decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
+    recovered_eligible_count: raw.recovered_eligible_count,
     scope_note: "Every active junk decision, read live; counts from the last refresh (all of junk_seen and chapter_edit citations)." };
   return data;
 }
@@ -1255,6 +1418,17 @@ async function reloadDataset() {
   KAVITA_CACHE = {};
   document.getElementById("scopePill").title = DATA.scope_note;
   applyFilters(true);
+  // while the first refresh or the first scoring pass runs, the list reloads itself so counts and scores appear
+  clearTimeout(RELOAD_TIMER);
+  // a failed refresh or scoring pass stops it: its chip says so, and a manual reload shows any later pass
+  const waiting = (!DATA.refresh.done && !DATA.refresh.error) || !(DATA.ml_meta.done || DATA.ml_meta.off || DATA.ml_meta.error);
+  if (waiting) RELOAD_TIMER = setTimeout(autoReload, 60000);
+}
+let RELOAD_TIMER = null;
+// a reload redraws the card: not while a field is being typed in
+function autoReload() {
+  if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) RELOAD_TIMER = setTimeout(autoReload, 15000);
+  else reloadDataset();
 }
 
 // Wire controls
@@ -1284,6 +1458,7 @@ document.getElementById("searchInput").oninput = e => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => { UI.search = e.target.value; IDX = 0; applyFilters(); }, 180);
 };
+document.getElementById("precacheBtn").onclick = precacheNext;
 document.getElementById("lightbox").onclick = () => document.getElementById("lightbox").classList.remove("open");
 
 document.addEventListener("keydown", e => {
@@ -1305,6 +1480,7 @@ document.addEventListener("keydown", e => {
   else if (k === "a") act("ok");
   else if (k === "s") act("flag");
   else if (k === "u") act("clear");
+  else if (k === "t") translateCurrent(false);
 });
 
 reloadDataset();

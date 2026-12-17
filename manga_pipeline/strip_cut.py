@@ -668,7 +668,7 @@ def _build_comicinfo(
 # ---------------------------------------------------------------- dry-run PNG drawing
 
 
-def _render_window(source: Path, layout: StripLayout, lo: int, hi: int) -> Image.Image:
+def render_window(source: Path, layout: StripLayout, lo: int, hi: int) -> Image.Image:
     """Render strip rows [lo, hi) by decoding only the content slices overlapping [lo, hi)."""
     overlapping = [s for s in layout.slices if s.top < hi and s.top + s.th > lo]
     try:
@@ -1095,7 +1095,7 @@ def preview(
         cut_plan = plan_slice_cuts(layout, cut_ranges)
         for cs, ce in cut_ranges:
             lo, hi = max(0, cs - CONTEXT), min(layout.height, ce + CONTEXT)
-            windows.append(((cs, ce), lo, hi, _render_window(source, layout, lo, hi)))
+            windows.append(((cs, ce), lo, hi, render_window(source, layout, lo, hi)))
         if decide:
             blocks, skip_notes = decide_blocks(scan_edges(source, layout), cut_ranges)
         else:
