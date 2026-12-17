@@ -1301,3 +1301,4 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
         assert (rest == arrays[i + 1]).all(), f"page {i + 1}: nothing outside the box changes"
     assert (after[0] == arrays[0]).all(), "an unmarked page stays as it was"
     assert (after[3] == arrays[3]).all(), "an unmarked page stays as it was"
+    assert len(_junk_sweep(world, sid)) == 1, "a blanked box holds no match: a 2nd sweep lists nothing"

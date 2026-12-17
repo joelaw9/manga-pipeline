@@ -501,11 +501,16 @@ def _run_all(pool: Executor, tasks: Sequence[LosslessJob]) -> list[LosslessPage]
 def reshape_kind(edits: plan.PlannedEdits) -> str:
     """Return a rendered chapter's reshape: restitch (a strip), split (stitched, re-sliced), rejoin (crops, joins).
 
-    decode when no edit reshapes (rendered for a JPEG XL page: its pages decoded whole).
+    blank when blanks alone render it; decode when no edit renders (rendered for a JPEG XL page: its pages decoded
+    whole).
     """
     if not plan.edit_renders(edits):
         return "decode"
-    return "restitch" if edits["strip"] else "split" if edits["split"] else "rejoin"
+    if edits["strip"]:
+        return "restitch"
+    if edits["split"]:
+        return "split"
+    return "rejoin" if edits["crop"] or edits["join"] else "blank"
 
 
 def blank_pages(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> dict[str, Path]:

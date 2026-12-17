@@ -9,9 +9,9 @@ find() looks for a chapter's badges on 1 page, in luma (a page convert grayed st
 the chapter's width over its own (1 scale per chapter), its tight box correlated with the page on a copy DOWN times
 smaller, each candidate placed again at full scale and kept when its mean |luma difference| over the mask is at most
 DELTA_MAX and its mask pixels stand out from the ring around it (CONTRAST_SHARE of them differ from the ring's median by
-more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). Matches never overlap, best first. A
-match's blank box is its tight box grown by PAD px; its fill is the ring median around the blank box, or the override.
-Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
+more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). A match never overlaps one found before
+it. A match's blank box is its tight box grown by PAD px; its fill is the ring median around the blank box, or the
+override. Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 """
 
 import base64
@@ -226,7 +226,11 @@ def overlaps(a: images.Box, b: images.Box) -> bool:
 
 
 def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Match]:
-    """Return the badges found on a page (RGB) of a chapter `width` wide, best first, never overlapping."""
+    """Return the badges found on a page (RGB) of a chapter `width` wide, best first.
+
+    A match never overlaps one found before it: badges are searched in the order given, each one's candidates best
+    first.
+    """
     page = luma(rgb)
     h, w = page.shape
     found: list[Match] = []

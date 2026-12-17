@@ -1322,3 +1322,11 @@ def test_lossless_page_records_grayed_true_for_unshrunk_one_channel_gray_png(tmp
     res = image.lossless_page(task)
     assert res["verify"] == "exact", "unshrunk PNG keeps the original bytes"
     assert res["grayed"] is True, "a kept 1-channel L PNG is already gray so grayed stays True"
+
+
+@budget(load="pool")
+def test_a_chapter_rendered_by_blanks_alone_names_its_reshape_blank(tmp_path):
+    members = [("001.png", png(colour(seed=1))), ("002.png", png(colour(seed=2)))]
+    blank = {"page": 1, "box": [0, 0, 10, 10], "fill": [255, 255, 255]}
+    p = Chapter(tmp_path, members).plan({**NO_EDIT, "blank": [blank]})
+    assert image.reshape_kind(p.edits) == "blank", "blanks alone reshape nothing: the reshape says blank, not rejoin"

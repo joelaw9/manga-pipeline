@@ -1014,10 +1014,13 @@ def test_a_scan_is_current_only_while_it_searched_exactly_the_series_badges(site
 
 
 @budget(load="db", seconds=30)
-def test_a_badge_decision_blanks_each_match_with_a_note(site):
+@pytest.mark.parametrize("layout", ["pages", "strip"])
+def test_a_badge_decision_blanks_each_match_with_a_note(site, layout):
     site.download("Alpha", 2, inked_cbz(2, {1, 2}))
     site.download("Alpha", 3, inked_cbz(3, {3}))
     run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE series_conversion SET layout = %s", (layout,))
     record_badge(site, inked(21))
     run_part(site.cfg, process)
     got = edits(site)

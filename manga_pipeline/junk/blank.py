@@ -119,7 +119,18 @@ def _inputs(conn: db.Connection, args: BlankArgs) -> _Inputs:
         msg = f"chapter {args.chapter}: a box in strip rows names a strip series' chapter: name CHAPTER:PAGE"
         raise workflow.Refused(msg)
     key = store.series_key(series)
-    return _Inputs(chapter, key, series["layout"], store.Decisions(conn, key).badges(), state(conn, key))
+    return _Inputs(chapter, key, series["layout"], _badges(conn, key), state(conn, key))
+
+
+def _badges(conn: db.Connection, key: str) -> dict[str, tuple[db.Row, badges.Badge]]:
+    """Return the series' active badge decisions by badge id, each with its badge (read alone: no store index)."""
+    rows = conn.execute(
+        sql.SQL("SELECT * FROM junk_decision WHERE series_key = %s AND kind = 'badge' AND {} ORDER BY id").format(
+            store.ACTIVE
+        ),
+        (key,),
+    ).fetchall()
+    return {store.badge_id(r["key"]): (r, badges.Badge.from_key(r["key"])) for r in rows}
 
 
 def _download(cfg: config.Config, chapter: db.Row) -> Path:
@@ -140,12 +151,26 @@ def _download(cfg: config.Config, chapter: db.Row) -> Path:
 
 
 class _Pages(NamedTuple):
-    """A chapter's content pages decoded: their download indexes, RGB arrays, and the chapter's most common width."""
+    """A chapter's content pages: their download indexes and bytes, the chapter's most common width, their strip lay.
+
+    Pages are kept encoded and decoded 1 at a time (`_decode`): a long strip decoded whole would not fit in memory.
+    """
 
     indexes: list[int]
-    rgbs: list[np.ndarray]
+    raws: list[bytes]
     width: int
     laid: list[strip.LaidPage]
+
+
+def _decode(chapter: db.Row, raw: bytes) -> np.ndarray:
+    """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
+    try:
+        return np.asarray(images.open_flat(raw)[0].convert("RGB"))
+    except band_cut.DECODE_ERRORS as e:
+        if errors.is_share_error(e):
+            raise
+        msg = f"chapter {chapter['id']}: cannot decode a page ({e})"
+        raise workflow.Refused(msg) from None
 
 
 def _pages(cfg: config.Config, chapter: db.Row) -> _Pages:
@@ -155,7 +180,8 @@ def _pages(cfg: config.Config, chapter: db.Row) -> _Pages:
         with zipfile.ZipFile(path) as z:
             names = archive.archive_pages(z.namelist())
             content = strip.content_indexes(names)
-            rgbs = [np.asarray(images.open_flat(z.read(names[i]))[0].convert("RGB")) for i in content]
+            raws = [z.read(names[i]) for i in content]
+            sizes = [images.dimensions(r) or images.open_flat(r)[0].size for r in raws]
     except band_cut.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
@@ -164,8 +190,8 @@ def _pages(cfg: config.Config, chapter: db.Row) -> _Pages:
     if not content:
         msg = f"chapter {chapter['id']}: it has no content page"
         raise workflow.Refused(msg)
-    width, laid, _ = strip.strip_layout([(a.shape[1], a.shape[0]) for a in rgbs])
-    return _Pages(content, rgbs, width, laid)
+    width, laid, _ = strip.strip_layout(sizes)
+    return _Pages(content, raws, width, laid)
 
 
 def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box]:
@@ -194,6 +220,7 @@ class _Plan(NamedTuple):
 
     inputs: _Inputs
     badge: badges.Badge
+    rgb: np.ndarray  # the named page, decoded
     page: int
     box: images.Box
     found: list[list[badges.Match]]
@@ -205,17 +232,22 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
         inp = _inputs(conn, args)
     pages = _pages(cfg, inp.chapter)
     n, box = _on_page(args, pages)
+    rgb = _decode(inp.chapter, pages.raws[n])
     try:
-        badge = badges.make(pages.rgbs[n], box, pages.width, args.fill)
+        badge = badges.make(rgb, box, pages.width, args.fill)
     except ValueError as e:
         msg = f"chapter {args.chapter}: {e}"
         raise workflow.Refused(msg) from None
     key = badge.key_text()
-    held = inp.badges.get(store.badge_id(key))
-    if held is not None:
-        msg = f"chapter {args.chapter}: this badge is recorded already (decision {held[0]['id']})"
-        raise workflow.Refused(msg)
-    found = [badges.find(rgb, [badge], pages.width) for rgb in pages.rgbs]
+    held = list(inp.badges.values())
+    for m in badges.find(rgb, [b for _, b in held], pages.width):
+        if badges.overlaps(m.tight, box):
+            msg = (
+                f"chapter {args.chapter}: badge decision {held[m.badge][0]['id']} already blanks this mark:"
+                " junk undo its act first to name it anew (another box or --fill)"
+            )
+            raise workflow.Refused(msg)
+    found = [badges.find(_decode(inp.chapter, r), [badge], pages.width) for r in pages.raws]
     if not any(badges.overlaps(m.tight, box) for m in found[n]):
         msg = (
             f"chapter {args.chapter}: the mark is not found again inside its own box: name a box tight around the"
@@ -225,7 +257,7 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
     form: Json = ["blank", args.chapter, pages.indexes[n], list(box), key]
     value: Json = [form, inp.state, [args.chapter, inp.chapter["content_digest"]]]
     digest = hashlib.sha256(chains.text(value).encode()).hexdigest()[: cut.DIGEST_HEX]
-    return _Plan(inp, badge, pages.indexes[n], box, found, digest), pages
+    return _Plan(inp, badge, rgb, pages.indexes[n], box, found, digest), pages
 
 
 def _sheet(rgb: np.ndarray, box: images.Box, found: list[badges.Match]) -> Image.Image:
@@ -276,7 +308,7 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     n = pages.indexes.index(plan.page)
     with cut.workspace(cfg) as work:
         path = work / f"blank-{args.chapter}-{plan.page}.png"
-        _sheet(pages.rgbs[n], plan.box, plan.found[n]).save(path)
+        _sheet(plan.rgb, plan.box, plan.found[n]).save(path)
     return [*_lines(args, plan, pages), f"sheet: {path}", f"digest: {plan.digest} (record it with --record DIGEST)"]
 
 
@@ -312,7 +344,7 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
     name = candidates.decided_folder_name(inp.key, "badge", key, f"c{args.chapter}-{uuid.uuid4().hex[:8]}")
     with workflow.share_errors():
         written = candidates.write_decided_images(
-            cfg, name, _unit(pages.rgbs[n], mine), _sheet(pages.rgbs[n], plan.box, plan.found[n]), info
+            cfg, name, _unit(plan.rgb, mine), _sheet(plan.rgb, plan.box, plan.found[n]), info
         )
     try:
         with db.transaction(conn):

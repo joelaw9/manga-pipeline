@@ -2,12 +2,14 @@
 
 from contextlib import closing
 
+import numpy as np
 import pytest
 
 from manga_pipeline import config, db, intake, process, workflow
 from manga_pipeline.junk import blank, candidates, ocr, store
 
 from tests.builders import run_part
+from tests.pages import manga_page
 from tests.test_junk_stage import INK_AT, INK_BOX, Site, inked_cbz
 from tests.timing import budget
 
@@ -62,8 +64,10 @@ def test_a_stale_digest_or_a_recorded_badge_is_refused(site):
         with pytest.raises(workflow.Refused, match="stale"):
             blank.record(site.cfg, conn, args, "0" * 16)
         blank.record(site.cfg, conn, args, digest)
-    with pytest.raises(workflow.Refused, match="recorded already"):
+    with pytest.raises(workflow.Refused, match="already blanks this mark"):
         blank.propose(site.cfg, args)
+    with pytest.raises(workflow.Refused, match="already blanks this mark"):
+        blank.propose(site.cfg, blank.parse(f"{chapter_id(site)}:2", BOX, "255,0,0"))  # another fill: still the mark
     with closing(db.connect(site.cfg)) as conn:
         assert store.Decisions(conn, "Alpha").badges(), "the 1 badge stays"
 
@@ -81,3 +85,37 @@ def test_a_stale_digest_or_a_recorded_badge_is_refused(site):
 def test_a_box_that_names_no_badge_is_refused(site, where, box, fill, why):
     with pytest.raises(workflow.Refused, match=why):
         blank.propose(site.cfg, blank.parse(where.format(c=chapter_id(site)), box, fill))
+
+
+@budget(load="db", seconds=20)
+def test_a_badge_written_between_the_proposal_rebuilt_and_its_transaction_is_refused(site, monkeypatch):
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None)
+    digest = digest_of(blank.propose(site.cfg, args))
+    real, calls = blank.state, []
+
+    def state(conn, key):
+        calls.append(key)
+        return real(conn, key) if len(calls) == 1 else [-1]  # the 2nd read, in the transaction, sees another badge
+
+    monkeypatch.setattr(blank, "state", state)
+    with closing(db.connect(site.cfg)) as conn:
+        with pytest.raises(workflow.Refused, match="stale"):
+            blank.record(site.cfg, conn, args, digest)
+        assert not store.Decisions(conn, "Alpha").badges(), "nothing is written"
+
+
+@budget(load="db", seconds=20)
+def test_a_strip_box_in_strip_rows_names_its_page_and_finds_the_mark(site):
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE series_conversion SET layout = 'strip'")
+    h = inked_cbz_page_height()
+    x0, y0, x1, y1 = map(int, BOX.split(","))
+    args = blank.parse(str(chapter_id(site)), f"{x0},{y0 + h},{x1},{y1 + h}", None)
+    lines = blank.propose(site.cfg, args)
+    assert lines[0].startswith(f"chapter {chapter_id(site)} page 1:"), f"rows inside page 1 name page 1: {lines}"
+    assert any(x.startswith("found 2 times in the chapter") for x in lines), lines
+
+
+def inked_cbz_page_height():
+    """Return the height of the fixture's manga pages (all the same size, so a strip lays them at their own size)."""
+    return np.asarray(manga_page(seed=0)).shape[0]

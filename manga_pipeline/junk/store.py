@@ -833,8 +833,12 @@ def _check(r: Decision) -> None:
         msg = f"a badge decision must be series-scoped junk: {r}"
         raise ValueError(msg)
     key = _checked_key(r)
-    signature = key is not None and r["kind"] in SIGNATURE_KINDS and is_signature(key)
-    if signature and key is not None and is_signature(key) and not (math.isfinite(key[1]) and key[1] > 0):
+    if (
+        key is not None
+        and r["kind"] in SIGNATURE_KINDS
+        and is_signature(key)
+        and not (math.isfinite(key[1]) and key[1] > 0)
+    ):
         msg = f"a decision key whose aspect is no positive number (the store index bins it by aspect): {r}"
         raise ValueError(msg)
     if unsignable(r["kind"], r["key"]):
