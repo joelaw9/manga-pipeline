@@ -1,6 +1,6 @@
 # Deploy (LXC and Windows)
 
-Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"; `official-copies`: `scripts/queue_official_copies.py` weekly, SPEC "Source review"). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the 3 secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
+Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"; `official-copies`: `scripts/queue_official_copies.py` weekly, SPEC "Source review"), and the LXC's 1 long-running service, `manga-pipeline-review.service` (the human review tool, below). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
 
 ## Install
 
@@ -30,6 +30,8 @@ systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-{intake,process
 systemctl daemon-reload
 ```
 
+The human review tool's service is linked and started apart: see "Human review tool".
+
 Start the timers (only at the plan's start step):
 
 ```bash
@@ -48,14 +50,39 @@ A command by hand runs from the checkout (the program is not packaged) with the 
 
 ## Deploy or change a shared setting
 
-1. `state pause` on any machine (by hand, as above, `state pause` in place of `status`): it pauses every timer's and task's run and returns once none is still running, printing how many it waits for each minute. Manual commands keep working. Timers and tasks stay enabled.
+1. On the LXC, `systemctl stop manga-pipeline-review` (the human review tool: it takes no lock, so `state pause` does not stop it). Then `state pause` on any machine (by hand, as above, `state pause` in place of `status`): it pauses every timer's and task's run and returns once none is still running, printing how many it waits for each minute. Manual commands keep working. Timers and tasks stay enabled.
 2. Pull and install on all 3 machines (using each machine's install groups above); `systemctl daemon-reload` on the LXC; edit the configs right after the pull, with `python -m scripts.set_config KEY=VALUE ...` from the checkout (a key the program dropped removed in the same call, `--remove KEY`) (`python -m scripts.set_config workflow.attempt_limit=5`; on the LXC, with the env file loaded as for the other hand commands: `( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m scripts.set_config workflow.attempt_limit=5 )`): a scheduled run started between the 2 fails its config check (exit 2) and does nothing. A run started mid-pull may fail on import (exit 1), touching nothing. On Windows, a `pip install` that fails on a file in use is run again.
 3. `state version --yes` on Celestia only.
 4. `state resume`. Timers and tasks stopped on purpose before the deploy (junk review, say) stay as they were.
 5. Each machine's next `process` checks the version (exit 4 before any work if it differs).
 6. Run `watch` by hand: it must exit 0 (a config or schema every command refuses is reported by nothing else); `status` shows no pause.
+7. On the LXC, `systemctl start manga-pipeline-review`.
 
 A machine-local setting (SPEC "Config") changes on its own machine with `scripts/set_config.py`, without a pause or `state version`.
+
+## Human review tool
+
+`manga-pipeline-review.service` runs `scripts/human_review/server.py` on the LXC, bound to `0.0.0.0:8765` for the LAN (`Type=simple`, `Restart=on-failure`, `Nice=10`). It takes no lock and is not paused by `state pause`: its writes are `junk` acts and the `reviewed` tag, which take none. OCR and scoring run on the cpu, never the GPU `process` uses. When the database's fleet version or schema steps change under it (a deploy that skipped step 1), its next act or refresh exits 1 and systemd starts the code on disk 30 s later. It refuses to start (exit 2, retried every 30 s) bound beyond loopback with no `review.token` or one under 32 characters or with other than URL-safe characters, with an empty `--allow-host`, or while the database's fleet version is not its code's (`state version` not yet run).
+
+`pipeline.env` holds 2 lines for it: `MANGA_PIPELINE_REVIEW_TOKEN=<token>` (a secret: make it with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`, never in a session or log) and `REVIEW_ALLOW_HOST=<LXC IP>:8765` (the address a browser uses; the unit also serves `<hostname>:8765`, systemd's `%H`). A browser's Host must be one of those 2, case-blind (or `127.0.0.1:8765` / `localhost:8765`): a name with a DNS suffix (`<hostname>.lan`) is refused unless it is the one `REVIEW_ALLOW_HOST` names.
+
+Install once, after the env lines:
+
+```bash
+systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-review.service
+```
+
+```bash
+systemctl daemon-reload
+```
+
+```bash
+systemctl enable --now manga-pipeline-review
+```
+
+Open `http://<LXC IP>:8765/?token=<token>` once per browser: it sets an `HttpOnly; SameSite=Strict` cookie (400 days) and redirects to `/`. Every other request without the cookie gets 401. Paste the link into the address bar or a bookmark: a link clicked on another site is refused (401 or 403: no strict cookie on a cross-site request) until it is opened from the address bar. Logs: `journalctl -u manga-pipeline-review` and `human-review.log` in `logging.dir`; no line holds a query string.
+
+Known limits: plain HTTP on the LAN, so the token and cookie are readable on the wire; the token link stays in the browser's history. A changed token takes effect at the next start (`systemctl restart manga-pipeline-review`) and every browser opens the new link.
 
 ## Junk review smoke test
 
