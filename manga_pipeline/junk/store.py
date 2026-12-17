@@ -27,6 +27,7 @@ A decision carries a set of tags (TAGS, SPEC "Junk decisions", decisions): facts
 """
 
 import functools
+import hashlib
 import itertools
 import logging
 import math
@@ -38,13 +39,18 @@ from numpy.typing import NDArray
 
 from manga_pipeline import db, images
 from manga_pipeline.db import sql
-from manga_pipeline.junk import chains, frames, marks
+from manga_pipeline.junk import badges, chains, frames, marks
 
 log = logging.getLogger(__name__)
 
 GLOBAL = ""
-KINDS = ("block", "probe", "piece", "page", "band", "frame", "logo", "cut")  # cut: a cut decision (junk.chains)
-UNMIXED_KINDS = ("frame", "logo", "cut")  # kinds that take no mixed mark: no 1 cut takes a watermark over many pages
+KINDS = ("block", "probe", "piece", "page", "band", "frame", "logo", "cut", "badge")  # cut: junk.chains; badge: badges
+UNMIXED_KINDS = (
+    "frame",
+    "logo",
+    "cut",
+    "badge",
+)  # kinds that take no mixed mark: no 1 cut takes a watermark over many pages
 # A unit's kind -> the kinds of the decisions that decide it (the bulk converter's junk.UNIT_KINDS).
 DECIDING: dict[str, tuple[str, ...]] = {
     "block": ("block", "probe"),
@@ -107,6 +113,11 @@ def trains(alias: str) -> sql.Composable:
     ).format(a=sql.Identifier(alias), t=sql.Literal(NO_TRAIN))
 
 
+def badge_id(key: str) -> str:
+    """Return a badge decision's id: the md5 of its key text, as a scan's badge search names it (junk_scan.badges)."""
+    return hashlib.md5(key.encode(), usedforsecurity=False).hexdigest()
+
+
 def is_active(row: db.Row) -> bool:
     """Return whether a decision row is active (ACTIVE, for a row read already)."""
     return row["superseded_by"] is None and row["retired_by"] is None
@@ -152,7 +163,13 @@ def unsignable(kind: str, text: str) -> bool:
 
 
 def parse_key(kind: str, text: str) -> ParsedKey:
-    """Return a decision key's text parsed for kind: a frame, a logo template, else a signature."""
+    """Return a decision key's text parsed for kind: a frame, a logo template, else a signature.
+
+    A badge's key is no unit's (ValueError): it is looked up whole (Decisions.badges).
+    """
+    if kind == "badge":
+        msg = "a badge decision's key matches no unit: it is looked up whole (Decisions.badges)"
+        raise ValueError(msg)
     if kind == "frame":
         return frames.from_key(text)
     if kind == "logo":
@@ -334,6 +351,7 @@ class Index:
         """File active decision rows and unsure candidates, each key parsed."""
         self._own: dict[str, list[Keyed]] = {}
         self._cuts: dict[str, list[db.Row]] = {}
+        self._badges: dict[str, dict[str, tuple[db.Row, badges.Badge]]] = {}
         self._bins: dict[tuple[str, int, int], list[_Binned]] = {}
         self._ordered: dict[str, list[Keyed]] = {}
         self._by_kind: dict[str, list[Keyed]] = {}
@@ -342,6 +360,12 @@ class Index:
         self._globals: tuple[list[Keyed], list[Keyed], _Table, _Table] | None = None
         self._unsure: dict[str, list[tuple[str, ParsedKey]]] = {}
         for row in sorted(rows, key=lambda r: r["id"], reverse=True):  # newest id first: lookup order's tie order
+            if row["kind"] == "badge":  # looked up by its exact key alone (badges)
+                self._badges.setdefault(row["series_key"], {})[badge_id(row["key"])] = (
+                    row,
+                    badges.Badge.from_key(row["key"]),
+                )
+                continue
             key = parse_key(row["kind"], row["key"])
             if row["kind"] == "cut":
                 self._cuts.setdefault(row["series_key"], []).append(row)
@@ -379,6 +403,10 @@ class Index:
     def cuts(self, key: str) -> list[db.Row]:
         """Return the active cut decisions of series key `key`, oldest first (decided_at, then id)."""
         return self._cuts.get(key, [])
+
+    def badges(self, key: str) -> dict[str, tuple[db.Row, badges.Badge]]:
+        """Return the active badge decisions of series key `key` by their badge_id, each with its badge."""
+        return self._badges.get(key, {})
 
     def binned(self, kinds: Iterable[str], tiles: int, aspect: float) -> list[_Binned]:
         """Return the signature rows of these kinds with `tiles` tiles in aspect's bin and its 2 neighbours."""
@@ -680,6 +708,10 @@ class Decisions:
         """Return the series' active cut decisions, oldest first (decided_at, then id): the cut pool (junk.anchored)."""
         return list(self._cuts)
 
+    def badges(self) -> dict[str, tuple[db.Row, badges.Badge]]:
+        """Return the series' active badge decisions by badge_id, each with its badge (series-scoped only)."""
+        return self._index.badges(self.series_key)
+
     def decide(self, kind: str, key: ParsedKey) -> db.Row | None:
         """Return the deciding row for a unit of `kind` with parsed key `key`, or None (undecided).
 
@@ -797,12 +829,16 @@ def _check(r: Decision) -> None:
     if r["decider"] == ML and (r["series_key"] == GLOBAL or r["verdict"] != "junk"):
         msg = f"an ml decision must be series-scoped junk: {r}"
         raise ValueError(msg)
-    try:
-        key = parse_key(r["kind"], r["key"])
-    except (ValueError, OSError) as e:  # OSError: a logo key's PNG that does not open
-        msg = f"a decision key that does not parse as a {r['kind']} key: {r}"
-        raise ValueError(msg) from e
-    if r["kind"] in SIGNATURE_KINDS and is_signature(key) and not (math.isfinite(key[1]) and key[1] > 0):
+    if r["kind"] == "badge" and (r["series_key"] == GLOBAL or r["verdict"] != "junk"):
+        msg = f"a badge decision must be series-scoped junk: {r}"
+        raise ValueError(msg)
+    key = _checked_key(r)
+    if (
+        key is not None
+        and r["kind"] in SIGNATURE_KINDS
+        and is_signature(key)
+        and not (math.isfinite(key[1]) and key[1] > 0)
+    ):
         msg = f"a decision key whose aspect is no positive number (the store index bins it by aspect): {r}"
         raise ValueError(msg)
     if unsignable(r["kind"], r["key"]):
@@ -815,11 +851,23 @@ def _check(r: Decision) -> None:
     if tags != [t for t in TAGS if t in tags]:  # also refuses a repeated or unknown tag
         msg = f"tags {tags!r}: not distinct tags of {TAGS} in that order: {r}"
         raise ValueError(msg)
-    if NO_TRAIN in tags and (r["decider"] == ML or r["kind"] == "cut"):
-        msg = f"an ml or cut decision carries no no-train tag (neither trains): {r}"
+    if NO_TRAIN in tags and (r["decider"] == ML or r["kind"] in ("cut", "badge")):
+        msg = f"an ml, cut or badge decision carries no no-train tag (none trains): {r}"
         raise ValueError(msg)
     _check_mixed(r)
     _check_chain(r)
+
+
+def _checked_key(r: Decision) -> ParsedKey | None:
+    """Return a decision's key parsed (parse_key), None for a badge's (checked whole); ValueError for one that fails."""
+    try:
+        if r["kind"] != "badge":
+            return parse_key(r["kind"], r["key"])
+        badges.Badge.from_key(r["key"])
+    except (ValueError, OSError) as e:  # OSError: a logo or badge key's PNG that does not open
+        msg = f"a decision key that does not parse as a {r['kind']} key: {r}"
+        raise ValueError(msg) from e
+    return None
 
 
 def _check_mixed(r: Decision) -> None:

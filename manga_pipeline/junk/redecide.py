@@ -61,8 +61,11 @@ def _checked(conn: db.Connection, ids: Sequence[int], verdict: str, *, copies: b
     _distinct(ids)
     rows = _rows(conn, ids)
     for row in rows:
-        if row["kind"] == "cut":
-            msg = f"junk decision {row['id']} is a cut decision: it changes only by junk undo of the act that wrote it"
+        if row["kind"] in ("cut", "badge"):
+            msg = (
+                f"junk decision {row['id']} is a {row['kind']} decision: "
+                "it changes only by junk undo of the act that wrote it"
+            )
             raise Refused(msg)
         if row["verdict"] == verdict and not (copies and row["series_key"] != store.GLOBAL):
             msg = f"junk decision {row['id']} is {verdict} already"
@@ -137,8 +140,8 @@ def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = 
     _distinct(ids)
     mark = not clear
     for row in _rows(conn, ids):
-        if row["decider"] == store.ML or row["kind"] == "cut":
-            what = "an ml" if row["decider"] == store.ML else "a cut"
+        if row["decider"] == store.ML or row["kind"] in ("cut", "badge"):
+            what = "an ml" if row["decider"] == store.ML else f"a {row['kind']}"
             msg = f"junk decision {row['id']} is {what} decision: it never trains, so it takes no no-train tag"
             raise Refused(msg)
         if (store.NO_TRAIN in row["tags"]) == mark:

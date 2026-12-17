@@ -29,7 +29,7 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import auto_rules, frames, logo_units, ml_scorer, ocr, store
+from manga_pipeline.junk import auto_rules, badges, frames, logo_units, ml_scorer, ocr, store
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +167,8 @@ class PageScan(TypedDict):
     rows: dict[str, list[str]]
     aspects: list[float]
     marks: list[logo_units.Logo]
+    badge_keys: list[str]  # the badge ids searched (store.badge_id), sorted: the current-scan test compares them
+    badges: list[badges.Found]  # the matches found (badges.search_pages)
     edge_ocr: NotRequired[dict[str, str]]
     clip_sha: NotRequired[str]
     edge_clip: NotRequired[dict[str, str]]
@@ -197,6 +199,8 @@ class SplitScan(TypedDict):
     split: Literal[True]
     pages: int | None
     marks: list[logo_units.Logo]
+    badge_keys: list[str]  # as PageScan's
+    badges: list[badges.Found]
     offers: NotRequired[SplitOffers]
 
 
@@ -894,7 +898,7 @@ def scan(
     page = _OnePage(paths)
     split = split_of(lambda k: page(content[k]), csizes, aspects)
     if split is not None:
-        return {"layout": "pages", "split": True, "pages": split.pages, "marks": []}
+        return {"layout": "pages", "split": True, "pages": split.pages, "marks": [], "badge_keys": [], "badges": []}
     shape = strip.series_shape(aspects)
     white = [i for i in content if uniform[i] and is_white(page(i))]
     bands = _band_pages(names, content, csizes, shape, page)
@@ -931,6 +935,8 @@ def scan(
         "rows": rows,
         "aspects": list(aspects or []),
         "marks": logos,
+        "badge_keys": [],  # chapter_scan.scan_pages searches the badges
+        "badges": [],
         "edge_ocr": {},
     }
 

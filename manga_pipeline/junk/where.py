@@ -27,6 +27,8 @@ def decided_by(conn: db.Connection, row: db.Row, series: Sequence[str] = ()) -> 
     A series decision's in its series and in every other series where it is one of the decisions whose agreement
     decides the unit; a global one's in `series`, or, when none is named, in every series.
     """
+    if row["kind"] == "badge":  # no sighted unit: a badge blanks by its scan's search (chapter_scan.apply)
+        return []
     kinds = [unit for unit, agreeing in store.AGREE_KINDS.items() if row["kind"] in agreeing]
     scope = list(series) if row["series_key"] == store.GLOBAL and series else None  # None: every series
     query = "SELECT DISTINCT series_key, kind, key, identity FROM junk_seen WHERE kind = ANY(%s)"

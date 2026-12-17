@@ -337,6 +337,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
     (chapter_scan.offer_problems) or that a keep decision decides (_kept_offers) is needs_human.
     """
     offered = offers(ctx.conn, chapter)
+    want = chapter_scan.wanted(store.Decisions(ctx.conn, key))
     embed = _clip_embedder(ctx.cfg)
     work = _scratch(ctx, chapter)
     try:
@@ -351,7 +352,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
         sc: chapter_scan.Scan
         if layout == "strip":
             junk = ctx.cfg["junk"]
-            sc = chapter_scan.scan_strip(pages, junk["ocr_device"], junk["ocr_workers"], embed=embed)
+            sc = chapter_scan.scan_strip(pages, junk["ocr_device"], junk["ocr_workers"], want=want, embed=embed)
             nul = _nul_rows(sc)
             if nul:  # PostgreSQL's jsonb cannot hold it: storing the scan would fail every claim query
                 rows = ", ".join(f"{s}-{e}" for s, e in nul)
@@ -367,6 +368,7 @@ def scan(ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str) -> wo
                 pages,
                 uniform,
                 _aspects(ctx, series, sizes),
+                want,
                 chapter_scan.PageScanOptions(
                     page_units.PageOffers(offered.pages, offered.bands),
                     read_ocr,
@@ -563,7 +565,10 @@ def _done(
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
         text = db.one_row(conn, "SELECT notes FROM chapter WHERE id = %s", (chapter["id"],))[0]
         before = workflow.read_notes(text or "[]")
-        notes = with_rest_note(before, rest_note(members))
+        notes = [
+            *(n for n in with_rest_note(before, rest_note(members)) if not n.startswith(chapter_scan.BADGE_NOTE)),
+            *chapter_scan.badge_notes(applied.hits),
+        ]
         if notes != before:
             conn.execute(
                 "UPDATE chapter SET notes = %s WHERE id = %s", (json.dumps(notes) if notes else None, chapter["id"])

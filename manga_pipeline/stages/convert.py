@@ -455,7 +455,7 @@ class _Pages:
 def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool) -> _Pages:
     """Make the pages the encode and the calibration read.
 
-    Logo blanks apply to the AVIF outcomes and a rendered lossless one; calibration samples take the unblanked pages
+    Blanks apply to both outcomes of the rendered chapter they make; calibration samples take the unblanked pages
     (as the bulk converter), so a rendered chapter with blanks is rendered unblanked too when a group wants its samples
     (sampling).
     """

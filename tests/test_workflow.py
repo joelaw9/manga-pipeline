@@ -576,7 +576,10 @@ def test_charge_waits_skips_chapters_of_out_of_scope_and_needs_human_series(ctx)
     )
 
 
-CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "real_pages": true}'
+CURRENT_PAGE_SCAN = (
+    '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {},'
+    ' "real_pages": true}'
+)
 
 
 @budget(load="db")
@@ -585,9 +588,12 @@ CURRENT_PAGE_SCAN = '{"marks": [], "layout": "pages", "split": false, "halves": 
     [
         None,
         '{"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}',
-        '{"marks": [], "layout": "pages", "split": false, "edge_ocr": {}}',
-        '{"marks": [], "layout": "pages", "split": false, "halves": []}',
-        '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}}',
+        '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "edge_ocr": {}}',
+        '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": []}',
+        (
+            '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [],'
+            ' "edge_ocr": {}}'
+        ),
     ],
     ids=[
         "current-scan",
@@ -632,7 +638,10 @@ def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(c
         (CURRENT_PAGE_SCAN, True),  # missing clip_sha -> stale
         (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "old"}', True),
         (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "want"}', False),
-        ('{"marks": [], "layout": "pages", "split": true, "pages": null}', False),  # split page scan needs no clip_sha
+        (
+            '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": true, "pages": null}',
+            False,
+        ),  # split page scan needs no clip_sha
     ],
     ids=["missing-clip-sha", "mismatched-clip-sha", "matching-clip-sha", "split-page-scan"],
 )

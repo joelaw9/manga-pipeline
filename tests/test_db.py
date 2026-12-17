@@ -29,6 +29,7 @@ from tests.timing import budget
 
 SHIPPED = db.SCHEMA
 SHIPPED_STEPS = sorted(p.stem for p in SHIPPED.glob("*.sql"))
+BADGES = {"badge_keys": [], "badges": []}  # what step 0111 gives every stored scan
 BUILD = 3.0  # budget of a test that builds a database from no schema (8 steps), in its body or its teardown
 
 
@@ -827,9 +828,10 @@ def test_step_0081_gives_stored_split_scans_and_every_edit_their_null_page_count
     with closing(db.connect(cfg)) as conn:
         got = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
         edits = [json.loads(r[0]) for r in conn.execute("SELECT edit FROM chapter_edit ORDER BY chapter_id")]
-    assert got == [{"layout": "pages", "split": True, "marks": [], "pages": None}, {**json.loads(scans[1])}], (
-        "a split scan gains its null page count (a stitched chapter's); any other scan is unchanged"
-    )
+    assert got == [
+        {"layout": "pages", "split": True, "marks": [], "pages": None, **BADGES},
+        {**json.loads(scans[1]), **BADGES},
+    ], "a split scan gains its null page count (a stitched chapter's); any other scan is unchanged"
     assert edits == [{"split": False, "split_pages": None}] * 2, "every edit gains its null"
 
 
@@ -871,12 +873,12 @@ def test_step_0091_gives_kept_unsplit_page_scans_no_halved_pairs_and_leaves_junk
         kept = [r[0] for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
         live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
     assert [None if k is None else json.loads(k) for k in kept] == [
-        {**json.loads(scans[0]), "halves": []},
-        json.loads(scans[1]),
-        {**json.loads(scans[2]), "short": []},
+        {**json.loads(scans[0]), "halves": [], **BADGES},
+        {**json.loads(scans[1]), **BADGES},
+        {**json.loads(scans[2]), "short": [], **BADGES},
         None,
     ], "a kept unsplit page scan gains no halved pairs (a strip one no short blocks: 0092); split, absent unchanged"
-    assert live == [json.loads(s) for s in scans], "junk_scan rows are left as they are, to be scanned again"
+    assert live == [{**json.loads(s), **BADGES} for s in scans], "junk_scan rows are left as they are (0111 aside)"
 
 
 @budget(BUILD, load="db")
@@ -907,10 +909,10 @@ def test_step_0092_gives_kept_strip_scans_no_short_blocks_and_leaves_junk_scans(
     with closing(db.connect(cfg)) as conn:
         kept = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
         live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
-    assert kept == [{**json.loads(scans[0]), "short": []}, json.loads(scans[1])], (
+    assert kept == [{**json.loads(scans[0]), "short": [], **BADGES}, {**json.loads(scans[1]), **BADGES}], (
         "a kept strip scan gains no short blocks; a page scan is unchanged"
     )
-    assert live == [json.loads(s) for s in scans], "junk_scan rows are left as they are, to be scanned again"
+    assert live == [{**json.loads(s), **BADGES} for s in scans], "junk_scan rows are left as they are (0111 aside)"
 
 
 @budget(BUILD, load="db")

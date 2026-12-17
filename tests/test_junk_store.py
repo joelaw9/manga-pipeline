@@ -9,11 +9,13 @@ from typing import Any
 import numpy as np
 import psycopg
 import pytest
+from PIL import Image
 
 from manga_pipeline import config, db, images, names
 from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
+    badges,
     candidates,
     chains,
     frames,
@@ -27,6 +29,7 @@ from manga_pipeline.junk import (
 )
 
 from tests import base_cfg
+from tests import pages as fx
 from tests.builders import db_row, one, present, site_cfg
 from tests.timing import budget
 from tests.world import bulk_record
@@ -1679,3 +1682,29 @@ def test_an_image_a_no_train_mark_names_leaves_the_bank_the_missing_count_and_th
     marked = one(
         conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL AND series_key = 'S1'"
     )
+
+
+# ---------------------------------------------------------------- badges
+
+
+def badge_key():
+    mark = np.asarray(Image.open(fx.PAGE_FIX / "badge_likemanga_ink.png").convert("RGB"))
+    return badges.make(mark, (55, 0, 298, 50), 1300, None).key_text()
+
+
+@budget(load="db")
+def test_a_badge_is_looked_up_whole_by_its_series_and_decides_no_unit(conn):
+    key = badge_key()
+    put(conn, decision("S", "badge", key, "junk", "human"))
+    found = store.Decisions(conn, "S").badges()
+    assert list(found) == [store.badge_id(key)], "the series' badge, by its id"
+    assert store.Decisions(conn, "T").badges() == {}, "another series has none: a badge is series-scoped"
+    with pytest.raises(ValueError, match="looked up whole"):
+        store.parse_key("badge", key)
+
+
+@budget(load="db")
+@pytest.mark.parametrize(("series_key", "verdict"), [("", "junk"), ("S", "keep")])
+def test_a_badge_decision_is_series_scoped_junk(conn, series_key, verdict):
+    with pytest.raises(ValueError, match="series-scoped junk"):
+        put(conn, decision(series_key, "badge", badge_key(), verdict, "human"))

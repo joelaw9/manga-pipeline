@@ -55,11 +55,11 @@ def test_a_scan_and_decision_of_a_cbz_in_hand_writes_nothing(tmp_path, monkeypat
         decisions = store.Decisions(conn, "Series")
         if layout == "strip":
             pages = extracted(tmp_path, strip_cbz("s1"))
-            sc = chapter_scan.scan_strip(pages, "cpu", 2)
+            sc = chapter_scan.scan_strip(pages, "cpu", 2, want={})
         else:
             pages = extracted(tmp_path, cbz(8, seed="s1", credit=True))
             aspects = present(strip.page_aspect([pages.sizes]))  # as the stage computes them for a new series
-            sc = chapter_scan.scan_pages(pages, [False] * len(pages.paths), aspects)
+            sc = chapter_scan.scan_pages(pages, [False] * len(pages.paths), aspects, {})
         applied = chapter_scan.apply(sc, lambda kind, text: decisions.decide(kind, store.parse_key(kind, text)))
         picks = candidates.select(conn, "Series", applied.undecided, WORDS)
         assert applied.problem is None, applied.problem
@@ -104,7 +104,7 @@ def test_scan_strip_runs_ocr_on_every_edge_block(tmp_path, monkeypatch):
     """D5(b): scan_strip runs OCR on every edge block regardless of stored decisions."""
     monkeypatch.setattr(ocr, "text", lambda _im, _device: "read at more scans")
     pages = extracted(tmp_path, strip_cbz("s-agree"))
-    sc = chapter_scan.scan_strip(pages, "cpu", 2)
+    sc = chapter_scan.scan_strip(pages, "cpu", 2, want={})
     assert sc["blocks"], "strip_cbz must produce at least 1 edge block"
     assert all(b.get("text") == "read at more scans" for b in sc["blocks"]), (
         "every edge block receives OCR text at scan time"

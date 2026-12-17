@@ -493,7 +493,7 @@ def test_decide_writes_band_decision_and_later_download_crops_band_at_junk(world
 
     with closing(db.connect(world.cfg)) as conn:
         aspects, _ = chapter_scan.page_aspects(conn, row["series_id"], sizes)
-        sc = chapter_scan.scan_pages(chapter_scan.Extracted(paths, names_, sizes), [False, False, False], aspects)
+        sc = chapter_scan.scan_pages(chapter_scan.Extracted(paths, names_, sizes), [False, False, False], aspects, {})
         decisions = store.Decisions(conn, SERIES)
         res = page_units.decide(sc, lambda k, text: decisions.decide(k, store.parse_key(k, text)))
     assert len(res["edit"]["bands"]) == 1, f"expected band cropped on later download, got {res['edit']}"

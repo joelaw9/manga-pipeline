@@ -10,7 +10,10 @@ through `chapter_scan.scan_pages` (no OCR or CLIP) and `page_units.decide(..., w
 cropped band is attributed to its deciding row (white ends are omitted, `DROPS_EVERY_PAGE` is listed as a problem).
 Strip-layout files are scanned in memory over edge slices (`strip_cut.read_strip(..., require_comicinfo=False)`,
 `strip_cut.scan_edges`) and matched through `strip_units.match_blocks` (junk rows only) with
-`strip_units.kept_problem` checked over settled removals. Cut chains, tail pieces and logos are not swept.
+`strip_units.kept_problem` checked over settled removals. Both layouts are searched for the series' badges
+(`badges.search_pages` through the page scan, `badges.search_strip` over a strip's extracted pages, only when the series
+has a badge decision); each match the edit leaves is a blank (`plan.Blank`). Cut chains, tail pieces and logos are not
+swept.
 """
 
 import contextlib
@@ -37,11 +40,12 @@ from manga_pipeline import (
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import anchored as an
-from manga_pipeline.junk import band_cut, chapter_scan, page_units, store, strip_units
+from manga_pipeline.junk import badges, band_cut, chapter_scan, logo_units, page_units, store, strip_units
 
 FOLDER = "junk-sweep"  # below paths.scratch: each run's folder, <pid>
 NOT_SWEPT = "not swept: cut chains, tail pieces, logos"
 MatchedUnit = strip_cut.MatchedUnit
+type BadgeRows = dict[str, tuple[db.Row, badges.Badge]]  # the series' active badge decisions by badge id
 _FILE_COLS = tuple(dict.fromkeys(("id", "series_id", "origin", "state", *page_removal.UNCHANGED)))
 
 
@@ -79,11 +83,11 @@ class SweepEntry(NamedTuple):
     band_crops: tuple[tuple[int, images.Box], ...] = ()
     cut_ranges: tuple[strip.Rows, ...] = ()
     matched_units: tuple[MatchedUnit, ...] = ()
+    blanks: tuple[plan.Blank, ...] = ()
 
 
-def _decider(idx: store.Index, series_key: str) -> store.DecideUnit:
-    """Return a memoized `DecideUnit` over `idx` for `series_key` in memory."""
-    decisions = store.Decisions.of_rows(idx, series_key, [])
+def _decider(decisions: store.Decisions) -> store.DecideUnit:
+    """Return a memoized `DecideUnit` over `decisions` in memory."""
     memo: dict[tuple[str, str], db.Row | None] = {}
 
     def decide_unit(kind: str, text: str) -> db.Row | None:
@@ -149,7 +153,9 @@ def open_sweep(
             yield from ()
 
         return series, _empty()
-    decide_unit = _decider(store.index(conn), series.rules_key)
+    decisions = store.Decisions.of_rows(store.index(conn), series.rules_key, [])
+    decide_unit = _decider(decisions)
+    badge_rows = decisions.badges()
     work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid())
 
     def _entries() -> Generator[SweepEntry]:
@@ -158,7 +164,7 @@ def open_sweep(
                 if workflow.unusable_here(f.library_path):
                     yield SweepEntry(f, unusable=True)
                     continue
-                yield _sweep_file(cfg, series, f, decide_unit, work / str(f.id))
+                yield _sweep_file(cfg, series, f, (decide_unit, badge_rows), work / str(f.id))
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -278,14 +284,15 @@ def _sweep_file(
     cfg: config.Config,
     series: SeriesInfo,
     file: SweepFile,
-    decide_unit: store.DecideUnit,
+    judges: tuple[store.DecideUnit, BadgeRows],
     file_work: Path,
 ) -> SweepEntry:
     """Dispatch 1 readable file by series layout, cleaning its scratch folder when done."""
-    if series.layout == "strip":
-        return _sweep_strip(cfg, file, decide_unit)
+    decide_unit, badge_rows = judges
     try:
-        return _sweep_pages(cfg, file, series.aspects, decide_unit, file_work)
+        if series.layout == "strip":
+            return _sweep_strip(cfg, file, decide_unit, badge_rows, file_work)
+        return _sweep_pages(cfg, file, series.aspects, judges, file_work)
     finally:
         shutil.rmtree(file_work, ignore_errors=True)
 
@@ -294,10 +301,11 @@ def _sweep_pages(
     cfg: config.Config,
     file: SweepFile,
     stored_aspects: list[float] | None,
-    decide_unit: store.DecideUnit,
+    judges: tuple[store.DecideUnit, BadgeRows],
     file_work: Path,
 ) -> SweepEntry:
     """Extract, scan, decide and attribute 1 page-layout file without OCR or word lists."""
+    decide_unit, badge_rows = judges
     try:
         cbz = config.to_local(cfg, file.library_path)
         with workflow.share_errors():
@@ -314,14 +322,27 @@ def _sweep_pages(
         if stored_aspects is not None
         else (strip.page_aspect([[extracted.sizes[i] for i in content]]) or [])
     )
-    sc = chapter_scan.scan_pages(extracted, uniform, aspects)
+    sc = chapter_scan.scan_pages(extracted, uniform, aspects, {i: b for i, (_, b) in badge_rows.items()})
     decided = page_units.decide(sc, decide_unit, words=None)
     if decided["kept_problem"] is not None:
         return SweepEntry(file, problem=decided["kept_problem"])
     if sc["split"] is True:
-        return SweepEntry(file)
+        blank_items, blanks = _blank_items(sc["badges"], badge_rows)
+        return SweepEntry(file, items=blank_items, blanks=blanks)
+    survives = logo_units.page_survives(decided["edit"])
+    blank_items, blanks = _blank_items([h for h in sc["badges"] if survives(h)], badge_rows)
     items, drop_pages, band_crops = _page_items(sc, decided["edit"], decide_unit)
-    return SweepEntry(file, items=items, drop_pages=drop_pages, band_crops=band_crops)
+    return SweepEntry(file, items=(*items, *blank_items), drop_pages=drop_pages, band_crops=band_crops, blanks=blanks)
+
+
+def _blank_items(hits: Sequence[badges.Found], badge_rows: BadgeRows) -> tuple[tuple[str, ...], tuple[plan.Blank, ...]]:
+    """Return each badge match's line, naming its decision, and its blank."""
+    items = tuple(
+        f"page {h['page']} badge blank box {','.join(map(str, h['box']))}"
+        f" ({_describe('badge', badge_rows[h['id']][0])})"
+        for h in hits
+    )
+    return items, tuple(chapter_scan.badge_blanks(hits))
 
 
 def _read_page_cbz(cbz: Path) -> tuple[list[str], list[int], list[tuple[bytes, strip.Size, bool] | None]]:
@@ -416,14 +437,28 @@ def _enclosing_block(
     return s, e
 
 
-def _sweep_strip(cfg: config.Config, file: SweepFile, decide_unit: store.DecideUnit) -> SweepEntry:
-    """Scan a strip-layout file's edge slices in memory and match edge/short blocks and probes."""
+def _strip_badges(cbz: Path, badge_rows: BadgeRows, work: Path) -> list[badges.StripFound]:
+    """Search a strip file's content pages, extracted to `work`, for the series' badges ([] with none to search)."""
+    if not badge_rows:
+        return []
+    names, _, decoded = _read_page_cbz(cbz)
+    extracted, _ = _write_extracted(names, decoded, work)
+    return badges.search_strip(
+        extracted.paths, extracted.names, extracted.sizes, {i: b for i, (_, b) in badge_rows.items()}
+    )
+
+
+def _sweep_strip(
+    cfg: config.Config, file: SweepFile, decide_unit: store.DecideUnit, badge_rows: BadgeRows, work: Path
+) -> SweepEntry:
+    """Scan a strip-layout file's edge slices in memory, match edge/short blocks and probes, and find its badges."""
     try:
         cbz = config.to_local(cfg, file.library_path)
         with workflow.share_errors():
             laid = strip_cut.read_strip(cbz, require_comicinfo=False)
             sc = strip_cut.scan_edges(cbz, laid)
-    except (errors.CommandError, config.PathError, OSError) as e:
+        hits = _strip_badges(cbz, badge_rows, work)
+    except (errors.CommandError, config.PathError, *band_cut.DECODE_ERRORS) as e:
         return SweepEntry(file, unreadable=str(e))
 
     def approve(kind: str, sig: str) -> tuple[str, db.Row] | None:
@@ -432,7 +467,8 @@ def _sweep_strip(cfg: config.Config, file: SweepFile, decide_unit: store.DecideU
 
     found, _ = strip_units.match_blocks(sc["blocks"], approve, sc["short"])
     if not found:
-        return SweepEntry(file)
+        blank_items, blanks = _blank_items(hits, badge_rows)
+        return SweepEntry(file, items=blank_items, blanks=blanks)
     ranges: list[strip_units.Range] = [
         {
             "start": m["start"],
@@ -454,7 +490,15 @@ def _sweep_strip(cfg: config.Config, file: SweepFile, decide_unit: store.DecideU
     matched_units = tuple(
         MatchedUnit(m["start"], m["end"], *_enclosing_block(m, sc["blocks"])) for m in ordered if m["why"] == "match"
     )
-    return SweepEntry(file, items=_strip_items(found), cut_ranges=cut_ranges, matched_units=matched_units)
+    survives = logo_units.strip_survives(final)
+    blank_items, blanks = _blank_items([h for h in hits if survives(h)], badge_rows)
+    return SweepEntry(
+        file,
+        items=(*_strip_items(found), *blank_items),
+        cut_ranges=cut_ranges,
+        matched_units=matched_units,
+        blanks=blanks,
+    )
 
 
 def _strip_items(found: Sequence[strip_units.Matched[tuple[str, db.Row]]]) -> tuple[str, ...]:

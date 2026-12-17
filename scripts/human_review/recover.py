@@ -295,14 +295,16 @@ def from_pages(source: Source, kind: str, parsed: store.ParsedKey) -> Found | No
         pages = _extract(z, Path(work))
         aspects = source.aspects or strip.page_aspect([[pages.sizes[i] for i in pages.content]]) or []
         extracted = chapter_scan.Extracted(pages.paths, pages.names, pages.sizes)
-        scan = chapter_scan.scan_pages(extracted, pages.uniform, aspects)
+        scan = chapter_scan.scan_pages(extracted, pages.uniform, aspects, {})  # no badge is a unit
         if scan["split"] is True:
             return None
         return _in_scan(scan, pages.paths, kind, parsed) or _in_every_page(pages, kind, parsed)
 
 
 def find(source: Source, unit: Unit) -> Found | None:
-    """Return the unit found in 1 file, None when it does not show it."""
+    """Return the unit found in 1 file, None when it does not show it (a badge: junk blank keeps its images)."""
+    if unit.kind == "badge":
+        return None
     parsed = None if unit.kind == "cut" else store.parse_key(unit.kind, unit.key)
     if source.layout == "strip" or unit.kind in STRIP_KINDS:
         return from_strip(source, unit.kind, parsed)

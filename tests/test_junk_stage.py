@@ -21,6 +21,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import (
     anchored,
+    badges,
     candidates,
     chains,
     chapter_scan,
@@ -941,6 +942,104 @@ def test_a_kept_badge_gives_no_blank(site):
     assert [e["blank"] for e in edits(site)] == [[]], "a kept badge stays"
 
 
+INK = np.asarray(Image.open(fx.PAGE_FIX / "badge_likemanga_ink.png").convert("RGB"))  # an aggregator's mark
+INK_AT, INK_BOX = (500, 1100), (55, 0, 298, 50)  # where it is pasted on a page; the mark in the crop
+
+
+def inked_cbz(seed, marked):
+    """Return a CBZ of 4 manga pages with the INK crop pasted at INK_AT on the pages (indexes) `marked`."""
+    arrays = []
+    for i in range(4):
+        a = np.asarray(fx.manga_page(seed=seed * 10 + i)).copy()
+        if i in marked:
+            x, y = INK_AT
+            a[y : y + INK.shape[0], x : x + INK.shape[1]] = INK
+        arrays.append(a)
+    return fx.png_cbz(arrays)
+
+
+def record_badge(site, page):
+    """Record a person's badge decision for series Alpha: the INK mark named on `page` (an RGB array, 900 wide).
+
+    Returns its key text.
+    """
+    x, y = INK_AT
+    box = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
+    key = badges.make(page, box, 900, None).key_text()
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        decision: store.Decision = {
+            "series_key": "Alpha",
+            "kind": "badge",
+            "key": key,
+            "verdict": "junk",
+            "decider": "human",
+            "decided_at": str(db.now(conn)),
+            "source": None,
+        }
+        store.upsert(conn, [decision])
+    return key
+
+
+def inked(seed):
+    """Return manga page `seed` with the INK crop pasted at INK_AT."""
+    a = np.asarray(fx.manga_page(seed=seed)).copy()
+    a[INK_AT[1] : INK_AT[1] + INK.shape[0], INK_AT[0] : INK_AT[0] + INK.shape[1]] = INK
+    return a
+
+
+@budget(load="db", seconds=10)
+def test_a_scan_is_current_only_while_it_searched_exactly_the_series_badges(site):
+    site.download("Alpha", 2, inked_cbz(2, {1}))
+    run_part(site.cfg, intake)
+    split = {"layout": "pages", "split": True, "pages": None, "marks": [], "badge_keys": [], "badges": []}
+    with closing(db.connect(site.cfg)) as conn:
+        chapter = db.one_row(conn, "SELECT * FROM chapter")
+        with db.transaction(conn):
+            conn.execute("UPDATE series_conversion SET layout = 'pages' WHERE series_id = %s", (chapter["series_id"],))
+            conn.execute(
+                "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                (chapter["id"], chapter["series_id"], chapter["content_digest"], json.dumps(split), db.now(conn)),
+            )
+        assert junk_stage.current_scan(conn, chapter) is not None, "no badge decision: a scan searching none is current"
+    key = record_badge(site, inked(5))
+    with closing(db.connect(site.cfg)) as conn:
+        assert junk_stage.current_scan(conn, chapter) is None, "a new badge decision makes the scan stale"
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE junk_scan SET scan = %s",
+                (json.dumps({**split, "badge_keys": [store.badge_id(key)]}),),
+            )
+        assert junk_stage.current_scan(conn, chapter) is not None, "a scan that searched the series' badges is current"
+
+
+@budget(load="db", seconds=30)
+@pytest.mark.parametrize("layout", ["pages", "strip"])
+def test_a_badge_decision_blanks_each_match_with_a_note(site, layout):
+    site.download("Alpha", 2, inked_cbz(2, {1, 2}))
+    site.download("Alpha", 3, inked_cbz(3, {3}))
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE series_conversion SET layout = %s", (layout,))
+    record_badge(site, inked(21))
+    run_part(site.cfg, process)
+    got = edits(site)
+    assert [[b["page"] for b in e["blank"]] for e in got] == [[1, 2], [3]], "every page holding the mark is blanked"
+    th, tw = badges.make(INK, INK_BOX, 900, None).luma.shape  # the mark's tight box: the template
+    x, y = INK_AT
+    for e in got:
+        for b in e["blank"]:
+            x0, y0, x1, y1 = b["box"]
+            assert (x1 - x0, y1 - y0) == (tw + 2 * badges.PAD, th + 2 * badges.PAD), f"the mark's box, padded: {b}"
+            assert x + INK_BOX[0] - badges.PAD <= x0, f"on the mark: {b}"
+            assert x1 <= x + INK_BOX[2] + badges.PAD, f"on the mark: {b}"
+            assert y + INK_BOX[1] - badges.PAD <= y0, f"on the mark: {b}"
+            assert y1 <= y + INK_BOX[3] + badges.PAD, f"on the mark: {b}"
+        assert plan.check_edit(json.dumps(e)) == e, "convert accepts the blanks"
+    notes = [json.loads(n or "[]") for (n,) in site.rows("SELECT notes FROM chapter ORDER BY id")]
+    assert [sum(n.startswith("junk: badge blank page") for n in ns) for ns in notes] == [2, 1], "1 note per blank"
+
+
 @budget(load="db", seconds=10)
 def test_a_scan_made_before_logos_is_scanned_again(site):
     site.download("Alpha", 2, logo_cbz("o2"))
@@ -1017,6 +1116,8 @@ def test_a_badge_in_a_strip_chapter_is_offered_and_blanked_on_its_page(site, mon
         "measured",
         "middle",
         "marks",
+        "badge_keys",
+        "badges",
     ], "a strip scan is stored as strip_units.scan gives it, with its logos (no content pages: nothing reads them)"
     (logo,) = [c for c in open_candidates(site) if c["kind"] == "logo"]
     pos = present(candidate_files(site, logo)[0].get("position"))
@@ -2264,6 +2365,8 @@ def strip_of_blocks(*blocks) -> chapter_scan.StoredStripScan:
         "measured": {},
         "middle": [],
         "marks": [],
+        "badge_keys": [],
+        "badges": [],
     }
 
 
@@ -2445,6 +2548,8 @@ def test_agreed_strip_logs_kept_probes_and_kept_remainders_without_duplicate_blo
         "measured": {},
         "middle": [],
         "marks": [],
+        "badge_keys": [],
+        "badges": [],
         "blocks": [
             {
                 "where": "head",
@@ -2706,17 +2811,21 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
                 "split": True,
                 "pages": None,
                 "marks": [],
+                "badge_keys": [],
+                "badges": [],
                 "offers": {"edges": [{"page": 0, "sig": "s", "frame": None}], "bands": {}, "sizes": {}},
             },
             False,
         ),
-        ({"layout": "pages", "split": True, "pages": None, "marks": []}, True),
+        ({"layout": "pages", "split": True, "pages": None, "marks": [], "badge_keys": [], "badges": []}, True),
         (
             {
                 "layout": "pages",
                 "split": True,
                 "pages": None,
                 "marks": [],
+                "badge_keys": [],
+                "badges": [],
                 "offers": {"edges": [], "bands": {"0": []}, "sizes": {"0": [100, 142]}},
             },
             True,
@@ -2727,6 +2836,8 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
                 "split": True,
                 "pages": None,
                 "marks": [],
+                "badge_keys": [],
+                "badges": [],
                 "offers": {
                     "edges": [{"page": 0, "sig": "s", "frame": None}],
                     "bands": {},

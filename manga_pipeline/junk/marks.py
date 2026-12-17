@@ -18,7 +18,7 @@ import base64
 import io
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Self
+from typing import Self, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
@@ -40,6 +40,19 @@ MASK_HALF = 127  # 0-255: a value above it is set in a mask
 
 
 # ---------------------------------------------------------------- template
+class Placed(TypedDict):
+    """A mark placed on a page (a logo, a badge match): its page (download index) and tight box (end-exclusive)."""
+
+    page: int
+    tight: list[int]
+
+
+class StripPlaced(Placed):
+    """A mark of a strip chapter, with its tight box's rows [start, end) in the strip."""
+
+    rows: list[int]
+
+
 class Template:
     """Tight-box RGB plus the mask of coloured pixels. Stored as an RGBA PNG (alpha = mask)."""
 

@@ -2003,7 +2003,14 @@ def test_junk_decision_over_wakes_waiting_chapter_missing_clip_sha(tmp_path):
             conn.execute(
                 """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
                 VALUES (%s, %s, 'd1', %s, '2026-01-01T00:00:00+00:00', '[]')""",
-                (cid, sid, '{"marks": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {}}'),
+                (
+                    cid,
+                    sid,
+                    (
+                        '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [],'
+                        ' "edge_ocr": {}}'
+                    ),
+                ),
             )
         ctx = workflow.context(cfg, conn, "process")
         ch = chapter(conn, cid)

@@ -23,25 +23,21 @@ UNIT_HEIGHT = 300  # px: the before / after crops of a logo candidate are shown 
 GAP = 8  # px between the before and after crops
 
 
-class Logo(TypedDict):
+class Logo(marks.Placed):
     """A gray-mark page's logo as the scan holds it (measure).
 
-    Its page (download index), tight box and padded box ([x0, y0, x1, y1], end-exclusive), ring fill [r, g, b], ring
-    share and template key text (marks.Template.key_text).
+    Its padded box ([x0, y0, x1, y1], end-exclusive), ring fill [r, g, b], ring share and template key text
+    (marks.Template.key_text).
     """
 
-    page: int
-    tight: list[int]
     box: list[int]
     fill: list[int]
     ring_frac: float
     template: str
 
 
-class StripLogo(Logo):
+class StripLogo(Logo, marks.StripPlaced):
     """A logo of a strip chapter, with its tight box's rows [start, end) in the strip."""
-
-    rows: list[int]
 
 
 class LogoUnit(TypedDict):
@@ -84,15 +80,15 @@ def measure(index: int, rgb: Image.Image) -> Logo | None:
     }
 
 
-def page_survives(edit: plan.PageLayoutEdit) -> Callable[[Logo], bool]:
-    """Return whether a logo survives a page-layout edit.
+def page_survives(edit: plan.PageLayoutEdit) -> Callable[[marks.Placed], bool]:
+    """Return whether a mark (a logo, a badge match) survives a page-layout edit.
 
     Its page is not dropped, and any of its tight box lies inside the page's kept band crop.
     """
     drops = set(edit["drop_pages"])
     crops = {b["page"]: b["box"] for b in edit["bands"]}
 
-    def survives(logo: Logo) -> bool:
+    def survives(logo: marks.Placed) -> bool:
         if logo["page"] in drops:
             return False
         crop = crops.get(logo["page"])
@@ -102,11 +98,11 @@ def page_survives(edit: plan.PageLayoutEdit) -> Callable[[Logo], bool]:
     return survives
 
 
-def strip_survives(removed: Iterable[strip.RowRange]) -> Callable[[StripLogo], bool]:
-    """Whether a logo survives a strip edit: any of its rows in the strip (`rows`, end exclusive) is not removed."""
+def strip_survives(removed: Iterable[strip.RowRange]) -> Callable[[marks.StripPlaced], bool]:
+    """Whether a mark (a logo, a badge match) survives a strip edit: any of its strip rows (`rows`) is not removed."""
     ranges = sorted((r["start"], r["end"]) for r in removed)
 
-    def survives(logo: StripLogo) -> bool:
+    def survives(logo: marks.StripPlaced) -> bool:
         at, end = logo["rows"]
         for start, stop in ranges:
             if start > at:

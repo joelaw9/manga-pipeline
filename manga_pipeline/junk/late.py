@@ -255,7 +255,8 @@ def _series(rows: Sequence[db.Row], own: Iterable[db.Row], marks: dict[str, set[
 def _change(r: db.Row) -> Change:
     """Return a changed decision row as a Change; errors.CommandError naming it when its key cannot be read."""
     try:
-        store.parse_key(r["kind"], r["key"])
+        if r["kind"] != "badge":  # a badge is looked up whole: no unit's key, and late reads no badge
+            store.parse_key(r["kind"], r["key"])
     except Exception as e:
         msg = f"junk decision {r['id']}: its key cannot be read: {e!r}"
         raise errors.CommandError(msg) from e
