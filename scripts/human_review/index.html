@@ -1502,7 +1502,7 @@ function drawStatus() {
 // and Resume do not wait: Refresh shows the scheduled runs still running. Junk late's result lives in the page only
 // (LATE); Rebuild sends the selected files in chunks of at most rebuild_max ids, 1 after another, and marks the files
 // the database shows with an open rebuild chapter after each chunk.
-let LATE = null;  // {files, seen, opened, rebuild_max, selected: Set, open: Set of series ids, rebuilt: Set, log: []}
+let LATE = null;  // {files, seen, opened, rebuild_max, selected: Set, open: Set of series ids, rebuilt: Set, log: [], anchor}
 let ST_BUSY = "";  // what runs now: "late" or "rebuild"
 
 function stControls(now) {
@@ -1593,22 +1593,34 @@ function stLateView() {
       <td style="white-space:normal">${esc(f.reasons.join("; "))}</td></tr>`).join("");
   }).join("");
   const n = LATE.selected.size;
+  const pickAll = LATE.files.filter(stPickable);
+  const allOn = pickAll.length && pickAll.every(f => LATE.selected.has(f.id));
   const log = LATE.log.length ? `<pre class="mx-out">${esc(LATE.log.join("\n"))}</pre>` : "";
   return `<h3>Junk late: ${LATE.files.length} of ${LATE.seen} files with a kept scan listed, in ${series.length} series</h3>
-    <div class="st-ctl"><button class="btn primary" ${n && !ST_BUSY ? "" : "disabled"} onclick="stRebuild()">${ST_BUSY === "rebuild" ? "Rebuilding..." : `Rebuild ${n} selected`} <code>rewrite rebuild ID...</code></button>
+    <div class="st-ctl"><label><input type="checkbox" data-all ${allOn ? "checked" : ""} ${pickAll.length ? "" : "disabled"}> Select all (${pickAll.length})</label>
+      <button class="btn primary" ${n && !ST_BUSY ? "" : "disabled"} onclick="stRebuild()">${ST_BUSY === "rebuild" ? "Rebuilding..." : `Rebuild ${n} selected`} <code>rewrite rebuild ID...</code></button>
       <span class="st-note" style="margin:0">open conversions and rebuilds: ${LATE.opened.open} of ${LATE.opened.cap} (export.rewrites_open); chunks of at most ${LATE.rebuild_max} ids</span></div>
     ${log}<table><tbody>${rows}</tbody></table>`;
 }
 
 function stLateWire() {
-  document.querySelectorAll("input[data-series]").forEach(el => el.onchange = () => {
-    const s = stLateSeries().find(x => String(x.id) === el.dataset.series);
-    for (const f of s.files.filter(stPickable)) el.checked ? LATE.selected.add(f.id) : LATE.selected.delete(f.id);
+  document.querySelectorAll("input[data-all]").forEach(el => el.onchange = () => {
+    for (const f of LATE.files.filter(stPickable)) el.checked ? LATE.selected.add(f.id) : LATE.selected.delete(f.id);
     drawStatus();
   });
-  document.querySelectorAll("input[data-file]").forEach(el => el.onchange = () => {
-    const id = Number(el.dataset.file);
-    el.checked ? LATE.selected.add(id) : LATE.selected.delete(id);
+  // a series' or a file's box; shift-click sets every box shown between it and the last one clicked (LATE.anchor) alike
+  const boxes = [...document.querySelectorAll("input[data-series], input[data-file]")];
+  const key = el => el.dataset.series ? "s" + el.dataset.series : "f" + el.dataset.file;
+  const apply = (el, on) => {
+    const files = el.dataset.series ? stLateSeries().find(x => String(x.id) === el.dataset.series).files.filter(stPickable)
+      : LATE.files.filter(f => String(f.id) === el.dataset.file && stPickable(f));
+    for (const f of files) on ? LATE.selected.add(f.id) : LATE.selected.delete(f.id);
+  };
+  boxes.forEach(el => el.onclick = e => {
+    const from = boxes.findIndex(b => key(b) === LATE.anchor), to = boxes.indexOf(el);
+    const range = e.shiftKey && from >= 0 ? boxes.slice(Math.min(from, to), Math.max(from, to) + 1) : [el];
+    for (const b of range) apply(b, el.checked);
+    LATE.anchor = key(el);
     drawStatus();
   });
   document.querySelectorAll("a[data-toggle]").forEach(el => el.onclick = e => {
