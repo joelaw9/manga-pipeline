@@ -1032,6 +1032,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body: object = json.loads(self._body())
             self._post(parts, body if _is_obj_dict(body) else {})
+        except redecide.Blocked as e:  # shown as is, with the decisions that block it (the page offers them along)
+            self._json({"error": str(e), "blockers": list(e.blockers)}, 409)
         except (StaleError, errors.Refused) as e:  # a Refused is shown as is
             self._json({"error": str(e)}, 409)
         except StaleCodeError as e:

@@ -134,9 +134,23 @@ def test_redecide_refuses_when_another_row_of_the_other_verdict_still_decides_a_
     first = decide(conn, "S", FAR[0], "keep")
     second = decide(conn, "S", FAR[0] ^ 1, "keep")  # near: it decides the first's key too, and keeps rank first
     before = active(conn)
-    with pytest.raises(errors.Refused, match=f"decision {second} \\(keep\\) still decides"):
+    with pytest.raises(redecide.Blocked, match=f"decision {second} \\(keep\\) still decides") as refused:
         redecide.redecide(conn, [first], "junk", AT)
+    assert refused.value.blockers == (second,), "the refusal carries the decision that blocks it"
     assert active(conn) == before, "a re-decision that changes nothing is refused whole"
+    redecide.redecide(conn, [first, *refused.value.blockers], "junk", AT)
+    assert deciding(conn, "S", FAR[0]) == "junk", "re-decided with its blockers in 1 act: accepted"
+
+
+@budget(load="db")
+def test_redecide_refusal_names_every_decision_that_still_decides_a_written_key(site):
+    _cfg, conn = site
+    flipped = [decide(conn, "S", FAR[0], "keep"), decide(conn, "S", FAR[1], "keep")]
+    near = [decide(conn, "S", FAR[0] ^ 1, "keep"), decide(conn, "S", FAR[1] ^ 1, "keep")]  # 1 per written key
+    with pytest.raises(redecide.Blocked) as refused:
+        redecide.redecide(conn, flipped, "junk", AT)
+    assert refused.value.blockers == tuple(near), "every blocker is named, not only the first"
+    assert all(f"decision {i} (keep)" in str(refused.value) for i in near), "the message lists them all"
 
 
 @budget(load="db")
