@@ -401,3 +401,202 @@ def test_recovery_requests_are_checked(site):
     assert post_to(app, "/api/precache", {"units": "u1"})[0] == 400, "a precache names a list of units"
     status, got = post_to(app, "/api/precache", {"units": []})
     assert (status, got["ok"]) == (200, True), "an empty run starts and ends"
+
+
+# ---------------------------------------------------------------- acts (plan human-review, Plan B step 2, D5)
+
+FAR = "f0f0f0f0f0f0f0f0|0.7"  # far from KEY and TWIN: no store rule matches them
+
+
+def rows(conn):
+    """Return every decision row, all columns, by id."""
+    return {r["id"]: dict(r) for r in conn.execute("SELECT * FROM junk_decision ORDER BY id").fetchall()}
+
+
+def act(app, body):
+    """POST an act; return (status, JSON)."""
+    return post_to(app, "/api/act", body)
+
+
+def did_of(conn, series_key):
+    """Return a series' active decision id."""
+    return conn.execute(
+        "SELECT id FROM junk_decision WHERE series_key = %s AND superseded_by IS NULL AND retired_by IS NULL",
+        (series_key,),
+    ).fetchone()[0]
+
+
+def undo_restores(conn, app, done, before):
+    """Undo act done through the tool; assert every row it changed is as it was before, all columns."""
+    status, got = act(app, {"act": "undo", "undo": done})
+    assert (status, got["did"]) == (200, f"undid act {done}"), "the act's Undo runs"
+    after = rows(conn)
+    assert {i: after[i] for i in before} == before, "Undo restores every row exactly, all columns and tags included"
+    wrote = store.act_rows(conn, done, "wrote")
+    assert all(after[i]["retired_by"] == got["act"] for i in wrote), "what the act wrote is retired"
+
+
+@budget(load="db", seconds=10)
+def test_flip_redecides_tags_the_new_row_reviewed_and_undo_restores_exactly(site):
+    _, conn, app, _ = site
+    with db.transaction(conn):
+        reviewed.set_reviewed(conn, [did_of(conn, "S")], on=True)
+    before = rows(conn)
+    old = did_of(conn, "S")
+    status, got = act(app, {"act": "flip", "ids": [old], "verdict": "keep"})
+    assert (status, got["did"]) == (200, "re-decided keep"), "a flip re-decides at once and says so"
+    new = conn.execute("SELECT * FROM junk_decision WHERE written_by = %s", (got["act"],)).fetchone()
+    assert (new["verdict"], new["decider"], new["tags"]) == ("keep", "human", ["reviewed"]), (
+        "the row the act wrote is a person's keep, tagged reviewed by the tool"
+    )
+    assert rows(conn)[old]["retired_by"] == got["act"], "the old decision is retired by the act"
+    undo_restores(conn, app, got["act"], before)
+
+
+@budget(load="db", seconds=10)
+def test_retire_writes_nothing_and_undo_restores_exactly(site):
+    _, conn, app, _ = site
+    before = rows(conn)
+    old = did_of(conn, "S")
+    status, got = act(app, {"act": "retire", "ids": [old], "verdict": "keep"})
+    assert (status, got["did"]) == (200, "retired"), "a retire runs at once"
+    assert store.act_rows(conn, got["act"], "wrote") == [], "a retire writes nothing"
+    assert rows(conn)[old]["retired_by"] == got["act"], "and retires the decision"
+    undo_restores(conn, app, got["act"], before)
+
+
+@budget(load="db", seconds=10)
+def test_no_train_and_its_clear_copy_the_row_tagged_and_undo_restores_exactly(site):
+    _, conn, app, _ = site
+    before = rows(conn)
+    status, got = act(app, {"act": "no-train", "ids": [did_of(conn, "S")]})
+    assert (status, got["did"]) == (200, "no-train tag set"), "No-train runs at once"
+    copy = did_of(conn, "S")
+    assert rows(conn)[copy]["tags"] == ["no-train", "reviewed"], "the copy carries the tag and the tool's reviewed tag"
+    undo_restores(conn, app, got["act"], before)
+    act(app, {"act": "no-train", "ids": [did_of(conn, "S")]})
+    marked = rows(conn)
+    status, got = act(app, {"act": "clear-no-train", "ids": [did_of(conn, "S")]})
+    assert (status, got["did"]) == (200, "no-train tag cleared"), "Clear no-train runs at once"
+    assert rows(conn)[did_of(conn, "S")]["tags"] == ["reviewed"], "the copy has no no-train tag, reviewed by the tool"
+    undo_restores(conn, app, got["act"], marked)
+
+
+@budget(load="db", seconds=10)
+def test_a_global_junk_flip_keeps_where_it_is_seen_and_retires_one_seen_nowhere(site):
+    _, conn, app, _ = site
+    decide(conn, store.GLOBAL, FAR, "junk")
+    seen = did_of(conn, store.GLOBAL)
+    before = rows(conn)
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
+            VALUES ('T', 'block', %s, 't1', %s, 'pipeline')""",
+            (FAR, AT),
+        )
+    status, got = act(app, {"act": "flip", "ids": [seen], "verdict": "keep"})
+    assert (status, got["did"]) == (200, "re-decided keep"), "a global junk seen in a series is re-decided"
+    assert did_of(conn, "T") in store.act_rows(conn, got["act"], "wrote"), "a keep is written where it is seen"
+    act(app, {"act": "undo", "undo": got["act"]})
+    with db.transaction(conn):
+        conn.execute("DELETE FROM junk_seen WHERE series_key = 'T'")
+    status, got = act(app, {"act": "flip", "ids": [seen], "verdict": "keep"})
+    assert (status, got["did"]) == (200, "retired: a global junk decision seen in no series"), (
+        "a global junk seen in no series is retired, and the reply says so"
+    )
+    assert store.act_rows(conn, got["act"], "retired") == [seen], "it is retired, nothing written"
+    undo_restores(conn, app, got["act"], before)
+
+
+@budget(load="db", seconds=10)
+def test_a_cut_is_undone_through_the_act_that_wrote_it(site):
+    _, conn, app, _ = site
+    before = rows(conn)
+    cut: store.Decision = {
+        "series_key": "S",
+        "kind": "cut",
+        "key": "c1d84387cf25a7a5|0.5",
+        "verdict": "junk",
+        "decider": "claude",
+        "decided_at": AT,
+        "source": None,
+        "chain": '{"below":[{"ref":[["S","c",0]],"segments":[{"h":0.5,"kind":"cut","tiles":"c1d84387cf25a7a5"}],'
+        '"src":{"file":"a.cbz","sha256":"' + "ab" * 32 + '"}}]}',
+    }
+    with db.transaction(conn):
+        wrote = store.new_act(conn, "junk cut", AT)
+        written = store.write(conn, [cut], wrote)[0]
+    status, got = act(app, {"act": "flip", "ids": [written], "verdict": "keep"})
+    assert (status, got["error"]) == (
+        409,
+        f"junk decision {written} is a cut decision: it changes only by junk undo of the act that wrote it",
+    ), "a Refused is shown as the program words it"
+    status, got = act(app, {"act": "undo", "undo": wrote})
+    assert status == 200, "a cut's Undo undoes the act that wrote it"
+    after = rows(conn)
+    assert after[written]["retired_by"] == got["act"], "the cut is retired"
+    assert {i: after[i] for i in before} == before, "nothing else changed"
+
+
+@budget(load="db", seconds=10)
+def test_a_cluster_act_is_1_act_over_its_members_all_or_none(site):
+    _, conn, app, _ = site
+    decide(conn, "T", TWIN, "junk")
+    redecide.no_train(conn, [did_of(conn, "T")], AT)  # a person marked 1 member from the command line
+    members = [did_of(conn, "S"), did_of(conn, "T")]
+    before = rows(conn)
+    status, got = act(app, {"act": "no-train", "ids": members})
+    assert (status, got["error"]) == (409, f"junk decision {members[1]} is marked no-train already"), "1 member refuses"
+    assert rows(conn) == before, "so no member is changed and nothing is written"
+    status, got = act(app, {"act": "flip", "ids": members, "verdict": "keep"})
+    assert status == 200, "every member can flip: the cluster flips"
+    assert store.act_rows(conn, got["act"], "retired") == members, "every member in 1 act"
+    wrote = store.act_rows(conn, got["act"], "wrote")
+    assert [rows(conn)[i]["tags"] for i in wrote] == [["reviewed"], ["no-train", "reviewed"]], (
+        "each row it wrote is reviewed; no-train carries over"
+    )
+    undo_restores(conn, app, got["act"], before)
+
+
+@budget(load="db", seconds=10)
+def test_an_act_on_stale_code_runs_nothing_and_stops_the_server(site):
+    cfg, conn, app, stopped = site
+    with db.transaction(conn):
+        fleet.store(conn, cfg, built={"program": "newer"})
+    before = rows(conn)
+    status, _ = act(app, {"act": "retire", "ids": [did_of(conn, "S")], "verdict": "keep"})
+    assert (status, stopped) == (503, [True]), "new code in the database refuses the act and stops the server"
+    assert rows(conn) == before, "nothing is written"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"act": "nope", "ids": [1]},
+        {"act": "flip", "ids": [1]},
+        {"act": "flip", "ids": [], "verdict": "keep"},
+        {"act": "retire", "ids": ["1"], "verdict": "keep"},
+        {"act": "undo", "undo": "1"},
+    ],
+)
+@budget(load="db", seconds=10)
+def test_a_malformed_act_is_refused(site, body):
+    _, conn, app, _ = site
+    before = rows(conn)
+    assert act(app, body)[0] == 400, "a malformed act is a bad request"
+    assert rows(conn) == before, "nothing is written"
+
+
+@pytest.mark.parametrize("failure", [ValueError("decision(s) [9] not active"), db.OperationalError("connection lost")])
+@budget(load="db", seconds=10)
+def test_an_act_whose_tag_write_fails_still_returns_its_id(site, monkeypatch, failure):
+    _, conn, app, _ = site
+
+    def fails(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(reviewed, "set_reviewed", fails)
+    old = did_of(conn, "S")
+    status, got = act(app, {"act": "retire", "ids": [old], "verdict": "keep"})
+    assert (status, got["act"]) == (200, rows(conn)[old]["retired_by"]), "the committed act's id comes back"
+    assert got["warning"].startswith("its rows are not tagged reviewed"), "with what failed"

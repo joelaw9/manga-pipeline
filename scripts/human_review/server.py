@@ -6,14 +6,15 @@ Binds 127.0.0.1 (a LAN bind with its token comes with plan step 3). 1 daemon thr
 (refresh.py): a full pass at start, then a tick every REFRESH_MIN when the store or the sightings moved. The list reads
 the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. An OK is the decision's
 reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-tags); Later and a note are kept in
-<paths.review>/marks.json (marks.py). It writes nothing else to the database and never applies a schema step
-(db.open_database, builds=False). A 2nd daemon thread scores the units with images (score.py, the 1 writer of
-<paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then scores it) or translates its text
-(translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
+<paths.review>/marks.json (marks.py). The act buttons (step 2, D5) run the program's undoable acts at once
+(redecide: re-decide, retire, no-train, undo) and tag the rows an act wrote reviewed. It writes nothing else to the
+database and never applies a schema step (db.open_database, builds=False). A 2nd daemon thread scores the units with
+images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then
+scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
-start is refused when that version is not this program's: fleet.problem); before each refresh it reads both again and
-ends the process on any difference (systemd starts the code now on disk).
+start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
+both again and ends the process on any difference, the act not run (systemd starts the code now on disk).
 
 Exit 2: refused (paths.review under a folder the program empties or scans; the database's fleet version not this
 program's; a marks.json that is no marks file or still holds migrate.py's ok marks: backfill_reviewed.py turns them; an
@@ -37,7 +38,7 @@ from urllib.parse import urlparse
 
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
-from manga_pipeline.junk import candidates, ml_features, ml_scorer, store
+from manga_pipeline.junk import candidates, ml_features, ml_scorer, redecide, store, where
 from scripts.human_review import marks, recover, refresh, reviewed, score, translate
 
 log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
@@ -77,6 +78,8 @@ CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.lib
     WHERE s.rules_key = %s ORDER BY pf.id DESC NULLS LAST LIMIT 1"""
 WATCH = """SELECT (SELECT count(*) FROM junk_seen), (SELECT count(*) FROM chapter_edit),
     (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
+CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
+ACTS = ("flip", "retire", "no-train", "clear-no-train", "undo")  # the page's act buttons (plan D5)
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 
@@ -176,6 +179,11 @@ class Refresher:
         self.stale = True
         self._stop()
         return True
+
+    def current(self, conn: db.Connection) -> bool:
+        """Whether conn's database still holds the code the server started with; stops the server when it does not."""
+        fleet_version, steps = db.one_row(conn, CODE, (fleet.META_KEY,))
+        return not self._guard(fleet_version, steps)
 
     def once(self) -> None:
         """Refresh: a full pass with no map or a stale one, else a tick; skipped when nothing moved since."""
@@ -573,6 +581,72 @@ class App:
             },
         }
 
+    def act(self, body: object) -> dict[str, Json]:
+        """Run 1 act at once (plan D5); return its id and what it did.
+
+        body: {act: flip | retire | no-train | clear-no-train, ids: [decision id], verdict} or {act: undo, undo: act
+        id}. ids are a cluster's members or 1 decision: 1 act over them, all or none. flip: redecide.redecide to
+        verdict, but a global junk seen in no series is retired (redecide.retire) and the reply says so; retire:
+        redecide.retire (verdict: the other one, as `junk redecide --retire` takes it); no-train, clear-no-train:
+        redecide.no_train; undo: redecide.undo. The rows an act wrote then get the reviewed tag (a person's act is a
+        review, plan junk-tags), in a 2nd transaction: an act opens its own. An undo tags nothing: the rows it makes
+        active again stay as they were. TypeError for a bad body; errors.Refused as the act refuses; StaleCodeError
+        when the database's fleet version or schema steps changed since start: nothing runs and the server stops.
+        """
+        name = body.get("act") if _is_obj_dict(body) else None
+        if not _is_obj_dict(body) or name not in ACTS:
+            msg = f"act: one of {ACTS}"
+            raise TypeError(msg)
+        undone, raw, verdict = body.get("undo"), body.get("ids"), body.get("verdict")
+        ids = [i for i in raw if type(i) is int] if _is_obj_list(raw) else []
+        if name == "undo" and type(undone) is not int:
+            msg = "undo: an act id"
+            raise TypeError(msg)
+        if name != "undo" and (not ids or not _is_obj_list(raw) or len(ids) != len(raw)):
+            msg = "ids: a list of decision ids"
+            raise TypeError(msg)
+        if name in ("flip", "retire") and verdict not in redecide.VERDICTS:
+            msg = f"verdict: one of {redecide.VERDICTS}"
+            raise TypeError(msg)
+        with closing(db.open_database(self.cfg, builds=False)) as conn:
+            if not self.refresher.current(conn):
+                msg = "the database holds newer code: the server stops for it; act again once it runs that code"
+                raise StaleCodeError(msg)
+            at = db.now(conn)
+            if type(undone) is int and name == "undo":
+                new = redecide.undo(conn, undone, at)
+                log.info("review tool: junk act %d undid act %d", new, undone)
+                return {"act": new, "did": f"undid act {undone}"}
+            act, did = self._run(conn, str(name), ids, str(verdict), at)
+            log.info("review tool: junk act %d: %s (decisions %s)", act, did, ids)
+            out: dict[str, Json] = {"act": act, "did": did}
+            try:  # the act is committed: its id goes back whatever happens to the tag
+                with db.transaction(conn):
+                    reviewed.set_reviewed(conn, store.act_rows(conn, act, "wrote"), on=True)
+            except (ValueError, db.Error) as e:  # ValueError: a row it wrote changed between the 2 transactions
+                log.exception("review tool: junk act %d's rows not tagged reviewed", act)
+                out["warning"] = f"its rows are not tagged reviewed: {e}"
+        return out
+
+    @staticmethod
+    def _run(conn: db.Connection, name: str, ids: list[int], verdict: str, at: str) -> tuple[int, str]:
+        """Run act name over the decisions ids; return the act's id and what it did."""
+        if name in ("no-train", "clear-no-train"):
+            clear = name == "clear-no-train"
+            return redecide.no_train(conn, ids, at, clear=clear), f"no-train tag {'cleared' if clear else 'set'}"
+        if name == "retire":
+            return redecide.retire(conn, ids, verdict, at), "retired"
+        row = store.get(conn, ids[0]) if len(ids) == 1 else None
+        if (
+            row is not None
+            and store.is_active(row)
+            and row["series_key"] == store.GLOBAL
+            and (row["verdict"], verdict) == ("junk", "keep")
+            and not where.decided_by(conn, row)
+        ):
+            return redecide.retire(conn, ids, verdict, at), "retired: a global junk decision seen in no series"
+        return redecide.redecide(conn, ids, verdict, at), f"re-decided {verdict}"
+
     @staticmethod
     def _shown(conn: db.Connection, shown: dict[str, int]) -> dict[str, db.Row]:
         """Return each unit's decision shown, by unit; StaleError when it is not the unit's active decision now."""
@@ -596,6 +670,10 @@ class App:
 
 class StaleError(Exception):
     """A mark's unit is no longer decided by the decision the page showed (409)."""
+
+
+class StaleCodeError(Exception):
+    """The database holds newer code than the server runs: an act is refused and the server stops (503)."""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -689,8 +767,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body: object = json.loads(self._body())
             self._post(parts, body if _is_obj_dict(body) else {})
-        except StaleError as e:
+        except (StaleError, errors.Refused) as e:  # a Refused is shown as is
             self._json({"error": str(e)}, 409)
+        except StaleCodeError as e:
+            self._json({"error": str(e)}, 503)
         except (ValueError, TypeError) as e:
             self._json({"error": str(e)}, 400)
         except (db.Error, OSError, RuntimeError, errors.Unreachable, http.HttpError, http.HttpTimeoutError) as e:
@@ -701,6 +781,8 @@ class Handler(BaseHTTPRequestHandler):
         match parts:
             case ["api", "mark"]:
                 self._json(self.app.mark(body))
+            case ["api", "act"]:
+                self._json(self.app.act(body))
             case ["api", "recover", uid]:
                 reply, status = self.app.recover(
                     uid, use_suwayomi=body.get("suwayomi") is True, force=body.get("force") is True
