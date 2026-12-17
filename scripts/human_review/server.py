@@ -680,7 +680,8 @@ class App:
         """Run 1 act at once (plan D5); return its id and what it did.
 
         body: {act: flip | retire | no-train | clear-no-train, ids: [decision id], verdict}, {act: mixed, ids, note}
-        or {act: undo, undo: act id}. ids are a cluster's members or 1 decision: 1 act over them, all or none. flip:
+        or {act: undo, undo: act id}; the reply's units: the units of the rows it wrote (a batch link adds them).
+        ids are a cluster's members or 1 decision: 1 act over them, all or none. flip:
         redecide.redecide to verdict, but a global junk seen in no series is retired (redecide.retire) and the reply
         says so; retire: redecide.retire (verdict: the other one, as `junk redecide --retire` takes it); no-train,
         clear-no-train: redecide.no_train; mixed: redecide.mixed with note (plan mixed-review: the Mark button); undo:
@@ -720,8 +721,13 @@ class App:
             log.info("review tool: junk act %d: %s (decisions %s)", act, did, ids)
             out: dict[str, Json] = {"act": act, "did": did}
             try:  # the act is committed: its id goes back whatever happens to the tag
+                wrote = store.act_rows(conn, act, "wrote")
+                # the units it wrote: a batch link keeps them in view (a global junk's keeps are series units)
+                out["units"] = [
+                    refresh.unit_id((r["series_key"], r["kind"], r["digest"])) for r in conn.execute(UNITS, (wrote,))
+                ]
                 with db.transaction(conn):
-                    reviewed.set_reviewed(conn, store.act_rows(conn, act, "wrote"), on=True)
+                    reviewed.set_reviewed(conn, wrote, on=True)
             except (ValueError, db.Error) as e:  # ValueError: a row it wrote changed between the 2 transactions
                 log.exception("review tool: junk act %d's rows not tagged reviewed", act)
                 out["warning"] = f"its rows are not tagged reviewed: {e}"

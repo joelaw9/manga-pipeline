@@ -846,9 +846,17 @@ function applyFilters(keepCurrentId = false) {
   const sourceList = UI.mode === "clusters" ? DATA.clusters : Object.values(DATA.decisions);
   const q = UI.search.trim().toLowerCase();
   const batch = batchUnits();
+  if (UI.ids && !batch && ["focus", "gallery"].includes(UI.view)) {
+    // a batch shows no cards until its units are known, never the whole list; the URL's item and page wait for them
+    WANT = want;
+    FILTERED = [];
+    updateHeaderStats();
+    drawBatchBar();
+    document.getElementById("app").innerHTML = "";
+    return;
+  }
 
-  // a batch shows no cards until its units are known: never the whole list
-  FILTERED = UI.ids && !batch ? [] : sourceList.filter(item => {
+  FILTERED = sourceList.filter(item => {
     if (batch && !batch.has(item.unit)) return false;
     const rep = repDecision(item);
     if (UI.verdict !== "all" && item.verdict !== UI.verdict) return false;
@@ -1656,7 +1664,7 @@ function mixedDone(unit, proposed) {
 // A batch link (plan gallery-batches): #view=gallery&ids=1,2,3&title=T shows only those decisions' units, in
 // Individual mode with every review status, so an act touches only the batch's decisions and every card stays in
 // view. POST /api/units resolves the ids (any state) to units once per ids value: a unit never changes.
-const BATCHES = new Map();  // ids value -> {ids, bad, units: {id: unit} | null, missing, error}
+const BATCHES = new Map();  // ids value -> {ids, bad, units: {id: unit} | null, missing, error, wrote: Set of units}
 
 // ids text -> {ids} (empty parts skipped, a repeat once) or {bad: the first part that is no positive whole number}
 function parseIds(text) {
@@ -1670,9 +1678,10 @@ function parseIds(text) {
   return ids.size ? { ids: [...ids] } : { bad: text };
 }
 
+// the batch's units and those its acts wrote (a global junk's flip writes keeps in series units); null unresolved
 function batchUnits() {
-  const units = UI.ids ? BATCHES.get(UI.ids)?.units : null;
-  return units ? new Set(Object.values(units)) : null;
+  const b = UI.ids ? BATCHES.get(UI.ids) : null;
+  return b?.units ? new Set([...Object.values(b.units), ...b.wrote]) : null;
 }
 
 // After every readHash and Clear: a batch forces Individual mode and every status, their controls disabled; a new
@@ -1687,7 +1696,7 @@ function syncBatch() {
   if (!on || BATCHES.has(UI.ids)) return;
   const key = UI.ids;
   const parsed = parseIds(key);
-  const b = { ids: parsed.ids || [], bad: parsed.bad ?? null, units: null, missing: [], error: null };
+  const b = { ids: parsed.ids || [], bad: parsed.bad ?? null, units: null, missing: [], error: null, wrote: new Set() };
   BATCHES.set(key, b);
   if (b.bad !== null) return;
   fetch("/api/units", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: b.ids }) })
@@ -1710,11 +1719,12 @@ function drawBatchBar() {
   else if (b.error) text = `The link's ids were not resolved: ${esc(b.error)}. No cards shown.`;
   else if (!b.units) text = `Resolving ${b.ids.length} ids...`;
   else {
-    const units = new Set(Object.values(b.units));
+    const units = batchUnits();
     const live = new Set(Object.values(DATA.decisions).map(d => d.unit));
     const gone = [...units].filter(u => !live.has(u)).length;
     const listed = b.missing.slice(0, 50).join(", ") + (b.missing.length > 50 ? ", ..." : "");
-    text = `${b.ids.length} ids, ${units.size} units: ${FILTERED.length} shown, ${gone} with no active decision, `
+    text = `${b.ids.length} ids, ${units.size} units${b.wrote.size ? ` (with those its acts wrote)` : ""}: `
+      + `${FILTERED.length} shown, ${gone} with no active decision, `
       + `${b.missing.length} ids not found${b.missing.length ? ` (${esc(listed)})` : ""}`;
   }
   el.innerHTML = `Batch${UI.title ? ` <b>${esc(UI.title)}</b>` : ""}: ${text} <button class="btn" onclick="clearBatch()">Clear</button>`;
@@ -1722,6 +1732,8 @@ function drawBatchBar() {
 
 // Clear: back to the Gallery as it was, mode and status at their defaults
 function clearBatch() {
+  UI.view = "gallery";
+  document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === "gallery"));
   UI.ids = "";
   UI.title = "";
   UI.mode = DEFAULT_UI.mode;
@@ -1871,6 +1883,8 @@ async function runAct(body) {
     bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether the act ran. " + e;
     return false;
   }
+  const b = UI.ids ? BATCHES.get(UI.ids) : null;
+  if (res.ok && b) for (const u of json.units || []) b.wrote.add(u);  // the rows it wrote stay in the batch's view
   if (!res.ok) bar.textContent = "Refused: " + (json.error || res.status);
   else bar.innerHTML = `act ${json.act}: ${esc(json.did)}${json.warning ? " (" + esc(json.warning) + ")" : ""} `
     + (body.act === "undo" ? "" : `<button class="btn" onclick="runAct({ act: 'undo', undo: ${json.act} })">Undo</button>`);

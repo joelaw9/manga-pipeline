@@ -510,6 +510,8 @@ def test_a_global_junk_flip_keeps_where_it_is_seen_and_retires_one_seen_nowhere(
     status, got = act(app, {"act": "flip", "ids": [seen], "verdict": "keep"})
     assert (status, got["did"]) == (200, "re-decided keep"), "a global junk seen in a series is re-decided"
     assert did_of(conn, "T") in store.act_rows(conn, got["act"], "wrote"), "a keep is written where it is seen"
+    keep_unit = next(i["u"] for i in api(app, "/api/dataset")[1]["items"] if i["id"] == did_of(conn, "T"))
+    assert got["units"] == [keep_unit], "the reply names the series unit it wrote: a batch link keeps it in view"
     act(app, {"act": "undo", "undo": got["act"]})
     with db.transaction(conn):
         conn.execute("DELETE FROM junk_seen WHERE series_key = 'T'")
@@ -832,7 +834,17 @@ def test_a_batch_link_s_ids_resolve_to_their_units_active_or_not_and_the_missing
 
 @pytest.mark.parametrize(
     "body",
-    [{}, {"ids": []}, {"ids": "1,2"}, {"ids": [0]}, {"ids": [-1]}, {"ids": ["1"]}, {"ids": [1.0]}, {"ids": [True]}],
+    [
+        {},
+        {"ids": []},
+        {"ids": "1,2"},
+        {"ids": [0]},
+        {"ids": [-1]},
+        {"ids": ["1"]},
+        {"ids": [1.0]},
+        {"ids": [True]},
+        {"ids": [2**63]},
+    ],
 )
 @budget(load="db", seconds=10)
 def test_a_batch_link_s_ids_that_are_not_positive_whole_numbers_are_refused(site, body):
