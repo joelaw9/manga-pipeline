@@ -44,6 +44,7 @@ log = logging.getLogger(__name__)
 
 GLOBAL = ""
 KINDS = ("block", "probe", "piece", "page", "band", "frame", "logo", "cut")  # cut: a cut decision (junk.chains)
+UNMIXED_KINDS = ("frame", "logo", "cut")  # kinds that take no mixed mark: no 1 cut takes a watermark over many pages
 # A unit's kind -> the kinds of the decisions that decide it (the bulk converter's junk.UNIT_KINDS).
 DECIDING: dict[str, tuple[str, ...]] = {
     "block": ("block", "probe"),
@@ -67,6 +68,9 @@ NEAR_KINDS = ("block", "band", "probe")  # the junk decisions the near rule comp
 # aspects either rule compares lie in 1 bin or 2 adjacent ones: a query reads its own bin and both neighbours.
 ASPECT_BIN_MARGIN = 1.05
 ASPECT_BIN = ASPECT_BIN_MARGIN * -math.log(1 - max(images.ASPECT_TOLERANCE, images.NEAR_ASPECT_TOLERANCE))
+# rows_matching tests a signature key's binned rows 1 by 1 up to this many, else uses the kind's table: on the live
+# store (2026-12-16) a binned row costs ~0.4 us and a table lookup ~30-80 us, even at 10 rows.
+BIN_SCAN_MAX = 64
 DECIDERS = ("import", "claude", "human", "ml")
 ML = "ml"  # local ML auto-junk decider (series-scoped only; never agrees, never enters kNN bank)
 AGREEMENT = "agreement"  # the decider of a stand-in row: other series' agreement decides (Decisions.decide)
@@ -131,6 +135,7 @@ class Decision(TypedDict):
     credit: NotRequired[bool]  # a cut decision whose tail ranges are tail bands
     bundle: NotRequired[bool]  # the bundle mark: made on a member of a many-piece rest-of-card bundle (W5)
     tags: NotRequired[list[str]]  # its tags (TAGS), in TAGS order; default none
+    mixed_note: NotRequired[str | None]  # the mixed mark's note: its unit's junk part is to be cut out (None: none)
 
 
 def series_key(series: db.Row) -> str:
@@ -321,8 +326,8 @@ class Index:
 
     Per series key (GLOBAL included): its rows but cuts, and its cut rows apart, oldest first; the signature rows
     (SIGNATURE_KINDS) binned by (kind, tile count, aspect bin) for the near rule; decide's tables (_Table), each built
-    on its first use: per series key its rows in lookup order, the global keeps and junk, and per kind the rows that
-    can agree (no global or `ml` row).
+    on its first use: per series key its rows in lookup order, the global keeps and junk, and per kind every row of
+    it (rows_matching).
     """
 
     def __init__(self, rows: Iterable[db.Row], unsure: Iterable[db.Row] = ()) -> None:
@@ -331,9 +336,9 @@ class Index:
         self._cuts: dict[str, list[db.Row]] = {}
         self._bins: dict[tuple[str, int, int], list[_Binned]] = {}
         self._ordered: dict[str, list[Keyed]] = {}
-        self._agreeing: dict[str, list[Keyed]] = {}
+        self._by_kind: dict[str, list[Keyed]] = {}
         self._tables: dict[str, _Table] = {}
-        self._agree_tables: dict[str, _Table] = {}
+        self._kind_tables: dict[str, _Table] = {}
         self._globals: tuple[list[Keyed], list[Keyed], _Table, _Table] | None = None
         self._unsure: dict[str, list[tuple[str, ParsedKey]]] = {}
         for row in sorted(rows, key=lambda r: r["id"], reverse=True):  # newest id first: lookup order's tie order
@@ -348,8 +353,7 @@ class Index:
                 entry = _Binned(row, key, row["series_key"], row["verdict"])
                 self._bins.setdefault((row["kind"], len(tiles), _aspect_bin(aspect)), []).append(entry)
             self._own.setdefault(row["series_key"], []).append((row, key))
-            if row["series_key"] != GLOBAL and row["decider"] != ML:
-                self._agreeing.setdefault(row["kind"], []).append((row, key))
+            self._by_kind.setdefault(row["kind"], []).append((row, key))
         for cut_rows in self._cuts.values():
             cut_rows.sort(key=lambda r: (r["decided_at"], r["id"]))
         for row in unsure:
@@ -396,15 +400,37 @@ class Index:
             self._globals = keep, junk, _Table(keep), _Table(junk)
         return self._globals
 
-    def agreeing_rows(self, kinds: Iterable[str], key: ParsedKey) -> list[db.Row]:
-        """Return the rows of these kinds of every series, but global and `ml` rows, that match a unit's parsed key."""
+    def rows_matching(self, kinds: Iterable[str], key: ParsedKey) -> list[db.Row]:
+        """Return the rows of these kinds of every series, global and `ml` ones too, that match a unit's parsed key.
+
+        Kind by kind, each newest id first; no cut row (cuts are not looked up by key).
+        """
         found: list[db.Row] = []
         for kind in kinds:
-            if kind not in self._agree_tables:
-                self._agree_tables[kind] = _Table(self._agreeing.get(kind, []))
-            tab = self._agree_tables[kind]
-            found += tab.selected(tab.match(key))
+            found += self._kind_matching(kind, key)
         return found
+
+    def _kind_matching(self, kind: str, key: ParsedKey) -> list[db.Row]:
+        """Return the rows of 1 kind that match a unit's parsed key, newest id first.
+
+        A signature key's binned rows, when at most BIN_SCAN_MAX, are tested 1 by 1, else the kind's table answers:
+        the same rows, as the bins hold every signable row of a signature kind and span the live rule's aspect window.
+        """
+        if is_signature(key):
+            tiles, aspect = key
+            b = _aspect_bin(aspect)
+            bins = [self._bins.get((kind, len(tiles), n), []) for n in (b - 1, b, b + 1)]
+            if sum(map(len, bins)) <= BIN_SCAN_MAX:
+                hits = [e.row for entries in bins for e in entries if images.matches(e.sig, key)]
+                return sorted(hits, key=lambda r: r["id"], reverse=True)
+        if kind not in self._kind_tables:
+            self._kind_tables[kind] = _Table(self._by_kind.get(kind, []))
+        tab = self._kind_tables[kind]
+        return tab.selected(tab.match(key))
+
+    def agreeing_rows(self, kinds: Iterable[str], key: ParsedKey) -> list[db.Row]:
+        """Return the rows of these kinds of every series, but global and `ml` rows, that match a unit's parsed key."""
+        return [r for r in self.rows_matching(kinds, key) if r["series_key"] != GLOBAL and r["decider"] != ML]
 
 
 def index_of(rows: Iterable[db.Row], unsure: Iterable[db.Row] = ()) -> Index:
@@ -792,7 +818,22 @@ def _check(r: Decision) -> None:
     if NO_TRAIN in tags and (r["decider"] == ML or r["kind"] == "cut"):
         msg = f"an ml or cut decision carries no no-train tag (neither trains): {r}"
         raise ValueError(msg)
+    _check_mixed(r)
     _check_chain(r)
+
+
+def _check_mixed(r: Decision) -> None:
+    """Which decisions carry the mixed mark: a series no-train keep, of a kind that takes it; ValueError otherwise."""
+    note = r.get("mixed_note")
+    if note is None:
+        return
+    if not note.strip() or not note.isprintable():
+        msg = f"mixed_note {note!r}: not a non-empty printable text: {r}"
+        raise ValueError(msg)
+    unmixed = r["kind"] in UNMIXED_KINDS or r["series_key"] == GLOBAL
+    if unmixed or r["verdict"] != "keep" or NO_TRAIN not in r.get("tags", []):
+        msg = f"a mixed decision is a series keep with the no-train tag, of a kind not in {UNMIXED_KINDS}: {r}"
+        raise ValueError(msg)
 
 
 def _check_chain(r: Decision) -> None:
@@ -828,10 +869,19 @@ def _insert(conn: db.Connection, r: Decision, act: int | None = None) -> int:
         conn,
         """INSERT INTO junk_decision
             (series_key, kind, key, verdict, decider, decided_at, source, images, chain, credit, bundle, tags,
-            written_by)
+            mixed_note, written_by)
         VALUES (%(series_key)s, %(kind)s, %(key)s, %(verdict)s, %(decider)s, %(decided_at)s, %(source)s, %(images)s,
-            %(chain)s, %(credit)s, %(bundle)s, %(tags)s, %(act)s) RETURNING id""",
-        {"images": None, "chain": None, "credit": False, "bundle": False, "tags": [], **r, "act": act},
+            %(chain)s, %(credit)s, %(bundle)s, %(tags)s, %(mixed_note)s, %(act)s) RETURNING id""",
+        {
+            "images": None,
+            "chain": None,
+            "credit": False,
+            "bundle": False,
+            "tags": [],
+            "mixed_note": None,
+            **r,
+            "act": act,
+        },
     )[0]
 
 

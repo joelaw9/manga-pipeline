@@ -24,7 +24,7 @@ from manga_pipeline import (
     rewrite,
     workflow,
 )
-from manga_pipeline.junk import candidates, chapter_scan, ocr, page_units, redecide, store
+from manga_pipeline.junk import candidates, chapter_scan, ocr, page_units, redecide, review_run, store
 from scripts import train_junk_ml
 
 from tests.builders import add_series, config_file
@@ -931,3 +931,17 @@ def test_decide_writes_band_ocr_text_into_info_json_and_maps_ocr_error(world, mo
     decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
     info = candidates.read_info(decided_root / imgs)
     assert info["text"] == "Read on ExampleScans"
+
+
+@budget(load="db", seconds=30)
+def test_mixed_preview_writes_the_ruled_page_on_a_config_with_no_secret(world, tmp_path, capsys):
+    """`junk mixed-preview FILE crop-page` runs on Claude's child config and writes the ruled page."""
+    banded = _banded_page((400, 560), bottom_band=(140, 30, 101), art_seed=102)
+    row, _ = _seed_page_file(world, [("001.png", _png(banded))])
+    path = str(config_file(tmp_path, review_run.child_config(world.cfg)))
+    code = cli.main(["--config", path, "junk", "mixed-preview", str(row["id"]), "crop-page", "0:bottom:560"])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    pngs = sorted((config.abs_path(world.cfg["paths"]["scratch"]) / "crop-page" / str(row["id"])).glob("*.png"))
+    assert len(pngs) == 1, f"1 ruled PNG for 1 page, got {pngs}"
+    assert file_row(world, row["id"])["pending_path"] is None, "a preview queues nothing"

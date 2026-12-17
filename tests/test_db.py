@@ -914,6 +914,58 @@ def test_step_0092_gives_kept_strip_scans_no_short_blocks_and_leaves_junk_scans(
 
 
 @budget(BUILD, load="db")
+def test_step_0106_adds_to_a_kept_scan_the_keys_its_own_done_wrote(tmp_path, monkeypatch):
+    older = tmp_path / "schema"
+    older.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0106":
+            shutil.copy(step, older)
+    cfg = db_cfg(tmp_path, built=False)
+    scan = '{"layout": "strip", "marks": []}'
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn:
+            with db.transaction(conn):
+                conn.execute(
+                    "INSERT INTO series (name, origin, folder) VALUES ('S', 'new', 'lib/S'), ('T', 'new', 'lib/T')"
+                )
+                for n in (1, 2):
+                    conn.execute(
+                        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, discovered_at,
+                            updated_at) VALUES (1, 'download', %s, %s, 'convert', 'ready', 't', 't')""",
+                        (f'["", null, "", "{n}", ""]', n),
+                    )
+            ((s, t),) = conn.execute("SELECT min(rules_key), max(rules_key) FROM series").fetchall()
+            with db.transaction(conn):  # another chapter's Done, earlier: a key chapter 1's decide was given
+                conn.execute("INSERT INTO junk_watermark VALUES (%s, 'given')", (s,))
+            with db.transaction(conn):  # chapter 1's Done: the key it found, and its edit row
+                conn.execute("INSERT INTO junk_watermark VALUES (%s, 'found'), (%s, 'other series')", (s, t))
+                conn.execute(
+                    """INSERT INTO chapter_edit (chapter_id, edit, scan, scan_watermarks, scan_at)
+                    VALUES (1, '{}', %s, '["given"]', 't')""",
+                    (scan,),
+                )
+            with db.transaction(conn):  # chapter 2's Done, then a key learned later
+                conn.execute(
+                    """INSERT INTO chapter_edit (chapter_id, edit, scan, scan_watermarks, scan_at)
+                    VALUES (2, '{}', %s, '["given"]', 't')""",
+                    (scan,),
+                )
+            with db.transaction(conn):
+                conn.execute("INSERT INTO junk_watermark VALUES (%s, 'later')", (s,))
+    with closing(db.connect(cfg)) as conn:
+        got = [r[0] for r in conn.execute("SELECT scan_watermarks FROM chapter_edit ORDER BY chapter_id")]
+        with db.transaction(conn):  # its record gone: applied again
+            conn.execute("DELETE FROM schema_step WHERE name = '0106_scan_watermarks_own'")
+        db.apply_steps(conn)
+        again = [r[0] for r in conn.execute("SELECT scan_watermarks FROM chapter_edit ORDER BY chapter_id")]
+    assert got == [["found", "given"], ["given"]], (
+        "a key its own Done wrote is added; another series' key and a key learned later are left out"
+    )
+    assert again == got, "applied again: no duplicate key"
+
+
+@budget(BUILD, load="db")
 def test_step_0080_refuses_an_override_layout_holding_a_page_aspect(tmp_path, monkeypatch):
     rows = [("record", "pages", "[1.5]"), ("override", "pages", "[1.5]"), ("override", "strip", None)]
     cfg = built_to_0079(tmp_path, monkeypatch, rows)

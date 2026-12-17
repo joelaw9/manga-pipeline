@@ -77,7 +77,8 @@ TEXT_MID_LUMA = (40, 215)
 TEXT_CHROMA = 40  # ... chroma: channel spread (max - min) above this
 CREDIT_MIN_PAGES = 2  # the last page and 1 other to compare it with
 BOTH_BANDS = 2  # a page's top and bottom band
-HEAD_RESERVE = 2  # reserve head positions scanned after END_HEAD (content indexes 2 and 3)
+PAGE_HEAD = 3  # a page chapter's head: its first 3 standing real pages (SPEC "Junk decisions", Units: Pages)
+HEAD_RESERVE = 2  # head real pages the walk may reach past PAGE_HEAD (the 4th and 5th)
 
 
 class Band(TypedDict):
@@ -131,8 +132,9 @@ class EdgeUnit(TypedDict):
 
     Its page (download index), whole-page signature text (None when uniform), frame key text (None when uniform or the
     frame has no content), its text features (tail pages only), whether a person offered it (`junk offer`: a unit
-    whatever its place, with no frame key: with_offers), and whether it is a reserve head unit (positions 2 and 3,
-    frame=None, skipped by seen_units and inactive until head drops shift it into the first END_HEAD surviving pages).
+    whatever its place, with no frame key: with_offers), and whether it is a reserve head unit (a page of the 3rd to
+    5th real page, frame=None, skipped by seen_units, active once the head walk reaches it: the 3rd always, the 4th and
+    5th as head drops shift them into the first PAGE_HEAD standing real pages).
     """
 
     page: int
@@ -146,7 +148,8 @@ class EdgeUnit(TypedDict):
 class PageScan(TypedDict):
     """A page-format chapter's scan (scan), JSON-able; page indexes are download indexes, text in its keys.
 
-    The content pages, every page's size [w, h], the edge pages' units (including reserve head positions 2 and 3),
+    The content pages, every page's size [w, h], the edge pages' units (the pages of the first END_HEAD and last
+    END_TAIL real pages, slice_groups, and of the reserve real pages up to the 5th),
     the white pages, {page: its bands}, the halved pairs that gave a band ([first, second], strip.halved_pairs;
     rejoined by decide unless 1 is dropped), {box key: packed edge rows} of the content pages whole and as each band
     crop leaves them, the series' page aspects, the content pages' logos, and {box key: OCR text} of signable edge
@@ -167,6 +170,7 @@ class PageScan(TypedDict):
     edge_ocr: NotRequired[dict[str, str]]
     clip_sha: NotRequired[str]
     edge_clip: NotRequired[dict[str, str]]
+    real_pages: NotRequired[bool]  # its edges are chosen by real page; read only by the current-scan test
 
 
 class SplitOffers(TypedDict):
@@ -892,22 +896,6 @@ def scan(
     if split is not None:
         return {"layout": "pages", "split": True, "pages": split.pages, "marks": []}
     shape = strip.series_shape(aspects)
-    edge_ks = strip.edge_indexes(len(content))
-    edge_set = set(edge_ks)
-    reserve_ks = [
-        k for k in range(strip.END_HEAD, min(strip.END_HEAD + HEAD_RESERVE, len(content))) if k not in edge_set
-    ]
-    tail_k = range(max(0, len(content) - strip.END_TAIL), len(content))
-    edges = sorted(
-        [
-            *[_edge_unit(content[k], page(content[k]), uniform=uniform[content[k]], tail=k in tail_k) for k in edge_ks],
-            *[
-                _edge_unit(content[k], page(content[k]), uniform=uniform[content[k]], tail=False, reserve=True)
-                for k in reserve_ks
-            ],
-        ],
-        key=lambda u: u["page"],
-    )
     white = [i for i in content if uniform[i] and is_white(page(i))]
     bands = _band_pages(names, content, csizes, shape, page)
     halved, halves = _halved_bands(content, csizes, shape, page)
@@ -920,9 +908,20 @@ def scan(
         logo = logo_units.measure(i, page(i))
         if logo is not None:
             logos.append(logo)
+    groups = slice_groups(content, sizes, rows)
+    edge_set = {i for g in [*groups[: strip.END_HEAD], *groups[-strip.END_TAIL :]] for i in g}
+    # the 3rd head real page is a reserve unit too (no frame key, no sightings) that the walk always activates
+    reserve = {i for g in groups[strip.END_HEAD : PAGE_HEAD + HEAD_RESERVE] for i in g} - edge_set
+    text_pages = set(content[-strip.END_TAIL :])  # end_text_page reads the last END_TAIL images
+    edges = [
+        _edge_unit(i, page(i), uniform=uniform[i], tail=i in text_pages, reserve=i in reserve)
+        for i in content
+        if i in edge_set | reserve
+    ]
     return {
         "layout": "pages",
         "split": False,
+        "real_pages": True,
         "content": content,
         "sizes": [list(s) for s in sizes],
         "edges": edges,
@@ -1253,19 +1252,42 @@ def _joins(
     return [[keep[j["page"]], keep[j["sliver"]]] for j in strip.find_slices(ksizes, edges) if j["join"]]
 
 
-def active_head_pages(content: Sequence[int], drops: Container[int]) -> set[int]:
+def slice_groups(
+    content: Sequence[int], sizes: Sequence[Sequence[int]], rows: Mapping[str, Sequence[str]]
+) -> list[list[int]]:
+    """Return the chapter's real pages: its content pages in order, each with the slivers slice repair joins under it.
+
+    Slice repair runs over every content page before any decision (no drops, no crops) on the scan's edge rows; a
+    chapter with no such join has real pages of 1 page each (SPEC "Junk decisions", Units: Pages).
+    """
+    joined = {(a, b) for a, b in _joins(content, [(w, h) for w, h in sizes], {}, rows)}
+    groups: list[list[int]] = []
+    for prev, i in zip([None, *content], content, strict=False):
+        if groups and (prev, i) in joined:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return groups
+
+
+def scan_groups(sc: PageScan) -> list[list[int]]:
+    """Return an unsplit page scan's real pages (slice_groups over its content, sizes and edge rows)."""
+    return slice_groups(sc["content"], sc["sizes"], sc["rows"])
+
+
+def active_head_pages(groups: Sequence[Sequence[int]], drops: Container[int]) -> set[int]:
     """Return the active head download-page indexes (SPEC "Junk decisions", Units: Pages).
 
-    Walks content positions 0 .. END_HEAD + HEAD_RESERVE - 1 until END_HEAD non-dropped head pages stand or the slice
-    is exhausted. Every visited position (dropped or standing) is active.
+    Walks the first PAGE_HEAD + HEAD_RESERVE real pages until PAGE_HEAD of them stand (a real page stands while any
+    of its pages is not dropped) or the walk is exhausted. Every page of a visited real page is active.
     """
     active: set[int] = set()
     kept = 0
-    for i in content[: strip.END_HEAD + HEAD_RESERVE]:
-        active.add(i)
-        if i not in drops:
+    for group in groups[: PAGE_HEAD + HEAD_RESERVE]:
+        active.update(group)
+        if any(i not in drops for i in group):
             kept += 1
-            if kept >= strip.END_HEAD:
+            if kept >= PAGE_HEAD:
                 break
     return active
 
@@ -1273,24 +1295,32 @@ def active_head_pages(content: Sequence[int], drops: Container[int]) -> set[int]
 def _active_edge_pass(sc: PageScan, decide_unit: store.DecideUnit) -> tuple[_EdgePass, set[int], set[int]]:
     """Run `_edge_pass` and `_white_ends` to a fixed point as head drops activate reserve pages."""
     content = sc["content"]
+    groups = scan_groups(sc)
     white = set(sc["white"])
     drops: set[int] = set()
     active_head: set[int] = set()
     edge = _EdgePass(set(), {})
     for _ in range(HEAD_RESERVE + 1):
-        active_head = active_head_pages(content, drops)
+        active_head = active_head_pages(groups, drops)
         active_units = [u for u in sc["edges"] if not u.get("reserve") or u["page"] in active_head]
         edge = _edge_pass(active_units, decide_unit)
         next_drops = edge.drops | _white_ends([i for i in content if i not in edge.drops], white)
+        # a real page whose every other page is dropped loses its white slivers too (a card's blank strip)
+        next_drops |= {
+            i
+            for g in groups
+            if any(j in next_drops for j in g) and all(j in next_drops or j in white for j in g)
+            for i in g
+        }
         if next_drops == drops:
             break
         drops = next_drops
-    # On the final pass (HEAD_RESERVE + 1), active_head already covers all 0..END_HEAD+HEAD_RESERVE-1 head slots.
+    # On the final pass (HEAD_RESERVE + 1), active_head already covers every real page of the head walk.
     return edge, drops, active_head
 
 
 def _reasons(
-    sc: PageScan, band: _BandPass, joined: set[int], drops: Collection[int], active_head: Container[int]
+    sc: PageScan, band: _BandPass, joined: set[int], drops: Collection[int], active_head: Collection[int]
 ) -> dict[int, list[str]]:
     """Return the per-chapter candidate reasons of a scan's active edge pages (SPEC "Junk decisions", candidates).
 
@@ -1302,12 +1332,9 @@ def _reasons(
     content = sc["content"]
     position = {i: k for k, i in enumerate(content)}
     offered_bands = {u["page"] for u in band.units if u["reasons"]}
-    head_k = [
-        k
-        for k in range(min(strip.END_HEAD + HEAD_RESERVE, len(content)))
-        if content[k] in active_head and content[k] not in drops
-    ]
-    tail_k = [k for k in range(max(0, len(content) - strip.END_TAIL), len(content)) if content[k] not in drops]
+    head_k = [position[i] for i in active_head if i not in drops]
+    tail = {i for g in scan_groups(sc)[-strip.END_TAIL :] for i in g}
+    tail_k = [position[i] for i in tail if i not in drops]
     active_edge_k = sorted(set(head_k) | set(tail_k))
     active_edge_pages = {content[k] for k in active_edge_k}
     person_cut = {int(p) for p, found in sc["bands"].items() if any(b.get("offered", False) for b in found)}

@@ -130,10 +130,12 @@ CUT_CHECKS = (*LOCKED_CHECKS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE, 
 REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.SHARE_OWNERSHIP)
 # junk inspect reads downloads and retention originals on the share and writes sheets (no OCR).
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
-# junk late reads the published files' originals on the share and extracts strip ones into the scratch folder.
-LATE_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE)
+# junk late reads only the database: the scope settings.
+LATE_CHECKS = (preflight.WORKFLOW_SETTINGS,)
+# junk sweep reads the published files on the share and extracts them into the scratch folder.
+SHARE_READ_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE)
 # junk check also selects candidates (the word lists) and reads the series' override files.
-CHECK_CHECKS = (*LATE_CHECKS, preflight.JUNK_WORD_LISTS, preflight.NAMING_OVERRIDES)
+CHECK_CHECKS = (*SHARE_READ_CHECKS, preflight.JUNK_WORD_LISTS, preflight.NAMING_OVERRIDES)
 # state version digests the program, the shared settings, the packages and the tools of this machine.
 VERSION_CHECKS = (preflight.PYTHON_VERSION, preflight.FREE_SPACE, preflight.IMAGE_TOOLS, preflight.SCORER)
 # watch takes no lock and touches no folder: it needs only the database and a webhook, so it still runs when every
@@ -704,9 +706,9 @@ def junk_settle(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
-    """Print the published files whose junk edit would remove other pixels today (`junk late`, read only).
+    """Print the published files whose junk edit was decided under decisions changed since (`junk late`).
 
-    errors.CommandError (exit 1) for a kept scan the decide cannot read.
+    Read only, database only. errors.CommandError (exit 1) for a kept scan or edit that cannot be read.
     """
     with _read_only(cfg, "list") as conn:
         _lines(late.run(cfg, conn))
@@ -851,6 +853,7 @@ def _decision_line(row: db.Row, acts: dict[int, list[str]]) -> str:
         "images" if row["images"] else "no images",
         ("chained" if row["chain"] else "no chain") + (", credit" if row["credit"] else ""),
         ", ".join(row["tags"]) or "no tags",
+        "not mixed" if row["mixed_note"] is None else f"mixed: {row['mixed_note']}",
     ]
     return "\t".join(fields)
 
@@ -925,6 +928,25 @@ def junk_no_train(cfg: config.Config, args: argparse.Namespace) -> None:
         act = redecide.no_train(conn, args.ids, db.now(conn), clear=args.clear)
     print(f"junk act {act}: undo it with junk undo {act}")
     log.info("junk act %s: decision(s) %s no-train %s", act, args.ids, "cleared" if args.clear else "set")
+
+
+def junk_mixed(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Set the mixed mark with a note on decisions, or end it (--done), in 1 act (`junk mixed`)."""
+    with _junk_db(cfg) as conn:
+        at = db.now(conn)
+        act = redecide.mixed_done(conn, args.ids, at) if args.done else redecide.mixed(conn, args.ids, args.note, at)
+    print(f"junk act {act}: undo it with junk undo {act}")
+    log.info("junk act %s: decision(s) %s mixed mark %s", act, args.ids, "ended" if args.done else "set")
+
+
+def junk_mixed_preview(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Write the ruled preview PNGs of a cut of a published file and print them (`junk mixed-preview`, read only).
+
+    The rewrite commands' previews without their service checks: it runs on a config with no Kavita key.
+    """
+    preview = strip_cut.preview if args.how == "cut-strip" else page_crop.preview
+    with _read_only(cfg, "preview") as conn:
+        _lines(preview(cfg, conn, args.file_id, args.specs))
 
 
 def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1135,6 +1157,10 @@ COMMANDS = {
     "junk row": Command((), None, None, (), _unlocked(junk_row)),
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
+    "junk mixed": Command((), None, None, (), _unlocked(junk_mixed)),
+    "junk mixed-preview": Command(
+        (), None, None, (preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE), _unlocked(junk_mixed_preview)
+    ),
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
@@ -1143,7 +1169,7 @@ COMMANDS = {
     "junk settle": Command((), None, None, (), _unlocked(junk_settle)),
     "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
-    "junk sweep": Command((), None, None, LATE_CHECKS, _unlocked(junk_sweep)),
+    "junk sweep": Command((), None, None, SHARE_READ_CHECKS, _unlocked(junk_sweep)),
     "junk restore": Command(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
     ),
@@ -1379,6 +1405,27 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
     no_train.set_defaults(command="junk no-train")
 
 
+def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
+    """Add `junk mixed` and `junk mixed-preview`."""
+    mixed = add_parser(
+        "mixed", help="mark decisions whose unit holds junk and content, so its junk part is cut out of the files"
+    )
+    mixed.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids, marked together or not")
+    how = mixed.add_mutually_exclusive_group(required=True)
+    how.add_argument("--note", help="what in the unit is junk and what is content")
+    how.add_argument("--done", action="store_true", help="end the mark (the keep and no-train mark stay)")
+    mixed.set_defaults(command="junk mixed")
+    preview = add_parser(
+        "mixed-preview", help="preview a cut of a published file as ruled PNGs (read only, no service key)"
+    )
+    preview.add_argument("file_id", type=int, metavar="FILE", help="published file id")
+    preview.add_argument("how", choices=("cut-strip", "crop-page"), help="the rewrite command the cut is for")
+    preview.add_argument(
+        "specs", nargs="+", metavar="SPEC", help="cut-strip: head:N, tail:N or A:B; crop-page: PAGE:top|bottom:ROW"
+    )
+    preview.set_defaults(command="junk mixed-preview")
+
+
 def _junk_commands(command: argparse.ArgumentParser) -> None:
     """Add the junk command's actions to its parser."""
     junk = command.add_subparsers(dest="junk_command", required=True, metavar="ACTION")
@@ -1431,6 +1478,7 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
             "no-train", help="mark decisions so their images never train the ML model, in 1 act junk undo reverses"
         )
     )
+    _junk_mixed_commands(junk.add_parser)
     undo = junk.add_parser("undo", help="reverse a junk act exactly")
     undo.add_argument("act", type=int, help="the act's id, as junk redecide printed it")
     undo.set_defaults(command="junk undo")
@@ -1461,7 +1509,9 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
 
 def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
     """Add the read-only junk reports `junk late`, `junk check` and `junk sweep`."""
-    late_ = add_parser("late", help="published files whose junk edit would remove other pixels today (read only)")
+    late_ = add_parser(
+        "late", help="published files whose junk edit was decided under decisions changed since (read only)"
+    )
     late_.set_defaults(command="junk late")
     check_ = add_parser("check", help="what retry or the next wait pass would make of chapters at junk (read only)")
     check_.add_argument("chapters", nargs="+", type=int, metavar="CHAPTER", help="chapter id")

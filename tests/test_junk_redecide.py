@@ -1041,3 +1041,196 @@ def test_rows_an_act_writes_are_tagged_reviewed_in_its_transaction(site):
         )
         assert reviewed.set_reviewed(conn, written, on=True) == written, "a row written in the transaction is tagged"
     assert tags_of(conn, written[0]) == ["reviewed"], "the act's row is reviewed once committed"
+
+
+# ---------------------------------------------------------------- the mixed mark (plan mixed-review, step 1)
+
+NOTE = "credit card at the top, title art below"
+
+
+def kept(conn, series_key, tile, verdict, *, marked=False):
+    """Write 1 decision with a kept image on a block key, by an act (marked: with CARD and the bundle mark)."""
+    with db.transaction(conn):
+        return store.write(
+            conn,
+            [
+                {
+                    "series_key": series_key,
+                    "kind": "block",
+                    "key": key(tile),
+                    "verdict": verdict,
+                    "decider": "import",
+                    "decided_at": "2026-10-01T00:00:00+00:00",
+                    "source": "bulk record",
+                    "images": f"{series_key}-block-{tile:x}",
+                    "chain": CARD if marked else None,
+                    "bundle": marked,
+                }
+            ],
+            store.new_act(conn, "test", AT),
+        )[0]
+
+
+def written(conn, act):
+    """Return the 1 decision an act wrote."""
+    return conn.execute("SELECT * FROM junk_decision WHERE written_by = %s", (act,)).fetchone()
+
+
+@budget(load="db")
+def test_mixed_writes_a_chainless_no_train_keep_with_the_note_and_undo_restores_it(site):
+    _cfg, conn = site
+    row = kept(conn, "S", FAR[0], "junk", marked=True)
+    before = active(conn)
+    act = redecide.mixed(conn, [row], NOTE, AT)
+    copy = written(conn, act)
+    assert (copy["verdict"], copy["decider"], copy["chain"]) == ("keep", "human", None), "a person's keep, no chain"
+    assert (copy["tags"], copy["mixed_note"]) == (["no-train"], NOTE), "the no-train tag and the note"
+    assert copy["source"] == f"mixed: {NOTE}", "its source names the note"
+    assert (copy["images"], copy["bundle"]) == (f"S-block-{FAR[0]:x}", True), "the image and bundle mark carry over"
+    assert one(conn, "SELECT retired_by FROM junk_decision WHERE id = %s", (row,)) == act, "the old row is retired"
+    assert deciding(conn, "S", FAR[0]) == "keep", "the marked decision keeps its unit"
+    redecide.undo(conn, act, AT)
+    assert active(conn) == before, "undo restores the unmarked decision exactly"
+
+
+@budget(load="db")
+def test_an_already_keep_takes_the_mark_and_done_clears_only_the_note(site):
+    _cfg, conn = site
+    row = kept(conn, "S", FAR[0], "keep")
+    marked = written(conn, redecide.mixed(conn, [row], NOTE, AT))
+    before = active(conn)
+    done = redecide.mixed_done(conn, [marked["id"]], AT)
+    cleared = written(conn, done)
+    assert cleared["mixed_note"] is None, "--done clears the note"
+    same = {k: v for k, v in dict(marked).items() if k not in {"id", "written_by", "retired_by", "mixed_note"}}
+    assert {k: cleared[k] for k in same} == same, "the verdict, no-train tag and the rest stay"
+    redecide.undo(conn, done, AT)
+    assert active(conn) == before, "undo of --done brings the mark back"
+
+
+@budget(load="db")
+def test_a_redecide_ends_the_mark_and_an_upsert_leaves_it(site):
+    _cfg, conn = site
+    marked = written(conn, redecide.mixed(conn, [kept(conn, "S", FAR[0], "junk")], NOTE, AT))
+    for decider in ("claude", "import"):
+        decide(conn, "S", FAR[0], "junk", decider)
+    assert [r[0] for r in active(conn)] == [marked["id"]], "an upsert never replaces the marked row an act wrote"
+    with pytest.raises(errors.Refused, match="keep already"):
+        redecide.redecide(conn, [marked["id"]], "keep", AT)
+    act = redecide.redecide(conn, [marked["id"]], "junk", AT)
+    assert written(conn, act)["mixed_note"] is None, "a redecide ends the mark"
+
+
+@budget(load="db")
+def test_mixed_drops_the_reviewed_tag_and_keeps_no_train(site):
+    _cfg, conn = site
+    row = kept(conn, "S", FAR[0], "junk")
+    review_tag(conn, [row])
+    copy = written(conn, redecide.mixed(conn, [row], NOTE, AT))
+    assert copy["tags"] == ["no-train"], "a review is of the verdict it saw: the mark drops reviewed"
+    marked = written(conn, redecide.no_train(conn, [kept(conn, "S", FAR[1], "keep")], AT))
+    assert written(conn, redecide.mixed(conn, [marked["id"]], NOTE, AT))["tags"] == ["no-train"], "no-train stays once"
+
+
+@budget(load="db")
+def test_mixed_and_done_refuse_and_write_nothing(site):
+    _cfg, conn = site
+    plain = kept(conn, "S", FAR[0], "junk")
+    imageless = decide(conn, "S", FAR[1], "junk")
+    glob = kept(conn, store.GLOBAL, FAR[2], "junk")
+    gone = kept(conn, "T", FAR[0], "junk")
+    redecide.redecide(conn, [gone], "keep", AT)
+    marked = written(conn, redecide.mixed(conn, [kept(conn, "T", FAR[1], "junk")], NOTE, AT))["id"]
+    with db.transaction(conn):
+        cut = store.write(conn, [CUT_DECISION], store.new_act(conn, "test", AT))[0]
+    before = active(conn)
+    for ids, note, why in [
+        ([plain], " ", "needs a note"),
+        ([plain], "credit card\ttitle art", "needs a note on 1 line"),
+        ([plain], "credit card\ntitle art", "needs a note on 1 line"),
+        ([cut], NOTE, "is a cut decision"),
+        ([glob], NOTE, "is global"),
+        ([imageless], NOTE, "no kept image"),
+        ([marked], NOTE, "marked mixed already"),
+        ([gone], NOTE, "is not active"),
+        ([999_999], NOTE, "no junk decision"),
+        ([plain, plain], NOTE, "named twice"),
+        ([plain, imageless], NOTE, "no kept image"),
+    ]:
+        with pytest.raises(errors.Refused, match=why):
+            redecide.mixed(conn, ids, note, AT)
+    for ids, why in [([plain], "not marked mixed"), ([gone], "is not active"), ([marked, marked], "named twice")]:
+        with pytest.raises(errors.Refused, match=why):
+            redecide.mixed_done(conn, ids, AT)
+    with pytest.raises(errors.Refused, match="carries the mixed mark"):
+        redecide.no_train(conn, [marked], AT, clear=True)
+    assert active(conn) == before, "a refusal writes nothing"
+
+
+@budget(load="db")
+def test_the_store_refuses_a_mark_on_a_row_that_cannot_carry_it(site):
+    _cfg, conn = site
+    mark: store.Decision = {
+        "series_key": "S",
+        "kind": "block",
+        "key": key(FAR[0]),
+        "verdict": "keep",
+        "decider": "human",
+        "decided_at": AT,
+        "source": None,
+        "images": "x",
+        "tags": ["no-train"],
+        "mixed_note": NOTE,
+    }
+    junk: store.Decision = {**mark, "verdict": "junk"}
+    untagged: store.Decision = {**mark, "tags": []}
+    glob: store.Decision = {**mark, "series_key": store.GLOBAL}
+    two_lines: store.Decision = {**mark, "mixed_note": "a\nb"}
+    for row, why in [
+        (junk, "a mixed decision is a series keep"),
+        (untagged, "a mixed decision is a series keep"),
+        (glob, "a mixed decision is a series keep"),
+        (two_lines, "not a non-empty printable text"),
+    ]:
+        with db.transaction(conn), pytest.raises(ValueError, match=why):
+            store.write(conn, [row], store.new_act(conn, "test", AT))
+
+
+@budget(load="db")
+def test_mixed_refuses_frame_and_logo_decisions(site):
+    _cfg, conn = site
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, images)
+            VALUES ('S', 'frame', 'f', 'junk', 'import', %s, 'x'), ('S', 'logo', 'l', 'junk', 'import', %s, 'y')""",
+            (AT, AT),
+        )
+    for kind in ("frame", "logo"):
+        row = one(conn, "SELECT id FROM junk_decision WHERE kind = %s", (kind,))
+        with pytest.raises(errors.Refused, match=f"is a {kind} decision"):
+            redecide.mixed(conn, [row], NOTE, AT)
+
+
+@budget(load="db", seconds=5)
+def test_mixed_through_the_cli_and_row_show_and_status_name_the_mark(site, tmp_path, capsys):
+    cfg, conn = site
+    row = kept(conn, "S", FAR[0], "junk")
+    path = str(config_file(tmp_path, cfg))
+    capsys.readouterr()
+    assert cli.main(["--config", path, "junk", "mixed", str(row), "--note", NOTE]) == 0
+    act = int(capsys.readouterr().out.split()[2].rstrip(":"))
+    copy = written(conn, act)["id"]
+    assert cli.main(["--config", path, "junk", "row", str(copy)]) == 0
+    assert f"\tmixed: {NOTE}" in capsys.readouterr().out, "junk row prints the mark and its note"
+    info: candidates.CandidateInfo = {"series": "S", "kind": "block", "reason": "", "text": "", "chapters": 1}
+    cited = show.cited_lines(cfg, conn, {**info, "cited": [row]})
+    assert f"mixed set: written again as decision {copy};" in cited[0], "a cited decision names its marked copy"
+    cited = show.cited_lines(cfg, conn, {**info, "cited": [copy]})
+    assert f"mixed: {NOTE};" in cited[0], "a cited marked decision shows its note"
+    assert cli.main(["--config", path, "status"]) == 0
+    assert "open mixed marks: 1" in capsys.readouterr().out, "status counts the open mark"
+    for argv in (["--done", "--note", NOTE], []):
+        with pytest.raises(SystemExit, match="2"):  # argparse: exactly 1 of --note and --done
+            cli.main(["--config", path, "junk", "mixed", str(copy), *argv])
+    assert cli.main(["--config", path, "junk", "mixed", str(copy), "--done"]) == 0
+    assert one(conn, "SELECT count(*) FROM junk_decision WHERE mixed_note IS NOT NULL AND retired_by IS NULL") == 0

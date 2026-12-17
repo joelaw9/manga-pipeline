@@ -7,14 +7,17 @@ Binds 127.0.0.1 (a LAN bind with its token comes with plan step 3). 1 daemon thr
 the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. An OK is the decision's
 reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-tags); Later and a note are kept in
 <paths.review>/marks.json (marks.py). It writes nothing else to the database and never applies a schema step
-(db.open_database, builds=False).
+(db.open_database, builds=False). A 2nd daemon thread scores the units with images (score.py, the 1 writer of
+<paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then scores it) or translates its text
+(translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh it reads both again and
 ends the process on any difference (systemd starts the code now on disk).
 
 Exit 2: refused (paths.review under a folder the program empties or scans; the database's fleet version not this
-program's; a marks.json that is no marks file or still holds migrate.py's ok marks: backfill_reviewed.py turns them).
+program's; a marks.json that is no marks file or still holds migrate.py's ok marks: backfill_reviewed.py turns them; an
+ml_scores.json or translations.json that is no such file).
 """
 
 import argparse
@@ -34,8 +37,8 @@ from urllib.parse import urlparse
 
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
-from manga_pipeline.junk import candidates, store
-from scripts.human_review import marks, refresh, reviewed
+from manga_pipeline.junk import candidates, ml_features, ml_scorer, store
+from scripts.human_review import marks, recover, refresh, reviewed, score, translate
 
 log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
 
@@ -45,6 +48,7 @@ HOST = "127.0.0.1"
 INDEX = Path(__file__).with_name("index.html")
 TEXT_SHOWN = 120  # OCR text characters the list carries for search
 TOP_SHOWN = 3  # series names the list carries per item
+PRECACHE_MAX = 50  # units 1 background recovery run takes
 # Folders the program empties, purges, scans or lists: paths.review must not be in one (plan B2 F6).
 NOT_UNDER = ("staging", "scratch", "candidates", "retention", "library", "downloads")
 # The list's columns of each active decision (the key's md5 alone: a frame key is 6 KB).
@@ -57,6 +61,11 @@ LIST = store.ACTIVE.join(
         db.sql.SQL(" ORDER BY id"),
     ]
 )
+# A unit's active decision, as recovery takes it.
+ACTIVE_ROW = db.sql.SQL(
+    "SELECT id, series_key, kind, key, verdict, decider FROM junk_decision"
+    " WHERE series_key = %s AND kind = %s AND md5(key) = %s AND {}"
+).format(store.ACTIVE)
 UNIT_ROWS = (
     "SELECT id, verdict, decider, decided_at, source, written_by, superseded_by, retired_by, tags, images"
     " FROM junk_decision WHERE series_key = %s AND kind = %s AND md5(key) = %s ORDER BY id"
@@ -238,17 +247,85 @@ def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
     return isinstance(value, dict)
 
 
-class App:
-    """What the handlers serve: the live list, an item's details, images and marks."""
+def _is_obj_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
 
-    def __init__(self, cfg: config.Config, refresher: Refresher, review: Path, port: int) -> None:
-        """Serve cfg's database, the refresher's result and the marks in review, on port."""
+
+def ml_of(entry: score.Entry | None, kind: str, verdict: str, image: str, meta: score.Meta | None) -> dict[str, Json]:
+    """Return an item's ML state as the page shows it: its status against the live verdict, prob, lin, gate.
+
+    status: not_scorable (a kind the model never scores), no_image, pending (an image not scored yet), error (its image
+    could not be read), else undecided, agrees or disagrees (the score's verdict against the decision's).
+    """
+    out: dict[str, Json] = {"status": "pending", "ml_verdict": None, "prob": None, "lin_prob": None}
+    if kind not in ml_features.KINDS:
+        return out | {"status": "not_scorable"}
+    if entry is None or meta is None:
+        return out | {"status": "no_image"} if image == "none" else out
+    if "error" in entry:
+        return out | {"status": "error", "error": entry["error"]}
+    prob = entry.get("prob", 0.0)
+    ml = ml_scorer.verdict(prob, meta["junk_threshold"], meta["keep_threshold"])
+    status = "undecided" if ml is None else "agrees" if ml == verdict else "disagrees"
+    return {
+        "status": status,
+        "ml_verdict": ml or "undecided",
+        "prob": prob,
+        "lin_prob": entry.get("lin"),
+        "scorable_gate": entry.get("gate"),
+    }
+
+
+class Precache:
+    """1 background recovery run at a time over a list of units (the page's "Pre-extract next 20")."""
+
+    def __init__(self) -> None:
+        """No run yet."""
+        self._lock = threading.Lock()
+        self.status: dict[str, Json] = {"running": False, "done": 0, "total": 0, "ok": 0, "fail": 0}
+
+    def start(self, units: list[str], recover_one: Callable[[str], bool]) -> bool:
+        """Start a run recovering units with recover_one (True: recovered); False when one is running."""
+        with self._lock:
+            if self.status["running"]:
+                return False
+            self.status = {"running": True, "done": 0, "total": len(units), "ok": 0, "fail": 0}
+        threading.Thread(target=self._run, args=(units, recover_one), name="precache", daemon=True).start()
+        return True
+
+    def _run(self, units: list[str], recover_one: Callable[[str], bool]) -> None:
+        try:
+            for uid in units:
+                try:
+                    ok = recover_one(uid)
+                except Exception:
+                    log.exception("precache: unit %s failed", uid)
+                    ok = False
+                with self._lock:
+                    self.status = self.status | {
+                        "done": int(str(self.status["done"])) + 1,
+                        "ok" if ok else "fail": int(str(self.status["ok" if ok else "fail"])) + 1,
+                    }
+        finally:
+            with self._lock:
+                self.status = self.status | {"running": False}
+
+
+class App:
+    """What the handlers serve: the live list, an item's details, images, marks, scores, recovery and translation."""
+
+    def __init__(self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path, port: int) -> None:
+        """Serve cfg's database, the refresher's result, the scorer's scores and the files in review, on port."""
         self.cfg = cfg
         self.port = port
         self.refresher = refresher
+        self.scorer = scorer
         self.marks = marks.Store(review)
+        self.translations = translate.Store(review)
+        self.recoverer = recover.Recoverer(cfg, review)
+        self.precache = Precache()
         self._root = config.abs_path(cfg["paths"]["candidates"])
-        self._recovered = review / "recovered"
+        self._recovered = review / recover.FOLDER
         self._units: dict[str, refresh.Unit] = {}  # unit id -> unit, of the decisions the last list showed
 
     def dataset(self) -> dict[str, Json]:
@@ -258,6 +335,8 @@ class App:
             names = dict(conn.execute("SELECT rules_key, name FROM series WHERE rules_key IS NOT NULL").fetchall())
         result = self.refresher.result
         recovered = {p.name for p in self._recovered.iterdir()} if self._recovered.is_dir() else set[str]()
+        scores, scoring = self.scorer.scores(), self.scorer.state()
+        eligible = 0  # recovered units backfill may copy into decided/
         items: list[Json] = []
         units: dict[str, refresh.Unit] = {}
         for r in rows:
@@ -284,7 +363,9 @@ class App:
                 "img": image,
                 "t": result.texts.get(r["images"] or twin or "", "")[:TEXT_SHOWN],
                 "p": not result.done or r["id"] > result.baseline,
+                "ml": ml_of(scores.get(uid), r["kind"], r["verdict"], image, scoring.meta),
             }
+            eligible += image == "recovered" and r["kind"] in recover.ELIGIBLE and r["decider"] != store.ML
             if s is not None:
                 item |= {
                     "dc": s.direct,
@@ -303,6 +384,10 @@ class App:
             "items": items,
             "marks": cast("Json", self.marks.all()),
             "refresh": {"done": result.done, "at": result.at, "error": result.error},
+            "ml_meta": cast(
+                "Json", {**(scoring.meta or {}), "off": scoring.off, "done": scoring.done, "error": scoring.error}
+            ),
+            "recovered_eligible_count": eligible,
         }
 
     def item(self, uid: str) -> dict[str, Json] | None:
@@ -331,10 +416,11 @@ class App:
             "top": [] if s is None else [[names.get(sk, sk), n] for sk, n in s.top],
             "samples": [] if s is None else [list(c) for c in s.samples],
             "cites": [] if s is None else [list(c) for c in s.cites],
+            "translation": cast("Json", self.translations.get(uid)),
         }
 
-    def image(self, uid: str, which: str) -> Path | None:
-        """Return a unit's image (unit or context): its active decision's kept images, else a recovered one."""
+    def _image_of(self, uid: str) -> score.Found | None:
+        """Return the image a unit of the last list shows (score.image_of), None for none or an unknown unit."""
         unit = self._units.get(uid)
         if unit is None:
             return None
@@ -346,13 +432,67 @@ class App:
                 + store.ACTIVE,
                 unit,
             ).fetchone()
-        name: str | None = (None if row is None else row["images"]) or self.refresher.result.twins.get(unit)
-        for base in [self._root / candidates.DECIDED, self._root] if name else []:
-            path = (base / str(name) / f"{which}.png").resolve()
-            if path.is_relative_to(base.resolve()) and path.is_file():
-                return path
-        path = self._recovered / uid / f"{which}.png"
-        return path if path.is_file() else None
+        twin = self.refresher.result.twins.get(unit)
+        return score.image_of(self._root, self._recovered, None if row is None else row["images"], twin, uid)
+
+    def image(self, uid: str, which: str) -> Path | None:
+        """Return a unit's image (unit or context) of the image it shows."""
+        found = self._image_of(uid)
+        path = None if found is None else found.folder / f"{which}.png"
+        return path if path is not None and path.is_file() else None
+
+    def _active(self, uid: str) -> recover.Unit | None:
+        """Return a unit of the last list's active decision now, None when the unit is unknown or has none."""
+        unit = self._units.get(uid)
+        if unit is None:
+            return None
+        with db.read_only_snapshot(self.cfg) as conn:
+            row = conn.execute(ACTIVE_ROW, unit).fetchone()
+        if row is None:
+            return None
+        return recover.Unit(row["id"], row["series_key"], row["kind"], row["key"], row["verdict"], row["decider"])
+
+    def recover(self, uid: str, *, use_suwayomi: bool, force: bool) -> tuple[dict[str, Json], int]:
+        """Recover a unit's images, then score it; return the reply and its HTTP status (404 unknown, 422 not found)."""
+        unit = self._units.get(uid)
+        active = None if unit is None else self._active(uid)
+        if unit is None or active is None:
+            return {"ok": False, "error": "unknown unit or no active decision: reload"}, 404
+        s = self.refresher.result.stats.get(unit)
+        samples = [] if s is None else list(s.samples)
+        outcome = self.recoverer.recover(active, samples, use_suwayomi=use_suwayomi, force=force)
+        if not outcome.ok:
+            return {"ok": False, "error": outcome.note}, 422
+        out: dict[str, Json] = {"ok": True, "note": outcome.note}
+        try:
+            entry = self.scorer.rescore(unit)
+        except Exception as e:  # recovered: a scoring failure is shown, not lost
+            log.exception("scoring unit %s after its recovery failed", uid)
+            out["ml_error"] = f"{type(e).__name__}: {e}"
+        else:
+            meta = self.scorer.state().meta
+            out["ml"] = ml_of(entry, active.kind, active.verdict, "recovered", meta)
+        return out, 200
+
+    def start_precache(self, units: list[str]) -> dict[str, Json]:
+        """Start a background recovery of up to PRECACHE_MAX units; return the run's status."""
+        started = self.precache.start(
+            units[:PRECACHE_MAX], lambda uid: self.recover(uid, use_suwayomi=False, force=False)[1] == HTTPStatus.OK
+        )
+        return {"ok": started, "status": self.precache.status}
+
+    def translate(self, uid: str, *, force: bool) -> dict[str, Json] | None:
+        """Return a unit's translation (made now unless kept, or force); None for an unknown unit.
+
+        Its text: the OCR text of the image it shows (info.json), else read from that image (translate.source_text).
+        """
+        if uid not in self._units:
+            return None
+        found = self._image_of(uid)
+        stored = "" if found is None else _read_text(found.folder.parent, found.folder.name)
+        image = None if found is None else found.folder / "unit.png"
+        entry = translate.translate_unit(self.translations, uid, stored, image, force=force)
+        return cast("dict[str, Json]", {"ok": True, **entry})
 
     def kavita(self, uid: str) -> dict[str, Json] | None:
         """Return a unit's Kavita links: its series (its own, else its top series) and a sample chapter's file."""
@@ -516,6 +656,8 @@ class Handler(BaseHTTPRequestHandler):
             case ["api", "kavita", uid]:
                 links = self.app.kavita(uid)
                 self._json(links if links is not None else {"error": "unknown unit: reload"}, 200 if links else 404)
+            case ["api", "precache", "status"]:
+                self._json(self.app.precache.status)
             case ["api", "image", uid, ("unit" | "context") as which]:
                 path = self.app.image(uid, which)
                 if path is None:
@@ -534,7 +676,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length)
 
     def do_POST(self) -> None:
-        """Set marks: a same-host, same-origin JSON POST only (a cross-origin form cannot send JSON unpreflighted)."""
+        """Set marks, recover, precache or translate: same-host, same-origin JSON POSTs only."""
         origin = self.headers.get("Origin")
         if (
             not self._same_host()
@@ -543,19 +685,41 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self._json({"error": "forbidden: same-origin JSON POST only"}, 403)
             return
-        if urlparse(self.path).path != "/api/mark":
-            self._json({"error": "not found"}, 404)
-            return
+        parts = urlparse(self.path).path.strip("/").split("/")
         try:
-            body = json.loads(self._body())
-            self._json(self.app.mark(body))
+            body: object = json.loads(self._body())
+            self._post(parts, body if _is_obj_dict(body) else {})
         except StaleError as e:
             self._json({"error": str(e)}, 409)
         except (ValueError, TypeError) as e:
             self._json({"error": str(e)}, 400)
-        except (db.Error, OSError, RuntimeError) as e:
-            log.exception("POST /api/mark failed")
+        except (db.Error, OSError, RuntimeError, errors.Unreachable, http.HttpError, http.HttpTimeoutError) as e:
+            log.exception("POST %s failed", "/".join(parts))
             self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+    def _post(self, parts: list[str], body: dict[object, object]) -> None:
+        match parts:
+            case ["api", "mark"]:
+                self._json(self.app.mark(body))
+            case ["api", "recover", uid]:
+                reply, status = self.app.recover(
+                    uid, use_suwayomi=body.get("suwayomi") is True, force=body.get("force") is True
+                )
+                self._json(reply, status)
+            case ["api", "precache"]:
+                units = body.get("units")
+                if not _is_obj_list(units) or not all(isinstance(u, str) for u in units):
+                    msg = "units: a list of unit ids"
+                    raise TypeError(msg)
+                self._json(self.app.start_precache([str(u) for u in units]))
+            case ["api", "translate"] if isinstance(body.get("text"), str):
+                english, lang = translate.to_english(str(body["text"]))
+                self._json({"ok": True, "english": english, "lang": lang})
+            case ["api", "translate"] if isinstance(body.get("unit"), str):
+                found = self.app.translate(str(body["unit"]), force=body.get("force") is True)
+                self._json(found if found is not None else {"error": "unknown unit: reload"}, 200 if found else 404)
+            case _:
+                self._json({"error": "not found"}, 404)
 
 
 def serve(cfg: config.Config, port: int) -> int:
@@ -568,8 +732,14 @@ def serve(cfg: config.Config, port: int) -> int:
         raise RefusedError(str(e)) from e
     httpd = ThreadingHTTPServer((HOST, port), Handler)
     refresher = Refresher(cfg, httpd.shutdown)
-    Handler.app = App(cfg, refresher, review, port)
+    try:
+        translate.read(review / translate.FILE)
+        scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)
+    except (score.ScoresError, translate.TranslationsError) as e:
+        raise RefusedError(str(e)) from e
+    Handler.app = App(cfg, refresher, scorer, review, port)
     threading.Thread(target=refresher.run, name="refresh", daemon=True).start()
+    threading.Thread(target=scorer.run, name="score", daemon=True).start()
     log.info("serving http://%s:%d/", HOST, port)
     with httpd:
         httpd.serve_forever()
