@@ -1254,7 +1254,7 @@ function renderGallery() {
   const totalPages = Math.ceil(FILTERED.length / PAGE_SIZE);
   PAGE = Math.max(0, Math.min(PAGE, totalPages - 1));
   const slice = FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE);
-  const flippable = flipAllItems().length;
+  const toKeep = flipAllItems("junk").length, toJunk = flipAllItems("keep").length;
   const pageBar = `
     <div class="focus-nav" style="margin: 0 0 12px;">
       <div style="display:flex; gap:8px; align-items:center;">
@@ -1264,7 +1264,8 @@ function renderGallery() {
       </div>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
         <button class="btn ok" onclick="actGalleryPage('ok')">✓ OK All (${slice.length})</button>
-        ${flippable ? `<button class="btn" onclick="flipAllJunk()" title="Flip every junk item on this page to keep: 1 act, 1 Undo">Flip all junk → keep (${flippable})</button>` : ""}
+        ${toKeep ? `<button class="btn flip" onclick="flipAll('junk')" title="Flip every junk item on this page to keep: 1 act, 1 Undo">Flip all junk → keep (${toKeep})</button>` : ""}
+        ${toJunk ? `<button class="btn flip" onclick="flipAll('keep')" title="Flip every keep item on this page to junk: 1 act, 1 Undo">Flip all keep → junk (${toJunk})</button>` : ""}
       </div>
     </div>`;
 
@@ -1300,7 +1301,7 @@ function renderGallery() {
           <div class="g-actions" onclick="event.stopPropagation()">
             <button class="btn ok" onclick="saveReview(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
             <button class="btn flag" onclick="saveReview(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
-            ${rep.kind === "cut" ? "" : `<button class="btn" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
+            ${rep.kind === "cut" ? "" : `<button class="btn flip" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
           </div>
         </div>`;
       }).join("")}
@@ -1324,17 +1325,22 @@ function flipTo(item) {
   return item.verdict === "junk" ? "keep" : "junk";
 }
 
-// Flip all: the junk items of this gallery page but cuts (a cut changes only by Undo of the act that wrote it).
-function flipAllItems() {
+// Flip all: the items of this gallery page with verdict `from` but cuts (a cut changes only by Undo of the act
+// that wrote it); 1 act takes 1 verdict, so each direction is its own button.
+function flipAllItems(from) {
   return FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE)
-    .filter(it => it.verdict === "junk" && repDecision(it).kind !== "cut");
+    .filter(it => it.verdict === from && repDecision(it).kind !== "cut");
 }
 
-async function flipAllJunk() {
-  const items = flipAllItems();
+async function flipAll(from) {
+  const items = flipAllItems(from);
   const ids = [...new Set(items.flatMap(itemIds))];
-  if (!items.length || !confirm(`Flip all ${items.length} junk item(s) on this page (${ids.length} decisions) to keep, as 1 act (1 Undo)? Only each item's representative image is shown.`)) return;
-  await runAct({ act: "flip", ids, verdict: "keep" });
+  const to = from === "junk" ? "keep" : "junk";
+  // A global keep flipped to junk is retired, not written as junk (redecide's rule).
+  const globals = from === "keep" ? items.filter(it => repDecision(it).scope === "global").length : 0;
+  const retires = globals ? ` ${globals} of them are global keeps: those are retired, not written as junk.` : "";
+  if (!items.length || !confirm(`Flip all ${items.length} ${from} item(s) on this page (${ids.length} decisions) to ${to}, as 1 act (1 Undo)?${retires} Only each item's representative image is shown.`)) return;
+  await runAct({ act: "flip", ids, verdict: to });
 }
 
 // The selection: items of the current list (applyFilters drops the others); its acts are 1 act over all its decisions.
@@ -1351,10 +1357,10 @@ function selBarHtml() {
   if (!items.length) return "";
   const verdicts = new Set(items.map(it => it.verdict));
   const flip = items.some(it => repDecision(it).kind === "cut")
-    ? `<button class="btn" disabled title="A cut changes only by Undo of the act that wrote it">Flip (holds a cut)</button>`
+    ? `<button class="btn flip" disabled title="A cut changes only by Undo of the act that wrote it">Flip (holds a cut)</button>`
     : verdicts.size === 1
-    ? `<button class="btn" onclick="selFlip()">Flip → ${flipTo(items[0])}</button>`
-    : `<button class="btn" disabled title="The selection holds junk and keep items: 1 act takes 1 verdict">Flip (mixed verdicts)</button>`;
+    ? `<button class="btn flip" onclick="selFlip()">Flip → ${flipTo(items[0])}</button>`
+    : `<button class="btn flip" disabled title="The selection holds junk and keep items: 1 act takes 1 verdict">Flip (mixed verdicts)</button>`;
   return `<span><b>${items.length}</b> selected (${selIds().length} decisions)</span> ${flip}
     <button class="btn ok" onclick="selOk()">✓ OK</button>
     <button class="btn" onclick="selClear()">Clear selection</button>`;
@@ -1997,7 +2003,7 @@ function actButtonsHtml(item, rep, ids) {
   const retires = rep.scope === "global" && item.verdict === "junk";
   const [nt, ntLabel] = rep.no_train ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
   const list = JSON.stringify(ids);
-  return `<button class="btn" onclick="actOn(${list}, 'flip', '${other}')">Flip → ${other}${retires ? " (retires if seen in no series)" : ""}</button>
+  return `<button class="btn flip" onclick="actOn(${list}, 'flip', '${other}')">Flip → ${other}${retires ? " (retires if seen in no series)" : ""}</button>
     <button class="btn" onclick="actOn(${list}, 'retire', '${other}')">Retire</button>
     <button class="btn" onclick="actOn(${list}, '${nt}', '')">${ntLabel}</button>
     ${markHtml(rep, list)}`;
