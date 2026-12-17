@@ -179,10 +179,12 @@ def pytest_collection_modifyitems(config, items):
     """
     shard = config.getoption("--shard")
     if shard is not None:
-        outside = [item for item in items if not in_shard(item.nodeid, *shard)]
+        kept, outside = [], []
+        for item in items:
+            (kept if in_shard(item.nodeid, *shard) else outside).append(item)
         if outside:
             config.hook.pytest_deselected(items=outside)
-            items[:] = [item for item in items if in_shard(item.nodeid, *shard)]
+            items[:] = kept
     for item in items:
         tag = timing.budget_for(getattr(item, "obj", None), getattr(item, "cls", None))
         _tags[item.nodeid] = tag

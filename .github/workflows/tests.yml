@@ -1,6 +1,6 @@
 # The checks main's ruleset requires on every PR (.github/rulesets/main.json) are 2 aggregating jobs: tests (the static
-# job: lint, format, types, import contracts (lint-imports), dead code (vulture); and the full test suite on Windows in 4
-# shards) and tests-linux (the gitleaks history scan, and the full test suite on Linux in 3 shards). A matrix leg reports
+# job: lint, format, types, import contracts (lint-imports), dead code (vulture); and the full test suite on Windows in
+# shards) and tests-linux (the gitleaks history scan, and the full test suite on Linux in shards). A matrix leg reports
 # under its own name, so each aggregator passes only when every job it needs ended success. Each matrix list alone sets
 # the shard count: --shard reads it as strategy.job-total. The audit job (pip-audit: known vulnerabilities in the
 # installed packages) is not required, so an advisory-service outage blocks no merge; it also runs weekly, since

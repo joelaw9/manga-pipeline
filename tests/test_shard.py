@@ -16,6 +16,8 @@ def test_shards_partition_the_tests(count):
     for nodeid in IDS:
         shards = [index for index in range(1, count + 1) if in_shard(nodeid, index, count)]
         assert len(shards) == 1, f"{nodeid} must be in exactly 1 of {count} shards, is in {shards}"
+    for index in range(1, count + 1):
+        assert any(in_shard(nodeid, index, count) for nodeid in IDS), f"shard {index} of {count} holds no test"
 
 
 @budget(load="pure")

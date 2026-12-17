@@ -225,7 +225,7 @@ python -m manga_pipeline.cli --help
 
 ## Merging
 
-- `main` changes only through a pull request; it has 2 required checks: `tests` passes when lint, format, types, import contracts, dead code and the full test suite (4 shards) pass on Windows, and `tests-linux` when the gitleaks history scan and the full test suite (3 shards) pass on Linux (`.github/workflows/tests.yml`, whose `audit` job, pip-audit, is not required; the rule is `.github/rulesets/main.json`, applied as README "Merging" says).
+- `main` changes only through a pull request; it has 2 required checks: `tests` passes when lint, format, types, import contracts, dead code and the full test suite (in shards) pass on Windows, and `tests-linux` when the gitleaks history scan and the full test suite (in shards) pass on Linux (`.github/workflows/tests.yml`, whose `audit` job, pip-audit, is not required; the rule is `.github/rulesets/main.json`, applied as README "Merging" says).
 - Local merge commits and squash commits run lint, the format check, the type check, the import contracts and the dead-code check first, not the tests (CI runs them): `.githooks/pre-merge-commit`, and `.githooks/pre-commit` for a commit that concludes a merge or a squash, both run `.githooks/static-checks`. A fast-forward runs no hook: merge with a plain `git merge BRANCH`, never `--ff` / `--ff-only` or `git pull` of another branch into it. Never skip the hooks with `--no-verify`; fix the failing check instead. A Claude Code hook refuses a command naming `--no-verify`, `--ff` or `--ff-only` (`scripts/hooks/guard_git.py`).
 
 ## Known gotchas

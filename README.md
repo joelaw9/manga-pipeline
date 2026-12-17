@@ -46,7 +46,7 @@ Any key can also come from an environment variable, `MANGA_PIPELINE_` plus the k
 
 ## Merging
 
-`main` changes only through a pull request whose 2 required checks (`.github/workflows/tests.yml`) pass: `tests` (lint, format, types, import contracts, dead code, the full test suite on Windows) and `tests-linux` (the full test suite on Linux), each job gathering its shards' results; its `audit` job (pip-audit, on every PR and weekly) is not required. Once the repo is on GitHub, apply the rule once with the GitHub CLI from the project folder. GitHub enforces it on public repos, and on private ones only with GitHub Pro or a paid organization plan:
+`main` changes only through a pull request whose 2 required checks (`.github/workflows/tests.yml`) pass: `tests` (lint, format, types, import contracts, dead code, the full test suite on Windows) and `tests-linux` (the gitleaks history scan, the full test suite on Linux), each job gathering its shards' results; its `audit` job (pip-audit, on every PR and weekly) is not required. Once the repo is on GitHub, apply the rule once with the GitHub CLI from the project folder. GitHub enforces it on public repos, and on private ones only with GitHub Pro or a paid organization plan:
 
 ```bash
 gh api --method POST "repos/{owner}/{repo}/rulesets" --input .github/rulesets/main.json
