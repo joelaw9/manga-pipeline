@@ -2,8 +2,9 @@
 
 Loads a versioned model bundle from `<paths.ml_models>/<junk.ml_model>/` lazily once per process on
 `CPUExecutionProvider` (1 thread for live scoring, configurable for offline batch backfill), verifies ONNX SHA-256
-hashes on load, and exposes `embed_rgb_batch` and `score`, and the parts `score` is built from (`embed`, `lin_prob`,
-`head_row`, `head_probs`) for a caller scoring many units at once.
+hashes on load, and exposes `embed_rgbs` and `score`, and the parts `score` is built from (`embed`, `lin_prob`,
+`head_row`, `head_probs`) for a caller scoring many units at once. Every embedding is of 1 image in a run of its own
+(`embed_one`): the int8 CLIP's dynamic quantization spans a run, so an image run with others embeds differently.
 """
 
 import base64
@@ -124,7 +125,7 @@ class SemanticSpec(NamedTuple):
 
 
 class ClipEmbed(NamedTuple):
-    """Scan-time CLIP embedder bundle: the model's `clip_sha256` and batched image->base64-float16 encoder."""
+    """Scan-time CLIP embedder bundle: the model's `clip_sha256` and its image->base64-float16 encoder (1 per run)."""
 
     clip_sha: str
     embed: Callable[[Sequence[Image.Image]], list[str]]
@@ -609,21 +610,39 @@ def prep_clip(rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
     return ((arr - _CLIP_MEAN) / _CLIP_STD)[None, :, :, :].astype(np.float32)
 
 
-def embed(b: Bundle, rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
-    """Return 1 RGB image's L2-normalized float32 CLIP embedding, run alone through the bundle's CLIP session.
+def embed_one(run: Callable[[NDArray[np.float32]], object], x: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Return the L2-normalized CLIP embedding of 1 image, `x` its `prep_clip` input, run alone by `run`.
 
-    Alone: the int8 model quantizes each run's activations over the whole batch, so a row's embedding depends on the
-    images batched with it.
+    `run`: a CLIP session's run of 1 input, returning its embedding output (`clip_run`).
+
+    The 1 way every embedding is made (scoring, scan time, the bank, the trainer): the int8 model's dynamic
+    quantization spans a run, so an image run with others gets another embedding. ValueError for a batch not of 1.
     """
-    raw = b.clip.run([b.clip_out], {b.clip_in: prep_clip(rgb)})[0]
-    arr = np.asarray(raw, dtype=np.float32)
+    if x.shape != (1, 3, _CLIP_SIZE, _CLIP_SIZE):
+        msg = f"embed_one takes 1 image's prep_clip input (1, 3, {_CLIP_SIZE}, {_CLIP_SIZE}), got {x.shape}"
+        raise ValueError(msg)
+    arr = np.asarray(run(x), dtype=np.float32)
     vec = arr[0, 0, :] if arr.ndim == _SEQ_NDIM else arr[0]
     norm = float(np.linalg.norm(vec)) + 1e-8
     return (vec / norm).astype(np.float32)
 
 
-def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, threads: int = 1) -> list[bytes]:
-    """Return L2-normalized float16 CLIP embedding bytes for a batch of RGB images.
+def clip_run(session: ort.InferenceSession, in_name: str, out_name: str) -> Callable[[NDArray[np.float32]], object]:
+    """Return `embed_one`'s run of a CLIP session: its output `out_name` for an input fed as `in_name`."""
+
+    def run(x: NDArray[np.float32]) -> object:
+        return session.run([out_name], {in_name: x})[0]
+
+    return run
+
+
+def embed(b: Bundle, rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
+    """Return 1 RGB image's L2-normalized float32 CLIP embedding through the bundle's CLIP session (`embed_one`)."""
+    return embed_one(clip_run(b.clip, b.clip_in, b.clip_out), prep_clip(rgb))
+
+
+def embed_rgbs(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, threads: int = 1) -> list[bytes]:
+    """Return L2-normalized float16 CLIP embedding bytes of RGB images, each run alone (`embed_one`).
 
     `threads=1` reuses the cached single-threaded worker session; `threads=0` uses all CPU cores for offline backfill.
     """
@@ -651,20 +670,16 @@ def embed_rgb_batch(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, th
                 raise errors.Unreachable(SERVICE, str(e)) from e
             _batch_clip[cache_key] = cached
         clip, clip_in, clip_out = cached
-    x = np.concatenate([prep_clip(rgb) for rgb in rgbs], axis=0)
     try:
-        raw = clip.run([clip_out], {clip_in: x})[0]
+        run = clip_run(clip, clip_in, clip_out)
+        vecs = [embed_one(run, prep_clip(rgb)) for rgb in rgbs]
     except _ORT_ERRORS as e:
-        raise errors.Unreachable(SERVICE, f"ML CLIP batch run: {type(e).__name__}: {e}") from e
-    arr = np.asarray(raw, dtype=np.float32)
-    vecs = arr[:, 0, :] if arr.ndim == _SEQ_NDIM else arr
-    want_shape = (len(rgbs), b.lin_w.shape[0])
-    if vecs.shape != want_shape:
-        msg = f"ML CLIP batch embedding shape {vecs.shape} != {want_shape}"
-        raise ValueError(msg)
-    norms = np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8
-    unit_vecs = vecs / norms
-    return [unit_vecs[i].astype(np.float16).tobytes() for i in range(unit_vecs.shape[0])]
+        raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
+    for vec in vecs:
+        if vec.shape != b.lin_w.shape:
+            msg = f"ML CLIP embedding shape {vec.shape} != {b.lin_w.shape}"
+            raise ValueError(msg)
+    return [vec.astype(np.float16).tobytes() for vec in vecs]
 
 
 def head_probs(b: Bundle, rows: NDArray[np.float32]) -> NDArray[np.float32]:

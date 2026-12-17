@@ -4,6 +4,7 @@ import json
 
 import numpy as np
 import onnx
+import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper
 from PIL import Image
@@ -184,7 +185,7 @@ def test_build_cache_round_trips(tmp_path):
     rows = [db.row(id=1, images="a"), db.row(id=2, images="b"), db.row(id=3, images="c")]
     clip = _FakeClip()
     c = tr.build_cache(rows, tmp_path, clip)
-    assert clip.shapes == [(2, 3, 224, 224)], "a batch is (n, 3, 224, 224): prep_clip's batches of 1 joined"
+    assert clip.shapes == [(1, 3, 224, 224)] * 2, "each image is run alone (ml_scorer.embed_one)"
     assert c.ids.tolist() == [1, 2], "the unreadable unit is left out"
     assert c.removed.tolist() == [((1, 4),), ()], "the removed ranges, 1 tuple per row"
     assert np.allclose(np.linalg.norm(c.emb, axis=1), 1.0, atol=1e-3), "embeddings are unit length"
@@ -396,6 +397,58 @@ def _tiny_clip(path):
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
     model.ir_version = 8
     onnx.save(model, str(path))
+
+
+def quant_clip(path, dim):
+    """Write an ONNX CLIP stand-in that quantizes as the int8 CLIP does: 1 scale over the whole run, then dim values.
+
+    DynamicQuantizeLinear picks its scale from the run's min and max, so an image run with others gets other values.
+    """
+    nodes = [
+        helper.make_node("Flatten", ["pixel_values"], ["flat"], axis=1),
+        helper.make_node("DynamicQuantizeLinear", ["flat"], ["q", "scale", "zero"]),
+        helper.make_node("DequantizeLinear", ["q", "scale", "zero"], ["deq"]),
+        helper.make_node("Slice", ["deq", "starts", "ends", "axes"], ["image_embeds"]),
+    ]
+    inits = [
+        helper.make_tensor("starts", TensorProto.INT64, [1], [0]),
+        helper.make_tensor("ends", TensorProto.INT64, [1], [dim]),
+        helper.make_tensor("axes", TensorProto.INT64, [1], [1]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "quant_clip",
+        [helper.make_tensor_value_info("pixel_values", TensorProto.FLOAT, [None, 3, 224, 224])],
+        [helper.make_tensor_value_info("image_embeds", TensorProto.FLOAT, [None, dim])],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, str(path))
+
+
+def ranged_images():
+    """Return 2 RGB images whose value ranges differ: a run of both quantizes the dark one coarser than alone."""
+    rng = np.random.default_rng(5)
+    dark = rng.integers(0, 40, (224, 224, 3), dtype=np.uint8)
+    full = rng.integers(0, 256, (224, 224, 3), dtype=np.uint8)
+    return dark, full
+
+
+@budget(load="fs")
+def test_build_cache_embeds_each_image_alone(tmp_path):
+    clip_path = tmp_path / "clip.onnx"
+    quant_clip(clip_path, DIM)
+    sess = ort.InferenceSession(str(clip_path), providers=["CPUExecutionProvider"])
+    for name, rgb in zip(("a", "b"), ranged_images(), strict=True):
+        (tmp_path / name).mkdir()
+        Image.fromarray(rgb).save(tmp_path / name / "unit.png")
+    c = tr.build_cache([db.row(id=1, images="a"), db.row(id=2, images="b")], tmp_path, sess)
+    for i, rgb in enumerate(ranged_images()):
+        alone = ml_scorer.embed_one(ml_scorer.clip_run(sess, "pixel_values", "image_embeds"), ml_scorer.prep_clip(rgb))
+        assert np.array_equal(c.emb[i], alone.astype(np.float16).astype(np.float32)), (
+            "a cached embedding is its image's embedding run alone, as serving makes it"
+        )
 
 
 def _synthetic():

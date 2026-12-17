@@ -30,7 +30,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=None, help="Path to config.yaml")
     parser.add_argument("--set", dest="sets", action="append", default=[], help="Config override KEY=VALUE")
-    parser.add_argument("--batch-size", type=int, default=ml_embeddings.BATCH_SIZE, help="Images per ONNX batch/commit")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=ml_embeddings.BATCH_SIZE,
+        help="Images per read and commit (each embedded alone)",
+    )
     parser.add_argument("--threads", type=int, default=0, help="ONNX CPU threads (0 = all cores)")
     parser.add_argument("--workers", type=int, default=BACKFILL_IO_WORKERS, help="Parallel image loader threads")
     args = parser.parse_args(argv)
