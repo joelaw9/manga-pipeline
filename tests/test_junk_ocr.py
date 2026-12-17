@@ -32,7 +32,7 @@ def words() -> ocr.WordLists:
         ("Join our DISCORD server", 300, ["discord", "join our"]),
         ("visit  mysite.COM\nnow", 800, [".com"]),
         ("visit mysite.com now", 801, []),  # a weak term on a tall unit is story art, not a notice
-        ("I will clean the house", 300, []),  # a paired term alone is dialogue
+        ("Will you join us tonight?", 300, []),  # a paired term alone is dialogue
         ("Translator: A  Clean: B", 300, ["translat*", "clean*"]),
         ("Translator: A, Head of Localization: B", 300, []),  # an official credit: suppress cancels every hit
     ],
@@ -61,8 +61,14 @@ def test_keyword_hits_follow_the_weak_paired_and_suppress_rules(text, height, hi
         ("AsuraScans", 800, ["*scans"]),
         ("scanstation", 800, []),
         ("Scanlation by Cleaner Bob", 300, ["scanlat*", "clean*"]),
-        ("The fastest hero will recruit you to join us and support us", 300, []),
-        ("The fastest scanlation team", 300, ["scanlat*", "fastest"]),
+        ("Come join us and support us", 300, []),
+        ("Scanlation team, join us", 300, ["scanlat*", "join us"]),
+        ("#efastest releases", 300, ["*fastest"]),
+        ("We are recruiting", 1400, ["recruit*"]),
+        ("Cleaner wanted", 300, ["clean*"]),
+        ("Upload schedule", 300, ["upload*"]),
+        ("불법 복제를 금합니다", 1400, ["금합니다", "복제"]),
+        ("저작권법에 의해 보호를 받는 저작물이므로 무단 전재를 금합니다", 1400, ["저작권", "무단", "금합니다"]),
         ("Support the team on Patreon", 300, ["support the team", "patreon"]),
         ("Published by Yen Press discord.gg/abc", 300, []),
         ("다음 화에 계속 discord.gg/abc", 300, []),
@@ -86,6 +92,12 @@ def test_keyword_hits_follow_the_weak_paired_and_suppress_rules(text, height, hi
         "prefix-stems-match-inflections",
         "paired-only-dialogue-no-hit",
         "paired-beside-unpaired-hits",
+        "fastest-ocr-prefix-hits",
+        "recruit-counts-alone",
+        "clean-counts-alone",
+        "upload-prefix-hits",
+        "korean-copy-ban-hits",
+        "korean-copyright-notice-hits",
         "support-the-team-hits",
         "yen-press-suppress",
         "korean-end-card-suppress",
