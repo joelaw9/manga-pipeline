@@ -15,7 +15,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import candidates, ocr, redecide, store
-from scripts.human_review import marks, mixed, reviewed, score, server, translate
+from scripts.human_review import dashboard, marks, mixed, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -758,3 +758,16 @@ def test_a_malformed_request_line_is_refused_and_logged_without_its_query(site, 
     assert handler.wfile.getvalue().split(b" ")[1] == b"400", "a bad request line gets a 400 reply"
     assert caplog.records, "and is logged"
     assert all(secret not in r.getMessage() for r in caplog.records), "without its query string"
+
+
+@budget(load="db")
+def test_status_routes_serve_the_tab_and_refuse_an_unknown_range(site):
+    _, _, app, _ = site
+    status, body = request(app, "GET", "/api/status")
+    assert status == 200, "the Now panel, workers and stages"
+    assert {"at", "now", "workers", "stages"} <= set(json.loads(body)), "the snapshot's parts"
+    status, body = request(app, "GET", "/api/status/charts/30d")
+    assert status == 200, "the charts of a range"
+    assert set(json.loads(body)["charts"]) == set(dashboard.CHARTS), "every chart"
+    status, _ = request(app, "GET", "/api/status/charts/1y")
+    assert status == 404, "a range the tab does not offer"

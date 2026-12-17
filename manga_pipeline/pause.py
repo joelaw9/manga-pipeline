@@ -39,7 +39,8 @@ def waiting(conn: db.Connection) -> int:
     return db.one_row(conn, sql.SQL("SELECT {}").format(lock.holders_sql(sql.Literal(lock.AUTOMATION))))[0]
 
 
-def _is_part_owner(name: str) -> bool:
+def is_part_owner(name: str) -> bool:
+    """Whether a run owner name is a part's: intake, export, junk-review or process@<host>."""
     return name in lock.PART_LOCKS or name.startswith("process@")
 
 
@@ -49,14 +50,14 @@ def _known_owners(conn: db.Connection) -> list[str]:
     owners.extend(
         owner
         for row in conn.execute("SELECT key FROM meta WHERE key LIKE '%%.last_start'")
-        if _is_part_owner(owner := str(row["key"]).removesuffix(".last_start"))
+        if is_part_owner(owner := str(row["key"]).removesuffix(".last_start"))
     )
     owners.extend(
         owner
         for row in conn.execute(
             "SELECT DISTINCT claimed_by FROM chapter WHERE status = 'claimed' AND claimed_by IS NOT NULL"
         )
-        if _is_part_owner(owner := str(row["claimed_by"]))
+        if is_part_owner(owner := str(row["claimed_by"]))
     )
     return list(dict.fromkeys(owners))
 

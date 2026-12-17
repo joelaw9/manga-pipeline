@@ -9,6 +9,7 @@ Read-only: it never creates, migrates or writes the database.
 import math
 from contextlib import closing
 from datetime import datetime, timedelta
+from typing import NamedTuple
 
 from manga_pipeline import (
     config,
@@ -98,23 +99,83 @@ def _report(conn: db.Connection, attempt_limit: int) -> list[str]:
     ]
 
 
-def _chapters(conn: db.Connection) -> list[str]:
-    lines = ["Chapters by stage and status:"]
+class Claim(NamedTuple):
+    """A claimed chapter: its owner, id, series name, stage and claim age in whole minutes."""
+
+    owner: str
+    chapter: int
+    series: str
+    stage: str
+    minutes: int
+
+
+def chapter_counts(conn: db.Connection) -> list[tuple[str, str, int]]:
+    """Return (stage, status, chapters) by stage order, then status."""
     rows = conn.execute("SELECT stage, status, count(*) AS n FROM chapter GROUP BY stage, status").fetchall()
     rows.sort(key=lambda r: (workflow.STAGES.index(r["stage"]), r["status"]))
-    return lines + ([f"  {r['stage']:<10} {r['status']:<12} {r['n']}" for r in rows] or ["  none"])
+    return [(r["stage"], r["status"], r["n"]) for r in rows]
+
+
+def runs(conn: db.Connection) -> dict[str, dict[str, str]]:
+    """Return {owner: {last_start | last_end | last_result | ...: value}} from meta, by owner."""
+    out: dict[str, dict[str, str]] = {}
+    for key, value in conn.execute("SELECT key, value FROM meta WHERE key LIKE '%%.last_%%' ORDER BY key"):
+        who, what = key.rsplit(".", 1)
+        out.setdefault(who, {})[what] = value
+    return dict(sorted(out.items()))
+
+
+def claims(conn: db.Connection, now: datetime) -> list[Claim]:
+    """Return the claimed chapters by owner, oldest first."""
+    rows = conn.execute(
+        """SELECT c.id, c.claimed_by, c.stage, c.updated_at, s.name FROM chapter c JOIN series s ON s.id = c.series_id
+        WHERE c.status = 'claimed' ORDER BY c.claimed_by, c.updated_at"""
+    ).fetchall()
+    return [
+        Claim(
+            r["claimed_by"],
+            r["id"],
+            r["name"],
+            r["stage"],
+            int((now - datetime.fromisoformat(r["updated_at"])).total_seconds() // 60),
+        )
+        for r in rows
+    ]
+
+
+def waits(conn: db.Connection) -> list[tuple[str, int]]:
+    """Return (waiting_on, chapters) of the waiting chapters, by waiting_on."""
+    rows = conn.execute(
+        "SELECT waiting_on, count(*) AS n FROM chapter WHERE status = 'waiting' GROUP BY waiting_on ORDER BY waiting_on"
+    ).fetchall()
+    return [(r["waiting_on"], r["n"]) for r in rows]
+
+
+def needs_human(conn: db.Connection) -> list[tuple[str, str]]:
+    """Return (text, fix) per needs_human series, then chapter (workflow.human_line), by id."""
+    series = conn.execute(
+        "SELECT id, name, status_reason, origin, admitted_at FROM series WHERE status = 'needs_human' ORDER BY id"
+    ).fetchall()
+    chapters = conn.execute(
+        """SELECT c.id, c.identity, c.stage, c.published_file_id, c.staged_path, c.last_error, s.name
+        FROM chapter c JOIN series s ON s.id = c.series_id
+        WHERE c.status = 'needs_human' ORDER BY c.id"""
+    ).fetchall()
+    human = [workflow.human_line("series", r, r["status_reason"]) for r in series]
+    return human + [workflow.human_line("chapter", r, r["last_error"]) for r in chapters]
+
+
+def _chapters(conn: db.Connection) -> list[str]:
+    lines = ["Chapters by stage and status:"]
+    return lines + ([f"  {stage:<10} {st:<12} {n}" for stage, st, n in chapter_counts(conn)] or ["  none"])
 
 
 def _runs(conn: db.Connection) -> list[str]:
     lines = ["Runs (per part and machine; last start, end, result):"]
-    runs: dict[str, dict[str, str]] = {}
-    for key, value in conn.execute("SELECT key, value FROM meta WHERE key LIKE '%%.last_%%' ORDER BY key"):
-        who, what = key.rsplit(".", 1)
-        runs.setdefault(who, {})[what] = value
     return lines + (
         [
             f"  {who:<24} {r.get('last_start', '-')}  {r.get('last_end', '-')}  {r.get('last_result', '-')}"
-            for who, r in sorted(runs.items())
+            for who, r in runs(conn).items()
         ]
         or ["  none"]
     )
@@ -123,26 +184,15 @@ def _runs(conn: db.Connection) -> list[str]:
 def _claims(conn: db.Connection) -> list[str]:
     lines = ["Claims (by owner, oldest first, with their age):"]
     now = datetime.fromisoformat(db.now(conn))
-    rows = conn.execute(
-        """SELECT c.id, c.claimed_by, c.stage, c.updated_at, s.name FROM chapter c JOIN series s ON s.id = c.series_id
-        WHERE c.status = 'claimed' ORDER BY c.claimed_by, c.updated_at"""
-    ).fetchall()
     return lines + (
-        [
-            f"  {r['claimed_by']}: chapter {r['id']} ({r['name']}, at {r['stage']}) for "
-            f"{(now - datetime.fromisoformat(r['updated_at'])).total_seconds() // 60:.0f} min"
-            for r in rows
-        ]
+        [f"  {c.owner}: chapter {c.chapter} ({c.series}, at {c.stage}) for {c.minutes} min" for c in claims(conn, now)]
         or ["  none"]
     )
 
 
 def _waits(conn: db.Connection) -> list[str]:
     lines = ["Waits:"]
-    rows = conn.execute(
-        "SELECT waiting_on, count(*) AS n FROM chapter WHERE status = 'waiting' GROUP BY waiting_on ORDER BY waiting_on"
-    ).fetchall()
-    return lines + ([f"  {r['waiting_on']:<18} {r['n']}" for r in rows] or ["  none"])
+    return lines + ([f"  {on:<18} {n}" for on, n in waits(conn)] or ["  none"])
 
 
 def _baseline_waits(conn: db.Connection) -> list[str]:
@@ -265,17 +315,7 @@ def _rewrite_file(r: db.Row, limit: int) -> str:
 
 def _needs_human(conn: db.Connection) -> list[str]:
     lines = ["Needs human:"]
-    series = conn.execute(
-        "SELECT id, name, status_reason, origin, admitted_at FROM series WHERE status = 'needs_human' ORDER BY id"
-    ).fetchall()
-    chapters = conn.execute(
-        """SELECT c.id, c.identity, c.stage, c.published_file_id, c.staged_path, c.last_error, s.name
-        FROM chapter c JOIN series s ON s.id = c.series_id
-        WHERE c.status = 'needs_human' ORDER BY c.id"""
-    ).fetchall()
-    human = [_human(workflow.human_line("series", r, r["status_reason"])) for r in series]
-    human += [_human(workflow.human_line("chapter", r, r["last_error"])) for r in chapters]
-    return lines + (human or ["  none"])
+    return lines + ([_human(line) for line in needs_human(conn)] or ["  none"])
 
 
 def _ml_model(
