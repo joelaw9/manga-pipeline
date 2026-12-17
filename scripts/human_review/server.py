@@ -1,8 +1,12 @@
 """The review tool's server (plan human-review, Plan B, step 1a): the list of every active junk decision, read live.
 
-    python -m scripts.human_review.server [--port 8765] [--config PATH]
+    python -m scripts.human_review.server [--bind 127.0.0.1] [--port 8765] [--allow-host HOST:PORT]... [--config PATH]
 
-Binds 127.0.0.1 (a LAN bind with its token comes with plan step 3). 1 daemon thread refreshes the map
+Binds 127.0.0.1 unless --bind names another IPv4 address (plan step 3, D1: the LXC binds 0.0.0.0). Bound beyond
+loopback it needs review.token (at least TOKEN_MIN URL-safe characters). With a token, GET /?token=T sets it as an
+HttpOnly, SameSite=Strict cookie and redirects to /; every other request needs that cookie, else 401. A request's Host
+must be 127.0.0.1:PORT, localhost:PORT or an --allow-host value. No query string is ever logged. 1 daemon thread
+refreshes the map
 (refresh.py): a full pass at start, then a tick every REFRESH_MIN when the store or the sightings moved. The list reads
 the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. An OK is the decision's
 reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-tags); Later and a note are kept in
@@ -14,14 +18,18 @@ scores it) or translates its text (translate.py); a background run recovers up t
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
-both again and ends the process on any difference, the act not run (systemd starts the code now on disk).
+both again and ends the process on any difference, the act not run: exit 1, so systemd (Restart=on-failure) starts the
+code now on disk.
 
-Exit 2: refused (paths.review under a folder the program empties or scans; the database's fleet version not this
-program's; a marks.json that is no marks file or still holds migrate.py's ok marks: backfill_reviewed.py turns them; an
-ml_scores.json or translations.json that is no such file).
+Exit 2: refused (a bind beyond loopback with no token or a short one; a token with other than URL-safe characters; an
+--allow-host value that is no host:port; paths.review under a folder the program empties or scans; the database's
+fleet version not this program's; a marks.json that is no marks file or still holds migrate.py's ok marks:
+backfill_reviewed.py turns them; an ml_scores.json or translations.json that is no such file).
 """
 
 import argparse
+import hmac
+import ipaddress
 import json
 import logging
 import sys
@@ -33,8 +41,8 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TypeIs, cast
-from urllib.parse import urlparse
+from typing import TypeIs, cast, override
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
@@ -46,6 +54,10 @@ log = logging.getLogger("manga_pipeline.human_review")  # under the package logg
 REFRESH_MIN = 15
 PORT = 8765
 HOST = "127.0.0.1"
+TOKEN_MIN = 32  # characters a token needs when the server is bound beyond loopback (plan D1)
+TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")  # secrets.token_urlsafe's
+COOKIE = "review_token"
+COOKIE_AGE = 400 * 24 * 3600  # seconds: the longest a browser keeps a cookie
 INDEX = Path(__file__).with_name("index.html")
 TEXT_SHOWN = 120  # OCR text characters the list carries for search
 TOP_SHOWN = 3  # series names the list carries per item
@@ -97,6 +109,38 @@ def check_folder(cfg: config.Config) -> Path:
             msg = f"paths.review {review} is in paths.{name} ({other}), which the program empties or scans"
             raise RefusedError(msg)
     return review
+
+
+def check_access(
+    cfg: config.Config, bind: ipaddress.IPv4Address, allow: list[str]
+) -> tuple[str | None, frozenset[str]]:
+    """Return the token (None: no auth) and the --allow-host values; RefusedError when the access is not safe or clear.
+
+    Refused: a bind beyond loopback with no token or one under TOKEN_MIN characters, a token with other than URL-safe
+    characters (it is the cookie's value), an --allow-host value that is no host:port.
+    """
+    token = cast("object", cfg["review"]["token"])  # config.load lets a secret's value be any type
+    if token is not None and not isinstance(token, str):
+        msg = "review.token is no text"
+        raise RefusedError(msg)
+    if not bind.is_loopback and (token is None or len(token) < TOKEN_MIN):
+        msg = (
+            f"bound to {bind}, beyond loopback: set review.token (MANGA_PIPELINE_REVIEW_TOKEN), {TOKEN_MIN}+ characters"
+        )
+        raise RefusedError(msg)
+    if token is not None and not set(token) <= TOKEN_CHARS:
+        msg = "review.token holds other than A-Z, a-z, 0-9, - and _ (make one with secrets.token_urlsafe(32))"
+        raise RefusedError(msg)
+    for value in allow:
+        try:
+            parts = urlsplit(f"//{value}")
+            ok = bool(parts.hostname) and parts.port is not None and parts.netloc == value
+        except ValueError:
+            ok = False
+        if not ok:
+            msg = f"--allow-host {value!r} is no host:port"
+            raise RefusedError(msg)
+    return token, frozenset(v.lower() for v in allow)  # a Host is matched case-blind
 
 
 @dataclass
@@ -322,10 +366,9 @@ class Precache:
 class App:
     """What the handlers serve: the live list, an item's details, images, marks, scores, recovery and translation."""
 
-    def __init__(self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path, port: int) -> None:
-        """Serve cfg's database, the refresher's result, the scorer's scores and the files in review, on port."""
+    def __init__(self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path) -> None:
+        """Serve cfg's database, the refresher's result, the scorer's scores and the files in review."""
         self.cfg = cfg
-        self.port = port
         self.refresher = refresher
         self.scorer = scorer
         self.marks = marks.Store(review)
@@ -679,13 +722,24 @@ class StaleCodeError(Exception):
 class Handler(BaseHTTPRequestHandler):
     """The HTTP side: the page, the list, an item, its images and marks; same-host GETs and same-origin JSON POSTs."""
 
-    app: App  # set on the class by serve()
+    timeout = 60  # seconds a connection may stay silent: an idle LAN client holds no thread for good
+    app: App  # set on the class by serve(), as are the 2 below
+    hosts: frozenset[str]  # the Host values served
+    token: str | None  # None: no auth (a loopback bind with no token)
 
+    @override
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         """Log only failed requests, by path (never a query string: it may carry the token)."""
         del size
         if str(code)[:1] in "45":
-            log.warning("%s %s", urlparse(self.path).path, code)
+            # no path when the request line did not parse (send_error before parse_request sets it)
+            log.warning("%s %s", urlparse(getattr(self, "path", "")).path, code)
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        """Log the base class's errors by their code or exception alone: its messages quote the request line."""
+        del format
+        log.warning("request not served: %s", args[0] if args else "")
 
     def _json(self, obj: Json, status: int = 200) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode()
@@ -707,15 +761,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def _same_host(self) -> bool:
         """Whether the Host header names this server (refuses DNS-rebound requests)."""
-        port = self.app.port
-        return self.headers.get("Host") in {f"{HOST}:{port}", f"localhost:{port}"}
+        return (self.headers.get("Host") or "").lower() in self.hosts
+
+    def _signed_in(self) -> bool:
+        """Whether the request carries the token's cookie (always, with no token)."""
+        if self.token is None:
+            return True
+        # name=value pairs split by hand: SimpleCookie drops every cookie after one it does not accept (another
+        # service on this host may set such a cookie: browsers send cookies by host, not port)
+        pairs = (part.strip().partition("=") for part in self.headers.get("Cookie", "").split(";"))
+        token = self.token.encode()
+        return any(hmac.compare_digest(value.encode(), token) for name, _, value in pairs if name == COOKIE)
+
+    def _sign_in(self, query: str) -> bool:
+        """Answer a token link (/?token=T): the cookie and a redirect to /, else 401; False when it is none."""
+        sent = parse_qs(query).get("token")
+        if self.token is None or sent is None:
+            return False
+        if len(sent) != 1 or not hmac.compare_digest(sent[0].encode(), self.token.encode()):
+            self._json({"error": "unauthorized"}, 401)
+            return True
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header(
+            "Set-Cookie", f"{COOKIE}={self.token}; Max-Age={COOKIE_AGE}; Path=/; HttpOnly; SameSite=Strict"
+        )
+        self.send_header("Location", "/")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        return True
 
     def do_GET(self) -> None:
         """Serve the page, the list, an item's details or an image; a cross-site request is refused."""
         if not self._same_host() or self.headers.get("Sec-Fetch-Site", "none") not in ("same-origin", "none"):
             self._json({"error": "forbidden"}, 403)
             return
-        parts = urlparse(self.path).path.strip("/").split("/")
+        url = urlparse(self.path)
+        if url.path == "/" and self._sign_in(url.query):
+            return
+        if not self._signed_in():
+            self._json({"error": "unauthorized: open the token link"}, 401)
+            return
+        parts = url.path.strip("/").split("/")
         try:
             self._get(parts)
         except (db.Error, OSError, RuntimeError, ValueError) as e:  # RuntimeError: the db module's own errors
@@ -763,6 +850,9 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self._json({"error": "forbidden: same-origin JSON POST only"}, 403)
             return
+        if not self._signed_in():
+            self._json({"error": "unauthorized: open the token link"}, 401)
+            return
         parts = urlparse(self.path).path.strip("/").split("/")
         try:
             body: object = json.loads(self._body())
@@ -804,25 +894,28 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, 404)
 
 
-def serve(cfg: config.Config, port: int) -> int:
+def serve(cfg: config.Config, port: int, bind: ipaddress.IPv4Address, allow: list[str]) -> int:
     """Run the server until the refresher finds the code stale (exit 1); RefusedError when it cannot start."""
+    token, allowed = check_access(cfg, bind, allow)
     review = check_folder(cfg)
     review.mkdir(parents=True, exist_ok=True)
     try:
         marks.read(review / marks.FILE)
     except marks.MarksError as e:
         raise RefusedError(str(e)) from e
-    httpd = ThreadingHTTPServer((HOST, port), Handler)
+    httpd = ThreadingHTTPServer((str(bind), port), Handler)
     refresher = Refresher(cfg, httpd.shutdown)
     try:
         translate.read(review / translate.FILE)
         scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)
     except (score.ScoresError, translate.TranslationsError) as e:
         raise RefusedError(str(e)) from e
-    Handler.app = App(cfg, refresher, scorer, review, port)
+    Handler.app = App(cfg, refresher, scorer, review)
+    Handler.hosts = allowed | {f"{HOST}:{port}", f"localhost:{port}"}
+    Handler.token = token
     threading.Thread(target=refresher.run, name="refresh", daemon=True).start()
     threading.Thread(target=scorer.run, name="score", daemon=True).start()
-    log.info("serving http://%s:%d/", HOST, port)
+    log.info("serving http://%s:%d/ (auth %s)", bind, port, "off" if token is None else "on")
     with httpd:
         httpd.serve_forever()
     return 1
@@ -831,13 +924,15 @@ def serve(cfg: config.Config, port: int) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Start the server; exit 2 when refused, 1 when it stopped for new code."""
     parser = argparse.ArgumentParser(description="The review tool of junk decisions.")
+    parser.add_argument("--bind", type=ipaddress.IPv4Address, default=ipaddress.IPv4Address(HOST))
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--allow-host", action="append", default=[], help="a Host value served, host:port")
     parser.add_argument("--config", help="config file (default: config.yaml)")
     args = parser.parse_args(argv)
     cfg = config.load(args.config)
     logs.setup(cfg, "human-review")
     try:
-        return serve(cfg, args.port)
+        return serve(cfg, args.port, args.bind, args.allow_host)
     except RefusedError as e:
         sys.stderr.write(f"refused: {e}\n")
         return 2

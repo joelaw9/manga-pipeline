@@ -1,9 +1,10 @@
-"""The review tool's server (plan human-review, Plan B, step 1a): endpoints, folder check, stale-code guard.
+"""The review tool's server (plan human-review, Plan B, steps 1a and 3): endpoints, folder check, stale code, access.
 
 Requests go through the handler in memory: tests open no socket.
 """
 
 import io
+import ipaddress
 import json
 import logging
 from contextlib import closing
@@ -24,6 +25,9 @@ KEY = "0f0f0f0f0f0f0f0f|0.7"
 TWIN = "0f0f0f0f0f0f0f0e|0.7"  # 1 bit from KEY: the store's rule matches them
 PORT = 8765
 HOST = f"127.0.0.1:{PORT}"
+TOKEN = "t" * server.TOKEN_MIN  # a test value, URL-safe
+LAN = ipaddress.IPv4Address("192.0.2.1")  # beyond loopback, as the LXC binds
+LOOPBACK = ipaddress.IPv4Address(server.HOST)
 
 
 def decide(conn, series_key, key, verdict):
@@ -45,7 +49,9 @@ def decide(conn, series_key, key, verdict):
 
 
 @pytest.fixture
-def site(tmp_path):
+def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(server.Handler, "hosts", frozenset({HOST}), raising=False)
+    monkeypatch.setattr(server.Handler, "token", None, raising=False)
     cfg = adopted(tmp_path)
     with closing(db.connect(cfg)) as conn:
         for name in ("S", "T"):
@@ -69,12 +75,18 @@ def site(tmp_path):
         review = server.check_folder(cfg)
         review.mkdir()  # as serve() makes it
         scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)  # junk.ml_model empty: off
-        app = server.App(cfg, refresher, scorer, review, PORT)
+        app = server.App(cfg, refresher, scorer, review)
         yield cfg, conn, app, stopped
 
 
 def request(app, method, path, body=None, **headers):
     """Send 1 request through the handler; return (status, body bytes)."""
+    status, _, payload = exchange(app, method, path, body, **headers)
+    return status, payload
+
+
+def exchange(app, method, path, body=None, **headers):
+    """Send 1 request through the handler; return (status, response headers, body bytes)."""
     handler = server.Handler.__new__(server.Handler)
     server.Handler.app = app
     raw = b"" if body is None else json.dumps(body).encode()
@@ -85,8 +97,8 @@ def request(app, method, path, body=None, **headers):
     handler.rfile, handler.wfile = io.BytesIO(raw), io.BytesIO()
     getattr(handler, f"do_{method}")()
     head, _, payload = handler.wfile.getvalue().partition(b"\r\n\r\n")
-    status = int(head.split(b" ")[1])
-    return status, payload
+    status_line, _, fields = head.partition(b"\r\n")
+    return int(status_line.split(b" ")[1]), parse_headers(io.BytesIO(fields + b"\r\n\r\n")), payload
 
 
 def api(app, path):
@@ -193,7 +205,7 @@ def test_the_server_refuses_to_start_on_migrate_s_ok_marks(site):
     mark = {"mark": "ok", "verdict": "junk", "decider": "claude", "at": AT, "note": ""}
     (review / marks.FILE).write_text(json.dumps({"u1": mark}), encoding="utf-8")
     with pytest.raises(server.RefusedError, match="backfill_reviewed"):
-        server.serve(cfg, PORT)
+        server.serve(cfg, PORT, LOOPBACK, [])
     assert marks.read(review / marks.FILE, old_ok=True)["u1"]["mark"] == "ok", "the backfill alone reads them"
 
 
@@ -331,7 +343,7 @@ def test_a_mark_sent_after_a_restart_is_kept(site):
     cfg, _, app, _ = site
     _, data = api(app, "/api/dataset")
     item = data["items"][0]
-    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), PORT)  # has served no list yet
+    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg))  # has served no list yet
     status, got = post(restarted, {"units": {item["u"]: item["id"]}, "mark": "later", "note": ""})
     assert (status, got["marks"][item["u"]]["mark"]) == (200, "later"), "a mark names its decision: no list needed"
 
@@ -600,3 +612,149 @@ def test_an_act_whose_tag_write_fails_still_returns_its_id(site, monkeypatch, fa
     status, got = act(app, {"act": "retire", "ids": [old], "verdict": "keep"})
     assert (status, got["act"]) == (200, rows(conn)[old]["retired_by"]), "the committed act's id comes back"
     assert got["warning"].startswith("its rows are not tagged reviewed"), "with what failed"
+
+
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize(("method", "path"), [("GET", "/"), ("GET", "/api/dataset"), ("POST", "/api/mark")])
+def test_with_a_token_a_request_without_its_cookie_gets_401(site, monkeypatch, method, path):
+    _, _, app, _ = site
+    monkeypatch.setattr(server.Handler, "token", TOKEN)
+    body = None if method == "GET" else {"units": {"u": 1}, "mark": "clear", "note": ""}
+    for cookie in ({}, {"Cookie": f"{server.COOKIE}={'u' * server.TOKEN_MIN}"}, {"Cookie": "not a cookie;;="}):
+        status = request(app, method, path, body, Content_Type="application/json", **cookie)[0]
+        assert status == 401, f"no cookie, a wrong one or a broken header is refused: {cookie}"
+
+
+@budget(load="db", seconds=10)
+def test_the_token_link_sets_the_cookie_and_redirects(site, monkeypatch):
+    _, _, app, _ = site
+    monkeypatch.setattr(server.Handler, "token", TOKEN)
+    status, head, _ = exchange(app, "GET", f"/?token={TOKEN}")
+    assert (status, head["Location"]) == (303, "/"), "the link redirects to the page, the token off the address bar"
+    cookie = head["Set-Cookie"]
+    assert cookie.startswith(f"{server.COOKIE}={TOKEN};"), "the cookie holds the token"
+    assert {"HttpOnly", "SameSite=Strict", "Path=/"} <= {p.strip() for p in cookie.split(";")}, (
+        "a strict, HttpOnly cookie"
+    )
+    assert api(app, "/api/dataset")[0] == 401, "without the cookie still refused"
+    sent = {"Cookie": f"{server.COOKIE}={TOKEN}"}
+    assert request(app, "GET", "/api/dataset", **sent)[0] == 200, "with it, served"
+    body = {"units": {"u": 1}, "mark": "bogus", "note": ""}
+    assert request(app, "POST", "/api/mark", body, Content_Type="application/json", **sent)[0] == 400, (
+        "POST passes auth"
+    )
+    status, head, _ = exchange(app, "GET", "/?token=" + "x" * server.TOKEN_MIN)
+    assert (status, head["Set-Cookie"]) == (401, None), "a wrong token link sets nothing"
+
+
+@budget(load="db", seconds=10)
+def test_no_token_on_loopback_serves_without_a_cookie(site):
+    _, _, app, _ = site
+    assert api(app, "/api/dataset")[0] == 200, "a loopback bind with no token needs no cookie (Celestia today)"
+    assert request(app, "GET", "/?token=anything")[0] == 200, "a token link then is just the page"
+
+
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize(
+    ("token", "bind", "allow", "refused"),
+    [
+        (None, LAN, [], "beyond loopback"),
+        (10**40, LAN, [], "no text"),
+        ("t" * (server.TOKEN_MIN - 1), LAN, [], "beyond loopback"),
+        ("t" * server.TOKEN_MIN + "/", LAN, [], "token_urlsafe"),
+        (TOKEN, LAN, ["lxc"], "no host:port"),
+        (TOKEN, LAN, ["lxc:port"], "no host:port"),
+        (TOKEN, LAN, [""], "no host:port"),
+        (TOKEN, LAN, ["http://lxc:8765"], "no host:port"),
+        (None, LOOPBACK, [], None),
+        (TOKEN, LAN, ["lxc:8765", "192.0.2.1:8765"], None),
+    ],
+)
+def test_a_start_beyond_loopback_needs_a_long_url_safe_token(site, token, bind, allow, refused):
+    cfg, _, _, _ = site
+    cfg["review"]["token"] = token
+    if refused is None:
+        assert server.check_access(cfg, bind, allow) == (token, frozenset(allow)), "a safe access starts"
+        return
+    with pytest.raises(server.RefusedError, match=refused):
+        server.serve(cfg, PORT, bind, allow)
+
+
+@budget(load="db", seconds=10)
+def test_an_allowed_host_is_served_and_other_hosts_and_origins_are_refused(site, monkeypatch):
+    _, _, app, _ = site
+    monkeypatch.setattr(server.Handler, "hosts", frozenset({HOST, "lxc:8765"}))
+    monkeypatch.setattr(server.Handler, "token", TOKEN)
+    sent = {"Cookie": f"{server.COOKIE}={TOKEN}"}
+    assert request(app, "GET", "/api/dataset", Host="lxc:8765", **sent)[0] == 200, "an --allow-host value is served"
+    assert request(app, "GET", "/api/dataset", Host="evil.example:8765", **sent)[0] == 403, "another Host is refused"
+    body = {"units": {"u": 1}, "mark": "bogus", "note": ""}
+    status = request(
+        app,
+        "POST",
+        "/api/mark",
+        body,
+        Host="lxc:8765",
+        Origin="http://evil.example",
+        Content_Type="application/json",
+        **sent,
+    )[0]
+    assert status == 403, "a cross-origin POST is refused, cookie or not"
+
+
+@budget(load="db", seconds=10)
+def test_a_query_string_is_never_logged(site, monkeypatch, caplog):
+    _, _, app, _ = site
+    monkeypatch.setattr(server.Handler, "token", TOKEN)
+    secret = "s" * server.TOKEN_MIN
+    with caplog.at_level(logging.DEBUG):
+        request(app, "GET", f"/?token={secret}")
+        request(app, "GET", f"/api/dataset?token={secret}")
+        request(app, "GET", f"/api/nothing?token={secret}", Cookie=f"{server.COOKIE}={TOKEN}")
+        handler = server.Handler.__new__(server.Handler)
+        handler.log_error("code %d, message %s", 400, f"Bad request syntax ('GET /?token={secret} HTTP/1.1')")
+    assert caplog.records, "the refusals are logged"
+    assert all(secret not in r.getMessage() for r in caplog.records), "no line holds the query string"
+
+
+@budget(load="db", seconds=10)
+def test_a_neighbour_s_cookie_the_parser_refuses_does_not_hide_the_token(site, monkeypatch):
+    _, _, app, _ = site
+    monkeypatch.setattr(server.Handler, "token", TOKEN)
+    for neighbour in ('x={"a":1}', "a=b c", 'a="un', "a=é"):
+        cookie = f"{neighbour}; {server.COOKIE}={TOKEN}"
+        assert request(app, "GET", "/api/dataset", Cookie=cookie)[0] == 200, f"served beside {neighbour!r}"
+
+
+@budget(load="db", seconds=10)
+def test_only_1_token_on_the_page_s_address_signs_in(site, monkeypatch):
+    _, _, app, _ = site
+    monkeypatch.setattr(server.Handler, "token", TOKEN)
+    status, head, _ = exchange(app, "GET", f"/?token={TOKEN}&token={TOKEN}")
+    assert (status, head["Set-Cookie"]) == (401, None), "a repeated token is refused"
+    status, head, _ = exchange(app, "GET", f"/api/dataset?token={TOKEN}")
+    assert (status, head["Set-Cookie"]) == (401, None), "a token on another path signs nothing in"
+
+
+@budget(load="db", seconds=10)
+def test_a_host_is_matched_case_blind(site, monkeypatch):
+    cfg, _, app, _ = site
+    cfg["review"]["token"] = TOKEN
+    _, allowed = server.check_access(cfg, LAN, ["LXC:8765"])
+    monkeypatch.setattr(server.Handler, "hosts", allowed | {HOST})
+    assert request(app, "GET", "/api/dataset", Host="Lxc:8765")[0] == 200, "a Host's case does not matter"
+
+
+@budget(load="db", seconds=10)
+def test_a_malformed_request_line_is_refused_and_logged_without_its_query(site, caplog):
+    _, _, app, _ = site
+    secret = "s" * server.TOKEN_MIN
+    server.Handler.app = app
+    handler = server.Handler.__new__(server.Handler)
+    handler.rfile = io.BytesIO(f"GET /?token={secret} HTTP/1.1 extra\r\n\r\n".encode())
+    handler.wfile, handler.client_address = io.BytesIO(), ("127.0.0.1", 1)
+    with caplog.at_level(logging.DEBUG):
+        handler.handle_one_request()
+    assert handler.wfile.getvalue().split(b" ")[1] == b"400", "a bad request line gets a 400 reply"
+    assert caplog.records, "and is logged"
+    assert all(secret not in r.getMessage() for r in caplog.records), "without its query string"

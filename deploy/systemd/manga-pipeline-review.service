@@ -1,0 +1,17 @@
+[Unit]
+Description=manga-pipeline human review tool (scripts/human_review)
+After=postgresql.service remote-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/manga-pipeline
+ExecStart=/opt/manga-pipeline/.venv/bin/python -m scripts.human_review.server --bind 0.0.0.0 --port 8765 --allow-host %H:8765 --allow-host ${REVIEW_ALLOW_HOST}
+EnvironmentFile=/etc/manga-pipeline/pipeline.env
+Environment=HOME=/root
+Restart=on-failure
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
