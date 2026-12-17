@@ -1296,15 +1296,24 @@ def bundle_record(
     return [{"ids": sorted(found), "size": len(members)}] if found else []
 
 
+# The start of a chapter's last_error when held at junk for its candidates (held_reason): a hold the junk decisions on
+# those candidates settle, told apart from the stage's other holds.
+HELD_CANDIDATE = "junk candidate "
+
+
 def held_reason(rows: Sequence[db.Row], limit: int, bundles: Iterable[candidates.Bundle]) -> str:
     """Return the needs_human reason naming each held candidate: Claude was unsure, or undecided after limit reviews.
 
-    For a held candidate of a bundle of more than 1 member, also that bundle's candidates, to be judged together.
+    It starts HELD_CANDIDATE (rows: at least 1). For a held candidate of a bundle of more than 1 member, also that
+    bundle's candidates, to be judged together.
     """
     parts = [
-        f"candidate {r['id']} ({r['kind']}): "
-        + ("Claude was unsure" if r["verdict"] == "unsure" else f"undecided after {limit} reviews")
-        for r in rows
+        HELD_CANDIDATE
+        + "; candidate ".join(
+            f"{r['id']} ({r['kind']}): "
+            + ("Claude was unsure" if r["verdict"] == "unsure" else f"undecided after {limit} reviews")
+            for r in rows
+        )
     ]
     held = {r["id"] for r in rows}
     for b in bundles:
@@ -1314,7 +1323,7 @@ def held_reason(rows: Sequence[db.Row], limit: int, bundles: Iterable[candidates
                 f"rest of card {ids}: judge them together (junk decide {ids} junk|keep), or for junk among content"
                 " junk cut CHAPTER:A:B --record DIGEST and keep the content members"
             )
-    return "junk " + "; ".join(parts) + " -> junk decide ID junk|keep, then retry"
+    return "; ".join(parts) + " -> junk decide ID junk|keep, then retry"
 
 
 def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflow.NeedsHuman:
