@@ -15,50 +15,23 @@ locks only in the entry point); 1 command per pair at a time.
 
 import json
 import logging
-import subprocess
-import sys
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import cast
 
 from manga_pipeline import config, db, errors, page_removal
-from scripts.human_review import mixed
+from scripts.human_review import commands, mixed
 
 log = logging.getLogger("manga_pipeline.human_review")
 
-COMMAND_TIMEOUT_S = 15 * 60  # seconds a command may run
 # applied too: after `rewrite restore`, the restored file goes back to Claude with the person's note
 REVISABLE: tuple[mixed.State | None, ...] = ("proposed", "failed", "rejected", "applied")
 REJECTABLE: tuple[mixed.State | None, ...] = (None, "proposed", "revise", "failed")
 FILE_EXISTS = "SELECT 1 FROM published_file WHERE id = %s"
 
 type Json = mixed.Json
-type Command = Callable[[list[str]], tuple[int | None, str]]  # argv -> (exit, None when timed out; output)
-
-
-def run_command(argv: list[str]) -> tuple[int | None, str]:
-    """Run argv; return its exit (None when it ran past COMMAND_TIMEOUT_S) and its output, stdout then stderr."""
-    try:
-        done = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=COMMAND_TIMEOUT_S,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as e:  # its output is bytes on POSIX whatever text= says
-        out = "".join(_text(part) for part in (e.stdout, e.stderr))
-        return None, f"{out}\ntimed out after {COMMAND_TIMEOUT_S} s"
-    return done.returncode, done.stdout + done.stderr
-
-
-def _text(part: bytes | str | None) -> str:
-    return part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part or ""
 
 
 def _now() -> str:
@@ -74,21 +47,24 @@ class Tab:
     """The tab's list and buttons over the runner's mixed.json."""
 
     def __init__(
-        self, cfg: config.Config, config_path: str | None, runner: mixed.Runner, run: Command = run_command
+        self,
+        cfg: config.Config,
+        config_path: str | None,
+        runner: mixed.Runner,
+        run: commands.Command = commands.run_command,
     ) -> None:
         """Serve cfg's database and the runner's store; commands run with --config config_path (None: none) by run."""
         self.cfg = cfg
         self.runner = runner
         self.store = runner.store
-        self._config = config_path
+        self.config_path = config_path
         self._run = run
         self._lock = threading.Lock()
         self._busy: set[tuple[str, int]] = set()  # pairs a command runs on; (unit, 0): the mark's Done
 
     def cli(self, *args: str) -> list[str]:
         """Return the argv of a program command on the server's config."""
-        given = ["--config", self._config] if self._config else []
-        return [sys.executable, "-m", "manga_pipeline.cli", *given, *args]
+        return commands.cli(self.config_path, *args)
 
     @contextmanager
     def _claim(self, unit: str, fid: int) -> Generator[None]:

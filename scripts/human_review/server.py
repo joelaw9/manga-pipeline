@@ -21,7 +21,9 @@ rejects or rebuilds a file, or ends a mark (mixed_tab.py, step 3), the mark itse
 tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters, decides
 candidates as `junk decide` does and makes ready again the chapters a decision frees. The
 Status tab reads the pipeline's state, read only (dashboard.py, plan status-dashboard E1: /api/status and
-/api/status/charts/<range>).
+/api/status/charts/<range>); its controls (plan status-controls E2: POST /api/status/<pause|stop|resume|late|rebuild>)
+pause, stop and resume the automation in-process as `state pause [--stop-runs]` and `state resume` do, list `junk
+late`'s files and rebuild chosen ones in chunks through `rewrite rebuild` (dashboard.Controls).
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -394,6 +396,7 @@ class App:
         self.refresher = refresher
         self.scorer = scorer
         self.tab = tab
+        self.controls = dashboard.Controls(cfg, tab.config_path, self._writer)
         self._previews = review / mixed.FOLDER
         self.marks = marks.Store(review)
         self.translations = translate.Store(review)
@@ -712,7 +715,7 @@ class App:
             return junk_queue.image(self.cfg, conn, candidate_id, which)
 
     def _writer(self) -> db.Connection:
-        """Return a connection for a Queue act; StaleCodeError (connection closed) when the code is stale."""
+        """Return a connection for an act or a control; StaleCodeError (connection closed) when the code is stale."""
         conn = db.open_database(self.cfg, builds=False)
         if not self.refresher.current(conn):
             conn.close()
@@ -1003,7 +1006,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 503)
         except (ValueError, TypeError) as e:
             self._json({"error": str(e)}, 400)
-        except (db.Error, OSError, RuntimeError, errors.Unreachable, http.HttpError, http.HttpTimeoutError) as e:
+        except (
+            db.Error,
+            OSError,
+            RuntimeError,
+            errors.Unreachable,
+            errors.CommandError,
+            http.HttpError,
+            http.HttpTimeoutError,
+        ) as e:
             log.exception("POST %s failed", "/".join(parts))
             self._json({"error": f"{type(e).__name__}: {e}"}, 500)
 
@@ -1028,16 +1039,45 @@ class Handler(BaseHTTPRequestHandler):
                     msg = "units: a list of unit ids"
                     raise TypeError(msg)
                 self._json(self.app.start_precache([str(u) for u in units]))
+            case ["api", "status", ("pause" | "stop" | "resume" | "late" | "rebuild") as action]:
+                self._json(cast("Json", self._control(action, body)))
             case ["api", "mixed", ("apply" | "revise" | "reject" | "rebuild" | "add" | "done") as button]:
                 self._json(self.app.mixed_button(button, body))
-            case ["api", "translate"] if isinstance(body.get("text"), str):
-                english, lang = translate.to_english(str(body["text"]))
-                self._json({"ok": True, "english": english, "lang": lang})
-            case ["api", "translate"] if isinstance(body.get("unit"), str):
-                found = self.app.translate(str(body["unit"]), force=body.get("force") is True)
-                self._json(found if found is not None else {"error": "unknown unit: reload"}, 200 if found else 404)
+            case ["api", "translate"]:
+                self._translate(body)
             case _:
                 self._json({"error": "not found"}, 404)
+
+    def _translate(self, body: dict[object, object]) -> None:
+        """Translate a text ({text}) or a unit's text ({unit, force}); 404 for neither."""
+        if isinstance(body.get("text"), str):
+            english, lang = translate.to_english(str(body["text"]))
+            self._json({"ok": True, "english": english, "lang": lang})
+        elif isinstance(body.get("unit"), str):
+            found = self.app.translate(str(body["unit"]), force=body.get("force") is True)
+            self._json(found if found is not None else {"error": "unknown unit: reload"}, 200 if found else 404)
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def _control(self, action: str, body: dict[object, object]) -> object:
+        """Run 1 of the Status tab's controls (dashboard.Controls): pause, stop, resume, late or rebuild.
+
+        rebuild's body: {ids: [file id, ...]}; TypeError for a bad body.
+        """
+        controls = self.app.controls
+        if action in ("pause", "stop"):
+            return controls.pause(stop=action == "stop")
+        if action == "resume":
+            controls.resume()
+            return {"did": "automation resumed"}
+        if action == "late":
+            return controls.late()
+        raw = body.get("ids")
+        ids = [i for i in raw if type(i) is int and i > 0] if _is_obj_list(raw) else []
+        if not _is_obj_list(raw) or len(ids) != len(raw):
+            msg = "ids: a list of file ids"
+            raise TypeError(msg)
+        return controls.rebuild(ids)
 
 
 def serve(cfg: config.Config, config_path: str | None, port: int, bind: ipaddress.IPv4Address, allow: list[str]) -> int:

@@ -44,7 +44,7 @@ NAMED = sql.SQL("""SELECT d.id, d.key, d.chain IS NOT NULL AS chained FROM junk_
     SELECT (x->>'decision')::bigint FROM (SELECT e.edit {}) c,
         jsonb_array_elements(c.edit::jsonb->'strip_removed') x WHERE x->>'why' = 'match')""").format(CANDIDATES)
 
-FILES = sql.SQL("""SELECT f.id, f.series_id, f.library_path, f.original, s.rules_key, e.scan, e.edit, e.scan_at,
+FILES = sql.SQL("""SELECT f.id, f.series_id, s.name, f.library_path, f.original, s.rules_key, e.scan, e.edit, e.scan_at,
     e.scan_watermarks, (SELECT c.layout FROM series_conversion c WHERE c.series_id = s.id) AS layout
     {} ORDER BY f.series_id, f.id""").format(CANDIDATES)
 
@@ -167,6 +167,24 @@ def _learned(kept: Facts, marks: Collection[str]) -> int:
 # ---------------------------------------------------------------- the run
 
 
+class Late(NamedTuple):
+    """A listed file: its id, its series' id and name, its library path, what changed, whether it has an original."""
+
+    id: int
+    series_id: int
+    series: str
+    library_path: str
+    reasons: list[str]
+    original: bool
+
+
+class Listing(NamedTuple):
+    """`junk late`'s result: the listed files, by series then id, and how many files with a kept scan were read."""
+
+    files: list[Late]
+    seen: int
+
+
 class _Series(NamedTuple):
     """1 series' changes as the run matches them: indexed, by id, the pieces rule's, its watermark keys."""
 
@@ -181,8 +199,21 @@ def run(cfg: config.Config, conn: db.Connection) -> list[str]:
 
     errors.CommandError for a kept scan, an edit or a changed decision's key that cannot be read.
     """
+    found = listed(cfg, conn)
+    lines = [
+        f"file {f.id} {f.library_path}: {'; '.join(f.reasons)}{'' if f.original else '; no original recorded'}"
+        for f in found.files
+    ]
+    return [*lines, f"files with a kept scan {found.seen}, listed {len(lines)} (rewrite rebuild takes their ids)"]
+
+
+def listed(cfg: config.Config, conn: db.Connection) -> Listing:
+    """Return the listed files and how many were read, in 1 snapshot. conn: a read-only connection (db.read_only).
+
+    errors.CommandError for a kept scan, an edit or a changed decision's key that cannot be read.
+    """
     params = workflow.scope_params(cfg)
-    out: list[str] = []
+    out: list[Late] = []
     seen = 0
     with conn.transaction():  # 1 snapshot
         earliest = db.one_row(conn, sql.SQL("SELECT min(e.scan_at) {}").format(CANDIDATES), params)[0]
@@ -203,10 +234,10 @@ def run(cfg: config.Config, conn: db.Connection) -> list[str]:
                         own = by_key.get(f["rules_key"], [])
                         series = (f["series_id"], _series([*own, *by_key.get(store.GLOBAL, [])], own, marks, f))
                     seen += 1
-                    line = _judge(f, series[1], named)
-                    if line is not None:
-                        out.append(line)
-    return [*out, f"files with a kept scan {seen}, listed {len(out)} (rewrite rebuild takes their ids)"]
+                    late = _judge(f, series[1], named)
+                    if late is not None:
+                        out.append(late)
+    return Listing(out, seen)
 
 
 def _series(rows: Sequence[db.Row], own: Iterable[db.Row], marks: dict[str, set[str]], f: db.Row) -> _Series:
@@ -244,8 +275,8 @@ def _change(r: db.Row) -> Change:
     )
 
 
-def _judge(f: db.Row, series: _Series, named: dict[int, tuple[str, bool]]) -> str | None:
-    """Return a candidate file's listed line, else None; errors.CommandError for its edit or kept scan unread."""
+def _judge(f: db.Row, series: _Series, named: dict[int, tuple[str, bool]]) -> Late | None:
+    """Return a candidate file as listed, else None; errors.CommandError for its edit or kept scan unread."""
     try:
         edit = plan.check_edit(f["edit"])
     except plan.EditError as e:
@@ -284,8 +315,7 @@ def _judge(f: db.Row, series: _Series, named: dict[int, tuple[str, bool]]) -> st
     found = reasons(kept, series.pieces, series.marks)
     if not found:
         return None
-    original = "; no original recorded" if f["original"] is None else ""
-    return f"file {f['id']} {f['library_path']}: {'; '.join(found)}{original}"
+    return Late(f["id"], f["series_id"], f["name"], f["library_path"], found, f["original"] is not None)
 
 
 def _named(f: db.Row, named: dict[int, tuple[str, bool]], decision: int) -> tuple[str, bool]:

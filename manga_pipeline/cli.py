@@ -243,9 +243,7 @@ def state_pause(cfg: config.Config, args: argparse.Namespace) -> None:
 
     With `--stop-runs`, ends sessions holding a part's run lock and records each as stopped first.
     """
-    if not cfg["lock"]["enabled"]:
-        msg = "lock.enabled is false: with no locks, state pause cannot tell when the scheduled runs have ended"
-        raise workflow.Refused(msg)
+    pause.check_locks(cfg)
     with closing(_unbuilt_refused(cfg, "pause")) as conn:
         print(f"automation paused since {pause.set_pause(conn)}")
         signalled: set[str] = set()
@@ -273,9 +271,7 @@ def state_pause(cfg: config.Config, args: argparse.Namespace) -> None:
 def state_resume(cfg: config.Config, _args: argparse.Namespace) -> None:
     """End the automation's pause (`state resume`); Refused when it is not paused."""
     with closing(_unbuilt_refused(cfg, "resume")) as conn:
-        if not pause.clear(conn):
-            msg = "the automation is not paused"
-            raise workflow.Refused(msg)
+        pause.resume(conn)
     print("automation resumed")
 
 
