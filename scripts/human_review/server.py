@@ -16,9 +16,10 @@ database and never applies a schema step (db.open_database, builds=False). A 2nd
 images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then
 scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
 A 3rd daemon thread sends the open mixed marks' files to Claude, whose proposed cuts it keeps in
-<paths.review>/mixed.json (mixed.py, plan mixed-review step 2). The Queue tab (junk_queue.py, plan queue-review)
-lists the open junk candidates and the junk-stage needs_human chapters, decides candidates as `junk decide` does and
-makes ready again the chapters a decision frees.
+<paths.review>/mixed.json (mixed.py, plan mixed-review step 2); the Mixed tab lists them and applies, revises,
+rejects or rebuilds a file, or ends a mark (mixed_tab.py, step 3), the mark itself set by the act `mixed`. The Queue
+tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters, decides
+candidates as `junk decide` does and makes ready again the chapters a decision frees.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -51,7 +52,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, redecide, store, where
-from scripts.human_review import junk_queue, marks, mixed, recover, refresh, reviewed, score, translate
+from scripts.human_review import junk_queue, marks, mixed, mixed_tab, recover, refresh, reviewed, score, translate
 
 log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
 
@@ -73,7 +74,8 @@ LIST = store.ACTIVE.join(
     [
         db.sql.SQL(
             "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, decided_at, source,"
-            " chain IS NOT NULL AS chained, credit, bundle, tags, written_by, images FROM junk_decision WHERE "
+            " chain IS NOT NULL AS chained, credit, bundle, tags, written_by, images, mixed_note"
+            " FROM junk_decision WHERE "
         ),
         db.sql.SQL(" ORDER BY id"),
     ]
@@ -96,7 +98,7 @@ WATCH = """SELECT (SELECT count(*) FROM junk_seen), (SELECT count(*) FROM chapte
     (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
 PAIR = 2  # a Queue decision's item: [candidate id, verdict]
-ACTS = ("flip", "retire", "no-train", "clear-no-train", "undo")  # the page's act buttons (plan D5)
+ACTS = ("flip", "retire", "no-train", "clear-no-train", "mixed", "undo")  # the page's act buttons (plan D5, Plan C)
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 
@@ -372,13 +374,14 @@ class App:
     """What the handlers serve: the live list, an item's details, images, marks, scores, recovery and translation."""
 
     def __init__(
-        self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path, runner: mixed.Runner
+        self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path, tab: mixed_tab.Tab
     ) -> None:
-        """Serve cfg's database, the refresher's result, the scorer's scores, the mixed runner and review's files."""
+        """Serve cfg's database, the refresher's result, the scorer's scores, the Mixed tab and review's files."""
         self.cfg = cfg
         self.refresher = refresher
         self.scorer = scorer
-        self.runner = runner
+        self.tab = tab
+        self._previews = review / mixed.FOLDER
         self.marks = marks.Store(review)
         self.translations = translate.Store(review)
         self.recoverer = recover.Recoverer(cfg, review)
@@ -419,6 +422,7 @@ class App:
                 "b": r["bundle"],
                 "tg": r["tags"],
                 "wb": r["written_by"],
+                "mx": r["mixed_note"],
                 "img": image,
                 "t": result.texts.get(r["images"] or twin or "", "")[:TEXT_SHOWN],
                 "p": not result.done or r["id"] > result.baseline,
@@ -447,7 +451,7 @@ class App:
                 "Json", {**(scoring.meta or {}), "off": scoring.off, "done": scoring.done, "error": scoring.error}
             ),
             "recovered_eligible_count": eligible,
-            "mixed": self.runner.status,
+            "mixed": self.tab.runner.status,
         }
 
     def item(self, uid: str) -> dict[str, Json] | None:
@@ -636,20 +640,21 @@ class App:
     def act(self, body: object) -> dict[str, Json]:
         """Run 1 act at once (plan D5); return its id and what it did.
 
-        body: {act: flip | retire | no-train | clear-no-train, ids: [decision id], verdict} or {act: undo, undo: act
-        id}. ids are a cluster's members or 1 decision: 1 act over them, all or none. flip: redecide.redecide to
-        verdict, but a global junk seen in no series is retired (redecide.retire) and the reply says so; retire:
-        redecide.retire (verdict: the other one, as `junk redecide --retire` takes it); no-train, clear-no-train:
-        redecide.no_train; undo: redecide.undo. The rows an act wrote then get the reviewed tag (a person's act is a
-        review, plan junk-tags), in a 2nd transaction: an act opens its own. An undo tags nothing: the rows it makes
-        active again stay as they were. TypeError for a bad body; errors.Refused as the act refuses; StaleCodeError
+        body: {act: flip | retire | no-train | clear-no-train, ids: [decision id], verdict}, {act: mixed, ids, note}
+        or {act: undo, undo: act id}. ids are a cluster's members or 1 decision: 1 act over them, all or none. flip:
+        redecide.redecide to verdict, but a global junk seen in no series is retired (redecide.retire) and the reply
+        says so; retire: redecide.retire (verdict: the other one, as `junk redecide --retire` takes it); no-train,
+        clear-no-train: redecide.no_train; mixed: redecide.mixed with note (plan mixed-review: the Mark button); undo:
+        redecide.undo. The rows an act wrote then get the reviewed tag (a person's act is a review, plan junk-tags), in
+        a 2nd transaction: an act opens its own. An undo tags nothing: the rows it makes active again stay as they
+        were. TypeError for a bad body; errors.Refused as the act refuses; StaleCodeError
         when the database's fleet version or schema steps changed since start: nothing runs and the server stops.
         """
         name = body.get("act") if _is_obj_dict(body) else None
         if not _is_obj_dict(body) or name not in ACTS:
             msg = f"act: one of {ACTS}"
             raise TypeError(msg)
-        undone, raw, verdict = body.get("undo"), body.get("ids"), body.get("verdict")
+        undone, raw, verdict, note = body.get("undo"), body.get("ids"), body.get("verdict"), body.get("note")
         ids = [i for i in raw if type(i) is int] if _is_obj_list(raw) else []
         if name == "undo" and type(undone) is not int:
             msg = "undo: an act id"
@@ -660,13 +665,19 @@ class App:
         if name in ("flip", "retire") and verdict not in redecide.VERDICTS:
             msg = f"verdict: one of {redecide.VERDICTS}"
             raise TypeError(msg)
+        if name == "mixed" and not isinstance(note, str):
+            msg = "note: text"
+            raise TypeError(msg)
         with closing(self._writer()) as conn:
             at = db.now(conn)
             if type(undone) is int and name == "undo":
                 new = redecide.undo(conn, undone, at)
                 log.info("review tool: junk act %d undid act %d", new, undone)
                 return {"act": new, "did": f"undid act {undone}"}
-            act, did = self._run(conn, str(name), ids, str(verdict), at)
+            if name == "mixed":
+                act, did = redecide.mixed(conn, ids, str(note), at), "mixed mark set"
+            else:
+                act, did = self._run(conn, str(name), ids, str(verdict), at)
             log.info("review tool: junk act %d: %s (decisions %s)", act, did, ids)
             out: dict[str, Json] = {"act": act, "did": did}
             try:  # the act is committed: its id goes back whatever happens to the tag
@@ -722,6 +733,31 @@ class App:
             done = junk_queue.ready(self.cfg, conn, chapter)
         log.info("review tool: chapter %d ready again", chapter)
         return {"ready": cast("Json", done)}
+
+    def preview(self, unit: str, fid: str, name: str) -> Path | None:
+        """Return a pair's preview PNG (a name its pair lists), None for none."""
+        pair = self.tab.store.all().get(unit, {}).get(int(fid)) if fid.isdecimal() else None
+        if pair is None or name not in pair["previews"]:
+            return None
+        path = self._previews / unit / fid / name
+        return path if path.is_file() else None
+
+    def mixed_button(self, button: str, body: dict[object, object]) -> dict[str, Json]:
+        """Run 1 of the Mixed tab's buttons: body {unit, file, note}; TypeError for a bad body, errors.Refused."""
+        unit, fid, note = body.get("unit"), body.get("file"), body.get("note")
+        if not isinstance(unit, str) or (button != "done" and type(fid) is not int):
+            msg = "unit: a unit id; file: a file id"
+            raise TypeError(msg)
+        if button == "done":
+            return self.tab.done(unit)
+        file_id = int(str(fid))
+        if button == "revise":
+            if not isinstance(note, str):
+                msg = "note: text"
+                raise TypeError(msg)
+            return self.tab.revise(unit, file_id, note)
+        buttons = {"apply": self.tab.apply, "reject": self.tab.reject, "rebuild": self.tab.rebuild, "add": self.tab.add}
+        return buttons[button](unit, file_id)
 
     @staticmethod
     def _run(conn: db.Connection, name: str, ids: list[int], verdict: str, at: str) -> tuple[int, str]:
@@ -880,14 +916,26 @@ class Handler(BaseHTTPRequestHandler):
             case ["api", "kavita", uid]:
                 links = self.app.kavita(uid)
                 self._json(links if links is not None else {"error": "unknown unit: reload"}, 200 if links else 404)
-            case ["api", "queue"]:
-                self._json(cast("Json", self.app.queue_list()))
-            case ["api", "queue", "image", cid, ("unit" | "context") as which] if cid.isdecimal():
-                self._png(self.app.queue_image(int(cid), which))
+            case ["api", "queue", *rest]:
+                self._get_queue(rest)
             case ["api", "precache", "status"]:
                 self._json(self.app.precache.status)
+            case ["api", "mixed"]:
+                self._json(self.app.tab.listing())
+            case ["api", "mixed", "preview", unit, fid, name]:
+                self._png(self.app.preview(unit, fid, name))
             case ["api", "image", uid, ("unit" | "context") as which]:
                 self._png(self.app.image(uid, which))
+            case _:
+                self._json({"error": "not found"}, 404)
+
+    def _get_queue(self, rest: list[str]) -> None:
+        """Serve the Queue tab's list or a candidate's image (/api/queue/...)."""
+        match rest:
+            case []:
+                self._json(cast("Json", self.app.queue_list()))
+            case ["image", cid, ("unit" | "context") as which] if cid.isdecimal():
+                self._png(self.app.queue_image(int(cid), which))
             case _:
                 self._json({"error": "not found"}, 404)
 
@@ -932,10 +980,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.app.mark(body))
             case ["api", "act"]:
                 self._json(self.app.act(body))
-            case ["api", "queue", "decide"]:
-                self._json(cast("Json", self.app.queue_decide(body)))
-            case ["api", "queue", "ready"]:
-                self._json(self.app.queue_ready(body))
+            case ["api", "queue", ("decide" | "ready") as button]:
+                self._json(
+                    cast("Json", self.app.queue_decide(body)) if button == "decide" else self.app.queue_ready(body)
+                )
             case ["api", "recover", uid]:
                 reply, status = self.app.recover(
                     uid, use_suwayomi=body.get("suwayomi") is True, force=body.get("force") is True
@@ -947,6 +995,8 @@ class Handler(BaseHTTPRequestHandler):
                     msg = "units: a list of unit ids"
                     raise TypeError(msg)
                 self._json(self.app.start_precache([str(u) for u in units]))
+            case ["api", "mixed", ("apply" | "revise" | "reject" | "rebuild" | "add" | "done") as button]:
+                self._json(self.app.mixed_button(button, body))
             case ["api", "translate"] if isinstance(body.get("text"), str):
                 english, lang = translate.to_english(str(body["text"]))
                 self._json({"ok": True, "english": english, "lang": lang})
@@ -957,8 +1007,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, 404)
 
 
-def serve(cfg: config.Config, port: int, bind: ipaddress.IPv4Address, allow: list[str]) -> int:
-    """Run the server until the refresher finds the code stale (exit 1); RefusedError when it cannot start."""
+def serve(cfg: config.Config, config_path: str | None, port: int, bind: ipaddress.IPv4Address, allow: list[str]) -> int:
+    """Run the server until the refresher finds the code stale (exit 1); RefusedError when it cannot start.
+
+    config_path: the --config the server was started with, which the Mixed tab's commands run with.
+    """
     token, allowed = check_access(cfg, bind, allow)
     review = check_folder(cfg)
     review.mkdir(parents=True, exist_ok=True)
@@ -975,7 +1028,7 @@ def serve(cfg: config.Config, port: int, bind: ipaddress.IPv4Address, allow: lis
     except (score.ScoresError, translate.TranslationsError, mixed.MixedError) as e:
         raise RefusedError(str(e)) from e
     runner = mixed.Runner(cfg, review, refresher.current)
-    Handler.app = App(cfg, refresher, scorer, review, runner)
+    Handler.app = App(cfg, refresher, scorer, review, mixed_tab.Tab(cfg, config_path, runner))
     Handler.hosts = allowed | {f"{HOST}:{port}", f"localhost:{port}"}
     Handler.token = token
     threading.Thread(target=refresher.run, name="refresh", daemon=True).start()
@@ -998,7 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = config.load(args.config)
     logs.setup(cfg, "human-review")
     try:
-        return serve(cfg, args.port, args.bind, args.allow_host)
+        return serve(cfg, args.config, args.port, args.bind, args.allow_host)
     except RefusedError as e:
         sys.stderr.write(f"refused: {e}\n")
         return 2

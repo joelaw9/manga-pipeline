@@ -15,7 +15,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import candidates, ocr, redecide, store
-from scripts.human_review import marks, mixed, reviewed, score, server, translate
+from scripts.human_review import marks, mixed, mixed_tab, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -75,7 +75,8 @@ def site(tmp_path, monkeypatch):
         review = server.check_folder(cfg)
         review.mkdir()  # as serve() makes it
         scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)  # junk.ml_model empty: off
-        app = server.App(cfg, refresher, scorer, review, mixed.Runner(cfg, review, refresher.current))
+        tab = mixed_tab.Tab(cfg, None, mixed.Runner(cfg, review, refresher.current))
+        app = server.App(cfg, refresher, scorer, review, tab)
         yield cfg, conn, app, stopped
 
 
@@ -205,7 +206,7 @@ def test_the_server_refuses_to_start_on_migrate_s_ok_marks(site):
     mark = {"mark": "ok", "verdict": "junk", "decider": "claude", "at": AT, "note": ""}
     (review / marks.FILE).write_text(json.dumps({"u1": mark}), encoding="utf-8")
     with pytest.raises(server.RefusedError, match="backfill_reviewed"):
-        server.serve(cfg, PORT, LOOPBACK, [])
+        server.serve(cfg, None, PORT, LOOPBACK, [])
     assert marks.read(review / marks.FILE, old_ok=True)["u1"]["mark"] == "ok", "the backfill alone reads them"
 
 
@@ -343,7 +344,7 @@ def test_a_mark_sent_after_a_restart_is_kept(site):
     cfg, _, app, _ = site
     _, data = api(app, "/api/dataset")
     item = data["items"][0]
-    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), app.runner)  # no list served
+    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), app.tab)  # no list served
     status, got = post(restarted, {"units": {item["u"]: item["id"]}, "mark": "later", "note": ""})
     assert (status, got["marks"][item["u"]]["mark"]) == (200, "later"), "a mark names its decision: no list needed"
 
@@ -677,7 +678,7 @@ def test_a_start_beyond_loopback_needs_a_long_url_safe_token(site, token, bind, 
         assert server.check_access(cfg, bind, allow) == (token, frozenset(allow)), "a safe access starts"
         return
     with pytest.raises(server.RefusedError, match=refused):
-        server.serve(cfg, PORT, bind, allow)
+        server.serve(cfg, None, PORT, bind, allow)
 
 
 @budget(load="db", seconds=10)
@@ -758,3 +759,43 @@ def test_a_malformed_request_line_is_refused_and_logged_without_its_query(site, 
     assert handler.wfile.getvalue().split(b" ")[1] == b"400", "a bad request line gets a 400 reply"
     assert caplog.records, "and is logged"
     assert all(secret not in r.getMessage() for r in caplog.records), "without its query string"
+
+
+@budget(load="db", seconds=10)
+def test_the_mark_button_sets_the_mixed_mark_tagged_reviewed_and_undo_restores_exactly(site):
+    _, conn, app, _ = site
+    before = rows(conn)
+    old = did_of(conn, "S")
+    status, got = act(app, {"act": "mixed", "ids": [old], "note": "credit over the title"})
+    assert (status, got["did"]) == (200, "mixed mark set"), "the Mark button runs redecide.mixed at once"
+    new = conn.execute("SELECT * FROM junk_decision WHERE written_by = %s", (got["act"],)).fetchone()
+    assert (new["verdict"], new["mixed_note"]) == ("keep", "credit over the title"), "a keep with the note"
+    assert sorted(new["tags"]) == ["no-train", "reviewed"], "no-train, and tagged reviewed by the tool"
+    _, listed = api(app, "/api/dataset")
+    assert [i["mx"] for i in listed["items"] if i["id"] == new["id"]] == ["credit over the title"], "the list shows it"
+    undo_restores(conn, app, got["act"], before)
+
+
+@budget(load="db", seconds=10)
+def test_a_mark_with_no_note_is_refused_as_the_program_words_it(site):
+    _, conn, app, _ = site
+    status, got = act(app, {"act": "mixed", "ids": [did_of(conn, "S")], "note": " "})
+    assert status == 409, "refused"
+    assert "note" in got["error"], "with the program's words"
+
+
+@budget(load="db", seconds=10)
+def test_the_mixed_tab_lists_open_marks_and_its_buttons_answer(site):
+    _, conn, app, _ = site
+    act(app, {"act": "mixed", "ids": [did_of(conn, "S")], "note": "credit over the title"})
+    status, listed = api(app, "/api/mixed")
+    assert status == 200, "the tab's list is served"
+    (mark,) = listed["marks"]
+    assert (mark["note"], mark["files"]) == ("credit over the title", []), "the open mark, no file found"
+    assert listed["retention_days"] == app.cfg["export"]["retention_days"], "the retention window shown"
+    status, reply = post_to(app, "/api/mixed/apply", {"unit": mark["unit"], "file": 1})
+    assert (status, reply["error"]) == (409, "only a proposed cut is applied: reload"), "a button's refusal shown"
+    status, _ = post_to(app, "/api/mixed/apply", {"unit": mark["unit"]})
+    assert status == 400, "a body with no file is refused"
+    status, _ = request(app, "GET", f"/api/mixed/preview/{mark['unit']}/1/cut.png")
+    assert status == 404, "a preview no pair lists is not served"

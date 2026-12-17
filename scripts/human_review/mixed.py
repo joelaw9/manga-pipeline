@@ -57,9 +57,9 @@ POLL_S = 60  # seconds between looks for work
 PREVIEWS = {"strip": "cut-strip", "pages": "crop-page"}  # a series layout's preview command and scratch folder
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
-type State = Literal["proposed", "revise", "failed", "applied", "rejected"]
+type State = Literal["proposed", "revise", "failed", "queued", "applied", "rejected"]
 type Answer = Literal["cut", "none", "impossible"]
-STATES: tuple[State, ...] = ("proposed", "revise", "failed", "applied", "rejected")
+STATES: tuple[State, ...] = ("proposed", "revise", "failed", "queued", "applied", "rejected")
 ANSWERS: tuple[Answer, ...] = ("cut", "none", "impossible")
 
 # The open marks: active decisions with the mixed mark.
@@ -79,7 +79,7 @@ SEEN = "SELECT key, identity FROM junk_seen WHERE series_key = %s AND kind = %s"
 SEEN_FILES = """SELECT f.id FROM published_file f JOIN series s ON s.id = f.series_id
     WHERE s.rules_key = %s AND f.identity = ANY(%s) AND f.state = 'confirmed'"""
 FILES = sql.SQL(
-    "SELECT f.id, f.library_path, c.layout, ce.edit, {unchanged}"
+    "SELECT f.id, f.library_path, f.pending_path, f.pending_error, c.layout, ce.edit, {unchanged}"
     " FROM published_file f LEFT JOIN series_conversion c ON c.series_id = f.series_id"
     " LEFT JOIN chapter_edit ce ON ce.chapter_id = f.junk_chapter WHERE f.id = ANY(%s)"
 ).format(
@@ -102,12 +102,22 @@ class Note(TypedDict):
     text: str
 
 
+class Run(TypedDict):
+    """The last command the Mixed tab ran on a pair (Apply, Rebuild): argv, exit (None: timed out), output, when."""
+
+    argv: list[str]
+    exit: int | None
+    output: str
+    at: str
+
+
 class Pair(TypedDict):
     """1 (unit, file) pair's state as mixed.json keeps it.
 
-    state None: not proposed yet. unchanged: the file's page_removal.UNCHANGED values when proposed (step 3's Apply
-    compares them). previews: the PNG names in its preview folder; lines: the preview command's output. error: why the
-    last attempt failed. added: a file a person named.
+    state None: not proposed yet; queued: applied, its rewrite not finished yet. unchanged: the file's
+    page_removal.UNCHANGED values when proposed (the tab's Apply compares them). previews: the PNG names in its preview
+    folder; lines: the preview command's output. error: why the last attempt failed. added: a file a person named.
+    run: the tab's last command on it.
     """
 
     state: State | None
@@ -119,6 +129,7 @@ class Pair(TypedDict):
     lines: list[str]
     error: str
     added: bool
+    run: Run | None
 
 
 class MixedError(ValueError):
@@ -137,6 +148,7 @@ def new_pair(*, added: bool = False) -> Pair:
         lines=[],
         error="",
         added=added,
+        run=None,
     )
 
 
@@ -177,6 +189,16 @@ def _note(raw: object) -> Note | None:
     return Note(at=at, text=text) if isinstance(at, str) and isinstance(text, str) else None
 
 
+def _run(raw: object) -> Run | None:
+    """Return a stored run checked, None when it is none of the shape."""
+    if not _is_obj_dict(raw):
+        return None
+    argv, code, output, at = raw.get("argv"), raw.get("exit"), raw.get("output"), raw.get("at")
+    if not (_is_strs(argv) and (code is None or type(code) is int) and isinstance(output, str) and isinstance(at, str)):
+        return None
+    return Run(argv=argv, exit=code, output=output, at=at)
+
+
 def _pair(where: str, raw: object) -> Pair:
     """Return 1 stored pair checked, MixedError naming it otherwise."""
     if not _is_obj_dict(raw):
@@ -185,7 +207,8 @@ def _pair(where: str, raw: object) -> Pair:
     f = {str(k): v for k, v in raw.items()}
     state, proposal, unchanged, attempts = f.get("state"), f.get("proposal"), f.get("unchanged"), f.get("attempts")
     notes, previews, lines, error, added = (f.get(k) for k in ("notes", "previews", "lines", "error", "added"))
-    checked = _proposal(proposal)
+    run = f.get("run")  # absent in a pair step 2 stored: none run
+    checked, ran = _proposal(proposal), _run(run)
     note_list = [_note(n) for n in notes] if _is_obj_list(notes) else [None]
     if not (
         _is_state(state)
@@ -197,6 +220,7 @@ def _pair(where: str, raw: object) -> Pair:
         and _is_strs(lines)
         and isinstance(error, str)
         and type(added) is bool
+        and (run is None or ran is not None)
     ):
         msg = f"{FILE}: {where}: not a pair: {f}"
         raise MixedError(msg)
@@ -210,6 +234,7 @@ def _pair(where: str, raw: object) -> Pair:
         lines=lines,
         error=error,
         added=added,
+        run=ran,
     )
 
 
@@ -280,6 +305,8 @@ class FileRow:
 
     id: int
     library_path: str
+    pending_path: str | None  # a rewrite queued on it
+    pending_error: str | None  # its rewrite's last failure
     refused: str | None  # page_removal.checked's refusal (not confirmed, busy, adopted, ...), None when it takes it
     layout: str | None
     edit: str | None
@@ -331,6 +358,8 @@ def marks_and_files(
         r["id"]: FileRow(
             id=r["id"],
             library_path=r["library_path"],
+            pending_path=r["pending_path"],
+            pending_error=r["pending_error"],
             refused=_refused(cfg, conn, r["id"], r["layout"]),
             layout=r["layout"],
             edit=r["edit"],
@@ -494,7 +523,7 @@ def manifest(prefix: str, folder: Path, items: list[tuple[Work, int]]) -> str:
     return "\n".join(lines)
 
 
-def _same(pair: Pair | None, sent: Pair) -> bool:
+def same(pair: Pair | None, sent: Pair) -> bool:
     """Whether a pair is still as it was sent: its state and note count."""
     now = pair or new_pair()
     return (now["state"], len(now["notes"])) == (sent["state"], len(sent["notes"]))
@@ -664,7 +693,7 @@ class Runner:
             for (unit, fid), p in answers.items():
                 w = sent[unit, fid]
                 pair = now.get(unit, {}).get(fid)
-                if not _same(pair, w.pair):
+                if not same(pair, w.pair):
                     log.info("mixed runner: unit %s file %d changed during the session: answer dropped", unit, fid)
                     continue
                 names, lines = rendered.get((unit, fid), ([], []))
@@ -696,7 +725,7 @@ class Runner:
         def change(now: dict[str, dict[int, Pair]]) -> None:
             for w in pairs:
                 pair = now.get(w.mark.unit, {}).get(w.file.id)
-                if not _same(pair, w.pair):
+                if not same(pair, w.pair):
                     continue
                 new = (pair or new_pair()).copy()
                 new["attempts"] += 1
