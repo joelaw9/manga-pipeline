@@ -437,6 +437,12 @@
   .g-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .g-actions { display: flex; gap: 4px; padding: 6px 10px 8px; border-top: 1px solid var(--border); }
   .g-actions button { flex: 1; padding: 4px 6px; font-size: 11px; justify-content: center; }
+  .g-card { position: relative; }
+  .g-card.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .g-sel-wrap { position: absolute; top: 0; left: 0; padding: 8px; z-index: 1; cursor: pointer; }
+  .g-sel-wrap input { width: 18px; height: 18px; cursor: pointer; }
+  .sel-bar { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; align-items: center; margin: 0 0 12px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; }
+  .sel-bar:empty { display: none; }
 
   .pager {
     display: flex;
@@ -622,6 +628,12 @@ const UI = {
   img: "all",
   search: "",
 };
+const DEFAULT_UI = { ...UI };
+let SELECTED = new Set();  // gallery selection: item keys (itemKey)
+let LAST_SEL = null;  // the key last checked: a shift-click selects the range from it, when it is on this page
+let LIST_SIG = null;  // the list's filters (UI but its view): a change clears the selection
+let PUSH = false;  // the next render is a navigation: a new history entry, else the URL is replaced
+let WANT = null;  // the view a URL asks for ({item, page}), used by the next applyFilters
 
 const BANDS = {
   strict: null,
@@ -753,8 +765,14 @@ function quickFilterMl(val) {
   applyFilters();
 }
 
+function itemKey(item) {
+  return UI.mode === "clusters" ? item.cluster_id : item.id;
+}
+
 function applyFilters(keepCurrentId = false) {
-  const prevKey = keepCurrentId && FILTERED[IDX] ? (UI.mode === "clusters" ? FILTERED[IDX].cluster_id : FILTERED[IDX].id) : null;
+  const want = WANT;
+  WANT = null;
+  const prevKey = want ? want.item : keepCurrentId && FILTERED[IDX] ? itemKey(FILTERED[IDX]) : null;
   const sourceList = UI.mode === "clusters" ? DATA.clusters : Object.values(DATA.decisions);
   const q = UI.search.trim().toLowerCase();
 
@@ -816,12 +834,19 @@ function applyFilters(keepCurrentId = false) {
   });
 
   if (prevKey !== null) {
-    const found = FILTERED.findIndex(it => (UI.mode === "clusters" ? it.cluster_id : it.id) === prevKey);
+    const found = FILTERED.findIndex(it => itemKey(it) === prevKey);
     IDX = found >= 0 ? found : Math.min(IDX, Math.max(0, FILTERED.length - 1));
   } else {
     IDX = Math.min(IDX, Math.max(0, FILTERED.length - 1));
   }
-  PAGE = Math.floor(IDX / PAGE_SIZE);
+  // a gallery keeps its page through a reload (renderGallery clamps it); a new filter starts at the item's page
+  if (want && UI.view === "gallery") PAGE = want.page;
+  else if (!(keepCurrentId && UI.view === "gallery")) PAGE = Math.floor(IDX / PAGE_SIZE);
+  const shown = new Set(FILTERED.map(itemKey));
+  const sig = JSON.stringify({ ...UI, view: null });
+  if (sig !== LIST_SIG) { SELECTED.clear(); LAST_SEL = null; }
+  LIST_SIG = sig;
+  SELECTED = new Set([...SELECTED].filter(k => shown.has(k)));
   render();
 }
 
@@ -883,8 +908,8 @@ async function saveReview(ids, action, note = "", advance = false) {
     body: JSON.stringify({ units, mark: marks[action], note }),
   });
   const json = await res.json();
-  if (res.status === 409) { alert("Not saved: " + json.error); await reloadDataset(); return; }
-  if (!res.ok) { alert("Not saved: " + (json.error || res.status)); return; }
+  if (res.status === 409) { alert("Not saved: " + json.error); await reloadDataset(); return false; }
+  if (!res.ok) { alert("Not saved: " + (json.error || res.status)); return false; }
   DATA.marks = json.marks;
   for (const [id, on] of Object.entries(json.reviewed)) {
     const d = DATA.decisions[id];
@@ -899,6 +924,7 @@ async function saveReview(ids, action, note = "", advance = false) {
   } else {
     applyFilters(true);
   }
+  return true;
 }
 
 // An item's Kavita links (/api/kavita/<unit>): its series, and a sample chapter's file in the reader when found.
@@ -1141,6 +1167,7 @@ function renderGallery() {
   const totalPages = Math.ceil(FILTERED.length / PAGE_SIZE);
   PAGE = Math.max(0, Math.min(PAGE, totalPages - 1));
   const slice = FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE);
+  const flippable = flipAllItems().length;
   const pageBar = `
     <div class="focus-nav" style="margin: 0 0 12px;">
       <div style="display:flex; gap:8px; align-items:center;">
@@ -1150,11 +1177,13 @@ function renderGallery() {
       </div>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
         <button class="btn ok" onclick="actGalleryPage('ok')">✓ OK All (${slice.length})</button>
+        ${flippable ? `<button class="btn" onclick="flipAllJunk()" title="Flip every junk item on this page to keep: 1 act, 1 Undo">Flip all junk → keep (${flippable})</button>` : ""}
       </div>
     </div>`;
 
   app.innerHTML = `
     ${pageBar}
+    <div class="sel-bar" id="selBar">${selBarHtml()}</div>
     <div class="gallery-grid">
       ${slice.map((item, i) => {
         const globalIdx = PAGE * PAGE_SIZE + i;
@@ -1162,7 +1191,9 @@ function renderGallery() {
         const ids = itemIds(item);
         const st = itemReviewStatus(item);
         const isCluster = UI.mode === "clusters" && ids.length > 1;
-        return `<div class="g-card verdict-${item.verdict} ${st !== "unreviewed" ? "marked-" + st : ""}" onclick="openFocus(${globalIdx})">
+        const sel = SELECTED.has(itemKey(item));
+        return `<div class="g-card verdict-${item.verdict} ${st !== "unreviewed" ? "marked-" + st : ""}${sel ? " selected" : ""}" data-i="${globalIdx}" onclick="openFocus(${globalIdx})">
+          <label class="g-sel-wrap" title="Select (shift-click: a range)" onclick="event.stopPropagation()"><input type="checkbox" class="g-sel" aria-label="Select #${rep.id}" ${sel ? "checked" : ""} onclick="toggleSel(${globalIdx}, event)" /></label>
           <div class="g-thumb">
             ${rep.img_source !== "none"
               ? `<img loading="lazy" src="/api/image/${rep.unit}/unit" alt="unit" />`
@@ -1182,6 +1213,7 @@ function renderGallery() {
           <div class="g-actions" onclick="event.stopPropagation()">
             <button class="btn ok" onclick="saveReview(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
             <button class="btn flag" onclick="saveReview(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
+            ${rep.kind === "cut" ? "" : `<button class="btn" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
           </div>
         </div>`;
       }).join("")}
@@ -1201,23 +1233,148 @@ function updatePageTone() {
   document.body.classList.toggle("tone-junk", tone === "junk");
 }
 
+function flipTo(item) {
+  return item.verdict === "junk" ? "keep" : "junk";
+}
+
+// Flip all: the junk items of this gallery page but cuts (a cut changes only by Undo of the act that wrote it).
+function flipAllItems() {
+  return FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE)
+    .filter(it => it.verdict === "junk" && repDecision(it).kind !== "cut");
+}
+
+async function flipAllJunk() {
+  const items = flipAllItems();
+  const ids = [...new Set(items.flatMap(itemIds))];
+  if (!items.length || !confirm(`Flip all ${items.length} junk item(s) on this page (${ids.length} decisions) to keep, as 1 act (1 Undo)? Only each item's representative image is shown.`)) return;
+  await runAct({ act: "flip", ids, verdict: "keep" });
+}
+
+// The selection: items of the current list (applyFilters drops the others); its acts are 1 act over all its decisions.
+function selItems() {
+  return FILTERED.filter(it => SELECTED.has(itemKey(it)));
+}
+
+function selIds() {
+  return [...new Set(selItems().flatMap(itemIds))];
+}
+
+function selBarHtml() {
+  const items = selItems();
+  if (!items.length) return "";
+  const verdicts = new Set(items.map(it => it.verdict));
+  const flip = items.some(it => repDecision(it).kind === "cut")
+    ? `<button class="btn" disabled title="A cut changes only by Undo of the act that wrote it">Flip (holds a cut)</button>`
+    : verdicts.size === 1
+    ? `<button class="btn" onclick="selFlip()">Flip → ${flipTo(items[0])}</button>`
+    : `<button class="btn" disabled title="The selection holds junk and keep items: 1 act takes 1 verdict">Flip (mixed verdicts)</button>`;
+  return `<span><b>${items.length}</b> selected (${selIds().length} decisions)</span> ${flip}
+    <button class="btn ok" onclick="selOk()">✓ OK</button>
+    <button class="btn" onclick="selClear()">Clear selection</button>`;
+}
+
+// the checkboxes and the bar repainted in place: a whole gallery render would reload every thumbnail
+function paintSel() {
+  document.querySelectorAll(".g-card[data-i]").forEach(c => {
+    const on = SELECTED.has(itemKey(FILTERED[Number(c.dataset.i)]));
+    c.classList.toggle("selected", on);
+    c.querySelector(".g-sel").checked = on;
+  });
+  const bar = document.getElementById("selBar");  // none when the list is empty
+  if (bar) bar.innerHTML = selBarHtml();
+}
+
+function toggleSel(i, e) {
+  const on = e.target.checked;
+  // a range only between cards on this page: an item off the page is never selected unseen
+  const first = PAGE * PAGE_SIZE;
+  const at = LAST_SEL === null ? -1 : FILTERED.findIndex(it => itemKey(it) === LAST_SEL);
+  const onPage = at >= first && at < first + PAGE_SIZE;
+  const [a, b] = e.shiftKey && onPage ? [Math.min(at, i), Math.max(at, i)] : [i, i];
+  for (let j = a; j <= b && j < FILTERED.length; j++) {
+    const k = itemKey(FILTERED[j]);
+    if (on) SELECTED.add(k); else SELECTED.delete(k);
+  }
+  LAST_SEL = itemKey(FILTERED[i]);
+  paintSel();
+}
+
+function selClear() {
+  SELECTED.clear();
+  LAST_SEL = null;
+  paintSel();
+}
+
+async function selFlip() {
+  const items = selItems();
+  const ids = selIds();
+  const to = flipTo(items[0]);
+  if (!confirm(`Flip ${items.length} selected item(s) (${ids.length} decisions) to ${to}, as 1 act (1 Undo)?`)) return;
+  if (await runAct({ act: "flip", ids, verdict: to })) selClear();
+}
+
+async function selOk() {
+  if (await saveReview(selIds(), "ok", "", false)) selClear();
+}
+
+// The view in the URL hash (the filters that differ from the defaults, the focus item or the gallery page): each
+// navigation is a history entry, so the browser's Back and Forward move between views and a reload restores one.
+function hashOf() {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(UI)) if (v !== DEFAULT_UI[k]) p.set(k, v);
+  if (UI.view === "focus" && FILTERED[IDX]) p.set("item", itemKey(FILTERED[IDX]));
+  if (UI.view === "gallery" && PAGE > 0) p.set("page", PAGE + 1);
+  return "#" + p;
+}
+
+function syncHash() {
+  const h = hashOf();
+  if (h !== (location.hash || "#")) history[PUSH ? "pushState" : "replaceState"](null, "", h);
+  PUSH = false;
+}
+
+// The URL's view into UI and WANT; a value no control offers is the default (a hand-typed or old link).
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  for (const k of Object.keys(UI)) UI[k] = p.get(k) ?? DEFAULT_UI[k];
+  const item = Number(p.get("item"));
+  const page = Number(p.get("page"));
+  WANT = { item: p.has("item") && Number.isInteger(item) ? item : null, page: Number.isInteger(page) && page > 0 ? page - 1 : 0 };
+  IDX = 0;
+  for (const [id, attr, key] of [["verdictSeg", "v", "verdict"], ["modeSeg", "m", "mode"], ["viewSeg", "vw", "view"]]) {
+    const buttons = [...document.querySelectorAll(`#${id} button`)];
+    if (!buttons.some(b => b.dataset[attr] === UI[key])) UI[key] = DEFAULT_UI[key];
+    buttons.forEach(b => b.classList.toggle("active", b.dataset[attr] === UI[key]));
+  }
+  for (const [id, key] of SELECTS) {
+    const el = document.getElementById(id);
+    el.value = UI[key];
+    if (el.value !== UI[key]) { UI[key] = DEFAULT_UI[key]; el.value = UI[key]; }
+  }
+  document.getElementById("searchInput").value = UI.search;
+}
+
 function render() {
   updateHeaderStats();
   updatePageTone();
   if (UI.view === "focus") renderFocus();
   else renderGallery();
+  syncHash();
 }
 
+// step moves within the view (the URL follows, no history entry); a page, an opened item or a filter is a new view
 function step(delta) {
   IDX = Math.max(0, Math.min(FILTERED.length - 1, IDX + delta));
   render();
 }
-function goPage(p) { PAGE = p; render(); window.scrollTo(0, 0); }
+function goPage(p) { PAGE = p; PUSH = true; render(); window.scrollTo(0, 0); }
 function openFocus(i) {
   IDX = i;
   UI.view = "focus";
   document.querySelectorAll("#viewSeg button").forEach(b => b.classList.toggle("active", b.dataset.vw === "focus"));
+  PUSH = true;
   render();
+  window.scrollTo(0, 0);
 }
 
 // A cluster is a transitive union of agreeing decisions; only the representative's image is shown.
@@ -1249,6 +1406,7 @@ function actOn(ids, action, verdict) {
 }
 
 // A refused act is shown as the program words it; a done one as "act N: what it did" with its Undo (an undo has none).
+// Returns whether the act ran.
 async function runAct(body) {
   const bar = document.getElementById("actBar");
   let res, json;
@@ -1261,12 +1419,13 @@ async function runAct(body) {
     json = await res.json();
   } catch (e) {
     bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether the act ran. " + e;
-    return;
+    return false;
   }
   if (!res.ok) bar.textContent = "Refused: " + (json.error || res.status);
   else bar.innerHTML = `act ${json.act}: ${esc(json.did)}${json.warning ? " (" + esc(json.warning) + ")" : ""} `
     + (body.act === "undo" ? "" : `<button class="btn" onclick="runAct({ act: 'undo', undo: ${json.act} })">Undo</button>`);
   await reloadDataset();
+  return res.ok;
 }
 
 function act(action) {
@@ -1480,28 +1639,29 @@ function autoReload() {
 document.querySelectorAll("#verdictSeg button").forEach(b => b.onclick = () => {
   UI.verdict = b.dataset.v;
   document.querySelectorAll("#verdictSeg button").forEach(x => x.classList.toggle("active", x === b));
-  IDX = 0; applyFilters();
+  IDX = 0; PUSH = true; applyFilters();
 });
 document.querySelectorAll("#modeSeg button").forEach(b => b.onclick = () => {
   UI.mode = b.dataset.m;
   document.querySelectorAll("#modeSeg button").forEach(x => x.classList.toggle("active", x === b));
-  IDX = 0; applyFilters();
+  IDX = 0; PUSH = true; applyFilters();
 });
 document.querySelectorAll("#viewSeg button").forEach(b => b.onclick = () => {
   UI.view = b.dataset.vw;
   document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x === b));
-  render();
+  PUSH = true; render();
 });
-for (const [id, key] of [
+const SELECTS = [
   ["sortSel", "sort"], ["mlSel", "ml"], ["bandSel", "band"], ["deciderSel", "decider"], ["scopeSel", "scope"],
   ["kindSel", "kind"], ["statusSel", "status"], ["imgSel", "img"],
-]) {
-  document.getElementById(id).onchange = e => { UI[key] = e.target.value; IDX = 0; applyFilters(); };
+];
+for (const [id, key] of SELECTS) {
+  document.getElementById(id).onchange = e => { UI[key] = e.target.value; IDX = 0; PUSH = true; applyFilters(); };
 }
 let searchTimer = null;
 document.getElementById("searchInput").oninput = e => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => { UI.search = e.target.value; IDX = 0; applyFilters(); }, 180);
+  searchTimer = setTimeout(() => { UI.search = e.target.value; IDX = 0; applyFilters(); }, 180);  // typing: no entry per pause
 };
 document.getElementById("precacheBtn").onclick = precacheNext;
 document.getElementById("lightbox").onclick = () => document.getElementById("lightbox").classList.remove("open");
@@ -1517,7 +1677,7 @@ document.addEventListener("keydown", e => {
   if (k === "g") {
     UI.view = UI.view === "focus" ? "gallery" : "focus";
     document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === UI.view));
-    render(); return;
+    PUSH = true; render(); return;
   }
   if (UI.view !== "focus") return;
   if (k === "j" || e.key === "ArrowRight") step(1);
@@ -1528,6 +1688,14 @@ document.addEventListener("keydown", e => {
   else if (k === "t") translateCurrent(false);
 });
 
+// Back and Forward: the view the URL names, its list filtered again (no history entry)
+window.addEventListener("popstate", () => {
+  if (!DATA) return;
+  readHash();
+  applyFilters(false);
+});
+
+readHash();
 reloadDataset();
 </script>
 </body>
