@@ -1,7 +1,7 @@
 """Refuse a git hook skip or a fast-forward merge (AGENTS.md, "Merging").
 
-`--no-verify` skips the hooks that run the full suite; a fast-forward (`--ff`, `--ff-only`) runs no hook at all. Whole
-words of a shell command's text are matched, case-insensitively: a direct act is refused wherever it stands in the
+`--no-verify` skips the hooks that run the static checks; a fast-forward (`--ff`, `--ff-only`) runs no hook at all.
+Whole words of a shell command's text are matched, case-insensitively: a direct act is refused wherever it stands in the
 command, a text that only names the flag is refused too (put such text in a file), and an alias, a script or
 `git commit -n` passes. `git pull` of another branch is not guarded: this repo's `merge.ff = false` makes its merge a
 merge commit, which runs the hook.

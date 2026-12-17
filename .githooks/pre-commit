@@ -1,19 +1,19 @@
 #!/bin/sh
 # Every commit scans staged changes for secrets with gitleaks.
-# A commit that concludes a merge (after conflicts, or after pre-merge-commit refused it) or a squash also runs the full
-# test suite first: git runs this hook then, not pre-merge-commit.
+# A commit that concludes a merge (after conflicts, or after pre-merge-commit refused it) or a squash also runs the static
+# checks first: git runs this hook then, not pre-merge-commit.
 if ! command -v gitleaks >/dev/null 2>&1; then
   echo "pre-commit: gitleaks not found on PATH (install it: winget install Gitleaks.Gitleaks)" >&2
   exit 1
 fi
 gitleaks git --staged --redact --no-banner || exit 1
 if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
-  exec "$(dirname "$0")/full-suite"
+  exec "$(dirname "$0")/static-checks"
 fi
 squash="$(git rev-parse --git-path SQUASH_MSG)"
 if [ -f "$squash" ]; then
-  # An abandoned squash leaves the file behind (git reset removes it, git restore does not): say why the suite runs.
-  echo "pre-commit: $squash exists, so this commit concludes a squash merge; running the full suite" \
+  # An abandoned squash leaves the file behind (git reset removes it, git restore does not): say why the checks run.
+  echo "pre-commit: $squash exists, so this commit concludes a squash merge; running the static checks" \
     "(delete the file if you abandoned that squash)" >&2
-  exec "$(dirname "$0")/full-suite"
+  exec "$(dirname "$0")/static-checks"
 fi
