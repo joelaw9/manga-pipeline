@@ -15,7 +15,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import candidates, ocr, redecide, store
-from scripts.human_review import marks, reviewed, score, server, translate
+from scripts.human_review import marks, mixed, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -75,7 +75,7 @@ def site(tmp_path, monkeypatch):
         review = server.check_folder(cfg)
         review.mkdir()  # as serve() makes it
         scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)  # junk.ml_model empty: off
-        app = server.App(cfg, refresher, scorer, review)
+        app = server.App(cfg, refresher, scorer, review, mixed.Runner(cfg, review, refresher.current))
         yield cfg, conn, app, stopped
 
 
@@ -343,7 +343,7 @@ def test_a_mark_sent_after_a_restart_is_kept(site):
     cfg, _, app, _ = site
     _, data = api(app, "/api/dataset")
     item = data["items"][0]
-    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg))  # has served no list yet
+    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), app.runner)  # no list served
     status, got = post(restarted, {"units": {item["u"]: item["id"]}, "mark": "later", "note": ""})
     assert (status, got["marks"][item["u"]]["mark"]) == (200, "later"), "a mark names its decision: no list needed"
 

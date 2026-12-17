@@ -15,6 +15,8 @@ reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-ta
 database and never applies a schema step (db.open_database, builds=False). A 2nd daemon thread scores the units with
 images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then
 scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
+A 3rd daemon thread sends the open mixed marks' files to Claude, whose proposed cuts it keeps in
+<paths.review>/mixed.json (mixed.py, plan mixed-review step 2).
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -24,7 +26,7 @@ code now on disk.
 Exit 2: refused (a bind beyond loopback with no token or a short one; a token with other than URL-safe characters; an
 --allow-host value that is no host:port; paths.review under a folder the program empties or scans; the database's
 fleet version not this program's; a marks.json that is no marks file or still holds migrate.py's ok marks:
-backfill_reviewed.py turns them; an ml_scores.json or translations.json that is no such file).
+backfill_reviewed.py turns them; an ml_scores.json, translations.json or mixed.json that is no such file).
 """
 
 import argparse
@@ -47,7 +49,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, redecide, store, where
-from scripts.human_review import marks, recover, refresh, reviewed, score, translate
+from scripts.human_review import marks, mixed, recover, refresh, reviewed, score, translate
 
 log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
 
@@ -366,11 +368,14 @@ class Precache:
 class App:
     """What the handlers serve: the live list, an item's details, images, marks, scores, recovery and translation."""
 
-    def __init__(self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path) -> None:
-        """Serve cfg's database, the refresher's result, the scorer's scores and the files in review."""
+    def __init__(
+        self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path, runner: mixed.Runner
+    ) -> None:
+        """Serve cfg's database, the refresher's result, the scorer's scores, the mixed runner and review's files."""
         self.cfg = cfg
         self.refresher = refresher
         self.scorer = scorer
+        self.runner = runner
         self.marks = marks.Store(review)
         self.translations = translate.Store(review)
         self.recoverer = recover.Recoverer(cfg, review)
@@ -439,6 +444,7 @@ class App:
                 "Json", {**(scoring.meta or {}), "off": scoring.off, "done": scoring.done, "error": scoring.error}
             ),
             "recovered_eligible_count": eligible,
+            "mixed": self.runner.status,
         }
 
     def item(self, uid: str) -> dict[str, Json] | None:
@@ -907,14 +913,17 @@ def serve(cfg: config.Config, port: int, bind: ipaddress.IPv4Address, allow: lis
     refresher = Refresher(cfg, httpd.shutdown)
     try:
         translate.read(review / translate.FILE)
+        mixed.read(review / mixed.FILE)
         scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)
-    except (score.ScoresError, translate.TranslationsError) as e:
+    except (score.ScoresError, translate.TranslationsError, mixed.MixedError) as e:
         raise RefusedError(str(e)) from e
-    Handler.app = App(cfg, refresher, scorer, review)
+    runner = mixed.Runner(cfg, review, refresher.current)
+    Handler.app = App(cfg, refresher, scorer, review, runner)
     Handler.hosts = allowed | {f"{HOST}:{port}", f"localhost:{port}"}
     Handler.token = token
     threading.Thread(target=refresher.run, name="refresh", daemon=True).start()
     threading.Thread(target=scorer.run, name="score", daemon=True).start()
+    threading.Thread(target=runner.run, name="mixed", daemon=True).start()
     log.info("serving http://%s:%d/ (auth %s)", bind, port, "off" if token is None else "on")
     with httpd:
         httpd.serve_forever()
