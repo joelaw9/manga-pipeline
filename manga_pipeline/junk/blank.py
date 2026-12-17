@@ -174,7 +174,7 @@ def _decode(chapter: db.Row, raw: bytes) -> np.ndarray:
 
 
 def _pages(cfg: config.Config, chapter: db.Row) -> _Pages:
-    """Return the chapter's content pages decoded as the scan decodes them; Refused when they cannot be read."""
+    """Return the chapter's content pages, encoded, with the strip lay of their sizes; Refused when unreadable."""
     path = _download(cfg, chapter)
     try:
         with zipfile.ZipFile(path) as z:
@@ -239,21 +239,24 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
         msg = f"chapter {args.chapter}: {e}"
         raise workflow.Refused(msg) from None
     key = badge.key_text()
-    held = list(inp.badges.values())
-    for m in badges.find(rgb, [b for _, b in held], pages.width):
-        if badges.overlaps(m.tight, box):
-            msg = (
-                f"chapter {args.chapter}: badge decision {held[m.badge][0]['id']} already blanks this mark:"
-                " junk undo its act first to name it anew (another box or --fill)"
-            )
-            raise workflow.Refused(msg)
-    found = [badges.find(_decode(inp.chapter, r), [badge], pages.width) for r in pages.raws]
-    if not any(badges.overlaps(m.tight, box) for m in found[n]):
+    own = [m for m in badges.find(rgb, [badge], pages.width) if badges.overlaps(m.tight, box)]
+    if not own:
         msg = (
             f"chapter {args.chapter}: the mark is not found again inside its own box: name a box tight around the"
             " mark alone, on a background of 1 colour"
         )
         raise workflow.Refused(msg)
+    held = list(inp.badges.values())
+    for m in badges.find(rgb, [b for _, b in held], pages.width):
+        if any(badges.overlaps(m.tight, o.tight) for o in own):
+            msg = (
+                f"chapter {args.chapter}: badge decision {held[m.badge][0]['id']} already blanks this mark:"
+                " junk undo its act first to name it anew (another box or --fill)"
+            )
+            raise workflow.Refused(msg)
+    found = [
+        badges.find(rgb if i == n else _decode(inp.chapter, r), [badge], pages.width) for i, r in enumerate(pages.raws)
+    ]
     form: Json = ["blank", args.chapter, pages.indexes[n], list(box), key]
     value: Json = [form, inp.state, [args.chapter, inp.chapter["content_digest"]]]
     digest = hashlib.sha256(chains.text(value).encode()).hexdigest()[: cut.DIGEST_HEX]
