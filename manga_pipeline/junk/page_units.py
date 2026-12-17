@@ -1024,6 +1024,11 @@ def scan_bands(sc: PageScan | SplitScan) -> dict[str, list[Band]]:
     return {} if offers is None else offers["bands"]
 
 
+def holds_band(sc: PageScan | SplitScan, page: int) -> bool:
+    """Whether page `page` holds a signable band, so it may hold story beside it (SPEC "Junk decisions", ML gate)."""
+    return any(not store.unsignable("band", b["sig"]) for b in scan_bands(sc).get(str(page), ()))
+
+
 def _crop(found: Iterable[Band], size: strip.Size) -> list[int] | None:
     """Return the kept box of a page once bands `found` are cut off, or None when it would keep under band_min_px."""
     w, h = size
