@@ -23,7 +23,8 @@ candidates as `junk decide` does and makes ready again the chapters a decision f
 Status tab reads the pipeline's state, read only (dashboard.py, plan status-dashboard E1: /api/status and
 /api/status/charts/<range>); its controls (plan status-controls E2: POST /api/status/<pause|stop|resume|late|rebuild>)
 pause, stop and resume the automation in-process as `state pause [--stop-runs]` and `state resume` do, list `junk
-late`'s files and rebuild chosen ones in chunks through `rewrite rebuild` (dashboard.Controls).
+late`'s files and rebuild chosen ones in chunks through `rewrite rebuild` (dashboard.Controls). A batch link (plan
+gallery-batches) names decision ids; POST /api/units resolves them, any state, to units, read only.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -112,6 +113,10 @@ CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.lib
 WATCH = """SELECT (SELECT count(*) FROM junk_seen), (SELECT count(*) FROM chapter_edit),
     (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
+# A batch link's decisions (plan gallery-batches, D1): each id's unit, active or not.
+UNITS = "SELECT id, series_key, kind, md5(key) AS digest FROM junk_decision WHERE id = ANY(%s)"
+UNITS_MAX = 20000  # ids 1 link may carry (plan gallery-batches step 0: a 180 KB link; 0.18 s to resolve)
+ID_MAX = 2**63 - 1  # junk_decision.id is a BIGINT
 PAIR = 2  # a Queue decision's item: [candidate id, verdict]
 ACTS = ("flip", "retire", "no-train", "clear-no-train", "mixed", "undo")  # the page's act buttons (plan D5, Plan C)
 
@@ -348,6 +353,27 @@ def ml_of(entry: score.Entry | None, kind: str, verdict: str, image: str, meta: 
         "lin_prob": entry.get("lin"),
         "scorable_gate": entry.get("gate"),
     }
+
+
+def units_of(cfg: config.Config, body: dict[object, object]) -> dict[str, Json]:
+    """Return a batch link's units: {ids: [decision id]} -> {units: {id: unit id}, missing: [id]}, any state.
+
+    1 query in 1 read-only snapshot. TypeError for ids that are not a list of positive whole numbers, ValueError for
+    more than UNITS_MAX of them.
+    """
+    raw = body.get("ids")
+    ids = [i for i in raw if type(i) is int and 0 < i <= ID_MAX] if _is_obj_list(raw) else []
+    if not ids or not _is_obj_list(raw) or len(ids) != len(raw):
+        msg = "ids: a list of positive decision ids"
+        raise TypeError(msg)
+    if len(ids) > UNITS_MAX:
+        msg = f"{len(ids)} ids: a link takes at most {UNITS_MAX}; split the list"
+        raise ValueError(msg)
+    with db.read_only_snapshot(cfg) as conn:
+        rows = conn.execute(UNITS, (ids,)).fetchall()
+    found = {r["id"]: refresh.unit_id((r["series_key"], r["kind"], r["digest"])) for r in rows}
+    units: dict[str, Json] = {str(i): u for i, u in found.items()}
+    return {"units": units, "missing": list[Json](sorted(set(ids) - found.keys()))}
 
 
 class Precache:
@@ -657,7 +683,8 @@ class App:
         """Run 1 act at once (plan D5); return its id and what it did.
 
         body: {act: flip | retire | no-train | clear-no-train, ids: [decision id], verdict}, {act: mixed, ids, note}
-        or {act: undo, undo: act id}. ids are a cluster's members or 1 decision: 1 act over them, all or none. flip:
+        or {act: undo, undo: act id}; the reply's units: the units of the rows it wrote (a batch link adds them).
+        ids are a cluster's members or 1 decision: 1 act over them, all or none. flip:
         redecide.redecide to verdict, but a global junk seen in no series is retired (redecide.retire) and the reply
         says so; retire: redecide.retire (verdict: the other one, as `junk redecide --retire` takes it); no-train,
         clear-no-train: redecide.no_train; mixed: redecide.mixed with note (plan mixed-review: the Mark button); undo:
@@ -697,8 +724,13 @@ class App:
             log.info("review tool: junk act %d: %s (decisions %s)", act, did, ids)
             out: dict[str, Json] = {"act": act, "did": did}
             try:  # the act is committed: its id goes back whatever happens to the tag
+                wrote = store.act_rows(conn, act, "wrote")
+                # the units it wrote: a batch link keeps them in view (a global junk's keeps are series units)
+                out["units"] = [
+                    refresh.unit_id((r["series_key"], r["kind"], r["digest"])) for r in conn.execute(UNITS, (wrote,))
+                ]
                 with db.transaction(conn):
-                    reviewed.set_reviewed(conn, store.act_rows(conn, act, "wrote"), on=True)
+                    reviewed.set_reviewed(conn, wrote, on=True)
             except (ValueError, db.Error) as e:  # ValueError: a row it wrote changed between the 2 transactions
                 log.exception("review tool: junk act %d's rows not tagged reviewed", act)
                 out["warning"] = f"its rows are not tagged reviewed: {e}"
@@ -1024,6 +1056,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.app.mark(body))
             case ["api", "act"]:
                 self._json(self.app.act(body))
+            case ["api", "units"]:
+                self._json(units_of(self.app.cfg, body))
             case ["api", "queue", ("decide" | "ready") as button]:
                 self._json(
                     cast("Json", self.app.queue_decide(body)) if button == "decide" else self.app.queue_ready(body)
@@ -1034,11 +1068,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._json(reply, status)
             case ["api", "precache"]:
-                units = body.get("units")
-                if not _is_obj_list(units) or not all(isinstance(u, str) for u in units):
-                    msg = "units: a list of unit ids"
-                    raise TypeError(msg)
-                self._json(self.app.start_precache([str(u) for u in units]))
+                self._precache(body)
             case ["api", "status", ("pause" | "stop" | "resume" | "late" | "rebuild") as action]:
                 self._json(cast("Json", self._control(action, body)))
             case ["api", "mixed", ("apply" | "revise" | "reject" | "rebuild" | "add" | "done") as button]:
@@ -1047,6 +1077,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._translate(body)
             case _:
                 self._json({"error": "not found"}, 404)
+
+    def _precache(self, body: dict[object, object]) -> None:
+        """Start a background recovery of {units: [unit id, ...]}; TypeError for a bad body."""
+        units = body.get("units")
+        if not _is_obj_list(units) or not all(isinstance(u, str) for u in units):
+            msg = "units: a list of unit ids"
+            raise TypeError(msg)
+        self._json(self.app.start_precache([str(u) for u in units]))
 
     def _translate(self, body: dict[object, object]) -> None:
         """Translate a text ({text}) or a unit's text ({unit, force}); 404 for neither."""

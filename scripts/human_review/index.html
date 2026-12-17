@@ -110,6 +110,7 @@
     cursor: pointer;
   }
   .seg button:last-child { border-right: 0; }
+  .seg button:disabled { opacity: 0.45; cursor: not-allowed; }
   .seg button.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
   .seg button.active.keep { background: var(--keep-bg); color: var(--keep); }
   .seg button.active.junk { background: var(--junk-bg); color: var(--junk); }
@@ -659,6 +660,7 @@
 
 <div class="notice" id="notice"></div>
 <div class="notice" id="actBar"></div>
+<div class="notice" id="batchBar"></div>
 <main id="app">Loading...</main>
 
 <div class="modal-backdrop lightbox" id="lightbox">
@@ -696,6 +698,8 @@ const UI = {
   qstate: "all",
   qseries: "all",
   qkind: "all",
+  ids: "",  // a batch link's decision ids (plan gallery-batches): the Decisions list shows only their units
+  title: "",  // the batch link's title, shown as text
 };
 const DEFAULT_UI = { ...UI };
 let SELECTED = new Set();  // gallery selection: item keys (itemKey)
@@ -844,8 +848,21 @@ function applyFilters(keepCurrentId = false) {
   const prevKey = want ? want.item : keepCurrentId && FILTERED[IDX] ? itemKey(FILTERED[IDX]) : null;
   const sourceList = UI.mode === "clusters" ? DATA.clusters : Object.values(DATA.decisions);
   const q = UI.search.trim().toLowerCase();
+  const batch = batchUnits();
+  const pending = UI.ids && !batch && BATCHES.get(UI.ids)?.bad === null && !BATCHES.get(UI.ids)?.error;
+  if (pending && ["focus", "gallery"].includes(UI.view)) {
+    // the URL's item and page wait for the batch's units
+    WANT = want;
+    FILTERED = [];
+    updateHeaderStats();
+    drawBatchBar();
+    document.getElementById("app").innerHTML = "";
+    return;
+  }
 
-  FILTERED = sourceList.filter(item => {
+  // a batch shows no cards until its units are known (none for a bad or failed link), in every view: never the whole list
+  FILTERED = UI.ids && !batch ? [] : sourceList.filter(item => {
+    if (batch && !batch.has(item.unit)) return false;
     const rep = repDecision(item);
     if (UI.verdict !== "all" && item.verdict !== UI.verdict) return false;
     if (UI.ml !== "all") {
@@ -1798,6 +1815,89 @@ function mixedDone(unit, proposed) {
   if (confirm(ask)) mixedPost("done", { unit });
 }
 
+// A batch link (plan gallery-batches): #view=gallery&ids=1,2,3&title=T shows only those decisions' units, in
+// Individual mode with every review status, so an act touches only the batch's decisions and every card stays in
+// view. POST /api/units resolves the ids (any state) to units once per ids value: a unit never changes.
+const BATCHES = new Map();  // ids value -> {ids, bad, units: {id: unit} | null, missing, error, wrote: Set of units}
+
+// ids text -> {ids} (empty parts skipped, a repeat once) or {bad: the first part that is no positive whole number}
+function parseIds(text) {
+  const ids = new Set();
+  for (const part of text.split(",")) {
+    if (part === "") continue;
+    const n = Number(part);
+    if (!/^[0-9]+$/.test(part) || !Number.isSafeInteger(n) || n <= 0) return { bad: part };
+    ids.add(n);
+  }
+  return ids.size ? { ids: [...ids] } : { bad: text };
+}
+
+// the batch's units and those its acts wrote (a global junk's flip writes keeps in series units); null unresolved
+function batchUnits() {
+  const b = UI.ids ? BATCHES.get(UI.ids) : null;
+  return b?.units ? new Set([...Object.values(b.units), ...b.wrote]) : null;
+}
+
+// After every readHash and Clear: a batch forces Individual mode and every status, their controls disabled; a new
+// ids value is resolved once (asked again only when the link changes or the page reloads).
+function syncBatch() {
+  const on = UI.ids !== "";
+  if (on) { UI.mode = "individual"; UI.status = "all"; }
+  document.querySelectorAll("#modeSeg button").forEach(b => { b.disabled = on; b.classList.toggle("active", b.dataset.m === UI.mode); });
+  const status = document.getElementById("statusSel");
+  status.disabled = on;
+  status.value = UI.status;
+  if (!on || BATCHES.has(UI.ids)) return;
+  const key = UI.ids;
+  const parsed = parseIds(key);
+  const b = { ids: parsed.ids || [], bad: parsed.bad ?? null, units: null, missing: [], error: null, wrote: new Set() };
+  BATCHES.set(key, b);
+  if (b.bad !== null) return;
+  fetch("/api/units", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: b.ids }) })
+    .then(async res => {
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error || res.status);
+      b.missing = j.missing;
+      b.units = j.units;
+    })
+    .catch(e => { b.error = String(e.message || e); })
+    .finally(() => { if (DATA && UI.ids === key) applyFilters(true); });
+}
+
+function drawBatchBar() {
+  const el = document.getElementById("batchBar");
+  const b = UI.ids && ["focus", "gallery"].includes(UI.view) ? BATCHES.get(UI.ids) : null;
+  if (!b) { el.innerHTML = ""; return; }
+  let text;
+  if (b.bad !== null) text = `The link's ids could not be read: "${esc(b.bad)}" is no decision id. No cards shown.`;
+  else if (b.error) text = `The link's ids were not resolved: ${esc(b.error)}. No cards shown.`;
+  else if (!b.units) text = `Resolving ${b.ids.length} ids...`;
+  else {
+    const units = batchUnits();
+    const live = new Set(Object.values(DATA.decisions).map(d => d.unit));
+    const gone = [...units].filter(u => !live.has(u)).length;
+    const listed = b.missing.slice(0, 50).join(", ") + (b.missing.length > 50 ? ", ..." : "");
+    text = `${b.ids.length} ids, ${units.size} units${b.wrote.size ? ` (with those its acts wrote)` : ""}: `
+      + `${FILTERED.length} shown, ${gone} with no active decision, `
+      + `${b.missing.length} ids not found${b.missing.length ? ` (${esc(listed)})` : ""}`;
+  }
+  el.innerHTML = `Batch${UI.title ? ` <b>${esc(UI.title)}</b>` : ""}: ${text} <button class="btn" onclick="clearBatch()">Clear</button>`;
+}
+
+// Clear: back to the Gallery as it was, mode and status at their defaults
+function clearBatch() {
+  UI.view = "gallery";
+  document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === "gallery"));
+  UI.ids = "";
+  UI.title = "";
+  UI.mode = DEFAULT_UI.mode;
+  UI.status = DEFAULT_UI.status;
+  syncBatch();
+  IDX = 0;
+  PUSH = true;
+  applyFilters();
+}
+
 // The view in the URL hash (the filters that differ from the defaults, the focus item or the gallery page): each
 // navigation is a history entry, so the browser's Back and Forward move between views and a reload restores one.
 function hashOf() {
@@ -1835,10 +1935,12 @@ function readHash() {
   document.getElementById("searchInput").value = UI.search;
   if (!STATUS_RANGES.includes(UI.range)) UI.range = DEFAULT_UI.range;
   if (QDATA) fillSeriesSel();
+  syncBatch();
 }
 
 function render() {
   updateHeaderStats();
+  drawBatchBar();
   updatePageTone();
   document.body.classList.toggle("queue-view", UI.view === "queue");
   if (UI.view === "focus") renderFocus();
@@ -1935,6 +2037,8 @@ async function runAct(body) {
     bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether the act ran. " + e;
     return false;
   }
+  const b = UI.ids ? BATCHES.get(UI.ids) : null;
+  if (res.ok && b) for (const u of json.units || []) b.wrote.add(u);  // the rows it wrote stay in the batch's view
   if (!res.ok) bar.textContent = "Refused: " + (json.error || res.status);
   else bar.innerHTML = `act ${json.act}: ${esc(json.did)}${json.warning ? " (" + esc(json.warning) + ")" : ""} `
     + (body.act === "undo" ? "" : `<button class="btn" onclick="runAct({ act: 'undo', undo: ${json.act} })">Undo</button>`);
