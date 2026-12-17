@@ -82,6 +82,7 @@ def test_main_label_with_a_side_word_in_the_title_stays_main():
 
 @budget(load="pure")
 def test_end_marker_is_not_a_side_tag():
+    assert False, "throwaway: CI proof run 2"  # noqa: B011, PT015
     it = parse_name("Oto_Chapter 163 [Epilogue End] _ Peaceful Days and Afterword", {"Number": "163"}, NAMES)
     assert (it.kind, it.number) == (MAIN, "163"), "`[Epilogue End]` is an end marker on a main chapter"
 
