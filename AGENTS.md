@@ -20,13 +20,13 @@ The tests need a local PostgreSQL 17 server on `localhost:5432` with `max_connec
 psql -h localhost -U postgres -d postgres -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
 ```
 
-Tests (pytest, in parallel with pytest-xdist; each run ends with a per-test timing report and writes `state/test-timings.json`; a serial `python -m pytest -q` also checks the per-test budgets; parallel runs, the merge hook's and CI's included, skip that check):
+Tests (pytest, in parallel with pytest-xdist; each run ends with a per-test timing report and writes `state/test-timings.json`; a serial `python -m pytest -q` also checks the per-test budgets; parallel runs, CI's included, skip that check):
 
 ```bash
 python -m pytest -q -n auto
 ```
 
-While iterating, between implementation phases and commits: reruns only the tests whose Python code changed since the last `--testmon` run (map in `.testmondata`). It does not see edits to non-Python files (`config.yaml.example`, `tests/test_config.yaml`) or to `tests/timing.py`; after one of those, run the full suite. The full suite runs before every merge.
+While iterating, between implementation phases and commits: reruns only the tests whose Python code changed since the last `--testmon` run (map in `.testmondata`). It does not see edits to non-Python files (`config.yaml.example`, `tests/test_config.yaml`) or to `tests/timing.py`; after one of those, run the full suite. CI runs the full suite on every pull request push.
 
 ```bash
 python -m pytest -q --testmon
@@ -180,6 +180,7 @@ python -m manga_pipeline.cli --help
 | `tests/fakes/` | `http.py` (`Clock`, `Transport`, `CannedService`, `NoNetwork`), `suwayomi.py` (`FakeSuwayomi`, `cbz`), `kavita.py` (`FakeKavita`: `refuse_key` refuses every call as the real 401 rule does; a scan is queued until `run_scans()`, then indexes a temp library with Kavita's name rule), `sources.py` (`fake_sources()`: in-memory metadata sources, every call in `calls`), `discord.py` (`FakeDiscord`: `posts`, `failure`); they import the clients, never a part, a stage or `workflow` |
 | `tests/fixtures_api/` | Suwayomi replies recorded from the real server by reads only; `search/`: metadata source search replies recorded by reads, 1 case per search recall rule |
 | `tests/timing.py` | `@budget` per-test time budgets (copied from the unit-tests skill; project code now) |
+| `tests/shard.py` | `--shard I/N` (`parse_shard`, `in_shard`: the crc32 of a test's node id): CI's test shards, wired in `tests/conftest.py` |
 | `tests/e2e_regression.py` | isolated end-to-end regression runner (`python -m tests.e2e_regression`): runs real `intake` -> `process` -> `export` with real OCR, ONNX scorer, and image tools (or `--fast-convert` fakes) against a scratch PostgreSQL DB (`mp_test_e2e_<pid>`) and `FakeSuwayomi`/`FakeKavita`/`FakeSources`/`FakeDiscord` over archived originals in `.pipeline-regression`; resolves candidates via `oracle.json` or `--claude`, asserts 100% confirmed CBZs + valid `ComicInfo.xml`, exact `must_catch` unit removal, and 0 `semantic_only` Auto-JUNK, and automatically writes Markdown + JSON run reports (`state/e2e-reports/`, `--report`, `--no-report`) |
 | `scripts/hooks/` | Claude Code PreToolUse guards, run by `.claude/settings.json` (each `cd "$CLAUDE_PROJECT_DIR" && python -m scripts.hooks.<guard> \|\| exit 1`): `guard_git.py` (refuses `--no-verify`, `--ff`, `--ff-only` as whole words of a shell command, not a parse: an alias, a script or `git commit -n` passes); `_hook.py` (the call from stdin: tool and input; a deny decision on stdout with exit 0; malformed input exits 1, which blocks nothing) |
 | `scripts/archive_regression_packs.py` | archives immutable pre-conversion originals (`archive.stream_copy`), frozen metadata (`series_source_id`, `fetched`), naming overrides, and frozen junk knowledge (`backup.TABLES` in `columns.txt` + `junk_decision_embedding` in `embedding_columns.txt` + `oracle.json`, preserving `expected_new`) for the `diverse` and `targets` E2E regression packs from 1 `db.read_only_snapshot`; `python -m scripts.archive_regression_packs --out PATH [--config PATH] [--ml-model ID] [--verify-only]` |
@@ -224,8 +225,8 @@ python -m manga_pipeline.cli --help
 
 ## Merging
 
-- `main` changes only through a pull request; it has 2 required checks: `tests` runs lint, format, types, import contracts, dead code and the full test suite, and `tests-linux` runs the full test suite on Linux (`.github/workflows/tests.yml`, whose `audit` job, pip-audit, is not required; the rule is `.github/rulesets/main.json`, applied as README "Merging" says).
-- Local merge commits and squash commits run lint, the format check, the type check, the import contracts, the dead-code check and the full test suite first: `.githooks/pre-merge-commit`, and `.githooks/pre-commit` for a commit that concludes a merge or a squash, both run `.githooks/full-suite`. A fast-forward runs no hook: merge with a plain `git merge BRANCH`, never `--ff` / `--ff-only` or `git pull` of another branch into it. Never skip the hooks with `--no-verify`; fix the failing test instead. A Claude Code hook refuses a command naming `--no-verify`, `--ff` or `--ff-only` (`scripts/hooks/guard_git.py`).
+- `main` changes only through a pull request; it has 2 required checks: `tests` passes when lint, format, types, import contracts, dead code and the full test suite (in shards) pass on Windows, and `tests-linux` when the gitleaks history scan and the full test suite (in shards) pass on Linux (`.github/workflows/tests.yml`, whose `audit` job, pip-audit, is not required; the rule is `.github/rulesets/main.json`, applied as README "Merging" says).
+- Local merge commits and squash commits run lint, the format check, the type check, the import contracts and the dead-code check first, not the tests (CI runs them): `.githooks/pre-merge-commit`, and `.githooks/pre-commit` for a commit that concludes a merge or a squash, both run `.githooks/static-checks`. A fast-forward runs no hook: merge with a plain `git merge BRANCH`, never `--ff` / `--ff-only` or `git pull` of another branch into it. Never skip the hooks with `--no-verify`; fix the failing check instead. A Claude Code hook refuses a command naming `--no-verify`, `--ff` or `--ff-only` (`scripts/hooks/guard_git.py`).
 
 ## Known gotchas
 

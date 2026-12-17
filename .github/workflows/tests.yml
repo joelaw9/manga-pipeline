@@ -1,18 +1,43 @@
-# The checks main's ruleset requires on every PR (.github/rulesets/main.json): the tests job (lint, format, types, import
-# contracts (lint-imports), dead code (vulture), the full test suite, on Windows) and the tests-linux job (the full test
-# suite on Linux). The audit job (pip-audit: known vulnerabilities in the installed packages) is not required, so an
-# advisory-service outage blocks no merge; it also runs weekly, since advisories land against pins already merged.
+# The checks main's ruleset requires on every PR (.github/rulesets/main.json) are 2 aggregating jobs: tests (the static
+# job: lint, format, types, import contracts (lint-imports), dead code (vulture); and the full test suite on Windows in
+# shards) and tests-linux (the gitleaks history scan, and the full test suite on Linux in shards). A matrix leg reports
+# under its own name, so each aggregator passes only when every job it needs ended success. Each matrix list alone sets
+# the shard count: --shard reads it as strategy.job-total. The audit job (pip-audit: known vulnerabilities in the
+# installed packages) is not required, so an advisory-service outage blocks no merge; it also runs weekly, since
+# advisories land against pins already merged, and it alone runs on that schedule.
 name: tests
 on:
   pull_request:
   schedule:
     - cron: "0 6 * * 1"
 jobs:
-  tests:
-    name: tests
+  static:
+    name: static
     if: github.event_name == 'pull_request'
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install --group dev
+      - run: python -m ruff check .
+      - run: python -m ruff format --check .
+      - run: python -m basedpyright --warnings
+      - run: python -m basedpyright --warnings --pythonplatform Linux
+      - run: lint-imports --no-cache
+      - run: python scripts/vulture_check.py
+  tests-windows:
+    name: tests-windows
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -38,13 +63,20 @@ jobs:
           & "$env:PGBIN\psql" -h localhost -d postgres -v ON_ERROR_STOP=1 `
             -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - run: python -m ruff check .
-      - run: python -m ruff format --check .
-      - run: python -m basedpyright --warnings
-      - run: python -m basedpyright --warnings --pythonplatform Linux
-      - run: lint-imports --no-cache
-      - run: python scripts/vulture_check.py
-      - run: python -m pytest -q -n auto
+      - run: python -m pytest -q -n auto --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+  tests:
+    name: tests
+    needs: [static, tests-windows]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Every needed job must end success: failure, cancelled and skipped all fail this required check.
+      - name: Every needed job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do [ "$r" = success ] || { echo "a needed job ended $r: $RESULTS" >&2; exit 1; }; done
   audit:
     name: audit
     runs-on: ubuntu-latest
@@ -57,14 +89,43 @@ jobs:
       - run: python -m pip install --upgrade pip
       - run: python -m pip install --group dev
       - run: python -m pip_audit --strict
-  # The same suite on Linux (the program also runs on the LXC). Required by main's ruleset, as the tests job is.
-  # The database server is a throwaway container, so durability is off. The suite takes 12 to 19 minutes here (December
-  # 2026); the timeout ends a hung run.
-  tests-linux:
-    name: tests-linux
+  # The same suite on Linux (the program also runs on the LXC), in shards. The database server is a throwaway container
+  # (from ECR Public's mirror of Docker Hub's official image: Docker Hub's anonymous pull limit refused runs), so
+  # durability is off; the timeout ends a hung run.
+  tests-linux-shard:
+    name: tests-linux-shard
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install --group dev
+      # pg_isready runs over TCP: the image's init-time server listens on the Unix socket only, so a socket check can pass early.
+      - name: PostgreSQL 17 for the tests
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust public.ecr.aws/docker/library/postgres:17 -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+          for i in $(seq 1 60); do
+            docker exec pg pg_isready -h 127.0.0.1 -U postgres && exit 0 || sleep 1
+          done
+          echo "PostgreSQL did not come up within 60 s" >&2
+          docker logs pg
+          exit 1
+      - run: docker exec pg psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
+      - run: python -m pytest -q -n auto -rfEs --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+  tests-linux:
+    name: tests-linux
+    needs: [tests-linux-shard]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,20 +139,9 @@ jobs:
           tar -xzf "${tar}" -C /tmp gitleaks
           rm -f "${tar}"
           /tmp/gitleaks git --redact --no-banner
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install --group dev
-      # pg_isready runs over TCP: the image's init-time server listens on the Unix socket only, so a socket check can pass early.
-      - name: PostgreSQL 17 for the tests
+      # Every needed job must end success: failure, cancelled and skipped all fail this required check.
+      - name: Every needed job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          docker run -d --name pg -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17 -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
-          for i in $(seq 1 60); do
-            docker exec pg pg_isready -h 127.0.0.1 -U postgres && exit 0 || sleep 1
-          done
-          echo "PostgreSQL did not come up within 60 s" >&2
-          docker logs pg
-          exit 1
-      - run: docker exec pg psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
-      - run: python -m pytest -q -n auto -rfEs
+          for r in $RESULTS; do [ "$r" = success ] || { echo "a needed job ended $r: $RESULTS" >&2; exit 1; }; done
