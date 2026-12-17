@@ -212,7 +212,9 @@ def test_junk_records_the_page_count_in_its_scan_and_edit(tmp_path):
         paths.append(tmp_path / f"{k + 1:03d}.png")
         Image.fromarray(im).save(paths[-1])
     sc = page_units.scan(paths, [p.name for p in paths], sizes(ims), [False] * 21, ASPECTS)
-    assert sc == {"layout": "pages", "split": True, "pages": 28, "marks": []}, "no page units, no logos"
+    assert sc == {"layout": "pages", "split": True, "pages": 28, "marks": [], "badge_keys": [], "badges": []}, (
+        "no page units, no logos"
+    )
     out = page_units.decide(sc, lambda _kind, _key: None)
     assert out["edit"] == {"split": True, "split_pages": 28, "drop_pages": [], "bands": [], "join": []}
 

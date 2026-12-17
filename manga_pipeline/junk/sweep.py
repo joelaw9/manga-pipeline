@@ -314,7 +314,7 @@ def _sweep_pages(
         if stored_aspects is not None
         else (strip.page_aspect([[extracted.sizes[i] for i in content]]) or [])
     )
-    sc = chapter_scan.scan_pages(extracted, uniform, aspects)
+    sc = chapter_scan.scan_pages(extracted, uniform, aspects, {})
     decided = page_units.decide(sc, decide_unit, words=None)
     if decided["kept_problem"] is not None:
         return SweepEntry(file, problem=decided["kept_problem"])

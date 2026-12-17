@@ -14,7 +14,7 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import candidates, logo_units, ml_scorer, ocr, page_units, store, strip_units
+from manga_pipeline.junk import badges, candidates, logo_units, marks, ml_scorer, ocr, page_units, store, strip_units
 
 if TYPE_CHECKING:
     import numpy as np
@@ -33,12 +33,22 @@ def page_aspects(conn: db.Connection, series_id: int, sizes: Sequence[strip.Size
 
 
 class StoredStripScan(strip_units.StripScan):
-    """A strip chapter's scan as junk_scan holds it: strip_units.scan's, with its content pages' logos.
+    """A strip chapter's scan as junk_scan holds it: strip_units.scan's, with its content pages' logos and badges.
 
     A scan an older version stored also holds "content" (the content pages' download indexes), which nothing reads.
     """
 
     marks: list[logo_units.StripLogo]
+    badge_keys: list[str]  # the badge ids searched (store.badge_id), sorted: the current-scan test compares them
+    badges: list[badges.StripFound]  # the matches found (badges.search_strip)
+
+
+type Wanted = Mapping[str, badges.Badge]  # a series' active badges by badge id (wanted)
+
+
+def wanted(decisions: store.Decisions) -> dict[str, badges.Badge]:
+    """Return the badges a scan of the series searches: its active badge decisions' badges by badge id."""
+    return {i: b for i, (_, b) in decisions.badges().items()}
 
 
 type Scan = StoredStripScan | page_units.PageScan | page_units.SplitScan  # junk_scan.scan, told apart by its layout
@@ -57,9 +67,10 @@ def scan_strip(
     device: str,
     workers: int,
     *,
+    want: Wanted,
     embed: ml_scorer.ClipEmbed | None = None,
 ) -> StoredStripScan:
-    """Scan a strip chapter's content pages: its units, OCR on every edge block and join piece, its logos.
+    """Scan a strip chapter's content pages: its units, OCR on every edge block and join piece, its logos, its badges.
 
     OCR runs on `device`, `workers` units at once (ocr.texts). Optional `embed` computes scan-time CLIP embeddings
     once over eligible unjoined edge blocks.
@@ -79,7 +90,8 @@ def scan_strip(
     placed = dict(zip(content, st.pages, strict=True))
     marks = [_strip_logo(logo, placed[logo["page"]]) for logo in logos]
     units = strip_units.scan(st, lambda ims: ocr.texts(ims, device, workers), embed=embed)
-    return {**units, "marks": marks}
+    found = badges.search_strip(pages.paths, pages.names, pages.sizes, want)
+    return {**units, "marks": marks, "badge_keys": sorted(want), "badges": found}
 
 
 def renderer(pages: Extracted) -> Callable[[int, int], Image.Image]:
@@ -110,9 +122,10 @@ def scan_pages(
     pages: Extracted,
     uniform: Sequence[bool],
     aspects: Sequence[float],
+    want: Wanted,
     opts: PageScanOptions | None = None,
 ) -> page_units.PageScan | page_units.SplitScan:
-    """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature).
+    """Scan a pages chapter: page_units.scan over all its pages (uniform: a page with no junk signature), its badges.
 
     opts.offers: the pages a person offered (`junk offer`) and bands `junk cut --band` cut: units of the scan
     (page_units.with_offers).
@@ -128,6 +141,8 @@ def scan_pages(
     elif embed is not None:
         page_units.attach_page_clip(sc, pages.paths, embed, skip_clip=skip_clip)
     content = strip.content_indexes(pages.names)
+    sc["badge_keys"] = sorted(want)
+    sc["badges"] = badges.search_pages(pages.paths, pages.names, pages.sizes, want)
     return page_units.with_offers(sc, pages.paths, content, uniform, resolved_offers)
 
 
@@ -280,6 +295,7 @@ class Applied(NamedTuple):
     undecided: Sequence[candidates.Unit]
     problem: str | None
     rest: list[strip_units.RestGap]
+    hits: Sequence[badges.Found] = ()  # the badge matches the edit blanks (badge_blanks)
 
 
 class ApplyOptions(NamedTuple):
@@ -315,7 +331,9 @@ def apply(sc: Scan, decide_unit: store.DecideUnit, opts: ApplyOptions | None = N
             return Applied(edit, [], [], got["kept_problem"], [])
         edit["strip_removed"] = got["removed"]
         found = list(got["watermarks"])
-        logos = logo_units.decide(sc["marks"], logo_units.strip_survives(edit["strip_removed"]), decide_unit)
+        survives = logo_units.strip_survives(edit["strip_removed"])
+        hits: list[badges.Found] = [b for b in sc["badges"] if survives(b)]
+        logos = logo_units.decide(unbadged(sc["marks"], hits), survives, decide_unit)
         undecided = [*got["undecided"], *logos["undecided"]]
         rest = got["rest"]
     else:
@@ -323,7 +341,43 @@ def apply(sc: Scan, decide_unit: store.DecideUnit, opts: ApplyOptions | None = N
         if got["kept_problem"]:
             return Applied(edit, [], [], got["kept_problem"], [])
         edit = {**edit, **got["edit"]}
-        logos = logo_units.decide(sc["marks"], logo_units.page_survives(edit), decide_unit)
+        survives = logo_units.page_survives(edit)
+        hits = [b for b in sc["badges"] if survives(b)]
+        logos = logo_units.decide(unbadged(sc["marks"], hits), survives, decide_unit)
         undecided = [*got["undecided"], *logos["undecided"]]
-    edit["blank"] = logos["blank"]
-    return Applied(edit, found, undecided, None, rest)
+    edit["blank"] = [*logos["blank"], *badge_blanks(hits)]
+    return Applied(edit, found, undecided, None, rest, hits)
+
+
+def unbadged[L: marks.Placed](logos: Sequence[L], hits: Sequence[badges.Found]) -> list[L]:
+    """Return the logos no badge match covers: a logo whose tight box lies inside a match's blank box on its page."""
+
+    def covered(logo: L) -> bool:
+        x0, y0, x1, y1 = logo["tight"]
+        return any(
+            h["page"] == logo["page"]
+            and h["box"][0] <= x0
+            and h["box"][1] <= y0
+            and x1 <= h["box"][2]
+            and y1 <= h["box"][3]
+            for h in hits
+        )
+
+    return [g for g in logos if not covered(g)]
+
+
+def badge_blanks(hits: Sequence[badges.Found]) -> list[plan.Blank]:
+    """Return the chapter edit's blank entries of the badge matches it keeps, in the scan's order."""
+    return [{"page": h["page"], "box": list(h["box"]), "fill": list(h["fill"])} for h in hits]
+
+
+BADGE_NOTE = "junk: badge blank"  # a chapter note's prefix: 1 note per blanked badge match
+
+
+def badge_notes(hits: Sequence[badges.Found]) -> list[str]:
+    """Return a chapter's notes of its badge blanks: page, blank box, fill and ring share of each."""
+    return [
+        f"{BADGE_NOTE} page {h['page']} box {','.join(map(str, h['box']))} fill {','.join(map(str, h['fill']))}"
+        f" ring {round(100 * h['ring_frac'])}%"
+        for h in hits
+    ]

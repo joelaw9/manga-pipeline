@@ -881,7 +881,7 @@ def joined_strip(tmp_path):
 def stage_scans(tmp_path):
     """Return [(scan, render)] the stage's scan functions make of strip, page and stitched chapters."""
     out: list[tuple[chapter_scan.Scan, Callable[[int, int], Image.Image] | None]] = [
-        (chapter_scan.scan_strip(pages, "cpu", 1), chapter_scan.renderer(pages))
+        (chapter_scan.scan_strip(pages, "cpu", 1, want={}), chapter_scan.renderer(pages))
         for pages in (joined_strip(tmp_path), extracted(tmp_path, "logo", strip_logo_cbz("s2"))[0])
     ]
     for name, data in (
@@ -890,10 +890,10 @@ def stage_scans(tmp_path):
         ("page-logo", logo_cbz("k2")),
     ):
         pages, uniform = extracted(tmp_path, name, data)
-        out.append((chapter_scan.scan_pages(pages, uniform, strip.page_aspect([pages.sizes]) or []), None))
+        out.append((chapter_scan.scan_pages(pages, uniform, strip.page_aspect([pages.sizes]) or [], {}), None))
     pages, uniform = extracted(tmp_path, "stitched", stitched_band_cbz())
     offers = page_units.PageOffers({0}, {0: page_units.BandOffer("bottom", 3 * H + SEAM)})
-    sc = chapter_scan.scan_pages(pages, uniform, [H / W], chapter_scan.PageScanOptions(offers))
+    sc = chapter_scan.scan_pages(pages, uniform, [H / W], {}, chapter_scan.PageScanOptions(offers))
     assert sc["split"] is True, "set up: the chapter is stitched"
     out.append((sc, None))
     return out
@@ -925,7 +925,7 @@ def test_unit_keys_hold_every_unit_a_decide_of_the_scan_looks_up(tmp_path, monke
         return im
 
     decide_unit, seen = recording(deciding(x.sc))
-    sc: chapter_scan.StoredStripScan = {**x.sc, "marks": []}
+    sc: chapter_scan.StoredStripScan = {**x.sc, "marks": [], "badge_keys": [], "badges": []}
     chapter_scan.apply(sc, decide_unit, chapter_scan.ApplyOptions(cuts=[credit_lines(x, "s5a")], render=rendering))
     assert made & set(seen), "set up: a tail piece the scan never measured is rendered and looked up"
     assert set(seen) - made <= {(u.kind, u.key) for u in chapter_scan.unit_keys(sc)}, "but the rendered ones"

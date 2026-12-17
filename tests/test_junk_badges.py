@@ -5,15 +5,20 @@ A person's box made a template, its key, and the matcher on pages. Fixtures are 
   badge_mangastic9.png     "MangaStic9.com" in white with a gray outline on a light page (Serena ch 32)
 """
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import images
-from manga_pipeline.junk import badges
+from manga_pipeline.junk import badges, chapter_scan, logo_units, marks
 
 from tests import pages as fx
 from tests.timing import budget
+
+if TYPE_CHECKING:
+    from manga_pipeline.convert import plan
 
 INK_BOX = (55, 0, 298, 50)  # the mark in badge_likemanga_ink.png
 STIC_BOX = (18, 30, 244, 68)  # the upper mark in badge_mangastic9.png
@@ -118,3 +123,38 @@ def test_light_mark_two_instances_and_override():
     assert tops[0] < 200 < tops[1], f"the 2 matches are the 2 copies: {tops}"
     over = badges.make(mark, STIC_BOX, 800, (10, 20, 30))
     assert all(m.fill == (10, 20, 30) for m in badges.find(page, [over], 800)), "an override fills every match"
+
+
+def found(page, box, tight=None) -> badges.Found:
+    return {"id": "b", "page": page, "tight": tight or box, "box": box, "fill": [0, 0, 0], "ring_frac": 1.0}
+
+
+@budget(load="pure")
+def test_a_logo_inside_a_badge_match_is_no_unit_of_its_own():
+    logos: list[marks.Placed] = [
+        {"page": 2, "tight": [12, 12, 30, 20]},
+        {"page": 2, "tight": [5, 5, 30, 20]},
+        {"page": 3, "tight": [12, 12, 30, 20]},
+    ]
+    hits = [found(2, [10, 10, 40, 30])]
+    assert chapter_scan.unbadged(logos, hits) == logos[1:], "only a logo whose tight box the match's box covers goes"
+
+
+@budget(load="pure")
+def test_a_badge_match_on_a_dropped_or_cropped_away_area_gives_no_blank():
+    edit: plan.PageLayoutEdit = {
+        "split": False,
+        "split_pages": None,
+        "drop_pages": [1],
+        "bands": [{"page": 2, "box": [0, 100, 600, 800]}],
+        "join": [],
+    }
+    survives = logo_units.page_survives(edit)
+    hits = [found(1, [0, 0, 10, 10]), found(2, [0, 0, 10, 10]), found(2, [0, 200, 10, 210])]
+    kept = [h for h in hits if survives(h)]
+    assert chapter_scan.badge_blanks(kept) == [{"page": 2, "box": [0, 200, 10, 210], "fill": [0, 0, 0]}], (
+        "a match on a dropped page, or outside its page's kept crop, is no blank"
+    )
+    assert chapter_scan.badge_notes(kept) == ["junk: badge blank page 2 box 0,200,10,210 fill 0,0,0 ring 100%"], (
+        "1 note per blank"
+    )

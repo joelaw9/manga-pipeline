@@ -52,8 +52,10 @@ ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
 # with logo detection (a scan without "marks" is not current), for an unsplit page scan with halved pairs, edge OCR
 # and edges chosen by real page (one without "halves", "edge_ocr" or "real_pages" is not current), for a stitched
 # page scan with offered pages with its content-page list (one without offers.content is not current), for a strip
-# scan with short blocks (one without "short" is not current), and under the series' layout (SPEC "State": an
-# override file may change it). The one test of a current scan. Fill {c} with sql.Identifier(alias): a plain str
+# scan with short blocks (one without "short" is not current), under the series' layout (SPEC "State": an
+# override file may change it), and searched for exactly the series' active badge decisions (the scan's badge_keys:
+# store.badge_id of each, sorted; a badge decision made, undone or retired makes the scan stale). The one test of a
+# current scan. Fill {c} with sql.Identifier(alias): a plain str
 # becomes a quoted literal.
 _SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
     JOIN series_conversion sc ON sc.series_id = js.series_id
@@ -65,7 +67,10 @@ _SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT
     AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' <> 'true'
         OR coalesce(jsonb_array_length(j.doc -> 'offers' -> 'edges'), 0) = 0
         OR jsonb_typeof(j.doc -> 'offers' -> 'content') = 'array')
-    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array')"""
+    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array')
+    AND j.doc -> 'badge_keys' = (SELECT coalesce(jsonb_agg(md5(d.key) ORDER BY md5(d.key) COLLATE "C"), '[]')
+        FROM junk_decision d JOIN series bs ON bs.id = js.series_id
+        WHERE d.kind = 'badge' AND d.series_key = bs.rules_key AND d.superseded_by IS NULL AND d.retired_by IS NULL)"""
 SCANNED = sql.SQL(_SCANNED_HEAD + ")")
 _SCANNED_CLIP = sql.SQL(
     _SCANNED_HEAD

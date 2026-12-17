@@ -289,7 +289,7 @@ def test_a_band_cut_off_a_stitched_image_is_cropped_before_the_chapter_is_cut_in
 @budget(load="pool", seconds=60)
 def test_a_band_on_a_chapter_scanned_re_sliced_is_refused(site, run):
     chapter = at_junk(site, band_cbz())
-    resliced = json.dumps({"layout": "pages", "split": True, "pages": 12, "marks": []})
+    resliced = json.dumps({"layout": "pages", "split": True, "pages": 12, "marks": [], "badge_keys": [], "badges": []})
     with closing(db.connect(site.cfg)) as conn:
         conn.execute(
             """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)

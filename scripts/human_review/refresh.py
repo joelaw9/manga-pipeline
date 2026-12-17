@@ -340,7 +340,7 @@ def twins(kept: Iterable[db.Row], active: Iterable[db.Row]) -> dict[Unit, str]:
     idx = store.index_of(kept)
     out: dict[Unit, str] = {}
     for row in active:
-        if row["images"] or row["kind"] == "cut":
+        if row["images"] or row["kind"] in ("cut", "badge"):
             continue
         found = idx.rows_matching([row["kind"]], store.parse_key(row["kind"], row["key"]))
         if found:

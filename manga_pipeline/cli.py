@@ -63,6 +63,7 @@ from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     backup,
     band_cut,
+    blank,
     candidates,
     check,
     cut,
@@ -127,6 +128,8 @@ REVIEW_CHECKS = (
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR); it writes decisions, so it checks the fleet's version.
 CUT_CHECKS = (*LOCKED_CHECKS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE, preflight.OCR_DEVICE)
+# junk blank reads a download or its kept copy on the share and writes a sheet and a decision's kept images.
+BLANK_CHECKS = (*LOCKED_CHECKS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE)
 REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.SHARE_OWNERSHIP)
 # junk inspect reads downloads and retention originals on the share and writes sheets (no OCR).
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
@@ -1021,6 +1024,17 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
     log.info("junk act %s: %s", act, cut.command_text(request))
 
 
+def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Propose a badge from a named box, or record one (`junk blank`)."""
+    request = blank.parse(args.where, args.box, args.fill)
+    if args.record is None:
+        _lines(blank.propose(cfg, request))
+        return
+    act, lines = blank.record(cfg, locked_connection(conn), request, args.record)
+    _lines(lines)
+    log.info("junk act %s: %s", act, blank.command_text(request))
+
+
 def _junk_cut_band(
     cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None, review_id: str | None
 ) -> None:
@@ -1160,6 +1174,7 @@ COMMANDS = {
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
+    "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
     "junk settle": Command((), None, None, (), _unlocked(junk_settle)),
@@ -1484,7 +1499,7 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     restore = junk.add_parser("restore", help="restore a junk backup into an empty junk store, ids kept")
     restore.add_argument("dir", help="the junk-<time> folder junk backup wrote")
     restore.set_defaults(command="junk restore")
-    _junk_cut_command(junk.add_parser("cut", help="span sheets, and cut or card-side proposals and their record"))
+    _junk_cut_commands(junk.add_parser)
     inspect_ = junk.add_parser(
         "inspect", help="draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (read only)"
     )
@@ -1540,6 +1555,23 @@ def _junk_settle_command(settle_: argparse.ArgumentParser) -> None:
     """Add the `junk settle` arguments to its subparser."""
     settle_.add_argument("ids", type=int, nargs="+", metavar="ID", help="candidate ids")
     settle_.set_defaults(command="junk settle")
+
+
+def _junk_cut_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
+    """Add the junk decision commands that propose and record by digest: `junk cut` and `junk blank`."""
+    _junk_cut_command(add_parser("cut", help="span sheets, and cut or card-side proposals and their record"))
+    _junk_blank_command(
+        add_parser("blank", help="name a mark's box: a badge the junk scan finds and blanks in the series")
+    )
+
+
+def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
+    """Add the `junk blank` arguments to its subparser."""
+    blank_.add_argument("where", metavar="CHAPTER[:PAGE]", help="chapter id, and its page from 0 in archive order")
+    blank_.add_argument("box", metavar="X0,Y0,X1,Y1", help="the mark's box: page pixels, or strip rows with no PAGE")
+    blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
+    blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
+    blank_.set_defaults(command="junk blank")
 
 
 def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:

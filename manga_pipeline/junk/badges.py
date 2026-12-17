@@ -16,8 +16,9 @@ Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 
 import base64
 import io
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Self
 
 import cv2
@@ -25,7 +26,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import images
+from manga_pipeline import images, strip
 from manga_pipeline.junk import marks
 
 # Calibrated in plan junk-badge-blank phase 1 (agent-workspace/badge-calibration); fixed once decisions exist.
@@ -219,7 +220,8 @@ def _stands_out(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> bool:
     return float((np.abs(pix - int(ring[0])) > MASK_TOL / 2).mean()) >= CONTRAST_SHARE
 
 
-def _overlaps(a: images.Box, b: images.Box) -> bool:
+def overlaps(a: images.Box, b: images.Box) -> bool:
+    """Return whether 2 boxes share any pixel."""
     return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
 
 
@@ -236,7 +238,7 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Ma
         for x, y in _candidates(page, b):
             bx, by, delta = _place(page, b, x, y)
             tight = (bx, by, bx + tw, by + th)
-            if delta > DELTA_MAX or any(_overlaps(tight, m.tight) for m in found):
+            if delta > DELTA_MAX or any(overlaps(tight, m.tight) for m in found):
                 continue
             corr = _corr(page, b, tight)
             if corr < CORR_MIN or not _stands_out(page, b, tight):
@@ -245,3 +247,68 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Ma
             fill, frac = _ring_fill(rgb, box)
             found.append(Match(i, tight, box, badge.fill or fill, frac, delta, corr))
     return sorted(found, key=lambda m: m.delta)
+
+
+class Found(marks.Placed):
+    """A match a chapter's badge search found (search): its badge's id (store's badge_id), blank box, fill, ring share.
+
+    page and tight: its page (download index) and the badge's matched box there; box: the blank box (tight +- PAD).
+    """
+
+    id: str
+    box: list[int]
+    fill: list[int]
+    ring_frac: float
+
+
+class StripFound(Found, marks.StripPlaced):
+    """A match of a strip chapter, with its tight box's rows [start, end) in the strip as the scan lays it."""
+
+
+def _found(badge_id: str, page: int, m: Match) -> Found:
+    return {
+        "id": badge_id,
+        "page": page,
+        "tight": list(m.tight),
+        "box": list(m.box),
+        "fill": list(m.fill),
+        "ring_frac": m.ring_frac,
+    }
+
+
+def _pages(
+    paths: Sequence[Path], names: Sequence[str], sizes: Sequence[strip.Size], wanted: Mapping[str, Badge]
+) -> list[tuple[Found, strip.LaidPage]]:
+    """Return each match on the content pages, with its page laid as a strip lays it (strip.strip_layout).
+
+    Each content page is decoded once, and only when there is a badge to search for; the chapter's width is its content
+    pages' most common width.
+    """
+    if not wanted:
+        return []
+    content = strip.content_indexes(names)
+    width, laid, _ = strip.strip_layout([sizes[i] for i in content])
+    ids = sorted(wanted)
+    found: list[tuple[Found, strip.LaidPage]] = []
+    for i, lp in zip(content, laid, strict=True):
+        rgb = np.asarray(strip.open_page(paths[i]))
+        found.extend((_found(ids[m.badge], i, m), lp) for m in find(rgb, [wanted[k] for k in ids], width))
+    return found
+
+
+def search_pages(
+    paths: Sequence[Path], names: Sequence[str], sizes: Sequence[strip.Size], wanted: Mapping[str, Badge]
+) -> list[Found]:
+    """Search a page chapter's content pages for its series' badges ({badge id: badge})."""
+    return [f for f, _ in _pages(paths, names, sizes, wanted)]
+
+
+def search_strip(
+    paths: Sequence[Path], names: Sequence[str], sizes: Sequence[strip.Size], wanted: Mapping[str, Badge]
+) -> list[StripFound]:
+    """Search a strip chapter's content pages for its series' badges, each match with its rows in the strip."""
+    out: list[StripFound] = []
+    for f, lp in _pages(paths, names, sizes, wanted):
+        _, y0, _, y1 = f["tight"]
+        out.append({**f, "rows": [lp["top"] + y0 * lp["th"] // lp["h"], lp["top"] + -(-y1 * lp["th"] // lp["h"])]})
+    return out

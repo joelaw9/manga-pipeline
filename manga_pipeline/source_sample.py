@@ -177,7 +177,9 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
     sc: chapter_scan.Scan
     junk = s.ctx.cfg["junk"]
     if s.layout.kind == "strip":
-        sc = chapter_scan.scan_strip(extracted, junk["ocr_device"], junk["ocr_workers"])
+        sc = chapter_scan.scan_strip(
+            extracted, junk["ocr_device"], junk["ocr_workers"], want=chapter_scan.wanted(decisions)
+        )
     else:
         aspects, _ = chapter_scan.page_aspects(conn, s.series["id"], extracted.sizes)
 
@@ -188,6 +190,7 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> c
             extracted,
             [m["junk_signature"] is None for m in pages],
             aspects,
+            chapter_scan.wanted(decisions),
             chapter_scan.PageScanOptions(ocr_texts=read_ocr),
         )
 
