@@ -125,8 +125,9 @@ def _write_again(
         act = store.new_act(conn, command, at)
         store.retire(conn, [r["id"] for r in rows], act)
         for r in rows:
+            row = new(r)  # its own refusals stand as they are
             try:
-                store.write(conn, [new(r)], act)
+                store.write(conn, [row], act)
             except ValueError as e:  # an old row today's write checks refuse (store._check)
                 msg = f"junk decision {r['id']} cannot be written again as it is: {e}"
                 raise Refused(msg) from e
@@ -371,17 +372,21 @@ def _check_result(conn: db.Connection, written: Sequence[store.Decision]) -> Non
         raise Blocked(msg, ids)
 
 
-def _no_blanked(conn: db.Connection, act: int, series_key: str) -> None:
-    """Refuse undoing a badge while a blanked decision of its series is active (the tag names no badge)."""
+def _blanked_without_badge(conn: db.Connection, act: int, series_keys: set[str]) -> None:
+    """Refuse an undo that leaves a series with an active blanked decision and no active badge (the tag names none)."""
     rows = conn.execute(
-        sql.SQL("SELECT id FROM junk_decision WHERE series_key = %s AND %s = ANY(tags) AND {} ORDER BY id").format(
-            store.ACTIVE
-        ),
-        (series_key, store.BLANKED),
+        sql.SQL(
+            """SELECT d.series_key, string_agg(d.id::text, ', ' ORDER BY d.id) FROM junk_decision d
+            WHERE d.series_key = ANY(%s) AND %s = ANY(d.tags) AND {} AND NOT EXISTS (
+                SELECT 1 FROM junk_decision b WHERE b.series_key = d.series_key AND b.kind = 'badge'
+                AND b.superseded_by IS NULL AND b.retired_by IS NULL)
+            GROUP BY d.series_key ORDER BY d.series_key"""
+        ).format(store.ACTIVE),
+        (sorted(series_keys), store.BLANKED),
     ).fetchall()
     if rows:
-        ids = ", ".join(str(r[0]) for r in rows)
-        msg = f"act {act} wrote a badge of a series whose decisions {ids} are tagged blanked: undo that tagging first"
+        ids = "; ".join(str(r[1]) for r in rows)
+        msg = f"undoing act {act} leaves decisions {ids} tagged blanked with no badge of their series: undo that first"
         raise Refused(msg)
 
 
@@ -405,8 +410,6 @@ def undo(conn: db.Connection, act: int, at: str) -> int:
             if not store.is_active(d):
                 msg = f"decision {i} that act {act} wrote has changed since: undo that change first"
                 raise Refused(msg)
-            if d["kind"] == "badge":
-                _no_blanked(conn, act, d["series_key"])
         for i in retired:
             d = db.one_row(conn, "SELECT * FROM junk_decision WHERE id = %s", (i,))
             if d["retired_by"] != act:
@@ -419,4 +422,6 @@ def undo(conn: db.Connection, act: int, at: str) -> int:
         new = store.new_act(conn, f"junk undo {act}", at, undoes=act)
         store.retire(conn, wrote, new)
         store.restore(conn, retired, new)
+        keys = conn.execute("SELECT DISTINCT series_key FROM junk_decision WHERE id = ANY(%s)", (wrote + retired,))
+        _blanked_without_badge(conn, act, {k[0] for k in keys})
     return new

@@ -1333,6 +1333,9 @@ def test_blanked_carries_on_an_exact_copy_and_a_same_verdict_supersede_and_drops
     imported = decide(conn, "S", FAR[1], "keep", "import")
     redecide.blanked(conn, [imported], mark, AT)
     assert tags_of(conn, decide(conn, "S", FAR[1], "keep")) == ["blanked"], "a same-verdict supersede keeps it"
+    imported = decide(conn, "S", FAR[2], "keep", "import")
+    redecide.blanked(conn, [imported], mark, AT)
+    assert tags_of(conn, decide(conn, "S", FAR[2], "junk")) == [], "a flipping supersede drops it"
 
 
 @budget(load="db")
@@ -1365,11 +1368,25 @@ def test_undo_of_a_badge_is_refused_while_a_keep_of_its_series_is_tagged_blanked
     badge_act, mark = badge(conn, "S")
     act = redecide.blanked(conn, [kept(conn, "S", FAR[0], "keep")], mark, AT)
     copy = written(conn, act)["id"]
-    with pytest.raises(errors.Refused, match=f"decisions {copy} are tagged blanked"):
+    with pytest.raises(errors.Refused, match=f"leaves decisions {copy} tagged blanked with no badge"):
         redecide.undo(conn, badge_act, AT)
     redecide.undo(conn, act, AT)
     redecide.undo(conn, badge_act, AT)
     assert not store.is_active(present(store.get(conn, mark))), "the badge undone once no keep is tagged by it"
+
+
+@budget(load="db")
+def test_undo_that_would_restore_a_blanked_keep_after_its_badge_is_undone_is_refused(site):
+    _cfg, conn = site
+    badge_act, mark = badge(conn, "S")
+    copy = written(conn, redecide.blanked(conn, [kept(conn, "S", FAR[0], "keep")], mark, AT))["id"]
+    flip = redecide.redecide(conn, [copy], "junk", AT)  # drops the tag: the badge's undo is allowed
+    redecide.undo(conn, badge_act, AT)
+    acts = one(conn, "SELECT count(*) FROM junk_act")
+    with pytest.raises(errors.Refused, match=f"leaves decisions {copy} tagged blanked with no badge"):
+        redecide.undo(conn, flip, AT)
+    assert one(conn, "SELECT count(*) FROM junk_act") == acts, "the refused undo writes nothing"
+    assert not store.is_active(present(store.get(conn, copy))), "the blanked keep stays retired"
 
 
 @budget(load="db", seconds=5)
