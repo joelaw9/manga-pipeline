@@ -1,18 +1,30 @@
 """The review tool's Status tab (plan status-dashboard, E1): the Now panel, worker and stage health, the charts.
 
-Read only, each request in 1 snapshot. The Now panel is status.py's sections as data (plan D2). Worker colours follow
-plan D3. A chart table is read in 1 pass grouped by its time's UTC hour (the ISO text's first 13 characters), then
-bucketed here in this machine's local zone: hour (24 h), day (7, 30, 90 days) or week (all). A chart that fails shows
-its error; the others draw (each runs in a savepoint).
+Its controls (plan status-controls, E2: Controls) each stand for a CLI line: Pause, Stop runs and Resume call the pause
+module in-process, as `state pause [--stop-runs]` and `state resume` do, without waiting (the Now panel's waiting count
+shows the scheduled runs still running); Junk late reads late.listed in 1 request; Rebuild runs `rewrite rebuild ID...`
+through the shared runner (commands.py), at most REBUILD_MAX ids a request, and reads which files now have an open
+rebuild chapter from the database. 1 Junk late and 1 Rebuild at a time.
+
+The rest is read only, each request in 1 snapshot. The Now panel is status.py's sections as data (plan D2). Worker
+colours follow plan D3. A chart table is read in 1 pass grouped by its time's UTC hour (the ISO text's first 13
+characters), then bucketed here in this machine's local zone: hour (24 h), day (7, 30, 90 days) or week (all). A chart
+that fails shows its error; the others draw (each runs in a savepoint).
 """
 
+import logging
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from typing import Literal, LiteralString, NotRequired, TypedDict
 
-from manga_pipeline import config, db, lock, pause, process, status, workflow
-from manga_pipeline.junk import store
+from manga_pipeline import config, conversions, db, errors, lock, pause, process, status, workflow
+from manga_pipeline.junk import late, store
+from scripts.human_review import commands
+
+log = logging.getLogger("manga_pipeline.human_review")
 
 type Bucket = Literal["hour", "day", "week"]
 type Colour = Literal["grey", "green", "amber", "red"]
@@ -58,6 +70,7 @@ class NowPanel(TypedDict):
     """status.py's Now sections as data (plan D2)."""
 
     paused: str | None
+    waiting: int  # scheduled runs still running (pause.waiting)
     chapters: list[tuple[str, str, int]]
     runs: dict[str, dict[str, str]]
     claims: list[Claimed]
@@ -196,6 +209,7 @@ def now_panel(conn: db.Connection, now: datetime) -> NowPanel:
     """Return status.py's Now sections as data (plan D2)."""
     return {
         "paused": pause.paused(conn),
+        "waiting": pause.waiting(conn),
         "chapters": status.chapter_counts(conn),
         "runs": {who: dict(r) for who, r in status.runs(conn).items()},
         "claims": [
@@ -411,3 +425,148 @@ def charts(cfg: config.Config, range_name: str) -> Charts:
         "charts": out,
         "active": active,
     }
+
+
+# ---------------------------------------------------------------- the controls (plan status-controls, E2)
+
+# A chunk of rebuilds: about 2 min at Celestia's 0.3 s a file over SMB (plan step 0), inside a browser's reply timeout.
+REBUILD_MAX = 400
+# The files of ids that have an open rebuild chapter now (workflow.REBUILD).
+REBUILT = db.sql.SQL(
+    "SELECT DISTINCT c.published_file_id FROM chapter c WHERE c.published_file_id = ANY(%s) AND c.status <> 'done'"
+    " AND {} ORDER BY 1"
+).format(workflow.REBUILD.format(c=db.sql.Identifier("c")))
+OPEN_COUNT = db.sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(conversions.OPEN)
+
+
+class Paused(TypedDict):
+    """Pause or Stop runs: the pause, the owners stopped (Stop runs), the scheduled runs still running."""
+
+    paused: str
+    stopped: list[str]
+    waiting: int
+
+
+class LateFile(TypedDict):
+    """A file junk late lists (late.Late)."""
+
+    id: int
+    series_id: int
+    series: str
+    path: str
+    reasons: list[str]
+    original: bool
+
+
+class Opened(TypedDict):
+    """The open conversions and rebuilds (conversions.OPEN) against export.rewrites_open."""
+
+    open: int
+    cap: int
+
+
+class LateResult(TypedDict):
+    """Junk late's files, how many files with a kept scan it read, the open count and a Rebuild's chunk size."""
+
+    files: list[LateFile]
+    seen: int
+    opened: Opened
+    rebuild_max: int
+
+
+class Rebuilt(TypedDict):
+    """A Rebuild chunk: the command's exit (None: timed out) and output, the ids with an open rebuild chapter now."""
+
+    exit: int | None
+    output: str
+    rebuilt: list[int]
+    opened: Opened
+
+
+class Controls:
+    """The Status tab's buttons (module docstring); writer opens a write connection behind the stale-code guard."""
+
+    def __init__(
+        self,
+        cfg: config.Config,
+        config_path: str | None,
+        writer: Callable[[], db.Connection],
+        run: commands.Command = commands.run_command,
+    ) -> None:
+        """Serve cfg's database; Rebuild runs its command with --config config_path (None: none) by run."""
+        self.cfg = cfg
+        self._config = config_path
+        self._writer = writer
+        self._run = run
+        self._late = threading.Lock()  # held while Junk late runs
+        self._rebuild = threading.Lock()  # held while a Rebuild chunk runs
+
+    def pause(self, *, stop: bool) -> Paused:
+        """Pause the automation (`state pause`); with stop, end the runs holding a part's run lock once (--stop-runs).
+
+        errors.Refused when lock.enabled is false, as `state pause`.
+        """
+        pause.check_locks(self.cfg)
+        with closing(self._writer()) as conn:
+            since = pause.set_pause(conn)
+            stopped = pause.stop_runs(conn) if stop else []
+            waiting = pause.waiting(conn)
+        log.info("review tool: automation paused since %s; stopped %s", since, stopped)
+        return {"paused": since, "stopped": stopped, "waiting": waiting}
+
+    def resume(self) -> None:
+        """End the pause (`state resume`); errors.Refused when the automation is not paused."""
+        with closing(self._writer()) as conn:
+            pause.resume(conn)
+        log.info("review tool: automation resumed")
+
+    def late(self) -> LateResult:
+        """Return junk late's files (late.listed); errors.Refused while one runs, errors.CommandError as it fails."""
+        if not self._late.acquire(blocking=False):
+            msg = "junk late runs now: wait for its result"
+            raise errors.Refused(msg)
+        try:
+            with closing(db.read_only(self.cfg)) as conn:
+                found = late.listed(self.cfg, conn)
+        finally:
+            self._late.release()
+        files: list[LateFile] = [
+            {
+                "id": f.id,
+                "series_id": f.series_id,
+                "series": f.series,
+                "path": f.library_path,
+                "reasons": f.reasons,
+                "original": f.original,
+            }
+            for f in found.files
+        ]
+        return {"files": files, "seen": found.seen, "opened": self.opened(), "rebuild_max": REBUILD_MAX}
+
+    def rebuild(self, ids: list[int]) -> Rebuilt:
+        """Run `rewrite rebuild ID...` over 1 chunk; errors.Refused over REBUILD_MAX ids or while another chunk runs."""
+        if not ids or len(ids) > REBUILD_MAX or len(set(ids)) != len(ids):
+            msg = f"a chunk is 1 to {REBUILD_MAX} distinct file ids, not {len(ids)}"
+            raise errors.Refused(msg)
+        if not self._rebuild.acquire(blocking=False):
+            msg = "a rebuild runs now: wait for it"
+            raise errors.Refused(msg)
+        try:
+            argv = commands.cli(self._config, "rewrite", "rebuild", *map(str, ids))
+            log.info("review tool: rewrite rebuild of %d file(s)", len(ids))
+            code, output = self._run(argv)
+            log.info("review tool: rewrite rebuild: exit %s", code)
+        finally:
+            self._rebuild.release()
+        with db.read_only_snapshot(self.cfg) as conn:
+            rebuilt = [r[0] for r in conn.execute(REBUILT, (ids,))]
+            opened = self._opened(conn)
+        return {"exit": code, "output": output, "rebuilt": rebuilt, "opened": opened}
+
+    def opened(self) -> Opened:
+        """Return the open conversions and rebuilds now against export.rewrites_open."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            return self._opened(conn)
+
+    def _opened(self, conn: db.Connection) -> Opened:
+        return {"open": db.one_row(conn, OPEN_COUNT)[0], "cap": self.cfg["export"]["rewrites_open"]}
