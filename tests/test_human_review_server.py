@@ -812,3 +812,40 @@ def test_status_routes_serve_the_tab_and_refuse_an_unknown_range(site):
     assert set(json.loads(body)["charts"]) == set(dashboard.CHARTS), "every chart"
     status, _ = request(app, "GET", "/api/status/charts/1y")
     assert status == 404, "a range the tab does not offer"
+
+
+@budget(load="db", seconds=10)
+def test_a_batch_link_s_ids_resolve_to_their_units_active_or_not_and_the_missing_are_listed(site):
+    _, conn, app, _ = site
+    decide(conn, "T", TWIN, "keep")
+    old = did_of(conn, "S")
+    act(app, {"act": "flip", "ids": [old], "verdict": "keep"})
+    new, other = did_of(conn, "S"), did_of(conn, "T")
+    units = {i["id"]: i["u"] for i in api(app, "/api/dataset")[1]["items"]}
+    status, got = post_to(app, "/api/units", {"ids": [old, new, other, 999999, old]})
+    assert status == 200, "a list of decision ids is resolved"
+    assert got["units"] == {str(old): units[new], str(new): units[new], str(other): units[other]}, (
+        "each id's unit, an inactive decision's too: a unit never changes"
+    )
+    assert got["missing"] == [999999], "an id with no decision is listed as not found"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"ids": []}, {"ids": "1,2"}, {"ids": [0]}, {"ids": [-1]}, {"ids": ["1"]}, {"ids": [1.0]}, {"ids": [True]}],
+)
+@budget(load="db", seconds=10)
+def test_a_batch_link_s_ids_that_are_not_positive_whole_numbers_are_refused(site, body):
+    _, _, app, _ = site
+    status, got = post_to(app, "/api/units", body)
+    assert (status, got["error"]) == (400, "ids: a list of positive decision ids"), "a bad body is a bad request"
+
+
+@budget(load="db", seconds=10)
+def test_a_batch_link_over_units_max_ids_is_refused_and_a_get_is_not_served(site, monkeypatch):
+    _, _, app, _ = site
+    monkeypatch.setattr(server, "UNITS_MAX", 2)
+    status, got = post_to(app, "/api/units", {"ids": [1, 2, 3]})
+    assert (status, got["error"]) == (400, "3 ids: a link takes at most 2; split the list"), "too many ids: refused"
+    assert post_to(app, "/api/units", {"ids": [1, 2]})[0] == 200, "UNITS_MAX ids are resolved"
+    assert request(app, "GET", "/api/units")[0] == 404, "the route takes a POST only"

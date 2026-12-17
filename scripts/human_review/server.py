@@ -21,7 +21,8 @@ rejects or rebuilds a file, or ends a mark (mixed_tab.py, step 3), the mark itse
 tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters, decides
 candidates as `junk decide` does and makes ready again the chapters a decision frees. The
 Status tab reads the pipeline's state, read only (dashboard.py, plan status-dashboard E1: /api/status and
-/api/status/charts/<range>).
+/api/status/charts/<range>). A batch link (plan gallery-batches) names decision ids; POST /api/units resolves them,
+any state, to units, read only.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -110,6 +111,10 @@ CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.lib
 WATCH = """SELECT (SELECT count(*) FROM junk_seen), (SELECT count(*) FROM chapter_edit),
     (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
+# A batch link's decisions (plan gallery-batches, D1): each id's unit, active or not.
+UNITS = "SELECT id, series_key, kind, md5(key) AS digest FROM junk_decision WHERE id = ANY(%s)"
+UNITS_MAX = 20000  # ids 1 link may carry (plan gallery-batches step 0: a 180 KB link; 0.18 s to resolve)
+ID_MAX = 2**63 - 1  # junk_decision.id is a BIGINT
 PAIR = 2  # a Queue decision's item: [candidate id, verdict]
 ACTS = ("flip", "retire", "no-train", "clear-no-train", "mixed", "undo")  # the page's act buttons (plan D5, Plan C)
 
@@ -346,6 +351,27 @@ def ml_of(entry: score.Entry | None, kind: str, verdict: str, image: str, meta: 
         "lin_prob": entry.get("lin"),
         "scorable_gate": entry.get("gate"),
     }
+
+
+def units_of(cfg: config.Config, body: dict[object, object]) -> dict[str, Json]:
+    """Return a batch link's units: {ids: [decision id]} -> {units: {id: unit id}, missing: [id]}, any state.
+
+    1 query in 1 read-only snapshot. TypeError for ids that are not a list of positive whole numbers, ValueError for
+    more than UNITS_MAX of them.
+    """
+    raw = body.get("ids")
+    ids = [i for i in raw if type(i) is int and 0 < i <= ID_MAX] if _is_obj_list(raw) else []
+    if not ids or not _is_obj_list(raw) or len(ids) != len(raw):
+        msg = "ids: a list of positive decision ids"
+        raise TypeError(msg)
+    if len(ids) > UNITS_MAX:
+        msg = f"{len(ids)} ids: a link takes at most {UNITS_MAX}; split the list"
+        raise ValueError(msg)
+    with db.read_only_snapshot(cfg) as conn:
+        rows = conn.execute(UNITS, (ids,)).fetchall()
+    found = {r["id"]: refresh.unit_id((r["series_key"], r["kind"], r["digest"])) for r in rows}
+    units: dict[str, Json] = {str(i): u for i, u in found.items()}
+    return {"units": units, "missing": list[Json](sorted(set(ids) - found.keys()))}
 
 
 class Precache:
@@ -1013,6 +1039,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.app.mark(body))
             case ["api", "act"]:
                 self._json(self.app.act(body))
+            case ["api", "units"]:
+                self._json(units_of(self.app.cfg, body))
             case ["api", "queue", ("decide" | "ready") as button]:
                 self._json(
                     cast("Json", self.app.queue_decide(body)) if button == "decide" else self.app.queue_ready(body)
@@ -1030,14 +1058,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.app.start_precache([str(u) for u in units]))
             case ["api", "mixed", ("apply" | "revise" | "reject" | "rebuild" | "add" | "done") as button]:
                 self._json(self.app.mixed_button(button, body))
-            case ["api", "translate"] if isinstance(body.get("text"), str):
-                english, lang = translate.to_english(str(body["text"]))
-                self._json({"ok": True, "english": english, "lang": lang})
-            case ["api", "translate"] if isinstance(body.get("unit"), str):
-                found = self.app.translate(str(body["unit"]), force=body.get("force") is True)
-                self._json(found if found is not None else {"error": "unknown unit: reload"}, 200 if found else 404)
+            case ["api", "translate"]:
+                self._translate(body)
             case _:
                 self._json({"error": "not found"}, 404)
+
+    def _translate(self, body: dict[object, object]) -> None:
+        """Translate a text ({text}) or a unit's text ({unit, force}); 404 for neither."""
+        if isinstance(body.get("text"), str):
+            english, lang = translate.to_english(str(body["text"]))
+            self._json({"ok": True, "english": english, "lang": lang})
+        elif isinstance(body.get("unit"), str):
+            found = self.app.translate(str(body["unit"]), force=body.get("force") is True)
+            self._json(found if found is not None else {"error": "unknown unit: reload"}, 200 if found else 404)
+        else:
+            self._json({"error": "not found"}, 404)
 
 
 def serve(cfg: config.Config, config_path: str | None, port: int, bind: ipaddress.IPv4Address, allow: list[str]) -> int:

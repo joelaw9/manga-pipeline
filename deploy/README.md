@@ -82,6 +82,8 @@ systemctl enable --now manga-pipeline-review
 
 Open `http://<LXC IP>:8765/?token=<token>` once per browser: it sets an `HttpOnly; SameSite=Strict` cookie (400 days) and redirects to `/`. Every other request without the cookie gets 401. Paste the link into the address bar or a bookmark: a link clicked on another site is refused (401 or 403: no strict cookie on a cross-site request) until it is opened from the address bar. Logs: `journalctl -u manga-pipeline-review` and `human-review.log` in `logging.dir`; no line holds a query string.
 
+A batch link opens the Gallery on a list of decisions: `http://<LXC IP>:8765/#view=gallery&ids=101,102,103&title=Cut%20credits` (decision ids, comma separated, active or not; `title` optional, shown as text). Paste it into the address bar; a browser not yet signed in opens the token link first, whose redirect keeps the `#...` part. The page resolves the ids to their units once (`POST /api/units`) and shows only those units, 1 card per active decision (Individual mode, every review status, both controls disabled), with a header counting ids, units, cards shown, units with no active decision and ids not found; Clear returns to the whole Gallery. A link takes at most 20000 ids (`UNITS_MAX`; a 180 KB link): split a longer list. Nothing is stored.
+
 Known limits: plain HTTP on the LAN, so the token and cookie are readable on the wire; the token link stays in the browser's history. A changed token takes effect at the next start (`systemctl restart manga-pipeline-review`) and every browser opens the new link.
 
 ## Junk review smoke test
