@@ -846,8 +846,9 @@ function applyFilters(keepCurrentId = false) {
   const sourceList = UI.mode === "clusters" ? DATA.clusters : Object.values(DATA.decisions);
   const q = UI.search.trim().toLowerCase();
   const batch = batchUnits();
-  if (UI.ids && !batch && ["focus", "gallery"].includes(UI.view)) {
-    // a batch shows no cards until its units are known, never the whole list; the URL's item and page wait for them
+  const pending = UI.ids && !batch && BATCHES.get(UI.ids)?.bad === null && !BATCHES.get(UI.ids)?.error;
+  if (pending && ["focus", "gallery"].includes(UI.view)) {
+    // the URL's item and page wait for the batch's units
     WANT = want;
     FILTERED = [];
     updateHeaderStats();
@@ -856,7 +857,8 @@ function applyFilters(keepCurrentId = false) {
     return;
   }
 
-  FILTERED = sourceList.filter(item => {
+  // a batch shows no cards until its units are known (none for a bad or failed link), in every view: never the whole list
+  FILTERED = UI.ids && !batch ? [] : sourceList.filter(item => {
     if (batch && !batch.has(item.unit)) return false;
     const rep = repDecision(item);
     if (UI.verdict !== "all" && item.verdict !== UI.verdict) return false;
