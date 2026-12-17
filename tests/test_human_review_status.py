@@ -1,0 +1,329 @@
+"""The review tool's Status tab (plan status-dashboard, E1): status's output kept by the split, charts, colours."""
+
+from contextlib import closing
+from datetime import datetime, timedelta
+
+import pytest
+
+from manga_pipeline import db, status
+from manga_pipeline.junk import redecide, store
+from scripts.human_review import dashboard
+
+from tests import base_cfg
+from tests.builders import TILES, add_chapter, add_series, one, present, running, site_cfg
+from tests.timing import budget
+
+# status's report of the seeded database below, as status.py printed it before plan E1's split (D2).
+EXPECTED = """\
+Chapters by stage and status:
+  validate   ready        1
+  junk       claimed      1
+  junk       waiting      2
+  convert    needs_human  1
+  publish    done         1
+Runs (per part and machine; last start, end, result):
+  export                   2026-12-01T10:00:00+00:00  -  -
+  intake                   2026-12-01T09:00:00+00:00  2026-12-01T09:05:00+00:00  ok
+  process@celestia         2026-12-01T08:00:00+00:00  2026-12-01T08:30:00+00:00  error
+Claims (by owner, oldest first, with their age):
+  process@celestia: chapter {claimed} (Alpha, at junk) for 5 min
+Waits:
+  baseline           1
+  suwayomi_download  1
+Series waiting on baseline:
+  Alpha (series {ok}): 1 chapter(s)
+New series published, waiting for Kavita to list them:
+  none
+Rewrites (queued, waiting for Kavita, failed):
+  none
+Adopted files:
+  none
+Needs human:
+  series {held} (Beta): source ids disagree -> retry --series {held}
+  chapter {stuck} (Alpha / c1, at convert): bad page 3 -> retry {stuck}, chapter drop {stuck}
+Junk refill (last 7 days):
+  none
+Series titles changed at the sources (last 30 days):
+  none
+Discord reports not sent:
+  none
+Re-downloads:
+  none
+Chapter notes:
+  none
+Series notes:
+  none
+Numbering and volume gaps:
+  none
+Downloads not taken:
+  none
+Published files never confirmed:
+  none"""
+
+
+def _seed(conn):
+    ok = add_series(conn, "Alpha")
+    held = add_series(conn, "Beta", status="needs_human")
+    five_ago = (datetime.fromisoformat(db.now(conn)) - timedelta(minutes=5)).isoformat()
+    with db.transaction(conn):
+        conn.execute("UPDATE series SET status_reason = 'source ids disagree' WHERE id = %s", (held,))
+        for key, value in (
+            ("intake.last_start", "2026-12-01T09:00:00+00:00"),
+            ("intake.last_end", "2026-12-01T09:05:00+00:00"),
+            ("intake.last_result", "ok"),
+            ("process@celestia.last_start", "2026-12-01T08:00:00+00:00"),
+            ("process@celestia.last_end", "2026-12-01T08:30:00+00:00"),
+            ("process@celestia.last_result", "error"),
+            ("export.last_start", "2026-12-01T10:00:00+00:00"),
+        ):
+            conn.execute("INSERT INTO meta (key, value) VALUES (%s, %s)", (key, value))
+    ids = {
+        "ok": ok,
+        "held": held,
+        "stuck": add_chapter(
+            conn, ok, "c1", "convert", status="needs_human", attempts=3, last_error="bad page 3", number=1
+        ),
+        "claimed": add_chapter(
+            conn, ok, "c4", "junk", status="claimed", claimed_by="process@celestia", updated_at=five_ago, number=4
+        ),
+    }
+    add_chapter(conn, ok, "c2", "junk", status="waiting", waiting_on="baseline", number=2)
+    add_chapter(conn, ok, "c3", "junk", status="waiting", waiting_on="suwayomi_download", number=3)
+    add_chapter(conn, held, "c1", "validate", number=1)
+    add_chapter(conn, ok, "c5", "publish", status="done", number=5)
+    return ids
+
+
+@budget(load="db")
+def test_status_output_is_unchanged_by_the_split(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        ids = _seed(conn)
+        lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
+    assert "\n".join(lines) == EXPECTED.format(**ids), "status prints today's report, byte for byte"
+
+
+AGES_H = (2, 30, 24 * 20, 24 * 60, 24 * 200)  # hours back of each seeded row: 1 per range edge
+SPAN_H = {"24h": 24, "7d": 24 * 7, "30d": 24 * 30, "90d": 24 * 90, "all": None}
+
+
+def _block(series_key, i, decider, at, verdict="junk") -> store.Decision:
+    return {
+        "series_key": series_key,
+        "kind": "block",
+        "key": f"{TILES[i]}|0.7",
+        "verdict": verdict,
+        "decider": decider,
+        "decided_at": at,
+        "source": None,
+    }
+
+
+def _seed_history(conn):
+    """1 row per age in each charted table; return the seeded facts as (chart, hours back, dims...) tuples."""
+    now = datetime.fromisoformat(db.now(conn))
+    at = [(now - timedelta(hours=h)).isoformat() for h in AGES_H]
+    series = add_series(conn, "S")
+    facts = []
+    outcomes = ("published", "duplicate", "dropped", "rejected", "published")
+    deciders = ("claude", "import", "human", "claude", "import")
+    for i, (h, t) in enumerate(zip(AGES_H, at, strict=True)):
+        add_chapter(conn, series, f"c{i + 1}", "junk", discovered_at=t, junk_decided_at=t, number=i + 1)
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO handled_chapter (series_id, identity, outcome, content_digest, handled_at)
+                VALUES (%s, %s, %s, NULL, %s)""",
+                (series, f"h{i}", outcomes[i], t),
+            )
+            conn.execute(
+                """INSERT INTO notification (kind, item_id, text, fix, queued_at, sent_at)
+                VALUES (%s, %s, %s, '', %s, %s)""",
+                ("chapter", i, f"n{i}", t, t if i % 2 else None),
+            )
+            conn.execute(
+                "INSERT INTO notification (kind, item_id, text, fix, queued_at) VALUES ('incident', %s, 'x', '', %s)",
+                (i, t),
+            )
+            conn.execute(
+                """INSERT INTO junk_ml_prediction (series_key, kind, key, model_id, prob, verdict, outcome, chapter,
+                predicted_at) VALUES ('S', 'block', %s, 'm1', 0.9, 'junk', 'audit', 1, %s)""",
+                (f"k{i}", t),
+            )
+            store.upsert(conn, [_block("S", i, deciders[i], t)])
+        facts += [
+            ("downloads", h, "download"),
+            ("first_decide", h),
+            ("handled", h, outcomes[i]),
+            ("notifications", h, "queued", "chapter"),
+            ("predictions", h, "m1", "audit"),
+            ("stage_writes", h, deciders[i], "junk", "block"),
+        ]
+        if i % 2:
+            facts.append(("notifications", h, "sent", "chapter"))
+    # a conversion of a library file at 30 h: a download chapter whose download is a link under staging/adopted/
+    add_chapter(conn, series, "c9", "junk", discovered_at=at[1], download_path="staging/adopted/1/c9.cbz", number=9)
+    facts.append(("downloads", AGES_H[1], "conversion or rebuild"))
+    # acts: ML auto-junk at 2 h, Claude's cut at 30 h, a person's no-train over Claude's row 0 (a copy keeping its
+    # decider and old time) at 20 days, a person's re-decide at 60 days, an undo of the no-train at 200 days
+    with db.transaction(conn):
+        act = store.new_act(conn, "ml auto-junk m1 chapter 1", at[0])
+        store.write(conn, [_block("S", 5, "ml", at[0])], act)
+        act = store.new_act(conn, "junk cut 7 --rows 1:2 --apply-if-clean", at[1])
+        store.write(conn, [_block("S", 6, "claude", at[1])], act)
+    claude_row = one(conn, "SELECT id FROM junk_decision WHERE key = %s", (f"{TILES[0]}|0.7",))
+    no_train = redecide.no_train(conn, [claude_row], at[2])
+    human_row = one(conn, "SELECT id FROM junk_decision WHERE key = %s", (f"{TILES[2]}|0.7",))
+    redecide.redecide(conn, [human_row], "keep", at[3])
+    redecide.undo(conn, no_train, at[4])
+    facts += [
+        ("acts", AGES_H[0], "ml", "ml auto-junk", "wrote"),
+        ("acts", AGES_H[1], "claude", "junk cut", "wrote"),
+        ("acts", AGES_H[2], "human", "junk no-train", "wrote"),
+        ("acts", AGES_H[2], "human", "junk no-train", "retired"),
+        ("acts", AGES_H[3], "human", "junk redecide", "wrote"),
+        ("acts", AGES_H[3], "human", "junk redecide", "retired"),
+        ("acts", AGES_H[4], "undo", "junk undo", "retired"),
+        ("acts", AGES_H[4], "undo", "junk undo", "restored"),
+    ]
+    return facts
+
+
+@budget(load="db")
+@pytest.mark.parametrize("range_name", list(dashboard.RANGES))
+def test_each_chart_counts_its_rows_once_in_the_range(tmp_path, range_name):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        facts = _seed_history(conn)
+    got = dashboard.charts(cfg, range_name)
+    span = SPAN_H[range_name]
+    for name, chart in got["charts"].items():
+        assert "error" not in chart, f"{name} draws"
+        rows = present(chart.get("rows"))
+        totals: dict[tuple[object, ...], int] = {}
+        for *keys, n in rows:
+            totals[tuple(keys[1:])] = totals.get(tuple(keys[1:]), 0) + int(n)
+        want: dict[tuple[object, ...], int] = {}
+        for fact in facts:
+            if fact[0] == name and (span is None or fact[1] < span):
+                want[fact[2:]] = want.get(fact[2:], 0) + 1
+        assert totals == want, f"{name} over {range_name}: each row once, an act's copies at the act's time"
+        assert all(row[0] in got["buckets"] for row in rows), f"{name}'s buckets are on the axis"
+
+
+@budget(load="db")
+def test_a_row_falls_in_its_local_bucket(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        _seed_history(conn)
+        rows = conn.execute(
+            "SELECT discovered_at FROM chapter WHERE kind = 'download' AND download_path IS NULL"
+        ).fetchall()
+    for range_name, (_, size) in dashboard.RANGES.items():
+        chart = dashboard.charts(cfg, range_name)["charts"]["downloads"]
+        span = SPAN_H[range_name]
+        now = datetime.now().astimezone()
+        want: dict[str, int] = {}
+        for r in rows:
+            at = datetime.fromisoformat(r["discovered_at"])
+            if span is None or now - at < timedelta(hours=span):
+                local = at.astimezone()
+                key = {
+                    "hour": local.strftime("%Y-%m-%d %H:00"),
+                    "day": local.date().isoformat(),
+                    "week": (local.date() - timedelta(days=local.weekday())).isoformat(),
+                }[size]
+                want[key] = want.get(key, 0) + 1
+        got = {str(b): n for b, source, n in present(chart.get("rows")) if source == "download"}
+        assert got == want, f"downloads over {range_name} bucketed by local {size}"
+
+
+@budget(load="db")
+def test_a_failed_chart_shows_its_error_and_the_others_draw(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path)
+    monkeypatch.setitem(
+        dashboard.CHARTS, "downloads", (*dashboard.CHARTS["downloads"][:3], dashboard.query("SELECT nope FROM chapter"))
+    )
+    got = dashboard.charts(cfg, "7d")["charts"]
+    assert "error" in got["downloads"], "the failed chart carries its error"
+    assert all("error" not in c for name, c in got.items() if name != "downloads"), "the others draw"
+
+
+NOW = datetime.fromisoformat("2026-12-17T12:00:00+00:00")
+
+
+def _ago(minutes):
+    return (NOW - timedelta(minutes=minutes)).isoformat()
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("owner", "run", "paused", "running", "want"),
+    [
+        ("intake", {"last_start": _ago(5)}, True, True, ("grey", "paused")),
+        ("intake", {"last_start": _ago(89)}, False, True, ("green", "running")),
+        ("intake", {"last_start": _ago(91)}, False, True, ("amber", "long run")),
+        ("process@a", {"last_start": _ago(209)}, False, True, ("green", "running")),
+        ("process@a", {"last_start": _ago(211)}, False, True, ("amber", "long run")),
+        (
+            "export",
+            {"last_start": _ago(29), "last_end": _ago(28), "last_success": _ago(28)},
+            False,
+            False,
+            ("green", "ok"),
+        ),
+        (
+            "export",
+            {"last_start": _ago(31), "last_end": _ago(28), "last_success": _ago(28)},
+            False,
+            False,
+            ("red", "stale"),
+        ),
+        ("export", {"last_start": _ago(7 * 24 * 60 - 1)}, False, False, ("red", "stale")),
+        ("export", {"last_start": _ago(7 * 24 * 60 + 1)}, False, False, ("grey", "idle")),
+        ("export", {}, False, False, ("grey", "idle")),
+        (
+            "export",
+            {"last_start": _ago(9), "last_end": _ago(8), "last_success": _ago(20)},
+            False,
+            False,
+            ("amber", "last run failed"),
+        ),
+        ("export", {"last_start": _ago(9), "last_end": _ago(8)}, False, False, ("amber", "last run failed")),
+    ],
+)
+def test_worker_colour_at_each_edge(owner, run, paused, running, want):
+    got = dashboard.worker_colour(owner, run, paused=paused, running=running, now=NOW)
+    assert got == want, f"{owner} {run}: plan D3's colour, first match wins"
+
+
+@budget(load="db")
+def test_workers_show_a_running_part_and_its_claims(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        ids = _seed(conn)
+        with running(cfg, "intake"):
+            got = {w["owner"]: w for w in dashboard.snapshot(cfg)["workers"]}
+    assert set(got) == {"intake", "export", "junk-review", "process@celestia"}, "1 row per part owner"
+    assert got["intake"]["running"], "intake holds its run lock"
+    assert (got["intake"]["colour"], got["intake"]["label"]) == ("amber", "long run"), "running since 2026-12-01"
+    assert (got["process@celestia"]["claims"], got["process@celestia"]["oldest_claim_min"]) == (1, 5)
+    assert (got["junk-review"]["colour"], got["junk-review"]["label"]) == ("grey", "idle"), "never run"
+    assert ids["claimed"], "the seeded claim"
+
+
+@budget(load="db")
+def test_now_panel_and_stages_follow_status(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        _seed(conn)
+        attempt_limit = base_cfg()["workflow"]["attempt_limit"]
+        lines = status.report(conn, attempt_limit)
+    got = dashboard.snapshot(cfg)
+    assert [f"  {s:<10} {st:<12} {n}" for s, st, n in got["now"]["chapters"]] == lines[1:6], "status's counts"
+    assert len(got["now"]["needs_human"]) == 2, "status's needs_human lines"
+    junk = next(s for s in got["stages"] if s["stage"] == "junk")
+    assert junk["status"] == {"claimed": 1}, "open junk chapters by status"
+    assert junk["waiting"] == {"baseline": 1, "suwayomi_download": 1}, "waiting by waiting_on"
+    assert all(s["stage"] != "publish" for s in got["stages"]), "done chapters are not open"
+    convert = next(s for s in got["stages"] if s["stage"] == "convert")
+    assert convert["tried"] == 1, "chapters with attempts > 0"

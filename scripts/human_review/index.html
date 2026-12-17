@@ -513,6 +513,26 @@
   .mx-out { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); white-space: pre-wrap; max-height: 200px; overflow: auto; background: #0c0e12; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
   .lightbox img { max-width: 95vw; max-height: 92vh; box-shadow: 0 10px 40px rgba(0,0,0,0.8); cursor: zoom-out; }
 </style>
+<style>
+  /* The Status tab (plan status-dashboard, E1) */
+  .st-wrap { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+  .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+  .st-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; overflow-x: auto; }
+  .st-card h3 { margin: 0 0 8px; font-size: 14px; }
+  .st-note { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+  .st-card table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  .st-card th, .st-card td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  .st-card th { color: var(--muted); font-weight: 500; }
+  .st-pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .st-green { background: var(--keep-bg); color: var(--keep); }
+  .st-amber { background: var(--warn-bg); color: var(--warn); }
+  .st-red { background: var(--junk-bg); color: var(--junk); }
+  .st-grey { background: var(--panel-2); color: var(--muted); }
+  .st-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .st-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .st-err { color: var(--junk); font-size: 12px; }
+  .st-list { margin: 0; padding-left: 16px; font-size: 12px; }
+</style>
 </head>
 <body>
 <header>
@@ -538,6 +558,7 @@
     <button data-vw="gallery">Gallery</button>
     <button data-vw="queue" title="The open junk candidates and the needs_human junk chapters: decide them as junk decide does">Queue</button>
     <button data-vw="mixed" title="Claude's proposed cuts for the mixed marks' files">Mixed</button>
+    <button data-vw="status" title="The pipeline now: workers, stages, charts over time (read only)">Status</button>
   </div>
   <select id="sortSel" title="Sort order">
     <option value="total_chapters">Sort: Chapters Hit ↓</option>
@@ -667,6 +688,7 @@ const UI = {
   status: "unreviewed",
   img: "all",
   search: "",
+  range: "7d",  // the Status tab's chart range
   qshow: "candidates",  // the Queue view's list and filters (plan queue-review)
   qstate: "all",
   qseries: "all",
@@ -1362,6 +1384,133 @@ async function selOk() {
   if (await saveReview(selIds(), "ok", "", false)) selClear();
 }
 
+// The Status tab (plan status-dashboard, E1): /api/status (the Now panel, worker and stage health) and
+// /api/status/charts/<range>, read on each draw and on Refresh (no timer). Charts are stacked bars in inline SVG,
+// stacked by the dimension picked per chart; a chart that failed shows its error.
+const STATUS_RANGES = ["24h", "7d", "30d", "90d", "all"];
+const ST_COLOURS = ["#60a5fa", "#22c55e", "#f59e0b", "#ef4444", "#a78bfa", "#2dd4bf", "#f472b6", "#a3e635", "#fb923c", "#94a3b8"];
+const ST_SPLIT = {};  // chart name -> the dimension it is stacked by
+let STATUS = null;  // {snap, charts} of the last draw
+let LAST_VIEW = null;  // the view the last render drew
+
+async function stFetch(url) {
+  const res = await fetch(url);
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error || res.status);
+  return json;
+}
+
+async function renderStatus() {
+  const app = document.getElementById("app");
+  if (!STATUS) app.innerHTML = "Loading the status...";
+  let snap, charts;
+  try {
+    [snap, charts] = await Promise.all([stFetch("/api/status"), stFetch(`/api/status/charts/${UI.range}`)]);
+  } catch (e) {
+    if (UI.view === "status") app.textContent = "Could not load the status: " + e.message;
+    return;
+  }
+  if (UI.view !== "status") return;  // the person moved on meanwhile
+  STATUS = { snap, charts };
+  drawStatus();
+}
+
+function stTable(head, rows) {
+  if (!rows.length) return `<p class="st-note">none</p>`;
+  return `<table><thead><tr>${head.map(h => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${
+    rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+}
+
+const stv = v => v === null || v === undefined ? "-" : esc(String(v));
+
+function drawStatus() {
+  const { snap, charts } = STATUS;
+  const now = snap.now;
+  const ranges = STATUS_RANGES.map(r => `<button data-r="${r}" class="${r === UI.range ? "active" : ""}">${r}</button>`).join("");
+  const workers = stTable(
+    ["Owner", "State", "Running", "Last start", "Last end", "Result", "Last success", "Success age", "Claims", "Oldest claim"],
+    snap.workers.map(w => [
+      esc(w.owner), `<span class="st-pill st-${w.colour}">${esc(w.label)}</span>`, w.running ? "yes" : "no",
+      stv(w.last_start), stv(w.last_end), stv(w.last_result), stv(w.last_success),
+      w.success_age_min === null ? "-" : `${w.success_age_min} min`, w.claims,
+      w.oldest_claim_min === null ? "-" : `${w.oldest_claim_min} min`,
+    ]));
+  const stages = stTable(
+    ["Stage", "Ready", "Claimed", "Waiting (on)", "Needs human", "Attempts > 0", "Oldest update"],
+    snap.stages.map(s => [
+      esc(s.stage), s.status.ready || 0, s.status.claimed || 0,
+      Object.entries(s.waiting).map(([on, n]) => `${esc(on)} ${n}`).join(", ") || "0",
+      s.status.needs_human || 0, s.tried, stv(s.oldest),
+    ]));
+  const active = stTable(["Decider", "Verdict", "Active", "no-train", "reviewed"],
+    charts.active.map(a => [esc(a.decider), esc(a.verdict), a.n, a.no_train, a.reviewed]));
+  const items = list => list.length ? `<ul class="st-list">${list.join("")}</ul>` : `<p class="st-note">none</p>`;
+  document.getElementById("app").innerHTML = `<div class="st-wrap">
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+      <div class="seg" id="rangeSeg">${ranges}</div>
+      <button class="btn" onclick="renderStatus()">Refresh</button>
+      <span class="st-note" style="margin:0">read ${esc(snap.at)} (UTC); charts bucketed by ${esc(charts.bucket)} in the server's local time</span>
+    </div>
+    ${now.paused ? `<div class="st-card"><span class="st-pill st-grey">paused</span> Automation paused since ${esc(now.paused)}: state resume ends it</div>` : ""}
+    <div class="st-card"><h3>Workers</h3><p class="st-note">running: holds its run lock now; watch has no row</p>${workers}</div>
+    <div class="st-card"><h3>Stages (open chapters)</h3>${stages}</div>
+    <div class="st-grid">
+      <div class="st-card"><h3>Chapters by stage and status</h3>${stTable(["Stage", "Status", "Chapters"], now.chapters.map(r => r.map(stv)))}</div>
+      <div class="st-card"><h3>Waits</h3>${stTable(["Waiting on", "Chapters"], now.waits.map(r => r.map(stv)))}</div>
+      <div class="st-card"><h3>Claims</h3>${stTable(["Owner", "Chapter", "Series", "Stage", "Age"],
+        now.claims.map(c => [esc(c.owner), c.chapter, esc(c.series), esc(c.stage), `${c.minutes} min`]))}</div>
+      <div class="st-card"><h3>Runs (meta)</h3>${stTable(["Owner", "Last start", "Last end", "Result"],
+        Object.entries(now.runs).map(([who, r]) => [esc(who), stv(r.last_start), stv(r.last_end), stv(r.last_result)]))}</div>
+    </div>
+    <div class="st-card"><h3>Needs human (${now.needs_human.length})</h3>${items(now.needs_human.map(([t, f]) => `<li>${esc(t)}${f ? ` <span class="st-note">-> ${esc(f)}</span>` : ""}</li>`))}</div>
+    <div class="st-grid">${Object.entries(charts.charts).map(([name, c]) => stChart(name, c, charts.buckets)).join("")}
+      <div class="st-card"><h3>Active junk decisions now</h3><p class="st-note">current counts only: tags carry no time</p>${active}</div>
+    </div>
+  </div>`;
+  document.querySelectorAll("#rangeSeg button").forEach(b => b.onclick = () => { UI.range = b.dataset.r; PUSH = true; render(); });
+  document.querySelectorAll("select[data-chart]").forEach(el => el.onchange = () => { ST_SPLIT[el.dataset.chart] = el.value; drawStatus(); });
+}
+
+function stChart(name, c, buckets) {
+  const head = `<h3>${esc(c.title)}</h3><p class="st-note">${esc(c.note)}</p>`;
+  if (c.error) return `<div class="st-card">${head}<p class="st-err">${esc(c.error)}</p></div>`;
+  const dims = c.dims;
+  const split = dims.includes(ST_SPLIT[name]) ? ST_SPLIT[name] : dims[0];
+  const at = dims.indexOf(split);
+  const stacks = {};  // bucket -> {series: n}
+  const totals = {};  // series -> n
+  for (const row of c.rows) {
+    const n = row[row.length - 1];
+    const s = at < 0 ? "count" : row[1 + at];
+    (stacks[row[0]] ||= {})[s] = (stacks[row[0]][s] || 0) + n;
+    totals[s] = (totals[s] || 0) + n;
+  }
+  const series = Object.keys(totals).sort((a, b) => totals[b] - totals[a]);
+  const colour = s => ST_COLOURS[series.indexOf(s) % ST_COLOURS.length];
+  const max = Math.max(1, ...buckets.map(b => Object.values(stacks[b] || {}).reduce((x, y) => x + y, 0)));
+  const W = 600, H = 160, L = 36, B = 18, bw = (W - L) / Math.max(1, buckets.length);
+  let bars = "";
+  buckets.forEach((b, i) => {
+    let y = H - B;
+    for (const s of series) {
+      const n = (stacks[b] || {})[s] || 0;
+      if (!n) continue;
+      const h = (n / max) * (H - B - 6);
+      y -= h;
+      bars += `<rect x="${(L + i * bw + 0.5).toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(1, bw - 1).toFixed(1)}" height="${h.toFixed(1)}" fill="${colour(s)}"><title>${esc(b)} ${esc(s)}: ${n}</title></rect>`;
+    }
+  });
+  const labels = [0, Math.floor(buckets.length / 2), buckets.length - 1].filter((v, i, a) => buckets.length && a.indexOf(v) === i)
+    .map(i => `<text x="${(L + i * bw).toFixed(1)}" y="${H - 4}" fill="#9aa3b2" font-size="10">${esc(buckets[i])}</text>`).join("");
+  const svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(c.title)}">
+    <line x1="${L}" y1="${H - B}" x2="${W}" y2="${H - B}" stroke="#2a303c"/>
+    <text x="0" y="12" fill="#9aa3b2" font-size="10">${max}</text><text x="0" y="${H - B}" fill="#9aa3b2" font-size="10">0</text>
+    ${bars}${labels}</svg>`;
+  const pick = dims.length > 1 ? `<select data-chart="${name}" title="Stack by">${dims.map(d => `<option value="${d}" ${d === split ? "selected" : ""}>by ${d}</option>`).join("")}</select>` : "";
+  const legend = `<div class="st-legend">${series.map(s => `<span><i style="background:${colour(s)}"></i>${esc(s)} ${totals[s]}</span>`).join("") || "no rows in this range"}</div>`;
+  return `<div class="st-card">${head}${pick}${svg}${legend}</div>`;
+}
+
 // The Mixed tab (plan mixed-review, Plan C step 3): each open mark's files with Claude's proposal and its buttons.
 // Its data comes from /api/mixed on each draw; a button posts to /api/mixed/<button> and the tab is drawn again.
 function mixedChip(m) {
@@ -1532,6 +1681,7 @@ function readHash() {
     if (el.value !== UI[key]) { UI[key] = DEFAULT_UI[key]; el.value = UI[key]; }
   }
   document.getElementById("searchInput").value = UI.search;
+  if (!STATUS_RANGES.includes(UI.range)) UI.range = DEFAULT_UI.range;
   if (QDATA) fillSeriesSel();
 }
 
@@ -1542,7 +1692,13 @@ function render() {
   if (UI.view === "focus") renderFocus();
   else if (UI.view === "queue") renderQueue();
   else if (UI.view === "mixed") renderMixed();
+  else if (UI.view === "status") {
+    // fetched on entering the tab, a range change and Refresh only (plan E1: on demand); a dataset reload redraws
+    if (STATUS && LAST_VIEW === "status" && STATUS.charts.range === UI.range) drawStatus();
+    else renderStatus();
+  }
   else renderGallery();
+  LAST_VIEW = UI.view;
   syncHash();
 }
 

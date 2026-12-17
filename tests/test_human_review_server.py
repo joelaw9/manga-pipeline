@@ -15,7 +15,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import candidates, ocr, redecide, store
-from scripts.human_review import marks, mixed, mixed_tab, reviewed, score, server, translate
+from scripts.human_review import dashboard, marks, mixed, mixed_tab, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -799,3 +799,16 @@ def test_the_mixed_tab_lists_open_marks_and_its_buttons_answer(site):
     assert status == 400, "a body with no file is refused"
     status, _ = request(app, "GET", f"/api/mixed/preview/{mark['unit']}/1/cut.png")
     assert status == 404, "a preview no pair lists is not served"
+
+
+@budget(load="db")
+def test_status_routes_serve_the_tab_and_refuse_an_unknown_range(site):
+    _, _, app, _ = site
+    status, body = request(app, "GET", "/api/status")
+    assert status == 200, "the Now panel, workers and stages"
+    assert {"at", "now", "workers", "stages"} <= set(json.loads(body)), "the snapshot's parts"
+    status, body = request(app, "GET", "/api/status/charts/30d")
+    assert status == 200, "the charts of a range"
+    assert set(json.loads(body)["charts"]) == set(dashboard.CHARTS), "every chart"
+    status, _ = request(app, "GET", "/api/status/charts/1y")
+    assert status == 404, "a range the tab does not offer"

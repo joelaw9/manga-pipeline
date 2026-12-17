@@ -19,7 +19,9 @@ A 3rd daemon thread sends the open mixed marks' files to Claude, whose proposed 
 <paths.review>/mixed.json (mixed.py, plan mixed-review step 2); the Mixed tab lists them and applies, revises,
 rejects or rebuilds a file, or ends a mark (mixed_tab.py, step 3), the mark itself set by the act `mixed`. The Queue
 tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters, decides
-candidates as `junk decide` does and makes ready again the chapters a decision frees.
+candidates as `junk decide` does and makes ready again the chapters a decision frees. The
+Status tab reads the pipeline's state, read only (dashboard.py, plan status-dashboard E1: /api/status and
+/api/status/charts/<range>).
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -52,7 +54,18 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, redecide, store, where
-from scripts.human_review import junk_queue, marks, mixed, mixed_tab, recover, refresh, reviewed, score, translate
+from scripts.human_review import (
+    dashboard,
+    junk_queue,
+    marks,
+    mixed,
+    mixed_tab,
+    recover,
+    refresh,
+    reviewed,
+    score,
+    translate,
+)
 
 log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
 
@@ -916,16 +929,36 @@ class Handler(BaseHTTPRequestHandler):
             case ["api", "kavita", uid]:
                 links = self.app.kavita(uid)
                 self._json(links if links is not None else {"error": "unknown unit: reload"}, 200 if links else 404)
+            case ["api", "status", *rest]:
+                self._status(rest)
             case ["api", "queue", *rest]:
                 self._get_queue(rest)
             case ["api", "precache", "status"]:
                 self._json(self.app.precache.status)
-            case ["api", "mixed"]:
-                self._json(self.app.tab.listing())
-            case ["api", "mixed", "preview", unit, fid, name]:
-                self._png(self.app.preview(unit, fid, name))
+            case ["api", "mixed", *rest]:
+                self._get_mixed(rest)
             case ["api", "image", uid, ("unit" | "context") as which]:
                 self._png(self.app.image(uid, which))
+            case _:
+                self._json({"error": "not found"}, 404)
+
+    def _status(self, rest: list[str]) -> None:
+        """Serve the Status tab: the snapshot, or a range's charts (an unknown range: 404)."""
+        match rest:
+            case []:
+                self._json(cast("Json", dashboard.snapshot(self.app.cfg)))
+            case ["charts", range_name] if range_name in dashboard.RANGES:
+                self._json(cast("Json", dashboard.charts(self.app.cfg, range_name)))
+            case _:
+                self._json({"error": "not found"}, 404)
+
+    def _get_mixed(self, rest: list[str]) -> None:
+        """Serve the Mixed tab's list or a pair's preview (/api/mixed/...)."""
+        match rest:
+            case []:
+                self._json(self.app.tab.listing())
+            case ["preview", unit, fid, name]:
+                self._png(self.app.preview(unit, fid, name))
             case _:
                 self._json({"error": "not found"}, 404)
 
