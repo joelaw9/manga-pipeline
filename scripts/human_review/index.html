@@ -588,6 +588,7 @@
 </div>
 
 <div class="notice" id="notice"></div>
+<div class="notice" id="actBar"></div>
 <main id="app">Loading...</main>
 
 <div class="modal-backdrop lightbox" id="lightbox">
@@ -1076,6 +1077,7 @@ function renderFocus() {
         <div class="action-group">
           <input type="text" id="noteInput" placeholder="Optional note..." value="${esc(curNote)}" style="width:220px;" />
         </div>
+        <div class="action-group">${actButtonsHtml(item, rep, ids)}</div>
       </div>
 
       ${imgArea}
@@ -1220,8 +1222,51 @@ function openFocus(i) {
 
 // A cluster is a transitive union of agreeing decisions; only the representative's image is shown.
 function confirmClusterAction(ids, action) {
-  return !(UI.mode === "clusters" && ids.length > 1 && (action === "flip" || action === "retire"))
-    || confirm(`Queue ${action.toUpperCase()} for all ${ids.length} members? Only the representative's image is shown; the others may differ.`);
+  return !(UI.mode === "clusters" && ids.length > 1 && ["flip", "retire", "no-train", "clear-no-train"].includes(action))
+    || confirm(`${action.toUpperCase()} all ${ids.length} members at once (1 act, undoable)? Only the representative's image is shown; the others may differ.`);
+}
+
+// Act buttons (plan D5): each runs 1 act at once through the program (re-decide, retire, no-train, undo) over the
+// item's decisions (a cluster's members: all or none); the bar above the list shows the act with its Undo.
+function actButtonsHtml(item, rep, ids) {
+  if (rep.kind === "cut") {
+    return rep.written_by != null
+      ? `<button class="btn" onclick="runAct({ act: 'undo', undo: ${rep.written_by} })" title="Undo the act that wrote this cut decision: all it wrote and retired">Undo act #${rep.written_by}</button>`
+      : `<span style="font-size:12px; color:var(--muted);">Imported cut: no act wrote it, so it has no Undo</span>`;
+  }
+  const other = item.verdict === "junk" ? "keep" : "junk";
+  // the server decides at the click from the sightings now; the reply says which it did
+  const retires = rep.scope === "global" && item.verdict === "junk";
+  const [nt, ntLabel] = rep.no_train ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
+  const list = JSON.stringify(ids);
+  return `<button class="btn" onclick="actOn(${list}, 'flip', '${other}')">Flip → ${other}${retires ? " (retires if seen in no series)" : ""}</button>
+    <button class="btn" onclick="actOn(${list}, 'retire', '${other}')">Retire</button>
+    <button class="btn" onclick="actOn(${list}, '${nt}', '')">${ntLabel}</button>`;
+}
+
+function actOn(ids, action, verdict) {
+  if (confirmClusterAction(ids, action)) runAct({ act: action, ids, verdict });
+}
+
+// A refused act is shown as the program words it; a done one as "act N: what it did" with its Undo (an undo has none).
+async function runAct(body) {
+  const bar = document.getElementById("actBar");
+  let res, json;
+  try {
+    res = await fetch("/api/act", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    json = await res.json();
+  } catch (e) {
+    bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether the act ran. " + e;
+    return;
+  }
+  if (!res.ok) bar.textContent = "Refused: " + (json.error || res.status);
+  else bar.innerHTML = `act ${json.act}: ${esc(json.did)}${json.warning ? " (" + esc(json.warning) + ")" : ""} `
+    + (body.act === "undo" ? "" : `<button class="btn" onclick="runAct({ act: 'undo', undo: ${json.act} })">Undo</button>`);
+  await reloadDataset();
 }
 
 function act(action) {
