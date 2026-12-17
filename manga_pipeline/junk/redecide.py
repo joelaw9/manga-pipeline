@@ -34,6 +34,15 @@ def _rows(conn: db.Connection, ids: Sequence[int]) -> list[db.Row]:
     return rows
 
 
+class Blocked(Refused):
+    """An act refused because written junk keys are still decided the other way; blockers: the deciding decisions."""
+
+    def __init__(self, msg: str, blockers: tuple[int, ...]) -> None:
+        """Store the message and the blockers."""
+        super().__init__(msg)
+        self.blockers = blockers
+
+
 class Step(NamedTuple):
     """What an act does to 1 decision: the series it writes 1 of the new verdict in, and whether it retires it."""
 
@@ -284,18 +293,29 @@ def _apply(conn: db.Connection, command: str, verdict: str, at: str, plan: dict[
 
 
 def _check_result(conn: db.Connection, written: Sequence[store.Decision]) -> None:
-    """Refuse when a written junk key is decided the other way in its series (a keep ranks first: never refused)."""
+    """Refuse when a written junk key is decided the other way in its series (a keep ranks first: never refused).
+
+    The refusal (Blocked) names the decision that decides each such key; re-deciding them in the same act may name
+    more (another keep matching the key, or one matching a key it writes).
+    """
     lookup = store.decisions_of(conn, {w["series_key"] for w in written if w["verdict"] == "junk"})
+    blocking: dict[int, str] = {}
+    keys = 0
     for w in written:
         if w["verdict"] != "junk":
             continue
         deciding = lookup(w["series_key"]).decide(w["kind"], store.parse_key(w["kind"], w["key"]))
         if deciding is not None and deciding["verdict"] != "junk":
-            msg = (
-                f"in series {w['series_key']!r} decision {deciding['id']} ({deciding['verdict']}) still decides that"
-                " key: re-decide it too"
+            keys += 1
+            blocking.setdefault(
+                deciding["id"], f"in series {w['series_key']!r} decision {deciding['id']} ({deciding['verdict']})"
             )
-            raise Refused(msg)
+    if blocking:
+        ids = tuple(sorted(blocking))
+        verb, them = ("decides", "it") if len(ids) == 1 else ("decide", "them")
+        what = "that key" if keys == 1 else "those keys"
+        msg = f"{'; '.join(blocking[i] for i in ids)} still {verb} {what}: re-decide {them} too"
+        raise Blocked(msg, ids)
 
 
 def undo(conn: db.Connection, act: int, at: str) -> int:

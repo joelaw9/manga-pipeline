@@ -554,6 +554,25 @@ def test_a_cut_is_undone_through_the_act_that_wrote_it(site):
 
 
 @budget(load="db", seconds=10)
+def test_a_flip_refused_for_a_near_keep_names_it_as_a_blocker_and_the_retry_with_it_is_1_act(site):
+    _, conn, app, _ = site
+    decide(conn, "T", KEY, "keep")
+    first = conn.execute("SELECT max(id) FROM junk_decision").fetchone()[0]
+    decide(conn, "T", TWIN, "keep")  # near: it decides KEY too, and a keep ranks first
+    twin = conn.execute("SELECT max(id) FROM junk_decision").fetchone()[0]
+    before = rows(conn)
+    status, got = act(app, {"act": "flip", "ids": [first], "verdict": "junk"})
+    assert (status, got["blockers"]) == (409, [twin]), "the refusal names the keep that still decides the key"
+    assert rows(conn) == before, "nothing is written"
+    status, got = act(app, {"act": "flip", "ids": [first, *got["blockers"]], "verdict": "junk"})
+    assert status == 200, "flipped with its blocker: accepted"
+    assert store.act_rows(conn, got["act"], "retired") == [first, twin], "both in 1 act"
+    undo_restores(conn, app, got["act"], before)
+    status, got = act(app, {"act": "no-train", "ids": [999999]})
+    assert (status, "blockers" in got) == (409, False), "another refusal carries no blockers"
+
+
+@budget(load="db", seconds=10)
 def test_a_cluster_act_is_1_act_over_its_members_all_or_none(site):
     _, conn, app, _ = site
     decide(conn, "T", TWIN, "junk")

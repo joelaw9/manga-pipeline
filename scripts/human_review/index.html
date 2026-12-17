@@ -1403,7 +1403,7 @@ async function selFlip() {
   const ids = selIds();
   const to = flipTo(items[0]);
   if (!confirm(`Flip ${items.length} selected item(s) (${ids.length} decisions) to ${to}, as 1 act (1 Undo)?`)) return;
-  if (await runAct({ act: "flip", ids, verdict: to })) selClear();
+  await runAct({ act: "flip", ids, verdict: to }, selClear);
 }
 
 async function selOk() {
@@ -2028,8 +2028,11 @@ function actOn(ids, action, verdict) {
 }
 
 // A refused act is shown as the program words it; a done one as "act N: what it did" with its Undo (an undo has none).
+// A refusal naming blockers (decisions that still decide a written key the other way) offers the same act with them
+// added: 1 act, run only on that click. done: what the caller does once the act ran (the retry's too).
 // Returns whether the act ran.
-async function runAct(body) {
+let ACT_RETRY = null;
+async function runAct(body, done) {
   const bar = document.getElementById("actBar");
   let res, json;
   try {
@@ -2045,10 +2048,16 @@ async function runAct(body) {
   }
   const b = UI.ids ? BATCHES.get(UI.ids) : null;
   if (res.ok && b) for (const u of json.units || []) b.wrote.add(u);  // the rows it wrote stay in the batch's view
-  if (!res.ok) bar.textContent = "Refused: " + (json.error || res.status);
+  if (!res.ok && json.blockers?.length) {
+    ACT_RETRY = { body: { ...body, ids: [...new Set([...body.ids, ...json.blockers])] }, done };
+    const named = json.blockers.map(i => "#" + i).join(", ");
+    const label = json.blockers.length > 3 ? `${json.blockers.length} more decisions` : named;
+    bar.innerHTML = `Refused: ${esc(json.error)} <button class="btn flip" onclick="runAct(ACT_RETRY.body, ACT_RETRY.done)" title="Flip again with ${named} too: 1 act, 1 Undo">Flip with ${label} too</button>`;
+  } else if (!res.ok) bar.textContent = "Refused: " + (json.error || res.status);
   else bar.innerHTML = `act ${json.act}: ${esc(json.did)}${json.warning ? " (" + esc(json.warning) + ")" : ""} `
     + (body.act === "undo" ? "" : `<button class="btn" onclick="runAct({ act: 'undo', undo: ${json.act} })">Undo</button>`);
   await reloadDataset();
+  if (res.ok) done?.();
   return res.ok;
 }
 
