@@ -20,3 +20,4 @@ def parse_shard(text: str) -> tuple[int, int]:
 def in_shard(nodeid: str, index: int, count: int) -> bool:
     """Return whether the test with this node id is in shard `index` of `count` (1-based)."""
     return zlib.crc32(nodeid.encode()) % count == index - 1
+import os
