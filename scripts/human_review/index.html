@@ -498,6 +498,14 @@
     word-break: break-all;
   }
 
+  #queueBar { display: none; }
+  body.queue-view #queueBar { display: flex; }
+  body.queue-view .toolbar:not(#queueBar) > :not(#viewSeg) { display: none; }
+  .badge.q-held { background: var(--warn-bg); color: var(--warn); border: 1px solid rgba(245,158,11,0.4); text-transform: none; }
+  .badge.q-offered { background: rgba(167,139,250,0.16); color: #c4b5fd; text-transform: none; }
+  .badge.q-review { background: var(--accent-bg); color: var(--accent); text-transform: none; }
+  .badge.q-queued { background: var(--panel-2); color: var(--muted); text-transform: none; }
+  .q-chapter { padding: 12px; margin-bottom: 12px; }
   .mx-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; overflow: hidden; }
   .mx-file { border-top: 1px solid var(--border); padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; }
   .mx-file img { max-width: 100%; max-height: 60vh; cursor: zoom-in; box-shadow: 0 0 0 1px rgba(255,255,255,0.12); }
@@ -548,6 +556,7 @@
   <div class="seg" id="viewSeg">
     <button data-vw="focus" class="active">Focus <span class="kbd">G</span></button>
     <button data-vw="gallery">Gallery</button>
+    <button data-vw="queue" title="The open junk candidates and the needs_human junk chapters: decide them as junk decide does">Queue</button>
     <button data-vw="mixed" title="Claude's proposed cuts for the mixed marks' files">Mixed</button>
     <button data-vw="status" title="The pipeline now: workers, stages, charts over time (read only)">Status</button>
   </div>
@@ -620,6 +629,31 @@
   <button class="btn" id="precacheBtn" title="Recover the images of the next 20 imageless items in this view, in the background">Recover next 20</button>
 </div>
 
+<div class="toolbar" id="queueBar">
+  <div class="seg" id="qShowSeg">
+    <button data-qs="candidates" class="active">Candidates</button>
+    <button data-qs="held" title="The junk-stage chapters held for a person, with their reasons">Needs human</button>
+  </div>
+  <select id="qStateSel" title="Filter by state">
+    <option value="all">State: All</option>
+    <option value="held">Held (unsure or stuck)</option>
+    <option value="offered">Offered</option>
+    <option value="queued">Queued</option>
+    <option value="review">In Claude's review</option>
+  </select>
+  <select id="qSeriesSel" title="Filter by series"><option value="all">Series: All</option></select>
+  <select id="qKindSel" title="Filter by unit kind">
+    <option value="all">Kind: All</option>
+    <option value="block">block</option>
+    <option value="probe">probe</option>
+    <option value="piece">piece</option>
+    <option value="page">page</option>
+    <option value="frame">frame</option>
+    <option value="band">band</option>
+  </select>
+  <button class="btn" onclick="loadQueue()">Reload</button>
+</div>
+
 <div class="notice" id="notice"></div>
 <div class="notice" id="actBar"></div>
 <main id="app">Loading...</main>
@@ -655,6 +689,10 @@ const UI = {
   img: "all",
   search: "",
   range: "7d",  // the Status tab's chart range
+  qshow: "candidates",  // the Queue view's list and filters (plan queue-review)
+  qstate: "all",
+  qseries: "all",
+  qkind: "all",
 };
 const DEFAULT_UI = { ...UI };
 let SELECTED = new Set();  // gallery selection: item keys (itemKey)
@@ -871,7 +909,7 @@ function applyFilters(keepCurrentId = false) {
   if (want && UI.view === "gallery") PAGE = want.page;
   else if (!(keepCurrentId && UI.view === "gallery")) PAGE = Math.floor(IDX / PAGE_SIZE);
   const shown = new Set(FILTERED.map(itemKey));
-  const sig = JSON.stringify({ ...UI, view: null });
+  const sig = JSON.stringify({ ...UI, view: null, qshow: null, qstate: null, qseries: null, qkind: null });
   if (sig !== LIST_SIG) { SELECTED.clear(); LAST_SEL = null; }
   LIST_SIG = sig;
   SELECTED = new Set([...SELECTED].filter(k => shown.has(k)));
@@ -1632,24 +1670,27 @@ function readHash() {
   const page = Number(p.get("page"));
   WANT = { item: p.has("item") && Number.isInteger(item) ? item : null, page: Number.isInteger(page) && page > 0 ? page - 1 : 0 };
   IDX = 0;
-  for (const [id, attr, key] of [["verdictSeg", "v", "verdict"], ["modeSeg", "m", "mode"], ["viewSeg", "vw", "view"]]) {
+  for (const [id, attr, key] of [["verdictSeg", "v", "verdict"], ["modeSeg", "m", "mode"], ["viewSeg", "vw", "view"], ["qShowSeg", "qs", "qshow"]]) {
     const buttons = [...document.querySelectorAll(`#${id} button`)];
     if (!buttons.some(b => b.dataset[attr] === UI[key])) UI[key] = DEFAULT_UI[key];
     buttons.forEach(b => b.classList.toggle("active", b.dataset[attr] === UI[key]));
   }
-  for (const [id, key] of SELECTS) {
+  for (const [id, key] of [...SELECTS, ...QSELECTS]) {
     const el = document.getElementById(id);
     el.value = UI[key];
     if (el.value !== UI[key]) { UI[key] = DEFAULT_UI[key]; el.value = UI[key]; }
   }
   document.getElementById("searchInput").value = UI.search;
   if (!STATUS_RANGES.includes(UI.range)) UI.range = DEFAULT_UI.range;
+  if (QDATA) fillSeriesSel();
 }
 
 function render() {
   updateHeaderStats();
   updatePageTone();
+  document.body.classList.toggle("queue-view", UI.view === "queue");
   if (UI.view === "focus") renderFocus();
+  else if (UI.view === "queue") renderQueue();
   else if (UI.view === "mixed") renderMixed();
   else if (UI.view === "status") {
     // fetched on entering the tab, a range change and Refresh only (plan E1: on demand); a dataset reload redraws
@@ -1956,6 +1997,187 @@ function autoReload() {
   else reloadDataset();
 }
 
+// The Queue view (plan queue-review): the open junk candidates (open_rows order) and the junk-stage needs_human
+// chapters, read live from /api/queue. A decision is junk decide's, as a person: all or none.
+let QDATA = null;  // /api/queue's reply
+const QSEL = new Map();  // selected candidate id -> its marked verdict (junk, keep or null)
+const QSTATES = { held: "held", offered: "offered", review: "in Claude's review", queued: "queued" };
+
+async function loadQueue() {
+  const res = await fetch("/api/queue");
+  const raw = await res.json();
+  if (!res.ok) { document.getElementById("app").textContent = "Could not load the queue: " + (raw.error || res.status); return; }
+  QDATA = raw;
+  const open = new Set(raw.items.map(c => c.id));
+  for (const id of [...QSEL.keys()]) if (!open.has(id)) QSEL.delete(id);
+  fillSeriesSel();
+  if (UI.view === "queue") renderQueue();
+}
+
+// the series of the open candidates; a series the URL names with none open now is kept as an option of its own
+function fillSeriesSel() {
+  const el = document.getElementById("qSeriesSel");
+  const series = [...new Map(QDATA.items.map(c => [c.series_key, c.series])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  if (UI.qseries !== "all" && !series.some(([k]) => k === UI.qseries)) series.push([UI.qseries, UI.qseries + " (none open)"]);
+  el.innerHTML = `<option value="all">Series: All</option>` + series.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join("");
+  el.value = UI.qseries;
+}
+
+function qMatch(c) {
+  return (UI.qstate === "all" || c.state === UI.qstate) && (UI.qseries === "all" || c.series_key === UI.qseries)
+    && (UI.qkind === "all" || c.kind === UI.qkind);
+}
+
+function renderQueue() {
+  const app = document.getElementById("app");
+  if (!QDATA) { app.textContent = "Loading the queue..."; loadQueue(); return; }
+  const byId = new Map(QDATA.items.map(c => [c.id, c]));
+  const shown = QDATA.items.filter(qMatch);
+  const head = `<div class="focus-nav" style="margin:0 0 12px;"><span style="color:var(--muted);"><b>${shown.length}</b> of <b>${QDATA.items.length}</b> open candidates shown · <b>${QDATA.chapters.length}</b> needs_human junk chapters · review limit ${QDATA.review_limit}</span></div>
+    <div class="sel-bar" id="qSelBar">${qSelBarHtml()}</div>`;
+  if (UI.qshow === "held") {
+    app.innerHTML = head + (QDATA.chapters.map(ch => heldChapterHtml(ch, byId)).join("")
+      || `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No junk chapter needs a person.</div>`);
+    return;
+  }
+  app.innerHTML = head + (shown.length ? `<div class="gallery-grid">${shown.map(qCardHtml).join("")}</div>`
+    : `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No open candidates match.</div>`);
+}
+
+function qCardHtml(c) {
+  const sel = QSEL.has(c.id), marked = QSEL.get(c.id);
+  const ml = c.ml ? `<span class="badge meta" title="the stored prediction (${esc(c.ml.outcome)})">ML ${esc(c.ml.verdict)} ${c.ml.prob.toFixed(2)}</span>` : "";
+  const bundle = c.bundle.length ? ` · <span class="badge meta">bundle of ${c.bundle.length}</span> <button class="btn" style="padding:1px 6px;font-size:11px;" onclick="qSelectBundle(${c.id})">select bundle</button>` : "";
+  return `<div class="g-card${sel ? " selected" : ""}" data-q="${c.id}">
+    <label class="g-sel-wrap" title="Select"><input type="checkbox" class="g-sel" aria-label="Select candidate ${c.id}" ${sel ? "checked" : ""} onclick="qToggle(${c.id}, this.checked)" /></label>
+    <div class="g-thumb" style="cursor:zoom-in;" title="Click: the context image" onclick="openLightbox('/api/queue/image/${c.id}/context')">
+      <img loading="lazy" src="/api/queue/image/${c.id}/unit" alt="unit" onerror="this.outerHTML='No image'" />
+    </div>
+    <div class="g-body">
+      <div class="badges">
+        <span class="badge meta">#${c.id}</span>
+        <span class="badge meta">${esc(c.kind)}</span>
+        <span class="badge q-${c.state}">${QSTATES[c.state]}${c.state === "held" ? (c.unsure ? ": unsure" : ": stuck") : ""}</span>
+        ${ml}
+        <span class="q-mark">${qMarkHtml(marked)}</span>
+      </div>
+      <div class="g-title" title="${esc(c.series_key)}">${esc(c.series)}</div>
+      <div style="color:var(--muted); font-size:11px;">${esc(c.reason)}</div>
+      <div style="color:var(--muted); font-size:11px;">reviews ${c.reviews} · chapters ${c.chapters.join(" ") || "-"}${bundle}</div>
+      ${c.spans ? `<div style="font-size:11px;" title="Draw its units' span sheets, for a unit that needs a cut"><code>${esc(c.spans)}</code></div>` : ""}
+    </div>
+    <div class="g-actions">
+      <button class="btn flip" onclick="qCard(${c.id}, 'junk')">Junk</button>
+      <button class="btn ok" onclick="qCard(${c.id}, 'keep')">Keep</button>
+    </div>
+  </div>`;
+}
+
+function heldChapterHtml(ch, byId) {
+  const cards = ch.open.map(id => byId.get(id)).filter(Boolean);
+  return `<div class="focus-card q-chapter">
+    <div><b>${esc(ch.what)}</b></div>
+    <div style="color:var(--muted); font-size:12px; margin-top:4px;">fix: <code>${esc(ch.fix)}</code>${ch.candidate_hold ? "" : " · held for another reason: decide its candidates, if any, in Candidates"}</div>
+    ${ch.ready ? `<div style="margin-top:6px;">No candidate it lists is open: <code>retry ${ch.id}</code> or <button class="btn primary" onclick="qReady(${ch.id})">Ready</button></div>` : ""}
+    ${cards.length ? `<div class="gallery-grid" style="margin-top:8px;">${cards.map(qCardHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function qMarkHtml(marked) {
+  return marked ? `<span class="badge ${marked}">→ ${marked}</span>` : "";
+}
+
+// the checkboxes, marks and bar repainted in place: a whole render would fetch every thumbnail again
+function qPaint() {
+  document.querySelectorAll(".g-card[data-q]").forEach(card => {
+    const id = Number(card.dataset.q);
+    card.classList.toggle("selected", QSEL.has(id));
+    card.querySelector(".g-sel").checked = QSEL.has(id);
+    card.querySelector(".q-mark").innerHTML = qMarkHtml(QSEL.get(id));
+  });
+  document.getElementById("qSelBar").innerHTML = qSelBarHtml();
+}
+
+function qToggle(id, on) {
+  if (on) QSEL.set(id, QSEL.get(id) ?? null); else QSEL.delete(id);
+  qPaint();
+}
+
+// the bundle's members shown now: a candidate is never selected unseen
+function qSelectBundle(id) {
+  const shown = new Set([...document.querySelectorAll(".g-card[data-q]")].map(card => Number(card.dataset.q)));
+  for (const m of QDATA.items.find(c => c.id === id).bundle) if (shown.has(m) && !QSEL.has(m)) QSEL.set(m, null);
+  qPaint();
+}
+
+// A selected card's Junk or Keep marks it; an unselected card's decides it at once.
+function qCard(id, verdict) {
+  if (QSEL.has(id)) { QSEL.set(id, verdict); qPaint(); }
+  else qDecide([[id, verdict]]);
+}
+
+// a new list or filter clears the selection: bulk decisions take only cards in view
+function qFilter(key, value) {
+  UI[key] = value;
+  QSEL.clear();
+  PUSH = true;
+  render();
+}
+
+function qSelBarHtml() {
+  if (!QSEL.size) return "";
+  const all = [...QSEL.values()].every(v => v);
+  return `<span><b>${QSEL.size}</b> selected</span>
+    <button class="btn flip" onclick="qSelAll('junk')">Junk all</button>
+    <button class="btn ok" onclick="qSelAll('keep')">Keep all</button>
+    <button class="btn primary" onclick="qDecide([...QSEL])" ${all ? "" : `disabled title="Mark each selected card Junk or Keep first"`}>Decide as marked</button>
+    <button class="btn" onclick="QSEL.clear(); qPaint()">Clear selection</button>
+    <span style="color:var(--muted); font-size:11px;">a selected card's Junk / Keep marks it; all or none</span>`;
+}
+
+function qSelAll(verdict) {
+  if (confirm(`Decide all ${QSEL.size} selected candidate(s) ${verdict}?`)) qDecide([...QSEL.keys()].map(id => [id, verdict]));
+}
+
+// A refused decision is shown as the program words it and nothing is written; a done one with the chapters it readied.
+async function qDecide(items) {
+  const bar = document.getElementById("actBar");
+  let res, out;
+  try {
+    res = await fetch("/api/queue/decide", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) });
+    out = await res.json();
+  } catch (e) {
+    bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether it was decided. " + e;
+    return;
+  }
+  if (res.status >= 500) bar.textContent = "The server failed: reload to see whether it was decided. " + (out.error || res.status);
+  else if (!res.ok) bar.textContent = "Refused, nothing decided: " + (out.error || res.status);
+  else {
+    const lines = [`decided ${out.decided.join(" ")} as a person` + (out.ready.length ? `; chapter(s) ${out.ready.join(" ")} ready again` : "")];
+    lines.push(...out.overrides);
+    if (out.ready_error) lines.push(`readying failed (the decision stands; Needs human shows Ready): ${out.ready_error}`);
+    if (out.warning) lines.push(out.warning);
+    bar.innerHTML = lines.map(esc).join("<br>");
+    for (const [id] of items) QSEL.delete(id);
+    reloadDataset();  // the Decisions views list the new rows
+  }
+  await loadQueue();
+}
+
+async function qReady(chapter) {
+  const bar = document.getElementById("actBar");
+  let res, out;
+  try {
+    res = await fetch("/api/queue/ready", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chapter }) });
+    out = await res.json();
+  } catch (e) {
+    bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether it ran. " + e;
+    return;
+  }
+  bar.textContent = res.ok ? `chapter ${chapter} ready again` : "Refused: " + (out.error || res.status);
+  await loadQueue();
+}
+
 // Wire controls
 document.querySelectorAll("#verdictSeg button").forEach(b => b.onclick = () => {
   UI.verdict = b.dataset.v;
@@ -1976,6 +2198,7 @@ const SELECTS = [
   ["sortSel", "sort"], ["mlSel", "ml"], ["bandSel", "band"], ["deciderSel", "decider"], ["scopeSel", "scope"],
   ["kindSel", "kind"], ["statusSel", "status"], ["imgSel", "img"],
 ];
+const QSELECTS = [["qStateSel", "qstate"], ["qKindSel", "qkind"]];  // the Queue's: no Focus or gallery reset
 for (const [id, key] of SELECTS) {
   document.getElementById(id).onchange = e => { UI[key] = e.target.value; IDX = 0; PUSH = true; applyFilters(); };
 }
@@ -1985,6 +2208,11 @@ document.getElementById("searchInput").oninput = e => {
   searchTimer = setTimeout(() => { UI.search = e.target.value; IDX = 0; applyFilters(); }, 180);  // typing: no entry per pause
 };
 document.getElementById("precacheBtn").onclick = precacheNext;
+document.querySelectorAll("#qShowSeg button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#qShowSeg button").forEach(x => x.classList.toggle("active", x === b));
+  qFilter("qshow", b.dataset.qs);
+});
+for (const [id, key] of [...QSELECTS, ["qSeriesSel", "qseries"]]) document.getElementById(id).onchange = e => qFilter(key, e.target.value);
 document.getElementById("lightbox").onclick = () => document.getElementById("lightbox").classList.remove("open");
 
 document.addEventListener("keydown", e => {

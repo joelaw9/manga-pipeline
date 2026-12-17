@@ -14,6 +14,7 @@ from manga_pipeline import preflight
 
 from tests import base_cfg, pg, timing
 from tests.fakes import convert as fake_convert
+from tests.shard import in_shard, parse_shard
 
 TIMINGS = Path(__file__).resolve().parent.parent / "state" / "test-timings.json"
 _rows, _tags = {}, {}
@@ -88,8 +89,9 @@ def reset_logging():
 
 
 def pytest_addoption(parser):
-    """Add --vship PATH: the real Vship library, which runs the gpu tests."""
+    """Add --vship PATH (the real Vship library, which runs the gpu tests) and --shard I/N (tests/shard.py)."""
     parser.addoption("--vship", default=None, help="path of the real Vship library: runs the gpu tests")
+    parser.addoption("--shard", type=parse_shard, default=None, help="I/N: run only the I-th of N parts of the tests")
 
 
 def _runs_tests(config):
@@ -170,10 +172,19 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_collection_modifyitems(config, items):
-    """Record every collected test's time budget (tests/timing.py); an xdist worker also sends it with the reports.
+    """Deselect the tests outside --shard's part, then record each test's time budget (tests/timing.py).
 
-    Only a worker adds it to user_properties, and only for a tagged test: a serial run's JUnit output stays clean.
+    An xdist worker also sends the budget with the reports. Only a worker adds it to user_properties, and only for a
+    tagged test: a serial run's JUnit output stays clean.
     """
+    shard = config.getoption("--shard")
+    if shard is not None:
+        kept, outside = [], []
+        for item in items:
+            (kept if in_shard(item.nodeid, *shard) else outside).append(item)
+        if outside:
+            config.hook.pytest_deselected(items=outside)
+            items[:] = kept
     for item in items:
         tag = timing.budget_for(getattr(item, "obj", None), getattr(item, "cls", None))
         _tags[item.nodeid] = tag

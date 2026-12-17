@@ -32,7 +32,7 @@ Commands: `intake`, `process`, `export` (the 3 parts, each on its own timer), `s
 python -m pytest -q -n auto
 ```
 
-Affected tests only, for iterating (pytest-testmon); the full suite runs before a merge:
+Affected tests only, for iterating (pytest-testmon); CI runs the full suite on every pull request push:
 
 ```bash
 python -m pytest -q --testmon
@@ -46,7 +46,7 @@ Any key can also come from an environment variable, `MANGA_PIPELINE_` plus the k
 
 ## Merging
 
-`main` changes only through a pull request whose 2 required checks (`.github/workflows/tests.yml`) pass: `tests` (lint, format, types, import contracts, dead code, the full test suite on Windows) and `tests-linux` (the full test suite on Linux); its `audit` job (pip-audit, on every PR and weekly) is not required. Once the repo is on GitHub, apply the rule once with the GitHub CLI from the project folder. GitHub enforces it on public repos, and on private ones only with GitHub Pro or a paid organization plan:
+`main` changes only through a pull request whose 2 required checks (`.github/workflows/tests.yml`) pass: `tests` (lint, format, types, import contracts, dead code, the full test suite on Windows) and `tests-linux` (the gitleaks history scan, the full test suite on Linux), each job gathering its shards' results; its `audit` job (pip-audit, on every PR and weekly) is not required. Once the repo is on GitHub, apply the rule once with the GitHub CLI from the project folder. GitHub enforces it on public repos, and on private ones only with GitHub Pro or a paid organization plan:
 
 ```bash
 gh api --method POST "repos/{owner}/{repo}/rulesets" --input .github/rulesets/main.json
@@ -58,7 +58,7 @@ To update a ruleset that already exists, send the file with a `PUT` on its id, w
 gh api --method PUT "repos/{owner}/{repo}/rulesets/RULESET_ID" --input .github/rulesets/main.json
 ```
 
-Locally, git hooks in `.githooks/` run the full test suite before every merge commit and squash commit; a failing suite refuses the commit. A fast-forward creates no commit and runs no hook: `git merge --ff` / `--ff-only` and `git pull` (fast-forward only here) move a branch without the suite, so merge branches with a plain `git merge BRANCH`. The scaffold turns the hooks on; a fresh clone needs:
+Locally, git hooks in `.githooks/` run the static checks (lint, format, types, import contracts, dead code) before every merge commit and squash commit; a failing check refuses the commit. A fast-forward creates no commit and runs no hook: `git merge --ff` / `--ff-only` and `git pull` (fast-forward only here) move a branch without them, so merge branches with a plain `git merge BRANCH`. The scaffold turns the hooks on; a fresh clone needs:
 
 ```bash
 git config core.hooksPath .githooks
@@ -72,7 +72,7 @@ git config merge.ff false
 git config pull.ff only
 ```
 
-`merge.ff false` makes a plain `git merge` create a merge commit, so the hook runs; a squash merge then needs `git merge --squash --ff BRANCH` (the suite runs when you commit it). An abandoned squash leaves `.git/SQUASH_MSG`, and every commit runs the suite until `git reset` removes it.
+`merge.ff false` makes a plain `git merge` create a merge commit, so the hook runs; a squash merge then needs `git merge --squash --ff BRANCH` (the checks run when you commit it). An abandoned squash leaves `.git/SQUASH_MSG`, and every commit runs the checks until `git reset` removes it.
 
 ## Preflight
 
