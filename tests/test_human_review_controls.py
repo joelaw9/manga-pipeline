@@ -4,6 +4,7 @@ Requests go through the handler in memory (test_human_review_server's exchange);
 """
 
 import json
+import re
 import sys
 import threading
 from contextlib import closing
@@ -125,10 +126,11 @@ def test_with_locks_off_pause_and_stop_are_refused_as_state_pause(site, action):
 @budget(load="db", seconds=10)
 def test_the_cli_and_the_tab_share_the_refusals(site, capsys):
     cfg, _, _, _ = site
-    with pytest.raises(errors.Refused, match="not paused"):
+    with pytest.raises(errors.Refused, match=r"^the automation is not paused$"):
         cli.state_resume(cfg, cli.argparse.Namespace())
     cfg["lock"]["enabled"] = False
-    with pytest.raises(errors.Refused, match=r"lock\.enabled is false"):
+    refusal = "lock.enabled is false: with no locks, state pause cannot tell when the scheduled runs have ended"
+    with pytest.raises(errors.Refused, match=f"^{re.escape(refusal)}$"):
         cli.state_pause(cfg, cli.argparse.Namespace(stop_runs=False))
     assert capsys.readouterr().out == "", "refused before anything is printed"
 
@@ -236,7 +238,8 @@ def test_a_chunk_over_rebuild_max_or_not_ids_is_refused_and_runs_nothing(site, m
     _, _, app, fake = site
     monkeypatch.setattr(dashboard, "REBUILD_MAX", 2)
     status, reply = control(app, "rebuild", {"ids": [1, 2, 3]})
-    assert (status, reply["error"]) == (409, "a chunk is 1 to 2 distinct file ids, not 3")
+    assert (status, reply["error"]) == (409, "a chunk is 1 to 2 file ids, not 3")
+    assert control(app, "rebuild", {"ids": [1, 1]}) == (409, {"error": "a chunk names a file twice"})
     assert control(app, "rebuild", {"ids": ["1"]})[0] == 400, "ids are integers"
     assert control(app, "rebuild", {"ids": []})[0] == 409, "an empty chunk"
     assert fake.argv == [], "nothing ran"

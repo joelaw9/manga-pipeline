@@ -429,7 +429,8 @@ def charts(cfg: config.Config, range_name: str) -> Charts:
 
 # ---------------------------------------------------------------- the controls (plan status-controls, E2)
 
-# A chunk of rebuilds: about 2 min at Celestia's 0.3 s a file over SMB (plan step 0), inside a browser's reply timeout.
+# A chunk of rebuilds: about 2 min at Celestia's 0.3 s a file over SMB (the plan's measurement; the LXC's is step 2's
+# check), inside a browser's reply timeout.
 REBUILD_MAX = 400
 # The files of ids that have an open rebuild chapter now (workflow.REBUILD).
 REBUILT = db.sql.SQL(
@@ -545,8 +546,11 @@ class Controls:
 
     def rebuild(self, ids: list[int]) -> Rebuilt:
         """Run `rewrite rebuild ID...` over 1 chunk; errors.Refused over REBUILD_MAX ids or while another chunk runs."""
-        if not ids or len(ids) > REBUILD_MAX or len(set(ids)) != len(ids):
-            msg = f"a chunk is 1 to {REBUILD_MAX} distinct file ids, not {len(ids)}"
+        if not ids or len(ids) > REBUILD_MAX:
+            msg = f"a chunk is 1 to {REBUILD_MAX} file ids, not {len(ids)}"
+            raise errors.Refused(msg)
+        if len(set(ids)) != len(ids):
+            msg = "a chunk names a file twice"
             raise errors.Refused(msg)
         if not self._rebuild.acquire(blocking=False):
             msg = "a rebuild runs now: wait for it"

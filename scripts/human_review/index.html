@@ -1486,7 +1486,7 @@ function stControls(now) {
   const state = now.paused
     ? `<span class="st-pill st-grey">paused</span> since ${esc(now.paused)}; ${now.waiting} scheduled run(s) still running (Refresh to see it fall to 0)`
     : `<span class="st-pill st-green">running</span> ${now.waiting} scheduled run(s) running now`;
-  const button = (action, label, line, cls = "") => `<button class="btn ${cls}" ${ST_BUSY ? "disabled" : ""} onclick="stPause('${action}')">${label} <code>${line}</code></button>`;
+  const button = (action, label, line, cls = "") => `<button class="btn ${cls}" onclick="stPause('${action}')">${label} <code>${line}</code></button>`;
   return `<div class="st-card"><h3>Controls</h3>
     <div class="st-ctl">Automation: ${state}</div>
     <div class="st-ctl">${button("pause", "Pause", "state pause", "retire")}${button("stop", "Stop runs", "state pause --stop-runs", "flip")}${button("resume", "Resume", "state resume", "ok")}
@@ -1505,6 +1505,7 @@ async function stPost(action, body = {}) {
 function stSay(html) {
   const bar = document.getElementById("stBar");
   if (bar) bar.innerHTML = html;
+  else alert(html.replace(/<[^>]*>/g, ""));
 }
 
 async function stPause(action) {
@@ -1519,7 +1520,7 @@ async function stPause(action) {
   try { out = await stPost(action); } catch (e) { stSay("No reply from the server: " + esc(e)); return; }
   const { res, json } = out;
   let said;
-  if (!res.ok) said = "Refused: " + esc(json.error || res.status);
+  if (!res.ok) said = (res.status === 409 ? "Refused: " : "Failed: ") + esc(json.error || res.status);
   else if (action === "resume") said = esc(json.did);
   else {
     said = `automation paused since ${esc(json.paused)}; ${json.waiting} scheduled run(s) still running`;
@@ -1609,12 +1610,13 @@ async function stRebuild() {
     try { out = await stPost("rebuild", { ids: chunk }); } catch (e) { LATE.log.push("no reply from the server: " + e); break; }
     const { res, json } = out;
     LATE.log.push(`$ rewrite rebuild ${chunk.join(" ")}`);
-    if (!res.ok) { LATE.log.push("refused: " + (json.error || res.status)); break; }
-    LATE.log.push(json.output.trimEnd() + `\n(exit ${json.exit === null ? "timed out" : json.exit}${json.exit === 1 ? ": some files not queued" : ""})`);
+    if (!res.ok) { LATE.log.push((res.status === 409 ? "refused: " : "failed (run Junk late again to see what was queued): ") + (json.error || res.status)); break; }
+    const reported = json.exit === 1 && json.output.startsWith("rebuilds queued ");  // else exit 1 is a failure
+    LATE.log.push(json.output.trimEnd() + `\n(exit ${json.exit === null ? "timed out" : json.exit}${reported ? ": some files not queued" : ""})`);
     for (const id of json.rebuilt) { LATE.rebuilt.add(id); LATE.selected.delete(id); }
     LATE.opened = json.opened;
     if (UI.view === "status") drawStatus();
-    if (json.exit !== 0 && json.exit !== 1) break;  // timed out or the command failed: the rest wait
+    if (json.exit !== 0 && !reported) break;  // timed out or the command failed: the rest wait
   }
   ST_BUSY = "";
   if (UI.view === "status") drawStatus();
