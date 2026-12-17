@@ -798,9 +798,10 @@ def test_step_0040_names_each_series_by_its_first_folder_and_a_later_folder_leav
         "0040_series_rules_key.sql",
         "0075_junk_refill.sql",
         "0085_sql_audit_indexes.sql",
+        "0106_scan_watermarks_own.sql",
     )
     with monkeypatch.context() as m:
-        schema_without(tmp_path, m, *steps)  # 0075 and 0085 read rules_key
+        schema_without(tmp_path, m, *steps)  # 0075, 0085 and 0106 read rules_key
         old = db.connect(cfg)
         for name, folder in (
             ("win", r"C:\lib\Solo Leveling"),
@@ -1042,6 +1043,40 @@ def test_2_other_series_agreeing_decide_a_unit_of_a_series_with_none(verdict):
     )
     assert store.agreeing(got) == (1, 2), "the stand-in names both agreeing decisions"
     assert present(of(rows).decide("probe", UNIT))["verdict"] == verdict, "block and probe decisions agree on a probe"
+
+
+@budget()
+def test_rows_matching_holds_every_matching_row_of_the_kinds_global_and_ml_too_and_agreeing_rows_drops_those():
+    rows = [
+        stored(1, "A", "block", sig(), "junk"),
+        stored(2, store.GLOBAL, "probe", sig((flip(T, 1),)), "keep"),
+        stored(3, "B", "block", sig(), "junk", decider=store.ML),
+        stored(4, "A", "cut", sig(), "junk"),
+        stored(5, "A", "block", sig(FAR_TILES[:1]), "junk"),
+        stored(6, "A", "page", sig(), "junk"),
+    ]
+    idx = store.index_of(rows)
+    got = [r["id"] for r in idx.rows_matching(("block", "probe"), UNIT)]
+    assert got == [3, 1, 2], "kind by kind, newest id first: the series', the global and the `ml` row; no far key"
+    assert idx.rows_matching(("cut",), UNIT) == [], "a cut row is never looked up by key"
+    assert [r["id"] for r in idx.agreeing_rows(("block", "probe"), UNIT)] == [1], "no global or `ml` row agrees"
+
+
+@budget()
+def test_rows_matching_gives_the_same_rows_from_the_bins_and_from_the_kind_table(monkeypatch):
+    """The bins answer a signature key with few binned rows, the kind's table with more: the same rows, in order."""
+    rows = [
+        stored(i, f"S{i % 5}", ("block", "probe", "band")[i % 3], sig((flip(T, i % 14),), aspect), "junk")
+        for i, aspect in enumerate((0.95 + 0.001 * n for n in range(100)), start=1)
+    ]
+    idx = store.index_of(rows)
+    units = [((flip(T, bits),), aspect) for bits in (0, 3, 9) for aspect in (0.94, 0.97, 1.0, 1.03)]
+    answers = {}
+    for scan_max in (0, len(rows)):
+        monkeypatch.setattr(store, "BIN_SCAN_MAX", scan_max)
+        answers[scan_max] = [[r["id"] for r in idx.rows_matching(("block", "probe", "band"), u)] for u in units]
+    assert answers[0] == answers[len(rows)], "bins and tables find the same rows, kind by kind, newest id first"
+    assert sum(map(len, answers[0])) > len(units), "the units match rows: the comparison is not of empty answers"
 
 
 def unit_chain(*segments_of_versions):

@@ -1,306 +1,303 @@
-"""`junk late` (SPEC "Junk decisions", decision commands): the published files whose junk edit is late.
+"""`junk late` (SPEC "Junk decisions", decision commands): the published files decided under decisions changed since.
 
-A file is late when the junk decide run again on its deciding chapter's kept scan (chapter_edit.scan) with today's
-decisions, watermarks and cut decisions removes other pixels than its edit (differences: rows, pages, bands, joins,
-split, blanks; a decision id alone is none). Its files are those `rewrite rebuild` takes but for the original
-(conversions.REBUILD_TAKES) whose junk_chapter has a kept scan. The database is read series by series, each in 1 short
-snapshot ended before any share read; a strip render extracts the file's original into
-<paths.scratch>/junk-late/<pid>/, removed when the file is done. Read only: it writes nothing and queues nothing.
+A file is listed when a decision of its series or global whose activity at its kept scan's time differs from now
+(active_at) matches a unit of its kept scan or a tail piece its edit removed, when a strip's tail pieces measured at
+decide may meet a changed piece decision, when a cut decision its strip edit names is gone, when a watermark key
+learned since matches a strip unit, or when its series' layout changed (reasons, pure). Its files are those `rewrite
+rebuild` takes but for the original (conversions.REBUILD_TAKES) whose junk_chapter has a kept scan. 1 snapshot reads it
+all, from the database alone: no file is read, no pixel decoded, no decide run. Read only: it writes nothing and queues
+nothing.
 """
 
-import os
-import shutil
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Sequence
+from datetime import timedelta
 from typing import NamedTuple
 
-from PIL import Image
-
-from manga_pipeline import archive, config, conversions, db, errors, images, page_store, strip, workflow
+from manga_pipeline import config, conversions, db, errors, images, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
-from manga_pipeline.junk import anchored, chapter_scan, ocr, store
+from manga_pipeline.junk import anchored, chapter_scan, store
 from manga_pipeline.stages import junk as junk_stage
 
-FOLDER = "junk-late"  # below paths.scratch: each run's folder, <pid>
+MARGIN = timedelta(seconds=10)  # a decide reads its decisions this long at most before Done stamps scan_at
+SHOWN = 5  # changed decisions a line names; the rest are counted
 
 # The candidate files f of series s, with their deciding chapter's edit row e holding a kept scan
 CANDIDATES = sql.SQL("""FROM published_file f JOIN series s ON s.id = f.series_id
     JOIN chapter_edit e ON e.chapter_id = f.junk_chapter
     WHERE e.scan IS NOT NULL AND {takes}""").format(takes=conversions.REBUILD_TAKES)
 
+# Every decision whose state may differ between %(since)s and now: written, superseded, retired or restored after it
+CHANGED = """SELECT d.id, d.series_key, d.kind, d.key, d.verdict, d.decider, d.chain IS NOT NULL AS chained,
+    d.decided_at, d.superseded_by IS NULL AND d.retired_by IS NULL AS active,
+    (SELECT n.decided_at FROM junk_decision n WHERE n.id = d.superseded_by) AS superseded_at,
+    (SELECT coalesce(jsonb_agg(jsonb_build_array(a.at, r.change) ORDER BY a.at, a.id), '[]'::jsonb)
+        FROM junk_act_row r JOIN junk_act a ON a.id = r.act
+        WHERE r.decision = d.id AND r.change IN ('retired', 'restored')) AS events
+    FROM junk_decision d WHERE d.decided_at > %(since)s
+    OR EXISTS (SELECT 1 FROM junk_act_row r JOIN junk_act a ON a.id = r.act
+        WHERE r.decision = d.id AND a.at > %(since)s)
+    OR EXISTS (SELECT 1 FROM junk_decision n WHERE n.id = d.superseded_by AND n.decided_at > %(since)s)"""
 
-class _UnreadableError(Exception):
-    """A strip file's original cannot be read for a render: the file is listed with why, the run goes on."""
+# The key and chain of every decision a candidate edit's match range names
+NAMED = sql.SQL("""SELECT d.id, d.key, d.chain IS NOT NULL AS chained FROM junk_decision d WHERE d.id IN (
+    SELECT (x->>'decision')::bigint FROM (SELECT e.edit {}) c,
+        jsonb_array_elements(c.edit::jsonb->'strip_removed') x WHERE x->>'why' = 'match')""").format(CANDIDATES)
+
+FILES = sql.SQL("""SELECT f.id, f.series_id, f.library_path, f.original, s.rules_key, e.scan, e.edit, e.scan_at,
+    e.scan_watermarks, (SELECT c.layout FROM series_conversion c WHERE c.series_id = s.id) AS layout
+    {} ORDER BY f.series_id, f.id""").format(CANDIDATES)
 
 
-class Candidate(NamedTuple):
-    """A candidate file as 1 snapshot read it: its row's fields, its edit, its kept scan and (strip) its page rows."""
+class Change(NamedTuple):
+    """A decision whose state may have changed since a scan: what the rule reads of it.
+
+    Its id, series key, kind, key text, verdict, decider, whether it has a chain, when it was written, when the decision
+    superseding it was written (None: not superseded), its retirements and restorations [(act time, "retired" |
+    "restored")] in order, and whether it is active now.
+    """
 
     id: int
-    library_path: str
-    original: str | None
-    edit: str
-    scan: str
+    series_key: str
+    kind: str
+    key: str
+    verdict: str
+    decider: str
+    chained: bool
+    decided_at: str
+    superseded_at: str | None
+    events: tuple[tuple[str, str], ...]
+    active: bool
+
+
+def active_at(change: Change, t: str) -> bool:
+    """Return whether a decision was active at stored time t: written by then, not superseded, not retired then."""
+    if change.decided_at > t:
+        return False
+    if change.superseded_at is not None and change.superseded_at <= t:
+        return False
+    active = True
+    for at, what in change.events:
+        if at <= t:
+            active = what == "restored"
+    return active
+
+
+class Facts(NamedTuple):
+    """A candidate file as reasons reads it.
+
+    Its units (chapter_scan.unit_keys, then the tail pieces its edit removed), each with the changes matching it; its
+    strip_removed rows and whys; the changed cut decisions its edit names; the (key, chained) of the decisions its
+    match ranges name; its scan's time and layout, and the series' watermark keys as its Done left them; the series'
+    layout now.
+    """
+
+    units: list[tuple[chapter_scan.Unit, list[Change]]]
+    removed: list[tuple[int, int]]
+    whys: set[str]
+    named_cuts: list[Change]
+    named_matches: list[tuple[str, bool]]
+    scan_at: str
+    layout_then: str
     watermarks: list[str]
-    pages: Mapping[int, images.MeasuredPage]
+    layout_now: str | None
 
 
-class Series(NamedTuple):
-    """1 series as 1 snapshot read it: its layout, its candidate files and today's decide inputs."""
+def reasons(kept: Facts, pieces: Sequence[Change], marks: Collection[str]) -> list[str]:
+    """Return what changed since a file's scan, worded; [] when nothing did.
 
-    layout: str
-    files: list[Candidate]
-    inputs: junk_stage.DecideInputs
+    pieces: the changes of the series' and global piece decisions and of the series' block and probe keeps; marks: the
+    series' watermark keys now. Changes count from MARGIN before scan_at.
+    """
+    strip = kept.layout_then == "strip"
+    changed = _changed(kept, pieces)
+    out: list[str] = []
+    if changed:
+        ids = sorted(changed)
+        more = f" (+{len(ids) - SHOWN} more)" if len(ids) > SHOWN else ""
+        out.append(f"decisions {', '.join(f'{i} {changed[i]}' for i in ids[:SHOWN])}{more}")
+    gone = sorted(c.id for c in kept.named_cuts if not c.active) if strip else []
+    if gone:
+        out.append(f"cut decisions gone {' '.join(map(str, gone))}")
+    learned = _learned(kept, marks) if strip else 0
+    if learned:
+        out.append(f"watermark keys {learned}")
+    if kept.layout_then != kept.layout_now:
+        out.append(f"layout {kept.layout_then} -> {kept.layout_now}")
+    return out
+
+
+def _changed(kept: Facts, pieces: Sequence[Change]) -> dict[int, str]:
+    """Return {decision id: "new" | "gone" | "back"} of the changes that count for a file (reasons)."""
+    at = workflow.after(kept.scan_at, -MARGIN)
+    strip = kept.layout_then == "strip"
+    changed: dict[int, str] = {}
+
+    def count(c: Change) -> None:
+        then = active_at(c, at)
+        if then != c.active:
+            changed[c.id] = "gone" if then else "new" if c.decided_at > at else "back"
+
+    for unit, hits in kept.units:
+        for c in hits:
+            if (
+                strip
+                and unit.rows is not None
+                and c.active
+                and c.verdict == "keep"
+                and not c.chained
+                and not anchored.hits(*unit.rows, kept.removed)
+            ):
+                continue  # a keep on a unit the edit removed no row of: its rows stay kept
+            count(c)
+    if strip and (kept.whys & {"card", "cut"} or any(chained for _, chained in kept.named_matches)):
+        for c in pieces:  # the decide may have measured tail pieces the kept scan does not hold
+            count(c)
+    return changed
+
+
+def _learned(kept: Facts, marks: Collection[str]) -> int:
+    """Return how many watermark keys learned since the scan match a strip unit or a decision a match range names."""
+    keys = [u.key for u, _ in kept.units if u.kind != "logo"] + [k for k, _ in kept.named_matches]
+    sigs = [s for s in map(images.sig_from_str, keys) if not images.unsignable(s)]
+    added = [images.sig_from_str(k) for k in sorted(set(marks) - set(kept.watermarks))]
+    return sum(1 for k in added if any(images.matches(k, s) for s in sigs))
+
+
+# ---------------------------------------------------------------- the run
+
+
+class _Series(NamedTuple):
+    """1 series' changes as the run matches them: indexed, by id, the pieces rule's, its watermark keys."""
+
+    idx: store.Index
+    by_id: dict[int, Change]
+    pieces: list[Change]
+    marks: set[str]
 
 
 def run(cfg: config.Config, conn: db.Connection) -> list[str]:
     """Return `junk late`'s lines: each listed file, then the count. conn: a read-only connection (db.read_only).
 
-    errors.CommandError for a kept scan the decide cannot read or apply; Unreachable when the share drops.
+    errors.CommandError for a kept scan, an edit or a changed decision's key that cannot be read.
     """
     params = workflow.scope_params(cfg)
-    store.index(conn)  # read once, outside the snapshots: each series' snapshot reuses it while no decision changes
-    with conn.transaction():
-        series_ids = [
-            r[0] for r in conn.execute(sql.SQL("SELECT DISTINCT f.series_id {} ORDER BY 1").format(CANDIDATES), params)
-        ]
     out: list[str] = []
     seen = 0
-    for series_id in series_ids:
-        with conn.transaction():
-            series = _read(conn, series_id, params)
-        seen += len(series.files)
-        for kept in series.files:
-            line = _judge(cfg, series, kept)
-            if line is not None:
-                out.append(f"file {kept.id} {kept.library_path}: {line}")
-    return [*out, f"files with a kept scan {seen}, listed {len(out)}"]
+    with conn.transaction():  # 1 snapshot
+        earliest = db.one_row(conn, sql.SQL("SELECT min(e.scan_at) {}").format(CANDIDATES), params)[0]
+        if earliest is not None:
+            rows = conn.execute(CHANGED, {"since": workflow.after(earliest, -MARGIN)}).fetchall()
+            by_key: dict[str, list[db.Row]] = {}
+            for r in rows:
+                by_key.setdefault(r["series_key"], []).append(r)
+            named = {r["id"]: (r["key"], bool(r["chained"])) for r in conn.execute(NAMED, params)}
+            marks: dict[str, set[str]] = {}
+            for r in conn.execute("SELECT series_key, key FROM junk_watermark"):
+                marks.setdefault(r["series_key"], set()).add(r["key"])
+            series: tuple[int, _Series] | None = None
+            with conn.cursor(name="junk_late_files") as cur:
+                cur.execute(FILES, params)
+                for f in cur:
+                    if series is None or series[0] != f["series_id"]:
+                        own = by_key.get(f["rules_key"], [])
+                        series = (f["series_id"], _series([*own, *by_key.get(store.GLOBAL, [])], own, marks, f))
+                    seen += 1
+                    line = _judge(f, series[1], named)
+                    if line is not None:
+                        out.append(line)
+    return [*out, f"files with a kept scan {seen}, listed {len(out)} (rewrite rebuild takes their ids)"]
 
 
-def _read(conn: db.Connection, series_id: int, params: workflow.ScopeParams) -> Series:
-    """Read 1 series' candidate files and decide inputs, inside the caller's snapshot."""
-    series = db.one_row(
-        conn,
-        """SELECT s.*, c.layout FROM series s JOIN series_conversion c ON c.series_id = s.id WHERE s.id = %s""",
-        (series_id,),
+def _series(rows: Sequence[db.Row], own: Iterable[db.Row], marks: dict[str, set[str]], f: db.Row) -> _Series:
+    """Return a series' changes (its own and the global ones) as the run matches them."""
+    by_id = {r["id"]: _change(r) for r in rows}
+    own_ids = {r["id"] for r in own}
+    pieces = [
+        c
+        for c in by_id.values()
+        if c.kind == "piece" or (c.id in own_ids and c.kind in {"block", "probe"} and c.verdict == "keep")
+    ]
+    return _Series(store.index_of(rows), by_id, pieces, marks.get(f["rules_key"], set()))
+
+
+def _change(r: db.Row) -> Change:
+    """Return a changed decision row as a Change; errors.CommandError naming it when its key cannot be read."""
+    try:
+        store.parse_key(r["kind"], r["key"])
+    except Exception as e:
+        msg = f"junk decision {r['id']}: its key cannot be read: {e!r}"
+        raise errors.CommandError(msg) from e
+    events = tuple((str(at), str(what)) for at, what in r["events"])
+    return Change(
+        r["id"],
+        r["series_key"],
+        r["kind"],
+        r["key"],
+        r["verdict"],
+        r["decider"],
+        bool(r["chained"]),
+        r["decided_at"],
+        r["superseded_at"],
+        events,
+        bool(r["active"]),
     )
-    rows = conn.execute(
-        sql.SQL("""SELECT f.id, f.library_path, f.original, f.junk_chapter, e.edit, e.scan, e.scan_watermarks
-        {} AND f.series_id = %(series)s ORDER BY f.id""").format(CANDIDATES),
-        {**params, "series": series_id},
-    ).fetchall()
-    strip = series["layout"] == "strip"
-    pages = page_store.load_many(conn, [r["junk_chapter"] for r in rows]) if strip else {}
-    files = [
-        Candidate(
-            r["id"],
-            r["library_path"],
-            r["original"],
-            r["edit"],
-            r["scan"],
-            list(r["scan_watermarks"] or []),
-            pages[r["junk_chapter"]] if strip else {},
-        )
-        for r in rows
-    ]
-    inputs = junk_stage.decide_inputs(conn, store.Decisions(conn, store.series_key(series)))
-    return Series(series["layout"], files, inputs)
 
 
-def _judge(cfg: config.Config, series: Series, kept: Candidate) -> str | None:
-    """Return why the file is listed (late, refused, layout changed, original unreadable), else None."""
+def _judge(f: db.Row, series: _Series, named: dict[int, tuple[str, bool]]) -> str | None:
+    """Return a candidate file's listed line, else None; errors.CommandError for its edit or kept scan unread."""
     try:
-        stored = plan.check_edit(kept.edit)
+        edit = plan.check_edit(f["edit"])
     except plan.EditError as e:
-        msg = f"file {kept.id}: its edit cannot be read: {e}"
+        msg = f"file {f['id']}: its edit cannot be read: {e}"
         raise errors.CommandError(msg) from e
-    try:
-        sc = junk_stage.read_scan(kept.scan)
+    removed = edit["strip_removed"]
+    try:  # the kept scan is unchecked JSON: a missing or mistyped field fails here
+        sc = junk_stage.read_scan(f["scan"])
+        scanned = [(u, store.parse_key(u.kind, u.key)) for u in chapter_scan.unit_keys(sc)]
         layout = sc["layout"]
-    except Exception as e:
-        msg = f"file {kept.id}: its kept scan cannot be read: {e!r}"
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+        msg = f"file {f['id']}: its kept scan cannot be read: {e!r}"
         raise errors.CommandError(msg) from e
-    if layout != series.layout:
-        return f"the series' layout changed since its scan ({layout} -> {series.layout}); {_original(cfg, kept)}"
-    words = ocr.word_lists(cfg["junk"])
-    original = _Original(cfg, kept)
-    try:
-        render = original.render if layout == "strip" else None
-        try:
-            now = _apply(
-                kept,
-                sc,
-                series.inputs,
-                chapter_scan.ApplyOptions(series.inputs.watermarks, series.inputs.cuts, render, words),
-            )
-            if now.problem:
-                return f"its decide is now refused: {now.problem}; {_original(cfg, kept)}"
-            found = differences(stored, now.edit)
-            if not found:
-                return None
-        except _UnreadableError as e:
-            return str(e)
-        why = "decisions"
-        if set(kept.watermarks) != set(series.inputs.watermarks):
-            try:
-                then = _apply(
-                    kept,
-                    sc,
-                    series.inputs,
-                    chapter_scan.ApplyOptions(kept.watermarks, series.inputs.cuts, render, words),
-                )
-                why = cause(stored, then, now.edit)
-            except _UnreadableError as e:
-                why = f"not told: {e}"
-    finally:
-        original.remove()
-    return f"{', '.join(found)} (cause {why}); {_original(cfg, kept)}"
-
-
-def _apply(
-    kept: Candidate,
-    sc: chapter_scan.Scan,
-    inputs: junk_stage.DecideInputs,
-    opts: chapter_scan.ApplyOptions,
-) -> chapter_scan.Applied:
-    """Run the decide on a kept scan; errors.CommandError naming the file for any error but the share or original."""
-    try:
-        return chapter_scan.apply(sc, inputs.decide_unit, opts)
-    except (_UnreadableError, errors.Unreachable):
-        raise
-    except Exception as e:
-        msg = f"file {kept.id}: its kept scan cannot be decided: {e!r}"
-        raise errors.CommandError(msg) from e
-
-
-def cause(stored: plan.ChapterEdit, then: chapter_scan.Applied, now: plan.ChapterEdit) -> str:
-    """Return a late file's cause from the decide with its kept watermark keys (then) and with today's (now).
-
-    "watermarks" when today's decisions with the kept keys give its edit, "decisions" when the keys learned since change
-    nothing, else (a refused decide with the kept keys among them) "both".
-    """
-    if then.problem:
-        return "both"
-    if not differences(stored, then.edit):
-        return "watermarks"
-    if not differences(then.edit, now):
-        return "decisions"
-    return "both"
-
-
-class _Original:
-    """A strip file's original, extracted on the first render into <paths.scratch>/junk-late/<pid>/, at most once."""
-
-    def __init__(self, cfg: config.Config, kept: Candidate) -> None:
-        """Hold the file whose original is extracted on first use."""
-        self._cfg, self._kept = cfg, kept
-        self._work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid())
-        self._render: Callable[[int, int], Image.Image] | None = None
-
-    def render(self, start: int, end: int) -> Image.Image:
-        """Return the image of strip rows [start, end) over the original's content pages."""
-        if self._render is None:
-            self._render = chapter_scan.renderer(self._extract())
-        try:
-            with workflow.share_errors():
-                return self._render(start, end)
-        except (OSError, *archive.UNREADABLE) as e:  # a page that does not decode: read only now
-            msg = f"its original {self._kept.original} cannot be read: {e}"
-            raise _UnreadableError(msg) from e
-
-    def _extract(self) -> chapter_scan.Extracted:
-        stored = self._kept.original
-        why = _original_problem(self._cfg, self._kept)
-        if why is not None or stored is None:
-            raise _UnreadableError(why or "no original recorded")
-        try:
-            with workflow.share_errors():
-                cbz = config.to_local(self._cfg, stored)
-                paths, names, sizes, _ = junk_stage.extract(cbz, self._kept.pages, self._work)
-        except (OSError, *archive.UNREADABLE) as e:
-            msg = f"its original {self._kept.original} cannot be read: {e}"
-            raise _UnreadableError(msg) from e
-        if not strip.content_indexes(names):
-            msg = f"its original {self._kept.original} has no content pages"
-            raise _UnreadableError(msg)
-        return chapter_scan.Extracted(paths, names, sizes)
-
-    def remove(self) -> None:
-        """Remove the extracted pages."""
-        shutil.rmtree(self._work, ignore_errors=True)
-
-
-def _original_problem(cfg: config.Config, kept: Candidate) -> str | None:
-    """Return why the file's original cannot be read here (none recorded, unusable here, gone), else None."""
-    if kept.original is None:
-        return "no original recorded"
-    if workflow.unusable_here(kept.original):
-        return f"its original {kept.original} cannot be opened on this machine"
-    with workflow.share_errors():
-        if not errors.exists(config.to_local(cfg, kept.original)):
-            return f"its original {kept.original} is gone"
-    return None
-
-
-def _original(cfg: config.Config, kept: Candidate) -> str:
-    """Return whether the file's original is still in retention, as a listed line ends."""
-    return _original_problem(cfg, kept) or "original in retention"
-
-
-# ---------------------------------------------------------------- the differences: pure
-
-
-def differences(stored: plan.ChapterEdit, now: plan.ChapterEdit) -> list[str]:
-    """Return the pixels now's edit removes or keeps unlike stored's, worded; [] when they remove the same.
-
-    Strip ranges compared as row sets (adjacent ranges split differently are the same rows), pages, bands, joins,
-    split and blanks; a decision id or a range's why alone is no difference.
-    """
-    before, after = _rows(stored["strip_removed"]), _rows(now["strip_removed"])
-    out = [
-        *_named("rows removed anew", _minus(after, before)),
-        *_named("rows kept anew", _minus(before, after)),
-        *_sets("pages dropped anew", "pages kept anew", _pages(stored["drop_pages"]), _pages(now["drop_pages"])),
-        *_sets("bands anew on pages", "bands gone on pages", _bands(stored["bands"]), _bands(now["bands"])),
-        *_sets("joins anew at pages", "joins gone at pages", _joins(stored["join"]), _joins(now["join"])),
-        *_sets("blanks anew on pages", "blanks gone on pages", _blanks(stored["blank"]), _blanks(now["blank"])),
+    pieces = [
+        chapter_scan.Unit("piece", r["hash"], (r["start"], r["end"]))
+        for r in removed
+        if r["why"] == "piece" and "hash" in r
     ]
-    out += [f"{k} {stored[k]} -> {now[k]}" for k in ("split", "split_pages") if stored[k] != now[k]]
-    return out
+    units = scanned + [(u, store.parse_key(u.kind, u.key)) for u in pieces]
+    matched = [(u, _matching(series, u, parsed)) for u, parsed in units]
+    kept = Facts(
+        matched,
+        [(r["start"], r["end"]) for r in removed],
+        {r["why"] for r in removed},
+        [
+            series.by_id[r["decision"]]
+            for r in removed
+            if r["why"] == "cut" and "decision" in r and r["decision"] in series.by_id
+        ],
+        [_named(f, named, r["decision"]) for r in removed if r["why"] == "match" and "decision" in r],
+        f["scan_at"],
+        layout,
+        list(f["scan_watermarks"] or []),
+        f["layout"],
+    )
+    found = reasons(kept, series.pieces, series.marks)
+    if not found:
+        return None
+    original = "; no original recorded" if f["original"] is None else ""
+    return f"file {f['id']} {f['library_path']}: {'; '.join(found)}{original}"
 
 
-def _rows(removed: Iterable[plan.RemovedRange]) -> list[tuple[int, int]]:
-    return anchored.merged((r["start"], r["end"]) for r in removed)
+def _named(f: db.Row, named: dict[int, tuple[str, bool]], decision: int) -> tuple[str, bool]:
+    """Return (key, chained) of the decision a file's match range names; errors.CommandError when there is none."""
+    if decision not in named:
+        msg = f"file {f['id']}: its edit names junk decision {decision}, which does not exist"
+        raise errors.CommandError(msg)
+    return named[decision]
 
 
-def _minus(rows: Iterable[tuple[int, int]], taken: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    return [part for s, e in rows for part in anchored.uncovered(s, e, taken)]
-
-
-def _named(what: str, rows: Sequence[tuple[int, int]]) -> list[str]:
-    return [f"{what} {' '.join(f'{s}-{e}' for s, e in rows)}"] if rows else []
-
-
-def _sets(gained: str, lost: str, before: set[tuple[int, ...]], after: set[tuple[int, ...]]) -> list[str]:
-    """Return the pages of the entries after holds that before does not (gained), and of the reverse (lost)."""
-    out: list[str] = []
-    for what, extra in ((gained, after - before), (lost, before - after)):
-        if extra:
-            out.append(f"{what} {' '.join(str(p) for p in sorted({x[0] for x in extra}))}")
-    return out
-
-
-def _pages(pages: Iterable[int]) -> set[tuple[int, ...]]:
-    return {(p,) for p in pages}
-
-
-def _bands(bands: Iterable[plan.BandCrop]) -> set[tuple[int, ...]]:
-    return {(b["page"], *b["box"]) for b in bands}
-
-
-def _joins(joins: Iterable[Sequence[int]]) -> set[tuple[int, ...]]:
-    return {tuple(j) for j in joins}
-
-
-def _blanks(blanks: Iterable[plan.Blank]) -> set[tuple[int, ...]]:
-    return {(b["page"], *b["box"], *b["fill"]) for b in blanks}
+def _matching(series: _Series, unit: chapter_scan.Unit, parsed: store.ParsedKey) -> list[Change]:
+    """Return the series' and global changes matching a unit's parsed key (store.Index.rows_matching)."""
+    if store.is_signature(parsed) and images.unsignable(parsed):
+        return []
+    return [series.by_id[r["id"]] for r in series.idx.rows_matching(store.AGREE_KINDS[unit.kind], parsed)]
