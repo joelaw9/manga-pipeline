@@ -31,12 +31,14 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.clients import http
-from manga_pipeline.junk import page_units, store
+from manga_pipeline.junk import badges, page_units, store
 from manga_pipeline.junk import sweep as junk_sweep
 from manga_pipeline.stages import convert
 
 from tests.builders import add_chapter, add_series, config_file
+from tests.pages import manga_page
 from tests.test_better_copies import through
+from tests.test_junk_stage import INK_AT, INK_BOX, inked
 from tests.test_rebuilds import file_row
 from tests.test_rewrites import scan
 from tests.timing import budget
@@ -438,7 +440,9 @@ def test_page_series_two_export_convergence_white_end_excluded_and_better_copy(w
     assert f_clean not in by_id, "clean file must not be listed"
     assert by_id[f_drop].endswith("-> queued"), by_id[f_drop]
     assert by_id[f_band].endswith("-> queued"), by_id[f_band]
-    assert by_id[f_both].endswith("-> queued page removal (bands wait for next sweep after export)"), by_id[f_both]
+    assert by_id[f_both].endswith("-> queued page removal (bands and blanks wait for next sweep after export)"), by_id[
+        f_both
+    ]
     assert by_id[f_white].endswith("-> queued"), by_id[f_white]
     assert "[busy]" in by_id[f_busy], by_id[f_busy]
     assert "-> queued" not in by_id[f_busy], by_id[f_busy]
@@ -702,11 +706,11 @@ def test_exact_box_crop_honors_find_band_box_and_refuses_invalid_boxes(world):
             ({4: (0, 0, w, 360)}, "no-op full-height box"),
         ]:
             with pytest.raises(errors.CommandError):
-                page_crop.run_boxes(ctx, fid, bad_boxes, batch)
+                page_crop.run_boxes(ctx, fid, page_crop.BoxEdits(bad_boxes, (), "pages"), batch)
             assert _staged_files(world) == [], f"failed {why} must leave staging empty"
 
         # Exact box succeeds and produces exact height 270 (NOT snapped cut 280..300)
-        page_crop.run_boxes(ctx, fid, {4: exact_box}, batch)
+        page_crop.run_boxes(ctx, fid, page_crop.BoxEdits({4: exact_box}, (), "pages"), batch)
 
     _settle(world)
     cbz_path = config.to_local(world.cfg, file_row(world, fid)["library_path"])
@@ -800,7 +804,7 @@ def test_concurrent_unchanged_file_replacement_refused_cleanly(world):
             page_crop.run_boxes(
                 ctx,
                 f_band,
-                dict(p_by_id[f_band].band_crops),
+                page_crop.BoxEdits(dict(p_by_id[f_band].band_crops), (), "pages"),
                 page_removal.SweepBatch(p_by_id[f_band].file.row, None, cap=10),
             )
         with pytest.raises(errors.CommandError, match="changed since it was read"):
@@ -1265,3 +1269,35 @@ def test_upfront_exit_2_refusals(world, tmp_path, monkeypatch, capsys):
     code, _out, err = _run_cli(world, tmp_path, monkeypatch, capsys, str(sid_ok))
     assert code == 2, f"expected exit 2 at retention_days=0, got {code}"
     assert "retention_days" in err, err
+
+
+@budget(load="db", seconds=90)
+@pytest.mark.parametrize("layout", ["pages", "strip"])
+def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
+    """Each badge match the file keeps is listed by `junk sweep`; `rewrite sweep` paints its blank box, nothing else."""
+    name = f"SweepBadge{layout.title()}"
+    sid, _ = _create_series(world, name, layout=layout, rules_key=name)
+    arrays = [inked(10 + i) if i in {1, 2} else np.asarray(manga_page(seed=10 + i)) for i in range(4)]
+    members = _numbered([_png(Image.fromarray(a)) for a in arrays])
+    fid = _add_file(world, sid, name, _make_cbz(members, series=name), number="1")
+    x, y = INK_AT
+    named = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
+    _add_decision(world, name, "badge", badges.make(arrays[1], named, arrays[1].shape[1], None).key_text())
+
+    (listed, _total) = _junk_sweep(world, sid)
+    blanked = [part.split()[1] for part in listed.split(": ", 1)[1].split("; ")]
+    assert blanked == ["1", "2"], f"each marked page's match is listed: {listed}"
+    lines = _run_sweep(world, sid)
+    assert lines[0].endswith("-> queued"), lines
+    _settle(world)
+    with zipfile.ZipFile(config.to_local(world.cfg, file_row(world, fid)["library_path"])) as z:
+        after = [np.asarray(images.open_image(z.read(n))[0].convert("RGB")) for n, _ in members]
+    for i, part in enumerate(listed.split(": ", 1)[1].split("; ")):
+        x0, y0, x1, y1 = map(int, part.split()[5].split(","))
+        box = after[i + 1][y0:y1, x0:x1].reshape(-1, 3)
+        assert (box == box[0]).all(), f"page {i + 1}: its blank box is 1 colour"
+        rest = after[i + 1].copy()
+        rest[y0:y1, x0:x1] = arrays[i + 1][y0:y1, x0:x1]
+        assert (rest == arrays[i + 1]).all(), f"page {i + 1}: nothing outside the box changes"
+    assert (after[0] == arrays[0]).all(), "an unmarked page stays as it was"
+    assert (after[3] == arrays[3]).all(), "an unmarked page stays as it was"

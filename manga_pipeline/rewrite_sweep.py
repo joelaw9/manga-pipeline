@@ -2,10 +2,12 @@
 
 Runs `junk.sweep.open_sweep(..., require_kavita=True)` to validate the series, its override layout, and `--file`
 selection upfront, then streams per-file results lazily and queues each eligible junk-bearing file via:
-- `page_removal.queue_from_sweep` (decided junk page drops only, excluding white ends; drops run before bands on files
-  with both so bands wait for the next sweep after export settles);
-- `page_crop.run_boxes` (exact `find_band` boxes on band-only page files);
-- `strip_cut.queue_from_sweep` (settled strip cut ranges with guaranteed-edge `matched_units` `pending_junk`).
+- `page_removal.queue_from_sweep` (decided junk page drops only, excluding white ends; drops run before bands and
+  blanks on files with both so those wait for the next sweep after export settles);
+- `strip_cut.queue_from_sweep` (settled strip cut ranges with guaranteed-edge `matched_units` `pending_junk`; a strip
+  file's blanks wait for the next sweep the same way);
+- `page_crop.run_boxes` (exact `find_band` boxes and badge blanks on page files with no drop, blanks on strip files
+  with no cut).
 
 Reuses 1 lazy Kavita file listing (`kavita.series_files`) and 1 lazy `convert.encoder` across the run, caps total
 in-flight rewrites (`rewrite.in_flight_count`) at `export.rewrites_open`, writes no new junk decisions, yields every
@@ -29,7 +31,8 @@ from manga_pipeline.stages import convert
 class _RunResources:
     """Lazy per-sweep Kavita file listing and shared `convert.encoder`."""
 
-    def __init__(self, ctx: workflow.Context, kid: int, stack: contextlib.ExitStack) -> None:
+    def __init__(self, ctx: workflow.Context, series: sweep.SeriesInfo, kid: int, stack: contextlib.ExitStack) -> None:
+        self.layout = series.layout
         self._ctx = ctx
         self._kid = kid
         self._stack = stack
@@ -65,17 +68,20 @@ def _queue_entry(
     ctx: workflow.Context,
     entry: sweep.SweepEntry,
     batch: page_removal.SweepBatch,
+    layout: str,
 ) -> str:
     """Queue 1 eligible junk-bearing file via the matching edit module; return the queued status suffix."""
     if entry.drop_pages:
         page_removal.queue_from_sweep(ctx, entry.file.id, entry.drop_pages, batch)
-        if entry.band_crops:
-            return "queued page removal (bands wait for next sweep after export)"
+        if entry.band_crops or entry.blanks:
+            return "queued page removal (bands and blanks wait for next sweep after export)"
         return "queued"
-    if entry.band_crops:
-        page_crop.run_boxes(ctx, entry.file.id, dict(entry.band_crops), batch)
+    if entry.cut_ranges:
+        strip_cut.queue_from_sweep(ctx, entry.file.id, entry.cut_ranges, entry.matched_units, batch)
+        if entry.blanks:
+            return "queued strip cut (blanks wait for next sweep after export)"
         return "queued"
-    strip_cut.queue_from_sweep(ctx, entry.file.id, entry.cut_ranges, entry.matched_units, batch)
+    page_crop.run_boxes(ctx, entry.file.id, page_crop.BoxEdits(dict(entry.band_crops), entry.blanks, layout), batch)
     return "queued"
 
 
@@ -105,7 +111,7 @@ def _handle_junk_entry(
         get_encoder=res.encoder,
     )
     try:
-        suffix = _queue_entry(ctx, entry, batch)
+        suffix = _queue_entry(ctx, entry, batch, res.layout)
     except rewrite.CapReachedError:
         counts.capped += 1
         return f"{base} -> not queued: cap"
@@ -132,7 +138,7 @@ def _process_entry(
     if entry.problem is not None:
         counts.problems += 1
         return sweep.format_entry(entry)
-    if not (entry.drop_pages or entry.band_crops or entry.cut_ranges):
+    if not (entry.drop_pages or entry.band_crops or entry.cut_ranges or entry.blanks):
         return None
     return _handle_junk_entry(ctx, entry, res, cap, counts)
 
@@ -157,7 +163,7 @@ def _stream(
     adopted = sum(1 for f in series.files if f.origin == "library")
     counts = _Counts()
     with contextlib.closing(entries), contextlib.ExitStack() as stack:
-        res = _RunResources(ctx, kid, stack)
+        res = _RunResources(ctx, series, kid, stack)
         for entry in entries:
             line = _process_entry(ctx, entry, res, cap, counts)
             if line is not None:

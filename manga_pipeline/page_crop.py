@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 from manga_pipeline import (
@@ -38,7 +39,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.convert import calibrate
+from manga_pipeline.convert import calibrate, plan
 from manga_pipeline.junk import band_cut, candidates, chapter_scan, ocr, page_units, sheet_draw, store
 
 log = logging.getLogger(__name__)
@@ -113,7 +114,16 @@ class _QueueInputs:
     decide: bool
     cmd_text: str
     images_by_key: Mapping[str, str]
+    layout: str
     cap: int | None = None
+
+
+class BoxEdits(NamedTuple):
+    """A swept file's exact page edits (`run_boxes`): crop boxes by page, badge blanks, and its series' layout."""
+
+    boxes: Mapping[int, images.Box]
+    blanks: Sequence[plan.Blank]
+    layout: str
 
 
 @dataclass(frozen=True)
@@ -510,7 +520,7 @@ def _build_media(
 
 def _queue_crop(cfg: config.Config, conn: db.Connection, inp: _QueueInputs) -> _QueueOutcome:
     with db.transaction(conn):
-        now = page_removal.rechecked(cfg, conn, inp.first, layout="pages")
+        now = page_removal.rechecked(cfg, conn, inp.first, layout=inp.layout)
         if inp.cap is not None:
             rewrite.check_cap(conn, inp.cap)
         key = ""
@@ -620,6 +630,7 @@ def run(ctx: workflow.Context, file_id: int, specs_raw: Sequence[str], *, decide
                 decide=decide,
                 cmd_text=_command_text(file_id, specs_raw),
                 images_by_key=staged_images,
+                layout="pages",
             ),
         )
     except BaseException:
@@ -656,11 +667,31 @@ def _validate_box(page: int, name: str, box: images.Box, size: strip.Size) -> No
         raise errors.CommandError(msg)
 
 
+def _blanked(page: int, name: str, im: Image.Image, blanks: Sequence[plan.Blank]) -> Image.Image:
+    """Return the page with its blanks painted in order, alpha kept, as convert paints them (`image.blank_pages`)."""
+    a = np.asarray(im.convert("RGB"))
+    try:
+        for b in blanks:
+            a = images.blank(a, b["box"], b["fill"])
+    except ValueError as e:
+        msg = f"page {page} ({name}): {e}"
+        raise errors.CommandError(msg) from e
+    out = Image.fromarray(a)
+    if "A" in im.getbands():
+        out.putalpha(im.getchannel("A"))
+    return out
+
+
 def _read_boxes_plan(
     source: Path,
     boxes: Mapping[int, images.Box],
+    blanks: Mapping[int, Sequence[plan.Blank]],
+    allowed: frozenset[str],
 ) -> tuple[list[str], dict[str, str], list[dict[str, str]], list[rebuild_encode.RebuiltMember]]:
-    """Read a library CBZ and build exact-box `RebuiltMember` crops preserving alpha, without `offered_band`."""
+    """Read a library CBZ and build `RebuiltMember`s: each page's blanks painted, then its exact-box crop, alpha kept.
+
+    Without `offered_band`.
+    """
     if not errors.exists(source):
         msg = f"its library file {source} is missing"
         raise errors.CommandError(msg)
@@ -673,7 +704,7 @@ def _read_boxes_plan(
                 raise errors.CommandError(msg)
             old_fields, old_entries = _parse_comicinfo(old_xml)
             members: list[rebuild_encode.RebuiltMember] = []
-            for page in sorted(boxes):
+            for page in sorted({*boxes, *blanks}):
                 if not 0 <= page < len(all_pages):
                     msg = f"page {page} outside 0..{len(all_pages) - 1}"
                     raise errors.CommandError(msg)
@@ -683,7 +714,7 @@ def _read_boxes_plan(
                     raise errors.CommandError(msg)
                 raw = z.read(name)
                 fmt = rebuild_encode.detect_format(raw)
-                rebuild_encode.check_format(page, name, fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page")
+                rebuild_encode.check_format(page, name, fmt, allowed=allowed, unit_label="page")
                 try:
                     decoded, _ = images.open_image(raw)
                 except band_cut.DECODE_ERRORS as e:
@@ -691,13 +722,15 @@ def _read_boxes_plan(
                         raise
                     msg = f"page {page} ({name}) cannot be decoded: {e}"
                     raise errors.CommandError(msg) from e
-                box = boxes[page]
-                _validate_box(page, name, box, decoded.size)
+                edited = _blanked(page, name, decoded, blanks[page]) if page in blanks else decoded
+                if page in boxes:
+                    _validate_box(page, name, boxes[page], decoded.size)
+                    edited = edited.crop(boxes[page])
                 members.append(
                     rebuild_encode.RebuiltMember(
                         archive_index=page,
                         name=name,
-                        image=decoded.crop(box),
+                        image=edited,
                         fmt=fmt,
                         raw_source=raw,
                     )
@@ -711,13 +744,15 @@ def _read_boxes_plan(
 def run_boxes(
     ctx: workflow.Context,
     file_id: int,
-    boxes: Mapping[int, images.Box],
+    edits: BoxEdits,
     batch: page_removal.SweepBatch,
 ) -> list[str]:
-    """Queue cropping pages of a swept file at exact `boxes` without calling `offered_band` or writing decisions.
+    """Queue a swept file's exact-box crops and blanks without calling `offered_band` or writing decisions.
 
-    Verifies `UNCHANGED` against `batch.swept_row`, reuses `batch.listing` and `batch.get_encoder` when provided, and
-    enforces `batch.cap` inside the queuing transaction (`rewrite.CapReachedError`, unlinking the staged copy).
+    `blanks` are painted before a page's crop, in source-page pixels, as convert paints them; a `strip` file takes
+    blanks only. Verifies `UNCHANGED` against `batch.swept_row`, reuses `batch.listing` and `batch.get_encoder` when
+    provided, and enforces `batch.cap` inside the queuing transaction (`rewrite.CapReachedError`, unlinking the staged
+    copy).
     """
     if ctx.cfg["export"]["retention_days"] == 0:
         msg = "export.retention_days is 0: the version a page crop replaces would not be kept"
@@ -725,14 +760,22 @@ def run_boxes(
     if batch.swept_row["id"] != file_id:
         msg = f"swept_row id {batch.swept_row['id']} does not match file_id {file_id}"
         raise ValueError(msg)
-    if not boxes:
-        msg = "no crop boxes named"
+    boxes, blanks, layout = edits
+    if not boxes and not blanks:
+        msg = "no crop boxes or blanks named"
         raise errors.CommandError(msg)
+    if layout == "strip" and boxes:
+        msg = "a strip file takes no crop boxes"
+        raise ValueError(msg)
+    by_page: dict[int, list[plan.Blank]] = {}
+    for b in blanks:
+        by_page.setdefault(b["page"], []).append(b)
+    allowed = rebuild_encode.STRIP_FORMATS if layout == "strip" else rebuild_encode.PAGE_FORMATS
     cfg, conn = ctx.cfg, ctx.conn
-    first = page_removal.checked_swept(cfg, conn, batch.swept_row, layout="pages")
+    first = page_removal.checked_swept(cfg, conn, batch.swept_row, layout=layout)
     source = config.to_local(cfg, first["library_path"])
     with workflow.share_errors():
-        all_pages, old_fields, old_entries, members = _read_boxes_plan(source, boxes)
+        all_pages, old_fields, old_entries, members = _read_boxes_plan(source, boxes, by_page, allowed)
     seen = page_removal.listed(ctx, first, source, listing=batch.listing)
     if seen["pages"] != len(all_pages):
         msg = f"Kavita lists {seen['pages']} pages, the library file holds {len(all_pages)}: let Kavita read it first"
@@ -742,7 +785,7 @@ def run_boxes(
         file_id=file_id,
         unit_label="page",
         scratch_prefix="crop-page-work-",
-        allowed_formats=rebuild_encode.PAGE_FORMATS,
+        allowed_formats=allowed,
         get_encoder=batch.get_encoder,
     )
     replaced_bytes, rebuilt_meta = rebuild_encode.encode_rebuilt(cfg, members, cal_q, opts)
@@ -756,7 +799,7 @@ def run_boxes(
             _QueueInputs(
                 first=first,
                 all_pages=all_pages,
-                rebuilt_idx=set(boxes),
+                rebuilt_idx={*boxes, *by_page},
                 seen=seen,
                 staged=staged,
                 size=size,
@@ -764,6 +807,7 @@ def run_boxes(
                 decide=False,
                 cmd_text="",
                 images_by_key={},
+                layout=layout,
                 cap=batch.cap,
             ),
         )
@@ -771,8 +815,12 @@ def run_boxes(
         with contextlib.suppress(OSError):
             staged.unlink(missing_ok=True)
         raise
-    log.info("crop-page (sweep): %s: %d page(s) queued", first["library_path"], len(boxes))
-    return [f"file {file_id}: cropping {len(boxes)} page(s)"]
+    done = [
+        *([f"cropping {len(boxes)} page(s)"] if boxes else []),
+        *([f"blanking {len(blanks)} box(es) on {len(by_page)} page(s)"] if blanks else []),
+    ]
+    log.info("crop-page (sweep): %s: %s queued", first["library_path"], ", ".join(done))
+    return [f"file {file_id}: {', '.join(done)}"]
 
 
 def preview(
