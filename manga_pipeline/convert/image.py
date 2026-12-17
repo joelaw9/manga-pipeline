@@ -5,17 +5,16 @@ not drift from the bulk converter's), the page workers, the scorer and the tool 
 
 process_chapter tries the plan's outcomes in order; a measured failure (the SSIMULACRA2 floor after the q90 retry, the
 AVIF size gate) moves to the next:
-- rendered pages (crops, joins, split, strip, or a JPEG XL page among the kept): AVIF, floor only; else the rendered
-  pages lossless.
+- rendered pages (crops, joins, split, strip, a blank, or a JPEG XL page among the kept): AVIF, floor only; else the
+  rendered pages lossless.
 - JPEG / PNG / lossless WebP: AVIF (q90 retry per page) under floor + size gate; else the lossless path.
 - mixed with lossy WebP: AVIF under both gates; else untouched. Lossy WebP / GIF / AVIF: untouched.
 Gray, tinted and gray-mark pages encode 4:0:0 (scored against the gray version); colour pages keep their source's
 chroma; a colour JPEG the plan marked jpeg_feed is fed to avifenc as is. The lossless path grays gray and gray-mark
 JPEG / PNG pages (a JPEG only when jpegtran can: jpeg_gray), and of a rendered chapter's PNGs only the gray ones; a
 lossless WebP passes through.
-Logo blanks (the plan's edits["blank"]) apply to the AVIF outcomes and to a rendered chapter's lossless outcome:
-blank_pages writes each blanked page as a PNG, which the AVIF pages outcome encodes (and scores against) in place of the
-page, and which sources() puts in place of the page for the render. Other lossless and untouched outcomes never blank.
+Blanks (the plan's edits["blank"]: logos and badges) make a chapter render, so both its outcomes store them:
+blank_pages writes each blanked page as a PNG, which sources() puts in place of the page for the render.
 
 Work files go to the work folder the caller gives (inside the chapter's scratch folder), never elsewhere.
 """
@@ -510,17 +509,26 @@ def reshape_kind(edits: plan.PlannedEdits) -> str:
 
 
 def blank_pages(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> dict[str, Path]:
-    """Apply the plan's logo blanks: {page name: its blanked PNG in out_dir}, alpha kept ({} when it has none)."""
-    out: dict[str, Path] = {}
+    """Apply the plan's blanks: {page name: its blanked PNG in out_dir}, alpha kept ({} when it has none).
+
+    A page's entries are painted in the plan's order into 1 PNG.
+    """
+    by_page: dict[str, list[plan.PlannedBlank]] = {}
     for b in chapter_plan.edits["blank"]:
-        im, alpha = images.open_image(Path(x_dir) / b["page"])
-        blanked = Image.fromarray(images.blank(np.asarray(im.convert("RGB")), b["box"], b["fill"]))
+        by_page.setdefault(b["page"], []).append(b)
+    out: dict[str, Path] = {}
+    for name, entries in by_page.items():
+        im, alpha = images.open_image(Path(x_dir) / name)
+        a = np.asarray(im.convert("RGB"))
+        for b in entries:
+            a = images.blank(a, b["box"], b["fill"])
+        blanked = Image.fromarray(a)
         if alpha:
             blanked.putalpha(im.getchannel("A"))
         Path(out_dir).mkdir(parents=True, exist_ok=True)
-        path = Path(out_dir) / (Path(b["page"]).stem + ".png")
+        path = Path(out_dir) / (Path(name).stem + ".png")
         images.save_png(blanked, path)
-        out[b["page"]] = path
+        out[name] = path
     return out
 
 
@@ -564,10 +572,6 @@ class PageFiles:
     def original(self, name: str) -> Path:
         """Return the page as downloaded."""
         return self.extracted / name
-
-    def is_blanked(self, name: str) -> bool:
-        """Return whether the page has a blanked PNG."""
-        return name in self.blanked
 
 
 @dataclass(frozen=True)
@@ -662,18 +666,10 @@ class _Chapter:
         for q in self.kept:
             cls = ch.classes[q["name"]]
             yuv = plan.yuv_for(cls, q["chroma"])
-            if self.pages.is_blanked(q["name"]):  # a new image: encoded from its blanked PNG and scored against it
-                tasks.append(self.task(self.pages.blanked[q["name"]], cls, yuv, RENDERED_FMT, jpeg_feed=False))
-            else:
-                tasks.append(
-                    self.task(self.pages.original(q["name"]), cls, yuv, q["format"], jpeg_feed=plan.feeds_jpeg(q, yuv))
-                )
+            tasks.append(
+                self.task(self.pages.original(q["name"]), cls, yuv, q["format"], jpeg_feed=plan.feeds_jpeg(q, yuv))
+            )
         results, failed = self.encoder.avif_pages(tasks, stop_on_fail=True)
-        by_stem = {Path(q["name"]).stem: q for q in self.kept}
-        for r in results:  # a blanked page: record the page's own name and source bytes
-            q = by_stem[Path(r["name"]).stem]
-            if self.pages.is_blanked(q["name"]):
-                r.update(name=q["name"], bytes_in=q["bytes"])
         why = self.avif(results, failed, size_gate=size_gate)
         return _Rejected(why, results) if why is not None else _AvifStood(o, results, None)
 
@@ -839,7 +835,10 @@ def replaced_by_cover(name: str, *, inserted: bool) -> bool:
 
 
 def blanks_applied(outcome: plan.Outcome) -> bool:
-    """Return whether the outcome stores the plan's logo blanks: an AVIF one, or a rendered chapter's lossless one."""
+    """Return whether the outcome stores the plan's blanks: an AVIF one, or a rendered chapter's lossless one.
+
+    A plan with blanks renders (plan.edit_renders), so both its outcomes store them.
+    """
     return outcome["outcome"] == "avif" or outcome["edits"] == "all"
 
 

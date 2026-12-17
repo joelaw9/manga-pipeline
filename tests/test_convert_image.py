@@ -767,7 +767,7 @@ def test_a_page_in_3_pieces_joins_its_2_pairs_into_1_page(tmp_path):
     assert [r["src"] for r in p.render] == [["001.jpg", "002.jpg", "003.jpg"]]
 
 
-# ---------------------------------------------------------------- logo blanks
+# ---------------------------------------------------------------- blanks of logos and badges
 
 BOX, FILL = [10, 10, 40, 30], [200, 30, 30]
 BLANK = {**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL}]}
@@ -785,8 +785,8 @@ def filled(path, box=BOX, fill=FILL):
 @pytest.mark.parametrize(
     ("blank", "drop", "match"),
     [
-        ({"page": 1, "box": BOX, "fill": FILL}, [1], "repeated, dropped or cover-named"),
-        ({"page": 0, "box": BOX, "fill": FILL}, [], "repeated, dropped or cover-named"),  # page 0 is the cover
+        ({"page": 1, "box": BOX, "fill": FILL}, [1], "dropped or cover-named"),
+        ({"page": 0, "box": BOX, "fill": FILL}, [], "dropped or cover-named"),  # page 0 is the cover
         ({"page": 1, "box": [0, 0, 97, 10], "fill": FILL}, [], "not inside page 1"),
         ({"page": 1, "box": [10, 10, 10, 20], "fill": FILL}, [], "not inside page 1"),
         ({"page": 1, "box": BOX, "fill": [0, 0, 256]}, [], "not an RGB colour"),
@@ -799,50 +799,43 @@ def test_a_blank_that_cannot_apply_is_refused(tmp_path, blank, drop, match):
 
 
 @budget(load="pool")
-def test_2_blanks_on_1_page_are_refused(tmp_path):
+def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
-    with pytest.raises(plan.EditError, match="repeated"):
-        ch.plan({**NO_EDIT, "blank": BLANK["blank"] * 2})
+    second = {"page": 0, "box": [20, 20, 50, 40], "fill": [0, 0, 255]}
+    p = ch.plan({**NO_EDIT, "blank": [*BLANK["blank"], second]})
+    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    assert list(blanked) == ["001.jpg"], "1 PNG per blanked page"
+    assert filled(blanked["001.jpg"], [10, 10, 40, 20]), "the first box where the second does not cover it"
+    assert filled(blanked["001.jpg"], [20, 20, 50, 40], [0, 0, 255]), "the second box painted over the first"
 
 
 @budget(load="pool")
-def test_a_blanked_page_is_encoded_from_its_blanked_pixels_and_keeps_its_name_and_source_bytes(tmp_path):
-    data = jpeg(colour())
-    ch = Chapter(tmp_path, [("001.jpg", data), ("002.jpg", jpeg(colour(seed=4)))])
-    rec = ch.run(ch.plan(BLANK))
+def test_a_blank_makes_its_chapter_render_from_the_blanked_page(tmp_path):
+    ch = Chapter(tmp_path, [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour(seed=4)))])
+    p = ch.plan(BLANK)
+    assert p.render, "a blank makes the chapter render"
+    rec = ch.run(p)
     assert rec["outcome"] == "avif"
     assert rec["blanked"] == ["001.jpg"]
-    blanked = ch.root / "blank" / "001.png"
-    assert filled(blanked), "the box is filled with the fill colour"
-    by_page = {Path(a[-1]).stem: a for a in calls("avifenc")}
-    assert by_page["001"][-2].endswith("001.ref.png"), "no JPEG feed"
-    assert "--ignore-exif" not in by_page["001"], "no JPEG feed"
-    assert by_page["002"][-2].endswith("002.jpg"), "an unblanked page keeps its JPEG feed"
-    first = present(rec.get("avif_pages"))[0]
-    assert (first["name"], first["bytes_in"], first["fmt"]) == ("001.jpg", len(data), image.RENDERED_FMT)
-    assert [o["name"] for o in rec["output"]] == ["001.avif", "002.avif"]
+    assert filled(ch.rendered_dir / "001.png"), "the render reads the blanked page"
 
 
 @budget(load="pool")
-def test_a_blank_is_not_applied_on_the_lossless_or_untouched_outcomes(tmp_path):
+def test_a_blank_survives_the_lossless_outcome(tmp_path):
     fake.SCORE[0] = lambda _ref, _dec: 50.0
-    data = jpeg(colour())
-    ch = Chapter(tmp_path, [("001.jpg", data)])
+    ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
     rec = ch.run(ch.plan(BLANK))
     assert rec["outcome"] == "lossless"
-    assert rec["blanked"] == []
-    assert pages.pixels_match(data, (ch.out / "001.jpg").read_bytes(), "exact")[0], "the logo is kept"
+    assert rec["blanked"] == ["001.jpg"], "the rendered lossless outcome stores the blank"
+    assert filled(ch.out / "001.png"), "the mark stays blanked"
 
 
 @budget(load="pool")
-def test_a_chapter_whose_first_outcome_is_not_avif_is_never_blanked(tmp_path):
-    data = webp(colour())
-    ch = Chapter(tmp_path / "w", [("001.webp", data)])
+def test_a_lossy_webp_chapter_with_a_blank_is_blanked(tmp_path):
+    ch = Chapter(tmp_path / "w", [("001.webp", webp(colour()))])
     rec = ch.run(ch.plan(BLANK))
-    assert rec["outcome"] == "untouched"
-    assert rec["blanked"] == []
-    assert not (ch.root / "blank").exists()
-    assert (ch.out / "001.webp").read_bytes() == data
+    assert rec["outcome"] == "avif", "a blank renders, so the chapter is no longer left untouched"
+    assert rec["blanked"] == ["001.webp"]
 
 
 @budget(load="pool")

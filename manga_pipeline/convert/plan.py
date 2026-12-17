@@ -712,22 +712,19 @@ def _split_spec(
 
 
 def _blanks(entries: Sequence[EditPage], edit: ChapterEdit, name: Callable[[int, str], str]) -> list[PlannedBlank]:
-    """Return the edit's logo blanks in page names, checked.
+    """Return the edit's blanks (logos and badges) in page names, checked, in their order (painted in it).
 
-    At most 1 per page, never on a dropped or cover-named page, the box inside its page (end-exclusive) and the fill 1
-    RGB colour.
+    Never on a dropped or cover-named page, the box inside its page (end-exclusive) and the fill 1 RGB colour; a page
+    may have several, overlapping or not.
     """
     by_index = {q["index"]: q for q in entries}
-    out: list[PlannedBlank]
-    seen: set[int]
-    out, seen = [], set()
+    out: list[PlannedBlank] = []
     for b in edit["blank"]:
         page = name(b["page"], "blank")
         q = by_index[b["page"]]
-        if b["page"] in seen or b["page"] in edit["drop_pages"] or q["cover"]:
-            msg = f"chapter_edit blank on page {b['page']}: a repeated, dropped or cover-named page"
+        if b["page"] in edit["drop_pages"] or q["cover"]:
+            msg = f"chapter_edit blank on page {b['page']}: a dropped or cover-named page"
             raise EditError(msg)
-        seen.add(b["page"])
         (left, top, right, bottom), (w, h) = b["box"], q["size"]
         if not (0 <= left < right <= w and 0 <= top < bottom <= h):
             msg = f"chapter_edit blank box {b['box']} is not inside page {b['page']} ({w} x {h})"
@@ -954,8 +951,11 @@ def build(
 
 
 def edit_renders(edits: PlannedEdits) -> bool:
-    """Return whether a planned edit reshapes pages, so its chapter renders: crops, joins, a split or a strip."""
-    return bool(edits["crop"] or edits["join"] or edits["split"] or edits["strip"])
+    """Return whether a planned edit makes its chapter render: crops, joins, a split, a strip or a blank.
+
+    A blank renders so that every outcome stores its blanked pages (SPEC "Conversion").
+    """
+    return bool(edits["crop"] or edits["join"] or edits["split"] or edits["strip"] or edits["blank"])
 
 
 def reshaped(pages: Sequence[images.MeasuredPage], edit: ChapterEdit, page_aspect: list[float] | None) -> int:
