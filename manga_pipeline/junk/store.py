@@ -89,10 +89,13 @@ AGREED_JUNK_ONLY = ("frame", "logo", "piece")  # unit kinds agreement decides on
 ACTIVE = sql.SQL("superseded_by IS NULL AND retired_by IS NULL")
 # A decision's tags, in the order a row stores them: no-train (its image is out of ML training and the embedding bank;
 # set by junk no-train, carried by every act and supersede), reviewed (a person checked its verdict; written in place,
-# carried by an act's exact copy and by a supersede of the same verdict).
+# carried by an act's exact copy and by a supersede of the same verdict), blanked (a series keep whose unit's mark a
+# badge of its series blanks; set by junk blanked, carried as reviewed is; no effect on training).
 NO_TRAIN = "no-train"
 REVIEWED = "reviewed"
-TAGS = (NO_TRAIN, REVIEWED)
+BLANKED = "blanked"
+TAGS = (NO_TRAIN, REVIEWED, BLANKED)
+SAME_VERDICT_TAGS = (REVIEWED, BLANKED)  # tags a supersede carries only when it keeps the verdict
 
 
 def tagged(tags: Iterable[str], tag: str, *, on: bool) -> list[str]:
@@ -854,6 +857,14 @@ def _check(r: Decision) -> None:
     if NO_TRAIN in tags and (r["decider"] == ML or r["kind"] in ("cut", "badge")):
         msg = f"an ml, cut or badge decision carries no no-train tag (none trains): {r}"
         raise ValueError(msg)
+    if BLANKED in tags and (
+        r["kind"] in UNMIXED_KINDS
+        or r["series_key"] == GLOBAL
+        or r["verdict"] != "keep"
+        or r.get("mixed_note") is not None
+    ):
+        msg = f"a blanked decision is a series keep with no mixed mark, of a kind not in {UNMIXED_KINDS}: {r}"
+        raise ValueError(msg)
     _check_mixed(r)
     _check_chain(r)
 
@@ -936,10 +947,10 @@ def _insert(conn: db.Connection, r: Decision, act: int | None = None) -> int:
 def _supersede(conn: db.Connection, old: db.Row, r: Decision) -> None:
     """Write r in place of the active row old, kept as history superseded by it, with old's tags that carry.
 
-    no-train carries; reviewed carries when r holds old's verdict (a review is of the verdict it saw).
+    no-train carries; reviewed and blanked carry when r holds old's verdict (a review is of the verdict it saw).
     """
     conn.execute("UPDATE junk_decision SET superseded_by = id WHERE id = %s", (old["id"],))  # inactive first
-    carried = [t for t in old["tags"] if t == NO_TRAIN or (t == REVIEWED and r["verdict"] == old["verdict"])]
+    carried = [t for t in old["tags"] if t == NO_TRAIN or (t in SAME_VERDICT_TAGS and r["verdict"] == old["verdict"])]
     tags = r.get("tags", [])
     for t in carried:
         tags = tagged(tags, t, on=True)

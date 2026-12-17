@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from manga_pipeline import cli, config, db, errors
-from manga_pipeline.junk import candidates, frames, redecide, review, show, store, where
+from manga_pipeline.junk import badges, candidates, frames, redecide, review, show, store, where
 from scripts.human_review import reviewed
 
 from tests.builders import add_chapter, add_series, adopted, config_file, one, present
@@ -1248,3 +1248,144 @@ def test_mixed_through_the_cli_and_row_show_and_status_name_the_mark(site, tmp_p
             cli.main(["--config", path, "junk", "mixed", str(copy), *argv])
     assert cli.main(["--config", path, "junk", "mixed", str(copy), "--done"]) == 0
     assert one(conn, "SELECT count(*) FROM junk_decision WHERE mixed_note IS NOT NULL AND retired_by IS NULL") == 0
+
+
+def badge(conn, series_key, luma=40):
+    """Write 1 badge decision of series_key by an act; return (the act, the decision)."""
+    mark = badges.Badge(np.full((10, 30), luma, np.uint8), np.ones((10, 30), bool), 800, None)
+    with db.transaction(conn):
+        act = store.new_act(conn, "junk blank test", AT)
+        row: store.Decision = {
+            "series_key": series_key,
+            "kind": "badge",
+            "key": mark.key_text(),
+            "verdict": "junk",
+            "decider": "human",
+            "decided_at": AT,
+            "source": "junk blank",
+            "images": f"{series_key}-badge-{luma}",
+        }
+        return act, store.write(conn, [row], act)[0]
+
+
+@budget(load="db")
+def test_blanked_writes_an_exact_copy_tagged_blanked_ending_the_mark_and_undo_restores_it(site):
+    _cfg, conn = site
+    _, mark = badge(conn, "S")
+    row = kept(conn, "S", FAR[0], "junk")
+    mixed = written(conn, redecide.mixed(conn, [row], NOTE, AT))["id"]
+    before = active(conn)
+    act = redecide.blanked(conn, [mixed], mark, AT)
+    copy = written(conn, act)
+    assert (copy["tags"], copy["mixed_note"]) == (["no-train", "blanked"], None), "tagged blanked, the mark ended"
+    assert columns(conn, copy["id"]) == {**columns(conn, mixed), "mixed_note": None}, "otherwise an exact copy"
+    command = one(conn, "SELECT command FROM junk_act WHERE id = %s", (act,))
+    assert command == f"junk blanked {mixed} --badge {mark}", "the act names the badge"
+    redecide.undo(conn, act, AT)
+    assert active(conn) == before, "undo restores the mixed keep as it was"
+
+
+@budget(load="db")
+def test_blanked_refuses_and_writes_nothing(site):
+    _cfg, conn = site
+    _, mark = badge(conn, "S")
+    _, other = badge(conn, "T")
+    keep = kept(conn, "S", FAR[0], "keep")
+    junk = kept(conn, "S", FAR[1], "junk")
+    t_keep = kept(conn, "T", FAR[2], "keep")
+    tagged = written(conn, redecide.blanked(conn, [kept(conn, "S", FAR[2], "keep")], mark, AT))["id"]
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, images)
+            VALUES ('S', 'frame', 'f', 'keep', 'import', %s, 'x'), ('', 'block', 'g', 'keep', 'import', %s, 'y')""",
+            (AT, AT),
+        )
+    frame = one(conn, "SELECT id FROM junk_decision WHERE kind = 'frame'")
+    glob = one(conn, "SELECT id FROM junk_decision WHERE series_key = ''")
+    acts = one(conn, "SELECT count(*) FROM junk_act")
+    for ids, by, why in [
+        ([keep, keep], mark, "named twice"),
+        ([keep, 999999], mark, "no junk decision 999999"),
+        ([keep, junk], mark, f"{junk} is junk"),
+        ([frame], mark, "is a frame decision"),
+        ([glob], mark, "is global"),
+        ([tagged], mark, "tagged blanked already"),
+        ([t_keep], mark, f"another series than badge {mark}"),
+        ([keep], other, f"another series than badge {other}"),
+        ([keep], keep, f"{keep} is no active badge decision"),
+    ]:
+        with pytest.raises(errors.Refused, match=why):
+            redecide.blanked(conn, ids, by, AT)
+    assert one(conn, "SELECT count(*) FROM junk_act") == acts, "a refusal writes no act"
+
+
+@budget(load="db")
+def test_blanked_carries_on_an_exact_copy_and_a_same_verdict_supersede_and_drops_on_a_new_verdict(site):
+    _cfg, conn = site
+    _, mark = badge(conn, "S")
+    row = written(conn, redecide.blanked(conn, [kept(conn, "S", FAR[0], "keep")], mark, AT))["id"]
+    copy = written(conn, redecide.no_train(conn, [row], AT))["id"]
+    assert tags_of(conn, copy) == ["no-train", "blanked"], "an exact copy carries blanked"
+    remarked = written(conn, redecide.mixed(conn, [copy], NOTE, AT))
+    assert (remarked["tags"], remarked["mixed_note"]) == (["no-train"], NOTE), "a new mixed mark drops blanked"
+    flipped = written(conn, redecide.redecide(conn, [remarked["id"]], "junk", AT))["id"]
+    assert tags_of(conn, flipped) == ["no-train"], "a redecide drops blanked"
+    imported = decide(conn, "S", FAR[1], "keep", "import")
+    redecide.blanked(conn, [imported], mark, AT)
+    assert tags_of(conn, decide(conn, "S", FAR[1], "keep")) == ["blanked"], "a same-verdict supersede keeps it"
+
+
+@budget(load="db")
+def test_the_store_refuses_blanked_on_a_row_that_cannot_carry_it(site):
+    _cfg, conn = site
+    base: store.Decision = {
+        "series_key": "S",
+        "kind": "block",
+        "key": key(FAR[0]),
+        "verdict": "keep",
+        "decider": "human",
+        "decided_at": AT,
+        "source": None,
+        "images": "x",
+        "tags": ["no-train", "blanked"],
+    }
+    rows: list[store.Decision] = [
+        {**base, "verdict": "junk"},
+        {**base, "series_key": store.GLOBAL},
+        {**base, "mixed_note": NOTE},
+    ]
+    for row in rows:
+        with db.transaction(conn), pytest.raises(ValueError, match="a blanked decision is a series keep"):
+            store.write(conn, [row], store.new_act(conn, "test", AT))
+
+
+@budget(load="db")
+def test_undo_of_a_badge_is_refused_while_a_keep_of_its_series_is_tagged_blanked(site):
+    _cfg, conn = site
+    badge_act, mark = badge(conn, "S")
+    act = redecide.blanked(conn, [kept(conn, "S", FAR[0], "keep")], mark, AT)
+    copy = written(conn, act)["id"]
+    with pytest.raises(errors.Refused, match=f"decisions {copy} are tagged blanked"):
+        redecide.undo(conn, badge_act, AT)
+    redecide.undo(conn, act, AT)
+    redecide.undo(conn, badge_act, AT)
+    assert not store.is_active(present(store.get(conn, mark))), "the badge undone once no keep is tagged by it"
+
+
+@budget(load="db", seconds=5)
+def test_blanked_through_the_cli_and_row_and_show_name_it(site, tmp_path, capsys):
+    cfg, conn = site
+    _, mark = badge(conn, "S")
+    row = kept(conn, "S", FAR[0], "keep")
+    path = str(config_file(tmp_path, cfg))
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match="2"):  # argparse: --badge is required
+        cli.main(["--config", path, "junk", "blanked", str(row)])
+    assert cli.main(["--config", path, "junk", "blanked", str(row), "--badge", str(mark)]) == 0
+    act = int(capsys.readouterr().out.split()[2].rstrip(":"))
+    copy = written(conn, act)["id"]
+    assert cli.main(["--config", path, "junk", "row", str(copy)]) == 0
+    assert "\tblanked\t" in capsys.readouterr().out, "junk row prints the tag"
+    info: candidates.CandidateInfo = {"series": "S", "kind": "block", "reason": "", "text": "", "chapters": 1}
+    cited = show.cited_lines(cfg, conn, {**info, "cited": [row]})
+    assert f"blanked set: written again as decision {copy};" in cited[0], "a cited decision names its tagged copy"
