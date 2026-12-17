@@ -131,7 +131,6 @@ jobs:
         with:
           fetch-depth: 0
       - name: Secret scan (gitleaks)
-      - name: Secret scan (gitleaks)
         run: |
           ver=8.30.1
           tar="gitleaks_${ver}_linux_x64.tar.gz"
