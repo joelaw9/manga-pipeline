@@ -1018,6 +1018,16 @@ def test_an_unsignable_band_is_no_band_and_its_edge_page_is_judged_as_a_page(tmp
     assert page["reasons"] == ["tall"], "its page is judged as a page"
 
 
+@budget(3.0, load="fs")
+def test_holds_band_reads_the_signable_bands_of_a_page(tmp_path):
+    """A page holds a band when its scan lists a signable one; an unsignable band is no band."""
+    sc = banded_chapter(tmp_path, 0)
+    assert page_units.holds_band(sc, 0), "page 0 holds its band"
+    assert not page_units.holds_band(sc, 1), "page 1 has no band"
+    sc["bands"]["0"][0]["sig"] = images.sig_to_str(((0,), 2.5))
+    assert not page_units.holds_band(sc, 0), "an unsignable band is no band"
+
+
 # ---------------------------------------------------------------- agreement on page units (plan phase-10-6, step 2)
 
 PAGE_KEY = images.sig_to_str(((0x0123456789ABCDEF,), ASPECT))

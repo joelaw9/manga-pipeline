@@ -16,11 +16,12 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 
 from manga_pipeline import config, db, errors, incidents, process, status, strip, workflow
-from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, redecide, store
+from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, page_units, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
 from scripts import train_junk_ml as tr
 
+from tests import pages as fx
 from tests.builders import add_chapter, add_series, chapter, present, site_cfg
 from tests.test_junk_stage import KEYWORD_TEXT, Site, panels_cbz
 from tests.timing import budget
@@ -1977,3 +1978,56 @@ def test_junk_decision_over_wakes_waiting_chapter_missing_clip_sha(tmp_path):
         ctx = workflow.context(cfg, conn, "process")
         ch = chapter(conn, cid)
         assert junk_stage.junk_decision_over(ctx, ch) is True, "scan missing clip_sha is stale -> wakes to rescan"
+
+
+def _plain_page(seed: int, height: int = 852) -> Image.Image:
+    """Return an unframed white page of grey bars: no frame, so its edge unit is a `page` the gate scores."""
+    im = Image.new("RGB", (600, height), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    for k in range((height - 200) // 110):
+        y = 100 + k * 110 + (seed * 11) % 30
+        draw.rectangle((120 + (seed * 17) % 60, y, 480 - (k * 13) % 50, y + 60), fill=(40 + k * 25, 50, 60 + seed))
+    return im
+
+
+@budget(load="pool", seconds=60)
+@pytest.mark.parametrize("auto_junk", [True, False])
+def test_ml_never_auto_junks_a_page_that_holds_a_band(tmp_path, monkeypatch, auto_junk):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    site = Site(tmp_path, monkeypatch)
+    _make_bundle(Path(site.cfg["paths"]["ml_models"]))
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    site.cfg["junk"]["ml_auto_junk"] = auto_junk
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.995),
+    )
+    site.world.kavita_series("Book", layout="pages")
+    site.mangas["Book"] = site.world.manga("Book")
+    banded = fx.stack(fx.warning_banner(), (40, 600), _plain_page(0, 840))
+    band = present(page_units.find_band(banded, 852 / 600, "top"))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute(  # the card is known junk for the series, as ThunderScans' card was for series 916
+            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
+            VALUES ('Book', 'band', %s, 'junk', 'human', '2026-01-01T00:00:00+00:00', 't')""",
+            (band["sig"],),
+        )
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for n in range(8):
+            z.writestr(f"{n + 1:03}.png", fx.png(banded if n == 0 else _plain_page(n)))
+    site.download("Book", 2, data.getvalue())
+    site.parts()
+    held = site.rows("SELECT key FROM junk_ml_prediction WHERE kind = 'page' AND outcome = 'held'")
+    outcome = "acted" if auto_junk else "shadow"
+    acted = site.rows("SELECT key FROM junk_ml_prediction WHERE kind = 'page' AND outcome = %s", outcome)
+    ml_pages = {k for (k,) in site.rows("SELECT key FROM junk_decision WHERE decider = 'ml' AND kind = 'page'")}
+    assert len(held) == 1, "the page holding a band is scored junk but held: its band may sit beside story"
+    assert held[0][0] not in ml_pages, "no ml decision drops the banded page whole"
+    assert held[0] in site.rows("SELECT key FROM junk_candidate WHERE kind = 'page'"), "Claude gets the banded page"
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter waits for Claude, page 0 undropped"
+    assert acted, "a page with no band is still Auto-JUNKed, or logged shadow while Auto-JUNK is off"
+    assert {k for (k,) in acted} <= ml_pages if auto_junk else not ml_pages, "each acted page has its ml decision"

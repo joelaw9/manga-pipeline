@@ -1013,14 +1013,25 @@ def _log_ml(tag: str, ml: MlContext, p: candidates.Candidate, s: ml_scorer.Score
     log.info("junk ml:%s: chapter %s %s %s (p=%.4f)", tag, ml.chapter["id"], p["kind"], p["key"], s.prob)
 
 
-def _hold_semantic_only(
+def _unsafe(sc: chapter_scan.Scan, p: candidates.Candidate) -> bool:
+    """Whether junk on `p` is never acted on: a semantic-only pick, or a page holding a band (scored whole)."""
+    if p.get("semantic_only"):
+        return True
+    unit = p["unit"]
+    return (
+        p["kind"] == "page" and "page" in unit and sc["layout"] != "strip" and page_units.holds_band(sc, unit["page"])
+    )
+
+
+def _hold_unsafe(
+    sc: chapter_scan.Scan,
     junk_hits: Sequence[tuple["Drawn", ml_scorer.Score]],
     preds: dict[tuple[str, str], MlPrediction],
 ) -> list[tuple["Drawn", ml_scorer.Score]]:
-    """Record semantic-only junk hits as `held` (never Auto-JUNK'd) and return the remaining eligible hits."""
+    """Record unsafe junk hits (`_unsafe`) as `held`, never Auto-JUNK'd, and return the remaining eligible hits."""
     eligible: list[tuple[Drawn, ml_scorer.Score]] = []
     for d, s in junk_hits:
-        if d.pick.get("semantic_only"):
+        if _unsafe(sc, d.pick):
             _note(preds, d.pick, s, "held")
         else:
             eligible.append((d, s))
@@ -1035,9 +1046,10 @@ def _ml_junk_step(
 ) -> set[tuple[str, str]]:
     """Log shadow hits, or hold back the audit sample and write the rest as `ml` junk; return the keys written.
 
-    Semantic-only candidates are always held (never Auto-JUNK'd) while still recording predictions for calibration.
+    Semantic-only candidates and pages holding a band are always held (never Auto-JUNK'd) while still recording
+    predictions for calibration.
     """
-    eligible = _hold_semantic_only(junk_hits, preds)
+    eligible = _hold_unsafe(ml.sc, junk_hits, preds)
     if not eligible:
         return set()
     if not ml.ctx.cfg["junk"]["ml_auto_junk"]:
