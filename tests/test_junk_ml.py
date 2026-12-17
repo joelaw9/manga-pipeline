@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import onnxruntime as ort
 import pytest
 from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image, ImageDraw
@@ -23,6 +24,7 @@ from scripts import train_junk_ml as tr
 
 from tests.builders import add_chapter, add_series, chapter, present, site_cfg
 from tests.test_junk_stage import KEYWORD_TEXT, Site, panels_cbz
+from tests.test_train_junk_ml import quant_clip, ranged_images
 from tests.timing import budget
 
 WORDS: ocr.WordLists = {"keywords": ["discord", ".com"], "weak": [".com"], "paired": [], "suppress": ["yen press"]}
@@ -252,7 +254,7 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
     (tmp_path / "text.npz").rename(tmp_path / "clip_bad" / "text.npz")
     rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
     with pytest.raises(errors.Unreachable, match="sha256"):
-        ml_scorer.embed_rgb_batch(cfg_bad, [rgb])
+        ml_scorer.embed_rgbs(cfg_bad, [rgb])
 
     cfg_on: config.Config = {**cfg, "junk": {**cfg["junk"], "ml_model": "clip_test"}}
     _make_bundle(tmp_path, model_id="clip_test", bad_hash=False)
@@ -281,7 +283,35 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
     assert res.verdict == "junk"
     assert pytest.approx(res.prob, abs=1e-5) == 0.995
     assert head.seen_shape == (1, ml_features.HEAD_DIM)
-    assert len(ml_scorer.embed_rgb_batch(cfg_on, [rgb])[0]) == 4 * 2  # 4 float16 values = 8 bytes
+    assert len(ml_scorer.embed_rgbs(cfg_on, [rgb])[0]) == 4 * 2  # 4 float16 values = 8 bytes
+
+
+@budget(load="fs")
+def test_embed_rgbs_independent_of_batch(tmp_path, monkeypatch):
+    cfg: config.Config = {
+        **config.load(),
+        "paths": {**config.load()["paths"], "ml_models": str(tmp_path)},
+        "junk": {**config.load()["junk"], "ml_model": "clip_quant"},
+    }
+    _make_bundle(tmp_path, model_id="clip_quant")
+    quant_clip(tmp_path / "quant.onnx", 4)
+    real = ort.InferenceSession(str(tmp_path / "quant.onnx"), providers=["CPUExecutionProvider"])
+    monkeypatch.setattr(
+        ml_scorer, "_cpu_session", lambda path, _t: real if path.name == "clip.onnx" else _FakeHeadSession(0.5)
+    )
+    dark, full = ranged_images()
+    together = ml_scorer.embed_rgbs(cfg, [dark, full])
+    alone = [ml_scorer.embed_rgbs(cfg, [dark])[0], ml_scorer.embed_rgbs(cfg, [full])[0]]
+    assert together == alone, "an image's embedding does not depend on the images embedded with it"
+    vec = ml_scorer.embed_one(ml_scorer.clip_run(real, "pixel_values", "image_embeds"), ml_scorer.prep_clip(dark))
+    assert together[0] == vec.astype(np.float16).tobytes(), "embed_rgbs makes serving's embedding (embed_one)"
+
+
+@budget()
+def test_embed_one_refuses_a_batch():
+    two = np.zeros((2, 3, 224, 224), dtype=np.float32)
+    with pytest.raises(ValueError, match="1 image"):
+        ml_scorer.embed_one(lambda x: x, two)
 
 
 @budget(load="db")
@@ -1114,9 +1144,9 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
         (decided_dir / name).mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (32, 32), "white").save(decided_dir / name / "unit.png")
 
-    assert ml_scorer.embed_rgb_batch(cfg, []) == []
+    assert ml_scorer.embed_rgbs(cfg, []) == []
     with pytest.raises(ValueError, match="threads"):
-        ml_scorer.embed_rgb_batch(cfg, [], threads=-1)
+        ml_scorer.embed_rgbs(cfg, [], threads=-1)
 
     with closing(db.connect(cfg)) as conn:
         for bad in (

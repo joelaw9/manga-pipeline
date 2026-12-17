@@ -81,7 +81,7 @@ Before switching the fleet to a new `junk.ml_model` (or after `junk restore`), p
 python -m scripts.backfill_junk_embeddings --set junk.ml_model=<model_id>
 ```
 
-Flags: `--config PATH`, `--set KEY=VALUE`, `--batch-size N` (default 64), `--threads N` (default 0 = all CPU cores), `--workers N` (default 12). When a retrained head reuses the same `clip_sha256`, existing bank rows are kept and only missing decisions are embedded.
+Flags: `--config PATH`, `--set KEY=VALUE`, `--batch-size N` (images per read and commit, each embedded alone; default 64), `--threads N` (default 0 = all CPU cores), `--workers N` (default 12). When a retrained head reuses the same `clip_sha256`, existing bank rows are kept and only missing decisions are embedded.
 
 Then roll out `junk.ml_model` (and `junk.ml_auto_junk`) as a shared setting across all 3 machines (`state pause`, `scripts/set_config.py`, `state version --yes` on Celestia, `state resume`, `watch`).
 

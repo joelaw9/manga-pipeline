@@ -595,6 +595,25 @@ def test_step_0108_turns_the_no_train_mark_into_the_no_train_tag(tmp_path, monke
     conn.close()
 
 
+@budget(load="db")
+def test_step_0110_empties_the_embedding_bank(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path, built=False)
+    before = tmp_path / "schema"
+    shutil.copytree(db.SCHEMA, before)
+    (before / "0110_junk_embedding_single.sql").unlink()
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", before)
+        old = db.connect(cfg)
+        old.execute(
+            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES ('u', 'sha', %s)", (b"x",)
+        )
+        old.close()
+    conn = db.connect(cfg)
+    n = one(conn, "SELECT count(*) FROM junk_decision_embedding")
+    assert n == 0, "the batched rows are deleted, for the backfill to embed each image alone"
+    conn.close()
+
+
 # ---------------------------------------------------------------- unsignable keys
 
 FLAT = 0  # the pHash tile of a uniform image (images.uniform_tiles)

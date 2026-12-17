@@ -93,7 +93,7 @@ def _load_chunk(
 
 
 class SyncOptions(NamedTuple):
-    """Execution options for `sync_missing`: ONNX batch size, CPU threads, loader threads, progress callback."""
+    """Execution options for `sync_missing`: read and insert chunk size, CPU threads, loader threads, progress."""
 
     batch_size: int = BATCH_SIZE
     threads: int = 1
@@ -142,7 +142,7 @@ def sync_missing(cfg: config.Config, conn: db.Connection, options: SyncOptions =
             chunk = todo[start : start + options.batch_size]
             loaded = _load_chunk(decided_root, chunk, pool)
             if loaded:
-                embs = ml_scorer.embed_rgb_batch(cfg, [rgb for _, rgb in loaded], threads=options.threads)
+                embs = ml_scorer.embed_rgbs(cfg, [rgb for _, rgb in loaded], threads=options.threads)
                 rows = [(folder, clip_sha256, emb) for (folder, _), emb in zip(loaded, embs, strict=True)]
                 inserted += _flush(conn, rows)
             done += len(chunk)

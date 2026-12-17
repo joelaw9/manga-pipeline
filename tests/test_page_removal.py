@@ -1169,7 +1169,7 @@ def test_decide_on_adjacent_pages_writes_both_folders_readable_by_trainer_and_em
     )
     monkeypatch.setattr(
         ml_scorer,
-        "embed_rgb_batch",
+        "embed_rgbs",
         lambda _cfg, rgbs, **_kw: [np.zeros(512, dtype=np.float16).tobytes() for _ in rgbs],
     )
     with closing(db.connect(world.cfg)) as conn:

@@ -125,7 +125,7 @@ def _clip_embedder(cfg: config.Config) -> ml_scorer.ClipEmbed | None:
     sha = ml_scorer.clip_sha256(cfg)
 
     def embed(ims: Sequence[Image.Image]) -> list[str]:
-        raw = ml_scorer.embed_rgb_batch(cfg, [fit_unit_rgb(im) for im in ims])
+        raw = ml_scorer.embed_rgbs(cfg, [fit_unit_rgb(im) for im in ims])
         return [ml_scorer.encode_embedding(b) for b in raw]
 
     return ml_scorer.ClipEmbed(sha, embed)

@@ -52,7 +52,7 @@ CLIP_REVISION = "6b7c523703ae26e39be4b03774966f8571c7f523"  # serves sha256 583f
 CLIP_OUT_NAME = "clip_b32_int8.onnx"
 HEAD_OUT_NAME = "junk_head.onnx"
 TEXT_OUT_NAME = "text_model.npz"
-CACHE_VERSION = 3  # the cache's layout: raise it when the fields it stores change
+CACHE_VERSION = 4  # the cache's layout: raise it when the fields it stores change
 TRAIN_SHARE = 0.80  # the earliest series by first decision train; the rest test
 BATCH_SIZE = 64
 IO_WORKERS = 12
@@ -62,7 +62,6 @@ LINEAR_ALPHA = 0.5  # 1 / C for C 2.0 (scikit-learn 1.10 replaces C with alpha; 
 LINEAR_ITER = 500
 TEXT_MIN_DF = 3  # the text model's n-grams: those in at least 3 training texts
 TEXT_ITER = 2000  # the text model's logistic regression (alpha LINEAR_ALPHA)
-CLS_RANK = 3  # a CLIP output of (batch, tokens, dim): the first token is the image embedding
 PARITY_MAX = 1e-5
 MIN_HITS = 20
 JUNK_TARGETS = (0.998, 0.995, 0.99, 0.985)
@@ -285,10 +284,14 @@ def _batches(rows: Sequence[db.Row]) -> Iterator[tuple[int, Sequence[db.Row]]]:
 
 
 def build_cache(rows: Sequence[db.Row], decided_root: Path, sess: ClipSession) -> Cached:
-    """Read and embed every readable row; embeddings are kept as float16, as the cache stores them."""
+    """Read and embed every readable row, each alone (`ml_scorer.embed_one`, as serving); kept as float16."""
     in_name = sess.get_inputs()[0].name
     out_names = [o.name for o in sess.get_outputs()]
     out_name = "image_embeds" if "image_embeds" in out_names else out_names[0]
+
+    def run(x: F32) -> object:
+        return sess.run([out_name], {in_name: x})[0]
+
     items: list[Unit] = []
     embs: list[NDArray[np.float16]] = []
     t1 = time.perf_counter()
@@ -301,12 +304,8 @@ def build_cache(rows: Sequence[db.Row], decided_root: Path, sess: ClipSession) -
             prepped = [item for item in pool.map(prep, chunk) if item is not None]
             if not prepped:
                 continue
-            x_clip = np.concatenate([item.clip_in for item in prepped], axis=0)
-            arr = np.asarray(sess.run([out_name], {in_name: x_clip})[0], dtype=np.float32)
-            vecs = arr[:, 0, :] if arr.ndim == CLS_RANK else arr
-            vecs = vecs / (np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-8)
-            items += [item.unit for item in prepped]  # the CLIP inputs go with the batch
-            embs += [emb.astype(np.float16) for emb in vecs]
+            items += [item.unit for item in prepped]  # the CLIP inputs go with the chunk
+            embs += [ml_scorer.embed_one(run, item.clip_in).astype(np.float16) for item in prepped]
             if (start // BATCH_SIZE) % PROGRESS_BATCHES == 0 and start > 0:
                 dt = time.perf_counter() - t1
                 out(f"  processed {start}/{len(rows)} ({dt:.1f}s, {dt / start * 1000:.1f} ms/img)")
