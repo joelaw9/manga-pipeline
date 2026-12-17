@@ -16,7 +16,9 @@ database and never applies a schema step (db.open_database, builds=False). A 2nd
 images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then
 scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
 A 3rd daemon thread sends the open mixed marks' files to Claude, whose proposed cuts it keeps in
-<paths.review>/mixed.json (mixed.py, plan mixed-review step 2).
+<paths.review>/mixed.json (mixed.py, plan mixed-review step 2). The Queue tab (junk_queue.py, plan queue-review)
+lists the open junk candidates and the junk-stage needs_human chapters, decides candidates as `junk decide` does and
+makes ready again the chapters a decision frees.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -49,7 +51,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.junk import candidates, ml_features, ml_scorer, redecide, store, where
-from scripts.human_review import marks, mixed, recover, refresh, reviewed, score, translate
+from scripts.human_review import junk_queue, marks, mixed, recover, refresh, reviewed, score, translate
 
 log = logging.getLogger("manga_pipeline.human_review")  # under the package logger: logs.setup's handlers
 
@@ -93,6 +95,7 @@ CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.lib
 WATCH = """SELECT (SELECT count(*) FROM junk_seen), (SELECT count(*) FROM chapter_edit),
     (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
+PAIR = 2  # a Queue decision's item: [candidate id, verdict]
 ACTS = ("flip", "retire", "no-train", "clear-no-train", "undo")  # the page's act buttons (plan D5)
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
@@ -657,10 +660,7 @@ class App:
         if name in ("flip", "retire") and verdict not in redecide.VERDICTS:
             msg = f"verdict: one of {redecide.VERDICTS}"
             raise TypeError(msg)
-        with closing(db.open_database(self.cfg, builds=False)) as conn:
-            if not self.refresher.current(conn):
-                msg = "the database holds newer code: the server stops for it; act again once it runs that code"
-                raise StaleCodeError(msg)
+        with closing(self._writer()) as conn:
             at = db.now(conn)
             if type(undone) is int and name == "undo":
                 new = redecide.undo(conn, undone, at)
@@ -676,6 +676,52 @@ class App:
                 log.exception("review tool: junk act %d's rows not tagged reviewed", act)
                 out["warning"] = f"its rows are not tagged reviewed: {e}"
         return out
+
+    def queue_list(self) -> junk_queue.Listing:
+        """Return the Queue tab's list, read live in 1 snapshot."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            return junk_queue.listing(self.cfg, conn)
+
+    def queue_image(self, candidate_id: int, which: str) -> Path | None:
+        """Return a candidate's unit or context image, None when it has none (a missing folder: 404)."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            return junk_queue.image(self.cfg, conn, candidate_id, which)
+
+    def _writer(self) -> db.Connection:
+        """Return a connection for a Queue act; StaleCodeError (connection closed) when the code is stale."""
+        conn = db.open_database(self.cfg, builds=False)
+        if not self.refresher.current(conn):
+            conn.close()
+            msg = "the database holds newer code: the server stops for it; act again once it runs that code"
+            raise StaleCodeError(msg)
+        return conn
+
+    def queue_decide(self, body: dict[object, object]) -> junk_queue.Outcome:
+        """Decide candidates: {items: [[candidate id, junk | keep], ...]}; TypeError for a bad body."""
+        raw = body.get("items")
+        pairs = [p for p in raw if _is_obj_list(p)] if _is_obj_list(raw) else []
+        items = [(p[0], p[1]) for p in pairs if len(p) == PAIR and type(p[0]) is int and isinstance(p[1], str)]
+        if not items or not _is_obj_list(raw) or len(items) != len(raw):
+            msg = "items: [[candidate id, verdict], ...]"
+            raise TypeError(msg)
+        with closing(self._writer()) as conn:
+            out = junk_queue.decide(self.cfg, conn, items)
+        log.info("review tool: junk decide %s; chapters ready %s", items, out["ready"])
+        for failure in (out["ready_error"], out["warning"]):
+            if failure:
+                log.error("review tool: junk decide %s: %s", items, failure)
+        return out
+
+    def queue_ready(self, body: dict[object, object]) -> dict[str, Json]:
+        """Make 1 freed candidate-held chapter ready again: {chapter: id}; TypeError for a bad body."""
+        chapter = body.get("chapter")
+        if type(chapter) is not int:
+            msg = "chapter: a chapter id"
+            raise TypeError(msg)
+        with closing(self._writer()) as conn:
+            done = junk_queue.ready(self.cfg, conn, chapter)
+        log.info("review tool: chapter %d ready again", chapter)
+        return {"ready": cast("Json", done)}
 
     @staticmethod
     def _run(conn: db.Connection, name: str, ids: list[int], verdict: str, at: str) -> tuple[int, str]:
@@ -765,6 +811,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _png(self, path: Path | None) -> None:
+        """Serve an image, 404 for none."""
+        if path is None:
+            self._json({"error": "no image"}, 404)
+        else:
+            self._file(path, "image/png")
+
     def _same_host(self) -> bool:
         """Whether the Host header names this server (refuses DNS-rebound requests)."""
         return (self.headers.get("Host") or "").lower() in self.hosts
@@ -827,14 +880,14 @@ class Handler(BaseHTTPRequestHandler):
             case ["api", "kavita", uid]:
                 links = self.app.kavita(uid)
                 self._json(links if links is not None else {"error": "unknown unit: reload"}, 200 if links else 404)
+            case ["api", "queue"]:
+                self._json(cast("Json", self.app.queue_list()))
+            case ["api", "queue", "image", cid, ("unit" | "context") as which] if cid.isdecimal():
+                self._png(self.app.queue_image(int(cid), which))
             case ["api", "precache", "status"]:
                 self._json(self.app.precache.status)
             case ["api", "image", uid, ("unit" | "context") as which]:
-                path = self.app.image(uid, which)
-                if path is None:
-                    self._json({"error": "no image"}, 404)
-                else:
-                    self._file(path, "image/png")
+                self._png(self.app.image(uid, which))
             case _:
                 self._json({"error": "not found"}, 404)
 
@@ -879,6 +932,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.app.mark(body))
             case ["api", "act"]:
                 self._json(self.app.act(body))
+            case ["api", "queue", "decide"]:
+                self._json(cast("Json", self.app.queue_decide(body)))
+            case ["api", "queue", "ready"]:
+                self._json(self.app.queue_ready(body))
             case ["api", "recover", uid]:
                 reply, status = self.app.recover(
                     uid, use_suwayomi=body.get("suwayomi") is True, force=body.get("force") is True
