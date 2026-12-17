@@ -278,7 +278,7 @@ def _acts(conn: db.Connection, start: str) -> Iterable[Row]:
                 yield (r["h"], group, command, change, r[change])
 
 
-def query(sql: LiteralString | db.sql.Composable) -> Reader:
+def query(sql: LiteralString | db.sql.Composed) -> Reader:
     """Return a chart reader running sql with the range's start as %(start)s."""
 
     def read(conn: db.Connection, start: str) -> Iterable[Row]:

@@ -389,7 +389,16 @@ def test_file_size_counts_a_pages_files_archive_pages(world):
     with zipfile.ZipFile(cbz, "w") as z:
         for name in ("001.png", "002.png", "ComicInfo.xml"):
             z.writestr(name, b"x")
-    f = mixed.FileRow(id=1, library_path="library/S/f.cbz", refused=None, layout="pages", edit=None, unchanged={})
+    f = mixed.FileRow(
+        id=1,
+        library_path="library/S/f.cbz",
+        pending_path=None,
+        pending_error=None,
+        refused=None,
+        layout="pages",
+        edit=None,
+        unchanged={},
+    )
     assert REAL_SIZE(world.cfg, f) == 2, "the archive's pages, ComicInfo.xml not one"
 
 
