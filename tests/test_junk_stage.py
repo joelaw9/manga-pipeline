@@ -1272,6 +1272,30 @@ def test_a_watermark_1_chapter_shows_is_known_to_the_series_next_chapters(site, 
     assert "piece" in {c["kind"] for c in open_candidates(site)}, "unknown, the band starts the credit block"
 
 
+FAR_KEY = "51359a1ab19d69d8:ec5a3b280f1e4d3c|1.3333333333333333"  # a known watermark key no band here matches
+
+
+@budget(load="pool", seconds=60)
+def test_done_keeps_the_watermark_keys_it_was_given_and_those_it_found(site, monkeypatch):
+    """Chapter 2 ends with the band twice, decided junk in the run that ends Done: the key it found is kept too."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["a2", "b2", "c2", "d2", "mark", "mark"]))
+    site.parts()
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("INSERT INTO junk_watermark VALUES ('Long', %s)", (FAR_KEY,))
+    ((scan,),) = site.rows("SELECT scan FROM junk_scan")
+    mark = json.loads(scan)["blocks"][-1]["sig"]
+    with closing(db.connect(site.cfg)) as conn:
+        for r in review.listing(conn, site.cfg, everything=True):
+            review.decide(conn, [r["id"]], "junk" if r["key"] == mark else "keep", None, db.now(conn))
+    run_part(site.cfg, process)
+    assert site.chapters()[0][0] != "junk", "set up: junk ended Done"
+    ((kept,),) = site.rows("SELECT scan_watermarks FROM chapter_edit")
+    assert kept == sorted([FAR_KEY, mark]), "the key it was given and the key its decide found"
+
+
 # ---------------------------------------------------------------- the series key
 
 

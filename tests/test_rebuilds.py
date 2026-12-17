@@ -742,7 +742,9 @@ def test_junk_late_ignores_a_dropped_adopted_file(world):
     world.rows("UPDATE published_file SET junk_chapter = %s WHERE id = %s RETURNING 1", chapter_id, before["id"])
     with closing(db.read_only(world.cfg)) as conn:
         lines = late.run(world.cfg, conn)
-    assert lines == ["files with a kept scan 0, listed 0"], "REBUILD_TAKES still excludes adopted files"
+    assert lines == ["files with a kept scan 0, listed 0 (rewrite rebuild takes their ids)"], (
+        "REBUILD_TAKES still excludes adopted files"
+    )
 
 
 @budget(load="db", seconds=20)

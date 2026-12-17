@@ -2,7 +2,8 @@
 
 Loads a versioned model bundle from `<paths.ml_models>/<junk.ml_model>/` lazily once per process on
 `CPUExecutionProvider` (1 thread for live scoring, configurable for offline batch backfill), verifies ONNX SHA-256
-hashes on load, and exposes `embed_rgbs` and `score`. Every embedding is of 1 image in a run of its own
+hashes on load, and exposes `embed_rgbs` and `score`, and the parts `score` is built from (`embed`, `lin_prob`,
+`head_row`, `head_probs`) for a caller scoring many units at once. Every embedding is of 1 image in a run of its own
 (`embed_one`): the int8 CLIP's dynamic quantization spans a run, so an image run with others embeds differently.
 """
 
@@ -96,7 +97,7 @@ class ScoreInput(NamedTuple):
     rows: tuple[int, int] | None  # a strip unit's [start, end); None: a page unit
     height: int | None  # the chapter strip's rows; None: not known
     removed: Sequence[tuple[int, int]]  # the removed ranges its context shows
-    chapters: int  # the chapters showing it
+    chapters: int | None  # the chapters showing it (None: not known)
 
 
 class Score(NamedTuple):
@@ -124,7 +125,7 @@ class SemanticSpec(NamedTuple):
 
 
 class ClipEmbed(NamedTuple):
-    """Scan-time CLIP embedder bundle: the model's `clip_sha256` and batched image->base64-float16 encoder."""
+    """Scan-time CLIP embedder bundle: the model's `clip_sha256` and its image->base64-float16 encoder (1 per run)."""
 
     clip_sha: str
     embed: Callable[[Sequence[Image.Image]], list[str]]
@@ -331,7 +332,8 @@ def decode_embedding(encoded: str) -> NDArray[np.float32]:
     return (vec / norm).astype(np.float32)
 
 
-def _lin_prob(emb: NDArray[np.float32], lin_w: NDArray[np.float32], lin_b: float) -> float:
+def lin_prob(emb: NDArray[np.float32], lin_w: NDArray[np.float32], lin_b: float) -> float:
+    """Return the CLIP linear probe's junk probability of 1 embedding."""
     logit = float(np.dot(emb, lin_w)) + lin_b
     return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
 
@@ -405,7 +407,7 @@ def semantic_match(
             raise ValueError(msg)
         reasons, cited, own_series = _semantic_knn_hits(emb, series_key, bank)
     if kind == "page":
-        prob = _lin_prob(emb, spec.lin_w, spec.lin_b)
+        prob = lin_prob(emb, spec.lin_w, spec.lin_b)
         if prob >= SEMANTIC_PAGE_LIN_MIN:
             reasons.append(f"CLIP linear score {prob:.3f} ({spec.model_id})")
     return SemanticHit(reasons, cited, own_series) if reasons else None
@@ -528,7 +530,7 @@ def _sessions(m: Manifest, folder: Path, clip_path: Path, head_path: Path, text:
 
 def _probe(b: Bundle) -> None:
     """Run all 3 models once on dummy input; ValueError when an output does not fit the manifest or the head."""
-    emb = _embed_with_bundle(b, np.full((_CLIP_SIZE, _CLIP_SIZE, 3), 128, dtype=np.uint8))
+    emb = embed(b, np.full((_CLIP_SIZE, _CLIP_SIZE, 3), 128, dtype=np.uint8))
     if emb.shape != b.lin_w.shape:
         msg = f"ML CLIP embedding dim {emb.shape} != manifest linear_weights len {b.lin_w.shape[0]}"
         raise ValueError(msg)
@@ -537,7 +539,7 @@ def _probe(b: Bundle) -> None:
     if isinstance(head_dim, int) and head_dim != ml_features.HEAD_DIM:  # a fixed other width (None: dynamic)
         msg = f"ML head input width {head_dim!r} != {ml_features.HEAD_DIM}"
         raise ValueError(msg)
-    _head_prob(b, np.zeros(ml_features.HEAD_DIM, dtype=np.float32))
+    head_probs(b, np.zeros((1, ml_features.HEAD_DIM), dtype=np.float32))
     p = ml_features.text_score("read on example.com", b.text)
     if not 0.0 <= p <= 1.0:
         msg = f"ML text model probability out of [0, 1]: {p!r}"
@@ -634,7 +636,8 @@ def clip_run(session: ort.InferenceSession, in_name: str, out_name: str) -> Call
     return run
 
 
-def _embed_with_bundle(b: Bundle, rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
+def embed(b: Bundle, rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
+    """Return 1 RGB image's L2-normalized float32 CLIP embedding through the bundle's CLIP session (`embed_one`)."""
     return embed_one(clip_run(b.clip, b.clip_in, b.clip_out), prep_clip(rgb))
 
 
@@ -679,8 +682,9 @@ def embed_rgbs(cfg: config.Config, rgbs: Sequence[NDArray[np.uint8]], *, threads
     return [vec.astype(np.float16).tobytes() for vec in vecs]
 
 
-def _head_prob(b: Bundle, full_vec: NDArray[np.float32]) -> float:
-    outs = b.head.run(None, {b.head_in: full_vec[None, :]})
+def head_probs(b: Bundle, rows: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Return the head's junk probability of each row of `rows` (shape (n, HEAD_DIM)); ValueError for a bad output."""
+    outs = b.head.run(None, {b.head_in: rows})
     if len(outs) < _BIN_CLASSES:
         msg = f"ML head returned {len(outs)} output(s), expected >= {_BIN_CLASSES} (zipmap=False)"
         raise ValueError(msg)
@@ -691,14 +695,21 @@ def _head_prob(b: Bundle, full_vec: NDArray[np.float32]) -> float:
             f"ML head output[1] must be a 2-column float probability array (zipmap=False), got {type(outs[1]).__name__}"
         )
         raise ValueError(msg) from e
-    if arr.shape != (1, _BIN_CLASSES):
-        msg = f"ML head probabilities shape {arr.shape} != (1, {_BIN_CLASSES})"
+    if arr.shape != (rows.shape[0], _BIN_CLASSES):
+        msg = f"ML head probabilities shape {arr.shape} != ({rows.shape[0]}, {_BIN_CLASSES})"
         raise ValueError(msg)
-    p = float(arr[0, 1])
-    if not math.isfinite(p) or not (0.0 <= p <= 1.0):
-        msg = f"ML head probability out of [0, 1]: {p!r}"
+    p = arr[:, 1]
+    if not np.all(np.isfinite(p)) or not np.all((p >= 0.0) & (p <= 1.0)):
+        msg = f"ML head probability out of [0, 1]: {p[~(np.isfinite(p) & (p >= 0.0) & (p <= 1.0))][:3]!r}"
         raise ValueError(msg)
     return p
+
+
+def head_row(
+    tab: NDArray[np.float32], lin: float, knn: NDArray[np.float32], ctx: NDArray[np.float32], txt: float
+) -> NDArray[np.float32]:
+    """Return 1 unit's head input (HEAD_DIM): tabular, linear probe, kNN, context, text score, in the head's order."""
+    return np.concatenate([tab, np.array([lin], dtype=np.float32), knn, ctx, np.array([txt], dtype=np.float32)])
 
 
 def score(
@@ -716,26 +727,32 @@ def score(
         )
         raise errors.Unreachable(SERVICE, msg)
     try:
-        emb = _embed_with_bundle(b, inp.rgb)
+        emb = embed(b, inp.rgb)
     except _ORT_ERRORS as e:
         raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
-    lin_prob = _lin_prob(emb, b.lin_w, b.lin_b)
     phash = ml_features.phash_features(inp.kind, inp.key, inp.series_key, index)
     tab = ml_features.tabular_vector(
         ml_features.TabularInput(inp.kind, ml_features.pixels(inp.rgb), inp.where, inp.is_joined, inp.text, phash),
         words,
     )
-    knn = ml_features.knn_features(emb, inp.series_key, bank)
-    ctx = ml_features.context_vector(inp.rows, inp.height, inp.removed, inp.chapters, inp.text)
-    txt = ml_features.text_score(inp.text, b.text)
-    full = np.concatenate([tab, np.array([lin_prob], dtype=np.float32), knn, ctx, np.array([txt], dtype=np.float32)])
+    full = head_row(
+        tab,
+        lin_prob(emb, b.lin_w, b.lin_b),
+        ml_features.knn_features(emb, inp.series_key, bank),
+        ml_features.context_vector(inp.rows, inp.height, inp.removed, inp.chapters, inp.text),
+        ml_features.text_score(inp.text, b.text),
+    )
     try:
-        prob = _head_prob(b, full)
+        prob = float(head_probs(b, full[None, :])[0])
     except _ORT_ERRORS as e:
         raise errors.Unreachable(SERVICE, f"ML head run: {type(e).__name__}: {e}") from e
-    verdict: Literal["junk", "keep"] | None = None
-    if prob >= b.manifest["junk_threshold"]:
-        verdict = "junk"
-    elif prob <= b.manifest["keep_threshold"]:
-        verdict = "keep"
-    return Score(prob, verdict)
+    return Score(prob, verdict(prob, b.manifest["junk_threshold"], b.manifest["keep_threshold"]))
+
+
+def verdict(prob: float, junk_threshold: float, keep_threshold: float) -> Literal["junk", "keep"] | None:
+    """Return the verdict of a head probability: junk at or above junk_threshold, keep at or below keep_threshold."""
+    if prob >= junk_threshold:
+        return "junk"
+    if prob <= keep_threshold:
+        return "keep"
+    return None

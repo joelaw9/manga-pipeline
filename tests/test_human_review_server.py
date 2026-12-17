@@ -10,10 +10,11 @@ from contextlib import closing
 from http.client import parse_headers
 
 import pytest
+from PIL import Image
 
 from manga_pipeline import config, db, fleet
-from manga_pipeline.junk import candidates, redecide, store
-from scripts.human_review import marks, reviewed, server
+from manga_pipeline.junk import candidates, ocr, redecide, store
+from scripts.human_review import marks, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -67,7 +68,8 @@ def site(tmp_path):
         refresher = server.Refresher(cfg, lambda: stopped.append(True))
         review = server.check_folder(cfg)
         review.mkdir()  # as serve() makes it
-        app = server.App(cfg, refresher, review, PORT)
+        scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)  # junk.ml_model empty: off
+        app = server.App(cfg, refresher, scorer, review, PORT)
         yield cfg, conn, app, stopped
 
 
@@ -329,7 +331,7 @@ def test_a_mark_sent_after_a_restart_is_kept(site):
     cfg, _, app, _ = site
     _, data = api(app, "/api/dataset")
     item = data["items"][0]
-    restarted = server.App(cfg, app.refresher, server.check_folder(cfg), PORT)  # has served no list yet
+    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), PORT)  # has served no list yet
     status, got = post(restarted, {"units": {item["u"]: item["id"]}, "mark": "later", "note": ""})
     assert (status, got["marks"][item["u"]]["mark"]) == (200, "later"), "a mark names its decision: no list needed"
 
@@ -349,3 +351,53 @@ def test_a_newer_twin_replaces_an_older_one(site):
     _, data = api(app, "/api/dataset")
     twin = next(i for i in data["items"] if i["s"] == "T")
     assert (twin["img"], twin["t"]) == ("twin", "newer"), "kept images written since are matched and the newest wins"
+
+
+def post_to(app, path, body):
+    """Send a same-origin JSON POST to path; return (status, JSON)."""
+    status, payload = request(app, "POST", path, body, Content_Type="application/json")
+    return status, json.loads(payload)
+
+
+@budget(load="db", seconds=10)
+def test_the_list_carries_each_units_ml_state_and_the_scorers(site):
+    _, _, app, _ = site
+    _, data = api(app, "/api/dataset")
+    assert data["items"][0]["ml"]["status"] == "pending", "a scorable unit with an image and no score: pending"
+    assert data["ml_meta"]["off"] is True, "junk.ml_model empty: the page is told scoring is off"
+    assert data["recovered_eligible_count"] == 0, "no recovered images: none for backfill"
+
+
+@budget(load="db", seconds=10)
+def test_translations_are_made_kept_and_forced(site, monkeypatch):
+    cfg, _, app, _ = site
+    unit_png = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED / "d1" / "unit.png"
+    Image.new("RGB", (8, 8), "white").save(unit_png)
+    monkeypatch.setattr(ocr, "lines", lambda _im, _device: [])  # the image holds no Korean
+    sent: list[str] = []
+    monkeypatch.setattr(translate, "to_english", lambda text: (sent.append(text), ("EN", "ko"))[1])
+    assert post_to(app, "/api/translate", {"text": "안녕"}) == (200, {"ok": True, "english": "EN", "lang": "ko"}), (
+        "any text typed in is translated"
+    )
+    _, data = api(app, "/api/dataset")
+    uid = data["items"][0]["u"]
+    status, got = post_to(app, "/api/translate", {"unit": uid})
+    assert (status, got["korean"], got["text_source"]) == (200, "scan by x", "ocr_notes"), (
+        "a unit's text: its kept images' OCR text"
+    )
+    post_to(app, "/api/translate", {"unit": uid})
+    assert sent == ["안녕", "scan by x"], "a unit's translation is kept: not sent again"
+    assert api(app, f"/api/item/{uid}")[1]["translation"]["english"] == "EN", "the item's details carry it"
+    post_to(app, "/api/translate", {"unit": uid, "force": True})
+    assert len(sent) == 3, "force sends it again"
+    assert post_to(app, "/api/translate", {"unit": "nope"})[0] == 404, "an unlisted unit is not found"
+    assert post_to(app, "/api/translate", {})[0] == 404, "neither text nor unit: no such request"
+
+
+@budget(load="db", seconds=10)
+def test_recovery_requests_are_checked(site):
+    _, _, app, _ = site
+    assert post_to(app, "/api/recover/nope", {})[0] == 404, "an unlisted unit is not recovered"
+    assert post_to(app, "/api/precache", {"units": "u1"})[0] == 400, "a precache names a list of units"
+    status, got = post_to(app, "/api/precache", {"units": []})
+    assert (status, got["ok"]) == (200, True), "an empty run starts and ends"

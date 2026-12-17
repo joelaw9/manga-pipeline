@@ -1521,7 +1521,7 @@ def test_ml_load_catches_index_error_on_empty_model_io(tmp_path, monkeypatch, em
 
 @budget(load="db")
 def test_ml_score_nan_probability_stays_failed(tmp_path, monkeypatch):
-    """A NaN probability from _head_prob raises ValueError so workflow records Failed, not Unreachable."""
+    """A NaN probability from head_probs raises ValueError so workflow records Failed, not Unreachable."""
     base = site_cfg(tmp_path)
     models_dir = tmp_path / "ml-models"
     model_id = "clip_nan_score"

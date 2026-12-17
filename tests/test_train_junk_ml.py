@@ -40,6 +40,24 @@ def test_pick_threshold_low():
 
 
 @budget()
+def test_matched_strings_are_pinned():
+    # The trainer matches these in stored info.json reasons and junk_decision.source; rewording one would silently
+    # stop it matching every decision written before the change.
+    assert tr.KEEP_SKIPPED_REASONS == (
+        "CLIP similarity to own decision",
+        "offered by a person",
+        "cut by junk cut at row",
+        "rewrite crop-page",
+        "rewrite remove-pages",
+        "rewrite cut-strip",
+    ), "keep-skipped reasons are stored text: a new wording needs the stored rows migrated"
+    assert tr.REWRITE_SOURCES == ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip"), (
+        "the rewrite sources are stored text too"
+    )
+    assert candidates.REST_REASON == "the rest of a block whose edge piece is junk", "the rest reason is stored text"
+
+
+@budget()
 def test_thresholds_are_picked_on_eligible_rows_only():
     # 40 eligible rows: junk above 0.5 only; 200 probes (never scored) where junk sits low and keep high
     oof = np.concatenate([np.linspace(0.0, 1.0, 40), np.linspace(0.0, 1.0, 200)])
