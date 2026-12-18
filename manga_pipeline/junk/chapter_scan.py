@@ -367,17 +367,23 @@ def unbadged[L: marks.Placed](logos: Sequence[L], hits: Sequence[badges.Found]) 
 
 
 def badge_blanks(hits: Sequence[badges.Found]) -> list[plan.Blank]:
-    """Return the chapter edit's blank entries of the badge matches it keeps, in the scan's order."""
-    return [{"page": h["page"], "box": list(h["box"]), "fill": list(h["fill"])} for h in hits]
+    """Return the chapter edit's blank entries of the badge matches it keeps, in the scan's order, with their masks."""
+    out: list[plan.Blank] = []
+    for h in hits:
+        b: plan.Blank = {"page": h["page"], "box": list(h["box"]), "fill": list(h["fill"])}
+        if h["mask"] is not None:
+            b["mask"] = h["mask"]
+        out.append(b)
+    return out
 
 
 BADGE_NOTE = "junk: badge blank"  # a chapter note's prefix: 1 note per blanked badge match
 
 
 def badge_notes(hits: Sequence[badges.Found]) -> list[str]:
-    """Return a chapter's notes of its badge blanks: page, blank box, fill and ring share of each."""
+    """Return a chapter's notes of its badge blanks: page, blank box, fill (or inpaint) and ring share of each."""
     return [
-        f"{BADGE_NOTE} page {h['page']} box {','.join(map(str, h['box']))} fill {','.join(map(str, h['fill']))}"
+        f"{BADGE_NOTE} page {h['page']} box {','.join(map(str, h['box']))} {badges.paint_text(h['fill'], h['mask'])}"
         f" ring {round(100 * h['ring_frac'])}%"
         for h in hits
     ]

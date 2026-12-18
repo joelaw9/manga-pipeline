@@ -23,6 +23,8 @@ from tests.convert_pages import NO_EDIT, Chapter, colour, gray, jpeg, png, webp
 from tests.fakes import convert as fake
 from tests.timing import budget
 
+TWO_PX_MASK = images.mask_text(np.ones((1, 2), dtype=bool))  # a blank mask 2 px wide, 1 tall
+
 SIG = "0f0f0f0f0f0f0f0f|0.5"  # a unit's signature text (a strip_removed hash)
 
 
@@ -189,11 +191,24 @@ def jpeg_with_exif(im, exif):
         ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1]}]}, "blank entries"),
         ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1], "fill": [1, 2, 3]}]}, "blank entries"),
         ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3.5]}]}, "integers"),
+        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": 5}]}, "mask is a string"),
+        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": "x!"}]}, "base64"),
+        (
+            {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK}]},
+            "its box",
+        ),
+        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "extra": 1}]}, "blank entries"),
     ],
 )
 def test_a_malformed_edit_is_refused_naming_what_is_wrong(edit, match):
     with pytest.raises(plan.EditError, match=match):
         plan.check_edit(json.dumps(edit))
+
+
+@budget(load="pure")
+def test_a_blank_with_a_mask_the_size_of_its_box_is_accepted():
+    edit = {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK}]}
+    assert plan.check_edit(json.dumps(edit))["blank"] == edit["blank"], "a badge blank's mask is kept"
 
 
 @budget(load="pure")

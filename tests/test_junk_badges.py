@@ -15,6 +15,7 @@ from manga_pipeline import images
 from manga_pipeline.junk import badges, chapter_scan, logo_units, marks
 
 from tests import pages as fx
+from tests.builders import present
 from tests.timing import budget
 
 if TYPE_CHECKING:
@@ -88,6 +89,33 @@ def test_found_elsewhere_and_blanked_with_its_ring():
     assert m.fill == (0, 0, 0), "the fill is the ring's colour"
     blanked = images.blank(page, m.box, m.fill)
     assert int(blanked.max()) < 30, "the blank leaves none of the mark"
+    x0, y0, x1, y1 = m.box
+    assert images.mask_of(present(m.mask), m.box).shape == (y1 - y0, x1 - x0), "a match's mask is its blank box's size"
+    inpainted = images.paint_blank(page, m.box, m.fill, m.mask)
+    assert int(inpainted.max()) < 30, "the inpaint leaves none of the mark"
+
+
+@budget(seconds=1.0, load="pure")
+def test_a_match_at_the_page_corner_has_a_mask_the_size_of_its_clamped_box():
+    mark = crop("badge_likemanga_ink.png")
+    badge = badges.make(mark, INK_BOX, 1300, None)
+    (inside,) = badges.find(on_page(mark, (1300, 600), (400, 300), (0, 0, 0)), [badge], 1300)
+    dx, dy = inside.tight[0] - 400, inside.tight[1] - 300  # the mark's tight box in its crop
+    page = on_page(mark[dy - 1 :, dx - 1 :], (1300, 600), (0, 0), (0, 0, 0))  # its tight box at (1, 1)
+    (m,) = badges.find(page, [badge], 1300)
+    assert m.box[:2] == (0, 0), f"the blank box is clamped at the corner: {m.box}"
+    x0, y0, x1, y1 = m.box
+    assert images.mask_of(present(m.mask), m.box).shape == (y1 - y0, x1 - x0), "the mask is cut as the box is"
+    assert int(images.paint_blank(page, m.box, m.fill, m.mask).max()) < 30, "painted without error"
+
+
+@budget(load="pure")
+def test_a_hollow_outline_has_a_solid_mask():
+    ring = np.zeros((20, 20), bool)
+    ring[2:18, 2:18] = True
+    ring[4:16, 4:16] = False
+    assert badges.solid(ring)[2:18, 2:18].all(), "an outline's inside joins its blank mask"
+    assert not badges.solid(ring)[:2].any(), "nothing outside the outline"
 
 
 @budget(seconds=1.0, load="pure")
@@ -121,12 +149,23 @@ def test_light_mark_two_instances_and_override():
     tops = sorted(m.tight[1] for m in found)
     assert len(found) == 2, f"both copies are found: {[m.tight for m in found]}"
     assert tops[0] < 200 < tops[1], f"the 2 matches are the 2 copies: {tops}"
+    assert all(m.mask is not None for m in found), "a badge with no override is inpainted"
     over = badges.make(mark, STIC_BOX, 800, (10, 20, 30))
-    assert all(m.fill == (10, 20, 30) for m in badges.find(page, [over], 800)), "an override fills every match"
+    by_over = badges.find(page, [over], 800)
+    assert all(m.fill == (10, 20, 30) for m in by_over), "an override fills every match"
+    assert all(m.mask is None for m in by_over), "a badge with an override has no mask: its box is filled"
 
 
-def found(page, box, tight=None) -> badges.Found:
-    return {"id": "b", "page": page, "tight": tight or box, "box": box, "fill": [0, 0, 0], "ring_frac": 1.0}
+def found(page, box, tight=None, mask=None) -> badges.Found:
+    return {
+        "id": "b",
+        "page": page,
+        "tight": tight or box,
+        "box": box,
+        "fill": [0, 0, 0],
+        "ring_frac": 1.0,
+        "mask": mask,
+    }
 
 
 @budget(load="pure")
@@ -157,4 +196,11 @@ def test_a_badge_match_on_a_dropped_or_cropped_away_area_gives_no_blank():
     )
     assert chapter_scan.badge_notes(kept) == ["junk: badge blank page 2 box 0,200,10,210 fill 0,0,0 ring 100%"], (
         "1 note per blank"
+    )
+    masked = [found(2, [0, 0, 2, 1], mask="m")]
+    assert chapter_scan.badge_blanks(masked) == [{"page": 2, "box": [0, 0, 2, 1], "fill": [0, 0, 0], "mask": "m"}], (
+        "a match's mask goes into its blank"
+    )
+    assert chapter_scan.badge_notes(masked) == ["junk: badge blank page 2 box 0,0,2,1 inpaint ring 100%"], (
+        "an inpainted blank's note says so"
     )

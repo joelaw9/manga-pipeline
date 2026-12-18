@@ -281,7 +281,7 @@ def _unit(rgb: np.ndarray, m: badges.Match) -> Image.Image:
     pad = 2 * badges.PAD + 10
     crop = (max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad))
     before = Image.fromarray(rgb).crop(crop)
-    after = Image.fromarray(images.blank(rgb, m.box, m.fill)).crop(crop)
+    after = Image.fromarray(images.paint_blank(rgb, m.box, m.fill, m.mask)).crop(crop)
     pair = Image.new("RGB", (2 * before.width + 4, before.height), "white")
     pair.paste(before, (0, 0))
     pair.paste(after, (before.width + 4, 0))
@@ -293,7 +293,7 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     on = ", ".join(f"page {i} ({len(f)})" for i, f in zip(pages.indexes, plan.found, strict=True) if f) or "none"
     n = pages.indexes.index(plan.page)
     fills = "; ".join(
-        f"box {','.join(map(str, m.box))} fill {','.join(map(str, m.fill))} ring {round(100 * m.ring_frac)}%"
+        f"box {','.join(map(str, m.box))} {badges.paint_text(m.fill, m.mask)} ring {round(100 * m.ring_frac)}%"
         for m in plan.found[n]
     )
     th, tw = plan.badge.luma.shape

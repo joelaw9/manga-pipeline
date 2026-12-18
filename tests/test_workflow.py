@@ -580,6 +580,8 @@ CURRENT_PAGE_SCAN = (
     '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {},'
     ' "real_pages": true}'
 )
+# a badge match as a scan stored it before blank masks (no "mask" key)
+BADGE_MATCH = '{"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8], "fill": [0, 0, 0], "ring_frac": 1}'
 
 
 @budget(load="db")
@@ -594,6 +596,7 @@ CURRENT_PAGE_SCAN = (
             '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [],'
             ' "edge_ocr": {}}'
         ),
+        CURRENT_PAGE_SCAN.replace('"badges": []', f'"badges": [{BADGE_MATCH}]'),
     ],
     ids=[
         "current-scan",
@@ -601,6 +604,7 @@ CURRENT_PAGE_SCAN = (
         "page-scan-before-halved-pairs",
         "page-scan-before-edge-ocr",
         "page-scan-before-real-pages",
+        "scan-before-badge-masks",
     ],
 )
 def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(ctx, old_scan):
@@ -628,6 +632,28 @@ def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(c
     first = other if old_scan else scanned
     assert present(workflow.claim(ctx, ("junk",)))["id"] == first, (
         "a chapter with a scan that is not current is rescanned first"
+    )
+
+
+@budget(load="db")
+@pytest.mark.parametrize("mask", ["null", '"iVBO"'], ids=["fill-override", "inpainted"])
+def test_a_scan_whose_badge_matches_hold_their_mask_key_is_current(ctx, mask):
+    series = add_series(ctx.conn, "S")
+    scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
+    other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
+    with_mask = CURRENT_PAGE_SCAN.replace('"badges": []', f'"badges": [{BADGE_MATCH[:-1]}, "mask": {mask}}}]')
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (series,)
+        )
+        db.executemany(
+            ctx.conn,
+            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at) VALUES"
+            " (%s, %s, %s, %s, 't')",
+            [(scanned, series, "d1", CURRENT_PAGE_SCAN), (other, series, "d2", with_mask)],
+        )
+    assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned, (
+        "a scan whose badge matches all hold a mask key (null for a fill override) is current"
     )
 
 

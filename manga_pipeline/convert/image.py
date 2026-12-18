@@ -526,7 +526,7 @@ def blank_pages(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> d
         im, alpha = images.open_image(Path(x_dir) / name)
         a = np.asarray(im.convert("RGB"))
         for b in entries:
-            a = images.blank(a, b["box"], b["fill"])
+            a = images.paint_blank(a, b["box"], b["fill"], b["mask"])
         blanked = Image.fromarray(a)
         if alpha:
             blanked.putalpha(im.getchannel("A"))

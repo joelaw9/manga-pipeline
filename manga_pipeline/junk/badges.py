@@ -11,7 +11,9 @@ smaller, each candidate placed again at full scale and kept when its mean |luma 
 DELTA_MAX and its mask pixels stand out from the ring around it (CONTRAST_SHARE of them differ from the ring's median by
 more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). A match never overlaps one found before
 it. A match's blank box is its tight box grown by PAD px; its fill is the ring median around the blank box, or the
-override. Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
+override. A match of a badge with no fill override also has a blank mask (inpainted, images.paint_blank): the badge's
+solid mask (solid), scaled as the template, placed at the tight box, grown by PAD px and clipped to the blank box.
+Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 """
 
 import base64
@@ -42,6 +44,7 @@ CANDIDATES = 40  # best candidate positions placed again per template and page, 
 POOL = 20000  # best positions of the small search the candidates are picked from
 SEARCH_CORR = 0.3  # a small-search position's correlation with the template (whole tight box) is at least this
 NEAR = DOWN + 2  # px around a candidate searched again at full scale
+CLOSE = 7  # px: the square that closes a hollow mark's outline into its solid mask
 KEY_PARTS = 3  # template | width | fill
 RING_FILL = "ring"
 
@@ -96,6 +99,7 @@ class Match:
     ring_frac: float
     delta: float
     corr: float
+    mask: str | None  # the blank mask (images.mask_text, the size of box); None for a badge with a fill override
 
 
 def luma(rgb: NDArray[np.uint8]) -> NDArray[np.uint8]:
@@ -144,8 +148,34 @@ def scaled(badge: Badge, width: int) -> Badge:
     h, w = badge.luma.shape
     size = (max(1, round(w * s)), max(1, round(h * s)))
     lu = cv2.resize(badge.luma, size, interpolation=cv2.INTER_AREA)
-    mk = cv2.resize(badge.mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
-    return Badge(np.asarray(lu, dtype=np.uint8), np.asarray(mk, dtype=bool), width, badge.fill)
+    return Badge(np.asarray(lu, dtype=np.uint8), _resized(badge.mask, size), width, badge.fill)
+
+
+def _resized(mask: NDArray[np.bool_], size: tuple[int, int]) -> NDArray[np.bool_]:
+    """Return a mask resized to `size` (w, h) by nearest."""
+    return np.asarray(cv2.resize(mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0, dtype=bool)
+
+
+def solid(mask: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    """Return a template's solid mask: its mask closed by a CLOSE x CLOSE square and its outer contours filled.
+
+    A hollow outline letter's inside joins its outline, so the blank takes the whole letter.
+    """
+    kernel = np.ones((CLOSE, CLOSE), np.uint8)
+    # padded first: past the template's edge is no mark, so the closing never fills along its edges
+    closed = cv2.morphologyEx(np.pad(mask, CLOSE).astype(np.uint8), cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out = np.zeros_like(closed)
+    cv2.drawContours(out, contours, -1, 1, thickness=cv2.FILLED)
+    return out[CLOSE:-CLOSE, CLOSE:-CLOSE] > 0
+
+
+def _blank_mask(shape: NDArray[np.bool_], tight: images.Box, box: images.Box) -> str:
+    """Return a match's blank mask: `shape` (its solid mask) at `tight`, grown by PAD px, clipped to the blank box."""
+    bx, by = tight[0], tight[1]
+    grown = cv2.dilate(np.pad(shape, PAD).astype(np.uint8), np.ones((2 * PAD + 1, 2 * PAD + 1), np.uint8)) > 0
+    ox, oy = box[0] - (bx - PAD), box[1] - (by - PAD)
+    return images.mask_text(grown[oy : oy + box[3] - box[1], ox : ox + box[2] - box[0]])
 
 
 def _sqdiff(page: NDArray[np.uint8], b: Badge) -> NDArray[np.float32]:
@@ -220,6 +250,11 @@ def _stands_out(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> bool:
     return float((np.abs(pix - int(ring[0])) > MASK_TOL / 2).mean()) >= CONTRAST_SHARE
 
 
+def paint_text(fill: Sequence[int], mask: str | None) -> str:
+    """Return how a match is blanked, as printed: `inpaint` for one with a mask, else `fill R,G,B`."""
+    return "inpaint" if mask is not None else f"fill {','.join(map(str, fill))}"
+
+
 def overlaps(a: images.Box, b: images.Box) -> bool:
     """Return whether 2 boxes share any pixel."""
     return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
@@ -239,6 +274,7 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Ma
         th, tw = b.luma.shape
         if th > h or tw > w:
             continue
+        shape = None if badge.fill is not None else _resized(solid(badge.mask), (tw, th))
         for x, y in _candidates(page, b):
             bx, by, delta = _place(page, b, x, y)
             tight = (bx, by, bx + tw, by + th)
@@ -249,20 +285,23 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Ma
                 continue
             box = (max(0, bx - PAD), max(0, by - PAD), min(w, bx + tw + PAD), min(h, by + th + PAD))
             fill, frac = _ring_fill(rgb, box)
-            found.append(Match(i, tight, box, badge.fill or fill, frac, delta, corr))
+            mask = None if shape is None else _blank_mask(shape, tight, box)
+            found.append(Match(i, tight, box, badge.fill or fill, frac, delta, corr, mask))
     return sorted(found, key=lambda m: m.delta)
 
 
 class Found(marks.Placed):
     """A match a chapter's badge search found (search): its badge's id (store's badge_id), blank box, fill, ring share.
 
-    page and tight: its page (download index) and the badge's matched box there; box: the blank box (tight +- PAD).
+    page and tight: its page (download index) and the badge's matched box there; box: the blank box (tight +- PAD);
+    mask: Match.mask, written always (a stored scan's match without it predates blank masks: the scan is stale).
     """
 
     id: str
     box: list[int]
     fill: list[int]
     ring_frac: float
+    mask: str | None
 
 
 class StripFound(Found, marks.StripPlaced):
@@ -277,6 +316,7 @@ def _found(badge_id: str, page: int, m: Match) -> Found:
         "box": list(m.box),
         "fill": list(m.fill),
         "ring_frac": m.ring_frac,
+        "mask": m.mask,
     }
 
 
