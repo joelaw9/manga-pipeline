@@ -38,7 +38,7 @@ from manga_pipeline.stages import convert
 from tests.builders import add_chapter, add_series, config_file
 from tests.pages import manga_page
 from tests.test_better_copies import through
-from tests.test_junk_stage import INK_AT, INK_BOX, inked
+from tests.test_junk_stage import INK, INK_AT, INK_BOX, inked
 from tests.test_rebuilds import file_row
 from tests.test_rewrites import scan
 from tests.timing import budget
@@ -1274,13 +1274,19 @@ def test_upfront_exit_2_refusals(world, tmp_path, monkeypatch, capsys):
 @budget(load="db", seconds=90)
 @pytest.mark.parametrize("layout", ["pages", "strip"])
 def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
-    """Each badge match the file keeps is listed by `junk sweep`; `rewrite sweep` inpaints it, nothing else."""
+    """Each badge match the file keeps is listed by `junk sweep`; `rewrite sweep` paints it, nothing else.
+
+    Page 1's mark sits on art (inpainted under its mask), page 2's on a plain black ground (filled flat).
+    """
     name = f"SweepBadge{layout.title()}"
     sid, _ = _create_series(world, name, layout=layout, rules_key=name)
     arrays = [inked(10 + i) if i in {1, 2} else np.asarray(manga_page(seed=10 + i)) for i in range(4)]
+    x, y = INK_AT
+    arrays[2] = np.asarray(manga_page(seed=12)).copy()
+    arrays[2][y - 20 : y + INK.shape[0] + 20, x : x + INK.shape[1] + 20] = 0  # a plain ground around the mark
+    arrays[2][y : y + INK.shape[0], x : x + INK.shape[1]] = INK
     members = _numbered([_png(Image.fromarray(a)) for a in arrays])
     fid = _add_file(world, sid, name, _make_cbz(members, series=name), number="1")
-    x, y = INK_AT
     named = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
     badge = badges.make(arrays[1], named, arrays[1].shape[1], None)
     _add_decision(world, name, "badge", badge.key_text())
@@ -1293,9 +1299,9 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
     _settle(world)
     with zipfile.ZipFile(config.to_local(world.cfg, file_row(world, fid)["library_path"])) as z:
         after = [np.asarray(images.open_image(z.read(n))[0].convert("RGB")) for n, _ in members]
-    for i in (1, 2):
+    for i, on_art in ((1, True), (2, False)):
         (m,) = badges.find(arrays[i], [badge], arrays[i].shape[1])
-        assert (m.mask is None) == (m.ring_frac >= badges.FLAT_RING), "flat on a plain ground, inpainted on art"
+        assert (m.mask is not None) == on_art, f"page {i}: inpainted on art, filled flat on a plain ground"
         want = images.paint_blank(arrays[i], m.box, m.fill, m.mask)
         assert (after[i] == want).all(), f"page {i}: the match is painted as paint_blank paints it, nothing else"
     assert (after[0] == arrays[0]).all(), "an unmarked page stays as it was"

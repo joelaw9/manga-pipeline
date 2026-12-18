@@ -1030,7 +1030,8 @@ def test_a_badge_decision_blanks_each_match_with_a_note(site, layout):
     for e in got:
         for b in e["blank"]:
             x0, y0, x1, y1 = b["box"]
-            pad = badges.GROW if "mask" in b else badges.PAD  # inpainted on art, else filled flat
+            assert "mask" in b, f"the mark sits on art (the manga page around it): inpainted: {b}"
+            pad = badges.GROW
             assert (x1 - x0, y1 - y0) == (tw + 2 * pad, th + 2 * pad), f"the mark's box, grown: {b}"
             assert x + INK_BOX[0] - pad <= x0, f"on the mark: {b}"
             assert x1 <= x + INK_BOX[2] + pad, f"on the mark: {b}"

@@ -36,8 +36,8 @@ from manga_pipeline.junk import marks
 # Calibrated in plan junk-badge-blank phase 1 (agent-workspace/badge-calibration); fixed once decisions exist.
 MASK_TOL = 40  # luma difference from the fill that makes a pixel part of the mark
 MIN_PX = 30  # a mark has at least this many mask pixels
-PAD = 3  # px the blank box adds around a match's tight box (a badge with a fill override)
-# px a blank mask, and its blank box, add around a match's solid mask and tight box (a badge with no fill override):
+PAD = 3  # px a flat blank box adds around a match's tight box; its ring is measured around that box
+# px a blank mask, and its blank box, add around a match's solid mask and tight box (a match on art, inpainted):
 # chapter 7810's stamp fringe and compression ringing reach 7 px from its solid mask (plan badge-mask-inpaint, step 2)
 GROW = 8
 FLAT_RING = 0.9  # a match whose ring share is at least this is on a plain ground: filled flat, not inpainted

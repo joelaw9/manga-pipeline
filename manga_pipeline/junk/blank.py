@@ -2,7 +2,7 @@
 
 A badge is a small mark (an aggregator's or scanlator's logo) a band crop or a page drop cannot remove without the art
 around it: the junk scan finds it again on every chapter of its series and the chapter edit blanks each match: inpainted
-under its blank mask, or filled with the badge's fill override (junk.badges).
+under its blank mask on art, else filled flat with its ring's colour or the badge's fill override (junk.badges).
 
 - `junk blank CHAPTER:PAGE X0,Y0,X1,Y1 [--fill R,G,B]`: the box in the pixels of the chapter's page PAGE (from 0 in
   archive order); a page or strip series.
