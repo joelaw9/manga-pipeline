@@ -4,6 +4,8 @@ Format detection from file contents, dimensions, decoding to 8-bit sRGB, and pag
 converter's optimizer/formats.py (its archive half is archive.py); reads no config.
 """
 
+import base64
+import binascii
 import functools
 import importlib
 import io
@@ -14,6 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, ReadOnly, TypedDict
 
+import cv2
 import imagehash
 import numpy as np
 from numpy.typing import NDArray
@@ -797,6 +800,14 @@ def blank(rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int]) -> ND
     A logo's blank (SPEC "Junk decisions", the chapter edit's `blank`). Raises ValueError for a box outside the page or
     a fill that is not one RGB colour; the input is never modified.
     """
+    out = _blank_copy(rgb, box, fill)
+    x0, y0, x1, y1 = box
+    out[y0:y1, x0:x1] = fill
+    return out
+
+
+def _blank_copy(rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int]) -> NDArray[np.uint8]:
+    """Return a copy of the page; ValueError for a blank box outside it or a fill that is not one RGB colour."""
     out = np.array(rgb, dtype=np.uint8)
     x0, y0, x1, y1 = box
     h, w = out.shape[:2]
@@ -806,5 +817,58 @@ def blank(rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int]) -> ND
     if len(fill) != RGB_CHANNELS or not all(0 <= int(v) <= CHANNEL_MAX for v in fill):
         msg = f"blank fill {fill!r} is not an RGB colour"
         raise ValueError(msg)
-    out[y0:y1, x0:x1] = fill
+    return out
+
+
+INPAINT_RADIUS = 3  # px: cv2.inpaint's neighbourhood (Telea) for a masked blank
+INPAINT_CONTEXT = 6  # px around a masked blank's box the inpaint reads its pixels from
+
+
+def mask_text(mask: NDArray[np.bool_]) -> str:
+    """Return a blank mask as text: a base64 1-bit PNG (mask_of reads it)."""
+    buf = io.BytesIO()
+    Image.fromarray(mask.astype(np.uint8) * CHANNEL_MAX).convert("1").save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def mask_of(text: str, box: Sequence[int]) -> NDArray[np.bool_]:
+    """Return the blank mask `text` holds (mask_text); ValueError for a malformed one or one not the size of `box`."""
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(text, validate=True))) as im:
+            if im.mode != "1" or im.format != "PNG":
+                msg = f"a blank mask is a 1-bit PNG, got a {im.format} in mode {im.mode}"
+                raise ValueError(msg)
+            mask = np.asarray(im, dtype=bool).copy()
+    except (binascii.Error, OSError) as e:
+        msg = f"a blank mask is a base64 1-bit PNG: {e}"
+        raise ValueError(msg) from e
+    x0, y0, x1, y1 = box
+    if mask.shape != (y1 - y0, x1 - x0):
+        msg = f"blank mask is {mask.shape[1]}x{mask.shape[0]}, its box {tuple(box)} is {x1 - x0}x{y1 - y0}"
+        raise ValueError(msg)
+    return mask
+
+
+def paint_blank(rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int], mask: str | None) -> NDArray[np.uint8]:
+    """Return a copy of the page (RGB uint8 array) with 1 blank entry painted (SPEC "Junk decisions": badges).
+
+    No mask: `box` filled with `fill` (blank). A mask (mask_text, the size of `box`): the pixels under it inpainted
+    (OpenCV Telea, INPAINT_RADIUS) from those around them, read within INPAINT_CONTEXT px of the box; no pixel off the
+    mask changes. ValueError as blank, or for a mask mask_of refuses; the input is never modified.
+    """
+    if mask is None:
+        return blank(rgb, box, fill)
+    out = _blank_copy(rgb, box, fill)
+    m = mask_of(mask, box)
+    x0, y0, x1, y1 = box
+    h, w = out.shape[:2]
+    rx0, ry0 = max(0, x0 - INPAINT_CONTEXT), max(0, y0 - INPAINT_CONTEXT)
+    rx1, ry1 = min(w, x1 + INPAINT_CONTEXT), min(h, y1 + INPAINT_CONTEXT)
+    region = np.ascontiguousarray(out[ry0:ry1, rx0:rx1])
+    full = np.zeros(region.shape[:2], dtype=bool)
+    full[y0 - ry0 : y1 - ry0, x0 - rx0 : x1 - rx0] = m
+    filled = np.asarray(
+        cv2.inpaint(region, full.astype(np.uint8) * CHANNEL_MAX, INPAINT_RADIUS, cv2.INPAINT_TELEA), dtype=np.uint8
+    )
+    out[ry0:ry1, rx0:rx1] = np.where(full[..., None], filled, region)
     return out

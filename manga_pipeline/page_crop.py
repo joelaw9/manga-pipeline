@@ -672,7 +672,7 @@ def _blanked(page: int, name: str, im: Image.Image, blanks: Sequence[plan.Blank]
     a = np.asarray(im.convert("RGB"))
     try:
         for b in blanks:
-            a = images.blank(a, b["box"], b["fill"])
+            a = images.paint_blank(a, b["box"], b["fill"], b.get("mask"))
     except ValueError as e:
         msg = f"page {page} ({name}): {e}"
         raise errors.CommandError(msg) from e

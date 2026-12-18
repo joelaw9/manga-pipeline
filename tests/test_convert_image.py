@@ -23,6 +23,8 @@ from tests.convert_pages import NO_EDIT, Chapter, colour, gray, jpeg, png, webp
 from tests.fakes import convert as fake
 from tests.timing import budget
 
+TWO_PX_MASK = images.mask_text(np.ones((1, 2), dtype=bool))  # a blank mask 2 px wide, 1 tall
+
 SIG = "0f0f0f0f0f0f0f0f|0.5"  # a unit's signature text (a strip_removed hash)
 
 
@@ -189,11 +191,24 @@ def jpeg_with_exif(im, exif):
         ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1]}]}, "blank entries"),
         ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1], "fill": [1, 2, 3]}]}, "blank entries"),
         ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3.5]}]}, "integers"),
+        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": 5}]}, "mask is a string"),
+        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": "x!"}]}, "base64"),
+        (
+            {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK}]},
+            "its box",
+        ),
+        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "extra": 1}]}, "blank entries"),
     ],
 )
 def test_a_malformed_edit_is_refused_naming_what_is_wrong(edit, match):
     with pytest.raises(plan.EditError, match=match):
         plan.check_edit(json.dumps(edit))
+
+
+@budget(load="pure")
+def test_a_blank_with_a_mask_the_size_of_its_box_is_accepted():
+    edit = {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK}]}
+    assert plan.check_edit(json.dumps(edit))["blank"] == edit["blank"], "a badge blank's mask is kept"
 
 
 @budget(load="pure")
@@ -807,6 +822,19 @@ def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
     assert list(blanked) == ["001.jpg"], "1 PNG per blanked page"
     assert filled(blanked["001.jpg"], [10, 10, 40, 20]), "the first box where the second does not cover it"
     assert filled(blanked["001.jpg"], [20, 20, 50, 40], [0, 0, 255]), "the second box painted over the first"
+
+
+@budget(load="pool")
+def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
+    ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
+    mask = np.zeros((20, 30), bool)
+    mask[5:15, 5:25] = True
+    text = images.mask_text(mask)
+    p = ch.plan({**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL, "mask": text}]})
+    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
+        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text)
+        assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the blank under its mask"
 
 
 @budget(load="pool")
