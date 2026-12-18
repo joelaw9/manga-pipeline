@@ -825,6 +825,19 @@ def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
 
 
 @budget(load="pool")
+def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
+    ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
+    mask = np.zeros((20, 30), bool)
+    mask[5:15, 5:25] = True
+    text = images.mask_text(mask)
+    p = ch.plan({**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL, "mask": text}]})
+    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
+        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text)
+        assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the blank under its mask"
+
+
+@budget(load="pool")
 def test_a_blank_makes_its_chapter_render_from_the_blanked_page(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour(seed=4)))])
     p = ch.plan(BLANK)

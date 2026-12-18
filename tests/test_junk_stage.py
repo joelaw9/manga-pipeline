@@ -1030,11 +1030,12 @@ def test_a_badge_decision_blanks_each_match_with_a_note(site, layout):
     for e in got:
         for b in e["blank"]:
             x0, y0, x1, y1 = b["box"]
-            assert (x1 - x0, y1 - y0) == (tw + 2 * badges.PAD, th + 2 * badges.PAD), f"the mark's box, padded: {b}"
-            assert x + INK_BOX[0] - badges.PAD <= x0, f"on the mark: {b}"
-            assert x1 <= x + INK_BOX[2] + badges.PAD, f"on the mark: {b}"
-            assert y + INK_BOX[1] - badges.PAD <= y0, f"on the mark: {b}"
-            assert y1 <= y + INK_BOX[3] + badges.PAD, f"on the mark: {b}"
+            assert (x1 - x0, y1 - y0) == (tw + 2 * badges.GROW, th + 2 * badges.GROW), f"the mark's box, grown: {b}"
+            assert x + INK_BOX[0] - badges.GROW <= x0, f"on the mark: {b}"
+            assert x1 <= x + INK_BOX[2] + badges.GROW, f"on the mark: {b}"
+            assert y + INK_BOX[1] - badges.GROW <= y0, f"on the mark: {b}"
+            assert y1 <= y + INK_BOX[3] + badges.GROW, f"on the mark: {b}"
+            assert "mask" in b, f"a badge with no fill override is inpainted: {b}"
         assert plan.check_edit(json.dumps(e)) == e, "convert accepts the blanks"
     notes = [json.loads(n or "[]") for (n,) in site.rows("SELECT notes FROM chapter ORDER BY id")]
     assert [sum(n.startswith("junk: badge blank page") for n in ns) for ns in notes] == [2, 1], "1 note per blank"

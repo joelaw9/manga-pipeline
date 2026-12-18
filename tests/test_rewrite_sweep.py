@@ -35,7 +35,7 @@ from manga_pipeline.junk import badges, page_units, store
 from manga_pipeline.junk import sweep as junk_sweep
 from manga_pipeline.stages import convert
 
-from tests.builders import add_chapter, add_series, config_file
+from tests.builders import add_chapter, add_series, config_file, present
 from tests.pages import manga_page
 from tests.test_better_copies import through
 from tests.test_junk_stage import INK_AT, INK_BOX, inked
@@ -1274,7 +1274,7 @@ def test_upfront_exit_2_refusals(world, tmp_path, monkeypatch, capsys):
 @budget(load="db", seconds=90)
 @pytest.mark.parametrize("layout", ["pages", "strip"])
 def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
-    """Each badge match the file keeps is listed by `junk sweep`; `rewrite sweep` paints its blank box, nothing else."""
+    """Each badge match the file keeps is listed by `junk sweep`; `rewrite sweep` inpaints it, nothing else."""
     name = f"SweepBadge{layout.title()}"
     sid, _ = _create_series(world, name, layout=layout, rules_key=name)
     arrays = [inked(10 + i) if i in {1, 2} else np.asarray(manga_page(seed=10 + i)) for i in range(4)]
@@ -1282,7 +1282,8 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
     fid = _add_file(world, sid, name, _make_cbz(members, series=name), number="1")
     x, y = INK_AT
     named = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
-    _add_decision(world, name, "badge", badges.make(arrays[1], named, arrays[1].shape[1], None).key_text())
+    badge = badges.make(arrays[1], named, arrays[1].shape[1], None)
+    _add_decision(world, name, "badge", badge.key_text())
 
     (listed, _total) = _junk_sweep(world, sid)
     blanked = [part.split()[1] for part in listed.split(": ", 1)[1].split("; ")]
@@ -1292,13 +1293,10 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
     _settle(world)
     with zipfile.ZipFile(config.to_local(world.cfg, file_row(world, fid)["library_path"])) as z:
         after = [np.asarray(images.open_image(z.read(n))[0].convert("RGB")) for n, _ in members]
-    for i, part in enumerate(listed.split(": ", 1)[1].split("; ")):
-        x0, y0, x1, y1 = map(int, part.split()[5].split(","))
-        box = after[i + 1][y0:y1, x0:x1].reshape(-1, 3)
-        assert (box == box[0]).all(), f"page {i + 1}: its blank box is 1 colour"
-        rest = after[i + 1].copy()
-        rest[y0:y1, x0:x1] = arrays[i + 1][y0:y1, x0:x1]
-        assert (rest == arrays[i + 1]).all(), f"page {i + 1}: nothing outside the box changes"
+    for i in (1, 2):
+        (m,) = badges.find(arrays[i], [badge], arrays[i].shape[1])
+        want = images.paint_blank(arrays[i], m.box, m.fill, present(m.mask))
+        assert (after[i] == want).all(), f"page {i}: the match is inpainted under its mask, nothing else changes"
     assert (after[0] == arrays[0]).all(), "an unmarked page stays as it was"
     assert (after[3] == arrays[3]).all(), "an unmarked page stays as it was"
     assert len(_junk_sweep(world, sid)) == 1, "a blanked box holds no match: a 2nd sweep lists nothing"

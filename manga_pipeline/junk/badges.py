@@ -11,8 +11,9 @@ smaller, each candidate placed again at full scale and kept when its mean |luma 
 DELTA_MAX and its mask pixels stand out from the ring around it (CONTRAST_SHARE of them differ from the ring's median by
 more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). A match never overlaps one found before
 it. A match's blank box is its tight box grown by PAD px; its fill is the ring median around the blank box, or the
-override. A match of a badge with no fill override also has a blank mask (inpainted, images.paint_blank): the badge's
-solid mask (solid), scaled as the template, placed at the tight box, grown by PAD px and clipped to the blank box.
+override. A match of a badge with no fill override is inpainted (images.paint_blank) under its blank mask: the badge's
+solid mask (solid), scaled as the template, placed at the tight box and grown by GROW px; its blank box is its tight box
+grown by GROW px, which clips the mask at a page edge.
 Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 """
 
@@ -34,7 +35,10 @@ from manga_pipeline.junk import marks
 # Calibrated in plan junk-badge-blank phase 1 (agent-workspace/badge-calibration); fixed once decisions exist.
 MASK_TOL = 40  # luma difference from the fill that makes a pixel part of the mark
 MIN_PX = 30  # a mark has at least this many mask pixels
-PAD = 3  # px the blank box adds around a match's tight box
+PAD = 3  # px the blank box adds around a match's tight box (a badge with a fill override)
+# px a blank mask, and its blank box, add around a match's solid mask and tight box (a badge with no fill override):
+# chapter 7810's stamp fringe and compression ringing reach 7 px from its solid mask (plan badge-mask-inpaint, step 2)
+GROW = 8
 DELTA_MAX = 28  # mean |luma difference| over the mask a match may have
 CORR_MIN = 0.5  # Pearson correlation of the template's and the match's luma over the whole tight box
 CONTRAST_SHARE = 0.6  # share of a match's mask pixels that must differ from its ring's median by > MASK_TOL / 2
@@ -171,10 +175,10 @@ def solid(mask: NDArray[np.bool_]) -> NDArray[np.bool_]:
 
 
 def _blank_mask(shape: NDArray[np.bool_], tight: images.Box, box: images.Box) -> str:
-    """Return a match's blank mask: `shape` (its solid mask) at `tight`, grown by PAD px, clipped to the blank box."""
+    """Return a match's blank mask: `shape` (its solid mask) at `tight`, grown by GROW px, clipped to the blank box."""
     bx, by = tight[0], tight[1]
-    grown = cv2.dilate(np.pad(shape, PAD).astype(np.uint8), np.ones((2 * PAD + 1, 2 * PAD + 1), np.uint8)) > 0
-    ox, oy = box[0] - (bx - PAD), box[1] - (by - PAD)
+    grown = cv2.dilate(np.pad(shape, GROW).astype(np.uint8), np.ones((2 * GROW + 1, 2 * GROW + 1), np.uint8)) > 0
+    ox, oy = box[0] - (bx - GROW), box[1] - (by - GROW)
     return images.mask_text(grown[oy : oy + box[3] - box[1], ox : ox + box[2] - box[0]])
 
 
@@ -283,7 +287,8 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Ma
             corr = _corr(page, b, tight)
             if corr < CORR_MIN or not _stands_out(page, b, tight):
                 continue
-            box = (max(0, bx - PAD), max(0, by - PAD), min(w, bx + tw + PAD), min(h, by + th + PAD))
+            pad = PAD if shape is None else GROW
+            box = (max(0, bx - pad), max(0, by - pad), min(w, bx + tw + pad), min(h, by + th + pad))
             fill, frac = _ring_fill(rgb, box)
             mask = None if shape is None else _blank_mask(shape, tight, box)
             found.append(Match(i, tight, box, badge.fill or fill, frac, delta, corr, mask))
@@ -293,7 +298,8 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Ma
 class Found(marks.Placed):
     """A match a chapter's badge search found (search): its badge's id (store's badge_id), blank box, fill, ring share.
 
-    page and tight: its page (download index) and the badge's matched box there; box: the blank box (tight +- PAD);
+    page and tight: its page (download index) and the badge's matched box there; box: the blank box (tight +- PAD, or
+    +- GROW with a mask);
     mask: Match.mask, written always (a stored scan's match without it predates blank masks: the scan is stale).
     """
 
