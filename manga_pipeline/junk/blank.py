@@ -255,11 +255,17 @@ def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
             msg = f"chapter {args.chapter}: page {args.page} is no content page (0..{max(pages.indexes)}, covers aside)"
             raise workflow.Refused(msg)
         return pages.indexes.index(args.page), args.box, args.points
+    if x1 > pages.width:
+        msg = f"chapter {args.chapter}: columns {x0}:{x1} pass the strip's width {pages.width}"
+        raise workflow.Refused(msg)
     for n, lp in enumerate(pages.laid):
         if lp["top"] <= y0 and y1 <= lp["top"] + lp["th"]:
             scale = lp["w"] / pages.width
             if args.points:
-                points = tuple((round(x * scale), round((y - lp["top"]) * scale)) for x, y in args.points)
+                points = tuple(  # clamped: rounding may reach the page's own width or height
+                    (min(lp["w"] - 1, round(x * scale)), min(lp["h"] - 1, round((y - lp["top"]) * scale)))
+                    for x, y in args.points
+                )
                 return n, _bounds(points), points
             return (
                 n,
@@ -328,7 +334,7 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
     held = list(inp.badges.values())
     old = badges.find(rgb, [b for _, b in held], pages.width)
     for m in [*old.matches, *old.skipped]:
-        if any(badges.overlaps(m.tight, o.tight) for o in own):
+        if any(badges.footprint_overlaps(m, o) for o in own):
             msg = (
                 f"chapter {args.chapter}: badge decision {held[m.badge][0]['id']} already blanks this mark:"
                 " junk undo its act first to name it anew (another box, shape or --fill)"

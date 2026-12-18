@@ -29,7 +29,7 @@ from tests.timing import budget
 
 SHIPPED = db.SCHEMA
 SHIPPED_STEPS = sorted(p.stem for p in SHIPPED.glob("*.sql"))
-BADGES = {"badge_keys": [], "badges": []}  # what step 0111 gives every stored scan
+BADGES = {"badge_keys": [], "badges": [], "badge_skipped": []}  # what steps 0111 and 0112 give every stored scan
 BUILD = 3.0  # budget of a test that builds a database from no schema (8 steps), in its body or its teardown
 
 
@@ -878,7 +878,9 @@ def test_step_0091_gives_kept_unsplit_page_scans_no_halved_pairs_and_leaves_junk
         {**json.loads(scans[2]), "short": [], **BADGES},
         None,
     ], "a kept unsplit page scan gains no halved pairs (a strip one no short blocks: 0092); split, absent unchanged"
-    assert live == [{**json.loads(s), **BADGES} for s in scans], "junk_scan rows are left as they are (0111 aside)"
+    assert live == [{**json.loads(s), **BADGES} for s in scans], (
+        "junk_scan rows are left as they are (0111 and 0112 aside)"
+    )
 
 
 @budget(BUILD, load="db")
@@ -912,7 +914,48 @@ def test_step_0092_gives_kept_strip_scans_no_short_blocks_and_leaves_junk_scans(
     assert kept == [{**json.loads(scans[0]), "short": [], **BADGES}, {**json.loads(scans[1]), **BADGES}], (
         "a kept strip scan gains no short blocks; a page scan is unchanged"
     )
-    assert live == [{**json.loads(s), **BADGES} for s in scans], "junk_scan rows are left as they are (0111 aside)"
+    assert live == [{**json.loads(s), **BADGES} for s in scans], (
+        "junk_scan rows are left as they are (0111 and 0112 aside)"
+    )
+
+
+@budget(BUILD, load="db")
+def test_step_0112_gives_every_stored_scan_no_skipped_shapes_and_its_badge_matches_flat_false(tmp_path, monkeypatch):
+    older = tmp_path / "schema"
+    older.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0112":
+            shutil.copy(step, older)
+    cfg = db_cfg(tmp_path, built=False)
+    match = {"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8], "fill": [0, 0, 0], "ring_frac": 1}
+    scans = [
+        json.dumps({"layout": "strip", "marks": [], "badge_keys": ["b"], "badges": [match, {**match, "page": 1}]}),
+        json.dumps({"layout": "pages", "split": True, "marks": [], "badge_keys": [], "badges": []}),
+    ]
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn, db.transaction(conn):
+            conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
+            for n, scan in enumerate(scans, 1):
+                conn.execute(
+                    """INSERT INTO chapter (series_id, kind, identity, number, stage, status, discovered_at, updated_at)
+                    VALUES (1, 'download', %s, %s, 'junk', 'ready', 't', 't')""",
+                    (f'["", null, "", "{n}", ""]', n),
+                )
+                conn.execute(
+                    """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
+                    VALUES (%s, 1, 'd', %s, 't')""",
+                    (n, scan),
+                )
+                conn.execute("INSERT INTO chapter_edit (chapter_id, edit, scan) VALUES (%s, '{}', %s)", (n, scan))
+    with closing(db.connect(cfg)) as conn:
+        kept = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
+        live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
+    want = [json.loads(s) for s in scans]
+    want[0]["badges"] = [{**match, "flat": False}, {**match, "page": 1, "flat": False}]
+    want = [{**w, "badge_skipped": []} for w in want]
+    assert live == want, "a live scan gains no skipped shapes, and each badge match flat false, in order"
+    assert kept == want, "so does a kept scan"
 
 
 @budget(BUILD, load="db")

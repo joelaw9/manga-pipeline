@@ -100,6 +100,7 @@ class SweepEntry(NamedTuple):
     cut_ranges: tuple[strip.Rows, ...] = ()
     matched_units: tuple[MatchedUnit, ...] = ()
     blanks: tuple[plan.Blank, ...] = ()
+    skipped: tuple[str, ...] = ()  # its shape matches skipped on art, listed apart: no junk, nothing to queue
     sheet: Path | None = None  # its badge matches' sheet (blank.matches_sheet), when sheets were asked for
 
 
@@ -123,9 +124,9 @@ def format_entry(entry: SweepEntry) -> str | None:
         return _format_line(entry.file, f"unreadable: {entry.unreadable}")
     if entry.problem is not None:
         return _format_line(entry.file, f"problem: {entry.problem}")
-    if entry.items:
+    if entry.items or entry.skipped:
         sheet = [] if entry.sheet is None else [f"matches sheet {entry.sheet}"]
-        return _format_line(entry.file, "; ".join((*entry.items, *sheet)))
+        return _format_line(entry.file, "; ".join((*entry.items, *entry.skipped, *sheet)))
     return None
 
 
@@ -360,13 +361,13 @@ def _sweep_pages(
         return SweepEntry(file, problem=decided["kept_problem"])
     if sc["split"] is True:
         hits, skipped = sc["badges"], sc["badge_skipped"]
-        blank_items, blanks = _blank_items(hits, skipped, badge_rows)
+        blank_items, skip_items, blanks = _blank_items(hits, skipped, badge_rows)
         sheet = _matches_sheet(sheets, file, extracted.paths, (hits, skipped))
-        return SweepEntry(file, items=blank_items, blanks=blanks, sheet=sheet)
+        return SweepEntry(file, items=blank_items, blanks=blanks, skipped=skip_items, sheet=sheet)
     survives = logo_units.page_survives(decided["edit"])
     hits = [h for h in sc["badges"] if survives(h)]
     skipped = [h for h in sc["badge_skipped"] if survives(h)]
-    blank_items, blanks = _blank_items(hits, skipped, badge_rows)
+    blank_items, skip_items, blanks = _blank_items(hits, skipped, badge_rows)
     sheet = _matches_sheet(sheets, file, extracted.paths, (hits, skipped))
     items, drop_pages, band_crops = _page_items(sc, decided["edit"], decide_unit)
     return SweepEntry(
@@ -375,27 +376,26 @@ def _sweep_pages(
         drop_pages=drop_pages,
         band_crops=band_crops,
         blanks=blanks,
+        skipped=skip_items,
         sheet=sheet,
     )
 
 
 def _blank_items(
     hits: Sequence[badges.Found], skipped: Sequence[badges.Found], badge_rows: BadgeRows
-) -> tuple[tuple[str, ...], tuple[plan.Blank, ...]]:
-    """Return each badge match's line, naming its decision, then each skipped shape match's; and the blanks."""
-    items = (
-        *(
-            f"page {h['page']} badge blank box {','.join(map(str, h['box']))}"
-            f" ({_describe('badge', badge_rows[h['id']][0])})"
-            for h in hits
-        ),
-        *(
-            f"page {h['page']} shape skipped on art, ring {round(100 * h['ring_frac'])}%"
-            f" ({_describe('badge', badge_rows[h['id']][0])})"
-            for h in skipped
-        ),
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[plan.Blank, ...]]:
+    """Return each badge match's line, naming its decision, each skipped shape match's, and the blanks."""
+    items = tuple(
+        f"page {h['page']} badge blank box {','.join(map(str, h['box']))}"
+        f" ({_describe('badge', badge_rows[h['id']][0])})"
+        for h in hits
     )
-    return items, tuple(chapter_scan.badge_blanks(hits))
+    skip_items = tuple(
+        f"page {h['page']} shape skipped on art, ring {round(100 * h['ring_frac'])}%"
+        f" ({_describe('badge', badge_rows[h['id']][0])})"
+        for h in skipped
+    )
+    return items, skip_items, tuple(chapter_scan.badge_blanks(hits))
 
 
 def _matches_sheet(
@@ -413,8 +413,7 @@ def _matches_sheet(
         return None
     tiles: list[tuple[str, Image.Image]] = []
     for page in sorted({h["page"] for h in (*hits, *skipped)}):
-        with workflow.share_errors():
-            rgb = np.asarray(strip.open_page(paths[page]))
+        rgb = np.asarray(strip.open_page(paths[page]))  # a local scratch page
         tiles.extend(
             blank.page_tiles(
                 f"page {page}",
@@ -560,9 +559,9 @@ def _sweep_strip(
     found, _ = strip_units.match_blocks(sc["blocks"], approve, sc["short"])
     if not found:
         hits, skipped = searched
-        blank_items, blanks = _blank_items(hits, skipped, badge_rows)
+        blank_items, skip_items, blanks = _blank_items(hits, skipped, badge_rows)
         sheet = _matches_sheet(sheets, file, paths, (hits, skipped))
-        return SweepEntry(file, items=blank_items, blanks=blanks, sheet=sheet)
+        return SweepEntry(file, items=blank_items, blanks=blanks, skipped=skip_items, sheet=sheet)
     ranges: list[strip_units.Range] = [
         {
             "start": m["start"],
@@ -587,13 +586,14 @@ def _sweep_strip(
     survives = logo_units.strip_survives(final)
     hits = [h for h in searched.found if survives(h)]
     skipped = [h for h in searched.skipped if survives(h)]
-    blank_items, blanks = _blank_items(hits, skipped, badge_rows)
+    blank_items, skip_items, blanks = _blank_items(hits, skipped, badge_rows)
     return SweepEntry(
         file,
         items=(*_strip_items(found), *blank_items),
         cut_ranges=cut_ranges,
         matched_units=matched_units,
         blanks=blanks,
+        skipped=skip_items,
         sheet=_matches_sheet(sheets, file, paths, (hits, skipped)),
     )
 

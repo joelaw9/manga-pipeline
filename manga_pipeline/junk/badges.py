@@ -21,7 +21,7 @@ Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 import base64
 import io
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Self
 
@@ -124,6 +124,8 @@ class Match:
     corr: float
     mask: str | None  # the blank mask (images.mask_text, the size of box): inpainted, or filled when flat; None: box
     flat: bool  # a shape badge's match: its mask filled with fill (images.paint_blank)
+    # a shape match's scaled polygon at its tight box: the pixels no other match may share (find, footprint_overlaps)
+    polygon: NDArray[np.bool_] | None = field(default=None, compare=False, repr=False)
 
 
 def luma(rgb: NDArray[np.uint8]) -> NDArray[np.uint8]:
@@ -363,7 +365,20 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> Finds:
         if th > h or tw > w:
             continue
         if b.shape:
-            _find_shape(rgb, page, (i, b), (found, skipped), taken)
+            for s in _find_shape(rgb, page, b, taken, [*found, *skipped]):
+                m = Match(
+                    i,
+                    s.tight,
+                    s.box,
+                    badge.fill or s.fill,
+                    s.ring_frac,
+                    s.delta,
+                    s.corr,
+                    s.mask,
+                    flat=True,
+                    polygon=b.mask,
+                )
+                (skipped if badge.fill is None and s.ring_frac < RING_MIN else found).append(m)
             continue
         shape = None if badge.fill is not None else _resized(solid(badge.mask), (tw, th))
         for x, y in _candidates(page, b):
@@ -395,17 +410,29 @@ def _masked_corr(area: NDArray[np.uint8], b: Badge) -> float:
     return float(((a - a.mean()) * (t - t.mean())).mean() / (sa * st))
 
 
+class _Shaped(NamedTuple):
+    """A shape badge's sighting before it is a Match: its boxes, ring fill and share, score, and paint mask."""
+
+    tight: images.Box
+    box: images.Box
+    fill: tuple[int, int, int]
+    ring_frac: float
+    delta: float
+    corr: float
+    mask: str
+
+
 def _find_shape(
-    rgb: NDArray[np.uint8],
-    page: NDArray[np.uint8],
-    badge: tuple[int, Badge],
-    out: tuple[list[Match], list[Match]],
-    taken: NDArray[np.bool_],
-) -> None:
-    """Add a scaled shape badge's matches on a page to out's found (blanked) or skipped (on art); mark their masks."""
-    i, b = badge
-    found, skipped = out
+    rgb: NDArray[np.uint8], page: NDArray[np.uint8], b: Badge, taken: NDArray[np.bool_], earlier: Sequence[Match]
+) -> list[_Shaped]:
+    """Return a scaled shape badge's sightings on a page, best candidate first; mark each one's mask in `taken`.
+
+    A sighting's mask never shares a pixel with `taken` (earlier matches' tight boxes or masks); its ring leaves out
+    the blank boxes of `earlier` matches and of this badge's sightings before it.
+    """
     th, tw = b.luma.shape
+    boxes = [m.box for m in earlier]
+    out: list[_Shaped] = []
     for x, y in _candidates(page, b):
         bx, by, delta = _place(page, b, x, y)
         if delta > SHAPE_DELTA_MAX or bool((taken[by : by + th, bx : bx + tw] & b.mask).any()):
@@ -413,63 +440,97 @@ def _find_shape(
         corr = _masked_corr(page[by : by + th, bx : bx + tw], b)
         if corr < CORR_MIN:
             continue
-        m = _shape_match(rgb, page, (i, b), (bx, by, bx + tw, by + th), (delta, corr, [*found, *skipped]))
-        if m is None:
+        tight = (bx, by, bx + tw, by + th)
+        ring = _shape_ring(rgb, b, tight, boxes)
+        paint = _shape_paint(page, b, tight)
+        if ring is None or paint is None:
             continue
-        (skipped if b.fill is None and m.ring_frac < RING_MIN else found).append(m)
+        out.append(_Shaped(tight, paint[0], ring[0], ring[1], delta, corr, paint[1]))
+        boxes.append(paint[0])
         taken[by : by + th, bx : bx + tw] |= b.mask
+    return out
 
 
-def _shape_match(
-    rgb: NDArray[np.uint8],
-    page: NDArray[np.uint8],
-    badge: tuple[int, Badge],
-    tight: images.Box,
-    score: tuple[float, float, Sequence[Match]],
-) -> Match | None:
-    """Return a shape match at `tight`, or None when no ring pixel is left or no pixel agrees.
+def _polygon(b: Badge, tight: images.Box, shape: tuple[int, int]) -> tuple[images.Box, NDArray[np.bool_]]:
+    """Return the region around a sighting and its polygon grown by SHAPE_PAD there.
 
-    No contrast test as a box badge's: a traced shape holds its mark's own ground, and the masked correlation already
-    refuses a flat area.
-
-    Its ring: the RING px around its polygon grown by SHAPE_PAD, less earlier matches' blank boxes (score's last
-    part). Its paint: the mask pixels within AGREE_TOL of the template, closed by SHAPE_CLOSE, grown by SHAPE_PAD,
-    inside the grown polygon; its blank box the paint's tight box, its blank mask the paint there, filled flat.
+    The region: its tight box grown by SHAPE_PAD + RING, clamped to a page of `shape` (h, w).
     """
-    i, b = badge
-    delta, corr, earlier = score
-    h, w = page.shape
+    h, w = shape
     bx, by, ex, ey = tight
-    rx0, ry0, rx1, ry1 = _grown(tight, SHAPE_PAD + marks.RING, w, h)
-    inner = (slice(by - ry0, ey - ry0), slice(bx - rx0, ex - rx0))
+    region = _grown(tight, SHAPE_PAD + marks.RING, w, h)
+    rx0, ry0, rx1, ry1 = region
     poly = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.uint8)
-    poly[inner] = b.mask
-    pad = np.ones((2 * SHAPE_PAD + 1, 2 * SHAPE_PAD + 1), np.uint8)
-    grown = cv2.dilate(poly, pad) > 0
-    ring = (
-        cv2.dilate(grown.astype(np.uint8), np.ones((2 * marks.RING + 1, 2 * marks.RING + 1), np.uint8)) > 0
-    ) & ~grown
-    for m in earlier:
-        x0, y0, x1, y1 = m.box
+    poly[by - ry0 : ey - ry0, bx - rx0 : ex - rx0] = b.mask
+    return region, cv2.dilate(poly, np.ones((2 * SHAPE_PAD + 1, 2 * SHAPE_PAD + 1), np.uint8)) > 0
+
+
+def _shape_ring(
+    rgb: NDArray[np.uint8], b: Badge, tight: images.Box, boxes: Sequence[Sequence[int]]
+) -> tuple[tuple[int, int, int], float] | None:
+    """Return a sighting's ring fill and share, None when no ring pixel is left.
+
+    Its ring: the RING px around its polygon grown by SHAPE_PAD, inside the page, less `boxes` (earlier blank boxes).
+    """
+    (rx0, ry0, rx1, ry1), grown = _polygon(b, tight, rgb.shape[:2])
+    k = np.ones((2 * marks.RING + 1, 2 * marks.RING + 1), np.uint8)
+    ring = (cv2.dilate(grown.astype(np.uint8), k) > 0) & ~grown
+    for x0, y0, x1, y1 in boxes:
         ring[max(0, y0 - ry0) : max(0, y1 - ry0), max(0, x0 - rx0) : max(0, x1 - rx0)] = False
     px = rgb[ry0:ry1, rx0:rx1][ring].astype(np.int16)
     if not len(px):
         return None
     med = np.median(px, axis=0)
-    frac = float((np.abs(px - med).max(axis=1) <= marks.RING_TOL).mean())
+    r, g, bl = (round(float(v)) for v in med)
+    return (r, g, bl), float((np.abs(px - med).max(axis=1) <= marks.RING_TOL).mean())
+
+
+def _shape_paint(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> tuple[images.Box, str] | None:
+    """Return a sighting's blank box and paint mask (images.mask_text), None when no pixel agrees.
+
+    No contrast test as a box badge's: a traced shape holds its mark's own ground, and the masked correlation already
+    refuses a flat area. Its paint: the mask pixels within AGREE_TOL of the template, closed by SHAPE_CLOSE, grown by
+    SHAPE_PAD, inside the polygon grown by SHAPE_PAD; its blank box the paint's tight box.
+    """
+    bx, by, ex, ey = tight
+    (rx0, ry0, _, _), grown = _polygon(b, tight, page.shape)
     area = page[by:ey, bx:ex].astype(np.int16)
     agree = (b.mask & (np.abs(area - b.luma.astype(np.int16)) <= AGREE_TOL)).astype(np.uint8)
-    full = np.zeros_like(poly)
-    full[inner] = cv2.morphologyEx(agree, cv2.MORPH_CLOSE, np.ones((SHAPE_CLOSE, SHAPE_CLOSE), np.uint8))
-    paint = (cv2.dilate(full, pad) > 0) & grown
+    full = np.zeros(grown.shape, np.uint8)
+    full[by - ry0 : ey - ry0, bx - rx0 : ex - rx0] = cv2.morphologyEx(
+        agree, cv2.MORPH_CLOSE, np.ones((SHAPE_CLOSE, SHAPE_CLOSE), np.uint8)
+    )
+    paint = (cv2.dilate(full, np.ones((2 * SHAPE_PAD + 1, 2 * SHAPE_PAD + 1), np.uint8)) > 0) & grown
     if not paint.any():
         return None
     ys, xs = np.nonzero(paint)
     py0, py1, px0, px1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
-    box = (rx0 + px0, ry0 + py0, rx0 + px1, ry0 + py1)
-    r, g, bl = (round(float(v)) for v in med)
-    mask = images.mask_text(paint[py0:py1, px0:px1])
-    return Match(i, tight, box, b.fill or (r, g, bl), frac, delta, corr, mask, flat=True)
+    return (rx0 + px0, ry0 + py0, rx0 + px1, ry0 + py1), images.mask_text(paint[py0:py1, px0:px1])
+
+
+def footprint_overlaps(a: Match, b: Match) -> bool:
+    """Return whether 2 matches on a page share a pixel as find tells them apart.
+
+    A shape match's pixels are its scaled polygon at its tight box, any other's its tight box.
+    """
+    if not overlaps(a.tight, b.tight):
+        return False
+    area = (
+        min(a.tight[0], b.tight[0]),
+        min(a.tight[1], b.tight[1]),
+        max(a.tight[2], b.tight[2]),
+        max(a.tight[3], b.tight[3]),
+    )
+    return bool((_footprint(a, area) & _footprint(b, area)).any())
+
+
+def _footprint(m: Match, area: images.Box) -> NDArray[np.bool_]:
+    """Return a match's pixels (footprint_overlaps) inside `area`, as a mask of its size."""
+    ax0, ay0, ax1, ay1 = area
+    out = np.zeros((ay1 - ay0, ax1 - ax0), bool)
+    x0, y0, x1, y1 = m.tight
+    out[y0 - ay0 : y1 - ay0, x0 - ax0 : x1 - ax0] = True if m.polygon is None else m.polygon
+    return out
 
 
 class Found(marks.Placed):

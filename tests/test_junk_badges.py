@@ -365,3 +365,28 @@ def test_a_logo_beside_a_shape_paint_stays_a_unit_and_skipped_shapes_get_notes()
     notes = chapter_scan.badge_notes([hit], [found(3, [0, 0, 5, 5])])
     assert notes[0].endswith("shape fill 0,0,0 ring 100%"), notes
     assert notes[1] == "junk: badge blank page 3 shape skipped on art ring 100%", notes
+
+
+def with_logo(page, at):
+    """Return the page with a 22x12 black-on-white logo pasted at `at` (x, y)."""
+    logo = np.full((12, 22, 3), 255, np.uint8)
+    logo[2:10, 2:4] = logo[2:10, 7:9] = logo[2:4, 7:14] = logo[2:10, 16:18] = logo[6:8, 12:20] = 0
+    out = page.copy()
+    x, y = at
+    out[y : y + 12, x : x + 22] = logo
+    return out
+
+
+@budget(seconds=2.0, load="pure")
+def test_a_box_badge_on_a_logo_and_a_shape_traced_around_it_both_blank():
+    src = with_logo(with_mascot((100, 100)), (98, 98))  # in the octagon's bounding box, outside its outline
+    shape = badges.make_shape(src, octagon(100, 100), 800, None)
+    box = badges.make(src, (97, 97, 121, 111), 800, None)
+    page = with_logo(with_mascot((400, 500)), (398, 498))
+    found = badges.find(page, [shape, box], 800).matches
+    assert sorted(m.flat for m in found) == [False, True], f"the logo and the mascot are each blanked: {found}"
+    logo_match, mascot_match = sorted(found, key=lambda m: m.flat)
+    assert badges.overlaps(logo_match.tight, mascot_match.tight), "their boxes overlap"
+    assert not badges.footprint_overlaps(logo_match, mascot_match), (
+        "their pixels do not: neither blanks the other's mark"
+    )

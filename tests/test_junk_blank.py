@@ -169,3 +169,21 @@ def test_a_shape_proposal_finds_the_mark_and_writes_its_matches_sheet(site):
         key = db.one_row(conn, "SELECT key FROM junk_decision WHERE kind = 'badge'")["key"]
     assert key.endswith("|shape"), "a shape badge decision"
     assert any("recorded" in x for x in out), out
+
+
+@budget(load="db", seconds=20)
+def test_a_strip_shape_past_the_strips_width_is_refused(site):
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE series_conversion SET layout = 'strip'")
+    with pytest.raises(workflow.Refused, match="strip's width"):
+        blank.propose(site.cfg, blank.parse(str(chapter_id(site)), None, ["10,10", "5000,10", "10,40"], None))
+
+
+@budget(load="db", seconds=20)
+def test_a_shape_over_a_recorded_box_badges_mark_is_refused(site):
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None)
+    with closing(db.connect(site.cfg)) as conn:
+        blank.record(site.cfg, conn, args, digest_of(blank.propose(site.cfg, args)))
+    shape = blank.parse(f"{chapter_id(site)}:1", None, corners(BOX), "0,0,0")
+    with pytest.raises(workflow.Refused, match="already blanks this mark"):
+        blank.propose(site.cfg, shape)

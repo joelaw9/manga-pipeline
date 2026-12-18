@@ -578,7 +578,7 @@ def test_charge_waits_skips_chapters_of_out_of_scope_and_needs_human_series(ctx)
 
 SCAN_HEAD = '{"marks": [], "badge_keys": [], "badges": [], "badge_skipped": [], '  # a stored scan's keys before its own
 CURRENT_PAGE_SCAN = SCAN_HEAD + '"layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "real_pages": true}'
-# a badge match as a scan stored it before blank masks (no "mask" key) and shape badges (no "flat" key)
+# a badge match as a scan stored it before blank masks (no "mask" key)
 BADGE_MATCH = '{"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8], "fill": [0, 0, 0], "ring_frac": 1}'
 
 
@@ -592,8 +592,6 @@ BADGE_MATCH = '{"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8]
         SCAN_HEAD + '"layout": "pages", "split": false, "halves": []}',
         (SCAN_HEAD + '"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}'),
         CURRENT_PAGE_SCAN.replace('"badges": []', f'"badges": [{BADGE_MATCH}]'),
-        CURRENT_PAGE_SCAN.replace('"badges": []', f'"badges": [{BADGE_MATCH[:-1]}, "mask": null}}]'),
-        CURRENT_PAGE_SCAN.replace(', "badge_skipped": []', ""),
     ],
     ids=[
         "current-scan",
@@ -602,8 +600,6 @@ BADGE_MATCH = '{"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8]
         "page-scan-before-edge-ocr",
         "page-scan-before-real-pages",
         "scan-before-badge-masks",
-        "scan-before-shape-badges",
-        "scan-before-skipped-shapes",
     ],
 )
 def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(ctx, old_scan):
@@ -654,7 +650,7 @@ def test_a_scan_whose_badge_matches_hold_their_mask_key_is_current(ctx, mask):
             [(scanned, series, "d1", CURRENT_PAGE_SCAN), (other, series, "d2", with_mask)],
         )
     assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned, (
-        "a scan whose badge matches all hold a mask and a flat key (mask null for a fill override) is current"
+        "a scan whose badge matches all hold a mask key (null for a fill override) is current"
     )
 
 
