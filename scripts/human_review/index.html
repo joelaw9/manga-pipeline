@@ -1063,7 +1063,7 @@ function renderItemDetails(unit) {
     <div style="font-size:11px; color:var(--muted);">Edit citations: ${d.cites.map(ch).join(" · ") || "none"}</div>
     <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Verdict</th><th>Decider</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
       ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.verdict)}</td><td>${esc(r.decider)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
-        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}</td></tr>`).join("")}
+        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}${r.tags.includes("blanked") ? " · blanked" : ""}</td></tr>`).join("")}
     </tbody></table>`;
 }
 
@@ -1165,6 +1165,7 @@ function renderFocus() {
             ${imgBadgeHtml(rep)}
             ${mlBadgeHtml(item)}
             ${rep.no_train ? `<span class="badge meta">no-train</span>` : ""}
+            ${rep.tags.includes("blanked") ? `<span class="badge meta" title="a badge of its series blanks its mark (junk blanked)">blanked</span>` : ""}
             ${st !== "unreviewed" ? `<span class="badge status-${st}">Marked: ${st === "flag" ? "later" : st}</span>` : ""}
             ${rep.changed ? `<span class="badge status-flip" title="Marked ${esc(rep.changed.mark)} on a ${esc(rep.changed.verdict)} decision by ${esc(rep.changed.decider)}; the live decision is ${esc(rep.verdict)}">Changed since marked</span>` : ""}
           </div>

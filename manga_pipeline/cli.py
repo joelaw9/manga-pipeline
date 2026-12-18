@@ -938,6 +938,14 @@ def junk_mixed(cfg: config.Config, args: argparse.Namespace) -> None:
     log.info("junk act %s: decision(s) %s mixed mark %s", act, args.ids, "ended" if args.done else "set")
 
 
+def junk_blanked(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Tag keeps whose mark a badge blanks, ending their mixed marks, in 1 act (`junk blanked`)."""
+    with _junk_db(cfg) as conn:
+        act = redecide.blanked(conn, args.ids, args.badge, db.now(conn))
+    print(f"junk act {act}: undo it with junk undo {act}")
+    log.info("junk act %s: decision(s) %s blanked by badge %s", act, args.ids, args.badge)
+
+
 def junk_mixed_preview(cfg: config.Config, args: argparse.Namespace) -> None:
     """Write the ruled preview PNGs of a cut of a published file and print them (`junk mixed-preview`, read only).
 
@@ -1168,6 +1176,7 @@ COMMANDS = {
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
     "junk mixed": Command((), None, None, (), _unlocked(junk_mixed)),
+    "junk blanked": Command((), None, None, (), _unlocked(junk_blanked)),
     "junk mixed-preview": Command(
         (), None, None, (preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE), _unlocked(junk_mixed_preview)
     ),
@@ -1417,7 +1426,7 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
 
 
 def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add `junk mixed` and `junk mixed-preview`."""
+    """Add `junk mixed`, `junk blanked` and `junk mixed-preview`."""
     mixed = add_parser(
         "mixed", help="mark decisions whose unit holds junk and content, so its junk part is cut out of the files"
     )
@@ -1426,6 +1435,18 @@ def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> 
     how.add_argument("--note", help="what in the unit is junk and what is content")
     how.add_argument("--done", action="store_true", help="end the mark (the keep and no-train mark stay)")
     mixed.set_defaults(command="junk mixed")
+    blanked = add_parser(
+        "blanked", help="tag keeps whose mark a badge of their series blanks, ending their mixed marks, in 1 act"
+    )
+    blanked.add_argument("ids", type=int, nargs="+", metavar="ROW", help="keep decision ids, tagged together or not")
+    blanked.add_argument(
+        "--badge",
+        type=int,
+        required=True,
+        metavar="ID",
+        help="the badge decision's id, as junk blank --record printed it",
+    )
+    blanked.set_defaults(command="junk blanked")
     preview = add_parser(
         "mixed-preview", help="preview a cut of a published file as ruled PNGs (read only, no service key)"
     )

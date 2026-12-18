@@ -1,4 +1,4 @@
-"""`junk redecide`, `junk no-train`, `junk mixed`, `junk undo` (SPEC "Junk decisions", decision commands).
+"""`junk redecide`, `junk no-train`, `junk mixed`, `junk blanked`, `junk undo` (SPEC "Junk decisions").
 
 Each change is an act.
 
@@ -11,12 +11,14 @@ from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 from manga_pipeline import db
+from manga_pipeline.db import sql
 from manga_pipeline.errors import Refused
 from manga_pipeline.junk import store, where
 
 VERDICTS = ("junk", "keep")
 NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train tags (junk show)
 MIXED_COMMAND = "junk mixed"  # an act's command starts so when it set or ended mixed marks
+BLANKED_COMMAND = "junk blanked"  # an act's command starts so when it set blanked tags
 
 
 def _rows(conn: db.Connection, ids: Sequence[int]) -> list[db.Row]:
@@ -84,7 +86,8 @@ def _written(row: db.Row, series_key: str, verdict: str, at: str) -> store.Decis
         "source": f"redecided decision {row['id']}",
         "images": row["images"],
         "bundle": row["bundle"],  # the bundle mark and no-train carry over to the decision written in its place
-        "tags": store.tagged(row["tags"], store.REVIEWED, on=False),  # a review is of the verdict it saw
+        # a review is of the verdict it saw; a badge covered the unit as it was decided
+        "tags": [t for t in row["tags"] if t not in store.SAME_VERDICT_TAGS],
     }
 
 
@@ -122,8 +125,9 @@ def _write_again(
         act = store.new_act(conn, command, at)
         store.retire(conn, [r["id"] for r in rows], act)
         for r in rows:
+            row = new(r)  # its own refusals stand as they are
             try:
-                store.write(conn, [new(r)], act)
+                store.write(conn, [row], act)
             except ValueError as e:  # an old row today's write checks refuse (store._check)
                 msg = f"junk decision {r['id']} cannot be written again as it is: {e}"
                 raise Refused(msg) from e
@@ -205,6 +209,53 @@ def mixed_done(conn: db.Connection, ids: Sequence[int], at: str) -> int:
             raise Refused(msg)
     command = " ".join([MIXED_COMMAND, *map(str, ids), "--done"])
     return _write_again(conn, command, ids, at, lambda r: {**_copy(r), "mixed_note": None})
+
+
+def _badge_key(conn: db.Connection, badge: int) -> str:
+    """Return the series key of the active badge decision badge; Refused otherwise."""
+    row = store.get(conn, badge)
+    if row is None or row["kind"] != "badge" or not store.is_active(row):
+        msg = f"junk decision {badge} is no active badge decision"
+        raise Refused(msg)
+    return row["series_key"]
+
+
+def blanked(conn: db.Connection, ids: Sequence[int], badge: int, at: str) -> int:
+    """Tag active keeps blanked, as covered by badge decision badge, in 1 act, all or none; return the act's id.
+
+    Each is written again as an exact copy with the blanked tag and no mixed mark (an open one ends), and retired
+    (`junk undo` reverses it); the act's command names the badge. Refused for a repeated, unknown or inactive id, a
+    frame, logo, cut or badge decision, a global one, a junk one, one tagged blanked already, and a badge that is no
+    active badge decision of each one's series. The badge is read again inside the act's transaction.
+    """
+    _distinct(ids)
+    key = _badge_key(conn, badge)
+    for row in _rows(conn, ids):
+        why = (
+            f"is a {row['kind']} decision: a badge covers no such unit"
+            if row["kind"] in store.UNMIXED_KINDS
+            else "is global: re-decide it in a series first"
+            if row["series_key"] == store.GLOBAL
+            else "is junk: its unit is removed, not blanked"
+            if row["verdict"] != "keep"
+            else "is tagged blanked already"
+            if store.BLANKED in row["tags"]
+            else f"is of another series than badge {badge}"
+            if row["series_key"] != key
+            else None
+        )
+        if why is not None:
+            msg = f"junk decision {row['id']} {why}"
+            raise Refused(msg)
+    command = " ".join([BLANKED_COMMAND, *map(str, ids), "--badge", str(badge)])
+
+    def tagged(r: db.Row) -> store.Decision:
+        if _badge_key(conn, badge) != r["series_key"]:  # read inside the act's transaction
+            msg = f"junk decision {badge} is no badge of the series of junk decision {r['id']}"
+            raise Refused(msg)
+        return {**_copy(r), "tags": store.tagged(r["tags"], store.BLANKED, on=True), "mixed_note": None}
+
+    return _write_again(conn, command, ids, at, tagged)
 
 
 def _discovered(conn: db.Connection, row: db.Row, verdict: str) -> Step:
@@ -321,6 +372,24 @@ def _check_result(conn: db.Connection, written: Sequence[store.Decision]) -> Non
         raise Blocked(msg, ids)
 
 
+def _blanked_without_badge(conn: db.Connection, act: int, series_keys: set[str]) -> None:
+    """Refuse an undo that leaves a series with an active blanked decision and no active badge (the tag names none)."""
+    rows = conn.execute(
+        sql.SQL(
+            """SELECT d.series_key, string_agg(d.id::text, ', ' ORDER BY d.id) FROM junk_decision d
+            WHERE d.series_key = ANY(%s) AND %s = ANY(d.tags) AND {} AND NOT EXISTS (
+                SELECT 1 FROM junk_decision b WHERE b.series_key = d.series_key AND b.kind = 'badge'
+                AND b.superseded_by IS NULL AND b.retired_by IS NULL)
+            GROUP BY d.series_key ORDER BY d.series_key"""
+        ).format(store.ACTIVE),
+        (sorted(series_keys), store.BLANKED),
+    ).fetchall()
+    if rows:
+        ids = "; ".join(str(r[1]) for r in rows)
+        msg = f"undoing act {act} leaves decisions {ids} tagged blanked with no badge of their series: undo that first"
+        raise Refused(msg)
+
+
 def undo(conn: db.Connection, act: int, at: str) -> int:
     """Reverse an act in 1 new act: what it wrote is retired, what it retired is active again; return the new act."""
     with db.transaction(conn):
@@ -353,4 +422,6 @@ def undo(conn: db.Connection, act: int, at: str) -> int:
         new = store.new_act(conn, f"junk undo {act}", at, undoes=act)
         store.retire(conn, wrote, new)
         store.restore(conn, retired, new)
+        keys = conn.execute("SELECT DISTINCT series_key FROM junk_decision WHERE id = ANY(%s)", (wrote + retired,))
+        _blanked_without_badge(conn, act, {k[0] for k in keys})
     return new

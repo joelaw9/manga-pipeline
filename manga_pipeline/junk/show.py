@@ -88,7 +88,7 @@ def cited_lines(cfg: config.Config, conn: db.Connection, info: candidates.Candid
 
 
 def _marked_copy(conn: db.Connection, d: db.Row) -> tuple[int, str, bool] | None:
-    """Return the decision a no-train or mixed act wrote in place of d, what the act did, and whether it is active.
+    """Return the decision a no-train, mixed or blanked act wrote in place of d, what it did, and whether it is active.
 
     None when no such act retired d.
     """
@@ -96,17 +96,19 @@ def _marked_copy(conn: db.Connection, d: db.Row) -> tuple[int, str, bool] | None
         return None
     row = conn.execute(
         """SELECT w.id, %s = ANY(w.tags), w.mixed_note IS NOT NULL, w.superseded_by IS NULL AND w.retired_by IS NULL,
-            a.command LIKE %s FROM junk_act a
+            a.command LIKE %s, a.command LIKE %s FROM junk_act a
         JOIN junk_act_row r ON r.act = a.id AND r.change = 'wrote'
         JOIN junk_decision w ON w.id = r.decision
-        WHERE a.id = %s AND (a.command LIKE %s OR a.command LIKE %s)
+        WHERE a.id = %s AND (a.command LIKE %s OR a.command LIKE %s OR a.command LIKE %s)
           AND w.series_key = %s AND w.kind = %s AND md5(w.key) = md5(%s)""",
         (
             store.NO_TRAIN,
             redecide.MIXED_COMMAND + " %",
+            redecide.BLANKED_COMMAND + " %",
             d["retired_by"],
             redecide.NO_TRAIN_COMMAND + " %",
             redecide.MIXED_COMMAND + " %",
+            redecide.BLANKED_COMMAND + " %",
             d["series_key"],
             d["kind"],
             d["key"],
@@ -114,7 +116,13 @@ def _marked_copy(conn: db.Connection, d: db.Row) -> tuple[int, str, bool] | None
     ).fetchone()
     if row is None:
         return None
-    what = f"mixed {'set' if row[2] else 'ended'}" if row[4] else f"no-train {'set' if row[1] else 'cleared'}"
+    what = (
+        f"mixed {'set' if row[2] else 'ended'}"
+        if row[4]
+        else "blanked set"
+        if row[5]
+        else f"no-train {'set' if row[1] else 'cleared'}"
+    )
     return int(row[0]), what, bool(row[3])
 
 
