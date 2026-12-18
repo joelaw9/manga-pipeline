@@ -946,16 +946,17 @@ INK = np.asarray(Image.open(fx.PAGE_FIX / "badge_likemanga_ink.png").convert("RG
 INK_AT, INK_BOX = (500, 1100), (55, 0, 298, 50)  # where it is pasted on a page; the mark in the crop
 
 
-def inked_cbz(seed, marked):
-    """Return a CBZ of 4 manga pages with the INK crop pasted at INK_AT on the pages (indexes) `marked`."""
-    arrays = []
-    for i in range(4):
-        a = np.asarray(fx.manga_page(seed=seed * 10 + i)).copy()
-        if i in marked:
-            x, y = INK_AT
-            a[y : y + INK.shape[0], x : x + INK.shape[1]] = INK
-        arrays.append(a)
-    return fx.png_cbz(arrays)
+def inked_cbz(seed, marked, *, plain=False):
+    """Return a CBZ of 4 manga pages with the INK crop pasted at INK_AT on the pages (indexes) `marked`.
+
+    plain: the crop on a black ground 20 px wider on every side (a plain ring), else on the page's art.
+    """
+    return fx.png_cbz(
+        [
+            inked(seed * 10 + i, plain=plain) if i in marked else np.asarray(fx.manga_page(seed=seed * 10 + i))
+            for i in range(4)
+        ]
+    )
 
 
 def record_badge(site, page, fill=None):
@@ -982,10 +983,13 @@ def record_badge(site, page, fill=None):
     return key
 
 
-def inked(seed):
-    """Return manga page `seed` with the INK crop pasted at INK_AT."""
+def inked(seed, *, plain=False):
+    """Return manga page `seed` with the INK crop pasted at INK_AT (on a black ground 20 px wider if `plain`)."""
     a = np.asarray(fx.manga_page(seed=seed)).copy()
-    a[INK_AT[1] : INK_AT[1] + INK.shape[0], INK_AT[0] : INK_AT[0] + INK.shape[1]] = INK
+    x, y = INK_AT
+    if plain:
+        a[y - 20 : y + INK.shape[0] + 20, x - 20 : x + INK.shape[1] + 20] = 0
+    a[y : y + INK.shape[0], x : x + INK.shape[1]] = INK
     return a
 
 
@@ -1024,14 +1028,17 @@ def test_a_scan_is_current_only_while_it_searched_exactly_the_series_badges(site
 
 
 @budget(load="db", seconds=30)
-@pytest.mark.parametrize("layout", ["pages", "strip"])
-def test_a_badge_decision_blanks_each_match_with_a_note(site, layout):
-    site.download("Alpha", 2, inked_cbz(2, {1, 2}))
-    site.download("Alpha", 3, inked_cbz(3, {3}))
+@pytest.mark.parametrize(
+    ("layout", "plain"), [("pages", False), ("strip", False), ("pages", True)], ids=["pages", "strip", "ring-fill"]
+)
+def test_a_badge_decision_blanks_each_match_with_a_note(site, layout, plain):
+    """On art (the manga page around the mark) a fill override paints it; on a plain ground its ring's colour does."""
+    site.download("Alpha", 2, inked_cbz(2, {1, 2}, plain=plain))
+    site.download("Alpha", 3, inked_cbz(3, {3}, plain=plain))
     run_part(site.cfg, intake)
     with closing(db.connect(site.cfg)) as conn:
         conn.execute("UPDATE series_conversion SET layout = %s", (layout,))
-    record_badge(site, inked(21), fill=(0, 0, 0))  # the mark sits on art (the manga page around it): a fill paints it
+    record_badge(site, inked(21, plain=plain), fill=None if plain else (0, 0, 0))
     run_part(site.cfg, process)
     got = edits(site)
     assert [[b["page"] for b in e["blank"]] for e in got] == [[1, 2], [3]], "every page holding the mark is blanked"

@@ -131,6 +131,15 @@ def test_a_box_match_on_art_is_skipped_and_no_later_box_badge_matches_over_it():
     assert not m.shape, "a box badge's match, skipped"
 
 
+@budget(seconds=2.0, load="pure")
+def test_a_skipped_box_match_still_keeps_a_later_shape_off_its_mark():
+    striped = with_mascot((400, 500), stripes=True)
+    box = badges.make(with_mascot((100, 100)), (90, 90, 230, 230), 800, None)
+    finds = badges.find(striped, [shape_badge((9, 9, 9)), box], 800)
+    assert [m.shape for m in finds.skipped] == [False], "the box match lies on art: skipped"
+    assert finds.matches == [], "a filled shape, painted even on art, does not take the skipped box match's pixels"
+
+
 @budget(seconds=1.0, load="pure")
 def test_a_fill_override_on_art_paints_the_mark_only():
     mark = crop("badge_likemanga_ink.png")
