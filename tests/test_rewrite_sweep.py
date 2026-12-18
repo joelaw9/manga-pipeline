@@ -35,7 +35,7 @@ from manga_pipeline.junk import badges, page_units, store
 from manga_pipeline.junk import sweep as junk_sweep
 from manga_pipeline.stages import convert
 
-from tests.builders import add_chapter, add_series, config_file, present
+from tests.builders import add_chapter, add_series, config_file
 from tests.pages import manga_page
 from tests.test_better_copies import through
 from tests.test_junk_stage import INK_AT, INK_BOX, inked
@@ -1295,8 +1295,9 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
         after = [np.asarray(images.open_image(z.read(n))[0].convert("RGB")) for n, _ in members]
     for i in (1, 2):
         (m,) = badges.find(arrays[i], [badge], arrays[i].shape[1])
-        want = images.paint_blank(arrays[i], m.box, m.fill, present(m.mask))
-        assert (after[i] == want).all(), f"page {i}: the match is inpainted under its mask, nothing else changes"
+        assert (m.mask is None) == (m.ring_frac >= badges.FLAT_RING), "flat on a plain ground, inpainted on art"
+        want = images.paint_blank(arrays[i], m.box, m.fill, m.mask)
+        assert (after[i] == want).all(), f"page {i}: the match is painted as paint_blank paints it, nothing else"
     assert (after[0] == arrays[0]).all(), "an unmarked page stays as it was"
     assert (after[3] == arrays[3]).all(), "an unmarked page stays as it was"
     assert len(_junk_sweep(world, sid)) == 1, "a blanked box holds no match: a 2nd sweep lists nothing"

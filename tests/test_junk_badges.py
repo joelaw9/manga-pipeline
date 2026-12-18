@@ -87,12 +87,45 @@ def test_found_elsewhere_and_blanked_with_its_ring():
     assert 455 <= m.tight[0] <= 470, f"found where it was pasted (x): {m.tight}"
     assert 298 <= m.tight[1] <= 306, f"found where it was pasted (y): {m.tight}"
     assert m.fill == (0, 0, 0), "the fill is the ring's colour"
-    blanked = images.blank(page, m.box, m.fill)
+    assert m.mask is None, "a match on a plain ground is filled flat, not inpainted"
+    assert m.box == grown(m.tight, badges.PAD), "a flat blank box is the tight box grown by PAD"
+    blanked = images.paint_blank(page, m.box, m.fill, m.mask)
     assert int(blanked.max()) < 30, "the blank leaves none of the mark"
+
+
+def grown(tight, pad):
+    """Return a tight box grown by `pad` px on every side (no page edge near)."""
+    x0, y0, x1, y1 = tight
+    return x0 - pad, y0 - pad, x1 + pad, y1 + pad
+
+
+def on_art(mark, size, at):
+    """Return a page of 3 px gray stripes (no plain ring) with `mark` pasted at `at` (x, y)."""
+    page = np.zeros((size[1], size[0], 3), np.uint8)
+    page[:, ::6] = page[:, 1::6] = page[:, 2::6] = 120
+    x, y = at
+    page[y : y + mark.shape[0], x : x + mark.shape[1]] = mark
+    return page
+
+
+@budget(seconds=1.0, load="pure")
+def test_a_match_on_art_is_inpainted_under_its_grown_mask():
+    mark = crop("badge_likemanga_ink.png")
+    badge = badges.make(mark, INK_BOX, 1300, None)
+    page = on_art(mark, (1300, 600), (400, 300))
+    (m,) = badges.find(page, [badge], 1300)
+    assert m.ring_frac < badges.FLAT_RING, f"the stripes make the ring not plain: {m.ring_frac}"
+    assert m.box == grown(m.tight, badges.GROW), "an inpainted blank box is the tight box grown by GROW"
+    assert badges.GROW >= 7, "a stamp's fringe reaches 7 px past its solid mask (chapter 7810): the mask covers it"
+    mask = images.mask_of(present(m.mask), m.box)
+    sides = [mask[:, 0], mask[:, -1], mask[0], mask[-1]]
+    assert all(side.any() for side in sides), "the solid mask grown by GROW reaches every side of its blank box"
+    painted = images.paint_blank(page, m.box, m.fill, m.mask)
     x0, y0, x1, y1 = m.box
-    assert images.mask_of(present(m.mask), m.box).shape == (y1 - y0, x1 - x0), "a match's mask is its blank box's size"
-    inpainted = images.paint_blank(page, m.box, m.fill, m.mask)
-    assert int(inpainted.max()) < 30, "the inpaint leaves none of the mark"
+    outside = np.ones(page.shape[:2], bool)
+    outside[y0:y1, x0:x1] = False
+    assert np.array_equal(painted[outside], page[outside]), "nothing outside the blank box changes"
+    assert int(painted[y0:y1, x0:x1].max()) <= 125, "the gray mark is gone: only the stripes' values remain"
 
 
 @budget(seconds=1.0, load="pure")
@@ -101,12 +134,14 @@ def test_a_match_at_the_page_corner_has_a_mask_the_size_of_its_clamped_box():
     badge = badges.make(mark, INK_BOX, 1300, None)
     (inside,) = badges.find(on_page(mark, (1300, 600), (400, 300), (0, 0, 0)), [badge], 1300)
     dx, dy = inside.tight[0] - 400, inside.tight[1] - 300  # the mark's tight box in its crop
-    page = on_page(mark[dy - 1 :, dx - 1 :], (1300, 600), (0, 0), (0, 0, 0))  # its tight box at (1, 1)
+    tw, th = inside.tight[2] - inside.tight[0], inside.tight[3] - inside.tight[1]
+    # its tight box alone at (1, 1), on stripes
+    page = on_art(mark[dy - 1 : dy + th, dx - 1 : dx + tw], (1300, 600), (0, 0))
     (m,) = badges.find(page, [badge], 1300)
     assert m.box[:2] == (0, 0), f"the blank box is clamped at the corner: {m.box}"
     x0, y0, x1, y1 = m.box
     assert images.mask_of(present(m.mask), m.box).shape == (y1 - y0, x1 - x0), "the mask is cut as the box is"
-    assert int(images.paint_blank(page, m.box, m.fill, m.mask).max()) < 30, "painted without error"
+    assert int(images.paint_blank(page, m.box, m.fill, m.mask)[y0:y1, x0:x1].max()) <= 125, "painted without error"
 
 
 @budget(load="pure")
@@ -149,11 +184,13 @@ def test_light_mark_two_instances_and_override():
     tops = sorted(m.tight[1] for m in found)
     assert len(found) == 2, f"both copies are found: {[m.tight for m in found]}"
     assert tops[0] < 200 < tops[1], f"the 2 matches are the 2 copies: {tops}"
-    assert all(m.mask is not None for m in found), "a badge with no override is inpainted"
+    assert all(m.mask is None for m in found), "a match on a plain page is filled flat, not inpainted"
     over = badges.make(mark, STIC_BOX, 800, (10, 20, 30))
     by_over = badges.find(page, [over], 800)
     assert all(m.fill == (10, 20, 30) for m in by_over), "an override fills every match"
     assert all(m.mask is None for m in by_over), "a badge with an override has no mask: its box is filled"
+    on_stripes = on_art(mark, (800, 900), (30, 100))
+    assert all(m.mask is None for m in badges.find(on_stripes, [over], 800)), "an override fills even on art"
 
 
 def found(page, box, tight=None, mask=None) -> badges.Found:

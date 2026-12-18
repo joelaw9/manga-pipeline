@@ -10,10 +10,11 @@ the chapter's width over its own (1 scale per chapter), its tight box correlated
 smaller, each candidate placed again at full scale and kept when its mean |luma difference| over the mask is at most
 DELTA_MAX and its mask pixels stand out from the ring around it (CONTRAST_SHARE of them differ from the ring's median by
 more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). A match never overlaps one found before
-it. A match's blank box is its tight box grown by PAD px; its fill is the ring median around the blank box, or the
-override. A match of a badge with no fill override is inpainted (images.paint_blank) under its blank mask: the badge's
-solid mask (solid), scaled as the template, placed at the tight box and grown by GROW px; its blank box is its tight box
-grown by GROW px, which clips the mask at a page edge.
+it. A match's fill is the ring median around its tight box grown by PAD px, or the override, and its ring share that
+ring's. A match on art (a badge with no fill override, ring share under FLAT_RING) is inpainted (images.paint_blank)
+under its blank mask: the badge's solid mask (solid), scaled as the template, placed at the tight box and grown by GROW
+px; its blank box is its tight box grown by GROW px, which clips the mask at a page edge. Any other match is filled flat
+over its blank box, its tight box grown by PAD px.
 Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 """
 
@@ -39,6 +40,7 @@ PAD = 3  # px the blank box adds around a match's tight box (a badge with a fill
 # px a blank mask, and its blank box, add around a match's solid mask and tight box (a badge with no fill override):
 # chapter 7810's stamp fringe and compression ringing reach 7 px from its solid mask (plan badge-mask-inpaint, step 2)
 GROW = 8
+FLAT_RING = 0.9  # a match whose ring share is at least this is on a plain ground: filled flat, not inpainted
 DELTA_MAX = 28  # mean |luma difference| over the mask a match may have
 CORR_MIN = 0.5  # Pearson correlation of the template's and the match's luma over the whole tight box
 CONTRAST_SHARE = 0.6  # share of a match's mask pixels that must differ from its ring's median by > MASK_TOL / 2
@@ -103,7 +105,7 @@ class Match:
     ring_frac: float
     delta: float
     corr: float
-    mask: str | None  # the blank mask (images.mask_text, the size of box); None for a badge with a fill override
+    mask: str | None  # the blank mask (images.mask_text, the size of box) of a match on art; None: filled flat
 
 
 def luma(rgb: NDArray[np.uint8]) -> NDArray[np.uint8]:
@@ -264,6 +266,12 @@ def overlaps(a: images.Box, b: images.Box) -> bool:
     return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
 
 
+def _grown(tight: images.Box, pad: int, w: int, h: int) -> images.Box:
+    """Return a tight box grown by `pad` px, clamped to a `w` x `h` page."""
+    x0, y0, x1, y1 = tight
+    return max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)
+
+
 def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Match]:
     """Return the badges found on a page (RGB) of a chapter `width` wide, best first.
 
@@ -287,10 +295,12 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> list[Ma
             corr = _corr(page, b, tight)
             if corr < CORR_MIN or not _stands_out(page, b, tight):
                 continue
-            pad = PAD if shape is None else GROW
-            box = (max(0, bx - pad), max(0, by - pad), min(w, bx + tw + pad), min(h, by + th + pad))
+            box = _grown(tight, PAD, w, h)
             fill, frac = _ring_fill(rgb, box)
-            mask = None if shape is None else _blank_mask(shape, tight, box)
+            mask = None
+            if shape is not None and frac < FLAT_RING:
+                box = _grown(tight, GROW, w, h)
+                mask = _blank_mask(shape, tight, box)
             found.append(Match(i, tight, box, badge.fill or fill, frac, delta, corr, mask))
     return sorted(found, key=lambda m: m.delta)
 
