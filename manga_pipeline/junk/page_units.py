@@ -169,7 +169,7 @@ class PageScan(TypedDict):
     marks: list[logo_units.Logo]
     badge_keys: list[str]  # the badge ids searched (store.badge_id), sorted: the current-scan test compares them
     # before badges: a field named badges hides the module in the annotations after it
-    badge_skipped: list[badges.Found]  # shape matches on art, never blanked (badges.Finds.skipped)
+    badge_skipped: list[badges.Found]  # matches on art, never blanked (badges.Finds.skipped)
     badges: list[badges.Found]  # the matches found (badges.search_pages)
     edge_ocr: NotRequired[dict[str, str]]
     clip_sha: NotRequired[str]

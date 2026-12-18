@@ -55,8 +55,8 @@ ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
 # scan with short blocks (one without "short" is not current), under the series' layout (SPEC "State": an
 # override file may change it), and searched for exactly the series' active badge decisions (the scan's badge_keys:
 # store.badge_id of each, sorted; a badge decision made, undone or retired makes the scan stale), each badge match
-# with its blank mask key (one without "mask" predates blank masks). The one test of a current scan. Fill {c} with
-# sql.Identifier(alias): a plain str becomes a quoted literal.
+# blanked or skipped, with its badge kind (one without "shape" predates mark-only paint). The one test of a current
+# scan. Fill {c} with sql.Identifier(alias): a plain str becomes a quoted literal.
 _SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
     JOIN series_conversion sc ON sc.series_id = js.series_id
     WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
@@ -71,7 +71,8 @@ _SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT
     AND j.doc -> 'badge_keys' = (SELECT coalesce(jsonb_agg(md5(d.key) ORDER BY md5(d.key) COLLATE "C"), '[]')
         FROM junk_decision d JOIN series bs ON bs.id = js.series_id
         WHERE d.kind = 'badge' AND d.series_key = bs.rules_key AND d.superseded_by IS NULL AND d.retired_by IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(j.doc -> 'badges', '[]')) b WHERE NOT b ? 'mask')"""
+    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(j.doc -> 'badges', '[]')
+        || coalesce(j.doc -> 'badge_skipped', '[]')) b WHERE NOT b ? 'shape')"""
 SCANNED = sql.SQL(_SCANNED_HEAD + ")")
 _SCANNED_CLIP = sql.SQL(
     _SCANNED_HEAD

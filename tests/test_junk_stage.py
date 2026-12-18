@@ -958,14 +958,16 @@ def inked_cbz(seed, marked):
     return fx.png_cbz(arrays)
 
 
-def record_badge(site, page):
+def record_badge(site, page, fill=None):
     """Record a person's badge decision for series Alpha: the INK mark named on `page` (an RGB array, 900 wide).
+
+    fill: the badge's fill override, or None.
 
     Returns its key text.
     """
     x, y = INK_AT
     box = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
-    key = badges.make(page, box, 900, None).key_text()
+    key = badges.make(page, box, 900, fill).key_text()
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         decision: store.Decision = {
             "series_key": "Alpha",
@@ -1029,7 +1031,7 @@ def test_a_badge_decision_blanks_each_match_with_a_note(site, layout):
     run_part(site.cfg, intake)
     with closing(db.connect(site.cfg)) as conn:
         conn.execute("UPDATE series_conversion SET layout = %s", (layout,))
-    record_badge(site, inked(21))
+    record_badge(site, inked(21), fill=(0, 0, 0))  # the mark sits on art (the manga page around it): a fill paints it
     run_part(site.cfg, process)
     got = edits(site)
     assert [[b["page"] for b in e["blank"]] for e in got] == [[1, 2], [3]], "every page holding the mark is blanked"
@@ -1038,7 +1040,8 @@ def test_a_badge_decision_blanks_each_match_with_a_note(site, layout):
     for e in got:
         for b in e["blank"]:
             x0, y0, x1, y1 = b["box"]
-            assert "mask" in b, f"the mark sits on art (the manga page around it): inpainted: {b}"
+            assert "mask" in b, f"its mark alone: {b}"
+            assert b.get("flat") is True, f"filled flat: {b}"
             pad = badges.GROW
             assert (x1 - x0, y1 - y0) == (tw + 2 * pad, th + 2 * pad), f"the mark's box, grown: {b}"
             assert x + INK_BOX[0] - pad <= x0, f"on the mark: {b}"

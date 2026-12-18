@@ -1276,7 +1276,7 @@ def test_upfront_exit_2_refusals(world, tmp_path, monkeypatch, capsys):
 def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
     """Each badge match the file keeps is listed by `junk sweep`; `rewrite sweep` paints it, nothing else.
 
-    Page 1's mark sits on art (inpainted under its mask), page 2's on a plain black ground (filled flat).
+    Page 1's mark sits on art (skipped, listed, left), page 2's on a plain black ground (its mark painted flat).
     """
     name = f"SweepBadge{layout.title()}"
     sid, _ = _create_series(world, name, layout=layout, rules_key=name)
@@ -1293,19 +1293,21 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
 
     (listed, _total) = _junk_sweep(world, sid)
     *parts, sheet = listed.split(": ", 1)[1].split("; ")
-    blanked = [part.split()[1] for part in parts]
+    blanked = [part.split()[1] for part in parts if " badge blank " in part]
+    skipped = [part.split()[1] for part in parts if " box skipped on art" in part]
     assert Path(sheet.removeprefix("matches sheet ")).is_file(), f"junk sweep keeps the file's matches sheet: {listed}"
-    assert blanked == ["1", "2"], f"each marked page's match is listed: {listed}"
+    assert (blanked, skipped) == (["2"], ["1"]), f"each marked page's match is listed: {listed}"
     lines = _run_sweep(world, sid)
     assert lines[0].endswith("-> queued"), lines
     _settle(world)
     with zipfile.ZipFile(config.to_local(world.cfg, file_row(world, fid)["library_path"])) as z:
         after = [np.asarray(images.open_image(z.read(n))[0].convert("RGB")) for n, _ in members]
-    for i, on_art in ((1, True), (2, False)):
-        (m,) = badges.find(arrays[i], [badge], arrays[i].shape[1]).matches
-        assert (m.mask is not None) == on_art, f"page {i}: inpainted on art, filled flat on a plain ground"
-        want = images.paint_blank(arrays[i], m.box, m.fill, m.mask, flat=False)
-        assert (after[i] == want).all(), f"page {i}: the match is painted as paint_blank paints it, nothing else"
+    (m,) = badges.find(arrays[2], [badge], arrays[2].shape[1]).matches
+    want = images.paint_blank(arrays[2], m.box, m.fill, m.mask, flat=m.flat)
+    assert (after[2] == want).all(), "page 2: the match is painted as paint_blank paints it, nothing else"
+    assert (after[1] == arrays[1]).all(), "page 1's match, on art, is left"
     assert (after[0] == arrays[0]).all(), "an unmarked page stays as it was"
     assert (after[3] == arrays[3]).all(), "an unmarked page stays as it was"
-    assert len(_junk_sweep(world, sid)) == 1, "a blanked box holds no match: a 2nd sweep lists nothing"
+    again, _total = _junk_sweep(world, sid)
+    assert " badge blank " not in again, f"a blanked box holds no match: {again}"
+    assert " box skipped on art" in again, f"a 2nd sweep lists the skipped one again: {again}"
