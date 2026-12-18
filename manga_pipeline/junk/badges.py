@@ -63,7 +63,7 @@ SHAPE_DELTA_MAX = 40  # a shape's DELTA_MAX: its outline holds some of the mark'
 AGREE_TOL = 20  # a shape's pixel is painted when its luma is within this of the template's
 SHAPE_CLOSE = 3  # px: the square that closes a shape's agreeing pixels (compression speckle)
 SHAPE_PAD = 6  # px a shape's paint and polygon grow (scale and antialiasing between chapters)
-RING_MIN = 0.7  # a match (box or shape) whose ring share is under this is on art: skipped, never painted
+RING_MIN = 0.98  # a match (box or shape) whose ring share is under this is on art: skipped, never painted
 
 
 @dataclass(frozen=True)

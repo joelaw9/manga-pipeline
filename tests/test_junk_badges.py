@@ -252,9 +252,11 @@ def test_no_match_on_flat_or_noisy_areas():
 def test_light_mark_two_instances_and_override():
     mark = crop("badge_mangastic9.png")
     badge = badges.make(mark, STIC_BOX, 800, None)
+    x0, y0, x1, y1 = STIC_BOX
+    tight = mark[y0:y1, x0:x1]  # its crop's JPEG ground around it is not plain (ring under RING_MIN)
     page = np.full((900, 800, 3), 246, np.uint8)
-    page[100 : 100 + mark.shape[0], 30 : 30 + mark.shape[1]] = mark
-    page[600 : 600 + mark.shape[0], 400 : 400 + mark.shape[1]] = mark
+    page[100 : 100 + tight.shape[0], 30 : 30 + tight.shape[1]] = tight
+    page[600 : 600 + tight.shape[0], 400 : 400 + tight.shape[1]] = tight
     found = badges.find(page, [badge], 800).matches
     tops = sorted(m.tight[1] for m in found)
     assert len(found) == 2, f"both copies are found: {[m.tight for m in found]}"
@@ -452,10 +454,10 @@ def with_logo(page, at):
 
 @budget(seconds=2.0, load="pure")
 def test_a_box_badge_on_a_logo_and_a_shape_traced_around_it_both_blank():
-    src = with_logo(with_mascot((100, 100)), (98, 98))  # in the octagon's bounding box, outside its outline
+    src = with_logo(with_mascot((100, 100)), (94, 94))  # in the octagon's bounding box, its ring clear of the outline
     shape = badges.make_shape(src, octagon(100, 100), 800, None)
-    box = badges.make(src, (97, 97, 121, 111), 800, None)
-    page = with_logo(with_mascot((400, 500)), (398, 498))
+    box = badges.make(src, (93, 93, 117, 107), 800, None)
+    page = with_logo(with_mascot((400, 500)), (394, 494))
     found = badges.find(page, [shape, box], 800).matches
     assert sorted(m.shape for m in found) == [False, True], f"the logo and the mascot are each blanked: {found}"
     logo_match, mascot_match = sorted(found, key=lambda m: m.shape)
