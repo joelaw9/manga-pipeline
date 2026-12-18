@@ -991,7 +991,15 @@ def inked(seed):
 def test_a_scan_is_current_only_while_it_searched_exactly_the_series_badges(site):
     site.download("Alpha", 2, inked_cbz(2, {1}))
     run_part(site.cfg, intake)
-    split = {"layout": "pages", "split": True, "pages": None, "marks": [], "badge_keys": [], "badges": []}
+    split = {
+        "layout": "pages",
+        "split": True,
+        "pages": None,
+        "marks": [],
+        "badge_keys": [],
+        "badges": [],
+        "badge_skipped": [],
+    }
     with closing(db.connect(site.cfg)) as conn:
         chapter = db.one_row(conn, "SELECT * FROM chapter")
         with db.transaction(conn):
@@ -1120,6 +1128,7 @@ def test_a_badge_in_a_strip_chapter_is_offered_and_blanked_on_its_page(site, mon
         "marks",
         "badge_keys",
         "badges",
+        "badge_skipped",
     ], "a strip scan is stored as strip_units.scan gives it, with its logos (no content pages: nothing reads them)"
     (logo,) = [c for c in open_candidates(site) if c["kind"] == "logo"]
     pos = present(candidate_files(site, logo)[0].get("position"))
@@ -2369,6 +2378,7 @@ def strip_of_blocks(*blocks) -> chapter_scan.StoredStripScan:
         "marks": [],
         "badge_keys": [],
         "badges": [],
+        "badge_skipped": [],
     }
 
 
@@ -2552,6 +2562,7 @@ def test_agreed_strip_logs_kept_probes_and_kept_remainders_without_duplicate_blo
         "marks": [],
         "badge_keys": [],
         "badges": [],
+        "badge_skipped": [],
         "blocks": [
             {
                 "where": "head",
@@ -2815,11 +2826,11 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
                 "marks": [],
                 "badge_keys": [],
                 "badges": [],
+                "badge_skipped": [],
                 "offers": {"edges": [{"page": 0, "sig": "s", "frame": None}], "bands": {}, "sizes": {}},
             },
             False,
         ),
-        ({"layout": "pages", "split": True, "pages": None, "marks": [], "badge_keys": [], "badges": []}, True),
         (
             {
                 "layout": "pages",
@@ -2828,6 +2839,19 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
                 "marks": [],
                 "badge_keys": [],
                 "badges": [],
+                "badge_skipped": [],
+            },
+            True,
+        ),
+        (
+            {
+                "layout": "pages",
+                "split": True,
+                "pages": None,
+                "marks": [],
+                "badge_keys": [],
+                "badges": [],
+                "badge_skipped": [],
                 "offers": {"edges": [], "bands": {"0": []}, "sizes": {"0": [100, 142]}},
             },
             True,
@@ -2840,6 +2864,7 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
                 "marks": [],
                 "badge_keys": [],
                 "badges": [],
+                "badge_skipped": [],
                 "offers": {
                     "edges": [{"page": 0, "sig": "s", "frame": None}],
                     "bands": {},

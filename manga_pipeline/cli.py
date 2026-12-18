@@ -1033,8 +1033,8 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
 
 
 def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Propose a badge from a named box, or record one (`junk blank`)."""
-    request = blank.parse(args.where, args.box, args.fill)
+    """Propose a badge from a named box or shape, or record one (`junk blank`)."""
+    request = blank.parse(args.where, args.box, args.shape, args.fill)
     if args.record is None:
         _lines(blank.propose(cfg, request))
         return
@@ -1582,14 +1582,22 @@ def _junk_cut_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> No
     """Add the junk decision commands that propose and record by digest: `junk cut` and `junk blank`."""
     _junk_cut_command(add_parser("cut", help="span sheets, and cut or card-side proposals and their record"))
     _junk_blank_command(
-        add_parser("blank", help="name a mark's box: a badge the junk scan finds and blanks in the series")
+        add_parser("blank", help="name a mark's box or shape: a badge the junk scan finds and blanks in the series")
     )
 
 
 def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
     """Add the `junk blank` arguments to its subparser."""
     blank_.add_argument("where", metavar="CHAPTER[:PAGE]", help="chapter id, and its page from 0 in archive order")
-    blank_.add_argument("box", metavar="X0,Y0,X1,Y1", help="the mark's box: page pixels, or strip rows with no PAGE")
+    blank_.add_argument(
+        "box", nargs="?", metavar="X0,Y0,X1,Y1", help="the mark's box: page pixels, or strip rows with no PAGE"
+    )
+    blank_.add_argument(
+        "--shape",
+        nargs="+",
+        metavar="X,Y",
+        help="instead of a box, a polygon around the mark (3 points or more, pixels or rows as a box's): a shape badge",
+    )
     blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
     blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
     blank_.set_defaults(command="junk blank")

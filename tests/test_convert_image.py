@@ -198,6 +198,11 @@ def jpeg_with_exif(im, exif):
             "its box",
         ),
         ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "extra": 1}]}, "blank entries"),
+        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "flat": True}]}, "beside a mask"),
+        (
+            {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK, "flat": 1}]},
+            "flat is true",
+        ),
     ],
 )
 def test_a_malformed_edit_is_refused_naming_what_is_wrong(edit, match):
@@ -209,6 +214,11 @@ def test_a_malformed_edit_is_refused_naming_what_is_wrong(edit, match):
 def test_a_blank_with_a_mask_the_size_of_its_box_is_accepted():
     edit = {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK}]}
     assert plan.check_edit(json.dumps(edit))["blank"] == edit["blank"], "a badge blank's mask is kept"
+    flat = {
+        **NO_EDIT,
+        "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK, "flat": True}],
+    }
+    assert plan.check_edit(json.dumps(flat))["blank"] == flat["blank"], "a shape blank's flat mark is kept"
 
 
 @budget(load="pure")
@@ -833,8 +843,21 @@ def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
     p = ch.plan({**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL, "mask": text}]})
     blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
-        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text)
+        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text, flat=False)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the blank under its mask"
+
+
+@budget(load="pool")
+def test_a_flat_masked_blank_is_filled_under_its_mask(tmp_path):
+    ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
+    mask = np.zeros((20, 30), bool)
+    mask[5:15, 5:25] = True
+    text = images.mask_text(mask)
+    p = ch.plan({**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL, "mask": text, "flat": True}]})
+    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
+        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text, flat=True)
+        assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert fills a shape blank under its mask"
 
 
 @budget(load="pool")

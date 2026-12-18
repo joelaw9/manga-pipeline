@@ -1252,7 +1252,7 @@ def test_mixed_through_the_cli_and_row_show_and_status_name_the_mark(site, tmp_p
 
 def badge(conn, series_key, luma=40):
     """Write 1 badge decision of series_key by an act; return (the act, the decision)."""
-    mark = badges.Badge(np.full((10, 30), luma, np.uint8), np.ones((10, 30), bool), 800, None)
+    mark = badges.Badge(np.full((10, 30), luma, np.uint8), np.ones((10, 30), bool), 800, None, shape=False)
     with db.transaction(conn):
         act = store.new_act(conn, "junk blank test", AT)
         row: store.Decision = {

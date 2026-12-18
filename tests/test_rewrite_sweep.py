@@ -780,9 +780,9 @@ def test_concurrent_unchanged_file_replacement_refused_cleanly(world):
     _add_decision(world, STRIP_SERIES, "block", sc_s["blocks"][0]["sig"])
 
     with closing(db.connect(world.cfg)) as conn:
-        _, p_entries = junk_sweep.open_sweep(world.cfg, conn, sid_p, require_kavita=True)
+        _, p_entries = junk_sweep.open_sweep(world.cfg, conn, sid_p, None, junk_sweep.SweepOptions(require_kavita=True))
         p_by_id = {e.file.id: e for e in p_entries}
-        _, s_entries = junk_sweep.open_sweep(world.cfg, conn, sid_s, require_kavita=True)
+        _, s_entries = junk_sweep.open_sweep(world.cfg, conn, sid_s, None, junk_sweep.SweepOptions(require_kavita=True))
         s_entry = next(iter(s_entries))
 
         # Simulate concurrent export replace + re-index changing size & previous
@@ -1292,7 +1292,9 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
     _add_decision(world, name, "badge", badge.key_text())
 
     (listed, _total) = _junk_sweep(world, sid)
-    blanked = [part.split()[1] for part in listed.split(": ", 1)[1].split("; ")]
+    *parts, sheet = listed.split(": ", 1)[1].split("; ")
+    blanked = [part.split()[1] for part in parts]
+    assert Path(sheet.removeprefix("matches sheet ")).is_file(), f"junk sweep keeps the file's matches sheet: {listed}"
     assert blanked == ["1", "2"], f"each marked page's match is listed: {listed}"
     lines = _run_sweep(world, sid)
     assert lines[0].endswith("-> queued"), lines
@@ -1300,9 +1302,9 @@ def test_a_badge_decision_blanks_each_match_in_a_published_file(world, layout):
     with zipfile.ZipFile(config.to_local(world.cfg, file_row(world, fid)["library_path"])) as z:
         after = [np.asarray(images.open_image(z.read(n))[0].convert("RGB")) for n, _ in members]
     for i, on_art in ((1, True), (2, False)):
-        (m,) = badges.find(arrays[i], [badge], arrays[i].shape[1])
+        (m,) = badges.find(arrays[i], [badge], arrays[i].shape[1]).matches
         assert (m.mask is not None) == on_art, f"page {i}: inpainted on art, filled flat on a plain ground"
-        want = images.paint_blank(arrays[i], m.box, m.fill, m.mask)
+        want = images.paint_blank(arrays[i], m.box, m.fill, m.mask, flat=False)
         assert (after[i] == want).all(), f"page {i}: the match is painted as paint_blank paints it, nothing else"
     assert (after[0] == arrays[0]).all(), "an unmarked page stays as it was"
     assert (after[3] == arrays[3]).all(), "an unmarked page stays as it was"
