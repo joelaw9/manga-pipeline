@@ -100,7 +100,7 @@ class SweepEntry(NamedTuple):
     cut_ranges: tuple[strip.Rows, ...] = ()
     matched_units: tuple[MatchedUnit, ...] = ()
     blanks: tuple[plan.Blank, ...] = ()
-    skipped: tuple[str, ...] = ()  # its shape matches skipped on art, listed apart: no junk, nothing to queue
+    skipped: tuple[str, ...] = ()  # its badge matches skipped on art, listed apart: no junk, nothing to queue
     sheet: Path | None = None  # its badge matches' sheet (blank.matches_sheet), when sheets were asked for
 
 
@@ -384,14 +384,14 @@ def _sweep_pages(
 def _blank_items(
     hits: Sequence[badges.Found], skipped: Sequence[badges.Found], badge_rows: BadgeRows
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[plan.Blank, ...]]:
-    """Return each badge match's line, naming its decision, each skipped shape match's, and the blanks."""
+    """Return each badge match's line, naming its decision, each skipped match's, and the blanks."""
     items = tuple(
         f"page {h['page']} badge blank box {','.join(map(str, h['box']))}"
         f" ({_describe('badge', badge_rows[h['id']][0])})"
         for h in hits
     )
     skip_items = tuple(
-        f"page {h['page']} shape skipped on art, ring {round(100 * h['ring_frac'])}%"
+        f"page {h['page']} {'shape' if h['shape'] else 'box'} skipped on art, ring {round(100 * h['ring_frac'])}%"
         f" ({_describe('badge', badge_rows[h['id']][0])})"
         for h in skipped
     )

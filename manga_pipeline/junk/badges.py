@@ -9,12 +9,13 @@ find() looks for a chapter's badges on 1 page, in luma (a page convert grayed st
 the chapter's width over its own (1 scale per chapter), its tight box correlated with the page on a copy DOWN times
 smaller, each candidate placed again at full scale and kept when its mean |luma difference| over the mask is at most
 DELTA_MAX and its mask pixels stand out from the ring around it (CONTRAST_SHARE of them differ from the ring's median by
-more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). A match never overlaps one found before
-it. A match's fill is the ring median around its tight box grown by PAD px, or the override, and its ring share that
-ring's. A match on art (a badge with no fill override, ring share under FLAT_RING) is inpainted (images.paint_blank)
-under its blank mask: the badge's solid mask (solid), scaled as the template, placed at the tight box and grown by GROW
-px; its blank box is its tight box grown by GROW px, which clips the mask at a page edge. Any other match is filled flat
-over its blank box, its tight box grown by PAD px.
+more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). A match never overlaps one found or
+skipped before it. A match's fill is the ring median around its tight box grown by PAD px, or the override, and its ring
+share that ring's. A box match paints only the mark (_mark_paint): its blank box is its tight box grown by GROW px,
+clamped to the page; its blank mask the pixels there agreeing with the template extended by its ground, grown by
+MARK_DILATE px, less those off the template by more than MARK_LINE (a line crossing the mark stays); it is filled flat
+with its fill under that mask. A match on art (no fill override, ring share under RING_MIN) is skipped (_on_art), a box
+match as a shape match.
 Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 """
 
@@ -36,11 +37,14 @@ from manga_pipeline.junk import marks
 # Calibrated in plan junk-badge-blank phase 1 (agent-workspace/badge-calibration); fixed once decisions exist.
 MASK_TOL = 40  # luma difference from the fill that makes a pixel part of the mark
 MIN_PX = 30  # a mark has at least this many mask pixels
-PAD = 3  # px a flat blank box adds around a match's tight box; its ring is measured around that box
-# px a blank mask, and its blank box, add around a match's solid mask and tight box (a match on art, inpainted):
-# chapter 7810's stamp fringe and compression ringing reach 7 px from its solid mask (plan badge-mask-inpaint, step 2)
+PAD = 3  # px around a match's tight box its ring is measured around
+# px a box match's blank box adds around its tight box: chapter 7810's stamp fringe and compression ringing reach 7 px
+# from its mark (plan badge-mask-inpaint, step 2)
 GROW = 8
-FLAT_RING = 0.9  # a match whose ring share is at least this is on a plain ground: filled flat, not inpainted
+# A box match's mark-only paint (plan badge-mark-only-paint, agent-workspace/badge-survey/sheets/markonly-flat):
+MARK_AGREE = 20  # a pixel agrees with the extended template when its luma is within this of it
+MARK_LINE = 60  # a pixel off the extended template by more than this is never painted (a line or art crossing a mark)
+MARK_DILATE = 3  # px the agreeing pixels grow
 DELTA_MAX = 28  # mean |luma difference| over the mask a match may have
 CORR_MIN = 0.5  # Pearson correlation of the template's and the match's luma over the whole tight box
 CONTRAST_SHARE = 0.6  # share of a match's mask pixels that must differ from its ring's median by > MASK_TOL / 2
@@ -50,7 +54,6 @@ CANDIDATES = 40  # best candidate positions placed again per template and page, 
 POOL = 20000  # best positions of the small search the candidates are picked from
 SEARCH_CORR = 0.3  # a small-search position's correlation with the template (whole tight box) is at least this
 NEAR = DOWN + 2  # px around a candidate searched again at full scale
-CLOSE = 7  # px: the square that closes a hollow mark's outline into its solid mask
 KEY_PARTS = 3  # template | width | fill; a shape badge's key adds | SHAPE
 RING_FILL = "ring"
 SHAPE = "shape"
@@ -60,7 +63,7 @@ SHAPE_DELTA_MAX = 40  # a shape's DELTA_MAX: its outline holds some of the mark'
 AGREE_TOL = 20  # a shape's pixel is painted when its luma is within this of the template's
 SHAPE_CLOSE = 3  # px: the square that closes a shape's agreeing pixels (compression speckle)
 SHAPE_PAD = 6  # px a shape's paint and polygon grow (scale and antialiasing between chapters)
-RING_MIN = 0.7  # a shape match whose ring share is under this is on art: skipped, never painted
+RING_MIN = 0.98  # a match (box or shape) whose ring share is under this is on art: skipped, never painted
 
 
 @dataclass(frozen=True)
@@ -113,7 +116,10 @@ def parse_fill(text: str) -> tuple[int, int, int]:
 
 @dataclass(frozen=True)
 class Match:
-    """A badge found on a page: the index of its badge, its tight and blank boxes, fill, ring share and score."""
+    """A badge found on a page: the index of its badge, its tight and blank boxes, fill, ring share and score.
+
+    shape: its badge is a shape badge (Badge.shape), else a box badge.
+    """
 
     badge: int
     tight: images.Box
@@ -122,8 +128,9 @@ class Match:
     ring_frac: float
     delta: float
     corr: float
-    mask: str | None  # the blank mask (images.mask_text, the size of box): inpainted, or filled when flat; None: box
-    flat: bool  # a shape badge's match: its mask filled with fill (images.paint_blank)
+    mask: str  # the blank mask (images.mask_text, the size of box): its paint
+    flat: bool  # its mask filled with fill (images.paint_blank): true for every match
+    shape: bool
     # a shape match's scaled polygon at its tight box: the pixels no other match may share (find, footprint_overlaps)
     polygon: NDArray[np.bool_] | None = field(default=None, compare=False, repr=False)
 
@@ -211,26 +218,33 @@ def _resized(mask: NDArray[np.bool_], size: tuple[int, int]) -> NDArray[np.bool_
     return np.asarray(cv2.resize(mask.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0, dtype=bool)
 
 
-def solid(mask: NDArray[np.bool_]) -> NDArray[np.bool_]:
-    """Return a template's solid mask: its mask closed by a CLOSE x CLOSE square and its outer contours filled.
+def _mark_paint(page: NDArray[np.uint8], b: Badge, tight: images.Box, ring: float) -> tuple[images.Box, str] | None:
+    """Return a box match's blank box and paint mask (images.mask_text), None when no pixel agrees.
 
-    A hollow outline letter's inside joins its outline, so the blank takes the whole letter.
+    Its blank box: its tight box grown by GROW px, clamped to the page. The template extended there by its ground (the
+    median luma of its non-mark pixels; `ring`, the match's ring luma, for a template with none); the pixels within
+    MARK_AGREE of it agree; the paint is the agreeing pixels grown by MARK_DILATE px, less every pixel off it by more
+    than MARK_LINE.
     """
-    kernel = np.ones((CLOSE, CLOSE), np.uint8)
-    # padded first: past the template's edge is no mark, so the closing never fills along its edges
-    closed = cv2.morphologyEx(np.pad(mask, CLOSE).astype(np.uint8), cv2.MORPH_CLOSE, kernel)
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    out = np.zeros_like(closed)
-    cv2.drawContours(out, contours, -1, 1, thickness=cv2.FILLED)
-    return out[CLOSE:-CLOSE, CLOSE:-CLOSE] > 0
+    h, w = page.shape
+    box = _grown(tight, GROW, w, h)
+    x0, y0, x1, y1 = box
+    ground = float(np.median(b.luma[~b.mask])) if not b.mask.all() else ring
+    templ = np.full((y1 - y0, x1 - x0), ground, np.float32)
+    th, tw = b.luma.shape
+    templ[tight[1] - y0 : tight[1] - y0 + th, tight[0] - x0 : tight[0] - x0 + tw] = b.luma
+    diff = np.abs(page[y0:y1, x0:x1].astype(np.float32) - templ)
+    agree = (diff <= MARK_AGREE).astype(np.uint8)
+    k = np.ones((2 * MARK_DILATE + 1, 2 * MARK_DILATE + 1), np.uint8)
+    paint = (cv2.dilate(agree, k) > 0) & (diff <= MARK_LINE)
+    if not paint.any():
+        return None
+    return box, images.mask_text(paint)
 
 
-def _blank_mask(shape: NDArray[np.bool_], tight: images.Box, box: images.Box) -> str:
-    """Return a match's blank mask: `shape` (its solid mask) at `tight`, grown by GROW px, clipped to the blank box."""
-    bx, by = tight[0], tight[1]
-    grown = cv2.dilate(np.pad(shape, GROW).astype(np.uint8), np.ones((2 * GROW + 1, 2 * GROW + 1), np.uint8)) > 0
-    ox, oy = box[0] - (bx - GROW), box[1] - (by - GROW)
-    return images.mask_text(grown[oy : oy + box[3] - box[1], ox : ox + box[2] - box[0]])
+def _on_art(badge: Badge, frac: float) -> bool:
+    """Return whether a match of `badge` with ring share `frac` lies on art: skipped, never painted."""
+    return badge.fill is None and frac < RING_MIN
 
 
 def _sqdiff(page: NDArray[np.uint8], b: Badge) -> NDArray[np.float32]:
@@ -313,15 +327,10 @@ def _stands_out(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> bool:
     return float((np.abs(pix - int(ring[0])) > MASK_TOL / 2).mean()) >= CONTRAST_SHARE
 
 
-def paint_text(fill: Sequence[int], mask: str | None, *, flat: bool) -> str:
-    """Return how a match is blanked, as printed.
-
-    `shape fill R,G,B` for a flat mask, `inpaint` for another mask, else `fill R,G,B`.
-    """
+def paint_text(fill: Sequence[int], *, shape: bool) -> str:
+    """Return how a match is blanked, as printed: `fill R,G,B` (a box match) or `shape fill R,G,B`."""
     colour = f"fill {','.join(map(str, fill))}"
-    if flat:
-        return f"shape {colour}"
-    return "inpaint" if mask is not None else colour
+    return f"shape {colour}" if shape else colour
 
 
 def overlaps(a: images.Box, b: images.Box) -> bool:
@@ -336,7 +345,7 @@ def _grown(tight: images.Box, pad: int, w: int, h: int) -> images.Box:
 
 
 class Finds(NamedTuple):
-    """A page's badge matches (blanked) and its shape matches skipped on art.
+    """A page's badge matches (blanked) and its matches skipped on art.
 
     skipped: ring share under RING_MIN with no fill override; never blanked, only listed.
     """
@@ -349,8 +358,8 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> Finds:
     """Return the badges found on a page (RGB) of a chapter `width` wide, best first.
 
     Box badges are searched first, then shape badges, each group in the order given, each badge's candidates best
-    first. A box match never overlaps (tight boxes) a box match found before it; a shape match's mask never shares a
-    pixel with an earlier match's (a box match's tight box, a shape match's mask, a skipped one's too).
+    first. A box match never overlaps (tight boxes) a box match found or skipped before it; a shape match's mask never
+    shares a pixel with an earlier match's (a box match's tight box, a shape match's mask, a skipped one's too).
     """
     page = luma(rgb)
     h, w = page.shape
@@ -376,26 +385,25 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> Finds:
                     s.corr,
                     s.mask,
                     flat=True,
+                    shape=True,
                     polygon=b.mask,
                 )
-                (skipped if badge.fill is None and s.ring_frac < RING_MIN else found).append(m)
+                (skipped if _on_art(badge, s.ring_frac) else found).append(m)
             continue
-        shape = None if badge.fill is not None else _resized(solid(badge.mask), (tw, th))
         for x, y in _candidates(page, b):
             bx, by, delta = _place(page, b, x, y)
             tight = (bx, by, bx + tw, by + th)
-            if delta > DELTA_MAX or any(overlaps(tight, m.tight) for m in found):
+            if delta > DELTA_MAX or any(overlaps(tight, m.tight) for m in [*found, *skipped]):
                 continue
             corr = _corr(page, b, tight)
             if corr < CORR_MIN or not _stands_out(page, b, tight):
                 continue
-            box = _grown(tight, PAD, w, h)
-            fill, frac = _ring_fill(rgb, box)
-            mask = None
-            if shape is not None and frac < FLAT_RING:
-                box = _grown(tight, GROW, w, h)
-                mask = _blank_mask(shape, tight, box)
-            found.append(Match(i, tight, box, badge.fill or fill, frac, delta, corr, mask, flat=False))
+            fill, frac = _ring_fill(rgb, _grown(tight, PAD, w, h))
+            paint = _mark_paint(page, b, tight, _luma_of(fill))
+            if paint is None:
+                continue
+            m = Match(i, tight, paint[0], badge.fill or fill, frac, delta, corr, paint[1], flat=True, shape=False)
+            (skipped if _on_art(badge, frac) else found).append(m)
             taken[by : by + th, bx : bx + tw] = True
     return Finds(sorted(found, key=lambda m: m.delta), sorted(skipped, key=lambda m: m.delta))
 
@@ -536,18 +544,18 @@ def _footprint(m: Match, area: images.Box) -> NDArray[np.bool_]:
 class Found(marks.Placed):
     """A match a chapter's badge search found (search): its badge's id (store's badge_id), blank box, fill, ring share.
 
-    page and tight: its page (download index) and the badge's matched box there; box: the blank box (tight +- PAD, or
-    +- GROW with a mask);
-    mask: Match.mask, written always (a stored scan's match without it predates blank masks: the scan is stale);
-    flat: Match.flat, written always.
+    page and tight: its page (download index) and the badge's matched box there; box: the blank box (Match.box);
+    mask: Match.mask; flat: Match.flat;
+    shape: Match.shape, written always (a stored scan's match without it predates mark-only paint: the scan is stale).
     """
 
     id: str
     box: list[int]
     fill: list[int]
     ring_frac: float
-    mask: str | None
+    mask: str
     flat: bool
+    shape: bool
 
 
 class StripFound(Found, marks.StripPlaced):
@@ -565,18 +573,19 @@ def as_found(badge_id: str, page: int, m: Match) -> Found:
         "ring_frac": m.ring_frac,
         "mask": m.mask,
         "flat": m.flat,
+        "shape": m.shape,
     }
 
 
 class PageSearch(NamedTuple):
-    """A page chapter's badge matches (blanked) and its shape matches skipped on art (Finds.skipped)."""
+    """A page chapter's badge matches (blanked) and its matches skipped on art (Finds.skipped)."""
 
     found: list[Found]
     skipped: list[Found]
 
 
 class StripSearch(NamedTuple):
-    """A strip chapter's badge matches (blanked) and its shape matches skipped on art, with their strip rows."""
+    """A strip chapter's badge matches (blanked) and its matches skipped on art, with their strip rows."""
 
     found: list[StripFound]
     skipped: list[StripFound]

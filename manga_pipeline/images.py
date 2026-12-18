@@ -855,9 +855,10 @@ def paint_blank(
     """Return a copy of the page (RGB uint8 array) with 1 blank entry painted (SPEC "Junk decisions": badges).
 
     No mask: `box` filled with `fill` (blank). A mask (mask_text, the size of `box`): the pixels under it filled with
-    `fill` when `flat` (a shape badge's match), else inpainted (OpenCV Telea, INPAINT_RADIUS) from those around them,
-    read within INPAINT_CONTEXT px of the box; no pixel off the mask changes. ValueError as blank, for a mask mask_of
-    refuses, or for flat with no mask; the input is never modified.
+    `fill` when `flat` (a badge match), else inpainted (OpenCV Telea, INPAINT_RADIUS: a box match on art in an edit
+    planned before mark-only paint) from those around them, read within INPAINT_CONTEXT px of the box; no pixel off
+    the mask changes. ValueError as blank, for a mask mask_of refuses, or for flat with no mask; the input is never
+    modified.
     """
     if mask is None:
         if flat:

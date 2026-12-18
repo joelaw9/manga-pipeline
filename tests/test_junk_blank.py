@@ -39,8 +39,20 @@ def digest_of(lines):
 
 
 @budget(load="db", seconds=20)
+def test_a_box_on_art_is_refused_unless_filled(site):
+    with pytest.raises(
+        workflow.Refused, match=r"mark lies on art here .* give --fill"
+    ):  # the page's art rings the mark
+        blank.propose(site.cfg, blank.parse(f"{chapter_id(site)}:1", BOX, None, None))
+    lines = blank.propose(site.cfg, blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0"))
+    assert any(x.startswith("on page 1: box ") and " fill 0,0,0 " in x for x in lines), (
+        f"painted with its fill: {lines}"
+    )
+
+
+@budget(load="db", seconds=20)
 def test_a_proposal_finds_the_mark_and_its_record_writes_1_badge_decision_with_its_images(site):
-    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None)
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
     lines = blank.propose(site.cfg, args)
     assert any(x.startswith("found 2 times in the chapter: page 1 (1), page 2 (1)") for x in lines), lines
     with closing(db.connect(site.cfg)) as conn:
@@ -59,7 +71,7 @@ def test_a_proposal_finds_the_mark_and_its_record_writes_1_badge_decision_with_i
 
 @budget(load="db", seconds=20)
 def test_a_stale_digest_or_a_recorded_badge_is_refused(site):
-    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None)
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
     digest = digest_of(blank.propose(site.cfg, args))
     with closing(db.connect(site.cfg)) as conn:
         with pytest.raises(workflow.Refused, match="stale"):
@@ -92,7 +104,7 @@ def test_a_box_that_names_no_badge_is_refused(site, where, box, fill, why):
 
 @budget(load="db", seconds=20)
 def test_a_badge_written_between_the_proposal_rebuilt_and_its_transaction_is_refused(site, monkeypatch):
-    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None)
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
     digest = digest_of(blank.propose(site.cfg, args))
     real, calls = blank.state, []
 
@@ -113,7 +125,7 @@ def test_a_strip_box_in_strip_rows_names_its_page_and_finds_the_mark(site):
         conn.execute("UPDATE series_conversion SET layout = 'strip'")
     h = inked_cbz_page_height()
     x0, y0, x1, y1 = map(int, BOX.split(","))
-    args = blank.parse(str(chapter_id(site)), f"{x0},{y0 + h},{x1},{y1 + h}", None, None)
+    args = blank.parse(str(chapter_id(site)), f"{x0},{y0 + h},{x1},{y1 + h}", None, "0,0,0")
     lines = blank.propose(site.cfg, args)
     assert lines[0].startswith(f"chapter {chapter_id(site)} page 1:"), f"rows inside page 1 name page 1: {lines}"
     assert any(x.startswith("found 2 times in the chapter") for x in lines), lines
@@ -181,7 +193,7 @@ def test_a_strip_shape_past_the_strips_width_is_refused(site):
 
 @budget(load="db", seconds=20)
 def test_a_shape_over_a_recorded_box_badges_mark_is_refused(site):
-    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None)
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
     with closing(db.connect(site.cfg)) as conn:
         blank.record(site.cfg, conn, args, digest_of(blank.propose(site.cfg, args)))
     shape = blank.parse(f"{chapter_id(site)}:1", None, corners(BOX), "0,0,0")

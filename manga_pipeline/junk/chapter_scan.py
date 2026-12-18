@@ -41,7 +41,7 @@ class StoredStripScan(strip_units.StripScan):
     marks: list[logo_units.StripLogo]
     badge_keys: list[str]  # the badge ids searched (store.badge_id), sorted: the current-scan test compares them
     # before badges: a field named badges hides the module in the annotations after it
-    badge_skipped: list[badges.StripFound]  # shape matches on art, never blanked (badges.Finds.skipped)
+    badge_skipped: list[badges.StripFound]  # matches on art, never blanked (badges.Finds.skipped)
     badges: list[badges.StripFound]  # the matches found (badges.search_strip)
 
 
@@ -299,7 +299,7 @@ class Applied(NamedTuple):
     problem: str | None
     rest: list[strip_units.RestGap]
     hits: Sequence[badges.Found] = ()  # the badge matches the edit blanks (badge_blanks)
-    skipped: Sequence[badges.Found] = ()  # the shape matches on art it leaves, on kept pages and rows
+    skipped: Sequence[badges.Found] = ()  # the badge matches on art it leaves, on kept pages and rows
 
 
 class ApplyOptions(NamedTuple):
@@ -358,8 +358,8 @@ def apply(sc: Scan, decide_unit: store.DecideUnit, opts: ApplyOptions | None = N
 def unbadged[L: marks.Placed](logos: Sequence[L], hits: Sequence[badges.Found]) -> list[L]:
     """Return the logos no badge match covers: a logo whose tight box lies inside a match's blank box on its page.
 
-    A shape match (flat) covers a logo only when every pixel of the logo's tight box is under its paint: its box may
-    hold a logo beside the mark that it leaves.
+    A shape match covers a logo only when every pixel of the logo's tight box is under its paint: its box may hold a
+    logo beside the mark that it leaves.
     """
 
     def under(logo: L, h: badges.Found) -> bool:
@@ -367,7 +367,7 @@ def unbadged[L: marks.Placed](logos: Sequence[L], hits: Sequence[badges.Found]) 
         bx0, by0, bx1, by1 = h["box"]
         if h["page"] != logo["page"] or not (bx0 <= x0 and by0 <= y0 and x1 <= bx1 and y1 <= by1):
             return False
-        if not h["flat"] or h["mask"] is None:
+        if not h["shape"]:
             return True
         return bool(images.mask_of(h["mask"], h["box"])[y0 - by0 : y1 - by0, x0 - bx0 : x1 - bx0].all())
 
@@ -382,8 +382,7 @@ def badge_blanks(hits: Sequence[badges.Found]) -> list[plan.Blank]:
     out: list[plan.Blank] = []
     for h in hits:
         b: plan.Blank = {"page": h["page"], "box": list(h["box"]), "fill": list(h["fill"])}
-        if h["mask"] is not None:
-            b["mask"] = h["mask"]
+        b["mask"] = h["mask"]
         if h["flat"]:
             b["flat"] = True
         out.append(b)
@@ -394,15 +393,19 @@ BADGE_NOTE = "junk: badge blank"  # a chapter note's prefix: 1 note per blanked 
 
 
 def badge_notes(hits: Sequence[badges.Found], skipped: Sequence[badges.Found]) -> list[str]:
-    """Return a chapter's notes of its badge blanks and of its shape matches skipped on art.
+    """Return a chapter's notes of its badge blanks and of its matches skipped on art.
 
-    A blank: page, blank box, how it is painted, ring share; a skipped match: page, ring share.
+    A blank: page, blank box, how it is painted, ring share; a skipped match: page, box or shape, ring share.
     """
     return [
         *(
             f"{BADGE_NOTE} page {h['page']} box {','.join(map(str, h['box']))}"
-            f" {badges.paint_text(h['fill'], h['mask'], flat=h['flat'])} ring {round(100 * h['ring_frac'])}%"
+            f" {badges.paint_text(h['fill'], shape=h['shape'])} ring {round(100 * h['ring_frac'])}%"
             for h in hits
         ),
-        *(f"{BADGE_NOTE} page {h['page']} shape skipped on art ring {round(100 * h['ring_frac'])}%" for h in skipped),
+        *(
+            f"{BADGE_NOTE} page {h['page']} {'shape' if h['shape'] else 'box'} skipped on art"
+            f" ring {round(100 * h['ring_frac'])}%"
+            for h in skipped
+        ),
     ]

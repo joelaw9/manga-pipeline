@@ -1,8 +1,8 @@
 """`junk blank` (SPEC "Junk decisions", Units and Decision commands): a person names a mark's box or shape; a badge.
 
 A badge is a small mark (an aggregator's or scanlator's logo) a band crop or a page drop cannot remove without the art
-around it: the junk scan finds it again on every chapter of its series and the chapter edit blanks each match: inpainted
-under its blank mask on art, else filled flat with its ring's colour or the badge's fill override (junk.badges).
+around it: the junk scan finds it again on every chapter of its series and the chapter edit blanks each match: its mark
+alone filled flat with its ring's colour or the badge's fill override; a match on art is skipped (junk.badges).
 
 - `junk blank CHAPTER:PAGE X0,Y0,X1,Y1 [--fill R,G,B]`: the box in the pixels of the chapter's page PAGE (from 0 in
   archive order); a page or strip series.
@@ -44,7 +44,7 @@ POINT_PARTS = 2  # X,Y
 SHEET_H = 1400  # a sheet's height at most (px)
 NAMED = (0, 200, 0)  # the named box's outline
 FOUND = (255, 0, 0)  # a match's outline
-SKIPPED = (255, 140, 0)  # a skipped shape match's outline
+SKIPPED = (255, 140, 0)  # a skipped match's outline
 TILE_W = 480  # a matches sheet's tile width at most (px)
 TILE_COLUMNS = 3  # a matches sheet's tiles per row
 LABEL_H = 18  # px above each tile for its label
@@ -323,7 +323,7 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
         )
         if any(badges.overlaps(m.tight, box) for m in finds.skipped):
             msg = (
-                f"chapter {args.chapter}: the shape lies on art here (ring under {round(100 * badges.RING_MIN)}%):"
+                f"chapter {args.chapter}: the mark lies on art here (ring under {round(100 * badges.RING_MIN)}%):"
                 " name it where it lies on a plain ground, or give --fill"
             )
         elif points:
@@ -363,16 +363,13 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
 
 
 def _outline(draw: ImageDraw.ImageDraw, m: badges.Match, colour: tuple[int, int, int]) -> None:
-    """Draw a match's paint: its blank mask's outline for a flat mask, else its blank box."""
-    if m.flat and m.mask is not None:
-        mask = images.mask_of(m.mask, m.box).astype(np.uint8)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for c in contours:
-            pts = [(int(p[0][0]) + m.box[0], int(p[0][1]) + m.box[1]) for p in c]
-            if len(pts) > 1:
-                draw.line([*pts, pts[0]], fill=colour, width=3)
-        return
-    draw.rectangle((m.box[0], m.box[1], m.box[2] - 1, m.box[3] - 1), outline=colour, width=3)
+    """Draw a match's paint: its blank mask's outline."""
+    mask = images.mask_of(m.mask, m.box).astype(np.uint8)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in contours:
+        pts = [(int(p[0][0]) + m.box[0], int(p[0][1]) + m.box[1]) for p in c]
+        if len(pts) > 1:
+            draw.line([*pts, pts[0]], fill=colour, width=3)
 
 
 def _sheet(rgb: np.ndarray, box: images.Box, points: Points, finds: badges.Finds) -> Image.Image:
@@ -420,7 +417,7 @@ def page_tiles(
 ) -> list[tuple[str, Image.Image]]:
     """Return a page's matches as labelled before/after tiles (unit_pair): blanked ones, then skipped ones."""
     return [
-        *((f"{label} {badges.paint_text(m['fill'], m['mask'], flat=m['flat'])}", unit_pair(rgb, m)) for m in hits),
+        *((f"{label} {badges.paint_text(m['fill'], shape=m['shape'])}", unit_pair(rgb, m)) for m in hits),
         *(
             (f"{label} skipped on art, ring {round(100 * m['ring_frac'])}%", unit_pair(rgb, m, painted=False))
             for m in skipped
@@ -463,8 +460,7 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     off = ", ".join(f"page {i} ({len(f.skipped)})" for i, f in zip(pages.indexes, plan.found, strict=True) if f.skipped)
     n = pages.indexes.index(plan.page)
     fills = "; ".join(
-        f"box {','.join(map(str, m.box))} {badges.paint_text(m.fill, m.mask, flat=m.flat)}"
-        f" ring {round(100 * m.ring_frac)}%"
+        f"box {','.join(map(str, m.box))} {badges.paint_text(m.fill, shape=m.shape)} ring {round(100 * m.ring_frac)}%"
         for m in plan.found[n].matches
     )
     th, tw = plan.badge.luma.shape

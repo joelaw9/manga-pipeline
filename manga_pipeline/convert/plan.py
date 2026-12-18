@@ -62,9 +62,9 @@ class BandCrop(TypedDict):
 class Blank(TypedDict):
     """A blank entry: a box [left, top, right, bottom] on a page (download index) filled with fill [r, g, b].
 
-    mask: a badge match's blank mask (images.mask_text, the size of box): the pixels under it are inpainted instead
-    (images.paint_blank), or filled with fill when flat (a shape badge's match; flat is only ever True, and only with
-    a mask).
+    mask: a badge match's blank mask (images.mask_text, the size of box): the pixels under it are filled with fill when
+    flat (every badge match; flat is only ever True, and only with a mask), else inpainted (images.paint_blank: a box
+    match on art in an edit planned before mark-only paint).
     """
 
     page: int
