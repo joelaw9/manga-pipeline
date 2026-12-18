@@ -567,7 +567,7 @@ def _done(
         before = workflow.read_notes(text or "[]")
         notes = [
             *(n for n in with_rest_note(before, rest_note(members)) if not n.startswith(chapter_scan.BADGE_NOTE)),
-            *chapter_scan.badge_notes(applied.hits),
+            *chapter_scan.badge_notes(applied.hits, applied.skipped),
         ]
         if notes != before:
             conn.execute(

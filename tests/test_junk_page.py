@@ -584,6 +584,7 @@ def hand_scan(frame_on=None) -> page_units.PageScan:
         "marks": [],
         "badge_keys": [],
         "badges": [],
+        "badge_skipped": [],
     }
 
 
@@ -757,9 +758,15 @@ def test_a_stitched_chapter_is_only_split():
     """Pages 1.9 x the series shape: the scan says split, decoding nothing; the edit is split and nothing else."""
     sizes = [(600, round(600 * ASPECT * 1.9))] * 4
     sc = page_units.scan([Path("never-decoded.png")] * 4, names(4), sizes, [False] * 4, [ASPECT])
-    assert sc == {"layout": "pages", "split": True, "pages": None, "marks": [], "badge_keys": [], "badges": []}, (
-        "a stitched chapter has no page or logo units; it is cut per image"
-    )
+    assert sc == {
+        "layout": "pages",
+        "split": True,
+        "pages": None,
+        "marks": [],
+        "badge_keys": [],
+        "badges": [],
+        "badge_skipped": [],
+    }, "a stitched chapter has no page or logo units; it is cut per image"
     out = page_units.decide(sc, decider({}))
     assert out == {
         "edit": {"split": True, "split_pages": None, "drop_pages": [], "bands": [], "join": []},
@@ -922,6 +929,7 @@ def two_shape_scan(page: tuple[int, int], rest: tuple[int, int], aspects=TWO_SHA
         "marks": [],
         "badge_keys": [],
         "badges": [],
+        "badge_skipped": [],
     }
 
 
@@ -1310,9 +1318,15 @@ STITCHED_EDIT = {"split": True, "split_pages": None, "drop_pages": [], "bands": 
 @budget(2.0, load="fs")
 def test_a_stitched_chapter_with_no_offer_is_scanned_and_decided_as_before(tmp_path):
     sc = stitched_scan(tmp_path)
-    assert sc == {"layout": "pages", "split": True, "pages": None, "marks": [], "badge_keys": [], "badges": []}, (
-        "no offer: the scan as it was"
-    )
+    assert sc == {
+        "layout": "pages",
+        "split": True,
+        "pages": None,
+        "marks": [],
+        "badge_keys": [],
+        "badges": [],
+        "badge_skipped": [],
+    }, "no offer: the scan as it was"
     assert page_units.decide(sc, decider({})) == {"edit": STITCHED_EDIT, "undecided": [], "kept_problem": None}, (
         "the edit as it was"
     )
@@ -1354,6 +1368,7 @@ def test_a_re_sliced_scan_takes_no_offer():
         "marks": [],
         "badge_keys": [],
         "badges": [],
+        "badge_skipped": [],
     }
     out = page_units.with_offers(sc, [], [0, 1, 2], [False] * 3, page_units.PageOffers({0}))
     assert out == sc, "a re-sliced scan is returned as it is"
@@ -1503,6 +1518,7 @@ def cropped_scan(sizes, bands, edges=(0, 1, 3, 4, 5)) -> page_units.PageScan:
         "marks": [],
         "badge_keys": [],
         "badges": [],
+        "badge_skipped": [],
     }
 
 

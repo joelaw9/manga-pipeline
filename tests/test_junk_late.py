@@ -925,7 +925,7 @@ def test_unit_keys_hold_every_unit_a_decide_of_the_scan_looks_up(tmp_path, monke
         return im
 
     decide_unit, seen = recording(deciding(x.sc))
-    sc: chapter_scan.StoredStripScan = {**x.sc, "marks": [], "badge_keys": [], "badges": []}
+    sc: chapter_scan.StoredStripScan = {**x.sc, "marks": [], "badge_keys": [], "badges": [], "badge_skipped": []}
     chapter_scan.apply(sc, decide_unit, chapter_scan.ApplyOptions(cuts=[credit_lines(x, "s5a")], render=rendering))
     assert made & set(seen), "set up: a tail piece the scan never measured is rendered and looked up"
     assert set(seen) - made <= {(u.kind, u.key) for u in chapter_scan.unit_keys(sc)}, "but the rendered ones"

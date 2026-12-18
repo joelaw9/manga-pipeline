@@ -1,7 +1,7 @@
 """`rewrite sweep` (SPEC "Retroactive updates"): sweep a series' published files and queue junk edits.
 
-Runs `junk.sweep.open_sweep(..., require_kavita=True)` to validate the series, its override layout, and `--file`
-selection upfront, then streams per-file results lazily and queues each eligible junk-bearing file via:
+Runs `junk.sweep.open_sweep(..., SweepOptions(require_kavita=True))` to validate the series, its override layout,
+and `--file` selection upfront, then streams per-file results lazily and queues each eligible junk-bearing file via:
 - `page_removal.queue_from_sweep` (decided junk page drops only, excluding white ends; drops run before bands and
   blanks on files with both so those wait for the next sweep after export settles);
 - `strip_cut.queue_from_sweep` (settled strip cut ranges with guaranteed-edge `matched_units` `pending_junk`; a strip
@@ -196,5 +196,5 @@ def run(
     if ctx.cfg["export"]["retention_days"] == 0:
         msg = "export.retention_days is 0: the version a sweep replaces would not be kept"
         raise workflow.Refused(msg)
-    series, entries = sweep.open_sweep(ctx.cfg, ctx.conn, series_id, file_ids, require_kavita=True)
+    series, entries = sweep.open_sweep(ctx.cfg, ctx.conn, series_id, file_ids, sweep.SweepOptions(require_kavita=True))
     return _stream(ctx, series, entries)

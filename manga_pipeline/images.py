@@ -849,18 +849,27 @@ def mask_of(text: str, box: Sequence[int]) -> NDArray[np.bool_]:
     return mask
 
 
-def paint_blank(rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int], mask: str | None) -> NDArray[np.uint8]:
+def paint_blank(
+    rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int], mask: str | None, *, flat: bool
+) -> NDArray[np.uint8]:
     """Return a copy of the page (RGB uint8 array) with 1 blank entry painted (SPEC "Junk decisions": badges).
 
-    No mask: `box` filled with `fill` (blank). A mask (mask_text, the size of `box`): the pixels under it inpainted
-    (OpenCV Telea, INPAINT_RADIUS) from those around them, read within INPAINT_CONTEXT px of the box; no pixel off the
-    mask changes. ValueError as blank, or for a mask mask_of refuses; the input is never modified.
+    No mask: `box` filled with `fill` (blank). A mask (mask_text, the size of `box`): the pixels under it filled with
+    `fill` when `flat` (a shape badge's match), else inpainted (OpenCV Telea, INPAINT_RADIUS) from those around them,
+    read within INPAINT_CONTEXT px of the box; no pixel off the mask changes. ValueError as blank, for a mask mask_of
+    refuses, or for flat with no mask; the input is never modified.
     """
     if mask is None:
+        if flat:
+            msg = "a flat blank paints its mask: it has none"
+            raise ValueError(msg)
         return blank(rgb, box, fill)
     out = _blank_copy(rgb, box, fill)
     m = mask_of(mask, box)
     x0, y0, x1, y1 = box
+    if flat:
+        out[y0:y1, x0:x1][m] = fill
+        return out
     h, w = out.shape[:2]
     rx0, ry0 = max(0, x0 - INPAINT_CONTEXT), max(0, y0 - INPAINT_CONTEXT)
     rx1, ry1 = min(w, x1 + INPAINT_CONTEXT), min(h, y1 + INPAINT_CONTEXT)

@@ -576,10 +576,8 @@ def test_charge_waits_skips_chapters_of_out_of_scope_and_needs_human_series(ctx)
     )
 
 
-CURRENT_PAGE_SCAN = (
-    '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [], "edge_ocr": {},'
-    ' "real_pages": true}'
-)
+SCAN_HEAD = '{"marks": [], "badge_keys": [], "badges": [], "badge_skipped": [], '  # a stored scan's keys before its own
+CURRENT_PAGE_SCAN = SCAN_HEAD + '"layout": "pages", "split": false, "halves": [], "edge_ocr": {}, "real_pages": true}'
 # a badge match as a scan stored it before blank masks (no "mask" key)
 BADGE_MATCH = '{"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8], "fill": [0, 0, 0], "ring_frac": 1}'
 
@@ -590,12 +588,9 @@ BADGE_MATCH = '{"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8]
     [
         None,
         '{"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}',
-        '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "edge_ocr": {}}',
-        '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": []}',
-        (
-            '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [],'
-            ' "edge_ocr": {}}'
-        ),
+        SCAN_HEAD + '"layout": "pages", "split": false, "edge_ocr": {}}',
+        SCAN_HEAD + '"layout": "pages", "split": false, "halves": []}',
+        (SCAN_HEAD + '"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}'),
         CURRENT_PAGE_SCAN.replace('"badges": []', f'"badges": [{BADGE_MATCH}]'),
     ],
     ids=[
@@ -641,7 +636,9 @@ def test_a_scan_whose_badge_matches_hold_their_mask_key_is_current(ctx, mask):
     series = add_series(ctx.conn, "S")
     scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
     other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
-    with_mask = CURRENT_PAGE_SCAN.replace('"badges": []', f'"badges": [{BADGE_MATCH[:-1]}, "mask": {mask}}}]')
+    with_mask = CURRENT_PAGE_SCAN.replace(
+        '"badges": []', f'"badges": [{BADGE_MATCH[:-1]}, "mask": {mask}, "flat": false}}]'
+    )
     with db.transaction(ctx.conn):
         ctx.conn.execute(
             "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (series,)
@@ -665,7 +662,7 @@ def test_a_scan_whose_badge_matches_hold_their_mask_key_is_current(ctx, mask):
         (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "old"}', True),
         (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "want"}', False),
         (
-            '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": true, "pages": null}',
+            SCAN_HEAD + '"layout": "pages", "split": true, "pages": null}',
             False,
         ),  # split page scan needs no clip_sha
     ],

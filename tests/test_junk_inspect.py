@@ -263,6 +263,7 @@ def test_inspect_handles_logo_split_strip_and_stale_scans_and_reraises_share_err
             "marks": [],
             "badge_keys": [],
             "badges": [],
+            "badge_skipped": [],
             "offers": offered,
         }
     )

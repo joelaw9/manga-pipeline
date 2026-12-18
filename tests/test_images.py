@@ -767,7 +767,7 @@ def _field(left, right):
 def test_a_blank_without_a_mask_paints_as_the_flat_box():
     page = np.asarray(fx.manga_page(seed=4)).copy()
     box, fill = (10, 20, 70, 50), (200, 30, 30)
-    got = images.paint_blank(page, box, fill, None)
+    got = images.paint_blank(page, box, fill, None, flat=False)
     assert got.tobytes() == images.blank(page, box, fill).tobytes(), "a logo or --fill blank paints exactly as before"
 
 
@@ -777,14 +777,31 @@ def test_a_masked_blank_inpaints_only_under_its_mask():
     mask[5:15, 10:20] = True  # a square across the 2 colours' border (x 30)
     box = (15, 10, 45, 30)
     page = _field((250, 250, 250), (20, 20, 20))
-    got = images.paint_blank(page, box, (0, 0, 0), images.mask_text(mask))
+    got = images.paint_blank(page, box, (0, 0, 0), images.mask_text(mask), flat=False)
     under = np.zeros((40, 60), bool)
     under[15:25, 25:35] = True
     assert np.array_equal(got[~under], page[~under]), "no pixel off the mask changes, the box's included"
     lo, hi = int(got[under].min()), int(got[under].max())
     assert 20 - 2 <= lo <= hi <= 250 + 2, f"the inpaint takes values between the 2 colours (rounding aside): {lo}..{hi}"
     white = np.full((40, 60, 3), 255, np.uint8)
-    assert (images.paint_blank(white, box, (0, 0, 0), images.mask_text(mask)) == 255).all(), "on white it stays white"
+    assert (images.paint_blank(white, box, (0, 0, 0), images.mask_text(mask), flat=False) == 255).all(), (
+        "on white it stays white"
+    )
+
+
+@budget(load="pure")
+def test_a_flat_masked_blank_fills_only_under_its_mask():
+    mask = np.zeros((20, 30), bool)
+    mask[5:15, 10:20] = True
+    box, fill = (15, 10, 45, 30), (9, 8, 7)
+    page = _field((250, 250, 250), (20, 20, 20))
+    got = images.paint_blank(page, box, fill, images.mask_text(mask), flat=True)
+    under = np.zeros((40, 60), bool)
+    under[15:25, 25:35] = True
+    assert np.array_equal(got[~under], page[~under]), "no pixel off the mask changes"
+    assert (got[under] == fill).all(), "every pixel under the mask takes the fill (a shape badge's flat paint)"
+    with pytest.raises(ValueError, match="flat"):
+        images.paint_blank(page, box, fill, None, flat=True)
 
 
 @budget(load="pure")
@@ -793,7 +810,7 @@ def test_a_masked_blank_at_the_page_corner_is_painted():
     page[:5, :5] = 0  # the stamp
     mask = np.zeros((8, 8), bool)
     mask[:6, :6] = True
-    got = images.paint_blank(page, (0, 0, 8, 8), (0, 0, 0), images.mask_text(mask))
+    got = images.paint_blank(page, (0, 0, 8, 8), (0, 0, 0), images.mask_text(mask), flat=False)
     assert got[:5, :5].min() > 200, "a mark at the corner is inpainted from the white around it"
 
 
@@ -809,4 +826,4 @@ def test_a_masked_blank_at_the_page_corner_is_painted():
 )
 def test_a_malformed_blank_mask_is_refused(mask, match):
     with pytest.raises(ValueError, match=match):
-        images.paint_blank(np.zeros((40, 60, 3), np.uint8), (0, 0, 30, 10), (0, 0, 0), mask)
+        images.paint_blank(np.zeros((40, 60, 3), np.uint8), (0, 0, 30, 10), (0, 0, 0), mask, flat=False)

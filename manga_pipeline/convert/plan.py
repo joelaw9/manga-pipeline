@@ -63,13 +63,15 @@ class Blank(TypedDict):
     """A blank entry: a box [left, top, right, bottom] on a page (download index) filled with fill [r, g, b].
 
     mask: a badge match's blank mask (images.mask_text, the size of box): the pixels under it are inpainted instead
-    (images.paint_blank).
+    (images.paint_blank), or filled with fill when flat (a shape badge's match; flat is only ever True, and only with
+    a mask).
     """
 
     page: int
     box: list[int]
     fill: list[int]
     mask: NotRequired[str]
+    flat: NotRequired[bool]
 
 
 class PageLayoutEdit(TypedDict):
@@ -138,13 +140,14 @@ class Join(TypedDict):
 class PlannedBlank(TypedDict):
     """A planned blank: a box [left, top, right, bottom] on a page (by name) filled with fill [r, g, b].
 
-    mask: Blank.mask (inpainted under it), None for none.
+    mask: Blank.mask (inpainted under it, or filled when flat), None for none; flat: Blank.flat, False for none.
     """
 
     page: str
     box: list[int]
     fill: list[int]
     mask: str | None
+    flat: bool
 
 
 class StripSpec(strip.RenderStrip):
@@ -475,17 +478,25 @@ def _check_joins(joins: list[Json]) -> None:
 
 
 def _check_blanks(blanks: list[Json]) -> None:
-    """blank: {page, box: [l, t, r, b], fill: [r, g, b]} of integers, and an optional mask the size of box."""
+    """Check blank entries: {page, box: [l, t, r, b], fill: [r, g, b]} of integers, mask?, flat?.
+
+    mask: a blank mask the size of box; flat: true, and only beside a mask.
+    """
     for b in blanks:
         if (
             not isinstance(b, dict)
-            or set(b) - {"mask"} != {"page", "box", "fill"}
+            or set(b) - {"mask", "flat"} != {"page", "box", "fill"}
             or not isinstance(b["box"], list)
             or len(b["box"]) != BOX_SIDES
             or not isinstance(b["fill"], list)
             or len(b["fill"]) != images.RGB_CHANNELS
         ):
-            msg = f"chapter_edit blank entries are {{page, box: [l, t, r, b], fill: [r, g, b], mask?}}, got {b!r}"
+            msg = (
+                f"chapter_edit blank entries are {{page, box: [l, t, r, b], fill: [r, g, b], mask?, flat?}}, got {b!r}"
+            )
+            raise EditError(msg)
+        if "flat" in b and (b["flat"] is not True or "mask" not in b):
+            msg = f"chapter_edit blank flat is true and beside a mask, got {b!r}"
             raise EditError(msg)
         ints = _ints([b["page"], *b["box"], *b["fill"]], "blank page / box / fill")
         if "mask" in b:
@@ -751,7 +762,15 @@ def _blanks(entries: Sequence[EditPage], edit: ChapterEdit, name: Callable[[int,
         if not all(0 <= v <= images.CHANNEL_MAX for v in b["fill"]):
             msg = f"chapter_edit blank fill {b['fill']} is not an RGB colour"
             raise EditError(msg)
-        out.append({"page": page, "box": list(b["box"]), "fill": list(b["fill"]), "mask": b.get("mask")})
+        out.append(
+            {
+                "page": page,
+                "box": list(b["box"]),
+                "fill": list(b["fill"]),
+                "mask": b.get("mask"),
+                "flat": b.get("flat", False),
+            }
+        )
     return out
 
 
