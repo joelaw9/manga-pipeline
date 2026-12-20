@@ -2,8 +2,8 @@
 
 Segments a chapter's stacked canvas into non-noise `block` and `leaf` units using voids and agreed junctions as
 boundaries (no minimum block height, D3). `segment_chapter` runs in 1 streaming pass over `seams.find_seams`, signing
-end-zone leaves from native pages and blocks from scaled page crops without re-decoding pages (blocks whose images
-cross a junction are flushed once the following void or agreed junction ends them).
+end-zone leaves from native pages and blocks from scaled page crops without re-decoding pages (flushing at every
+settled agreed junction and void).
 """
 
 from collections.abc import Sequence
@@ -116,6 +116,10 @@ def segment_range(
     if not (0 <= lo <= end <= cv.height):
         msg = f"canvas range [{lo}, {end}) out of bounds for height {cv.height}"
         raise ValueError(msg)
+    for a, b in taken:
+        if not (0 <= a < b <= cv.height):
+            msg = f"taken range [{a}, {b}) out of bounds or empty for height {cv.height}"
+            raise ValueError(msg)
     if lo == end:
         return []
     kept = _subtract_ranges(lo, end, taken)
@@ -138,19 +142,6 @@ def _sign_crop(im: Image.Image) -> str | None:
     return images.sig_to_str(sig)
 
 
-def _unit_interior_seams(cs: seams.CanvasSeams, start: int, end: int) -> list[seams.Seam]:
-    """Cheap pre-computed interior seams (gutters and lone junctions) strictly inside `[start, end)`."""
-    found: list[seams.Seam] = []
-    for gs, ge in cs.gutters:
-        if start < gs and ge < end:
-            found.append({"row": (gs + ge) // 2, "start": gs, "end": ge, "kinds": ("gutter",), "score": float(ge - gs)})
-    for j in cs.junctions:
-        if not j["agreed"] and start < j["row"] < end:
-            r = j["row"]
-            found.append({"row": r, "start": r, "end": r, "kinds": ("lone_junction",), "score": 0.0})
-    return sorted(found, key=seams.strength, reverse=True)
-
-
 def _page_end_tag(
     cv: canvas.Canvas,
     page_pos: int,
@@ -160,7 +151,7 @@ def _page_end_tag(
     is_last: bool,
 ) -> PageEnd | None:
     """Return `'top'` or `'bottom'` for a page-end block on a tall end-zone page (inv. D10), else None."""
-    if cv.layout != "pages" or cv.split is not None or cv.page_shape is None:
+    if cv.split is not None or cv.page_shape is None:
         return None
     p = cv.pages[page_pos]
     page_th = cv.width * cv.page_shape
@@ -198,34 +189,48 @@ def _assemble_crop(parts: Sequence[tuple[int, Image.Image]], width: int, lo: int
     return out
 
 
+def _trailing_blank(blank: NDArray[np.bool_]) -> int:
+    non_blank = np.flatnonzero(~blank)
+    if non_blank.size == 0:
+        return blank.shape[0]
+    return blank.shape[0] - int(non_blank[-1]) - 1
+
+
+def _has_ink_outside(blank: NDArray[np.bool_], lo: int, hi: int, taken: Sequence[tuple[int, int]]) -> bool:
+    return any(not bool(blank[a:b].all()) for a, b in _subtract_ranges(lo, hi, taken))
+
+
 class _BlockSigner:
     """Signs blocks incrementally during `seams.find_seams` with 1 decode per page.
 
-    Buffers only the currently open trailing segment of scaled pages starting at the most recent void or width-change
-    junction; once a void or width change ends that segment, every block inside it is cropped, signed, and freed.
-    Blocks cut by a blank/break agreed junction fall back to `render_rows` in `segment_chapter`.
+    Buffers scaled pages only across unsettled rows; `on_settled` flushes at every settled agreed junction
+    (`width_change`, `has_blank`, `has_break`) and every settled void, freeing memory immediately.
     """
 
-    def __init__(self, cv: canvas.Canvas, void_min: int, ez_set: set[int]) -> None:
+    def __init__(self, cv: canvas.Canvas, min_void: int, ez_set: set[int]) -> None:
         self._cv = cv
-        self._void_min = void_min
+        self._void_min = min_void
         self._ez_set = ez_set
         self.leaf_sigs: dict[int, str] = {}
         self.block_sigs: dict[tuple[int, int], str | None] = {}
         self._parts: list[tuple[int, Image.Image]] = []
-        self._blank_run = 0
-        self._seg_start: int | None = None
         self._seg_blanks: list[NDArray[np.bool_]] = []
-        self._prev_w: int | None = None
+        self._seg_start: int | None = None
+        self._buf_end = 0
+        self._blank_run = 0
+        self._maybe_void = False
 
-    def _flush_segment(self) -> None:
-        if self._seg_start is None or not self._parts:
-            self._reset()
-            return
-        blank = np.concatenate(self._seg_blanks)
-        voids = self._find_voids(blank)
+    def _reset(self) -> None:
+        self._parts.clear()
+        self._seg_blanks.clear()
+        self._seg_start = None
+        self._blank_run = 0
+        self._maybe_void = False
+
+    def _sign_prefix(self, prefix_blank: NDArray[np.bool_], seg_start: int) -> None:
+        voids, _ = seams.split_blank_runs(prefix_blank, self._void_min)
         pos = 0
-        n = blank.shape[0]
+        n = prefix_blank.shape[0]
         intervals: list[tuple[int, int]] = []
         for vs, ve in voids:
             if pos < vs:
@@ -234,58 +239,42 @@ class _BlockSigner:
         if pos < n:
             intervals.append((pos, n))
         for a, b in intervals:
-            trimmed = _trim_blank(blank, a, b)
+            trimmed = _trim_blank(prefix_blank, a, b)
             if trimmed is None:
                 continue
-            lo = self._seg_start + trimmed[0]
-            hi = self._seg_start + trimmed[1]
-            crop = _assemble_crop(self._parts, self._cv.width, lo, hi)
-            self.block_sigs[lo, hi] = _sign_crop(crop)
-        self._reset()
+            lo = seg_start + trimmed[0]
+            hi = seg_start + trimmed[1]
+            self.block_sigs[lo, hi] = _sign_crop(_assemble_crop(self._parts, self._cv.width, lo, hi))
+
+    def _flush_up_to(self, cut_row: int) -> None:
+        if self._seg_start is None or not self._parts or cut_row <= self._seg_start:
+            return
+        seg_start = self._seg_start
+        cut_end = min(cut_row, self._buf_end)
+        blank = np.concatenate(self._seg_blanks)
+        prefix_len = cut_end - seg_start
+        self._sign_prefix(blank[:prefix_len], seg_start)
+        new_parts: list[tuple[int, Image.Image]] = []
+        for p_start, im in self._parts:
+            p_end = p_start + im.height
+            if p_end <= cut_end:
+                continue
+            if p_start < cut_end:
+                new_parts.append((cut_end, im.crop((0, cut_end - p_start, self._cv.width, im.height))))
+            else:
+                new_parts.append((p_start, im))
+        new_blank = blank[prefix_len:]
+        if new_parts:
+            self._parts = new_parts
+            self._seg_blanks = [new_blank]
+            self._seg_start = cut_end
+            self._blank_run = _trailing_blank(new_blank)
+        else:
+            self._reset()
 
     def flush(self) -> None:
         """Sign and clear any trailing open segment at end of chapter."""
-        self._flush_segment()
-
-    def _find_voids(self, blank: NDArray[np.bool_]) -> list[tuple[int, int]]:
-        b_pad = np.concatenate(([False], blank, [False]))
-        diff = np.diff(b_pad.astype(np.int8))
-        return [
-            (int(s), int(e))
-            for s, e in zip(np.flatnonzero(diff == 1), np.flatnonzero(diff == -1), strict=True)
-            if int(e) - int(s) >= self._void_min
-        ]
-
-    def _flush_and_keep_tail(
-        self,
-        p_top: int,
-        scaled: Image.Image,
-        blank_slice: NDArray[np.bool_],
-        cut: tuple[int, int],
-    ) -> None:
-        cut_start, cut_end = cut
-        if cut_start == 0:
-            self._flush_segment()
-        else:
-            self._push_chunk(p_top, scaled, blank_slice[:cut_start])
-            self._flush_segment()
-        tail_blank = blank_slice[cut_end:]
-        tail_im = scaled.crop((0, cut_end, self._cv.width, scaled.height))
-        self._push_chunk(p_top + cut_end, tail_im, tail_blank)
-        last_ink = int(np.flatnonzero(~tail_blank)[-1])
-        self._blank_run = tail_blank.shape[0] - last_ink - 1
-
-    def _reset(self) -> None:
-        self._parts.clear()
-        self._seg_blanks.clear()
-        self._seg_start = None
-        self._blank_run = 0
-
-    def _push_chunk(self, start: int, scaled: Image.Image, blank_slice: NDArray[np.bool_]) -> None:
-        if self._seg_start is None:
-            self._seg_start = start
-        self._parts.append((start, scaled))
-        self._seg_blanks.append(blank_slice)
+        self._flush_up_to(self._buf_end)
 
     def on_page(self, k: int, native_im: Image.Image, scaled: Image.Image, blank_slice: NDArray[np.bool_]) -> None:
         p = self._cv.pages[k]
@@ -293,49 +282,55 @@ class _BlockSigner:
             sig = _sign_crop(native_im)
             if sig is not None:
                 self.leaf_sigs[k] = sig
-        if self._prev_w is not None and p["w"] != self._prev_w:
-            self._flush_segment()
-        self._prev_w = p["w"]
+        if self._seg_start is None:
+            self._seg_start = p["top"]
+        self._parts.append((p["top"], scaled))
+        self._seg_blanks.append(blank_slice)
+        self._buf_end = p["top"] + blank_slice.shape[0]
         non_blank = np.flatnonzero(~blank_slice)
         if non_blank.size == 0:
-            self._push_chunk(p["top"], scaled, blank_slice)
             self._blank_run += blank_slice.shape[0]
             if self._blank_run >= self._void_min:
-                self._flush_segment()
+                self._maybe_void = True
             return
         lead = int(non_blank[0])
-        trail = blank_slice.shape[0] - int(non_blank[-1]) - 1
-        if trail >= self._void_min:
-            self._push_chunk(p["top"], scaled, blank_slice)
-            self._flush_segment()
+        if self._blank_run + lead >= self._void_min or seams.split_blank_runs(blank_slice, self._void_min)[0]:
+            self._maybe_void = True
+        self._blank_run = blank_slice.shape[0] - int(non_blank[-1]) - 1
+
+    def on_settled(self, newly_agreed: tuple[int, ...], safe_up_to: int) -> None:
+        for j_row in newly_agreed:
+            self._flush_up_to(j_row)
+        if not self._maybe_void or self._seg_start is None or not self._parts or safe_up_to <= self._seg_start:
             return
-        internal_voids = self._find_voids(blank_slice)
-        if internal_voids:
-            self._flush_and_keep_tail(p["top"], scaled, blank_slice, internal_voids[-1])
-            return
-        if self._blank_run + lead >= self._void_min:
-            self._flush_and_keep_tail(p["top"], scaled, blank_slice, (0, lead))
-            return
-        self._push_chunk(p["top"], scaled, blank_slice)
-        self._blank_run = trail
+        buf_len = self._buf_end - self._seg_start
+        limit = min(safe_up_to, self._buf_end) - self._seg_start
+        voids, _ = seams.split_blank_runs(np.concatenate(self._seg_blanks)[:limit], self._void_min)
+        if voids:
+            self._flush_up_to(self._seg_start + voids[-1][1])
+        if limit == buf_len:
+            self._maybe_void = False
 
 
 def _assign_page_ends(
     cv: canvas.Canvas,
+    cs: seams.CanvasSeams,
     blocks: Sequence[Unit],
     ez_set: set[int],
+    *,
+    taken: Sequence[tuple[int, int]] = (),
 ) -> None:
-    by_page: dict[int, list[Unit]] = {}
     for u in blocks:
         pos = _containing_page_pos(cv, u["rows"])
-        if pos is not None and pos in ez_set:
-            by_page.setdefault(pos, []).append(u)
-    for pos, page_blocks in by_page.items():
-        page_blocks.sort(key=lambda u: u["rows"])
-        for i, u in enumerate(page_blocks):
-            tag = _page_end_tag(cv, pos, u["rows"], is_first=(i == 0), is_last=(i == len(page_blocks) - 1))
-            if tag is not None:
-                u["page_end"] = tag
+        if pos is None or pos not in ez_set:
+            continue
+        p = cv.pages[pos]
+        b0, b1 = u["rows"]
+        is_first = not _has_ink_outside(cs.blank, p["top"], b0, taken)
+        is_last = not _has_ink_outside(cs.blank, b1, p["top"] + p["th"], taken)
+        tag = _page_end_tag(cv, pos, u["rows"], is_first=is_first, is_last=is_last)
+        if tag is not None:
+            u["page_end"] = tag
 
 
 def _make_block_unit(
@@ -359,7 +354,7 @@ def _make_block_unit(
         "members": [],
         "page_index": None,
         "page_end": None,
-        "seams": _unit_interior_seams(cs, b0, b1),
+        "seams": seams.canvas_seams_in(cs, b0, b1),
     }
 
 
@@ -403,7 +398,7 @@ def _build_leaves(
             "members": [],
             "page_index": p["page"],
             "page_end": None,
-            "seams": _unit_interior_seams(cs, p["top"], p_end),
+            "seams": seams.canvas_seams_in(cs, p["top"], p_end),
         }
         leaves.append(leaf)
         leaf_by_pos[pos] = leaf
@@ -422,9 +417,9 @@ def segment_chapter(
     cv = canvas.build_canvas(paths, names, sizes, layout=layout, aspects=aspects)
     ez_pages = tuple(dict.fromkeys((*cv.end_zones.first_pages, *cv.end_zones.last_pages)))
     ez_set = set(ez_pages)
-    void_min = max(1, round(seams.VOID_PX_AT_1000 * cv.width / 1000)) if cv.width > 0 else 1
-    signer = _BlockSigner(cv, void_min, ez_set)
-    cs = seams.find_seams(cv, on_page=signer.on_page)
+    min_void = seams.void_min(cv.width)
+    signer = _BlockSigner(cv, min_void, ez_set)
+    cs = seams.find_seams(cv, on_page=signer.on_page, on_settled=signer.on_settled)
     signer.flush()
 
     leaves, leaf_by_pos = _build_leaves(cv, cs, ez_pages, signer.leaf_sigs)
@@ -450,7 +445,7 @@ def segment_chapter(
         blocks.append(unit)
         next_id += 1
 
-    _assign_page_ends(cv, blocks, ez_set)
+    _assign_page_ends(cv, cs, blocks, ez_set)
     return SegmentResult(version=SEGMENT_VERSION, cv=cv, canvas_seams=cs, units=(*leaves, *blocks))
 
 
@@ -462,7 +457,13 @@ def resegment_range(
     taken: Sequence[tuple[int, int]] = (),
     cache: dict[str, Image.Image] | None = None,
 ) -> list[Unit]:
-    """Incrementally re-segment canvas `rows` `[lo, hi)` after `taken` rows are removed (D9)."""
+    """Incrementally re-segment canvas `rows` `[lo, hi)` after `taken` rows are removed (D9).
+
+    Does not mutate `result.units` (including any leaf's `members` list); callers record new member links themselves.
+    """
+    if result.units and next_id <= max(u["id"] for u in result.units):
+        msg = f"next_id ({next_id}) must exceed existing max unit id"
+        raise ValueError(msg)
     lo, hi = rows
     cv, cs = result.cv, result.canvas_seams
     ez_set = {*cv.end_zones.first_pages, *cv.end_zones.last_pages}
@@ -486,5 +487,5 @@ def resegment_range(
             unit["parent"] = leaf_by_page[cv.pages[pos]["page"]]
         blocks.append(unit)
         cur_id += 1
-    _assign_page_ends(cv, blocks, ez_set)
+    _assign_page_ends(cv, cs, blocks, ez_set, taken=taken)
     return blocks

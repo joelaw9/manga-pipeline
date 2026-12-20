@@ -32,6 +32,12 @@ type SeamKind = Literal["gutter", "break", "border", "lone_junction"]
 type PageHook = Callable[
     [int, Image.Image, Image.Image, NDArray[np.bool_]], None
 ]  # (content_idx, native_im, scaled_rgb, blank_slice)
+type SettledHook = Callable[[tuple[int, ...], int], None]  # (newly_agreed_rows, safe_up_to)
+
+
+def void_min(width: int) -> int:
+    """Minimum blank run height (rows) that qualifies as a void at canvas `width`."""
+    return max(1, round(VOID_PX_AT_1000 * width / 1000)) if width > 0 else 1
 
 
 class Seam(TypedDict):
@@ -117,9 +123,10 @@ def break_scores(
     return [(int(row), float(sc)) for row, sc in zip(k[hit], scores[hit], strict=True)]
 
 
-def _split_blank_runs(
-    blank: NDArray[np.bool_], void_min: int
+def split_blank_runs(
+    blank: NDArray[np.bool_], min_void: int
 ) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    """Split maximal blank runs in `blank` into `(voids, gutters)` at threshold `min_void`."""
     padded = np.concatenate(([False], blank, [False]))
     changes = np.diff(padded.astype(np.int8))
     starts = np.flatnonzero(changes == 1)
@@ -128,7 +135,7 @@ def _split_blank_runs(
     gutters: list[tuple[int, int]] = []
     for s_val, e_val in zip(starts, ends, strict=True):
         s, e = int(s_val), int(e_val)
-        if e - s >= void_min:
+        if e - s >= min_void:
             voids.append((s, e))
         else:
             gutters.append((s, e))
@@ -189,12 +196,14 @@ class _StreamState:
     rolling: _RollingGray
     blank_parts: list[NDArray[np.bool_]]
     total_height: int
+    on_settled: SettledHook | None = None
 
 
 def _settle_junctions(state: _StreamState, covered_end: int, *, force: bool) -> int:
     global_lo = strip.MIN_EDGE_BLOCK_PX
     global_hi = state.total_height - strip.MIN_EDGE_BLOCK_PX + 1
     first_unsettled: int | None = None
+    newly_agreed: list[int] = []
     for pj in state.pending:
         if pj.settled:
             continue
@@ -220,7 +229,12 @@ def _settle_junctions(state: _StreamState, covered_end: int, *, force: bool) -> 
             )
             pj.has_break = bool(break_scores(gray, bounds, MAX_SEAM))
         pj.settled = True
-    return max(0, (covered_end if first_unsettled is None else first_unsettled) - JUNCTION_PAD)
+        if pj.width_change or pj.has_blank or pj.has_break:
+            newly_agreed.append(pj.row)
+    safe_up_to = covered_end if first_unsettled is None else first_unsettled
+    if state.on_settled is not None:
+        state.on_settled(tuple(newly_agreed), safe_up_to)
+    return max(0, safe_up_to - JUNCTION_PAD)
 
 
 def _any_blank(parts: Sequence[NDArray[np.bool_]], lo: int, hi: int) -> bool:
@@ -238,14 +252,21 @@ def _any_blank(parts: Sequence[NDArray[np.bool_]], lo: int, hi: int) -> bool:
     return False
 
 
-def find_seams(cv: canvas.Canvas, *, on_page: PageHook | None = None) -> CanvasSeams:
+def find_seams(
+    cv: canvas.Canvas,
+    *,
+    on_page: PageHook | None = None,
+    on_settled: SettledHook | None = None,
+) -> CanvasSeams:
     """Compute whole-canvas blank profile, voids, gutters, and agreed/lone junctions in 1 streaming pass."""
     if not cv.pages:
         return CanvasSeams(np.zeros(0, dtype=bool), 1, (), (), (), ())
-    void_min = max(1, round(VOID_PX_AT_1000 * cv.width / 1000))
+    min_void = void_min(cv.width)
 
     analysis_w = strip.RESTITCH["analysis_width"]
-    stream = _StreamState(pending=[], rolling=_RollingGray(), blank_parts=[], total_height=cv.height)
+    stream = _StreamState(
+        pending=[], rolling=_RollingGray(), blank_parts=[], total_height=cv.height, on_settled=on_settled
+    )
     prev_page: canvas.CanvasPage | None = None
 
     for k, p in enumerate(cv.pages):
@@ -278,10 +299,10 @@ def find_seams(cv: canvas.Canvas, *, on_page: PageHook | None = None) -> CanvasS
         prev_page = p
 
     if not stream.blank_parts:
-        return CanvasSeams(np.zeros(0, dtype=bool), void_min, (), (), (), ())
+        return CanvasSeams(np.zeros(0, dtype=bool), min_void, (), (), (), ())
     _settle_junctions(stream, cv.height, force=True)
     blank = np.concatenate(stream.blank_parts)
-    voids, gutters = _split_blank_runs(blank, void_min)
+    voids, gutters = split_blank_runs(blank, min_void)
     junctions: tuple[Junction, ...] = tuple(
         {
             "row": pj.row,
@@ -295,7 +316,7 @@ def find_seams(cv: canvas.Canvas, *, on_page: PageHook | None = None) -> CanvasS
         for pj in stream.pending
     )
     agreed = tuple(j["row"] for j in junctions if j["agreed"])
-    return CanvasSeams(blank, void_min, voids, gutters, junctions, agreed)
+    return CanvasSeams(blank, min_void, voids, gutters, junctions, agreed)
 
 
 _KIND_ORDER: dict[SeamKind, int] = {"gutter": 0, "break": 1, "border": 2, "lone_junction": 3}
@@ -349,6 +370,13 @@ def _add_canvas_seams(by_row: dict[int, Seam], canvas_seams: CanvasSeams, start:
         if not j["agreed"] and start < j["row"] < end:
             r = j["row"]
             _merge_seam(by_row, {"row": r, "start": r, "end": r, "kinds": ("lone_junction",), "score": 0.0})
+
+
+def canvas_seams_in(canvas_seams: CanvasSeams, start: int, end: int) -> list[Seam]:
+    """Pre-computed interior seams (gutters and lone junctions) strictly inside `[start, end)`, strongest first."""
+    by_row: dict[int, Seam] = {}
+    _add_canvas_seams(by_row, canvas_seams, start, end)
+    return sorted(by_row.values(), key=strength, reverse=True)
 
 
 def _add_pixel_seams(

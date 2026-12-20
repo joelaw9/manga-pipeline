@@ -229,11 +229,148 @@ def test_segment_unit_interior_seams_sorted_by_strength(tmp_path):
 
 
 @budget(load="fs")
+def test_segment_chapter_single_decode_on_blank_and_break_agreed_junctions(tmp_path, monkeypatch):
+    rng = np.random.default_rng(21)
+    # Uniform width 200 (void_min = 10 px):
+    # p0 -> p1: 4 px blank gap (< void_min, gutter + has_blank agreed junction, no void!)
+    # p1 -> p2: sharp dark-to-bright break (has_break agreed junction, has_blank=False)
+    p0_arr = np.full((100, 200, 3), 255, dtype=np.uint8)
+    p0_arr[0:98] = _textured(rng, 98, 200, 10)
+    p1_arr = np.full((100, 200, 3), 255, dtype=np.uint8)
+    p1_arr[2:100] = np.clip(30 + rng.integers(-10, 11, size=(98, 200, 3), dtype=np.int16), 0, 255).astype(np.uint8)
+    p2_arr = np.clip(220 + rng.integers(-10, 11, size=(100, 200, 3), dtype=np.int16), 0, 255).astype(np.uint8)
+    p2_arr[92:100] = 255
+
+    p0, p1, p2 = tmp_path / "001.png", tmp_path / "002.png", tmp_path / "003.png"
+    s0, s1, s2 = _save(p0, p0_arr), _save(p1, p1_arr), _save(p2, p2_arr)
+
+    calls: list[str] = []
+    real_open = segment.strip.open_page
+
+    def counting_open(path, mode="RGB"):
+        calls.append(str(path))
+        return real_open(path, mode)
+
+    monkeypatch.setattr(segment.strip, "open_page", counting_open)
+    res = segment.segment_chapter(
+        [p0, p1, p2], [p0.name, p1.name, p2.name], [s0, s1, s2], layout="pages", aspects=[0.5]
+    )
+    assert len(calls) == 3, f"expected 1 decode per page across blank/break agreed junctions, got {len(calls)}"
+    by_row = {j["row"]: j for j in res.canvas_seams.junctions}
+    assert by_row[100]["has_blank"] is True, "4 px gap at row 100 agrees by blank"
+    assert by_row[200]["has_blank"] is False, "bleed-to-edge join at row 200 has no blank"
+    assert by_row[200]["has_break"] is True, "dark-to-bright join at row 200 agrees by break"
+    blocks = sorted((u for u in res.units if u["kind"] == "block"), key=lambda u: u["rows"])
+    assert [b["rows"] for b in blocks] == [(0, 98), (102, 200), (200, 292)], (
+        "blocks must split at both agreed junctions"
+    )
+
+
+@budget(load="fs")
+def test_resegment_range_page_end_uses_full_page_and_validates_inputs(tmp_path):
+    rng = np.random.default_rng(22)
+    # Tall non-stitched page (200x340, shape=1.0 -> page_th=200, reach=164)
+    p = tmp_path / "001.png"
+    arr = np.full((340, 200, 3), 255, dtype=np.uint8)
+    arr[0:60] = _textured(rng, 60, 200, 20)
+    arr[100:260] = _textured(rng, 160, 200, 60)
+    arr[280:340] = _textured(rng, 60, 200, 120)
+    size = _save(p, arr)
+
+    res = segment.segment_chapter([p], [p.name], [size], layout="pages", aspects=[1.0])
+    leaf_before = [u["members"][:] for u in res.units if u["kind"] == "leaf"]
+    # Re-segment middle block after removing [100, 180): [180, 260) still has [280, 340) below it!
+    sub = segment.resegment_range(res, (100, 260), next_id=10, taken=[(100, 180)])
+    assert len(sub) == 1, "remaining middle half must produce 1 block"
+    assert sub[0]["rows"] == (180, 260), "trimmed remainder rows"
+    assert sub[0]["page_end"] is None, "interior block must not be tagged page_end when bottom block remains"
+    leaf_after = [u["members"][:] for u in res.units if u["kind"] == "leaf"]
+    assert leaf_after == leaf_before, "resegment_range must not mutate result.units"
+
+    with pytest.raises(ValueError, match="next_id"):
+        segment.resegment_range(res, (100, 260), next_id=1, taken=[(100, 180)])
+    with pytest.raises(ValueError, match="taken range"):
+        segment.segment_range(res.cv, res.canvas_seams, 0, 100, taken=[(50, 50)])
+    with pytest.raises(ValueError, match="taken range"):
+        segment.segment_range(res.cv, res.canvas_seams, 0, 100, taken=[(-1, 10)])
+    with pytest.raises(ValueError, match="out of bounds"):
+        segment.segment_range(res.cv, res.canvas_seams, 0, 999)
+
+    # Overlapping taken ranges merge cleanly.
+    merged = segment.segment_range(res.cv, res.canvas_seams, 0, 60, taken=[(10, 30), (20, 40)])
+    assert merged == [(0, 10), (40, 60)], "overlapping taken ranges must merge before splitting"
+
+    # Exact-fill leaf dedup inside resegment_range.
+    p_full = tmp_path / "full.png"
+    s_full = _save(p_full, _textured(rng, 200, 200, 33))
+    res_full = segment.segment_chapter([p_full], [p_full.name], [s_full], layout="strip")
+    assert segment.resegment_range(res_full, (0, 200), next_id=10) == [], "exact-fill block must stay deduplicated"
+
+
+@budget(load="fs")
+def test_segment_chapter_all_blank_page_void_and_empty_chapter(tmp_path):
+    rng = np.random.default_rng(23)
+    p0, p1, p2 = tmp_path / "001.png", tmp_path / "002.png", tmp_path / "003.png"
+    s0 = _save(p0, _textured(rng, 60, 200, 10))
+    s1 = _save(p1, np.full((20, 200, 3), 255, dtype=np.uint8))  # all-blank page >= void_min (10)
+    s2 = _save(p2, _textured(rng, 60, 200, 90))
+    res = segment.segment_chapter([p0, p1, p2], [p0.name, p1.name, p2.name], [s0, s1, s2], layout="strip")
+    leaves = [u for u in res.units if u["kind"] == "leaf"]
+    assert [u["page_index"] for u in leaves] == [0, 2], "all-blank noise page must not emit a leaf"
+    assert [u for u in res.units if u["kind"] == "block"] == [], "exact-fill end-zone pages deduplicate to leaves"
+
+    empty = segment.segment_chapter([p0], ["cover.png"], [s0], layout="strip")
+    assert empty.units == (), "cover-only chapter must emit no units"
+
+
+@budget(load="fs")
+def test_segment_chapter_page_end_boundaries(tmp_path):
+    rng = np.random.default_rng(24)
+    # Within 1% band_tolerance (200x202 at shape=1.0 -> 202 <= 200 * 1.01) -> no page_end tag.
+    p_tol = tmp_path / "tol.png"
+    a_tol = np.full((202, 200, 3), 255, dtype=np.uint8)
+    a_tol[0:50] = _textured(rng, 50, 200, 11)
+    a_tol[80:202] = _textured(rng, 122, 200, 44)
+    s_tol = _save(p_tol, a_tol)
+    res_tol = segment.segment_chapter([p_tol], [p_tol.name], [s_tol], layout="pages", aspects=[1.0])
+    assert all(u["page_end"] is None for u in res_tol.units), "page within 1% band_tolerance must get no page_end"
+
+    # Past reach (200x340, page_th=200, reach=164): top block [0, 170) exceeds reach -> None.
+    p_far = tmp_path / "far.png"
+    a_far = np.full((340, 200, 3), 255, dtype=np.uint8)
+    a_far[0:170] = _textured(rng, 170, 200, 22)
+    a_far[200:340] = _textured(rng, 140, 200, 77)
+    s_far = _save(p_far, a_far)
+    res_far = segment.segment_chapter([p_far], [p_far.name], [s_far], layout="pages", aspects=[1.0])
+    blocks = sorted((u for u in res_far.units if u["kind"] == "block"), key=lambda u: u["rows"])
+    assert [b["page_end"] for b in blocks] == [None, "bottom"], "block exceeding reach must not be tagged page_end"
+
+    # Single block within both top and bottom reach on page 1 (200x360 alongside a 200x200 page so split is None):
+    # page 1 starts at row 200 (page_th=200, excess=160, reach=184, p_end-reach=376);
+    # block [378, 382) is 178 px from page top (200) and 178 px from page bottom (560) -> breaks toward "top".
+    p_norm = tmp_path / "norm.png"
+    s_norm = _save(p_norm, _textured(rng, 200, 200, 15))
+    p_tie = tmp_path / "tie.png"
+    a_tie = np.full((360, 200, 3), 255, dtype=np.uint8)
+    for y in range(178, 182, 2):
+        for x in range(0, 200, 8):
+            val = int(rng.integers(20, 235))
+            a_tie[y : y + 2, x : x + 8] = (val, (val + 55) % 256, 255 - val)
+    s_tie = _save(p_tie, a_tie)
+    res_tie = segment.segment_chapter(
+        [p_norm, p_tie], [p_norm.name, p_tie.name], [s_norm, s_tie], layout="pages", aspects=[1.0]
+    )
+    assert res_tie.cv.split is None, "companion normal page must keep split None"
+    tie_blocks = [u for u in res_tie.units if u["kind"] == "block" and u["rows"][0] >= 200]
+    assert len(tie_blocks) == 1, "tie-break page must contain 1 block"
+    assert tie_blocks[0]["page_end"] == "top", "equal distance from both ends breaks toward top"
+
+
+@budget(load="fs")
 def test_segment_range_validates_bounds(tmp_path):
     p = tmp_path / "001.png"
     size = _save(p, np.full((100, 100, 3), 255, dtype=np.uint8))
     res = segment.segment_chapter([p], [p.name], [size], layout="strip")
-    assert segment.segment_range(res.cv, res.canvas_seams, 10, 10) == []
+    assert segment.segment_range(res.cv, res.canvas_seams, 10, 10) == [], "empty range returns empty list"
     with pytest.raises(ValueError, match="out of bounds"):
         segment.segment_range(res.cv, res.canvas_seams, -1, 10)
-    assert canvas.zone_of(res.cv, 0, 100) == "first"
