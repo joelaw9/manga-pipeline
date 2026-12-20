@@ -61,7 +61,7 @@ A review counts for each candidate it listed once the review ends when Claude fi
 
 ### Import
 
-The bulk converter's decisions and sightings were imported once and stay in the database as knowledge; nothing imports them again, so a newly built database starts without them. The decisions in a bulk-converter series record (schema 4) are imported when the series' baseline is taken: its active decision rows of the kinds above come over with their scope; the bulk converter's approve is `junk`, its keep `keep`; a block or probe approve that carries a chain comes over as a plain decision on its key, without the chain; a logo mark comes over as a logo decision on its template (the bulk converter records approvals globally and keeps for a series); cut rows and chains are not imported. Of several rows on 1 key, the one the bulk converter obeyed wins: a keep before a junk, then the newest. A row on an unsignable key is left out (logged). An imported decision never overwrites the pipeline's own (`claude`, `human`), nor a key whose newest decision an act wrote or retired; a pipeline decision is written on a key with no active decision, and a newer imported decision is never undone by an older record row. A record whose decision rows are malformed does not parse (SPEC "State"). A schema-3 record carries none.
+The bulk converter's decisions and sightings were imported once and stay in the database as knowledge; nothing imports them again (including a series baseline's `.optimizer.json` record, D59), so a newly built database starts without them.
 
 ### Decision commands
 

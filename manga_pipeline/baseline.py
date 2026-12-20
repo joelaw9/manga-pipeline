@@ -27,7 +27,6 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import http
 from manga_pipeline.convert import calibrate, record_reader
-from manga_pipeline.junk import importing, store
 
 log = logging.getLogger(__name__)
 # A source's fate in the record -> its handled_chapter outcome.
@@ -83,10 +82,6 @@ def record_problem(cfg: config.Config, series: db.Row) -> str | None:
     layout = record["series"]["layout"].get("layout")
     if layout not in LAYOUTS:
         return f"record series.layout.layout {layout!r} is not one of {LAYOUTS}"
-    try:
-        importing.record_rows(record)
-    except record_reader.RecordError as e:
-        return str(e)
     return None
 
 
@@ -349,10 +344,6 @@ def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, pr
         "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why) VALUES (%s, %s, %s, 1, 'record', %s)",
         [(series["id"], group, q, why) for group, (q, why) in calibrate.from_record(record).items()],
     )
-    rows, unsignable = importing.signable(importing.winners(importing.record_rows(record)))
-    if unsignable:
-        log.info("series %s: %s record decision(s) on an unsignable key not imported", series["id"], unsignable)
-    store.upsert(conn, rows)  # the junk decisions it carries
     conn.execute(
         "UPDATE series SET baseline_at = %s, comicinfo_series = %s, naming_basis = %s WHERE id = %s",
         (stamp, prepared.name, record["series"]["naming"].get("basis"), series["id"]),

@@ -1,7 +1,7 @@
 """The bulk converter's series record, `.optimizer.json` (SPEC "State", baseline): read and validated, never written.
 
 A record that parses is a finished series. Copied from the bulk converter's optimizer/record.py (`load`, `parse`,
-`check`); the check of the schema-4 junk decision rows comes with Phase 5, which imports them.
+`check`).
 """
 
 import json
@@ -58,72 +58,10 @@ class RecordCalibration(TypedDict):
     groups: NotRequired[dict[str, CalibrationGroup]]
 
 
-class RecordDecisionRow(TypedDict):
-    """A junk decision row a run used: its row number, series (None: global), decision, the time it was added.
-
-    decision: "approve" or "keep"; added: SQLite CURRENT_TIMESTAMP text (UTC).
-    """
-
-    row: int
-    series: str | None
-    decision: str
-    added: str
-
-
-class RecordJunkRow(RecordDecisionRow):
-    """A junk table row: its origin, its key (tiles text, aspect), built from its JSON array, and its review id.
-
-    review_id: the bulk converter's review item id (None: none); "rn..." names a rest-of-card bundle's row.
-    """
-
-    origin: str
-    key: tuple[str, float]
-    review_id: str | None
-
-
-class FrameVector(TypedDict):
-    """A frame's stored vector, base64."""
-
-    b64: str
-
-
-class RecordFrameRow(RecordDecisionRow):
-    """A frames table row: its key, (vector, aspect), built from its JSON array."""
-
-    key: tuple[FrameVector, float]
-
-
-class TemplateRef(TypedDict):
-    """A marks row's template: its name in series.decisions.templates."""
-
-    tpl: str
-
-
-class RecordMarkRow(RecordDecisionRow):
-    """A marks table row: its key, (template, width, height), built from its JSON array."""
-
-    key: tuple[TemplateRef, int, int]
-
-
-class DecisionRows(TypedDict):
-    """The decision rows the runs used, by the bulk converter's table; the junk table's cut rows are left out."""
-
-    junk: list[RecordJunkRow]
-    frames: list[RecordFrameRow]
-    marks: list[RecordMarkRow]
-
-
-class DecisionBlock(TypedDict):
-    """series.decisions of a schema-4 record: its decision rows and {template name: RGBA PNG, base64}."""
-
-    rows: DecisionRows
-    templates: dict[str, str]
-
-
 class RecordSeries(TypedDict):
     """The record's series blocks (each an object, checked).
 
-    decisions: the junk decision rows the runs used; not checked, so object (decisions reads it as a DecisionBlock).
+    decisions: kept as unchecked object (bulk-converter decision import dropped under D59).
     """
 
     layout: RecordLayout
@@ -240,50 +178,6 @@ def load(folder: Path) -> Record:
         raise RecordError(msg) from None
     parse(record)
     return record
-
-
-def decisions(record: Record) -> DecisionBlock:
-    """Return a record's series.decisions block as a DecisionBlock: its rows' read fields, each key a tuple.
-
-    Unchecked: check does not read the block; a malformed one fails here (a key of another length included) or where
-    it is read.
-    """
-    block = json.loads(json.dumps(record["series"]["decisions"]))
-    junk: list[RecordJunkRow] = []
-    frames: list[RecordFrameRow] = []
-    marks: list[RecordMarkRow] = []
-    for r in block["rows"]["junk"]:
-        if r["origin"] == "cut":  # a cut is no decision on a unit's key: only its origin is read
-            continue
-        tiles, aspect = r["key"]
-        junk.append(
-            {
-                "row": r["row"],
-                "series": r["series"],
-                "decision": r["decision"],
-                "added": r["added"],
-                "origin": r["origin"],
-                "key": (tiles, aspect),
-                "review_id": r["review_id"],
-            }
-        )
-    for r in block["rows"]["frames"]:
-        vec, aspect = r["key"]
-        frames.append(
-            {
-                "row": r["row"],
-                "series": r["series"],
-                "decision": r["decision"],
-                "added": r["added"],
-                "key": (vec, aspect),
-            }
-        )
-    for r in block["rows"]["marks"]:
-        tpl, w, h = r["key"]
-        marks.append(
-            {"row": r["row"], "series": r["series"], "decision": r["decision"], "added": r["added"], "key": (tpl, w, h)}
-        )
-    return {"rows": {"junk": junk, "frames": frames, "marks": marks}, "templates": block.get("templates", {})}
 
 
 def parse(rec: Json) -> None:
