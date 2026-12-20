@@ -536,6 +536,7 @@ def _done(
             (chapter["id"], json.dumps(edit), kept.scan, json.dumps(left), db.now(conn)),
         )
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
+        conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter["id"],))
         text = db.one_row(conn, "SELECT notes FROM chapter WHERE id = %s", (chapter["id"],))[0]
         before = workflow.read_notes(text or "[]")
         notes = [
