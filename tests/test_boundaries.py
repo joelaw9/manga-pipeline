@@ -70,6 +70,8 @@ READERS = {
     ("junk/decision_store.py", "_parse_search_geometry"),
     ("junk/ml_scorer.py", "read_manifest"),
     ("junk/review_run.py", "_reply"),
+    ("junk/scan_store.py", "_parse_document"),
+    ("junk/scan_store.py", "_parse_questions"),
     ("metadata/sources.py", "_anilist_media"),
     ("metadata/sources.py", "_anilist_search"),
     ("metadata/sources.py", "_mangabaka_search"),
