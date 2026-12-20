@@ -21,7 +21,7 @@ from pathlib import Path
 
 from manga_pipeline import archive, config, db, images, strip, workflow
 from manga_pipeline.convert import calibrate, image, pages, plan, tools
-from manga_pipeline.junk import page_units
+from manga_pipeline.junk import canvas
 
 PICKED = 3  # files picked per series (the bulk converter's calibration_max_chapters)
 PAGES = 40  # sample pages per group, shared among them (its calibration_pages)
@@ -165,12 +165,12 @@ def _content_sizes(measured: Sequence[images.MeasuredPage]) -> list[strip.Size]:
     return [(measured[i]["width"], measured[i]["height"]) for i in content]
 
 
-def _split(read: _Read, layout: plan.SeriesLayout) -> page_units.Split | None:
-    """Return how junk would split a page file (page_units.split_of over its content pages), None for a strip file."""
+def _split(read: _Read, layout: plan.SeriesLayout) -> canvas.Split | None:
+    """Return how junk would split a page file (canvas.split_of over its content pages), None for a strip file."""
     if layout.kind != "pages":
         return None
     content = strip.content_indexes([p["name"] for p in read.measured])
-    return page_units.split_of(
+    return canvas.split_of(
         lambda k: images.open_flat(read.files[content[k]])[0], _content_sizes(read.measured), layout.page_aspect
     )
 
@@ -178,7 +178,7 @@ def _split(read: _Read, layout: plan.SeriesLayout) -> page_units.Split | None:
 def _units(cbz: Path, read: _Read, x_dir: Path, layout: plan.SeriesLayout) -> Units | Bad:
     """Return the file's units by group (rendered when its plan renders), or why it has none to give.
 
-    Planned as convert plans it with no junk edit; a page file split as junk would split it (page_units.split_of).
+    Planned as convert plans it with no junk edit; a page file split as junk would split it (canvas.split_of).
     """
     try:
         with workflow.share_errors():
