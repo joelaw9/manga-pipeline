@@ -1,4 +1,4 @@
-"""Junk decision store and import (SPEC "Junk decisions": decisions, import)."""
+"""Junk decision store (SPEC "Junk decisions": decisions)."""
 
 import math
 import shutil

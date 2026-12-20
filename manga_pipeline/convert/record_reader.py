@@ -61,7 +61,7 @@ class RecordCalibration(TypedDict):
 class RecordSeries(TypedDict):
     """The record's series blocks (each an object, checked).
 
-    decisions: kept as unchecked object (bulk-converter decision import dropped under D59).
+    decisions: unchecked object (not read by the pipeline).
     """
 
     layout: RecordLayout

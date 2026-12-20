@@ -1469,7 +1469,7 @@ def test_phase8a_deletes_and_state_reset_with_redesign_tables(tmp_path):
         assert one(conn, "SELECT count(*) FROM reach") == 0
         assert one(conn, "SELECT count(*) FROM offer") == 0
         assert one(conn, "SELECT count(*) FROM dossier WHERE id = %s", (dos,)) == 1
-        # deleting a held series after moving its chapters (identify._merge_held) cascades scan.series_id
+        # deleting a series after moving its chapters (as identify._merge_held does) cascades scan.series_id
         sid2 = add_series(conn, name="Beta")
         cid2 = add_chapter(conn, sid, identity='["",null,null,2,""]')
         with db.transaction(conn):
@@ -1483,3 +1483,83 @@ def test_phase8a_deletes_and_state_reset_with_redesign_tables(tmp_path):
             conn.execute("DELETE FROM series WHERE id = %s", (sid,))
         assert one(conn, "SELECT count(*) FROM scan") == 0
         assert one(conn, "SELECT count(*) FROM chapter WHERE id = %s", (cid2,)) == 1
+
+
+@budget(load="db")
+def test_redesign_schema_check_constraints_and_single_wording_key(tmp_path):
+    with closing(db.connect(db_cfg(tmp_path))) as conn, db.transaction(conn):
+        d1 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at)
+            VALUES ('S', 'junk', 'claude', '2026-12-20T00:00:00+00:00') RETURNING id""",
+        )
+        # decision: active mismatch, ml non-junk, ml + no-train, unknown tag, self-supersede
+        bad_decisions = (
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at, active) "
+                "VALUES ('S', 'junk', 'claude', '2026-12-20T00:00:00+00:00', FALSE)"
+            ),
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at) "
+                "VALUES ('S', 'content', 'ml', '2026-12-20T00:00:00+00:00')"
+            ),
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at, tags) "
+                "VALUES ('S', 'junk', 'ml', '2026-12-20T00:00:00+00:00', ARRAY['no-train'])"
+            ),
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at, tags) "
+                "VALUES ('S', 'junk', 'human', '2026-12-20T00:00:00+00:00', ARRAY['blanked'])"
+            ),
+        )
+        for query in bad_decisions:
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(query)
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute("UPDATE decision SET superseded_by = id, active = FALSE WHERE id = %s", (d1,))
+        # At most 1 wording key per decision
+        conn.execute(
+            """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)
+            VALUES (%s, 'S', 'wording', 'first wording text', 100)""",
+            (d1,),
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)
+                VALUES (%s, 'S', 'wording', 'second wording text', 100)""",
+                (d1,),
+            )
+        # offer: requires exactly 1 of chapter_id / published_file_id
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO offer (content_digest, page, region, offered_at)
+                VALUES ('d', 0, '{}', '2026-12-20T00:00:00+00:00')"""
+            )
+        # infill_audit: answer and audited_at must be set together
+        dos = one(
+            conn,
+            """INSERT INTO dossier (series_key, content_digest, decided_at, rounds, units, proposals,
+                natures, resolutions, segment_version, document)
+            VALUES ('S', 'd', '2026-12-20T00:00:00+00:00', 1, 1, 1, '{}', '{}', 2, '{}') RETURNING id""",
+        )
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO infill_audit (dossier_id, unit_no, decision_id, images, answer)
+                VALUES (%s, 0, %s, 'img', 'ok')""",
+                (dos, d1),
+            )
+        # judged_unit: content has no resolution; decision_id and rule mutually exclusive; rule <-> determiner='rule'
+        bad_judged = (
+            (0, "content", "claude", d1, None, "removed"),
+            (1, "junk", "rule", d1, "domain", "removed"),
+            (2, "junk", "rule", None, None, "removed"),
+            (3, "junk", "claude", None, "domain", "removed"),
+        )
+        for unit_no, nature, determiner, dec_id, rule, resolution in bad_judged:
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(
+                    """INSERT INTO judged_unit (dossier_id, unit_no, series_key, key_kind, key_value, nature,
+                        determiner, decision_id, rule, resolution)
+                    VALUES (%s, %s, 'S', 'signature', 'k', %s, %s, %s, %s, %s)""",
+                    (dos, unit_no, nature, determiner, dec_id, rule, resolution),
+                )
