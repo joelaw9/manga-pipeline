@@ -614,7 +614,8 @@ class Decisions:
         supporters = [r for r, _ in others if self._index.other_wording_len(r.id) >= WORDING_AGREE_MIN_LEN]
         if len({r.series_key for r in supporters}) < AGREE_SERIES:
             return None
-        ratio = max(rt for r, rt in others if r in supporters)
+        supporter_ids = {r.id for r in supporters}
+        ratio = max(rt for r, rt in others if r.id in supporter_ids)
         return DecisionMatch(_stand_in(self.series_key, supporters), "wording", "agreement", ratio=ratio)
 
     def _own_hits(
@@ -946,7 +947,7 @@ def _partition_unit_keys(
 def _inherited_tags(w: DecisionWrite, sup_rows: Iterable[DecisionRow]) -> tuple[str, ...]:
     tags = w.tags
     for old in sup_rows:
-        if NO_TRAIN in old.tags and w.determiner != ML:
+        if NO_TRAIN in old.tags and w.determiner != ML and w.found_by != "search":
             tags = tagged(tags, NO_TRAIN, on=True)
         if REVIEWED in old.tags and old.nature == w.nature:
             tags = tagged(tags, REVIEWED, on=True)
