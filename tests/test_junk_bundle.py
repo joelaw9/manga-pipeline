@@ -12,13 +12,12 @@ from pathlib import Path
 import pytest
 
 from manga_pipeline import cli, db, images
-from manga_pipeline.junk import candidates, importing, redecide, review, store
+from manga_pipeline.junk import candidates, redecide, review, store
 from manga_pipeline.junk import strip_units as su
 from manga_pipeline.stages import junk as junk_stage
 
 from tests.builders import add_chapter, adopted, config_file, db_row, one
 from tests.test_junk_batch import FAR, Series, key, with_batch
-from tests.test_junk_store import decisions_of, record_with_rows
 from tests.test_junk_strip import piece, tail_chapter, tsig
 from tests.timing import budget
 
@@ -314,24 +313,6 @@ def test_redecide_carries_the_mark_to_the_decision_in_its_place(site):
     assert one(conn, "SELECT bundle FROM junk_decision WHERE retired_by IS NULL"), "the junk in its place is marked"
 
 
-@budget(load="db")
-def test_an_import_marks_a_bundle_review_ids_row_and_a_later_import_compares_the_mark(site):
-    _, conn = site
-    rec = record_with_rows()
-    rows = decisions_of(rec)["rows"]["junk"]
-    rows[0]["origin"], rows[0]["review_id"] = "piece", "rn01ba7e5"
-    got = importing.record_rows(rec)
-    assert [(r["kind"], r.get("bundle")) for r in got if r["kind"] == "piece"] == [("piece", True)], "rn: marked"
-    unmarked: store.Decision = {**got[0], "bundle": False}
-    with db.transaction(conn):
-        store.upsert(conn, [unmarked])
-        counts = store.upsert(conn, [got[0]])
-    assert counts["updated"] == 1, "the same import with its mark is no equal row: it supersedes the unmarked one"
-    assert one(conn, "SELECT bundle FROM junk_decision WHERE superseded_by IS NULL"), "the mark stands"
-    rows[0]["review_id"] = "r1abcdef"
-    assert not importing.record_rows(rec)[0].get("bundle"), "an r1 row (a 1-piece rest) is no bundle"
-
-
 # ---------------------------------------------------------------- the rule on the bulk converter's own pieces (D6 a)
 
 W5_FIX = Path(__file__).parent / "fixtures_junk_w5" / "baby_sister.json"
@@ -385,7 +366,7 @@ def test_the_rule_on_the_bulk_converters_cached_pieces_gives_its_members():
             verdict="keep",
             decider="import",
             decided_at=AT,
-            bundle=(k["review_id"] or "").startswith(importing.BUNDLE_PREFIX),
+            bundle=(k["review_id"] or "").startswith("rn"),
         )
         for k in fx["keeps"]
     ]

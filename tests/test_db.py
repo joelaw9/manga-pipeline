@@ -1285,3 +1285,281 @@ def test_transaction_logs_warning_with_caller_only_when_held_over_10s(tmp_path, 
     assert len(warnings) == 1, f"only the transaction held over 10 s logs a warning: {warnings}"
     assert "slow_writer" in warnings[0], f"warning must name its caller: {warnings[0]}"
     assert "12.5s" in warnings[0], f"warning must report the held duration: {warnings[0]}"
+
+
+# ---------------------------------------------------------------- junk redesign schema (step 0200)
+
+REDESIGN_TABLES = {
+    "scan",
+    "dossier",
+    "judged_unit",
+    "reach",
+    "infill_audit",
+    "act",
+    "decision",
+    "decision_key",
+    "act_row",
+    "sighting",
+    "repeating_key",
+    "question",
+    "offer",
+    "resolver_attempt",
+    "embedding",
+    "ml_prediction",
+}
+
+
+@budget(load="db")
+def test_junk_redesign_tables_and_junk_dossier_column_exist(tmp_path):
+    with closing(db.connect(db_cfg(tmp_path))) as conn:
+        assert tables(conn) >= REDESIGN_TABLES
+        assert "question" in db.WORKFLOW_TABLES
+        assert "junk_candidate" in db.WORKFLOW_TABLES
+        col = conn.execute(
+            """SELECT data_type FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'published_file' AND column_name = 'junk_dossier'"""
+        ).fetchone()
+        assert col is not None
+        assert col[0] == "bigint"
+
+
+@budget(load="db")
+def test_decision_active_cascades_to_decision_key_and_supports_multi_signature(tmp_path):
+    with closing(db.connect(db_cfg(tmp_path))) as conn, db.transaction(conn):
+        act_id = one(
+            conn,
+            "INSERT INTO act (command, at) VALUES ('decide', '2026-12-20T00:00:00+00:00') RETURNING id",
+        )
+        d1 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, written_by)
+            VALUES ('S', 'junk', 'human', '2026-12-20T00:00:00+00:00', %s) RETURNING id""",
+            (act_id,),
+        )
+        # Open point 20 Option A: 2 distinct signature keys + 1 wording key on 1 decision
+        db.executemany(
+            conn,
+            """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)
+            VALUES (%s, 'S', %s, %s, %s)""",
+            [
+                (d1, "signature", "aaaa|1.0", None),
+                (d1, "signature", "bbbb|0.5", None),
+                (d1, "wording", "read at example scans", 120),
+            ],
+        )
+        d2 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at)
+            VALUES ('S', 'content', 'human', '2026-12-20T00:00:00+00:00') RETURNING id""",
+        )
+        # Second active decision in same series cannot hold the same signature
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value)
+                VALUES (%s, 'S', 'signature', 'aaaa|1.0')""",
+                (d2,),
+            )
+        # Retiring d1 cascades active=FALSE to all its decision_key rows, freeing 'aaaa|1.0'
+        conn.execute("UPDATE decision SET retired_by = %s, active = FALSE WHERE id = %s", (act_id, d1))
+        states = {r[0] for r in conn.execute("SELECT active FROM decision_key WHERE decision_id = %s", (d1,))}
+        assert states == {False}
+        conn.execute(
+            """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value)
+            VALUES (%s, 'S', 'signature', 'aaaa|1.0')""",
+            (d2,),
+        )
+        # Restoring d1 while d2 holds 'aaaa|1.0' fails via partial unique index
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute("UPDATE decision SET retired_by = NULL, active = TRUE WHERE id = %s", (d1,))
+
+
+@budget(load="db")
+def test_decision_key_unit_height_and_judged_unit_checks(tmp_path):
+    with closing(db.connect(db_cfg(tmp_path))) as conn, db.transaction(conn):
+        d1 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at)
+            VALUES ('S', 'junk', 'claude', '2026-12-20T00:00:00+00:00') RETURNING id""",
+        )
+        for bad_kind, bad_h in [("wording", None), ("wording", 0), ("wording", -5), ("signature", 10)]:
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(
+                    """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)
+                    VALUES (%s, 'S', %s, 'k', %s)""",
+                    (d1, bad_kind, bad_h),
+                )
+        dos = one(
+            conn,
+            """INSERT INTO dossier (series_key, content_digest, decided_at, rounds, units, proposals,
+                natures, resolutions, segment_version, document)
+            VALUES ('S', 'd', '2026-12-20T00:00:00+00:00', 1, 1, 1, '{}', '{}', 2, '{}') RETURNING id""",
+        )
+        # contains junk allows NULL (resolved) or 'kept', but rejects 'removed'
+        conn.execute(
+            """INSERT INTO judged_unit (dossier_id, unit_no, series_key, key_kind, key_value, nature,
+                determiner, resolution)
+            VALUES (%s, 0, 'S', 'signature', 'k0', 'contains junk', 'claude', NULL),
+                   (%s, 1, 'S', 'signature', 'k1', 'contains junk', 'claude', 'kept')""",
+            (dos, dos),
+        )
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO judged_unit (dossier_id, unit_no, series_key, key_kind, key_value, nature,
+                    determiner, resolution)
+                VALUES (%s, 2, 'S', 'signature', 'k2', 'contains junk', 'claude', 'removed')""",
+                (dos,),
+            )
+
+
+@budget(load="db")
+def test_phase8a_deletes_and_state_reset_with_redesign_tables(tmp_path):
+    with closing(db.connect(db_cfg(tmp_path))) as conn:
+        sid = add_series(conn, name="Alpha")
+        cid = add_chapter(conn, sid, identity='["",null,null,1,""]')
+        with db.transaction(conn):
+            pf_id = one(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline') RETURNING id""",
+                (sid,),
+            )
+            conn.execute(
+                """INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest, segment_version,
+                    scanned_at, document)
+                VALUES (%s, %s, 'Alpha', 'pages', 'd', 2, '2026-12-20T00:00:00+00:00', '{}')""",
+                (cid, sid),
+            )
+            dos = one(
+                conn,
+                """INSERT INTO dossier (series_key, chapter_id, published_file_id, content_digest, decided_at,
+                    rounds, units, proposals, natures, resolutions, segment_version, document)
+                VALUES ('Alpha', %s, %s, 'd', '2026-12-20T00:00:00+00:00', 1, 0, 0, '{}', '{}', 2, '{}')
+                RETURNING id""",
+                (cid, pf_id),
+            )
+            conn.execute(
+                """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at)
+                VALUES ('Alpha', 'signature', 'q1', '[]', 'f1', '2026-12-20T00:00:00+00:00')"""
+            )
+            conn.execute(
+                """INSERT INTO offer (chapter_id, content_digest, page, region, offered_at)
+                VALUES (%s, 'd', 0, '{}', '2026-12-20T00:00:00+00:00')""",
+                (cid,),
+            )
+            conn.execute(
+                """INSERT INTO offer (published_file_id, content_digest, page, region, offered_at)
+                VALUES (%s, 'd', 0, '{}', '2026-12-20T00:00:00+00:00')""",
+                (pf_id,),
+            )
+            conn.execute(
+                """INSERT INTO reach (published_file_id, decision_id, listed_at)
+                VALUES (%s, 1, '2026-12-20T00:00:00+00:00')""",
+                (pf_id,),
+            )
+        # state reset clears question, cascades scan & chapter offer, nulls dossier.chapter_id, keeps pf offer
+        workflow.reset(conn)
+        assert one(conn, "SELECT count(*) FROM question") == 0
+        assert one(conn, "SELECT count(*) FROM scan") == 0
+        assert one(conn, "SELECT count(*) FROM offer WHERE chapter_id IS NOT NULL") == 0
+        assert one(conn, "SELECT count(*) FROM offer WHERE published_file_id IS NOT NULL") == 1
+        assert one(conn, "SELECT chapter_id FROM dossier WHERE id = %s", (dos,)) is None
+        # deleting published_file cascades reach & pf offer; dossier remains
+        with db.transaction(conn):
+            conn.execute("DELETE FROM published_file WHERE id = %s", (pf_id,))
+        assert one(conn, "SELECT count(*) FROM reach") == 0
+        assert one(conn, "SELECT count(*) FROM offer") == 0
+        assert one(conn, "SELECT count(*) FROM dossier WHERE id = %s", (dos,)) == 1
+        # deleting a series after moving its chapters (as identify._merge_held does) cascades scan.series_id
+        sid2 = add_series(conn, name="Beta")
+        cid2 = add_chapter(conn, sid, identity='["",null,null,2,""]')
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest, segment_version,
+                    scanned_at, document)
+                VALUES (%s, %s, 'Alpha', 'pages', 'd', 2, '2026-12-20T00:00:00+00:00', '{}')""",
+                (cid2, sid),
+            )
+            conn.execute("UPDATE chapter SET series_id = %s WHERE id = %s", (sid2, cid2))
+            conn.execute("DELETE FROM series WHERE id = %s", (sid,))
+        assert one(conn, "SELECT count(*) FROM scan") == 0
+        assert one(conn, "SELECT count(*) FROM chapter WHERE id = %s", (cid2,)) == 1
+
+
+@budget(load="db")
+def test_redesign_schema_check_constraints_and_single_wording_key(tmp_path):
+    with closing(db.connect(db_cfg(tmp_path))) as conn, db.transaction(conn):
+        d1 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at)
+            VALUES ('S', 'junk', 'claude', '2026-12-20T00:00:00+00:00') RETURNING id""",
+        )
+        # decision: active mismatch, ml non-junk, ml + no-train, unknown tag, self-supersede
+        bad_decisions = (
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at, active) "
+                "VALUES ('S', 'junk', 'claude', '2026-12-20T00:00:00+00:00', FALSE)"
+            ),
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at) "
+                "VALUES ('S', 'content', 'ml', '2026-12-20T00:00:00+00:00')"
+            ),
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at, tags) "
+                "VALUES ('S', 'junk', 'ml', '2026-12-20T00:00:00+00:00', ARRAY['no-train'])"
+            ),
+            (
+                "INSERT INTO decision (series_key, nature, determiner, decided_at, tags) "
+                "VALUES ('S', 'junk', 'human', '2026-12-20T00:00:00+00:00', ARRAY['blanked'])"
+            ),
+        )
+        for query in bad_decisions:
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(query)
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute("UPDATE decision SET superseded_by = id, active = FALSE WHERE id = %s", (d1,))
+        # At most 1 wording key per decision
+        conn.execute(
+            """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)
+            VALUES (%s, 'S', 'wording', 'first wording text', 100)""",
+            (d1,),
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)
+                VALUES (%s, 'S', 'wording', 'second wording text', 100)""",
+                (d1,),
+            )
+        # offer: requires exactly 1 of chapter_id / published_file_id
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO offer (content_digest, page, region, offered_at)
+                VALUES ('d', 0, '{}', '2026-12-20T00:00:00+00:00')"""
+            )
+        # infill_audit: answer and audited_at must be set together
+        dos = one(
+            conn,
+            """INSERT INTO dossier (series_key, content_digest, decided_at, rounds, units, proposals,
+                natures, resolutions, segment_version, document)
+            VALUES ('S', 'd', '2026-12-20T00:00:00+00:00', 1, 1, 1, '{}', '{}', 2, '{}') RETURNING id""",
+        )
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(
+                """INSERT INTO infill_audit (dossier_id, unit_no, decision_id, images, answer)
+                VALUES (%s, 0, %s, 'img', 'ok')""",
+                (dos, d1),
+            )
+        # judged_unit: content has no resolution; decision_id and rule mutually exclusive; rule <-> determiner='rule'
+        bad_judged = (
+            (0, "content", "claude", d1, None, "removed"),
+            (1, "junk", "rule", d1, "domain", "removed"),
+            (2, "junk", "rule", None, None, "removed"),
+            (3, "junk", "claude", None, "domain", "removed"),
+        )
+        for unit_no, nature, determiner, dec_id, rule, resolution in bad_judged:
+            with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+                conn.execute(
+                    """INSERT INTO judged_unit (dossier_id, unit_no, series_key, key_kind, key_value, nature,
+                        determiner, decision_id, rule, resolution)
+                    VALUES (%s, %s, 'S', 'signature', 'k', %s, %s, %s, %s, %s)""",
+                    (dos, unit_no, nature, determiner, dec_id, rule, resolution),
+                )

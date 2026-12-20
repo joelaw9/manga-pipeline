@@ -1,7 +1,5 @@
-"""Junk decision store and import (SPEC "Junk decisions": decisions, import)."""
+"""Junk decision store (SPEC "Junk decisions": decisions)."""
 
-import base64
-import json
 import math
 import shutil
 from typing import Any
@@ -12,14 +10,12 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import config, db, images, names
-from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     badges,
     candidates,
     chains,
     frames,
-    importing,
     marks,
     ml_embeddings,
     page_units,
@@ -32,7 +28,6 @@ from tests import base_cfg
 from tests import pages as fx
 from tests.builders import db_row, one, present, site_cfg
 from tests.timing import budget
-from tests.world import bulk_record
 
 T = 0x0123456789ABCDEF
 
@@ -251,152 +246,6 @@ def test_an_older_import_never_undoes_a_newer_one(conn):
 def logo(grey=200, w=40):
     """Return a logo template: a solid block of 1 colour (marks.Template), w x 20."""
     return marks.Template(np.full((20, w, 3), grey, np.uint8), np.ones((20, w), bool))
-
-
-# ---------------------------------------------------------------- decision rows of a series record (baseline)
-
-
-def record_with_rows(schema=4) -> record_reader.Record:
-    rec = bulk_record("S", 7, [])
-    rec["schema"] = schema
-    vec = base64.b64encode(np.full(frames.CELLS * 3, 9, np.uint8).tobytes()).decode()
-    decisions_of(rec)["rows"] = {
-        "junk": [
-            {
-                "row": 1,
-                "series": "S",
-                "key": [f"{T:016x}", 1.0],
-                "decision": "approve",
-                "review_id": "j1",
-                "note": None,
-                "added": "2026-11-07 10:00:00",
-                "origin": "block",
-                "chain": None,
-                "credit": False,
-            },
-            {
-                "row": 2,
-                "series": "S",
-                "key": [f"{flip(T, 30):016x}", 1.0],
-                "decision": "approve",
-                "review_id": None,
-                "note": None,
-                "added": "2026-11-07 10:00:00",
-                "origin": "cut",
-                "chain": "{}",
-                "credit": False,
-            },
-        ],
-        "frames": [
-            {
-                "row": 3,
-                "series": None,
-                "key": [{"b64": vec}, 1.42],
-                "decision": "approve",
-                "review_id": "f1",
-                "note": None,
-                "added": "2026-11-07 10:00:01",
-            }
-        ],
-        "marks": [
-            {
-                "row": 4,
-                "series": None,
-                "key": [{"tpl": "t1"}, 40, 20],
-                "decision": "approve",
-                "review_id": "m1",
-                "note": None,
-                "added": "2026-11-07 10:00:02",
-            }
-        ],
-    }
-    decisions_of(rec)["templates"] = {"t1": base64.b64encode(logo().to_png()).decode()}
-    return json.loads(json.dumps(rec))  # as its record file reads
-
-
-def decisions_of(rec) -> dict:
-    """Return a record's series.decisions block, a JSON object."""
-    block = rec["series"]["decisions"]
-    assert isinstance(block, dict), "series.decisions is an object"
-    return block
-
-
-@budget(load="pure")
-def test_of_2_record_rows_on_1_key_the_keep_wins_then_the_newest():
-    junk = decision("S", "block", sig(), "junk", at="2026-11-09T00:00:00+00:00")
-    keep = decision("S", "block", sig(), "keep", at="2026-11-01T00:00:00+00:00")
-    newer = decision("S", "block", sig(), "keep", at="2026-11-05T00:00:00+00:00")
-    assert importing.winners([junk, keep]) == [keep], "the bulk converter obeyed a keep before a junk, however new"
-    assert importing.winners([keep, newer]) == [newer], "then the newest"
-
-
-@budget(load="db")
-def test_a_schema_4_records_decision_rows_land_as_import_rows(conn):
-    put(conn, *importing.winners(importing.record_rows(record_with_rows())))
-    rows = {
-        (r["series_key"], r["kind"], r["verdict"], r["decider"]) for r in conn.execute("SELECT * FROM junk_decision")
-    }
-    want = {("S", "block", "junk", "import"), ("", "frame", "junk", "import"), ("", "logo", "junk", "import")}
-    assert rows == want, "cut rows stay out; a marks row lands as a logo decision"
-    assert importing.record_rows(record_with_rows(schema=3)) == [], "a schema-3 record gives no rows"
-
-
-@budget(load="pure")
-def test_a_cut_row_is_read_for_its_origin_alone():
-    """A cut row is no decision on a key: one holding only its origin leaves the record's decisions importable."""
-    rec = record_with_rows()
-    decisions_of(rec)["rows"]["junk"][1] = {"origin": "cut"}  # no row, series, decision, added or key
-    assert importing.record_rows(rec) == importing.record_rows(record_with_rows()), "the other rows import as before"
-
-
-@budget(load="db")
-def test_record_rows_never_undo_a_newer_imported_decision(conn):
-    put(conn, decision("S", "block", sig(), "keep", at="2026-11-09T00:00:00+00:00"))
-    put(conn, *importing.winners(importing.record_rows(record_with_rows())))
-    row = conn.execute("SELECT verdict FROM junk_decision WHERE kind = 'block'").fetchone()
-    assert row[0] == "keep", "an older record row never undoes a newer imported decision"
-
-
-def _no_key(rows):
-    del rows[0]["key"]
-
-
-def _not_a_row(rows):
-    rows[0] = "a row"
-
-
-def _number_tiles(rows):
-    rows[0]["key"][0] = 7
-
-
-@budget(load="pure")
-@pytest.mark.parametrize("damage", [_no_key, _not_a_row, _number_tiles])
-def test_a_malformed_decision_row_is_a_record_that_does_not_parse(damage):
-    rec = record_with_rows()
-    damage(decisions_of(rec)["rows"]["junk"])
-    with pytest.raises(record_reader.RecordError, match="malformed"):
-        importing.record_rows(rec)
-
-
-def _unknown_template(decisions):
-    decisions["rows"]["marks"][0]["key"][0] = {"tpl": "nope"}
-
-
-def _not_a_png(decisions):
-    decisions["templates"]["t1"] = base64.b64encode(b"not a png").decode()
-
-
-def _wrong_size(decisions):
-    decisions["rows"]["marks"][0]["key"][1] = 41
-
-
-@budget(load="pure")
-@pytest.mark.parametrize("damage", [_unknown_template, _not_a_png, _wrong_size])
-def test_a_malformed_marks_row_is_a_record_that_does_not_parse(damage):
-    rec = record_with_rows()
-    damage(decisions_of(rec))
-    with pytest.raises(record_reader.RecordError, match="malformed"):
-        importing.record_rows(rec)
 
 
 @budget(load="db")
@@ -702,14 +551,6 @@ def test_a_pre_deploy_near_uniform_decision_is_ignored_by_the_store_index(conn):
     assert store.Decisions(conn, "T").near(signable_unit, "block") is None, (
         "a pre-deploy near-uniform junk must not near-match a signable unit"
     )
-
-
-@budget(load="pure")
-def test_an_import_leaves_out_a_decision_on_an_unsignable_key_and_counts_it():
-    rows = [decision("S", "block", sig((FLAT,)), "junk"), decision("S", "block", sig(), "junk")]
-    kept, left_out = importing.signable(rows)
-    assert left_out == 1, "the unsignable one is counted"
-    assert [r["key"] for r in kept] == [sig()], "only the signable one is kept"
 
 
 @budget(load="db")

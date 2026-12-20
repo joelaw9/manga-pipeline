@@ -1486,6 +1486,7 @@ def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Conn
             (DROPPED_BY_PERSON, db.now(conn), chapter_id),
         )
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
+        conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter_id,))
 
 
 def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
@@ -1504,6 +1505,7 @@ def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
     ).fetchall()
     if rows:
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = ANY(%s)", ([r["id"] for r in rows],))
+        conn.execute("DELETE FROM scan WHERE chapter_id = ANY(%s)", ([r["id"] for r in rows],))
     return [r["staged_path"] for r in rows if r["staged_path"]]
 
 
@@ -1607,6 +1609,7 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
             needs_human(ctx.conn, "chapter", chapter["id"], limit_reason)
         if isinstance(outcome, Dropped):
             ctx.conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
+            ctx.conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter["id"],))
         if isinstance(outcome, RECORDED) and outcome.record:
             outcome.record(ctx.conn)
     return True
