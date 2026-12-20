@@ -1,0 +1,564 @@
+"""Propose Phase 3.3: single-pass overlay scan, nesting, initial lookup, and repeating/credit_start.
+
+Combines:
+- Single per-page decode pass: `badges.find` (`ground='plain'` vs `'art'`), `logo_units.measure` (guarded by
+  `cv.split is None`), and `page_units.text_features` (last-zone `pages` pages).
+- Unbadged spot filtering against `ground='plain'` placements only (`chapter_scan.unbadged`), variant clustering
+  (`marks.cluster` / `marks.representatives`), and innermost-parent nesting (`placement -> block -> leaf`).
+- Open point 20 Option A 1-block margined leaf mapping (`page_end is None`).
+- Initial lookup + D19/D34/D63 propagation (overlays judged by own key only; own `content`/`junk` leaf propagates over
+  undecided/agreement child blocks; agreement `junk` leaf propagates to undecided sibling blocks; `content` child block
+  upgrades `junk` leaf to `contains junk`).
+- `compute_repeating_and_credit_start`: strictly over `ground == 'own'` `junk` (`block`/`leaf` only, never overlays;
+  excludes `agreement`/`ml`/`rule` from `repeating_key` only; excludes `page_end == 'top'` from `credit_start`).
+"""
+
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Literal, NamedTuple, TypedDict
+
+import numpy as np
+
+from manga_pipeline import images, strip
+from manga_pipeline.junk import (
+    badges,
+    canvas,
+    chapter_scan,
+    decision_store,
+    logo_units,
+    marks,
+    page_units,
+    scan_store,
+    segment,
+)
+
+
+class Placement(TypedDict):
+    """1 `found_by='search'` template placement projected onto a chapter canvas."""
+
+    id: int
+    kind: Literal["placement"]
+    template_id: str
+    decision_id: int
+    key_value: str
+    page: int
+    tight: tuple[int, int, int, int]
+    box: tuple[int, int, int, int]
+    rows: tuple[int, int]
+    fill: tuple[int, int, int]
+    ring_frac: float
+    ground: Literal["plain", "art"]
+    shape: bool
+    mask: str
+    flat: bool
+    infill: bool
+    parent: int | None
+
+
+class Spot(TypedDict):
+    """1 unbadged gray-mark spot overlay projected onto a chapter canvas."""
+
+    id: int
+    kind: Literal["spot"]
+    variant: int
+    reps: tuple[str, ...]
+    page: int
+    tight: tuple[int, int, int, int]
+    box: tuple[int, int, int, int]
+    rows: tuple[int, int]
+    fill: tuple[int, int, int]
+    ring_frac: float
+    template: str
+    ground: Literal["plain"]
+    parent: int | None
+
+
+class Judgement(NamedTuple):
+    """1 lookup or rule judgement attached to a unit id."""
+
+    nature: str
+    determiner: str
+    decision_id: int | None
+    key_kind: str | None
+    matched_by: str
+    rule: str | None = None
+    agreeing: tuple[int, ...] = ()
+    from_parent: int | None = None
+    note: str | None = None
+
+
+class PageScanExtras(NamedTuple):
+    """Per-chapter overlays and tail text features from 1 per-page decode pass."""
+
+    placements: tuple[Placement, ...]
+    spots: tuple[Spot, ...]
+    spot_groups: tuple[tuple[int, ...], ...]
+    text_features: dict[int, page_units.TextFeatures]
+
+
+class RepeatingResult(NamedTuple):
+    """Detected repeating watermark keys and last-zone `credit_start` row."""
+
+    repeating_keys: tuple[scan_store.Sighting, ...]
+    credit_start: int | None
+    watermark_unit_ids: frozenset[int]
+
+
+class LookupResult(NamedTuple):
+    """Output of `propose_lookup.run`: judgements, Option A leaves, parent/member maps, extras, repeating."""
+
+    judgements: dict[int, Judgement]
+    margined_leaves: dict[int, int]
+    parent_of: dict[int, int | None]
+    members_of: dict[int, list[int]]
+    extras: PageScanExtras
+    repeating: RepeatingResult
+
+
+class RunOptions(NamedTuple):
+    """Optional inputs to `propose_lookup.run`."""
+
+    known_repeating: Iterable[scan_store.Sighting] = ()
+    wordings: Mapping[int, tuple[str, int]] | None = None
+    modal_width: int | None = None
+
+
+REPEAT_LAST_MIN = 2  # same decision removing >= 2 last-zone own units marks a repeating watermark
+
+
+def _make_placement(
+    unit_id: int,
+    cv: canvas.Canvas,
+    page: int,
+    m: badges.Match,
+    tpl: decision_store.SearchTemplate,
+) -> Placement:
+    r0, r1 = canvas.from_page_span(cv, page, m.tight[1], m.tight[3])
+    return {
+        "id": unit_id,
+        "kind": "placement",
+        "template_id": tpl.template_id,
+        "decision_id": tpl.decision.id,
+        "key_value": tpl.key_value,
+        "page": page,
+        "tight": m.tight,
+        "box": m.box,
+        "rows": (r0, r1),
+        "fill": m.fill,
+        "ring_frac": m.ring_frac,
+        "ground": "plain",
+        "shape": m.shape,
+        "mask": m.mask,
+        "flat": m.flat,
+        "infill": tpl.infill,
+        "parent": None,
+    }
+
+
+def _innermost_parent(page: int, rows: tuple[int, int], units: Sequence[segment.Unit]) -> int | None:
+    """Assign innermost strictly containing parent (`placement/spot -> block -> leaf`); straddlers get None."""
+    r0, r1 = rows
+    candidates: list[tuple[int, int, int]] = []
+    for u in units:
+        if not any(sp["page"] == page for sp in u["pages"]):
+            continue
+        u0, u1 = u["rows"]
+        if not (u0 <= r0 and r1 <= u1):
+            continue
+        kind_rank = 0 if u["kind"] == "block" else 1
+        candidates.append((kind_rank, u1 - u0, u["id"]))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][2]
+
+
+def _build_spots(
+    cv: canvas.Canvas,
+    logos: Sequence[logo_units.Logo],
+    plain_found: Sequence[badges.Found],
+    next_id: int,
+    units: Sequence[segment.Unit],
+) -> tuple[list[Spot], list[tuple[int, ...]]]:
+    remaining = chapter_scan.unbadged(logos, plain_found)
+    if not remaining:
+        return [], []
+    templates = [marks.Template.from_key(g["template"]) for g in remaining]
+    clusters = marks.cluster(templates)
+    spots: list[Spot] = []
+    groups: list[tuple[int, ...]] = []
+    cur_id = next_id
+    for variant_idx, member_idxs in enumerate(clusters):
+        reps = tuple(t.key_text() for t in marks.representatives([templates[i] for i in member_idxs]))
+        group_ids: list[int] = []
+        for i in member_idxs:
+            g = remaining[i]
+            tx0, ty0, tx1, ty1 = g["tight"]
+            bx0, by0, bx1, by1 = g["box"]
+            r0, r1 = canvas.from_page_span(cv, g["page"], ty0, ty1)
+            parent = _innermost_parent(g["page"], (r0, r1), units)
+            spot: Spot = {
+                "id": cur_id,
+                "kind": "spot",
+                "variant": variant_idx,
+                "reps": reps,
+                "page": g["page"],
+                "tight": (tx0, ty0, tx1, ty1),
+                "box": (bx0, by0, bx1, by1),
+                "rows": (r0, r1),
+                "fill": (g["fill"][0], g["fill"][1], g["fill"][2]),
+                "ring_frac": g["ring_frac"],
+                "template": g["template"],
+                "ground": "plain",
+                "parent": parent,
+            }
+            spots.append(spot)
+            group_ids.append(cur_id)
+            cur_id += 1
+        groups.append(tuple(group_ids))
+    return spots, groups
+
+
+class _BadgeScan(NamedTuple):
+    cv: canvas.Canvas
+    ordered_tpls: Sequence[decision_store.SearchTemplate]
+    width: int
+    units: Sequence[segment.Unit]
+
+
+def _match_page_badges(
+    scan: _BadgeScan,
+    lp: canvas.CanvasPage,
+    rgb: np.ndarray,
+    cur_id: int,
+) -> tuple[list[Placement], list[badges.Found], int]:
+    """Match search templates on 1 page RGB array and return `(placements, plain_found, next_id)`."""
+    finds = badges.find(rgb, [t.badge for t in scan.ordered_tpls], scan.width)
+    placements: list[Placement] = []
+    plain_found: list[badges.Found] = []
+    groups: tuple[tuple[Literal["plain", "art"], Sequence[badges.Match]], ...] = (
+        ("plain", finds.matches),
+        ("art", finds.skipped),
+    )
+    for ground, matches in groups:
+        for m in matches:
+            tpl = scan.ordered_tpls[m.badge]
+            p = _make_placement(cur_id, scan.cv, lp["page"], m, tpl)
+            p["ground"] = ground
+            p["parent"] = _innermost_parent(lp["page"], p["rows"], scan.units)
+            placements.append(p)
+            if ground == "plain":
+                plain_found.append(badges.as_found(tpl.template_id, lp["page"], m))
+            cur_id += 1
+    return placements, plain_found, cur_id
+
+
+def scan_page_extras(
+    cv: canvas.Canvas,
+    units: Sequence[segment.Unit],
+    search_templates: Sequence[decision_store.SearchTemplate],
+    *,
+    next_id: int | None = None,
+    modal_width: int | None = None,
+) -> PageScanExtras:
+    """Decode each page once to find placements, unbadged spots (when unsplit), and last-zone text features."""
+    cur_id = (max((u["id"] for u in units), default=-1) + 1) if next_id is None else next_id
+    ordered_tpls = sorted(search_templates, key=lambda t: t.template_id)
+    if not ordered_tpls and cv.split is not None:
+        return PageScanExtras((), (), (), {})
+    width = cv.width if modal_width is None else modal_width
+    badge_scan = _BadgeScan(cv, ordered_tpls, width, units)
+    last_zone_set = set(cv.end_zones.last_pages)
+
+    placements: list[Placement] = []
+    logos: list[logo_units.Logo] = []
+    plain_found: list[badges.Found] = []
+    text_features: dict[int, page_units.TextFeatures] = {}
+
+    for pos, lp in enumerate(cv.pages):
+        if lp["th"] <= 0:
+            continue
+        im = strip.open_page(lp["path"])
+        if ordered_tpls:
+            found_p, found_plain, cur_id = _match_page_badges(badge_scan, lp, np.asarray(im), cur_id)
+            placements.extend(found_p)
+            plain_found.extend(found_plain)
+        if cv.split is None:
+            logo = logo_units.measure(lp["page"], im)
+            if logo is not None and marks.blankable(logo["ring_frac"]):
+                logos.append(logo)
+            if cv.layout == "pages" and pos in last_zone_set:
+                text_features[lp["page"]] = page_units.text_features(im)
+
+    spots, spot_groups = _build_spots(cv, logos, plain_found, cur_id, units)
+    return PageScanExtras(tuple(placements), tuple(spots), tuple(spot_groups), text_features)
+
+
+def _child_blocks_by_leaf(units: Sequence[segment.Unit]) -> dict[int, list[segment.Unit]]:
+    """Derive `{leaf_id: [child_block, ...]}` from `u['parent']` (single source of truth)."""
+    leaf_ids = {u["id"] for u in units if u["kind"] == "leaf"}
+    out: dict[int, list[segment.Unit]] = {}
+    for u in units:
+        if u["kind"] == "block" and u["parent"] in leaf_ids:
+            out.setdefault(u["parent"], []).append(u)
+    return out
+
+
+def find_margined_leaves(units: Sequence[segment.Unit]) -> dict[int, int]:
+    """Return `{leaf_id: sole_block_id}` for 1-block margined leaves with `page_end is None` (Option A)."""
+    children = _child_blocks_by_leaf(units)
+    out: dict[int, int] = {}
+    for leaf_id, blocks in children.items():
+        if len(blocks) == 1 and blocks[0]["page_end"] is None:
+            out[leaf_id] = blocks[0]["id"]
+    return out
+
+
+def _match_to_judgement(m: decision_store.DecisionMatch) -> Judgement:
+    return Judgement(
+        nature=m.row.nature,
+        determiner=m.row.determiner,
+        decision_id=None if m.matched_by == "agreement" else m.row.id,
+        key_kind=m.key_kind,
+        matched_by=m.matched_by,
+        agreeing=m.row.agreeing,
+    )
+
+
+def _lookup_spots(
+    extras: PageScanExtras,
+    decisions: decision_store.Decisions,
+    judgements: dict[int, Judgement],
+) -> None:
+    """Resolve unbadged spot variants via own-series `spot` decisions (content wins, then junk)."""
+    spot_by_id = {s["id"]: s for s in extras.spots}
+    for group in extras.spot_groups:
+        if not group:
+            continue
+        reps = spot_by_id[group[0]]["reps"]
+        hits: list[decision_store.DecisionMatch] = []
+        for rep_key in reps:
+            m = decisions.decide_unit("spot", spot=marks.Template.from_key(rep_key))
+            if m is not None:
+                hits.append(m)
+        if not hits:
+            continue
+        keeps = [h for h in hits if h.row.nature == "content"]
+        chosen = keeps[0] if keeps else next((h for h in hits if h.row.nature == "junk"), hits[0])
+        j = _match_to_judgement(chosen)
+        for sid in group:
+            judgements[sid] = j
+
+
+def _propagate_leaf_members(
+    units: Sequence[segment.Unit],
+    judgements: dict[int, Judgement],
+) -> None:
+    """Apply D19/D34/D63 propagation between leaves and their direct block members."""
+    children = _child_blocks_by_leaf(units)
+    for u in units:
+        if u["kind"] != "leaf":
+            continue
+        leaf_j = judgements.get(u["id"])
+        if leaf_j is None or leaf_j.nature == "contains junk":
+            continue
+        member_blocks = children.get(u["id"], [])
+        if not member_blocks:
+            continue
+        if leaf_j.nature == "junk":
+            has_content_child = any(
+                (cj := judgements.get(b["id"])) is not None
+                and cj.nature in ("content", "contains junk")
+                and (
+                    (cj.matched_by == "own" and (cj.determiner != "ml" or leaf_j.determiner == "ml"))
+                    or leaf_j.matched_by == "agreement"
+                    or leaf_j.determiner == "ml"
+                )
+                for b in member_blocks
+            )
+            if has_content_child:
+                judgements[u["id"]] = leaf_j._replace(nature="contains junk", note="member content")
+        for b in member_blocks:
+            child_j = judgements.get(b["id"])
+            own_takes = (
+                leaf_j.matched_by == "own"
+                and leaf_j.determiner != "ml"
+                and (child_j is None or child_j.matched_by == "agreement" or child_j.determiner == "ml")
+            )
+            fallback_takes = (
+                (leaf_j.matched_by == "agreement" or leaf_j.determiner == "ml")
+                and leaf_j.nature == "junk"
+                and child_j is None
+            )
+            if own_takes or fallback_takes:
+                judgements[b["id"]] = leaf_j._replace(from_parent=u["id"])
+
+
+def lookup_units(
+    units: Sequence[segment.Unit],
+    extras: PageScanExtras,
+    decisions: decision_store.Decisions,
+    *,
+    wordings: Mapping[int, tuple[str, int]] | None = None,
+) -> dict[int, Judgement]:
+    """Run direct lookups for leaves, blocks, placements, and spots, then propagate D19/D34/D63."""
+    judgements: dict[int, Judgement] = {}
+    search_by_id = {t.decision.id: t for t in decisions.search_templates().values()}
+
+    for u in units:
+        ukind = "leaf" if u["kind"] == "leaf" else ("page_end" if u["page_end"] is not None else "block")
+        sig = images.sig_from_str(u["signature"])
+        w_pair = wordings.get(u["id"]) if wordings is not None else None
+        wording, unit_height = w_pair if w_pair is not None else (None, None)
+        m = decisions.decide_unit(ukind, sig=sig, wording=wording, unit_height=unit_height)
+        if m is not None:
+            judgements[u["id"]] = _match_to_judgement(m)
+
+    for p in extras.placements:
+        tpl = search_by_id[p["decision_id"]]
+        judgements[p["id"]] = Judgement(
+            nature="junk",
+            determiner=tpl.decision.determiner,
+            decision_id=p["decision_id"],
+            key_kind="template",
+            matched_by="own",
+        )
+
+    _lookup_spots(extras, decisions, judgements)
+    _propagate_leaf_members(units, judgements)
+    return judgements
+
+
+def _build_hierarchy(
+    units: Sequence[segment.Unit],
+    extras: PageScanExtras,
+) -> tuple[dict[int, int | None], dict[int, list[int]]]:
+    parent_of: dict[int, int | None] = {}
+    members_of: dict[int, list[int]] = {}
+    for u in units:
+        parent_of[u["id"]] = u["parent"]
+        if u["parent"] is not None:
+            members_of.setdefault(u["parent"], []).append(u["id"])
+    for p in extras.placements:
+        parent_of[p["id"]] = p["parent"]
+        if p["parent"] is not None:
+            members_of.setdefault(p["parent"], []).append(p["id"])
+    for s in extras.spots:
+        parent_of[s["id"]] = s["parent"]
+        if s["parent"] is not None:
+            members_of.setdefault(s["parent"], []).append(s["id"])
+    return parent_of, members_of
+
+
+def compute_repeating_and_credit_start(
+    units: Sequence[segment.Unit],
+    judgements: Mapping[int, Judgement],
+    *,
+    known_repeating: Iterable[scan_store.Sighting] = (),
+) -> RepeatingResult:
+    """Compute repeating watermark keys and last-zone `credit_start`.
+
+    Strictly considers `ground == 'own'` `junk` units (`block`/`leaf` only, never overlays):
+    - Excludes `agreement`, `ml`, and `rule` from persisted `repeating_key` rows only.
+    - Excludes `page_end == 'top'` from `credit_start` (so top banners on `pages` never anchor tail credits).
+    """
+    known_sigs = [
+        sig
+        for s in known_repeating
+        if s.key_kind == "signature" and not images.unsignable(sig := images.sig_from_str(s.key_value))
+    ]
+    body_sigs = [
+        sig
+        for u in units
+        if u["ground"] == "own"
+        and u["zone"] == "body"
+        and u["kind"] == "block"
+        and not images.unsignable(sig := images.sig_from_str(u["signature"]))
+    ]
+    last_junk = [
+        u
+        for u in units
+        if u["ground"] == "own"
+        and u["zone"] == "last"
+        and (j := judgements.get(u["id"])) is not None
+        and j.nature == "junk"
+    ]
+    last_junk_ids = {u["id"] for u in last_junk}
+
+    def _same_decision_as_parent(u: segment.Unit, j: Judgement) -> bool:
+        parent_id = u["parent"]
+        if parent_id is None or parent_id not in last_junk_ids:
+            return False
+        pj = judgements.get(parent_id)
+        return pj is not None and pj.decision_id == j.decision_id
+
+    # Collapse inherited children and Option A margined leaf + sole block matching the SAME decision_id directly
+    # (never collapse a child matching a different repeating decision inside a junk leaf), and exclude ml decisions.
+    dec_counts = Counter(
+        j.decision_id
+        for u in last_junk
+        if (j := judgements.get(u["id"])) is not None
+        and j.decision_id is not None
+        and j.from_parent is None
+        and j.determiner != "ml"
+        and not _same_decision_as_parent(u, j)
+    )
+
+    watermark_ids: set[int] = set()
+    repeating: dict[tuple[str, str], scan_store.Sighting] = {}
+    credit_rows: list[int] = []
+
+    for u in last_junk:
+        j = judgements[u["id"]]
+        sig = images.sig_from_str(u["signature"])
+        is_wm = (
+            (
+                j.decision_id is not None
+                and j.from_parent is None
+                and j.determiner != "ml"
+                and not _same_decision_as_parent(u, j)
+                and dec_counts[j.decision_id] >= REPEAT_LAST_MIN
+            )
+            or any(images.matches(b, sig) for b in body_sigs)
+            or any(images.matches(k, sig) for k in known_sigs)
+        )
+        if is_wm:
+            watermark_ids.add(u["id"])
+            if j.determiner not in ("agreement", "ml", "rule") and not images.unsignable(sig):
+                pair = ("signature", u["signature"])
+                repeating[pair] = scan_store.Sighting(*pair)
+    # Option A: if a margined leaf's sole block is a watermark (e.g. matches a body block), mark the leaf too so its
+    # margin-inclusive rows[0] cannot anchor credit_start (without adding the leaf's sig to repeating_keys).
+    for leaf_id, block_id in find_margined_leaves(units).items():
+        if block_id in watermark_ids and leaf_id in last_junk_ids:
+            watermark_ids.add(leaf_id)
+    for u in last_junk:
+        j = judgements[u["id"]]
+        if (
+            u["id"] in watermark_ids
+            or j.from_parent in watermark_ids
+            or u["parent"] in watermark_ids
+            or u["page_end"] == "top"
+        ):
+            continue
+        credit_rows.append(u["rows"][0])
+
+    credit_start = min(credit_rows) if credit_rows else None
+    return RepeatingResult(tuple(repeating.values()), credit_start, frozenset(watermark_ids))
+
+
+def run(
+    cv: canvas.Canvas,
+    units: Sequence[segment.Unit],
+    decisions: decision_store.Decisions,
+    opts: RunOptions | None = None,
+) -> LookupResult:
+    """Execute the full PR 3.3 lookup pass (overlay scan, Option A leaves, D19/D34/D63, repeating/credit_start)."""
+    known_repeating, wordings, modal_width = opts or RunOptions()
+    search_tpls = list(decisions.search_templates().values())
+    extras = scan_page_extras(cv, units, search_tpls, modal_width=modal_width)
+    judgements = lookup_units(units, extras, decisions, wordings=wordings)
+    margined = find_margined_leaves(units)
+    parent_of, members_of = _build_hierarchy(units, extras)
+    repeating = compute_repeating_and_credit_start(units, judgements, known_repeating=known_repeating)
+    return LookupResult(judgements, margined, parent_of, members_of, extras, repeating)
