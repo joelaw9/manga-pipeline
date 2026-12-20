@@ -819,7 +819,9 @@ def test_strip_block_decided_at_scan_time_keeps_ocr_text_after_undo(site, monkey
     with closing(db.connect(site.cfg)) as conn:
         ctx = site.world.context(conn, "process")
         ch3 = present(workflow.claim(ctx, ("junk",)))
-        assert isinstance(workflow.work(ctx, ch3, junk_stage.run), workflow.Ready), "first junk run scans chapter 3"
+        assert isinstance(workflow.work(ctx, ch3, process.STAGES["junk"]), workflow.Ready), (
+            "first junk run scans chapter 3"
+        )
     # Undo the decision; the kept junk_scan stays current and must still hold OCR text on the block.
     with closing(db.connect(site.cfg)) as conn:
         redecide.undo(conn, act_id, db.now(conn))

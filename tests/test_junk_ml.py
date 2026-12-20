@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 
-from manga_pipeline import config, db, errors, incidents, process, status, strip, workflow
+from manga_pipeline import chapter_checks, config, db, errors, incidents, process, status, strip, workflow
 from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, page_units, redecide, store
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
@@ -1955,7 +1955,7 @@ def test_process_work_broken_manifest_records_service_and_keeps_convert_and_open
     monkeypatch.setattr(process, "clean_scratch", lambda _cfg: None)
     monkeypatch.setattr(process, "clean_staging", lambda _ctx: None)
     monkeypatch.setattr(
-        junk_stage,
+        chapter_checks,
         "open_copy_over",
         lambda _ctx, ch: open_copy_checked.append(int(ch["id"])) or True,
     )

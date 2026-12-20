@@ -24,6 +24,7 @@ from manga_pipeline import (
     db,
     export,
     intake,
+    notices,
     preflight,
     process,
     rewrite,
@@ -470,7 +471,7 @@ def test_a_conversion_is_never_put_aside_as_handled_nor_judged_as_a_notice(world
     def no_notice(*_args):
         pytest.fail("a conversion's file is published: never judged as a notice")
 
-    monkeypatch.setattr(process.junk.notices, "judge", no_notice)
+    monkeypatch.setattr(notices, "judge", no_notice)
     set_cap(world, 1)
     world.run(intake)
     assert converting(world) == [("Ch.1.cbz", "junk", "ready")], "not put aside at discover"

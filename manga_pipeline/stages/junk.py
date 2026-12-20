@@ -1,10 +1,8 @@
-"""Stage junk (SPEC "Chapter stages", "State", "Bad downloads", "Junk decisions"): checks, then scan or decide.
+"""Stage junk (SPEC "Chapter stages", "State", "Junk decisions"): scan or decide.
 
-First the put-aside check (the series' baseline, taken at validate, recorded what was handled), then the open-copy wait
-and the library-copy check's part that no junk changes (SPEC "Library copies"), then a numbered notice title's
-judgement (notices.py), then junk; the rest of the library-copy check runs once the junk is decided (_finished). A
-chapter that names its published file (an adopted file's conversion, a better copy that took its file) skips the
-put-aside check and the notice judgement: its file's pages are already published.
+Non-junk checks (renamed, put-aside, open-copy, library-copy and notice checks) run around this stage via
+`chapter_checks` in `process.py`; when deciding produces no open candidates, `run` returns `Finished` so `process.py`
+can run `chapter_checks.after_junk` in the same transaction as Done.
 
 A chapter with no current scan is scanned (pages extracted to its scratch folder, measured, its units keyed, OCR on
 every strip edge block and non-uniform join piece, every content page's logo measured) and stays ready (Ready), so
@@ -37,10 +35,7 @@ from manga_pipeline import (
     config,
     db,
     errors,
-    handled,
     images,
-    library_copy,
-    notices,
     page_store,
     strip,
     volumes,
@@ -78,27 +73,24 @@ def _candidate_ids(text: str) -> list[int]:
     return json.loads(text)
 
 
-def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
-    """Run the renamed, put-aside, open-copy, library-copy and notice checks, then scan the chapter, or decide it.
+@dataclasses.dataclass(frozen=True)
+class Finished:
+    """A finishing junk decide handed to `chapter_checks.after_junk` before returning a workflow outcome."""
 
-    A chapter with no content digest fails before any check acts: the put-aside check and its scan need the digest.
+    edit: plan.ChapterEdit
+    done: workflow.Done
+    closed: Callable[[db.Connection], None]
+
+
+def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES | Finished:
+    """Scan the chapter, or decide it from its current scan (non-junk checks live in `chapter_checks`).
+
+    A chapter with no content digest fails fast before scanning or deciding.
     """
     if not chapter["content_digest"]:
-        msg = f"chapter {chapter['id']} has no content digest: discovery sets it before junk"
+        msg = f"chapter {chapter['id']} has no content digest"
         raise ValueError(msg)
-    why = handled.renamed(ctx.cfg, ctx.conn, chapter)
-    if why:
-        return workflow.Dropped(why)
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
-    names_file = chapter["published_file_id"] is not None
-    why = not names_file and handled.put_aside(ctx, chapter, chapter["content_digest"])
-    if why:
-        return workflow.Dropped(why)
-    if library_copy.earlier_copy(ctx.conn, chapter):
-        return workflow.Waiting("open_copy")
-    outcome = library_copy.judge(ctx, chapter) or (None if names_file else notices.judge(ctx, chapter))
-    if outcome:
-        return outcome
     key = store.series_key(series)
     try:
         _sync_override_layout(ctx, series["id"], series["rules_key"])
@@ -520,25 +512,6 @@ class Kept(NamedTuple):
     watermarks: list[str]
 
 
-def _copy_closed(
-    chapter: db.Row, key: str, applied: chapter_scan.Applied, copy: workflow.Dropped | workflow.NeedsHuman
-) -> workflow.Dropped | workflow.NeedsHuman:
-    """Return the library copy check's outcome of a chapter that offers no candidate (library_copy.after_junk).
-
-    A duplicate dropped, or held needs_human for 2 published files, a volume that cannot be read, another chapter or a
-    better copy of a busy file: no edit kept.
-    """
-    watermarks = [(key, k) for k in applied.watermarks]
-
-    def closed(conn: db.Connection) -> None:
-        _remember(conn, watermarks)
-        _refill(conn, chapter, key, 0)  # no candidate: the copy check decides it
-        if copy.record:
-            copy.record(conn)
-
-    return dataclasses.replace(copy, record=closed)
-
-
 def _done(
     chapter: db.Row,
     key: str,
@@ -577,20 +550,6 @@ def _done(
     return workflow.Done(record=done)
 
 
-def _with_take(done: workflow.Done, take: library_copy.Take | None) -> workflow.Done:
-    """Wrap Done.record so a better copy's take commits in the same transaction."""
-    if take is None:
-        return done
-    base = done.record
-
-    def record(conn: db.Connection) -> None:
-        take.record(conn)
-        if base is not None:
-            base(conn)
-
-    return dataclasses.replace(done, record=record)
-
-
 MIXED_NOTE = "rest of card mixed:"  # a chapter note's start: its bundle's members' decisions differ
 BAR_W, BAR_LANE = 6, 14  # px: the red bar beside a strip unit's rows in its context image, and its lane
 BOX_W = 4  # px: the red box round a page unit (its page, or a band) in its context image
@@ -613,7 +572,7 @@ def with_rest_note(notes: Sequence[str], note: str | None) -> list[str]:
     return [*(n for n in notes if not n.startswith(MIXED_NOTE)), *([note] if note else [])]
 
 
-def decide(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row) -> workflow.OUTCOMES:
+def decide(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row) -> workflow.OUTCOMES | Finished:
     """Decide the chapter from its current scan; its download is extracted only when pixels are needed (Pages).
 
     The claim's scratch folder is removed when the decide ends.
@@ -625,13 +584,16 @@ def decide(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row) -> wor
         shutil.rmtree(_scratch(ctx, chapter).parent, ignore_errors=True)  # the claim's folder: nothing of it is kept
 
 
-def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, pages: Pages) -> workflow.OUTCOMES:
+def _decided(
+    ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, pages: Pages
+) -> workflow.OUTCOMES | Finished:
     """Decide the chapter from its current scan (decide).
 
-    Done with its chapter edit when no candidate is left (or the library copy check's outcome, when it has one);
-    waiting on junk_decision with its candidates (their images written first); or needs_human (a chain or cut decision
-    that should apply and does not; a removal that would leave too little; a candidate Claude was unsure of or past
-    the review limit). A strip's chains and cut decisions read its pixels through `pages`.
+    Returns `Finished` (edit, Done hook, and closed hook) when no candidate is left so the caller can run
+    `chapter_checks.after_junk`; waiting on junk_decision with its candidates (their images written first); or
+    needs_human (a chain or cut decision that should apply and does not; a removal that would leave too little; a
+    candidate Claude was unsure of or past the review limit). A strip's chains and cut decisions read its pixels
+    through `pages`.
     """
     sc = read_scan(row["scan"])
     decisions = store.Decisions(ctx.conn, key)
@@ -655,11 +617,13 @@ def _decided(ctx: workflow.Context, chapter: db.Row, key: str, row: db.Row, page
         return workflow.NeedsHuman(applied.problem, record=too_much)
     if not picks:
         _log_agreed(chapter, agreed_units(sc, applied, memo))
-        copy = library_copy.after_junk(ctx, chapter, applied.edit)
-        if isinstance(copy, (workflow.Dropped, workflow.NeedsHuman)):
-            return _copy_closed(chapter, key, applied, copy)
         done = _done(chapter, key, applied, members, Kept(row["scan"], inputs.watermarks))
-        return _with_take(done, copy)
+
+        def closed(conn: db.Connection) -> None:
+            _remember(conn, watermarks)
+            _refill(conn, chapter, key, 0)  # no candidate: the copy check decides it
+
+        return Finished(applied.edit, done, closed)
     limit = ctx.cfg["junk"]["review_limit"]
     if held:
         # the chapter keeps the candidates it waits on open, so junk decide can name them
@@ -1379,16 +1343,6 @@ def wait_state(conn: db.Connection, row: db.Row, limit: int) -> bool | workflow.
     if held:
         return workflow.NeedsHuman(held_reason(held, limit, candidates.read_bundles(row["bundles"])))
     return not ids
-
-
-def open_copy_over(ctx: workflow.Context, chapter: db.Row) -> bool:
-    """Return whether the open_copy wait is over (SPEC "Library copies"): no earlier open copy is ahead of it now.
-
-    Nor does the adopted file it waits on (library_copy.judge) still await its conversion. Database only.
-    """
-    return not library_copy.earlier_copy(ctx.conn, chapter) and not library_copy.conversion_awaited(
-        ctx.cfg, ctx.conn, chapter["id"]
-    )
 
 
 # ---------------------------------------------------------------- candidate images
