@@ -291,6 +291,82 @@ def test_d19_d34_d63_edge_overrides():
 
 
 @budget(load="pure")
+def test_ml_junk_leaf_propagates_to_undecided_and_upgrades_on_agreement_content():
+    sig_leaf = _sig(0x1234_2222_3333_4444)
+    sig_undec = _sig(0x5678_3333_4444_5555)
+    sig_agree = _sig(0x9ABC_4444_5555_6666)
+    units = [
+        _unit(0, "leaf", (0, 500), sig_leaf, page=0, members=[1, 2]),
+        _unit(1, "block", (10, 250), sig_undec, page=0, parent=0),
+        _unit(2, "block", (250, 490), sig_agree, page=0, parent=0),
+    ]
+    d_rows = [
+        _drow(1, "s1", "junk", determiner="ml"),
+        _drow(2, "s2", "content"),
+        _drow(3, "s3", "content"),
+    ]
+    k_rows = [
+        (1, "signature", sig_leaf, None),
+        (2, "signature", sig_agree, None),
+        (3, "signature", sig_agree, None),
+    ]
+    dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
+    empty = propose_lookup.PageScanExtras((), (), (), {})
+    judgements = propose_lookup.lookup_units(units, empty, dec)
+
+    assert judgements[0].nature == "contains junk"
+    assert judgements[0].note == "member content"
+    assert judgements[1].nature == "junk"
+    assert judgements[1].determiner == "ml"
+    assert judgements[1].from_parent == 0
+    assert judgements[2].nature == "content"
+    assert judgements[2].matched_by == "agreement"
+
+
+@budget(load="pure")
+def test_option_a_child_body_watermark_and_diff_decision_children_repeat():
+    # Option A leaf (sig_leaf, last zone) whose sole block (sig_block) matches a body block:
+    # both block and leaf become watermarks and credit_start is None (leaf sig not added to repeating_keys).
+    sig_leaf = _sig(0xAAAA_1111_2222_3333)
+    sig_block = _sig(0xBBBB_4444_5555_6666)
+    units_opt_a = [
+        _unit(0, "block", (0, 200), sig_block, zone="body", page=0),
+        _unit(1, "leaf", (2000, 2400), sig_leaf, zone="last", page=1, members=[2]),
+        _unit(2, "block", (2020, 2380), sig_block, zone="last", page=1, parent=1),
+    ]
+    j_opt_a = {
+        1: propose_lookup.Judgement("junk", "claude", 10, "signature", "own"),
+        2: propose_lookup.Judgement("junk", "claude", 11, "signature", "own"),
+    }
+    rep_opt_a = propose_lookup.compute_repeating_and_credit_start(units_opt_a, j_opt_a)
+    assert rep_opt_a.watermark_unit_ids == frozenset({1, 2})
+    assert rep_opt_a.repeating_keys == (scan_store.Sighting("signature", sig_block),)
+    assert rep_opt_a.credit_start is None
+
+    # Last-zone junk leaf (decision 200) holding 2 child blocks both directly matching decision 100:
+    # decision 100 counts >= 2 and reaches repeating_keys.
+    sig_p = _sig(0xCCCC_1111_2222_3333)
+    sig_c1 = _sig(0xDDDD_4444_5555_6666)
+    sig_c2 = _sig(0xEEEE_7777_8888_9999)
+    units_diff = [
+        _unit(10, "leaf", (1000, 1400), sig_p, zone="last", page=0, members=[11, 12]),
+        _unit(11, "block", (1000, 1200), sig_c1, zone="last", page=0, parent=10),
+        _unit(12, "block", (1200, 1400), sig_c2, zone="last", page=0, parent=10),
+    ]
+    j_diff = {
+        10: propose_lookup.Judgement("junk", "claude", 200, "signature", "own"),
+        11: propose_lookup.Judgement("junk", "claude", 100, "signature", "own"),
+        12: propose_lookup.Judgement("junk", "claude", 100, "signature", "own"),
+    }
+    rep_diff = propose_lookup.compute_repeating_and_credit_start(units_diff, j_diff)
+    assert rep_diff.watermark_unit_ids == frozenset({11, 12})
+    assert set(rep_diff.repeating_keys) == {
+        scan_store.Sighting("signature", sig_c1),
+        scan_store.Sighting("signature", sig_c2),
+    }
+
+
+@budget(load="pure")
 def test_repeating_option_a_ml_and_parent_watermark_guard():
     sig_opt_a_leaf = _sig(0xAAAA_0000_0000_1111)
     sig_opt_a_blk = _sig(0xBBBB_0000_0000_2222)

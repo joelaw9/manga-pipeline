@@ -1,4 +1,4 @@
-"""The redesigned junk decision store (Phase 3.1; SPEC "Decisions", "Whose decision applies").
+"""The redesigned junk decision store (Phase 3.1; junk-redesign-spec "Decisions", "Whose decision applies").
 
 Stores series-scoped decisions in `decision`, their keys in `decision_key` (Open point 20 Option A: multiple distinct
 `signature` keys + 1 `wording` key may share 1 `decision_id`), and act logs in `act` / `act_row`.
