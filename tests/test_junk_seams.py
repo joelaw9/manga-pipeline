@@ -99,7 +99,7 @@ def test_find_seams_single_pass_classifies_voids_gutters_and_junctions(tmp_path)
         layout="strip",
     )
     seen_pages: list[int] = []
-    cs = seams.find_seams(cv, on_page=lambda k, _nat, _sc: seen_pages.append(k))
+    cs = seams.find_seams(cv, on_page=lambda k, _nat, _sc, _bl: seen_pages.append(k))
     assert seen_pages == [0, 1, 2, 3, 4], "every page decoded once in streaming order"
     assert cs.void_min == 10
     assert len(cs.voids) == 1
