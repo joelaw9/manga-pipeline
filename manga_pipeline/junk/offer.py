@@ -115,6 +115,7 @@ def write_page_offer(
 def rescan(conn: db.Connection, chapter_id: int) -> None:
     """Delete the chapter's junk scan: it is scanned again with the offers."""
     conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
+    conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter_id,))
 
 
 def chapter_for_offer(conn: db.Connection, chapter_id: int, *, withdraw: bool = False) -> db.Row:
