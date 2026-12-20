@@ -287,7 +287,7 @@ def scan_page_extras(
             logo = logo_units.measure(lp["page"], im)
             if logo is not None and marks.blankable(logo["ring_frac"]):
                 logos.append(logo)
-            if cv.layout == "pages" and pos in last_zone_set:
+            if cv.layout == "pages" and (pos in last_zone_set or pos >= len(cv.pages) - strip.END_TAIL):
                 text_features[lp["page"]] = page_units.text_features(im)
 
     spots, spot_groups = _build_spots(cv, logos, plain_found, cur_id, units)

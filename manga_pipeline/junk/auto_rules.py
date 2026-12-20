@@ -108,6 +108,16 @@ def _qr_is_junk(urls: Sequence[str], domains: frozenset[str]) -> bool:
     return False
 
 
+def matches_junk_domain(text: str, domains: Sequence[str] = junk_domains.PURE_JUNK_DOMAINS) -> bool:
+    """Return whether normalized `text` contains any pure-junk domain token (or subdomain)."""
+    return _matches_junk_domain(text, frozenset(d.lower() for d in domains))
+
+
+def qr_is_junk(urls: Sequence[str], domains: Sequence[str] = junk_domains.PURE_JUNK_DOMAINS) -> bool:
+    """Return whether any decoded QR URL matches a junk prefix or pure-junk domain."""
+    return _qr_is_junk(urls, frozenset(d.lower() for d in domains))
+
+
 def domain_or_qr_junk(
     text: str,
     urls: Sequence[str],
