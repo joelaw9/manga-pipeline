@@ -23,6 +23,7 @@ TYPEDDICT_ORIGINS = frozenset({("typing", "TypedDict"), ("typing_extensions", "T
 # Branch-only allowlist of unwired junk-redesign modules during staged cutover (removed before merge to main).
 REDESIGN_IN_PROGRESS: tuple[str, ...] = (
     "manga_pipeline/junk/canvas.py",
+    "manga_pipeline/junk/convert_decisions.py",
     "manga_pipeline/junk/keys.py",
     "manga_pipeline/junk/seams.py",
     "manga_pipeline/junk/segment.py",
