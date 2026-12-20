@@ -20,22 +20,23 @@ def knowledge(conn):
     with db.transaction(conn):
         a1 = one(conn, "INSERT INTO act (command, at) VALUES ('decide 1', %s) RETURNING id", (AT,))
         a2 = one(conn, "INSERT INTO act (command, at, undoes) VALUES ('undo 1', %s, %s) RETURNING id", (AT, a1))
+        # Insert d1 referencing d2 (id=2) first so the forward self-FK sits ahead of its target in heap order.
         d1 = one(
             conn,
-            """INSERT INTO decision (series_key, nature, determiner, decided_at, command, images, written_by, active)
-            VALUES ('S', 'junk', 'claude', %s, 'candidate 1', 'S-a-1', %s, TRUE) RETURNING id""",
+            """INSERT INTO decision (id, series_key, nature, determiner, decided_at, command, images, written_by,
+                superseded_by, active)
+            VALUES (1, 'S', 'junk', 'claude', %s, 'candidate 1', 'S-a-1', %s, 2, FALSE) RETURNING id""",
             (AT, a1),
         )
         d2 = one(
             conn,
-            """INSERT INTO decision (series_key, nature, determiner, decided_at, command, images, written_by,
+            """INSERT INTO decision (id, series_key, nature, determiner, decided_at, command, images, written_by,
                 superseded_by, active, tags)
-            VALUES ('S', 'contains junk', 'human', %s, 'redecide 1', 'S-a-1', %s, NULL, TRUE, ARRAY['no-train'])
+            VALUES (2, 'S', 'contains junk', 'human', %s, 'redecide 1', 'S-a-1', %s, NULL, TRUE, ARRAY['no-train'])
             RETURNING id""",
             (AT, a2),
         )
-        # Forward self-FK (id=1 superseded_by=2) tests row-order independence during COPY restore.
-        conn.execute("UPDATE decision SET superseded_by = %s, active = FALSE WHERE id = %s", (d2, d1))
+        conn.execute("SELECT setval(pg_get_serial_sequence('decision', 'id'), 2)")
         d3 = one(
             conn,
             """INSERT INTO decision (series_key, nature, determiner, decided_at, found_by, resolves, geometry,

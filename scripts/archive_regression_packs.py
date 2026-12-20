@@ -1,7 +1,7 @@
 """Archive immutable pre-conversion originals, frozen metadata, and frozen junk knowledge for E2E regression packs.
 
 Reads everything from 1 `db.read_only_snapshot(cfg)` so `manifest.json`, `knowledge/oracle.json`,
-`knowledge/<table>.copy` (`backup.TABLES` in `columns.txt`), and `knowledge/junk_decision_embedding.copy`
+`knowledge/<table>.copy` (`LEGACY_TABLES` in `columns.txt`), and `knowledge/junk_decision_embedding.copy`
 (`embedding_columns.txt`) come from the exact same database snapshot. Copies each pre-conversion CBZ via
 `archive.stream_copy` and verifies size, SHA-256, and `archive.pages_digest`. Never modifies production
 `paths.retention`, `paths.library`, or the database.

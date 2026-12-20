@@ -170,7 +170,7 @@ def test_clean_suwayomi_name_strips_extension_and_dedup_suffix(filename, expecte
 
 @budget(3.0, load="db")
 def test_archive_packs_writes_manifest_originals_override_and_restorable_knowledge(tmp_path):
-    """Archives 1 synthetic series from PG and proves originals, override, oracle, and backup.restore work."""
+    """Archives 1 synthetic series from PG and proves originals, override, oracle, and restore_legacy work."""
     src_cfg = builders.site_cfg(tmp_path / "src")
     with closing(db.connect(src_cfg)) as conn:
         sid, pf_id, ret_file = _seed_source_series(src_cfg, conn)
