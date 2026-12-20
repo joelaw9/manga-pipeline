@@ -406,7 +406,7 @@ def semantic_match(
             msg = f"CLIP embedding dim {emb.shape[0]} != bank dim {bank.matrix.shape[1]}"
             raise ValueError(msg)
         reasons, cited, own_series = _semantic_knn_hits(emb, series_key, bank)
-    if kind == "page":
+    if kind in ("page", "leaf"):
         prob = lin_prob(emb, spec.lin_w, spec.lin_b)
         if prob >= SEMANTIC_PAGE_LIN_MIN:
             reasons.append(f"CLIP linear score {prob:.3f} ({spec.model_id})")

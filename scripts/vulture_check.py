@@ -24,6 +24,7 @@ TYPEDDICT_ORIGINS = frozenset({("typing", "TypedDict"), ("typing_extensions", "T
 REDESIGN_IN_PROGRESS: tuple[str, ...] = (
     "manga_pipeline/junk/canvas.py",
     "manga_pipeline/junk/convert_decisions.py",
+    "manga_pipeline/junk/decision_store.py",
     "manga_pipeline/junk/keys.py",
     "manga_pipeline/junk/seams.py",
     "manga_pipeline/junk/segment.py",
