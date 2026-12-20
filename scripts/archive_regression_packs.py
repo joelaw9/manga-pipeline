@@ -1,7 +1,7 @@
 """Archive immutable pre-conversion originals, frozen metadata, and frozen junk knowledge for E2E regression packs.
 
 Reads everything from 1 `db.read_only_snapshot(cfg)` so `manifest.json`, `knowledge/oracle.json`,
-`knowledge/<table>.copy` (`backup.TABLES` in `columns.txt`), and `knowledge/junk_decision_embedding.copy`
+`knowledge/<table>.copy` (`LEGACY_TABLES` in `columns.txt`), and `knowledge/junk_decision_embedding.copy`
 (`embedding_columns.txt`) come from the exact same database snapshot. Copies each pre-conversion CBZ via
 `archive.stream_copy` and verifies size, SHA-256, and `archive.pages_digest`. Never modifies production
 `paths.retention`, `paths.library`, or the database.
@@ -23,7 +23,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 from manga_pipeline import archive, config, db, names
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.junk import backup, ml_scorer
+from manga_pipeline.junk import ml_scorer
 
 SCHEMA_VERSION = 1
 MANIFEST_FILE = "manifest.json"
@@ -382,17 +382,22 @@ def _copy_table(
         raise
 
 
+# Temporary B1 legacy-pack table list (removed in Phase 5 when archiver ports to the redesign tables).
+LEGACY_TABLES = ("junk_act", "junk_decision", "junk_act_row", "junk_seen", "junk_watermark")
+COLUMNS_FILE = "columns.txt"
+
+
 def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str) -> None:
-    """Export backup.TABLES (`columns.txt`) and filtered `junk_decision_embedding` (`embedding_columns.txt`)."""
+    """Export LEGACY_TABLES (`columns.txt`) and filtered `junk_decision_embedding` (`embedding_columns.txt`)."""
     knowledge_dir.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
-    for table in backup.TABLES:
+    for table in LEGACY_TABLES:
         cols = _table_columns(conn, table)
         lines.append(f"{table}: {', '.join(cols)}")
         _copy_table(conn, table, cols, knowledge_dir / f"{table}.copy")
-    col_part = knowledge_dir / f"{backup.COLUMNS_FILE}.part"
+    col_part = knowledge_dir / f"{COLUMNS_FILE}.part"
     col_part.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
-    col_part.replace(knowledge_dir / backup.COLUMNS_FILE)
+    col_part.replace(knowledge_dir / COLUMNS_FILE)
 
     emb_cols = _table_columns(conn, EMBEDDING_TABLE)
     emb_where = sql.SQL("clip_sha256 = {}").format(sql.Literal(clip_sha256)) if clip_sha256 else sql.SQL("false")
@@ -740,17 +745,17 @@ def _check_copy_file(path: Path) -> str | None:
 
 
 def _verify_knowledge(knowledge_dir: Path) -> list[str]:
-    """Verify `columns.txt` (strictly `backup.TABLES`), `embedding_columns.txt`, `.copy` headers, and `oracle.json`."""
+    """Verify `columns.txt` (strictly `LEGACY_TABLES`), `embedding_columns.txt`, `.copy` headers, and `oracle.json`."""
     problems: list[str] = []
-    col_path = knowledge_dir / backup.COLUMNS_FILE
+    col_path = knowledge_dir / COLUMNS_FILE
     if not col_path.is_file():
         problems.append(f"missing {col_path}")
     else:
         tables = [line.partition(": ")[0] for line in col_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if sorted(tables) != sorted(backup.TABLES):
-            problems.append(f"{col_path} tables {tables} != {list(backup.TABLES)}")
+        if sorted(tables) != sorted(LEGACY_TABLES):
+            problems.append(f"{col_path} tables {tables} != {list(LEGACY_TABLES)}")
         problems.extend(
-            err for table in backup.TABLES if (err := _check_copy_file(knowledge_dir / f"{table}.copy")) is not None
+            err for table in LEGACY_TABLES if (err := _check_copy_file(knowledge_dir / f"{table}.copy")) is not None
         )
 
     emb_col = knowledge_dir / EMBEDDING_COLUMNS_FILE
