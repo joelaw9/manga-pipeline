@@ -1,8 +1,8 @@
 """Wording keys and length-bucketed fuzzy lookup (SPEC "Junk decisions", Units & Proposals; Phase 1.3).
 
-Wraps `ocr.normalize` and `rapidfuzz.distance.Indel.normalized_similarity` (identical to `difflib.SequenceMatcher`
-ratio on positive pairs at ~1,400x-3,000x speedup; measured in `phase1/wordings.json`) with exact integer length
-bounds for `WORDING_RATIO = 0.8` and width-normalized height gating (`WORDING_HEIGHT_SHARE = 0.15`).
+Wraps `ocr.normalize` and `rapidfuzz.distance.Indel` (exact LCS edit distance, identical to `difflib.SequenceMatcher`
+ratio on positive pairs in `phase1/wordings.json` at ~1,400x-3,000x speedup) with exact integer length bounds for
+`WORDING_RATIO = 0.8` and width-normalized height gating (`WORDING_HEIGHT_SHARE = 0.15`).
 """
 
 import math
@@ -15,13 +15,14 @@ from rapidfuzz.distance import Indel
 from manga_pipeline.junk import ocr
 
 WORDING_MIN_CHARS = 12
-WORDING_RATIO = 0.8  # exact integer bound: 3 * min(la, lb) >= 2 * max(la, lb)
+_RATIO_NUM, _RATIO_DEN = 4, 5  # single source of truth for WORDING_RATIO = 0.8
+WORDING_RATIO = _RATIO_NUM / _RATIO_DEN
 WORDING_HEIGHT_SHARE = 0.15  # Step 0 (phase1/wordings.json): keeps 115/123 same-card, blocks 14/16 glued mixed
-NORMALIZED_WIDTH = 1000
+NORMALIZED_WIDTH = ocr.WIDTH
 
 
 class WordingEntry(NamedTuple):
-    """Stored decision wording key and its width-normalized unit height (rows at 1000 px width)."""
+    """Stored decision wording key (pre-normalized) and its width-normalized unit height (rows at `ocr.WIDTH`)."""
 
     decision_id: int
     wording: str
@@ -37,20 +38,43 @@ class WordingMatch(NamedTuple):
 
 
 def _check_positive(name: str, value: int) -> None:
-    if value <= 0:
-        msg = f"{name} must be positive, got {value}"
+    if isinstance(value, bool) or value <= 0:
+        msg = f"{name} must be a positive integer, got {value!r}"
         raise ValueError(msg)
 
 
 def _check_share(share: float) -> None:
-    if not math.isfinite(share) or share < 0:
+    if isinstance(share, bool) or not math.isfinite(share) or share < 0:
         msg = f"height share must be finite and >= 0, got {share!r}"
         raise ValueError(msg)
 
 
-def _max_indel_distance(la: int, lb: int) -> int:
-    """Exact integer edit-distance ceiling for `WORDING_RATIO = 0.8` (`4/5`): `5 * d <= la + lb`."""
-    return (la + lb) // 5
+def _check_normalized(text: str) -> None:
+    if text != ocr.normalize(text):
+        msg = f"wording must be pre-normalized via ocr.normalize, got {text!r}"
+        raise ValueError(msg)
+
+
+def _length_bounds(length: int) -> tuple[int, int]:
+    """Exact inclusive integer length range for `WORDING_RATIO = _RATIO_NUM / _RATIO_DEN`."""
+    span = 2 * _RATIO_DEN - _RATIO_NUM
+    min_len = max(WORDING_MIN_CHARS, (_RATIO_NUM * length + span - 1) // span)
+    max_len = (span * length) // _RATIO_NUM
+    return min_len, max_len
+
+
+def _indel_match_ratio(a: str, b: str) -> float | None:
+    """Return Indel similarity ratio when `Indel.distance(a, b) <= max_dist`, else None.
+
+    Uses integer `score_cutoff` instead of `normalized_similarity(..., score_cutoff=0.8)` because rapidfuzz returns
+    `0.0` for `score_cutoff=0.8` on exact `(12, 18)` distance `6` (`1.0 - 6/30 == 0.8`).
+    """
+    total = len(a) + len(b)
+    max_dist = (total * (_RATIO_DEN - _RATIO_NUM)) // _RATIO_DEN
+    dist = Indel.distance(a, b, score_cutoff=max_dist)
+    if dist > max_dist:
+        return None
+    return 1.0 - dist / total
 
 
 def normalize_wording(text: str) -> str:
@@ -65,34 +89,15 @@ def wording_key(text: str) -> str | None:
 
 
 def normalize_height(rows: int, canvas_width: int) -> int:
-    """Scale a unit's row height to `NORMALIZED_WIDTH` px width (minimum 1)."""
+    """Scale a unit's row height to `NORMALIZED_WIDTH` px width (minimum 1, banker's rounding via `round`)."""
     _check_positive("rows", rows)
     _check_positive("canvas_width", canvas_width)
     return max(1, round(rows * NORMALIZED_WIDTH / canvas_width))
 
 
 def wording_ratio(a: str, b: str) -> float:
-    """Indel normalized similarity ratio in `[0.0, 1.0]` (matches `SequenceMatcher.ratio` on ordered LCS)."""
+    """Exact LCS Indel similarity ratio in `[0.0, 1.0]` for pre-normalized strings."""
     return float(Indel.normalized_similarity(a, b))
-
-
-def _length_compatible(la: int, lb: int) -> bool:
-    """Exact integer length bound for `WORDING_RATIO = 0.8`: `2 * min / (la + lb) >= 4 / 5`."""
-    return 3 * min(la, lb) >= 2 * max(la, lb)
-
-
-def _indel_match_ratio(a: str, b: str) -> float | None:
-    """Return Indel similarity ratio if `5 * Indel.distance(a, b) <= len(a) + len(b)`, else None.
-
-    Uses integer `score_cutoff=(len(a) + len(b)) // 5` instead of `normalized_similarity(..., score_cutoff=0.8)`
-    because rapidfuzz truncates `floor((1.0 - 0.8) * 30) = 5`, falsely rejecting exact `(12, 18)` ratio `0.80`.
-    """
-    total = len(a) + len(b)
-    max_dist = _max_indel_distance(len(a), len(b))
-    dist = Indel.distance(a, b, score_cutoff=max_dist)
-    if dist > max_dist:
-        return None
-    return 1.0 - dist / total
 
 
 def height_within_share(
@@ -116,25 +121,34 @@ def wording_matches(
     unit_height: int | None = None,
     height_share: float = WORDING_HEIGHT_SHARE,
 ) -> bool:
-    """Return True when two wording keys match at `>= WORDING_RATIO` and (if given) pass the height gate."""
+    """Return True when two pre-normalized wording keys match at `>= WORDING_RATIO` and pass any height gate.
+
+    Returns False when either string is shorter than `WORDING_MIN_CHARS`; raises `ValueError` if only 1 height is given.
+    """
     if (stored_height is None) != (unit_height is None):
         msg = "stored_height and unit_height must both be provided or both be None"
         raise ValueError(msg)
-    _check_share(height_share)
-    if (
-        stored_height is not None
-        and unit_height is not None
-        and not height_within_share(stored_height, unit_height, share=height_share)
-    ):
-        return False
+    if stored_height is not None and unit_height is not None:
+        if not height_within_share(stored_height, unit_height, share=height_share):
+            return False
+    else:
+        _check_share(height_share)
     la, lb = len(stored), len(unit)
-    if la < WORDING_MIN_CHARS or lb < WORDING_MIN_CHARS or not _length_compatible(la, lb):
+    if la < WORDING_MIN_CHARS or lb < WORDING_MIN_CHARS:
+        return False
+    min_len, max_len = _length_bounds(la)
+    if not (min_len <= lb <= max_len):
         return False
     return _indel_match_ratio(stored, unit) is not None
 
 
 class WordingIndex:
-    """Length-bucketed index for fuzzy wording lookups with exact integer length bounds at `WORDING_RATIO`."""
+    """Length-bucketed index for fuzzy wording lookups with exact integer length bounds at `WORDING_RATIO`.
+
+    `lookup` returns all matches (both `within_height=True` and `within_height=False`) so callers can distinguish
+    direct wording lookups (`within_height=True`) from size-mismatch proposal reasons (`within_height=False`) in
+    1 scan.
+    """
 
     def __init__(
         self,
@@ -142,15 +156,16 @@ class WordingIndex:
         *,
         height_share: float = WORDING_HEIGHT_SHARE,
     ) -> None:
-        """Build an index over `entries`, validating minimum length, positive heights, and `height_share`."""
+        """Build an index over pre-normalized `entries`, validating length, normalization, heights, and share."""
         _check_share(height_share)
-        self._height_share = height_share
+        self._height_factor = 1 + Decimal(str(height_share))
         self._buckets: dict[int, list[WordingEntry]] = {}
         for entry in entries:
             self.add(entry)
 
     def add(self, entry: WordingEntry) -> None:
-        """Validate and insert 1 stored wording entry into its length bucket."""
+        """Validate and insert 1 pre-normalized stored wording entry into its length bucket."""
+        _check_normalized(entry.wording)
         if len(entry.wording) < WORDING_MIN_CHARS:
             msg = f"wording must be at least {WORDING_MIN_CHARS} characters, got {len(entry.wording)}"
             raise ValueError(msg)
@@ -158,14 +173,18 @@ class WordingIndex:
         self._buckets.setdefault(len(entry.wording), []).append(entry)
 
     def lookup(self, wording: str, unit_height: int) -> list[WordingMatch]:
-        """Return all matching entries sorted by `(-ratio, decision_id)`, tagged with `within_height`."""
+        """Return all matching entries for pre-normalized `wording`, sorted by `(-ratio, decision_id)`.
+
+        Returns `[]` when `wording` is shorter than `WORDING_MIN_CHARS`.
+        """
         _check_positive("unit_height", unit_height)
+        _check_normalized(wording)
         length = len(wording)
         if length < WORDING_MIN_CHARS:
             return []
-        min_len = max(WORDING_MIN_CHARS, (2 * length + 2) // 3)
-        max_len = (3 * length) // 2
+        min_len, max_len = _length_bounds(length)
         matches: list[WordingMatch] = []
+        unit_dec = Decimal(unit_height)
         for blen in range(min_len, max_len + 1):
             bucket = self._buckets.get(blen)
             if not bucket:
@@ -173,7 +192,7 @@ class WordingIndex:
             for entry in bucket:
                 ratio = _indel_match_ratio(wording, entry.wording)
                 if ratio is not None:
-                    within = height_within_share(entry.unit_height, unit_height, share=self._height_share)
+                    within = unit_dec <= Decimal(entry.unit_height) * self._height_factor
                     matches.append(WordingMatch(entry.decision_id, ratio, within))
         matches.sort(key=lambda m: (-m.ratio, m.decision_id))
         return matches
