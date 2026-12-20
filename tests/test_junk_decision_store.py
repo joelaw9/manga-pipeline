@@ -173,11 +173,27 @@ def test_upsert_option_a_free_leaf_kept_block_and_supersede(tmp_path):
         ).fetchall()
         assert [tuple(r) for r in act_entries] == [(sup_res.decision_id, "wrote")]
 
-        # Supersede import row: inherits no-train; reviewed carried only on same nature.
+
+@budget(load="db")
+def test_upsert_supersede_requires_act_and_inherits_tags(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        r1 = decision_store.upsert(
+            conn, DecisionWrite("s1", "junk", "claude", "2026-12-20T00:00:00Z", (KeySpec("signature", SIG_B),))
+        )
+        assert r1.decision_id is not None
+        act_sup = decision_store.new_act(conn, "junk decide", "2026-12-20T00:03:00Z")
+        # Supersede import row: requires act_id; inherits no-train; reviewed carried only on same nature.
         imp_same = _seed_import_row(conn, "junk", SIG_D, tags=("no-train", "reviewed"))
+        with pytest.raises(ValueError, match="requires act_id"):
+            decision_store.upsert(
+                conn,
+                DecisionWrite("s1", "junk", "claude", "2026-12-20T00:04:00Z", (KeySpec("signature", SIG_D),)),
+            )
         res_same = decision_store.upsert(
             conn,
             DecisionWrite("s1", "junk", "claude", "2026-12-20T00:04:00Z", (KeySpec("signature", SIG_D),)),
+            act_id=act_sup,
         )
         assert res_same.decision_id is not None
         assert res_same.superseded_ids == (imp_same,)
@@ -190,12 +206,35 @@ def test_upsert_option_a_free_leaf_kept_block_and_supersede(tmp_path):
         res_diff = decision_store.upsert(
             conn,
             DecisionWrite("s1", "content", "claude", "2026-12-20T00:05:00Z", (KeySpec("signature", sig_e),)),
+            act_id=act_sup,
         )
         assert res_diff.decision_id is not None
         assert res_diff.superseded_ids == (imp_diff,)
         diff_row = decision_store.get(conn, res_diff.decision_id)
         assert diff_row is not None
         assert diff_row.tags == ("no-train",)
+
+        # All-kept no-op; supersede=True requires act_id and can flip a claude decision.
+        noop = decision_store.upsert(
+            conn,
+            DecisionWrite("s1", "content", "human", "2026-12-20T00:06:00Z", (KeySpec("signature", SIG_B),)),
+        )
+        assert noop.decision_id is None
+        assert [k.key_value for k in noop.kept_keys] == [SIG_B]
+        with pytest.raises(ValueError, match="requires act_id"):
+            decision_store.upsert(
+                conn,
+                DecisionWrite("s1", "content", "human", "2026-12-20T00:06:00Z", (KeySpec("signature", SIG_B),)),
+                supersede=True,
+            )
+        flipped = decision_store.upsert(
+            conn,
+            DecisionWrite("s1", "content", "human", "2026-12-20T00:06:00Z", (KeySpec("signature", SIG_B),)),
+            act_id=act_sup,
+            supersede=True,
+        )
+        assert flipped.decision_id is not None
+        assert flipped.superseded_ids == (r1.decision_id,)
 
 
 @budget(load="db")
@@ -279,6 +318,33 @@ def test_active_on_rejects_wording_set_no_train_and_template_validation(tmp_path
                 ),
             )
 
+        with pytest.raises(ValueError, match="search template"):
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "content",
+                    "human",
+                    "2026-12-20T00:07:00Z",
+                    (KeySpec("template", _badge_key_and_geom()[0]),),
+                    found_by="search",
+                    geometry=_badge_key_and_geom()[1],
+                ),
+            )
+        with pytest.raises(ValueError, match="search template"):
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "junk",
+                    "human",
+                    "2026-12-20T00:07:00Z",
+                    (KeySpec("template", _badge_key_and_geom()[0]),),
+                    found_by="search",
+                    geometry=_badge_key_and_geom()[1],
+                    tags=("no-train",),
+                ),
+            )
         b_key, b_geom = _badge_key_and_geom()
         b_id = decision_store.upsert(
             conn,
@@ -525,3 +591,105 @@ def test_ml_scorer_accepts_leaf_kind_and_search_templates(tmp_path):
         hit = ml_scorer.semantic_match(emb, "s1", "leaf", bank, spec)
         assert hit is not None
         assert any("CLIP linear score" in r for r in hit.reasons)
+
+
+@budget(load="db")
+def test_agreement_boundaries_and_short_content_dissenter(tmp_path):
+    cfg = site_cfg(tmp_path)
+    base = 0x1234_5678_9ABC_DEF0
+    sig0 = _sig(base, aspect=0.7)
+    sig_h1 = _sig(_flip_bits(base, 1), aspect=0.7)
+    sig_h8 = _sig(_flip_bits(base, 8), aspect=0.7)
+    sig_h9 = _sig(_flip_bits(base, 9), aspect=0.7)
+    sig_c1 = _sig(0x0F0F_0F0F_1111_2222, aspect=0.7)
+    sig_cj = _sig(0x5555_5555_AAAA_BBBB, aspect=0.7)
+    sig_own_n = _sig(0x9999_0000_FFFF_1111, aspect=0.7)
+    w_query = "read at example1"  # 16 chars
+    w_short_content = "read at example"  # 15 chars: matches w_query at ratio 0.968!
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s2",
+                    "junk",
+                    "claude",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", sig0), KeySpec("wording", w_query, 400)),
+                ),
+            )
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s3",
+                    "junk",
+                    "claude",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0xAAAA_BBBB_CCCC_DDDD, aspect=0.7)), KeySpec("wording", w_query, 400)),
+                ),
+            )
+            # ML decision on s4 must not satisfy 2-series agreement or near.
+            decision_store.upsert(
+                conn,
+                DecisionWrite("s4", "junk", "ml", "2026-12-20T00:00:00Z", (KeySpec("signature", sig_h1),)),
+            )
+            # 1-series content signature must not agree; contains junk from 2 series must not agree.
+            decision_store.upsert(
+                conn, DecisionWrite("s2", "content", "claude", "2026-12-20T00:00:00Z", (KeySpec("signature", sig_c1),))
+            )
+            for s in ("s2", "s3"):
+                decision_store.upsert(
+                    conn,
+                    DecisionWrite(s, "contains junk", "human", "2026-12-20T00:00:00Z", (KeySpec("signature", sig_cj),)),
+                )
+            # Own-series junk for near cap (8 vs 9) and live-match suppression (<=6).
+            own_id = decision_store.upsert(
+                conn,
+                DecisionWrite("s1", "junk", "claude", "2026-12-20T00:00:00Z", (KeySpec("signature", sig_own_n),)),
+            ).decision_id
+            assert own_id is not None
+
+        dec = decision_store.Decisions(conn, "s1")
+        with pytest.raises(ValueError, match="unit_kind"):
+            dec.decide_unit("page", sig=images.sig_from_str(sig0))
+        # 1 non-ML other series: leaf agrees, page_end h0 agrees, page_end h1 rejected, block rejected.
+        assert dec.decide_unit("leaf", sig=images.sig_from_str(sig_h1)) is not None
+        assert dec.decide_unit("page_end", sig=images.sig_from_str(sig0)) is not None
+        assert dec.decide_unit("page_end", sig=images.sig_from_str(sig_h1)) is None
+        assert dec.decide_unit("block", sig=images.sig_from_str(sig0)) is None
+        assert dec.decide_unit("block", sig=images.sig_from_str(sig_c1)) is None
+        assert dec.decide_unit("block", sig=images.sig_from_str(sig_cj)) is None
+        # Own-series near: cap 8 matches, cap 9 misses, live match suppresses near.
+        assert dec.near(images.sig_from_str(_sig(_flip_bits(0x9999_0000_FFFF_1111, 8), aspect=0.7))) is not None
+        assert dec.near(images.sig_from_str(_sig(_flip_bits(0x9999_0000_FFFF_1111, 9), aspect=0.7))) is None
+        assert dec.near(images.sig_from_str(_sig(_flip_bits(0x9999_0000_FFFF_1111, 4), aspect=0.7))) is None
+        assert dec.near(images.sig_from_str(sig_h8)) is None
+        assert dec.near(images.sig_from_str(sig_h9)) is None
+
+        # Wording agrees across 2 junk series before 15-char content dissenter is added.
+        w_ok = dec.decide_unit("block", wording=w_query, unit_height=400)
+        assert w_ok is not None
+        assert w_ok.matched_by == "agreement"
+
+        # M1: 15-char content wording in s4 MUST break unanimity on 16-char query!
+        with db.transaction(conn):
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s4",
+                    "content",
+                    "claude",
+                    "2026-12-20T00:01:00Z",
+                    (
+                        KeySpec("signature", _sig(0x2222_3333_4444_5555, aspect=0.7)),
+                        KeySpec("wording", w_short_content, 400),
+                    ),
+                ),
+            )
+        dec2 = decision_store.Decisions(conn, "s1")
+        assert dec2.decide_unit("block", wording=w_query, unit_height=400) is None
+
+        # set_reviewed clears in-process index cache.
+        with db.transaction(conn):
+            decision_store.set_reviewed(conn, own_id, on=True)
+        assert "reviewed" in decision_store.index(conn).by_id[own_id].tags

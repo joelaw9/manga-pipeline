@@ -45,6 +45,7 @@ NATURES = ("content", "junk", "contains junk")
 DECIDERS = ("import", "claude", "human", "ml")
 TAGS = ("bad-segment", "bad-geometry", "bad-text", "hard", "no-train", "reviewed")
 KEY_KINDS = ("signature", "wording", "template")
+UNIT_KINDS = ("leaf", "block", "page_end", "spot")
 FOUND_BY = ("search", "spot")
 NO_TRAIN = "no-train"
 REVIEWED = "reviewed"
@@ -180,6 +181,9 @@ class _SigTable:
             self._by_tiles[n] = (np.array(at, dtype=np.intp)[order], tile_rows[order], by_aspect[order])
 
     def matching(self, sig: images.Signature, *, threshold: int = images.PHASH_THRESHOLD) -> list[DecisionRow]:
+        if threshold > images.PHASH_THRESHOLD:
+            msg = f"threshold {threshold} exceeds images.PHASH_THRESHOLD ({images.PHASH_THRESHOLD})"
+            raise ValueError(msg)
         n = len(sig[0])
         bucket = self._by_tiles.get(n)
         if bucket is None:
@@ -313,12 +317,12 @@ class Index:
         self._sig_bins: dict[tuple[int, int], list[_BinnedSig]] = {}
         self._own_wordings: dict[str, list[keys.WordingEntry]] = {}
         self._other_wording_entries: list[keys.WordingEntry] = []
+        self._other_wording_len: dict[int, int] = {}
         self._own_spots: dict[str, list[tuple[DecisionRow, marks.Template]]] = {}
         self._own_search: dict[str, dict[str, SearchTemplate]] = {}
         self._own_sig_tables: dict[str, _SigTable] = {}
         self._own_wording_idx: dict[str, keys.WordingIndex] = {}
         self._other_wording_idx: keys.WordingIndex | None = None
-        self._all_sig_table: _SigTable | None = None
         self._unsure_exact: set[tuple[str, str, str]] = set()
         self._unsure_sigs: dict[str, list[images.Signature]] = {}
         self._unsure_spots: dict[str, list[marks.Template]] = {}
@@ -348,14 +352,18 @@ class Index:
                 return
             entry = keys.WordingEntry(row.id, key_value, unit_height)
             self._own_wordings.setdefault(row.series_key, []).append(entry)
-            if row.determiner != ML and row.nature != "contains junk" and len(key_value) >= WORDING_AGREE_MIN_LEN:
+            # Keep 12-15-char non-ML wordings in the cross-series index so disagreeing content wordings break unanimity
+            # against 16+-char queries (Decision 3.1(a); _agreed_wording requires len >= WORDING_AGREE_MIN_LEN on
+            # junk supporters).
+            if row.determiner != ML and row.nature != "contains junk":
                 self._other_wording_entries.append(entry)
+                self._other_wording_len[row.id] = len(key_value)
             return
         if key_kind == "template":
             if row.found_by == "spot":
                 tpl = marks.Template.from_key(key_value)
                 self._own_spots.setdefault(row.series_key, []).append((row, tpl))
-            elif row.found_by == "search":
+            elif row.found_by == "search" and row.nature == "junk":
                 parsed = parse_search_template(row, key_value)
                 self._own_search.setdefault(row.series_key, {})[parsed.template_id] = parsed
 
@@ -392,6 +400,10 @@ class Index:
         if self._other_wording_idx is None:
             self._other_wording_idx = keys.WordingIndex(self._other_wording_entries)
         return self._other_wording_idx
+
+    def other_wording_len(self, decision_id: int) -> int:
+        """Return character length of a cross-series wording entry."""
+        return self._other_wording_len.get(decision_id, 0)
 
     def own_spots(self, series_key: str) -> list[tuple[DecisionRow, marks.Template]]:
         """Return active own-series `spot` template decisions."""
@@ -578,8 +590,6 @@ class Decisions:
         return DecisionMatch(row, "template", "own") if row is not None else None
 
     def _agreed_sig(self, unit_kind: str, sig: images.Signature) -> DecisionMatch | None:
-        if self._index.has_unsure_sig(self.series_key, sig):
-            return None
         others = [r for r in self._index.matching_sigs(sig) if r.series_key != self.series_key and r.determiner != ML]
         qualified = _qualify_sig_agreement(unit_kind, sig, others, self._index)
         if not qualified:
@@ -589,8 +599,6 @@ class Decisions:
     def _agreed_wording(self, wording: str, unit_height: int) -> DecisionMatch | None:
         """Decision 3.1(a): `junk` only, >= 2 other non-ML series, `within_height=True`, len >= 16, unanimous."""
         if len(wording) < WORDING_AGREE_MIN_LEN:
-            return None
-        if self._index.has_unsure_wording(self.series_key, wording):
             return None
         hits = [m for m in self._index.other_wording_index().lookup(wording, unit_height) if m.within_height]
         others = [
@@ -603,11 +611,11 @@ class Decisions:
         natures = {r.nature for r, _ in others}
         if natures != {"junk"}:
             return None
-        if len({r.series_key for r, _ in others}) < AGREE_SERIES:
+        supporters = [r for r, _ in others if self._index.other_wording_len(r.id) >= WORDING_AGREE_MIN_LEN]
+        if len({r.series_key for r in supporters}) < AGREE_SERIES:
             return None
-        rows = [r for r, _ in others]
-        ratio = max(rt for _, rt in others)
-        return DecisionMatch(_stand_in(self.series_key, rows), "wording", "agreement", ratio=ratio)
+        ratio = max(rt for r, rt in others if r in supporters)
+        return DecisionMatch(_stand_in(self.series_key, supporters), "wording", "agreement", ratio=ratio)
 
     def _own_hits(
         self,
@@ -673,8 +681,11 @@ class Decisions:
     ) -> DecisionMatch | None:
         """Decide 1 unit across its available keys using spec precedence (local > nature > non-ML > newest).
 
-        `unit_kind` is `'leaf'`, `'block'`, `'page_end'`, or `'spot'`.
+        `unit_kind` must be one of `UNIT_KINDS` (`'leaf'`, `'block'`, `'page_end'`, `'spot'`).
         """
+        if unit_kind not in UNIT_KINDS:
+            msg = f"invalid unit_kind {unit_kind!r}; expected one of {UNIT_KINDS}"
+            raise ValueError(msg)
         own_hits = self._own_hits(sig=sig, wording=wording, unit_height=unit_height, spot=spot)
         if own_hits:
             best_own = _best_row(m.row for m in own_hits)
@@ -746,6 +757,9 @@ def _validate_write(w: DecisionWrite) -> None:
         raise ValueError(msg)
     if NO_TRAIN in w.tags and w.determiner == ML:
         msg = "an ml decision cannot carry the no-train tag"
+        raise ValueError(msg)
+    if w.found_by == "search" and (w.nature != "junk" or NO_TRAIN in w.tags):
+        msg = "a search template decision must be junk without no-train"
         raise ValueError(msg)
     if not w.keys:
         msg = "a decision must carry at least 1 key"
@@ -833,7 +847,8 @@ def _active_row_for_unit_key(conn: db.Connection, series_key: str, key_kind: str
     row = conn.execute(
         sql.SQL("""SELECT {} FROM decision d
             JOIN decision_key k ON k.decision_id = d.id AND k.series_key = d.series_key AND k.active = d.active
-            WHERE d.series_key = %s AND d.active AND k.key_kind = %s AND md5(k.key_value) = md5(%s)
+            WHERE d.series_key = %s AND d.active AND k.active AND k.key_kind IN ('signature', 'template')
+              AND k.key_kind = %s AND md5(k.key_value) = md5(%s)
             ORDER BY d.id DESC LIMIT 1""").format(
             sql.SQL(", ".join(f"d.{c.strip()}" for c in _DECISION_COLS.split(",")))
         ),
@@ -842,10 +857,10 @@ def _active_row_for_unit_key(conn: db.Connection, series_key: str, key_kind: str
     return _row_from_db(row) if row is not None else None
 
 
-def _can_supersede(old: DecisionRow, new_determiner: str) -> bool:
-    if old.determiner == ML:
+def _can_supersede(old: DecisionRow, new_determiner: str, *, supersede: bool) -> bool:
+    if supersede:
         return new_determiner != ML
-    if old.determiner == "import":
+    if old.determiner in (ML, "import"):
         return new_determiner != ML
     return False
 
@@ -907,7 +922,7 @@ def new_act(conn: db.Connection, command: str, at: str, undoes: int | None = Non
 
 
 def _partition_unit_keys(
-    conn: db.Connection, w: DecisionWrite
+    conn: db.Connection, w: DecisionWrite, *, supersede: bool
 ) -> tuple[list[KeySpec], list[KeySpec], set[int], dict[int, DecisionRow]]:
     free_or_sup: list[KeySpec] = []
     kept_keys: list[KeySpec] = []
@@ -919,7 +934,7 @@ def _partition_unit_keys(
         old = _active_row_for_unit_key(conn, w.series_key, k.key_kind, k.key_value)
         if old is None:
             free_or_sup.append(k)
-        elif _can_supersede(old, w.determiner):
+        elif _can_supersede(old, w.determiner, supersede=supersede):
             free_or_sup.append(k)
             sup_rows[old.id] = old
         else:
@@ -938,22 +953,30 @@ def _inherited_tags(w: DecisionWrite, sup_rows: Iterable[DecisionRow]) -> tuple[
     return tags
 
 
-def upsert(conn: db.Connection, w: DecisionWrite, *, act_id: int | None = None) -> UpsertResult:
+def upsert(
+    conn: db.Connection, w: DecisionWrite, *, act_id: int | None = None, supersede: bool = False
+) -> UpsertResult:
     """Write `w` using Option A per-key semantics in the caller's transaction.
 
     - Refuses `determiner == 'import'` (D59) and wording on `'contains junk'` (D72).
-    - For each incoming `signature`/`template` key: if owned by a kept active row (`claude`/`human` when not replaced
-      via an act), that key stays on its owner; free keys and keys owned by supersedeable (`ml`/`import`) rows are
-      written to the new decision.
+    - When `supersede=True`, requires `act_id` and lets non-`ml` writes supersede any active owner (`claude`/`human`
+      included). Otherwise, only `ml`/`import` owners are supersedeable and `claude`/`human` owners are kept.
+    - Requires `act_id` whenever any existing row is superseded so every replacement is traceable to an act.
     - Never drops free unit keys when another key in `w.keys` hits a kept row.
     - Does NOT copy unreplaced keys from superseded rows.
     - Inherits union of `no-train` (never on `ml`) and same-nature `reviewed` from superseded rows.
     """
     db.require_transaction(conn, "upsert")
+    if supersede and act_id is None:
+        msg = "upsert(supersede=True) requires act_id"
+        raise ValueError(msg)
     _validate_write(w)
-    free_or_sup, kept_keys, kept_ids, sup_rows = _partition_unit_keys(conn, w)
+    free_or_sup, kept_keys, kept_ids, sup_rows = _partition_unit_keys(conn, w, supersede=supersede)
     if not free_or_sup:
         return UpsertResult(None, (), (), tuple(kept_keys), tuple(sorted(kept_ids)))
+    if sup_rows and act_id is None:
+        msg = "upsert superseding existing decision(s) requires act_id"
+        raise ValueError(msg)
 
     tags = _inherited_tags(w, sup_rows.values())
     wording_keys = [k for k in w.keys if k.key_kind == "wording"]
@@ -1059,7 +1082,10 @@ def set_no_train(conn: db.Connection, decision_id: int, *, on: bool, act_id: int
 
 
 def set_tags(conn: db.Connection, decision_id: int, tags: Iterable[str]) -> None:
-    """Update non-`no-train` tags in place; refuses any change to `'no-train'`."""
+    """Update non-`no-train` tags in place; refuses any change to `'no-train'`.
+
+    Clears this process's cached index; other long-lived processes observe the change on the next act or decision.
+    """
     db.require_transaction(conn, "set_tags")
     old = get(conn, decision_id)
     if old is None or not old.active:
@@ -1073,16 +1099,21 @@ def set_tags(conn: db.Connection, decision_id: int, tags: Iterable[str]) -> None
         msg = "set_tags cannot change no-train; use set_no_train"
         raise ValueError(msg)
     conn.execute("UPDATE decision SET tags = %s WHERE id = %s", (list(new_tuple), decision_id))
+    _cached.clear()
 
 
 def set_reviewed(conn: db.Connection, decision_id: int, *, on: bool) -> None:
-    """Toggle the `reviewed` tag in place without an act."""
+    """Toggle the `reviewed` tag in place without an act.
+
+    Clears this process's cached index; other long-lived processes observe the change on the next act or decision.
+    """
     db.require_transaction(conn, "set_reviewed")
     old = get(conn, decision_id)
     if old is None or not old.active:
         msg = f"decision {decision_id} is not active"
         raise ValueError(msg)
     conn.execute("UPDATE decision SET tags = %s WHERE id = %s", (list(tagged(old.tags, REVIEWED, on=on)), decision_id))
+    _cached.clear()
 
 
 def ml_retired_matching(conn: db.Connection, series_key: str, sig: images.Signature) -> bool:
@@ -1111,12 +1142,13 @@ _EMB_VERSION_SQL = sql.SQL("""SELECT
     (SELECT count(*) FROM embedding WHERE model_sha = %s),
     (SELECT coalesce(max(images), '') FROM embedding WHERE model_sha = %s),
     (SELECT max(id) FROM decision WHERE determiner <> %s),
-    (SELECT max(id) FROM act)""")
+    (SELECT r.act FROM act_row r JOIN decision d ON d.id = r.decision
+        WHERE d.determiner <> %s ORDER BY r.act DESC LIMIT 1)""")
 _emb_cached: list[tuple[EmbeddingVersion, store.EmbeddingBank]] = []
 
 
 def _emb_version(conn: db.Connection, model_sha: str) -> EmbeddingVersion:
-    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION_SQL, (model_sha, model_sha, ML))
+    db_id, count, max_img, dec_id, act_id = db.one_row(conn, _EMB_VERSION_SQL, (model_sha, model_sha, ML, ML))
     return (
         str(db_id),
         model_sha,
