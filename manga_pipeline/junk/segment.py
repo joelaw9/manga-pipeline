@@ -21,6 +21,7 @@ from manga_pipeline.junk import canvas, seams
 
 SEGMENT_VERSION = 1
 BAND_SEARCH = 0.12  # page-end block reach share of canvas page_th (matches page_units.BAND["band_search"])
+TALL_PAGE_WINDOW = 0.03  # +-3% of page_th around excess (D46 exception, phase1/whole_chapter_tall_funnel.json)
 
 type UnitKind = Literal["block", "leaf"]
 type Ground = Literal["own"]
@@ -47,12 +48,13 @@ class Unit(TypedDict):
 
 @dataclass(frozen=True)
 class SegmentResult:
-    """Output of `segment_chapter`: version, canvas, whole-canvas seams, and signed units."""
+    """Output of `segment_chapter`: version, canvas, whole-canvas seams, tall-page cuts, and signed units."""
 
     version: int
     cv: canvas.Canvas
     canvas_seams: seams.CanvasSeams
     units: tuple[Unit, ...]
+    extra_splits: tuple[int, ...] = ()
 
 
 def _subtract_ranges(lo: int, hi: int, taken: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -106,13 +108,13 @@ def _trim_blank(blank: NDArray[np.bool_], lo: int, hi: int) -> tuple[int, int] |
 def segment_range(
     cv: canvas.Canvas,
     cs: seams.CanvasSeams,
-    lo: int = 0,
-    hi: int | None = None,
+    rows: tuple[int, int] | None = None,
     *,
     taken: Sequence[tuple[int, int]] = (),
+    extra_splits: Sequence[int] = (),
 ) -> list[tuple[int, int]]:
-    """Partition canvas rows `[lo, hi)` minus `taken` at voids and agreed junctions, trimmed of blank rows."""
-    end = cv.height if hi is None else hi
+    """Partition canvas `rows` `[lo, hi)` minus `taken` at voids, agreed junctions, and `extra_splits`."""
+    lo, end = (0, cv.height) if rows is None else rows
     if not (0 <= lo <= end <= cv.height):
         msg = f"canvas range [{lo}, {end}) out of bounds for height {cv.height}"
         raise ValueError(msg)
@@ -120,10 +122,15 @@ def segment_range(
         if not (0 <= a < b <= cv.height):
             msg = f"taken range [{a}, {b}) out of bounds or empty for height {cv.height}"
             raise ValueError(msg)
+    for r in extra_splits:
+        if not (0 <= r <= cv.height):
+            msg = f"extra split row {r} out of bounds for height {cv.height}"
+            raise ValueError(msg)
     if lo == end:
         return []
     kept = _subtract_ranges(lo, end, taken)
-    split = _split_at_boundaries(kept, cs.voids, cs.agreed_junctions)
+    boundaries = tuple(sorted({*cs.agreed_junctions, *extra_splits})) if extra_splits else cs.agreed_junctions
+    split = _split_at_boundaries(kept, cs.voids, boundaries)
     out: list[tuple[int, int]] = []
     for a, b in split:
         trimmed = _trim_blank(cs.blank, a, b)
@@ -150,7 +157,7 @@ def _page_end_tag(
     is_first: bool,
     is_last: bool,
 ) -> PageEnd | None:
-    """Return `'top'` or `'bottom'` for a page-end block on a tall end-zone page (inv. D10), else None."""
+    """Return `'top'` or `'bottom'` for a page-end block on a tall non-stitched page (inv. D10), else None."""
     if cv.split is not None or cv.page_shape is None:
         return None
     p = cv.pages[page_pos]
@@ -312,17 +319,110 @@ class _BlockSigner:
             self._maybe_void = False
 
 
+@dataclass(frozen=True)
+class _TallCandidate:
+    dist: float
+    neg_rank: tuple[int, int, float]
+    cut: int
+    is_void: bool
+
+
+def _tall_candidate(
+    span: tuple[int, int],
+    target: float,
+    side: PageEnd,
+    *,
+    is_gap: bool,
+    row: int,
+) -> tuple[float, int]:
+    start, end = span
+    if is_gap:
+        cut = end if side == "top" else start
+        dist = 0.0 if start <= target <= end else float(min(abs(start - target), abs(end - target)))
+        return dist, cut
+    return abs(float(row) - target), row
+
+
+def _pick_tall_side(
+    voids: Sequence[tuple[int, int]],
+    interior: Sequence[seams.Seam],
+    page_bounds: tuple[int, int],
+    page_th: float,
+    side: PageEnd,
+) -> _TallCandidate | None:
+    p_top, p_end = page_bounds
+    excess = (p_end - p_top) - page_th
+    target = p_top + excess if side == "top" else p_end - excess
+    reach = excess + round(page_th * BAND_SEARCH)
+    win = round(page_th * TALL_PAGE_WINDOW)
+    found: list[_TallCandidate] = []
+    for vs, ve in voids:
+        dist, cut = _tall_candidate((vs, ve), target, side, is_gap=True, row=(vs + ve) // 2)
+        in_reach = (p_top < cut <= p_top + reach) if side == "top" else (p_end - reach <= cut < p_end)
+        if in_reach and dist <= win:
+            found.append(_TallCandidate(dist, (-5, -(ve - vs), 0.0), cut, is_void=True))
+    for s in interior:
+        is_gap = "gutter" in s["kinds"]
+        dist, cut = _tall_candidate((s["start"], s["end"]), target, side, is_gap=is_gap, row=s["row"])
+        in_reach = (p_top < cut <= p_top + reach) if side == "top" else (p_end - reach <= cut < p_end)
+        if in_reach and dist <= win:
+            rk = seams.strength(s)
+            found.append(_TallCandidate(dist, (-rk[0], -rk[1], -rk[2]), cut, is_void=False))
+    if not found:
+        return None
+    return min(found, key=lambda c: (c.dist, c.neg_rank))
+
+
+def _tall_page_splits(
+    cv: canvas.Canvas,
+    cs: seams.CanvasSeams,
+    cache: dict[str, Image.Image],
+) -> tuple[int, ...]:
+    """Find whole-chapter interior seam splits within +-3% of `excess` on tall non-stitched `pages` pages (D46)."""
+    if cv.split is not None or cv.page_shape is None or not cv.pages:
+        return ()
+    page_th = cv.width * cv.page_shape
+    tol_h = page_th * (1 + strip.SLICE_REPAIR["band_tolerance"])
+    first_set = set(cv.end_zones.first_pages)
+    last_set = set(cv.end_zones.last_pages)
+    cuts: set[int] = set()
+    for pos, p in enumerate(cv.pages):
+        if p["th"] <= tol_h:
+            continue
+        p_top, p_end = p["top"], p["top"] + p["th"]
+        page_voids = [(vs, ve) for vs, ve in cs.voids if p_top < vs and ve < p_end]
+        interior = seams.interior_seams(cv, p_top, p_end, canvas_seams=cs, cache=cache)
+        top = _pick_tall_side(page_voids, interior, (p_top, p_end), page_th, "top")
+        bot = _pick_tall_side(page_voids, interior, (p_top, p_end), page_th, "bottom")
+        chosen: list[_TallCandidate] = []
+        if top is not None and bot is not None:
+            if top.cut < bot.cut:
+                chosen.extend((top, bot))
+            else:
+                top_key = (top.dist, 0 if pos in first_set else 1)
+                bot_key = (bot.dist, 0 if pos in last_set else 1)
+                chosen.append(top if top_key <= bot_key else bot)
+        elif top is not None:
+            chosen.append(top)
+        elif bot is not None:
+            chosen.append(bot)
+        for cand in chosen:
+            if not cand.is_void:
+                cuts.add(cand.cut)
+    return tuple(sorted(cuts))
+
+
 def _assign_page_ends(
     cv: canvas.Canvas,
     cs: seams.CanvasSeams,
     blocks: Sequence[Unit],
-    ez_set: set[int],
     *,
     taken: Sequence[tuple[int, int]] = (),
 ) -> None:
+    """Tag geometric `page_end` blocks on tall non-stitched `pages` pages across the whole chapter."""
     for u in blocks:
         pos = _containing_page_pos(cv, u["rows"])
-        if pos is None or pos not in ez_set:
+        if pos is None:
             continue
         p = cv.pages[pos]
         b0, b1 = u["rows"]
@@ -426,8 +526,9 @@ def segment_chapter(
     next_id = len(leaves)
     blocks: list[Unit] = []
     cache: dict[str, Image.Image] = {}
+    extra_splits = _tall_page_splits(cv, cs, cache)
 
-    for b0, b1 in segment_range(cv, cs):
+    for b0, b1 in segment_range(cv, cs, extra_splits=extra_splits):
         # Exact-fill dedup (spec "Units"): drop a block that fills a leaf's page identically.
         pos = _containing_page_pos(cv, (b0, b1))
         if pos is not None and pos in leaf_by_pos:
@@ -445,8 +546,14 @@ def segment_chapter(
         blocks.append(unit)
         next_id += 1
 
-    _assign_page_ends(cv, cs, blocks, ez_set)
-    return SegmentResult(version=SEGMENT_VERSION, cv=cv, canvas_seams=cs, units=(*leaves, *blocks))
+    _assign_page_ends(cv, cs, blocks)
+    return SegmentResult(
+        version=SEGMENT_VERSION,
+        cv=cv,
+        canvas_seams=cs,
+        units=(*leaves, *blocks),
+        extra_splits=extra_splits,
+    )
 
 
 def resegment_range(
@@ -464,16 +571,14 @@ def resegment_range(
     if result.units and next_id <= max(u["id"] for u in result.units):
         msg = f"next_id ({next_id}) must exceed existing max unit id"
         raise ValueError(msg)
-    lo, hi = rows
     cv, cs = result.cv, result.canvas_seams
-    ez_set = {*cv.end_zones.first_pages, *cv.end_zones.last_pages}
     leaf_by_page = {
         u["page_index"]: u["id"] for u in result.units if u["kind"] == "leaf" and u["page_index"] is not None
     }
     work_cache = {} if cache is None else cache
     blocks: list[Unit] = []
     cur_id = next_id
-    for b0, b1 in segment_range(cv, cs, lo, hi, taken=taken):
+    for b0, b1 in segment_range(cv, cs, rows, taken=taken, extra_splits=result.extra_splits):
         pos = _containing_page_pos(cv, (b0, b1))
         if pos is not None:
             lp = cv.pages[pos]
@@ -487,5 +592,5 @@ def resegment_range(
             unit["parent"] = leaf_by_page[cv.pages[pos]["page"]]
         blocks.append(unit)
         cur_id += 1
-    _assign_page_ends(cv, cs, blocks, ez_set, taken=taken)
+    _assign_page_ends(cv, cs, blocks, taken=taken)
     return blocks
