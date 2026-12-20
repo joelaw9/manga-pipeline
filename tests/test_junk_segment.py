@@ -302,6 +302,8 @@ def test_resegment_range_page_end_uses_full_page_and_validates_inputs(tmp_path):
         segment.segment_range(res.cv, res.canvas_seams, (0, 999))
     with pytest.raises(ValueError, match="extra split"):
         segment.segment_range(res.cv, res.canvas_seams, (0, 100), extra_splits=[999])
+    with pytest.raises(ValueError, match="extra split"):
+        segment.segment_range(res.cv, res.canvas_seams, (0, 100), extra_splits=[-1])
 
     # Overlapping taken ranges merge cleanly.
     merged = segment.segment_range(res.cv, res.canvas_seams, (0, 60), taken=[(10, 30), (20, 40)])
@@ -494,3 +496,85 @@ def test_segment_tall_page_skips_far_seam_and_existing_void(tmp_path):
         (u for u in res_void.units if u["kind"] == "block" and u["rows"][0] >= 200), key=lambda u: u["rows"]
     )
     assert [b["page_end"] for b in v_blocks] == ["top", None], "void-separated top block still tagged page_end='top'"
+
+
+@budget(load="fs")
+def test_segment_tall_page_void_precedence_margin_clamp_and_gutter_edges(tmp_path):
+    rng = np.random.default_rng(34)
+    p_norm = tmp_path / "001.png"
+    s_norm = _save(p_norm, _textured(rng, 200, 200, 29))
+
+    # 1) Wide void [96, 160) on [0, 300) (excess=100, reach=124, win=6): band-facing edge start=96 is in reach,
+    #    far edge end=160 is past reach; closer break at 94 must be suppressed.
+    p_wide = tmp_path / "002.png"
+    a_wide = _band_break_page(rng, 300, 200, top_cut=94, bot_cut=None)
+    a_wide[96:160] = 255
+    s_wide = _save(p_wide, a_wide)
+    res_wide = segment.segment_chapter(
+        [p_norm, p_wide], [p_norm.name, p_wide.name], [s_norm, s_wide], layout="pages", aspects=[1.0]
+    )
+    assert res_wide.extra_splits == (), "wide void whose band-facing edge is in reach must suppress closer break"
+
+    # 2) Blank top-margin void [0, 62) touching p_top with break at 64 (dist=4 <= win=6 for excess=60).
+    p_marg = tmp_path / "003.png"
+    a_marg = _band_break_page(rng, 260, 200, top_cut=64, bot_cut=None)
+    a_marg[:62] = 255
+    s_marg = _save(p_marg, a_marg)
+    res_marg = segment.segment_chapter(
+        [p_norm, p_marg], [p_norm.name, p_marg.name], [s_norm, s_marg], layout="pages", aspects=[1.0]
+    )
+    assert res_marg.extra_splits == (), "top-margin void touching p_top must clamp and suppress panel break"
+
+    # 3) Interior gutter (6 px < void_min=10 px) at local [57, 63) -> top cuts at inner end edge (canvas 263).
+    p_gut = tmp_path / "004.png"
+    a_gut = _smooth_art(rng, 260, 200, 150)
+    a_gut[57:63] = 255
+    s_gut = _save(p_gut, a_gut)
+    res_gut = segment.segment_chapter(
+        [p_norm, p_gut], [p_norm.name, p_gut.name], [s_norm, s_gut], layout="pages", aspects=[1.0]
+    )
+    assert res_gut.extra_splits == (263,), "top gutter cuts at its inner end edge (canvas 263)"
+
+    # 4) Off-target void [42, 54) (dist=6 vs closer break at 60 dist=0) -> void still wins.
+    p_off = tmp_path / "005.png"
+    a_off = _band_break_page(rng, 260, 200, top_cut=60, bot_cut=None)
+    a_off[42:54] = 255
+    s_off = _save(p_off, a_off)
+    res_off = segment.segment_chapter(
+        [p_norm, p_off], [p_norm.name, p_off.name], [s_norm, s_off], layout="pages", aspects=[1.0]
+    )
+    assert res_off.extra_splits == (), "off-target void within window must beat closer non-void break"
+
+    # 5) Strip layout always reports extra_splits == ().
+    res_strip = segment.segment_chapter([p_norm, p_gut], [p_norm.name, p_gut.name], [s_norm, s_gut], layout="strip")
+    assert res_strip.extra_splits == (), "strip layout produces no tall-page extra_splits"
+
+
+@budget(load="fs")
+def test_segment_tall_page_overlap_tie_break_and_body_resegment(tmp_path):
+    rng = np.random.default_rng(35)
+    paths: list = []
+    sizes: list[tuple[int, int]] = []
+    for i in range(7):
+        p = tmp_path / f"{i + 1:03d}.png"
+        if i == 3:
+            sizes.append(_save(p, _band_break_page(rng, 260, 200, top_cut=None, bot_cut=200)))
+        else:
+            sizes.append(_save(p, _textured(rng, 200, 200, i * 13)))
+        paths.append(p)
+    res = segment.segment_chapter(paths, [p.name for p in paths], sizes, layout="pages", aspects=[1.0])
+    assert res.extra_splits == (800,), "body tall page break splits at canvas 800"
+    resub = segment.resegment_range(res, (600, 860), next_id=50, taken=[(800, 810)])
+    assert [(u["rows"], u["page_end"]) for u in resub] == [((600, 800), None), ((810, 860), "bottom")], (
+        "resegment_range keeps body page_end tag when taken starts at extra_split"
+    )
+
+    p_norm = tmp_path / "norm.png"
+    s_norm = _save(p_norm, _textured(rng, 200, 200, 3))
+    p_ov = tmp_path / "ov.png"
+    s_ov = _save(p_ov, _band_break_page(rng, 396, 200, top_cut=198, bot_cut=None))
+    res_ov = segment.segment_chapter(
+        [p_norm, p_ov], [p_norm.name, p_ov.name], [s_norm, s_ov], layout="pages", aspects=[1.0]
+    )
+    assert res_ov.cv.split is None, "companion normal page keeps split None for 1.98x page"
+    assert res_ov.extra_splits == (398,), "overlapping break at canvas 398 emitted once"
