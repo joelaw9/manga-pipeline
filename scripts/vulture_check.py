@@ -26,6 +26,7 @@ REDESIGN_IN_PROGRESS: tuple[str, ...] = (
     "manga_pipeline/junk/convert_decisions.py",
     "manga_pipeline/junk/decision_store.py",
     "manga_pipeline/junk/keys.py",
+    "manga_pipeline/junk/propose_lookup.py",
     "manga_pipeline/junk/scan_store.py",
     "manga_pipeline/junk/seams.py",
     "manga_pipeline/junk/segment.py",
