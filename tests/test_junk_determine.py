@@ -177,13 +177,14 @@ def test_rule1_all_guards_pixel_break_qr_suppress_members_and_body(tmp_path):
 
 @budget(load="fs")
 def test_rule1_strip_margined_leaf_and_multi_block_leaf(tmp_path):
-    arr = np.full((1400, 1000, 3), 255, dtype=np.uint8)
+    arr = np.full((1800, 1000, 3), 255, dtype=np.uint8)
     _paint_band(arr, 20, 180, (10, 200, 30))  # sole margined block inside leaf 0
     _paint_band(arr, 600, 1200, (10, 200, 40))  # multi-block leaf 2
+    _paint_band(arr, 1320, 1480, (10, 200, 50))  # sole margined block 6 with stored content decision
     path = tmp_path / "margined_leaf.png"
     Image.fromarray(arr, "RGB").save(path)
-    lp: canvas.CanvasPage = {"page": 0, "w": 1000, "h": 1400, "top": 0, "th": 1400, "path": str(path)}
-    cv = canvas.Canvas(1000, 1400, (lp,), canvas.EndZones(0, 0, (0,), (0,)), None, "strip", 1.0)
+    lp: canvas.CanvasPage = {"page": 0, "w": 1000, "h": 1800, "top": 0, "th": 1800, "path": str(path)}
+    cv = canvas.Canvas(1000, 1800, (lp,), canvas.EndZones(0, 0, (0,), (0,)), None, "strip", 1.0)
 
     units = [
         _unit(0, "leaf", (0, 200), _sig(0x1212_3434_5656_7878), zone="last", page=0, members=[1]),
@@ -191,13 +192,16 @@ def test_rule1_strip_margined_leaf_and_multi_block_leaf(tmp_path):
         _unit(2, "leaf", (600, 1200), _sig(0x3434_5656_7878_9A9A), zone="last", page=0, members=[3, 4]),
         _unit(3, "block", (620, 900), _sig(0x4545_6767_8989_ABAB), zone="last", page=0, parent=2),
         _unit(4, "block", (900, 1180), _sig(0x5656_7878_9A9A_BCBC), zone="last", page=0, parent=2),
+        _unit(5, "leaf", (1300, 1500), _sig(0x6767_8989_ABAB_CDCD), zone="last", page=0, members=[6]),
+        _unit(6, "block", (1320, 1480), _sig(0x7878_9A9A_BCBC_DEDE), zone="last", page=0, parent=5),
     ]
     dec = decision_store.Decisions.of_index(
         decision_store.index_of(
-            [_drow(1, "s1", "content"), _drow(2, "s1", "content")],
+            [_drow(1, "s1", "content"), _drow(2, "s1", "content"), _drow(3, "s1", "content")],
             [
                 (1, "signature", units[3]["signature"], None),
                 (2, "signature", units[4]["signature"], None),
+                (3, "signature", units[6]["signature"], None),
             ],
         ),
         "s1",
@@ -205,7 +209,10 @@ def test_rule1_strip_margined_leaf_and_multi_block_leaf(tmp_path):
 
     def _ocr(im: Image.Image) -> str:
         c = _tag_color(im)
-        if c in ((10, 200, 30), (10, 200, 40), (255, 255, 255)):
+        if c in ((10, 200, 30), (10, 200, 40)):
+            return "discord.gg/abc123"
+        # Leaf 5's own white margin image carries domain text while sole block 6 is stored content -> MUST NOT fire!
+        if c == (255, 255, 255) and im.height == 200 and float((np.asarray(im)[..., 2] == 50).mean()) > 0.1:
             return "discord.gg/abc123"
         return ""
 
@@ -215,6 +222,8 @@ def test_rule1_strip_margined_leaf_and_multi_block_leaf(tmp_path):
     assert res.judgements[1].nature == "junk"
     assert res.judgements[1].from_parent == 0
     assert 2 not in res.rule_judgements, "multi-block leaf is never decided by Rule 1"
+    assert 5 not in res.rule_judgements, "margined leaf over stored content sole block must NOT be ruled junk"
+    assert res.judgements[6].nature == "content"
 
 
 @budget(load="fs")
@@ -265,3 +274,31 @@ def test_rule1_pages_page_end_and_rule2_guards(tmp_path):
     assert 4 not in res.rule_judgements, "non-page_end block on pages excluded from Rule 1"
     assert res.rule_judgements[5].rule == auto_rules.RULE_DOMAIN_JUNK, "pages end-zone page_end gets Rule 1"
     assert res.repeating.credit_start is None, "page_end=='top' never anchors credit_start"
+
+
+@budget(load="fs")
+def test_newly_unsuppressed_parents_after_rule2_decides_child(tmp_path):
+    arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
+    _paint_band(arr, 0, 200, (10, 20, 240))  # page_end child decided by Rule 2
+    _paint_band(arr, 200, 1800, (240, 240, 240))  # sibling block already decided content
+    path = tmp_path / "unsup.png"
+    Image.fromarray(arr, "RGB").save(path)
+    lp: canvas.CanvasPage = {"page": 0, "w": 1200, "h": 1800, "top": 0, "th": 1800, "path": str(path)}
+    cv = canvas.Canvas(1200, 1800, (lp,), canvas.EndZones(0, 0, (0,), (0,)), None, "pages", 1.5)
+
+    units = [
+        _unit(10, "leaf", (0, 1800), _sig(0x1111_2222_3333_9999), zone="last", page=0, members=[11, 12]),
+        _unit(11, "block", (0, 200), _sig(0x2222_3333_4444_8888), zone="last", page=0, parent=10, page_end="top"),
+        _unit(12, "block", (200, 1800), _sig(0x3333_4444_5555_7777), zone="last", page=0, parent=10, y0=200, y1=1800),
+    ]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_drow(1, "s1", "content")], [(1, "signature", units[2]["signature"], None)]), "s1"
+    )
+    opts = propose.ProposeOptions(
+        words=WORDS,
+        ocr_fn=lambda _im: "join our group",
+    )
+    res = determine.run(cv, units, dec, opts)
+    assert res.rule_judgements[11].rule == determine.RULE_BAND_OCR_JUNK
+    assert 10 in res.proposal_result.suppressed_parents
+    assert 10 in res.newly_unsuppressed_parents, "leaf 10 unsuppressed once Rule 2 decides its only open child 11"

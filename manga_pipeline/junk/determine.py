@@ -49,6 +49,7 @@ class _RuleContext(NamedTuple):
     cv: canvas.Canvas
     by_id: Mapping[int, segment.Unit]
     propose_res: propose.ProposeResult
+    judgements: Mapping[int, propose_lookup.Judgement]
     words: ocr.WordLists
     render_cache: dict[str, Image.Image]
 
@@ -57,6 +58,24 @@ def _has_interior_split(cv: canvas.Canvas, u: segment.Unit, render_cache: dict[s
     if any("gutter" in s["kinds"] or "break" in s["kinds"] for s in u["seams"]):
         return True
     return any("break" in s["kinds"] for s in seams.interior_seams(cv, *u["rows"], cache=render_cache))
+
+
+def _has_content_child_block(ctx: _RuleContext, uid: int) -> bool:
+    stack = list(ctx.propose_res.lookup.members_of.get(uid, ()))
+    seen: set[int] = set()
+    while stack:
+        mid = stack.pop()
+        if mid in seen:
+            continue
+        seen.add(mid)
+        child = ctx.by_id.get(mid)
+        if child is None or child["kind"] != "block":
+            continue
+        cj = ctx.judgements.get(mid)
+        if cj is not None and cj.nature in ("content", "contains junk"):
+            return True
+        stack.extend(ctx.propose_res.lookup.members_of.get(mid, ()))
+    return False
 
 
 def _rule_for_block(
@@ -83,6 +102,7 @@ def _rule_for_block(
         and ev.band_metrics is not None
         and ev.band_metrics["plain_frac"] >= auto_rules.BAND_JUNK_PLAIN_MIN
         and any(h not in ctx.words["weak"] and h not in ctx.words["paired"] for h in ev.text_hits)
+        and not _has_content_child_block(ctx, target["id"])
     ):
         return RULE_BAND_OCR_JUNK
 
@@ -149,12 +169,12 @@ def _evaluate_candidate(
         return _rule_for_block(ctx, u, ev) if ev is not None else None
     # Strip 1-block margined credit leaves absorb their sole block's reasons in propose.py: evaluate via that block.
     sole_id = ctx.propose_res.lookup.margined_leaves.get(uid)
-    if sole_id is None:
+    if sole_id is None or sole_id in ctx.judgements:
         return None
     sole_block = ctx.by_id.get(sole_id)
     if sole_block is None:
         return None
-    ev = evidence.get(sole_id) or evidence.get(uid)
+    ev = evidence.get(sole_id)
     if ev is None:
         return None
     rule = _rule_for_block(ctx, sole_block, ev)
@@ -174,7 +194,7 @@ def apply_rules(
     judgements = dict(propose_res.lookup.judgements)
     rule_judgements: dict[int, propose_lookup.Judgement] = {}
     remaining = dict(propose_res.proposals)
-    ctx = _RuleContext(cv, by_id, propose_res, words, {})
+    ctx = _RuleContext(cv, by_id, propose_res, judgements, words, {})
 
     for u in units:
         uid = u["id"]
