@@ -15,7 +15,8 @@ from manga_pipeline.db import sql
 from manga_pipeline.errors import Refused
 
 # The junk knowledge, in restore order: a table's rows name rows of the tables before it.
-TABLES = ("junk_act", "junk_decision", "junk_act_row", "junk_seen", "junk_watermark")
+TABLES = ("act", "decision", "decision_key", "act_row", "sighting", "repeating_key")
+SEQUENCE_TABLES = ("act", "decision")
 COLUMNS_FILE = "columns.txt"
 
 
@@ -99,7 +100,7 @@ def restore(conn: db.Connection, folder: Path) -> dict[str, int]:
                 while data := src.read(1 << 20):
                     copy.write(data)
             counts[table] = db.one_row(conn, sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)), ())[0]
-        for table in ("junk_act", "junk_decision"):  # the tables with an id sequence
+        for table in SEQUENCE_TABLES:  # the tables with an id sequence
             conn.execute(
                 sql.SQL("SELECT setval(pg_get_serial_sequence(%s, 'id'), max(id)) FROM {} HAVING count(*) > 0").format(
                     sql.Identifier(table)

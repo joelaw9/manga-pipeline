@@ -14,7 +14,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, names
-from manga_pipeline.junk import backup, frames, ml_scorer, ocr, store
+from manga_pipeline.junk import frames, ml_scorer, ocr, store
 from scripts import archive_regression_packs as archiver
 
 from tests import base_cfg, builders, e2e_regression
@@ -204,10 +204,10 @@ def test_archive_packs_writes_manifest_originals_override_and_restorable_knowled
     assert len(entry["source_ids"]) == 1
     assert len(entry["fetched"]) == 1
 
-    # knowledge/columns.txt holds strictly backup.TABLES and restores cleanly into a fresh DB
+    # knowledge/columns.txt holds strictly archiver.LEGACY_TABLES and restores cleanly into a fresh DB
     dst_cfg = builders.site_cfg(tmp_path / "dst")
     with closing(db.connect(dst_cfg)) as dst_conn:
-        restored = backup.restore(dst_conn, out_dir / "knowledge")
+        restored = e2e_regression.restore_legacy(dst_conn, out_dir / "knowledge")
     assert restored["junk_decision"] == 3
     assert (out_dir / "knowledge" / archiver.EMBEDDING_COLUMNS_FILE).is_file()
     assert (out_dir / "knowledge" / archiver.EMBEDDING_COPY_FILE).is_file()

@@ -7,7 +7,7 @@ import pytest
 
 from manga_pipeline import cli, db, errors
 from manga_pipeline.db import sql
-from manga_pipeline.junk import backup, redecide, store
+from manga_pipeline.junk import backup
 
 from tests.builders import adopted, config_file, one, site_cfg
 from tests.timing import budget
@@ -15,58 +15,81 @@ from tests.timing import budget
 AT = "2026-11-25T00:00:00+00:00"
 
 
-CUT: store.Decision = {
-    "series_key": "S",
-    "kind": "cut",
-    "key": "c1d84387cf25a7a5|0.5",
-    "verdict": "junk",
-    "decider": "import",
-    "decided_at": AT,
-    "source": "held row 1",
-    "chain": '{"below":[{"ref":[["S","c",0]],"segments":[{"h":0.5,"kind":"cut","tiles":"c1d84387cf25a7a5"}],'
-    '"src":{"file":"a.cbz","sha256":"' + "ab" * 32 + '"}}]}',
-    "credit": True,
-}
-
-
 def knowledge(conn):
-    """Add decisions (1 re-decided, so history and acts), a sighting and a watermark."""
+    """Add acts (with undoes), decisions (superseded id=1 -> id=2, resolves), multi-key decision_key, sighting, key."""
     with db.transaction(conn):
-        store.upsert(
+        a1 = one(conn, "INSERT INTO act (command, at) VALUES ('decide 1', %s) RETURNING id", (AT,))
+        a2 = one(conn, "INSERT INTO act (command, at, undoes) VALUES ('undo 1', %s, %s) RETURNING id", (AT, a1))
+        d1 = one(
             conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, command, images, written_by, active)
+            VALUES ('S', 'junk', 'claude', %s, 'candidate 1', 'S-a-1', %s, TRUE) RETURNING id""",
+            (AT, a1),
+        )
+        d2 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, command, images, written_by,
+                superseded_by, active, tags)
+            VALUES ('S', 'contains junk', 'human', %s, 'redecide 1', 'S-a-1', %s, NULL, TRUE, ARRAY['no-train'])
+            RETURNING id""",
+            (AT, a2),
+        )
+        # Forward self-FK (id=1 superseded_by=2) tests row-order independence during COPY restore.
+        conn.execute("UPDATE decision SET superseded_by = %s, active = FALSE WHERE id = %s", (d2, d1))
+        d3 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, found_by, resolves, geometry,
+                written_by)
+            VALUES ('S', 'junk', 'human', %s, 'search', %s, '{"kind":"cut","rows":[10,80]}', %s) RETURNING id""",
+            (AT, d2, a2),
+        )
+        db.executemany(
+            conn,
+            """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value, unit_height)
+            VALUES (%s, 'S', %s, %s, %s, %s)""",
             [
-                {
-                    "series_key": "S",
-                    "kind": "block",
-                    "key": f"{tile:016x}|0.7",
-                    "verdict": "junk",
-                    "decider": "claude",
-                    "decided_at": AT,
-                    "source": "candidate 1",
-                    "images": "S-a-1",
-                }
-                for tile in (0x0F0F0F0F0F0F0F0F, 0xF0F0F0F0F0F0F0F0)
+                (d1, False, "signature", "0f0f0f0f0f0f0f0f|0.7", None),
+                (d2, True, "signature", "0f0f0f0f0f0f0f0f|0.7", None),
+                (d2, True, "signature", "f0f0f0f0f0f0f0f0|0.7", None),
+                (d3, True, "template", "cG5n|800", None),
             ],
         )
-        conn.execute(
-            """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
-            VALUES ('S', 'block', '0f0f0f0f0f0f0f0f|0.7', 'c1', %s, 'pipeline')""",
-            (AT,),
+        # Add 1 wording key on a plain content decision (contains junk holds no wording key per D72).
+        d4 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, written_by)
+            VALUES ('S', 'content', 'claude', %s, %s) RETURNING id""",
+            (AT, a1),
         )
-        conn.execute("INSERT INTO junk_watermark (series_key, key) VALUES ('S', 'w')")
-    redecide.redecide(conn, [one(conn, "SELECT min(id) FROM junk_decision")], "keep", AT)
-    with db.transaction(conn):  # a cut decision: its chain and credit travel too
-        store.write(conn, [CUT], store.new_act(conn, "cut", AT))
+        conn.execute(
+            """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value, unit_height)
+            VALUES (%s, 'S', TRUE, 'wording', 'read at example scans', 120)""",
+            (d4,),
+        )
+        db.executemany(
+            conn,
+            "INSERT INTO act_row (act, decision, change) VALUES (%s, %s, %s)",
+            [(a1, d1, "wrote"), (a2, d2, "wrote"), (a2, d3, "wrote"), (a1, d4, "wrote")],
+        )
+        conn.execute(
+            """INSERT INTO sighting (series_key, identity, key_kind, key_value)
+            VALUES ('S', 'c1', 'signature', '0f0f0f0f0f0f0f0f|0.7')"""
+        )
+        conn.execute(
+            """INSERT INTO repeating_key (series_key, key_kind, key_value)
+            VALUES ('S', 'signature', '0f0f0f0f0f0f0f0f|0.7')"""
+        )
 
 
 def rows(conn):
-    """Return every row of the 5 junk tables, every column, in a fixed order."""
+    """Return every row of the 6 junk knowledge tables, every column, in a fixed order."""
     order = {
-        "junk_act": ["id"],
-        "junk_decision": ["id"],
-        "junk_act_row": ["act", "decision", "change"],
-        "junk_seen": ["series_key", "identity"],
-        "junk_watermark": ["series_key", "key"],
+        "act": ["id"],
+        "decision": ["id"],
+        "decision_key": ["decision_id", "key_kind", "key_value"],
+        "act_row": ["act", "decision", "change"],
+        "sighting": ["series_key", "identity", "key_kind", "key_value"],
+        "repeating_key": ["series_key", "key_kind", "key_value"],
     }
     out = {}
     for table, columns in order.items():
@@ -90,9 +113,11 @@ def test_backup_then_restore_into_an_empty_database_gives_equal_rows(source, tmp
     folder = backup.backup(source, tmp_path / "backups")
     target = site_cfg(tmp_path / "b", built=False)
     assert cli.main(["--config", str(config_file(tmp_path / "b", target)), "junk", "restore", str(folder)]) == 0
-    assert "junk_decision 4" in capsys.readouterr().out, "the restore names what it wrote"
+    out = capsys.readouterr().out
+    assert "decision 4" in out, "the restore names what it wrote"
+    assert "decision_key 5" in out, "decision_key is backed up and restored"
     with closing(db.connect(source)) as a, closing(db.connect(target)) as b:
-        assert rows(b) == rows(a), "every row of the 5 tables, every column, ids included"
+        assert rows(b) == rows(a), "every row of the 6 tables, every column, ids and links included"
 
 
 @budget(load="db", seconds=10)
@@ -101,22 +126,29 @@ def test_a_restored_store_writes_new_ids_past_the_restored_ones(source, tmp_path
     target = adopted(tmp_path / "b")
     with closing(db.connect(target)) as conn:
         backup.restore(conn, folder)
-        top = one(conn, "SELECT max(id) FROM junk_decision")
-        keep = one(conn, "SELECT max(id) FROM junk_decision WHERE verdict = 'keep'")  # the re-decided row
-        act = redecide.redecide(conn, [keep], "junk", AT)
-        assert one(conn, "SELECT max(id) FROM junk_decision") == top + 1, "a new decision takes the next id"
-        assert act == one(conn, "SELECT max(id) FROM junk_act"), "a new act takes the next id"
-        assert act > 1, "past the restored act"
+        top_decision = one(conn, "SELECT max(id) FROM decision")
+        top_act = one(conn, "SELECT max(id) FROM act")
+        with db.transaction(conn):
+            new_act = one(conn, "INSERT INTO act (command, at) VALUES ('next', %s) RETURNING id", (AT,))
+            new_dec = one(
+                conn,
+                """INSERT INTO decision (series_key, nature, determiner, decided_at, written_by)
+                VALUES ('S', 'junk', 'human', %s, %s) RETURNING id""",
+                (AT, new_act),
+            )
+        assert new_dec == top_decision + 1, "a new decision takes the next id"
+        assert new_act == top_act + 1, "a new act takes the next id"
 
 
-# 1 row in 1 junk table alone (junk_act_row names an act and a decision, so it never holds rows alone).
+# 1 row in 1 junk table alone (decision_key and act_row require parent rows, so neither holds rows alone).
 ONE_ROW: dict[str, LiteralString] = {
-    "junk_act": "INSERT INTO junk_act (command, at) VALUES ('x', %(at)s)",
-    "junk_decision": """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at)
-        VALUES ('T', 'block', 'k', 'junk', 'human', %(at)s)""",
-    "junk_seen": """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
-        VALUES ('T', 'block', 'k', 'c9', %(at)s, 'pipeline')""",
-    "junk_watermark": "INSERT INTO junk_watermark (series_key, key) VALUES ('T', 'w')",
+    "act": "INSERT INTO act (command, at) VALUES ('x', %(at)s)",
+    "decision": """INSERT INTO decision (series_key, nature, determiner, decided_at)
+        VALUES ('T', 'junk', 'human', %(at)s)""",
+    "sighting": """INSERT INTO sighting (series_key, identity, key_kind, key_value)
+        VALUES ('T', 'c9', 'signature', 'k')""",
+    "repeating_key": """INSERT INTO repeating_key (series_key, key_kind, key_value)
+        VALUES ('T', 'signature', 'w')""",
 }
 
 
@@ -129,11 +161,11 @@ def test_restore_refuses_a_database_holding_a_row_in_any_junk_table(source, tmp_
         conn.execute(ONE_ROW[table], {"at": AT})
         with pytest.raises(errors.Refused, match=f"{table} holds rows"):
             backup.restore(conn, folder)
-        assert one(conn, "SELECT count(*) FROM junk_watermark") == (table == "junk_watermark"), "nothing is written"
+        assert one(conn, "SELECT count(*) FROM repeating_key") == (table == "repeating_key"), "nothing is written"
 
 
 @budget(load="db", seconds=10)
-@pytest.mark.parametrize("drop", ["columns.txt", "junk_seen.copy"])
+@pytest.mark.parametrize("drop", ["columns.txt", "decision_key.copy"])
 def test_restore_refuses_a_folder_that_is_no_whole_backup(source, tmp_path, drop):
     folder = backup.backup(source, tmp_path / "backups")
     (folder / drop).unlink()
@@ -146,9 +178,7 @@ def test_restore_refuses_a_folder_that_is_no_whole_backup(source, tmp_path, drop
 def test_restore_refuses_a_table_lacking_a_column(source, tmp_path):
     folder = backup.backup(source, tmp_path / "backups")
     columns = folder / backup.COLUMNS_FILE
-    text = columns.read_text(encoding="utf-8").replace(
-        "junk_watermark: series_key", "junk_watermark: series_key, extra"
-    )
+    text = columns.read_text(encoding="utf-8").replace("repeating_key: series_key", "repeating_key: series_key, extra")
     columns.write_bytes(text.encode("utf-8"))
     target = adopted(tmp_path / "b")
     with closing(db.connect(target)) as conn, pytest.raises(errors.Refused, match=r"lacks the column\(s\) \['extra'\]"):
@@ -166,17 +196,16 @@ def test_backup_refuses_an_existing_folder_and_no_database(source, tmp_path, mon
 
 
 @budget(load="db")
-def test_a_backup_with_the_no_train_column_is_refused_naming_it(source, tmp_path):
-    """A backup made between schema steps 0104 and 0108 names no_train, a column the tags replaced: refused, named."""
+def test_a_backup_with_an_unknown_decision_column_is_refused_naming_it(source, tmp_path):
     folder = backup.backup(source, tmp_path / "backups")
     columns = folder / backup.COLUMNS_FILE
     lines = [
-        f"{line}, no_train" if line.startswith("junk_decision:") else line
+        f"{line}, old_col" if line.startswith("decision:") else line
         for line in columns.read_text(encoding="utf-8").splitlines()
     ]
     columns.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     target = adopted(tmp_path / "b")
     with closing(db.connect(target)) as conn:
-        with pytest.raises(errors.Refused, match=r"junk_decision lacks the column\(s\) \['no_train'\]"):
+        with pytest.raises(errors.Refused, match=r"decision lacks the column\(s\) \['old_col'\]"):
             backup.restore(conn, folder)
-        assert one(conn, "SELECT count(*) FROM junk_decision") == 0, "a refused restore writes nothing"
+        assert one(conn, "SELECT count(*) FROM decision") == 0, "a refused restore writes nothing"

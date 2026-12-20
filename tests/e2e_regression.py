@@ -54,7 +54,7 @@ from manga_pipeline.convert import plan as convert_plan
 from manga_pipeline.convert import tools as convert_tools
 from manga_pipeline.convert import vship as convert_vship
 from manga_pipeline.db import sql
-from manga_pipeline.junk import auto_rules, backup, candidates, marks, ml_scorer, ocr, page_units, review, settle, store
+from manga_pipeline.junk import auto_rules, candidates, marks, ml_scorer, ocr, page_units, review, settle, store
 from manga_pipeline.metadata import ids as metadata_ids
 from scripts import archive_regression_packs as archiver
 
@@ -290,13 +290,51 @@ def drop_database(cfg: config.Config) -> None:
         conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
 
 
+def restore_legacy(conn: db.Connection, folder: Path) -> dict[str, int]:
+    """Temporary B1 legacy-pack restore over junk_* tables (removed in Phase 5)."""
+    tables = archiver.LEGACY_TABLES
+    col_path = folder / archiver.COLUMNS_FILE
+    if not col_path.is_file():
+        msg = f"{folder} is no legacy junk backup: it holds no {archiver.COLUMNS_FILE}"
+        raise errors.Refused(msg)
+    wanted: dict[str, list[str]] = {}
+    for line in col_path.read_text(encoding="utf-8").splitlines():
+        table, _, names = line.partition(": ")
+        wanted[table] = names.split(", ")
+    if sorted(wanted) != sorted(tables) or any(not (folder / f"{t}.copy").is_file() for t in tables):
+        msg = f"{folder} is no legacy junk backup of {', '.join(tables)}"
+        raise errors.Refused(msg)
+    with db.transaction(conn):
+        for table in tables:
+            if conn.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(sql.Identifier(table))).fetchone():
+                msg = f"{table} holds rows: legacy backup restores only into empty tables"
+                raise errors.Refused(msg)
+        counts: dict[str, int] = {}
+        for table in tables:
+            query = sql.SQL("COPY {} ({}) FROM STDIN (FORMAT binary)").format(
+                sql.Identifier(table), sql.SQL(", ").join(map(sql.Identifier, wanted[table]))
+            )
+            with (folder / f"{table}.copy").open("rb") as src, conn.cursor().copy(query) as copy:
+                while data := src.read(1 << 20):
+                    copy.write(data)
+            counts[table] = db.one_row(conn, sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)), ())[0]
+        for table in ("junk_act", "junk_decision"):
+            conn.execute(
+                sql.SQL("SELECT setval(pg_get_serial_sequence(%s, 'id'), max(id)) FROM {} HAVING count(*) > 0").format(
+                    sql.Identifier(table)
+                ),
+                (table,),
+            )
+    return counts
+
+
 def _restore_knowledge(
     conn: db.Connection,
     knowledge_dir: Path,
     strip_rules_keys: Sequence[str],
 ) -> dict[str, int]:
     """Restore frozen junk tables + embeddings, then strip target series rows (and orphaned embeddings)."""
-    counts = backup.restore(conn, knowledge_dir)
+    counts = restore_legacy(conn, knowledge_dir)
 
     emb_col_path = knowledge_dir / archiver.EMBEDDING_COLUMNS_FILE
     emb_copy_path = knowledge_dir / archiver.EMBEDDING_COPY_FILE
