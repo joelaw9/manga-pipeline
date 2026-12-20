@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from manga_pipeline import images
@@ -217,23 +218,21 @@ def test_decision_3_4_a_ocr_skip_and_non_skip(tmp_path):
 
 @budget(load="fs")
 def test_recursive_masking_and_untrimmed_band_metrics(tmp_path):
-    # Top 100 px dark band (junk child), bottom 200 px bright art, plus 1 junk corner placement.
-    arr = np.full((1000, 1000, 3), 255, dtype=np.uint8)
-    arr[0:100, :] = (255, 0, 0)  # junk child rows to be masked out
-    arr[800:1000, :] = (20, 40, 200)  # bottom art rows for untrimmed page_end band_metrics
-    arr[900:940, 800:960] = (240, 20, 20)
-    arr[908:932, 820:860] = (30, 30, 200)
-    arr[908:932, 880:940] = (20, 180, 20)
-    arr[914:926, 945:955] = (20, 20, 20)
+    # White 1800x1200 page with a dark grayscale junk-child band and a compact bottom badge (GRAY_MARK).
+    arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
+    arr[0:100, :] = (20, 20, 20)  # grayscale junk child rows to be masked out
+    arr[1600:1640, 900:1100] = (240, 20, 20)
+    arr[1608:1632, 920:960] = (30, 30, 200)
+    arr[1608:1632, 980:1040] = (20, 180, 20)
+    arr[1614:1626, 1050:1090] = (20, 20, 20)
     path = tmp_path / "mask.png"
     Image.fromarray(arr, "RGB").save(path)
-    cv = _canvas_from(str(path), 1000, 1000)
+    cv = _canvas_from(str(path), 1200, 1800)
 
     logo = logo_units.measure(0, Image.fromarray(arr, "RGB"))
-    png_b64 = ""
+    assert logo is not None, "patterned red badge must be detected by logo_units.measure"
+    png_b64 = logo["template"].split("|", 1)[0]
     tpl_geom = json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": False, "infill": False})
-    if logo is not None:
-        png_b64 = logo["template"].split("|", 1)[0]
 
     sig_leaf = _sig(0x1111_AAAA_2222_BBBB)
     sig_junk_child = _sig(0x3333_CCCC_4444_DDDD)
@@ -241,29 +240,30 @@ def test_recursive_masking_and_untrimmed_band_metrics(tmp_path):
     units = [
         _unit(0, "leaf", (0, 500), sig_leaf, zone="last", members=[1]),
         _unit(1, "block", (0, 100), sig_junk_child, zone="last", parent=0),
-        _unit(2, "block", (800, 950), sig_pe, zone="last", page_end="bottom", y0=800, y1=950),
+        _unit(2, "block", (1500, 1590), sig_pe, zone="last", page_end="bottom", y0=1500, y1=1590),
     ]
-    d_rows = [_drow(1, "s1", "junk")]
-    k_rows = [(1, "signature", sig_junk_child, None)]
-    if png_b64:
-        d_rows.append(_drow(2, "s1", "junk", found_by="search", geometry=tpl_geom))
-        k_rows.append((2, "template", f"{png_b64}|1000", None))
+    d_rows = [_drow(1, "s1", "junk"), _drow(2, "s1", "junk", found_by="search", geometry=tpl_geom)]
+    k_rows = [(1, "signature", sig_junk_child, None), (2, "template", f"{png_b64}|1200", None)]
     dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
 
-    seen_red: list[float] = []
+    seen_dark: list[float] = []
 
     def _ocr(im: Image.Image) -> str:
         a = np.asarray(im)
-        seen_red.append(float((a[..., 0] > 200).mean() - (a[..., 1] > 200).mean()))
+        seen_dark.append(float((a[:100].mean(axis=2) < 80).mean()))
         return "some credit line"
 
     res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
-    # First OCR call is leaf 0: red child rows [0, 100) must be masked to border fill (white -> diff ~0.0).
-    assert abs(seen_red[0]) < 0.01
-    # page_end block 2 carries untrimmed [800, 1000) band_metrics (includes bottom rows 950..1000).
+    assert seen_dark[0] < 0.01, "junk child rows [0, 100) must be masked to border fill (white)"
+    # Untrimmed [1500, 1800) includes the bottom patterned red badge (unlike trimmed [1500, 1590)).
     bm = res.evidence[2].band_metrics
-    assert bm is not None
-    assert 0.0 <= bm["plain_frac"] <= 1.0
+    trimmed_bm = auto_rules.band_metrics(arr[1500:1590])
+    assert bm is not None, "page_end block must record band_metrics"
+    assert bm != trimmed_bm, "band_metrics must reflect untrimmed [1500, 1800) slice, not trimmed [1500, 1590)"
+    # Search placement sighting must emit 32-hex template_id so SightingIndex accepts it (Blocker #1).
+    idx = scan_store.SightingIndex([("ch1", s.key_kind, s.key_value) for s in res.sightings])
+    assert any(s.key_kind == "template" and len(s.key_value) == 32 for s in res.sightings)
+    assert idx.count_template(res.lookup.extras.placements[0]["template_id"]) == 1
 
 
 @budget(load="fs")
@@ -274,12 +274,8 @@ def test_rapidocr_nul_raises_needs_human_and_clip_height_cap(tmp_path):
     # NUL byte raises NeedsHuman naming the unit.
     units_nul = [_unit(42, "block", (0, 200), _sig(0x1111_2222_3333_4444), zone="last")]
     dec_empty = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
-    try:
+    with pytest.raises(propose.NeedsHumanError, match="42"):
         propose.run(cv, units_nul, dec_empty, propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: "bad\x00text"))
-        raised = False
-    except propose.NeedsHumanError as exc:
-        raised = "42" in str(exc)
-    assert raised
 
     # CLIP eligibility boundary: block norm_h=1600 -> embedded; block norm_h=1601 -> skipped.
     units_clip = [
@@ -465,5 +461,156 @@ def test_decided_junk_spot_is_masked_before_ocr(tmp_path):
         return "clean"
 
     propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
-    assert red_seen
-    assert abs(red_seen[0]) < 0.001
+    assert red_seen, "leaf 0 must be OCR'd"
+    assert abs(red_seen[0]) < 0.001, "decided junk spot must be masked before OCR"
+
+
+@budget(load="fs")
+def test_clean_gutter_band_and_mismatched_width_caches(tmp_path):
+    # Native width 1200 != canvas width 1000 (Opus M1) + clean gutter [150, 180) below top banner (Neon #4 / Opus m2).
+    arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
+    arr[0:150, ::2] = (10, 10, 10)  # top banner ink ending at y=150
+    # [150, 180) stays pure white gutter (30 px)
+    arr[180:1800, ::3] = (40, 40, 180)  # story art below gutter
+    path = tmp_path / "gutter.png"
+    Image.fromarray(arr, "RGB").save(path)
+
+    lp: canvas.CanvasPage = {"page": 0, "w": 1200, "h": 1800, "top": 0, "th": 1500, "path": str(path)}
+    ez = canvas.EndZones(0, 0, (0,), (0,))
+    cv = canvas.Canvas(1000, 1500, (lp,), ez, None, "pages", 1.5)
+    sig_top = _sig(0x1111_2222_3333_7777)
+    sig_near = _sig(_flip_bits(0x1111_2222_3333_7777, 7))  # Hamming 7 in [7, 8] -> near, not lookup
+    units = [_unit(0, "block", (0, 125), sig_top, zone="last", page_end="top", y0=0, y1=150)]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_drow(1, "s1", "junk")], [(1, "signature", sig_near, None)]), "s1"
+    )
+    ocr_widths: list[int] = []
+
+    def _ocr(im: Image.Image) -> str:
+        ocr_widths.append(im.width)
+        return "banner"
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
+    assert ocr_widths == [1000], "OCR image must stay at canvas width 1000"
+    bm = res.evidence[0].band_metrics
+    assert bm is not None
+    assert bm["seam_ink"] == 0.0, "clean white gutter below top banner must yield seam_ink=0.0"
+    assert 0 in res.proposals, "clean-gutter banner must NOT be filtered as art"
+
+
+@budget(load="fs")
+def test_wording_convergence_remasks_parent_and_clears_stale_credit_start(tmp_path):
+    arr = np.full((1000, 1000, 3), 255, dtype=np.uint8)
+    arr[0:100, :] = (255, 0, 0)  # child 1 becomes junk via wording
+    path = tmp_path / "conv.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 1000, 1000)
+
+    junk_wording = "join our discord scanlation server"
+    keep_wording = "official publisher story notice"
+    sig_leaf = _sig(0x1010_2020_3030_5050)
+    sig_child_junk = _sig(0x2020_3030_4040_6060)
+    sig_anchor = _sig(0x3030_4040_5050_7070)
+    sig_tail = _sig(0x4040_5050_6060_8080)
+
+    units = [
+        _unit(0, "leaf", (0, 500), sig_leaf, zone="last", members=[1]),
+        _unit(1, "block", (0, 100), sig_child_junk, zone="last", parent=0),
+        # Anchor 2 matches junk by sig, but own content wording overrides it -> credit_start becomes None!
+        _unit(2, "block", (600, 700), sig_anchor, zone="last"),
+        _unit(3, "block", (750, 900), sig_tail, zone="last"),
+    ]
+    d_rows = [_drow(1, "s1", "junk"), _drow(2, "s1", "junk"), _drow(3, "s1", "content")]
+    k_rows = [(1, "wording", junk_wording, 100), (2, "signature", sig_anchor, None), (3, "wording", keep_wording, 100)]
+    dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
+
+    leaf_red_reads: list[float] = []
+
+    def _ocr(im: Image.Image) -> str:
+        a = np.asarray(im)
+        if im.height == 500:
+            red = float((a[..., 0] > 200).mean() - (a[..., 1] > 200).mean())
+            leaf_red_reads.append(red)
+            return "discord" if red > 0.05 else "clean story"
+        if im.height == 100 and float(((a[..., 0] > 200) & (a[..., 1] < 50)).mean()) > 0.5:
+            return junk_wording
+        if im.height == 100:
+            return keep_wording
+        return "normal dialogue"
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
+    assert len(leaf_red_reads) >= 2, "leaf 0 must be re-OCR'd after child 1 becomes junk via wording"
+    assert abs(leaf_red_reads[-1]) < 0.01, "re-masked leaf 0 must mask child 1's red rows"
+    assert propose.REASON_KEYWORD not in res.proposals[0].reasons, "leaf 0 must not inherit child 1's junk keyword"
+
+    # Separate check: content wording overriding the sole junk anchor clears credit_start and stale after_credit_start.
+    units_cs = [
+        _unit(2, "block", (600, 700), sig_anchor, zone="last"),
+        _unit(3, "block", (750, 900), sig_tail, zone="last"),
+    ]
+    res_cs = propose.run(cv, units_cs, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
+    assert res_cs.lookup.repeating.credit_start is None, "content wording overriding junk anchor clears credit_start"
+    assert 3 not in res_cs.proposals, "stale after_credit_start on unit 3 must be cleared"
+
+
+@budget(load="fs")
+def test_shape_outlier_lone_junction_and_last_page_plain_colour_3_pages(tmp_path):
+    gray_p = _blank_page(tmp_path, "g.png", 1000, 1500, colour=(180, 180, 180))
+    # Last page: mostly white with a small red colour accent -> end_text_page triggers on 3-page chapter (Neon #7).
+    last_arr = np.full((1500, 1000, 3), 255, dtype=np.uint8)
+    last_arr[100:250, 100:400] = (240, 20, 20)
+    last_path = tmp_path / "last.png"
+    Image.fromarray(last_arr, "RGB").save(last_path)
+
+    pages: tuple[canvas.CanvasPage, ...] = (
+        {"page": 0, "w": 1000, "h": 1500, "top": 0, "th": 1500, "path": gray_p},
+        {"page": 1, "w": 1000, "h": 1500, "top": 1500, "th": 1500, "path": gray_p},
+        {"page": 2, "w": 1000, "h": 1500, "top": 3000, "th": 1500, "path": str(last_path)},
+    )
+    ez = canvas.EndZones(1500, 1500, (0,), (1, 2))
+    cv = canvas.Canvas(1000, 4500, pages, ez, None, "pages", 1.5)
+    units = [
+        _unit(0, "leaf", (0, 1500), _sig(0x1111_2222_3333_4444), zone="first", page=0),
+        _unit(1, "leaf", (1500, 3000), _sig(0x2222_3333_4444_5555), zone="last", page=1),
+        _unit(2, "leaf", (3000, 4500), _sig(0x3333_4444_5555_6666), zone="last", page=2),
+    ]
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS))
+    assert propose.REASON_LAST_PLAIN_COLOUR in res.proposals[2].reasons
+
+    # Short page 0 adjacent to a block's lone_junction seam at row=1500 must NOT get shape_outlier.
+    short_pages: tuple[canvas.CanvasPage, ...] = (
+        {"page": 0, "w": 1000, "h": 600, "top": 0, "th": 600, "path": gray_p},
+        {"page": 1, "w": 1000, "h": 1500, "top": 600, "th": 1500, "path": gray_p},
+    )
+    cv_short = canvas.Canvas(1000, 2100, short_pages, canvas.EndZones(600, 600, (0,), (1,)), None, "pages", 1.5)
+    seam_lone = {"row": 600, "start": 600, "end": 600, "kinds": ("lone_junction",), "score": 0.0}
+    units_short = [
+        _unit(10, "leaf", (0, 600), _sig(0x4444_5555_6666_7777), zone="first", page=0),
+        _unit(11, "block", (0, 2100), _sig(0x5555_6666_7777_8888), zone="first", page=0, seams=[seam_lone]),
+    ]
+    res_short = propose.run(cv_short, units_short, dec, propose.ProposeOptions(words=WORDS))
+    assert 10 not in res_short.proposals, "lone_junction sliver short page must be excluded from shape_outlier"
+
+
+@budget(load="fs")
+def test_undecided_spot_receives_ocr_evidence(tmp_path):
+    arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
+    arr[1600:1640, 900:1100] = (240, 20, 20)
+    arr[1608:1632, 920:960] = (30, 30, 200)
+    arr[1608:1632, 980:1040] = (20, 180, 20)
+    arr[1614:1626, 1050:1090] = (20, 20, 20)
+    path = tmp_path / "spot_ev.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 1200, 1800, layout="pages")
+    units = [_unit(0, "leaf", (0, 1800), _sig(0x1234_ABCD_5678_EF01), zone="last", page=0)]
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: "discord badge"))
+    assert len(res.lookup.extras.spots) == 1
+    sid = res.lookup.extras.spots[0]["id"]
+    assert sid in res.evidence, "undecided spot must receive OCR/QR evidence"
+    assert res.evidence[sid].ocr_text == "discord badge"
+    assert res.evidence[sid].clip_b64 is None, "spot must not run CLIP"
+    idx = scan_store.SightingIndex([("ch1", s.key_kind, s.key_value) for s in res.sightings])
+    assert idx.count_template(res.lookup.extras.spots[0]["template"]) == 1

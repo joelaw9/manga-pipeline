@@ -2,17 +2,23 @@
 
 Follows `agent-workspace/junk-redesign/phase3/plan.md` PR 3.4 and `junk-redesign-spec.md` ("Proposals"):
 - 7 cheap reasons: `near` (Decision 3.5(a) on `block` & `leaf`), `recurring` (`>= 3` distinct chapters),
-  `after_credit_start`, `beside_taken` (`< 200` px norm height within `80` px norm gap), `member_of_proposed`,
-  `shape_outlier` (reusing `page_units.page_candidates`, subtracting decided `junk` `page_end` rows and excluding
+  `after_credit_start`, `beside_taken` (`< 200` px norm height within `80` px norm gap), `member_of_proposed`
+  (`contains junk` parents only), `shape_outlier` (reusing `page_units.page_candidates`, using `cv.end_zones`,
+  excluding banded pages from `mid`, subtracting untrimmed decided `junk` `page_end` rows, and excluding
   `lone_junction` slivers from `"short"`), and `last_page_plain_colour` (reusing `page_units.end_text_page`).
-- Skip parent ONLY when a recursive descendant is **proposed & undecided** (preserves Option A margined leaves).
-- Lazy OCR/QR/CLIP evidence runs on every end-zone unit, every `page_end` block (including `zone == 'body'`), and
-  every unit proposed by any cheap reason — skipping **only** under Decision 3.4(a) (unit, and for a leaf every direct
-  member block, already decided `content` by own-series non-`ml`).
-- Recursive masking removes decided `junk` descendants and projected overlapping `junk` placements before OCR/QR/CLIP.
-- Untrimmed page-edge-to-cut slice feeds `auto_rules.band_metrics` on `page_end` blocks.
-- Emits `scan_store.Sighting` rows for decided & proposed units (excluding uniform/unsignable and `reserve`).
-- Re-runs `propose_lookup.lookup_units` with extracted wordings (and recomputes repeating/`credit_start` if needed).
+- Option A margined-leaf lift + skip parent ONLY when a recursive descendant is **proposed & undecided**.
+- Lazy OCR/QR/CLIP evidence runs on every end-zone unit, every `page_end` block (including `zone == 'body'`), every
+  unit proposed by any cheap reason, and every undecided spot (OCR/QR on spot box, no CLIP) — skipping **only** under
+  Decision 3.4(a) (unit, and for a leaf every direct member block, already decided `content` by own-series non-`ml`).
+- Recursive masking removes decided `junk` descendants and projected overlapping `junk` placements/spots before
+  OCR/QR/CLIP; separate native and canvas-width page caches prevent mismatched-width corruption.
+- Wording re-lookup iterates cleanly (up to `MAX_CONVERGE_ROUNDS`), re-extracting evidence for ancestors whose masked
+  `junk` descendant set changed, recomputing cheap reasons from scratch, and extracting evidence for newly proposed
+  units.
+- Untrimmed page-edge-to-cut-gutter slice feeds `auto_rules.band_metrics` on `page_end` blocks so clean-gutter banners
+  measure `seam_ink = 0.0`.
+- Emits `scan_store.Sighting` rows for end-zone, `page_end`, decided, proposed, and suppressed-parent units plus all
+  overlays (`template_id` 32-hex MD5 for placements, base64 PNG for spots), excluding uniform/unsignable and `reserve`.
 """
 
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
@@ -41,6 +47,7 @@ RECURRING_MIN = 3
 BESIDE_HEIGHT_MAX = 200  # px at ocr.WIDTH (1000)
 BESIDE_GAP_MAX = 80  # px at ocr.WIDTH (1000)
 SEMANTIC_BLOCK_MAX_PX = ml_scorer.SEMANTIC_BLOCK_MAX_PX
+MAX_CONVERGE_ROUNDS = 3
 
 REASON_NEAR = "near"
 REASON_RECURRING = "recurring"
@@ -65,7 +72,7 @@ class NeedsHumanError(Exception):
 
 
 class UnitEvidence(NamedTuple):
-    """Lazy evidence extracted for 1 masked unit (plus untrimmed `band_metrics` on `page_end` blocks)."""
+    """Lazy evidence extracted for 1 masked unit or spot (plus untrimmed `band_metrics` on `page_end` blocks)."""
 
     ocr_text: str
     wording: str | None
@@ -78,6 +85,7 @@ class UnitEvidence(NamedTuple):
     semantic_hit: bool
     semantic_reasons: tuple[str, ...]
     band_metrics: auto_rules.BandMetrics | None
+    masked_ids: frozenset[int] = frozenset()
 
 
 class Proposal(NamedTuple):
@@ -162,6 +170,28 @@ def _add_reason(reasons: dict[int, list[str]], uid: int, reason: str) -> None:
         bucket.append(reason)
 
 
+def _lone_junction_pages(
+    cv: canvas.Canvas,
+    units: Sequence[segment.Unit],
+    extra: Container[int],
+) -> set[int]:
+    """Derive pages adjacent to any `lone_junction` seam on a block, unioned with `opts.lone_junction_pages`."""
+    out: set[int] = {lp["page"] for lp in cv.pages if lp["page"] in extra}
+    if not cv.pages:
+        return out
+    for u in units:
+        if u["kind"] != "block":
+            continue
+        for s in u["seams"]:
+            if "lone_junction" not in s["kinds"]:
+                continue
+            jrow = s["row"]
+            for lp in cv.pages:
+                if lp["top"] == jrow or lp["top"] + lp["th"] == jrow:
+                    out.add(lp["page"])
+    return out
+
+
 def _shape_outlier_reasons(
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
@@ -169,7 +199,7 @@ def _shape_outlier_reasons(
     opts: ProposeOptions,
     reasons: dict[int, list[str]],
 ) -> None:
-    """Subtract decided junk `page_end` rows and call `page_units.page_candidates`, skipping lone-junction shorts."""
+    """Call `page_units.page_candidates` with `cv.end_zones`, `mid_exclude` bands, and untrimmed junk subtraction."""
     if cv.layout != "pages" or not cv.pages:
         return
     leaves_by_page: dict[int, segment.Unit] = {
@@ -177,30 +207,33 @@ def _shape_outlier_reasons(
     }
     page_pos = {lp["page"]: i for i, lp in enumerate(cv.pages)}
     sizes = [(lp["w"], lp["h"]) for lp in cv.pages]
+    banded_pos: set[int] = set()
     cropped: dict[int, strip.Size] = {}
     for u in units:
         if u["kind"] != "block" or u["page_end"] is None:
             continue
         j = judgements.get(u["id"])
-        if j is None or j.nature != "junk":
-            continue
         for sp in u["pages"]:
             pos = page_pos.get(sp["page"])
             if pos is None:
                 continue
-            w, h = cropped.get(pos, sizes[pos])
-            cropped[pos] = (w, max(1, h - (sp["y1"] - sp["y0"])))
+            banded_pos.add(pos)
+            if j is not None and j.nature == "junk":
+                lp = cv.pages[pos]
+                w, h = cropped.get(pos, sizes[pos])
+                cut_h = sp["y1"] if u["page_end"] == "top" else (lp["h"] - sp["y0"])
+                cropped[pos] = (w, max(1, h - max(0, cut_h)))
 
+    edge_pos = sorted({*cv.end_zones.first_pages, *cv.end_zones.last_pages})
     aspects = opts.series_aspects if opts.series_aspects is not None else ([cv.page_shape] if cv.page_shape else None)
-    scope = page_units.SizeScope(cropped=cropped)
+    scope = page_units.SizeScope(edge=edge_pos, mid_exclude=banded_pos, cropped=cropped)
+    lone_pages = _lone_junction_pages(cv, units, opts.lone_junction_pages)
     for pos, why in page_units.page_candidates(sizes, aspects, (), (), scope=scope):
         page_idx = cv.pages[pos]["page"]
         leaf = leaves_by_page.get(page_idx)
         if leaf is None or leaf["id"] in judgements:
             continue
-        if why == "short" and (
-            page_idx in opts.lone_junction_pages or any("lone_junction" in s["kinds"] for s in leaf["seams"])
-        ):
+        if why == "short" and page_idx in lone_pages:
             continue
         _add_reason(reasons, leaf["id"], REASON_SHAPE_OUTLIER)
 
@@ -214,11 +247,9 @@ def _last_page_plain_colour_reason(
 ) -> None:
     if cv.layout != "pages" or not cv.pages:
         return
-    if len(extras.text_features) < len(cv.pages):
-        # Need features for the tail pages; skip cleanly if missing.
-        tail_pages = {cv.pages[i]["page"] for i in range(max(0, len(cv.pages) - strip.END_TAIL), len(cv.pages))}
-        if not tail_pages.issubset(extras.text_features):
-            return
+    tail_pages = {cv.pages[i]["page"] for i in range(max(0, len(cv.pages) - strip.END_TAIL), len(cv.pages))}
+    if not tail_pages.issubset(extras.text_features):
+        return
     pos_features = {
         i: extras.text_features[lp["page"]] for i, lp in enumerate(cv.pages) if lp["page"] in extras.text_features
     }
@@ -266,8 +297,10 @@ def default_taken_ranges(
         for u in units
         if u["ground"] == "own"
         and u["id"] not in wm
+        and u["parent"] not in wm
         and (j := lookup.judgements.get(u["id"])) is not None
         and j.nature == "junk"
+        and j.from_parent not in wm
     )
 
 
@@ -337,7 +370,7 @@ def _cheap_reasons(
     decisions: decision_store.Decisions,
     opts: ProposeOptions,
 ) -> dict[int, list[str]]:
-    """Compute all 7 cheap proposal reasons plus undecided spots."""
+    """Compute all 7 cheap proposal reasons plus undecided spots (pure over `lookup`)."""
     reasons: dict[int, list[str]] = {}
     judgements = lookup.judgements
     credit_start = lookup.repeating.credit_start
@@ -375,33 +408,69 @@ def _recursive_descendants(uid: int, members_of: Mapping[int, Sequence[int]]) ->
 def _border_fill(arr: NDArray[np.uint8]) -> tuple[int, int, int]:
     if arr.size == 0:
         return _DEFAULT_FILL
-    top = arr[0]
-    bot = arr[-1]
-    left = arr[:, 0]
-    right = arr[:, -1]
-    border = np.concatenate([top, bot, left, right], axis=0)
+    border = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]], axis=0)
     med = np.median(border, axis=0)
     return (round(float(med[0])), round(float(med[1])), round(float(med[2])))
+
+
+def _extend_into_blank(
+    arr: NDArray[np.uint8],
+    y: int,
+    direction: int,
+    edge_delta: int = auto_rules.PLAIN_DELTA,
+) -> int:
+    """Extend a cut row index into adjacent uniform blank rows (clean gutter -> `seam_ink = 0.0`)."""
+    h = arr.shape[0]
+    cur = y if direction > 0 else y - 1
+    probe = cur + direction
+    if h == 0 or not (0 <= cur < h) or not (0 <= probe < h):
+        return y
+    bg_row = arr[cur].astype(np.float32)
+    bg = np.median(bg_row, axis=0)
+    cur_plain_ok = float((np.abs(bg_row - bg).max(axis=1) <= edge_delta).mean()) >= 1.0 - 0.02
+    probe_gray = arr[probe].astype(np.float32)
+    p_bg = np.median(probe_gray, axis=0)
+    plain_ok = float((np.abs(probe_gray - p_bg).max(axis=1) <= edge_delta).mean()) >= 1.0 - 0.02
+    if not cur_plain_ok or not plain_ok or float(np.abs(probe_gray - bg).max(axis=1).mean()) > edge_delta:
+        return y
+    end = probe
+    count = 0
+    max_ext = max(auto_rules.SEAM_ROWS * 2, 16)
+    while 0 <= end < h and count < max_ext:
+        row = arr[end].astype(np.float32)
+        if float((np.abs(row - p_bg).max(axis=1) <= edge_delta).mean()) < 1.0 - 0.02:
+            break
+        end += direction
+        count += 1
+    if count == 0:
+        return y
+    take = min(auto_rules.SEAM_ROWS - 1, count)
+    return (cur + 1 + take) if direction > 0 else max(0, cur - take)
 
 
 def _untrimmed_band_metrics(
     cv: canvas.Canvas,
     u: segment.Unit,
-    page_cache: dict[str, Image.Image],
+    native_cache: dict[str, Image.Image],
 ) -> auto_rules.BandMetrics | None:
-    """Compute `auto_rules.band_metrics` on the untrimmed page-edge-to-cut slice of a `page_end` block."""
+    """Compute `auto_rules.band_metrics` from native page edge through the cut seam (extending into clean gutters)."""
     if u["page_end"] is None or not u["pages"]:
         return None
     sp = u["pages"][0] if u["page_end"] == "top" else u["pages"][-1]
     lp = next((p for p in cv.pages if p["page"] == sp["page"]), None)
     if lp is None:
         return None
-    im = page_cache.get(lp["path"])
+    im = native_cache.get(lp["path"])
     if im is None:
         im = strip.open_page(lp["path"])
-        page_cache[lp["path"]] = im
+        native_cache[lp["path"]] = im
     arr = np.asarray(im)
-    y0, y1 = (0, sp["y1"]) if u["page_end"] == "top" else (sp["y0"], lp["h"])
+    if u["page_end"] == "top":
+        y0 = 0
+        y1 = _extend_into_blank(arr, sp["y1"], 1)
+    else:
+        y0 = _extend_into_blank(arr, sp["y0"], -1)
+        y1 = lp["h"]
     y0 = max(0, min(y0, arr.shape[0]))
     y1 = max(y0, min(y1, arr.shape[0]))
     return auto_rules.band_metrics(arr[y0:y1])
@@ -412,7 +481,27 @@ class _EvidenceContext(NamedTuple):
     by_id: Mapping[int, segment.Unit]
     lookup: propose_lookup.LookupResult
     opts: ProposeOptions
-    page_cache: dict[str, Image.Image]
+    render_cache: dict[str, Image.Image]
+    native_cache: dict[str, Image.Image]
+
+
+def _masked_junk_ids(ctx: _EvidenceContext, u: segment.Unit) -> frozenset[int]:
+    """Return the exact set of decided `junk` descendant/overlapping-overlay IDs masked on unit `u`."""
+    r0, r1 = u["rows"]
+    judgements = ctx.lookup.judgements
+    ids: set[int] = set()
+    for did in _recursive_descendants(u["id"], ctx.lookup.members_of):
+        dj = judgements.get(did)
+        if did in ctx.by_id and dj is not None and dj.nature == "junk":
+            ids.add(did)
+    for overlay in (*ctx.lookup.extras.placements, *ctx.lookup.extras.spots):
+        oj = judgements.get(overlay["id"])
+        if oj is None or oj.nature != "junk":
+            continue
+        pr0, pr1 = overlay["rows"]
+        if pr1 > r0 and pr0 < r1:
+            ids.add(overlay["id"])
+    return frozenset(ids)
 
 
 def _mask_overlay_box(
@@ -446,7 +535,7 @@ def _mask_overlay_box(
 def _render_masked_full(ctx: _EvidenceContext, u: segment.Unit) -> Image.Image:
     """Render masked image including recursive junk descendants and overlapping junk placements/spots."""
     r0, r1 = u["rows"]
-    im = canvas.render_rows(ctx.cv, r0, r1, ctx.page_cache)
+    im = canvas.render_rows(ctx.cv, r0, r1, ctx.render_cache)
     arr = np.array(im, copy=True)
     h_px = arr.shape[0]
     fill = _border_fill(arr)
@@ -472,7 +561,7 @@ def _render_masked_full(ctx: _EvidenceContext, u: segment.Unit) -> Image.Image:
     return Image.fromarray(arr, "RGB")
 
 
-def _extract_unit_evidence(ctx: _EvidenceContext, u: segment.Unit) -> UnitEvidence:
+def _extract_unit_evidence(ctx: _EvidenceContext, u: segment.Unit, mask_ids: frozenset[int]) -> UnitEvidence:
     opts = ctx.opts
     uid = u["id"]
     rows_h = u["rows"][1] - u["rows"][0]
@@ -506,7 +595,7 @@ def _extract_unit_evidence(ctx: _EvidenceContext, u: segment.Unit) -> UnitEviden
                 sem_hit = True
                 sem_reasons = tuple(sh.reasons)
 
-    b_metrics = _untrimmed_band_metrics(ctx.cv, u, ctx.page_cache)
+    b_metrics = _untrimmed_band_metrics(ctx.cv, u, ctx.native_cache)
     return UnitEvidence(
         ocr_text=raw_text,
         wording=wording,
@@ -519,6 +608,57 @@ def _extract_unit_evidence(ctx: _EvidenceContext, u: segment.Unit) -> UnitEviden
         semantic_hit=sem_hit,
         semantic_reasons=sem_reasons,
         band_metrics=b_metrics,
+        masked_ids=mask_ids,
+    )
+
+
+def _extract_spot_evidence(ctx: _EvidenceContext, spot: propose_lookup.Spot) -> UnitEvidence:
+    """Extract OCR/QR evidence from an undecided spot's native cropped box (no CLIP)."""
+    opts = ctx.opts
+    lp = next((p for p in ctx.cv.pages if p["page"] == spot["page"]), None)
+    if lp is None:
+        return UnitEvidence(
+            ocr_text="",
+            wording=None,
+            unit_height=1,
+            text_hits=(),
+            domain_hit=False,
+            qr_urls=(),
+            qr_junk=False,
+            clip_b64=None,
+            semantic_hit=False,
+            semantic_reasons=(),
+            band_metrics=None,
+        )
+    im = ctx.native_cache.get(lp["path"])
+    if im is None:
+        im = strip.open_page(lp["path"])
+        ctx.native_cache[lp["path"]] = im
+    bx0, by0, bx1, by1 = spot["box"]
+    crop = im.crop((max(0, bx0), max(0, by0), min(im.width, bx1), min(im.height, by1)))
+    nh = norm_height(max(1, crop.height), lp["w"])
+    raw_text = opts.ocr_fn(crop) if opts.ocr_fn is not None else ""
+    if "\x00" in raw_text:
+        msg = f"RapidOCR returned NUL byte on spot {spot['id']}"
+        raise NeedsHumanError(msg)
+    wording = keys.wording_key(raw_text)
+    hits = tuple(ocr.text_hits(raw_text, nh, opts.words)) if raw_text else ()
+    suppressed = bool(raw_text) and ocr.is_suppressed(raw_text, opts.words)
+    domain_hit = bool(raw_text) and not suppressed and auto_rules.matches_junk_domain(raw_text, opts.domains)
+    qr_list = tuple(opts.qr_fn(np.asarray(crop)))
+    qr_hit = bool(qr_list) and not suppressed and auto_rules.qr_is_junk(qr_list, opts.domains)
+    return UnitEvidence(
+        ocr_text=raw_text,
+        wording=wording,
+        unit_height=nh,
+        text_hits=hits,
+        domain_hit=domain_hit,
+        qr_urls=qr_list,
+        qr_junk=qr_hit,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
     )
 
 
@@ -666,27 +806,42 @@ def _collect_sightings(
         if ev is not None and ev.wording is not None:
             _emit_sighting(seen, out, "wording", ev.wording)
     for p in lookup.extras.placements:
-        _emit_sighting(seen, out, "template", p["key_value"])
+        _emit_sighting(seen, out, "template", p["template_id"])
     for s in lookup.extras.spots:
         _emit_sighting(seen, out, "template", s["template"])
     return tuple(out)
 
 
-def _refresh_after_wording_lookup(
+def _collect_needed_evidence(
+    ctx: _EvidenceContext,
     units: Sequence[segment.Unit],
-    lookup: propose_lookup.LookupResult,
-    prev_credit_start: int | None,
-    reasons: dict[int, list[str]],
-) -> None:
-    if lookup.repeating.credit_start != prev_credit_start and lookup.repeating.credit_start is not None:
-        for u in units:
-            if (
-                u["id"] not in lookup.judgements
-                and u["ground"] == "own"
-                and u["zone"] == "last"
-                and u["rows"][0] >= lookup.repeating.credit_start
-            ):
-                _add_reason(reasons, u["id"], REASON_AFTER_CREDIT)
+    reasons: Mapping[int, list[str]],
+    evidence: dict[int, UnitEvidence],
+    skipped_ocr: set[int],
+) -> bool:
+    """Extract/re-extract evidence for needing units whose mask set changed, plus undecided spots."""
+    changed = False
+    for u in units:
+        uid = u["id"]
+        if not (u["zone"] != "body" or u["page_end"] is not None or uid in reasons):
+            continue
+        if _skip_evidence(u, ctx.lookup.judgements, ctx.by_id, ctx.lookup.members_of):
+            if uid not in evidence:
+                skipped_ocr.add(uid)
+            continue
+        mask_ids = _masked_junk_ids(ctx, u)
+        cached = evidence.get(uid)
+        if cached is not None and cached.masked_ids == mask_ids:
+            continue
+        evidence[uid] = _extract_unit_evidence(ctx, u, mask_ids)
+        changed = True
+    for s in ctx.lookup.extras.spots:
+        sid = s["id"]
+        if sid in ctx.lookup.judgements or sid in evidence:
+            continue
+        evidence[sid] = _extract_spot_evidence(ctx, s)
+        changed = True
+    return changed
 
 
 def run(
@@ -695,51 +850,42 @@ def run(
     decisions: decision_store.Decisions,
     opts: ProposeOptions,
 ) -> ProposeResult:
-    """Execute the full Phase 3.4 propose pass."""
+    """Execute the full Phase 3.4 propose pass, converging masks and cheap reasons across wording re-lookup."""
     lookup_opts = propose_lookup.RunOptions(known_repeating=opts.known_repeating, modal_width=opts.modal_width)
     lookup = propose_lookup.run(cv, units, decisions, lookup_opts)
     by_id = {u["id"]: u for u in units}
 
-    reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
-
-    # Identify evidence candidates: end-zone units, ALL page_end blocks (incl. body), and cheap-reason units.
     skipped_ocr: set[int] = set()
     evidence: dict[int, UnitEvidence] = dict(opts.evidence_cache) if opts.evidence_cache else {}
-    ctx = _EvidenceContext(cv, by_id, lookup, opts, {})
+    render_cache: dict[str, Image.Image] = {}
+    native_cache: dict[str, Image.Image] = {}
+    reasons: dict[int, list[str]] = {}
 
-    for u in units:
-        uid = u["id"]
-        needs_ev = u["zone"] != "body" or u["page_end"] is not None or uid in reasons
-        if not needs_ev:
-            continue
-        if _skip_evidence(u, lookup.judgements, by_id, lookup.members_of):
-            skipped_ocr.add(uid)
-            continue
-        if uid not in evidence:
-            evidence[uid] = _extract_unit_evidence(ctx, u)
+    for _ in range(MAX_CONVERGE_ROUNDS):
+        reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
+        ctx = _EvidenceContext(cv, by_id, lookup, opts, render_cache, native_cache)
+        ev_changed = _collect_needed_evidence(ctx, units, reasons, evidence, skipped_ocr)
+        wordings = {uid: (ev.wording, ev.unit_height) for uid, ev in evidence.items() if ev.wording is not None}
+        new_judgements = propose_lookup.lookup_units(units, lookup.extras, decisions, wordings=wordings)
+        new_repeating = propose_lookup.compute_repeating_and_credit_start(
+            units, new_judgements, known_repeating=opts.known_repeating
+        )
+        j_changed = new_judgements != lookup.judgements or new_repeating != lookup.repeating
+        lookup = propose_lookup.LookupResult(
+            new_judgements, lookup.margined_leaves, lookup.parent_of, lookup.members_of, lookup.extras, new_repeating
+        )
+        if not ev_changed and not j_changed:
+            break
 
-    # Re-run lookup with extracted wordings so wording decisions & D19/D34/D63 propagation take effect.
-    prev_credit_start = lookup.repeating.credit_start
-    wordings = {uid: (ev.wording, ev.unit_height) for uid, ev in evidence.items() if ev.wording is not None}
-    judgements = propose_lookup.lookup_units(units, lookup.extras, decisions, wordings=wordings)
-    repeating = propose_lookup.compute_repeating_and_credit_start(
-        units, judgements, known_repeating=opts.known_repeating
-    )
-    lookup = propose_lookup.LookupResult(
-        judgements, lookup.margined_leaves, lookup.parent_of, lookup.members_of, lookup.extras, repeating
-    )
-    _refresh_after_wording_lookup(units, lookup, prev_credit_start, reasons)
-    if opts.taken_ranges is None:
-        _beside_taken_reasons(units, lookup, opts, cv.width, reasons)
-
-    undecided = [u for u in units if u["id"] not in judgements]
+    reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
+    undecided = [u for u in units if u["id"] not in lookup.judgements]
     _apply_evidence_reasons(undecided, evidence, decisions, opts, reasons)
-    _filter_art_page_end(cv, units, evidence, judgements, reasons)
-    _lift_margined_leaf_reasons(lookup.margined_leaves, judgements, reasons)
-    proposals, suppressed = _suppress_parents(units, reasons, judgements, lookup.members_of)
+    _filter_art_page_end(cv, units, evidence, lookup.judgements, reasons)
+    _lift_margined_leaf_reasons(lookup.margined_leaves, lookup.judgements, reasons)
+    proposals, suppressed = _suppress_parents(units, reasons, lookup.judgements, lookup.members_of)
     for s in lookup.extras.spots:
         sid = s["id"]
-        if sid not in judgements and sid in reasons:
+        if sid not in lookup.judgements and sid in reasons:
             proposals[sid] = Proposal(sid, tuple(reasons[sid]))
 
     kept_units = [u for u in units if opts.unit_is_reserve is None or not opts.unit_is_reserve(u)]
