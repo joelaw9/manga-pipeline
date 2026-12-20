@@ -24,6 +24,7 @@ TYPEDDICT_ORIGINS = frozenset({("typing", "TypedDict"), ("typing_extensions", "T
 REDESIGN_IN_PROGRESS: tuple[str, ...] = (
     "manga_pipeline/junk/canvas.py",
     "manga_pipeline/junk/seams.py",
+    "manga_pipeline/junk/segment.py",
 )
 
 type Location = tuple[Path, int]  # a file (resolved) and a line number

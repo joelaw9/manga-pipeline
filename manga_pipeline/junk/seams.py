@@ -29,7 +29,9 @@ JUNCTION_PAD = JUNCTION_BREAK_REACH + 2 * strip.SEAM_ROWS  # 15 rows each side: 
 JUNCTION_TAIL_AFTER = JUNCTION_PAD + 1  # rows needed after sm so [sm - 15, sm + 16) is complete
 
 type SeamKind = Literal["gutter", "break", "border", "lone_junction"]
-type PageHook = Callable[[int, Image.Image, Image.Image], None]  # (content_idx, native_im, scaled_rgb)
+type PageHook = Callable[
+    [int, Image.Image, Image.Image, NDArray[np.bool_]], None
+]  # (content_idx, native_im, scaled_rgb, blank_slice)
 
 
 class Seam(TypedDict):
@@ -255,11 +257,12 @@ def find_seams(cv: canvas.Canvas, *, on_page: PageHook | None = None) -> CanvasS
             if native_im.width == cv.width and native_im.height == p["th"]
             else native_im.resize((cv.width, p["th"]), Image.Resampling.LANCZOS)
         )
-        if on_page is not None:
-            on_page(k, native_im, scaled)
         g_scaled = scaled.convert("L")
         g_small = g_scaled.resize((analysis_w, p["th"]))
-        stream.blank_parts.append(strip.blank_rows(np.asarray(g_small, np.float32)))
+        blank_slice = strip.blank_rows(np.asarray(g_small, np.float32))
+        if on_page is not None:
+            on_page(k, native_im, scaled, blank_slice)
+        stream.blank_parts.append(blank_slice)
         stream.rolling.push(p["top"], np.asarray(g_scaled, np.float32))
         if prev_page is not None:
             stream.pending.append(
