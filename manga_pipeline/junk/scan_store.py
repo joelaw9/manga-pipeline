@@ -1,4 +1,4 @@
-"""Working scan, sighting, and repeating-key storage (Phase 3.2; SPEC "What is stored").
+"""Working scan, sighting, and repeating-key storage (Phase 3.2; junk-redesign-spec "What is stored").
 
 Owns `scan`, `sighting`, and `repeating_key`:
 - `scan`: an open chapter's working JSON document, checked by `scanned_sql` / `is_current` on `series_id`, `series_key`,
