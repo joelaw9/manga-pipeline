@@ -18,9 +18,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Literal, NamedTuple, TypedDict
 
 import numpy as np
-from PIL import Image
 
-from manga_pipeline import images
+from manga_pipeline import images, strip
 from manga_pipeline.junk import (
     badges,
     canvas,
@@ -127,48 +126,27 @@ class RunOptions(NamedTuple):
 REPEAT_LAST_MIN = 2  # same decision removing >= 2 last-zone own units marks a repeating watermark
 
 
-def _project_rows(lp: canvas.CanvasPage, y0: int, y1: int) -> tuple[int, int]:
-    if lp["th"] <= 0 or lp["h"] <= 0:
-        return lp["top"], lp["top"]
-    top, th, h = lp["top"], lp["th"], lp["h"]
-    return top + y0 * th // h, top + -(-y1 * th // h)
-
-
-def _match_to_found(page: int, template_id: str, m: badges.Match) -> badges.Found:
-    return {
-        "id": template_id,
-        "page": page,
-        "tight": list(m.tight),
-        "box": list(m.box),
-        "fill": list(m.fill),
-        "ring_frac": m.ring_frac,
-        "mask": m.mask,
-        "flat": m.flat,
-        "shape": m.shape,
-    }
-
-
 def _make_placement(
     unit_id: int,
-    lp: canvas.CanvasPage,
+    cv: canvas.Canvas,
+    page: int,
     m: badges.Match,
     tpl: decision_store.SearchTemplate,
-    ground: Literal["plain", "art"],
 ) -> Placement:
-    r0, r1 = _project_rows(lp, m.tight[1], m.tight[3])
+    r0, r1 = canvas.from_page_span(cv, page, m.tight[1], m.tight[3])
     return {
         "id": unit_id,
         "kind": "placement",
         "template_id": tpl.template_id,
         "decision_id": tpl.decision.id,
         "key_value": tpl.key_value,
-        "page": lp["page"],
+        "page": page,
         "tight": m.tight,
         "box": m.box,
         "rows": (r0, r1),
         "fill": m.fill,
         "ring_frac": m.ring_frac,
-        "ground": ground,
+        "ground": "plain",
         "shape": m.shape,
         "mask": m.mask,
         "flat": m.flat,
@@ -178,17 +156,14 @@ def _make_placement(
 
 
 def _innermost_parent(page: int, rows: tuple[int, int], units: Sequence[segment.Unit]) -> int | None:
-    """Assign innermost parent following `placement/spot -> block -> leaf`."""
+    """Assign innermost strictly containing parent (`placement/spot -> block -> leaf`); straddlers get None."""
     r0, r1 = rows
-    mid = (r0 + r1) // 2
     candidates: list[tuple[int, int, int]] = []
     for u in units:
         if not any(sp["page"] == page for sp in u["pages"]):
             continue
         u0, u1 = u["rows"]
-        contains = u0 <= r0 and r1 <= u1
-        hits_mid = u0 <= mid < u1 if u1 > u0 else False
-        if not (contains or hits_mid):
+        if not (u0 <= r0 and r1 <= u1):
             continue
         kind_rank = 0 if u["kind"] == "block" else 1
         candidates.append((kind_rank, u1 - u0, u["id"]))
@@ -199,9 +174,9 @@ def _innermost_parent(page: int, rows: tuple[int, int], units: Sequence[segment.
 
 
 def _build_spots(
+    cv: canvas.Canvas,
     logos: Sequence[logo_units.Logo],
     plain_found: Sequence[badges.Found],
-    page_by_index: Mapping[int, canvas.CanvasPage],
     next_id: int,
     units: Sequence[segment.Unit],
 ) -> tuple[list[Spot], list[tuple[int, ...]]]:
@@ -218,10 +193,9 @@ def _build_spots(
         group_ids: list[int] = []
         for i in member_idxs:
             g = remaining[i]
-            lp = page_by_index[g["page"]]
             tx0, ty0, tx1, ty1 = g["tight"]
             bx0, by0, bx1, by1 = g["box"]
-            r0, r1 = _project_rows(lp, ty0, ty1)
+            r0, r1 = canvas.from_page_span(cv, g["page"], ty0, ty1)
             parent = _innermost_parent(g["page"], (r0, r1), units)
             spot: Spot = {
                 "id": cur_id,
@@ -257,9 +231,10 @@ def scan_page_extras(
     cur_id = (max((u["id"] for u in units), default=-1) + 1) if next_id is None else next_id
     ordered_tpls = sorted(search_templates, key=lambda t: t.template_id)
     badge_list = [t.badge for t in ordered_tpls]
+    if not badge_list and cv.split is not None:
+        return PageScanExtras((), (), (), {})
     width = cv.width if modal_width is None else modal_width
     last_zone_set = set(cv.end_zones.last_pages)
-    page_by_index = {lp["page"]: lp for lp in cv.pages}
 
     placements: list[Placement] = []
     logos: list[logo_units.Logo] = []
@@ -267,45 +242,52 @@ def scan_page_extras(
     text_features: dict[int, page_units.TextFeatures] = {}
 
     for pos, lp in enumerate(cv.pages):
-        with Image.open(lp["path"]) as raw_im:
-            im = raw_im.convert("RGB")
+        im = strip.open_page(lp["path"])
+        if badge_list:
             rgb = np.asarray(im)
-            if badge_list:
-                finds = badges.find(rgb, badge_list, width)
-                for m in finds.matches:
+            finds = badges.find(rgb, badge_list, width)
+            groups: tuple[tuple[Literal["plain", "art"], Sequence[badges.Match]], ...] = (
+                ("plain", finds.matches),
+                ("art", finds.skipped),
+            )
+            for ground, matches in groups:
+                for m in matches:
                     tpl = ordered_tpls[m.badge]
-                    p = _make_placement(cur_id, lp, m, tpl, "plain")
+                    p = _make_placement(cur_id, cv, lp["page"], m, tpl)
+                    p["ground"] = ground
                     p["parent"] = _innermost_parent(lp["page"], p["rows"], units)
                     placements.append(p)
-                    plain_found.append(_match_to_found(lp["page"], tpl.template_id, m))
+                    if ground == "plain":
+                        plain_found.append(badges.as_found(tpl.template_id, lp["page"], m))
                     cur_id += 1
-                for m in finds.skipped:
-                    tpl = ordered_tpls[m.badge]
-                    p = _make_placement(cur_id, lp, m, tpl, "art")
-                    p["parent"] = _innermost_parent(lp["page"], p["rows"], units)
-                    placements.append(p)
-                    cur_id += 1
-            if cv.split is None:
-                logo = logo_units.measure(lp["page"], im)
-                if logo is not None and marks.blankable(logo["ring_frac"]):
-                    logos.append(logo)
-                if cv.layout == "pages" and pos in last_zone_set:
-                    text_features[lp["page"]] = page_units.text_features(im)
+        if cv.split is None:
+            logo = logo_units.measure(lp["page"], im)
+            if logo is not None and marks.blankable(logo["ring_frac"]):
+                logos.append(logo)
+            if cv.layout == "pages" and pos in last_zone_set:
+                text_features[lp["page"]] = page_units.text_features(im)
 
-    spots, spot_groups = _build_spots(logos, plain_found, page_by_index, cur_id, units)
+    spots, spot_groups = _build_spots(cv, logos, plain_found, cur_id, units)
     return PageScanExtras(tuple(placements), tuple(spots), tuple(spot_groups), text_features)
+
+
+def _child_blocks_by_leaf(units: Sequence[segment.Unit]) -> dict[int, list[segment.Unit]]:
+    """Derive `{leaf_id: [child_block, ...]}` from `u['parent']` (single source of truth)."""
+    leaf_ids = {u["id"] for u in units if u["kind"] == "leaf"}
+    out: dict[int, list[segment.Unit]] = {}
+    for u in units:
+        if u["kind"] == "block" and u["parent"] in leaf_ids:
+            out.setdefault(u["parent"], []).append(u)
+    return out
 
 
 def find_margined_leaves(units: Sequence[segment.Unit]) -> dict[int, int]:
     """Return `{leaf_id: sole_block_id}` for 1-block margined leaves with `page_end is None` (Option A)."""
-    by_id = {u["id"]: u for u in units}
+    children = _child_blocks_by_leaf(units)
     out: dict[int, int] = {}
-    for u in units:
-        if u["kind"] != "leaf" or len(u["members"]) != 1:
-            continue
-        child = by_id.get(u["members"][0])
-        if child is not None and child["kind"] == "block" and child["page_end"] is None:
-            out[u["id"]] = child["id"]
+    for leaf_id, blocks in children.items():
+        if len(blocks) == 1 and blocks[0]["page_end"] is None:
+            out[leaf_id] = blocks[0]["id"]
     return out
 
 
@@ -350,28 +332,35 @@ def _propagate_leaf_members(
     judgements: dict[int, Judgement],
 ) -> None:
     """Apply D19/D34/D63 propagation between leaves and their direct block members."""
-    by_id = {u["id"]: u for u in units}
+    children = _child_blocks_by_leaf(units)
     for u in units:
         if u["kind"] != "leaf":
             continue
         leaf_j = judgements.get(u["id"])
         if leaf_j is None or leaf_j.nature == "contains junk":
             continue
-        member_blocks = [by_id[mid] for mid in u["members"] if mid in by_id and by_id[mid]["kind"] == "block"]
+        member_blocks = children.get(u["id"], [])
         if not member_blocks:
             continue
         if leaf_j.nature == "junk":
             has_content_child = any(
                 (cj := judgements.get(b["id"])) is not None
-                and cj.nature == "content"
-                and (cj.matched_by == "own" or leaf_j.matched_by == "agreement")
+                and cj.nature in ("content", "contains junk")
+                and (
+                    (cj.matched_by == "own" and (cj.determiner != "ml" or leaf_j.determiner == "ml"))
+                    or leaf_j.matched_by == "agreement"
+                )
                 for b in member_blocks
             )
             if has_content_child:
                 judgements[u["id"]] = leaf_j._replace(nature="contains junk", note="member content")
         for b in member_blocks:
             child_j = judgements.get(b["id"])
-            own_takes = leaf_j.matched_by == "own" and (child_j is None or child_j.matched_by == "agreement")
+            own_takes = (
+                leaf_j.matched_by == "own"
+                and leaf_j.determiner != "ml"
+                and (child_j is None or child_j.matched_by == "agreement" or child_j.determiner == "ml")
+            )
             agreed_takes = leaf_j.matched_by == "agreement" and leaf_j.nature == "junk" and child_j is None
             if own_takes or agreed_takes:
                 judgements[b["id"]] = leaf_j._replace(from_parent=u["id"])
@@ -398,11 +387,10 @@ def lookup_units(
             judgements[u["id"]] = _match_to_judgement(m)
 
     for p in extras.placements:
-        tpl = search_by_id.get(p["decision_id"])
-        det = tpl.decision.determiner if tpl is not None else "human"
+        tpl = search_by_id[p["decision_id"]]
         judgements[p["id"]] = Judgement(
             nature="junk",
-            determiner=det,
+            determiner=tpl.decision.determiner,
             decision_id=p["decision_id"],
             key_kind="template",
             matched_by="own",
@@ -467,11 +455,17 @@ def compute_repeating_and_credit_start(
         and (j := judgements.get(u["id"])) is not None
         and j.nature == "junk"
     ]
-    # Exclude inherited children (`from_parent is not None`) so 1 junk leaf + its children never double-count to >= 2.
+    last_junk_ids = {u["id"] for u in last_junk}
+    # Collapse child blocks whose parent is already a last-zone junk unit (handles both inherited children AND
+    # Option A margined leaves where leaf + sole block match the same decision_id directly), and exclude ml decisions.
     dec_counts = Counter(
         j.decision_id
         for u in last_junk
-        if (j := judgements.get(u["id"])) is not None and j.decision_id is not None and j.from_parent is None
+        if (j := judgements.get(u["id"])) is not None
+        and j.decision_id is not None
+        and j.from_parent is None
+        and j.determiner != "ml"
+        and u["parent"] not in last_junk_ids
     )
 
     watermark_ids: set[int] = set()
@@ -482,7 +476,13 @@ def compute_repeating_and_credit_start(
         j = judgements[u["id"]]
         sig = images.sig_from_str(u["signature"])
         is_wm = (
-            (j.decision_id is not None and j.from_parent is None and dec_counts[j.decision_id] >= REPEAT_LAST_MIN)
+            (
+                j.decision_id is not None
+                and j.from_parent is None
+                and j.determiner != "ml"
+                and u["parent"] not in last_junk_ids
+                and dec_counts[j.decision_id] >= REPEAT_LAST_MIN
+            )
             or any(images.matches(b, sig) for b in body_sigs)
             or any(images.matches(k, sig) for k in known_sigs)
         )
@@ -493,7 +493,12 @@ def compute_repeating_and_credit_start(
                 repeating[pair] = scan_store.Sighting(*pair)
     for u in last_junk:
         j = judgements[u["id"]]
-        if u["id"] in watermark_ids or j.from_parent in watermark_ids or u["page_end"] == "top":
+        if (
+            u["id"] in watermark_ids
+            or j.from_parent in watermark_ids
+            or u["parent"] in watermark_ids
+            or u["page_end"] == "top"
+        ):
             continue
         credit_rows.append(u["rows"][0])
 
