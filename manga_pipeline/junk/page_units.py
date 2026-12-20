@@ -30,6 +30,7 @@ from PIL import Image
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import auto_rules, badges, frames, logo_units, ml_scorer, ocr, store
+from manga_pipeline.junk.canvas import split_of
 
 log = logging.getLogger(__name__)
 
@@ -205,30 +206,6 @@ class SplitScan(TypedDict):
     badge_skipped: list[badges.Found]  # before badges, as PageScan's
     badges: list[badges.Found]
     offers: NotRequired[SplitOffers]
-
-
-class Split(NamedTuple):
-    """How a page chapter is split (split_of): pages, a re-sliced chapter's page count, or None when it is stitched."""
-
-    pages: int | None
-
-
-def split_of(
-    image: Callable[[int], Image.Image], sizes: Sequence[strip.Size], aspects: Sequence[float] | None
-) -> Split | None:
-    """Return how a page chapter is split, or None when it is not (SPEC "Junk decisions", Pages).
-
-    image(k), sizes: its content pages (not cover-named), in order; aspects: the series' page aspect candidates.
-    Stitched (strip.is_stitched): cut per image. Re-sliced (strip.reslice_pages by its sizes, then
-    strip.cuts_on_boundaries by its pixels): its stack cut into the recorded page count. The 1 owner of the split
-    decision: junk's scan and the calibration spread call it.
-    """
-    if strip.is_stitched(sizes, aspects):
-        return Split(None)
-    n = strip.reslice_pages(sizes, aspects)
-    if n is not None and strip.cuts_on_boundaries(image, sizes, n):
-        return Split(n)
-    return None
 
 
 OFFERED = "offered by a person"  # an offered page's candidate reason (`junk offer`)
