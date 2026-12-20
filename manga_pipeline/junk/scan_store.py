@@ -15,7 +15,7 @@ import json
 import math
 import re
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -30,9 +30,7 @@ if TYPE_CHECKING:
 KEY_KINDS = ("signature", "wording", "template")
 LAYOUTS = ("strip", "pages")
 OCR_VERSION = ocr.OCR_VERSION
-type ScanLayout = Literal["strip", "pages"]
-
-_SEARCH_MD5_RE = re.compile(r"^[0-9a-f]{32}$")
+_SEARCH_MD5_RE = re.compile(r"[0-9a-f]{32}")
 _ASPECT_BIN = decision_store.ASPECT_BIN
 _BIN_SCAN_MAX = decision_store.BIN_SCAN_MAX
 
@@ -206,6 +204,19 @@ def is_current(
     return row is not None
 
 
+def _validate_template_sighting(value: str) -> None:
+    if _SEARCH_MD5_RE.fullmatch(value):
+        return
+    if "|" in value:
+        msg = "template sighting must be a 32-hex search md5 or raw base64 spot PNG (no '|')"
+        raise ValueError(msg)
+    try:
+        marks.Template.from_key(value)
+    except (ValueError, OSError) as e:
+        msg = f"invalid spot template sighting: {e}"
+        raise ValueError(msg) from e
+
+
 def _valid_sightings(sightings: Iterable[Sighting]) -> list[Sighting]:
     out: list[Sighting] = []
     seen: set[tuple[str, str]] = set()
@@ -218,6 +229,11 @@ def _valid_sightings(sightings: Iterable[Sighting]) -> list[Sighting]:
             raise ValueError(msg)
         if s.key_kind == "signature" and images.unsignable(images.sig_from_str(s.key_value)):
             continue
+        if s.key_kind == "wording" and keys.wording_key(s.key_value) != s.key_value:
+            msg = f"wording sighting must be pre-normalized and >= {keys.WORDING_MIN_CHARS} chars"
+            raise ValueError(msg)
+        if s.key_kind == "template":
+            _validate_template_sighting(s.key_value)
         pair = (s.key_kind, s.key_value)
         if pair in seen:
             continue
@@ -283,7 +299,7 @@ class SightingIndex:
             elif key_kind == "wording":
                 word_ids.setdefault(key_value, set()).add(identity)
             elif key_kind == "template":
-                if _SEARCH_MD5_RE.match(key_value):
+                if _SEARCH_MD5_RE.fullmatch(key_value):
                     search_ids.setdefault(key_value, set()).add(identity)
                 else:
                     spot_ids.setdefault(key_value, set()).add(identity)
@@ -385,7 +401,7 @@ class SightingIndex:
     def count_template(self, key_value: str, *, current_identity: str | None = None) -> int:
         """Return distinct chapter identities matching a 32-hex `search` md5 or base64 PNG `spot` template."""
         found: set[str] = set()
-        if _SEARCH_MD5_RE.match(key_value):
+        if _SEARCH_MD5_RE.fullmatch(key_value):
             found.update(self._search_ids.get(key_value, ()))
             return self._with_current(found, current_identity)
         tpl = marks.Template.from_key(key_value)

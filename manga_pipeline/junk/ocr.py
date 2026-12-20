@@ -36,7 +36,7 @@ from PIL import Image
 log = logging.getLogger(__name__)
 
 WIDTH = 1000  # px: a unit is scaled to this width before OCR (old junk_ocr.width)
-OCR_VERSION = "ppocr-v6-ko-v5-v1"  # stored on scan.ocr_version (primary PP-OCRv6 + Korean PP-OCRv5 fallback)
+OCR_VERSION = "ppocr-v6-ko-v5-v1"  # stored on scan.ocr_version; bump when RapidOCR or the Korean model changes
 TILE_PX = 1800  # tile height at WIDTH ...
 TILE_OVERLAP = 150  # ... overlapping so a line cut by one tile is whole in the next
 MIN_OCR_PX = 10  # scaled height below which no legible text exists (skip without invoking RapidOCR)

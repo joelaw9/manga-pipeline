@@ -1,5 +1,6 @@
 """Tests for `manga_pipeline.junk.scan_store` (Phase 3.2)."""
 
+import math
 from contextlib import closing
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import numpy as np
 import pytest
 
 from manga_pipeline import db, images, workflow
-from manga_pipeline.junk import marks, ocr, offer, scan_store
+from manga_pipeline.junk import decision_store, marks, ocr, offer, scan_store
 from manga_pipeline.junk.scan_store import ScanRow, Sighting
 
 from tests.builders import add_chapter, add_series, one, site_cfg
@@ -113,8 +114,48 @@ def test_scan_roundtrip_validation_and_freshness(tmp_path):
         )
         assert scan_store.is_current(conn, cid, segment_version=2, ocr_version=ocr.OCR_VERSION) is False
 
-        # Layout change invalidates scan freshness.
+        # Layout, rules_key, and content_digest changes invalidate scan freshness;
+        # adding a search template does NOT (spec line 81).
         with db.transaction(conn):
+            tid = one(
+                conn,
+                """INSERT INTO decision (series_key, nature, determiner, found_by, decided_at)
+                VALUES ('Alpha', 'junk', 'human', 'search', %s) RETURNING id""",
+                (AT,),
+            )
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value)
+                VALUES (%s, 'Alpha', TRUE, 'template', 'tpl|800')""",
+                (tid,),
+            )
+        assert (
+            scan_store.is_current(
+                conn, cid, segment_version=2, ocr_version=ocr.OCR_VERSION, embedding_version="clip-sha"
+            )
+            is True
+        )
+        with pytest.raises(ValueError, match="segment_version"):
+            scan_store.scanned_sql(db.sql.Identifier("c"), segment_version=0)
+
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET content_digest = 'other' WHERE id = %s", (cid,))
+        assert (
+            scan_store.is_current(
+                conn, cid, segment_version=2, ocr_version=ocr.OCR_VERSION, embedding_version="clip-sha"
+            )
+            is False
+        )
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET content_digest = 'abc' WHERE id = %s", (cid,))
+            conn.execute("UPDATE series SET rules_key = 'Beta' WHERE id = %s", (sid,))
+        assert (
+            scan_store.is_current(
+                conn, cid, segment_version=2, ocr_version=ocr.OCR_VERSION, embedding_version="clip-sha"
+            )
+            is False
+        )
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'Alpha' WHERE id = %s", (sid,))
             conn.execute("UPDATE series_conversion SET layout = 'pages' WHERE series_id = %s", (sid,))
         assert (
             scan_store.is_current(
@@ -144,6 +185,10 @@ def test_sightings_index_and_repeating_keys(tmp_path):
 
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
+            with pytest.raises(ValueError, match="wording sighting"):
+                scan_store.write_sightings(conn, "s1", "ch1", [Sighting("wording", "short")])
+            with pytest.raises(ValueError, match="no '\\|'"):
+                scan_store.write_sightings(conn, "s1", "ch1", [Sighting("template", f"{spot}|800")])
             n1 = scan_store.write_sightings(
                 conn,
                 "s1",
@@ -152,13 +197,12 @@ def test_sightings_index_and_repeating_keys(tmp_path):
                     Sighting("signature", sig0),
                     Sighting("signature", sig0),
                     Sighting("signature", sig_unsig),
-                    Sighting("wording", "short"),
                     Sighting("wording", wording_a),
                     Sighting("template", search_md5),
                     Sighting("template", spot),
                 ],
             )
-            assert n1 == 5
+            assert n1 == 4
             scan_store.write_sightings(
                 conn,
                 "s1",
@@ -194,6 +238,25 @@ def test_sightings_index_and_repeating_keys(tmp_path):
         assert idx.count("template", spot_other) == 0
         with pytest.raises(ValueError, match="key_kind"):
             idx.count("invalid", "x")
+
+        # Direct SightingIndex checks: short wording skipped without index shift, >64 vectorized sig table,
+        # cross-aspect-bin match, and trailing-newline md5 rejected.
+        edge = math.exp(decision_store.ASPECT_BIN)
+        many_rows = [("c0", "wording", "short"), ("c1", "wording", "  READ Free Manga at Example Site!  ")]
+        many_rows.extend(
+            (
+                f"s{i}",
+                "signature",
+                _sig(base if i == 0 else (base ^ 0xFF00_0000_0000_0000 ^ (i << 8)), aspect=edge * 0.995),
+            )
+            for i in range(70)
+        )
+        many_rows.append(("cross", "signature", _sig(base, aspect=edge * 1.005)))
+        big_idx = scan_store.SightingIndex(many_rows)
+        assert big_idx.count("wording", wording_a) == 1
+        assert big_idx.count("signature", _sig(base, aspect=edge * 0.995)) == 2
+        with pytest.raises((ValueError, OSError)):
+            big_idx.count("template", f"{search_md5}\n")
 
 
 @budget(load="db")
@@ -253,22 +316,16 @@ def test_delete_from_scan_live_paths(tmp_path):
 @budget(load="fs")
 def test_every_delete_from_junk_scan_is_paired_with_scan():
     root = Path(__file__).resolve().parent.parent / "manga_pipeline"
-    targets = [
-        "identify.py",
-        "workflow.py",
-        "stages/junk.py",
-        "junk/offer.py",
-    ]
     paired = 0
-    for rel in targets:
-        lines = (root / rel).read_text(encoding="utf-8").splitlines()
+    for path in sorted(root.rglob("*.py")):
+        lines = path.read_text(encoding="utf-8").splitlines()
         for i, line in enumerate(lines):
             if "DELETE FROM junk_scan" not in line:
                 continue
             # identify.py:570 deletes held_id immediately before deleting the held series (FK CASCADE).
-            if rel == "identify.py" and "held_id" in line:
+            if path.name == "identify.py" and "held_id" in line:
                 continue
             next_line = lines[i + 1] if i + 1 < len(lines) else ""
-            assert "DELETE FROM scan" in next_line, f"{rel}:{i + 1} missing paired scan removal"
+            assert "DELETE FROM scan" in next_line, f"{path.relative_to(root)}:{i + 1} missing paired scan removal"
             paired += 1
     assert paired == 6
