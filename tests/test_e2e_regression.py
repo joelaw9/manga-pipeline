@@ -915,3 +915,222 @@ def test_write_report_files_path_rules(tmp_path):
     assert (md3.name, js3.name) == ("plain.md", "plain.json")
     assert md3.is_file()
     assert js3.is_file()
+
+
+def _sample_report(**overrides):
+    base = {
+        "passed": True,
+        "selection": "pack-all",
+        "fast_convert": True,
+        "mode": "oracle",
+        "ml_model": "clip_b32_v8",
+        "ml_auto_junk": True,
+        "clip_sha256": "a" * 64,
+        "manifest_sha256": "b" * 64,
+        "oracle_sha256": "c" * 64,
+        "published_files": [
+            {
+                "prod_series_id": 10,
+                "orig_pf_id": 100,
+                "identity": '["", null, "", "1", ""]',
+                "library_path": "library/S/Ch.1.cbz",
+                "pages_out": 3,
+                "junk": 1.0,
+                "sha256": "d" * 64,
+                "pages_digest": "e" * 64,
+            }
+        ],
+        "chapter_outcomes": [
+            {
+                "prod_series_id": 10,
+                "orig_pf_id": 100,
+                "kind": "download",
+                "identity": '["", null, "", "1", ""]',
+                "stage": "confirm",
+                "status": "done",
+                "notes": [],
+                "last_error": None,
+            }
+        ],
+    }
+    return {**base, **overrides}
+
+
+@budget(20.0, load="pool")
+def test_e2e_report_records_digests_and_chapter_outcomes_on_pass_and_early_fail(tmp_path, monkeypatch):
+    """Passing report includes pack hashes, file digests, and chapter outcomes; early failure never hits unbound var."""
+    reg_dir, sid = _archive_synthetic_credit_pack(tmp_path / "ok", with_credit=True, must_catch_page=3)
+    cfg = builders.site_cfg(tmp_path / "machine")
+    monkeypatch.setattr(e2e_regression, "block_network", lambda _patch: None)
+
+    report1 = e2e_regression.run_e2e(
+        reg_dir,
+        cfg,
+        e2e_regression.RunOptions(pack="diverse", ml_model="", fast_convert=True),
+    )
+    report2 = e2e_regression.run_e2e(
+        reg_dir,
+        cfg,
+        e2e_regression.RunOptions(pack="diverse", ml_model="", fast_convert=True),
+    )
+    assert report1["passed"] is True
+    assert len(report1["manifest_sha256"]) == 64
+    assert len(report1["oracle_sha256"]) == 64
+    assert len(report1["published_files"]) == 1
+    pf = report1["published_files"][0]
+    assert pf["prod_series_id"] == sid
+    assert isinstance(pf["orig_pf_id"], int)
+    assert pf["library_path"].endswith(".cbz")
+    assert len(pf["sha256"]) == 64
+    assert len(pf["pages_digest"]) == 64
+    assert len(report1["chapter_outcomes"]) == 1
+    out = report1["chapter_outcomes"][0]
+    assert (out["kind"], out["stage"], out["status"]) == ("download", "confirm", "done")
+    assert isinstance(out["notes"], list)
+    assert out["notes"] == sorted(out["notes"])
+    assert any(n.startswith("convert:") for n in out["notes"])
+    assert e2e_regression.compare_reports(report1, report2) == []
+
+    # Corrupt archived original so _populate_fakes raises E2EAssertionError before returning `fakes`.
+    orig_cbz = next((reg_dir / "originals").rglob("*.cbz"))
+    orig_cbz.write_bytes(b"corrupted")
+    with pytest.raises(e2e_regression.E2EAssertionError, match="SHA-256 mismatch") as exc_info:
+        e2e_regression.run_e2e(
+            reg_dir,
+            cfg,
+            e2e_regression.RunOptions(pack="diverse", ml_model="", fast_convert=True),
+        )
+    assert exc_info.value.report is not None
+    assert exc_info.value.report["passed"] is False
+    assert exc_info.value.report["published_files"] == []
+    assert exc_info.value.report["chapter_outcomes"] == []
+
+
+@budget(load="db")
+def test_verify_outputs_and_chapter_outcomes_handle_null_suwayomi_and_junk_chapter(tmp_path):
+    """Joined files (junk_chapter IS NULL) and chapters with NULL suwayomi_chapter_id never raise TypeError."""
+    cfg = builders.site_cfg(tmp_path)
+    cbz_path = Path(cfg["paths"]["library"]) / "Sample" / "Ch.1.cbz"
+    cbz_path.parent.mkdir(parents=True, exist_ok=True)
+    data = world_cbz(pages=3, seed="null-ids", credit=False)
+    # Add valid ComicInfo.xml so _verify_one_cbz passes.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as dst:
+        for info in src.infolist():
+            dst.writestr(info, src.read(info.filename))
+        dst.writestr(
+            "ComicInfo.xml",
+            b"<ComicInfo><Series>Sample</Series><Number>1</Number><PageCount>3</PageCount></ComicInfo>",
+        )
+    cbz_path.write_bytes(buf.getvalue())
+
+    with closing(db.connect(cfg)) as conn:
+        sid = builders.add_series(conn, "Sample", origin="new", kavita_library_id=4)
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO series_conversion (series_id, layout, page_aspect, origin)
+                VALUES (%s, 'pages', '[]', 'computed')""",
+                (sid,),
+            )
+            conn.execute(
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin, junk_chapter)
+                VALUES (%s, '["", null, "", "1", ""]', %s, 'confirmed', 'pipeline', NULL)""",
+                (sid, config.to_stored(cfg, cbz_path)),
+            )
+            conn.execute(
+                """INSERT INTO chapter (series_id, kind, identity, stage, status, discovered_at, updated_at)
+                VALUES (%s, 'rewrite', '["", null, "", "1", ""]', 'confirm', 'done',
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')""",
+                (sid,),
+            )
+        _, pfs, outs = e2e_regression.verify_published_outputs(cfg, conn, 1, {}, {})
+    assert len(pfs) == 1
+    assert pfs[0]["prod_series_id"] is None
+    assert pfs[0]["orig_pf_id"] is None
+    assert len(pfs[0]["sha256"]) == 64
+    assert len(pfs[0]["pages_digest"]) == 64
+    assert len(outs) == 1
+    assert outs[0]["prod_series_id"] is None
+    assert outs[0]["orig_pf_id"] is None
+
+
+@budget(load="pure")
+def test_compare_reports_accepts_equal_and_ignores_last_error():
+    before = _sample_report()
+    after = _sample_report(chapter_outcomes=[{**before["chapter_outcomes"][0], "last_error": "OSError: mp-e2e-other"}])
+    assert e2e_regression.compare_reports(before, after) == []
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("patch", "needle"),
+    [
+        ({"passed": False}, "did not pass"),
+        ({"published_files": []}, "published_files"),
+        ({"chapter_outcomes": []}, "chapter_outcomes"),
+        ({"selection": "pack-targets"}, "setting selection"),
+        ({"fast_convert": False}, "setting fast_convert"),
+        ({"mode": "claude"}, "setting mode"),
+        ({"ml_model": "other"}, "setting ml_model"),
+        ({"ml_auto_junk": False}, "setting ml_auto_junk"),
+        ({"clip_sha256": "f" * 64}, "setting clip_sha256"),
+        ({"manifest_sha256": "f" * 64}, "setting manifest_sha256"),
+        ({"oracle_sha256": "f" * 64}, "setting oracle_sha256"),
+    ],
+)
+def test_compare_reports_rejects_non_comparable_or_empty_reports(patch, needle):
+    diffs = e2e_regression.compare_reports(_sample_report(), _sample_report(**patch))
+    assert any(needle in d for d in diffs), diffs
+
+
+@budget(load="pure")
+def test_compare_reports_missing_keys_duplicates_and_field_diffs():
+    base = _sample_report()
+    no_files = {k: v for k, v in base.items() if k != "published_files"}
+    assert any("published_files" in d for d in e2e_regression.compare_reports(base, no_files))
+    no_outs = {k: v for k, v in base.items() if k != "chapter_outcomes"}
+    assert any("chapter_outcomes" in d for d in e2e_regression.compare_reports(base, no_outs))
+
+    dup = _sample_report(published_files=[base["published_files"][0], base["published_files"][0]])
+    assert any("duplicate key" in d for d in e2e_regression.compare_reports(base, dup))
+
+    for field, val in [
+        ("library_path", "library/S/Ch.1-renamed.cbz"),
+        ("sha256", "0" * 64),
+        ("pages_digest", "0" * 64),
+        ("pages_out", 4),
+        ("junk", 2.0),
+    ]:
+        changed = _sample_report(published_files=[{**base["published_files"][0], field: val}])
+        assert any(field in d for d in e2e_regression.compare_reports(base, changed)), field
+
+    extra = _sample_report(
+        published_files=[*base["published_files"], {**base["published_files"][0], "orig_pf_id": 101}]
+    )
+    assert any("extra in after" in d for d in e2e_regression.compare_reports(base, extra))
+    assert any("missing in after" in d for d in e2e_regression.compare_reports(extra, base))
+
+    bad_stage = _sample_report(chapter_outcomes=[{**base["chapter_outcomes"][0], "stage": "junk"}])
+    assert any("stage" in d for d in e2e_regression.compare_reports(base, bad_stage))
+    bad_status = _sample_report(chapter_outcomes=[{**base["chapter_outcomes"][0], "status": "needs_human"}])
+    assert any("status" in d for d in e2e_regression.compare_reports(base, bad_status))
+    bad_notes = _sample_report(chapter_outcomes=[{**base["chapter_outcomes"][0], "notes": ["kept notice"]}])
+    assert any("notes" in d for d in e2e_regression.compare_reports(base, bad_notes))
+
+    two_kinds = _sample_report(
+        chapter_outcomes=[
+            {**base["chapter_outcomes"][0], "orig_pf_id": None, "kind": "download"},
+            {**base["chapter_outcomes"][0], "orig_pf_id": None, "kind": "rewrite"},
+        ]
+    )
+    assert e2e_regression.compare_reports(two_kinds, two_kinds) == []
+
+    no_manifest = {k: v for k, v in base.items() if k != "manifest_sha256"}
+    assert any("manifest_sha256" in d for d in e2e_regression.compare_reports(no_manifest, no_manifest))
+    empty_manifest = _sample_report(manifest_sha256="")
+    assert any("manifest_sha256" in d for d in e2e_regression.compare_reports(empty_manifest, empty_manifest))
+
+    no_sha = _sample_report(published_files=[{k: v for k, v in base["published_files"][0].items() if k != "sha256"}])
+    assert any("sha256" in d for d in e2e_regression.compare_reports(no_sha, no_sha))
+    empty_sha = _sample_report(published_files=[{**base["published_files"][0], "sha256": ""}])
+    assert any("sha256" in d for d in e2e_regression.compare_reports(empty_sha, empty_sha))

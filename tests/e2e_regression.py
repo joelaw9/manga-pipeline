@@ -932,8 +932,18 @@ def check_semantic_only_safety(conn: db.Connection, captured: set[tuple[str, str
         raise E2EAssertionError(msg)
 
 
-def _verify_one_cbz(cfg: config.Config, row: db.Row) -> int:
-    """Verify 1 confirmed published CBZ (exists, CRCs, >=1 page, strip height >=1500px, valid ComicInfo.xml)."""
+def _cbz_digests(cbz_path: Path, row_id: object) -> tuple[str, str]:
+    """Return `(file_sha256, pages_digest)` for a verified CBZ archive."""
+    file_sha256 = archiver.sha256_file(cbz_path)
+    pages_digest = archive.pages_digest(cbz_path)
+    if pages_digest is None:
+        msg = f"published_file {row_id} returned no pages_digest: {cbz_path}"
+        raise E2EAssertionError(msg)
+    return file_sha256, pages_digest
+
+
+def _verify_one_cbz(cfg: config.Config, row: db.Row) -> tuple[int, str, str]:
+    """Verify 1 confirmed published CBZ and return `(pages_out, file_sha256, pages_digest)`."""
     if str(row["state"]) != "confirmed":
         msg = f"published_file {row['id']} state is {row['state']!r}, expected 'confirmed'"
         raise E2EAssertionError(msg)
@@ -967,16 +977,60 @@ def _verify_one_cbz(cfg: config.Config, row: db.Row) -> int:
     if ci_errors:
         msg = f"published_file {row['id']} invalid ComicInfo.xml: {ci_errors}"
         raise E2EAssertionError(msg)
-    return len(page_members)
+    file_sha256, pages_digest = _cbz_digests(cbz_path, row["id"])
+    return len(page_members), file_sha256, pages_digest
 
 
-def _verify_published_outputs(
+def _collect_chapter_outcomes(
+    conn: db.Connection,
+    scratch_to_prod_sid: Mapping[int, int],
+    suw_ch_to_pf: Mapping[int, int],
+) -> list[dict[str, Any]]:
+    """Return every chapter's stage outcome, sorted deterministically with `None` IDs guarded."""
+    rows = conn.execute(
+        """SELECT series_id, suwayomi_chapter_id, kind, identity, stage, status, notes, last_error
+        FROM chapter
+        ORDER BY series_id, id"""
+    ).fetchall()
+    outcomes: list[dict[str, Any]] = []
+    for r in rows:
+        prod_sid = scratch_to_prod_sid.get(int(r["series_id"]))
+        scid = r["suwayomi_chapter_id"]
+        orig_pf_id = None if scid is None else suw_ch_to_pf.get(int(scid))
+        outcomes.append(
+            {
+                "prod_series_id": prod_sid,
+                "orig_pf_id": orig_pf_id,
+                "kind": str(r["kind"]),
+                "identity": str(r["identity"]),
+                "stage": str(r["stage"]),
+                "status": str(r["status"]),
+                "notes": sorted(workflow.read_notes(r["notes"] or "[]")),
+                "last_error": None if r["last_error"] is None else str(r["last_error"]),
+            }
+        )
+    outcomes.sort(
+        key=lambda d: (
+            -1 if d["prod_series_id"] is None else int(d["prod_series_id"]),
+            -1 if d["orig_pf_id"] is None else int(d["orig_pf_id"]),
+            str(d["identity"]),
+            str(d["kind"]),
+            str(d["stage"]),
+            str(d["status"]),
+            str(d["last_error"] or ""),
+        )
+    )
+    return outcomes
+
+
+def verify_published_outputs(
     cfg: config.Config,
     conn: db.Connection,
     expected_chapters: int,
     scratch_to_prod_sid: Mapping[int, int],
-) -> list[dict[str, Any]]:
-    """Verify 100% chapters done, 100% published files confirmed, readable CRCs, valid ComicInfo.xml, pages >= 1."""
+    suw_ch_to_pf: Mapping[int, int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify all chapters done and published CBZs valid; return `(per_series, published_files, chapter_outcomes)`."""
     not_done = conn.execute(
         "SELECT id, series_id, stage, status, last_error FROM chapter WHERE stage <> 'confirm' OR status <> 'done'"
     ).fetchall()
@@ -985,10 +1039,12 @@ def _verify_published_outputs(
         raise E2EAssertionError(msg)
 
     pf_rows = conn.execute(
-        """SELECT f.id, f.series_id, s.name, sc.layout, f.library_path, f.state, f.pages_in, f.pages_out, f.junk
+        """SELECT f.id, f.series_id, s.name, sc.layout, f.identity, f.library_path, f.state,
+            f.pages_in, f.pages_out, f.junk, c.suwayomi_chapter_id
         FROM published_file f
         JOIN series s ON s.id = f.series_id
         JOIN series_conversion sc ON sc.series_id = f.series_id
+        LEFT JOIN chapter c ON c.id = f.junk_chapter
         ORDER BY f.series_id, f.id"""
     ).fetchall()
     if len(pf_rows) < expected_chapters:
@@ -996,13 +1052,29 @@ def _verify_published_outputs(
         raise E2EAssertionError(msg)
 
     per_series: dict[int, dict[str, Any]] = {}
+    published_files: list[dict[str, Any]] = []
     for row in pf_rows:
-        pages_out = _verify_one_cbz(cfg, row)
+        pages_out, file_sha256, pages_digest = _verify_one_cbz(cfg, row)
         sid = int(row["series_id"])
+        prod_sid = scratch_to_prod_sid.get(sid)
+        scid = row["suwayomi_chapter_id"]
+        orig_pf_id = None if scid is None else suw_ch_to_pf.get(int(scid))
+        published_files.append(
+            {
+                "prod_series_id": prod_sid,
+                "orig_pf_id": orig_pf_id,
+                "identity": str(row["identity"]),
+                "library_path": str(row["library_path"]),
+                "pages_out": pages_out,
+                "junk": None if row["junk"] is None else round(float(row["junk"]), 3),
+                "sha256": file_sha256,
+                "pages_digest": pages_digest,
+            }
+        )
         summary = per_series.setdefault(
             sid,
             {
-                "prod_series_id": scratch_to_prod_sid.get(sid),
+                "prod_series_id": prod_sid,
                 "scratch_series_id": sid,
                 "name": str(row["name"]),
                 "layout": str(row["layout"]),
@@ -1016,7 +1088,137 @@ def _verify_published_outputs(
         summary["pages_in"] += int(row["pages_in"] or 0)
         summary["pages_out"] += pages_out
         summary["junk"] = round(float(summary["junk"]) + float(row["junk"] or 0.0), 3)
-    return list(per_series.values())
+    published_files.sort(
+        key=lambda d: (
+            -1 if d["prod_series_id"] is None else int(d["prod_series_id"]),
+            -1 if d["orig_pf_id"] is None else int(d["orig_pf_id"]),
+            str(d["library_path"]),
+        )
+    )
+    chapter_outcomes = _collect_chapter_outcomes(conn, scratch_to_prod_sid, suw_ch_to_pf)
+    return list(per_series.values()), published_files, chapter_outcomes
+
+
+_COMPARED_SETTINGS = (
+    "selection",
+    "fast_convert",
+    "mode",
+    "ml_model",
+    "ml_auto_junk",
+    "clip_sha256",
+    "manifest_sha256",
+    "oracle_sha256",
+)
+_REQUIRED_STR_SETTINGS = ("manifest_sha256", "oracle_sha256")
+
+
+@dataclass(frozen=True)
+class _SectionSpec:
+    """Comparison rules for 1 list section of an E2E report."""
+
+    label: str
+    key_fields: tuple[str, ...]
+    fields: tuple[str, ...]
+    required_str_fields: tuple[str, ...] = ()
+
+
+_FILE_SECTION = _SectionSpec(
+    label="published_files",
+    key_fields=("prod_series_id", "orig_pf_id", "identity"),
+    fields=("library_path", "sha256", "pages_digest", "pages_out", "junk"),
+    required_str_fields=("library_path", "sha256", "pages_digest"),
+)
+_OUTCOME_SECTION = _SectionSpec(
+    label="chapter_outcomes",
+    key_fields=("prod_series_id", "orig_pf_id", "identity", "kind"),
+    fields=("stage", "status", "notes"),
+)
+
+
+def _index_entries(
+    items: Sequence[Mapping[str, Any]],
+    side: str,
+    spec: _SectionSpec,
+    diffs: list[str],
+) -> dict[tuple[Any, ...], Mapping[str, Any]]:
+    indexed: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    for item in items:
+        key = tuple(item.get(k) for k in spec.key_fields)
+        if key in indexed:
+            diffs.append(f"{side} {spec.label} has duplicate key {key}")
+            continue
+        indexed[key] = item
+    return indexed
+
+
+def _check_required_str_fields(
+    indexed: Mapping[tuple[Any, ...], Mapping[str, Any]],
+    side: str,
+    spec: _SectionSpec,
+    diffs: list[str],
+) -> None:
+    diffs.extend(
+        f"{side} {spec.label} {key} missing or empty {field_name}: {item.get(field_name)!r}"
+        for key, item in sorted(indexed.items(), key=lambda pair: repr(pair[0]))
+        for field_name in spec.required_str_fields
+        if not isinstance(item.get(field_name), str) or not item[field_name]
+    )
+
+
+def _compare_section(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    spec: _SectionSpec,
+    diffs: list[str],
+) -> None:
+    label = spec.label
+    b_raw = before.get(label)
+    a_raw = after.get(label)
+    if not isinstance(b_raw, list) or not b_raw:
+        diffs.append(f"before {label} missing, not a list, or empty")
+    if not isinstance(a_raw, list) or not a_raw:
+        diffs.append(f"after {label} missing, not a list, or empty")
+    if not isinstance(b_raw, list) or not isinstance(a_raw, list) or not b_raw or not a_raw:
+        return
+    b_map = _index_entries(b_raw, "before", spec, diffs)
+    a_map = _index_entries(a_raw, "after", spec, diffs)
+    if spec.required_str_fields:
+        _check_required_str_fields(b_map, "before", spec, diffs)
+        _check_required_str_fields(a_map, "after", spec, diffs)
+    diffs.extend(f"{label} missing in after: {key}" for key in sorted(b_map.keys() - a_map.keys(), key=repr))
+    diffs.extend(f"{label} extra in after: {key}" for key in sorted(a_map.keys() - b_map.keys(), key=repr))
+    diffs.extend(
+        f"{label} {key} {field_name}: {b_map[key].get(field_name)!r} != {a_map[key].get(field_name)!r}"
+        for key in sorted(b_map.keys() & a_map.keys(), key=repr)
+        for field_name in spec.fields
+        if b_map[key].get(field_name) != a_map[key].get(field_name)
+    )
+
+
+def _compare_settings(before: Mapping[str, Any], after: Mapping[str, Any], diffs: list[str]) -> None:
+    for setting in _COMPARED_SETTINGS:
+        if setting not in before or setting not in after:
+            diffs.append(f"setting {setting} missing from {'before' if setting not in before else 'after'}")
+            continue
+        if setting in _REQUIRED_STR_SETTINGS:
+            for side, report in (("before", before), ("after", after)):
+                if not isinstance(report[setting], str) or not report[setting]:
+                    diffs.append(f"{side} setting {setting} missing or empty: {report[setting]!r}")
+        if before[setting] != after[setting]:
+            diffs.append(f"setting {setting}: {before[setting]!r} != {after[setting]!r}")
+
+
+def compare_reports(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
+    """Compare two passing E2E JSON reports; return human-readable diff lines (`[]` means equal)."""
+    diffs: list[str] = []
+    if before.get("passed") is not True:
+        diffs.append(f"before report did not pass (passed={before.get('passed')!r})")
+    if after.get("passed") is not True:
+        diffs.append(f"after report did not pass (passed={after.get('passed')!r})")
+    _compare_settings(before, after, diffs)
+    _compare_section(before, after, _FILE_SECTION, diffs)
+    _compare_section(before, after, _OUTCOME_SECTION, diffs)
+    return diffs
 
 
 # --- Report statistics & formatting
@@ -1813,14 +2015,34 @@ class _ReportInputs:
     timings: _StageTimings
     process_rounds: int
     spy: _CandidateSpy
+    manifest_sha256: str = ""
+    oracle_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class _ReportData:
+    """Computed tables and digests bundled for `_build_report`."""
+
+    series: list[dict[str, Any]]
+    junk_stats: dict[str, Any]
+    published_files: Sequence[dict[str, Any]] = ()
+    chapter_outcomes: Sequence[dict[str, Any]] = ()
+
+
+@dataclass(frozen=True)
+class _IdMaps:
+    """Scratch-to-production ID mappings passed to `_attach_failure_report`."""
+
+    scratch_to_prod: Mapping[str, int]
+    prod_to_scratch_sid: Mapping[int, int]
+    suw_ch_to_pf: Mapping[int, int]
 
 
 def _build_report(
     rinputs: _ReportInputs,
+    data: _ReportData,
     *,
     passed: bool,
-    series: list[dict[str, Any]],
-    junk_stats: dict[str, Any],
     error: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
@@ -1831,14 +2053,18 @@ def _build_report(
         "db_name": rinputs.db_name,
         "ml_model": rinputs.ml_model,
         "clip_sha256": rinputs.clip_sha256,
+        "manifest_sha256": rinputs.manifest_sha256,
+        "oracle_sha256": rinputs.oracle_sha256,
         "ml_auto_junk": rinputs.ml_auto_junk,
         "fast_convert": rinputs.opts.fast_convert,
         "mode": "claude" if rinputs.opts.use_claude else "oracle",
         "process_rounds": rinputs.process_rounds,
         "semantic_only_captured": len(rinputs.spy.semantic_only),
         "stage_times": rinputs.timings.as_dict(),
-        "junk_stats": junk_stats,
-        "series": series,
+        "junk_stats": data.junk_stats,
+        "series": data.series,
+        "published_files": list(data.published_files),
+        "chapter_outcomes": list(data.chapter_outcomes),
     }
     if error is not None:
         out["error"] = error
@@ -1849,29 +2075,27 @@ def _attach_failure_report(
     exc: E2EAssertionError,
     cfg: config.Config | None,
     rinputs: _ReportInputs,
-    scratch_to_prod: Mapping[str, int],
-    prod_to_scratch_sid: Mapping[int, int],
+    id_maps: _IdMaps,
 ) -> None:
     """Attach a partial failure report to `exc` (falling back to a minimal report if DB is unavailable)."""
     if exc.report is not None:
         return
     review_mode = "claude" if rinputs.opts.use_claude else "oracle"
-    scratch_to_prod_sid = {v: k for k, v in prod_to_scratch_sid.items()}
+    scratch_to_prod_sid = {v: k for k, v in id_maps.prod_to_scratch_sid.items()}
     if cfg is not None:
         try:
             with closing(db.connect(cfg)) as conn:
-                junk_stats = _collect_junk_stats(conn, cfg, set(scratch_to_prod), review_mode, rinputs.spy)
+                junk_stats = _collect_junk_stats(conn, cfg, set(id_maps.scratch_to_prod), review_mode, rinputs.spy)
                 partial_series = _collect_partial_series(conn, scratch_to_prod_sid)
+                chapter_outcomes = _collect_chapter_outcomes(conn, scratch_to_prod_sid, id_maps.suw_ch_to_pf)
         except (db.Error, OSError, ValueError, RuntimeError, KeyError, TypeError) as rep_exc:
             _log(f"Warning: could not collect DB failure stats; writing minimal report: {rep_exc}")
         else:
-            exc.report = _build_report(
-                rinputs, passed=False, series=partial_series, junk_stats=junk_stats, error=str(exc)
-            )
+            data = _ReportData(partial_series, junk_stats, chapter_outcomes=chapter_outcomes)
+            exc.report = _build_report(rinputs, data, passed=False, error=str(exc))
             return
-    exc.report = _build_report(
-        rinputs, passed=False, series=[], junk_stats=_empty_junk_stats(rinputs.spy), error=str(exc)
-    )
+    data = _ReportData([], _empty_junk_stats(rinputs.spy))
+    exc.report = _build_report(rinputs, data, passed=False, error=str(exc))
 
 
 def _cleanup_scratch(cfg: config.Config | None, scratch_dir: Path, opts: RunOptions, eff_db_name: str) -> None:
@@ -1886,12 +2110,24 @@ def _cleanup_scratch(cfg: config.Config | None, scratch_dir: Path, opts: RunOpti
     shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-def _prepare_run(
-    regression_dir: Path,
-    opts: RunOptions,
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], str, str]:
-    manifest = _load_json(regression_dir / archiver.MANIFEST_FILE)
-    oracle_data = _load_json(regression_dir / "knowledge" / archiver.ORACLE_FILE)
+@dataclass(frozen=True)
+class _PreparedRun:
+    """Loaded pack inputs and SHA-256 digests for 1 E2E run."""
+
+    manifest: dict[str, Any]
+    oracle_data: dict[str, Any]
+    selected: list[dict[str, Any]]
+    eff_ml_model: str
+    eff_db_name: str
+    manifest_sha256: str
+    oracle_sha256: str
+
+
+def _prepare_run(regression_dir: Path, opts: RunOptions) -> _PreparedRun:
+    manifest_path = regression_dir / archiver.MANIFEST_FILE
+    oracle_path = regression_dir / "knowledge" / archiver.ORACLE_FILE
+    manifest = _load_json(manifest_path)
+    oracle_data = _load_json(oracle_path)
     selected = select_series(manifest, pack=opts.pack, series_tokens=opts.series_tokens)
     if not selected:
         msg = "0 series selected"
@@ -1901,7 +2137,15 @@ def _prepare_run(
     if opts.use_claude and not opts.claude_token:
         msg = "--claude requires a Claude token (config junk.claude_token or --claude-token-env)"
         raise ValueError(msg)
-    return manifest, oracle_data, selected, eff_ml_model, eff_db_name
+    return _PreparedRun(
+        manifest=manifest,
+        oracle_data=oracle_data,
+        selected=selected,
+        eff_ml_model=eff_ml_model,
+        eff_db_name=eff_db_name,
+        manifest_sha256=archiver.sha256_file(manifest_path),
+        oracle_sha256=archiver.sha256_file(oracle_path),
+    )
 
 
 def run_e2e(
@@ -1914,12 +2158,12 @@ def run_e2e(
     t0 = time.monotonic()
     started_at = datetime.now(UTC).isoformat(timespec="seconds")
     selection = _selection_label(opts)
-    manifest, oracle_data, selected, eff_ml_model, eff_db_name = _prepare_run(regression_dir, opts)
-    total_chapters = sum(len(s["chapters"]) for s in selected)
+    prep = _prepare_run(regression_dir, opts)
+    total_chapters = sum(len(s["chapters"]) for s in prep.selected)
     review_mode = "claude" if opts.use_claude else "oracle"
     _log(
-        f"Starting E2E: {len(selected)} series, {total_chapters} chapters, "
-        f"db={eff_db_name}, ml_model={eff_ml_model or 'off'}, "
+        f"Starting E2E: {len(prep.selected)} series, {total_chapters} chapters, "
+        f"db={prep.eff_db_name}, ml_model={prep.eff_ml_model or 'off'}, "
         f"convert={'fast-fake' if opts.fast_convert else 'real'}, mode={review_mode}"
     )
 
@@ -1928,29 +2172,35 @@ def run_e2e(
     timings, spy = _StageTimings(), _CandidateSpy()
     scratch_to_prod: dict[str, int] = {}
     prod_to_scratch_sid: dict[int, int] = {}
+    suw_ch_to_pf: Mapping[int, int] = {}
     process_rounds, clip_sha = 0, ""
     try:
-        cfg, cfg_path = e2e_scratch_config(machine_cfg, scratch_dir, db_name=eff_db_name, ml_model=eff_ml_model)
-        clip_sha = verify_clip_sha(cfg, manifest, eff_ml_model)
-        _init_scratch_db(cfg, regression_dir / "knowledge", selected, t0)
-        fakes = _populate_fakes(cfg, selected, regression_dir)
+        cfg, cfg_path = e2e_scratch_config(
+            machine_cfg, scratch_dir, db_name=prep.eff_db_name, ml_model=prep.eff_ml_model
+        )
+        clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
+        _init_scratch_db(cfg, regression_dir / "knowledge", prep.selected, t0)
+        fakes = _populate_fakes(cfg, prep.selected, regression_dir)
+        suw_ch_to_pf = fakes.suw_ch_to_pf
         timings.seed = time.monotonic() - t0
 
         net_ctx = _network_guard() if opts.enforce_network_guard else nullcontext()
         conv_ctx = _fast_convert_patch() if opts.fast_convert else nullcontext()
         with net_ctx, conv_ctx, _spy_candidates(spy), _workflow_progress_logging():
-            scratch_to_prod, prod_to_scratch_sid = _run_intake_phase(cfg, fakes, selected, timings)
-            ostate = _OracleState(oracle_data, scratch_to_prod, set(), opts.record_oracle_path)
+            scratch_to_prod, prod_to_scratch_sid = _run_intake_phase(cfg, fakes, prep.selected, timings)
+            ostate = _OracleState(prep.oracle_data, scratch_to_prod, set(), opts.record_oracle_path)
             process_rounds = _run_process_phase(
-                _ProcessCtx(cfg, cfg_path, fakes, selected, prod_to_scratch_sid, ostate, opts, timings)
+                _ProcessCtx(cfg, cfg_path, fakes, prep.selected, prod_to_scratch_sid, ostate, opts, timings)
             )
             _run_export_phase(cfg, fakes, timings)
 
         t_ver = time.monotonic()
         scratch_to_prod_sid = {v: k for k, v in prod_to_scratch_sid.items()}
         with closing(db.connect(cfg)) as conn:
-            per_series = _verify_published_outputs(cfg, conn, total_chapters, scratch_to_prod_sid)
-            _check_must_catch(conn, selected, fakes.suw_ch_to_pf)
+            per_series, published_files, chapter_outcomes = verify_published_outputs(
+                cfg, conn, total_chapters, scratch_to_prod_sid, suw_ch_to_pf
+            )
+            _check_must_catch(conn, prep.selected, suw_ch_to_pf)
             check_semantic_only_safety(conn, spy.semantic_only)
             junk_stats = _collect_junk_stats(conn, cfg, set(scratch_to_prod), review_mode, spy)
         timings.verify = time.monotonic() - t_ver
@@ -1960,39 +2210,44 @@ def run_e2e(
         rinputs = _ReportInputs(
             started_at,
             selection,
-            eff_db_name,
-            eff_ml_model,
+            prep.eff_db_name,
+            prep.eff_ml_model,
             clip_sha,
             bool(cfg["junk"]["ml_auto_junk"]) if cfg is not None else False,
             opts,
             timings,
             process_rounds,
             spy,
+            manifest_sha256=prep.manifest_sha256,
+            oracle_sha256=prep.oracle_sha256,
         )
-        _attach_failure_report(exc, cfg, rinputs, scratch_to_prod, prod_to_scratch_sid)
+        _attach_failure_report(exc, cfg, rinputs, _IdMaps(scratch_to_prod, prod_to_scratch_sid, suw_ch_to_pf))
         raise
     else:
         rinputs = _ReportInputs(
             started_at,
             selection,
-            eff_db_name,
-            eff_ml_model,
+            prep.eff_db_name,
+            prep.eff_ml_model,
             clip_sha,
             bool(cfg["junk"]["ml_auto_junk"]),
             opts,
             timings,
             process_rounds,
             spy,
+            manifest_sha256=prep.manifest_sha256,
+            oracle_sha256=prep.oracle_sha256,
         )
-        report = _build_report(rinputs, passed=True, series=per_series, junk_stats=junk_stats)
         _log(
             f"PASSED in {timings.total:.1f}s: {len(per_series)} series, "
             f"{sum(s['chapters'] for s in per_series)} confirmed chapters, "
-            f"ml_model={eff_ml_model or 'off'}, semantic_only_captured={len(spy.semantic_only)}"
+            f"ml_model={prep.eff_ml_model or 'off'}, semantic_only_captured={len(spy.semantic_only)}"
         )
-        return report
+        return _build_report(
+            rinputs, _ReportData(per_series, junk_stats, published_files, chapter_outcomes), passed=True
+        )
     finally:
-        _cleanup_scratch(cfg, scratch_dir, opts, eff_db_name)
+        _cleanup_scratch(cfg, scratch_dir, opts, prep.eff_db_name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2058,9 +2313,8 @@ def main(argv: list[str] | None = None) -> int:
                     process_rounds=0,
                     spy=_CandidateSpy(),
                 ),
+                _ReportData([], _empty_junk_stats(_CandidateSpy())),
                 passed=False,
-                series=[],
-                junk_stats=_empty_junk_stats(_CandidateSpy()),
                 error=str(exc),
             )
             md_path, json_path = write_report_files(minimal, args.report, label)
