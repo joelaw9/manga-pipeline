@@ -274,10 +274,17 @@ def test_convert_handles_all_kinds_drops_tags_wordings_and_rerun_idempotency(tmp
         )
         assert nxt > d_shape
         conn.execute("DELETE FROM decision WHERE id = %s", (nxt,))
-        # Full recompute run 2 changes 0 rows across all 7 tables
+        # Full recompute run 2 changes 0 rows across all 7 tables and never moves sequence backwards
         r2 = convert_decisions.convert(conn, decided, io_workers=2)
         assert r2.changed == 0
         assert all(v == 0 for v in r2.inserted.values())
+        nxt2 = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at)
+            VALUES ('S', 'junk', 'human', %s) RETURNING id""",
+            (AT,),
+        )
+        assert nxt2 > nxt
 
 
 @budget(load="db")
@@ -368,7 +375,7 @@ def test_convert_resolves_final_key_collisions_and_superseded_closure(tmp_path):
 def test_convert_reraises_share_errors(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path)
     decided = tmp_path / "decided"
-    decided.mkdir()
+    (decided / "f-band").mkdir(parents=True)
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
             _insert_legacy(conn, kind="band", key=SIG_A, images_folder="f-band")
@@ -382,3 +389,101 @@ def test_convert_reraises_share_errors(tmp_path, monkeypatch):
         with pytest.raises(FileNotFoundError):
             convert_decisions.convert(conn, decided, io_workers=1)
         assert one(conn, "SELECT count(*) FROM decision") == 0
+
+
+@budget(load="db")
+def test_convert_rejects_bad_or_unmounted_decided_root(tmp_path):
+    cfg = site_cfg(tmp_path)
+    missing = tmp_path / "missing"
+    not_dir = tmp_path / "file.txt"
+    not_dir.write_text("x", encoding="utf-8")
+    empty_dir = tmp_path / "empty-decided"
+    empty_dir.mkdir()
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            _insert_legacy(conn, kind="band", key=SIG_A, images_folder="f-band")
+        with pytest.raises(FileNotFoundError):
+            convert_decisions.convert(conn, missing, io_workers=1)
+        with pytest.raises(NotADirectoryError):
+            convert_decisions.convert(conn, not_dir, io_workers=1)
+        with pytest.raises(FileNotFoundError, match="none of 1 needed folders"):
+            convert_decisions.convert(conn, empty_dir, io_workers=1)
+        assert one(conn, "SELECT count(*) FROM decision") == 0
+
+
+@budget(load="db")
+def test_convert_detects_rerun_drift_and_rolls_back(tmp_path):
+    cfg = site_cfg(tmp_path)
+    decided = tmp_path / "decided"
+    _write_decided(decided, "f-blk", _textured_image(500, 200, seed=31), text="First promo text long enough")
+    _write_decided(decided, "f-bnd", _textured_image(200, 140, seed=32), text="")
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            d_blk = _insert_legacy(conn, kind="block", key=SIG_A, images_folder="f-blk")
+            _insert_legacy(conn, kind="band", key=SIG_B, images_folder="f-bnd")
+        r1 = convert_decisions.convert(conn, decided, io_workers=1)
+        assert r1.converted_decisions == 2
+
+        # (a) Legacy retire + new act_row between runs fails and rolls back act_row.
+        with db.transaction(conn):
+            a2 = one(conn, "INSERT INTO junk_act (command, at) VALUES ('retire', %s) RETURNING id", (AT,))
+            conn.execute("UPDATE junk_decision SET retired_by = %s WHERE id = %s", (a2, d_blk))
+            conn.execute("INSERT INTO junk_act_row (act, decision, change) VALUES (%s, %s, 'retired')", (a2, d_blk))
+        with pytest.raises(RuntimeError, match="decision"):
+            convert_decisions.convert(conn, decided, io_workers=1)
+        assert one(conn, "SELECT count(*) FROM act_row WHERE act = %s", (a2,)) == 0
+        with db.transaction(conn):
+            conn.execute("DELETE FROM junk_act_row WHERE act = %s", (a2,))
+            conn.execute("UPDATE junk_decision SET retired_by = NULL WHERE id = %s", (d_blk,))
+            conn.execute("DELETE FROM junk_act WHERE id = %s", (a2,))
+
+        # (b) Changed band unit.png between runs fails and rolls back.
+        _textured_image(200, 140, seed=99).save(decided / "f-bnd" / "unit.png", "PNG")
+        with pytest.raises(RuntimeError, match="decision_key"):
+            convert_decisions.convert(conn, decided, io_workers=1)
+        _textured_image(200, 140, seed=32).save(decided / "f-bnd" / "unit.png", "PNG")
+
+        # (c) Changed info.json wording between runs fails and rolls back.
+        (decided / "f-blk" / "info.json").write_text(
+            json.dumps({"text": "Different promo text here"}), encoding="utf-8"
+        )
+        with pytest.raises((RuntimeError, db.Error), match="decision_key"):
+            convert_decisions.convert(conn, decided, io_workers=1)
+
+
+@budget(load="db")
+def test_convert_fail_fast_and_info_unreadable_and_shared_band_wording(tmp_path):
+    cfg = site_cfg(tmp_path)
+    decided = tmp_path / "decided"
+    _write_decided(decided, "f-bad", _textured_image(500, 200, seed=41), text="")
+    (decided / "f-bad" / "info.json").write_text("{broken json", encoding="utf-8")
+    _write_decided(
+        decided, "f-shared", Image.new("RGB", (200, 100), (255, 255, 255)), text="Shared Folder Wording Text"
+    )
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            d_bad = _insert_legacy(conn, kind="block", key=SIG_A, images_folder="f-bad")
+            _insert_legacy(conn, kind="band", key=SIG_B, images_folder="f-shared")
+            d_shared = _insert_legacy(conn, kind="block", key=SIG_C, images_folder="f-shared")
+        rep = convert_decisions.convert(conn, decided, io_workers=1)
+        assert rep.info_unreadable == 1
+        assert rep.dropped["band_unsignable"] == 1
+        assert (
+            one(conn, "SELECT count(*) FROM decision_key WHERE decision_id = %s AND key_kind = 'wording'", (d_shared,))
+            == 1
+        )
+        assert (
+            one(conn, "SELECT count(*) FROM decision_key WHERE decision_id = %s AND key_kind = 'wording'", (d_bad,))
+            == 0
+        )
+
+        with db.transaction(conn):
+            d_ml = _insert_legacy(conn, kind="block", key=SIG_D, decider="ml", mixed_note="oops")
+        with pytest.raises(ValueError, match="mixed_note"):
+            convert_decisions.convert(conn, decided, io_workers=1)
+        with db.transaction(conn):
+            conn.execute("DELETE FROM junk_decision WHERE id = %s", (d_ml,))
+            conn.execute("ALTER TABLE junk_decision DROP CONSTRAINT junk_decision_kind_check")
+            _insert_legacy(conn, kind="mystery", key=SIG_E)
+        with pytest.raises(ValueError, match="unknown legacy"):
+            convert_decisions.convert(conn, decided, io_workers=1)

@@ -17,6 +17,7 @@ Implements Decisions 2.1-2.7 of `agent-workspace/junk-redesign/phase2/plan.md`:
 import hashlib
 import json
 import logging
+import stat
 import time
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -69,6 +70,7 @@ class ConversionReport(NamedTuple):
     band_resigned: int
     wordings_added: int
     wordings_nul_skipped: int
+    info_unreadable: int
     collisions: int
     conflicts: tuple[ConflictRecord, ...]
     watermarks_dropped: int
@@ -113,6 +115,7 @@ class _FolderData(NamedTuple):
     wording: str | None
     unit_height: int | None
     wording_nul: bool
+    info_unreadable: bool
 
 
 @dataclass
@@ -138,23 +141,23 @@ class _DraftDecision:
     was_band_resigned: bool
 
 
-def _read_info_text(path: Path) -> str:
-    """Read `text` from a `decided/<images>/info.json` file; empty string when absent or non-string."""
+def _read_info_text(path: Path) -> tuple[str, bool]:
+    """Read `text` from a `decided/<images>/info.json` file; return `(text, unreadable)`."""
     try:
         raw: Json = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as e:
         if errors.dropped_share(e):
             raise
-        return ""
+        return "", False
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
         if isinstance(e, OSError) and errors.is_share_error(e):
             raise
         log.warning("convert_decisions: unreadable %s: %s", path, e)
-        return ""
+        return "", True
     if not isinstance(raw, dict):
-        return ""
+        return "", True
     text = raw.get("text")
-    return text if isinstance(text, str) else ""
+    return (text, False) if isinstance(text, str) else ("", False)
 
 
 def _key_md5(value: str) -> str:
@@ -195,17 +198,17 @@ def _read_unit_size(unit_path: Path) -> tuple[int, int] | None:
         return None
 
 
-def _read_wording(folder_path: Path, known_size: tuple[int, int] | None) -> tuple[str | None, int | None, bool]:
-    text = _read_info_text(folder_path / "info.json")
+def _read_wording(folder_path: Path, known_size: tuple[int, int] | None) -> tuple[str | None, int | None, bool, bool]:
+    text, unreadable = _read_info_text(folder_path / "info.json")
     if "\x00" in text:
-        return None, None, True
+        return None, None, True, unreadable
     cand = keys.wording_key(text)
     if cand is None:
-        return None, None, False
+        return None, None, False, unreadable
     size = _read_unit_size(folder_path / "unit.png") if known_size is None else known_size
     if size is not None and size[0] > 0 and size[1] > 0:
-        return cand, keys.normalize_height(size[1], size[0]), False
-    return None, None, False
+        return cand, keys.normalize_height(size[1], size[0]), False, unreadable
+    return None, None, False, unreadable
 
 
 def _load_folder(decided_root: Path, folder: str, need: _FolderNeed) -> _FolderData:
@@ -218,9 +221,10 @@ def _load_folder(decided_root: Path, folder: str, need: _FolderNeed) -> _FolderD
     wording: str | None = None
     unit_height: int | None = None
     wording_nul = False
-    if need.need_wording and not (need.need_band_sig and band_drop is not None):
-        wording, unit_height, wording_nul = _read_wording(folder_path, band_size)
-    return _FolderData(band_sig, band_drop, band_size, wording, unit_height, wording_nul)
+    info_unreadable = False
+    if need.need_wording and not (need.need_band_sig and band_drop == "band_missing_image"):
+        wording, unit_height, wording_nul, info_unreadable = _read_wording(folder_path, band_size)
+    return _FolderData(band_sig, band_drop, band_size, wording, unit_height, wording_nul, info_unreadable)
 
 
 def _initial_drop_reason(row: _LegacyDecision) -> str | None:
@@ -234,47 +238,49 @@ def _initial_drop_reason(row: _LegacyDecision) -> str | None:
         return "unsignable" if images.unsignable(images.sig_from_str(row.key)) else None
     if row.kind in ("logo", "badge"):
         return None
-    return f"unknown_kind:{row.kind}"
+    msg = f"unknown legacy junk_decision kind {row.kind!r} (id={row.id})"
+    raise ValueError(msg)
 
 
 def _read_legacy(
     conn: db.Connection,
 ) -> tuple[list[_LegacyAct], list[_LegacyDecision], list[tuple[int, int, str]], list[tuple[str, str]]]:
-    acts = [
-        _LegacyAct(int(r[0]), str(r[1]), str(r[2]), None if r[3] is None else int(r[3]))
-        for r in conn.execute("SELECT id, command, at, undoes FROM junk_act ORDER BY id")
-    ]
-    decisions = [
-        _LegacyDecision(
-            id=int(r[0]),
-            series_key=str(r[1]),
-            kind=str(r[2]),
-            key=str(r[3]),
-            verdict=str(r[4]),
-            decider=str(r[5]),
-            decided_at=str(r[6]),
-            source=None if r[7] is None else str(r[7]),
-            superseded_by=None if r[8] is None else int(r[8]),
-            written_by=None if r[9] is None else int(r[9]),
-            retired_by=None if r[10] is None else int(r[10]),
-            images=None if r[11] is None else str(r[11]),
-            tags=tuple(str(t) for t in (r[12] or ())),
-            mixed_note=None if r[13] is None else str(r[13]),
-        )
-        for r in conn.execute(
-            """SELECT id, series_key, kind, key, verdict, decider, decided_at, source,
-                superseded_by, written_by, retired_by, images, tags, mixed_note
-            FROM junk_decision ORDER BY id"""
-        )
-    ]
-    act_rows = [
-        (int(r[0]), int(r[1]), str(r[2]))
-        for r in conn.execute("SELECT act, decision, change FROM junk_act_row ORDER BY act, decision, change")
-    ]
-    watermarks = [
-        (str(r[0]), str(r[1]))
-        for r in conn.execute("SELECT series_key, key FROM junk_watermark ORDER BY series_key, key")
-    ]
+    with db.snapshot(conn):
+        acts = [
+            _LegacyAct(int(r[0]), str(r[1]), str(r[2]), None if r[3] is None else int(r[3]))
+            for r in conn.execute("SELECT id, command, at, undoes FROM junk_act ORDER BY id")
+        ]
+        decisions = [
+            _LegacyDecision(
+                id=int(r[0]),
+                series_key=str(r[1]),
+                kind=str(r[2]),
+                key=str(r[3]),
+                verdict=str(r[4]),
+                decider=str(r[5]),
+                decided_at=str(r[6]),
+                source=None if r[7] is None else str(r[7]),
+                superseded_by=None if r[8] is None else int(r[8]),
+                written_by=None if r[9] is None else int(r[9]),
+                retired_by=None if r[10] is None else int(r[10]),
+                images=None if r[11] is None else str(r[11]),
+                tags=tuple(str(t) for t in (r[12] or ())),
+                mixed_note=None if r[13] is None else str(r[13]),
+            )
+            for r in conn.execute(
+                """SELECT id, series_key, kind, key, verdict, decider, decided_at, source,
+                    superseded_by, written_by, retired_by, images, tags, mixed_note
+                FROM junk_decision ORDER BY id"""
+            )
+        ]
+        act_rows = [
+            (int(r[0]), int(r[1]), str(r[2]))
+            for r in conn.execute("SELECT act, decision, change FROM junk_act_row ORDER BY act, decision, change")
+        ]
+        watermarks = [
+            (str(r[0]), str(r[1]))
+            for r in conn.execute("SELECT series_key, key FROM junk_watermark ORDER BY series_key, key")
+        ]
     return acts, decisions, act_rows, watermarks
 
 
@@ -294,6 +300,32 @@ def _folder_needs(candidates: Iterable[_LegacyDecision]) -> dict[str, _FolderNee
     }
 
 
+def _check_decided_root(decided_root: Path) -> None:
+    st = decided_root.stat()
+    if not stat.S_ISDIR(st.st_mode):
+        msg = f"decided_root is not a directory: {decided_root}"
+        raise NotADirectoryError(msg)
+
+
+def _check_decided_populated(decided_root: Path, needs: Iterable[str]) -> None:
+    needed = list(needs)
+    if not needed:
+        return
+    for folder in needed:
+        try:
+            (decided_root / folder).stat()
+        except FileNotFoundError as e:
+            if errors.dropped_share(e):
+                raise
+        except OSError as e:
+            if errors.is_share_error(e):
+                raise
+        else:
+            return
+    msg = f"none of {len(needed)} needed folders exist under {decided_root}"
+    raise FileNotFoundError(msg)
+
+
 def _fetch_folders(decided_root: Path, needs: dict[str, _FolderNeed], io_workers: int) -> dict[str, _FolderData]:
     if not needs:
         return {}
@@ -301,16 +333,23 @@ def _fetch_folders(decided_root: Path, needs: dict[str, _FolderNeed], io_workers
     if io_workers <= 1 or len(items) == 1:
         return {folder: _load_folder(decided_root, folder, need) for folder, need in items}
 
-    def _one(pair: tuple[str, _FolderNeed]) -> _FolderData:
-        return _load_folder(decided_root, pair[0], pair[1])
-
-    with ThreadPoolExecutor(max_workers=io_workers) as pool:
-        results = list(pool.map(_one, items))
+    pool = ThreadPoolExecutor(max_workers=io_workers)
+    try:
+        futures = [pool.submit(_load_folder, decided_root, folder, need) for folder, need in items]
+        results = [f.result() for f in futures]
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
     return {folder: data for (folder, _), data in zip(items, results, strict=True)}
 
 
 def _nature_and_tags(row: _LegacyDecision) -> tuple[str, list[str]]:
     if row.mixed_note is not None:
+        if row.decider == "ml":
+            msg = f"legacy ml decision {row.id} has mixed_note; cannot convert to contains junk"
+            raise ValueError(msg)
         nature = "contains junk"
     elif row.verdict == "junk":
         nature = "junk"
@@ -339,10 +378,8 @@ def _build_drafts(
     candidates: Sequence[_LegacyDecision],
     folder_data: dict[str, _FolderData],
     dropped: dict[str, int],
-) -> tuple[dict[int, _DraftDecision], int, int, int]:
+) -> tuple[dict[int, _DraftDecision], int]:
     drafts: dict[int, _DraftDecision] = {}
-    band_resigned = 0
-    wordings_added = 0
     wordings_nul_skipped = 0
     for row in candidates:
         nature, tags = _nature_and_tags(row)
@@ -365,7 +402,6 @@ def _build_drafts(
                 continue
             key_value = info.band_sig
             was_band = True
-            band_resigned += 1
         elif row.kind in ("logo", "badge"):
             key_kind = "template"
             found_by, key_value, geometry = _encode_template(row)
@@ -377,7 +413,6 @@ def _build_drafts(
             elif info.wording is not None and info.unit_height is not None:
                 wording = info.wording
                 unit_height = info.unit_height
-                wordings_added += 1
 
         drafts[row.id] = _DraftDecision(
             id=row.id,
@@ -400,7 +435,7 @@ def _build_drafts(
             was_legacy_active=(row.superseded_by is None and row.retired_by is None),
             was_band_resigned=was_band,
         )
-    return drafts, band_resigned, wordings_added, wordings_nul_skipped
+    return drafts, wordings_nul_skipped
 
 
 def _winner_rank(d: _DraftDecision) -> tuple[bool, int, int, bool, str, int]:
@@ -527,6 +562,116 @@ class _PreparedWrite(NamedTuple):
     drafts: dict[int, _DraftDecision]
     kept_act_rows: Sequence[tuple[int, int, str]]
     kept_watermarks: Sequence[tuple[str, str]]
+
+
+_VERIFY_CHECKS: tuple[tuple[str, LiteralString], ...] = (
+    (
+        "act",
+        """SELECT count(*) FROM _conv_act c JOIN act t USING (id)
+        WHERE (c.command, c.at, c.undoes) IS DISTINCT FROM (t.command, t.at, t.undoes)""",
+    ),
+    (
+        "decision",
+        """SELECT count(*) FROM _conv_decision c JOIN decision t USING (id)
+        WHERE (c.series_key, c.nature, c.determiner, c.tags, c.command, c.found_by, c.images,
+               c.decided_at, c.written_by, c.retired_by, c.superseded_by, c.active, c.geometry)
+              IS DISTINCT FROM
+              (t.series_key, t.nature, t.determiner, t.tags, t.command, t.found_by, t.images,
+               t.decided_at, t.written_by, t.retired_by, t.superseded_by, t.active, t.geometry)""",
+    ),
+    (
+        "decision_key",
+        """SELECT count(*) FROM _conv_key c
+        JOIN decision_key t
+          ON t.decision_id = c.decision_id AND t.key_kind = c.key_kind AND md5(t.key_value) = md5(c.key_value)
+        WHERE (c.series_key, c.active, c.key_value, c.unit_height)
+              IS DISTINCT FROM
+              (t.series_key, t.active, t.key_value, t.unit_height)""",
+    ),
+    (
+        "sighting",
+        """SELECT count(*) FROM junk_seen s
+        JOIN sighting t
+          ON t.series_key = s.series_key AND t.key_kind = 'signature'
+         AND md5(t.key_value) = md5(s.key) AND t.identity = s.identity
+        WHERE s.series_key <> '' AND s.kind IN ('block', 'page') AND t.key_value IS DISTINCT FROM s.key""",
+    ),
+    (
+        "repeating_key",
+        """SELECT count(*) FROM _conv_watermark w
+        JOIN repeating_key t
+          ON t.series_key = w.series_key AND t.key_kind = 'signature' AND md5(t.key_value) = md5(w.key_value)
+        WHERE t.key_value IS DISTINCT FROM w.key_value""",
+    ),
+    (
+        "embedding",
+        """SELECT count(*) FROM junk_decision_embedding e
+        JOIN embedding t ON t.images = e.images AND t.model_sha = e.clip_sha256
+        WHERE EXISTS (SELECT 1 FROM _conv_decision d WHERE d.images = e.images)
+          AND t.embedding IS DISTINCT FROM e.embedding""",
+    ),
+)
+
+_VERIFY_COUNTS: tuple[tuple[str, LiteralString, LiteralString], ...] = (
+    ("act", "SELECT count(*) FROM act", "SELECT count(*) FROM _conv_act"),
+    ("decision", "SELECT count(*) FROM decision", "SELECT count(*) FROM _conv_decision"),
+    ("decision_key", "SELECT count(*) FROM decision_key", "SELECT count(*) FROM _conv_key"),
+    ("act_row", "SELECT count(*) FROM act_row", "SELECT count(*) FROM _conv_act_row"),
+    (
+        "sighting",
+        "SELECT count(*) FROM sighting",
+        """SELECT count(*) FROM (
+            SELECT DISTINCT series_key, identity, md5(key) FROM junk_seen
+            WHERE series_key <> '' AND kind IN ('block', 'page')
+        ) s""",
+    ),
+    (
+        "repeating_key",
+        "SELECT count(*) FROM repeating_key",
+        "SELECT count(*) FROM (SELECT DISTINCT series_key, md5(key_value) FROM _conv_watermark) w",
+    ),
+    (
+        "embedding",
+        "SELECT count(*) FROM embedding",
+        """SELECT count(*) FROM (
+            SELECT DISTINCT e.images, e.clip_sha256 FROM junk_decision_embedding e
+            WHERE EXISTS (SELECT 1 FROM _conv_decision d WHERE d.images = e.images)
+        ) s""",
+    ),
+)
+
+
+def _verify_matches(conn: db.Connection) -> None:
+    """Assert target tables exactly equal the computed conversion; roll back on any drift."""
+    problems: list[str] = []
+    for table, actual_sql, expected_sql in _VERIFY_COUNTS:
+        actual = int(db.one_row(conn, actual_sql)[0])
+        expected = int(db.one_row(conn, expected_sql)[0])
+        if actual != expected:
+            problems.append(f"{table} count {actual} != expected {expected}")
+    for table, diff_sql in _VERIFY_CHECKS:
+        diffs = int(db.one_row(conn, diff_sql)[0])
+        if diffs:
+            problems.append(f"{table} value drift ({diffs} row(s))")
+    if problems:
+        msg = "conversion target tables do not match legacy source: " + "; ".join(problems)
+        raise RuntimeError(msg)
+
+
+def _advance_sequences(conn: db.Connection) -> None:
+    for table in ("act", "decision"):
+        max_id = db.one_row(conn, sql.SQL("SELECT max(id) FROM {}").format(sql.Identifier(table)))[0]
+        if max_id is None:
+            continue
+        seq_name = str(db.one_row(conn, "SELECT pg_get_serial_sequence(%s, 'id')", (table,))[0])
+        last_val = db.one_row(
+            conn,
+            """SELECT last_value FROM pg_sequences
+            WHERE (quote_ident(schemaname) || '.' || quote_ident(sequencename))::regclass = %s::regclass""",
+            (seq_name,),
+        )[0]
+        target = max(int(max_id), int(last_val) if last_val is not None else 0)
+        conn.execute("SELECT setval(%s, %s, true)", (seq_name, target))
 
 
 def _write_all(conn: db.Connection, prepared: _PreparedWrite) -> dict[str, int]:
@@ -660,13 +805,8 @@ def _write_all(conn: db.Connection, prepared: _PreparedWrite) -> dict[str, int]:
             ON CONFLICT (images, model_sha) DO NOTHING"""
         ).rowcount
 
-        for table in ("act", "decision"):
-            seq_name = db.one_row(conn, "SELECT pg_get_serial_sequence(%s, 'id')", (table,))[0]
-            max_id, cnt = db.one_row(
-                conn,
-                sql.SQL("SELECT coalesce(max(id), 1), count(*) FROM {}").format(sql.Identifier(table)),
-            )
-            conn.execute("SELECT setval(%s, %s, %s)", (seq_name, max(1, int(max_id)), int(cnt) > 0))
+        _verify_matches(conn)
+        _advance_sequences(conn)
 
         keyless = int(
             db.one_row(
@@ -692,6 +832,7 @@ def convert(conn: db.Connection, decided_root: Path, *, io_workers: int = DEFAUL
     if db.in_transaction(conn):
         msg = "convert must be called outside a transaction so SMB I/O never holds the write lock"
         raise RuntimeError(msg)
+    _check_decided_root(decided_root)
 
     t0 = time.monotonic()
     acts, decisions, act_rows, watermarks = _read_legacy(conn)
@@ -708,12 +849,16 @@ def convert(conn: db.Connection, decided_root: Path, *, io_workers: int = DEFAUL
 
     t_disk0 = time.monotonic()
     needs = _folder_needs(candidates)
+    _check_decided_populated(decided_root, needs)
     folder_data = _fetch_folders(decided_root, needs, io_workers)
     disk_s = time.monotonic() - t_disk0
 
-    drafts, band_resigned, wordings_added, wordings_nul_skipped = _build_drafts(candidates, folder_data, dropped)
+    drafts, wordings_nul_skipped = _build_drafts(candidates, folder_data, dropped)
     collisions, conflicts = _resolve_collisions(drafts)
     _close_superseded_by(drafts, legacy_superseded, dropped)
+    band_resigned = sum(1 for d in drafts.values() if d.was_band_resigned)
+    wordings_added = sum(1 for d in drafts.values() if d.wording is not None)
+    info_unreadable = sum(1 for fd in folder_data.values() if fd.info_unreadable)
     kept_acts, kept_act_rows = _close_acts(acts, act_rows, drafts)
     kept_watermarks, watermarks_dropped = _filter_watermarks(watermarks)
 
@@ -729,6 +874,7 @@ def convert(conn: db.Connection, decided_root: Path, *, io_workers: int = DEFAUL
         band_resigned=band_resigned,
         wordings_added=wordings_added,
         wordings_nul_skipped=wordings_nul_skipped,
+        info_unreadable=info_unreadable,
         collisions=collisions,
         conflicts=tuple(conflicts),
         watermarks_dropped=watermarks_dropped,
