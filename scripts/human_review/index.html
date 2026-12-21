@@ -1544,21 +1544,27 @@ async function stPause(action) {
 async function stRebuild() {
   const input = document.getElementById("stRebuildIds");
   const raw = (input ? input.value : "").trim();
-  const parts = raw ? raw.split(/[\s,]+/) : [];
+  const parts = raw ? raw.split(/[\s,]+/).filter(Boolean) : [];
   const ids = parts.map(Number);
-  if (!parts.length || !ids.every(n => Number.isInteger(n) && n > 0)) {
+  if (!parts.length || !parts.every(p => /^\d+$/.test(p)) || !ids.every(n => Number.isSafeInteger(n) && n > 0)) {
     stSay("Enter 1 or more positive file ids, separated by spaces or commas.");
     return;
   }
   if (!confirm(`Run rewrite rebuild ${ids.join(" ")}?`)) return;
   ST_REBUILD = true;
   drawStatus();
+  const runningInput = document.getElementById("stRebuildIds");
+  if (runningInput) runningInput.value = raw;
   stSay(`rewrite rebuild ${ids.join(" ")} is running...`);
-  let out;
-  try { out = await stPost("rebuild", { ids }); } catch (e) { out = null; stSay("No reply from the server: " + esc(e)); }
+  let out = null, err = null;
+  try { out = await stPost("rebuild", { ids }); } catch (e) { err = e; }
   ST_REBUILD = false;
   if (UI.view === "status") drawStatus();
-  if (!out) return;
+  if (err || !out.res.ok) {
+    const again = document.getElementById("stRebuildIds");
+    if (again) again.value = raw;
+  }
+  if (err) { stSay("No reply from the server: " + esc(err)); return; }
   if (!out.res.ok) stSay((out.res.status === 409 ? "Refused: " : "Failed: ") + esc(out.json.error || out.res.status));
   else stSay(`rewrite rebuild exit ${out.json.exit === null ? "timed out" : out.json.exit}: ${out.json.rebuilt.length} file(s) queued; open ${out.json.opened.open} of ${out.json.opened.cap}`
     + (out.json.output ? `<pre class="st-line">${esc(out.json.output.trimEnd())}</pre>` : ""));
