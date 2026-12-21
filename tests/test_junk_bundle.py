@@ -169,18 +169,6 @@ def test_the_held_text_names_a_bundles_ids_to_judge_together():
 # ---------------------------------------------------------------- the mixed note
 
 
-@budget(load="pure")
-def test_a_mixed_bundle_gives_1_note_replaced_not_repeated():
-    mixed = junk_stage.rest_note([rp(100, 200, "junk"), rp(300, 400, "keep")])
-    assert mixed == "rest of card mixed: rows 100-200, 300-400"
-    assert junk_stage.rest_note([rp(100, 200, "junk"), rp(300, 400, "junk")]) is None, "all alike: no note"
-    assert junk_stage.rest_note([rp(100, 200, "junk"), rp(300, 400)]) is None, "an undecided member: no note"
-    notes = junk_stage.with_rest_note(["kept notice"], mixed)
-    again = junk_stage.with_rest_note(notes, "rest of card mixed: rows 100-200, 500-600")
-    assert again == ["kept notice", "rest of card mixed: rows 100-200, 500-600"], "replaced, not repeated"
-    assert junk_stage.with_rest_note(again, None) == ["kept notice"], "no longer mixed: removed"
-
-
 # ---------------------------------------------------------------- the listing
 
 

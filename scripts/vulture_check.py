@@ -23,20 +23,18 @@ TYPEDDICT_ORIGINS = frozenset({("typing", "TypedDict"), ("typing_extensions", "T
 # Branch-only allowlist of unwired junk-redesign modules during staged cutover (removed before merge to main).
 REDESIGN_IN_PROGRESS: tuple[str, ...] = (
     "manga_pipeline/edit.py",
-    "manga_pipeline/junk/canvas.py",
-    "manga_pipeline/junk/cleanup.py",
+    "manga_pipeline/junk/candidates.py",
+    "manga_pipeline/junk/chapter_scan.py",
     "manga_pipeline/junk/convert_decisions.py",
     "manga_pipeline/junk/decision_store.py",
     "manga_pipeline/junk/determine.py",
     "manga_pipeline/junk/dossier_store.py",
     "manga_pipeline/junk/keys.py",
-    "manga_pipeline/junk/outcome.py",
-    "manga_pipeline/junk/propose.py",
-    "manga_pipeline/junk/propose_lookup.py",
-    "manga_pipeline/junk/runner.py",
-    "manga_pipeline/junk/scan_store.py",
-    "manga_pipeline/junk/seams.py",
-    "manga_pipeline/junk/segment.py",
+    "manga_pipeline/junk/logo_units.py",
+    "manga_pipeline/junk/ml_features.py",
+    "manga_pipeline/junk/ml_scorer.py",
+    "manga_pipeline/junk/page_units.py",
+    "manga_pipeline/junk/store.py",
 )
 
 type Location = tuple[Path, int]  # a file (resolved) and a line number

@@ -8,7 +8,7 @@ and tests/test_segmentation.py; the page sizes are recorded from real chapters.
 import base64
 import functools
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest import mock
 
 import numpy as np
@@ -17,12 +17,14 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import candidates, chapter_scan, frames, marks, ocr, page_units, store
-from manga_pipeline.stages import junk as junk_stage
+from manga_pipeline.junk import candidates, chapter_scan, frames, ocr, page_units, store
 
 from tests import pages as fx
 from tests.builders import db_row, present
 from tests.timing import budget
+
+if TYPE_CHECKING:
+    from manga_pipeline.stages import junk as junk_stage
 
 images.signature(Image.new("L", (8, 8)))  # pHash loads its FFT module on first use: here, not in a test's time
 BAND = page_units.BAND
@@ -1151,148 +1153,6 @@ def test_an_agreed_page_keep_beats_an_agreed_frame_junk_on_1_edge_page():
     assert 5 not in out["edit"]["drop_pages"], "the page is kept"
 
 
-@budget(load="pure")
-@pytest.mark.parametrize(
-    ("page", "want", "beaten"),
-    [
-        ("global junk", "frame of page 5 junk by decisions 3 4", "decisions 1"),
-        ("agreed keep", "page of page 5 keep by decisions 1 2", "decisions 3 4"),
-    ],
-    ids=["frame-wins", "page-wins"],
-)
-def test_the_log_names_the_frame_decision_that_won_not_the_page_row_it_beat(page, want, beaten):
-    """Both rows of an edge page are looked up; the log names only the one page_units.page_decision ranks first."""
-    pages = [stored(1, "", "page", "junk")] if page == "global junk" else [stored(1, "A", "page", "keep")]
-    pages += [] if page == "global junk" else [stored(2, "B", "page", "keep")]
-    decide_unit, memo = lookup([*pages, stored(3, "A", "frame", "junk"), stored(4, "B", "frame", "junk")])
-    sc = framed_scan()
-    applied = chapter_scan.apply(sc, decide_unit)
-    assert {("page", PAGE_KEY), ("frame", FRAME_KEY)} <= set(memo), "both of the page's rows were looked up"
-    assert junk_stage.agreed_units(sc, applied, memo) == [want], f"only the winner is named, not {beaten}"
-
-
-@budget(3.0, load="fs")
-def test_the_log_names_an_agreed_band_and_logo_and_no_band_left_uncropped(tmp_path):
-    sc = banded_chapter(tmp_path, 2)
-    (b,) = sc["bands"]["2"]
-    template = marks.Template(np.full((20, 40, 3), 200, np.uint8), np.ones((20, 40), bool)).key_text()
-    sc["marks"] = [
-        {
-            "page": 3,
-            "tight": [10, 10, 50, 30],
-            "box": [0, 0, 60, 40],
-            "fill": [0, 0, 0],
-            "ring_frac": 1.0,
-            "template": template,
-        }
-    ]
-    rows = [
-        db_row(
-            id=i,
-            series_key=s,
-            kind=k,
-            key=key,
-            verdict="junk",
-            decider="import",
-            decided_at="2026-01-01T00:00:00+00:00",
-            chain=None,
-            bundle=False,
-        )
-        for i, s, k, key in (
-            (1, "A", "band", b["sig"]),
-            (2, "B", "band", b["sig"]),
-            (3, "A", "logo", template),
-            (4, "B", "logo", template),
-        )
-    ]
-    decide_unit, memo = lookup(rows)
-    applied = chapter_scan.apply(sc, decide_unit)
-    assert applied.edit["bands"], "the agreed band is cropped off"
-    got = junk_stage.agreed_units(sc, applied, memo)
-    assert got == ["band on page 2 junk by decisions 1 2", "logo on page 3 junk by decisions 3 4"], got
-    uncropped = applied._replace(edit={**applied.edit, "bands": []})  # as when its junk bands leave too little
-    assert junk_stage.agreed_units(sc, uncropped, memo) == ["logo on page 3 junk by decisions 3 4"], (
-        "a band its page keeps whole is not named as cropped"
-    )
-
-
-@budget(3.0, load="fs")
-def test_a_frame_keep_does_not_suppress_band_cropping(tmp_path):
-    """Keeping an edge page by its frame (or page keep beating frame junk) still applies its junk bands (10.30)."""
-    sc = banded_chapter(tmp_path, 0)
-    (b,) = sc["bands"]["0"]
-    edge0 = next(u for u in sc["edges"] if u["page"] == 0)
-    assert edge0["frame"] is not None, "banded edge page carries a frame"
-    assert edge0["sig"] is not None
-    out = page_units.decide(
-        sc,
-        decider({("frame", edge0["frame"]): row(1, "keep"), ("band", b["sig"]): row(2, "junk")}),
-    )
-    assert out["edit"]["drop_pages"] == [], "frame keep does not drop the page"
-    assert out["edit"]["bands"] == [{"page": 0, "box": [0, b["cut"], sc["sizes"][0][0], sc["sizes"][0][1]]}], (
-        "junk band is cropped off a page kept by its frame"
-    )
-    assert [u for u in out["undecided"] if u["page"] == 0] == [], (
-        "decided frame and band leave page 0 with no undecided"
-    )
-
-    # A frame keep with an undecided band still offers the band unit.
-    pending = page_units.decide(sc, decider({("frame", edge0["frame"]): row(1, "keep")}))
-    assert [(u["kind"], u["page"], u["reasons"]) for u in pending["undecided"] if u["page"] == 0] == [
-        ("band", 0, ["band"])
-    ], "undecided band on a frame-kept page is still offered as a band candidate"
-
-    # A page keep beating a frame junk likewise keeps the page and crops its junk band.
-    beaten = page_units.decide(
-        sc,
-        decider(
-            {
-                ("page", edge0["sig"]): row(3, "keep"),
-                ("frame", edge0["frame"]): row(4, "junk"),
-                ("band", b["sig"]): row(2, "junk"),
-            }
-        ),
-    )
-    assert beaten["edit"]["drop_pages"] == [], "page keep beating frame junk keeps the page"
-    assert beaten["edit"]["bands"] == [{"page": 0, "box": [0, b["cut"], sc["sizes"][0][0], sc["sizes"][0][1]]}], (
-        "junk band is cropped when page keep beats frame junk"
-    )
-
-    # A frame junk that drops the page still skips bands on that page.
-    dropped = page_units.decide(
-        sc,
-        decider({("frame", edge0["frame"]): row(5, "junk"), ("band", b["sig"]): row(2, "junk")}),
-    )
-    assert dropped["edit"]["drop_pages"] == [0], "frame junk drops the page"
-    assert dropped["edit"]["bands"] == [], "bands on a dropped page are skipped"
-
-    # Agreement logging reports agreed bands on pages kept by a frame (or page keep beating frame junk).
-    agreed_rows = [
-        db_row(
-            id=i,
-            series_key=s,
-            kind=k,
-            key=key,
-            verdict=v,
-            decider="human" if s == "S" else "import",
-            decided_at="2026-01-01T00:00:00+00:00",
-            chain=None,
-            bundle=False,
-        )
-        for i, s, k, key, v in (
-            (1, "S", "frame", edge0["frame"], "keep"),
-            (2, "A", "band", b["sig"], "junk"),
-            (3, "B", "band", b["sig"], "junk"),
-        )
-    ]
-    decide_unit, memo = lookup(agreed_rows)
-    applied = chapter_scan.apply(sc, decide_unit)
-    assert memo[("frame", edge0["frame"])] is not None, "series frame keep matched page 0"
-    assert junk_stage.agreed_units(sc, applied, memo) == ["band on page 0 junk by decisions 2 3"], (
-        "agreed band cropped off a frame-kept page is logged"
-    )
-
-
 # ---------------------------------------------------------------- offered pages (junk offer)
 
 
@@ -1786,46 +1646,6 @@ def test_with_offers_on_reserve_page_clears_reserve_without_duplicating(tmp_path
     p2_undec = [u for u in out["undecided"] if u["page"] == 3]
     assert len(p2_undec) == 1
     assert page_units.OFFERED in p2_undec[0]["reasons"]
-
-
-@budget(load="pure")
-def test_agreed_pages_omits_unactivated_reserve_pages():
-    """_agreed_pages skips unactivated reserve units and logs activated reserve units decided by agreement."""
-    sc = cropped_scan([STORY] * 8, {}, edges=(0, 1, 2, 3, 5, 6, 7))
-    sc["edges"][3]["reserve"] = True
-    ag_p2 = db_row(
-        id=42,
-        kind="page",
-        verdict="keep",
-        decider=store.AGREEMENT,
-        decided_at="2026-01-01T00:00:00+00:00",
-        series_key="Other",
-        agreeing=(42, 43),
-    )
-    ag_p0 = db_row(
-        id=10,
-        kind="page",
-        verdict="junk",
-        decider=store.AGREEMENT,
-        decided_at="2026-01-01T00:00:00+00:00",
-        series_key="Other",
-        agreeing=(10, 11),
-    )
-    idle_edit: plan.ChapterEdit = {
-        "split": False,
-        "split_pages": None,
-        "drop_pages": [],
-        "bands": [],
-        "join": [],
-        "strip_removed": [],
-        "blank": [],
-    }
-    idle_applied = chapter_scan.Applied(idle_edit, [], [], None, [])
-    assert junk_stage.agreed_units(sc, idle_applied, {("page", "s3"): ag_p2}) == [], "inactive reserve p3 is not logged"
-    active_edit: plan.ChapterEdit = {**idle_edit, "drop_pages": [0]}
-    active_applied = chapter_scan.Applied(active_edit, [], [], None, [])
-    got = junk_stage.agreed_units(sc, active_applied, {("page", "s0"): ag_p0, ("page", "s3"): ag_p2})
-    assert any("page 3" in line for line in got), f"activated reserve p3 must be logged: {got}"
 
 
 @budget(load="pure")

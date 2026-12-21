@@ -95,13 +95,13 @@ def test_publish_fails_on_a_malformed_chapter_edit_naming_what_is_wrong(site):
     run_part(site.cfg, intake)
     run_part(site.cfg, process)
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("""UPDATE chapter_edit SET edit = '{"split": false}'""")
+        conn.execute("""UPDATE dossier SET document = '{"edit": {"version": 99, "ops": []}}'""")
     run_part(site.cfg, export)
     ((stage, status, attempts, error, _),) = rows(
         site.cfg, "SELECT stage, status, attempts, last_error, waiting_on FROM chapter"
     )
     assert (stage, status, attempts) == ("publish", "ready", 1), "publish checks the edit it measures junk from"
-    assert "EditError: chapter_edit keys must be" in error, "the failure names what is wrong with the edit"
+    assert "EditError:" in error, "the failure names what is wrong with the edit"
 
 
 @budget(load="db", seconds=3)

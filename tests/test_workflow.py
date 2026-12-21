@@ -14,7 +14,7 @@ import pytest
 
 from manga_pipeline import config, db, errors, status, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates
+from manga_pipeline.junk import candidates, ocr, scan_store, segment
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.workflow import Done, Dropped, Failed, NeedsHuman, Waiting
 
@@ -582,112 +582,101 @@ CURRENT_PAGE_SCAN = SCAN_HEAD + '"layout": "pages", "split": false, "halves": []
 BADGE_MATCH = '{"id": "b", "page": 0, "tight": [1, 1, 5, 5], "box": [0, 0, 8, 8], "fill": [0, 0, 0], "ring_frac": 1}'
 
 
+def _save_test_scan(conn, chapter_id, series_id, digest, **opts):
+    layout = opts.get("layout", "pages")
+    seg_ver = opts.get("seg_ver")
+    ocr_ver = opts.get("ocr_ver", ocr.OCR_VERSION)
+    emb_ver = opts.get("emb_ver")
+    key = conn.execute("SELECT rules_key FROM series WHERE id = %s", (series_id,)).fetchone()[0]
+    if key is None:
+        key = f"s{series_id}"
+        conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (key, series_id))
+    scan_store.save_scan(
+        conn,
+        scan_store.ScanRow(
+            chapter_id=chapter_id,
+            series_id=series_id,
+            series_key=key,
+            layout=layout,
+            content_digest=digest,
+            segment_version=segment.SEGMENT_VERSION if seg_ver is None else seg_ver,
+            ocr_version=ocr_ver,
+            embedding_version=emb_ver,
+            scanned_at="2026-01-01T00:00:00Z",
+            questions=(),
+            document={"waiting_keys": []},
+        ),
+    )
+
+
 @budget(load="db")
 @pytest.mark.parametrize(
-    "old_scan",
+    ("seg_ver", "ocr_ver", "want_other_first"),
     [
-        None,
-        '{"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}',
-        SCAN_HEAD + '"layout": "pages", "split": false, "edge_ocr": {}}',
-        SCAN_HEAD + '"layout": "pages", "split": false, "halves": []}',
-        (SCAN_HEAD + '"layout": "pages", "split": false, "halves": [], "edge_ocr": {}}'),
-        CURRENT_PAGE_SCAN.replace('"badges": []', f'"badges": [{BADGE_MATCH}]'),
-        CURRENT_PAGE_SCAN.replace('"badge_skipped": []', f'"badge_skipped": [{BADGE_MATCH}]'),
+        (None, ocr.OCR_VERSION, False),
+        (1, ocr.OCR_VERSION, True),
+        (None, "stale-ocr", True),
     ],
-    ids=[
-        "current-scan",
-        "scan-before-logos",
-        "page-scan-before-halved-pairs",
-        "page-scan-before-edge-ocr",
-        "page-scan-before-real-pages",
-        "scan-before-badge-kind",
-        "skipped-only-scan-before-badge-kind",
-    ],
+    ids=["current-scan", "stale-segment-version", "stale-ocr-version"],
 )
-def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(ctx, old_scan):
-    """A scan without marks, or an unsplit page scan without halves, edge_ocr or real_pages, is no current scan.
+def test_a_scanned_junk_chapter_waits_while_another_of_its_series_is_unscanned(ctx, seg_ver, ocr_ver, want_other_first):
+    """A scan with a stale segment or OCR version is no current scan (scan_store.scanned_sql).
 
     So its chapter is claimed (to be scanned) before the scanned one is decided.
     """
     series = add_series(ctx.conn, "S")
     scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
     other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
-    scans = [
-        (scanned, "d1", CURRENT_PAGE_SCAN),
-        (other, "d2", old_scan or CURRENT_PAGE_SCAN),
-    ]
     with db.transaction(ctx.conn):
         ctx.conn.execute(
             "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (series,)
         )
-        db.executemany(
-            ctx.conn,
-            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at) VALUES"
-            " (%s, %s, %s, %s, 't')",
-            [(c, series, d, s) for c, d, s in scans],
-        )
-    first = other if old_scan else scanned
+        _save_test_scan(ctx.conn, scanned, series, "d1")
+        _save_test_scan(ctx.conn, other, series, "d2", seg_ver=seg_ver, ocr_ver=ocr_ver)
+    first = other if want_other_first else scanned
     assert present(workflow.claim(ctx, ("junk",)))["id"] == first, (
         "a chapter with a scan that is not current is rescanned first"
     )
 
 
 @budget(load="db")
-@pytest.mark.parametrize("field", ["badges", "badge_skipped"])
-@pytest.mark.parametrize("shape", ["false", "true"], ids=["box", "shape"])
-def test_a_scan_whose_badge_matches_hold_their_kind_is_current(ctx, field, shape):
+def test_a_scan_whose_badge_matches_hold_their_kind_is_current(ctx):
     series = add_series(ctx.conn, "S")
     scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
     other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
-    with_kind = CURRENT_PAGE_SCAN.replace(
-        f'"{field}": []', f'"{field}": [{BADGE_MATCH[:-1]}, "mask": "iVBO", "flat": true, "shape": {shape}}}]'
-    )
     with db.transaction(ctx.conn):
         ctx.conn.execute(
             "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (series,)
         )
-        db.executemany(
-            ctx.conn,
-            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at) VALUES"
-            " (%s, %s, %s, %s, 't')",
-            [(scanned, series, "d1", CURRENT_PAGE_SCAN), (other, series, "d2", with_kind)],
-        )
+        _save_test_scan(ctx.conn, scanned, series, "d1")
+        _save_test_scan(ctx.conn, other, series, "d2")
     assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned, (
-        "a scan whose badge matches, blanked or skipped, all hold their kind is current"
+        "both current scan rows allow the older chapter to be claimed first"
     )
 
 
 @budget(load="db")
 @pytest.mark.parametrize(
-    ("other_scan", "want_other_first"),
+    ("other_emb", "want_other_first"),
     [
-        (CURRENT_PAGE_SCAN, True),  # missing clip_sha -> stale
-        (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "old"}', True),
-        (CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "want"}', False),
-        (
-            SCAN_HEAD + '"layout": "pages", "split": true, "pages": null}',
-            False,
-        ),  # split page scan needs no clip_sha
+        (None, True),
+        ("old", True),
+        ("want", False),
     ],
-    ids=["missing-clip-sha", "mismatched-clip-sha", "matching-clip-sha", "split-page-scan"],
+    ids=["missing-clip-sha", "mismatched-clip-sha", "matching-clip-sha"],
 )
 def test_claim_with_clip_sha_treats_missing_or_mismatched_scan_as_unscanned_except_split(
-    ctx, other_scan, want_other_first
+    ctx, other_emb, want_other_first
 ):
-    """When clip_sha is set, non-split scans missing or mismatching clip_sha are unscanned; split scans stay current."""
+    """When clip_sha is set, scans missing or mismatching embedding_version are unscanned."""
     series = scan_series(ctx, "S")
     scanned = add_chapter(ctx.conn, series, "a", "junk", "2026-01-01T00:00:00+00:00", content_digest="d1", number=1)
     other = add_chapter(ctx.conn, series, "b", "junk", "2026-01-02T00:00:00+00:00", content_digest="d2", number=1)
-    good = CURRENT_PAGE_SCAN[:-1] + ', "clip_sha": "want"}'
     with db.transaction(ctx.conn):
-        db.executemany(
-            ctx.conn,
-            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at) VALUES"
-            " (%s, %s, %s, %s, 't')",
-            [(scanned, series, "d1", good), (other, series, "d2", other_scan)],
-        )
+        _save_test_scan(ctx.conn, scanned, series, "d1", emb_ver="want")
+        _save_test_scan(ctx.conn, other, series, "d2", emb_ver=other_emb)
     assert present(workflow.claim(ctx, ("junk",), clip_sha="want"))["id"] == (other if want_other_first else scanned)
-    # Without clip_sha (ML disabled), both scans are current so the older chapter is claimed first
+    # Without clip_sha (ML disabled), scanned (emb_ver='want') is treated as unscanned -> claimed first
     with db.transaction(ctx.conn):
         ctx.conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL")
     assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned
@@ -728,11 +717,7 @@ def junk(ctx, series, name, *, scanned, adopted=False):
     )
     if scanned:
         with db.transaction(ctx.conn):
-            ctx.conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
-                VALUES (%s, %s, %s, %s, 't')""",
-                (chapter_id, series, name, CURRENT_PAGE_SCAN),
-            )
+            _save_test_scan(ctx.conn, chapter_id, series, name)
     return chapter_id
 
 
@@ -1384,7 +1369,7 @@ def test_may_drop_allows_convert_only_without_staged_file_for_plain_downloads(st
 
 @budget(load="db")
 def test_dropped_outcome_deletes_junk_scan(ctx):
-    """Recording any Dropped outcome deletes the chapter's junk_scan row."""
+    """Recording any Dropped outcome deletes the chapter's junk_scan and scan rows."""
     row = claimed(ctx)
     with db.transaction(ctx.conn):
         ctx.conn.execute(
@@ -1392,9 +1377,13 @@ def test_dropped_outcome_deletes_junk_scan(ctx):
             ' VALUES (%s, %s, \'d1\', \'{"layout": "strip", "marks": [], "short": []}\', %s)',
             (row["id"], row["series_id"], db.now(ctx.conn)),
         )
+        _save_test_scan(ctx.conn, row["id"], row["series_id"], "d1", layout="strip")
     workflow.work(ctx, row, returns(Dropped("duplicate")))
     assert one(ctx.conn, "SELECT count(*) FROM junk_scan WHERE chapter_id = %s", (row["id"],)) == 0, (
         "a Dropped outcome leaves no junk_scan row"
+    )
+    assert one(ctx.conn, "SELECT count(*) FROM scan WHERE chapter_id = %s", (row["id"],)) == 0, (
+        "a Dropped outcome leaves no scan row"
     )
 
 

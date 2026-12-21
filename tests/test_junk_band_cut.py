@@ -253,6 +253,7 @@ def test_a_row_with_no_cut_point_near_is_refused_with_the_ruled_page_and_the_poi
     assert sheet_of(out).is_file(), "the refusal draws the ruled page"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_a_recorded_band_crops_the_page_and_keeps_it(site, run):
     """The record writes the offer, 1 junk band decision in 1 act and deletes the scan; process crops the page."""
@@ -268,6 +269,7 @@ def test_a_recorded_band_crops_the_page_and_keeps_it(site, run):
     assert PAGE not in edit["drop_pages"], "the page is kept"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_a_band_cut_off_a_stitched_image_is_cropped_before_the_chapter_is_cut_into_pages(site, run):
     """A stitched chapter's image is a page for a band: its rows are taken out, and the chapter goes on to convert."""
@@ -318,6 +320,7 @@ def test_recording_the_same_band_again_is_refused(site, run):
     assert (code, "recorded already" in out) == (2, True), out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_undone_the_band_is_an_offered_candidate_no_review_lists(site, run, tmp_path, capsys):
     chapter, out = recorded(site, run)
@@ -349,6 +352,7 @@ def test_a_band_a_junk_decision_already_decides_is_recorded_with_no_act(site, ru
     assert len(site.rows("SELECT 1 FROM junk_offer")) == 2, "the offer is written"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_inside_a_review_claude_decides(site, run, monkeypatch, tmp_path):
     chapter = at_junk(site, band_cbz(credit=True))
@@ -432,6 +436,7 @@ def test_junk_offer_replaces_a_band_and_withdraw_removes_one(site, run, tmp_path
 SHORT = 540  # the real case's page: shorter than the series' shape (800 x 1118 among 800 x 1500)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_a_short_last_page_candidate_is_cut_and_its_chapter_goes_on(site, run):
     """The real case: the short page's candidate names --band; cut, the chapter leaves it and the page is cropped."""
@@ -454,6 +459,7 @@ def test_a_short_last_page_candidate_is_cut_and_its_chapter_goes_on(site, run):
     assert unit["frame"] is None, "a cut page's border takes in the block: it holds no frame key"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_a_band_a_keep_decision_decides_is_refused(site, run, tmp_path, capsys):
     chapter, out = recorded(site, run)

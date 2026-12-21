@@ -8,30 +8,46 @@ stored decisions, writing nothing, and judged by the better-copy rule. Returns t
 import logging
 import shutil
 import zipfile
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from PIL import Image
 
 from manga_pipeline import (
     config,
     db,
+    edit,
     images,
     library_copy,
     redownload,
     source_review,
+    strip,
     validation,
     workflow,
 )
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import candidates, chapter_scan, ocr, store
+from manga_pipeline.junk import (
+    decision_store,
+    ocr,
+    runner,
+    scan_store,
+    segment,
+    store,
+)
 from manga_pipeline.replies import suwayomi as suwayomi_replies
-from manga_pipeline.stages import junk as junk_stage
 
 log = logging.getLogger(__name__)
 FOLDER = "source"  # below paths.scratch: every sample's folder
+
+
+class SampleJunk(NamedTuple):
+    """Result of running redesigned junk (`write_nothing=True`) on 1 sampled chapter."""
+
+    edit: edit.Edit
+    problem: str | None
+    waiting_keys: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -122,12 +138,12 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
     verdict = validation.check(cbz, validation.chapter_key(row["identity"]), s.known)
     if verdict.kind != "ok":
         return [f"{head}: {verdict.reason}: left out"]
-    applied = _junk(s, paths, verdict.pages)
-    if applied.problem:
-        return [f"{head}: its junk edit is refused ({applied.problem}): a person decides"]
+    sampled = _junk(s, paths, verdict.pages)
+    if sampled.problem:
+        return [f"{head}: its junk edit is refused ({sampled.problem}): a person decides"]
     name = suwayomi.chapter_file(hit["scanlator"], hit["name"]).removesuffix(".cbz")
     try:
-        candidate = library_copy.our_copy(head, verdict.pages, applied.edit, s.layout, name)
+        candidate = library_copy.our_copy(head, verdict.pages, sampled.edit, s.layout, name)
     except plan.NeedsHuman as e:
         return [f"{head}: its junk edit is refused ({e}): a person decides"]
     published = library_copy.published_copy(s.ctx, row, s.layout.kind)
@@ -140,11 +156,8 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
         f"  published: {_copy_text(published, published.measures.pages_in)}",
         *(f"  note: {note}" for note in verdict.notes),
     ]
-    out += [f"  note: {note}" for note in _cut_notes(applied.edit, len(verdict.pages))]
-    picks = candidates.select(
-        s.ctx.conn, store.series_key(s.series), applied.undecided, ocr.word_lists(s.ctx.cfg["junk"])
-    )
-    out += [f"  for review: {p['kind']} ({p['reason']})" for p in picks]
+    out += [f"  note: {note}" for note in _cut_notes(sampled.edit, len(verdict.pages))]
+    out += [f"  for review: {kind} ({key})" for kind, key in sampled.waiting_keys]
     return out
 
 
@@ -169,52 +182,67 @@ def _fetch(s: Sampling, file_id: int, chapter_id: int) -> tuple[Path, list[Path]
     return cbz, paths
 
 
-def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> chapter_scan.Applied:
-    """Scan the sample's pages and apply the series' stored decisions, as the junk stage does, writing nothing."""
+def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> SampleJunk:
+    """Segment and decide the sample's pages with the series' stored decisions, writing nothing."""
     conn, key = s.ctx.conn, store.series_key(s.series)
-    decisions = store.Decisions(conn, key)
-    extracted = chapter_scan.Extracted(paths, [p.name for p in paths], [(m["width"], m["height"]) for m in pages])
-    sc: chapter_scan.Scan
-    junk = s.ctx.cfg["junk"]
-    if s.layout.kind == "strip":
-        sc = chapter_scan.scan_strip(
-            extracted, junk["ocr_device"], junk["ocr_workers"], want=chapter_scan.wanted(decisions)
-        )
-    else:
-        aspects, _ = chapter_scan.page_aspects(conn, s.series["id"], extracted.sizes)
+    decisions = decision_store.Decisions(conn, key)
+    names = [p.name for p in paths]
+    sizes = [(m["width"], m["height"]) for m in pages]
+    junk_cfg = s.ctx.cfg["junk"]
+    aspects: list[float] | None = None
+    if s.layout.kind == "pages":
+        aspects = s.layout.page_aspect or strip.page_aspect([workflow.live_page_sizes(conn, s.series["id"]), sizes])
+    seg = segment.segment_chapter(
+        paths,
+        names,
+        sizes,
+        layout="strip" if s.layout.kind == "strip" else "pages",
+        aspects=aspects,
+    )
 
-        def read_ocr(ims: Sequence[Image.Image]) -> list[str]:
-            return ocr.texts(ims, junk["ocr_device"], junk["ocr_workers"])
+    def _ocr(im: Image.Image) -> str:
+        return ocr.texts([im], junk_cfg["ocr_device"], junk_cfg["ocr_workers"])[0]
 
-        sc = chapter_scan.scan_pages(
-            extracted,
-            [m["junk_signature"] is None for m in pages],
-            aspects,
-            chapter_scan.wanted(decisions),
-            chapter_scan.PageScanOptions(ocr_texts=read_ocr),
-        )
+    res = runner.run_chapter(
+        seg,
+        decisions,
+        runner.RunOptions(
+            series_key=key,
+            chapter_id=None,
+            content_digest="",
+            decided_at="",
+            words=ocr.word_lists(junk_cfg),
+            sightings=scan_store.SightingIndex.from_db(conn, key),
+            known_repeating=scan_store.load_repeating_keys(conn, key),
+            series_aspects=aspects,
+            ocr_fn=_ocr,
+            write_nothing=True,
+        ),
+    )
+    if res.status == "needs_human":
+        return SampleJunk(edit.empty_edit(), res.reason or "junk stage failed", ())
+    if res.status == "waiting":
+        return SampleJunk(res.edit if res.edit is not None else edit.empty_edit(), None, res.waiting_keys)
+    return SampleJunk(res.edit if res.edit is not None else edit.empty_edit(), None, ())
 
-    inputs = junk_stage.decide_inputs(conn, decisions)
-    render = chapter_scan.renderer(extracted) if sc["layout"] == "strip" else None
-    opts = chapter_scan.ApplyOptions(inputs.watermarks, inputs.cuts, render, ocr.word_lists(junk))
-    return chapter_scan.apply(sc, inputs.decide_unit, opts)
 
-
-def _cut_notes(edit: plan.ChapterEdit, n: int) -> list[str]:
+def _cut_notes(ch_edit: edit.Edit, n: int) -> list[str]:
     """Return why a sample's page count is not its pages': images its junk edit joins or cuts back into pages.
 
     n: the sample's page count.
     """
     notes: list[str] = []
-    if joined := len(edit["join"]):
+    if joined := sum(1 for op in ch_edit["ops"] if op["op"] == "merge"):
         notes.append(f"cut pages: {joined} of {n} pages are the rest of the page before (convert joins them)")
-    if edit["split_pages"] is not None:
-        notes.append(
-            f"re-sliced pages: its {n} images are {edit['split_pages']} pages sliced at other heights "
-            "(convert cuts them back)"
-        )
-    elif edit["split"]:
-        notes.append(f"stitched pages: its {n} images hold whole pages joined (convert cuts them apart)")
+    divide_op = next((op for op in ch_edit["ops"] if op["op"] == "divide"), None)
+    if divide_op is not None:
+        if divide_op["pages"] is not None:
+            notes.append(
+                f"re-sliced pages: its {n} images are {divide_op['pages']} pages sliced at other heights "
+                "(convert cuts them back)"
+            )
+        else:
+            notes.append(f"stitched pages: its {n} images hold whole pages joined (convert cuts them apart)")
     return notes
 
 

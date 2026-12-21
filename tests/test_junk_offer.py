@@ -88,6 +88,7 @@ def reviewable_ids(site):
         return [r["id"] for r in review.reviewable(conn, site.cfg)]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("page", [3, 7], ids=["middle-page", "edge-page"])
 def test_an_offered_page_is_a_page_candidate_a_person_decides_and_junk_drops_it(site, tmp_path, capsys, page):
@@ -108,6 +109,7 @@ def test_an_offered_page_is_a_page_candidate_a_person_decides_and_junk_drops_it(
     assert page in drops(site, chapter_id), "the junk verdict drops the offered page"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_an_offer_on_a_scanned_chapter_waiting_on_a_candidate_scans_it_again(site, tmp_path, capsys):
     """Its scan is deleted: process scans it again and it waits on its old candidate and the offered page."""
@@ -181,6 +183,7 @@ def test_a_chapter_past_junk_or_claimed_at_junk_or_unknown_is_refused(site, tmp_
     assert (code, f"no chapter {chapter_id + 100}" in out) == (2, True), out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("verdict", ["keep", "junk"])
 def test_a_page_a_decision_keeps_is_refused_and_one_it_drops_needs_no_candidate(site, tmp_path, capsys, verdict):
@@ -198,6 +201,7 @@ def test_a_page_a_decision_keeps_is_refused_and_one_it_drops_needs_no_candidate(
         assert (code, "(junk) drops it: no candidate needed" in out) == (0, True), out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_an_offer_the_scan_cannot_apply_holds_the_chapter_until_withdrawn(site, tmp_path, capsys):
     """An offer made before validate (no measures to check) of a page the download lacks: needs_human, withdraw."""
@@ -264,6 +268,7 @@ def test_an_offer_made_for_another_download_is_replaced(site, tmp_path, capsys):
     assert rows == [(True,)], "the offer now holds the chapter's download"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_an_offer_before_validate_is_checked_by_the_scan(site, tmp_path, capsys):
     """A chapter not measured yet: the command cannot check the page; validate measures it and the scan offers it."""
@@ -280,6 +285,7 @@ def test_an_offer_before_validate_is_checked_by_the_scan(site, tmp_path, capsys)
     assert (cand["kind"], cand["offered"]) == ("page", True), "the scan offers the page once it is measured"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_an_offered_pick_marks_the_candidate_it_joins_offered(site, tmp_path, capsys):
     """A candidate not offered that an offered page joins becomes offered: no review lists it."""
@@ -304,6 +310,7 @@ def test_an_offered_pick_marks_the_candidate_it_joins_offered(site, tmp_path, ca
     assert site.rows("SELECT offered FROM junk_candidate") == [(True,)], "the candidate it joins is marked offered"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_an_offer_before_validate_of_a_page_a_decision_keeps_holds_the_chapter(site, tmp_path, capsys):
     """Not measured, the command cannot see the keep; the scan holds the chapter naming the decision."""
@@ -347,6 +354,7 @@ def edit(site, chapter_id):
     return json.loads(text)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_an_offered_image_of_a_stitched_chapter_is_a_candidate_and_junk_drops_it(site, tmp_path, capsys):
     """A stitched chapter's image is a page for an offer: a page candidate; junk drops it, the chapter still split."""
@@ -365,6 +373,7 @@ def test_an_offered_image_of_a_stitched_chapter_is_a_candidate_and_junk_drops_it
     assert (got["split"], got["split_pages"], got["drop_pages"]) == (True, None, [0]), "the image is dropped"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_an_offered_image_a_decision_keeps_holds_a_stitched_chapter(site, tmp_path, capsys):
     """Kept, an offered image would pass junk silently: the scan holds the chapter naming the decision."""

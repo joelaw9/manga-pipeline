@@ -10,21 +10,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, images
+from manga_pipeline import archive, config, edit, images
 from manga_pipeline.convert import image, pages, plan, vship
 
 from tests import base_cfg
 from tests import pages as test_pages
 
-NO_EDIT: plan.ChapterEdit = {
-    "drop_pages": [],
-    "strip_removed": [],
-    "bands": [],
-    "join": [],
-    "split": False,
-    "split_pages": None,
-    "blank": [],
-}
+NO_EDIT: edit.Edit = edit.empty_edit()
 QUALITY = {"gray": 80, "colour": 80}
 
 

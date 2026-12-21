@@ -322,10 +322,9 @@ def test_every_delete_from_junk_scan_is_paired_with_scan():
         for i, line in enumerate(lines):
             if "DELETE FROM junk_scan" not in line:
                 continue
-            # identify.py:570 deletes held_id immediately before deleting the held series (FK CASCADE).
-            if path.name == "identify.py" and "held_id" in line:
-                continue
             next_line = lines[i + 1] if i + 1 < len(lines) else ""
-            assert "DELETE FROM scan" in next_line, f"{path.relative_to(root)}:{i + 1} missing paired scan removal"
+            assert "DELETE FROM scan" in next_line or "scan_store.delete_scan" in next_line, (
+                f"{path.relative_to(root)}:{i + 1} missing paired scan removal"
+            )
             paired += 1
-    assert paired == 6
+    assert paired == 7

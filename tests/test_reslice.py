@@ -12,8 +12,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import strip
-from manga_pipeline.convert import plan
+from manga_pipeline import edit, strip
 from manga_pipeline.junk import canvas, page_units
 
 from tests.timing import budget
@@ -226,29 +225,40 @@ def test_junk_records_the_page_count_in_its_scan_and_edit(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("split_value", "pages_n", "ok"),
+    ("pages_n", "ok"),
     [
-        (True, 28, True),
-        (True, None, True),
-        (False, None, True),
-        (True, 1, False),
-        (False, 28, False),
-        (True, "28", False),
+        (28, True),
+        (None, True),
+        (1, False),
+        ("28", False),
     ],
 )
 @budget(load="pure")
-def test_the_edit_holds_split_pages_only_as_a_page_count_of_a_split_chapter(split_value, pages_n, ok):
-    edit = {"drop_pages": [], "strip_removed": [], "bands": [], "join": [], "blank": []}
-    text = json.dumps({**edit, "split": split_value, "split_pages": pages_n})
+def test_the_edit_holds_split_pages_only_as_a_page_count_of_a_split_chapter(pages_n, ok):
+    text = json.dumps(
+        {
+            "version": 1,
+            "ops": [
+                {
+                    "op": "divide",
+                    "pages": pages_n,
+                    "cause": {"kind": "cleanup", "reason": "resliced" if pages_n is not None else "stitched"},
+                }
+            ],
+        }
+    )
     if ok:
-        assert plan.check_edit(text)["split_pages"] == pages_n
+        got = edit.check_edit(text)
+        op = got["ops"][0]
+        assert op["op"] == "divide"
+        assert op["pages"] == pages_n
     else:
-        with pytest.raises(plan.EditError, match="split_pages"):
-            plan.check_edit(text)
+        with pytest.raises(edit.EditError):
+            edit.check_edit(text)
 
 
 @budget(load="pure")
 def test_an_edit_without_split_pages_is_malformed():
-    text = json.dumps({"drop_pages": [], "strip_removed": [], "bands": [], "join": [], "split": False, "blank": []})
-    with pytest.raises(plan.EditError, match="keys"):
-        plan.check_edit(text)
+    text = json.dumps({"version": 1, "ops": [{"op": "divide", "cause": {"kind": "cleanup", "reason": "stitched"}}]})
+    with pytest.raises(edit.EditError, match="pages"):
+        edit.check_edit(text)

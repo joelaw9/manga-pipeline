@@ -129,6 +129,8 @@ A recorded cut covers no candidate: a chapter waiting on a candidate the cut lie
 
 ### The chapter edit
 
+> **Cutover note (PR 4.5b):** Active chapters now write redesigned `edit.Edit` documents (`{"version": 1, "ops": [...]}` in native page pixels, documented in `manga_pipeline/edit.py` and `junk-redesign-spec.md`) into `dossier.document["edit"]`, validated by `edit.validate_edit` / `edit.validate_against_pages` and converted by `convert/plan.py:_edits_from_ops`. Each chapter's `scan` row replaces `junk_scan` during the 2-pass junk stage, and `export.clean_dossiers` removes unnamed dossiers and their `infill-audit/` folders (leaving legacy `chapter_edit` / `junk_scan` tables in place until Phase 9). The legacy table below documents the pre-cutover schema retained for Phase 5/7/9 transitions.
+
 A decided chapter's edit is 1 JSON object, read by convert. It always holds all 7 keys; a key that does not apply to the chapter's layout holds its empty value. Page indexes are integers: the download's pages in archive order (`archive.archive_pages`); a cover-named page is never in any of them.
 
 | Key | Type | Empty | Layout | Holds |

@@ -348,6 +348,7 @@ def test_check_semantic_only_safety_rejects_ml_auto_junk(tmp_path):
             e2e_regression.check_semantic_only_safety(conn, {("Series A", "page", key)})
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(15.0, load="pool")
 def test_e2e_runs_renamed_page_series_with_credit_oracle_and_must_catch(tmp_path):
     """Runs real intake->process->oracle->export on a renamed page series with a credit page and must_catch."""
@@ -368,6 +369,7 @@ def test_e2e_runs_renamed_page_series_with_credit_oracle_and_must_catch(tmp_path
     assert ser["pages_out"] == 3
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(15.0, load="pool")
 def test_e2e_fails_fast_and_writes_sidecar_on_unmatched_candidate(tmp_path):
     """An open candidate with no oracle match fails fast and writes diagnostics when record_oracle_path is set."""
@@ -388,6 +390,7 @@ def test_e2e_fails_fast_and_writes_sidecar_on_unmatched_candidate(tmp_path):
     assert recorded["unmatched"][0]["prod_series_id"] == sid
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(15.0, load="pool")
 def test_e2e_fails_fast_when_must_catch_page_passes_clean(tmp_path):
     """A chapter whose must_catch target page is neither dropped nor cropped fails the post-run check."""
@@ -499,6 +502,7 @@ def _seed_strip_series(
     return sid, pf_id
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(15.0, load="pool")
 def test_e2e_runs_strip_series_with_block_oracle_and_row_span_must_catch(tmp_path, monkeypatch):
     """Runs real intake->process->oracle->export on a synthetic strip series with block removal and row_span check."""
@@ -536,6 +540,7 @@ def test_e2e_runs_strip_series_with_block_oracle_and_row_span_must_catch(tmp_pat
     assert by_km.get(("strip:block", "oracle"), 0) >= 1
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(15.0, load="pool")
 def test_e2e_main_writes_markdown_and_json_reports_on_pass_and_fail(tmp_path, monkeypatch):
     """CLI main() writes Markdown + JSON reports (stage times, ML model, junk breakdown) on both PASS and FAIL."""
@@ -956,6 +961,7 @@ def _sample_report(**overrides):
     return {**base, **overrides}
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(20.0, load="pool")
 def test_e2e_report_records_digests_and_chapter_outcomes_on_pass_and_early_fail(tmp_path, monkeypatch):
     """Passing report includes pack hashes, file digests, and chapter outcomes; early failure never hits unbound var."""

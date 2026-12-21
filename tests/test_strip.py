@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import db, images, measures, strip
+from manga_pipeline import db, edit, images, strip
 
 from tests import pages as fx
 from tests.builders import add_series, present, site_cfg
@@ -1321,17 +1321,13 @@ def test_strip_layout_and_find_gaps_handle_empty_page_list():
 
 @budget(load="pure")
 def test_junk_width_uses_mode_width_over_non_cover_pages_matching_strip_scan():
-    """Checks strip.junk_width excludes cover-named pages and uses strip_layout's mode width for measures.junk."""
+    """Checks strip.junk_width excludes cover-named pages and strip.junk_of delegates to edit.junk_measure."""
     names = ["000_cover.png", "cover.jpg", "001.jpg", "002.jpg", "003.jpg"]
     sizes = [(600, 900), (500, 800), (800, 1200), (1000, 1500), (1000, 1500)]
     scan_width = strip.strip_layout([sizes[i] for i in strip.content_indexes(names)])[0]
     assert scan_width == 1000, "scan lays content pages out at their mode width (1000), ignoring cover pages"
     got_width = strip.junk_width(sizes, names)
     assert got_width == scan_width, "junk_width matches the strip scan's width over content_indexes"
-    edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": [{"start": 0, "end": 100, "why": "credit"}]}
-    assert measures.junk(edit, "strip", got_width) == 100.0, (
-        "measures.junk of a strip with cover.jpg and another cover equals removed rows * 1000 / scan width"
-    )
     assert strip.junk_width([(800, 1200), (1000, 1500)], ["001.jpg", "002.jpg"]) == 800, (
         "ties pick the first mode width seen, matching strip_layout"
     )
@@ -1356,6 +1352,23 @@ def test_junk_width_uses_mode_width_over_non_cover_pages_matching_strip_scan():
         }
         for i, (name, (w, h)) in enumerate(zip(names, sizes, strict=True))
     ]
-    assert strip.junk_of(edit, "strip", measured) == 100.0, "junk_of divides strip rows by junk_width (1000)"
-    pages_edit: measures.JunkEdit = {"drop_pages": [0, 2], "strip_removed": []}
-    assert strip.junk_of(pages_edit, "pages", measured) == 2, "junk_of counts dropped pages for layout pages"
+    strip_edit: edit.Edit = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "remove_rows",
+                "page": 3,
+                "rows": [0, 100],
+                "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None},
+            }
+        ],
+    }
+    assert strip.junk_of(strip_edit, "strip", measured) == 100.0, "junk_of scales strip rows by page width (1000)"
+    pages_edit: edit.Edit = {
+        "version": 1,
+        "ops": [
+            {"op": "remove_page", "page": 2, "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None}},
+            {"op": "remove_page", "page": 3, "cause": {"kind": "unit", "unit": 2, "decision": 1, "rule": None}},
+        ],
+    }
+    assert strip.junk_of(pages_edit, "pages", measured) == 2.0, "junk_of counts remove_page ops for layout pages"

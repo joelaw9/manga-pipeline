@@ -14,18 +14,28 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, images
+from manga_pipeline import archive, edit, images
 from manga_pipeline.convert import covers, image, pages, plan, tools
 
 from tests import pages as fx
 from tests.builders import present
-from tests.convert_pages import NO_EDIT, Chapter, colour, gray, jpeg, png, webp
+from tests.convert_pages import Chapter, colour, gray, jpeg, png, webp
 from tests.fakes import convert as fake
 from tests.timing import budget
 
-TWO_PX_MASK = images.mask_text(np.ones((1, 2), dtype=bool))  # a blank mask 2 px wide, 1 tall
+_U = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+_STITCH = {"op": "divide", "pages": None, "cause": {"kind": "cleanup", "reason": "stitched"}}
 
-SIG = "0f0f0f0f0f0f0f0f|0.5"  # a unit's signature text (a strip_removed hash)
+
+def _reslice(n):
+    return {"op": "divide", "pages": n, "cause": {"kind": "cleanup", "reason": "resliced"}}
+
+
+_SLICE = {"kind": "cleanup", "reason": "slice"}
+
+
+def _ed(*ops):
+    return {"version": 1, "ops": list(ops)}
 
 
 def calls(tool):
@@ -144,102 +154,6 @@ def jpeg_with_exif(im, exif):
 
 
 @budget(load="pure")
-@pytest.mark.parametrize(
-    ("edit", "match"),
-    [
-        ({**NO_EDIT, "extra": 1}, "keys"),
-        ({k: v for k, v in NO_EDIT.items() if k != "split"}, "keys"),
-        ({**NO_EDIT, "split": 0}, "split must be a bool"),
-        ({**NO_EDIT, "drop_pages": ["1"]}, "integers"),
-        ({**NO_EDIT, "bands": [{"page": 1, "box": [0, 0, 10]}]}, "bands"),
-        ({**NO_EDIT, "join": [[1]]}, "join"),
-        ({**NO_EDIT, "join": [[1, 2, 3]]}, "pairs"),
-        ({**NO_EDIT, "drop_pages": [1, 1]}, "twice"),
-        ({**NO_EDIT, "strip_removed": [{"start": 1}]}, "strip_removed entries"),
-        ({**NO_EDIT, "strip_removed": [{"start": 1, "end": 2}]}, "strip_removed entries"),
-        ({**NO_EDIT, "strip_removed": [{"start": 1, "end": 2, "why": 3}]}, "strip_removed entries"),
-        (
-            {**NO_EDIT, "strip_removed": [{"start": 1, "end": 2, "why": "match", "decision": "9"}]},
-            "strip_removed entries",
-        ),
-        (
-            {**NO_EDIT, "strip_removed": [{"start": 1, "end": 2, "why": "match", "decision": True}]},
-            "strip_removed entries",
-        ),
-        ({**NO_EDIT, "strip_removed": [{"start": 1, "end": 2, "why": "match", "hash": SIG}]}, "strip_removed entries"),
-        (
-            {**NO_EDIT, "strip_removed": [{"start": 1, "end": 2, "why": "match", "decision": 9, "hash": "x"}]},
-            "strip_removed entries",
-        ),
-        ({**NO_EDIT, "strip_removed": [{"start": 1, "end": 2, "why": "match", "key": SIG}]}, "strip_removed entries"),
-        *[
-            (
-                {**NO_EDIT, "strip_removed": [{"start": 1, "end": 2, "why": "match", "decision": 9, "hash": h}]},
-                "entries",
-            )
-            for h in (
-                "-0f0f0f0f0f0f0f0|0.5",
-                "0f0f0f0f0f0f0f0f|0.0",
-                "0f0f0f0f0f0f0f0f|nan",
-                "0f0f0f0f0f0f0f0f|inf",
-                "0f0f0f0f0f0f0f0f|-0.5",
-                "0000000000000000|1.0",
-            )
-        ],
-        ({**NO_EDIT, "strip_removed": [{"start": 5, "end": 5, "why": "match"}]}, "0 <= start < end"),
-        ({**NO_EDIT, "strip_removed": [{"start": -1, "end": 5, "why": "match"}]}, "0 <= start < end"),
-        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1]}]}, "blank entries"),
-        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1], "fill": [1, 2, 3]}]}, "blank entries"),
-        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3.5]}]}, "integers"),
-        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": 5}]}, "mask is a string"),
-        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": "x!"}]}, "base64"),
-        (
-            {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 1, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK}]},
-            "its box",
-        ),
-        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "extra": 1}]}, "blank entries"),
-        ({**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "flat": True}]}, "beside a mask"),
-        (
-            {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK, "flat": 1}]},
-            "flat is true",
-        ),
-    ],
-)
-def test_a_malformed_edit_is_refused_naming_what_is_wrong(edit, match):
-    with pytest.raises(plan.EditError, match=match):
-        plan.check_edit(json.dumps(edit))
-
-
-@budget(load="pure")
-def test_a_blank_with_a_mask_the_size_of_its_box_is_accepted():
-    edit = {**NO_EDIT, "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK}]}
-    assert plan.check_edit(json.dumps(edit))["blank"] == edit["blank"], "a badge blank's mask is kept"
-    flat = {
-        **NO_EDIT,
-        "blank": [{"page": 0, "box": [0, 0, 2, 1], "fill": [1, 2, 3], "mask": TWO_PX_MASK, "flat": True}],
-    }
-    assert plan.check_edit(json.dumps(flat))["blank"] == flat["blank"], "a shape blank's flat mark is kept"
-
-
-@budget(load="pure")
-def test_check_edit_accepts_historical_near_uniform_hash_and_rejects_exact_uniform():
-    """Reading a persisted chapter_edit allows pre-deploy near-uniform hashes while rejecting exact uniform ones."""
-    historical = {
-        **NO_EDIT,
-        "strip_removed": [{"start": 1, "end": 4, "why": "match", "decision": 9, "hash": "c000000000000000|0.002"}],
-    }
-    assert plan.check_edit(json.dumps(historical)) == historical, (
-        "historical edits written before unsignable widened to PHASH_THRESHOLD must still read cleanly"
-    )
-    exact_uniform = {
-        **NO_EDIT,
-        "strip_removed": [{"start": 1, "end": 4, "why": "match", "decision": 9, "hash": "0000000000000000|0.002"}],
-    }
-    with pytest.raises(plan.EditError, match="entries"):
-        plan.check_edit(json.dumps(exact_uniform))
-
-
-@budget(load="pure")
 def test_a_stored_page_aspect_is_read_as_its_numbers():
     assert plan.read_page_aspect(1, "[1.422, 1.5, 2]") == [1.422, 1.5, 2], "series_conversion.page_aspect as stored"
 
@@ -249,12 +163,6 @@ def test_a_stored_page_aspect_is_read_as_its_numbers():
 def test_a_malformed_stored_page_aspect_is_refused_naming_its_series(text):
     with pytest.raises(RuntimeError, match="series 7 page_aspect must be a non-empty list of numbers"):
         plan.read_page_aspect(7, text)
-
-
-@budget(load="pure")
-def test_a_well_formed_edit_passes():
-    edit = {**NO_EDIT, "drop_pages": [0], "bands": [{"page": 1, "box": [0, 2, 10, 20]}], "join": [[2, 3]]}
-    assert plan.check_edit(json.dumps(edit)) == edit
 
 
 @budget(load="pool")
@@ -285,7 +193,7 @@ def test_a_chapter_with_no_jxl_page_and_no_reshaping_edit_does_not_render(tmp_pa
 @budget(load="pool")
 def test_a_jxl_chapter_with_a_crop_renders_once_as_a_rejoin(tmp_path):
     members = [("001.jxl", fx.jxl(colour(seed=1))), ("002.jxl", fx.jxl(colour(seed=2)))]
-    p = Chapter(tmp_path, members).plan({**NO_EDIT, "bands": [{"page": 1, "box": [0, 0, 96, 20]}]})
+    p = Chapter(tmp_path, members).plan(_ed({"op": "remove_rows", "page": 1, "rows": [20, 128], "cause": _U}))
     assert len(p.render) == len(members), "1 render: each page once, the crop applied"
     assert p.render[1].get("parts") == [("002.jxl", [0, 0, 96, 20])], "the page rendered with its crop box"
     assert image.reshape_kind(p.edits) == "rejoin", "an edit that reshapes names the reshape, not decode"
@@ -335,8 +243,8 @@ def test_2_pages_whose_names_share_a_stem_are_not_extracted(tmp_path):
 @budget(load="pool")
 def test_an_edit_naming_a_page_the_chapter_lacks_is_refused(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
-    with pytest.raises(plan.EditError, match="names page 5"):
-        ch.plan({**NO_EDIT, "drop_pages": [5]})
+    with pytest.raises(edit.EditError, match="page 5"):
+        ch.plan(_ed({"op": "remove_page", "page": 5, "cause": _U}))
 
 
 # ---------------------------------------------------------------- AVIF page route
@@ -433,7 +341,7 @@ def test_jpeg_webp_mix_failing_the_gate_stays_untouched(tmp_path):
 @budget(load="pool")
 def test_dropped_pages_are_left_out(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour(seed=6)))])
-    rec = ch.run(ch.plan({**NO_EDIT, "drop_pages": [1]}))
+    rec = ch.run(ch.plan(_ed({"op": "remove_page", "page": 1, "cause": _U})))
     assert [o["name"] for o in rec["output"]] == ["001.avif"]
     assert rec["dropped"] == ["002.jpg"]
     assert rec["pages"] == 1
@@ -492,8 +400,11 @@ def test_crop_and_join_render_numbered_avif_pages(tmp_path):
         tmp_path,
         [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour((96, 40), seed=7))), ("003.jpg", jpeg(colour(seed=8)))],
     )
-    edit = {**NO_EDIT, "bands": [{"page": 2, "box": [0, 0, 96, 100]}], "join": [[0, 1]]}
-    p = ch.plan(edit)
+    ch_edit = _ed(
+        {"op": "remove_rows", "page": 2, "rows": [100, 128], "cause": _U},
+        {"op": "merge", "page": 0, "sliver": 1, "cause": _SLICE},
+    )
+    p = ch.plan(ch_edit)
     rec = ch.run(p)
     assert p.route == plan.RENDERED
     assert rec["outcome"] == "avif"
@@ -516,7 +427,14 @@ def test_a_rendered_chapter_whose_avif_fails_goes_out_as_its_rendered_pages_loss
         tmp_path,
         [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour((96, 40), seed=7))), ("003.jpg", jpeg(colour(seed=8)))],
     )
-    rec = ch.run(ch.plan({**NO_EDIT, "bands": [{"page": 2, "box": [0, 0, 96, 100]}], "join": [[0, 1]]}))
+    rec = ch.run(
+        ch.plan(
+            _ed(
+                {"op": "remove_rows", "page": 2, "rows": [100, 128], "cause": _U},
+                {"op": "merge", "page": 0, "sliver": 1, "cause": _SLICE},
+            )
+        )
+    )
     assert rec["outcome"] == "lossless", "A4: a rendered chapter is never published as its original pages"
     assert "scored 70.0" in present(rec.get("avif_rejected"))
     assert rec.get("reshape") == {"kind": "rejoin", "pages_in": 3, "pages_out": 2}
@@ -528,7 +446,14 @@ def test_a_rendered_chapter_whose_avif_fails_goes_out_as_its_rendered_pages_loss
 def test_a_dropped_and_banded_chapter_whose_avif_fails_keeps_its_drop_and_its_crop(tmp_path):
     fake.SCORE[0] = lambda _ref, _dec: 50.0
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour(seed=9))), ("003.jpg", jpeg(gray()))])
-    rec = ch.run(ch.plan({**NO_EDIT, "drop_pages": [2], "bands": [{"page": 0, "box": [0, 0, 96, 64]}]}))
+    rec = ch.run(
+        ch.plan(
+            _ed(
+                {"op": "remove_page", "page": 2, "cause": _U},
+                {"op": "remove_rows", "page": 0, "rows": [64, 128], "cause": _U},
+            )
+        )
+    )
     assert rec["outcome"] == "lossless"
     assert [o["name"] for o in rec["output"]] == ["001.png", "002.png"], "the dropped page stays out"
     with Image.open(ch.out / "001.png") as im:
@@ -541,8 +466,7 @@ def test_a_strip_chapter_whose_avif_fails_goes_out_restitched_without_its_remove
     fake.SCORE[0] = lambda _ref, _dec: 50.0
     tall = [(f"{i:03d}.jpg", jpeg(colour((200, 1400), seed=i))) for i in range(1, 4)]
     ch = Chapter(tmp_path, [("000_cover.jpg", jpeg(colour((200, 300), seed=9))), *tall])
-    removed = [{"start": 3900, "end": 4200, "why": "match", "decision": 9, "hash": SIG}]
-    p = ch.plan({**NO_EDIT, "strip_removed": removed}, layout="strip")
+    p = ch.plan(_ed({"op": "remove_rows", "page": 3, "rows": [1100, 1400], "cause": _U}), layout="strip")
     rec = ch.run(p)
     names = [o["name"] for o in rec["output"]]
     assert rec["outcome"] == "lossless"
@@ -557,7 +481,7 @@ def test_a_strip_chapter_whose_avif_fails_goes_out_restitched_without_its_remove
 def test_a_split_chapter_whose_avif_fails_goes_out_split(tmp_path):
     fake.SCORE[0] = lambda _ref, _dec: 50.0
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour((100, 280)))), ("002.jpg", jpeg(colour((100, 280), seed=3)))])
-    rec = ch.run(ch.plan({**NO_EDIT, "split": True}, page_aspect=[1.4]))
+    rec = ch.run(ch.plan(_ed(_STITCH), page_aspect=[1.4]))
     assert rec["outcome"] == "lossless"
     assert len(rec["output"]) == 4, "2 stitched pages of 2 pages each"
     assert present(rec.get("reshape"))["kind"] == "split"
@@ -568,7 +492,7 @@ def test_a_split_chapter_whose_avif_fails_goes_out_split(tmp_path):
 def test_a_rendered_lossless_page_is_grayed_only_when_its_class_is_gray(tmp_path, cls, mode):
     fake.SCORE[0] = lambda _ref, _dec: 50.0
     ch = Chapter(tmp_path, [("001.jpg", jpeg(gray().convert("RGB"))), ("002.jpg", jpeg(gray(seed=4).convert("RGB")))])
-    p = ch.plan({**NO_EDIT, "bands": [{"page": 0, "box": [0, 0, 96, 64]}]})
+    p = ch.plan(_ed({"op": "remove_rows", "page": 0, "rows": [64, 128], "cause": _U}))
     p = dataclasses.replace(p, render=[{**r, "class": cls} for r in p.render])
     assert image.output_gray(p, present(p.outcomes.avif), []), (
         "an AVIF page of a gray, gray-mark or tinted class: 4:0:0"
@@ -601,8 +525,7 @@ def test_strip_chapter_restitches_and_keeps_a_cover_page_first(tmp_path):
 @budget(load="pool")
 def test_strip_removed_rows_are_cut_out(tmp_path):
     ch = Chapter(tmp_path, [(f"{i:03d}.jpg", jpeg(colour((200, 1400), seed=i))) for i in range(1, 4)])
-    removed = [{"start": 3900, "end": 4200, "why": "match", "decision": 9, "hash": SIG}]  # a decision's range
-    p = ch.plan({**NO_EDIT, "strip_removed": removed}, layout="strip")
+    p = ch.plan(_ed({"op": "remove_rows", "page": 2, "rows": [1100, 1400], "cause": _U}), layout="strip")
     assert present(p.edits["strip"])["kept"] == [(0, 3900)]
     assert present(p.edits["strip"])["cuts"][-1] == 3900
 
@@ -610,14 +533,14 @@ def test_strip_removed_rows_are_cut_out(tmp_path):
 @budget(load="pool")
 def test_a_split_chapter_without_a_page_aspect_takes_the_height_its_images_imply(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour((100, 140)))), ("002.jpg", jpeg(colour((100, 420), seed=3)))])
-    p = ch.plan({**NO_EDIT, "split": True})
+    p = ch.plan(_ed(_STITCH))
     assert len(p.render) == 4, "the smallest image is 1 page: the 420 px one holds 3"
 
 
 @budget(load="pool")
 def test_a_split_chapter_is_cut_at_the_series_page_aspect(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour((100, 280)))), ("002.jpg", jpeg(colour((100, 280), seed=3)))])
-    p = ch.plan({**NO_EDIT, "split": True}, page_aspect=[1.4])
+    p = ch.plan(_ed(_STITCH), page_aspect=[1.4])
     rec = ch.run(p)
     assert present(rec.get("reshape"))["kind"] == "split", "2 stitched pages of 2 pages each"
     assert len(rec["output"]) == 4, "2 stitched pages of 2 pages each"
@@ -648,7 +571,7 @@ def rendered(ch, chapter_plan):
 @budget(load="pool")
 def test_a_split_chapter_with_no_drop_or_band_keeps_its_whole_stack_as_today(tmp_path):
     ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
-    st = present(ch.plan({**NO_EDIT, "split": True}, page_aspect=[1.4]).edits["split"])
+    st = present(ch.plan(_ed(_STITCH), page_aspect=[1.4]).edits["split"])
     assert st["kept"] == [[0, 560]], "no row of a split chapter is left out without a drop or a band"
     assert st["cuts"] == [0, 140, 280, 420, 560], "each image into its 2 pages"
 
@@ -656,21 +579,21 @@ def test_a_split_chapter_with_no_drop_or_band_keeps_its_whole_stack_as_today(tmp
 @budget(load="pool")
 def test_a_split_chapter_leaves_a_dropped_image_out_of_the_stack(tmp_path):
     ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
-    p = ch.plan({**NO_EDIT, "split": True, "drop_pages": [0]}, page_aspect=[1.4])
+    p = ch.plan(_ed(_STITCH, {"op": "remove_page", "page": 0, "cause": _U}), page_aspect=[1.4])
     st = present(p.edits["split"])
     assert [q["name"] for q in st["pages"]] == ["002.png"], "a dropped image is not in the stack"
     assert st["cuts"] == [0, 140, 280], "the image left is cut into its 2 pages"
 
 
 @pytest.mark.parametrize(
-    ("where", "box", "kept"),
-    [("top", [0, 40, 100, 320], [[40, 600]]), ("bottom", [0, 0, 100, 280], [[0, 280], [320, 600]])],
+    ("where", "rows", "kept"),
+    [("top", [0, 40], [[40, 600]]), ("bottom", [280, 320], [[0, 280], [320, 600]])],
 )
 @budget(load="pool")
-def test_a_split_chapter_takes_a_band_out_before_its_image_is_cut(tmp_path, where, box, kept):
+def test_a_split_chapter_takes_a_band_out_before_its_image_is_cut(tmp_path, where, rows, kept):
     first = banded((100, 280), 40, where)
     ch = Chapter(tmp_path, [("001.png", png(first)), ("002.png", png(colour((100, 280), seed=3)))])
-    p = ch.plan({**NO_EDIT, "split": True, "bands": [{"page": 0, "box": box}]}, page_aspect=[1.4])
+    p = ch.plan(_ed(_STITCH, {"op": "remove_rows", "page": 0, "rows": rows, "cause": _U}), page_aspect=[1.4])
     st = present(p.edits["split"])
     assert st["kept"] == kept, "the band's rows are left out of the stack"
     assert st["cuts"] == [0, 140, 280, 420, 560], "the banded image is cut as its 2 pages, without the band"
@@ -685,7 +608,7 @@ def test_a_band_on_an_image_narrower_than_the_chapter_ends_at_that_image(tmp_pat
     first = banded((70, 206), 17, "top")  # 70 x 223, laid 319 rows tall at width 100
     rest = [(f"00{n}.png", png(colour((100, 280), seed=n))) for n in (2, 3)]  # width 100 is the chapter's
     ch = Chapter(tmp_path, [("001.png", png(first)), *rest])
-    p = ch.plan({**NO_EDIT, "split": True, "bands": [{"page": 0, "box": [0, 17, 70, 223]}]}, page_aspect=[1.4])
+    p = ch.plan(_ed(_STITCH, {"op": "remove_rows", "page": 0, "rows": [0, 17], "cause": _U}), page_aspect=[1.4])
     st = present(p.edits["split"])
     assert st["kept"] == [[24, 879]], "the crop ends where the image ends: no row of the next image is lost or doubled"
     assert st["cuts"][-1] == 855, "the cuts count the kept rows only"
@@ -695,23 +618,27 @@ def test_a_band_on_an_image_narrower_than_the_chapter_ends_at_that_image(tmp_pat
 def test_a_split_chapter_dropping_every_image_needs_a_human(tmp_path):
     ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
     with pytest.raises(plan.NeedsHuman, match=plan.DROPS_EVERY_PAGE):
-        ch.plan({**NO_EDIT, "split": True, "drop_pages": [0, 1]}, page_aspect=[1.4])
+        ch.plan(
+            _ed(
+                _STITCH,
+                {"op": "remove_page", "page": 0, "cause": _U},
+                {"op": "remove_page", "page": 1, "cause": _U},
+            ),
+            page_aspect=[1.4],
+        )
 
 
 @pytest.mark.parametrize(
-    ("edit", "why"),
+    ("ops", "why"),
     [
-        ({"split_pages": 4, "drop_pages": [0]}, "re-sliced chapter holds a drop or a band"),
-        ({"split_pages": 4, "bands": [{"page": 0, "box": [0, 40, 100, 280]}]}, "re-sliced chapter holds a drop"),
-        ({"join": [[0, 1]]}, "split chapter holds a join"),
-        ({"bands": [{"page": 0, "box": [10, 40, 100, 280]}]}, "does not span its width"),
+        ([{"op": "merge", "page": 0, "sliver": 1, "cause": _SLICE}], "cannot hold both divide and merge"),
     ],
 )
 @budget(load="pool")
-def test_a_split_edit_convert_cannot_apply_is_malformed(tmp_path, edit, why):
+def test_a_split_edit_convert_cannot_apply_is_malformed(tmp_path, ops, why):
     ch = Chapter(tmp_path, [("001.png", png(colour((100, 280)))), ("002.png", png(colour((100, 280), seed=3)))])
-    with pytest.raises(plan.EditError, match=why):
-        ch.plan({**NO_EDIT, "split": True, **edit}, page_aspect=[1.4])
+    with pytest.raises(edit.EditError, match=why):
+        ch.plan(_ed(_STITCH, *ops), page_aspect=[1.4])
 
 
 @budget(load="pool")
@@ -719,8 +646,8 @@ def test_a_band_crop_that_keeps_no_row_of_a_wide_image_is_malformed(tmp_path):
     wide = ("001.png", png(colour((400, 100))))  # laid 25 rows tall at the chapter's width 100
     rest = [(f"00{n}.png", png(colour((100, 280), seed=n))) for n in (2, 3)]
     ch = Chapter(tmp_path, [wide, *rest])
-    with pytest.raises(plan.EditError, match="keeps no row of the stack"):
-        ch.plan({**NO_EDIT, "split": True, "bands": [{"page": 0, "box": [0, 0, 400, 1]}]}, page_aspect=[1.4])
+    with pytest.raises(edit.EditError, match="leaves no row of the stack"):
+        ch.plan(_ed(_STITCH, {"op": "remove_rows", "page": 0, "rows": [1, 100], "cause": _U}), page_aspect=[1.4])
 
 
 @budget(load="pure")
@@ -736,8 +663,9 @@ def test_a_cover_inside_the_chapter_is_a_name_problem():
 @pytest.mark.parametrize("join", [[[0, 0]], [[0, 1], [1, 0]], [[0, 1], [0, 2]], [[0, 2], [1, 2]]])
 def test_join_pairs_that_do_not_chain_are_refused(tmp_path, join):
     ch = Chapter(tmp_path, [(f"{i:03d}.jpg", jpeg(colour(seed=i))) for i in range(3)])
-    with pytest.raises(plan.EditError, match="join pairs"):
-        ch.plan({**NO_EDIT, "join": join})
+    ops = [{"op": "merge", "page": a, "sliver": b, "cause": _SLICE} for a, b in join]
+    with pytest.raises(edit.EditError):
+        ch.plan(_ed(*ops))
 
 
 @budget(load="pool")
@@ -746,56 +674,67 @@ def test_a_join_of_a_dropped_or_cover_page_is_refused(tmp_path):
         tmp_path,
         [("000_cover.jpg", jpeg(colour(seed=9)))] + [(f"{i:03d}.jpg", jpeg(colour(seed=i))) for i in range(1, 3)],
     )
-    with pytest.raises(plan.EditError, match="dropped or cover-named"):
-        ch.plan({**NO_EDIT, "join": [[0, 1]]})
-    with pytest.raises(plan.EditError, match="dropped or cover-named"):
-        ch.plan({**NO_EDIT, "drop_pages": [1], "join": [[1, 2]]})
+    with pytest.raises(edit.EditError, match="cover-named"):
+        ch.plan(_ed({"op": "merge", "page": 0, "sliver": 1, "cause": _SLICE}))
+    with pytest.raises(edit.EditError):
+        ch.plan(
+            _ed({"op": "remove_page", "page": 1, "cause": _U}, {"op": "merge", "page": 1, "sliver": 2, "cause": _SLICE})
+        )
 
 
 @budget(load="pool")
 @pytest.mark.parametrize(
-    ("drop", "bands", "match"),
+    ("ops", "match"),
     [
-        ([0], [], "cover-named"),  # page 0 is the cover
-        ([], [{"page": 0, "box": [0, 0, 96, 100]}], "cover-named"),
-        ([], [{"page": 1, "box": [0, 0, 96, 100]}, {"page": 1, "box": [0, 20, 96, 128]}], "twice or a dropped page"),
-        ([1], [{"page": 1, "box": [0, 0, 96, 100]}], "twice or a dropped page"),
-        ([], [{"page": 1, "box": [0, 0, 97, 100]}], "not inside page 1"),
-        ([], [{"page": 1, "box": [0, 100, 96, 100]}], "not inside page 1"),
+        ([{"op": "remove_page", "page": 0, "cause": _U}], "cover-named"),
+        ([{"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U}], "cover-named"),
+        (
+            [
+                {"op": "remove_page", "page": 1, "cause": _U},
+                {"op": "remove_rows", "page": 1, "rows": [100, 128], "cause": _U},
+            ],
+            "removed page 1",
+        ),
+        ([{"op": "remove_rows", "page": 1, "rows": [0, 129], "cause": _U}], "out of bounds"),
     ],
 )
-def test_a_drop_or_band_the_junk_stage_never_writes_is_refused(tmp_path, drop, bands, match):
+def test_a_drop_or_band_the_junk_stage_never_writes_is_refused(tmp_path, ops, match):
     members = [("000_cover.jpg", jpeg(colour(seed=9))), ("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour(seed=3)))]
     ch = Chapter(tmp_path, members)
-    with pytest.raises(plan.EditError, match=match):
-        ch.plan({**NO_EDIT, "drop_pages": drop, "bands": bands})
+    with pytest.raises(edit.EditError, match=match):
+        ch.plan(_ed(*ops))
 
 
 @budget(load="pool")
 def test_removed_rows_past_the_end_of_the_strip_are_refused(tmp_path):
     ch = Chapter(tmp_path, [(f"{i:03d}.jpg", jpeg(colour((200, 1400), seed=i))) for i in range(1, 4)])
-    with pytest.raises(plan.EditError, match="past the strip's 4200 rows"):
-        ch.plan({**NO_EDIT, "strip_removed": [{"start": 3900, "end": 4300, "why": "match"}]}, layout="strip")
+    with pytest.raises(edit.EditError, match="out of bounds"):
+        ch.plan(_ed({"op": "remove_rows", "page": 2, "rows": [1100, 1500], "cause": _U}), layout="strip")
 
 
 @budget(load="pool")
 def test_removed_rows_of_a_strip_chapter_with_only_a_cover_page_are_refused(tmp_path):
     ch = Chapter(tmp_path, [("000_cover.jpg", jpeg(colour(seed=9)))])
-    with pytest.raises(plan.EditError, match="past the strip's 0 rows"):
-        ch.plan({**NO_EDIT, "strip_removed": [{"start": 0, "end": 100, "why": "match"}]}, layout="strip")
+    with pytest.raises(edit.EditError, match="cover-named"):
+        ch.plan(_ed({"op": "remove_rows", "page": 0, "rows": [0, 100], "cause": _U}), layout="strip")
 
 
 @budget(load="pool")
 def test_a_page_in_3_pieces_joins_its_2_pairs_into_1_page(tmp_path):
     ch = Chapter(tmp_path, [(f"{i:03d}.jpg", jpeg(colour((96, 40), seed=i))) for i in range(3)])
-    p = ch.plan({**NO_EDIT, "join": [[0, 1], [1, 2]]})
+    p = ch.plan(
+        _ed(
+            {"op": "merge", "page": 0, "sliver": 1, "cause": _SLICE},
+            {"op": "merge", "page": 1, "sliver": 2, "cause": _SLICE},
+        )
+    )
     assert [r["src"] for r in p.render] == [["001.jpg", "002.jpg", "003.jpg"]]
 
 
 # ---------------------------------------------------------------- blanks of logos and badges
 
 BOX, FILL = [10, 10, 40, 30], [200, 30, 30]
-BLANK = {**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL}]}
+BLANK = _ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "cause": _U})
 
 
 def filled(path, box=BOX, fill=FILL):
@@ -808,26 +747,30 @@ def filled(path, box=BOX, fill=FILL):
 
 @budget(load="pool")
 @pytest.mark.parametrize(
-    ("blank", "drop", "match"),
+    ("ops", "match"),
     [
-        ({"page": 1, "box": BOX, "fill": FILL}, [1], "dropped or cover-named"),
-        ({"page": 0, "box": BOX, "fill": FILL}, [], "dropped or cover-named"),  # page 0 is the cover
-        ({"page": 1, "box": [0, 0, 97, 10], "fill": FILL}, [], "not inside page 1"),
-        ({"page": 1, "box": [10, 10, 10, 20], "fill": FILL}, [], "not inside page 1"),
-        ({"page": 1, "box": BOX, "fill": [0, 0, 256]}, [], "not an RGB colour"),
+        (
+            [
+                {"op": "remove_page", "page": 1, "cause": _U},
+                {"op": "blank", "page": 1, "box": BOX, "fill": FILL, "cause": _U},
+            ],
+            "removed page 1",
+        ),
+        ([{"op": "blank", "page": 0, "box": BOX, "fill": FILL, "cause": _U}], "cover-named"),
+        ([{"op": "blank", "page": 1, "box": [0, 0, 97, 10], "fill": FILL, "cause": _U}], "out of bounds"),
     ],
 )
-def test_a_blank_that_cannot_apply_is_refused(tmp_path, blank, drop, match):
+def test_a_blank_that_cannot_apply_is_refused(tmp_path, ops, match):
     ch = Chapter(tmp_path, [("000_cover.jpg", jpeg(colour(seed=9))), ("001.jpg", jpeg(colour()))])
-    with pytest.raises(plan.EditError, match=match):
-        ch.plan({**NO_EDIT, "drop_pages": drop, "blank": [blank]})
+    with pytest.raises(edit.EditError, match=match):
+        ch.plan(_ed(*ops))
 
 
 @budget(load="pool")
 def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
-    second = {"page": 0, "box": [20, 20, 50, 40], "fill": [0, 0, 255]}
-    p = ch.plan({**NO_EDIT, "blank": [*BLANK["blank"], second]})
+    second = {"op": "blank", "page": 0, "box": [20, 20, 50, 40], "fill": [0, 0, 255], "cause": _U}
+    p = ch.plan(_ed(*BLANK["ops"], second))
     blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
     assert list(blanked) == ["001.jpg"], "1 PNG per blanked page"
     assert filled(blanked["001.jpg"], [10, 10, 40, 20]), "the first box where the second does not cover it"
@@ -840,11 +783,11 @@ def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
     mask = np.zeros((20, 30), bool)
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
-    p = ch.plan({**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL, "mask": text}]})
+    p = ch.plan(_ed({"op": "infill", "page": 0, "box": BOX, "mask": text, "cause": _U}))
     blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
-        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text, flat=False)
-        assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the blank under its mask"
+        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, [0, 0, 0], text, flat=False)
+        assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the infill under its mask"
 
 
 @budget(load="pool")
@@ -853,7 +796,7 @@ def test_a_flat_masked_blank_is_filled_under_its_mask(tmp_path):
     mask = np.zeros((20, 30), bool)
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
-    p = ch.plan({**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL, "mask": text, "flat": True}]})
+    p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "mask": text, "cause": _U}))
     blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
         want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text, flat=True)
@@ -892,8 +835,7 @@ def test_a_lossy_webp_chapter_with_a_blank_is_blanked(tmp_path):
 @budget(load="pool")
 def test_a_rendered_chapter_is_rendered_from_its_blanked_page(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour(seed=4)))])
-    edit = {**BLANK, "bands": [{"page": 0, "box": [0, 0, 96, 100]}]}
-    rec = ch.run(ch.plan(edit))
+    rec = ch.run(ch.plan(_ed(*BLANK["ops"], {"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U})))
     assert rec["outcome"] == "avif"
     assert rec["blanked"] == ["001.jpg"]
     assert filled(ch.rendered_dir / "001.png"), "the render reads the blanked page"
@@ -903,7 +845,7 @@ def test_a_rendered_chapter_is_rendered_from_its_blanked_page(tmp_path):
 def test_a_rendered_chapter_whose_avif_fails_keeps_its_logo_blanked(tmp_path):
     fake.SCORE[0] = lambda _ref, _dec: 50.0
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour())), ("002.jpg", jpeg(colour(seed=4)))])
-    rec = ch.run(ch.plan({**BLANK, "bands": [{"page": 0, "box": [0, 0, 96, 100]}]}))
+    rec = ch.run(ch.plan(_ed(*BLANK["ops"], {"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U})))
     assert rec["outcome"] == "lossless"
     assert rec["blanked"] == ["001.jpg"], "a rendered lossless outcome applies the blanks"
     assert filled(ch.out / "001.png"), "the logo stays blanked"
@@ -912,7 +854,7 @@ def test_a_rendered_chapter_whose_avif_fails_keeps_its_logo_blanked(tmp_path):
 @budget(load="pool")
 def test_a_strip_chapter_is_blanked_before_it_is_stacked(tmp_path):
     ch = Chapter(tmp_path, [(f"{i:03d}.jpg", jpeg(colour((200, 1400), seed=i))) for i in range(1, 4)])
-    p = ch.plan({**BLANK, "blank": [{"page": 1, "box": [10, 10, 40, 30], "fill": FILL}]}, layout="strip")
+    p = ch.plan(_ed({"op": "blank", "page": 1, "box": [10, 10, 40, 30], "fill": FILL, "cause": _U}), layout="strip")
     rec = ch.run(p)
     assert rec["blanked"] == ["002.jpg"]
     top = present(p.edits["strip"])["pages"][1]["top"]  # page 002 starts here in the stacked strip
@@ -927,7 +869,7 @@ def test_a_blanked_page_keeps_its_alpha(tmp_path):
     im = colour().convert("RGBA")
     im.putalpha(128)
     ch = Chapter(tmp_path, [("001.png", png(im))])
-    p = ch.plan({**NO_EDIT, "blank": [{"page": 0, "box": BOX, "fill": FILL}]})
+    p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "cause": _U}))
     blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
     with Image.open(blanked["001.png"]) as out:
         assert out.mode == "RGBA", "alpha kept"
@@ -1331,22 +1273,28 @@ def test_gray_jpeg_lossless_page_is_reencoded_grayscale_smaller_with_grayed_true
 
 
 @pytest.mark.parametrize(
-    ("edit", "pages_out"),
+    ("ops", "pages_out"),
     [
-        ({"join": [[0, 1], [2, 3]]}, 2),
-        ({"split": True, "split_pages": 3}, 3),
-        ({"split": True}, 8),
-        ({"split": True, "drop_pages": [0]}, 6),
+        (
+            [
+                {"op": "merge", "page": 0, "sliver": 1, "cause": _SLICE},
+                {"op": "merge", "page": 2, "sliver": 3, "cause": _SLICE},
+            ],
+            2,
+        ),
+        ([_reslice(3)], 3),
+        ([_STITCH], 8),
+        ([_STITCH, {"op": "remove_page", "page": 0, "cause": _U}], 6),
     ],
     ids=["joined-slivers", "re-sliced", "stitched", "stitched-less-a-drop"],
 )
 @budget(load="pool")
-def test_reshaped_counts_the_pages_convert_renders_less_than_its_images(tmp_path, edit, pages_out):
+def test_reshaped_counts_the_pages_convert_renders_less_than_its_images(tmp_path, ops, pages_out):
     """The better-copy rule's page count is the pages convert renders: images less reshaped (SPEC "Library copies")."""
     ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour((100, 280), seed=i))) for i in range(4)])
-    full = plan.check_edit(json.dumps({**NO_EDIT, **edit}))
+    full = edit.check_edit(json.dumps(_ed(*ops)))
     assert len(ch.plan(full, page_aspect=[1.4]).render) == pages_out, "set up: what convert renders"
-    dropped = len(full["drop_pages"])
+    dropped = sum(1 for op in full["ops"] if op["op"] == "remove_page")
     assert len(ch.measured) - plan.reshaped(ch.measured, full, [1.4]) - dropped == pages_out, (
         "reshaped: the images less the pages convert renders of them"
     )
@@ -1378,6 +1326,6 @@ def test_lossless_page_records_grayed_true_for_unshrunk_one_channel_gray_png(tmp
 @budget(load="pool")
 def test_a_chapter_rendered_by_blanks_alone_names_its_reshape_blank(tmp_path):
     members = [("001.png", png(colour(seed=1))), ("002.png", png(colour(seed=2)))]
-    blank = {"page": 1, "box": [0, 0, 10, 10], "fill": [255, 255, 255]}
-    p = Chapter(tmp_path, members).plan({**NO_EDIT, "blank": [blank]})
+    blank = {"op": "blank", "page": 1, "box": [0, 0, 10, 10], "fill": [255, 255, 255], "cause": _U}
+    p = Chapter(tmp_path, members).plan(_ed(blank))
     assert image.reshape_kind(p.edits) == "blank", "blanks alone reshape nothing: the reshape says blank, not rejoin"

@@ -77,9 +77,10 @@ RENAME_BUSY = sql.SQL("""(EXISTS (SELECT 1 FROM published_file f WHERE f.series_
 # finish's file acts, each recorded in published_file.pending_step once done
 STEP_DATED, STEP_RETAINED, STEP_RENAMED, STEP_OLD_REMOVED, STEP_PARTS_REMOVED = 1, 2, 3, 4, 5
 # The columns of a file version (previous_values' "before"): what a restore writes back.
+# Keep legacy junk_chapter explicitly in VERSION until Phase 9 drops it so pre-cutover snapshots restore cleanly.
 VERSION = tuple(
-    dict.fromkeys((*publish.ROW_VALUES, "library_path", "size", "comicinfo_volume", "volume_source", "comicinfo_title",
-                   "cover_state", "unedited", "original", "joined_parts"))
+    dict.fromkeys((*publish.ROW_VALUES, "junk_chapter", "library_path", "size", "comicinfo_volume", "volume_source",
+                   "comicinfo_title", "cover_state", "unedited", "original", "joined_parts"))
 )  # fmt: skip
 # What a replace by a download chapter leaves that a rewrite, a join or a series rename changes (previous_values'
 # "after"): a restore is refused once one differs. cover_volume: rewrite_covers.cover_volume of cover_state.
@@ -1092,6 +1093,9 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
             values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}
             # Its original always: a copy queued before originals were recorded carries none, not the earlier one.
             values["original"] = row["pending_copy"].get("original")
+            # Pre-cutover pending_copy rows may carry junk_chapter and lack junk_dossier; set both in the 1 dict.
+            values["junk_chapter"] = None
+            values.setdefault("junk_dossier", None)
             extra_sets = sql.SQL(", joined_parts = NULL, ") + sql.SQL(", ").join(
                 sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values
             )
@@ -1130,8 +1134,8 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
     """
     with db.transaction(conn):
         undone = _version(conn, row["id"])
-        # a version recorded before junk_chapter was (schema 0084) lacks it: NULL
-        values = {"junk_chapter": None} | row["pending_copy"]["values"]
+        # a version recorded before junk_chapter (schema 0084) or junk_dossier (schema 0200) lacks it: NULL
+        values = {"junk_chapter": None, "junk_dossier": None} | row["pending_copy"]["values"]
         kept = [c for c in VERSION if c not in ("library_path", "size", "cover_state", "unedited")]
         updated = db.one_row(
             conn,
@@ -1175,7 +1179,8 @@ def _joined(conn: db.Connection, row: db.Row) -> None:
         """UPDATE published_file f SET identity = %(identity)s, comicinfo_number = %(whole)s, joined_parts = %(top)s,
             pages_in = s.pages_in, reshaped = s.reshaped, junk = s.junk, strip_length = s.strip_length,
             median_page_width = s.width,
-            page_phashes = s.phashes, bpp = s.bpp, pages_out = NULL, original = NULL, junk_chapter = NULL
+            page_phashes = s.phashes, bpp = s.bpp, pages_out = NULL, original = NULL,
+            junk_dossier = NULL, junk_chapter = NULL
         FROM (SELECT
                 CASE WHEN bool_and(pages_in IS NOT NULL) THEN sum(pages_in) END AS pages_in,
                 CASE WHEN bool_and(reshaped IS NOT NULL) THEN sum(reshaped) END AS reshaped,

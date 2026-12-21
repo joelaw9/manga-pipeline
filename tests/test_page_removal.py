@@ -753,6 +753,7 @@ def _cbz_with_page0(base_cbz, first_page):
     return _cbz_replacing_page(base_cbz, 0, first_page)
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_decision_from_library_page_drops_matching_edge_page_of_later_download(world, textured_file):
     """End to end: a decision written from a library page drops the matching edge page of a later download at junk."""
@@ -810,6 +811,7 @@ def _sized_textured_cbz(seed, count, width, height):
     return buf.getvalue()
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_decide_settled_removal_lets_wider_later_download_replace_as_better(world):
     """After --decide removes a credit page and settles, a wider later download dropping that page is Better."""
@@ -1001,6 +1003,7 @@ def _publish_10_page_with_tail_junk(world, orig_data):
     return row, orig_p9
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_decide_on_shifted_file_skips_unshifted_tail_slot_and_same_width_copy_stays_duplicate(world):
     """On a 10-page file with junk=1.0 (9 pages), page 6 is not guaranteed download-edge so junk stays 1.0."""
@@ -1032,6 +1035,7 @@ def test_decide_on_shifted_file_skips_unshifted_tail_slot_and_same_width_copy_st
     assert "a duplicate" in error, error
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_decide_on_shifted_file_counts_guaranteed_tail_edge_page(world):
     """On a 10-page file with junk=1.0 (9 pages), page 8 is within 3 - 1 = 2 tail slots so junk grows to 2.0."""

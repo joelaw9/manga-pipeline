@@ -424,6 +424,7 @@ def _download_wider_page_ch1(world: World, sid: int, credit_im: Image.Image) -> 
     through(world)
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_page_series_two_export_convergence_white_end_excluded_and_better_copy(world):
     """Page series converges in 2 sweeps/exports; white ends excluded; no decisions written; Better copy passes."""

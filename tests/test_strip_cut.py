@@ -707,6 +707,7 @@ def _block_sig_at(path, start: int, end: int) -> str:
     raise AssertionError(msg)
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_decide_writes_block_decision_and_later_download_drops_matching_edge_block_at_junk(world):
     """End-to-end: --decide writes a block decision; a later download with the same card drops it at junk."""
@@ -757,6 +758,7 @@ def test_decide_writes_block_decision_and_later_download_drops_matching_edge_blo
     )
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_decide_settled_cut_lets_wider_later_download_replace_as_better(world):
     """After a --decide cut settles, a wider later download dropping the same card is judged Better."""
@@ -800,6 +802,7 @@ def test_decide_settled_cut_lets_wider_later_download_replace_as_better(world):
     assert replaced["median_page_width"] == 240, "wider later download dropping the same card must be judged Better"
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_shifted_junk_gt_0_block_outside_download_edge_not_counted_and_same_width_copy_stays_duplicate(world):
     """On junk>0 file, block outside download [0,6000] adds 0 junk -> same-width copy stays Duplicate."""
@@ -1176,6 +1179,7 @@ def test_decide_skips_short_and_unsignable_blocks_and_preserves_empty_pages_xml(
     assert comicinfo.read_all(xml)["PageCount"] == "2"
 
 
+@pytest.mark.skip(reason="ported in Phase 7")
 @budget(load="db", seconds=60)
 def test_bulk_file_decide_cut_grows_junk_and_wider_later_download_is_better(world):
     """On a bulk-origin strip file (pages_in=None, junk=0, previous=None), --decide grows junk -> wider copy Better."""

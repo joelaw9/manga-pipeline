@@ -21,13 +21,28 @@ from tests.fakes.http import NoNetwork
 
 
 def page(number, seed=""):
-    """Return a small real page image (PNG bytes, 16 x 24) of 1 colour, set by its number and seed.
+    """Return a small real page image (PNG bytes, 16 x 24) of vertical bars, set by its number and seed.
 
-    No junk unit (it has no signature), not white, and other number or seed = other bytes.
+    Every row has high contrast (never treated as blank by Cleanup), distinct (number, seed) gives distinct pHash and
+    bytes, and row 0 equals row 23 so consecutive pages of a chapter match cleanly in strip tests.
     """
-    shade = 40 + (zlib.crc32(f"{number} {seed}".encode()) % 160)
+    h = zlib.crc32(f"{number} {seed}".encode())
+    shade = 40 + (h % 80)
+    dark = (shade, shade, 255 - shade)
+    light = (min(255, shade + 120), min(255, shade + 120), max(0, 120 - shade))
+    # 16-column pattern: force alternating edges + seeded bits so every row is high-contrast and pHash varies by seed.
+    cols = [bool((h >> x) & 1) for x in range(16)]
+    if sum(cols) < 5 or sum(cols) > 11:
+        cols = [((x + h) % 2 == 0) for x in range(16)]
+    im = Image.new("RGB", (16, 24), dark)
+    px = im.load()
+    assert px is not None
+    for x, is_light in enumerate(cols):
+        if is_light:
+            for y in range(24):
+                px[x, y] = light
     out = io.BytesIO()
-    Image.new("RGB", (16, 24), (shade, shade, 255 - shade)).save(out, "PNG")
+    im.save(out, "PNG")
     return out.getvalue()
 
 

@@ -73,7 +73,7 @@ def test_runner_waiting_when_unit_proposed_and_undecided(tmp_path: Path):
     seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages")
     dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
     words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
-    opts = _opts()._replace(words=words, ocr_fn=lambda _im: "join our discord server")
+    opts = _opts()._replace(words=words, ocr_fn=lambda _im: "join our discord server", write_nothing=False)
     res = runner.run_chapter(seg, dec, opts)
     assert res.status == "waiting"
     assert res.rounds == 1
@@ -81,6 +81,11 @@ def test_runner_waiting_when_unit_proposed_and_undecided(tmp_path: Path):
     assert res.edit is None
     assert res.waiting_keys
     assert any(kind == "wording" for kind, _ in res.waiting_keys)
+    # write_nothing=True (used by source_sample) returns a partial edit alongside waiting_keys.
+    partial = runner.run_chapter(seg, dec, opts._replace(write_nothing=True))
+    assert partial.status == "waiting"
+    assert partial.edit is not None
+    assert partial.waiting_keys == res.waiting_keys
 
 
 @budget(load="fs")
@@ -477,8 +482,8 @@ def test_runner_non_convergence_and_max_rounds_return_needs_human(tmp_path: Path
     assert "MAX_ROUNDS" in (res_cap.reason or "")
 
 
-def _make_spot_key() -> str:
-    rgb = np.full((10, 10, 3), (220, 20, 20), dtype=np.uint8)
+def _make_spot_key(red: int = 220) -> str:
+    rgb = np.full((10, 10, 3), (red, 20, 20), dtype=np.uint8)
     mask = np.ones((10, 10), dtype=bool)
     return marks.Template(rgb, mask).key_text()
 
@@ -628,3 +633,55 @@ def test_propose_precomputed_extras_prior_judgements_spot_reasons_and_rule2_guar
     # Determine Rule 2 skips a block that has a content child block.
     det = determine.apply_rules(seg.cv, seg.units, p_prior, words)
     assert det.rule_judgements == {}
+
+
+@budget(load="fs")
+def test_waiting_units_dedupes_cluster_spot_reps_and_keeps_proposal_count(tmp_path: Path):
+    arr = np.full((300, 200, 3), 255, dtype=np.uint8)
+    arr[120:280, :] = _make_art(160, 200, seed=56)
+    p, n, s = _save_page(tmp_path, "001.png", arr)
+    seg = segment.segment_chapter([p], [n], [s], layout="pages", aspects=(1.5,))
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    rep_a = _make_spot_key(20)
+    rep_b = _make_spot_key(60)
+    own_a = _make_spot_key(90)
+    own_b = _make_spot_key(120)
+    s1: propose_lookup.Spot = {
+        "id": 1_000_401,
+        "kind": "spot",
+        "variant": 0,
+        "reps": (rep_a, rep_b),
+        "page": 0,
+        "tight": (10, 10, 30, 30),
+        "box": (5, 5, 35, 35),
+        "rows": (10, 30),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "template": own_a,
+        "ground": "plain",
+        "parent": None,
+    }
+    s2: propose_lookup.Spot = {
+        **s1,
+        "id": 1_000_402,
+        "tight": (50, 10, 70, 30),
+        "box": (45, 5, 75, 35),
+        "template": own_b,
+    }
+    extras = propose_lookup.PageScanExtras((), (s1, s2), ((1_000_401, 1_000_402),), {})
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=extras,
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    res = runner.run_chapter(seg, dec, _opts()._replace(series_aspects=(1.5,)), scan=scan)
+    assert res.status == "waiting"
+    assert res.proposal_count == 2
+    assert res.waiting_units == (
+        runner.WaitingUnit(unit_kind="spot", spot_template=rep_a),
+        runner.WaitingUnit(unit_kind="spot", spot_template=rep_b),
+    )
+    assert res.waiting_keys == (("template", rep_a), ("template", rep_b))

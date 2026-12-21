@@ -429,6 +429,11 @@ def _propagate_leaf_members(
                 judgements[b["id"]] = leaf_j._replace(from_parent=u["id"])
 
 
+def unit_kind(u: segment.Unit) -> str:
+    """Return the `decision_store.decide_unit` kind for a base unit (`leaf`, `page_end`, or `block`)."""
+    return "leaf" if u["kind"] == "leaf" else ("page_end" if u["page_end"] is not None else "block")
+
+
 def lookup_units(
     units: Sequence[segment.Unit],
     extras: PageScanExtras,
@@ -441,7 +446,7 @@ def lookup_units(
     search_by_id = {t.decision.id: t for t in decisions.search_templates().values()}
 
     for u in units:
-        ukind = "leaf" if u["kind"] == "leaf" else ("page_end" if u["page_end"] is not None else "block")
+        ukind = unit_kind(u)
         sig = images.sig_from_str(u["signature"])
         w_pair = wordings.get(u["id"]) if wordings is not None else None
         wording, unit_height = w_pair if w_pair is not None else (None, None)

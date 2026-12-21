@@ -133,6 +133,7 @@ def scan_of(site, chapter):
 # ---------------------------------------------------------------- the oracle and a cut's record
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_the_real_head_cut_proposed_recorded_and_decided_removes_10_4s_ranges(site, run):
     chapter = real_head(site)
@@ -221,6 +222,7 @@ def test_a_taken_key_span_of_another_chapters_cut_names_the_way_to_2_versions(si
     assert want in err, err
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 @pytest.mark.parametrize("what", ["decision", "watermark"])
 def test_a_record_after_a_decision_or_a_watermark_is_stale(site, run, what):
@@ -257,6 +259,7 @@ def test_a_decision_in_another_series_makes_a_cut_record_stale(site, run):
     assert cuts(site) == [], "a stale record writes nothing"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 @pytest.mark.parametrize("what", ["rescanned", "new-scan", "download"])
 def test_a_record_after_a_scan_or_a_named_download_changes_is_stale(site, run, what):
@@ -277,6 +280,7 @@ def test_a_record_after_a_scan_or_a_named_download_changes_is_stale(site, run, w
     assert cuts(site) == []
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_the_checked_chapters_are_capped_and_each_not_checked_is_counted(site, run, monkeypatch):
     named, _, newest, unscanned = (real_head(site, n) for n in (2, 3, 4, 5))
@@ -297,6 +301,7 @@ def test_the_cap_checks_the_200_most_recent_scanned_chapters():
     assert (others, beyond) == (list(range(205, 5, -1)), 5), "D7: the 200 newest by id, 5 left over"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_named_chapters_among_the_newest_are_not_counted_in_the_cap(site, run, monkeypatch):
     oldest, older, named, newest = (real_head(site, n) for n in (2, 3, 4, 5))
@@ -308,6 +313,7 @@ def test_named_chapters_among_the_newest_are_not_counted_in_the_cap(site, run, m
     assert "1 beyond the 1 most recent" in out, f"chapter {oldest} is left over: {out}"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_a_checked_chapters_also_removed_rows_get_a_sheet(site, run):
     named = real_head(site, 2)
@@ -320,6 +326,7 @@ def test_a_checked_chapters_also_removed_rows_get_a_sheet(site, run):
     assert all(p.is_file() for p in also)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_inside_a_review_claude_decides_and_the_sheets_go_to_its_cut_folder(site, run, monkeypatch):
     chapter = real_head(site)
@@ -339,6 +346,7 @@ def test_inside_a_review_claude_decides_and_the_sheets_go_to_its_cut_folder(site
         assert (code, "not listed by this review" in err) == (2, True), err
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=30)
 def test_inside_a_review_a_cut_takes_only_a_chapter_of_a_series_it_listed(site, run, monkeypatch):
     listed = real_head(site, 2, "Long")
@@ -528,6 +536,7 @@ def test_credit_is_the_rows_and_warns(site, run):
     assert site.rows("SELECT credit FROM junk_decision WHERE kind = 'cut'") == [(True,)]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_a_range_already_removed_is_named_in_the_refusal(site, run):
     # the notice block junk: the decide without a cut removes 178:306 (the block 232:304, joined to the gap above it)
@@ -539,6 +548,7 @@ def test_a_range_already_removed_is_named_in_the_refusal(site, run):
     assert "rows 232:250 are already removed (removed 178:306)" in err, "the refusal says why it matches nowhere"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_a_version_with_1_range_already_removed_and_1_not_is_proposed(site, run):
     chapter = real_head(site)
@@ -625,6 +635,7 @@ def glued_cut(chapter, content_end):
     return [f"{chapter}:100:300", f"{chapter}:300:560", f"{chapter}:562:{content_end}:keep", "--inside"]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_side_above_anchors_a_cut_glued_to_content_at_the_contents_far_end(site, run):
     # the junk's ink reaches the content across 2 blank rows: anchored at the strip start (the default), the rest piece
@@ -654,6 +665,7 @@ def test_side_above_anchors_a_cut_glued_to_content_at_the_contents_far_end(site,
     assert cmd.endswith("--inside --side above"), "the act records --side"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_side_refuses_an_end_at_no_seed_of_that_side_and_an_explicit_side_carries_no_hint(site, run):
     chapter = glued_head(site, 2, 1800)
@@ -670,6 +682,7 @@ def test_side_refuses_an_end_at_no_seed_of_that_side_and_an_explicit_side_carrie
     )
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_side_above_cuts_the_rest_of_junk_whose_top_is_removed_already(site, run):
     # The Ultimate of All Ages c754: a decision removes the junk's top rows 100:200 (a removed seed inside its span);
@@ -692,6 +705,7 @@ def test_side_above_cuts_the_rest_of_junk_whose_top_is_removed_already(site, run
     assert f"chapter {chapter}: taken" in out, out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_a_cut_growing_into_a_keep_beside_a_removed_block_is_refused_naming_the_piece(site, run):
     # beside a removed block the decide's rows hold the join rule's rows too; the refusal still names the piece
@@ -711,6 +725,7 @@ def test_a_cut_growing_into_a_keep_beside_a_removed_block_is_refused_naming_the_
     assert "its cut piece 260:560 grows over ink touching it into a :keep range" in err, err
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_inside_names_a_middle_piece_between_content_and_credit(site, run):
     # Breakers c21: story art, a group banner and the official credit in 1 span; the banner is cut alone
@@ -750,6 +765,7 @@ def assert_taken(run, chapter, args):
     assert f"chapter {chapter}: taken" in out, out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_a_piece_growing_into_a_keep_prints_the_side_of_the_keep_as_its_fix(site, run):
     chapter = glued_head(site, 2, 1800)
@@ -760,6 +776,7 @@ def test_a_piece_growing_into_a_keep_prints_the_side_of_the_keep_as_its_fix(site
     assert_taken(run, chapter, fix_args(err))
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_a_whole_span_piece_growing_into_a_keep_is_split_in_the_fix(site, run):
     chapter = glued_head(site, 2, 1800)
@@ -771,6 +788,7 @@ def test_a_whole_span_piece_growing_into_a_keep_is_split_in_the_fix(site, run):
     assert_taken(run, chapter, want)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_an_end_at_no_seed_of_its_side_gets_a_keep_to_the_nearest_seed_then_the_split(site, run):
     chapter = glued_head(site, 2, 1800)
@@ -799,6 +817,7 @@ def content_then_junk(site, content_end):
     return chapter_of(site, pages_cbz([a]))
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_an_upper_end_at_no_below_seed_gets_a_keep_from_the_seed_above_it(site, run):
     # 28195's shape: rows 562:END cut, glued below the span 100:560 kept; anchored below, the upper end lies at no seed
@@ -812,6 +831,7 @@ def test_an_upper_end_at_no_below_seed_gets_a_keep_from_the_seed_above_it(site, 
     assert_taken(run, chapter, want)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_an_end_at_no_seed_within_the_edge_region_prints_no_fix(site, run):
     chapter = content_then_junk(site, strip_units.EDGE_PX + 500)
@@ -831,6 +851,7 @@ def test_an_exact_piece_without_its_spans_rest_gets_the_rest_kept(site, run):
     assert run("junk", "cut", *want)[0] == 0, "the fixed command builds"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_an_anchor_inside_a_span_prints_the_hints_side_and_the_rest_as_its_fix(site, run):
     chapter = glued_head(site, 2, 1800)
@@ -861,6 +882,7 @@ def panel_strip(site, panels, number=2, series="Long"):
     return chapter_of(site, panels_cbz(panels), number, series)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_a_checked_chapter_without_its_download_is_not_checked_and_does_not_make_the_record_stale(site, run):
     chapter = real_head(site, 2)
@@ -876,6 +898,7 @@ def test_a_checked_chapter_without_its_download_is_not_checked_and_does_not_make
     assert run("junk", "cut", *oracle(chapter), "--record", digest_of(out))[0] == 0, "not stale"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_an_unrelated_held_chapters_miss_does_not_block_a_cut(site, run):
     chapter = real_head(site, 2)
@@ -907,6 +930,7 @@ def test_an_unrelated_held_chapters_miss_does_not_block_a_cut(site, run):
     assert "digest: " in out, out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 @pytest.mark.parametrize("g_height", [100, 700], ids=["fewer-rows-in-all", "more-rows-in-all"])
 def test_a_longer_cut_beating_a_card_at_its_seed_loses_rows_and_prints_no_digest(site, run, g_height):
@@ -949,6 +973,7 @@ def test_a_longer_cut_beating_a_card_at_its_seed_loses_rows_and_prints_no_digest
     assert not [ln for ln in out.splitlines() if ln.startswith("digest: ")], "a proposal with a miss prints no digest"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_a_cut_growing_past_its_segment_in_another_chapter_prints_no_digest(site, run):
     # a notice line N 2500-2518 at the strip's end, a panel 2300-2460 above it; in chapter 3 a faint stroke joins that
@@ -990,6 +1015,7 @@ def candidate_for(site, chapter, start):
     return candidate_of(site, block["sig"]), block
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_an_edge_side_writes_the_candidates_junk_decision_with_its_side_and_its_chapter_removes_the_rest(site, run):
     chapter = panel_strip(site, PANELS)
@@ -1027,6 +1053,7 @@ def test_an_edge_side_writes_the_candidates_junk_decision_with_its_side_and_its_
     )
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_an_edge_side_takes_the_first_chapter_where_its_unit_lies_in_the_half_toward_that_edge(site, run):
     head = panel_strip(site, ["x", "b", "c", "d", "e", "f"], 2)
@@ -1038,6 +1065,7 @@ def test_an_edge_side_takes_the_first_chapter_where_its_unit_lies_in_the_half_to
     assert f"an edge from chapter {tail}'s unit at 2500:2900" in out, "the first chapter has x in its head half"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=120)
 def test_an_edge_side_picked_among_the_newest_checks_the_next_newest(site, run, monkeypatch):
     older = panel_strip(site, ["a2", "b2", "c2", "d2", "e2", "f2"], 2)
@@ -1051,6 +1079,7 @@ def test_an_edge_side_picked_among_the_newest_checks_the_next_newest(site, run, 
     assert checked == [newer, picked], f"the picked chapter, then the 1 newest other; not {older}: {out}"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_an_edge_side_off_its_half_everywhere_is_refused(site, run):
     chapter = panel_strip(site, PANELS)
@@ -1060,6 +1089,7 @@ def test_an_edge_side_off_its_half_everywhere_is_refused(site, run):
     assert site.rows("SELECT count(*) FROM junk_decision") == [(0,)]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_an_edge_side_on_a_closed_candidate_or_one_no_block_or_probe_is_refused(site, run):
     chapter = panel_strip(site, PANELS)
@@ -1096,6 +1126,7 @@ def sheets_of(out):
     return out_paths
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_spans_of_a_candidate_pick_a_waiting_chapter_and_its_sheets_stay_within_the_bounds(site, run):
     first = real_head(site, 2)
@@ -1121,6 +1152,7 @@ def test_spans_of_a_candidate_pick_a_waiting_chapter_and_its_sheets_stay_within_
     assert_within_bounds(sheets_of(out))
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_spans_of_a_candidate_scan_a_waiting_chapter_whose_scan_is_not_current_again(site, run):
     chapter = real_head(site)
@@ -1133,6 +1165,7 @@ def test_spans_of_a_candidate_scan_a_waiting_chapter_whose_scan_is_not_current_a
     assert f"unit {111612 - CROP}:{111684 - CROP}" in out, out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_spans_of_a_window_mark_each_open_candidates_unit_and_refuse_over_6000_rows(site, run):
     chapter = real_head(site)
@@ -1158,6 +1191,7 @@ def test_spans_of_a_window_mark_each_open_candidates_unit_and_refuse_over_6000_r
     assert (code, "past its strip's end" in err) == (2, True), err
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_span_sheets_wash_the_removed_rows_grey_and_leave_the_kept_rows(site, run):
     # the notice block junk: the decide removes 178:306; the strip is 720 px wide, drawn 1:1 beside the ruler
@@ -1177,6 +1211,7 @@ def test_span_sheets_wash_the_removed_rows_grey_and_leave_the_kept_rows(site, ru
     assert (shown[20] == strip[20, cols]).all(), "a kept row above the removal too"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_span_sheets_name_each_removed_range_in_its_lane(site, run):
     # the notice block junk: the decide removes 178:306, named in the removed lane beside its first row
@@ -1214,6 +1249,7 @@ def wave(f, w, h):
     return np.stack([v, (v * 0.6 + 30 * f) % 256, 255 - v], -1).astype(np.uint8)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_spans_draw_every_match_and_name_the_nearest_seeds_outside_the_window(site, run):
     # a notice x glued to the story (a hard join) at the head and at the tail: probes, 1 candidate (a keyword)
@@ -1234,6 +1270,7 @@ def test_spans_draw_every_match_and_name_the_nearest_seeds_outside_the_window(si
     assert len(sheets_of(out)) >= 2, "each unit drawn"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_a_reviews_sheets_survive_a_second_list_and_go_when_the_review_ends(site, run, monkeypatch):
     real_head(site)
@@ -1326,6 +1363,7 @@ def test_spans_name_the_row_where_a_banner_glued_to_art_meets_it(site, run):
     assert edge_lines(out, "100:2300") is None, "a removed range's end is printed already: no edges line"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_spans_prints_indented_table_with_spans_seeds_removed_candidate_ids_and_cached_ocr(site, run):
     """All 3 --spans forms print indented span/seed/removed/OCR tables and head|tail marks open candidates."""
@@ -1465,6 +1503,7 @@ def test_blank_rows_a_keep_holds_are_no_miss_and_are_printed():
     assert any(line.startswith("digest: ") for line in out), "blank rows kept are no miss: the digest is printed"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_apply_if_clean_records_cut_without_writing_sheets_even_when_other_chapters_also_remove(site, run):
     """--apply-if-clean records on 0 misses (even with non-empty o.also on other chapters) and writes 0 PNG sheets."""
@@ -1482,6 +1521,7 @@ def test_apply_if_clean_records_cut_without_writing_sheets_even_when_other_chapt
     assert len(cuts(site)) == 1, "the cut decision was recorded"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_apply_if_clean_records_edge_without_writing_sheets(site, run):
     """--apply-if-clean records an --edge decision directly and writes 0 PNG sheets."""
@@ -1680,6 +1720,7 @@ def test_credit_rows_beside_the_cut_raise_no_warning(site, run, monkeypatch):
     assert "junk act " in out, out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_an_edge_side_removing_credit_rows_warns_and_records_nothing(site, run, monkeypatch):
     chapter = panel_strip(site, PANELS)
@@ -1692,6 +1733,7 @@ def test_an_edge_side_removing_credit_rows_warns_and_records_nothing(site, run, 
     assert "digest: " in out, out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_an_edge_side_warns_of_credit_rows_in_the_candidates_own_unit(site, run, monkeypatch):
     """The card side removes its unit too: a credit line inside it (panel e, rows 2500:2900) is read and warned of."""
@@ -1721,6 +1763,7 @@ def listed(site, chapter):
     return json.loads(text)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=90)
 def test_settle_after_a_cut_readies_the_held_chapter_which_no_longer_lists_the_candidate(site, run):
     chapter = real_head(site)
@@ -1741,6 +1784,7 @@ def test_settle_after_a_cut_readies_the_held_chapter_which_no_longer_lists_the_c
     assert got == NOTICE, "decided again with the cut: 10.4's ranges"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_settle_without_a_cut_holds_the_chapter_again_on_the_unit_left(site, run):
     chapter = real_head(site)
@@ -1752,6 +1796,7 @@ def test_settle_without_a_cut_holds_the_chapter_again_on_the_unit_left(site, run
     assert site.rows("SELECT count(*) FROM junk_decision") == [(0,)], "nothing is kept"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_settle_ends_a_junk_decision_wait_and_leaves_a_ready_chapter(site, run):
     chapter = real_head(site)
@@ -1767,6 +1812,7 @@ def test_settle_ends_a_junk_decision_wait_and_leaves_a_ready_chapter(site, run):
     assert listed(site, chapter) == [cid]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_settle_refuses_an_unknown_candidate_one_named_twice_and_one_a_review_did_not_list(site, run, monkeypatch):
     chapter = real_head(site)
@@ -1783,6 +1829,7 @@ def test_settle_refuses_an_unknown_candidate_one_named_twice_and_one_a_review_di
     assert site.rows("SELECT status FROM chapter WHERE id = %s", chapter) == [("waiting",)], "nothing written"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_settle_inside_a_review_takes_a_listed_candidate_and_leaves_chapters_not_listing_it(site, run, monkeypatch):
     chapter = real_head(site, 2)

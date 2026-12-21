@@ -21,6 +21,7 @@ from manga_pipeline import (
     config,
     conversions,
     db,
+    edit,
     errors,
     handled,
     images,
@@ -127,11 +128,11 @@ def judge(ctx: workflow.Context, chapter: db.Row) -> workflow.Dropped | workflow
 
 
 def after_junk(
-    ctx: workflow.Context, chapter: db.Row, edit: plan.ChapterEdit
+    ctx: workflow.Context, chapter: db.Row, ch_edit: edit.Edit
 ) -> workflow.Dropped | workflow.NeedsHuman | Take | None:
     """Apply the better-copy rule once junk has decided the chapter (SPEC "Library copies").
 
-    edit: its chapter_edit. None when it is no copy (or names its file), Take when it is a better copy (whose record
+    ch_edit: its `edit.Edit`. None when it is no copy (or names its file), Take when it is a better copy (whose record
     hook writes published_file_id, took_file, and volume_cover inside Done.record's transaction); else the outcome: a
     duplicate's Dropped, or NeedsHuman (2 files, a volume that cannot be read, not the same chapter, or a better copy
     of a busy file, or an edit that drops every image: convert's reason). A chapter a person took (take_file) is judged
@@ -145,7 +146,7 @@ def after_junk(
     if published is None or isinstance(published, workflow.NeedsHuman):
         return published
     try:
-        ours, theirs, layout = _copy_of(ctx, chapter, published, edit)
+        ours, theirs, layout = _copy_of(ctx, chapter, published, ch_edit)
     except plan.NeedsHuman as e:
         return workflow.NeedsHuman(str(e))
     return _outcome(ctx, chapter, published, decide(ours, theirs, layout))
@@ -246,7 +247,7 @@ class Measures[B: float | None]:
 class Copy[B: float | None]:
     """A copy as the better-copy rule compares it: its measures, edition rating (rating) and junk removed.
 
-    junk: measures.junk of what its download lost; None when not known (our copy's: not decided yet; a published
+    junk: `edit.junk_measure` of what its download lost; None when not known (our copy's: not decided yet; a published
     file's: none stored on the row). served: its page count as served (000_cover out), what a junk-in comparison
     counts.
     """
@@ -355,7 +356,7 @@ def _outcome(
 
 
 def _copy_of(
-    ctx: workflow.Context, chapter: db.Row, published: db.Row, edit: plan.ChapterEdit
+    ctx: workflow.Context, chapter: db.Row, published: db.Row, ch_edit: edit.Edit
 ) -> tuple[Copy[float], PublishedCopy, str]:
     """Return (our copy, the published copy, the series' layout) of the chapter's copy of published (copy_file's).
 
@@ -366,30 +367,30 @@ def _copy_of(
         msg = f"chapter {chapter['id']} has no page rows: validate stores them"
         raise ValueError(msg)
     layout = plan.series_layout(ctx.conn, chapter["series_id"])
-    ours = our_copy(f"chapter {chapter['id']}", pages, edit, layout, PurePosixPath(chapter["download_path"]).stem)
+    ours = our_copy(f"chapter {chapter['id']}", pages, ch_edit, layout, PurePosixPath(chapter["download_path"]).stem)
     return ours, published_copy(ctx, published, layout.kind), layout.kind
 
 
 def our_copy(
-    what: str, pages: list[images.MeasuredPage], edit: plan.ChapterEdit, layout: plan.SeriesLayout, name: str
+    what: str, pages: list[images.MeasuredPage], ch_edit: edit.Edit, layout: plan.SeriesLayout, name: str
 ) -> Copy[float]:
     """Return a download's copy as the better-copy rule compares it, its junk decided (SPEC "Library copies").
 
-    pages: its measured pages; edit: its junk edit; name: its file name's stem (its edition rating). Its lengths leave
-    a 000_cover page out (rewrite_covers.content_pages; width and bits per pixel over every page, as publish.row_values
-    stores them); its page count (layout pages) is the pages its edit's joins and split make (plan.reshaped), its
-    served count beside it; its junk what the edit removes (measures.junk). plan.NeedsHuman for an edit that drops
-    every image.
+    pages: its measured pages; ch_edit: its `edit.Edit`; name: its file name's stem (its edition rating). Its lengths
+    leave a 000_cover page out (rewrite_covers.content_pages; width and bits per pixel over every page, as
+    publish.row_values stores them); its page count (layout pages) is the pages its edit's joins and split make
+    (plan.reshaped), its served count beside it; its junk what the edit removes (`strip.junk_of`). plan.NeedsHuman for
+    an edit that drops every image.
     """
     bpp = measures.bits_per_pixel(pages)
     lengths = measured(what, measures.summary(rewrite_covers.content_pages(pages)), bpp)
-    shape = plan.reshaped(pages, edit, layout.page_aspect) if layout.kind == "pages" else 0
+    shape = plan.reshaped(pages, ch_edit, layout.page_aspect) if layout.kind == "pages" else 0
     m = dataclasses.replace(
         measured(what, measures.summary(pages), bpp),
         pages_in=lengths.pages_in - shape,
         strip_length=lengths.strip_length,
     )
-    return Copy(m, rating(name), strip.junk_of(edit, layout.kind, pages), lengths.pages_in)
+    return Copy(m, rating(name), strip.junk_of(ch_edit, layout.kind, pages), lengths.pages_in)
 
 
 def copy_file(cfg: config.Config, conn: db.Connection, chapter: db.Row) -> db.Row | workflow.NeedsHuman | None:
