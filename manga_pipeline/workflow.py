@@ -49,12 +49,6 @@ SCOPE = sql.SQL("""(s.kavita_library_id IS NULL OR s.kavita_library_id = %(scope
 # A series s whose chapters may be worked: not a new series waiting to be admitted (SPEC "Series identification": a
 # held one's chapters are recorded and wait for its name and folder).
 ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
-# A junk-stage chapter {c} holds a current junk scan (SPEC "Junk decisions"): same series, same content digest, made
-# with logo detection (a scan without "marks" is not current), for an unsplit page scan with halved pairs, edge OCR
-# and edges chosen by real page (one without "halves", "edge_ocr" or "real_pages" is not current), for a stitched
-# page scan with offered pages with its content-page list (one without offers.content is not current), for a strip
-# scan with short blocks (one without "short" is not current), under the series' layout (SPEC "State": an
-# override file may change it), and searched for exactly the series' active badge decisions (the scan's badge_keys:
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
 LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no

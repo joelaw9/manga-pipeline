@@ -213,7 +213,28 @@ def retire(conn: db.Connection, ids: Sequence[int], at: str) -> int:
     return act
 
 
-def _validate_undo_rows(conn: db.Connection, act: int, wrote: Sequence[int], retired: Sequence[int]) -> None:
+def _check_restored_keys(
+    conn: db.Connection,
+    decision_id: int,
+    row: decision_store.DecisionRow,
+    wrote_set: set[int],
+) -> None:
+    for k in decision_store.keys_of(conn, decision_id):
+        if k.key_kind == "wording":
+            continue
+        taken = decision_store.active_on(conn, row.series_key, k.key_kind, k.key_value)
+        if taken is not None and taken.id not in wrote_set:
+            msg = f"decision {taken.id} now holds the key of decision {decision_id}: re-decide it first"
+            raise Refused(msg)
+
+
+def _validate_undo_rows(
+    conn: db.Connection,
+    act: int,
+    wrote: Sequence[int],
+    retired: Sequence[int],
+    superseded: Sequence[int],
+) -> None:
     wrote_set = set(wrote)
     for i in wrote:
         d = decision_store.get(conn, i)
@@ -225,17 +246,17 @@ def _validate_undo_rows(conn: db.Connection, act: int, wrote: Sequence[int], ret
         if d is None or d.retired_by != act:
             msg = f"decision {i} that act {act} retired has changed since: undo that change first"
             raise Refused(msg)
-        for k in decision_store.keys_of(conn, i):
-            if k.key_kind == "wording":
-                continue
-            taken = decision_store.active_on(conn, d.series_key, k.key_kind, k.key_value)
-            if taken is not None and taken.id not in wrote_set:
-                msg = f"decision {taken.id} now holds the key of decision {i}: re-decide it first"
-                raise Refused(msg)
+        _check_restored_keys(conn, i, d, wrote_set)
+    for i in superseded:
+        d = decision_store.get(conn, i)
+        if d is None or d.retired_by is not None or d.superseded_by not in wrote_set:
+            msg = f"decision {i} that act {act} superseded has changed since: undo that change first"
+            raise Refused(msg)
+        _check_restored_keys(conn, i, d, wrote_set)
 
 
 def undo(conn: db.Connection, act: int, at: str) -> int:
-    """Reverse `act` in 1 new act: retire what it wrote, restore what it retired (checking all non-wording keys)."""
+    """Reverse `act` in 1 new act: retire what it wrote, restore what it retired or superseded."""
     with db.transaction(conn):
         row = conn.execute("SELECT id, undoes FROM act WHERE id = %s", (act,)).fetchone()
         if row is None:
@@ -250,8 +271,16 @@ def undo(conn: db.Connection, act: int, at: str) -> int:
             raise Refused(msg)
         wrote = decision_store.act_rows(conn, act, "wrote")
         retired = decision_store.act_rows(conn, act, "retired")
-        _validate_undo_rows(conn, act, wrote, retired)
+        superseded = (
+            [
+                int(r[0])
+                for r in conn.execute("SELECT id FROM decision WHERE superseded_by = ANY(%s) ORDER BY id", (wrote,))
+            ]
+            if wrote
+            else []
+        )
+        _validate_undo_rows(conn, act, wrote, retired, superseded)
         new_id = decision_store.new_act(conn, f"junk undo {act}", at, undoes=act)
         decision_store.retire(conn, wrote, new_id)
-        decision_store.restore(conn, retired, new_id)
+        decision_store.restore(conn, sorted({*retired, *superseded}), new_id)
     return new_id

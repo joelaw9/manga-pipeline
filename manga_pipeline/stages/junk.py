@@ -170,11 +170,17 @@ def write_pages(
 # ---------------------------------------------------------------- series layout & aspects
 
 
-def _sync_override_layout(ctx: workflow.Context, series_id: int, rules_key: str | None) -> str | None:
-    """Apply `<rules_key>.yaml`'s `layout` override if set, calling workflow.layout_changed when it differs."""
+def wanted_override_layout(cfg: config.Config, rules_key: str | None) -> str | None:
+    """Return `<rules_key>.yaml`'s `layout` override, or None when unset."""
     if not rules_key:
         return None
-    wanted = volumes.override_layout(config.abs_path(ctx.cfg["paths"]["naming_overrides"]), rules_key)
+    with workflow.share_errors():
+        return volumes.override_layout(config.abs_path(cfg["paths"]["naming_overrides"]), rules_key)
+
+
+def _sync_override_layout(ctx: workflow.Context, series_id: int, rules_key: str | None) -> str | None:
+    """Apply `<rules_key>.yaml`'s `layout` override if set, calling workflow.layout_changed when it differs."""
+    wanted = wanted_override_layout(ctx.cfg, rules_key)
     if not wanted:
         return None
     now = ctx.conn.execute("SELECT layout, origin FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
@@ -1015,18 +1021,18 @@ def wait_over_with_scan(
     chapter: db.Row,
     *,
     emb_ver: str | None,
+    check_override: bool = True,
 ) -> bool | workflow.NeedsHuman:
     """Read-only check of whether a `junk_decision` wait is over (used by `junk check` without a `workflow.Context`)."""
     series = db.one_row(conn, "SELECT id, rules_key FROM series WHERE id = %s", (chapter["series_id"],))
-    try:
-        if series["rules_key"]:
-            with workflow.share_errors():
-                wanted = volumes.override_layout(config.abs_path(cfg["paths"]["naming_overrides"]), series["rules_key"])
+    if check_override:
+        try:
+            wanted = wanted_override_layout(cfg, series["rules_key"])
             stored = plan.series_layout(conn, series["id"]).kind
             if wanted and wanted != stored:
                 return True
-    except volumes.VolumeError as e:
-        return workflow.NeedsHuman(str(e))
+        except volumes.VolumeError as e:
+            return workflow.NeedsHuman(str(e))
     scan_row = _current_scan_row(conn, chapter["id"], emb_ver)
     if scan_row is None:
         return True

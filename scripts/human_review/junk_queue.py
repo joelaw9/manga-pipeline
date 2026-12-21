@@ -17,7 +17,19 @@ from scripts.human_review import reviewed
 
 VERDICTS = decision_store.NATURES  # ("content", "junk", "contains junk")
 HELD_QUESTION = "junk question "
+HELD_OFFER = "offer "
+HELD_OFFER_SUFFIX = " (D18)"
 type State = Literal["held", "offered", "review", "queued"]
+
+
+def is_question_hold(last_error: str | None) -> bool:
+    """Return True when `last_error` is a junk-question hold or a D18 offer conflict hold."""
+    if not last_error:
+        return False
+    return last_error.startswith(HELD_QUESTION) or (
+        last_error.startswith(HELD_OFFER) and last_error.endswith(HELD_OFFER_SUFFIX)
+    )
+
 
 HELD = """SELECT c.id, c.identity, c.stage, c.published_file_id, c.staged_path, c.last_error, s.name,
         ARRAY(SELECT jsonb_array_elements_text(coalesce(sn.questions, '[]')::jsonb)::bigint) AS listed
@@ -123,7 +135,7 @@ def listing(cfg: config.Config, conn: db.Connection) -> Listing:
     chapters: list[HeldChapter] = []
     for c in conn.execute(HELD).fetchall():
         what, fix = workflow.human_line("chapter", c, c["last_error"] or "")
-        hold = (c["last_error"] or "").startswith(HELD_QUESTION)
+        hold = is_question_hold(c["last_error"])
         listed_open = [int(i) for i in c["listed"] if int(i) in states] if hold else []
         chapters.append(
             {
@@ -143,13 +155,18 @@ def freed(conn: db.Connection, chapter_ids: Sequence[int], limit: int) -> list[i
     db.require_transaction(conn, "freed")
     if not chapter_ids:
         return []
-    rows = conn.execute(
-        """SELECT c.id, ARRAY(SELECT jsonb_array_elements_text(coalesce(sn.questions, '[]')::jsonb)::bigint) AS listed
-        FROM chapter c LEFT JOIN scan sn ON sn.chapter_id = c.id
-        WHERE c.id = ANY(%s) AND c.stage = 'junk' AND c.status = 'needs_human' AND starts_with(c.last_error, %s)
-        ORDER BY c.id""",
-        (list(chapter_ids), HELD_QUESTION),
-    ).fetchall()
+    rows = [
+        r
+        for r in conn.execute(
+            """SELECT c.id, c.last_error,
+                ARRAY(SELECT jsonb_array_elements_text(coalesce(sn.questions, '[]')::jsonb)::bigint) AS listed
+            FROM chapter c LEFT JOIN scan sn ON sn.chapter_id = c.id
+            WHERE c.id = ANY(%s) AND c.stage = 'junk' AND c.status = 'needs_human'
+            ORDER BY c.id""",
+            (list(chapter_ids),),
+        ).fetchall()
+        if is_question_hold(r["last_error"])
+    ]
     listed = sorted({int(i) for r in rows for i in r["listed"]})
     if not listed:
         return [int(r["id"]) for r in rows]
@@ -193,9 +210,9 @@ def decide(
     ids = [p.question_id for p in parsed]
     at = db.now(conn)
     single_key = {(p.verdict, p.subject, p.origin) for p in parsed}
-    if len(single_key) == 1 and single_key.copy().pop()[1] is None and single_key.copy().pop()[2] is None:
-        verdict = single_key.pop()[0]
-        decision_ids = review.decide(conn, ids, verdict, None, at)
+    only = next(iter(single_key)) if len(single_key) == 1 else None
+    if only is not None and only[1] is None and only[2] is None:
+        decision_ids = review.decide(conn, ids, only[0], None, at)
     else:
         decision_ids = review.decide_batch(conn, parsed, None, at)
     out: Outcome = {

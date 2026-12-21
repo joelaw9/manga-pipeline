@@ -179,10 +179,7 @@ def _decide_one(decisions: decision_store.Decisions, kind: str, key_value: str) 
     if kind == "signature":
         return _decide_sig(decisions, key_value)
     if kind == "wording":
-        return answer(
-            decisions.decide_unit("block", wording=key_value, unit_height=1)
-            or decisions.decide_unit("leaf", wording=key_value, unit_height=1)
-        )
+        return answer(decisions.decide_wording_any_height(key_value))
     if kind == "template":
         return _decide_tpl(decisions, key_value)
     return None
@@ -367,6 +364,50 @@ def stats(
     return out
 
 
+def _parse_sig(raw: str) -> images.Signature | None:
+    try:
+        sig = images.sig_from_str(raw)
+    except ValueError:
+        return None
+    return None if images.unsignable(sig) else sig
+
+
+class _TwinIndex(NamedTuple):
+    exact: dict[tuple[str, str], str]
+    sigs: list[tuple[images.Signature, str]]
+    words: list[tuple[str, str]]
+
+
+def _build_twin_index(kept_rows: Sequence[db.Row]) -> _TwinIndex:
+    exact: dict[tuple[str, str], str] = {}
+    sigs: list[tuple[images.Signature, str]] = []
+    words: list[tuple[str, str]] = []
+    for _kid, img, kkind, kval in kept_rows:
+        kind, val, img_s = str(kkind), str(kval), str(img)
+        exact.setdefault((kind, val), img_s)
+        if kind == "signature" and (sig := _parse_sig(val)) is not None:
+            sigs.append((sig, img_s))
+        elif kind == "wording":
+            words.append((val, img_s))
+    return _TwinIndex(exact, sigs, words)
+
+
+def _match_twin(d_keys: Sequence[decision_store.KeySpec], idx: _TwinIndex) -> str | None:
+    for dk in d_keys:
+        if (img_s := idx.exact.get((dk.key_kind, dk.key_value))) is not None:
+            return img_s
+    for dk in d_keys:
+        if dk.key_kind == "signature" and (sig := _parse_sig(dk.key_value)) is not None:
+            hit = next((img_s for ksig, img_s in idx.sigs if images.matches(sig, ksig)), None)
+        elif dk.key_kind == "wording":
+            hit = next((img_s for kw, img_s in idx.words if keys.wording_matches(dk.key_value, kw)), None)
+        else:
+            hit = None
+        if hit is not None:
+            return hit
+    return None
+
+
 def twins(
     conn: db.Connection,
     active: Sequence[decision_store.DecisionRow],
@@ -383,6 +424,7 @@ def twins(
     ).fetchall()
     if not kept_rows:
         return {}
+    idx = _build_twin_index(kept_rows)
     need_keys: dict[int, list[decision_store.KeySpec]] = defaultdict(list)
     for did, kkind, kval, height in conn.execute(
         "SELECT decision_id, key_kind, key_value, unit_height FROM decision_key WHERE decision_id = ANY(%s)",
@@ -393,28 +435,9 @@ def twins(
         )
     out: dict[int, str] = {}
     for row in need:
-        d_keys = need_keys.get(row.id, [])
-        for _kid, img, kkind, kval in kept_rows:
-            if any(_key_eq(dk, str(kkind), str(kval)) for dk in d_keys):
-                out[row.id] = str(img)
-                break
+        if (hit := _match_twin(need_keys.get(row.id, ()), idx)) is not None:
+            out[row.id] = hit
     return out
-
-
-def _key_eq(dk: decision_store.KeySpec, kind: str, value: str) -> bool:
-    if dk.key_kind != kind:
-        return False
-    if dk.key_value == value:
-        return True
-    if kind == "signature":
-        try:
-            a, b = images.sig_from_str(dk.key_value), images.sig_from_str(value)
-        except ValueError:
-            return False
-        return not images.unsignable(a) and not images.unsignable(b) and images.matches(a, b)
-    if kind == "wording":
-        return bool(keys.wording_matches(dk.key_value, value))
-    return False
 
 
 def md5(text: str) -> str:

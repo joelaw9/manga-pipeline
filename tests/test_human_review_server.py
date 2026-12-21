@@ -322,3 +322,36 @@ def test_check_access_rules(site):
         server.check_access(cfg, LAN, [])
     ok_cfg = cast("config.Config", {**cfg, "review": {**cfg["review"], "token": TOKEN}})
     assert server.check_access(ok_cfg, LAN, ["Review.Local:8765"]) == (TOKEN, frozenset({"review.local:8765"}))
+
+
+@budget(load="db", seconds=10)
+def test_set_tags_preserves_no_train_across_mixed_cluster_and_rejects_no_train_in_payload(site):
+    _, conn, app, _ = site
+    d_plain = decide(conn, "S", TWIN, "junk")
+    _, data = api(app, "/api/dataset")
+    d_nt_orig = next(i["id"] for i in data["items"] if i["id"] != d_plain)
+
+    status, nt = post_to(app, "/api/act", {"act": "no-train", "ids": [d_nt_orig]})
+    assert status == 200
+    d_nt = decision_store.act_rows(conn, nt["act"], "wrote")[0]
+
+    # Single decision carrying both no-train and reviewed.
+    status, _ = post_to(app, "/api/act", {"act": "set-tags", "ids": [d_nt], "tags": ["hard", "reviewed"]})
+    assert status == 200
+    row_nt = decision_store.get(conn, d_nt)
+    assert row_nt is not None
+    assert row_nt.tags == ("hard", "no-train", "reviewed")
+
+    # Cluster with mixed no-train state preserves each row's own no-train bit.
+    status, _ = post_to(app, "/api/act", {"act": "set-tags", "ids": [d_nt, d_plain], "tags": ["bad-text"]})
+    assert status == 200
+    row_nt_after = decision_store.get(conn, d_nt)
+    row_plain_after = decision_store.get(conn, d_plain)
+    assert row_nt_after is not None
+    assert row_nt_after.tags == ("bad-text", "no-train")
+    assert row_plain_after is not None
+    assert row_plain_after.tags == ("bad-text",)
+
+    # Passing no-train explicitly in set-tags payload is refused.
+    status, _ = post_to(app, "/api/act", {"act": "set-tags", "ids": [d_plain], "tags": ["no-train"]})
+    assert status == 400

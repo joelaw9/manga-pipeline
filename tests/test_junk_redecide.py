@@ -364,3 +364,39 @@ def test_cli_redecide_and_row_where(site, tmp_path, capsys):
     assert cli.main(["--config", path, "junk", "redecide", str(new), "--retire"]) == 0
     assert "junk act" in capsys.readouterr().out
     assert active(conn) == []
+
+
+@budget(load="db")
+def test_undo_of_superseding_upsert_restores_superseded_decision(site):
+    _cfg, conn = site
+    old_id = decide(conn, "S", FAR[0], "content")
+    with db.transaction(conn):
+        act_id = decision_store.new_act(conn, "junk decide 1 junk", AT)
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner="human",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("signature", key(FAR[0])),),
+            ),
+            act_id=act_id,
+            supersede=True,
+        )
+    assert res.decision_id is not None
+    new_id = res.decision_id
+    assert res.superseded_ids == (old_id,)
+    assert decision_store.act_rows(conn, act_id, "retired") == []
+
+    undo_act = redecide.undo(conn, act_id, AT)
+    assert old_id in decision_store.act_rows(conn, undo_act, "restored")
+    restored = decision_store.get(conn, old_id)
+    superseded = decision_store.get(conn, new_id)
+    assert restored is not None
+    assert restored.active is True
+    assert restored.superseded_by is None
+    assert restored.retired_by is None
+    assert superseded is not None
+    assert superseded.active is False
+    assert deciding(conn, "S", FAR[0]) == "content"

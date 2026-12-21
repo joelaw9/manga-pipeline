@@ -1,14 +1,18 @@
 """The review tool's recovery over the redesigned tables (`decision`, `sighting`, `segment`)."""
 
+import io
 import json
+import zipfile
 from contextlib import closing
 
+import numpy as np
 from PIL import Image
 
-from manga_pipeline import config, db
-from manga_pipeline.junk import decision_store, ocr, question_store
+from manga_pipeline import config, db, images
+from manga_pipeline.junk import decision_store, ocr, question_store, segment
 from scripts.human_review import recover
 
+from tests import pages as fx
 from tests.builders import add_series, site_cfg
 from tests.timing import budget
 
@@ -92,3 +96,67 @@ def test_a_unit_no_file_shows_is_not_recovered(tmp_path):
     )
     assert outcome == recover.Outcome(ok=False, note="no chapter file of the unit was found")
     assert not recoverer.folder.exists()
+
+
+def _segment_cbz(cbz_path, work, *, layout, aspects=None):
+    work.mkdir()
+    paths, names, sizes = [], [], []
+    with zipfile.ZipFile(cbz_path) as z:
+        for name in sorted(z.namelist()):
+            p = work / name
+            p.write_bytes(z.read(name))
+            with Image.open(p) as im:
+                sizes.append(im.size)
+            paths.append(p)
+            names.append(name)
+    return segment.segment_chapter(paths, names, sizes, layout=layout, aspects=aspects)
+
+
+@budget(load="fs")
+def test_recover_find_recovers_strip_block_and_pages_band_units(tmp_path):
+    """`recover.find` matches `block` and `page_end` units whose `page_index` is None."""
+    # Pages-layout chapter with a warning banner (`page_end='top'`) on page 0.
+    banded = fx.stack(fx.warning_banner(), (40, 600), fx.manga_page((600, 840), seed=1, noise=3))
+    pages_cbz = tmp_path / "pages.cbz"
+    with zipfile.ZipFile(pages_cbz, "w") as z:
+        for i in range(4):
+            im = banded if i == 0 else fx.manga_page((600, 852), seed=10 + i, noise=3)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            z.writestr(f"{i:03d}.png", buf.getvalue())
+    pseg = _segment_cbz(pages_cbz, tmp_path / "pwork", layout="pages", aspects=[1.42])
+    band_unit = next(u for u in pseg.units if u["page_end"] == "top" and u["pages"][0]["page"] == 0)
+    assert band_unit["page_index"] is None
+    band_sig = band_unit["signature"]
+    assert band_sig is not None
+    p_found = recover.find(
+        recover.Source("S", "c1", "original", pages_cbz, "pages", [1.42]),
+        recover.Unit(1, "S", "signature", band_sig, "junk", "human"),
+    )
+    assert p_found is not None
+    assert p_found.unit_kind == "page_end"
+    assert p_found.position["page"] == 0
+
+    # Strip-layout chapter with 2 separated blocks on page 0.
+    arr = np.full((1200, 600, 3), 255, dtype=np.uint8)
+    arr[50:250, 50:550] = np.random.default_rng(7).integers(0, 255, (200, 500, 3), dtype=np.uint8)
+    arr[400:1100, 50:550] = np.random.default_rng(8).integers(0, 255, (700, 500, 3), dtype=np.uint8)
+    strip_cbz = tmp_path / "strip.cbz"
+    with zipfile.ZipFile(strip_cbz, "w") as z:
+        buf = io.BytesIO()
+        Image.fromarray(arr).save(buf, format="PNG")
+        z.writestr("000.png", buf.getvalue())
+    sseg = _segment_cbz(strip_cbz, tmp_path / "swork", layout="strip")
+    blk = next(u for u in sseg.units if u["kind"] == "block" and u["signature"] is not None)
+    assert blk["page_index"] is None
+    blk_sig = blk["signature"]
+    assert blk_sig is not None
+    assert not images.unsignable(images.sig_from_str(blk_sig))
+    s_found = recover.find(
+        recover.Source("S", "c2", "original", strip_cbz, "strip", None),
+        recover.Unit(2, "S", "signature", blk_sig, "junk", "human"),
+    )
+    assert s_found is not None
+    assert s_found.unit_kind in ("block", "page_end")
+    assert s_found.unit.height > 0
+    assert s_found.context.height > 0

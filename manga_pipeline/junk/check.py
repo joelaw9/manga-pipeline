@@ -63,11 +63,8 @@ def _not_taken(row: db.Row) -> str | None:
 
 
 def _override(cfg: config.Config, row: db.Row) -> str | None:
-    if not row["rules_key"]:
-        return None
     try:
-        with workflow.share_errors():
-            wanted = volumes.override_layout(config.abs_path(cfg["paths"]["naming_overrides"]), row["rules_key"])
+        wanted = junk_stage.wanted_override_layout(cfg, row["rules_key"])
     except volumes.VolumeError as e:
         return f"needs_human: {e}"
     if wanted and wanted != row["layout"]:
@@ -132,7 +129,7 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Pat
             if scan_row is None:
                 return [f"{head}: rescans: no current scan, the decide is not predicted"]
             if row["status"] == "waiting":
-                over = junk_stage.wait_over_with_scan(conn, cfg, row, emb_ver=emb_ver)
+                over = junk_stage.wait_over_with_scan(conn, cfg, row, emb_ver=emb_ver, check_override=False)
                 if isinstance(over, workflow.NeedsHuman):
                     return [f"{head}: needs_human: {over.reason}"]
                 if not over:

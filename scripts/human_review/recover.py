@@ -20,7 +20,7 @@ from PIL import Image
 from manga_pipeline import archive, config, db, errors, images, strip
 from manga_pipeline.clients import http, suwayomi
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import decision_store, ocr, question_store, segment
+from manga_pipeline.junk import canvas, decision_store, ocr, question_store, segment
 from scripts.human_review import refresh
 
 MAX_SOURCES = 5
@@ -147,13 +147,6 @@ def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequen
     return out
 
 
-def _matches_sig(im: Image.Image, want: images.Signature) -> bool:
-    rgb = im.convert("RGB")
-    return (
-        not images.is_uniform(rgb) and not images.unsignable(want) and bool(images.matches(want, images.signature(rgb)))
-    )
-
-
 def _extract(z: zipfile.ZipFile, work: Path) -> tuple[list[Path], list[str], list[strip.Size], list[int]]:
     names = archive.archive_pages(z.namelist())
     content = strip.content_indexes(names)
@@ -178,33 +171,43 @@ def _match_unit_in_seg(
     layout: str,
     want: images.Signature,
 ) -> Found | None:
+    pages_by_idx = {p["page"]: p for p in seg.cv.pages}
     for u in seg.units:
         r0, r1 = u["rows"]
-        page = u["page_index"]
-        if r1 <= r0 or page is None or page >= len(paths) or not paths[page].exists():
+        raw_sig = u["signature"]
+        if r1 <= r0 or not u["pages"] or not raw_sig:
             continue
-        lp = next((p for p in seg.cv.pages if p["page"] == page), None)
-        if lp is None:
+        try:
+            u_sig = images.sig_from_str(raw_sig)
+        except ValueError:
             continue
-        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
-        if layout == "pages" and u["kind"] == "leaf":
-            unit_im = page_im
-            context = question_store.render_page_context(seg.cv, page, page_im=page_im)
+        if images.unsignable(u_sig) or not images.matches(u_sig, want):
+            continue
+        sp = u["pages"][0]
+        page = sp["page"]
+        if page >= len(paths) or not paths[page].exists() or page not in pages_by_idx:
+            continue
+        if layout == "strip":
+            lo = max(0, r0 - question_store.CONTEXT_PX)
+            hi = min(seg.cv.height, r1 + question_store.CONTEXT_PX)
+            ctx_strip = canvas.render_rows(seg.cv, lo, hi)
+            u_top = max(0, r0 - lo)
+            u_bot = min(ctx_strip.height, max(u_top + 1, r1 - lo))
+            unit_im = ctx_strip.crop((0, u_top, ctx_strip.width, u_bot))
+            context = question_store.render_strip_context(ctx_strip, (lo, hi), (r0, r1), ())
         else:
-            local_top = max(0, r0 - lp["top"])
-            local_bot = min(page_im.height, max(local_top + 1, r1 - lp["top"]))
-            unit_im = page_im.crop((0, local_top, page_im.width, local_bot))
-            context = question_store.render_page_context(
-                seg.cv, page, (0, local_top, page_im.width, local_bot), page_im=page_im
-            )
-        if _matches_sig(unit_im, want):
-            pos: question_store.QuestionPosition = {
-                "chapter": 0,
-                "page": page,
-                "rows": [r0, r1],
-                "box": None,
-            }
-            return Found(unit_im, context, pos, u["kind"], f"{layout} page {page} rows {r0}:{r1}")
+            page_im = images.open_flat(Path(pages_by_idx[page]["path"]))[0].convert("RGB")
+            if u["kind"] == "leaf":
+                unit_im = page_im
+                context = question_store.render_page_context(seg.cv, page, page_im=page_im)
+            else:
+                y0 = max(0, sp["y0"])
+                y1 = min(page_im.height, max(y0 + 1, sp["y1"]))
+                unit_im = page_im.crop((0, y0, page_im.width, y1))
+                context = question_store.render_page_context(seg.cv, page, (0, y0, page_im.width, y1), page_im=page_im)
+        unit_kind = "page_end" if u["page_end"] is not None else u["kind"]
+        pos: question_store.QuestionPosition = {"chapter": 0, "page": page, "rows": [r0, r1], "box": None}
+        return Found(unit_im, context, pos, unit_kind, f"{layout} page {page} rows {r0}:{r1}")
     return None
 
 

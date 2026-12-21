@@ -219,16 +219,22 @@ def _covered_reason(conn: db.Connection, row: question_store.QuestionRow) -> str
     return "no chapter waits on it"
 
 
-def get_open(conn: db.Connection, question_id: int, review_id: str | None) -> question_store.QuestionRow:
-    """Return the `QuestionRow` of `question_id`; `Refused` unless it is open (and listed by `review_id` if given)."""
+def _get_open(
+    conn: db.Connection,
+    question_id: int,
+    review_id: str | None,
+    *,
+    waited: set[int],
+    idx: decision_store.Index,
+) -> question_store.QuestionRow:
+    """Return the `QuestionRow` of `question_id` using preloaded `waited` and `idx`."""
     found = question_store.open_by_ids(conn, [question_id])
     if not found:
         msg = f"junk question {question_id} is not open: no such question"
         raise Refused(msg)
     row = found[0]
-    waited = question_store.waited_on(conn)
     offer_state = question_store.active_d18_offers(conn, [row.id]).get(row.id) if row.offered and row.unsure else None
-    decisions = decision_store.Decisions(conn, row.series_key)
+    decisions = decision_store.Decisions.of_index(idx, row.series_key)
     if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
         msg = f"junk question {question_id} is not open: {_covered_reason(conn, row)}"
         raise Refused(msg)
@@ -236,6 +242,13 @@ def get_open(conn: db.Connection, question_id: int, review_id: str | None) -> qu
         msg = f"junk question {question_id} was not listed by this review"
         raise Refused(msg)
     return row
+
+
+def get_open(conn: db.Connection, question_id: int, review_id: str | None) -> question_store.QuestionRow:
+    """Return the `QuestionRow` of `question_id`; `Refused` unless it is open (and listed by `review_id` if given)."""
+    return _get_open(
+        conn, question_id, review_id, waited=question_store.waited_on(conn), idx=decision_store.index(conn)
+    )
 
 
 def check_series_in_scope(conn: db.Connection, series: db.Row, label: str, review_id: str | None) -> db.Row:
@@ -298,22 +311,9 @@ def _open_all(
     if len(set(question_ids)) != len(question_ids):
         msg = f"a question is named twice: {list(question_ids)}"
         raise Refused(msg)
-    return [get_open(conn, i, review_id) for i in question_ids]
-
-
-def _delete_matching_offers(conn: db.Connection, question_id: int) -> None:
-    """Delete active `offer` rows on open junk chapters waiting on `question_id` (D18 human `content` answer)."""
-    conn.execute(
-        """DELETE FROM offer o
-        USING chapter c, scan s
-        WHERE o.chapter_id = c.id
-          AND o.content_digest = c.content_digest
-          AND s.chapter_id = c.id
-          AND c.stage = 'junk'
-          AND c.status <> 'done'
-          AND s.questions::jsonb @> to_jsonb(%s::bigint)""",
-        (question_id,),
-    )
+    waited = question_store.waited_on(conn)
+    idx = decision_store.index(conn)
+    return [_get_open(conn, i, review_id, waited=waited, idx=idx) for i in question_ids]
 
 
 def _would_supersede(
@@ -367,8 +367,6 @@ def _record_one(
     except ValueError as e:
         msg = f"junk question {row.id}: {e}"
         raise Refused(msg) from e
-    if supersede and nature == "content":
-        _delete_matching_offers(conn, row.id)
     conn.execute("UPDATE question SET closed_at = %s, unsure = FALSE WHERE id = %s", (opts.at, row.id))
     return res.decision_id, act_id
 
@@ -439,10 +437,11 @@ def _check_batch_conflicts(
         if item.verdict == "unsure":
             continue
         by_series.setdefault(row.series_key, []).append((row, item))
+    idx = decision_store.index(conn)
     for series_key, entries in by_series.items():
         if len({it.verdict for _, it in entries}) <= 1:
             continue
-        decisions = decision_store.Decisions(conn, series_key)
+        decisions = decision_store.Decisions.of_index(idx, series_key)
         for row, item in entries:
             for k in _lookup_unit_keys(row):
                 active = decision_store.active_on(conn, series_key, k.key_kind, k.key_value)
@@ -471,21 +470,20 @@ def decide_batch(
     if not items:
         msg = "--batch requires at least 1 ID:NATURE[:SUBJECT[:ORIGIN]] item"
         raise Refused(msg)
+    normalized: list[BatchItem] = []
     for item in items:
-        normalize_verdict(item.verdict)
-        _validate_labels(item.verdict, item.subject, item.origin)
+        verdict = normalize_verdict(item.verdict)
+        _validate_labels(verdict, item.subject, item.origin)
+        normalized.append(item._replace(verdict=verdict))
     with db.transaction(conn):
-        rows = _open_all(conn, [it.question_id for it in items], review_id)
+        rows = _open_all(conn, [it.question_id for it in normalized], review_id)
         written: list[int] = []
         act_id: int | None = None
-        if review_id is None and any(it.verdict != "unsure" for it in items):
-            act_id = decision_store.new_act(
-                conn,
-                f"junk decide --batch {' '.join(f'{it.question_id}:{it.verdict.replace(" ", "-")}' for it in items)}",
-                at,
-            )
+        if review_id is None and any(it.verdict != "unsure" for it in normalized):
+            spec = " ".join(f"{it.question_id}:{it.verdict.replace(' ', '-')}" for it in normalized)
+            act_id = decision_store.new_act(conn, f"junk decide --batch {spec}", at)
         unsure_ids: list[int] = []
-        for row, item in zip(rows, items, strict=True):
+        for row, item in zip(rows, normalized, strict=True):
             if item.verdict == "unsure":
                 unsure_ids.append(row.id)
                 continue
@@ -500,7 +498,7 @@ def decide_batch(
                 written.append(did)
         if unsure_ids:
             conn.execute("UPDATE question SET unsure = TRUE WHERE id = ANY(%s)", (unsure_ids,))
-        _check_batch_conflicts(conn, rows, items)
+        _check_batch_conflicts(conn, rows, normalized)
     return written
 
 

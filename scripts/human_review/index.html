@@ -1807,8 +1807,6 @@ function updateLabels(ids) {
 
 function updateTags(ids, wrap) {
   const tags = [...wrap.querySelectorAll("input[type=checkbox]:checked")].map(el => el.dataset.tag);
-  const target = DATA.decisions[String(ids[0])];
-  if (target && target.no_train) tags.push("no-train");
   runAct({ act: "set-tags", ids, tags });
 }
 

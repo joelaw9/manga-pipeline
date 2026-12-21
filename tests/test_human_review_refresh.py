@@ -153,3 +153,54 @@ def test_stale_detects_active_set_change_without_new_ids(site):
     with db.read_only_snapshot(cfg) as ro:
         rd = refresh.read(ro, state)
     assert refresh.stale(state, rd) is not None
+
+
+@budget(load="db")
+def test_wording_sightings_match_realistic_unit_height_for_own_and_agreement(site):
+    """`refresh.full` matches wording sightings ignoring height (`unit_height=400`, not `1`)."""
+    cfg, conn = site
+    own_text = "join our scanlation discord server today"
+    agree_text = "read more free chapters at example scans"
+    with db.transaction(conn):
+        own_id = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner="human",
+                decided_at=AT,
+                keys=(
+                    decision_store.KeySpec("signature", key(FAR[0])),
+                    decision_store.KeySpec("wording", own_text, unit_height=400),
+                ),
+            ),
+        ).decision_id
+        for sk, tile in (("A", FAR[1]), ("B", FAR[2])):
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=sk,
+                    nature="junk",
+                    determiner="human",
+                    decided_at=AT,
+                    keys=(
+                        decision_store.KeySpec("signature", key(tile)),
+                        decision_store.KeySpec("wording", agree_text, unit_height=380),
+                    ),
+                ),
+            )
+        conn.execute(
+            "INSERT INTO sighting (series_key, identity, key_kind, key_value) VALUES ('S', 'c1', 'wording', %s)",
+            (own_text,),
+        )
+        conn.execute(
+            "INSERT INTO sighting (series_key, identity, key_kind, key_value) VALUES ('S', 'c2', 'wording', %s)",
+            (agree_text,),
+        )
+    st = full(cfg)
+    assert own_id is not None
+    own_ans = st.answers[("S", "wording", refresh.md5(own_text))]
+    agree_ans = st.answers[("S", "wording", refresh.md5(agree_text))]
+    assert own_ans == refresh.Answer((own_id,), agreed=False)
+    assert agree_ans is not None
+    assert agree_ans.agreed is True

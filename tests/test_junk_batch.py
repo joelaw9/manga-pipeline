@@ -778,3 +778,29 @@ def test_junk_list_unsure_is_refused_inside_review_and_with_all(site, tmp_path):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--config", cfg_path, "junk", "list", "--all", "--unsure"])
     assert exc.value.code == 2, "--all and --unsure are mutually exclusive"
+
+
+@budget(load="db")
+def test_human_content_answer_keeps_unrelated_offers_and_decide_batch_normalizes_contains_junk(site):
+    """Answering a question `content` leaves unrelated `offer` rows intact; `decide_batch` accepts `'contains-junk'`."""
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    q_other = a.question(FAR[0])
+    q_cj = a.question(FAR[1])
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO offer (chapter_id, page, content_digest, region, offered_at)
+            VALUES (%s, 7, 'd', '{"kind": "page"}', %s)""",
+            (a.chapter, AT),
+        )
+    written = review.decide_batch(
+        conn,
+        [review.BatchItem(q_other, "content"), review.BatchItem(q_cj, "contains-junk")],
+        None,
+        AT,
+    )
+    assert len(written) == 2
+    assert [tuple(r) for r in conn.execute("SELECT page FROM offer WHERE chapter_id = %s", (a.chapter,))] == [(7,)]
+    cj = decision_store.get(conn, written[1])
+    assert cj is not None
+    assert cj.nature == "contains junk"

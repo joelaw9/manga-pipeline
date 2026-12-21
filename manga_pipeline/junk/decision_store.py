@@ -753,13 +753,18 @@ class Decisions:
             return True
         return spot is not None and self._index.has_unsure_spot(self.series_key, spot)
 
+    def decide_wording_any_height(self, wording: str) -> DecisionMatch | None:
+        """Return own-series or qualified cross-series agreement matching pre-normalized `wording`, ignoring height."""
+        own = self.own_wording(wording, 1, ignore_height=True)
+        if own is not None:
+            return own
+        if self._has_any_unsure(sig=None, wording=wording, spot=None):
+            return None
+        return self._agreed_wording(wording, 1, ignore_height=True)
+
     def has_wording_any_height(self, wording: str) -> bool:
         """Return True when pre-normalized `wording` would match own-series or qualified agreement ignoring height."""
-        if self.own_wording(wording, 1, ignore_height=True) is not None:
-            return True
-        if self._has_any_unsure(sig=None, wording=wording, spot=None):
-            return False
-        return self._agreed_wording(wording, 1, ignore_height=True) is not None
+        return self.decide_wording_any_height(wording) is not None
 
     def decide_unit(
         self,
@@ -1262,12 +1267,12 @@ def retire(conn: db.Connection, decision_ids: Sequence[int], act_id: int) -> Non
 
 
 def restore(conn: db.Connection, decision_ids: Sequence[int], act_id: int) -> None:
-    """Restore retired decisions to active under `act_id` and record `act_row(change='restored')`."""
+    """Restore retired or superseded decisions to active under `act_id` and record `act_row(change='restored')`."""
     db.require_transaction(conn, "restore")
     if not decision_ids:
         return
     conn.execute(
-        "UPDATE decision SET retired_by = NULL, active = TRUE WHERE id = ANY(%s)",
+        "UPDATE decision SET retired_by = NULL, superseded_by = NULL, active = TRUE WHERE id = ANY(%s)",
         (list(decision_ids),),
     )
     for did in decision_ids:

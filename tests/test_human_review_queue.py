@@ -158,3 +158,24 @@ def test_queue_ready_refuses_when_held_question_still_open_and_succeeds_after_de
     status, _ = _post(app, "/api/queue/decide", {"items": [[q1, "content"]]})
     assert status == 200
     assert conn.execute("SELECT status FROM chapter WHERE id = %s", (ch,)).fetchone()[0] == "ready"
+
+
+@budget(load="db", seconds=10)
+def test_queue_recognizes_and_readies_d18_offer_conflict_holds(site):
+    _cfg, conn, app, sid = site
+    q1 = _question(conn, "S", 0x4444444444444444, flags=(True, True, 0, 0))
+    ch = _chapter(conn, sid, [q1], reason="offer 1 (page 0) conflicts with content decision 2 (D18)")
+    status, data = _get(app, "/api/queue")
+    assert status == 200
+    (hc,) = [c for c in data["chapters"] if c["id"] == ch]
+    assert hc["candidate_hold"] is True
+    assert hc["open"] == [q1]
+    assert hc["ready"] is False
+
+    status, _ = _post(app, "/api/queue/ready", {"chapter": ch})
+    assert status == 409
+
+    status, out = _post(app, "/api/queue/decide", {"items": [[q1, "junk"]]})
+    assert status == 200
+    assert out["ready"] == [ch]
+    assert conn.execute("SELECT status FROM chapter WHERE id = %s", (ch,)).fetchone()[0] == "ready"

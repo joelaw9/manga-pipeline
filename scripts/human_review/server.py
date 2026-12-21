@@ -30,8 +30,7 @@ code now on disk.
 
 Exit 2: refused (a bind beyond loopback with no token or a short one; a token with other than URL-safe characters; an
 --allow-host value that is no host:port; paths.review under a folder the program empties or scans; the database's
-fleet version not this program's; a marks.json that is no marks file or still holds migrate.py's ok marks:
-backfill_reviewed.py turns them; an ml_scores.json or translations.json that is no such file).
+fleet version not this program's; a marks.json, ml_scores.json or translations.json that is no such file).
 """
 
 import argparse
@@ -739,10 +738,23 @@ class App:
         if not _is_obj_list(raw_tags) or not all(isinstance(t, str) for t in raw_tags):
             msg = "tags: list of strings"
             raise TypeError(msg)
-        tags = [str(t) for t in raw_tags]
+        tags = {str(t) for t in raw_tags}
+        if decision_store.NO_TRAIN in tags:
+            msg = "set-tags cannot set no-train; use no-train / clear-no-train"
+            raise ValueError(msg)
+        unknown = sorted(tags - set(decision_store.TAGS))
+        if unknown:
+            msg = f"unknown tag(s): {unknown}"
+            raise ValueError(msg)
         with db.transaction(conn):
             for did in ids:
-                decision_store.set_tags(conn, did, tags)
+                old = decision_store.get(conn, did)
+                if old is None or not old.active:
+                    msg = f"decision {did} is not active"
+                    raise ValueError(msg)
+                keep = tags | {decision_store.NO_TRAIN} if decision_store.NO_TRAIN in old.tags else tags
+                ordered = [t for t in decision_store.TAGS if t in keep]
+                decision_store.set_tags(conn, did, ordered)
         return {"did": "tags updated", "ids": cast("Json", ids)}
 
     def queue_list(self) -> junk_queue.Listing:
