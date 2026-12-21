@@ -671,6 +671,15 @@ class Decisions:
             return True
         return spot is not None and self._index.has_unsure_spot(self.series_key, spot)
 
+    def has_wording_any_height(self, wording: str) -> bool:
+        """Return True when `wording` matches any own- or other-series wording entry ignoring height."""
+        norm = keys.wording_key(wording)
+        if norm is None:
+            return False
+        if self._index.own_wording_index(self.series_key).lookup(norm, 1):
+            return True
+        return bool(self._index.other_wording_index().lookup(norm, 1))
+
     def decide_unit(
         self,
         unit_kind: str,

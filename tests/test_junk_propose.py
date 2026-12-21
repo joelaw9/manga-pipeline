@@ -343,6 +343,29 @@ def test_wording_relookup_size_mismatch_and_sightings_exclusion(tmp_path):
 
 
 @budget(load="fs")
+def test_tall_content_wording_does_not_override_short_junk_banner(tmp_path):
+    # Regression for mp_trial id=85072 (h=3091 mixed keep wording) vs 68 px violetscans junk banner.
+    p = _blank_page(tmp_path, "tall_keep.png", 1000, 1000)
+    cv = _canvas_from(p, 1000, 1000)
+    banner_text = "read at violetscans.org to support us"
+    sig_banner = _sig(0x1111_AAAA_BBBB_CCCC)
+    sig_undec = _sig(0x2222_BBBB_CCCC_DDDD)
+    units = [
+        _unit(0, "block", (0, 68), sig_banner, zone="last"),
+        _unit(1, "block", (100, 168), sig_undec, zone="last"),
+    ]
+    d_rows = [_drow(85072, "s1", "content"), _drow(16838, "s1", "junk")]
+    k_rows = [(85072, "wording", banner_text, 3091), (16838, "signature", sig_banner, None)]
+    dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: banner_text))
+    assert res.lookup.judgements[0].nature == "junk", "3091 px content wording must not override 68 px junk banner"
+    assert res.lookup.judgements[0].decision_id == 16838
+    assert 1 in res.proposals
+    assert propose.REASON_WORDING_SIZE in res.proposals[1].reasons, "undecided 68 px banner flags wording_size_mismatch"
+
+
+@budget(load="fs")
 def test_art_page_end_filter_and_margined_leaf_lift(tmp_path):
     # High-contrast alternating rows produce seam_ink > 0.25 at both cut edges.
     arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
