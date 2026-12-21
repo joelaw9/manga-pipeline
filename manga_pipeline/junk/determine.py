@@ -6,8 +6,9 @@ Applies deterministic Rules 1 & 2 on top of Lookup + Propose, strictly scoped to
   `gutter`/`break` seam (checking pixel breaks on demand via `seams.interior_seams`), no member inside it, with
   `domain_hit or qr_junk` (suppression already applied by `propose`).
 - Rule 2 (`RULE_BAND_OCR_JUNK`): undecided proposed `page_end` `block` in a `pages` chapter in `zone != 'body'`, with
-  a strong keyword hit (not `weak` or `paired`, already suppression-filtered by `propose`) and
-  `band_metrics['plain_frac'] >= auto_rules.BAND_JUNK_PLAIN_MIN` (0.75).
+  a strong keyword hit (not `weak` or `paired`, already suppression-filtered by `propose`),
+  `band_metrics['plain_frac'] >= auto_rules.BAND_JUNK_PLAIN_MIN` (0.75), and no recursive `block` descendant judged
+  `content` or `contains junk`.
 - Rules run only on undecided proposed units (stored decisions always win), write no decisions to the DB, propagate
   `from_parent` to undecided child blocks, expose `newly_unsuppressed_parents` for Phase 4's round loop (which must
   re-run Propose with the updated `judgements`), and refresh `compute_repeating_and_credit_start`.
@@ -59,21 +60,32 @@ def _has_interior_split(cv: canvas.Canvas, u: segment.Unit, render_cache: dict[s
     return any("break" in s["kinds"] for s in seams.interior_seams(cv, *u["rows"], cache=render_cache))
 
 
-def _has_content_child_block(ctx: _RuleContext, uid: int) -> bool:
-    stack = list(ctx.propose_res.lookup.members_of.get(uid, ()))
+def _descendant_blocks(
+    uid: int,
+    by_id: Mapping[int, segment.Unit],
+    members_of: Mapping[int, Sequence[int]],
+) -> list[int]:
+    stack = list(members_of.get(uid, ()))
     seen: set[int] = set()
+    out: list[int] = []
     while stack:
         mid = stack.pop()
         if mid in seen:
             continue
         seen.add(mid)
-        child = ctx.by_id.get(mid)
+        child = by_id.get(mid)
         if child is None or child["kind"] != "block":
             continue
+        out.append(mid)
+        stack.extend(members_of.get(mid, ()))
+    return out
+
+
+def _has_content_child_block(ctx: _RuleContext, uid: int) -> bool:
+    for mid in _descendant_blocks(uid, ctx.by_id, ctx.propose_res.lookup.members_of):
         cj = ctx.judgements.get(mid)
         if cj is not None and cj.nature in ("content", "contains junk"):
             return True
-        stack.extend(ctx.propose_res.lookup.members_of.get(mid, ()))
     return False
 
 
@@ -115,19 +127,9 @@ def _propagate_to_children(
     members_of: Mapping[int, Sequence[int]],
     judgements: dict[int, propose_lookup.Judgement],
 ) -> None:
-    stack = list(members_of.get(uid, ()))
-    seen: set[int] = set()
-    while stack:
-        mid = stack.pop()
-        if mid in seen:
-            continue
-        seen.add(mid)
-        child = by_id.get(mid)
-        if child is None or child["kind"] != "block":
-            continue
+    for mid in _descendant_blocks(uid, by_id, members_of):
         if mid not in judgements:
             judgements[mid] = j._replace(from_parent=uid)
-        stack.extend(members_of.get(mid, ()))
 
 
 def _newly_unsuppressed(
