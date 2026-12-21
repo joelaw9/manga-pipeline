@@ -12,7 +12,7 @@ import pytest
 from PIL import Image, ImageCms, ImageDraw
 
 from manga_pipeline import archive, cli, comicinfo, config, db, errors, images, names, strip_cut, workflow
-from manga_pipeline.junk import band_cut, chains, chapter_scan, frames, page_units, store
+from manga_pipeline.junk import chains, chapter_scan, frames, page_units, store
 from manga_pipeline.junk import sweep as junk_sweep
 
 from tests.builders import add_series, config_file, site_cfg
@@ -616,8 +616,8 @@ def test_busy_adopted_unusable_and_unreadable_files_are_marked_and_run_continues
     assert "no content pages" in by_file[f_cover_only], by_file[f_cover_only]
     assert f"page junk #{id_junk}" in by_file[f_after], "run must continue past unreadable files"
     assert lines[-1] == f"files 7, with junk 3, busy 1, adopted 1, unreadable 3; {TOTAL_SUFFIX}"
-    assert Image.DecompressionBombError in band_cut.DECODE_ERRORS, "decompression bombs must be decode errors"
-    assert ImageCms.PyCMSError in band_cut.DECODE_ERRORS, "malformed ICC profiles must be decode errors"
+    assert Image.DecompressionBombError in images.DECODE_ERRORS, "decompression bombs must be decode errors"
+    assert ImageCms.PyCMSError in images.DECODE_ERRORS, "malformed ICC profiles must be decode errors"
 
 
 @budget(load="db", seconds=15)

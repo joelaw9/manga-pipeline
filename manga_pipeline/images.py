@@ -54,6 +54,7 @@ INT_GRAY_MODES = ("I;16", "I;16L", "I;16B", "I;16N", "I")  # Pillow multi-byte i
 GRAY_MODES = ("1", "L", "LA", *INT_GRAY_MODES)  # Pillow grayscale modes with no colour channels
 
 type Box = tuple[int, int, int, int]  # (x0, y0, x1, y1) in px, end-exclusive
+DECODE_ERRORS = (*archive.UNREADABLE, SyntaxError, OSError, Image.DecompressionBombError, ImageCms.PyCMSError)
 
 
 def _webp_kind(data: bytes) -> str:

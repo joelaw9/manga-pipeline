@@ -62,7 +62,6 @@ from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     backup,
-    band_cut,
     blank,
     candidates,
     check,
@@ -969,45 +968,28 @@ def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
 
 
 def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Draw span sheets, or propose a cut or a card side, or record one (`junk cut`).
-
-    Exactly 1 form: --spans, --edge, --band, or named ranges; --record or --apply-if-clean goes with a proposal's
-    arguments (--band: --record only), --credit, --inside and --side with ranges.
-    """
+    """Draw seam sheets (`--seams`), or propose/record a remembered cut (`junk cut`)."""
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
-    forms = [
-        name
-        for name, given in (
-            ("--spans", args.spans),
-            ("--edge", args.edge),
-            ("--band", args.band),
-            ("ranges", args.ranges),
-        )
-        if given
-    ]
-    if len(forms) != 1:
-        msg = f"junk cut takes 1 of --spans, --edge, --band or ranges, got {', '.join(forms) or 'none'}"
-        raise workflow.Refused(msg)
-    if args.band:
-        _junk_cut_band(cfg, args, conn, review_id)
-        return
-    if args.spans:
-        if args.record is not None or args.apply_if_clean or args.credit or args.inside or args.side:
-            msg = "--spans draws sheets only: no --record, --apply-if-clean, --credit, --inside or --side"
+    if args.seams:
+        if (
+            args.where
+            or args.range
+            or args.box
+            or args.resolves is not None
+            or args.record is not None
+            or args.apply_if_clean
+        ):
+            msg = "--seams draws sheets only: no position, range, --box, --resolves, --record, or --apply-if-clean"
             raise workflow.Refused(msg)
-        _lines(cut.spans(cfg, args.spans, review_id))
+        _lines(cut.seams_sheet(cfg, args.seams, review_id))
         return
+    if not args.where or not args.range:
+        msg = "junk cut takes --seams ... or CHAPTER[:PAGE] START:END"
+        raise workflow.Refused(msg)
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
-    if args.edge and (args.credit or args.inside or args.side):
-        msg = "--credit, --inside and --side go with ranges, not --edge"
-        raise workflow.Refused(msg)
-    request = (
-        cut.parse_edge(args.edge)
-        if args.edge
-        else cut.CutArgs([cut.parse_range(t) for t in args.ranges], args.credit, args.inside, args.side)
-    )
+    request = cut.parse(args.where, args.range, args.box, args.resolves)
     if args.apply_if_clean:
         act, lines = cut.apply_if_clean(cfg, locked_connection(conn), request, review_id)
         _lines(lines)
@@ -1017,42 +999,21 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
     if args.record is None:
         _lines(cut.propose(cfg, request, review_id))
         return
-    act = cut.record(cfg, locked_connection(conn), request, args.record, review_id)
-    print(f"junk act {act}: undo it with junk undo {act}")
+    act, lines = cut.record(cfg, locked_connection(conn), request, args.record, review_id)
+    _lines(lines)
     log.info("junk act %s: %s", act, cut.command_text(request))
 
 
 def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Propose a badge from a named box or shape, or record one (`junk blank`)."""
-    request = blank.parse(args.where, args.box, args.shape, args.fill)
+    """Propose a paint template from a named box or shape, or record one (`junk blank`)."""
+    opts = blank.BlankOptions(infill=args.infill, resolves=args.resolves)
+    request = blank.parse(args.where, args.box, args.shape, args.fill, opts)
     if args.record is None:
         _lines(blank.propose(cfg, request))
         return
     act, lines = blank.record(cfg, locked_connection(conn), request, args.record)
     _lines(lines)
     log.info("junk act %s: %s", act, blank.command_text(request))
-
-
-def _junk_cut_band(
-    cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None, review_id: str | None
-) -> None:
-    """Draw a page's ruler, or propose or record a band cut off it (`junk cut --band`)."""
-    if args.apply_if_clean or args.credit or args.inside or args.side:
-        msg = "--band takes --record only: no --apply-if-clean, --credit, --inside or --side"
-        raise workflow.Refused(msg)
-    request = band_cut.parse(args.band)
-    if request.band is None:
-        if args.record is not None:
-            msg = "--record goes with a proposal: --band CHAPTER:PAGE top|bottom ROW"
-            raise workflow.Refused(msg)
-        _lines(band_cut.ruler(cfg, request, review_id))
-        return
-    if args.record is None:
-        _lines(band_cut.propose(cfg, request, review_id))
-        return
-    act, lines = band_cut.record(cfg, locked_connection(conn), request, args.record, review_id)
-    _lines(lines)
-    log.info("junk band cut recorded (act %s): %s", act, band_cut.command_text(request))
 
 
 def locked_connection(conn: db.Connection | None) -> db.Connection:
@@ -1571,9 +1532,9 @@ def _junk_settle_command(settle_: argparse.ArgumentParser) -> None:
 
 def _junk_cut_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
     """Add the junk decision commands that propose and record by digest: `junk cut` and `junk blank`."""
-    _junk_cut_command(add_parser("cut", help="span sheets, and cut or card-side proposals and their record"))
+    _junk_cut_command(add_parser("cut", help="seam sheets, and remembered cut proposals and their record"))
     _junk_blank_command(
-        add_parser("blank", help="name a mark's box or shape: a badge the junk scan finds and blanks in the series")
+        add_parser("blank", help="name a mark's box or shape: a paint template the junk scan finds and blanks")
     )
 
 
@@ -1587,40 +1548,29 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
         "--shape",
         nargs="+",
         metavar="X,Y",
-        help="instead of a box, a polygon around the mark (3 points or more, pixels or rows as a box's): a shape badge",
+        help="instead of a box, a polygon around the mark (3 points or more, pixels or rows as a box's): a shape mark",
     )
     blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
+    blank_.add_argument("--infill", action="store_true", help="allow infill on art ground (gated by infill_safety)")
+    blank_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this paint resolves")
     blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
     blank_.set_defaults(command="junk blank")
 
 
 def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
     """Add the `junk cut` arguments to its subparser."""
-    cut_.add_argument("ranges", nargs="*", metavar="CHAPTER:START:END[:keep]", help="strip rows of a chapter to cut")
+    cut_.add_argument("where", nargs="?", metavar="CHAPTER[:PAGE]", help="chapter id, and optional archive page index")
+    cut_.add_argument("range", nargs="?", metavar="START:END", help="rows to cut (native with :PAGE, canvas otherwise)")
     cut_.add_argument(
-        "--spans",
+        "--seams",
         nargs="+",
         metavar="ARG",
-        help="ID (an open block or probe candidate), CHAPTER head|tail or CHAPTER A:B: sheets",
+        help="QUESTION_ID, CHAPTER, or CHAPTER PAGE|START:END|head|tail: seam sheets",
     )
-    cut_.add_argument("--edge", nargs=2, metavar=("ID", "SIDE"), help="a card side above|below on a candidate")
-    cut_.add_argument(
-        "--band",
-        nargs="+",
-        metavar="ARG",
-        help="CHAPTER:PAGE (a page's ruler and cut points) or CHAPTER:PAGE top|bottom ROW (a band cut off the page)",
-    )
-    cut_.add_argument("--credit", action="store_true", help="the cut's tail ranges are tail bands")
-    cut_.add_argument("--inside", action="store_true", help="an end inside a span is an exact boundary")
-    cut_.add_argument(
-        "--side",
-        choices=("above", "below"),
-        help="the cut's side: below anchors at the upper end's seed, above at the lower end's",
-    )
+    cut_.add_argument("--box", metavar="X0,Y0,X1,Y1", help="explicit anchor box inside the cut rows")
+    cut_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this cut resolves")
     cut_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
-    cut_.add_argument(
-        "--apply-if-clean", action="store_true", help="check and record immediately when 0 checked chapters miss"
-    )
+    cut_.add_argument("--apply-if-clean", action="store_true", help="check and record immediately when clean")
     cut_.set_defaults(command="junk cut")
 
 

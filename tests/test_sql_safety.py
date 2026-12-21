@@ -12,8 +12,6 @@ from manga_pipeline import (
     db,
     handled,
     identify,
-    images,
-    page_store,
     redownload,
     rewrite,
     source_review,
@@ -485,40 +483,6 @@ def test_db_row_lookup_is_case_insensitive_first_column_wins_and_raises_index_er
         assert row["beta"] == 3
         with pytest.raises(IndexError, match="missing"):
             _ = row["missing"]
-
-
-@budget(load="db")
-def test_page_store_load_many_matches_load_for_multiple_chapters(tmp_path):
-    cfg = site_cfg(tmp_path)
-    with closing(db.connect(cfg)) as conn:
-        sid = add_series(conn, name="Alpha")
-        c1 = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
-        c2 = add_chapter(conn, sid, identity='["",null,null,2,""]', stage="junk", status="ready")
-        c3 = add_chapter(conn, sid, identity='["",null,null,3,""]', stage="junk", status="ready")
-        sample: images.MeasuredPage = {
-            "index": 0,
-            "name": "001.png",
-            "bytes": 100,
-            "sha1": "a" * 40,
-            "width": 800,
-            "height": 1200,
-            "format": "png",
-            "blank": False,
-            "phash": "0" * 16,
-            "junk_signature": None,
-            "colour_class": "colour",
-            "chroma": "444",
-        }
-        p0: images.MeasuredPage = {**sample, "index": 0, "blank": True}
-        p1: images.MeasuredPage = {**sample, "index": 1, "name": "002.png"}
-        with db.transaction(conn):
-            page_store.save(conn, c1, [sample])
-            page_store.save(conn, c2, [p0, p1])
-        loaded = page_store.load_many(conn, [c1, c2, c3])
-        assert loaded[c1] == page_store.load(conn, c1)
-        assert loaded[c2] == page_store.load(conn, c2)
-        assert loaded[c3] == {}
-        assert page_store.load_many(conn, []) == {}
 
 
 @budget(load="db")

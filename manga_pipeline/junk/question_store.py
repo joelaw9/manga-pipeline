@@ -9,7 +9,6 @@ Only helpers with callers in `manga_pipeline/` in PR 5.1 live here; PRs 5.2 and 
 `read_info`, `kept_images`, `open_rows`, and review-run bookkeeping alongside their callers.
 """
 
-import contextlib
 import hashlib
 import json
 import math
@@ -133,6 +132,18 @@ class QuestionInfo(TypedDict):
     cited: list[int]
 
 
+class DecidedInfo(TypedDict):
+    """Snapshot metadata written to `<paths.candidates>/decided/<name>/info.json` for geometry decisions."""
+
+    series: str
+    kind: str
+    command: str
+    chapter: int
+    page: int
+    box: list[int]
+    rows: list[int] | None
+
+
 class ActiveOfferState(NamedTuple):
     """Latest active `offer.offered_at` for 1 D18-watched waited chapter+question pair."""
 
@@ -247,6 +258,34 @@ def folder_name(chapter_id: int, claim_count: int, unit_id: int) -> str:
 def folder(cfg: config.Config, name: str) -> Path:
     """Return the path of a question's image folder under `paths.candidates`."""
     return config.abs_path(cfg["paths"]["candidates"]) / name
+
+
+def decided_folder_name(series_key: str, kind: str, key_value: str, tag: str) -> str:
+    """Return a unique folder name under `paths.candidates/decided/` for a decided geometry snapshot."""
+    digest = hashlib.sha256(f"{series_key}|{kind}|{key_value}|{tag}".encode()).hexdigest()[:12]
+    return f"d-{kind}-{tag}-{digest}"
+
+
+def write_decided_images(
+    cfg: config.Config,
+    name: str,
+    unit_im: Image.Image,
+    context_im: Image.Image,
+    info: DecidedInfo,
+) -> Path:
+    """Write `unit.png`, `context.png`, and `info.json` under `<paths.candidates>/decided/<name>/`."""
+    dest = config.abs_path(cfg["paths"]["candidates"]) / DECIDED / name
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    try:
+        images.save_png(fit_unit(unit_im), dest / "unit.png")
+        images.save_png(fit_unit(context_im), dest / "context.png")
+        (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return dest
 
 
 def _keys_match(key_kind: str, a: str, b: str) -> bool:
@@ -706,7 +745,6 @@ def write_images(
         images.save_png(fit_unit(context_im), dest / "context.png")
         (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
     except BaseException:
-        with contextlib.suppress(OSError):
-            shutil.rmtree(dest, ignore_errors=True)
+        shutil.rmtree(dest, ignore_errors=True)
         raise
     return dest
