@@ -153,6 +153,9 @@ def _check_resolution_rules(u: JudgedUnitDraft) -> None:
     if u.decision_id is not None and u.rule is not None:
         msg = "judged_unit cannot carry both decision_id and rule"
         raise ValueError(msg)
+    if u.rule is not None and not u.rule:
+        msg = "judged_unit.rule must be non-empty when set"
+        raise ValueError(msg)
     if (u.determiner == "rule") != (u.rule is not None):
         msg = "judged_unit.rule must be set if and only if determiner == 'rule'"
         raise ValueError(msg)
@@ -192,6 +195,26 @@ def _check_nonneg_int(value: int, label: str, *, minimum: int = 0) -> None:
         raise ValueError(msg)
 
 
+def _validate_counts(counts: dict[str, int], label: str) -> None:
+    for k, v in counts.items():
+        if type(v) is not int or v < 0:
+            msg = f"{label}[{k!r}] must be a non-negative integer, got {v!r}"
+            raise ValueError(msg)
+
+
+def _validate_infill_audits(draft: DossierDraft) -> None:
+    by_unit = {u.unit_no: u for u in draft.judged_units}
+    for a in draft.infill_audits:
+        _check_nonneg_int(a.unit_no, "infill_audit.unit_no")
+        if not a.images:
+            msg = "infill_audit.images must be non-empty"
+            raise ValueError(msg)
+        unit = by_unit.get(a.unit_no)
+        if unit is None or unit.resolution != "infilled" or unit.decision_id != a.decision_id:
+            msg = f"infill_audit unit {a.unit_no} must match an infilled judged_unit with decision_id {a.decision_id}"
+            raise ValueError(msg)
+
+
 def _validate_draft(draft: DossierDraft) -> None:
     if not draft.series_key:
         msg = "dossier.series_key must be non-empty"
@@ -200,20 +223,19 @@ def _validate_draft(draft: DossierDraft) -> None:
     _check_nonneg_int(draft.units, "dossier.units")
     _check_nonneg_int(draft.proposals, "dossier.proposals")
     _check_nonneg_int(draft.segment_version, "dossier.segment_version", minimum=1)
+    _validate_counts(draft.natures, "dossier.natures")
+    _validate_counts(draft.resolutions, "dossier.resolutions")
     if "edit" not in draft.document:
         msg = "dossier.document must contain 'edit'"
         raise edit.EditError(msg)
     edit.validate_edit(draft.document["edit"])
     for u in draft.judged_units:
         _validate_judged_unit(u)
-    for a in draft.infill_audits:
-        _check_nonneg_int(a.unit_no, "infill_audit.unit_no")
-        if not a.images:
-            msg = "infill_audit.images must be non-empty"
-            raise ValueError(msg)
+    _validate_infill_audits(draft)
 
 
 def _row_to_dossier(row: db.Row) -> DossierRow:
+    doc = _parse_json_object(str(row[13]), "dossier.document")
     return DossierRow(
         id=int(row[0]),
         series_key=str(row[1]),
@@ -228,7 +250,7 @@ def _row_to_dossier(row: db.Row) -> DossierRow:
         resolutions=_parse_counts(str(row[10]), "dossier.resolutions"),
         segment_version=int(row[11]),
         ocr_version=None if row[12] is None else str(row[12]),
-        document=_parse_json_object(str(row[13]), "dossier.document"),
+        document=doc,
     )
 
 

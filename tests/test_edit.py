@@ -78,11 +78,14 @@ def test_empty_and_all_valid_ops_round_trip():
         _doc_json({"op": "remove_page", "page": 0, "cause": {"kind": "unit", "unit": 0, "decision": 1, "rule": "r"}}),
         _doc_json({"op": "remove_rows", "page": 0, "rows": [10, 10], "cause": GAP_CAUSE}),
         _doc_json({"op": "remove_rows", "page": 0, "rows": [-1, 10], "cause": GAP_CAUSE}),
-        _doc_json({"op": "blank", "page": 0, "box": [0, 0, 5, 5], "fill": [256, 0, 0], "cause": END_CAUSE}),
+        _doc_json({"op": "blank", "page": 0, "box": [0, 0, 5, 5], "fill": [256, 0, 0], "cause": UNIT_CAUSE}),
+        _doc_json({"op": "blank", "page": 0, "box": [0, 0, 5, 5], "fill": [0, 0, 0], "cause": END_CAUSE}),
         _doc_json(
-            {"op": "blank", "page": 0, "box": [0, 0, 5, 5], "fill": [0, 0, 0], "mask": "bad", "cause": END_CAUSE}
+            {"op": "blank", "page": 0, "box": [0, 0, 5, 5], "fill": [0, 0, 0], "mask": "bad", "cause": UNIT_CAUSE}
         ),
-        _doc_json({"op": "infill", "page": 0, "box": [0, 0, 5, 5], "cause": END_CAUSE}),
+        _doc_json({"op": "infill", "page": 0, "box": [0, 0, 5, 5], "cause": UNIT_CAUSE}),
+        _doc_json({"op": "remove_rows", "page": 0, "rows": [0, 10], "cause": SLICE_CAUSE}),
+        _doc_json({"op": "remove_page", "page": 0, "cause": STITCH_CAUSE}),
         _doc_json({"op": "merge", "page": 1, "sliver": 1, "cause": SLICE_CAUSE}),
         _doc_json({"op": "merge", "page": 1, "sliver": 2, "cause": END_CAUSE}),
         _doc_json({"op": "divide", "pages": 2, "cause": STITCH_CAUSE}),
@@ -173,7 +176,7 @@ def test_normalize_ops_dedups_clips_promotes_and_drops_covered_overlays():
         {"op": "merge", "page": 2, "sliver": 3, "cause": SLICE_CAUSE},
         {"op": "merge", "page": 1, "sliver": 3, "cause": SLICE_CAUSE},
     ]
-    out = edit.normalize_ops(ops, {0: 1000, 1: 1000, 2: 1000, 3: 100})
+    out = edit.normalize_ops(ops, {0: 1000, 1: 1000, 2: 1000, 3: 100}, layout="pages")
     assert edit.check_edit(json.dumps(out)) == out
     assert [op for op in out["ops"] if op["op"] == "remove_page"] == [
         {"op": "remove_page", "page": 0, "cause": UNIT_CAUSE},
@@ -188,6 +191,45 @@ def test_normalize_ops_dedups_clips_promotes_and_drops_covered_overlays():
     assert [op for op in out["ops"] if op["op"] == "merge"] == [
         {"op": "merge", "page": 1, "sliver": 3, "cause": SLICE_CAUSE}
     ]
+
+
+@budget(load="pure")
+def test_normalize_ops_strip_preserves_gap_trim_and_fails_fast():
+    pages: list[edit.PageMeasure] = [{"width": 1000, "height": 1000}, {"width": 1000, "height": 1000}]
+    strip_ops: list[edit.EditOp] = [
+        {"op": "remove_rows", "page": 0, "rows": [0, 600], "cause": UNIT_CAUSE},
+        {"op": "remove_rows", "page": 0, "rows": [600, 1000], "cause": GAP_CAUSE},
+        {"op": "remove_rows", "page": 1, "rows": [0, 1000], "cause": GAP_CAUSE},
+    ]
+    norm = edit.normalize_ops(strip_ops, {0: 1000, 1: 1000}, layout="strip")
+    assert [op["op"] for op in norm["ops"]] == ["remove_rows", "remove_rows", "remove_rows"]
+    assert edit.junk_measure(norm, "strip", pages) == pytest.approx(600.0)
+
+    # Out-of-bounds rows, 2nd divide, unknown merge page, and divide+merge all fail fast.
+    with pytest.raises(edit.EditError, match="out of bounds"):
+        edit.normalize_ops(
+            [{"op": "remove_rows", "page": 0, "rows": [0, 1001], "cause": UNIT_CAUSE}], {0: 1000}, layout="pages"
+        )
+    with pytest.raises(edit.EditError, match="more than 1 divide"):
+        edit.normalize_ops(
+            [
+                {"op": "divide", "pages": None, "cause": STITCH_CAUSE},
+                {"op": "divide", "pages": 2, "cause": RESLICE_CAUSE},
+            ],
+            {0: 1000},
+            layout="pages",
+        )
+    with pytest.raises(edit.EditError, match="unknown page"):
+        edit.normalize_ops([{"op": "merge", "page": 0, "sliver": 99, "cause": SLICE_CAUSE}], {0: 1000}, layout="pages")
+    with pytest.raises(edit.EditError, match="both divide and merge"):
+        edit.normalize_ops(
+            [
+                {"op": "divide", "pages": None, "cause": STITCH_CAUSE},
+                {"op": "merge", "page": 0, "sliver": 1, "cause": SLICE_CAUSE},
+            ],
+            {0: 1000, 1: 100},
+            layout="pages",
+        )
 
 
 @budget(load="pure")
@@ -272,6 +314,20 @@ def test_junk_measure_pages_and_strip():
         edit.junk_measure(doc, "grid", pages)
     with pytest.raises(ValueError, match="out of range"):
         edit.junk_measure({"version": 1, "ops": [{"op": "remove_page", "page": 9, "cause": END_CAUSE}]}, "strip", pages)
+    with pytest.raises(ValueError, match="positive width"):
+        edit.junk_measure(
+            {"version": 1, "ops": [{"op": "remove_page", "page": 0, "cause": UNIT_CAUSE}]},
+            "strip",
+            [{"width": 0, "height": 1000}],
+        )
+    assert (
+        edit.junk_measure(
+            {"version": 1, "ops": [{"op": "remove_page", "page": 0, "cause": GAP_CAUSE}]},
+            "strip",
+            pages,
+        )
+        == 0.0
+    )
 
 
 @budget(load="pure")

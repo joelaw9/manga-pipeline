@@ -19,6 +19,7 @@ EDIT_VERSION = 1
 RESLICE_MIN_N = 2  # local copy of strip.RESLICE_MIN_N so edit.py never imports strip
 BOX_SIDES = 4
 ROW_BOUNDS = 2
+ROW_CLEANUP_REASONS = ("gap_trim", "blank_end", "inter_taken")
 CLEANUP_REASONS: dict[str, "CleanupReason"] = {
     "gap_trim": "gap_trim",
     "blank_end": "blank_end",
@@ -260,12 +261,26 @@ def _validate_mask(raw: Json, box: Sequence[int], label: str) -> str:
     return raw
 
 
+def _check_row_cause(cause: Cause, label: str) -> Cause:
+    if cause["kind"] == "cleanup" and cause["reason"] not in ROW_CLEANUP_REASONS:
+        msg = f"edit {label}.cause cleanup reason must be one of {ROW_CLEANUP_REASONS}, got {cause['reason']!r}"
+        raise EditError(msg)
+    return cause
+
+
+def _check_overlay_cause(cause: Cause, label: str) -> Cause:
+    if cause["kind"] != "unit":
+        msg = f"edit {label}.cause must be kind 'unit', got {cause!r}"
+        raise EditError(msg)
+    return cause
+
+
 def _parse_remove_page(raw: dict[str, Json], label: str) -> RemovePageOp:
     obj = _require_exact_keys(raw, frozenset({"op", "page", "cause"}), label)
     return {
         "op": "remove_page",
         "page": _require_nonneg_int(obj["page"], f"{label}.page"),
-        "cause": _parse_cause(obj["cause"], f"{label}.cause"),
+        "cause": _check_row_cause(_parse_cause(obj["cause"], f"{label}.cause"), label),
     }
 
 
@@ -279,7 +294,7 @@ def _parse_remove_rows(raw: dict[str, Json], label: str) -> RemoveRowsOp:
         "op": "remove_rows",
         "page": _require_nonneg_int(obj["page"], f"{label}.page"),
         "rows": rows,
-        "cause": _parse_cause(obj["cause"], f"{label}.cause"),
+        "cause": _check_row_cause(_parse_cause(obj["cause"], f"{label}.cause"), label),
     }
 
 
@@ -298,7 +313,7 @@ def _parse_blank(raw: dict[str, Json], label: str) -> BlankOp:
         "page": page,
         "box": box,
         "fill": fill,
-        "cause": _parse_cause(obj["cause"], f"{label}.cause"),
+        "cause": _check_overlay_cause(_parse_cause(obj["cause"], f"{label}.cause"), label),
     }
     if "mask" in obj:
         out["mask"] = _validate_mask(obj["mask"], box, f"{label}.mask")
@@ -314,7 +329,7 @@ def _parse_infill(raw: dict[str, Json], label: str) -> InfillOp:
         "page": page,
         "box": box,
         "mask": _validate_mask(obj["mask"], box, f"{label}.mask"),
-        "cause": _parse_cause(obj["cause"], f"{label}.cause"),
+        "cause": _check_overlay_cause(_parse_cause(obj["cause"], f"{label}.cause"), label),
     }
 
 
@@ -526,6 +541,8 @@ def _clip_row_ops(
     ops: Sequence[EditOp],
     removed_pages: dict[int, RemovePageOp],
     page_heights: Mapping[int, int],
+    *,
+    layout: str,
 ) -> tuple[list[RemoveRowsOp], dict[int, list[tuple[int, int]]]]:
     row_ops: list[RemoveRowsOp] = [op for op in ops if op["op"] == "remove_rows" and op["page"] not in removed_pages]
     ordered = [
@@ -541,8 +558,8 @@ def _clip_row_ops(
             msg = f"edit remove_rows names unknown page {p}"
             raise EditError(msg)
         h = page_heights[p]
-        y0, y1 = max(0, op["rows"][0]), min(h, op["rows"][1])
-        if y0 >= y1:
+        y0, y1 = op["rows"]
+        if not (0 <= y0 < y1 <= h):
             msg = f"edit remove_rows {op['rows']!r} is out of bounds for page {p} height {h}"
             raise EditError(msg)
         taken = taken_by_page.setdefault(p, [])
@@ -553,11 +570,13 @@ def _clip_row_ops(
         for a, b in parts:
             taken.append((a, b))
             clipped.append({"op": "remove_rows", "page": p, "rows": [a, b], "cause": op["cause"]})
-    for p, taken in taken_by_page.items():
-        if _interval_covered(0, page_heights[p], taken):
-            causes = causes_by_page[p]
-            cause = next((c for c in causes if c["kind"] == "unit"), causes[0])
-            removed_pages[p] = {"op": "remove_page", "page": p, "cause": cause}
+    # On `strip`, preserve `remove_rows` so `cleanup/gap_trim` attribution is never erased by promotion.
+    if layout == "pages":
+        for p, taken in taken_by_page.items():
+            if _interval_covered(0, page_heights[p], taken):
+                causes = causes_by_page[p]
+                cause = next((c for c in causes if c["kind"] == "unit"), causes[0])
+                removed_pages[p] = {"op": "remove_page", "page": p, "cause": cause}
     surviving = [op for op in clipped if op["page"] not in removed_pages]
     surviving.sort(key=lambda op: (op["page"], op["rows"][0], op["rows"][1]))
     return surviving, taken_by_page
@@ -582,24 +601,44 @@ def _filter_overlays(
     return out
 
 
-def normalize_ops(ops: Sequence[EditOp], page_heights: Mapping[int, int]) -> Edit:
-    """Normalize ops so no row is taken twice, full-page unions promote to `remove_page`, and covered overlays drop.
+def _collect_merge_divide(
+    ops: Sequence[EditOp],
+    removed_pages: Mapping[int, RemovePageOp],
+    page_heights: Mapping[int, int],
+) -> tuple[list[MergeOp], DivideOp | None]:
+    divides = [op for op in ops if op["op"] == "divide"]
+    if len(divides) > 1:
+        msg = "edit holds more than 1 divide op"
+        raise EditError(msg)
+    divide_op = divides[0] if divides else None
+    merges: list[MergeOp] = []
+    for op in ops:
+        if op["op"] != "merge":
+            continue
+        if op["page"] not in page_heights or op["sliver"] not in page_heights:
+            msg = f"edit merge ({op['page']}, {op['sliver']}) names unknown page"
+            raise EditError(msg)
+        if divide_op is not None:
+            msg = "edit cannot hold both divide and merge ops"
+            raise EditError(msg)
+        if op["page"] in removed_pages or op["sliver"] in removed_pages:
+            continue
+        merges.append(op)
+    return merges, divide_op
+
+
+def normalize_ops(ops: Sequence[EditOp], page_heights: Mapping[int, int], *, layout: str) -> Edit:
+    """Normalize ops so no row is taken twice, covered overlays drop, and `pages` full-page unions promote.
 
     Priority for overlapping `remove_rows` on a page: unit ops before cleanup ops, earlier op before later op.
     """
+    if layout not in LAYOUTS:
+        msg = f"layout must be one of {LAYOUTS}, got {layout!r}"
+        raise EditError(msg)
     removed_pages = _collect_removed_pages(ops, page_heights)
-    clipped_rows, taken_by_page = _clip_row_ops(ops, removed_pages, page_heights)
+    clipped_rows, taken_by_page = _clip_row_ops(ops, removed_pages, page_heights, layout=layout)
     overlays = _filter_overlays(ops, removed_pages, taken_by_page, page_heights)
-    divide_op = next((op for op in ops if op["op"] == "divide"), None)
-    merges: list[MergeOp] = (
-        []
-        if divide_op is not None
-        else [
-            op
-            for op in ops
-            if op["op"] == "merge" and op["page"] not in removed_pages and op["sliver"] not in removed_pages
-        ]
-    )
+    merges, divide_op = _collect_merge_divide(ops, removed_pages, page_heights)
     final_ops: list[EditOp] = [
         *[removed_pages[p] for p in sorted(removed_pages)],
         *clipped_rows,
@@ -678,12 +717,17 @@ def _page_at(pages: Sequence[PageMeasure], idx: int, label: str) -> PageMeasure:
     if not (0 <= idx < len(pages)):
         msg = f"{label} index {idx} out of range for {len(pages)} pages"
         raise ValueError(msg)
-    return pages[idx]
+    p = pages[idx]
+    if p["width"] <= 0:
+        msg = f"{label} page {idx} must have positive width, got {p['width']}"
+        raise ValueError(msg)
+    return p
 
 
 def junk_measure(edit: Edit, layout: str, pages: Sequence[PageMeasure]) -> float:
     """Compute the junk measure for an `Edit` (Decisions 4.1 & 4.7).
 
+    `pages` must hold every page of the chapter (cover-named pages included) in download-index order.
     - `pages`: count of `remove_page` ops only (sub-page `remove_rows` count 0).
     - `strip`: per-page rows scaled to `1000 px` width over `remove_page` and `remove_rows`
       (excluding `cleanup/gap_trim`, `blank`, `infill`, `merge`, `divide`).
@@ -696,13 +740,13 @@ def junk_measure(edit: Edit, layout: str, pages: Sequence[PageMeasure]) -> float
     total = 0.0
     for op in edit["ops"]:
         if op["op"] == "remove_page":
+            if op["cause"]["kind"] == "cleanup" and op["cause"]["reason"] == "gap_trim":
+                continue
             p = _page_at(pages, op["page"], "remove_page")
-            if p["width"] > 0:
-                total += p["height"] * SCALE_WIDTH / p["width"]
+            total += p["height"] * SCALE_WIDTH / p["width"]
         elif op["op"] == "remove_rows" and not (
             op["cause"]["kind"] == "cleanup" and op["cause"]["reason"] == "gap_trim"
         ):
             p = _page_at(pages, op["page"], "remove_rows")
-            if p["width"] > 0:
-                total += (op["rows"][1] - op["rows"][0]) * SCALE_WIDTH / p["width"]
+            total += (op["rows"][1] - op["rows"][0]) * SCALE_WIDTH / p["width"]
     return total

@@ -95,13 +95,14 @@ def test_save_load_latest_and_edit_for_chapter(tmp_path: Path):
 
         judged = (
             JudgedUnitDraft(0, "signature", "sig0", "content", "claude", decision_id=10),
-            JudgedUnitDraft(1, "signature", "sig1", "junk", "rule", rule="rule:domain-junk", resolution="removed"),
+            JudgedUnitDraft(1, "signature", "sig1", "junk", "claude", decision_id=11, resolution="infilled"),
             JudgedUnitDraft(
                 2, "signature", "sig2", "contains junk", "human", decision_id=12, resolution="kept", note="mixed"
             ),
             JudgedUnitDraft(3, "template", "tpl3", "contains junk", "human", decision_id=13, resolution=None),
+            JudgedUnitDraft(4, "signature", "sig4", "junk", "rule", rule="rule:domain-junk", resolution="removed"),
         )
-        audits = (InfillAuditDraft(1, 10, "infill-audit/1-1-1"),)
+        audits = (InfillAuditDraft(1, 11, "infill-audit/1-1-1"),)
         ed1: edit.Edit = {
             "version": 1,
             "ops": [
@@ -132,13 +133,14 @@ def test_save_load_latest_and_edit_for_chapter(tmp_path: Path):
         assert dossier_store.edit_for_chapter(conn, cid) == edit.empty_edit()
 
         loaded_units = dossier_store.load_judged_units(conn, id1)
-        assert len(loaded_units) == 4
-        assert loaded_units[1].rule == "rule:domain-junk"
+        assert len(loaded_units) == 5
+        assert loaded_units[1].resolution == "infilled"
         assert loaded_units[2].resolution == "kept"
         assert loaded_units[3].resolution is None
+        assert loaded_units[4].rule == "rule:domain-junk"
 
         loaded_audits = dossier_store.load_infill_audits(conn, id1)
-        assert loaded_audits == [dossier_store.InfillAuditRow(id1, 1, 10, "infill-audit/1-1-1", None, None)]
+        assert loaded_audits == [dossier_store.InfillAuditRow(id1, 1, 11, "infill-audit/1-1-1", None, None)]
 
 
 @budget(load="db")
@@ -161,6 +163,7 @@ def test_save_load_latest_and_edit_for_chapter(tmp_path: Path):
         ),
         (JudgedUnitDraft(0, "signature", "k", "junk", "rule", resolution="removed"), "if and only if"),
         (JudgedUnitDraft(0, "signature", "k", "junk", "claude", rule="r", resolution="removed"), "if and only if"),
+        (JudgedUnitDraft(0, "signature", "k", "junk", "rule", rule="", resolution="removed"), "non-empty"),
     ],
 )
 def test_save_dossier_validates_judged_unit_invariants(tmp_path: Path, bad: JudgedUnitDraft, pattern: str):
@@ -169,6 +172,28 @@ def test_save_dossier_validates_judged_unit_invariants(tmp_path: Path, bad: Judg
         _, cid = _seed(conn)
         with db.transaction(conn), pytest.raises(ValueError, match=pattern):
             dossier_store.save_dossier(conn, _draft(cid, judged=(bad,)))
+
+
+@budget(load="db")
+def test_save_dossier_validates_counts_and_infill_audit_links(tmp_path: Path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        _, cid = _seed(conn)
+        bad_counts = _draft(cid)._replace(natures={"junk": -1})
+        with db.transaction(conn), pytest.raises(ValueError, match="non-negative integer"):
+            dossier_store.save_dossier(conn, bad_counts)
+
+        bad_bool = _draft(cid)._replace(resolutions={"removed": True})
+        with db.transaction(conn), pytest.raises(ValueError, match="non-negative integer"):
+            dossier_store.save_dossier(conn, bad_bool)
+
+        bad_audit = _draft(
+            cid,
+            judged=(JudgedUnitDraft(0, "signature", "k", "junk", "claude", decision_id=5, resolution="removed"),),
+            audits=(InfillAuditDraft(0, 5, "infill-audit/0-0-0"),),
+        )
+        with db.transaction(conn), pytest.raises(ValueError, match="infilled judged_unit"):
+            dossier_store.save_dossier(conn, bad_audit)
 
 
 @budget(load="db")
@@ -203,26 +228,28 @@ def test_delete_unnamed_retains_all_four_predicates_and_returns_audit_paths(tmp_
             download_path="/dl/alpha-done.cbz",
         )
         with db.transaction(conn):
+            infill_u = (JudgedUnitDraft(0, "signature", "k", "junk", "claude", decision_id=1, resolution="infilled"),)
             keep_current = dossier_store.save_dossier(
-                conn, _draft(done_cid, audits=(InfillAuditDraft(0, 1, "infill-audit/current"),))
+                conn, _draft(done_cid, judged=infill_u, audits=(InfillAuditDraft(0, 1, "infill-audit/current"),))
             )
             keep_previous = dossier_store.save_dossier(
-                conn, _draft(None, audits=(InfillAuditDraft(0, 1, "infill-audit/prev"),))
+                conn, _draft(None, judged=infill_u, audits=(InfillAuditDraft(0, 1, "infill-audit/prev"),))
             )
             keep_pending = dossier_store.save_dossier(
-                conn, _draft(None, audits=(InfillAuditDraft(0, 1, "infill-audit/pending"),))
+                conn, _draft(None, judged=infill_u, audits=(InfillAuditDraft(0, 1, "infill-audit/pending"),))
             )
             keep_open = dossier_store.save_dossier(
-                conn, _draft(open_cid, audits=(InfillAuditDraft(0, 1, "infill-audit/open"),))
+                conn, _draft(open_cid, judged=infill_u, audits=(InfillAuditDraft(0, 1, "infill-audit/open"),))
             )
             drop_done = dossier_store.save_dossier(
-                conn, _draft(done_cid, audits=(InfillAuditDraft(0, 1, "infill-audit/drop-done"),))
+                conn, _draft(done_cid, judged=infill_u, audits=(InfillAuditDraft(0, 1, "infill-audit/drop-done"),))
             )
             drop_stale_prev = dossier_store.save_dossier(
-                conn, _draft(None, audits=(InfillAuditDraft(0, 1, "infill-audit/drop-stale-prev"),))
+                conn,
+                _draft(None, judged=infill_u, audits=(InfillAuditDraft(0, 1, "infill-audit/drop-stale-prev"),)),
             )
             drop_orphan = dossier_store.save_dossier(
-                conn, _draft(None, audits=(InfillAuditDraft(0, 1, "infill-audit/drop-orphan"),))
+                conn, _draft(None, judged=infill_u, audits=(InfillAuditDraft(0, 1, "infill-audit/drop-orphan"),))
             )
 
         _add_published(conn, sid, "lib/1.cbz", junk_dossier=keep_current)
@@ -252,6 +279,23 @@ def test_delete_unnamed_retains_all_four_predicates_and_returns_audit_paths(tmp_
             previous=None,
             previous_values={"before": {"junk_dossier": drop_stale_prev}},
         )
+        # JSON null inside previous_values / pending_copy must not break the bigint cast.
+        _add_published(
+            conn,
+            sid,
+            "lib/5.cbz",
+            previous="retention/null.cbz",
+            previous_values={"before": {"junk_dossier": None}},
+            pending_path="lib/5.cbz",
+            pending_staged="staging/5.cbz",
+            pending_step=0,
+            pending_size=120,
+            pending_volume_source="none",
+            pending_copy={"values": {"junk_dossier": None}},
+        )
+
+        with pytest.raises(RuntimeError, match="transaction"):
+            dossier_store.delete_unnamed(conn)
 
         with db.transaction(conn):
             removed_audits = dossier_store.delete_unnamed(conn)
