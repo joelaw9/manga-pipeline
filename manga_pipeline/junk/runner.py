@@ -529,7 +529,7 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
         wording = ev.wording if ev is not None else None
         unit_height = ev.unit_height if ev is not None else None
         offered = uid in state.offered_by_id
-        if (u := by_id.get(uid)) is not None:
+        if (u := by_id.get(uid) or (state.all_units_by_id.get(uid) if is_d18 else None)) is not None:
             extra: list[decision_store.KeySpec] = []
             if u["kind"] == "leaf" and (block_id := state.margined_leaves.get(uid)) is not None:
                 blk = by_id.get(block_id) or state.all_units_by_id.get(block_id)

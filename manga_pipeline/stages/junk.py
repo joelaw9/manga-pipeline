@@ -773,8 +773,7 @@ def _question_outcome(
                 qd.folder not in rendered
                 and question_store.find_open(conn, qd.series_key, qd.key_kind, qd.key_value) is None
             ):
-                msg = "its questions changed, ready again"
-                raise errors.RecordRetryError(msg)
+                raise question_store.QuestionsChanged
         q_ids = tuple(dict.fromkeys(question_store.open_or_join(conn, qd, db.now(conn))[0].id for qd in q_drafts))
         scan_store.save_scan(conn, scan_row._replace(questions=q_ids, document=doc))
         scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)

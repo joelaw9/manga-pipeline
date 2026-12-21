@@ -22,7 +22,7 @@ from typing import NamedTuple, TypedDict
 
 from PIL import Image, ImageDraw
 
-from manga_pipeline import config, db, images, strip
+from manga_pipeline import config, db, errors, images, strip
 from manga_pipeline.db import sql
 from manga_pipeline.junk import canvas, decision_store, marks, sheet_draw
 from manga_pipeline.replies import Json
@@ -30,6 +30,14 @@ from manga_pipeline.replies import Json
 DECIDED = "decided"
 INFILL_AUDIT = "infill-audit"
 RESERVED_DIRS = frozenset({DECIDED, INFILL_AUDIT})
+
+
+class QuestionsChanged(errors.RecordRetryError):
+    """Raised when an open question changed between `find_open` and `record_questions`."""
+
+    reason = "its questions changed"
+
+
 UNIT_WIDTH = 1000
 CONTEXT_PX = 700
 CLOSED_KEEP = timedelta(hours=1)
@@ -626,17 +634,23 @@ def wash_canvas_ranges(
     lp: canvas.CanvasPage,
     removed: Sequence[QuestionRemovedRange],
 ) -> Image.Image:
-    """Wash any `removed` canvas row ranges overlapping `lp` grey onto `im` (resized to `im.height`)."""
+    """Wash any `removed` canvas row ranges overlapping `lp` grey onto a copy of `im` (merged, non-overlapping)."""
     pbot = lp["top"] + lp["th"]
     if not removed or lp["th"] <= 0:
         return im
-    overlapping = [
+    overlapping = sorted(
         (max(lp["top"], r["start"]), min(pbot, r["end"])) for r in removed if r["end"] > lp["top"] and r["start"] < pbot
-    ]
+    )
     if not overlapping:
         return im
+    merged: list[tuple[int, int]] = []
+    for a, b in overlapping:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
     pg = sheet_draw.SheetPage(lp["top"], pbot, im.height / lp["th"], im.height)
-    return sheet_draw.washed(im, pg, overlapping)
+    return sheet_draw.washed(im.copy(), pg, merged)
 
 
 def render_page_context(

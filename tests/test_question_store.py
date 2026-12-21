@@ -553,6 +553,17 @@ def test_render_page_context_washes_removed_ranges_and_refuses_unknown_page(tmp_
     top_px = ctx.getpixel((ctx.width // 2, 20))
     bot_px = ctx.getpixel((ctx.width // 2, ctx.height - 20))
     assert top_px != bot_px, f"removed top band should be washed grey relative to live bottom: {top_px} vs {bot_px}"
+    # Calling wash_canvas_ranges must not mutate the input image and must merge overlapping ranges (single wash).
+    original = Image.new("RGB", (200, 400), (255, 0, 0))
+    ov: list[question_store.QuestionRemovedRange] = [
+        {"start": 0, "end": 120, "label": "d1"},
+        {"start": 60, "end": 180, "label": "d2"},
+    ]
+    washed_once = question_store.wash_canvas_ranges(original, cv.pages[0], ov)
+    assert original.getpixel((100, 90)) == (255, 0, 0), "wash_canvas_ranges must not mutate input image"
+    assert washed_once.getpixel((100, 90)) == washed_once.getpixel((100, 30)), (
+        "overlapping removed ranges must merge before washing so overlap is washed only once"
+    )
     with pytest.raises(ValueError, match="page 99 not in canvas"):
         question_store.render_page_context(cv, 99)
 

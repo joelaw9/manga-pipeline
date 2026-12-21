@@ -1571,7 +1571,7 @@ def test_a_chapter_joining_a_question_cleaned_up_meanwhile_stays_ready_then_writ
         "SELECT status, attempts, last_error, retry_after FROM chapter WHERE identity LIKE '%%\"3\"%%'"
     )
     assert third == ("ready", 0, None, None), "a deleted question leaves the chapter ready with no attempt or pause"
-    assert "its state changed, ready again" in caplog.text
+    assert "its questions changed, ready again" in caplog.text
     monkeypatch.setattr(question_store, "find_open", real_find)
     site.parts()
     assert [c[1:] for c in site.chapters()] == [("waiting", "junk_decision")] * 2
