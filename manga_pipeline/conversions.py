@@ -299,13 +299,11 @@ def _rebuild_one(
         ).fetchone()
         if ok is None:
             return None, _passing(cfg, conn, file_id, offers)
-        if offers and offer.series_layout(conn, file["series_id"]) == "strip":
-            return None, "its series is a strip: junk cut cuts strips (no page is offered)"
         chapter_id = workflow.add_chapter(conn, new)
         if chapter_id is None:
             return None, "queued"
-        for page in offers:  # a new chapter: no junk scan to delete
-            offer.write_page_offer(conn, chapter_id, digest, page, None)
+        for page in offers:  # a new chapter: no open scan to delete
+            offer.write_page_offer(conn, chapter_id, digest, page, offer.OfferRegion("page"))
     if not adopted:
         _touch_original(source)
     return chapter_id, ""

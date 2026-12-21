@@ -63,6 +63,7 @@ REASON_QR = "qr"
 REASON_SEMANTIC = "semantic"
 REASON_WORDING_SIZE = "wording_size_mismatch"
 REASON_PAGE_END_TEXT = "page_end_text"
+REASON_OFFERED = "offered"
 
 _DEFAULT_FILL = (255, 255, 255)
 
@@ -121,6 +122,7 @@ class ProposeOptions(NamedTuple):
     precomputed_extras: propose_lookup.PageScanExtras | None = None
     prior_judgements: Mapping[int, propose_lookup.Judgement] | None = None
     prior_credit_start: int | None = None
+    offered_ids: frozenset[int] = frozenset()
 
 
 class ProposeResult(NamedTuple):
@@ -401,6 +403,9 @@ def _cheap_reasons(
     _beside_taken_reasons(units, lookup, opts, cv.width, reasons)
     _shape_outlier_reasons(cv, units, judgements, opts, reasons)
     _last_page_plain_colour_reason(cv, units, lookup.extras, judgements, reasons)
+    for uid in opts.offered_ids:
+        if uid not in judgements:
+            _add_reason(reasons, uid, REASON_OFFERED)
     return reasons
 
 
@@ -749,7 +754,7 @@ def _filter_art_page_end(
             and not ev.domain_hit
             and not ev.qr_junk
         ):
-            kept = [r for r in reasons[uid] if r == REASON_RECURRING]
+            kept = [r for r in reasons[uid] if r in (REASON_RECURRING, REASON_OFFERED)]
             if kept:
                 reasons[uid] = kept
             else:

@@ -417,7 +417,7 @@ def test_rebuild_touches_original_and_export_purge_protects_it_while_open(world)
 
 
 def offers_of(world):
-    return world.rows("SELECT chapter_id, page, content_digest FROM junk_offer ORDER BY page")
+    return world.rows("SELECT chapter_id, page, content_digest FROM offer ORDER BY page")
 
 
 @pytest.mark.skip(reason="ported in Phase 5")
@@ -459,15 +459,16 @@ def test_a_page_the_original_cannot_offer_lists_the_file_and_queues_nothing(worl
 
 
 @budget(load="db", seconds=30)
-def test_an_offer_on_a_strip_series_lists_the_file(world):
+def test_an_offer_on_a_strip_series_queues_a_whole_page_offer(world):
     row = published(world, data=pages_cbz(1))
     world.rows("UPDATE series_conversion SET layout = 'strip' RETURNING 1")
     queued, listed = rebuild_offering(world, [row["id"]], [0])
-    assert (queued, listed) == (
-        [],
-        [f"file {row['id']}: its series is a strip: junk cut cuts strips (no page is offered)"],
-    )
-    assert offers_of(world) == [], "nothing is offered"
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"])
+    assert (queued, listed) == ([f"file {row['id']}: rebuild chapter {chapter_id}, offered pages 0"], [])
+    digest = archive.pages_digest(config.to_local(world.cfg, row["original"]))
+    assert world.rows("SELECT chapter_id, page, content_digest, region FROM offer ORDER BY page") == [
+        (chapter_id, 0, digest, '{"kind": "page"}')
+    ], "rebuild writes whole-page offer rows for strip series too"
 
 
 @budget(load="db", seconds=30)
@@ -697,24 +698,37 @@ def test_an_offer_on_a_dropped_adopted_file_uses_the_library_files_digest(world)
 
 @budget(load="db", seconds=20)
 @pytest.mark.parametrize(
-    ("page", "cover", "strip_", "why"),
+    ("page", "cover", "why"),
     [
-        (8, False, False, "offered page 8 is out of range (0..7)"),
-        (0, True, False, "offered page 0 is a cover page"),
-        (0, False, True, "its series is a strip: junk cut cuts strips (no page is offered)"),
+        (8, False, "offered page 8 is out of range (0..7)"),
+        (0, True, "offered page 0 is a cover page"),
     ],
-    ids=["out-of-range", "cover", "strip"],
+    ids=["out-of-range", "cover"],
 )
-def test_an_invalid_offer_or_strip_series_on_a_dropped_adopted_file_is_refused(world, page, cover, strip_, why):
+def test_an_invalid_offer_on_a_dropped_adopted_file_is_refused(world, page, cover, why):
     before = dropped_adopted(world, data=pages_cbz(1, cover=cover))
-    if strip_:
-        world.rows("UPDATE series_conversion SET layout = 'strip' RETURNING 1")
     queued, listed = rebuild_offering(world, [before["id"]], [page])
     assert queued == []
     assert len(listed) == 1
     assert why in listed[0], listed
     assert world.rows("SELECT 1 FROM chapter WHERE status <> 'done'") == [], "nothing is queued"
     assert offers_of(world) == [], "nothing is offered"
+
+
+@budget(load="db", seconds=20)
+@pytest.mark.parametrize("layout", ["pages", "strip"])
+def test_rebuild_with_offers_writes_redesigned_offer_rows_for_both_layouts(world, layout):
+    """`conversions.rebuild(..., offers=...)` writes `offer` rows with `page` region on both `pages` and `strip`."""
+    row = published(world, data=pages_cbz(1))
+    world.rows("UPDATE series_conversion SET layout = %s RETURNING 1", layout)
+    queued, listed = rebuild_offering(world, [row["id"]], [2, 0])
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"])
+    assert (queued, listed) == ([f"file {row['id']}: rebuild chapter {chapter_id}, offered pages 0, 2"], [])
+    digest = archive.pages_digest(config.to_local(world.cfg, row["original"]))
+    assert world.rows("SELECT chapter_id, page, content_digest, region FROM offer ORDER BY page") == [
+        (chapter_id, 0, digest, '{"kind": "page"}'),
+        (chapter_id, 2, digest, '{"kind": "page"}'),
+    ]
 
 
 @budget(load="db", seconds=20)

@@ -27,7 +27,9 @@ def _junk(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         return early
     result = junk.run(ctx, chapter)
     if isinstance(result, junk.Finished):
-        return chapter_checks.after_junk(ctx, chapter, result.edit, result.done, result.closed)
+        return chapter_checks.after_junk(
+            ctx, chapter, result.edit, chapter_checks.JunkHooks(result.done, result.closed, result.claim_dir)
+        )
     return result
 
 

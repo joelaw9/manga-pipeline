@@ -34,7 +34,6 @@ from manga_pipeline.junk import (
     runner,
     scan_store,
     segment,
-    store,
 )
 from manga_pipeline.replies import suwayomi as suwayomi_replies
 
@@ -184,7 +183,7 @@ def _fetch(s: Sampling, file_id: int, chapter_id: int) -> tuple[Path, list[Path]
 
 def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> SampleJunk:
     """Segment and decide the sample's pages with the series' stored decisions, writing nothing."""
-    conn, key = s.ctx.conn, store.series_key(s.series)
+    conn, key = s.ctx.conn, decision_store.series_key(s.series)
     decisions = decision_store.Decisions(conn, key)
     names = [p.name for p in paths]
     sizes = [(m["width"], m["height"]) for m in pages]

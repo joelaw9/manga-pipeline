@@ -53,6 +53,7 @@ from manga_pipeline.junk import (
     anchored,
     auto_rules,
     candidates,
+    canvas,
     chapter_scan,
     decision_store,
     dossier_store,
@@ -61,8 +62,10 @@ from manga_pipeline.junk import (
     marks,
     ml_scorer,
     ocr,
+    offer,
     propose,
     propose_lookup,
+    question_store,
     runner,
     scan_store,
     segment,
@@ -86,6 +89,7 @@ class Finished:
     edit: edit.Edit
     done: workflow.Done
     closed: Callable[[db.Connection], None]
+    claim_dir: Path | None = None
 
 
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES | Finished:
@@ -97,7 +101,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES | Finished:
         msg = f"chapter {chapter['id']} has no content digest"
         raise ValueError(msg)
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
-    key = store.series_key(series)
+    key = decision_store.series_key(series)
     try:
         synced_layout = _sync_override_layout(ctx, series["id"], series["rules_key"])
     except volumes.VolumeError as e:
@@ -124,8 +128,8 @@ def want_clip_sha(cfg: config.Config) -> str:
 
 
 def fit_unit_rgb(im: Image.Image) -> NDArray[np.uint8]:
-    """Return the unit as `candidates.write_images` stores it (`decided/unit.png`), as RGB: features match training."""
-    return np.asarray(candidates.fit(im).convert("RGB"), dtype=np.uint8)
+    """Return the unit as `question_store.write_images` stores it (`decided/unit.png`), as RGB."""
+    return np.asarray(question_store.fit_unit(im).convert("RGB"), dtype=np.uint8)
 
 
 # ---------------------------------------------------------------- pages on local disk
@@ -532,6 +536,7 @@ def _run_options(ctx: workflow.Context, chapter: db.Row, key: str, rcfg: _RunCon
         audit_folder_prefix=f"ch-{chapter['id']}-{chapter['claim_count']}"
         if rcfg.audit_scratch_dir is not None
         else None,
+        offers=offer.chapter_offers(ctx.conn, chapter["id"], chapter["content_digest"]),
     )
 
 
@@ -638,6 +643,146 @@ class _DecideTarget(NamedTuple):
     key: str
     scan_row: scan_store.ScanRow
     claim_dir: Path
+    seg: segment.SegmentResult
+
+
+def _render_question_images(
+    cfg: config.Config,
+    chapter_id: int,
+    seg: segment.SegmentResult,
+    key: str,
+    target: tuple[runner.WaitingQuestion, str],
+) -> None:
+    """Render and write `unit.png`, `context.png`, and `info.json` on the edited-so-far canvas."""
+    q, q_folder = target
+    cv = seg.cv
+    if q.box is not None:
+        lp = next((p for p in cv.pages if p["page"] == q.page), None)
+        if lp is None:
+            msg = f"chapter {chapter_id}: page {q.page} not in canvas"
+            raise ValueError(msg)
+        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        x0, y0, x1, y1 = q.box
+        unit_im = page_im.crop((x0, y0, x1, y1))
+        context_im = question_store.render_page_context(cv, q.page, q.box, page_im=page_im, removed=q.removed_ranges)
+    elif cv.layout == "pages" and q.unit_kind == "leaf":
+        lp = next((p for p in cv.pages if p["page"] == q.page), None)
+        if lp is None:
+            msg = f"chapter {chapter_id}: page {q.page} not in canvas"
+            raise ValueError(msg)
+        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        unit_im = question_store.wash_canvas_ranges(page_im, lp, q.removed_ranges)
+        context_im = question_store.render_page_context(cv, q.page, page_im=page_im, removed=q.removed_ranges)
+    else:
+        r0, r1 = q.rows
+        lo = max(0, r0 - question_store.CONTEXT_PX)
+        hi = min(cv.height, r1 + question_store.CONTEXT_PX)
+        if hi <= lo:
+            unit_im = Image.new("RGB", (max(1, cv.width), 1), "white")
+            context_im = unit_im
+        else:
+            ctx_strip = _render_canvas_rows(cv, lo, hi)
+            u_top = max(0, r0 - lo)
+            u_bot = max(u_top + 1, min(ctx_strip.height, r1 - lo))
+            unit_im = ctx_strip.crop((0, u_top, ctx_strip.width, u_bot))
+            context_im = question_store.render_strip_context(ctx_strip, (lo, hi), (r0, r1), q.removed_ranges)
+    info: question_store.QuestionInfo = {
+        "series": key,
+        "unit_kind": q.unit_kind,
+        "ground": q.ground,
+        "zone": q.zone,
+        "reasons": list(q.reasons),
+        "text": q.ocr_text,
+        "wording": q.wording,
+        "unit_height": q.unit_height,
+        "chapters": 1,
+        "position": {
+            "chapter": chapter_id,
+            "page": q.page,
+            "rows": list(q.rows),
+            "box": list(q.box) if q.box is not None else None,
+        },
+        "removed": list(q.removed_ranges),
+        "cited": list(q.cited),
+    }
+    question_store.write_images(cfg, q_folder, unit_im, context_im, info)
+
+
+def _render_canvas_rows(cv: canvas.Canvas, lo: int, hi: int) -> Image.Image:
+    """Render canvas rows `[lo, hi)` at `cv.width` onto a white RGB image."""
+    out = Image.new("RGB", (max(1, cv.width), max(1, hi - lo)), "white")
+    for lp in cv.pages:
+        ptop = lp["top"]
+        pbot = ptop + lp["th"]
+        if pbot <= lo or ptop >= hi or lp["th"] <= 0:
+            continue
+        im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        if im.width != cv.width or im.height != lp["th"]:
+            im = im.resize((cv.width, lp["th"]))
+        y0 = max(lo, ptop) - ptop
+        y1 = min(hi, pbot) - ptop
+        if y1 > y0:
+            out.paste(im.crop((0, y0, cv.width, y1)), (0, max(lo, ptop) - lo))
+    return out
+
+
+def _question_outcome(
+    ctx: workflow.Context,
+    chapter: db.Row,
+    target: _DecideTarget,
+    res: runner.RunResult,
+) -> workflow.OUTCOMES:
+    key, scan_row, _, seg = target
+    q_drafts = [
+        question_store.QuestionDraft(
+            series_key=key,
+            key_kind=q.key_kind,
+            key_value=q.key_value,
+            reasons=q.reasons,
+            folder=question_store.folder_name(int(chapter["id"]), int(chapter["claim_count"]), q.unit_id),
+            meta=question_store.QuestionMeta(
+                unit_kind=q.unit_kind,
+                found_by=q.found_by,
+                extra_keys=q.extra_keys,
+                spot_reps=q.spot_reps,
+            ),
+            offered=q.offered,
+            unsure=q.unsure,
+        )
+        for q in res.questions
+    ]
+    limit = int(ctx.cfg["junk"]["review_limit"])
+    held_reasons: list[str] = [res.reason] if (res.status == "needs_human" and res.reason) else []
+    rendered: set[str] = set()
+    for q, qd in zip(res.questions, q_drafts, strict=True):
+        existing = question_store.find_open(ctx.conn, qd.series_key, qd.key_kind, qd.key_value)
+        if existing is None:
+            _render_question_images(ctx.cfg, int(chapter["id"]), seg, key, (q, qd.folder))
+            rendered.add(qd.folder)
+        elif not qd.unsure and (existing.unsure or existing.reviews >= limit):
+            held_reasons.append(f"junk question {existing.id} held for human review")
+    doc: dict[str, Json] = {
+        **scan_row.document,
+        "waiting_keys": [[k, v] for k, v in res.waiting_keys],
+        "waiting_units": _waiting_units_to_doc(res.waiting_units),
+    }
+
+    def record_questions(conn: db.Connection) -> None:
+        for qd in q_drafts:
+            if (
+                qd.folder not in rendered
+                and question_store.find_open(conn, qd.series_key, qd.key_kind, qd.key_value) is None
+            ):
+                raise question_store.QuestionsChanged
+        q_ids = tuple(dict.fromkeys(question_store.open_or_join(conn, qd, db.now(conn))[0].id for qd in q_drafts))
+        scan_store.save_scan(conn, scan_row._replace(questions=q_ids, document=doc))
+        scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
+        scan_store.write_repeating_keys(conn, key, res.repeating_keys)
+        _refill(conn, chapter, key, res.proposal_count)
+
+    if held_reasons:
+        return workflow.NeedsHuman(held_reasons[0], record=record_questions)
+    return workflow.Waiting("junk_decision", {"proposals": res.proposal_count}, record=record_questions)
 
 
 def _decide_outcome(
@@ -646,8 +791,8 @@ def _decide_outcome(
     target: _DecideTarget,
     res: runner.RunResult,
 ) -> workflow.OUTCOMES | Finished:
-    key, scan_row, claim_dir = target
-    if res.status == "needs_human":
+    key, _, claim_dir, _ = target
+    if res.status == "needs_human" and not res.questions:
         reason = res.reason or "junk stage failed"
 
         def hold(conn: db.Connection) -> None:
@@ -658,21 +803,8 @@ def _decide_outcome(
 
         return workflow.NeedsHuman(reason, record=hold)
 
-    if res.status == "waiting":
-        doc: dict[str, Json] = {
-            **scan_row.document,
-            "waiting_keys": [[k, v] for k, v in res.waiting_keys],
-            "waiting_units": _waiting_units_to_doc(res.waiting_units),
-        }
-        updated_scan = scan_row._replace(document=doc)
-
-        def wait(conn: db.Connection) -> None:
-            scan_store.save_scan(conn, updated_scan)
-            scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
-            scan_store.write_repeating_keys(conn, key, res.repeating_keys)
-            _refill(conn, chapter, key, res.proposal_count)
-
-        return workflow.Waiting("junk_decision", {"proposals": res.proposal_count}, record=wait)
+    if res.status == "waiting" or (res.status == "needs_human" and res.questions):
+        return _question_outcome(ctx, chapter, target, res)
 
     if res.edit is None or res.dossier is None:
         msg = f"chapter {chapter['id']}: runner returned done without edit or dossier"
@@ -695,10 +827,9 @@ def _decide_outcome(
         scan_store.write_repeating_keys(conn, key, res.repeating_keys)
         _refill(conn, chapter, key, 0)
         _delete_open_scans(conn, chapter["id"])
-        shutil.rmtree(claim_dir, ignore_errors=True)
 
     done = workflow.Done(record=done_record, after_commit=after_commit if audit_files else None)
-    return Finished(res.edit, done, closed)
+    return Finished(res.edit, done, closed, claim_dir=claim_dir if audit_files else None)
 
 
 class _DecideInput(NamedTuple):
@@ -760,11 +891,11 @@ def _decide_pass(
         )
         res = runner.run_chapter(seg, decisions, opts, scan=scan_obj)
         keep_claim_dir = res.status == "done" and bool(res.audit_files)
+        return _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent, seg), res)
     finally:
         shutil.rmtree(pages_dir, ignore_errors=True)
         if not keep_claim_dir:
             shutil.rmtree(work.parent, ignore_errors=True)
-    return _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent), res)
 
 
 def _unit_decided(decisions: decision_store.Decisions, wu: runner.WaitingUnit) -> bool:
@@ -785,12 +916,38 @@ def _unit_decided(decisions: decision_store.Decisions, wu: runner.WaitingUnit) -
         return True
 
 
+def _questions_wait_state(
+    ctx: workflow.Context,
+    scan_row: scan_store.ScanRow,
+    decisions: decision_store.Decisions,
+) -> bool | workflow.NeedsHuman:
+    """Return NeedsHuman if any waited open question is unsure/at review limit, True if any closed/answered."""
+    if not scan_row.questions:
+        return False
+    limit = int(ctx.cfg["junk"]["review_limit"])
+    q_rows = question_store.open_by_ids(ctx.conn, scan_row.questions)
+    if len(q_rows) < len(set(scan_row.questions)):
+        return True
+    offer_states = question_store.active_d18_offers(ctx.conn, [qr.id for qr in q_rows if qr.offered and qr.unsure])
+    if any(
+        qr.closed_at is not None or not question_store.is_open(qr, decisions, offer_state=offer_states.get(qr.id))
+        for qr in q_rows
+    ):
+        return True
+    for qr in q_rows:
+        if qr.unsure or qr.reviews >= limit:
+            why = "marked unsure" if qr.unsure else f"reached review limit ({limit})"
+            return workflow.NeedsHuman(f"junk question {qr.id} {why}")
+    return False
+
+
 def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflow.NeedsHuman:
     """Return whether the junk_decision wait is over (SPEC "Junk decisions"): True, NeedsHuman or False.
 
     Over (True) when the chapter's `scan` row is missing or stale (it rescans), its stored `page_aspect` changed,
-    `waiting_units` is empty, or any waiting unit now matches `decision_store.Decisions.decide_unit` (matching
-    `propose_lookup.lookup_units` exactly).
+    both `waiting_units` and `questions` are empty, any waited question is answered/closed, or any waiting unit now
+    matches `decision_store.Decisions.decide_unit`. Returns `NeedsHuman` (keeping `scan`) when any waited open
+    question is `unsure` or at `junk.review_limit`.
     """
     series = db.one_row(ctx.conn, "SELECT id, rules_key FROM series WHERE id = %s", (chapter["series_id"],))
     try:
@@ -798,25 +955,27 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
     except volumes.VolumeError as e:
         return workflow.NeedsHuman(str(e))
     emb_ver = want_clip_sha(ctx.cfg) or None
-    if not scan_store.is_current(
+    current = scan_store.is_current(
         ctx.conn,
         chapter["id"],
         segment_version=segment.SEGMENT_VERSION,
         ocr_version=ocr.OCR_VERSION,
         embedding_version=emb_ver,
-    ):
-        return True
-    scan_row = scan_store.load_scan(ctx.conn, chapter["id"])
+    )
+    scan_row = scan_store.load_scan(ctx.conn, chapter["id"]) if current else None
     if scan_row is None:
         return True
-    if scan_row.layout == "pages":
-        current_aspects = plan.series_layout(ctx.conn, series["id"]).page_aspect or None
-        if current_aspects != (scan_row.document.get("aspects") or None):
-            return True
+    if scan_row.layout == "pages" and (
+        (plan.series_layout(ctx.conn, series["id"]).page_aspect or None) != (scan_row.document.get("aspects") or None)
+    ):
+        return True
     waiting = _waiting_units_from_doc(scan_row.document.get("waiting_units"))
-    if not waiting:
+    if not waiting and not scan_row.questions:
         return True
     decisions = decision_store.Decisions(ctx.conn, scan_row.series_key)
+    q_state = _questions_wait_state(ctx, scan_row, decisions)
+    if q_state is not False:
+        return q_state
     return any(_unit_decided(decisions, wu) for wu in waiting)
 
 

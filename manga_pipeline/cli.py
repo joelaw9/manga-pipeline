@@ -725,16 +725,18 @@ def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Offer a page of a page chapter as a junk candidate, or withdraw the offer (`junk offer`).
+    """Offer a page or row range of a chapter as a question, or withdraw the offer (`junk offer`).
 
     --dry-run checks and prints on a read-only connection: it writes nothing and applies no schema step.
     """
+    region = offer.parse_range(args.range) if args.range is not None else None
     with (_read_only if args.dry_run else _database)(cfg, "offer") as conn:
         if args.withdraw:
-            _lines(offer.withdraw(conn, args.chapter, args.page, dry_run=args.dry_run))
+            _lines(offer.withdraw(conn, args.chapter, args.page, region=region, dry_run=args.dry_run))
         else:
             limit = cfg["junk"]["review_limit"]
-            _lines(offer.offer(conn, args.chapter, args.page, limit, dry_run=args.dry_run))
+            target = region if region is not None else offer.OfferRegion("page")
+            _lines(offer.offer(conn, args.chapter, args.page, limit, offer.OfferOptions(target, dry_run=args.dry_run)))
 
 
 def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1514,16 +1516,22 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     inspect_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
     inspect_.add_argument("page", nargs="?", type=int, metavar="PAGE", help="0-indexed page in archive order")
     inspect_.set_defaults(command="junk inspect")
-    offer_ = junk.add_parser("offer", help="offer a page of a page chapter as a junk candidate a person decides")
-    offer_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
-    offer_.add_argument("page", type=int, metavar="PAGE", help="0-indexed page in archive order")
-    offer_.add_argument("--withdraw", action="store_true", help="withdraw the offer instead")
-    offer_.add_argument("--dry-run", action="store_true", help="check and print, write nothing")
-    offer_.set_defaults(command="junk offer")
+    _junk_offer_command(junk.add_parser)
     _junk_read_commands(junk.add_parser)
     junk.add_parser("review", help="let Claude decide the open candidates (claude -p)").set_defaults(
         command="junk review"
     )
+
+
+def _junk_offer_command(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
+    """Add `junk offer` (both `pages` and `strip` layouts, whole page or native `START:END`)."""
+    offer_ = add_parser("offer", help="offer a page or row range of a chapter as a question a person decides")
+    offer_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
+    offer_.add_argument("page", type=int, metavar="PAGE", help="0-indexed page in archive order")
+    offer_.add_argument("range", nargs="?", metavar="START:END", help="optional native pixel row range [START, END)")
+    offer_.add_argument("--withdraw", action="store_true", help="withdraw the offer instead")
+    offer_.add_argument("--dry-run", action="store_true", help="check and print, write nothing")
+    offer_.set_defaults(command="junk offer")
 
 
 def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
