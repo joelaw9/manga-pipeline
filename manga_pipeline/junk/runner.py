@@ -323,21 +323,30 @@ def _waiting_keys(
                     unit_height=unit_height if wording is not None else None,
                 )
             )
+            if wording is not None:
+                _add(("wording", wording))
         elif (s := s_by_id.get(uid)) is not None:
             _add(("template", s["template"]))
-            units_out.append(
-                WaitingUnit(
-                    unit_kind="spot",
-                    spot_template=s["template"],
-                    wording=wording,
-                    unit_height=unit_height if wording is not None else None,
-                )
+            # Spots resolve solely via cluster representative template keys in `propose_lookup._lookup_spots`
+            # (never by wording).
+            units_out.extend(
+                WaitingUnit(unit_kind="spot", spot_template=rep_key) for rep_key in (s["reps"] or (s["template"],))
             )
-        else:
-            continue
-        if wording is not None:
-            _add(("wording", wording))
     return tuple(keys_out), tuple(units_out)
+
+
+def _clean_state(state: _LoopState) -> cleanup.CleanupResult:
+    return cleanup.clean(
+        state.seg.cv,
+        state.seg.canvas_seams,
+        state.all_ops,
+        state.all_taken,
+        opts=cleanup.CleanupOptions(
+            protected_ranges=_protected_ranges(state),
+            render_cache=state.render_cache,
+            native_cache=state.native_cache,
+        ),
+    )
 
 
 def _render_infill_audits(
@@ -659,17 +668,7 @@ def run_chapter(
         )
         partial_edit: edit_mod.Edit | None = None
         if opts.write_nothing:
-            partial_clean = cleanup.clean(
-                seg.cv,
-                seg.canvas_seams,
-                state.all_ops,
-                state.all_taken,
-                opts=cleanup.CleanupOptions(
-                    protected_ranges=_protected_ranges(state),
-                    render_cache=state.render_cache,
-                    native_cache=state.native_cache,
-                ),
-            )
+            partial_clean = _clean_state(state)
             partial_edit = partial_clean.edit if partial_clean.kept_problem is None else None
         return RunResult(
             status="waiting",
@@ -681,17 +680,7 @@ def run_chapter(
             repeating_keys=tuple(state.last_repeating),
         )
 
-    clean_res = cleanup.clean(
-        seg.cv,
-        seg.canvas_seams,
-        state.all_ops,
-        state.all_taken,
-        opts=cleanup.CleanupOptions(
-            protected_ranges=_protected_ranges(state),
-            render_cache=state.render_cache,
-            native_cache=state.native_cache,
-        ),
-    )
+    clean_res = _clean_state(state)
     if clean_res.kept_problem is not None:
         return RunResult(
             status="needs_human",

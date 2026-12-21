@@ -13,7 +13,8 @@ Pass 2 (current `scan` row): re-segments deterministically, searches active `sea
 `runner.run_chapter` using the cached base-unit evidence, and returns:
 - `Finished` (`edit.Edit`, `workflow.Done` with `after_commit` moving surviving `infill-audit/` PNGs from scratch to
   `<paths.candidates>/infill-audit/...`, and `closed` hook for `Dropped`/`NeedsHuman`),
-- `Waiting("junk_decision", {"proposals": n})` updating `scan.document["waiting_keys"]`, or
+- `Waiting("junk_decision", {"proposals": n})` updating `scan.document["waiting_keys"]` and
+  `scan.document["waiting_units"]`, or
 - `NeedsHuman(reason)` clearing open `scan` rows.
 
 The `# LEGACY (drop in Phase 5)` section keeps only the non-`chapter_edit` helpers still referenced by Phase 5/7
@@ -553,7 +554,7 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
             layout = _layout(ctx, chapter, series, [paths[i] for i in content], override_layout=override_layout)
         except volumes.VolumeError as e:
             return workflow.NeedsHuman(str(e), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
-        aspects = _aspects(ctx, series, sizes) if layout == "pages" else None
+        aspects = (_aspects(ctx, series, sizes) or None) if layout == "pages" else None
         seg = segment.segment_chapter(
             paths,
             names,
@@ -575,7 +576,7 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
         str(uid): _evidence_to_json(ev) for uid, ev in scan_res.evidence.items() if uid in base_ids
     }
     unit_rows_doc: dict[str, Json] = {str(u["id"]): [u["kind"], list(u["rows"])] for u in seg.units}
-    aspects_doc: Json = None if aspects is None else list(aspects)
+    aspects_doc: Json = list(aspects) if aspects else None
     doc: dict[str, Json] = {
         "aspects": aspects_doc,
         "unit_rows": unit_rows_doc,
@@ -713,8 +714,8 @@ def _decide_pass(
     """Pass 2: re-segment, search active templates fresh, run `runner.run_chapter` from cached base-unit evidence."""
     key, scan_row, emb_ver, override_layout = inp
     layout = scan_row.layout
-    aspects = plan.series_layout(ctx.conn, series["id"]).page_aspect if layout == "pages" else None
-    stored_aspects = scan_row.document.get("aspects")
+    aspects = (plan.series_layout(ctx.conn, series["id"]).page_aspect or None) if layout == "pages" else None
+    stored_aspects = scan_row.document.get("aspects") or None
     if layout == "pages" and aspects != stored_aspects:
         # Series page_aspect changed since Pass 1 (e.g. a sibling's Pass 1 updated it): rescan so unit IDs align.
         return _scan_pass(ctx, chapter, series, _ScanInput(key, emb_ver, override_layout))
@@ -809,8 +810,8 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
     if scan_row is None:
         return True
     if scan_row.layout == "pages":
-        current_aspects = plan.series_layout(ctx.conn, series["id"]).page_aspect
-        if current_aspects != scan_row.document.get("aspects"):
+        current_aspects = plan.series_layout(ctx.conn, series["id"]).page_aspect or None
+        if current_aspects != (scan_row.document.get("aspects") or None):
             return True
     waiting = _waiting_units_from_doc(scan_row.document.get("waiting_units"))
     if not waiting:

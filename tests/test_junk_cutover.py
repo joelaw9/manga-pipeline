@@ -5,8 +5,10 @@ import io
 import json
 import logging
 import shutil
+import zipfile
 from contextlib import closing
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -24,7 +26,17 @@ from manga_pipeline import (
     state,
     workflow,
 )
-from manga_pipeline.junk import decision_store, dossier_store, ocr, runner, scan_store, segment
+from manga_pipeline.junk import (
+    decision_store,
+    dossier_store,
+    marks,
+    ocr,
+    propose,
+    propose_lookup,
+    runner,
+    scan_store,
+    segment,
+)
 from manga_pipeline.stages import junk as junk_stage
 from manga_pipeline.stages import publish
 
@@ -672,3 +684,177 @@ def test_rewrite_settle_handles_pre_cutover_pending_copy_with_junk_chapter(tmp_p
     assert after["junk_chapter"] is None
     assert after["junk_dossier"] is None
     assert after["pages_out"] == 5
+
+
+@budget(load="db", seconds=15)
+def test_pages_chapter_with_null_page_aspect_does_not_rescan_loop(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "texts", lambda ims, *_args: [""] * len(ims))
+    world = World(tmp_path)
+    world.kavita_series("Alpha")
+    mid = world.manga("Alpha")
+    # 2 pages with distinct aspect ratios -> < ASPECT_MIN_PAGES (3), so _aspects returns [] and page_aspect stays NULL.
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for idx, size in ((1, (200, 300)), (2, (200, 360))):
+            im = Image.new("RGB", size, (40, 80, 120))
+            px = im.load()
+            assert px is not None
+            for x in range(0, size[0], 2):
+                for y in range(size[1]):
+                    px[x, y] = (200, 200, 200)
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            z.writestr(f"{idx:03}.png", buf.getvalue())
+    world.download(mid, "Chapter 2", data=data.getvalue())
+    world.run(intake)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE series_conversion SET layout = 'pages', page_aspect = NULL")
+
+    scan_calls = 0
+    real_scan = runner.scan_chapter
+
+    def spy_scan(seg, decisions, opts):
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_scan(seg, decisions, opts)
+
+    monkeypatch.setattr(runner, "scan_chapter", spy_scan)
+    world.run(process)
+    assert scan_calls == 1, f"expected 1 scan pass with NULL page_aspect, got {scan_calls}"
+    with closing(db.connect(world.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT id, stage, status FROM chapter")
+        assert ch["stage"] != "junk" or ch["status"] == "waiting"
+        pa_row = conn.execute("SELECT page_aspect FROM series_conversion").fetchone()
+        assert pa_row is not None
+        assert pa_row[0] is None
+
+
+@budget(load="db", seconds=15)
+def test_junk_decision_over_spot_ignores_wording_and_checks_reps(tmp_path):
+    cfg = adopted(tmp_path)
+    p1 = tmp_path / "001.png"
+    im = Image.new("RGB", (200, 300), (255, 255, 255))
+    im.save(p1, "PNG")
+    seg = segment.segment_chapter([p1], ["001.png"], [(200, 300)], layout="pages")
+    spot_id = runner.overlay_start_id(seg)
+    mask = np.ones((24, 24), dtype=np.bool_)
+    rep_key = marks.Template(np.full((24, 24, 3), 20, dtype=np.uint8), mask).key_text()
+    own_key = marks.Template(np.full((24, 24, 3), 40, dtype=np.uint8), mask).key_text()
+    spot: propose_lookup.Spot = {
+        "id": spot_id,
+        "kind": "spot",
+        "variant": 0,
+        "reps": (rep_key,),
+        "page": 0,
+        "tight": (0, 0, 24, 24),
+        "box": (0, 0, 24, 24),
+        "rows": (0, 24),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "template": own_key,
+        "ground": "plain",
+        "parent": None,
+    }
+    extras = propose_lookup.PageScanExtras(placements=(), spots=(spot,), spot_groups=((spot_id,),), text_features={})
+    ev = propose.UnitEvidence(
+        ocr_text="credit line join discord",
+        wording="credit line join discord",
+        unit_height=100,
+        text_hits=("discord",),
+        domain_hit=False,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+        masked_ids=frozenset(),
+    )
+    scan_res = runner.ScanChapterResult(
+        seg=seg,
+        extras=extras,
+        evidence={spot_id: ev},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        cid = add_chapter(
+            conn, sid, '["",null,"","1",""]', number=1, stage="junk", status="ready", content_digest="dig-sp"
+        )
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'S' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (sid,)
+            )
+            act_id = decision_store.new_act(conn, "w", "2026-01-01T00:00:00+00:00")
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="human",
+                    decided_at="2026-01-01T00:00:00+00:00",
+                    keys=(
+                        decision_store.KeySpec("signature", "fedcba9876543210|1.0"),
+                        decision_store.KeySpec("wording", "credit line join discord", unit_height=100),
+                    ),
+                ),
+                act_id=act_id,
+            )
+        dec = decision_store.Decisions(conn, "S")
+        opts = runner.RunOptions(
+            series_key="S",
+            chapter_id=cid,
+            content_digest="dig-sp",
+            decided_at="2026-01-01T00:00:00+00:00",
+            words={"keywords": ["discord"], "weak": [], "paired": [], "suppress": []},
+            write_nothing=True,
+        )
+        res = runner.run_chapter(seg, dec, opts, scan=scan_res)
+        assert res.status == "waiting"
+        assert res.waiting_units == (runner.WaitingUnit(unit_kind="spot", spot_template=rep_key),)
+        assert all(k != "wording" for k, _ in res.waiting_keys)
+        with db.transaction(conn):
+            scan_store.save_scan(
+                conn,
+                scan_store.ScanRow(
+                    chapter_id=cid,
+                    series_id=sid,
+                    series_key="S",
+                    layout="pages",
+                    content_digest="dig-sp",
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=None,
+                    scanned_at="2026-01-01T00:00:00+00:00",
+                    questions=(),
+                    document={
+                        "aspects": None,
+                        "waiting_units": [
+                            [w.unit_kind, w.signature, w.wording, w.unit_height, w.spot_template]
+                            for w in res.waiting_units
+                        ],
+                    },
+                ),
+            )
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        ctx = workflow.context(cfg, conn, "process")
+        assert junk_stage.junk_decision_over(ctx, ch) is False, "spot must not wake on wording decision"
+
+        with db.transaction(conn):
+            act_id = decision_store.new_act(conn, "sp", "2026-01-01T00:01:00+00:00")
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="content",
+                    determiner="human",
+                    decided_at="2026-01-01T00:01:00+00:00",
+                    keys=(decision_store.KeySpec("template", rep_key),),
+                    found_by="spot",
+                ),
+                act_id=act_id,
+            )
+        assert junk_stage.junk_decision_over(ctx, ch) is True, "spot wakes on cluster representative decision"
