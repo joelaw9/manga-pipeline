@@ -185,7 +185,8 @@ def test_rule1_never_decides_leaves_and_decides_standalone_strip_block(tmp_path)
     Image.fromarray(arr, "RGB").save(path)
     lp: canvas.CanvasPage = {"page": 0, "w": 1000, "h": 1800, "top": 0, "th": 1800, "path": str(path)}
     cv_pages = canvas.Canvas(1000, 1800, (lp,), canvas.EndZones(0, 0, (0,), (0,)), None, "pages", 1.0)
-    # find_margined_leaves requires page_end is None, so Rule 1 can never apply to pages margined leaves.
+    # Rule 1 on pages covers page_end blocks only by design (find_margined_leaves requires page_end is None),
+    # so margined leaves and their sole blocks are proposed rather than auto-removed.
     units_pages = [
         _unit(0, "leaf", (0, 200), _sig(0x1212_3434_5656_7878), zone="last", page=0, members=[1]),
         _unit(1, "block", (20, 180), _sig(0x2323_4545_6767_8989), zone="last", page=0, parent=0),
