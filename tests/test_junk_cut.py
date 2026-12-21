@@ -98,11 +98,12 @@ def _publish_cbz(site, series, data, *, name="ch001.cbz"):
     path.write_bytes(data)
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         sid = db.one_row(conn, "SELECT id FROM series WHERE rules_key = %s", (series,))[0]
+        identity = json.dumps(["", None, None, name, ""])
         fid = db.one_row(
             conn,
             """INSERT INTO published_file (series_id, library_path, identity, state, origin)
             VALUES (%s, %s, %s, 'confirmed', 'pipeline') RETURNING id""",
-            (sid, config.to_stored(site.cfg, path), f"[\"\",null,null,{name!r},\"\"]"),
+            (sid, config.to_stored(site.cfg, path), identity),
         )[0]
     return int(fid)
 
@@ -339,10 +340,73 @@ def test_staff_credit_warning_blocks_apply_if_clean_but_allows_manual_record(sit
     digest = _digest(out)
     with closing(db.connect(site.cfg)) as conn:
         assert db.one_row(conn, "SELECT count(*) FROM decision WHERE found_by = 'search'")[0] == 0
-    # Manual --record DIGEST still records it.
+    # Manual --record DIGEST still records it and opens only the named chapter CBZ (skips 2-stage check).
+    opened = []
+    real_zip = zipfile.ZipFile
+
+    def spy_zip(path, *a, **kw):
+        opened.append(Path(path).name)
+        return real_zip(path, *a, **kw)
+
+    monkeypatch.setattr(zipfile, "ZipFile", spy_zip)
     code, out, err = run("junk", "cut", str(ch), "100:180", "--record", digest)
     assert code == 0, err
     assert "cut decision" in out
+    assert "open chapters: checked" not in out
+    assert "published files: checked" not in out
+    assert len(opened) == 1, f"--record must only open the named chapter CBZ, opened {opened}"
+
+
+@budget(load="db", seconds=30)
+def test_pre_store_check_scales_padding_to_target_file_width(site, run):
+    # Template built at 400 px width with pad_top=100 (clean white rows 100..200 above anchor at 200..260).
+    p0 = _banner_page(height=1800, width=400, y=190, banner_h=80, seed=70)
+    ch = _download_chapter(site, _cbz([p0]), series="Long", layout="strip", number=2)
+    # Scaled 2x published file (800 px wide): scaled pad_top=200 covers rows 200..400 above anchor at 400..520.
+    # Place dark art at rows 230..270 (outside UNSCALED pad_top=100 -> rows 300..400, inside SCALED pad_top=200).
+    im_2x = np.asarray(Image.fromarray(p0).resize((800, 3600), Image.Resampling.BILINEAR)).copy()
+    im_2x[230:270, 0:120] = 20
+    _publish_cbz(site, "Long", _cbz([im_2x]), name="wide.cbz")
+    code, out, err = run("junk", "cut", str(ch), "100:270")
+    assert code == 0, err
+    assert "published files: checked 2, 0 clean hit(s), 1 non-blank skipped" in out, out
+
+
+@budget(load="db", seconds=30)
+def test_corrupt_pixel_stream_in_other_published_file_is_skipped_not_fatal(site, run):
+    p0 = _banner_page(height=1800, y=100, banner_h=80, seed=71)
+    ch = _download_chapter(site, _cbz([p0]), series="Long", layout="strip", number=2)
+    # Build a PNG with valid IHDR header (images.dimensions succeeds) but truncated/corrupt IDAT payload.
+    good_buf = io.BytesIO()
+    Image.fromarray(p0).save(good_buf, format="PNG")
+    truncated = good_buf.getvalue()[:120]
+    corrupt_cbz = io.BytesIO()
+    with zipfile.ZipFile(corrupt_cbz, "w") as z:
+        z.writestr("000.png", truncated)
+    _publish_cbz(site, "Long", corrupt_cbz.getvalue(), name="corrupt.cbz")
+    code, out, err = run("junk", "cut", str(ch), "100:180")
+    assert code == 0, err
+    assert "(unreadable)" in out, out
+
+
+@budget(load="db", seconds=30)
+def test_exact_template_key_collision_with_paint_refuses_cleanly(site, run):
+    # Non-flat dark block where EVERY pixel differs from white 255 by > MASK_TOL (40):
+    # badges.make and badges.make_cut_template both produce an identical all-ones mask and search_key.
+    page = np.full((1800, 400, 3), 255, np.uint8)
+    page[110:150, 150:250] = 20
+    page[124:136, 170:230] = 100
+    ch = _download_chapter(site, _cbz([page]), series="Long", layout="strip", number=2)
+    paint_id = _seed_paint_decision(site, "Long", page, (140, 100, 260, 160))
+    decided_root = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED
+    before_dirs = set(decided_root.iterdir()) if decided_root.exists() else set()
+    code, _, err = run("junk", "cut", str(ch), "110:150", "--box", "150,110,250,150", "--apply-if-clean")
+    assert code == 2, err
+    assert f"decision {paint_id} already owns this exact template key" in err
+    after_dirs = set(decided_root.iterdir()) if decided_root.exists() else set()
+    assert after_dirs == before_dirs, "refused write must clean up its decided/ folder"
+    with closing(db.connect(site.cfg)) as conn:
+        assert db.one_row(conn, "SELECT count(*) FROM act")[0] == 1, "no orphan act committed"
 
 
 # ---------------------------------------------------------------- TEMP helpers for skipped tests/test_junk_review.py

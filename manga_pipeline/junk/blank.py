@@ -586,12 +586,13 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
                 ),
                 act_id=act,
             )
+            decision_id = cut.require_written(args.chapter, res)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.chapter["series_id"],))
     except BaseException:
         shutil.rmtree(written, ignore_errors=True)
         raise
     return act, [
-        f"chapter {args.chapter} page {plan.page}: paint decision {res.decision_id} recorded",
+        f"chapter {args.chapter} page {plan.page}: paint decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
         f"the series' chapters at junk are scanned again; published files: rewrite sweep {inp.chapter['series_id']}",
     ]

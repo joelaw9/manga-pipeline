@@ -129,6 +129,12 @@ class RunOptions(NamedTuple):
 REPEAT_LAST_MIN = 2  # same decision removing >= 2 last-zone own units marks a repeating watermark
 
 
+def scale_cut_pads(pad_top: int, pad_bottom: int, target_width: int, template_width: int) -> tuple[int, int]:
+    """Scale remembered-cut padding rows to match `badges.find`'s `target_width / template_width` factor."""
+    scale = target_width / template_width if template_width > 0 else 1.0
+    return max(0, round(pad_top * scale)), max(0, round(pad_bottom * scale))
+
+
 def cut_row_span(tight: tuple[int, int, int, int], pad_top: int, pad_bottom: int, page_h: int) -> tuple[int, int]:
     """Return clamped native pixel row span `[ry0, ry1)` for a remembered cut placement."""
     ry0 = max(0, tight[1] - pad_top)
@@ -148,10 +154,7 @@ def _make_placement(
 ) -> Placement:
     page = lp["page"]
     if tpl.kind == "cut":
-        # Match badges.find's template scale factor (`scan.width / badge.width`) so padding aligns with `m.tight`.
-        scale = scan.width / tpl.badge.width if tpl.badge.width > 0 else 1.0
-        spt = max(0, round(tpl.pad_top * scale))
-        spb = max(0, round(tpl.pad_bottom * scale))
+        spt, spb = scale_cut_pads(tpl.pad_top, tpl.pad_bottom, scan.width, tpl.badge.width)
         ry0, ry1 = cut_row_span(m.tight, spt, spb, lp["h"])
         r0, r1 = canvas.from_page_span(scan.cv, page, ry0, ry1)
         ground: Literal["own", "plain", "art"] = "own"

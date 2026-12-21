@@ -220,15 +220,13 @@ def _read_cbz(cbz: Path) -> _CbzPages | None:
     return _CbzPages(content, names, raws, sizes, width)
 
 
-def _decode(label: str, raw: bytes) -> np.ndarray:
-    """Decode raw page bytes to RGB uint8 composited onto white; `Refused` on decode failure."""
-    try:
-        return np.asarray(images.open_flat(raw)[0].convert("RGB"))
-    except images.DECODE_ERRORS as e:
-        if errors.is_share_error(e):
-            raise
-        msg = f"{label}: cannot decode a page ({e})"
-        raise workflow.Refused(msg) from None
+def require_written(chapter_id: int, res: decision_store.UpsertResult) -> int:
+    """Return the written decision id, or raise `workflow.Refused` if an existing owner kept the exact template key."""
+    if res.decision_id is None:
+        kept = ", ".join(map(str, res.kept_decision_ids))
+        msg = f"chapter {chapter_id}: decision {kept} already owns this exact template key"
+        raise workflow.Refused(msg)
+    return res.decision_id
 
 
 def _extract_to(work: Path, tag: str, pages: _CbzPages) -> tuple[list[Path], list[str], list[strip.Size]]:
@@ -708,12 +706,17 @@ def _scan_one_cbz(
     pages = _read_cbz(cbz)
     if pages is None:
         return None
-    pad_top, pad_bottom = pads
+    pad_top, pad_bottom = propose_lookup.scale_cut_pads(pads[0], pads[1], pages.width, badge.width)
     hits = 0
     rejected = 0
     removed_by_page: dict[int, list[tuple[int, int]]] = {}
     for i, raw in enumerate(pages.raws):
-        rgb = _decode(label, raw)
+        try:
+            rgb = np.asarray(images.open_flat(raw)[0].convert("RGB"))
+        except images.DECODE_ERRORS as e:
+            if errors.is_share_error(e):
+                raise
+            return None
         finds = badges.find(rgb, [badge], pages.width, cut_indices={0})
         for m in finds.matches:
             ry0, ry1 = propose_lookup.cut_row_span(m.tight, pad_top, pad_bottom, rgb.shape[0])
@@ -827,28 +830,31 @@ class _Plan(NamedTuple):
     own: badges.Match
     unit_im: Image.Image
     context_im: Image.Image
-    summary: _CheckSummary
+    summary: _CheckSummary | None
     credits: list[staff_credits.CreditRun]
     digest: str
 
     @property
     def clean(self) -> bool:
-        return not self.summary.stage2_failures and not self.credits
+        return self.summary is not None and not self.summary.stage2_failures and not self.credits
 
 
-def _plan(cfg: config.Config, args: CutArgs, review_id: str | None) -> _Plan:
+def _plan(cfg: config.Config, args: CutArgs, review_id: str | None, *, run_check: bool = True) -> _Plan:
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args, review_id)
-        open_rows = conn.execute(
-            """SELECT id, content_digest, download_path FROM chapter
-            WHERE series_id = %s AND status <> 'done' ORDER BY id""",
-            (inp.series["id"],),
-        ).fetchall()
-        pub_rows = conn.execute(
-            "SELECT id, original, library_path FROM published_file WHERE series_id = %s AND state = 'confirmed'"
-            " ORDER BY id",
-            (inp.series["id"],),
-        ).fetchall()
+        open_rows: list[db.Row] = []
+        pub_rows: list[db.Row] = []
+        if run_check:
+            open_rows = conn.execute(
+                """SELECT id, content_digest, download_path FROM chapter
+                WHERE series_id = %s AND status <> 'done' ORDER BY id""",
+                (inp.series["id"],),
+            ).fetchall()
+            pub_rows = conn.execute(
+                "SELECT id, original, library_path FROM published_file WHERE series_id = %s AND state = 'confirmed'"
+                " ORDER BY id",
+                (inp.series["id"],),
+            ).fetchall()
     cbz = _chapter_cbz(cfg, inp.chapter)
     if cbz is None:
         msg = f"chapter {args.chapter}: no usable download or retention original on this machine"
@@ -878,7 +884,11 @@ def _plan(cfg: config.Config, args: CutArgs, review_id: str | None) -> _Plan:
             msg = f"chapter {args.chapter}: cut refused ({why})"
             raise workflow.Refused(msg)
         _check_cut_overlap(args, inp, rgb, pages.width, own)
-        summary = _run_two_stage_check(cfg, open_rows, pub_rows, inp.layout, (badge, (pad_top, pad_bottom)))
+        summary = (
+            _run_two_stage_check(cfg, open_rows, pub_rows, inp.layout, (badge, (pad_top, pad_bottom)))
+            if run_check
+            else None
+        )
         c0, c1 = canvas.from_page_span(cv, lp["page"], y0, y1)
         credit_runs = staff_credits.runs_over(
             lambda r0, r1: canvas.render_rows(cv, r0, r1),
@@ -908,21 +918,29 @@ def _plan(cfg: config.Config, args: CutArgs, review_id: str | None) -> _Plan:
 
 
 def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
-    s = plan.summary
-    pub_list = f" [{', '.join(map(str, s.matched_pub_ids))}]" if s.matched_pub_ids else ""
     lines = [
         (
             f"chapter {args.chapter} page {plan.page}: cut rows {plan.y0}:{plan.y1}"
             f" (pad top {plan.pad_top}, bottom {plan.pad_bottom}, anchor {plan.own.tight})"
         ),
-        f"open chapters: checked {s.open_checked}, {s.open_hits} clean hit(s), {s.open_rejected} non-blank skipped",
-        (
-            f"published files: checked {s.pub_checked}, {s.pub_hits} clean hit(s){pub_list},"
-            f" {s.pub_rejected} non-blank skipped"
-        ),
     ]
-    lines.extend(f"stage 2 refused: {fail}" for fail in s.stage2_failures)
-    lines.extend(f"skipped: {skip}" for skip in s.skipped)
+    if plan.summary is not None:
+        s = plan.summary
+        pub_list = f" [{', '.join(map(str, s.matched_pub_ids))}]" if s.matched_pub_ids else ""
+        lines.extend(
+            [
+                (
+                    f"open chapters: checked {s.open_checked}, {s.open_hits} clean hit(s),"
+                    f" {s.open_rejected} non-blank skipped"
+                ),
+                (
+                    f"published files: checked {s.pub_checked}, {s.pub_hits} clean hit(s){pub_list},"
+                    f" {s.pub_rejected} non-blank skipped"
+                ),
+            ]
+        )
+        lines.extend(f"stage 2 refused: {fail}" for fail in s.stage2_failures)
+        lines.extend(f"skipped: {skip}" for skip in s.skipped)
     lines.extend(
         f"warning: official staff credit at canvas rows {cr.start}:{cr.end} ({', '.join(cr.roles)})"
         for cr in plan.credits
@@ -1010,13 +1028,14 @@ def _write_cut(
                 ),
                 act_id=act,
             )
+            decision_id = require_written(args.chapter, res)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.series["id"],))
     except BaseException:
         shutil.rmtree(written, ignore_errors=True)
         raise
     return act, [
         *_summary_lines(plan, args),
-        f"chapter {args.chapter} page {plan.page}: cut decision {res.decision_id} recorded",
+        f"chapter {args.chapter} page {plan.page}: cut decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
         f"the series' chapters at junk are scanned again; published files: rewrite sweep {inp.series['id']}",
     ]
@@ -1030,7 +1049,7 @@ def record(
     review_id: str | None = None,
 ) -> tuple[int, list[str]]:
     """Record a remembered cut proposal in 1 act when its digest is still `given`; return `(act_id, lines)`."""
-    plan = _plan(cfg, args, review_id)
+    plan = _plan(cfg, args, review_id, run_check=False)
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
         raise workflow.Refused(msg)

@@ -9,7 +9,6 @@ Only helpers with callers in `manga_pipeline/` in PR 5.1 live here; PRs 5.2 and 
 `read_info`, `kept_images`, `open_rows`, and review-run bookkeeping alongside their callers.
 """
 
-import contextlib
 import hashlib
 import json
 import math
@@ -284,8 +283,7 @@ def write_decided_images(
         images.save_png(fit_unit(context_im), dest / "context.png")
         (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
     except BaseException:
-        with contextlib.suppress(OSError):
-            shutil.rmtree(dest, ignore_errors=True)
+        shutil.rmtree(dest, ignore_errors=True)
         raise
     return dest
 
@@ -747,7 +745,6 @@ def write_images(
         images.save_png(fit_unit(context_im), dest / "context.png")
         (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
     except BaseException:
-        with contextlib.suppress(OSError):
-            shutil.rmtree(dest, ignore_errors=True)
+        shutil.rmtree(dest, ignore_errors=True)
         raise
     return dest

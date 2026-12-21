@@ -1,13 +1,15 @@
 """`junk blank` (PR 5.2; junk-redesign-spec "Geometry commands"): paint templates on `decision_store`."""
 
+import io
 import json
 from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
-from manga_pipeline import config, db, intake, process, workflow
+from manga_pipeline import archive, config, db, intake, process, workflow
 from manga_pipeline.junk import badges, blank, decision_store, ocr, outcome, question_store
 
 from tests.builders import run_part
@@ -260,3 +262,51 @@ def test_a_strip_shape_past_the_strips_width_is_refused(site):
         conn.execute("UPDATE series_conversion SET layout = 'strip'")
     with pytest.raises(workflow.Refused, match="strip's width"):
         blank.propose(site.cfg, blank.parse(str(chapter_id(site)), None, ["10,10", "5000,10", "10,40"], None))
+
+
+@budget(load="db", seconds=20)
+def test_a_shape_over_a_recorded_box_paint_mark_is_refused(site):
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
+    with closing(db.connect(site.cfg)) as conn:
+        blank.record(site.cfg, conn, args, digest_of(blank.propose(site.cfg, args)))
+    shape = blank.parse(f"{chapter_id(site)}:1", None, corners(BOX), "0,0,0")
+    with pytest.raises(workflow.Refused, match="already blanks this mark"):
+        blank.propose(site.cfg, shape)
+
+
+@budget(load="db", seconds=20)
+def test_exact_template_key_collision_with_cut_refuses_cleanly(site):
+    # Seed a cut decision owning the exact same `badges.search_key` that `blank.record` produces on page 1.
+    with closing(db.connect(site.cfg)) as conn:
+        stored = db.one_row(conn, "SELECT download_path FROM chapter WHERE id = %s", (chapter_id(site),))[0]
+    pages = archive.pages(config.to_local(site.cfg, stored))
+    arr = np.asarray(Image.open(io.BytesIO(pages[1][1])).convert("RGB"))
+    x0, y0, x1, y1 = map(int, BOX.split(","))
+    cut_tpl = badges.make(arr, (x0, y0, x1, y1), arr.shape[1], (0, 0, 0))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        at = db.now(conn)
+        act = decision_store.new_act(conn, "junk cut", at)
+        cut_id = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Alpha",
+                nature="junk",
+                determiner="human",
+                decided_at=at,
+                keys=(decision_store.KeySpec("template", badges.search_key(cut_tpl)),),
+                command="junk cut",
+                found_by="search",
+                geometry=json.dumps({"kind": "cut", "pad_top": 0, "pad_bottom": 0}, separators=(",", ":")),
+            ),
+            act_id=act,
+        ).decision_id
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
+    digest = digest_of(blank.propose(site.cfg, args))
+    decided_root = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED
+    before_dirs = set(decided_root.iterdir()) if decided_root.exists() else set()
+    with closing(db.connect(site.cfg)) as conn:
+        with pytest.raises(workflow.Refused, match=f"decision {cut_id} already owns this exact template key"):
+            blank.record(site.cfg, conn, args, digest)
+        assert db.one_row(conn, "SELECT count(*) FROM act")[0] == 1, "no orphan act committed"
+    after_dirs = set(decided_root.iterdir()) if decided_root.exists() else set()
+    assert after_dirs == before_dirs, "refused write must clean up its decided/ folder"
