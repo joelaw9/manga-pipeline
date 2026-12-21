@@ -2040,7 +2040,8 @@ def _init_scratch_db(
             _log(
                 f"Replayed journal {opts.journal_path}: applied={jrep.applied} updated={jrep.updated} "
                 f"retired={jrep.retired} skipped={jrep.skipped} superseded={len(jrep.superseded)} "
-                f"unresolved_resolves={len(jrep.unresolved_resolves)}"
+                f"unresolved_resolves={len(jrep.unresolved_resolves)} "
+                f"unmatched_imports={len(jrep.unmatched_imports)}"
             )
             for sup in jrep.superseded[:20]:
                 _log(
@@ -2048,6 +2049,8 @@ def _init_scratch_db(
                 )
             for unres in jrep.unresolved_resolves[:20]:
                 _log(f"  unresolved resolves_key: {unres}")
+            for imp in jrep.unmatched_imports[:20]:
+                _log(f"  unmatched import: {imp}")
     _log(
         f"Seeded scratch DB in {time.monotonic() - t0:.1f}s: "
         f"decisions={restored.get('decision', 0)}, "
@@ -2273,6 +2276,11 @@ def _load_resume_prep(scratch_dir: Path) -> tuple[Path, _PreparedRun, dict[str, 
     saved = _load_json(scratch_dir / STATE_FILE)
     regression_dir = Path(str(saved["regression_dir"]))
     oracle_path = regression_dir / "knowledge" / archiver.ORACLE_FILE
+    live_oracle_sha = archiver.sha256_file(oracle_path)
+    saved_oracle_sha = str(saved["oracle_sha256"])
+    if live_oracle_sha != saved_oracle_sha:
+        msg = f"oracle.json changed since --stop-for-human (saved={saved_oracle_sha}, live={live_oracle_sha})"
+        raise ValueError(msg)
     oracle_data = _load_json(oracle_path)
     manifest = _load_json(regression_dir / archiver.MANIFEST_FILE)
     prep = _PreparedRun(
@@ -2282,7 +2290,7 @@ def _load_resume_prep(scratch_dir: Path) -> tuple[Path, _PreparedRun, dict[str, 
         eff_ml_model=str(saved["ml_model"]),
         eff_db_name=str(saved["db_name"]),
         manifest_sha256=str(saved["manifest_sha256"]),
-        oracle_sha256=archiver.sha256_file(oracle_path),
+        oracle_sha256=live_oracle_sha,
     )
     return regression_dir, prep, saved
 

@@ -1,11 +1,13 @@
 """Decision journal export and replay over the redesigned junk decision store (D5.6).
 
-Exports active non-`import` decisions (non-geometry before geometry, with `resolves` serialized by
+Exports active decisions (including `determiner='import'` so human tag/label/`no-train` edits on
+converted rows survive export/replay; non-geometry before geometry, with `resolves` serialized by
 target key and original `decided_at`), explicit retirements, and optional `decided/` image folders.
 Note: in-place `set_tags`/`set_subject_origin`/`set_reviewed` edits preserve `decision.id`, so a
 full export (`--since-decision-id 0`) is required to capture them. Replays a journal idempotently
 in 3 passes inside 1 transaction: non-geometry decisions, geometry decisions (remapping `resolves`
-by target key), and retirements. Shared by `tests/e2e_regression.py` and Phase 8b's cutover script.
+by target key), and retirements. `import` entries are metadata-only on replay (never passed to
+`upsert`, matching D59). Shared by `tests/e2e_regression.py` and Phase 8b's cutover script.
 
 Usage, from the project root:
     python -m scripts.junk_journal export --out FILE [--config PATH] [--since-decision-id N] [--since-act-id N]
@@ -31,8 +33,7 @@ type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 _ACTIVE_SQL = """SELECT id, series_key, nature, determiner, subject, origin, tags, command,
         found_by, resolves, images, decided_at, geometry
     FROM decision
-    WHERE active AND determiner <> 'import' AND id > %s
-      AND (%s::text[] IS NULL OR series_key = ANY(%s::text[]))
+    WHERE active AND id > %s AND (%s::text[] IS NULL OR series_key = ANY(%s::text[]))
     ORDER BY (geometry IS NOT NULL), id"""
 _RETIRED_SQL = """SELECT id, series_key, retired_by
     FROM decision
@@ -71,6 +72,7 @@ class ReplayReport(NamedTuple):
     skipped: int
     superseded: tuple[SupersededEntry, ...]
     unresolved_resolves: tuple[str, ...]
+    unmatched_imports: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,7 @@ class _ReplayState:
     skipped: int = 0
     superseded: list[SupersededEntry] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
+    unmatched_imports: list[str] = field(default_factory=list)
     copied_images: set[str] = field(default_factory=set)
 
     def ensure_act(self, conn: db.Connection) -> int:
@@ -294,7 +297,7 @@ def _parse_decide_entry(raw: dict[object, object], idx: int) -> _DecideEntry:
         msg = f"{label}.nature: invalid {nature!r}"
         raise ValueError(msg)
     determiner = _req_str(raw.get("determiner"), f"{label}.determiner")
-    if determiner not in decision_store.DECIDERS or determiner == "import":
+    if determiner not in decision_store.DECIDERS:
         msg = f"{label}.determiner: invalid {determiner!r}"
         raise ValueError(msg)
     subject = _opt_str(raw.get("subject"), f"{label}.subject")
@@ -448,6 +451,36 @@ def _record_superseded(
         state.superseded.append(SupersededEntry(old.series_key, kk, kv, old.id, old.nature, new_nature))
 
 
+def _try_in_place_update(
+    conn: db.Connection,
+    state: _ReplayState,
+    existing: decision_store.DecisionRow,
+    entry: _DecideEntry,
+    resolves_id: int | None,
+) -> bool:
+    existing_keys = decision_store.keys_of(conn, existing.id)
+    same_struct = (
+        existing.nature == entry.nature
+        and existing.determiner == entry.determiner
+        and existing.found_by == entry.found_by
+        and _norm_geom(existing.geometry) == _norm_geom(entry.geometry)
+        and _keys_signature(existing_keys) == _keys_signature(entry.keys)
+        and existing.resolves == resolves_id
+    )
+    if not same_struct:
+        return False
+    if (existing.subject, existing.origin, existing.tags) == (entry.subject, entry.origin, entry.tags):
+        state.skipped += 1
+        return True
+    can_toggle_nt = (decision_store.NO_TRAIN in existing.tags) == (decision_store.NO_TRAIN in entry.tags) or (
+        existing.determiner != decision_store.ML and existing.found_by != "search"
+    )
+    if can_toggle_nt:
+        _update_in_place(conn, state, existing, entry)
+        return True
+    return False
+
+
 def _apply_one_decide(
     conn: db.Connection,
     state: _ReplayState,
@@ -467,30 +500,13 @@ def _apply_one_decide(
             resolves_id = hit.id
 
     existing = decision_store.active_on(conn, entry.series_key, pk.key_kind, pk.key_value)
-    if existing is not None:
-        existing_keys = decision_store.keys_of(conn, existing.id)
-        same_struct = (
-            existing.nature == entry.nature
-            and existing.found_by == entry.found_by
-            and _norm_geom(existing.geometry) == _norm_geom(entry.geometry)
-            and _keys_signature(existing_keys) == _keys_signature(entry.keys)
-            and existing.resolves == resolves_id
-        )
-        if same_struct:
-            same_meta = (existing.subject, existing.origin, existing.tags) == (
-                entry.subject,
-                entry.origin,
-                entry.tags,
-            )
-            if same_meta:
-                state.skipped += 1
-                return
-            can_toggle_nt = (decision_store.NO_TRAIN in existing.tags) == (decision_store.NO_TRAIN in entry.tags) or (
-                existing.determiner != decision_store.ML and existing.found_by != "search"
-            )
-            if can_toggle_nt:
-                _update_in_place(conn, state, existing, entry)
-                return
+    if existing is not None and _try_in_place_update(conn, state, existing, entry, resolves_id):
+        return
+
+    if entry.determiner == "import":
+        state.skipped += 1
+        state.unmatched_imports.append(f"{entry.series_key}/{pk.key_kind}:{pk.key_value}")
+        return
 
     act_id = state.ensure_act(conn)
     write = decision_store.DecisionWrite(
@@ -558,6 +574,7 @@ def replay_journal(
         skipped=state.skipped,
         superseded=tuple(state.superseded),
         unresolved_resolves=tuple(state.unresolved),
+        unmatched_imports=tuple(state.unmatched_imports),
     )
 
 
@@ -632,13 +649,16 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(
         f"Replayed journal: applied={report.applied} updated={report.updated} "
         f"retired={report.retired} skipped={report.skipped} "
-        f"superseded={len(report.superseded)} unresolved_resolves={len(report.unresolved_resolves)}\n"
+        f"superseded={len(report.superseded)} unresolved_resolves={len(report.unresolved_resolves)} "
+        f"unmatched_imports={len(report.unmatched_imports)}\n"
     )
     for sup in report.superseded:
         sys.stdout.write(
             f"  superseded {sup.series_key} {sup.key_kind}={sup.key_value}: "
             f"id={sup.old_id} {sup.old_nature} -> {sup.new_nature}\n"
         )
+    for imp in report.unmatched_imports:
+        sys.stdout.write(f"  unmatched import: {imp}\n")
     return 0
 
 

@@ -249,46 +249,120 @@ def test_journal_validation_and_cli_export_replay(tmp_path: Path) -> None:
         assert decision_store.active_on(dst, "S", "signature", SIG_A) is not None
 
 
+def _seed_import_row(
+    conn: db.Connection, key_value: str, *, tags: tuple[str, ...] = (), subject: str | None = None
+) -> int:
+    with db.transaction(conn):
+        act = decision_store.new_act(conn, "seed import", AT)
+        imp_id = int(
+            db.one_row(
+                conn,
+                """INSERT INTO decision
+                    (series_key, nature, determiner, subject, tags, decided_at, written_by)
+                VALUES ('S', 'junk', 'import', %s, %s, %s, %s) RETURNING id""",
+                (subject, list(tags), AT, act),
+            )[0]
+        )
+        conn.execute(
+            """INSERT INTO decision_key
+                (decision_id, series_key, key_kind, key_value, active)
+            VALUES (%s, 'S', 'signature', %s, TRUE)""",
+            (imp_id, key_value),
+        )
+        return imp_id
+
+
 @budget(load="db")
-def test_journal_import_excluded_ml_blocked_secondary_supersede_and_tag_clear(tmp_path: Path) -> None:
+def test_journal_import_metadata_only_ml_guard_and_determiner_upgrade(tmp_path: Path) -> None:
     src_cfg = adopted(tmp_path / "src")
     dst_cfg = adopted(tmp_path / "dst")
     with closing(db.connect(src_cfg)) as src, closing(db.connect(dst_cfg)) as dst:
-        # Insert an `import` row directly via SQL (upsert refuses it per D59).
-        with db.transaction(src):
-            act = decision_store.new_act(src, "seed import", AT)
-            imp_id = int(
-                db.one_row(
-                    src,
-                    """INSERT INTO decision
-                        (series_key, nature, determiner, tags, decided_at, written_by)
-                    VALUES ('S', 'junk', 'import', '{}', %s, %s) RETURNING id""",
-                    (AT, act),
-                )[0]
-            )
-            src.execute(
-                """INSERT INTO decision_key
-                    (decision_id, series_key, key_kind, key_value, active)
-                VALUES (%s, 'S', 'signature', %s, TRUE)""",
-                (imp_id, SIG_A),
-            )
+        # `import` row edited with subject + no-train exports and updates matching `import` row in dst in place.
+        _seed_import_row(src, SIG_A, tags=("no-train", "reviewed"), subject="credit")
         exported_imp = junk_journal.export_journal(src)
-        assert exported_imp["entries"] == []
-        bad_imp = {
+        assert isinstance(exported_imp["entries"], list)
+        assert len(exported_imp["entries"]) == 1
+        # No matching row in dst -> skipped + reported in unmatched_imports (never passed to upsert).
+        rep_unmatched = junk_journal.replay_journal(dst, exported_imp)
+        assert (rep_unmatched.applied, rep_unmatched.updated, rep_unmatched.skipped) == (0, 0, 1)
+        assert len(rep_unmatched.unmatched_imports) == 1
+        assert decision_store.active_on(dst, "S", "signature", SIG_A) is None
+        # Seed matching converted `import` row in dst -> replay applies metadata/no-train in place.
+        _seed_import_row(dst, SIG_A)
+        rep_matched = junk_journal.replay_journal(dst, exported_imp)
+        assert (rep_matched.applied, rep_matched.updated, rep_matched.unmatched_imports) == (0, 1, ())
+        dst_imp = decision_store.active_on(dst, "S", "signature", SIG_A)
+        assert dst_imp is not None
+        assert (dst_imp.determiner, dst_imp.subject, dst_imp.tags) == ("import", "credit", ("no-train", "reviewed"))
+
+        # `ml` entry with blank metadata must NOT mutate an existing `human` decision in place.
+        _upsert(
+            dst,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner="human",
+                decided_at=AT,
+                subject="credit",
+                origin="scanlator",
+                tags=("no-train", "reviewed"),
+                keys=(decision_store.KeySpec("signature", SIG_B),),
+            ),
+        )
+        ml_same_nature = {
             "version": junk_journal.JOURNAL_VERSION,
             "entries": [
                 {
                     "op": "decide",
                     "series_key": "S",
                     "nature": "junk",
-                    "determiner": "import",
-                    "keys": [{"key_kind": "signature", "key_value": SIG_A, "unit_height": None}],
+                    "determiner": "ml",
+                    "tags": [],
+                    "keys": [{"key_kind": "signature", "key_value": SIG_B, "unit_height": None}],
                 }
             ],
         }
-        with pytest.raises(ValueError, match="determiner"):
-            junk_journal.replay_journal(dst, bad_imp)
+        rep_ml = junk_journal.replay_journal(dst, ml_same_nature)
+        assert (rep_ml.applied, rep_ml.updated, rep_ml.skipped) == (0, 0, 1)
+        dst_b = decision_store.active_on(dst, "S", "signature", SIG_B)
+        assert dst_b is not None
+        assert (dst_b.determiner, dst_b.subject, dst_b.tags) == ("human", "credit", ("no-train", "reviewed"))
 
+        # `human` entry with identical metadata/tags over an `ml` decision upgrades determiner to `human`.
+        _upsert(
+            dst,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner="ml",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("signature", SIG_C),),
+            ),
+        )
+        human_upgrade = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "junk",
+                    "determiner": "human",
+                    "tags": [],
+                    "keys": [{"key_kind": "signature", "key_value": SIG_C, "unit_height": None}],
+                }
+            ],
+        }
+        rep_up = junk_journal.replay_journal(dst, human_upgrade)
+        assert (rep_up.applied, len(rep_up.superseded)) == (1, 1)
+        dst_c = decision_store.active_on(dst, "S", "signature", SIG_C)
+        assert dst_c is not None
+        assert dst_c.determiner == "human"
+
+
+@budget(load="db")
+def test_journal_path_guard_ml_blocked_secondary_supersede_and_tag_clear(tmp_path: Path) -> None:
+    dst_cfg = adopted(tmp_path / "dst")
+    with closing(db.connect(dst_cfg)) as dst:
         # Path traversal in `images` is rejected.
         bad_img = {
             "version": junk_journal.JOURNAL_VERSION,

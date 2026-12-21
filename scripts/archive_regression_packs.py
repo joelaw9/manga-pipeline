@@ -435,11 +435,19 @@ def _resign_oracle_bands(
     """Re-sign `kind='band'` oracle entries from copied `unit.png` via `convert_decisions.read_band_sig`."""
     decided_root = knowledge_dir / DECIDED_DIR
     resigned = 0
+    unresigned: list[str] = []
     for entry, folder in band_images:
+        if not folder:
+            unresigned.append(f"{entry['key']} (no images folder)")
+            continue
         sig, drop, _ = convert_decisions.read_band_sig(decided_root / folder / "unit.png")
         if drop is None and sig is not None:
             entry["key"] = sig
             resigned += 1
+        else:
+            unresigned.append(f"{entry['key']} ({drop or 'unsignable'}, {folder})")
+    if unresigned:
+        sys.stderr.write(f"Warning: {len(unresigned)} band oracle entry(s) could not be re-signed: {unresigned[:10]}\n")
     return resigned
 
 
@@ -686,8 +694,8 @@ def _load_oracle_decisions(
             "credit": bool(r["credit"]),
             "bundle": bool(r["bundle"]),
         }
-        if kind == "band" and r["images"] is not None:
-            band_images.append((entry, str(r["images"])))
+        if kind == "band":
+            band_images.append((entry, "" if r["images"] is None else str(r["images"])))
         non_ml, ml_list = decisions[str(r["series_key"])]
         if entry["decider"] == "ml":
             ml_list.append(entry)
