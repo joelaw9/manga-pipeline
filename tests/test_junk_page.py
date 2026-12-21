@@ -8,7 +8,7 @@ and tests/test_segmentation.py; the page sizes are recorded from real chapters.
 import base64
 import functools
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 from unittest import mock
 
 import numpy as np
@@ -22,9 +22,6 @@ from manga_pipeline.junk import candidates, chapter_scan, frames, ocr, page_unit
 from tests import pages as fx
 from tests.builders import db_row, present
 from tests.timing import budget
-
-if TYPE_CHECKING:
-    from manga_pipeline.stages import junk as junk_stage
 
 images.signature(Image.new("L", (8, 8)))  # pHash loads its FFT module on first use: here, not in a test's time
 BAND = page_units.BAND
@@ -1133,7 +1130,7 @@ def framed_scan() -> page_units.PageScan:
 def lookup(rows):
     """Return series S's decide_unit over an index of rows, memoized as the junk stage's (with its memo)."""
     decisions = store.Decisions.of_rows(store.index_of(rows), "S", [])
-    memo: junk_stage.Memo = {}
+    memo: dict[tuple[str, str], db.Row | None] = {}
 
     def decide_unit(kind, text):
         memo[kind, text] = decisions.decide(kind, store.parse_key(kind, text))

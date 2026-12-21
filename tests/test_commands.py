@@ -313,7 +313,7 @@ def test_junk_review_on_a_missing_database_exits_4_and_creates_none(tmp_path, mi
         ["junk", "decide", "1", "junk"],
         ["junk", "rows"],
         ["junk", "row", "1"],
-        ["junk", "redecide", "1", "keep"],
+        ["junk", "redecide", "1", "content"],
         ["junk", "undo", "1"],
         ["junk", "backup", "backups"],
         ["junk", "offer", "1", "3"],

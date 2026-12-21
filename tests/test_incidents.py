@@ -451,9 +451,9 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
         with db.transaction(conn):
             workflow.set_meta(conn, "junk-review.last_result", "ok")
             conn.execute(
-                """INSERT INTO junk_candidate (
-                    series_key, kind, key, folder, reason, review_open, created_at
-                ) VALUES ('alpha', 'block', 'k1', 'f1', 'r', 1, '2026-01-01')"""
+                """INSERT INTO question (
+                    series_key, key_kind, key_value, folder, reasons, review_open, created_at
+                ) VALUES ('alpha', 'signature', 'k1', 'f1', '["r"]', 1, '2026-01-01')"""
             )
         with pytest.raises(workflow.Refused, match="open review"):
             state.retire_owner(conn, "junk-review")

@@ -1,16 +1,7 @@
-"""Recovery of a unit's images from a chapter file (plan human-review, Plan B, step 1b).
+"""Recovery of a unit's images from a chapter file over the redesigned tables (`decision`, `sighting`, `segment`).
 
-A unit whose decision kept no images is found again in a chapter that shows it: the unit's sample chapters
-(refresh.Stats) through their published files (a keep: the library file, then the original; a junk: the original only,
-the library file had it removed), at most MAX_SOURCES files that exist. A strip chapter's unit is the edge scan's
-block, join or short block matching it; a page chapter's is the edge page, frame or band matching it, else any content
-page matching it. On request, when no file holds it, Suwayomi's reader serves sample chapters of the sample series'
-manga (nothing downloaded).
-
-Written to <paths.review>/recovered/<unit id>/ whole (built beside it, then swapped in): unit.png and context.png
-(candidates.fit), info.json (candidates.decided_info: OCR text read on the cpu and the unit's position) and
-meta.json (where it came from; eligible_for_decided: a kind backfill may copy into decided/, a decider not ml).
-Reads the database in 1 short snapshot, closed before any share read; 1 recovery per unit at a time.
+Written to `<paths.review>/recovered/<unit id>/` whole (built beside it, then swapped in): `unit.png`, `context.png`,
+`info.json` (`question_store.QuestionInfo`), and `meta.json`.
 """
 
 import json
@@ -26,18 +17,15 @@ from typing import NamedTuple, TypedDict
 
 from PIL import Image
 
-from manga_pipeline import archive, config, db, errors, images, strip, strip_cut
+from manga_pipeline import archive, config, db, errors, images, strip
 from manga_pipeline.clients import http, suwayomi
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import candidates, chapter_scan, frames, ocr, page_units, store, strip_units
-from manga_pipeline.stages import junk as junk_stage
+from manga_pipeline.junk import canvas, decision_store, ocr, question_store, segment
 from scripts.human_review import refresh
 
-MAX_SOURCES = 5  # chapter files tried per unit
-HINT_SERIES = 3  # sample series whose manga Suwayomi's reader is asked for
-DEVICE = "cpu"  # never the LXC's GPU, which process uses (plan B, Opus m7)
-STRIP_KINDS = ("block", "probe", "piece", "cut")
-ELIGIBLE = ("block", "probe", "band", "page", "piece")  # the kinds backfill may copy into decided/
+MAX_SOURCES = 5
+HINT_SERIES = 3
+DEVICE = "cpu"
 FOLDER = "recovered"
 FILES = """SELECT s.id AS series_id, s.rules_key, pf.identity, pf.library_path, pf.original
     FROM published_file pf JOIN series s ON s.id = pf.series_id
@@ -57,38 +45,39 @@ SUWAYOMI_ERRORS = (
 
 
 class Unit(NamedTuple):
-    """The unit to recover: its active decision's id, series key, kind, key text, verdict and decider."""
+    """The unit to recover: its active decision id, series key, key kind, key value, nature, and determiner."""
 
     id: int
     series_key: str
-    kind: str
-    key: str
-    verdict: str
-    decider: str
+    key_kind: str
+    key_value: str
+    nature: str
+    determiner: str
 
 
 class Source(NamedTuple):
-    """A chapter file that may show the unit: its chapter, what file it is and its path here."""
+    """A chapter file that may show the unit."""
 
     series_key: str
     identity: str
-    kind: str  # original, library or suwayomi
+    kind: str  # original, library, or suwayomi
     path: Path
     layout: str | None
     aspects: list[float] | None
 
 
 class Found(NamedTuple):
-    """The unit found in a file: its image, its context image, its position and how it was found."""
+    """The unit found in a chapter file."""
 
     unit: Image.Image
     context: Image.Image
-    position: candidates.Position
+    position: question_store.QuestionPosition
+    unit_kind: str
     note: str
 
 
 class Meta(TypedDict):
-    """A recovered folder's meta.json."""
+    """A recovered folder's `meta.json`."""
 
     source_type: str
     cbz: str
@@ -101,34 +90,35 @@ class Meta(TypedDict):
 
 
 class Outcome(NamedTuple):
-    """A recovery's result: whether the unit's images are there, and how they were found or why not."""
+    """A recovery's result."""
 
     ok: bool
     note: str
 
 
 def _layouts(conn: db.Connection, series_keys: Sequence[str]) -> dict[str, plan.SeriesLayout]:
-    """Return each series key's layout (a series with none left out)."""
     out: dict[str, plan.SeriesLayout] = {}
     for series_id, rules_key in conn.execute(SERIES, (list(series_keys),)):
         try:
-            out[rules_key] = plan.series_layout(conn, series_id)
-        except RuntimeError:  # no layout stored yet
+            out[str(rules_key)] = plan.series_layout(conn, int(series_id))
+        except RuntimeError:
             continue
     return out
 
 
 def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequence[refresh.Chapter]) -> list[Source]:
-    """Return the files that may show the unit, in the order they are tried (none checked on the share)."""
+    """Return candidate chapter files in try order without touching the share."""
     chapters = list(samples)
+    if not chapters:
+        return []
     files: dict[refresh.Chapter, list[db.Row]] = {}
     for r in conn.execute(FILES, ([c[0] for c in chapters], [c[1] for c in chapters])):
-        files.setdefault((r["rules_key"], r["identity"]), []).append(r)
+        files.setdefault((str(r["rules_key"]), str(r["identity"])), []).append(r)
     layouts = _layouts(conn, sorted({c[0] for c in chapters}))
     found: list[tuple[refresh.Chapter, str, str | None]] = []
     for chapter in samples:
         for f in files.get(chapter, []):
-            if unit.verdict == "keep":
+            if unit.nature == "content":
                 found.append((chapter, "library", f["library_path"]))
             found.append((chapter, "original", f["original"]))
     out: list[Source] = []
@@ -157,138 +147,96 @@ def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequen
     return out
 
 
-def _matches(im: Image.Image, parsed: store.ParsedKey) -> bool:
-    """Whether an image's signature matches a parsed key (a uniform image matches nothing)."""
-    rgb = im.convert("RGB")
-    return not images.is_uniform(rgb) and bool(store.matches(parsed, images.signature(rgb)))
-
-
-def _strip_hit(scan: strip_units.StripScan, kind: str, parsed: store.ParsedKey) -> tuple[int, int, str] | None:
-    """Return the rows and edge of the strip scan's unit matching the key: an edge block or its join, a short block."""
-    for b in scan["blocks"]:
-        if kind in ("block", "probe") and store.matches(parsed, store.parse_key("block", b["sig"])):
-            return b["start"], b["end"], b["where"]
-        for j in b["joins"]:
-            if store.matches(parsed, store.parse_key("probe", j["sig"])):
-                return j["start"], j["end"], b["where"]
-    for s in scan["short"]:
-        if store.matches(parsed, store.parse_key("block", s["sig"])):
-            return s["start"], s["end"], s["where"]
-    return None
-
-
-def from_strip(source: Source, kind: str, parsed: store.ParsedKey | None) -> Found | None:
-    """Return the unit found in a strip chapter file, None when it does not show it."""
-    laid = strip_cut.read_strip(source.path, require_comicinfo=False)
-    height = laid.height
-    hit: tuple[int, int, str] | None = None
-    if parsed is not None:
-        hit = _strip_hit(strip_cut.scan_edges(source.path, laid), kind, parsed)
-    if hit is None or hit[1] <= hit[0]:
-        return None
-    start, end, where = hit
-    lo, hi = max(0, start - candidates.CONTEXT_PX), min(height, end + candidates.CONTEXT_PX)
-    unit_im = strip_cut.render_window(source.path, laid, start, end)
-    context = junk_stage.strip_context(strip_cut.render_window(source.path, laid, lo, hi), (lo, hi), (start, end), [])
-    position: candidates.Position = {"where": where, "rows": [start, end], "height": height}
-    return Found(unit_im, context, position, f"strip {where} rows {start}:{end} of {height}")
-
-
-def _page_found(paths: Sequence[Path], index: int, box: list[int] | None, note: str) -> Found:
-    """Return a page unit found: the page (or the band's crop) and its page among its neighbours."""
-    page = images.open_flat(paths[index])[0].convert("RGB")
-    unit_im = page if box is None else page.crop(images.as_box(box))
-    position: candidates.Position = {"page": index}
-    return Found(unit_im, junk_stage.page_context(paths, index, box, page=page), position, note)
-
-
-class Pages(NamedTuple):
-    """A page chapter's pages written to a folder: their paths, archive names, sizes, which are uniform, the content."""
-
-    paths: list[Path]
-    names: list[str]
-    sizes: list[strip.Size]
-    uniform: list[bool]
-    content: list[int]
-
-
-def _extract(z: zipfile.ZipFile, work: Path) -> Pages:
-    """Write a chapter's content pages to work (a cover is left out: uniform, size 0)."""
+def _extract(z: zipfile.ZipFile, work: Path) -> tuple[list[Path], list[str], list[strip.Size], list[int]]:
     names = archive.archive_pages(z.namelist())
     content = strip.content_indexes(names)
-    pages = Pages([], names, [], [], content)
+    paths: list[Path] = []
+    sizes: list[strip.Size] = []
     for i, name in enumerate(names):
         path = work / f"{i:04d}{Path(name).suffix.lower() or '.bin'}"
-        pages.paths.append(path)
+        paths.append(path)
         if i not in content:
-            pages.sizes.append((0, 0))
-            pages.uniform.append(True)
+            sizes.append((0, 0))
             continue
         data = z.read(name)
-        rgb = images.open_flat(data)[0].convert("RGB")
         path.write_bytes(data)
-        pages.sizes.append(rgb.size)
-        pages.uniform.append(images.is_uniform(rgb))
-    return pages
+        with Image.open(path) as im:
+            sizes.append(im.size)
+    return paths, names, sizes, content
 
 
-def _in_scan(scan: page_units.PageScan, paths: Sequence[Path], kind: str, parsed: store.ParsedKey) -> Found | None:
-    """Return the scan's edge page, frame or band matching the key."""
-    for u in scan["edges"]:
-        text = u["sig"] if kind == "page" else u["frame"] if kind == "frame" else None
-        if text and store.matches(parsed, store.parse_key(kind, text)):
-            return _page_found(paths, u["page"], None, f"{kind} page {u['page']}")
-    for page, bands in scan["bands"].items() if kind == "band" else ():
-        for b in bands:
-            if store.matches(parsed, store.parse_key("band", b["sig"])):
-                found = _page_found(paths, int(page), b["box"], f"band page {page} {b['where']} box {b['box']}")
-                found.position.update(where=b["where"], box=b["box"])
-                return found
-    return None
-
-
-def _in_every_page(pages: Pages, kind: str, parsed: store.ParsedKey) -> Found | None:
-    """Return any content page matching a page or frame key (one no edge holds)."""
-    for i in pages.content if kind in ("page", "frame") else []:
-        if pages.uniform[i]:
+def _match_unit_in_seg(
+    seg: segment.SegmentResult,
+    paths: Sequence[Path],
+    layout: str,
+    want: images.Signature,
+) -> Found | None:
+    pages_by_idx = {p["page"]: p for p in seg.cv.pages}
+    for u in seg.units:
+        r0, r1 = u["rows"]
+        raw_sig = u["signature"]
+        if r1 <= r0 or not u["pages"] or not raw_sig:
             continue
-        page = images.open_flat(pages.paths[i])[0].convert("RGB")
-        if kind == "page" and _matches(page, parsed):
-            return _page_found(pages.paths, i, None, f"page {i} (every page)")
-        frame = frames.frame(page) if kind == "frame" else None
-        if frame is not None and frames.has_content(frame) and store.matches(parsed, frame):
-            return _page_found(pages.paths, i, None, f"frame page {i} (every page)")
+        try:
+            u_sig = images.sig_from_str(raw_sig)
+        except ValueError:
+            continue
+        if images.unsignable(u_sig) or not images.matches(u_sig, want):
+            continue
+        sp = u["pages"][0]
+        page = sp["page"]
+        if page >= len(paths) or not paths[page].exists() or page not in pages_by_idx:
+            continue
+        if layout == "strip" or len(u["pages"]) > 1:
+            lo = max(0, r0 - question_store.CONTEXT_PX)
+            hi = min(seg.cv.height, r1 + question_store.CONTEXT_PX)
+            ctx_strip = canvas.render_rows(seg.cv, lo, hi)
+            u_top = max(0, r0 - lo)
+            u_bot = min(ctx_strip.height, max(u_top + 1, r1 - lo))
+            unit_im = ctx_strip.crop((0, u_top, ctx_strip.width, u_bot))
+            context = question_store.render_strip_context(ctx_strip, (lo, hi), (r0, r1), ())
+        else:
+            page_im = images.open_flat(Path(pages_by_idx[page]["path"]))[0].convert("RGB")
+            if u["kind"] == "leaf":
+                unit_im = page_im
+                context = question_store.render_page_context(seg.cv, page, page_im=page_im)
+            else:
+                y0 = max(0, sp["y0"])
+                y1 = min(page_im.height, max(y0 + 1, sp["y1"]))
+                unit_im = page_im.crop((0, y0, page_im.width, y1))
+                context = question_store.render_page_context(seg.cv, page, (0, y0, page_im.width, y1), page_im=page_im)
+        unit_kind = "page_end" if u["page_end"] is not None else u["kind"]
+        pos: question_store.QuestionPosition = {"chapter": 0, "page": page, "rows": [r0, r1], "box": None}
+        return Found(unit_im, context, pos, unit_kind, f"{layout} page {page} rows {r0}:{r1}")
     return None
-
-
-def from_pages(source: Source, kind: str, parsed: store.ParsedKey) -> Found | None:
-    """Return the unit found in a page chapter file, None when it does not show it (or the chapter is split)."""
-    with tempfile.TemporaryDirectory(prefix="human-review-") as work, zipfile.ZipFile(source.path) as z:
-        pages = _extract(z, Path(work))
-        aspects = source.aspects or strip.page_aspect([[pages.sizes[i] for i in pages.content]]) or []
-        extracted = chapter_scan.Extracted(pages.paths, pages.names, pages.sizes)
-        scan = chapter_scan.scan_pages(extracted, pages.uniform, aspects, {})  # no badge is a unit
-        if scan["split"] is True:
-            return None
-        return _in_scan(scan, pages.paths, kind, parsed) or _in_every_page(pages, kind, parsed)
 
 
 def find(source: Source, unit: Unit) -> Found | None:
-    """Return the unit found in 1 file, None when it does not show it (a badge: junk blank keeps its images)."""
-    if unit.kind == "badge":
+    """Find `unit` in `source` using `segment.segment_chapter` signature matching."""
+    if unit.key_kind != "signature":
         return None
-    parsed = None if unit.kind == "cut" else store.parse_key(unit.kind, unit.key)
-    if source.layout == "strip" or unit.kind in STRIP_KINDS:
-        return from_strip(source, unit.kind, parsed)
-    return None if parsed is None else from_pages(source, unit.kind, parsed)
+    try:
+        want = images.sig_from_str(unit.key_value)
+    except ValueError:
+        return None
+    if images.unsignable(want):
+        return None
+    layout: str = "strip" if source.layout == "strip" else "pages"
+    with tempfile.TemporaryDirectory(prefix="human-review-") as work, zipfile.ZipFile(source.path) as z:
+        paths, names, sizes, content = _extract(z, Path(work))
+        if not content:
+            return None
+        seg = segment.segment_chapter(
+            paths,
+            names,
+            sizes,
+            layout="strip" if layout == "strip" else "pages",
+            aspects=source.aspects,
+        )
+        return _match_unit_in_seg(seg, paths, layout, want)
 
 
 def _from_suwayomi(cfg: config.Config, unit: Unit, samples: Sequence[refresh.Chapter]) -> tuple[Found, Source] | None:
-    """Return the unit found in a sample series' manga through Suwayomi's reader, None when not found.
-
-    Per series (the first HINT_SERIES of the samples): each of its manga's chapters whose name holds a sample
-    identity, else its first and last chapter, written page by page to a temporary file and searched.
-    """
     hints: dict[str, str] = {}
     for series_key, identity in samples:
         hints.setdefault(series_key, identity)
@@ -296,7 +244,7 @@ def _from_suwayomi(cfg: config.Config, unit: Unit, samples: Sequence[refresh.Cha
     with db.read_only_snapshot(cfg) as conn:
         layouts = _layouts(conn, keys)
         ids = dict(conn.execute(SERIES, (keys,)).fetchall())
-        mangas = {rk: [m for (m,) in conn.execute(MANGA, (sid,))] for sid, rk in ids.items()}
+        mangas = {str(rk): [int(m) for (m,) in conn.execute(MANGA, (sid,))] for sid, rk in ids.items()}
     client = suwayomi.from_config(cfg)
     for series_key in keys:
         layout = layouts.get(series_key)
@@ -325,10 +273,10 @@ def _from_suwayomi(cfg: config.Config, unit: Unit, samples: Sequence[refresh.Cha
 
 
 class Recoverer:
-    """Recovers units into <paths.review>/recovered/, 1 recovery per unit at a time."""
+    """Recovers units into `<paths.review>/recovered/`, 1 recovery per unit at a time."""
 
     def __init__(self, cfg: config.Config, review: Path) -> None:
-        """Recover into review."""
+        """Recover into `review`."""
         self.cfg = cfg
         self.folder = review / FOLDER
         self._locks: dict[str, threading.Lock] = {}
@@ -339,8 +287,8 @@ class Recoverer:
             return self._locks.setdefault(uid, threading.Lock())
 
     def recover(self, unit: Unit, samples: Sequence[refresh.Chapter], *, use_suwayomi: bool, force: bool) -> Outcome:
-        """Recover a unit's images (kept ones unless force); Outcome.error says why none were found."""
-        uid = refresh.unit_id((unit.series_key, unit.kind, refresh.md5(unit.key)))
+        """Recover a unit's images (keeping existing unless `force=True`)."""
+        uid = refresh.unit_id((unit.series_key, unit.key_kind, refresh.md5(unit.key_value)))
         dest = self.folder / uid
         with self._lock(uid):
             if not force and (dest / "unit.png").is_file():
@@ -369,15 +317,22 @@ class Recoverer:
             return Outcome(ok=True, note=self.write(unit, dest, *hit)["note"])
 
     def write(self, unit: Unit, dest: Path, found: Found, source: Source) -> Meta:
-        """Write the recovered folder whole: built beside dest, then swapped in."""
-        fitted = candidates.fit(found.unit)
-        info = candidates.decided_info(
-            series_key=unit.series_key,
-            kind=unit.kind,
-            reason=f"recovered for review ({source.kind})",
-            text=ocr.text(fitted.convert("RGB"), DEVICE),
-            position=found.position,
-        )
+        """Write recovered folder atomically beside `dest`, then swap in."""
+        fitted = question_store.fit_unit(found.unit)
+        info: question_store.QuestionInfo = {
+            "series": unit.series_key,
+            "unit_kind": found.unit_kind,
+            "ground": "own",
+            "zone": "body",
+            "reasons": [f"recovered for review ({source.kind})"],
+            "text": ocr.text(fitted.convert("RGB"), DEVICE),
+            "wording": None,
+            "unit_height": None,
+            "chapters": 1,
+            "position": found.position,
+            "removed": [],
+            "cited": [],
+        }
         meta = Meta(
             source_type=source.kind,
             cbz=str(source.path),
@@ -386,7 +341,7 @@ class Recoverer:
             layout=source.layout or "",
             note=found.note,
             decision_id=unit.id,
-            eligible_for_decided=unit.kind in ELIGIBLE and unit.decider != store.ML,
+            eligible_for_decided=unit.determiner != decision_store.ML,
         )
         part = dest.with_name(f".part-{dest.name}-{os.getpid()}")
         old = dest.with_name(f".old-{dest.name}-{os.getpid()}")
@@ -394,16 +349,15 @@ class Recoverer:
         part.mkdir(parents=True)
         try:
             images.save_png(fitted, part / "unit.png")
-            images.save_png(candidates.fit(found.context), part / "context.png")
-            (part / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode())
+            images.save_png(question_store.fit_unit(found.context), part / "context.png")
+            (part / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
             (part / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            if dest.exists():  # Windows renames no folder over another: the old one aside first
-                dest.replace(old)
-            part.replace(dest)
+            if dest.exists():
+                shutil.rmtree(old, ignore_errors=True)
+                dest.rename(old)
+            part.rename(dest)
+            shutil.rmtree(old, ignore_errors=True)
         except BaseException:
             shutil.rmtree(part, ignore_errors=True)
-            if old.exists() and not dest.exists():
-                old.replace(dest)
             raise
-        shutil.rmtree(old, ignore_errors=True)
         return meta

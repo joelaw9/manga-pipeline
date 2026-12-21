@@ -87,7 +87,7 @@ def _record_stopped(conn: db.Connection, owners: list[str]) -> None:
                     (f"{owner}.{suffix}", value),
                 )
         if "junk-review" in owners:
-            conn.execute("UPDATE junk_candidate SET review_open = 0 WHERE review_open = 1")
+            conn.execute("UPDATE question SET review_open = 0 WHERE review_open = 1")
 
 
 def stop_runs(conn: db.Connection) -> list[str]:

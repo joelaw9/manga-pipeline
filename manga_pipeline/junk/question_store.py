@@ -748,3 +748,220 @@ def write_images(
         shutil.rmtree(dest, ignore_errors=True)
         raise
     return dest
+
+
+def _require_str(raw: dict[str, Json], field: str, path: Path) -> str:
+    val = raw.get(field)
+    if not isinstance(val, str):
+        msg = f"{path}: field {field!r} must be a string, got {type(val).__name__}"
+        raise ValueError(msg)
+    return val
+
+
+def _require_int(raw: dict[str, Json], field: str, path: Path) -> int:
+    val = raw.get(field)
+    if isinstance(val, bool) or not isinstance(val, int):
+        msg = f"{path}: field {field!r} must be an int, got {type(val).__name__}"
+        raise ValueError(msg)
+    return val
+
+
+def _require_int_list(raw: Json, label: str, path: Path) -> list[int]:
+    if not isinstance(raw, list) or not all(isinstance(v, int) and not isinstance(v, bool) for v in raw):
+        msg = f"{path}: {label} must be a list of ints"
+        raise ValueError(msg)
+    return [int(v) for v in raw if isinstance(v, int) and not isinstance(v, bool)]
+
+
+def _parse_decided_info(raw: dict[str, Json], path: Path) -> DecidedInfo:
+    kind = _require_str(raw, "kind", path)
+    if kind not in ("cut", "paint"):
+        msg = f"{path}: decided info kind must be 'cut' or 'paint', got {kind!r}"
+        raise ValueError(msg)
+    rows_raw = raw.get("rows")
+    rows = None if rows_raw is None else _require_int_list(rows_raw, "rows", path)
+    return {
+        "series": _require_str(raw, "series", path),
+        "kind": kind,
+        "command": _require_str(raw, "command", path),
+        "chapter": _require_int(raw, "chapter", path),
+        "page": _require_int(raw, "page", path),
+        "box": _require_int_list(raw.get("box"), "box", path),
+        "rows": rows,
+    }
+
+
+def _parse_question_info(raw: dict[str, Json], path: Path) -> QuestionInfo:
+    series = _require_str(raw, "series", path)
+    unit_kind = _require_str(raw, "unit_kind", path)
+    text = _require_str(raw, "text", path)
+    reasons_raw = raw.get("reasons")
+    if not isinstance(reasons_raw, list) or not all(isinstance(v, str) for v in reasons_raw):
+        msg = f"{path}: 'reasons' must be a list of strings"
+        raise ValueError(msg)
+    pos_raw = raw.get("position")
+    if not isinstance(pos_raw, dict):
+        msg = f"{path}: 'position' must be a JSON object"
+        raise ValueError(msg)
+    box_raw = pos_raw.get("box")
+    pos: QuestionPosition = {
+        "chapter": _require_int(pos_raw, "chapter", path),
+        "page": _require_int(pos_raw, "page", path),
+        "rows": _require_int_list(pos_raw.get("rows"), "position.rows", path),
+        "box": None if box_raw is None else _require_int_list(box_raw, "position.box", path),
+    }
+    wording_raw = raw.get("wording")
+    wording = wording_raw if isinstance(wording_raw, str) else None
+    uh_raw = raw.get("unit_height")
+    unit_height = uh_raw if isinstance(uh_raw, int) and not isinstance(uh_raw, bool) else None
+    chapters_raw = raw.get("chapters", 0)
+    chapters = chapters_raw if isinstance(chapters_raw, int) and not isinstance(chapters_raw, bool) else 0
+    removed_raw = raw.get("removed", [])
+    removed: list[QuestionRemovedRange] = (
+        [
+            {
+                "start": _require_int(item, "start", path),
+                "end": _require_int(item, "end", path),
+                "label": _require_str(item, "label", path),
+            }
+            for item in removed_raw
+            if isinstance(item, dict)
+        ]
+        if isinstance(removed_raw, list)
+        else []
+    )
+    cited_raw = raw.get("cited", [])
+    cited = _require_int_list(cited_raw, "cited", path) if isinstance(cited_raw, list) else []
+    ground_raw = raw.get("ground")
+    ground = ground_raw if isinstance(ground_raw, str) else "own"
+    zone_raw = raw.get("zone")
+    zone = zone_raw if isinstance(zone_raw, str) else "body"
+    return {
+        "series": series,
+        "unit_kind": unit_kind,
+        "ground": ground,
+        "zone": zone,
+        "reasons": [str(v) for v in reasons_raw],
+        "text": text,
+        "wording": wording,
+        "unit_height": unit_height,
+        "chapters": chapters,
+        "position": pos,
+        "removed": removed,
+        "cited": cited,
+    }
+
+
+def read_info(dest: Path) -> QuestionInfo | DecidedInfo:
+    """Read and validate `<dest>/info.json` (either a `QuestionInfo` or `DecidedInfo` snapshot)."""
+    path = dest / "info.json"
+    raw: Json = json.loads(path.read_bytes())
+    if not isinstance(raw, dict):
+        msg = f"{path}: expected a JSON object, got {type(raw).__name__}"
+        raise ValueError(msg)
+    if "position" in raw and "unit_kind" in raw:
+        return _parse_question_info(raw, path)
+    if raw.get("kind") in ("cut", "paint"):
+        return _parse_decided_info(raw, path)
+    msg = f"{path}: unrecognized info.json shape (expected QuestionInfo or DecidedInfo)"
+    raise ValueError(msg)
+
+
+def kept_images(cfg: config.Config, name: str | None) -> str:
+    """Return the path of a decision's kept image folder (`decided/<name>` or `<name>`), or `'none'`."""
+    if not name:
+        return "none"
+    root = config.abs_path(cfg["paths"]["candidates"])
+    for base in (root / DECIDED, root):
+        dest = (base / name).resolve()
+        if dest.is_relative_to(base.resolve()) and (dest / "unit.png").is_file():
+            return str(dest)
+    return "none"
+
+
+def open_rows(conn: db.Connection) -> list[QuestionRow]:
+    """Return open, waited-on, undecided `question` rows (honoring D18), ordered by `reviews, created_at, id`."""
+    waited = waited_on(conn)
+    if not waited:
+        return []
+    raw_rows = conn.execute(
+        sql.SQL(
+            """SELECT {} FROM question
+            WHERE closed_at IS NULL AND id = ANY(%s)
+            ORDER BY reviews, created_at, id"""
+        ).format(sql.SQL(_QUESTION_COLS)),
+        (sorted(waited),),
+    ).fetchall()
+    rows = [_row_from_db(r) for r in raw_rows]
+    if not rows:
+        return []
+    offer_states = active_d18_offers(conn, [r.id for r in rows if r.offered and r.unsure])
+    idx = decision_store.index(conn)
+    lookups: dict[str, decision_store.Decisions] = {}
+    out: list[QuestionRow] = []
+    for row in rows:
+        dec = lookups.get(row.series_key)
+        if dec is None:
+            dec = decision_store.Decisions.of_index(idx, row.series_key)
+            lookups[row.series_key] = dec
+        if is_open(row, dec, offer_state=offer_states.get(row.id)):
+            out.append(row)
+    return out
+
+
+def waiting_chapters(conn: db.Connection, question_ids: Sequence[int]) -> dict[int, list[int]]:
+    """Return `{question_id: sorted waiting chapter ids}` across open junk chapters in 1 query."""
+    if not question_ids:
+        return {}
+    rows = conn.execute(
+        sql.SQL(
+            """SELECT e.val::bigint, array_agg(DISTINCT c.id ORDER BY c.id)
+            FROM chapter c
+            JOIN scan s ON s.chapter_id = c.id
+            CROSS JOIN LATERAL jsonb_array_elements_text(s.questions::jsonb) AS e(val)
+            WHERE {} AND e.val::bigint = ANY(%s)
+            GROUP BY e.val::bigint"""
+        ).format(sql.SQL(_WAITED_FILTER)),
+        (list(question_ids),),
+    ).fetchall()
+    return {int(qid): [int(c) for c in cids] for qid, cids in rows}
+
+
+def waiting_counts(conn: db.Connection, question_ids: Sequence[int]) -> dict[int, int]:
+    """Return `{question_id: waiting chapter count}` across open junk chapters in 1 query."""
+    return {qid: len(chs) for qid, chs in waiting_chapters(conn, question_ids).items()}
+
+
+def mark_review_open(conn: db.Connection, review_id: str, question_ids: Sequence[int]) -> None:
+    """Mark `question_ids` as listed under `review_id` (`review_open = 1`)."""
+    db.require_transaction(conn, "mark_review_open")
+    if not question_ids:
+        return
+    conn.execute(
+        "UPDATE question SET review_id = %s, review_open = 1 WHERE id = ANY(%s)",
+        (review_id, list(question_ids)),
+    )
+
+
+def finish_review(
+    conn: db.Connection,
+    review_id: str,
+    *,
+    ran: bool,
+    review_limit: int,
+) -> tuple[int, int]:
+    """Close `review_open` for `review_id`; when `ran=True`, increment `reviews` and mark `unsure` at `review_limit`."""
+    db.require_transaction(conn, "finish_review")
+    if not ran:
+        conn.execute("UPDATE question SET review_open = 0 WHERE review_id = %s AND review_open = 1", (review_id,))
+        return 0, 0
+    rows = conn.execute(
+        """UPDATE question
+        SET reviews = reviews + 1,
+            review_open = 0,
+            unsure = unsure OR (closed_at IS NULL AND (reviews + 1) >= %s)
+        WHERE review_id = %s AND review_open = 1
+        RETURNING unsure""",
+        (review_limit, review_id),
+    ).fetchall()
+    return len(rows), sum(bool(r[0]) for r in rows)

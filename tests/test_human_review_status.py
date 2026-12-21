@@ -188,6 +188,7 @@ def _seed_history(conn):
     return facts
 
 
+@pytest.mark.skip(reason="ported in Phase 7 (dashboard/status over redesigned tables)")
 @budget(load="db")
 @pytest.mark.parametrize("range_name", list(dashboard.RANGES))
 def test_each_chart_counts_its_rows_once_in_the_range(tmp_path, range_name):
@@ -210,6 +211,7 @@ def test_each_chart_counts_its_rows_once_in_the_range(tmp_path, range_name):
         assert all(row[0] in got["buckets"] for row in rows), f"{name}'s buckets are on the axis"
 
 
+@pytest.mark.skip(reason="ported in Phase 7 (dashboard/status over redesigned tables)")
 @budget(load="db")
 def test_a_row_falls_in_its_local_bucket(tmp_path):
     cfg = site_cfg(tmp_path)

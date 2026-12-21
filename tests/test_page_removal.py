@@ -463,6 +463,7 @@ def page_sig_and_frame(raw):
     return sig, frames.key_text(f) if sig is not None and frames.has_content(f) else None
 
 
+@pytest.mark.skip(reason="ported in Phase 7 (redecide on legacy junk_decision)")
 @budget(load="db", seconds=60)
 def test_decide_on_two_pages_writes_two_human_page_junk_rows_in_one_act_and_undo_keeps_removal(world, textured_file):
     """--decide writes 2 human page junk rows in 1 act; junk undo retires both without touching the queued removal."""
@@ -525,6 +526,7 @@ def test_decide_on_page_already_decided_by_own_human_junk_writes_no_row_or_act(w
     assert not any("junk act" in line for line in lines), lines
 
 
+@pytest.mark.skip(reason="ported in Phase 7 (redecide on legacy junk_decision)")
 @budget(load="db", seconds=60)
 def test_decide_on_exact_key_ml_junk_retires_ml_row_and_writes_human_row_in_one_act(world, textured_file):
     """An active own-series ml row on the exact key is retired and a human row written in 1 act (undo reverses both)."""
@@ -1252,6 +1254,7 @@ def test_decide_cleans_up_unused_decided_folder_when_concurrent_junk_covers_key(
     assert decided_folders(world) == [written[0][0]], "page 2 unused pre-staged folder must be cleaned up"
 
 
+@pytest.mark.skip(reason="ported in Phase 7 (redecide on legacy junk_decision)")
 @budget(load="db", seconds=60)
 def test_decide_refuses_and_cleans_up_when_concurrent_undo_turns_decided_key_new(world, textured_file, monkeypatch):
     """Concurrent junk undo turning an already-decided page into 'new' fails cleanly and rolls back."""

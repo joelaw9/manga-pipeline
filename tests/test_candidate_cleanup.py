@@ -253,8 +253,18 @@ def test_legacy_orphan_sweep_spares_redesigned_decision_images(site):
 @budget(load="db")
 def test_state_reset_keeps_a_just_decided_candidates_images(site):
     cfg, conn = site
-    candidate(conn, cfg, "a-1-1")  # decided a minute ago: cleanup has not moved it yet
-    decision_naming(conn, "a-1-1")
+    folder_path = folder(cfg, "a-1-1")
+    folder_path.mkdir(parents=True)
+    (folder_path / "unit.png").write_bytes(b"u")
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at)
+            VALUES ('S', 'signature', 'k1|1.0', '["r"]', 'a-1-1', '2026-01-01T00:00:00+00:00')"""
+        )
+        conn.execute(
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, images)
+            VALUES ('S', 'junk', 'human', '2026-01-01T00:00:00+00:00', 'a-1-1')"""
+        )
     state.reset(cfg, conn)
     assert (decided(cfg, "a-1-1") / "unit.png").exists(), "state reset moves a decision's images before emptying"
     assert list(config.abs_path(cfg["paths"]["candidates"]).iterdir()) == [decided(cfg, "a-1-1").parent], (

@@ -544,8 +544,9 @@
 <div class="toolbar">
   <div class="seg" id="verdictSeg">
     <button data-v="all" class="active">All</button>
-    <button data-v="keep" class="keep">Keep</button>
+    <button data-v="content" class="keep">Content</button>
     <button data-v="junk" class="junk">Junk</button>
+    <button data-v="contains junk" class="junk">Contains junk</button>
   </div>
   <div class="seg" id="modeSeg">
     <button data-m="clusters" class="active" title="Deduplicate agreeing multi-series decisions into 1 review item">Clusters</button>
@@ -554,7 +555,7 @@
   <div class="seg" id="viewSeg">
     <button data-vw="focus" class="active">Focus <span class="kbd">G</span></button>
     <button data-vw="gallery">Gallery</button>
-    <button data-vw="queue" title="The open junk candidates and the needs_human junk chapters: decide them as junk decide does">Queue</button>
+    <button data-vw="queue" title="The open junk questions and the needs_human junk chapters: decide them as junk decide does">Queue</button>
     <button data-vw="status" title="The pipeline now: workers, stages, charts over time (read only)">Status</button>
   </div>
   <select id="sortSel" title="Sort order">
@@ -1245,7 +1246,7 @@ function renderGallery() {
   const totalPages = Math.ceil(FILTERED.length / PAGE_SIZE);
   PAGE = Math.max(0, Math.min(PAGE, totalPages - 1));
   const slice = FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE);
-  const toKeep = flipAllItems("junk").length, toJunk = flipAllItems("keep").length;
+  const toContent = flipAllItems("junk").length, toJunk = flipAllItems("content").length;
   const pageBar = `
     <div class="focus-nav" style="margin: 0 0 12px;">
       <div style="display:flex; gap:8px; align-items:center;">
@@ -1255,8 +1256,8 @@ function renderGallery() {
       </div>
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
         <button class="btn ok" onclick="actGalleryPage('ok')">✓ OK All (${slice.length})</button>
-        ${toKeep ? `<button class="btn flip" onclick="flipAll('junk')" title="Flip every junk item on this page to keep: 1 act, 1 Undo">Flip all junk → keep (${toKeep})</button>` : ""}
-        ${toJunk ? `<button class="btn flip" onclick="flipAll('keep')" title="Flip every keep item on this page to junk: 1 act, 1 Undo">Flip all keep → junk (${toJunk})</button>` : ""}
+        ${toContent ? `<button class="btn flip" onclick="flipAll('junk')" title="Flip every junk item on this page to content: 1 act, 1 Undo">Flip all junk → content (${toContent})</button>` : ""}
+        ${toJunk ? `<button class="btn flip" onclick="flipAll('content')" title="Flip every content item on this page to junk: 1 act, 1 Undo">Flip all content → junk (${toJunk})</button>` : ""}
       </div>
     </div>`;
 
@@ -1271,7 +1272,7 @@ function renderGallery() {
         const st = itemReviewStatus(item);
         const isCluster = UI.mode === "clusters" && ids.length > 1;
         const sel = SELECTED.has(itemKey(item));
-        return `<div class="g-card verdict-${item.verdict} ${st !== "unreviewed" ? "marked-" + st : ""}${sel ? " selected" : ""}" data-i="${globalIdx}" onclick="openFocus(${globalIdx})">
+        return `<div class="g-card verdict-${item.verdict === "content" ? "keep" : "junk"} ${st !== "unreviewed" ? "marked-" + st : ""}${sel ? " selected" : ""}" data-i="${globalIdx}" onclick="openFocus(${globalIdx})">
           <label class="g-sel-wrap" title="Select (shift-click: a range)" onclick="event.stopPropagation()"><input type="checkbox" class="g-sel" aria-label="Select #${rep.id}" ${sel ? "checked" : ""} onclick="toggleSel(${globalIdx}, event)" /></label>
           <div class="g-thumb">
             ${rep.img_source !== "none"
@@ -1280,19 +1281,22 @@ function renderGallery() {
           </div>
           <div class="g-body">
             <div class="badges">
-              <span class="badge ${item.verdict}">${item.verdict}</span>
+              <span class="badge ${item.verdict === "content" ? "keep" : "junk"}">${esc(item.verdict)}</span>
               <span class="badge meta">#${rep.id}${isCluster ? ` +${ids.length - 1}` : ""}</span>
               <span class="badge meta">${esc(rep.kind)}</span>
+              ${rep.subject ? `<span class="badge meta">${esc(rep.subject)}</span>` : ""}
+              ${rep.origin ? `<span class="badge meta">${esc(rep.origin)}</span>` : ""}
+              ${rep.subject_disagrees ? `<span class="badge status-flag" title="Subject disagrees with nature">⚠</span>` : ""}
               ${mlBadgeHtml(item)}
               ${st !== "unreviewed" ? `<span class="badge status-${st}">${st}</span>` : ""}
             </div>
-            <div class="g-title" title="${esc(item.series_key || 'global')}">${rep.scope === "global" ? "GLOBAL" : esc(item.series_key)}</div>
+            <div class="g-title" title="${esc(item.series_key)}">${esc(item.series_key)}</div>
             <div style="color:var(--muted); font-size:11px;"><b>${item.total_chapters}</b> ch · <b>${item.total_series}</b> ser · ${esc(rep.decider)}</div>
           </div>
           <div class="g-actions" onclick="event.stopPropagation()">
             <button class="btn ok" onclick="saveReview(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
             <button class="btn flag" onclick="saveReview(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
-            ${rep.kind === "cut" ? "" : `<button class="btn flip" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
+            ${rep.found_by === "search" ? "" : `<button class="btn flip" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
           </div>
         </div>`;
       }).join("")}
@@ -1305,32 +1309,28 @@ function updatePageTone() {
   let tone = "";
   if (UI.view === "focus" && FILTERED[IDX]) {
     tone = FILTERED[IDX].verdict;
-  } else if (UI.verdict === "keep" || UI.verdict === "junk") {
+  } else if (UI.verdict === "content" || UI.verdict === "junk" || UI.verdict === "contains junk") {
     tone = UI.verdict;
   }
-  document.body.classList.toggle("tone-keep", tone === "keep");
-  document.body.classList.toggle("tone-junk", tone === "junk");
+  document.body.classList.toggle("tone-keep", tone === "content");
+  document.body.classList.toggle("tone-junk", tone === "junk" || tone === "contains junk");
 }
 
 function flipTo(item) {
-  return item.verdict === "junk" ? "keep" : "junk";
+  return item.verdict === "junk" ? "content" : "junk";
 }
 
-// Flip all: the items of this gallery page with verdict `from` but cuts (a cut changes only by Undo of the act
-// that wrote it); 1 act takes 1 verdict, so each direction is its own button.
+// Flip all: the items of this gallery page with verdict `from` except search decisions (changed only by Undo).
 function flipAllItems(from) {
   return FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE)
-    .filter(it => it.verdict === from && repDecision(it).kind !== "cut");
+    .filter(it => it.verdict === from && repDecision(it).found_by !== "search");
 }
 
 async function flipAll(from) {
   const items = flipAllItems(from);
   const ids = [...new Set(items.flatMap(itemIds))];
-  const to = from === "junk" ? "keep" : "junk";
-  // A global keep flipped to junk is retired, not written as junk (redecide's rule).
-  const globals = from === "keep" ? items.filter(it => repDecision(it).scope === "global").length : 0;
-  const retires = globals ? ` ${globals} of them are global keeps: those are retired, not written as junk.` : "";
-  if (!items.length || !confirm(`Flip all ${items.length} ${from} item(s) on this page (${ids.length} decisions) to ${to}, as 1 act (1 Undo)?${retires} Only each item's representative image is shown.`)) return;
+  const to = from === "junk" ? "content" : "junk";
+  if (!items.length || !confirm(`Flip all ${items.length} ${from} item(s) on this page (${ids.length} decisions) to ${to}, as 1 act (1 Undo)? Only each item's representative image is shown.`)) return;
   await runAct({ act: "flip", ids, verdict: to });
 }
 
@@ -1767,41 +1767,47 @@ function openFocus(i) {
 
 // A cluster is a transitive union of agreeing decisions; only the representative's image is shown.
 function confirmClusterAction(ids, action) {
-  return !(UI.mode === "clusters" && ids.length > 1 && ["flip", "retire", "no-train", "clear-no-train", "mixed"].includes(action))
+  return !(UI.mode === "clusters" && ids.length > 1 && ["flip", "retire", "no-train", "clear-no-train"].includes(action))
     || confirm(`${action.toUpperCase()} all ${ids.length} members at once (1 act, undoable)? Only the representative's image is shown; the others may differ.`);
 }
 
-// Act buttons (plan D5): each runs 1 act at once through the program (re-decide, retire, no-train, undo) over the
-// item's decisions (a cluster's members: all or none); the bar above the list shows the act with its Undo.
+// Act buttons: each runs 1 act at once through the program (re-decide, retire, no-train, undo, labels/tags)
 function actButtonsHtml(item, rep, ids) {
-  if (rep.kind === "cut") {
+  if (rep.found_by === "search") {
     return rep.written_by != null
-      ? `<button class="btn" onclick="runAct({ act: 'undo', undo: ${rep.written_by} })" title="Undo the act that wrote this cut decision: all it wrote and retired">Undo act #${rep.written_by}</button>`
-      : `<span style="font-size:12px; color:var(--muted);">Imported cut: no act wrote it, so it has no Undo</span>`;
+      ? `<button class="btn" onclick="runAct({ act: 'undo', undo: ${rep.written_by} })" title="Undo the act that wrote this search decision: all it wrote and retired">Undo act #${rep.written_by}</button>`
+      : `<span style="font-size:12px; color:var(--muted);">Imported search decision: no act wrote it, so it has no Undo</span>`;
   }
-  const other = item.verdict === "junk" ? "keep" : "junk";
-  // the server decides at the click from the sightings now; the reply says which it did
-  const retires = rep.scope === "global" && item.verdict === "junk";
-  const [nt, ntLabel] = rep.no_train ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
   const list = JSON.stringify(ids);
-  return `<button class="btn flip" onclick="actOn(${list}, 'flip', '${other}')">Flip → ${other}${retires ? " (retires if seen in no series)" : ""}</button>
-    <button class="btn" onclick="actOn(${list}, 'retire', '${other}')">Retire</button>
+  const natures = ["content", "junk", "contains junk"].filter(n => n !== item.verdict);
+  const flipBtns = natures.map(n => `<button class="btn flip" onclick="actOn(${list}, 'flip', '${n}')">Flip → ${n}</button>`).join(" ");
+  const [nt, ntLabel] = rep.no_train ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
+  const subjOpts = (DATA.subjects || []).map(s => `<option value="${esc(s)}"${rep.subject === s ? " selected" : ""}>${esc(s)}</option>`).join("");
+  const origOpts = (DATA.origins || []).map(o => `<option value="${esc(o)}"${rep.origin === o ? " selected" : ""}>${esc(o)}</option>`).join("");
+  const tagBoxes = (DATA.tags || []).filter(t => t !== "no-train").map(t =>
+    `<label style="font-size:11px; margin-left:4px;"><input type="checkbox" data-tag="${esc(t)}"${rep.tags.includes(t) ? " checked" : ""} onchange="updateTags(${list}, this.parentElement.parentElement)" /> ${esc(t)}</label>`
+  ).join("");
+  const disagree = rep.subject_disagrees ? ` <span class="badge status-flag" title="Subject disagrees with nature">⚠ subject disagrees</span>` : "";
+  return `${flipBtns}
+    <button class="btn" onclick="actOn(${list}, 'retire', '')">Retire</button>
     <button class="btn" onclick="actOn(${list}, '${nt}', '')">${ntLabel}</button>
-    ${markHtml(rep, list)}`;
+    ${disagree}
+    <span style="margin-left:8px; font-size:11px;">
+      <select id="lblSubj" onchange="updateLabels(${list})"><option value="">subject: -</option>${subjOpts}</select>
+      <select id="lblOrig" onchange="updateLabels(${list})"><option value="">origin: -</option>${origOpts}</select>
+    </span>
+    <span class="tag-boxes" style="margin-left:8px;">${tagBoxes}</span>`;
 }
 
-// The Mark button: records that a unit holds both junk and content in 1 piece.
-// The program takes no mark on a global, frame, logo or cut decision, or one with no kept image.
-function markHtml(rep, list) {
-  if (rep.mixed_note) return `<span class="badge status-flag">Mixed: ${esc(rep.mixed_note)}</span>`;
-  if (rep.scope === "global" || ["frame", "logo", "cut"].includes(rep.kind) || rep.img_source !== "own") return "";
-  return `<button class="btn flag" onclick="markMixed(${list})" title="Record that junk and content share this unit">Mixed…</button>`;
+function updateLabels(ids) {
+  const s = document.getElementById("lblSubj")?.value || null;
+  const o = document.getElementById("lblOrig")?.value || null;
+  runAct({ act: "set-labels", ids, subject: s, origin: o });
 }
 
-function markMixed(ids) {
-  const note = prompt("Mixed: what is junk and what is content in this unit?");
-  if (note === null) return;
-  if (confirmClusterAction(ids, "mixed")) runAct({ act: "mixed", ids, note });
+function updateTags(ids, wrap) {
+  const tags = [...wrap.querySelectorAll("input[type=checkbox]:checked")].map(el => el.dataset.tag);
+  runAct({ act: "set-tags", ids, tags });
 }
 
 function actOn(ids, action, verdict) {
@@ -1983,12 +1989,12 @@ function adapt(raw) {
     const d = {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
       scope: it.s === "" ? "global" : "series", series_key: it.s, decided_at: it.at, source: it.src,
-      has_chain: it.ch, credit: it.cr, bundle: it.b, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
+      has_chain: false, credit: false, bundle: false, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
       img_source: it.img, ocr_text: it.t, pending: it.p && it.tc === undefined,
-      ml: it.ml, mixed_note: it.mx,
+      ml: it.ml, subject: it.sb || null, origin: it.or || null, subject_disagrees: !!it.sd, found_by: it.fb || null,
     };
     decisions[String(d.id)] = d;
     (groups[d.cluster_id] ||= []).push(d);
@@ -2008,7 +2014,8 @@ function adapt(raw) {
   });
   const data = { decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
     recovered_eligible_count: raw.recovered_eligible_count,
-    scope_note: "Every active junk decision, read live; counts from the last refresh (all of junk_seen)." };
+    subjects: raw.subjects || [], origins: raw.origins || [], tags: raw.tags || [],
+    scope_note: "Every active junk decision, read live; counts from the last refresh (all of sighting)." };
   return data;
 }
 
@@ -2085,7 +2092,7 @@ function renderQueue() {
   if (!QDATA) { app.textContent = "Loading the queue..."; loadQueue(); return; }
   const byId = new Map(QDATA.items.map(c => [c.id, c]));
   const shown = QDATA.items.filter(qMatch);
-  const head = `<div class="focus-nav" style="margin:0 0 12px;"><span style="color:var(--muted);"><b>${shown.length}</b> of <b>${QDATA.items.length}</b> open candidates shown · <b>${QDATA.chapters.length}</b> needs_human junk chapters · review limit ${QDATA.review_limit}</span></div>
+  const head = `<div class="focus-nav" style="margin:0 0 12px;"><span style="color:var(--muted);"><b>${shown.length}</b> of <b>${QDATA.items.length}</b> open questions shown · <b>${QDATA.chapters.length}</b> needs_human junk chapters · review limit ${QDATA.review_limit}</span></div>
     <div class="sel-bar" id="qSelBar">${qSelBarHtml()}</div>`;
   if (UI.qshow === "held") {
     app.innerHTML = head + (QDATA.chapters.map(ch => heldChapterHtml(ch, byId)).join("")
@@ -2093,15 +2100,16 @@ function renderQueue() {
     return;
   }
   app.innerHTML = head + (shown.length ? `<div class="gallery-grid">${shown.map(qCardHtml).join("")}</div>`
-    : `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No open candidates match.</div>`);
+    : `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No open questions match.</div>`);
 }
 
 function qCardHtml(c) {
   const sel = QSEL.has(c.id), marked = QSEL.get(c.id);
   const ml = c.ml ? `<span class="badge meta" title="the stored prediction (${esc(c.ml.outcome)})">ML ${esc(c.ml.verdict)} ${c.ml.prob.toFixed(2)}</span>` : "";
-  const bundle = c.bundle.length ? ` · <span class="badge meta">bundle of ${c.bundle.length}</span> <button class="btn" style="padding:1px 6px;font-size:11px;" onclick="qSelectBundle(${c.id})">select bundle</button>` : "";
+  const subjOpts = (DATA?.subjects || []).map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+  const origOpts = (DATA?.origins || []).map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join("");
   return `<div class="g-card${sel ? " selected" : ""}" data-q="${c.id}">
-    <label class="g-sel-wrap" title="Select"><input type="checkbox" class="g-sel" aria-label="Select candidate ${c.id}" ${sel ? "checked" : ""} onclick="qToggle(${c.id}, this.checked)" /></label>
+    <label class="g-sel-wrap" title="Select"><input type="checkbox" class="g-sel" aria-label="Select question ${c.id}" ${sel ? "checked" : ""} onclick="qToggle(${c.id}, this.checked)" /></label>
     <div class="g-thumb" style="cursor:zoom-in;" title="Click: the context image" onclick="openLightbox('/api/queue/image/${c.id}/context')">
       <img loading="lazy" src="/api/queue/image/${c.id}/unit" alt="unit" onerror="this.outerHTML='No image'" />
     </div>
@@ -2115,12 +2123,17 @@ function qCardHtml(c) {
       </div>
       <div class="g-title" title="${esc(c.series_key)}">${esc(c.series)}</div>
       <div style="color:var(--muted); font-size:11px;">${esc(c.reason)}</div>
-      <div style="color:var(--muted); font-size:11px;">reviews ${c.reviews} · chapters ${c.chapters.join(" ") || "-"}${bundle}</div>
-      ${c.spans ? `<div style="font-size:11px;" title="Draw its units' span sheets, for a unit that needs a cut"><code>${esc(c.spans)}</code></div>` : ""}
+      <div style="color:var(--muted); font-size:11px;">reviews ${c.reviews} · chapters ${c.chapters.join(" ") || "-"}</div>
+      ${c.seams ? `<div style="font-size:11px;" title="Draw its chapter seam sheets, for a unit that needs a cut"><code>${esc(c.seams)}</code></div>` : ""}
+      <div style="margin-top:4px; display:flex; gap:4px;">
+        <select class="q-subj" style="font-size:11px;"><option value="">subject</option>${subjOpts}</select>
+        <select class="q-orig" style="font-size:11px;"><option value="">origin</option>${origOpts}</select>
+      </div>
     </div>
     <div class="g-actions">
-      <button class="btn flip" onclick="qCard(${c.id}, 'junk')">Junk</button>
-      <button class="btn ok" onclick="qCard(${c.id}, 'keep')">Keep</button>
+      <button class="btn ok" onclick="qCard(${c.id}, 'content', this)">Content</button>
+      <button class="btn flip" onclick="qCard(${c.id}, 'junk', this)">Junk</button>
+      <button class="btn flag" onclick="qCard(${c.id}, 'contains junk', this)">Contains junk</button>
     </div>
   </div>`;
 }
@@ -2162,10 +2175,14 @@ function qSelectBundle(id) {
   qPaint();
 }
 
-// A selected card's Junk or Keep marks it; an unselected card's decides it at once.
-function qCard(id, verdict) {
-  if (QSEL.has(id)) { QSEL.set(id, verdict); qPaint(); }
-  else qDecide([[id, verdict]]);
+// A selected card's button marks it; an unselected card's decides it at once.
+function qCard(id, verdict, btn) {
+  const card = btn ? btn.closest(".g-card") : null;
+  const subj = card?.querySelector(".q-subj")?.value || null;
+  const orig = card?.querySelector(".q-orig")?.value || null;
+  const entry = [id, verdict, subj, orig];
+  if (QSEL.has(id)) { QSEL.set(id, entry); qPaint(); }
+  else qDecide([entry]);
 }
 
 // a new list or filter clears the selection: bulk decisions take only cards in view
@@ -2180,15 +2197,16 @@ function qSelBarHtml() {
   if (!QSEL.size) return "";
   const all = [...QSEL.values()].every(v => v);
   return `<span><b>${QSEL.size}</b> selected</span>
+    <button class="btn ok" onclick="qSelAll('content')">Content all</button>
     <button class="btn flip" onclick="qSelAll('junk')">Junk all</button>
-    <button class="btn ok" onclick="qSelAll('keep')">Keep all</button>
-    <button class="btn primary" onclick="qDecide([...QSEL])" ${all ? "" : `disabled title="Mark each selected card Junk or Keep first"`}>Decide as marked</button>
+    <button class="btn flag" onclick="qSelAll('contains junk')">Contains junk all</button>
+    <button class="btn primary" onclick="qDecide([...QSEL.values()])" ${all ? "" : `disabled title="Mark each selected card first"`}>Decide as marked</button>
     <button class="btn" onclick="QSEL.clear(); qPaint()">Clear selection</button>
-    <span style="color:var(--muted); font-size:11px;">a selected card's Junk / Keep marks it; all or none</span>`;
+    <span style="color:var(--muted); font-size:11px;">a selected card's button marks it; all or none</span>`;
 }
 
 function qSelAll(verdict) {
-  if (confirm(`Decide all ${QSEL.size} selected candidate(s) ${verdict}?`)) qDecide([...QSEL.keys()].map(id => [id, verdict]));
+  if (confirm(`Decide all ${QSEL.size} selected question(s) ${verdict}?`)) qDecide([...QSEL.keys()].map(id => [id, verdict]));
 }
 
 // A refused decision is shown as the program words it and nothing is written; a done one with the chapters it readied.
@@ -2206,7 +2224,6 @@ async function qDecide(items) {
   else if (!res.ok) bar.textContent = "Refused, nothing decided: " + (out.error || res.status);
   else {
     const lines = [`decided ${out.decided.join(" ")} as a person` + (out.ready.length ? `; chapter(s) ${out.ready.join(" ")} ready again` : "")];
-    lines.push(...out.overrides);
     if (out.ready_error) lines.push(`readying failed (the decision stands; Needs human shows Ready): ${out.ready_error}`);
     if (out.warning) lines.push(out.warning);
     bar.innerHTML = lines.map(esc).join("<br>");

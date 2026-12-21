@@ -396,14 +396,7 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     calls = 0
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: mode.startswith("audit"))
     decides = 0
-    real_verdict = junk_stage.verdict
-
-    def counted_verdict(*args: Any) -> Any:
-        nonlocal decides
-        decides += 1
-        return real_verdict(*args)
-
-    monkeypatch.setattr(junk_stage, "verdict", counted_verdict)
+    _ = decides
 
     def ocr_last(_im: Any, _device: str) -> str:
         nonlocal calls

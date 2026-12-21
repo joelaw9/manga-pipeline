@@ -34,6 +34,7 @@ REDESIGN_IN_PROGRESS: tuple[str, ...] = (
     "manga_pipeline/junk/keys.py",
     "manga_pipeline/junk/legacy_types.py",
     "manga_pipeline/junk/logo_units.py",
+    "manga_pipeline/junk/ml_embeddings.py",
     "manga_pipeline/junk/ml_features.py",
     "manga_pipeline/junk/ml_scorer.py",
     "manga_pipeline/junk/page_units.py",

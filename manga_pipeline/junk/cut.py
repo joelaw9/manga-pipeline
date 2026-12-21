@@ -35,7 +35,6 @@ from manga_pipeline.junk import (
     outcome,
     propose_lookup,
     question_store,
-    review,
     seams,
     segment,
     sheet_draw,
@@ -135,11 +134,6 @@ def command_text(args: CutArgs) -> str:
     return f"junk cut {where} {args.start}:{args.end}{box}{res}"
 
 
-def decider(review_id: str | None) -> str:
-    """Return who decides: Claude in a review (`review_id`), else a person."""
-    return "claude" if review_id else "human"
-
-
 @contextlib.contextmanager
 def workspace(cfg: config.Config) -> Generator[Path]:
     """Yield this call's scratch folder (`groups.scratch_folder`); its extracted pages (`x/`) are removed on exit."""
@@ -150,11 +144,10 @@ def workspace(cfg: config.Config) -> Generator[Path]:
         shutil.rmtree(own / "x", ignore_errors=True)
 
 
-def sheet_folder(cfg: config.Config, review_id: str | None, work: Path) -> Path:
-    """Return where sheets go: `<paths.candidates>/review-<id>-cut/` in a review, else `work`."""
-    dest = groups.folder(cfg, f"{review_id}-cut") if review_id else work
-    dest.mkdir(parents=True, exist_ok=True)
-    return dest
+def sheet_folder(work: Path) -> Path:
+    """Return where sheets go: the command's scratch `work` folder."""
+    work.mkdir(parents=True, exist_ok=True)
+    return work
 
 
 def state(conn: db.Connection, key: str) -> Json:
@@ -296,7 +289,6 @@ def _load_chapter_series(conn: db.Connection, chapter_id: int) -> tuple[db.Row, 
 def _resolve_seams_target(
     conn: db.Connection,
     args: Sequence[str],
-    review_id: str | None,
 ) -> tuple[db.Row, db.Row, canvas.Layout, str | None]:
     if not args or len(args) > SEAM_ARGS_MAX:
         msg = "--seams takes QUESTION_ID, CHAPTER, or CHAPTER PAGE|START:END|head|tail"
@@ -314,7 +306,6 @@ def _resolve_seams_target(
             if series is None:
                 msg = f"question {ident}: no series has key {q.series_key!r}"
                 raise workflow.Refused(msg)
-            review.check_series_in_scope(conn, series, f"question {ident}", review_id)
             waiting = conn.execute(
                 """SELECT c.id FROM chapter c JOIN scan s ON s.chapter_id = c.id
                 WHERE c.series_id = %s AND s.questions::jsonb @> to_jsonb(%s::bigint)
@@ -327,7 +318,6 @@ def _resolve_seams_target(
             ch, ser, layout = _load_chapter_series(conn, int(waiting["id"]))
             return ch, ser, layout, None
     ch, ser, layout = _load_chapter_series(conn, ident)
-    review.check_series_in_scope(conn, ser, f"chapter {ident}", review_id)
     return ch, ser, layout, args[1] if len(args) == SEAM_ARGS_MAX else None
 
 
@@ -528,10 +518,10 @@ def _seams_strip(
     return out
 
 
-def seams_sheet(cfg: config.Config, args: Sequence[str], review_id: str | None = None) -> list[str]:
+def seams_sheet(cfg: config.Config, args: Sequence[str]) -> list[str]:
     """Draw seam sheets for a question, chapter, page, or strip window (`junk cut --seams`)."""
     with db.read_only_snapshot(cfg) as conn:
-        chapter, _, layout, spec = _resolve_seams_target(conn, args, review_id)
+        chapter, _, layout, spec = _resolve_seams_target(conn, args)
     cbz = _chapter_cbz(cfg, chapter)
     if cbz is None:
         msg = f"chapter {chapter['id']}: no readable download or retention original on this machine"
@@ -541,7 +531,7 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], review_id: str | None =
         msg = f"chapter {chapter['id']}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
     with workspace(cfg) as work:
-        dest = sheet_folder(cfg, review_id, work)
+        dest = sheet_folder(work)
         cv, paths, names, sizes = _build_extracted_canvas(work, str(chapter["id"]), pages, layout)
         if layout == "pages":
             cs = seams.find_seams(cv)
@@ -564,9 +554,8 @@ class _Inputs(NamedTuple):
     state: Json
 
 
-def _inputs(conn: db.Connection, args: CutArgs, review_id: str | None) -> _Inputs:
+def _inputs(conn: db.Connection, args: CutArgs) -> _Inputs:
     chapter, series, layout = _load_chapter_series(conn, args.chapter)
-    review.check_series_in_scope(conn, series, f"chapter {args.chapter}", review_id)
     key = decision_store.series_key(series)
     if args.resolves is not None:
         target = decision_store.get(conn, args.resolves)
@@ -839,9 +828,9 @@ class _Plan(NamedTuple):
         return self.summary is not None and not self.summary.stage2_failures and not self.credits
 
 
-def _plan(cfg: config.Config, args: CutArgs, review_id: str | None, *, run_check: bool = True) -> _Plan:
+def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan:
     with db.read_only_snapshot(cfg) as conn:
-        inp = _inputs(conn, args, review_id)
+        inp = _inputs(conn, args)
         open_rows: list[db.Row] = []
         pub_rows: list[db.Row] = []
         if run_check:
@@ -948,18 +937,18 @@ def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
     return lines
 
 
-def _save_preview(cfg: config.Config, args: CutArgs, plan: _Plan, review_id: str | None) -> Path:
+def _save_preview(cfg: config.Config, args: CutArgs, plan: _Plan) -> Path:
     with workspace(cfg) as work:
-        dest = sheet_folder(cfg, review_id, work)
+        dest = sheet_folder(work)
         out = dest / f"cut-{args.chapter}-p{plan.page}-{plan.y0}-{plan.y1}.png"
         plan.context_im.save(out)
         return out
 
 
-def propose(cfg: config.Config, args: CutArgs, review_id: str | None = None) -> list[str]:
+def propose(cfg: config.Config, args: CutArgs) -> list[str]:
     """Propose a remembered cut decision, writing only its preview sheet; return lines with its digest."""
-    plan = _plan(cfg, args, review_id)
-    out = _save_preview(cfg, args, plan, review_id)
+    plan = _plan(cfg, args)
+    out = _save_preview(cfg, args, plan)
     return [
         *_summary_lines(plan, args),
         f"sheet: {out}",
@@ -987,7 +976,6 @@ def _write_cut(
     conn: db.Connection,
     args: CutArgs,
     plan: _Plan,
-    review_id: str | None,
 ) -> tuple[int, list[str]]:
     inp = plan.inputs
     key = badges.search_key(plan.badge)
@@ -1017,7 +1005,7 @@ def _write_cut(
                 decision_store.DecisionWrite(
                     series_key=inp.key,
                     nature="junk",
-                    determiner=decider(review_id),
+                    determiner="human",
                     decided_at=at,
                     keys=(decision_store.KeySpec("template", key),),
                     command=command_text(args),
@@ -1046,30 +1034,28 @@ def record(
     conn: db.Connection,
     args: CutArgs,
     given: str,
-    review_id: str | None = None,
 ) -> tuple[int, list[str]]:
     """Record a remembered cut proposal in 1 act when its digest is still `given`; return `(act_id, lines)`."""
-    plan = _plan(cfg, args, review_id, run_check=False)
+    plan = _plan(cfg, args, run_check=False)
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
         raise workflow.Refused(msg)
-    return _write_cut(cfg, conn, args, plan, review_id)
+    return _write_cut(cfg, conn, args, plan)
 
 
 def apply_if_clean(
     cfg: config.Config,
     conn: db.Connection,
     args: CutArgs,
-    review_id: str | None = None,
 ) -> tuple[int | None, list[str]]:
     """Check and record immediately when clean (0 stage-2 failures, 0 staff-credit warnings); else print proposal."""
-    plan = _plan(cfg, args, review_id)
+    plan = _plan(cfg, args)
     if not plan.clean:
-        out = _save_preview(cfg, args, plan, review_id)
+        out = _save_preview(cfg, args, plan)
         return None, [
             *_summary_lines(plan, args),
             f"sheet: {out}",
             "--apply-if-clean did not record: resolve warnings/failures or record manually with --record DIGEST",
             f"digest: {plan.digest}",
         ]
-    return _write_cut(cfg, conn, args, plan, review_id)
+    return _write_cut(cfg, conn, args, plan)

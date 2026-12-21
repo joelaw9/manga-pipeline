@@ -43,6 +43,33 @@ log = logging.getLogger(__name__)
 
 NATURES = ("content", "junk", "contains junk")
 DECIDERS = ("import", "claude", "human", "ml")
+JUNK_SUBJECTS = (
+    "credit",
+    "recruitment",
+    "donation",
+    "social-promo",
+    "site-promo",
+    "aggregator-mark",
+    "ad",
+    "preview",
+    "tl-note",
+    "notice",
+    "filler",
+    "ripper-banner",
+)
+CONTENT_SUBJECTS = (
+    "story",
+    "title-card",
+    "end-card",
+    "cover",
+    "official-credit",
+    "author-note",
+    "publisher-mark",
+    "extra",
+    "announcement",
+)
+SUBJECTS = (*JUNK_SUBJECTS, *CONTENT_SUBJECTS)
+ORIGINS = ("scanlator", "aggregator", "uploader", "publisher", "platform")
 TAGS = ("bad-segment", "bad-geometry", "bad-text", "hard", "no-train", "reviewed")
 KEY_KINDS = ("signature", "wording", "template")
 UNIT_KINDS = ("leaf", "block", "page_end", "spot")
@@ -726,13 +753,18 @@ class Decisions:
             return True
         return spot is not None and self._index.has_unsure_spot(self.series_key, spot)
 
+    def decide_wording_any_height(self, wording: str) -> DecisionMatch | None:
+        """Return own-series or qualified cross-series agreement matching pre-normalized `wording`, ignoring height."""
+        own = self.own_wording(wording, 1, ignore_height=True)
+        if own is not None:
+            return own
+        if self._has_any_unsure(sig=None, wording=wording, spot=None):
+            return None
+        return self._agreed_wording(wording, 1, ignore_height=True)
+
     def has_wording_any_height(self, wording: str) -> bool:
         """Return True when pre-normalized `wording` would match own-series or qualified agreement ignoring height."""
-        if self.own_wording(wording, 1, ignore_height=True) is not None:
-            return True
-        if self._has_any_unsure(sig=None, wording=wording, spot=None):
-            return False
-        return self._agreed_wording(wording, 1, ignore_height=True) is not None
+        return self.decide_wording_any_height(wording) is not None
 
     def decide_unit(
         self,
@@ -800,6 +832,27 @@ class Decisions:
         return best_hit
 
 
+def subject_disagrees(nature: str, subject: str | None) -> bool:
+    """Return True when `subject` conflicts with `nature` (`junk`/`contains junk` + content subject, or inverse)."""
+    if subject is None:
+        return False
+    if nature in ("junk", "contains junk"):
+        return subject in CONTENT_SUBJECTS
+    return nature == "content" and subject in JUNK_SUBJECTS
+
+
+def _validate_write_labels(w: DecisionWrite) -> None:
+    if w.subject is not None and w.subject not in SUBJECTS:
+        msg = f"invalid decision subject: {w.subject!r}"
+        raise ValueError(msg)
+    if w.origin is not None and w.origin not in ORIGINS:
+        msg = f"invalid decision origin: {w.origin!r}"
+        raise ValueError(msg)
+    if w.found_by is not None and w.found_by not in FOUND_BY:
+        msg = f"invalid found_by: {w.found_by!r}"
+        raise ValueError(msg)
+
+
 def _validate_write(w: DecisionWrite) -> None:
     if not w.series_key:
         msg = "decision series_key must be non-empty (no global decisions, D36)"
@@ -813,9 +866,7 @@ def _validate_write(w: DecisionWrite) -> None:
     if w.determiner == ML and w.nature != "junk":
         msg = f"an ml decision must have nature 'junk', got {w.nature!r}"
         raise ValueError(msg)
-    if w.found_by is not None and w.found_by not in FOUND_BY:
-        msg = f"invalid found_by: {w.found_by!r}"
-        raise ValueError(msg)
+    _validate_write_labels(w)
     if list(w.tags) != [t for t in TAGS if t in w.tags]:
         msg = f"tags {w.tags!r} must be distinct entries of {TAGS} in order"
         raise ValueError(msg)
@@ -1178,6 +1229,107 @@ def set_reviewed(conn: db.Connection, decision_id: int, *, on: bool) -> None:
         raise ValueError(msg)
     conn.execute("UPDATE decision SET tags = %s WHERE id = %s", (list(tagged(old.tags, REVIEWED, on=on)), decision_id))
     _cached.clear()
+
+
+def set_subject_origin(
+    conn: db.Connection,
+    decision_id: int,
+    subject: str | None,
+    origin: str | None,
+) -> None:
+    """Update `subject` and `origin` in place on an active decision without an act, clearing `_cached`."""
+    db.require_transaction(conn, "set_subject_origin")
+    old = get(conn, decision_id)
+    if old is None or not old.active:
+        msg = f"decision {decision_id} is not active"
+        raise ValueError(msg)
+    if subject is not None and subject not in SUBJECTS:
+        msg = f"invalid decision subject: {subject!r}"
+        raise ValueError(msg)
+    if origin is not None and origin not in ORIGINS:
+        msg = f"invalid decision origin: {origin!r}"
+        raise ValueError(msg)
+    conn.execute("UPDATE decision SET subject = %s, origin = %s WHERE id = %s", (subject, origin, decision_id))
+    _cached.clear()
+
+
+def retire(conn: db.Connection, decision_ids: Sequence[int], act_id: int) -> None:
+    """Mark decisions retired by `act_id` and record `act_row(change='retired')` in the caller's transaction."""
+    db.require_transaction(conn, "retire")
+    if not decision_ids:
+        return
+    conn.execute(
+        "UPDATE decision SET retired_by = %s, active = FALSE WHERE id = ANY(%s)",
+        (act_id, list(decision_ids)),
+    )
+    for did in decision_ids:
+        _log_act_row(conn, act_id, int(did), "retired")
+
+
+def restore(conn: db.Connection, decision_ids: Sequence[int], act_id: int) -> None:
+    """Restore retired or superseded decisions to active under `act_id` and record `act_row(change='restored')`."""
+    db.require_transaction(conn, "restore")
+    if not decision_ids:
+        return
+    conn.execute(
+        "UPDATE decision SET retired_by = NULL, superseded_by = NULL, active = TRUE WHERE id = ANY(%s)",
+        (list(decision_ids),),
+    )
+    for did in decision_ids:
+        _log_act_row(conn, act_id, int(did), "restored")
+
+
+def act_rows(conn: db.Connection, act_id: int, change: str) -> list[int]:
+    """Return decision ids logged under `act_id` with `change` (`wrote`/`retired`/`restored`), ordered by id."""
+    return [
+        int(r[0])
+        for r in conn.execute(
+            "SELECT decision FROM act_row WHERE act = %s AND change = %s ORDER BY decision",
+            (act_id, change),
+        )
+    ]
+
+
+def acts_of(conn: db.Connection, decision_ids: Sequence[int]) -> dict[int, list[str]]:
+    """Return `{decision_id: ["<act> <change>", ...]}` ordered by act id for `decision_ids`."""
+    if not decision_ids:
+        return {}
+    out: dict[int, list[str]] = {}
+    for did, act_id, change in conn.execute(
+        "SELECT decision, act, change FROM act_row WHERE decision = ANY(%s) ORDER BY decision, act, change",
+        (list(decision_ids),),
+    ):
+        out.setdefault(int(did), []).append(f"{act_id} {change}")
+    return out
+
+
+def history(conn: db.Connection, series_key: str | None = None) -> tuple[list[DecisionRow], dict[int, list[str]]]:
+    """Return `(rows, acts_by_decision)` for all decisions (active and inactive), optionally filtered by series."""
+    if series_key is None:
+        raw_rows = conn.execute(
+            sql.SQL("SELECT {} FROM decision ORDER BY id").format(sql.SQL(_DECISION_COLS))
+        ).fetchall()
+    else:
+        raw_rows = conn.execute(
+            sql.SQL("SELECT {} FROM decision WHERE series_key = %s ORDER BY id").format(sql.SQL(_DECISION_COLS)),
+            (series_key,),
+        ).fetchall()
+    rows = [_row_from_db(r) for r in raw_rows]
+    return rows, acts_of(conn, [r.id for r in rows])
+
+
+def unknown_series(conn: db.Connection, series_keys: Sequence[str]) -> list[str]:
+    """Return series keys not present on any `series.rules_key`, sorted."""
+    if not series_keys:
+        return []
+    known = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT rules_key FROM series WHERE rules_key = ANY(%s)",
+            (list(series_keys),),
+        )
+    }
+    return sorted(set(series_keys) - known)
 
 
 def ml_retired_matching(conn: db.Connection, series_key: str, sig: images.Signature) -> bool:

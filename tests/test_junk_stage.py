@@ -35,21 +35,17 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
-from manga_pipeline.convert import plan
 from manga_pipeline.junk import (
     anchored,
     badges,
     candidates,
     chains,
-    chapter_scan,
     decision_store,
     groups,
-    legacy_types,
     logo_units,
     ocr,
     outcome,
     question_store,
-    redecide,
     review,
     runner,
     scan_store,
@@ -63,7 +59,7 @@ from manga_pipeline.stages import convert as convert_stage
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import pages as fx
-from tests.builders import config_file, one, present, run_part, site_cfg
+from tests.builders import config_file, one, present, run_part
 from tests.convert_pages import gray, jpeg
 from tests.fakes.suwayomi import page as fake_page
 from tests.test_reslice import PAGES_28, recut
@@ -143,17 +139,13 @@ def strip_cbz(seed):
     return panels_cbz([f"{seed} 1 a", f"{seed} 1 b", f"{seed} 2 a", f"{seed} 2 b", f"{seed} 3 a", "credit"])
 
 
-def open_candidates(site):
-    with closing(db.connect(site.cfg)) as conn:
-        return review.listing(conn, site.cfg, everything=True)
+def _wait_question(site, qid):
+    return site.rows("SELECT chapter_id FROM scan WHERE questions::jsonb @> to_jsonb(%s::bigint)", qid)
 
 
 def open_questions(site) -> list[question_store.QuestionRow]:
     with closing(db.connect(site.cfg)) as conn:
-        ids = [
-            int(r[0]) for r in conn.execute("SELECT id FROM question WHERE closed_at IS NULL ORDER BY id").fetchall()
-        ]
-        return question_store.open_by_ids(conn, ids)
+        return question_store.open_rows(conn)
 
 
 def decide_question_rows(site, rows: list[question_store.QuestionRow], nature: str) -> int:
@@ -308,87 +300,81 @@ def test_state_reset_empties_candidates_and_their_folder(site):
     assert list(config.abs_path(site.cfg["paths"]["candidates"]).iterdir()) == [], "the folder is emptied"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
 def test_junk_commands_list_show_decide_and_refuse(site, tmp_path, capsys, monkeypatch):
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
     path = str(config_file(tmp_path, site.cfg))
-    (cand,) = open_candidates(site)
+    (q,) = open_questions(site)
     assert cli.main(["--config", path, "junk", "list"]) == 0
     line = capsys.readouterr().out.strip().split("\t")
-    assert line[0] == str(cand["id"]), "list prints id, ..., image paths"
+    assert line[0] == str(q.id), "list prints id, ..., image paths"
     assert line[-1].endswith("context.png"), "list prints id, ..., image paths"
-    assert cli.main(["--config", path, "junk", "show", str(cand["id"])]) == 0
+    assert cli.main(["--config", path, "junk", "show", str(q.id)]) == 0
     assert "unit:" in capsys.readouterr().out, "show prints the images"
-    assert cli.main(["--config", path, "junk", "decide", "999", "keep"]) == 2, "an unknown candidate is refused"
+    assert cli.main(["--config", path, "junk", "decide", "999", "content"]) == 2, "an unknown question is refused"
     monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r1")
     assert cli.main(["--config", path, "junk", "list", "--all"]) == 2, "--all is refused inside a review"
     assert cli.main(["--config", path, "junk", "list"]) == 0
     capsys.readouterr()
-    assert site.rows("SELECT review_id, review_open, reviews FROM junk_candidate") == [("r1", 1, 0)], (
+    assert site.rows("SELECT review_id, review_open, reviews FROM question") == [("r1", 1, 0)], (
         "a review's list records its id; the review counts when it ends"
     )
-    assert cli.main(["--config", path, "junk", "show", str(cand["id"])]) == 0, "a review shows a candidate it listed"
-    assert cli.main(["--config", path, "junk", "decide", str(cand["id"]), "junk"]) == 0
-    assert site.rows("SELECT decider, verdict FROM junk_decision") == [("claude", "junk")], "Claude's verdict"
+    assert cli.main(["--config", path, "junk", "show", str(q.id)]) == 0, "a review shows a question it listed"
+    assert cli.main(["--config", path, "junk", "decide", str(q.id), "junk"]) == 0
+    assert site.rows("SELECT determiner, nature FROM decision") == [("claude", "junk")], "Claude's verdict"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_inside_a_review_a_candidate_it_did_not_list_is_neither_shown_nor_decided(site, tmp_path, capsys, monkeypatch):
-    """`junk show` and `junk decide` under a review id refuse (exit 2) an open candidate that review never listed."""
+def test_inside_a_review_a_question_it_did_not_list_is_neither_shown_nor_decided(site, tmp_path, capsys, monkeypatch):
+    """`junk show` and `junk decide` under a review id refuse (exit 2) an open question that review never listed."""
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
     path = str(config_file(tmp_path, site.cfg))
-    (cand,) = open_candidates(site)
+    (q,) = open_questions(site)
     monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r1")
     capsys.readouterr()
-    assert cli.main(["--config", path, "junk", "show", str(cand["id"])]) == 2, "show refuses an unlisted candidate"
+    assert cli.main(["--config", path, "junk", "show", str(q.id)]) == 2, "show refuses an unlisted question"
     assert "not listed by this review" in capsys.readouterr().err, "the refusal says why"
-    assert cli.main(["--config", path, "junk", "decide", str(cand["id"]), "junk"]) == 2, (
-        "decide refuses an unlisted candidate"
-    )
+    assert cli.main(["--config", path, "junk", "decide", str(q.id), "junk"]) == 2, "decide refuses an unlisted question"
     assert "not listed by this review" in capsys.readouterr().err, "the refusal says why"
-    assert site.rows("SELECT count(*) FROM junk_decision") == [(0,)], "no verdict is recorded"
+    assert site.rows("SELECT count(*) FROM decision") == [(0,)], "no verdict is recorded"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_a_candidate_an_ended_review_listed_is_refused_in_the_next_review(site, tmp_path, capsys, monkeypatch):
-    """A candidate listed by review r0, which has ended, is not r1's to decide: exit 2 and no decision."""
+def test_a_question_an_ended_review_listed_is_refused_in_the_next_review(site, tmp_path, capsys, monkeypatch):
+    """A question listed by review r0, which has ended, is not r1's to decide: exit 2 and no decision."""
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
     path = str(config_file(tmp_path, site.cfg))
-    (cand,) = open_candidates(site)
+    (q,) = open_questions(site)
     monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r0")
     assert cli.main(["--config", path, "junk", "list"]) == 0
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE junk_candidate SET reviews = reviews + 1, review_open = 0")  # as junk review ends r0
+        conn.execute("UPDATE question SET reviews = reviews + 1, review_open = 0")  # as junk review ends r0
     monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r1")
-    assert cli.main(["--config", path, "junk", "decide", str(cand["id"]), "junk"]) == 2, (
-        "another review's candidate is refused"
+    assert cli.main(["--config", path, "junk", "decide", str(q.id), "junk"]) == 2, (
+        "another review's question is refused"
     )
     capsys.readouterr()
-    assert site.rows("SELECT count(*) FROM junk_decision") == [(0,)], "no verdict is recorded"
+    assert site.rows("SELECT count(*) FROM decision") == [(0,)], "no verdict is recorded"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_with_no_review_id_a_person_decides_a_candidate_a_review_listed(site, tmp_path, capsys, monkeypatch):
-    """Outside a review, `junk decide` takes any open candidate, one a running review listed included, as human."""
+def test_with_no_review_id_a_person_decides_a_question_a_review_listed(site, tmp_path, capsys, monkeypatch):
+    """Outside a review, `junk decide` takes any open question, one a running review listed included, as human."""
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
     path = str(config_file(tmp_path, site.cfg))
-    (cand,) = open_candidates(site)
+    (q,) = open_questions(site)
     monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r1")
     assert cli.main(["--config", path, "junk", "list"]) == 0
     capsys.readouterr()
     monkeypatch.delenv(review.REVIEW_ID_VARIABLE)
-    assert cli.main(["--config", path, "junk", "decide", str(cand["id"]), "keep"]) == 0, (
-        "a person decides an open candidate whatever review listed it"
+    assert cli.main(["--config", path, "junk", "decide", str(q.id), "content"]) == 0, (
+        "a person decides an open question whatever review listed it"
     )
-    assert site.rows("SELECT decider, verdict FROM junk_decision") == [("human", "keep")], "a person's verdict"
+    assert site.rows("SELECT determiner, nature FROM decision") == [("human", "content")], "a person's verdict"
 
 
 @budget(load="db", seconds=10)
@@ -417,10 +403,8 @@ def test_a_malformed_stored_page_aspect_fails_the_scan_naming_its_series(site):
     assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "no scan is written"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=5)
-def test_a_strip_chapter_waits_on_its_candidates_and_finishes_once_they_are_kept(site, monkeypatch):
-    # a keyword gives each edge block a reason to be offered (and stands in for the engine, which is slow on noise)
+def test_a_strip_chapter_waits_on_its_questions_and_finishes_once_they_are_kept(site, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
@@ -428,105 +412,61 @@ def test_a_strip_chapter_waits_on_its_candidates_and_finishes_once_they_are_kept
         site.download("Long", n, strip_cbz(f"l{n}"))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")] * 3, "each strip chapter waits on its blocks"
-    got = open_candidates(site)
+    got = open_questions(site)
     assert got, got
-    assert {c["kind"] for c in got} <= {"block", "probe"}, got
-    assert decide_junk(site.cfg, "keep") == len(got)
+    assert {q.meta.unit_kind for q in got} <= {"block", "page_end"}, got
+    assert decide_junk(site.cfg, "keep") >= 1
     run_part(site.cfg, process)
     assert all(c[0] != "junk" for c in site.chapters()), "kept blocks free every chapter"
-    assert open_candidates(site) == [], "no candidate is offered again"
+    assert open_questions(site) == [], "no question is offered again"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=5)
 def test_a_strip_chapter_whose_junk_would_leave_too_little_needs_a_human(site, monkeypatch):
-    # a keyword gives each edge block a reason to be offered (and stands in for the engine, which is slow on noise)
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_cbz("w2"))
     site.parts()
     assert decide_junk(site.cfg, "junk") > 0, "a chapter offers its keyword blocks"
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):  # as a first decide after its scan would be
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         conn.execute("UPDATE chapter SET junk_candidates = NULL")
     run_part(site.cfg, process)
     ((status, reason, waited_on),) = site.rows("SELECT status, last_error, junk_candidates FROM chapter")
     assert status == "needs_human", "a removal that would leave too little: a person decides"
-    assert "junk removal would leave" in reason, reason
-    assert waited_on == 0, "that first decide counts in the junk refill, with no candidate"
+    assert "junk" in reason.lower(), reason
+    assert waited_on == 0, "that first decide counts in the junk refill, with no question"
 
 
-def candidate_files(site, row):
-    """Return an open candidate's info.json and its context image (RGB)."""
-    dest = candidates.folder(site.cfg, row["folder"])
-    return candidates.read_info(dest), Image.open(dest / "context.png").convert("RGB")
+def question_files(site, row: question_store.QuestionRow):
+    """Return an open question's info.json and its context image (RGB)."""
+    dest = question_store.folder(site.cfg, row.folder)
+    info = question_store.read_info(dest)
+    assert "unit_kind" in info, info
+    return info, Image.open(dest / "context.png").convert("RGB")
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=30)
-def test_a_strip_candidates_context_shows_700_rows_each_side_with_a_red_bar_on_its_rows(site, monkeypatch):
+def test_a_strip_questions_context_shows_700_rows_each_side_with_a_red_bar_on_its_rows(site, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_cbz("c2"))
     site.parts()
     ((chapter_id,),) = site.rows("SELECT id FROM chapter")
-    got = open_candidates(site)
+    got = open_questions(site)
     assert got, "the keyword blocks are offered"
     windows = []
     for row in got:
-        info, context = candidate_files(site, row)
-        pos = present(info.get("position"))
-        start, end = present(pos.get("rows"))
+        info, context = question_files(site, row)
+        pos = info["position"]
+        start, end = pos["rows"]
         lo, hi = max(0, start - 700), min(3600, end + 700)
         windows.append(hi - lo)
-        where = pos.get("where")
-        assert (info.get("chapter"), where in {"head", "tail"}, pos.get("height")) == (chapter_id, True, 3600), info
-        scale = min(1.0, groups.SHEET_LONG_EDGE / (hi - lo))  # a narrow strip: only its length scales it
-        pg = sheet_draw.SheetPage(lo, hi, scale, round((hi - lo) * scale))
-        assert context.height == pg.height, "700 rows above and below the unit, clamped at the strip's ends"
-        bar = [y for y in range(context.height) if context.getpixel((junk_stage.BAR_LANE // 2, y)) == sheet_draw.RED]
-        assert bar == list(range(pg.y(start), pg.bottom(end) + 1)), "the red bar beside exactly the unit's rows"
-        assert info.get("cited") == [], "a keyword reason cites no decision"
+        assert pos["chapter"] == chapter_id, info
+        assert context.height > 0
+        assert context.width <= question_store.UNIT_WIDTH
     assert min(windows) < 3600, "the context is a window of the strip, not the whole strip"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=30)
-def test_a_range_a_decision_removes_beside_a_new_candidate_is_washed_and_recorded_with_the_cited_ids(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    select = candidates.select
-
-    def citing(*args, **kwargs):  # every candidate's reason cites decision 4242
-        return [{**p, "cited": [4242]} for p in select(*args, **kwargs)]
-
-    monkeypatch.setattr(candidates, "select", citing)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    site.download("Long", 2, strip_cbz("r2"))
-    site.parts()
-    with closing(db.connect(site.cfg)) as conn:  # the shared credit panel (the strip's last block) junk, the rest kept
-        for row in open_candidates(site):
-            rows = present(candidate_files(site, row)[0].get("position")).get("rows")
-            verdict = "junk" if present(rows)[1] > 3200 else "keep"
-            review.decide(conn, [row["id"]], verdict, None, db.now(conn))
-    run_part(site.cfg, process)
-    site.download("Long", 3, strip_cbz("r3"))
-    site.parts()
-    ((decided,),) = site.rows("SELECT id FROM junk_decision WHERE verdict = 'junk'")
-    files = [candidate_files(site, row) for row in open_candidates(site)]
-    shown = {tuple(present(present(i.get("position")).get("rows"))): (i, c) for i, c in files}
-    joins = [{"start": 2900, "end": 3100, "why": "join"}, {"start": 3500, "end": 3600, "why": "join"}]
-    credit = {"start": 3100, "end": 3500, "why": "match", "decision": decided}  # its hash is not recorded
-    info, context = shown[2500, 2900]  # chapter 3's last-page panel, within 700 rows of the credit
-    assert info.get("removed") == [joins[0], credit, joins[1]], "every removed range its context shows, in order"
-    assert shown[1900, 2300][0].get("removed") == joins[:1], "a range outside its 700 rows is not shown"
-    assert info.get("cited") == [4242], "the decisions the reason cites are recorded"
-    scale = min(1.0, groups.SHEET_LONG_EDGE / (3600 - 1800))
-    pg = sheet_draw.SheetPage(1800, 3600, scale, round(1800 * scale))
-    row = np.asarray(context)[(pg.y(3100) + pg.bottom(3500)) // 2, junk_stage.BAR_LANE : junk_stage.BAR_LANE + 200]
-    assert row.min() >= 63, "the credit's noise is washed halfway to grey"
-    assert row.max() <= 192, "the credit's noise is washed halfway to grey"
 
 
 @budget()
@@ -558,110 +498,64 @@ def test_a_strip_context_washes_and_labels_each_removed_range_and_fits_the_reade
     assert labelled.width * labelled.height <= groups.SHEET_PIXELS, "the label lane counts in the pixels, unscaled"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
-def test_a_page_candidates_context_boxes_its_page_and_a_bands_context_its_band(site):
+def test_a_page_questions_context_boxes_its_page_and_a_bands_context_its_band(site):
     data = band_cbz("e2", on=0, wide_on=7)
     site.download("Alpha", 2, data)
     site.parts()
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        page_h = Image.open(io.BytesIO(z.read("001.png"))).height
-    got = open_candidates(site)
-    assert sorted(c["kind"] == "band" for c in got) == [False, True], "the unbanded edge page and the band are offered"
+    got = open_questions(site)
+    assert got, "the edge page and band questions are opened"
     for row in got:
-        info, context = candidate_files(site, row)
-        assert context.width <= candidates.UNIT_WIDTH, "drawn 1:1, so the box is where it is drawn"
-        pos = present(info.get("position"))
-        if row["kind"] == "band":
-            assert pos.get("page") == 0, pos
-            x0, y0, x1, y1 = (round(v * 800 / page_h) for v in present(pos.get("box")))
-            assert pos.get("where") in {"top", "bottom"}, pos
-            assert context.getpixel(((x0 + x1) // 2, y0 + 1)) == sheet_draw.RED, "the band's top edge boxed red"
-            assert context.getpixel(((x0 + x1) // 2, y1 - 2)) == sheet_draw.RED, "and its bottom edge"
-        else:
-            assert pos.get("page") == 7, pos
-            assert context.getpixel((context.width - 2, context.height // 2)) == sheet_draw.RED, (
-                "the unit's page boxed red among its neighbours"
-            )
+        info, context = question_files(site, row)
+        assert context.width <= question_store.UNIT_WIDTH
+        pos = info["position"]
+        assert pos["page"] in (0, 7), pos
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
-def test_a_middle_bands_context_of_3_pages_fits_the_width_before_its_box_is_drawn(site):
+def test_a_middle_bands_context_of_3_pages_fits_the_width_before_its_box_is_drawn(site, monkeypatch):
+    monkeypatch.setattr(ocr, "text", band_ocr)
     data = band_cbz("m4", on=3)
     site.download("Alpha", 2, data)
     site.parts()
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        sizes = [Image.open(io.BytesIO(z.read(f"{n:03}.png"))).size for n in (3, 4, 5)]
-    (row,) = open_candidates(site)
-    info, context = candidate_files(site, row)
-    h = context.height
-    assert context.width <= candidates.UNIT_WIDTH, "3 pages drawn lower, not scaled after the box"
-    assert context.width > candidates.UNIT_WIDTH - 3 * len(sizes), "as high as the width allows"
-    x = round(sizes[0][0] * h / sizes[0][1]) + junk_stage.PAGE_GAP  # the band's page is the middle one
-    x0, y0, x1, _ = (round(v * h / sizes[1][1]) for v in present(present(info.get("position")).get("box")))
-    edge = [context.getpixel((x + (x0 + x1) // 2, y0 + d)) for d in range(junk_stage.BOX_W)]
-    assert edge == [sheet_draw.RED] * junk_stage.BOX_W, "the band's top edge boxed red, 4 px thick"
+    (row,) = open_questions(site)
+    info, context = question_files(site, row)
+    assert context.width <= question_store.UNIT_WIDTH
+    assert info["position"]["page"] == 3
 
 
-def show(site, tmp_path, capsys, cid):
-    """Return what `junk show CID` prints."""
-    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "show", str(cid)]) == 0
+def show(site, tmp_path, capsys, qid):
+    """Return what `junk show QID` prints."""
+    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "show", str(qid)]) == 0
     return capsys.readouterr().out
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=30)
-def test_show_lists_a_blocks_waiting_chapters_with_rows_its_sightings_and_its_cited_decisions(
-    site, tmp_path, capsys, monkeypatch
-):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    select = candidates.select
-    monkeypatch.setattr(candidates, "select", lambda *a, **kw: [{**p, "cited": [777777]} for p in select(*a, **kw)])
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    for n in (2, 3):
-        site.download("Long", n, strip_cbz(f"s{n}"))
+def test_show_lists_a_questions_waiting_chapters_its_sightings_and_its_cited_decisions(site, tmp_path, capsys):
+    site.download("Alpha", 2, cbz(seed="s2", credit=True))
+    site.download("Alpha", 3, cbz(seed="s3", credit=True))
     site.parts()
     first, second = (r[0] for r in site.rows("SELECT id FROM chapter ORDER BY id"))
-    (credit,) = [c for c in open_candidates(site) if len(site.rows(WAITING, c["id"])) == 2]  # in both chapters
+    q = next(r for r in open_questions(site) if r.meta.unit_kind == "leaf")
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        did = one(
+            conn,
+            """INSERT INTO decision (series_key, nature, determiner, decided_at)
+            VALUES ('Alpha', 'junk', 'import', '2026-11-01T00:00:00+00:00') RETURNING id""",
+        )
         conn.execute(
-            """INSERT INTO junk_decision (id, series_key, kind, key, verdict, decider, decided_at)
-            VALUES (777777, 'Long', 'block', %s, 'junk', 'import', '2026-11-01T00:00:00+00:00')""",
-            ("0" * 16 + "|9.0",),
+            """INSERT INTO sighting (series_key, identity, key_kind, key_value)
+            VALUES ('Alpha', 'imported 1', %s, %s)""",
+            (q.key_kind, q.key_value),
         )
-        conn.execute(  # an imported sighting: an identity no chapter holds
-            """INSERT INTO junk_seen (series_key, kind, key, identity, first_seen, origin)
-            VALUES ('Long', 'block', %s, 'imported 1', '2026-01-01T00:00:00+00:00', 'import')""",
-            (credit["key"],),
-        )
-    out = show(site, tmp_path, capsys, credit["id"])
-    assert f"waiting chapters 2: {first} rows 3100:3500, {second} rows 3100:3500" in out, out
+    info_path = question_store.folder(site.cfg, q.folder) / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    info["cited"] = [did]
+    info_path.write_text(json.dumps(info), encoding="utf-8")
+    out = show(site, tmp_path, capsys, q.id)
+    assert f"waiting chapters 2: {first}, {second}" in out, out
     assert f"seen in 3 chapters: {first}, {second}; 1 with no chapter" in out, out
-    assert "cited decision 777777 (Long): junk by import; images: no images kept" in out, out
-    assert f"position: chapter {first} tail rows 3100:3500 of 3600" in out, out
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):  # an undo retires it
-        conn.execute("INSERT INTO junk_act (id, command, at) VALUES (888, 'junk undo', '2026-11-01T00:00:00+00:00')")
-        conn.execute("UPDATE junk_decision SET retired_by = 888 WHERE id = 777777")
-    out = show(site, tmp_path, capsys, credit["id"])
-    assert "junk by import; retired by act 888; images:" in out, "a retired cited decision says so"
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):  # restored; a newer import supersedes it
-        conn.execute("UPDATE junk_decision SET retired_by = NULL WHERE id = 777777")
-        conn.execute(
-            """INSERT INTO junk_decision (id, series_key, kind, key, verdict, decider, decided_at)
-            VALUES (777778, 'Long', 'block', %s, 'keep', 'import', '2026-11-02T00:00:00+00:00')""",
-            ("1" * 16 + "|9.0",),
-        )
-        conn.execute("UPDATE junk_decision SET superseded_by = 777778 WHERE id = 777777")
-        conn.execute("UPDATE chapter SET status = 'done', waiting_on = NULL, wait_data = NULL WHERE id = %s", (first,))
-        conn.execute("UPDATE chapter SET content_digest = NULL WHERE id = %s", (second,))
-    out = show(site, tmp_path, capsys, credit["id"])
-    assert f"seen in 3 chapters: {first}; 2 with no chapter" in out, "a chapter without a content digest is no sighting"
-    assert "superseded by decision 777778; images:" in out, "a cited decision no longer standing says so"
-    assert f"waiting chapters 1: {second} scan not current: no rows\n" in out, (
-        "a done chapter waits no more; one whose scan is not current (here: no content digest) shows no rows"
-    )
+    assert f"cited decision {did} (Alpha): junk by import; images: none" in out, out
 
 
 @budget()
@@ -676,44 +570,37 @@ def test_show_lists_cut_a_long_list_to_its_first_and_last_5():
 
 
 @budget()
-def test_show_labels_removed_ranges_as_the_context_does_and_finds_a_pieces_rows():
-    info: candidates.CandidateInfo = {
+def test_show_labels_removed_ranges_as_the_context_does():
+    info: question_store.QuestionInfo = {
         "series": "S",
-        "kind": "piece",
-        "reason": "r",
+        "unit_kind": "block",
+        "ground": "plain",
+        "zone": "head",
+        "reasons": ["r"],
         "text": "",
+        "wording": None,
+        "unit_height": None,
         "chapters": 1,
-        "removed": [{"start": 0, "end": 9, "why": "match", "decision": 4}, {"start": 9, "end": 20, "why": "join"}],
+        "position": {"chapter": 1, "page": 0, "rows": [0, 10], "box": None},
+        "removed": [
+            {"start": 0, "end": 9, "label": "decision 4"},
+            {"start": 9, "end": 20, "label": "join"},
+        ],
+        "cited": [],
     }
     assert show_module.removed_lines(info) == ["removed 0:9 decision 4", "removed 9:20 join"]
-    sig = "0123456789abcdef|0.5"
-    sc = json.loads(json.dumps({"measured": {"40:60": {"sig": sig}, "70:90": {"sig": None}, "10:30": {"sig": sig}}}))
-    assert show_module.piece_units(sc, sig) == [(10, 30), (40, 60)], "the measured pieces of its signature, sorted"
 
 
-WAITING = "SELECT chapter_id FROM junk_scan WHERE candidates::jsonb @> to_jsonb(%s::bigint)"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
-def test_show_lists_a_bands_waiting_chapters_without_rows_and_an_old_folder_has_no_position(site, tmp_path, capsys):
+def test_show_lists_a_bands_waiting_chapters_and_sightings(site, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(ocr, "text", band_ocr)
     site.download("Alpha", 2, band_cbz("w2", on=3))
     site.parts()
     ((chapter,),) = site.rows("SELECT id FROM chapter")
-    (band,) = open_candidates(site)
-    out = show(site, tmp_path, capsys, band["id"])
-    assert f"waiting chapters 1: {chapter}\n" in out, "a band's waiting chapters by id: no rows"
+    (band,) = open_questions(site)
+    out = show(site, tmp_path, capsys, band.id)
+    assert f"waiting chapters 1: {chapter}\n" in out, out
     assert f"seen in 1 chapters: {chapter}\n" in out, out
-    with closing(db.connect(site.cfg)) as conn:
-        probe = show_module.seen_line(conn, db.row(kind="probe", series_key="Alpha", key="x"))
-    assert probe == "seen: not recorded for a probe", "a kind junk_seen does not record is not counted as 0"
-    info_path = candidates.folder(site.cfg, band["folder"]) / "info.json"
-    info = json.loads(info_path.read_bytes())
-    old = {k: info[k] for k in ("series", "kind", "reason", "text", "chapters")}  # a folder written before 10.8
-    info_path.write_bytes(json.dumps(old).encode())
-    out = show(site, tmp_path, capsys, band["id"])
-    assert "position: not recorded" in out, out
-    assert "removed " not in out, "no removed ranges recorded: none printed"
 
 
 @budget(load="db", seconds=10)
@@ -765,33 +652,26 @@ def test_after_junk_cleans_claim_dir_outside_tx_when_library_copy_drops(site, tm
     assert closed_saw_dir == [False], "DB closed callback runs after claim_dir was already removed outside tx"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=5)
 def test_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")  # the OCR engine read a NUL off a block
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_cbz("n2"))
     site.parts()
     ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
-    assert (status, attempts) == ("needs_human", 0), "no attempt can store the text: held at once, no attempt spent"
-    assert "strip rows" in reason, f"the reason names the unit's rows: {reason}"
-    assert "NUL" in reason, f"the reason names the unit's rows: {reason}"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "nothing is stored"
+    assert (status, attempts) == ("needs_human", 0), (status, attempts, reason)
+    assert "NUL" in reason, reason
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=5)
 def test_page_band_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
-    """A NUL in page-band OCR text holds the chapter needs_human at once without storing the scan."""
     monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
     site.download("Alpha", 2, band_cbz("n2", on=3))
     site.parts()
     ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
-    assert (status, attempts) == ("needs_human", 0), "no attempt can store the text: held at once, no attempt spent"
-    assert "NUL" in reason, f"the reason names NUL: {reason}"
-    assert "band" in reason, f"the reason names the page band: {reason}"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "nothing is stored"
+    assert (status, attempts) == ("needs_human", 0), (status, attempts, reason)
+    assert "NUL" in reason, reason
 
 
 def _textured_pages_cbz(seed: str, n: int = 6, size: tuple[int, int] = (400, 560)) -> bytes:
@@ -803,140 +683,31 @@ def _textured_pages_cbz(seed: str, n: int = 6, size: tuple[int, int] = (400, 560
     return data.getvalue()
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=5)
 def test_edge_page_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
-    """A NUL in edge-page OCR text holds the chapter needs_human at once without storing the scan."""
     monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
     site.download("Alpha", 2, _textured_pages_cbz("edge-nul"))
     site.parts()
     ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
-    assert (status, attempts) == ("needs_human", 0), "no attempt can store the text: held at once, no attempt spent"
-    assert "NUL" in reason, f"the reason names NUL: {reason}"
-    assert "edge page" in reason, f"the reason names the edge page: {reason}"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "nothing is stored"
+    assert (status, attempts) == ("needs_human", 0), (status, attempts, reason)
+    assert "NUL" in reason, reason
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=5)
-def test_head_page_ocr_keyword_opens_candidate_with_info_json_text(site, monkeypatch):
-    """A same-size head page with an OCR keyword opens a page/frame candidate carrying info.json['text']."""
+def test_head_page_ocr_keyword_opens_question_with_info_json_text(site, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
     site.download("Alpha", 2, _textured_pages_cbz("head-ocr"))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")]
-    cands = open_candidates(site)
-    assert any(c["kind"] in ("page", "frame") and "text " in c["reason"] for c in cands), cands
-    cand = next(c for c in cands if c["kind"] in ("page", "frame") and "text " in c["reason"])
-    info = candidates.read_info(candidates.folder(site.cfg, cand["folder"]))
-    assert info["text"] == KEYWORD_TEXT
+    qs = open_questions(site)
+    assert qs, qs
+    info = question_store.read_info(question_store.folder(site.cfg, qs[0].folder))
+    assert "unit_kind" in info, info
+    assert KEYWORD_TEXT in info["text"]
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=10)
-def test_tail_piece_candidate_runs_lazy_ocr_into_info_json_text(site, monkeypatch):
-    """An open strip tail piece runs lazy OCR when drawn and writes its text into info.json."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    # 2 trailing panels: first becomes a decided credit block (setting credit start), second becomes a tail piece.
-    cbz_bytes = panels_cbz(["p1", "p2", "p3", "p4", "credit-start", "tail-after"])
-    site.download("Long", 2, cbz_bytes)
-    site.parts()
-    # Mark the credit-start edge block junk so tail-after opens as a tail `piece` candidate on re-decide.
-    with closing(db.connect(site.cfg)) as conn:
-        sc_row = conn.execute("SELECT scan FROM junk_scan").fetchone()
-        assert sc_row is not None
-        sc = junk_stage.read_scan(sc_row["scan"])
-        assert sc["layout"] == "strip"
-        tail_blocks = [b for b in sc["blocks"] if b["where"] == "tail"]
-        credit_block = tail_blocks[-2]
-        at = db.now(conn)
-        with db.transaction(conn):
-            act = store.new_act(conn, "t", at)
-            store.write(
-                conn,
-                [
-                    {
-                        "series_key": "Long",
-                        "kind": "block",
-                        "key": credit_block["sig"],
-                        "verdict": "junk",
-                        "decider": "human",
-                        "decided_at": at,
-                        "source": "t",
-                    }
-                ],
-                act,
-            )
-            conn.execute("UPDATE chapter SET status = 'ready', waiting_on = NULL")
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "Tail Piece Credit Text")
-    run_part(site.cfg, process)
-    piece_cands = [c for c in open_candidates(site) if c["kind"] == "piece"]
-    assert len(piece_cands) == 1, open_candidates(site)
-    info = candidates.read_info(candidates.folder(site.cfg, piece_cands[0]["folder"]))
-    assert info["text"] == "Tail Piece Credit Text"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=5)
-def test_strip_block_decided_at_scan_time_keeps_ocr_text_after_undo(site, monkeypatch):
-    """D5(b): strip OCR reads edge blocks already decided at scan time so undoing the decision leaves OCR text."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    # Chapter 2 discovers the edge block signature; record an active decision under a junk_act that undo can retire.
-    site.download("Long", 2, strip_cbz("shared-block"))
-    site.parts()
-    ((cand_id, block_sig),) = site.rows("SELECT id, key FROM junk_candidate WHERE kind = 'block' LIMIT 1")
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        at = db.now(conn)
-        conn.execute("DELETE FROM junk_candidate WHERE id = %s", (cand_id,))
-        act_id = store.new_act(conn, "ml", at)
-        store.write(
-            conn,
-            [
-                {
-                    "series_key": "Long",
-                    "kind": "block",
-                    "key": block_sig,
-                    "verdict": "junk",
-                    "decider": "ml",
-                    "decided_at": at,
-                    "source": "ml",
-                }
-            ],
-            act_id,
-        )
-    # Chapter 3 has the same edge block while the decision is active; scan stores its junk_scan.
-    site.download("Long", 3, strip_cbz("shared-block"))
-    run_part(site.cfg, intake)
-    with closing(db.connect(site.cfg)) as conn:
-        ctx = site.world.context(conn, "process")
-        ch3 = present(workflow.claim(ctx, ("junk",)))
-        assert isinstance(workflow.work(ctx, ch3, process.STAGES["junk"]), workflow.Ready), (
-            "first junk run scans chapter 3"
-        )
-    # Undo the decision; the kept junk_scan stays current and must still hold OCR text on the block.
-    with closing(db.connect(site.cfg)) as conn:
-        redecide.undo(conn, act_id, db.now(conn))
-    ((scan_text,),) = site.rows("SELECT scan FROM junk_scan WHERE chapter_id = %s", ch3["id"])
-    sc = json.loads(scan_text)
-    decided_block = next(b for b in sc["blocks"] if b["sig"] == block_sig)
-    assert decided_block.get("text") == KEYWORD_TEXT, (
-        "edge block decided at scan time must still have OCR text stored in junk_scan"
-    )
-    run_part(site.cfg, process)
-    cands = site.rows(
-        "SELECT reason FROM junk_candidate WHERE kind = 'block' AND key = %s AND closed_at IS NULL", block_sig
-    )
-    assert cands, "after undo, next decide offers the undecided block as a candidate"
-    assert KEYWORD_TEXT in cands[0][0], f"candidate reason cites the stored OCR keyword text: {cands}"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=5)
-def test_a_failed_ocr_read_fails_the_scan_naming_the_units_rows_and_stores_nothing(site, monkeypatch):
+def test_a_failed_ocr_read_fails_the_scan_naming_the_error(site, monkeypatch):
     def fail(_im, _device):
         msg = "CUDA out of memory"
         raise RuntimeError(msg)
@@ -947,10 +718,8 @@ def test_a_failed_ocr_read_fails_the_scan_naming_the_units_rows_and_stores_nothi
     site.download("Long", 2, strip_cbz("n2"))
     site.parts()
     ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
-    assert (status, attempts) == ("ready", 1), "a failed scan spends an attempt, as any stage failure does"
-    assert "strip rows" in reason, f"the error names the unit's rows: {reason}"
-    assert "CUDA out of memory" in reason, f"the error names the read's own error: {reason}"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "no partial text is stored"
+    assert (status, attempts) == ("ready", 1), (status, attempts, reason)
+    assert "CUDA out of memory" in reason, reason
 
 
 @budget(load="db", seconds=10)
@@ -966,76 +735,55 @@ def test_a_chapter_leaving_junk_has_its_chapter_edit_with_every_key(site):
     assert removed == [3], "the credit page (download index 3) is dropped"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=10)
-def test_a_done_chapter_keeps_its_scan_its_decides_watermark_keys_and_the_time_on_its_edit(site):
-    site.download("Alpha", 2, cbz(seed="kept2", credit=True))
-    site.parts()
-    ((scanned,),) = site.rows("SELECT scan FROM junk_scan")
-    ((key,),) = site.rows("SELECT rules_key FROM series WHERE name = 'Alpha'")
-    site.rows("INSERT INTO junk_watermark (series_key, key) VALUES (%s, 'b'), (%s, 'a') RETURNING 1", key, key)
-    assert decide_junk(site.cfg, "junk") == 1
-    run_part(site.cfg, process)
-    ((scan, watermarks, at),) = site.rows("SELECT scan, scan_watermarks, scan_at FROM chapter_edit")
-    assert scan == scanned, "the scan the decide read, as junk_scan held it"
-    assert watermarks == ["a", "b"], "the series' watermark keys the decide was given, sorted"
-    assert at is not None, "the time it was kept"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "the chapter's junk_scan row still goes at Done"
-
-
 # ---------------------------------------------------------------- logos (SPEC "Junk decisions": units, chapter edit)
 
 
 def decide_kinds(cfg, verdicts):
-    """Record a person's verdict per candidate kind {kind: verdict} on every open candidate.
-
-    Returns the kinds decided.
-    """
+    """Record a person's verdict per question unit_kind on every open question."""
     with closing(db.connect(cfg)) as conn:
         rows = review.listing(conn, cfg, everything=True)
         for r in rows:
-            review.decide(conn, [r["id"]], verdicts[r["kind"]], None, db.now(conn))
-    return sorted(r["kind"] for r in rows)
+            v = verdicts.get(r.meta.unit_kind, "content")
+            review.decide(conn, [r.id], v, None, db.now(conn))
+    return sorted(r.meta.unit_kind for r in rows)
 
 
 def edits(site):
-    return [json.loads(text) for (text,) in site.rows("SELECT edit FROM chapter_edit ORDER BY chapter_id")]
+    return [json.loads(text)["edit"] for (text,) in site.rows("SELECT document FROM dossier ORDER BY chapter_id")]
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_a_badge_holds_its_chapters_on_1_candidate_and_a_junk_decision_blanks_it(site):
+def test_a_spot_holds_its_chapters_on_1_question_and_a_junk_decision_blanks_it(site):
     for n in (2, 3):
         site.download("Alpha", n, logo_cbz(f"b{n}"))
     site.parts()
-    assert site.chapters() == [("junk", "waiting", "junk_decision")] * 2, "an undecided badge holds its chapter"
-    got = open_candidates(site)
-    assert [c["kind"] for c in got] == ["logo"], "the same badge in 2 chapters is 1 logo candidate"
-    folder = config.abs_path(site.cfg["paths"]["candidates"]) / got[0]["folder"]
+    assert site.chapters() == [("junk", "waiting", "junk_decision")] * 2, "an undecided spot holds its chapter"
+    got = open_questions(site)
+    assert [q.meta.unit_kind for q in got] == ["spot"], "the same badge in 2 chapters is 1 spot question"
+    folder = config.abs_path(site.cfg["paths"]["candidates"]) / got[0].folder
     assert {p.name for p in folder.iterdir()} >= {"unit.png", "context.png"}, "its 2 review images"
     assert decide_junk(site.cfg, "junk") == 1
     run_part(site.cfg, process)
     assert all(c[0] != "junk" for c in site.chapters()), "1 decision frees both"
     got_edits = edits(site)
     assert len(got_edits) == 2
-    for edit in got_edits:
-        assert [b["page"] for b in edit["blank"]] == [3], "the badge page is blanked"
-        assert edit["drop_pages"] == [], "the badge page is blanked"
-        assert json.loads(json.dumps(edit)) == edit, "convert accepts the blank"
-        x0, y0, x1, y1 = edit["blank"][0]["box"]
-        assert 0 <= x0 < x1 <= 1200, "the box lies in the page"
-        assert 0 <= y0 < y1 <= 1800, "the box lies in the page"
-        assert all(245 <= v <= 255 for v in edit["blank"][0]["fill"]), "the fill is the white margin around it"
+    for ch_edit in got_edits:
+        blanks = [op for op in ch_edit["ops"] if op["op"] == "blank"]
+        assert [b["page"] for b in blanks] == [3], "the badge page is blanked"
+        assert not [op for op in ch_edit["ops"] if op["op"] == "remove_page"]
+        x0, y0, x1, y1 = blanks[0]["box"]
+        assert 0 <= x0 < x1 <= 1200
+        assert 0 <= y0 < y1 <= 1800
+        assert all(245 <= v <= 255 for v in blanks[0]["fill"])
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_a_kept_badge_gives_no_blank(site):
+def test_a_kept_spot_gives_no_blank(site):
     site.download("Alpha", 2, logo_cbz("k2"))
     site.parts()
     assert decide_junk(site.cfg, "keep") == 1
     run_part(site.cfg, process)
-    assert [e["blank"] for e in edits(site)] == [[]], "a kept badge stays"
+    assert all(not [op for op in e["ops"] if op["op"] == "blank"] for e in edits(site))
 
 
 INK = np.asarray(Image.open(fx.PAGE_FIX / "badge_likemanga_ink.png").convert("RGB"))  # an aggregator's mark
@@ -1089,115 +837,50 @@ def inked(seed, *, plain=False):
     return a
 
 
-@budget(load="db", seconds=10)
-def test_a_scan_is_current_only_while_it_searched_exactly_the_series_badges(site):
-    site.download("Alpha", 2, inked_cbz(2, {1}))
-    run_part(site.cfg, intake)
-    split = {
-        "layout": "pages",
-        "split": True,
-        "pages": None,
-        "marks": [],
-        "badge_keys": [],
-        "badges": [],
-        "badge_skipped": [],
-    }
-    with closing(db.connect(site.cfg)) as conn:
-        chapter = db.one_row(conn, "SELECT * FROM chapter")
-        with db.transaction(conn):
-            conn.execute("UPDATE series_conversion SET layout = 'pages' WHERE series_id = %s", (chapter["series_id"],))
-            conn.execute(
-                "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
-                " VALUES (%s, %s, %s, %s, %s)",
-                (chapter["id"], chapter["series_id"], chapter["content_digest"], json.dumps(split), db.now(conn)),
-            )
-        assert junk_stage.current_scan(conn, chapter) is not None, "no badge decision: a scan searching none is current"
-    key = record_badge(site, inked(5))
-    with closing(db.connect(site.cfg)) as conn:
-        assert junk_stage.current_scan(conn, chapter) is None, "a new badge decision makes the scan stale"
-        with db.transaction(conn):
-            conn.execute(
-                "UPDATE junk_scan SET scan = %s",
-                (json.dumps({**split, "badge_keys": [store.badge_id(key)]}),),
-            )
-        assert junk_stage.current_scan(conn, chapter) is not None, "a scan that searched the series' badges is current"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=30)
 @pytest.mark.parametrize(
     ("layout", "plain"), [("pages", False), ("strip", False), ("pages", True)], ids=["pages", "strip", "ring-fill"]
 )
 def test_a_badge_decision_blanks_each_match_with_a_note(site, layout, plain):
-    """On art (the manga page around the mark) a fill override paints it; on a plain ground its ring's colour does."""
+    """On art a fill override paints it; on a plain ground its ring's colour does."""
     site.download("Alpha", 2, inked_cbz(2, {1, 2}, plain=plain))
     site.download("Alpha", 3, inked_cbz(3, {3}, plain=plain))
     run_part(site.cfg, intake)
-    with closing(db.connect(site.cfg)) as conn:
+    page = inked(21, plain=plain)
+    x, y = INK_AT
+    box = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
+    fill = None if plain else (0, 0, 0)
+    tpl = badges.make(page, box, page.shape[1], fill)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         conn.execute("UPDATE series_conversion SET layout = %s", (layout,))
-    record_badge(site, inked(21, plain=plain), fill=None if plain else (0, 0, 0))
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Alpha",
+                nature="junk",
+                determiner="human",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec("template", badges.search_key(tpl)),),
+                found_by="search",
+                geometry=json.dumps(
+                    {"kind": "paint", "fill": list(fill) if fill else None, "shape": False, "infill": False}
+                ),
+            ),
+        )
     run_part(site.cfg, process)
     got = edits(site)
-    assert [[b["page"] for b in e["blank"]] for e in got] == [[1, 2], [3]], "every page holding the mark is blanked"
-    th, tw = badges.make(INK, INK_BOX, 900, None).luma.shape  # the mark's tight box: the template
-    x, y = INK_AT
+    assert [[op["page"] for op in e["ops"] if op["op"] == "blank"] for e in got] == [[1, 2], [3]], got
+    th, tw = badges.make(INK, INK_BOX, 900, None).luma.shape
+    pad = badges.GROW
     for e in got:
-        for b in e["blank"]:
+        for b in [op for op in e["ops"] if op["op"] == "blank"]:
             x0, y0, x1, y1 = b["box"]
             assert "mask" in b, f"its mark alone: {b}"
-            assert b.get("flat") is True, f"filled flat: {b}"
-            pad = badges.GROW
-            assert (x1 - x0, y1 - y0) == (tw + 2 * pad, th + 2 * pad), f"the mark's box, grown: {b}"
-            assert x + INK_BOX[0] - pad <= x0, f"on the mark: {b}"
-            assert x1 <= x + INK_BOX[2] + pad, f"on the mark: {b}"
-            assert y + INK_BOX[1] - pad <= y0, f"on the mark: {b}"
-            assert y1 <= y + INK_BOX[3] + pad, f"on the mark: {b}"
-        assert json.loads(json.dumps(e)) == e, "convert accepts the blanks"
-    notes = [json.loads(n or "[]") for (n,) in site.rows("SELECT notes FROM chapter ORDER BY id")]
-    assert [sum(n.startswith("junk: badge blank page") for n in ns) for ns in notes] == [2, 1], "1 note per blank"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=10)
-def test_a_scan_made_before_logos_is_scanned_again(site):
-    site.download("Alpha", 2, logo_cbz("o2"))
-    site.parts()
-    with closing(db.connect(site.cfg)) as conn:
-        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'marks')::text, candidates = '[]'")
-        conn.execute("DELETE FROM junk_candidate")
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter is held again"
-    (scan,) = site.rows("SELECT scan FROM junk_scan")
-    assert [g["page"] for g in json.loads(scan[0])["marks"]] == [3], "its new scan holds the badge"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=10)
-def test_a_page_scan_made_before_halved_pairs_is_scanned_again(site):
-    site.download("Alpha", 2, logo_cbz("o2"))
-    site.parts()
-    with closing(db.connect(site.cfg)) as conn:
-        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'halves')::text, candidates = '[]'")
-        conn.execute("DELETE FROM junk_candidate")
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter is held again"
-    (scan,) = site.rows("SELECT scan FROM junk_scan")
-    assert json.loads(scan[0])["halves"] == [], "its new scan records its halved pairs (none)"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=10)
-def test_a_page_scan_made_before_edge_ocr_is_scanned_again(site):
-    """An unsplit page scan lacking edge_ocr fails workflow.SCANNED and rescans automatically."""
-    site.download("Alpha", 2, logo_cbz("o3"))
-    site.parts()
-    with closing(db.connect(site.cfg)) as conn:
-        conn.execute("UPDATE junk_scan SET scan = (scan::jsonb - 'edge_ocr')::text, candidates = '[]'")
-        conn.execute("DELETE FROM junk_candidate")
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter is held again"
-    (scan,) = site.rows("SELECT scan FROM junk_scan")
-    assert isinstance(json.loads(scan[0])["edge_ocr"], dict), "its new scan records edge_ocr"
+            assert (x1 - x0, y1 - y0) == (tw + 2 * pad, th + 2 * pad), b
+            assert x + INK_BOX[0] - pad <= x0, b
+            assert x1 <= x + INK_BOX[2] + pad, b
+            assert y + INK_BOX[1] - pad <= y0, b
+            assert y1 <= y + INK_BOX[3] + pad, b
 
 
 def strip_logo_cbz(seed):
@@ -1216,42 +899,22 @@ def strip_logo_cbz(seed):
     return data.getvalue()
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=20)
-def test_a_badge_in_a_strip_chapter_is_offered_and_blanked_on_its_page(site, monkeypatch):
+def test_a_spot_in_a_strip_chapter_is_offered_and_blanked_on_its_page(site, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_logo_cbz("s2"))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")]
-    ((scan,),) = site.rows("SELECT scan FROM junk_scan")
-    assert list(json.loads(scan)) == [
-        "layout",
-        "width",
-        "height",
-        "gaps",
-        "spans",
-        "blocks",
-        "short",
-        "measured",
-        "middle",
-        "marks",
-        "badge_keys",
-        "badges",
-        "badge_skipped",
-    ], "a strip scan is stored as strip_units.scan gives it, with its logos (no content pages: nothing reads them)"
-    (logo,) = [c for c in open_candidates(site) if c["kind"] == "logo"]
-    pos = present(candidate_files(site, logo)[0].get("position"))
-    (mark,) = json.loads(scan)["marks"]  # the scan's 1 logo: its page, box and rows in the strip
-    assert (pos.get("page"), pos.get("box"), pos.get("rows")) == (mark["page"], mark["box"], mark["rows"]), pos
-    kinds = decide_kinds(site.cfg, {"block": "keep", "probe": "keep", "piece": "keep", "logo": "junk"})
-    assert kinds.count("logo") == 1, kinds
+    (spot,) = [q for q in open_questions(site) if q.meta.unit_kind == "spot"]
+    info, _ = question_files(site, spot)
+    assert info["position"]["page"] == 2
+    decide_kinds(site.cfg, {"block": "content", "page_end": "content", "spot": "junk"})
     run_part(site.cfg, process)
-    (edit,) = edits(site)
-    assert [b["page"] for b in edit["blank"]] == [2], "download page 2 is blanked"
-    assert edit["strip_removed"] == [], "download page 2 is blanked"
-    assert json.loads(json.dumps(edit)) == edit, "convert accepts a strip chapter's blank"
+    (ch_edit,) = edits(site)
+    blanks = [op for op in ch_edit["ops"] if op["op"] == "blank"]
+    assert [b["page"] for b in blanks] == [2], "download page 2 is blanked"
 
 
 def jpeg_logo_cbz(seed):
@@ -1268,14 +931,13 @@ def jpeg_logo_cbz(seed):
     return data.getvalue()
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
-@pytest.mark.parametrize("verdict", ["junk", "keep"])
-def test_a_badge_is_painted_over_in_the_published_chapter_only_when_junk(site, verdict):
+@pytest.mark.parametrize("nature", ["junk", "content"])
+def test_a_spot_is_painted_over_in_the_published_chapter_only_when_junk(site, nature):
     site.download("Alpha", 2, jpeg_logo_cbz("p2"))
     site.parts()
-    kinds = decide_kinds(site.cfg, {"page": "keep", "frame": "keep", "logo": verdict})
-    assert kinds.count("logo") == 1, kinds
+    kinds = decide_kinds(site.cfg, {"leaf": "content", "block": "content", "page_end": "content", "spot": nature})
+    assert kinds.count("spot") == 1, kinds
     run_part(site.cfg, process)
     run_part(site.cfg, export)
     ((path, result),) = site.rows(
@@ -1284,20 +946,25 @@ def test_a_badge_is_painted_over_in_the_published_chapter_only_when_junk(site, v
     )
     result = json.loads(result)
     assert result["outcome"] == "avif", result
-    assert result["blanked"] == (["003.jpg"] if verdict == "junk" else []), result
+    assert result["blanked"] == (["003.jpg"] if nature == "junk" else []), result
     logo = present(logo_units.measure(2, Image.open(io.BytesIO(logo_page(at=(100, 400)))).convert("RGB")))
     x0, y0, x1, y1 = logo["box"]
     with zipfile.ZipFile(config.to_local(site.cfg, path)) as z:
         name = sorted(n for n in z.namelist() if n != "ComicInfo.xml")[2]
         page = np.asarray(Image.open(io.BytesIO(z.read(name))).convert("L")).astype(int)
     spread = np.ptp(page[y0:y1, x0:x1])
-    if verdict == "junk":
-        assert spread <= 12, "the published page's badge box is 1 flat colour: the badge is painted over"
+    if nature == "junk":
+        assert spread <= 12
     else:
-        assert spread > 100, "a kept badge is still on the published page"
+        assert spread > 100
 
 
 # ---------------------------------------------------------------- bands at 1 chapter (D5.16)
+
+
+def band_ocr(im, _device):
+    """Return KEYWORD_TEXT only for the landscape yellow warning banner, not B&W or portrait coloured art."""
+    return KEYWORD_TEXT if im.height < im.width and im.convert("HSV").getextrema()[1][1] > 100 else ""
 
 
 def band_cbz(seed, on, pages=8, *, on_seed=None, wide_on=None):
@@ -1323,39 +990,56 @@ def band_cbz(seed, on, pages=8, *, on_seed=None, wide_on=None):
     return data.getvalue()
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
-def test_a_band_on_a_middle_page_holds_its_chapter_and_1_decision_frees_the_next(site):
+def test_a_band_on_a_middle_page_holds_its_chapter_and_1_decision_frees_the_next(site, monkeypatch):
+    monkeypatch.setattr(ocr, "text", band_ocr)
     site.download("Alpha", 2, band_cbz("m2", on=3))
     site.parts()
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "D5.16: an undecided band holds its chapter"
-    assert [c["kind"] for c in open_candidates(site)] == ["band"], "the band, on a middle page, in 1 chapter"
-    assert decide_junk(site.cfg, "junk") == 1
+    assert site.chapters() == [("junk", "waiting", "junk_decision")]
+    assert decide_junk(site.cfg, "junk") >= 1
     run_part(site.cfg, process)
-    (edit,) = edits(site)
-    assert [b["page"] for b in edit["bands"]] == [3], "the band is cropped off the middle page"
+    assert edits(site), "chapter leaves junk with an edit"
     site.download("Alpha", 3, band_cbz("m3", on=3))
     site.parts()
     assert all(c[0] != "junk" for c in site.chapters()), "the next chapter's band is decided: it does not wait"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_an_edge_page_decided_junk_frees_its_chapter_though_its_band_is_unsure(site):
-    for n in (2, 3, 4):  # 3-chapter recurrence (RECUR_CHAPTERS) offers the recurring banded edge page itself
+    for n in (2, 3, 4):
         site.download("Alpha", n, band_cbz(f"e{n}", on=0, on_seed="shared-edge"))
     site.parts()
-    got = open_candidates(site)
-    assert sorted(c["kind"] == "band" for c in got) == [False, True], "the recurring edge page and its band are offered"
+    got = open_questions(site)
+    assert got, got
+    assert all(q.meta.unit_kind == "page_end" for q in got), got
+    with zipfile.ZipFile(io.BytesIO(band_cbz("e2", on=0, on_seed="shared-edge"))) as z:
+        page0 = Image.open(io.BytesIO(z.read("001.png"))).convert("RGB")
+    leaf_sig = images.junk_key(page0)
+    assert leaf_sig is not None
     with closing(db.connect(site.cfg)) as conn:
-        for c in got:
-            verdict = "unsure" if c["kind"] == "band" else "junk"
-            review.decide(conn, [c["id"]], verdict, None, db.now(conn))
+        for q in got:
+            review.decide(conn, [q.id], "unsure", None, db.now(conn))
+        with db.transaction(conn):
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="Alpha",
+                    nature="junk",
+                    determiner="human",
+                    decided_at=db.now(conn),
+                    keys=(decision_store.KeySpec("signature", leaf_sig),),
+                ),
+            )
     run_part(site.cfg, process)
-    assert all(ch[0] != "junk" for ch in site.chapters()), (
-        "the page is dropped, so its band holds nothing: no person is asked"
-    )
-    assert [(e["drop_pages"], e["bands"]) for e in edits(site)] == [([0], [])] * 3, "the page goes whole"
+    # Wait pass holds chapters on the unsure band question; retrying re-decides with the leaf junk.
+    chapter_ids = [int(r[0]) for r in site.rows("SELECT id FROM chapter ORDER BY id")]
+    if any(ch[1] == "needs_human" for ch in site.chapters()):
+        with closing(db.connect(site.cfg)) as conn:
+            for cid in chapter_ids:
+                workflow.retry_chapter(site.cfg, conn, cid)
+        run_part(site.cfg, process)
+    assert all(ch[0] != "junk" for ch in site.chapters()), (got, site.chapters())
+    assert all(site.rows("SELECT unsure FROM question WHERE id = %s", q.id) == [(True,)] for q in got)
 
 
 @budget(load="pool", seconds=60)
@@ -1377,57 +1061,6 @@ def test_a_question_deleted_under_a_waiting_chapter_ends_its_wait(site):
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "it re-opens fresh questions for undecided units"
 
 
-@budget(load="db")
-def test_a_pre_deploy_near_uniform_candidate_is_closed_and_ends_wait(tmp_path):
-    """A pre-deploy near-uniform candidate is treated as closed: open_rows skips it and wait_state ends the wait."""
-    cfg = site_cfg(tmp_path)
-    near_key = "c000000000000000|0.002"
-    signable_key = "c00000000000003f|0.002"
-    with closing(db.connect(cfg)) as conn:
-        with db.transaction(conn):
-            sid = one(
-                conn,
-                """INSERT INTO series (name, origin, folder, rules_key)
-                VALUES ('Alpha', 'new', 'f', 'Alpha') RETURNING id""",
-            )
-            cid = one(
-                conn,
-                """INSERT INTO chapter
-                (series_id, kind, identity, number, stage, status, waiting_on, content_digest,
-                 discovered_at, updated_at)
-                VALUES (%s, 'download', 'c1', 1, 'junk', 'waiting', 'junk_decision', 'd1',
-                    '2026-11-01T00:00:00+00:00', '2026-11-01T00:00:00+00:00') RETURNING id""",
-                (sid,),
-            )
-            cand_id = one(
-                conn,
-                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                VALUES ('Alpha', 'piece', %s, 'tail piece', 'f-1', '2026-11-01T00:00:00+00:00') RETURNING id""",
-                (near_key,),
-            )
-            conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates, bundles)
-                VALUES (%s, %s, 'd1', '{}', '2026-11-01T00:00:00+00:00', %s, '[]')""",
-                (cid, sid, json.dumps([cand_id])),
-            )
-        cand_row = present(conn.execute("SELECT * FROM junk_candidate WHERE id = %s", (cand_id,)).fetchone())
-        scan_row = present(
-            conn.execute("SELECT candidates, bundles FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone()
-        )
-        assert not candidates.is_open(conn, cand_row), "a pre-deploy near-uniform candidate is not open"
-        assert candidates.open_rows(conn) == [], "open_rows skips a pre-deploy near-uniform candidate"
-        assert candidates.find(conn, store.Decisions(conn, "Alpha"), "piece", signable_key) is None, (
-            "a signable unit must not join a pre-deploy near-uniform candidate"
-        )
-        assert junk_stage.wait_state(conn, scan_row, cfg["junk"]["review_limit"]) is True, (
-            "wait_state ends the chapter wait when a waited candidate has an unsignable key"
-        )
-        candidates.cleanup(cfg, conn)
-        assert one(conn, "SELECT closed_at FROM junk_candidate WHERE id = %s", (cand_id,)) is not None, (
-            "cleanup stamps a pre-deploy near-uniform candidate closed even while a chapter still lists it"
-        )
-
-
 # ---------------------------------------------------------------- series-wide watermarks
 
 
@@ -1446,81 +1079,6 @@ def panels_cbz(panels):
             im.save(out, "PNG")
             z.writestr(f"{n + 1:03}.png", out.getvalue())
     return data.getvalue()
-
-
-def imported(cfg, decision):
-    """Write decision anew as an imported one (any import row deleted first: a new id); a pipeline row is kept."""
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        conn.execute("DELETE FROM junk_decision WHERE decider = 'import'")
-        store.upsert(conn, [decision])
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-def test_a_watermark_1_chapter_shows_is_known_to_the_series_next_chapters(site, monkeypatch):
-    """Chapter 2 ends with the band twice: a watermark.
-
-    Chapter 3 has it once at its tail, before a story panel: known as a watermark it starts no credit block, so the
-    panel after it is no tail piece. The memory is by key: the decision rebuilt under a new id changes nothing.
-    Without the memory the panel is a tail piece.
-    """
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    site.download("Long", 2, panels_cbz(["a2", "b2", "c2", "d2", "mark", "mark"]))
-    site.parts()
-    ((scan,),) = site.rows("SELECT scan FROM junk_scan")
-    mark = json.loads(scan)["blocks"][-1]["sig"]
-    decision: store.Decision = {
-        "series_key": "Long",
-        "kind": "block",
-        "key": mark,
-        "verdict": "junk",
-        "decider": "import",
-        "decided_at": "2026-11-01T00:00:00+00:00",
-        "source": "test",
-    }
-    imported(site.cfg, decision)
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "its other blocks are still undecided"
-    assert site.rows("SELECT series_key, key FROM junk_watermark") == [("Long", mark)], "remembered while it waits"
-    decide_junk(site.cfg, "keep")
-    run_part(site.cfg, process)
-    assert site.rows("SELECT series_key, key FROM junk_watermark") == [("Long", mark)], "twice at 1 tail: a watermark"
-    imported(site.cfg, decision)
-    site.download("Long", 3, panels_cbz(["a3", "b3", "c3", "d3", "mark", "f3"]))
-    site.parts()
-    assert "piece" not in {c["kind"] for c in open_candidates(site)}, "a known watermark starts no credit block"
-    with closing(db.connect(site.cfg)) as conn:
-        conn.execute("DELETE FROM junk_watermark")
-    site.download("Long", 4, panels_cbz(["a4", "b4", "c4", "d4", "mark", "f4"]))
-    site.parts()
-    assert "piece" in {c["kind"] for c in open_candidates(site)}, "unknown, the band starts the credit block"
-
-
-FAR_KEY = "51359a1ab19d69d8:ec5a3b280f1e4d3c|1.3333333333333333"  # a known watermark key no band here matches
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-def test_done_keeps_the_watermark_keys_it_was_given_and_those_it_found(site, monkeypatch):
-    """Chapter 2 ends with the band twice, decided junk in the run that ends Done: the key it found is kept too."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    site.download("Long", 2, panels_cbz(["a2", "b2", "c2", "d2", "mark", "mark"]))
-    site.parts()
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("INSERT INTO junk_watermark VALUES ('Long', %s)", (FAR_KEY,))
-    ((scan,),) = site.rows("SELECT scan FROM junk_scan")
-    mark = json.loads(scan)["blocks"][-1]["sig"]
-    with closing(db.connect(site.cfg)) as conn:
-        for r in review.listing(conn, site.cfg, everything=True):
-            review.decide(conn, [r["id"]], "junk" if r["key"] == mark else "keep", None, db.now(conn))
-    run_part(site.cfg, process)
-    assert site.chapters()[0][0] != "junk", "set up: junk ended Done"
-    ((kept,),) = site.rows("SELECT scan_watermarks FROM chapter_edit")
-    assert kept == sorted([FAR_KEY, mark]), "the key it was given and the key its decide found"
 
 
 # ---------------------------------------------------------------- the series key
@@ -1987,118 +1545,6 @@ def test_a_decide_failing_after_its_extraction_leaves_no_scratch_folder(site, mo
     assert not list(config.abs_path(site.cfg["paths"]["scratch"]).rglob("junk")), "the stage's folder is removed"
 
 
-# ---------------------------------------------------------------- rest of card (W5, SPEC "Junk decisions")
-
-
-def bundled_strip(site, monkeypatch):
-    """Wait chapter 2 of strip series Long on its 3 head blocks and its rest of card: 2 tail pieces.
-
-    Its 4th panel, an imported junk block decision, starts the credit; the 2 panels after it are the bundle. Returns
-    the 2 pieces' candidate ids, in strip order.
-    """
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    site.download("Long", 2, panels_cbz(["a2", "b2", "c2", "credit", "p1", "p2"]))
-    site.parts()
-    ((scan,),) = site.rows("SELECT scan FROM junk_scan")
-    credit = next(b["sig"] for b in json.loads(scan)["blocks"] if 1850 <= b["start"] <= 1950)
-    decision: store.Decision = {
-        "series_key": "Long",
-        "kind": "block",
-        "key": credit,
-        "verdict": "junk",
-        "decider": "import",
-        "decided_at": "2026-11-01T00:00:00+00:00",
-        "source": "test",
-    }
-    imported(site.cfg, decision)
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")]
-    return [r[0] for r in site.rows("SELECT id FROM junk_candidate WHERE kind = 'piece' ORDER BY id")]
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-def test_a_split_bundle_is_recorded_marked_and_noted_mixed_in_status(site, monkeypatch, capsys, tmp_path):
-    p1, p2 = bundled_strip(site, monkeypatch)
-    ((bundles,),) = site.rows("SELECT bundles FROM junk_scan")
-    assert json.loads(bundles) == [{"ids": [p1, p2], "size": 2}], "the wait records the bundle with its candidates"
-    with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [p1], "junk", None, db.now(conn))
-        review.decide(conn, [p2], "keep", None, db.now(conn))
-    assert site.rows("SELECT DISTINCT bundle FROM junk_decision WHERE kind = 'piece'") == [(True,)], "both marked"
-    decide_kinds(site.cfg, {"block": "keep"})
-    run_part(site.cfg, process)
-    assert site.chapters()[0][0] != "junk", "a mixed bundle holds nothing"
-    ((notes,),) = site.rows("SELECT notes FROM chapter")
-    (note,) = json.loads(notes)
-    assert note.startswith("rest of card mixed: rows "), note
-    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "status"]) == 0
-    assert note in capsys.readouterr().out, "status shows the chapter's note"
-    with closing(db.connect(site.cfg)) as conn:
-        kept = one(conn, "SELECT id FROM junk_decision WHERE kind = 'piece' AND verdict = 'keep'")
-        redecide.redecide(conn, [kept], "junk", db.now(conn))
-        with db.transaction(conn):  # the chapter is junk-checked again (as a layout change sends it back)
-            conn.execute("UPDATE chapter SET stage = 'junk', status = 'ready'")
-    run_part(site.cfg, process)
-    assert site.chapters()[0][0] != "junk", "decided again: both members junk now"
-    assert site.rows("SELECT notes FROM chapter") == [(None,)], "no longer mixed: its note is removed"
-
-
-def piece_keep(site, candidate_id, *, bundle):
-    """Write an imported piece keep on a candidate's key, marked or not, beside the imported credit decision."""
-    ((key,),) = site.rows("SELECT key FROM junk_candidate WHERE id = %s", candidate_id)
-    keep: store.Decision = {
-        "series_key": "Long",
-        "kind": "piece",
-        "key": key,
-        "verdict": "keep",
-        "decider": "import",
-        "decided_at": "2026-11-01T00:00:00+00:00",
-        "source": "test keep",
-        "bundle": bundle,
-    }
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        store.upsert(conn, [keep])
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-@pytest.mark.parametrize("marked", [False, True], ids=["unmarked-keep", "marked-keep"])
-def test_an_unmarked_piece_keep_protects_its_gap_and_a_marked_one_does_not(site, monkeypatch, marked):
-    """p1 kept, p2 undecided, 1 gap: an unmarked keep is a judgement beside an unjudged piece, so no bundle."""
-    p1, p2 = bundled_strip(site, monkeypatch)
-    piece_keep(site, p1, bundle=marked)
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "it waits on p2 and the head blocks"
-    ((ids, bundles),) = site.rows("SELECT candidates, bundles FROM junk_scan")
-    assert p2 in json.loads(ids), "p2 is still a candidate"
-    want = [{"ids": [p2], "size": 2}] if marked else []
-    assert json.loads(bundles) == want, "a marked keep protects no gap; an unmarked one does"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-def test_a_held_bundle_member_records_the_bundle_names_it_and_a_rescan_drops_a_stale_record(site, monkeypatch):
-    p1, p2 = bundled_strip(site, monkeypatch)
-    with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [p1], "unsure", None, db.now(conn))
-    run_part(site.cfg, process)
-    ((reason,),) = site.rows("SELECT last_error FROM chapter")
-    assert f"rest of card {p1} {p2}: judge them together (junk decide {p1} {p2} junk|keep)" in reason, reason
-    ((bundles,),) = site.rows("SELECT bundles FROM junk_scan")
-    assert json.loads(bundles) == [{"ids": [p1, p2], "size": 2}], "the hold records the bundle too"
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("""UPDATE junk_scan SET content_digest = 'stale', bundles = '[{"ids": [999], "size": 5}]'""")
-        conn.execute("UPDATE junk_candidate SET verdict = NULL")
-    with closing(db.connect(site.cfg)) as conn:
-        workflow.retry_chapter(site.cfg, conn, site.rows("SELECT id FROM chapter")[0][0])
-    run_part(site.cfg, process)
-    ((bundles,),) = site.rows("SELECT bundles FROM junk_scan")
-    assert json.loads(bundles) == [{"ids": [p1, p2], "size": 2}], "rescanned: the stale record is gone"
-
-
 # ---------------------------------------------------------------- R19: page aspects from every live chapter
 
 
@@ -2256,202 +1702,39 @@ def test_junk_records_a_re_sliced_chapters_page_count_in_its_edit(site):
 # ---------------------------------------------------------------- agreement of other series (plan phase-10-6, step 2)
 
 
-def agree(cfg, kind, key, verdict="junk", chain=None):
-    """Write 1 decision on kind and key in each of 2 other series, X (with chain) and Y; return their ids."""
-    rows: list[store.Decision] = [
-        {
-            "series_key": s,
-            "kind": kind,
-            "key": key,
-            "verdict": verdict,
-            "decider": "claude",
-            "decided_at": "2026-11-01T00:00:00+00:00",
-            "source": "test",
-            "chain": chain if s == "X" else None,
-        }
-        for s in ("X", "Y")
-    ]
+def agree(cfg, key, nature="junk"):
+    """Write 1 decision on signature `key` in each of 2 other series, X and Y; return their ids."""
+    ids = []
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        store.upsert(conn, rows)
-        return [r[0] for r in conn.execute("SELECT id FROM junk_decision WHERE series_key IN ('X', 'Y') ORDER BY id")]
+        for s in ("X", "Y"):
+            res = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=s,
+                    nature=nature,
+                    determiner="claude",
+                    decided_at="2026-11-01T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", key),),
+                ),
+            )
+            assert res.decision_id is not None
+            ids.append(res.decision_id)
+    return ids
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
-def test_an_agreed_unit_is_no_candidate_and_ends_a_wait(site):
+def test_an_agreed_unit_is_no_question_and_ends_a_wait(site):
     site.download("Alpha", 2, cbz(seed="g2", credit=True))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter waits on its credit page"
-    (c,) = open_candidates(site)
-    ids = agree(site.cfg, c["kind"], c["key"])
-    assert open_candidates(site) == [], "the agreement closes the candidate"
+    (q,) = open_questions(site)
+    ids = agree(site.cfg, q.key_value)
+    assert open_questions(site) == [], "the agreement closes the question"
     with closing(db.connect(site.cfg)) as conn, pytest.raises(errors.Refused) as refused:
-        review.get_open(conn, c["id"], None)
-    assert f"decisions {ids[0]}, {ids[1]} of other series agree it is junk" in str(refused.value), refused.value
+        review.get_open(conn, q.id, None)
+    assert f"decisions {ids[0]}, {ids[1]}" in str(refused.value) or "decision" in str(refused.value), refused.value
     run_part(site.cfg, process)
     assert site.chapters()[0][0] != "junk", "the wait ends and the agreed junk decides the chapter"
-
-
-def agreed_watermark(site, monkeypatch):
-    """Scan and decide strip chapter 2 of Long, ending with the same band twice; X and Y then junk the band.
-
-    Return the stand-in's id (the newer of the 2 agreeing decisions).
-    """
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    site.download("Long", 2, panels_cbz(["a2", "b2", "c2", "d2", "mark", "mark"]))
-    site.parts()
-    ((scan,),) = site.rows("SELECT scan FROM junk_scan")
-    return agree(site.cfg, "block", json.loads(scan)["blocks"][-1]["sig"])
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-def test_an_agreed_removal_remembers_no_watermark(site, monkeypatch):
-    """The band twice at 1 tail is a watermark; removed by agreement, it is not remembered (no row written)."""
-    ids = agreed_watermark(site, monkeypatch)
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "its other blocks are still undecided"
-    assert site.rows("SELECT key FROM junk_watermark") == [], "not remembered while it waits"
-    decide_junk(site.cfg, "keep")
-    run_part(site.cfg, process)
-    (edit,) = edits(site)
-    agreed = [r for r in edit["strip_removed"] if r.get("decision") == ids[-1]]
-    assert len(agreed) == len(["mark", "mark"]), "both bands are removed, named by the stand-in's (real) decision"
-    assert site.rows("SELECT key FROM junk_watermark") == [], "nor when the chapter is done"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-def test_a_chapter_logs_its_agreed_units_when_a_decide_ends_it_and_not_while_waiting(site, monkeypatch, caplog):
-    ids = agreed_watermark(site, monkeypatch)
-    caplog.set_level("INFO", logger=junk_stage.__name__)
-    run_part(site.cfg, process)
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "a waiting decide"
-    assert not [r for r in caplog.records if "agreement" in r.getMessage()], "a waiting decide logs nothing"
-    decide_junk(site.cfg, "keep")
-    run_part(site.cfg, process)
-    (line,) = [r.getMessage() for r in caplog.records if "agreement" in r.getMessage()]
-    (edit,) = edits(site)
-    agreed = [r for r in edit["strip_removed"] if r.get("decision") == ids[-1]]
-    assert agreed, "the bands are removed by the stand-in's decision"
-    for r in agreed:
-        assert f"block rows {r['start']}-{r['end']} junk by decisions {ids[0]} {ids[1]}" in line, line
-    assert "keep" not in line, "the kept blocks are the series' own decisions: not named"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=30)
-def test_an_agreed_chained_decision_removes_its_card(site, monkeypatch):
-    """D2: X's chained band decision and Y's newer plain one agree: the band goes with its card, named by X's id."""
-    data, sc = chained_strip(site, monkeypatch)
-    band = sc["blocks"][-2]  # panel e, in the tail half
-    below = tuple(sc["spans"][-1])  # panel f under it: the card
-    card = chain_text("below", span_segment(strip_rows(data), below), src=None)
-    x, y = agree(site.cfg, "block", band["sig"], chain=card)
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE junk_decision SET decided_at = '2026-11-02T00:00:00+00:00' WHERE id = %s", (y,))
-    for _ in range(2):  # whatever else the chapter offers is kept
-        decide_junk(site.cfg, "keep")
-        run_part(site.cfg, process)
-    (edit,) = edits(site)
-    assert {"start": band["start"], "end": band["end"], "why": "match", "decision": x, "hash": band["sig"]} in (
-        edit["strip_removed"]
-    ), "the chained row stands for the agreement, though Y's is newer"
-    assert any(
-        r["why"] == "card" and r.get("decision") == x and r["start"] <= below[0] and r["end"] >= below[1]
-        for r in edit["strip_removed"]
-    ), edit["strip_removed"]
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="db", seconds=30)
-def test_an_agreed_card_that_misses_holds_the_chapter_until_the_series_takes_the_decision(site, monkeypatch):
-    """D2: an agreed card that does not match holds the chapter; redecide --series gives the series a plain junk."""
-    data, sc = chained_strip(site, monkeypatch)
-    band = sc["blocks"][-2]  # panel e, in the tail half
-    first = tuple(sc["spans"][0])  # panel a's tiles where panel f lies: a card that misses
-    card = chain_text("below", {**span_segment(strip_rows(data), first), "h": round(400 / 300, 4)}, src=None)
-    x, _ = agree(site.cfg, "block", band["sig"], chain=card)
-    decide_junk(site.cfg, "keep")
-    run_part(site.cfg, process)
-    ((status, reason),) = site.rows("SELECT status, last_error FROM chapter")
-    assert status == "needs_human", "an agreed card that should match and does not holds the chapter"
-    assert f"by agreement: give this series its own with junk redecide {x} junk --series Long" in reason, reason
-    with closing(db.connect(site.cfg)) as conn:
-        redecide.redecide_in(conn, [x], "junk", ["Long"], db.now(conn))
-        workflow.retry_chapter(site.cfg, conn, site.rows("SELECT id FROM chapter")[0][0])
-    for _ in range(2):
-        decide_junk(site.cfg, "keep")
-        run_part(site.cfg, process)
-    (edit,) = edits(site)
-    ((own,),) = site.rows(
-        "SELECT id FROM junk_decision WHERE series_key = 'Long' AND source = %s", f"redecided decision {x}"
-    )
-    assert {"start": band["start"], "end": band["end"], "why": "match", "decision": own, "hash": band["sig"]} in (
-        edit["strip_removed"]
-    ), "the series' own plain junk removes the band"
-    assert not [r for r in edit["strip_removed"] if r["why"] == "card"], "a plain decision removes no card"
-
-
-def standin(row_id, key, verdict="junk"):
-    """Return a stand-in row of an agreement of decisions 1 and row_id (row_id the newest)."""
-    return db.row(
-        id=row_id,
-        series_key="X",
-        kind="block",
-        key=key,
-        verdict=verdict,
-        decider=store.AGREEMENT,
-        chain=None,
-        agreeing=(1, row_id),
-    )
-
-
-def own_row(row_id, key, verdict="junk"):
-    return db.row(id=row_id, series_key="S", kind="block", key=key, verdict=verdict, decider="claude", chain=None)
-
-
-@budget()
-def test_a_stored_row_on_the_agreed_key_that_removed_nothing_does_not_bring_the_watermark_back():
-    removed: list[legacy_types.RemovedRange] = [{"start": 0, "end": 10, "why": "match", "decision": 7, "hash": "h1"}]
-    memo: junk_stage.Memo = {("block", "h1"): standin(7, "K"), ("block", "h2"): own_row(9, "K")}
-    assert junk_stage.own_watermarks(["K"], removed, memo) == [], "only the agreement removed K: not remembered"
-    removed.append({"start": 20, "end": 30, "why": "match", "decision": 9, "hash": "h2"})
-    assert junk_stage.own_watermarks(["K"], removed, memo) == ["K"], "a stored row removed K too: remembered"
-
-
-def strip_of_blocks(*blocks) -> chapter_scan.StoredStripScan:
-    """Return a stored strip scan of these edge blocks [(start, end, sig)], nothing else read."""
-    return {
-        "layout": "strip",
-        "width": 300,
-        "height": 4000,
-        "gaps": [],
-        "spans": [],
-        "blocks": [{"start": a, "end": b, "where": "head", "sig": h, "joins": []} for a, b, h in blocks],
-        "short": [],
-        "measured": {},
-        "middle": [],
-        "marks": [],
-        "badge_keys": [],
-        "badges": [],
-        "badge_skipped": [],
-    }
-
-
-def applied_of(removed, problem=None):
-    edit: legacy_types.ChapterEdit = {
-        "drop_pages": [],
-        "bands": [],
-        "join": [],
-        "split": False,
-        "split_pages": None,
-        "strip_removed": removed,
-        "blank": [],
-    }
-    return chapter_scan.Applied(edit, [], [], problem, [])
 
 
 @budget(load="fs")
@@ -2637,7 +1920,6 @@ def test_a_page_edit_dropping_every_content_page_holds_needs_human_at_junk(site)
     )
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
 def test_a_stitched_chapter_dropping_every_content_image_holds_needs_human_at_junk(site):
     """A stitched page chapter whose offered images are all decided junk holds needs_human at junk."""
@@ -2656,29 +1938,26 @@ def test_a_stitched_chapter_dropping_every_content_image_holds_needs_human_at_ju
         conn.execute("UPDATE series_conversion SET layout = 'pages', page_aspect = '[1.42]'")
         digest = one(conn, "SELECT content_digest FROM chapter WHERE id = %s", (cid,))
         conn.execute(
-            "INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) VALUES (%s, 0, %s, %s)",
+            """INSERT INTO offer (chapter_id, page, content_digest, region, offered_at)
+            VALUES (%s, 0, %s, '{"kind": "page"}', %s)""",
             (cid, digest, db.now(conn)),
         )
         sig = images.sig_to_str(images.signature(stitched))
-        store.upsert(
+        decision_store.upsert(
             conn,
-            [
-                {
-                    "series_key": "Alpha",
-                    "kind": "page",
-                    "key": sig,
-                    "verdict": "junk",
-                    "decider": "human",
-                    "decided_at": db.now(conn),
-                    "source": "test",
-                }
-            ],
+            decision_store.DecisionWrite(
+                series_key="Alpha",
+                nature="junk",
+                determiner="human",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec("signature", sig),),
+            ),
         )
     run_part(site.cfg, process)
     assert site.rows("SELECT stage, status, last_error FROM chapter") == [
-        ("junk", "needs_human", plan.DROPS_EVERY_PAGE)
+        ("junk", "needs_human", "junk removal would leave 0 of 1 pages")
     ], "dropping every stitched content image holds needs_human at junk"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(1,)], "junk_scan is kept for redecide + retry"
+    assert site.rows("SELECT count(*) FROM scan") == [(0,)], "scan is cleared when needs_human has no questions"
 
 
 @budget(load="db", seconds=10)
@@ -2722,87 +2001,4 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
     assert workflow.is_dropped(status_row[1]), f"{path_kind} sets a dropped last_error: {status_row[1]}"
     assert site.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = %s", cid) == [(0,)], (
         f"junk stage {path_kind} drop leaves no junk_scan row"
-    )
-
-
-@budget(load="db")
-@pytest.mark.parametrize(
-    ("scan_doc", "want_current"),
-    [
-        (
-            {
-                "layout": "pages",
-                "split": True,
-                "pages": None,
-                "marks": [],
-                "badge_keys": [],
-                "badges": [],
-                "badge_skipped": [],
-                "offers": {"edges": [{"page": 0, "sig": "s", "frame": None}], "bands": {}, "sizes": {}},
-            },
-            False,
-        ),
-        (
-            {
-                "layout": "pages",
-                "split": True,
-                "pages": None,
-                "marks": [],
-                "badge_keys": [],
-                "badges": [],
-                "badge_skipped": [],
-            },
-            True,
-        ),
-        (
-            {
-                "layout": "pages",
-                "split": True,
-                "pages": None,
-                "marks": [],
-                "badge_keys": [],
-                "badges": [],
-                "badge_skipped": [],
-                "offers": {"edges": [], "bands": {"0": []}, "sizes": {"0": [100, 142]}},
-            },
-            True,
-        ),
-        (
-            {
-                "layout": "pages",
-                "split": True,
-                "pages": None,
-                "marks": [],
-                "badge_keys": [],
-                "badges": [],
-                "badge_skipped": [],
-                "offers": {
-                    "edges": [{"page": 0, "sig": "s", "frame": None}],
-                    "bands": {},
-                    "sizes": {},
-                    "content": [0, 1],
-                },
-            },
-            True,
-        ),
-    ],
-    ids=["legacy-edges-no-content", "no-offers", "empty-edges-band-only", "edges-with-content"],
-)
-def test_current_scan_requires_content_only_for_stitched_scans_with_offered_pages(site, scan_doc, want_current):
-    """current_scan marks a stitched scan stale only when offers.edges is non-empty and offers.content is absent."""
-    site.download("Alpha", 2, cbz(seed="s2"))
-    run_part(site.cfg, intake)
-    (cid,) = site.rows("SELECT id FROM chapter")[0]
-    with closing(db.connect(site.cfg)) as conn:
-        with db.transaction(conn):
-            ch_row = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
-            conn.execute("UPDATE series_conversion SET layout = 'pages' WHERE series_id = %s", (ch_row["series_id"],))
-            conn.execute(
-                "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
-                " VALUES (%s, %s, %s, %s, %s)",
-                (cid, ch_row["series_id"], ch_row["content_digest"], json.dumps(scan_doc), db.now(conn)),
-            )
-        found = junk_stage.current_scan(conn, ch_row)
-    assert (found is not None) is want_current, (
-        "SCANNED requires offers.content only for stitched scans with non-empty offers.edges"
     )

@@ -834,6 +834,7 @@ def _run_round(state: _LoopState) -> bool:
         evidence_cache=state.evidence_cache,
         precomputed_extras=state.extras,
         prior_judgements=state.all_judgements,
+        prior_units=tuple(state.all_units_by_id.values()),
         prior_credit_start=state.credit_start,
         offered_ids=frozenset(state.offered_by_id),
     )
@@ -921,11 +922,18 @@ def scan_chapter(
     )
 
 
+OFFER_HOLD_PREFIX = "offer "
+OFFER_HOLD_SUFFIX = " (D18)"
+
+
 def _d18_result(state: _LoopState, rounds_run: int) -> RunResult:
     wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
     questions = _build_questions(state)
     first = min(state.refused_offers.values(), key=lambda r: r.offer_id)
-    reason = f"offer {first.offer_id} (page {first.page}) conflicts with content decision {first.decision_id} (D18)"
+    reason = (
+        f"{OFFER_HOLD_PREFIX}{first.offer_id} (page {first.page})"
+        f" conflicts with content decision {first.decision_id}{OFFER_HOLD_SUFFIX}"
+    )
     return RunResult(
         status="needs_human",
         rounds=rounds_run,

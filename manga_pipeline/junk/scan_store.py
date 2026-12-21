@@ -362,10 +362,9 @@ class SightingIndex:
             found.add(current_identity)
         return len(found)
 
-    def count_sig(self, sig: images.Signature, *, current_identity: str | None = None) -> int:
-        """Return distinct chapter identities matching `sig` (unioning `current_identity` when given)."""
+    def _identities_sig(self, sig: images.Signature) -> set[str]:
         if images.unsignable(sig):
-            return 0
+            return set()
         tiles, aspect = sig
         n = len(tiles)
         b = _aspect_bin(aspect)
@@ -376,39 +375,67 @@ class SightingIndex:
                 for stored, ids in entries:
                     if images.matches(stored, sig):
                         found.update(ids)
-            return self._with_current(found, current_identity)
+            return found
         bucket = self._sig_tables.get(n)
         if bucket is None:
-            return self._with_current(found, current_identity)
+            return found
         t = images.ASPECT_TOLERANCE
         lo = int(np.searchsorted(bucket.aspects, aspect * (1 - t) / (1 + 1e-9), side="left"))
         hi = int(np.searchsorted(bucket.aspects, aspect / (1 - t) * (1 + 1e-9), side="right"))
         hits = images.matches_many(bucket.tiles[lo:hi], bucket.aspects[lo:hi], sig)
         for offset in np.flatnonzero(hits).tolist():
             found.update(bucket.identities[lo + int(offset)])
-        return self._with_current(found, current_identity)
+        return found
 
-    def count_wording(self, wording: str, *, current_identity: str | None = None) -> int:
-        """Return distinct chapter identities matching `wording` by ratio only (height ignored)."""
+    def _identities_wording(self, wording: str) -> set[str]:
         norm = keys.normalize_wording(wording)
         if len(norm) < keys.WORDING_MIN_CHARS:
-            return 0
+            return set()
         found: set[str] = set()
         for match in self._word_index.lookup(norm, 1):
             found.update(self._word_identities[match.decision_id])
-        return self._with_current(found, current_identity)
+        return found
 
-    def count_template(self, key_value: str, *, current_identity: str | None = None) -> int:
-        """Return distinct chapter identities matching a 32-hex `search` md5 or base64 PNG `spot` template."""
+    def _identities_template(self, key_value: str) -> set[str]:
         found: set[str] = set()
         if _SEARCH_MD5_RE.fullmatch(key_value):
             found.update(self._search_ids.get(key_value, ()))
-            return self._with_current(found, current_identity)
+            return found
         tpl = marks.Template.from_key(key_value)
         for stored, ids in self._spots:
             if marks.same_variant(stored, tpl):
                 found.update(ids)
-        return self._with_current(found, current_identity)
+        return found
+
+    def identities(self, key_kind: str, key_value: str) -> set[str]:
+        """Return matching chapter identities for `(key_kind, key_value)` (empty on invalid signature/template)."""
+        if key_kind == "signature":
+            try:
+                return self._identities_sig(images.sig_from_str(key_value))
+            except ValueError:
+                return set()
+        if key_kind == "wording":
+            return self._identities_wording(key_value)
+        if key_kind == "template":
+            try:
+                return self._identities_template(key_value)
+            except (ValueError, OSError):
+                return set()
+        return set()
+
+    def count_sig(self, sig: images.Signature, *, current_identity: str | None = None) -> int:
+        """Return distinct chapter identities matching `sig` (unioning `current_identity` when given)."""
+        if images.unsignable(sig):
+            return 0
+        return self._with_current(self._identities_sig(sig), current_identity)
+
+    def count_wording(self, wording: str, *, current_identity: str | None = None) -> int:
+        """Return distinct chapter identities matching `wording` by ratio only (height ignored)."""
+        return self._with_current(self._identities_wording(wording), current_identity)
+
+    def count_template(self, key_value: str, *, current_identity: str | None = None) -> int:
+        """Return distinct chapter identities matching a 32-hex `search` md5 or base64 PNG `spot` template."""
+        return self._with_current(self._identities_template(key_value), current_identity)
 
     def count(self, key_kind: str, key_value: str, *, current_identity: str | None = None) -> int:
         """Dispatch recurrence count by `key_kind` (`'signature'`, `'wording'`, or `'template'`)."""

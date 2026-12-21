@@ -316,13 +316,20 @@ def decide_junk(cfg, verdict="keep"):
         now = db.now(conn)
         rows = review.listing(conn, cfg, everything=True)
         for r in rows:
-            review.decide(conn, [r["id"]], verdict, None, now)
-        decided += len(rows)
+            fresh = review.question_store.open_by_ids(conn, [r.id])
+            if not fresh or not review.question_store.is_open(
+                fresh[0], decision_store.Decisions(conn, fresh[0].series_key)
+            ):
+                continue
+            review.decide(conn, [r.id], nature, None, now)
+            decided += 1
         scan_ids = [r[0] for r in conn.execute("SELECT chapter_id FROM scan ORDER BY chapter_id").fetchall()]
         seen = set()
         for cid in scan_ids:
             sr = scan_store.load_scan(conn, cid)
             if sr is None:
+                continue
+            if sr.questions:
                 continue
             waiting = sr.document.get("waiting_keys")
             if not isinstance(waiting, list):
@@ -332,10 +339,10 @@ def decide_junk(cfg, verdict="keep"):
                     continue
                 kind, val = item
                 pair = (sr.series_key, kind, val)
-                if not isinstance(kind, str) or not isinstance(val, str) or pair in seen:
+                if not isinstance(kind, str) or not isinstance(val, str) or kind == "wording" or pair in seen:
                     continue
                 seen.add(pair)
-                spec = decision_store.KeySpec(kind, val, unit_height=100 if kind == "wording" else None)
+                spec = decision_store.KeySpec(kind, val)
                 with db.transaction(conn):
                     act_id = decision_store.new_act(conn, "test decide_junk", now)
                     decision_store.upsert(
@@ -346,6 +353,7 @@ def decide_junk(cfg, verdict="keep"):
                             determiner="human",
                             decided_at=now,
                             keys=(spec,),
+                            found_by="spot" if kind == "template" else None,
                         ),
                         act_id=act_id,
                     )
