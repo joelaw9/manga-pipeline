@@ -1021,18 +1021,9 @@ def wait_over_with_scan(
     chapter: db.Row,
     *,
     emb_ver: str | None,
-    check_override: bool = True,
 ) -> bool | workflow.NeedsHuman:
     """Read-only check of whether a `junk_decision` wait is over (used by `junk check` without a `workflow.Context`)."""
-    series = db.one_row(conn, "SELECT id, rules_key FROM series WHERE id = %s", (chapter["series_id"],))
-    if check_override:
-        try:
-            wanted = wanted_override_layout(cfg, series["rules_key"])
-            stored = plan.series_layout(conn, series["id"]).kind
-            if wanted and wanted != stored:
-                return True
-        except volumes.VolumeError as e:
-            return workflow.NeedsHuman(str(e))
+    series = db.one_row(conn, "SELECT id FROM series WHERE id = %s", (chapter["series_id"],))
     scan_row = _current_scan_row(conn, chapter["id"], emb_ver)
     if scan_row is None:
         return True

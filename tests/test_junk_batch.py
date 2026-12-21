@@ -788,6 +788,7 @@ def test_human_content_answer_keeps_unrelated_offers_and_decide_batch_normalizes
     q_other = a.question(FAR[0])
     q_cj = a.question(FAR[1])
     with db.transaction(conn):
+        conn.execute("UPDATE chapter SET content_digest = 'd' WHERE id = %s", (a.chapter,))
         conn.execute(
             """INSERT INTO offer (chapter_id, page, content_digest, region, offered_at)
             VALUES (%s, 7, 'd', '{"kind": "page"}', %s)""",

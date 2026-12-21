@@ -187,7 +187,7 @@ def _match_unit_in_seg(
         page = sp["page"]
         if page >= len(paths) or not paths[page].exists() or page not in pages_by_idx:
             continue
-        if layout == "strip":
+        if layout == "strip" or len(u["pages"]) > 1:
             lo = max(0, r0 - question_store.CONTEXT_PX)
             hi = min(seg.cv.height, r1 + question_store.CONTEXT_PX)
             ctx_strip = canvas.render_rows(seg.cv, lo, hi)

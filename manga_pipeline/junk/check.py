@@ -129,7 +129,7 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Pat
             if scan_row is None:
                 return [f"{head}: rescans: no current scan, the decide is not predicted"]
             if row["status"] == "waiting":
-                over = junk_stage.wait_over_with_scan(conn, cfg, row, emb_ver=emb_ver, check_override=False)
+                over = junk_stage.wait_over_with_scan(conn, cfg, row, emb_ver=emb_ver)
                 if isinstance(over, workflow.NeedsHuman):
                     return [f"{head}: needs_human: {over.reason}"]
                 if not over:

@@ -12,13 +12,13 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from manga_pipeline import config, db, workflow
-from manga_pipeline.junk import decision_store, question_store, review
+from manga_pipeline.junk import decision_store, question_store, review, runner
 from scripts.human_review import reviewed
 
 VERDICTS = decision_store.NATURES  # ("content", "junk", "contains junk")
 HELD_QUESTION = "junk question "
-HELD_OFFER = "offer "
-HELD_OFFER_SUFFIX = " (D18)"
+HELD_OFFER = runner.OFFER_HOLD_PREFIX
+HELD_OFFER_SUFFIX = runner.OFFER_HOLD_SUFFIX
 type State = Literal["held", "offered", "review", "queued"]
 
 
