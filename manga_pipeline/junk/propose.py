@@ -498,15 +498,25 @@ class _EvidenceContext(NamedTuple):
     native_cache: dict[str, Image.Image]
 
 
+def _maskable_descendant_ids(ctx: _EvidenceContext, u: segment.Unit) -> list[int]:
+    """Return strict descendant `junk` unit IDs not inherited from `u` or an ancestor of `u`."""
+    desc_ids = set(_recursive_descendants(u["id"], ctx.lookup.members_of))
+    judgements = ctx.lookup.judgements
+    return [
+        did
+        for did in desc_ids
+        if did in ctx.by_id
+        and (dj := judgements.get(did)) is not None
+        and dj.nature == "junk"
+        and (dj.from_parent is None or dj.from_parent in desc_ids)
+    ]
+
+
 def _masked_junk_ids(ctx: _EvidenceContext, u: segment.Unit) -> frozenset[int]:
     """Return the exact set of decided `junk` descendant/overlapping-overlay IDs masked on unit `u`."""
     r0, r1 = u["rows"]
     judgements = ctx.lookup.judgements
-    ids: set[int] = set()
-    for did in _recursive_descendants(u["id"], ctx.lookup.members_of):
-        dj = judgements.get(did)
-        if did in ctx.by_id and dj is not None and dj.nature == "junk":
-            ids.add(did)
+    ids: set[int] = set(_maskable_descendant_ids(ctx, u))
     for overlay in (*ctx.lookup.extras.placements, *ctx.lookup.extras.spots):
         oj = judgements.get(overlay["id"])
         if oj is None or oj.nature != "junk":
@@ -546,20 +556,16 @@ def _mask_overlay_box(
 
 
 def _render_masked_full(ctx: _EvidenceContext, u: segment.Unit) -> Image.Image:
-    """Render masked image including recursive junk descendants and overlapping junk placements/spots."""
+    """Render masked image including maskable junk descendants and overlapping junk placements/spots."""
     r0, r1 = u["rows"]
     im = canvas.render_rows(ctx.cv, r0, r1, ctx.render_cache)
     arr = np.array(im, copy=True)
     h_px = arr.shape[0]
     fill = _border_fill(arr)
     judgements = ctx.lookup.judgements
-    desc_ids = set(_recursive_descendants(u["id"], ctx.lookup.members_of))
 
-    for did in desc_ids:
-        dj = judgements.get(did)
-        child_u = ctx.by_id.get(did)
-        if child_u is None or dj is None or dj.nature != "junk":
-            continue
+    for did in _maskable_descendant_ids(ctx, u):
+        child_u = ctx.by_id[did]
         y0 = max(0, child_u["rows"][0] - r0)
         y1 = min(h_px, child_u["rows"][1] - r0)
         if y0 < y1:

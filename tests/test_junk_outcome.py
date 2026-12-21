@@ -295,3 +295,79 @@ def test_outcome_contains_junk_cleared_only_by_matching_resolves(tmp_path: Path)
         outcome.ResolveOptions(decisions=dec_match),
     )
     assert res_straddle.resolutions[1].resolution == "kept"
+
+
+@budget(load="fs")
+def test_paint_mask_coverage_skipped_for_plain_enforced_for_art(tmp_path: Path):
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    arr[40:52, 80:100] = 20
+    path, name, sz = _save_page(tmp_path, "001.png", arr)
+    cv = canvas.build_canvas([path], [name], [sz], layout="pages")
+    badge = _make_badge((20, 12), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+
+    # Partial paint mask missing interior badge.mask pixels.
+    partial_box = (78, 38, 102, 54)
+    partial_arr = np.ones((16, 24), dtype=bool)
+    partial_arr[5:9, 5:10] = False
+    partial_mask = images.mask_text(partial_arr)
+    assert not outcome.paint_mask_covers_search(partial_mask, partial_box, badge.mask, (80, 40, 100, 52))
+
+    plain_row = _search_row(30, geometry={"fill": None, "shape": False, "infill": False})
+    art_row = _search_row(31, geometry={"fill": None, "shape": False, "infill": True})
+    dec_plain = _decisions_with([(plain_row, raw_kv)])
+    dec_art = _decisions_with([(art_row, raw_kv)])
+    tpl_plain = next(iter(dec_plain.search_templates().values()))
+    tpl_art = next(iter(dec_art.search_templates().values()))
+
+    p_plain: propose_lookup.Placement = {
+        "id": 200,
+        "kind": "placement",
+        "template_id": tpl_plain.template_id,
+        "decision_id": 30,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 40, 100, 52),
+        "box": partial_box,
+        "rows": (40, 52),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "plain",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": partial_mask,
+        "flat": True,
+        "infill": False,
+        "parent": None,
+    }
+    p_art: propose_lookup.Placement = {
+        **p_plain,
+        "id": 201,
+        "template_id": tpl_art.template_id,
+        "decision_id": 31,
+        "ring_frac": 0.5,
+        "ground": "art",
+        "infill": True,
+    }
+    j_plain = propose_lookup.Judgement("junk", "human", 30, "template", "own")
+    j_art = propose_lookup.Judgement("junk", "human", 31, "template", "own")
+
+    res_plain = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_plain,), (), (), {}),
+        {200: j_plain},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    res_art = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_art,), (), (), {}),
+        {201: j_art},
+        outcome.ResolveOptions(decisions=dec_art),
+    )
+    assert res_plain.resolutions[200].resolution == "blanked"
+    assert res_art.resolutions[201].resolution == "kept"
+    assert res_art.resolutions[201].note == "paint mask does not cover search mask"
