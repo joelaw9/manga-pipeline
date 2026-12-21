@@ -222,7 +222,7 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> S
     if res.status == "needs_human":
         return SampleJunk(edit.empty_edit(), res.reason or "junk stage failed", ())
     if res.status == "waiting":
-        return SampleJunk(edit.empty_edit(), None, res.waiting_keys)
+        return SampleJunk(res.edit if res.edit is not None else edit.empty_edit(), None, res.waiting_keys)
     return SampleJunk(res.edit if res.edit is not None else edit.empty_edit(), None, ())
 
 

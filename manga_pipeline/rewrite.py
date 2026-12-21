@@ -1093,8 +1093,9 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
             values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}
             # Its original always: a copy queued before originals were recorded carries none, not the earlier one.
             values["original"] = row["pending_copy"].get("original")
-            # Pre-cutover pending_copy rows may carry junk_chapter; always clear it in the single values dict.
+            # Pre-cutover pending_copy rows may carry junk_chapter and lack junk_dossier; set both in the 1 dict.
             values["junk_chapter"] = None
+            values.setdefault("junk_dossier", None)
             extra_sets = sql.SQL(", joined_parts = NULL, ") + sql.SQL(", ").join(
                 sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values
             )

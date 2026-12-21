@@ -73,7 +73,7 @@ def test_runner_waiting_when_unit_proposed_and_undecided(tmp_path: Path):
     seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages")
     dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
     words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
-    opts = _opts()._replace(words=words, ocr_fn=lambda _im: "join our discord server")
+    opts = _opts()._replace(words=words, ocr_fn=lambda _im: "join our discord server", write_nothing=False)
     res = runner.run_chapter(seg, dec, opts)
     assert res.status == "waiting"
     assert res.rounds == 1
@@ -81,6 +81,11 @@ def test_runner_waiting_when_unit_proposed_and_undecided(tmp_path: Path):
     assert res.edit is None
     assert res.waiting_keys
     assert any(kind == "wording" for kind, _ in res.waiting_keys)
+    # write_nothing=True (used by source_sample) returns a partial edit alongside waiting_keys.
+    partial = runner.run_chapter(seg, dec, opts._replace(write_nothing=True))
+    assert partial.status == "waiting"
+    assert partial.edit is not None
+    assert partial.waiting_keys == res.waiting_keys
 
 
 @budget(load="fs")

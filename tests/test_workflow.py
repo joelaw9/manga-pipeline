@@ -676,7 +676,7 @@ def test_claim_with_clip_sha_treats_missing_or_mismatched_scan_as_unscanned_exce
         _save_test_scan(ctx.conn, scanned, series, "d1", emb_ver="want")
         _save_test_scan(ctx.conn, other, series, "d2", emb_ver=other_emb)
     assert present(workflow.claim(ctx, ("junk",), clip_sha="want"))["id"] == (other if want_other_first else scanned)
-    # Without clip_sha (ML disabled), both scans require embedding_version IS NULL -> older chapter is claimed first
+    # Without clip_sha (ML disabled), scanned (emb_ver='want') is treated as unscanned -> claimed first
     with db.transaction(ctx.conn):
         ctx.conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL")
     assert present(workflow.claim(ctx, ("junk",)))["id"] == scanned

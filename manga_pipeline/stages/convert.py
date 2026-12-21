@@ -308,7 +308,7 @@ def _convert(
     x_dir, out_dir = scratch / EXTRACTED, scratch / OUTPUT
     try:
         chapter_plan = _plan(ctx, chapter, ch_edit, layout, x_dir)
-    except (plan.NeedsHuman, plan.EditError, edit.EditError) as e:
+    except (plan.NeedsHuman, edit.EditError) as e:
         return workflow.NeedsHuman(str(e))
     rec, cover, calibrated = _encode(ctx, chapter, chapter_plan, _volume_cover(ctx, chapter, chapter_plan), scratch)
     staged = config.abs_path(ctx.cfg["paths"]["staging"]) / staged_name(ctx.conn, chapter)

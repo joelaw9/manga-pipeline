@@ -1,12 +1,14 @@
 """Targeted tests for PR 4.5b (Phase 4 cutover) behaviors."""
 
 import errno
+import io
 import json
 import logging
 import shutil
 from contextlib import closing
 
 import pytest
+from PIL import Image
 
 from manga_pipeline import (
     config,
@@ -15,6 +17,7 @@ from manga_pipeline import (
     errors,
     export,
     identify,
+    images,
     intake,
     process,
     rewrite,
@@ -28,8 +31,9 @@ from manga_pipeline.stages import publish
 from tests.builders import add_chapter, add_series, adopted
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.suwayomi import FakeSuwayomi
+from tests.source_world import candidate, main, make_world, pages
 from tests.timing import budget
-from tests.world import World, cbz
+from tests.world import World, cbz, credit_page
 
 
 def _draft(
@@ -241,25 +245,25 @@ def test_junk_two_pass_and_decision_over_any_key_or_stale_scan(tmp_path, monkeyp
     world.run(intake)
     world.run(process)
 
-    # After 1 process run: Pass 1 wrote scan, Pass 2 waited on junk_decision with waiting_keys populated.
+    # After 1 process run: Pass 1 wrote scan, Pass 2 waited on junk_decision with waiting_units populated.
     with closing(db.connect(world.cfg)) as conn:
         ch = db.one_row(conn, "SELECT * FROM chapter")
         assert (ch["stage"], ch["status"], ch["waiting_on"]) == ("junk", "waiting", "junk_decision")
         sr = scan_store.load_scan(conn, ch["id"])
         assert sr is not None
-        waiting = sr.document.get("waiting_keys")
-        assert isinstance(waiting, list)
-        assert waiting
+        waiting_units = sr.document.get("waiting_units")
+        assert isinstance(waiting_units, list)
+        assert waiting_units
         ctx = world.context(conn, "process")
         assert junk_stage.junk_decision_over(ctx, ch) is False
 
-        # Deciding 1 waiting key (plus 1 phantom undecided key) ends the wait (any-not-all).
-        first = waiting[0]
+        # Deciding 1 waiting unit (plus 1 phantom undecided unit) ends the wait (any-not-all).
+        first = waiting_units[0]
         assert isinstance(first, list)
-        kind, val = first[0], first[1]
-        assert isinstance(kind, str)
-        assert isinstance(val, str)
-        extra_doc = {**sr.document, "waiting_keys": [first, ["signature", "f" * 16 + "|1.0"]]}
+        sig_val = first[1]
+        assert isinstance(sig_val, str)
+        phantom = ["block", "f" * 16 + "|1.0", None, None, None]
+        extra_doc = {**sr.document, "waiting_units": [first, phantom]}
         with db.transaction(conn):
             scan_store.save_scan(conn, sr._replace(document=extra_doc))
             act_id = decision_store.new_act(conn, "test", db.now(conn))
@@ -270,16 +274,217 @@ def test_junk_two_pass_and_decision_over_any_key_or_stale_scan(tmp_path, monkeyp
                     nature="content",
                     determiner="human",
                     decided_at=db.now(conn),
-                    keys=(decision_store.KeySpec(kind, val, unit_height=100 if kind == "wording" else None),),
+                    keys=(decision_store.KeySpec("signature", sig_val),),
                 ),
                 act_id=act_id,
             )
         assert junk_stage.junk_decision_over(ctx, ch) is True
 
+        # End-to-end: running process after the decision finishes junk and advances to convert/comicinfo.
+        with db.transaction(conn):
+            scan_store.save_scan(conn, sr)
+        world.run(process)
+        after_ch = db.one_row(conn, "SELECT stage, status FROM chapter WHERE id = %s", (ch["id"],))
+        assert after_ch["stage"] != "junk"
+
         # Stale scan (different segment_version) also ends the wait.
         with db.transaction(conn):
-            conn.execute("UPDATE scan SET segment_version = %s WHERE chapter_id = %s", (999, ch["id"]))
+            scan_store.save_scan(conn, sr._replace(segment_version=999))
         assert junk_stage.junk_decision_over(ctx, ch) is True
+
+
+@budget(load="db", seconds=10)
+def test_junk_decision_over_wording_height_mismatch_does_not_spin(tmp_path):
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        cid = add_chapter(
+            conn, sid, '["",null,"","1",""]', number=1, stage="junk", status="ready", content_digest="dig-w"
+        )
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'S' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'computed')", (sid,)
+            )
+            scan_store.save_scan(
+                conn,
+                scan_store.ScanRow(
+                    chapter_id=cid,
+                    series_id=sid,
+                    series_key="S",
+                    layout="strip",
+                    content_digest="dig-w",
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=None,
+                    scanned_at="2026-01-01T00:00:00+00:00",
+                    questions=(),
+                    document={
+                        "aspects": None,
+                        "waiting_units": [["block", "0123456789abcdef|1.0", "credit line join discord", 400, None]],
+                    },
+                ),
+            )
+            act_id = decision_store.new_act(conn, "test", "2026-01-01T00:00:00+00:00")
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="human",
+                    decided_at="2026-01-01T00:00:00+00:00",
+                    keys=(
+                        decision_store.KeySpec("signature", "fedcba9876543210|1.0"),
+                        decision_store.KeySpec("wording", "credit line join discord", unit_height=100),
+                    ),
+                ),
+                act_id=act_id,
+            )
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        ctx = workflow.context(cfg, conn, "process")
+        assert junk_stage.junk_decision_over(ctx, ch) is False, "height 100 must not wake unit at height 400"
+
+        with db.transaction(conn):
+            act_id = decision_store.new_act(conn, "test2", "2026-01-01T00:01:00+00:00")
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="human",
+                    decided_at="2026-01-01T00:01:00+00:00",
+                    keys=(
+                        decision_store.KeySpec("signature", "1122334455667788|1.0"),
+                        decision_store.KeySpec("wording", "credit line join discord", unit_height=400),
+                    ),
+                ),
+                act_id=act_id,
+            )
+        assert junk_stage.junk_decision_over(ctx, ch) is True
+
+
+@budget(load="db", seconds=10)
+def test_junk_decision_over_leaf_agreement_one_other_series(tmp_path):
+    cfg = adopted(tmp_path)
+    sig = "0123456789abcdef|1.0"
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        cid = add_chapter(
+            conn, sid, '["",null,"","1",""]', number=1, stage="junk", status="ready", content_digest="dig-l"
+        )
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'S' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'computed')", (sid,)
+            )
+            act_id = decision_store.new_act(conn, "other", "2026-01-01T00:00:00+00:00")
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="OtherSeries",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at="2026-01-01T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", sig),),
+                ),
+                act_id=act_id,
+            )
+            scan_store.save_scan(
+                conn,
+                scan_store.ScanRow(
+                    chapter_id=cid,
+                    series_id=sid,
+                    series_key="S",
+                    layout="strip",
+                    content_digest="dig-l",
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=None,
+                    scanned_at="2026-01-01T00:00:00+00:00",
+                    questions=(),
+                    document={"aspects": None, "waiting_units": [["block", sig, None, None, None]]},
+                ),
+            )
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        ctx = workflow.context(cfg, conn, "process")
+        assert junk_stage.junk_decision_over(ctx, ch) is False, "block needs 2 other series"
+
+        with db.transaction(conn):
+            sr = scan_store.load_scan(conn, cid)
+            assert sr is not None
+            scan_store.save_scan(
+                conn,
+                sr._replace(document={"aspects": None, "waiting_units": [["leaf", sig, None, None, None]]}),
+            )
+        assert junk_stage.junk_decision_over(ctx, ch) is True, "leaf junk agreement needs 1 other series"
+
+
+@budget(load="db", seconds=15)
+def test_junk_decision_over_and_decide_pass_handle_aspect_drift(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "texts", lambda ims, *_args: [""] * len(ims))
+    world = World(tmp_path)
+    world.kavita_series("Alpha")
+    mid = world.manga("Alpha")
+    world.download(mid, "Chapter 2", data=cbz(seed="asp2", credit=True))
+    world.run(intake)
+    world.run(process)
+
+    with closing(db.connect(world.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+        sr = scan_store.load_scan(conn, ch["id"])
+        assert sr is not None
+        assert sr.layout == "pages"
+        with db.transaction(conn):
+            conn.execute("UPDATE series_conversion SET page_aspect = '[2.0]' WHERE series_id = %s", (ch["series_id"],))
+        ctx = world.context(conn, "process")
+        assert junk_stage.junk_decision_over(ctx, ch) is True
+
+        # Running process again detects aspect drift and rescans, updating stored aspects to [2.0].
+        seen_scan = []
+        real_scan = runner.scan_chapter
+
+        def spy_scan(seg, decisions, opts):
+            seen_scan.append(opts.series_aspects)
+            return real_scan(seg, decisions, opts)
+
+        monkeypatch.setattr(runner, "scan_chapter", spy_scan)
+        world.run(process)
+        sr_after = scan_store.load_scan(conn, ch["id"])
+        assert sr_after is not None
+        assert sr_after.document.get("aspects") == [2.0]
+        assert seen_scan == [[2.0]]
+
+
+@budget(load="db", seconds=15)
+def test_source_sample_waiting_preserves_decided_partial_edit(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(ocr, "texts", lambda ims, *_args: [""] * len(ims))
+    world = make_world(tmp_path, monkeypatch)
+    decided_credit = credit_page("decided-junk")
+    undecided_credit = credit_page("still-waiting")
+    manga, chapters = candidate(world, range(1, 6))
+    for n in range(1, 6):
+        world.suwayomi.set_pages(chapters[n], [*pages(16, n=3, seed=str(n)), decided_credit, undecided_credit])
+
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = 1")
+        sig = images.sig_to_str(images.signature(Image.open(io.BytesIO(decided_credit))))
+        act_id = decision_store.new_act(conn, "test", "2026-01-01T00:00:00+00:00")
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=series["rules_key"] or "Alpha",
+                nature="junk",
+                determiner="human",
+                decided_at="2026-01-01T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", sig),),
+            ),
+            act_id=act_id,
+        )
+    ran = main(world, capsys, "source", "sample", "1", str(manga), "--chapters", "1")
+    assert ran.code == 0, ran
+    joined = "\n".join(ran.lines)
+    assert "  for review: signature (" in joined, joined
+    assert "junk 1," in joined, f"decided junk page must be preserved in partial edit: {joined}"
 
 
 @budget(load="db", seconds=15)
@@ -437,18 +642,20 @@ def test_rewrite_settle_handles_pre_cutover_pending_copy_with_junk_chapter(tmp_p
     with closing(db.connect(cfg)) as conn:
         sid = add_series(conn, "S")
         with db.transaction(conn):
+            stale_did = dossier_store.save_dossier(conn, _draft("S", None, "old-dig"))
             fid_row = conn.execute(
                 """INSERT INTO published_file (library_path, series_id, identity, state, origin,
-                    pending_path, pending_staged, pending_size, pending_step, pending_copy)
+                    junk_dossier, pending_path, pending_staged, pending_size, pending_step, pending_copy)
                 VALUES ('library/S/Ch.1.cbz', %s, '["",null,"","1",""]', 'confirmed', 'pipeline',
-                    'library/S/Ch.1.cbz', 'staging/s.cbz', 123, %s, %s)
+                    %s, 'library/S/Ch.1.cbz', 'staging/s.cbz', 123, %s, %s)
                 RETURNING id""",
                 (
                     sid,
+                    stale_did,
                     rewrite.STEP_OLD_REMOVED,
                     json.dumps(
                         {
-                            "values": {"junk_chapter": 42, "junk_dossier": None, "pages_out": 5},
+                            "values": {"junk_chapter": 42, "pages_out": 5},
                             "original": None,
                         }
                     ),

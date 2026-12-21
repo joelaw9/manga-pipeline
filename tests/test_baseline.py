@@ -974,8 +974,8 @@ def test_adoption_plan_rejects_fractional_volume_as_problem():
     assert "not a whole number" in found.text
 
 
-@budget(load="pure")
-def test_removed_rows_leave_out_the_gutter_rule_s_join_rows():
+@budget(load="fs")
+def test_removed_rows_leave_out_the_gutter_rule_s_join_rows(tmp_path):
     chapter = {
         "edits": {
             "drops": [],
@@ -994,7 +994,8 @@ def test_removed_rows_leave_out_the_gutter_rule_s_join_rows():
     pages_ch = cast("record_reader.RecordChapter", {"edits": {"drops": [0, 2]}})
     assert baseline.chapter_junk(Path(), pages_ch, "pages") == 2.0
     # Non-join rows sum to 13 px scaled by width (1000 px -> 13.0) when CBZ header provides mode width 1000.
-    assert chapter["edits"]["reshape"]["removed"] is not None
+    (tmp_path / "001.cbz").write_bytes(_zip_pages([("001.png", (1000, 1200))]))
+    assert baseline.chapter_junk(tmp_path, cast("record_reader.RecordChapter", chapter), "strip") == 13.0
 
 
 def _zip_pages(pages):

@@ -73,7 +73,9 @@ from manga_pipeline.metadata import merge
 from manga_pipeline.replies import Json
 
 log = logging.getLogger(__name__)
-_OVERLAY_ID_GAP = 1_000_000  # mirrors runner._OVERLAY_ID_GAP so overlay ids stay disjoint from base units
+_KEY_PAIR_LEN = 2
+_WAITING_UNIT_LEN = 5
+_ROW_PAIR_LEN = 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,7 +98,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES | Finished:
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
     key = store.series_key(series)
     try:
-        _sync_override_layout(ctx, series["id"], series["rules_key"])
+        synced_layout = _sync_override_layout(ctx, series["id"], series["rules_key"])
     except volumes.VolumeError as e:
         return workflow.NeedsHuman(str(e))
     emb_ver = want_clip_sha(ctx.cfg) or None
@@ -110,8 +112,8 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES | Finished:
     if is_current:
         scan_row = scan_store.load_scan(ctx.conn, chapter["id"])
         if scan_row is not None:
-            return _decide_pass(ctx, chapter, series, _DecideInput(key, scan_row, emb_ver))
-    return _scan_pass(ctx, chapter, series, key, emb_ver)
+            return _decide_pass(ctx, chapter, series, _DecideInput(key, scan_row, emb_ver, synced_layout))
+    return _scan_pass(ctx, chapter, series, _ScanInput(key, emb_ver, synced_layout))
 
 
 def want_clip_sha(cfg: config.Config) -> str:
@@ -224,7 +226,14 @@ def _sync_override_layout(ctx: workflow.Context, series_id: int, rules_key: str 
     return wanted
 
 
-def _layout(ctx: workflow.Context, chapter: db.Row, series: db.Row, content_paths: list[Path]) -> str:
+def _layout(
+    ctx: workflow.Context,
+    chapter: db.Row,
+    series: db.Row,
+    content_paths: list[Path],
+    *,
+    override_layout: str | None = None,
+) -> str:
     """Return the series' layout (SPEC "State").
 
     Its override file's `layout`, stored as the series' layout; else the stored one; else measured, for a new series
@@ -232,9 +241,8 @@ def _layout(ctx: workflow.Context, chapter: db.Row, series: db.Row, content_path
     OverrideError for a malformed override file. An override that changes a stored layout rescans the series' open
     downloads (workflow.layout_changed).
     """
-    wanted = _sync_override_layout(ctx, series["id"], series["rules_key"])
-    if wanted:
-        return wanted
+    if override_layout:
+        return override_layout
     stored = ctx.conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series["id"],)).fetchone()
     if stored is not None:
         return stored[0]
@@ -350,9 +358,38 @@ def _as_band_metrics(raw: Json | None) -> auto_rules.BandMetrics | None:
     return None
 
 
-def _evidence_from_json(raw: Json | None) -> dict[int, propose.UnitEvidence]:
+def _unit_rows_from_doc(raw: Json | None) -> dict[int, tuple[str, list[int]]]:
     if not isinstance(raw, dict):
         return {}
+    out: dict[int, tuple[str, list[int]]] = {}
+    for k, v in raw.items():
+        if (
+            not isinstance(v, list)
+            or len(v) != _ROW_PAIR_LEN
+            or not isinstance(v[0], str)
+            or not isinstance(v[1], list)
+        ):
+            continue
+        if len(v[1]) != _ROW_PAIR_LEN or type(v[1][0]) is not int or type(v[1][1]) is not int:
+            continue
+        try:
+            uid = int(k)
+        except ValueError:
+            continue
+        out[uid] = (v[0], [v[1][0], v[1][1]])
+    return out
+
+
+def _evidence_from_json(
+    raw: Json | None,
+    *,
+    units: Sequence[segment.Unit],
+    stored_unit_rows: Json | None,
+) -> dict[int, propose.UnitEvidence]:
+    if not isinstance(raw, dict):
+        return {}
+    expected = _unit_rows_from_doc(stored_unit_rows)
+    current = {u["id"]: (u["kind"], [u["rows"][0], u["rows"][1]]) for u in units}
     out: dict[int, propose.UnitEvidence] = {}
     for k, v in raw.items():
         if not isinstance(v, dict):
@@ -360,6 +397,9 @@ def _evidence_from_json(raw: Json | None) -> dict[int, propose.UnitEvidence]:
         try:
             uid = int(k)
         except ValueError:
+            continue
+        # Only reuse cached evidence when unit kind and canvas row span match the re-segmented unit.
+        if expected.get(uid) != current.get(uid) or uid not in current:
             continue
         ocr_raw = v.get("ocr_text")
         wording_raw = v.get("wording")
@@ -389,10 +429,36 @@ def _key_pairs_from_doc(raw: Json | None) -> tuple[scan_store.Sighting, ...]:
         scan_store.Sighting(item[0], item[1])
         for item in raw
         if isinstance(item, list)
-        and len(item) == 2  # noqa: PLR2004
+        and len(item) == _KEY_PAIR_LEN
         and isinstance(item[0], str)
         and isinstance(item[1], str)
     )
+
+
+def _waiting_units_to_doc(units: Sequence[runner.WaitingUnit]) -> list[Json]:
+    return [[w.unit_kind, w.signature, w.wording, w.unit_height, w.spot_template] for w in units]
+
+
+def _waiting_units_from_doc(raw: Json | None) -> tuple[runner.WaitingUnit, ...]:
+    if not isinstance(raw, list):
+        return ()
+    out: list[runner.WaitingUnit] = []
+    for item in raw:
+        if not isinstance(item, list) or len(item) != _WAITING_UNIT_LEN:
+            continue
+        ukind, sig, wording, height, spot_tpl = item
+        if not isinstance(ukind, str):
+            continue
+        out.append(
+            runner.WaitingUnit(
+                unit_kind=ukind,
+                signature=sig if isinstance(sig, str) else None,
+                wording=wording if isinstance(wording, str) else None,
+                unit_height=height if type(height) is int else None,
+                spot_template=spot_tpl if isinstance(spot_tpl, str) else None,
+            )
+        )
+    return tuple(out)
 
 
 # ---------------------------------------------------------------- redesigned 2-pass runner
@@ -468,10 +534,15 @@ def _run_options(ctx: workflow.Context, chapter: db.Row, key: str, rcfg: _RunCon
     )
 
 
-def _scan_pass(
-    ctx: workflow.Context, chapter: db.Row, series: db.Row, key: str, emb_ver: str | None
-) -> workflow.OUTCOMES:
+class _ScanInput(NamedTuple):
+    key: str
+    emb_ver: str | None
+    override_layout: str | None
+
+
+def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _ScanInput) -> workflow.OUTCOMES:
     """Pass 1 (scan-only): segment, run `runner.scan_chapter`, cache base-unit evidence in `scan`, return `Ready`."""
+    key, emb_ver, override_layout = inp
     work = _scratch(ctx, chapter)
     pages_dir = work / "pages"
     try:
@@ -479,7 +550,7 @@ def _scan_pass(
         paths, names, sizes, _ = extract(cbz, page_store.load(ctx.conn, chapter["id"]), pages_dir)
         content = strip.content_indexes(names)
         try:
-            layout = _layout(ctx, chapter, series, [paths[i] for i in content])
+            layout = _layout(ctx, chapter, series, [paths[i] for i in content], override_layout=override_layout)
         except volumes.VolumeError as e:
             return workflow.NeedsHuman(str(e), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
         aspects = _aspects(ctx, series, sizes) if layout == "pages" else None
@@ -503,8 +574,13 @@ def _scan_pass(
     ev_doc: dict[str, Json] = {
         str(uid): _evidence_to_json(ev) for uid, ev in scan_res.evidence.items() if uid in base_ids
     }
+    unit_rows_doc: dict[str, Json] = {str(u["id"]): [u["kind"], list(u["rows"])] for u in seg.units}
+    aspects_doc: Json = None if aspects is None else list(aspects)
     doc: dict[str, Json] = {
+        "aspects": aspects_doc,
+        "unit_rows": unit_rows_doc,
         "waiting_keys": [],
+        "waiting_units": [],
         "evidence": ev_doc,
         "repeating_keys": [[s.key_kind, s.key_value] for s in scan_res.repeating.repeating_keys],
     }
@@ -582,16 +658,20 @@ def _decide_outcome(
         return workflow.NeedsHuman(reason, record=hold)
 
     if res.status == "waiting":
-        doc: dict[str, Json] = {**scan_row.document, "waiting_keys": [[k, v] for k, v in res.waiting_keys]}
+        doc: dict[str, Json] = {
+            **scan_row.document,
+            "waiting_keys": [[k, v] for k, v in res.waiting_keys],
+            "waiting_units": _waiting_units_to_doc(res.waiting_units),
+        }
         updated_scan = scan_row._replace(document=doc)
 
         def wait(conn: db.Connection) -> None:
             scan_store.save_scan(conn, updated_scan)
             scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
             scan_store.write_repeating_keys(conn, key, res.repeating_keys)
-            _refill(conn, chapter, key, len(res.waiting_keys))
+            _refill(conn, chapter, key, len(res.waiting_units))
 
-        return workflow.Waiting("junk_decision", {"proposals": len(res.waiting_keys)}, record=wait)
+        return workflow.Waiting("junk_decision", {"proposals": len(res.waiting_units)}, record=wait)
 
     if res.edit is None or res.dossier is None:
         msg = f"chapter {chapter['id']}: runner returned done without edit or dossier"
@@ -624,13 +704,20 @@ class _DecideInput(NamedTuple):
     key: str
     scan_row: scan_store.ScanRow
     emb_ver: str | None
+    override_layout: str | None
 
 
 def _decide_pass(
     ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _DecideInput
 ) -> workflow.OUTCOMES | Finished:
     """Pass 2: re-segment, search active templates fresh, run `runner.run_chapter` from cached base-unit evidence."""
-    key, scan_row, emb_ver = inp
+    key, scan_row, emb_ver, override_layout = inp
+    layout = scan_row.layout
+    aspects = plan.series_layout(ctx.conn, series["id"]).page_aspect if layout == "pages" else None
+    stored_aspects = scan_row.document.get("aspects")
+    if layout == "pages" and aspects != stored_aspects:
+        # Series page_aspect changed since Pass 1 (e.g. a sibling's Pass 1 updated it): rescan so unit IDs align.
+        return _scan_pass(ctx, chapter, series, _ScanInput(key, emb_ver, override_layout))
     work = _scratch(ctx, chapter)
     pages_dir = work / "pages"
     audit_scratch_dir = work / "audit"
@@ -638,8 +725,6 @@ def _decide_pass(
     try:
         cbz = config.to_local(ctx.cfg, chapter["download_path"])
         paths, names, sizes, _ = extract(cbz, page_store.load(ctx.conn, chapter["id"]), pages_dir)
-        layout = scan_row.layout
-        aspects = plan.series_layout(ctx.conn, series["id"]).page_aspect if layout == "pages" else None
         seg = segment.segment_chapter(
             paths,
             names,
@@ -651,18 +736,21 @@ def _decide_pass(
         opts = _run_options(
             ctx, chapter, key, _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=audit_scratch_dir)
         )
-        next_overlay = max((u["id"] for u in seg.units), default=-1) + _OVERLAY_ID_GAP
         extras = propose_lookup.scan_page_extras(
             seg.cv,
             seg.units,
             list(decisions.search_templates().values()),
-            next_id=next_overlay,
+            next_id=runner.overlay_start_id(seg),
             modal_width=opts.modal_width,
         )
         scan_obj = runner.ScanChapterResult(
             seg=seg,
             extras=extras,
-            evidence=_evidence_from_json(scan_row.document.get("evidence")),
+            evidence=_evidence_from_json(
+                scan_row.document.get("evidence"),
+                units=seg.units,
+                stored_unit_rows=scan_row.document.get("unit_rows"),
+            ),
             sightings=(),
             repeating=propose_lookup.RepeatingResult(
                 _key_pairs_from_doc(scan_row.document.get("repeating_keys")), None, frozenset()
@@ -678,29 +766,30 @@ def _decide_pass(
     return _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent), res)
 
 
-def _key_decided(decisions: decision_store.Decisions, key_kind: str, key_value: str) -> bool:
-    decided = False
-    if key_kind == "signature":
-        try:
-            sig = images.sig_from_str(key_value)
-            decided = decisions.own_sig(sig) is not None or decisions.decide_unit("block", sig=sig) is not None
-        except ValueError:
-            decided = True
-    elif key_kind == "wording":
-        decided = decisions.has_wording_any_height(key_value)
-    elif key_kind == "template":
-        try:
-            decided = decisions.own_spot(marks.Template.from_key(key_value)) is not None
-        except (ValueError, OSError):
-            decided = True
-    return decided
+def _unit_decided(decisions: decision_store.Decisions, wu: runner.WaitingUnit) -> bool:
+    try:
+        sig = images.sig_from_str(wu.signature) if wu.signature is not None else None
+        spot = marks.Template.from_key(wu.spot_template) if wu.spot_template is not None else None
+        return (
+            decisions.decide_unit(
+                wu.unit_kind,
+                sig=sig,
+                wording=wu.wording,
+                unit_height=wu.unit_height,
+                spot=spot,
+            )
+            is not None
+        )
+    except (ValueError, OSError):
+        return True
 
 
 def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflow.NeedsHuman:
     """Return whether the junk_decision wait is over (SPEC "Junk decisions"): True, NeedsHuman or False.
 
-    Over (True) when the chapter's `scan` row is missing or stale (it rescans), `waiting_keys` is empty, or any key
-    in `scan.document["waiting_keys"]` now matches an active decision in `decision`.
+    Over (True) when the chapter's `scan` row is missing or stale (it rescans), its stored `page_aspect` changed,
+    `waiting_units` is empty, or any waiting unit now matches `decision_store.Decisions.decide_unit` (matching
+    `propose_lookup.lookup_units` exactly).
     """
     series = db.one_row(ctx.conn, "SELECT id, rules_key FROM series WHERE id = %s", (chapter["series_id"],))
     try:
@@ -719,11 +808,15 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
     scan_row = scan_store.load_scan(ctx.conn, chapter["id"])
     if scan_row is None:
         return True
-    waiting = _key_pairs_from_doc(scan_row.document.get("waiting_keys"))
+    if scan_row.layout == "pages":
+        current_aspects = plan.series_layout(ctx.conn, series["id"]).page_aspect
+        if current_aspects != scan_row.document.get("aspects"):
+            return True
+    waiting = _waiting_units_from_doc(scan_row.document.get("waiting_units"))
     if not waiting:
         return True
     decisions = decision_store.Decisions(ctx.conn, scan_row.series_key)
-    return any(_key_decided(decisions, s.key_kind, s.key_value) for s in waiting)
+    return any(_unit_decided(decisions, wu) for wu in waiting)
 
 
 # ================================================================ LEGACY (drop in Phase 5)

@@ -76,6 +76,16 @@ class RunOptions(NamedTuple):
     max_rounds: int = MAX_ROUNDS
 
 
+class WaitingUnit(NamedTuple):
+    """1 undecided proposal's exact `decision_store.decide_unit` lookup spec."""
+
+    unit_kind: str
+    signature: str | None = None
+    wording: str | None = None
+    unit_height: int | None = None
+    spot_template: str | None = None
+
+
 class RunResult(NamedTuple):
     """Output of `run_chapter`."""
 
@@ -85,6 +95,7 @@ class RunResult(NamedTuple):
     dossier: dossier_store.DossierDraft | None = None
     kept_notes: tuple[str, ...] = ()
     waiting_keys: tuple[tuple[str, str], ...] = ()
+    waiting_units: tuple[WaitingUnit, ...] = ()
     sightings: tuple[scan_store.Sighting, ...] = ()
     repeating_keys: tuple[scan_store.Sighting, ...] = ()
     reason: str | None = None
@@ -121,7 +132,8 @@ class _LoopState:
     final_proposals: dict[int, propose.Proposal] = field(default_factory=dict)
 
 
-def _overlay_start_id(seg: segment.SegmentResult) -> int:
+def overlay_start_id(seg: segment.SegmentResult) -> int:
+    """Return the starting ID for overlay placements/spots so they stay disjoint from base unit IDs."""
     return max((u["id"] for u in seg.units), default=-1) + _OVERLAY_ID_GAP
 
 
@@ -285,10 +297,11 @@ def _waiting_keys(
     active_units: Sequence[segment.Unit],
     extras: propose_lookup.PageScanExtras,
     evidence: Mapping[int, propose.UnitEvidence],
-) -> tuple[tuple[str, str], ...]:
+) -> tuple[tuple[tuple[str, str], ...], tuple[WaitingUnit, ...]]:
     by_id = {u["id"]: u for u in active_units}
     s_by_id = {s["id"]: s for s in extras.spots}
     keys_out: list[tuple[str, str]] = []
+    units_out: list[WaitingUnit] = []
     seen: set[tuple[str, str]] = set()
 
     def _add(pair: tuple[str, str]) -> None:
@@ -297,15 +310,34 @@ def _waiting_keys(
             keys_out.append(pair)
 
     for uid in sorted(proposals):
+        ev = evidence.get(uid)
+        wording = ev.wording if ev is not None else None
+        unit_height = ev.unit_height if ev is not None else None
         if (u := by_id.get(uid)) is not None:
             _add(("signature", u["signature"]))
+            units_out.append(
+                WaitingUnit(
+                    unit_kind=propose_lookup.unit_kind(u),
+                    signature=u["signature"],
+                    wording=wording,
+                    unit_height=unit_height if wording is not None else None,
+                )
+            )
         elif (s := s_by_id.get(uid)) is not None:
             _add(("template", s["template"]))
+            units_out.append(
+                WaitingUnit(
+                    unit_kind="spot",
+                    spot_template=s["template"],
+                    wording=wording,
+                    unit_height=unit_height if wording is not None else None,
+                )
+            )
         else:
             continue
-        if (ev := evidence.get(uid)) is not None and ev.wording is not None:
-            _add(("wording", ev.wording))
-    return tuple(keys_out)
+        if wording is not None:
+            _add(("wording", wording))
+    return tuple(keys_out), tuple(units_out)
 
 
 def _render_infill_audits(
@@ -542,7 +574,7 @@ def scan_chapter(
         seg.cv,
         seg.units,
         search_tpls,
-        next_id=_overlay_start_id(seg),
+        next_id=overlay_start_id(seg),
         modal_width=opts.modal_width,
     )
     p_opts = propose.ProposeOptions(
@@ -585,7 +617,7 @@ def run_chapter(
             seg.cv,
             seg.units,
             list(decisions.search_templates().values()),
-            next_id=_overlay_start_id(seg),
+            next_id=overlay_start_id(seg),
             modal_width=opts.modal_width,
         )
         ev_cache: dict[int, propose.UnitEvidence] = {}
@@ -622,10 +654,29 @@ def run_chapter(
         )
 
     if state.final_proposals:
+        wait_keys, wait_units = _waiting_keys(
+            state.final_proposals, state.active_units, state.extras, state.evidence_cache
+        )
+        partial_edit: edit_mod.Edit | None = None
+        if opts.write_nothing:
+            partial_clean = cleanup.clean(
+                seg.cv,
+                seg.canvas_seams,
+                state.all_ops,
+                state.all_taken,
+                opts=cleanup.CleanupOptions(
+                    protected_ranges=_protected_ranges(state),
+                    render_cache=state.render_cache,
+                    native_cache=state.native_cache,
+                ),
+            )
+            partial_edit = partial_clean.edit if partial_clean.kept_problem is None else None
         return RunResult(
             status="waiting",
             rounds=rounds_run,
-            waiting_keys=_waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache),
+            edit=partial_edit,
+            waiting_keys=wait_keys,
+            waiting_units=wait_units,
             sightings=tuple(state.last_sightings),
             repeating_keys=tuple(state.last_repeating),
         )

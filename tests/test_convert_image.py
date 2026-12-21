@@ -25,7 +25,12 @@ from tests.timing import budget
 
 _U = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
 _STITCH = {"op": "divide", "pages": None, "cause": {"kind": "cleanup", "reason": "stitched"}}
-_RESLICE = lambda n: {"op": "divide", "pages": n, "cause": {"kind": "cleanup", "reason": "resliced"}}  # noqa: E731
+
+
+def _reslice(n):
+    return {"op": "divide", "pages": n, "cause": {"kind": "cleanup", "reason": "resliced"}}
+
+
 _SLICE = {"kind": "cleanup", "reason": "slice"}
 
 
@@ -1277,7 +1282,7 @@ def test_gray_jpeg_lossless_page_is_reencoded_grayscale_smaller_with_grayed_true
             ],
             2,
         ),
-        ([_RESLICE(3)], 3),
+        ([_reslice(3)], 3),
         ([_STITCH], 8),
         ([_STITCH, {"op": "remove_page", "page": 0, "cause": _U}], 6),
     ],

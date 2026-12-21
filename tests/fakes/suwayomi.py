@@ -41,7 +41,6 @@ def page(number, seed=""):
         if is_light:
             for y in range(24):
                 px[x, y] = light
-    # Subtle seeded top-to-bottom variation only in 2 interior rows? No: keep uniform vertically for smooth joins.
     out = io.BytesIO()
     im.save(out, "PNG")
     return out.getvalue()
