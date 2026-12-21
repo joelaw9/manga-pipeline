@@ -15,7 +15,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import decision_store, ocr, question_store, redecide
-from scripts.human_review import marks, reviewed, score, server, translate
+from scripts.human_review import batch_apply, marks, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -41,6 +41,22 @@ def decide(conn, series_key, key, nature, *, images=None):
                 decided_at=AT,
                 keys=(decision_store.KeySpec("signature", key),),
                 images=images,
+            ),
+        )
+        assert res.decision_id is not None
+        return res.decision_id
+
+
+def decide_ml(conn, series_key, key, nature):
+    with db.transaction(conn):
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=series_key,
+                nature=nature,
+                determiner="ml",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("signature", key),),
             ),
         )
         assert res.decision_id is not None
@@ -126,8 +142,8 @@ def post_to(app, path, body):
     return status, json.loads(payload)
 
 
-def post(app, body):
-    return post_to(app, "/api/mark", body)
+def apply(app, body):
+    return post_to(app, "/api/apply", body)
 
 
 def tags(conn):
@@ -136,10 +152,11 @@ def tags(conn):
 
 @budget(load="db", seconds=10)
 def test_dataset_and_refresh_fill_counts_text_and_metadata(site):
-    _, _, app, _ = site
+    _, conn, app, _ = site
     status, data = api(app, "/api/dataset")
     (item,) = data["items"]
     assert status == 200
+    assert data["database_id"] == db.database_id(conn)
     assert item["p"] is True
     assert "tc" not in item
     assert item["img"] == "own"
@@ -173,22 +190,28 @@ def test_ok_later_clear_marks_and_stale_refusal(site):
     cfg, conn, app, _ = site
     _, data = api(app, "/api/dataset")
     uid, did = data["items"][0]["u"], data["items"][0]["id"]
-    status, got = post(app, {"units": {uid: did}, "mark": "ok", "note": "n"})
-    assert (status, got["reviewed"]) == (200, {str(did): True})
+    status, got = apply(app, {"marks": [{"unit": uid, "decision_id": did, "mark": "ok", "note": "n"}]})
+    assert (status, got["marks"]["results"]) == (200, [{"unit": uid, "decision_id": did, "ok": True}])
     assert tags(conn) == {"S": ["reviewed"]}
-    status, got = post(app, {"units": {uid: did}, "mark": "later", "note": "look again"})
-    mark = got["marks"][uid]
+    status, got = apply(app, {"marks": [{"unit": uid, "decision_id": did, "mark": "later", "note": "look again"}]})
+    assert (status, got["marks"]["results"][0]["ok"]) == (200, True)
+    mark = marks.read(server.check_folder(cfg) / marks.FILE)[uid]
     assert (mark["mark"], mark["verdict"], mark["decider"], mark["note"]) == ("later", "junk", "claude", "look again")
-    assert marks.read(server.check_folder(cfg) / marks.FILE)[uid]["mark"] == "later"
-    status, got = post(app, {"units": {uid: did}, "mark": "clear", "note": ""})
-    assert (status, got["marks"], got["reviewed"]) == (200, {}, {str(did): False})
+    status, got = apply(app, {"marks": [{"unit": uid, "decision_id": did, "mark": "clear", "note": ""}]})
+    assert (status, got["marks"]["results"][0]["ok"]) == (200, True)
+    assert marks.read(server.check_folder(cfg) / marks.FILE) == {}
     assert tags(conn) == {"S": []}
-    assert post(app, {"units": {"x": did}, "mark": "ok", "note": ""})[0] == 409
+
+    status, got = apply(app, {"marks": [{"unit": "x", "decision_id": did, "mark": "ok", "note": ""}]})
+    assert status == 200
+    assert got["marks"]["results"][0]["ok"] is False
+    assert "changed since" in got["marks"]["results"][0]["error"]
 
     redecide.redecide(conn, [did], "content", AT)
-    status, got = post(app, {"units": {uid: did}, "mark": "ok", "note": ""})
-    assert status == 409
-    assert "changed since" in got["error"]
+    status, got = apply(app, {"marks": [{"unit": uid, "decision_id": did, "mark": "ok", "note": ""}]})
+    assert status == 200
+    assert got["marks"]["results"][0]["ok"] is False
+    assert "changed since" in got["marks"]["results"][0]["error"]
 
 
 @budget(load="db", seconds=10)
@@ -197,48 +220,57 @@ def test_acts_flip_retire_no_train_labels_tags_and_undo(site):
     _, data = api(app, "/api/dataset")
     did = data["items"][0]["id"]
 
-    # set-labels (with subject_disagrees check)
-    status, _ = post_to(app, "/api/act", {"act": "set-labels", "ids": [did], "subject": "story", "origin": "publisher"})
-    assert status == 200
+    # labels + tags in 1 apply
+    status, got = apply(
+        app,
+        {
+            "acts": [
+                {
+                    "id": did,
+                    "labels": {"subject": "story", "origin": "publisher"},
+                    "tags": ["hard"],
+                }
+            ]
+        },
+    )
+    assert (status, got["acts"]["results"]) == (200, [{"id": did, "ok": True}])
     (item,) = api(app, "/api/dataset")[1]["items"]
     assert (item["sb"], item["or"], item["sd"]) == ("story", "publisher", True)
-
-    status, _ = post_to(app, "/api/act", {"act": "set-tags", "ids": [did], "tags": ["hard"]})
-    assert status == 200
     row = decision_store.get(conn, did)
     assert row is not None
     assert row.tags == ("hard",)
 
-    # no-train & undo
-    status, nt = post_to(app, "/api/act", {"act": "no-train", "ids": [did]})
+    # no-train & undo via /api/undo
+    status, nt = apply(app, {"acts": [{"id": did, "no_train": True}]})
     assert status == 200
-    new_id = decision_store.act_rows(conn, nt["act"], "wrote")[0]
+    nt_act = nt["acts"]["created"][0]["act"]
+    new_id = decision_store.act_rows(conn, nt_act, "wrote")[0]
     nt_row = decision_store.get(conn, new_id)
     assert nt_row is not None
     assert decision_store.NO_TRAIN in nt_row.tags
     assert decision_store.REVIEWED in nt_row.tags
 
-    status, undid = post_to(app, "/api/act", {"act": "undo", "undo": nt["act"]})
+    status, undid = post_to(app, "/api/undo", {"act": nt_act})
     assert status == 200
-    assert undid["did"] == f"undid act {nt['act']}"
+    assert undid["did"] == f"undid act {nt_act}"
     restored = decision_store.get(conn, did)
     assert restored is not None
     assert restored.active
 
     # flip -> contains junk
-    status, fl = post_to(app, "/api/act", {"act": "flip", "ids": [did], "verdict": "contains junk"})
+    status, fl = apply(app, {"acts": [{"id": did, "flip": "contains junk"}]})
     assert status == 200
-    fl_id = decision_store.act_rows(conn, fl["act"], "wrote")[0]
+    fl_id = decision_store.act_rows(conn, fl["acts"]["created"][0]["act"], "wrote")[0]
     fl_row = decision_store.get(conn, fl_id)
     assert fl_row is not None
     assert fl_row.nature == "contains junk"
 
     # retire
-    status, rt = post_to(app, "/api/act", {"act": "retire", "ids": [fl_id]})
+    status, rt = apply(app, {"acts": [{"id": fl_id, "retire": True}]})
     assert status == 200
     rt_row = decision_store.get(conn, fl_id)
     assert rt_row is not None
-    assert rt_row.retired_by == rt["act"]
+    assert rt_row.retired_by == rt["acts"]["created"][0]["act"]
 
 
 @budget(load="db", seconds=10)
@@ -246,7 +278,7 @@ def test_cross_site_access_and_stale_fleet_guard(site):
     cfg, conn, app, stopped = site
     assert request(app, "GET", "/api/dataset", Sec_Fetch_Site="cross-site")[0] == 403
     assert request(app, "GET", "/api/dataset", Host="evil.example:8765")[0] == 403
-    assert request(app, "POST", "/api/mark", {"units": [], "mark": "clear"}, Content_Type="text/plain")[0] == 403
+    assert request(app, "POST", "/api/apply", {"marks": []}, Content_Type="text/plain")[0] == 403
     cfg_bad = cast(
         "config.Config",
         {**cfg, "paths": {**cfg["paths"], "review": str(config.abs_path(cfg["paths"]["candidates"]) / "r")}},
@@ -299,9 +331,11 @@ def test_ok_tags_rest_without_schema_step(site, monkeypatch):
         raise AssertionError(msg)
 
     monkeypatch.setattr(db, "apply_steps", refused)
-    status, got = post(app, {"units": units, "mark": "ok", "note": ""})
+    status, got = apply(
+        app, {"marks": [{"unit": u, "decision_id": d, "mark": "ok", "note": ""} for u, d in units.items()]}
+    )
     assert status == 200
-    assert set(got["reviewed"].values()) == {True}
+    assert all(r["ok"] for r in got["marks"]["results"])
 
 
 @budget(load="db", seconds=10)
@@ -325,33 +359,280 @@ def test_check_access_rules(site):
 
 
 @budget(load="db", seconds=10)
-def test_set_tags_preserves_no_train_across_mixed_cluster_and_rejects_no_train_in_payload(site):
+def test_set_tags_preserves_no_train_and_reviewed_and_rejects_disallowed_tags(site):
     _, conn, app, _ = site
     d_plain = decide(conn, "S", TWIN, "junk")
     _, data = api(app, "/api/dataset")
     d_nt_orig = next(i["id"] for i in data["items"] if i["id"] != d_plain)
 
-    status, nt = post_to(app, "/api/act", {"act": "no-train", "ids": [d_nt_orig]})
+    status, nt = apply(app, {"acts": [{"id": d_nt_orig, "no_train": True}]})
     assert status == 200
-    d_nt = decision_store.act_rows(conn, nt["act"], "wrote")[0]
+    d_nt = decision_store.act_rows(conn, nt["acts"]["created"][0]["act"], "wrote")[0]
 
-    # Single decision carrying both no-train and reviewed.
-    status, _ = post_to(app, "/api/act", {"act": "set-tags", "ids": [d_nt], "tags": ["hard", "reviewed"]})
+    # Single decision carrying both no-train and reviewed keeps both when setting feedback tags.
+    status, _ = apply(app, {"acts": [{"id": d_nt, "tags": ["hard"]}]})
     assert status == 200
     row_nt = decision_store.get(conn, d_nt)
     assert row_nt is not None
     assert row_nt.tags == ("hard", "no-train", "reviewed")
 
-    # Cluster with mixed no-train state preserves each row's own no-train bit.
-    status, _ = post_to(app, "/api/act", {"act": "set-tags", "ids": [d_nt, d_plain], "tags": ["bad-text"]})
+    # Replacing feedback tags removes unchecked ones while preserving no-train and reviewed independently.
+    status, _ = apply(app, {"acts": [{"id": d_nt, "tags": ["bad-text"]}, {"id": d_plain, "tags": ["bad-text"]}]})
     assert status == 200
     row_nt_after = decision_store.get(conn, d_nt)
     row_plain_after = decision_store.get(conn, d_plain)
     assert row_nt_after is not None
-    assert row_nt_after.tags == ("bad-text", "no-train")
+    assert row_nt_after.tags == ("bad-text", "no-train", "reviewed")
     assert row_plain_after is not None
     assert row_plain_after.tags == ("bad-text",)
 
-    # Passing no-train explicitly in set-tags payload is refused.
-    status, _ = post_to(app, "/api/act", {"act": "set-tags", "ids": [d_plain], "tags": ["no-train"]})
-    assert status == 400
+    # Passing no-train or reviewed explicitly in tags is refused (400).
+    assert apply(app, {"acts": [{"id": d_plain, "tags": ["no-train"]}]})[0] == 400
+    assert apply(app, {"acts": [{"id": d_plain, "tags": ["reviewed"]}]})[0] == 400
+
+
+@budget(load="db", seconds=10)
+def test_apply_validation_and_stale_code_503(site):
+    cfg, conn, app, _ = site
+    _, data = api(app, "/api/dataset")
+    uid, did = data["items"][0]["u"], data["items"][0]["id"]
+
+    # Validation errors return 400.
+    bad_bodies = [
+        {},
+        {"queue": [], "acts": [], "marks": []},
+        {"marks": [{"unit": f"u{i}", "decision_id": did, "mark": "ok"} for i in range(batch_apply.APPLY_MAX + 1)]},
+        {"queue": [{"id": True, "verdict": "junk"}]},
+        {"queue": [{"id": 0, "verdict": "junk"}]},
+        {"queue": [{"id": batch_apply.ID_MAX + 1, "verdict": "junk"}]},
+        {"queue": [{"id": 1, "verdict": "junk"}, {"id": 1, "verdict": "content"}]},
+        {"queue": [{"id": 1, "verdict": "bogus"}]},
+        {"acts": [{"id": did}]},
+        {"acts": [{"id": did, "retire": True, "flip": "content"}]},
+        {"acts": [{"id": did, "labels": {"subject": "story"}}]},
+        {"acts": [{"id": did, "tags": ["bad-tag"]}]},
+        {"marks": [{"unit": uid, "decision_id": did, "mark": "bad"}]},
+        {
+            "marks": [
+                {"unit": uid, "decision_id": did, "mark": "ok"},
+                {"unit": uid, "decision_id": did, "mark": "later"},
+            ]
+        },
+        {"queue": None},
+    ]
+    for bad in bad_bodies:
+        assert apply(app, bad)[0] == 400, bad
+
+    # Stale fleet version refuses with 503 and writes nothing to DB or marks.json.
+    with db.transaction(conn):
+        fleet.store(conn, cfg, built={"program": "newer"})
+    status, _ = apply(app, {"marks": [{"unit": uid, "decision_id": did, "mark": "later", "note": "x"}]})
+    assert status == 503
+    assert marks.read(server.check_folder(cfg) / marks.FILE) == {}
+    row = decision_store.get(conn, did)
+    assert row is not None
+    assert row.tags == ()
+
+
+@budget(load="db", seconds=10)
+def test_apply_chain_flip_meta_no_train_and_mark_and_ml_remaining(site):
+    cfg, conn, app, _ = site
+    d_ml = decide_ml(conn, "T", TWIN, "junk")
+    _, data = api(app, "/api/dataset")
+    by_id = {i["id"]: i for i in data["items"]}
+    d_s = next(i for i in by_id if i != d_ml)
+    u_s = by_id[d_s]["u"]
+    u_ml = by_id[d_ml]["u"]
+
+    # Flip + labels + tags + no_train chained on d_s; labels + failing no_train on ml; mark chained on ml.
+    status, got = apply(
+        app,
+        {
+            "acts": [
+                {
+                    "id": d_s,
+                    "flip": "content",
+                    "labels": {"subject": "story", "origin": "publisher"},
+                    "tags": ["hard"],
+                    "no_train": True,
+                },
+                {
+                    "id": d_ml,
+                    "labels": {"subject": "credit", "origin": "scanlator"},
+                    "no_train": True,
+                },
+            ],
+            "marks": [{"unit": u_ml, "decision_id": d_ml, "mark": "later", "note": "check"}],
+        },
+    )
+    assert status == 200, got
+    a_res = {r["id"]: r for r in got["acts"]["results"]}
+    assert a_res[d_s]["ok"] is True
+    assert a_res[d_ml]["ok"] is False
+    assert a_res[d_ml]["remaining"] == {"no_train": True}
+    # Committed labels on d_ml persisted despite no_train refusal.
+    ml_row = decision_store.get(conn, d_ml)
+    assert ml_row is not None
+    assert (ml_row.subject, ml_row.origin) == ("credit", "scanlator")
+    # Chained flip -> labels -> tags -> no_train landed on the newest decision row.
+    nt_act = next(c["act"] for c in got["acts"]["created"] if "no-train" in c["did"])
+    final_id = decision_store.act_rows(conn, nt_act, "wrote")[0]
+    final = decision_store.get(conn, final_id)
+    assert final is not None
+    assert (final.nature, final.subject, final.origin) == ("content", "story", "publisher")
+    assert final.tags == ("hard", "no-train", "reviewed")
+    # Mark on d_ml succeeded.
+    assert got["marks"]["results"] == [{"unit": u_ml, "decision_id": d_ml, "ok": True}]
+    assert marks.read(server.check_folder(cfg) / marks.FILE)[u_ml]["mark"] == "later"
+
+    # no_train + mark checked against the NEW id, and conflicting mark vs flip fails per mark.
+    status, got2 = apply(
+        app,
+        {
+            "acts": [{"id": final_id, "no_train": False}],
+            "marks": [
+                {"unit": u_s, "decision_id": final_id, "mark": "later", "note": "post-nt"},
+            ],
+        },
+    )
+    assert status == 200, got2
+    assert got2["acts"]["results"] == [{"id": final_id, "ok": True}]
+    assert got2["marks"]["results"] == [{"unit": u_s, "decision_id": final_id, "ok": True}]
+    clear_nt_act = got2["acts"]["created"][0]["act"]
+    after_clear_id = decision_store.act_rows(conn, clear_nt_act, "wrote")[0]
+    after_clear = decision_store.get(conn, after_clear_id)
+    assert after_clear is not None
+    assert decision_store.NO_TRAIN not in after_clear.tags
+    # Later preserves an already-carried reviewed tag; clear removes it.
+    assert decision_store.REVIEWED in after_clear.tags
+    assert marks.read(server.check_folder(cfg) / marks.FILE)[u_s].get("decision") == after_clear_id
+
+    # Clear removes reviewed and marks.json entry.
+    status, got_clr = apply(app, {"marks": [{"unit": u_s, "decision_id": after_clear_id, "mark": "clear", "note": ""}]})
+    assert status == 200
+    assert got_clr["marks"]["results"] == [{"unit": u_s, "decision_id": after_clear_id, "ok": True}]
+    clr_row = decision_store.get(conn, after_clear_id)
+    assert clr_row is not None
+    assert decision_store.REVIEWED not in clr_row.tags
+
+    # Mark conflicting with staged flip fails only that mark (HTTP 200).
+    status, got3 = apply(
+        app,
+        {
+            "acts": [{"id": after_clear_id, "flip": "junk"}],
+            "marks": [{"unit": u_s, "decision_id": after_clear_id, "mark": "ok", "note": ""}],
+        },
+    )
+    assert status == 200
+    assert got3["acts"]["results"][0]["ok"] is True
+    assert got3["marks"]["results"][0]["ok"] is False
+    assert "conflicts" in got3["marks"]["results"][0]["error"]
+
+
+@budget(load="db", seconds=10)
+def test_apply_series_scoped_blocked_retry_and_opposite_direction_flips(site):
+    _, conn, app, _ = site
+    # S has KEY (junk) from fixture. Add a matching content decision on S (TWIN) so flipping KEY -> content works,
+    # while flipping TWIN -> junk is blocked by KEY? Wait: KEY is junk, add S content on TWIN so flipping a new junk
+    # matching TWIN is blocked only in S; U has an unrelated junk flip that must still commit.
+    s_content = decide(conn, "S", TWIN, "content")
+    s_junk_match = decide(conn, "S", "0f0f0f0f0f0f0f0c|0.7", "content")
+    u_junk = decide(conn, "U", "1111111111111111|0.7", "content")
+    # Also test opposite-direction flip in S (content last so it does not self-block):
+    t_content = decide(conn, "T", KEY, "content")
+    t_junk = decide(conn, "T", TWIN, "junk")
+
+    # Block s_junk_match -> junk by leaving s_content (hamming 2 from ...0c) as content; U must still commit.
+    status, got = apply(
+        app,
+        {
+            "acts": [
+                {"id": s_junk_match, "flip": "junk"},
+                {"id": u_junk, "flip": "junk"},
+                {"id": t_junk, "flip": "content"},
+                {"id": t_content, "flip": "junk"},
+            ]
+        },
+    )
+    assert status == 200, got
+    res = {r["id"]: r for r in got["acts"]["results"]}
+    assert res[s_junk_match]["ok"] is False
+    assert s_content in res[s_junk_match]["blockers"]
+    assert res[u_junk]["ok"] is True
+    assert res[t_junk]["ok"] is True
+    assert res[t_content]["ok"] is True
+
+
+@budget(load="db", seconds=10)
+def test_apply_partial_commit_concurrent_inactive_and_marks_oserror(site, monkeypatch):
+    _, conn, app, _ = site
+    d2 = decide(conn, "T", TWIN, "junk")
+    _, data = api(app, "/api/dataset")
+    by_id = {i["id"]: i for i in data["items"]}
+    d1 = next(i for i in by_id if i != d2)
+    u1 = by_id[d1]["u"]
+
+    # Retire d2 right before Step 2c runs; d1's labels edit must still commit with HTTP 200.
+    with db.transaction(conn):
+        act_row_id = decision_store.new_act(conn, "concurrent retire", AT)
+    orig_get = decision_store.get
+
+    def retire_d2_on_meta(c, did):
+        if did == d2:
+            c.execute("UPDATE decision SET active = FALSE, retired_by = %s WHERE id = %s", (act_row_id, d2))
+        return orig_get(c, did)
+
+    monkeypatch.setattr(decision_store, "get", retire_d2_on_meta)
+    status, got = apply(
+        app,
+        {
+            "acts": [
+                {"id": d1, "labels": {"subject": "ad", "origin": "aggregator"}},
+                {"id": d2, "labels": {"subject": "credit", "origin": "scanlator"}},
+            ]
+        },
+    )
+    assert status == 200, got
+    res = {r["id"]: r for r in got["acts"]["results"]}
+    assert res[d1]["ok"] is True
+    assert res[d2]["ok"] is False
+    assert "no longer active" in res[d2]["error"]
+    row1 = orig_get(conn, d1)
+    assert row1 is not None
+    assert (row1.subject, row1.origin) == ("ad", "aggregator")
+
+    # OSError writing marks.json returns HTTP 200 with marks.error and keeps the mark ok=False.
+    def boom(_change):
+        msg = "disk full"
+        raise OSError(msg)
+
+    monkeypatch.setattr(app.marks, "apply", boom)
+    status, got = apply(app, {"marks": [{"unit": u1, "decision_id": d1, "mark": "later", "note": "n"}]})
+    assert status == 200
+    assert got["marks"]["error"] is not None
+    assert "disk full" in got["marks"]["error"]
+    assert got["marks"]["results"][0]["ok"] is False
+
+
+@budget(load="db", seconds=10)
+def test_apply_corrupt_marks_json_returns_200_with_new_id(site):
+    cfg, conn, app, _ = site
+    _, data = api(app, "/api/dataset")
+    u1, d1 = data["items"][0]["u"], data["items"][0]["id"]
+    (server.check_folder(cfg) / marks.FILE).write_text("{not json", encoding="utf-8")
+
+    status, got = apply(
+        app,
+        {
+            "acts": [{"id": d1, "no_train": True}],
+            "marks": [{"unit": u1, "decision_id": d1, "mark": "later", "note": "n"}],
+        },
+    )
+    assert status == 200, got
+    assert got["acts"]["results"] == [{"id": d1, "ok": True}]
+    nt_act = got["acts"]["created"][0]["act"]
+    new_id = decision_store.act_rows(conn, nt_act, "wrote")[0]
+    assert got["marks"]["error"] is not None
+    assert "marks.json write failed" in got["marks"]["error"]
+    assert got["marks"]["results"][0]["ok"] is False
+    assert got["marks"]["results"][0]["new_id"] == new_id

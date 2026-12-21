@@ -37,12 +37,13 @@ class _RecordOpts(NamedTuple):
 
 
 class BatchItem(NamedTuple):
-    """1 parsed `ID:NATURE[:SUBJECT[:ORIGIN]]` entry for `junk decide --batch`."""
+    """1 parsed `ID:NATURE[:SUBJECT[:ORIGIN]]` entry for `junk decide --batch` (with optional feedback tags)."""
 
     question_id: int
     verdict: str
     subject: str | None = None
     origin: str | None = None
+    tags: tuple[str, ...] = ()
 
 
 def normalize_verdict(raw: str) -> str:
@@ -54,15 +55,27 @@ def normalize_verdict(raw: str) -> str:
     return verdict
 
 
-def _validate_labels(verdict: str, subject: str | None, origin: str | None) -> None:
+def _validate_labels(
+    verdict: str,
+    subject: str | None,
+    origin: str | None,
+    tags: Sequence[str] = (),
+) -> None:
     if verdict == "unsure" and (subject is not None or origin is not None):
         msg = "unsure writes no decision and forbids --subject / --origin"
+        raise Refused(msg)
+    if verdict == "unsure" and tags:
+        msg = "unsure writes no decision and forbids tags"
         raise Refused(msg)
     if subject is not None and subject not in decision_store.SUBJECTS:
         msg = f"subject must be one of {decision_store.SUBJECTS}, got {subject!r}"
         raise Refused(msg)
     if origin is not None and origin not in decision_store.ORIGINS:
         msg = f"origin must be one of {decision_store.ORIGINS}, got {origin!r}"
+        raise Refused(msg)
+    unknown = [t for t in tags if t not in decision_store.FEEDBACK_TAGS]
+    if unknown:
+        msg = f"tags must be a subset of {decision_store.FEEDBACK_TAGS}, got {unknown!r}"
         raise Refused(msg)
 
 
@@ -305,15 +318,37 @@ def _keys_for(row: question_store.QuestionRow, nature: str) -> tuple[decision_st
     return tuple(keys)
 
 
-def _open_all(
-    conn: db.Connection, question_ids: Sequence[int], review_id: str | None
-) -> list[question_store.QuestionRow]:
+def split_open(
+    conn: db.Connection,
+    question_ids: Sequence[int],
+    review_id: str | None = None,
+) -> tuple[list[question_store.QuestionRow], dict[int, str]]:
+    """Split `question_ids` into `(open_rows, refused_by_id)` using 1 preload of `waited_on` and `decision_store.index`.
+
+    Raises `Refused` when `question_ids` names a question twice.
+    """
     if len(set(question_ids)) != len(question_ids):
         msg = f"a question is named twice: {list(question_ids)}"
         raise Refused(msg)
     waited = question_store.waited_on(conn)
     idx = decision_store.index(conn)
-    return [_get_open(conn, i, review_id, waited=waited, idx=idx) for i in question_ids]
+    opened: list[question_store.QuestionRow] = []
+    refused: dict[int, str] = {}
+    for qid in question_ids:
+        try:
+            opened.append(_get_open(conn, qid, review_id, waited=waited, idx=idx))
+        except Refused as e:
+            refused[qid] = str(e)
+    return opened, refused
+
+
+def _open_all(
+    conn: db.Connection, question_ids: Sequence[int], review_id: str | None
+) -> list[question_store.QuestionRow]:
+    opened, refused = split_open(conn, question_ids, review_id)
+    if refused:
+        raise Refused(next(iter(refused.values())))
+    return opened
 
 
 def _would_supersede(
@@ -473,8 +508,9 @@ def decide_batch(
     normalized: list[BatchItem] = []
     for item in items:
         verdict = normalize_verdict(item.verdict)
-        _validate_labels(verdict, item.subject, item.origin)
-        normalized.append(item._replace(verdict=verdict))
+        _validate_labels(verdict, item.subject, item.origin, item.tags)
+        ordered_tags = tuple(t for t in decision_store.FEEDBACK_TAGS if t in item.tags)
+        normalized.append(item._replace(verdict=verdict, tags=ordered_tags))
     with db.transaction(conn):
         rows = _open_all(conn, [it.question_id for it in normalized], review_id)
         written: list[int] = []
@@ -492,7 +528,7 @@ def decide_batch(
                 row,
                 item.verdict,
                 review_id,
-                _RecordOpts(at, DecideLabels(subject=item.subject, origin=item.origin), act_id),
+                _RecordOpts(at, DecideLabels(subject=item.subject, origin=item.origin, tags=item.tags), act_id),
             )
             if did is not None:
                 written.append(did)

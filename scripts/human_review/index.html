@@ -506,7 +506,45 @@
   .badge.q-offered { background: rgba(167,139,250,0.16); color: #c4b5fd; text-transform: none; }
   .badge.q-review { background: var(--accent-bg); color: var(--accent); text-transform: none; }
   .badge.q-queued { background: var(--panel-2); color: var(--muted); text-transform: none; }
+  .badge.staged { background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(96,165,250,0.5); text-transform: none; }
   .q-chapter { padding: 12px; margin-bottom: 12px; }
+  .q-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; font-size: 11px; color: var(--muted); }
+  .q-tags label { display: inline-flex; align-items: center; gap: 3px; cursor: pointer; }
+  .q-err { color: var(--junk); font-size: 11px; margin-top: 3px; }
+  .g-card.staged { box-shadow: inset 0 0 0 2px var(--accent); }
+  .btn.staged-active { outline: 2px solid var(--accent); outline-offset: 1px; font-weight: 600; }
+  .btn.danger { background: var(--junk-bg); border-color: var(--junk); color: var(--junk); }
+  #stageBar {
+    display: none;
+    position: sticky;
+    top: 0;
+    z-index: 25;
+    background: #141c2b;
+    border-bottom: 1px solid var(--accent);
+    padding: 8px 16px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  #stageBar.open { display: flex; }
+  #stageDrawer {
+    display: none;
+    position: sticky;
+    top: 45px;
+    z-index: 24;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 16px;
+    max-height: 55vh;
+    overflow: auto;
+    font-size: 12px;
+  }
+  #stageDrawer.open { display: block; }
+  .stage-sec { margin-bottom: 10px; }
+  .stage-sec h4 { margin: 0 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .stage-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 0; border-bottom: 1px solid var(--border); }
+  .stage-row .stage-err { color: var(--junk); }
   .lightbox img { max-width: 95vw; max-height: 92vh; box-shadow: 0 10px 40px rgba(0,0,0,0.8); cursor: zoom-out; }
 </style>
 <style>
@@ -610,6 +648,7 @@
   </select>
   <select id="statusSel" title="Filter by review status">
     <option value="unreviewed">Status: Unreviewed</option>
+    <option value="staged">Status: Staged</option>
     <option value="all">Status: All</option>
     <option value="ok">OK</option>
     <option value="flag">Later</option>
@@ -633,6 +672,7 @@
   </div>
   <select id="qStateSel" title="Filter by state">
     <option value="all">State: All</option>
+    <option value="staged">Staged</option>
     <option value="held">Held (unsure or stuck)</option>
     <option value="offered">Offered</option>
     <option value="queued">Queued</option>
@@ -651,6 +691,8 @@
   <button class="btn" onclick="loadQueue()">Reload</button>
 </div>
 
+<div id="stageBar"></div>
+<div id="stageDrawer"></div>
 <div class="notice" id="notice"></div>
 <div class="notice" id="actBar"></div>
 <div class="notice" id="batchBar"></div>
@@ -737,9 +779,25 @@ function repDecision(item) {
   return UI.mode === "clusters" ? DATA.decisions[String(item.rep_id)] : item;
 }
 
+function effectiveStatus(d) {
+  const m = STAGED.marks[d.unit];
+  if (m) return m.mark === "later" ? "flag" : m.mark === "ok" ? "ok" : null;
+  return STATE[String(d.id)]?.action || null;
+}
+
+function isDecisionStaged(id) {
+  const d = DATA?.decisions[String(id)];
+  return !!(STAGED.acts[String(id)] || (d && STAGED.marks[d.unit]));
+}
+
+function isFlippedOrRetired(id) {
+  const a = STAGED.acts[String(id)];
+  return !!(a && (a.retire || a.flip !== undefined));
+}
+
 function itemReviewStatus(item) {
   const ids = itemIds(item);
-  const actions = new Set(ids.map(id => STATE[String(id)]?.action || null));
+  const actions = new Set(ids.map(id => effectiveStatus(DATA.decisions[String(id)])));
   if (actions.size === 1) return [...actions][0] || "unreviewed";
   if (actions.has("flag")) return "flag";
   if (actions.has("ok")) return "partial";
@@ -748,6 +806,10 @@ function itemReviewStatus(item) {
 
 function itemNote(item) {
   for (const id of itemIds(item)) {
+    const d = DATA?.decisions[String(id)];
+    const sm = d && STAGED.marks[d.unit];
+    if (sm && sm.note) return sm.note;
+    if (sm && sm.mark === "clear") return "";
     if (STATE[String(id)]?.note) return STATE[String(id)].note;
   }
   return "";
@@ -877,6 +939,7 @@ function applyFilters(keepCurrentId = false) {
     }
     const st = itemReviewStatus(item);
     if (UI.status === "changed") { if (!itemIds(item).some(id => DATA.decisions[String(id)].changed)) return false; }
+    else if (UI.status === "staged") { if (!itemIds(item).some(isDecisionStaged)) return false; }
     else if (UI.status !== "all") {
       if (UI.status === "unreviewed" && st !== "unreviewed" && st !== "partial") return false;
       if (UI.status !== "unreviewed" && st !== UI.status) return false;
@@ -976,34 +1039,500 @@ function prefetchNext() {
   }
 }
 
-// ids are this list's decision ids: ok -> the reviewed tag, flag -> Later (marks.json), clear removes both.
-async function saveReview(ids, action, note = "", advance = false) {
-  const marks = { ok: "ok", flag: "later", clear: "clear" };
-  // each unit with the decision shown: the server refuses a mark when the unit's decision changed since (409)
-  const units = Object.fromEntries(ids.map(id => [DATA.decisions[String(id)].unit, id]));
-  const res = await fetch("/api/mark", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ units, mark: marks[action], note }),
-  });
-  const json = await res.json();
-  if (res.status === 409) { alert("Not saved: " + json.error); await reloadDataset(); return false; }
-  if (!res.ok) { alert("Not saved: " + (json.error || res.status)); return false; }
-  DATA.marks = json.marks;
-  for (const [id, on] of Object.entries(json.reviewed)) {
-    const d = DATA.decisions[id];
-    d.tags = on ? [...new Set([...d.tags, "reviewed"])] : d.tags.filter(t => t !== "reviewed");
+// Staged actions buffer (persisted in localStorage per database_id; applied via POST /api/apply).
+const STAGED_VERSION = 1;
+const FALLBACK_FEEDBACK_TAGS = ["bad-segment", "bad-geometry", "bad-text", "hard"];
+function emptyStaged() { return { v: STAGED_VERSION, queue: {}, acts: {}, marks: {} }; }
+let STAGED = emptyStaged();
+let STAGED_DB_ID = null;
+let STAGED_OPEN = false;
+let APPLYING = false;
+
+function stagedKey(dbId) { return `review_staged_v1:${dbId}`; }
+function isPlainObj(x) { return x !== null && typeof x === "object" && !Array.isArray(x); }
+function parseStaged(raw) {
+  if (!raw) return emptyStaged();
+  try {
+    const o = JSON.parse(raw);
+    if (isPlainObj(o) && o.v === STAGED_VERSION && isPlainObj(o.queue) && isPlainObj(o.acts) && isPlainObj(o.marks)) {
+      return { v: STAGED_VERSION, queue: o.queue, acts: o.acts, marks: o.marks };
+    }
+  } catch {}
+  return null;
+}
+
+function loadStaged(dbId) {
+  if (!dbId || dbId === STAGED_DB_ID) return;
+  STAGED_DB_ID = dbId;
+  try {
+    const raw = localStorage.getItem(stagedKey(dbId));
+    const parsed = parseStaged(raw);
+    if (parsed) STAGED = parsed;
+    else {
+      STAGED = emptyStaged();
+      document.getElementById("actBar").textContent = "Stored staged actions were invalid or an older version and were reset.";
+    }
+  } catch (e) {
+    STAGED = emptyStaged();
+    document.getElementById("actBar").textContent = "Could not read staged actions from localStorage: " + e;
   }
-  STATE = statesOf(DATA);
-  if (advance && UI.status === "unreviewed") {
-    applyFilters(false);
-  } else if (advance) {
-    IDX = Math.min(FILTERED.length - 1, IDX + 1);
-    render();
-  } else {
-    applyFilters(true);
+  renderStageBar();
+}
+
+function saveStaged() {
+  if (!STAGED_DB_ID) return;
+  try {
+    localStorage.setItem(stagedKey(STAGED_DB_ID), JSON.stringify(STAGED));
+  } catch (e) {
+    document.getElementById("actBar").textContent = "Could not save staged actions to localStorage (kept in memory): " + e;
   }
+}
+
+window.addEventListener("storage", e => {
+  if (!STAGED_DB_ID || e.key !== stagedKey(STAGED_DB_ID)) return;
+  const parsed = parseStaged(e.newValue);
+  STAGED = parsed || emptyStaged();
+  renderStageBar();
+  if (UI.view === "queue" && QDATA) qPaint();
+  else if (DATA) applyFilters(true);
+});
+
+function stagedCount() {
+  return Object.keys(STAGED.queue).length + Object.keys(STAGED.acts).length + Object.keys(STAGED.marks).length;
+}
+
+function feedbackTagsList() {
+  return (DATA?.tags || QDATA?.tags || FALLBACK_FEEDBACK_TAGS).filter(t => t !== "no-train" && t !== "reviewed");
+}
+
+function canonicalTags(tags) {
+  const set = new Set(tags || []);
+  return feedbackTagsList().filter(t => set.has(t));
+}
+
+function sameArr(a, b) {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function queuePayloadKey(e) {
+  return JSON.stringify({ verdict: e.verdict, subject: e.subject || null, origin: e.origin || null, tags: canonicalTags(e.tags) });
+}
+
+function actPayloadKey(e) {
+  const out = {};
+  if (e.retire) out.retire = true;
+  if (e.flip !== undefined) out.flip = e.flip;
+  if (e.no_train !== undefined) out.no_train = e.no_train;
+  if (e.labels !== undefined) out.labels = { subject: e.labels.subject || null, origin: e.labels.origin || null };
+  if (e.tags !== undefined) out.tags = canonicalTags(e.tags);
+  return JSON.stringify(out);
+}
+
+function markPayloadKey(e) {
+  return JSON.stringify({ decision_id: e.decision_id, mark: e.mark, note: e.note || "" });
+}
+
+function effectiveLabels(rep) {
+  const a = STAGED.acts[String(rep.id)];
+  if (a?.labels !== undefined) return { subject: a.labels.subject || null, origin: a.labels.origin || null };
+  if (a?.flip !== undefined) return { subject: null, origin: null };
+  return { subject: rep.subject || null, origin: rep.origin || null };
+}
+
+function effectiveFeedbackTags(rep) {
+  const a = STAGED.acts[String(rep.id)];
+  if (a?.tags !== undefined) return canonicalTags(a.tags);
+  return canonicalTags(rep.tags);
+}
+
+function effectiveNoTrain(rep) {
+  const a = STAGED.acts[String(rep.id)];
+  if (a?.no_train !== undefined) return !!a.no_train;
+  return !!rep.no_train;
+}
+
+function stagedBadgesHtml(rep, ids) {
+  const out = [];
+  const a = STAGED.acts[String(rep.id)];
+  if (a?.retire) out.push(`<span class="badge staged">staged: retire</span>`);
+  if (a?.flip !== undefined) out.push(`<span class="badge staged">staged: flip → ${esc(a.flip)}</span>`);
+  if (a?.no_train !== undefined) out.push(`<span class="badge staged">staged: ${a.no_train ? "no-train" : "clear no-train"}</span>`);
+  if (a?.labels !== undefined) out.push(`<span class="badge staged">staged: labels</span>`);
+  if (a?.tags !== undefined) out.push(`<span class="badge staged">staged: tags</span>`);
+  const sm = STAGED.marks[rep.unit];
+  if (sm) out.push(`<span class="badge staged">staged: ${sm.mark === "later" ? "later" : sm.mark}</span>`);
+  const other = ids.filter(id => id !== rep.id && isDecisionStaged(id)).length;
+  if (other) out.push(`<span class="badge staged">+${other} member(s) staged</span>`);
+  return out.join(" ");
+}
+
+function pruneActEntry(did) {
+  const key = String(did);
+  const cur = STAGED.acts[key];
+  const d = DATA?.decisions[key];
+  if (!cur) return;
+  if (d) {
+    if (cur.flip !== undefined && cur.flip === d.verdict) delete cur.flip;
+    if (cur.no_train !== undefined && cur.no_train === !!d.no_train) delete cur.no_train;
+    const baseSubj = cur.flip !== undefined ? null : (d.subject || null);
+    const baseOrig = cur.flip !== undefined ? null : (d.origin || null);
+    if (cur.labels !== undefined && (cur.labels.subject || null) === baseSubj && (cur.labels.origin || null) === baseOrig) {
+      delete cur.labels;
+    }
+    if (cur.tags !== undefined && sameArr(canonicalTags(cur.tags), canonicalTags(d.tags))) {
+      delete cur.tags;
+    }
+  }
+  const hasAny = cur.retire || cur.flip !== undefined || cur.no_train !== undefined || cur.labels !== undefined || cur.tags !== undefined;
+  if (!hasAny) delete STAGED.acts[key];
+}
+
+// Unified staging entry point for all OK/Later/Clear marks (Focus, Gallery, bulk OK All, selOk).
+function stageMark(ids, action, note = "", advance = false) {
+  const markMap = { ok: "ok", flag: "later", clear: "clear" };
+  const mark = markMap[action];
+  const bar = document.getElementById("actBar");
+  let staged = 0, skippedConflict = 0;
+  for (const id of ids) {
+    const d = DATA?.decisions[String(id)];
+    if (!d) continue;
+    if (isFlippedOrRetired(id)) {
+      skippedConflict++;
+      continue;
+    }
+    const liveReviewed = d.tags.includes("reviewed");
+    const liveMark = DATA.marks[d.unit] || null;
+    const sameOk = mark === "ok" && liveReviewed && !liveMark && !note;
+    const sameClear = mark === "clear" && !liveReviewed && !liveMark;
+    if (sameOk || sameClear) delete STAGED.marks[d.unit];
+    else STAGED.marks[d.unit] = { decision_id: id, mark, note: mark === "clear" ? "" : note };
+    staged++;
+  }
+  if (skippedConflict && mark !== "ok") {
+    bar.textContent = "Unstage flip/retire first.";
+    if (!staged) return false;
+  } else if (skippedConflict && mark === "ok" && !staged) {
+    bar.textContent = "Skipped: flip/retire is staged on this item.";
+  }
+  saveStaged();
+  renderStageBar();
+  if (advance && UI.status === "unreviewed") applyFilters(false);
+  else if (advance) { IDX = Math.min(FILTERED.length - 1, IDX + 1); render(); }
+  else applyFilters(true);
   return true;
+}
+
+// Unified staging entry point for all Decision acts (retire, flip, labels, tags, no-train, unstage, blockers).
+function stageAct(ids, patch) {
+  for (const id of ids) {
+    const key = String(id);
+    const d = DATA?.decisions[key];
+    if (patch.unstage) {
+      delete STAGED.acts[key];
+      if (d?.unit) delete STAGED.marks[d.unit];
+      continue;
+    }
+    const cur = STAGED.acts[key] ? { ...STAGED.acts[key] } : {};
+    delete cur.error;
+    delete cur.blockers;
+    if (patch.retire) {
+      STAGED.acts[key] = { retire: true };
+      if (d?.unit) delete STAGED.marks[d.unit];
+      continue;
+    }
+    delete cur.retire;
+    if (patch.flip !== undefined) {
+      if (d?.unit) delete STAGED.marks[d.unit];
+      cur.flip = patch.flip;
+    }
+    if (patch.no_train !== undefined) cur.no_train = patch.no_train;
+    if (patch.labels !== undefined) {
+      cur.labels = { subject: patch.labels.subject || null, origin: patch.labels.origin || null };
+    }
+    if (patch.tags !== undefined) cur.tags = canonicalTags(patch.tags);
+    STAGED.acts[key] = cur;
+    pruneActEntry(id);
+  }
+  saveStaged();
+  renderStageBar();
+  applyFilters(true);
+}
+
+function unstageQueue(id) {
+  delete STAGED.queue[String(id)];
+  saveStaged();
+  renderStageBar();
+  if (UI.view === "queue" && QDATA) qPaint();
+}
+
+function unstageMark(unit) {
+  delete STAGED.marks[unit];
+  saveStaged();
+  renderStageBar();
+  if (DATA) applyFilters(true);
+}
+
+function unstageAct(id) {
+  delete STAGED.acts[String(id)];
+  saveStaged();
+  renderStageBar();
+  if (DATA) applyFilters(true);
+}
+
+function toggleStageDrawer() {
+  STAGED_OPEN = !STAGED_OPEN;
+  renderStageBar();
+}
+
+function discardAllStaged() {
+  if (!confirm(`Discard all ${stagedCount()} staged item(s)?`)) return;
+  STAGED = emptyStaged();
+  STAGED_OPEN = false;
+  saveStaged();
+  renderStageBar();
+  if (UI.view === "queue" && QDATA) qPaint();
+  else if (DATA) applyFilters(true);
+}
+
+function jumpToDecision(did) {
+  if (!DATA?.decisions[String(did)]) return;
+  const idx = FILTERED.findIndex(it => itemIds(it).includes(did));
+  if (idx >= 0) { openFocus(idx); return; }
+  UI.status = "staged";
+  document.getElementById("statusSel").value = "staged";
+  UI.view = "focus";
+  document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === "focus"));
+  applyFilters(false);
+  const idx2 = FILTERED.findIndex(it => itemIds(it).includes(did));
+  if (idx2 >= 0) { IDX = idx2; render(); }
+}
+
+function jumpToQueue(qid) {
+  UI.view = "queue";
+  document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === "queue"));
+  PUSH = true;
+  render();
+  setTimeout(() => {
+    const el = document.querySelector(`.g-card[data-q="${qid}"]`);
+    if (el) el.scrollIntoView({ block: "center" });
+  }, 50);
+}
+
+let DRAWER_BLOCKER_GROUPS = [];
+function stageBlockerGroup(i) {
+  const g = DRAWER_BLOCKER_GROUPS[i];
+  if (g) stageAct(g.blockers, { flip: g.flip });
+}
+
+function stageFocusBlockers(id) {
+  const e = STAGED.acts[String(id)];
+  if (e?.blockers?.length && e.flip !== undefined) stageAct(e.blockers, { flip: e.flip });
+}
+
+function actSummaryText(e) {
+  const parts = [];
+  if (e.retire) parts.push("retire");
+  if (e.flip !== undefined) parts.push(`flip → ${e.flip}`);
+  if (e.no_train !== undefined) parts.push(e.no_train ? "no-train" : "clear no-train");
+  if (e.labels !== undefined) parts.push(`labels (${e.labels.subject || "-"}/${e.labels.origin || "-"})`);
+  if (e.tags !== undefined) parts.push(`tags [${e.tags.join(", ") || "none"}]`);
+  return parts.join(" · ");
+}
+
+function renderStageBar() {
+  const bar = document.getElementById("stageBar");
+  const drawer = document.getElementById("stageDrawer");
+  if (!bar || !drawer) return;
+  const nq = Object.keys(STAGED.queue).length;
+  const nm = Object.keys(STAGED.marks).length;
+  const na = Object.keys(STAGED.acts).length;
+  const total = nq + nm + na;
+  if (!total && !APPLYING) {
+    bar.classList.remove("open");
+    drawer.classList.remove("open");
+    bar.innerHTML = "";
+    drawer.innerHTML = "";
+    return;
+  }
+  bar.classList.add("open");
+  bar.innerHTML = `
+    <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <button class="btn" onclick="toggleStageDrawer()" title="Show or hide staged items">${STAGED_OPEN ? "▾" : "▸"} Staged: <b>${total}</b> <span style="color:var(--muted);">(${nq} queue · ${nm} marks · ${na} acts)</span></button>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center;">
+      <button class="btn primary" ${APPLYING || !total ? "disabled" : ""} onclick="applyStaged()">${APPLYING ? "Applying..." : `Apply (${total})`}</button>
+      <button class="btn danger" ${APPLYING || !total ? "disabled" : ""} onclick="discardAllStaged()">Discard all</button>
+    </div>`;
+  if (!STAGED_OPEN) { drawer.classList.remove("open"); drawer.innerHTML = ""; return; }
+  drawer.classList.add("open");
+  const qRows = Object.entries(STAGED.queue).map(([id, e]) => {
+    const meta = [e.subject, e.origin, ...(e.tags || [])].filter(Boolean).join(", ");
+    return `<div class="stage-row">
+      <a href="#" onclick="jumpToQueue(${Number(id)}); return false;">Q#${esc(id)}</a>
+      <span>→ <b>${esc(e.verdict)}</b>${meta ? ` (${esc(meta)})` : ""}</span>
+      ${e.error ? `<span class="stage-err">${esc(e.error)}</span>` : ""}
+      <button class="btn" style="padding:1px 6px; margin-left:auto;" onclick="unstageQueue(${Number(id)})">×</button>
+    </div>`;
+  }).join("");
+  const mRows = Object.entries(STAGED.marks).map(([unit, e]) => {
+    return `<div class="stage-row">
+      <a href="#" onclick="jumpToDecision(${Number(e.decision_id)}); return false;">#${esc(e.decision_id)}</a>
+      <span>mark <b>${esc(e.mark)}</b>${e.note ? ` · "${esc(e.note)}"` : ""}</span>
+      ${e.error ? `<span class="stage-err">${esc(e.error)}</span>` : ""}
+      <button class="btn" style="padding:1px 6px; margin-left:auto;" onclick='unstageMark(${JSON.stringify(unit)})'>×</button>
+    </div>`;
+  }).join("");
+  DRAWER_BLOCKER_GROUPS = [];
+  const seenGroup = new Set();
+  for (const e of Object.values(STAGED.acts)) {
+    if (e.flip !== undefined && e.blockers?.length) {
+      const sorted = [...new Set(e.blockers)].sort((a, b) => a - b);
+      const gk = `${e.flip}:${sorted.join(",")}`;
+      if (!seenGroup.has(gk)) {
+        seenGroup.add(gk);
+        DRAWER_BLOCKER_GROUPS.push({ flip: e.flip, blockers: sorted });
+      }
+    }
+  }
+  const blockerBtns = DRAWER_BLOCKER_GROUPS.map((g, i) => {
+    const named = g.blockers.map(b => "#" + b).join(", ");
+    const label = g.blockers.length > 3 ? `${g.blockers.length} blockers` : named;
+    return `<button class="btn flip" style="padding:2px 8px; margin:2px 4px 2px 0;" onclick="stageBlockerGroup(${i})" title="Stage flip → ${esc(g.flip)} on ${esc(named)}">Stage blockers (${esc(label)}) → ${esc(g.flip)}</button>`;
+  }).join("");
+  const aRows = Object.entries(STAGED.acts).map(([id, e]) => {
+    return `<div class="stage-row">
+      <a href="#" onclick="jumpToDecision(${Number(id)}); return false;">#${esc(id)}</a>
+      <span>${esc(actSummaryText(e))}</span>
+      ${e.error ? `<span class="stage-err">${esc(e.error)}</span>` : ""}
+      <button class="btn" style="padding:1px 6px; margin-left:auto;" onclick="unstageAct(${Number(id)})">×</button>
+    </div>`;
+  }).join("");
+  drawer.innerHTML = `
+    ${nq ? `<div class="stage-sec"><h4>Queue (${nq})</h4>${qRows}</div>` : ""}
+    ${nm ? `<div class="stage-sec"><h4>Marks (${nm})</h4>${mRows}</div>` : ""}
+    ${na ? `<div class="stage-sec"><h4>Acts (${na})</h4>${blockerBtns ? `<div style="margin-bottom:4px;">${blockerBtns}</div>` : ""}${aRows}</div>` : ""}
+  `;
+}
+
+async function applyStaged() {
+  if (APPLYING || !stagedCount()) return;
+  const bar = document.getElementById("actBar");
+  const sentQueue = {};
+  const queue = Object.entries(STAGED.queue).map(([id, e]) => {
+    sentQueue[id] = queuePayloadKey(e);
+    return { id: Number(id), verdict: e.verdict, subject: e.subject || null, origin: e.origin || null, tags: canonicalTags(e.tags) };
+  });
+  const sentActs = {};
+  const acts = Object.entries(STAGED.acts).map(([id, e]) => {
+    sentActs[id] = actPayloadKey(e);
+    const out = { id: Number(id) };
+    if (e.retire) out.retire = true;
+    if (e.flip !== undefined) out.flip = e.flip;
+    if (e.no_train !== undefined) out.no_train = e.no_train;
+    if (e.labels !== undefined) out.labels = { subject: e.labels.subject || null, origin: e.labels.origin || null };
+    if (e.tags !== undefined) out.tags = canonicalTags(e.tags);
+    return out;
+  });
+  const sentMarks = {};
+  const marks = Object.entries(STAGED.marks).map(([unit, e]) => {
+    sentMarks[unit] = markPayloadKey(e);
+    return { unit, decision_id: e.decision_id, mark: e.mark, note: e.note || "" };
+  });
+  APPLYING = true;
+  renderStageBar();
+  let res, json;
+  try {
+    res = await fetch("/api/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ queue, acts, marks }),
+    });
+    json = await res.json();
+  } catch (e) {
+    bar.textContent = "No reply from the server (staged items kept intact): " + e;
+    APPLYING = false;
+    renderStageBar();
+    return;
+  }
+  if (!res.ok) {
+    bar.textContent = `Not applied (${res.status}; staged items kept intact): ${json?.error || res.status}`;
+    APPLYING = false;
+    renderStageBar();
+    return;
+  }
+  let fresh = STAGED;
+  try {
+    const raw = localStorage.getItem(stagedKey(STAGED_DB_ID));
+    if (raw) {
+      const parsed = parseStaged(raw);
+      if (parsed) fresh = parsed;
+    }
+  } catch {}
+  let qOk = 0, qFail = 0, aOk = 0, aFail = 0, mOk = 0, mFail = 0;
+  for (const r of json.queue.results) {
+    const k = String(r.id);
+    if (r.ok) qOk++; else qFail++;
+    if (fresh.queue[k] && queuePayloadKey(fresh.queue[k]) === sentQueue[k]) {
+      if (r.ok) delete fresh.queue[k];
+      else fresh.queue[k] = { ...fresh.queue[k], error: r.error };
+    }
+  }
+  for (const r of json.acts.results) {
+    const k = String(r.id);
+    if (r.ok) aOk++; else aFail++;
+    if (fresh.acts[k] && actPayloadKey(fresh.acts[k]) === sentActs[k]) {
+      delete fresh.acts[k];
+      if (!r.ok) {
+        const target = r.new_id ? String(r.new_id) : k;
+        const rem = { ...(r.remaining || {}), error: r.error };
+        if (r.blockers?.length) rem.blockers = r.blockers;
+        fresh.acts[target] = rem;
+      }
+    }
+  }
+  for (const r of json.marks.results) {
+    const k = r.unit;
+    if (r.ok) mOk++; else mFail++;
+    if (fresh.marks[k] && markPayloadKey(fresh.marks[k]) === sentMarks[k]) {
+      if (r.ok) delete fresh.marks[k];
+      else fresh.marks[k] = { ...fresh.marks[k], decision_id: r.new_id ?? fresh.marks[k].decision_id, error: r.error };
+    }
+  }
+  STAGED = fresh;
+  saveStaged();
+  const b = UI.ids ? BATCHES.get(UI.ids) : null;
+  if (b) for (const u of json.acts.units || []) b.wrote.add(u);
+  const parts = [];
+  if (queue.length) parts.push(`queue ${qOk} ok${qFail ? `, ${qFail} failed` : ""}` + (json.queue.ready?.length ? ` (ready ch ${json.queue.ready.join(" ")})` : ""));
+  if (acts.length) parts.push(`acts ${aOk} ok${aFail ? `, ${aFail} failed` : ""}`);
+  if (marks.length) parts.push(`marks ${mOk} ok${mFail ? `, ${mFail} failed` : ""}`);
+  const undos = (json.acts.created || []).map(c => `<button class="btn" style="padding:1px 7px;" onclick="runUndo(${Number(c.act)})">Undo #${Number(c.act)} (${esc(c.did)})</button>`).join(" ");
+  const warns = [json.queue.ready_error, json.queue.warning, ...(json.acts.warnings || []), json.marks.error].filter(Boolean).map(esc).join(" · ");
+  bar.innerHTML = `Applied: ${esc(parts.join(" · "))}${undos ? " " + undos : ""}${warns ? `<br><span style="color:var(--junk);">${warns}</span>` : ""}`;
+  if (qFail || aFail || mFail) STAGED_OPEN = true;
+  APPLYING = false;
+  await reloadDataset();
+  if (queue.length || QDATA !== null) await loadQueue();
+  renderStageBar();
+}
+
+async function runUndo(actId) {
+  const bar = document.getElementById("actBar");
+  let res, json;
+  try {
+    res = await fetch("/api/undo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ act: actId }),
+    });
+    json = await res.json();
+  } catch (e) {
+    bar.textContent = "No reply from the server: reload to see whether undo ran. " + e;
+    return false;
+  }
+  bar.textContent = res.ok ? `act ${json.act}: ${json.did}` : `Refused: ${json.error || res.status}`;
+  await reloadDataset();
+  return res.ok;
 }
 
 // An item's Kavita links (/api/kavita/<unit>): its series, and a sample chapter's file in the reader when found.
@@ -1079,7 +1608,7 @@ function renderFocus() {
           <tbody>
             ${ids.map(mid => {
               const md = DATA.decisions[String(mid)];
-              const mst = STATE[String(mid)]?.action || "-";
+              const mst = effectiveStatus(md) || "-";
               const mml = md.ml || {};
               const mlCell = mml.prob !== null && mml.prob !== undefined
                 ? `<span class="badge ml-${mml.status}">${mml.status === "agrees" ? mml.ml_verdict : mml.status} (${mml.prob.toFixed(2)})</span>`
@@ -1095,9 +1624,9 @@ function renderFocus() {
                 <td>${esc(md.img_source)}</td>
                 <td>${mst !== "-" ? `<span class="badge status-${mst}">${mst}</span>` : "-"}</td>
                 <td style="white-space:nowrap;">
-                  <button class="btn ok" style="padding:2px 6px;font-size:11px;" onclick="saveReview([${mid}], 'ok', '', false)">OK</button>
-                  <button class="btn flag" style="padding:2px 6px;font-size:11px;" onclick="saveReview([${mid}], 'flag', '', false)">Later</button>
-                  <button class="btn" style="padding:2px 6px;font-size:11px;" onclick="saveReview([${mid}], 'clear', '', false)">Clear</button>
+                  <button class="btn ok" style="padding:2px 6px;font-size:11px;" onclick="stageMark([${mid}], 'ok', '', false)">OK</button>
+                  <button class="btn flag" style="padding:2px 6px;font-size:11px;" onclick="stageMark([${mid}], 'flag', '', false)">Later</button>
+                  <button class="btn" style="padding:2px 6px;font-size:11px;" onclick="stageMark([${mid}], 'clear', '', false)">Clear</button>
                 </td>
               </tr>`;
             }).join("")}
@@ -1158,10 +1687,11 @@ function renderFocus() {
             ${rep.no_train ? `<span class="badge meta">no-train</span>` : ""}
             ${rep.tags.includes("blanked") ? `<span class="badge meta" title="a badge of its series blanks its mark (junk blanked)">blanked</span>` : ""}
             ${st !== "unreviewed" ? `<span class="badge status-${st}">Marked: ${st === "flag" ? "later" : st}</span>` : ""}
+            ${stagedBadgesHtml(rep, ids)}
             ${rep.changed ? `<span class="badge status-flip" title="Marked ${esc(rep.changed.mark)} on a ${esc(rep.changed.verdict)} decision by ${esc(rep.changed.decider)}; the live decision is ${esc(rep.verdict)}">Changed since marked</span>` : ""}
           </div>
           <div style="font-size:12px; color:var(--muted); display:flex; flex-wrap:wrap; align-items:center; gap:4px;">
-            <span>Decided ${esc(rep.decided_at || "")} · Source: ${esc(rep.source || "-")}${rep.kind === "cut" ? ` · Written by act #${rep.written_by}` : ""}</span>
+            <span>Decided ${esc(rep.decided_at || "")} · Source: ${esc(rep.source || "-")}${rep.found_by === "search" && rep.written_by != null ? ` · Written by act #${rep.written_by}` : ""}</span>
             <span class="kavita-links" id="kavitaLinks"></span>
           </div>
         </div>
@@ -1175,15 +1705,18 @@ function renderFocus() {
 
       <div class="action-bar">
         <div class="action-group">
-          <button class="btn ok" onclick="act('ok')">✓ OK (Correct) <span class="kbd">A</span></button>
-          <button class="btn flag" onclick="act('flag')">⚑ Later <span class="kbd">S</span></button>
-          <button class="btn" onclick="act('clear')">Clear <span class="kbd">U</span></button>
+          <button class="btn ok${STAGED.marks[rep.unit]?.mark === "ok" ? " staged-active" : ""}" onclick="act('ok')">✓ OK (Correct) <span class="kbd">A</span></button>
+          <button class="btn flag${STAGED.marks[rep.unit]?.mark === "later" ? " staged-active" : ""}" onclick="act('flag')">⚑ Later <span class="kbd">S</span></button>
+          <button class="btn${STAGED.marks[rep.unit]?.mark === "clear" ? " staged-active" : ""}" onclick="act('clear')">Clear <span class="kbd">U</span></button>
+          ${ids.some(isDecisionStaged) ? `<button class="btn" onclick="stageAct(${JSON.stringify(ids)}, { unstage: true })">Unstage</button>` : ""}
         </div>
         <div class="action-group">
           <input type="text" id="noteInput" placeholder="Optional note..." value="${esc(curNote)}" style="width:220px;" />
         </div>
         <div class="action-group">${actButtonsHtml(item, rep, ids)}</div>
       </div>
+      ${STAGED.acts[String(rep.id)]?.error ? `<div class="notice" style="display:block; margin-bottom:8px;">${esc(STAGED.acts[String(rep.id)].error)}${STAGED.acts[String(rep.id)].blockers?.length ? ` <button class="btn flip" style="margin-left:6px;" onclick="stageFocusBlockers(${rep.id})">Stage blockers too</button>` : ""}</div>` : ""}
+      ${STAGED.marks[rep.unit]?.error ? `<div class="notice" style="display:block; margin-bottom:8px;">${esc(STAGED.marks[rep.unit].error)}</div>` : ""}
 
       ${imgArea}
 
@@ -1225,15 +1758,11 @@ function renderFocus() {
   prefetchNext();
 }
 
-async function actGalleryPage(action) {
+function actGalleryPage(action) {
   const slice = FILTERED.slice(PAGE * PAGE_SIZE, (PAGE + 1) * PAGE_SIZE);
   if (!slice.length) return;
   const ids = [...new Set(slice.flatMap(itemIds))];
-  if (action === "flip" || action === "retire") {
-    const verb = action === "flip" ? "Queue FLIP for" : "Queue RETIRE for";
-    if (!confirm(`${verb} all ${slice.length} item(s) (${ids.length} decision ID(s)) on this page?`)) return;
-  }
-  await saveReview(ids, action, "", false);
+  stageMark(ids, action, "", false);
   window.scrollTo(0, 0);
 }
 
@@ -1272,7 +1801,8 @@ function renderGallery() {
         const st = itemReviewStatus(item);
         const isCluster = UI.mode === "clusters" && ids.length > 1;
         const sel = SELECTED.has(itemKey(item));
-        return `<div class="g-card verdict-${item.verdict === "content" ? "keep" : "junk"} ${st !== "unreviewed" ? "marked-" + st : ""}${sel ? " selected" : ""}" data-i="${globalIdx}" onclick="openFocus(${globalIdx})">
+        const isStaged = ids.some(isDecisionStaged);
+        return `<div class="g-card verdict-${item.verdict === "content" ? "keep" : "junk"} ${st !== "unreviewed" ? "marked-" + st : ""}${sel ? " selected" : ""}${isStaged ? " staged" : ""}" data-i="${globalIdx}" onclick="openFocus(${globalIdx})">
           <label class="g-sel-wrap" title="Select (shift-click: a range)" onclick="event.stopPropagation()"><input type="checkbox" class="g-sel" aria-label="Select #${rep.id}" ${sel ? "checked" : ""} onclick="toggleSel(${globalIdx}, event)" /></label>
           <div class="g-thumb">
             ${rep.img_source !== "none"
@@ -1289,14 +1819,15 @@ function renderGallery() {
               ${rep.subject_disagrees ? `<span class="badge status-flag" title="Subject disagrees with nature">⚠</span>` : ""}
               ${mlBadgeHtml(item)}
               ${st !== "unreviewed" ? `<span class="badge status-${st}">${st}</span>` : ""}
+              ${stagedBadgesHtml(rep, ids)}
             </div>
             <div class="g-title" title="${esc(item.series_key)}">${esc(item.series_key)}</div>
             <div style="color:var(--muted); font-size:11px;"><b>${item.total_chapters}</b> ch · <b>${item.total_series}</b> ser · ${esc(rep.decider)}</div>
           </div>
           <div class="g-actions" onclick="event.stopPropagation()">
-            <button class="btn ok" onclick="saveReview(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
-            <button class="btn flag" onclick="saveReview(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
-            ${rep.found_by === "search" ? "" : `<button class="btn flip" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
+            <button class="btn ok${STAGED.marks[rep.unit]?.mark === "ok" ? " staged-active" : ""}" onclick="stageMark(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
+            <button class="btn flag${STAGED.marks[rep.unit]?.mark === "later" ? " staged-active" : ""}" onclick="stageMark(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
+            ${rep.found_by === "search" ? "" : `<button class="btn flip${STAGED.acts[String(rep.id)]?.flip === flipTo(item) ? " staged-active" : ""}" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
           </div>
         </div>`;
       }).join("")}
@@ -1326,12 +1857,12 @@ function flipAllItems(from) {
     .filter(it => it.verdict === from && repDecision(it).found_by !== "search");
 }
 
-async function flipAll(from) {
+function flipAll(from) {
   const items = flipAllItems(from);
   const ids = [...new Set(items.flatMap(itemIds))];
   const to = from === "junk" ? "content" : "junk";
-  if (!items.length || !confirm(`Flip all ${items.length} ${from} item(s) on this page (${ids.length} decisions) to ${to}, as 1 act (1 Undo)? Only each item's representative image is shown.`)) return;
-  await runAct({ act: "flip", ids, verdict: to });
+  if (!items.length || !confirm(`Stage flip for all ${items.length} ${from} item(s) on this page (${ids.length} decisions) to ${to}? Only each item's representative image is shown.`)) return;
+  stageAct(ids, { flip: to });
 }
 
 // The selection: items of the current list (applyFilters drops the others); its acts are 1 act over all its decisions.
@@ -1347,8 +1878,8 @@ function selBarHtml() {
   const items = selItems();
   if (!items.length) return "";
   const verdicts = new Set(items.map(it => it.verdict));
-  const flip = items.some(it => repDecision(it).kind === "cut")
-    ? `<button class="btn flip" disabled title="A cut changes only by Undo of the act that wrote it">Flip (holds a cut)</button>`
+  const flip = items.some(it => repDecision(it).found_by === "search")
+    ? `<button class="btn flip" disabled title="A search template decision changes only by Undo of the act that wrote it">Flip (holds a search decision)</button>`
     : verdicts.size === 1
     ? `<button class="btn flip" onclick="selFlip()">Flip → ${flipTo(items[0])}</button>`
     : `<button class="btn flip" disabled title="The selection holds junk and keep items: 1 act takes 1 verdict">Flip (mixed verdicts)</button>`;
@@ -1389,16 +1920,18 @@ function selClear() {
   paintSel();
 }
 
-async function selFlip() {
+function selFlip() {
   const items = selItems();
   const ids = selIds();
   const to = flipTo(items[0]);
-  if (!confirm(`Flip ${items.length} selected item(s) (${ids.length} decisions) to ${to}, as 1 act (1 Undo)?`)) return;
-  await runAct({ act: "flip", ids, verdict: to }, selClear);
+  if (!confirm(`Stage flip for ${items.length} selected item(s) (${ids.length} decisions) to ${to}?`)) return;
+  stageAct(ids, { flip: to });
+  selClear();
 }
 
-async function selOk() {
-  if (await saveReview(selIds(), "ok", "", false)) selClear();
+function selOk() {
+  stageMark(selIds(), "ok", "", false);
+  selClear();
 }
 
 // The Status tab (plan status-dashboard, E1): /api/status (the Now panel, worker and stage health) and
@@ -1767,30 +2300,34 @@ function openFocus(i) {
 
 // A cluster is a transitive union of agreeing decisions; only the representative's image is shown.
 function confirmClusterAction(ids, action) {
-  return !(UI.mode === "clusters" && ids.length > 1 && ["flip", "retire", "no-train", "clear-no-train"].includes(action))
-    || confirm(`${action.toUpperCase()} all ${ids.length} members at once (1 act, undoable)? Only the representative's image is shown; the others may differ.`);
+  return !(UI.mode === "clusters" && ids.length > 1 && ["flip", "retire"].includes(action))
+    || confirm(`Stage ${action.toUpperCase()} for all ${ids.length} cluster members? Only the representative's image is shown; the others may differ.`);
 }
 
-// Act buttons: each runs 1 act at once through the program (re-decide, retire, no-train, undo, labels/tags)
+// Act buttons: each stages an act edit in localStorage (applied together via Apply (N))
 function actButtonsHtml(item, rep, ids) {
   if (rep.found_by === "search") {
     return rep.written_by != null
-      ? `<button class="btn" onclick="runAct({ act: 'undo', undo: ${rep.written_by} })" title="Undo the act that wrote this search decision: all it wrote and retired">Undo act #${rep.written_by}</button>`
+      ? `<button class="btn" onclick="runUndo(${rep.written_by})" title="Undo the act that wrote this search decision: all it wrote and retired">Undo act #${rep.written_by}</button>`
       : `<span style="font-size:12px; color:var(--muted);">Imported search decision: no act wrote it, so it has no Undo</span>`;
   }
   const list = JSON.stringify(ids);
+  const stAct = STAGED.acts[String(rep.id)] || {};
   const natures = ["content", "junk", "contains junk"].filter(n => n !== item.verdict);
-  const flipBtns = natures.map(n => `<button class="btn flip" onclick="actOn(${list}, 'flip', '${n}')">Flip → ${n}</button>`).join(" ");
-  const [nt, ntLabel] = rep.no_train ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
-  const subjOpts = (DATA.subjects || []).map(s => `<option value="${esc(s)}"${rep.subject === s ? " selected" : ""}>${esc(s)}</option>`).join("");
-  const origOpts = (DATA.origins || []).map(o => `<option value="${esc(o)}"${rep.origin === o ? " selected" : ""}>${esc(o)}</option>`).join("");
-  const tagBoxes = (DATA.tags || []).filter(t => t !== "no-train").map(t =>
-    `<label style="font-size:11px; margin-left:4px;"><input type="checkbox" data-tag="${esc(t)}"${rep.tags.includes(t) ? " checked" : ""} onchange="updateTags(${list}, this.parentElement.parentElement)" /> ${esc(t)}</label>`
+  const flipBtns = natures.map(n => `<button class="btn flip${stAct.flip === n ? " staged-active" : ""}" onclick="actOn(${list}, 'flip', '${n}')">Flip → ${n}</button>`).join(" ");
+  const effNt = effectiveNoTrain(rep);
+  const [nt, ntLabel] = effNt ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
+  const effLbl = effectiveLabels(rep);
+  const effTags = effectiveFeedbackTags(rep);
+  const subjOpts = (DATA.subjects || []).map(s => `<option value="${esc(s)}"${effLbl.subject === s ? " selected" : ""}>${esc(s)}</option>`).join("");
+  const origOpts = (DATA.origins || []).map(o => `<option value="${esc(o)}"${effLbl.origin === o ? " selected" : ""}>${esc(o)}</option>`).join("");
+  const tagBoxes = feedbackTagsList().map(t =>
+    `<label style="font-size:11px; margin-left:4px;"><input type="checkbox" data-tag="${esc(t)}"${effTags.includes(t) ? " checked" : ""} onchange="updateTags(${list}, this.parentElement.parentElement)" /> ${esc(t)}</label>`
   ).join("");
   const disagree = rep.subject_disagrees ? ` <span class="badge status-flag" title="Subject disagrees with nature">⚠ subject disagrees</span>` : "";
   return `${flipBtns}
-    <button class="btn" onclick="actOn(${list}, 'retire', '')">Retire</button>
-    <button class="btn" onclick="actOn(${list}, '${nt}', '')">${ntLabel}</button>
+    <button class="btn${stAct.retire ? " staged-active" : ""}" onclick="actOn(${list}, 'retire', '')">Retire</button>
+    <button class="btn${stAct.no_train !== undefined ? " staged-active" : ""}" onclick="actOn(${list}, '${nt}', '')">${ntLabel}</button>
     ${disagree}
     <span style="margin-left:8px; font-size:11px;">
       <select id="lblSubj" onchange="updateLabels(${list})"><option value="">subject: -</option>${subjOpts}</select>
@@ -1802,50 +2339,20 @@ function actButtonsHtml(item, rep, ids) {
 function updateLabels(ids) {
   const s = document.getElementById("lblSubj")?.value || null;
   const o = document.getElementById("lblOrig")?.value || null;
-  runAct({ act: "set-labels", ids, subject: s, origin: o });
+  stageAct(ids, { labels: { subject: s, origin: o } });
 }
 
 function updateTags(ids, wrap) {
   const tags = [...wrap.querySelectorAll("input[type=checkbox]:checked")].map(el => el.dataset.tag);
-  runAct({ act: "set-tags", ids, tags });
+  stageAct(ids, { tags });
 }
 
 function actOn(ids, action, verdict) {
-  if (confirmClusterAction(ids, action)) runAct({ act: action, ids, verdict });
-}
-
-// A refused act is shown as the program words it; a done one as "act N: what it did" with its Undo (an undo has none).
-// A refusal naming blockers (decisions that still decide a written key the other way) offers the same act with them
-// added: 1 act, run only on that click. done: what the caller does once the act ran (the retry's too).
-// Returns whether the act ran.
-let ACT_RETRY = null;
-async function runAct(body, done) {
-  const bar = document.getElementById("actBar");
-  let res, json;
-  try {
-    res = await fetch("/api/act", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    json = await res.json();
-  } catch (e) {
-    bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether the act ran. " + e;
-    return false;
-  }
-  const b = UI.ids ? BATCHES.get(UI.ids) : null;
-  if (res.ok && b) for (const u of json.units || []) b.wrote.add(u);  // the rows it wrote stay in the batch's view
-  if (!res.ok && json.blockers?.length) {
-    ACT_RETRY = { body: { ...body, ids: [...new Set([...body.ids, ...json.blockers])] }, done };
-    const named = json.blockers.map(i => "#" + i).join(", ");
-    const label = json.blockers.length > 3 ? `${json.blockers.length} more decisions` : named;
-    bar.innerHTML = `Refused: ${esc(json.error)} <button class="btn flip" onclick="runAct(ACT_RETRY.body, ACT_RETRY.done)" title="Flip again with ${named} too: 1 act, 1 Undo">Flip with ${label} too</button>`;
-  } else if (!res.ok) bar.textContent = "Refused: " + (json.error || res.status);
-  else bar.innerHTML = `act ${json.act}: ${esc(json.did)}${json.warning ? " (" + esc(json.warning) + ")" : ""} `
-    + (body.act === "undo" ? "" : `<button class="btn" onclick="runAct({ act: 'undo', undo: ${json.act} })">Undo</button>`);
-  await reloadDataset();
-  if (res.ok) done?.();
-  return res.ok;
+  if (!confirmClusterAction(ids, action)) return;
+  if (action === "retire") stageAct(ids, { retire: true });
+  else if (action === "flip") stageAct(ids, { flip: verdict });
+  else if (action === "no-train") stageAct(ids, { no_train: true });
+  else if (action === "clear-no-train") stageAct(ids, { no_train: false });
 }
 
 function act(action) {
@@ -1853,12 +2360,11 @@ function act(action) {
   const item = FILTERED[IDX];
   const note = document.getElementById("noteInput")?.value || "";
   const ids = itemIds(item);
-  if (!confirmClusterAction(ids, action)) return;
-  saveReview(ids, action, note, action !== "clear");
+  stageMark(ids, action, note, action !== "clear");
 }
 
 function cardAct(ids, action) {
-  if (confirmClusterAction(ids, action)) saveReview(ids, action, "", false);
+  stageMark(ids, action, "", false);
 }
 
 function openLightbox(src) {
@@ -2012,7 +2518,7 @@ function adapt(raw) {
       img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml,
     };
   });
-  const data = { decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
+  const data = { database_id: raw.database_id || "", decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
     recovered_eligible_count: raw.recovered_eligible_count,
     subjects: raw.subjects || [], origins: raw.origins || [], tags: raw.tags || [],
     scope_note: "Every active junk decision, read live; counts from the last refresh (all of sighting)." };
@@ -2038,6 +2544,7 @@ async function reloadDataset() {
   const raw = await res.json();
   if (!res.ok) { document.getElementById("app").textContent = "Could not load the list: " + (raw.error || res.status); return; }
   DATA = adapt(raw);
+  loadStaged(DATA.database_id);
   STATE = statesOf(DATA);
   ITEM_CACHE = {};
   KAVITA_CACHE = {};
@@ -2083,8 +2590,8 @@ function fillSeriesSel() {
 }
 
 function qMatch(c) {
-  return (UI.qstate === "all" || c.state === UI.qstate) && (UI.qseries === "all" || c.series_key === UI.qseries)
-    && (UI.qkind === "all" || c.kind === UI.qkind);
+  const stOk = UI.qstate === "all" || (UI.qstate === "staged" ? !!STAGED.queue[String(c.id)] : c.state === UI.qstate);
+  return stOk && (UI.qseries === "all" || c.series_key === UI.qseries) && (UI.qkind === "all" || c.kind === UI.qkind);
 }
 
 function renderQueue() {
@@ -2104,11 +2611,16 @@ function renderQueue() {
 }
 
 function qCardHtml(c) {
-  const sel = QSEL.has(c.id), marked = QSEL.get(c.id);
+  const sel = QSEL.has(c.id);
+  const st = STAGED.queue[String(c.id)] || null;
   const ml = c.ml ? `<span class="badge meta" title="the stored prediction (${esc(c.ml.outcome)})">ML ${esc(c.ml.verdict)} ${c.ml.prob.toFixed(2)}</span>` : "";
-  const subjOpts = (DATA?.subjects || []).map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
-  const origOpts = (DATA?.origins || []).map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join("");
-  return `<div class="g-card${sel ? " selected" : ""}" data-q="${c.id}">
+  const subjects = QDATA?.subjects || DATA?.subjects || [];
+  const origins = QDATA?.origins || DATA?.origins || [];
+  const tags = QDATA?.tags || feedbackTagsList();
+  const subjOpts = subjects.map(s => `<option value="${esc(s)}"${st?.subject === s ? " selected" : ""}>${esc(s)}</option>`).join("");
+  const origOpts = origins.map(o => `<option value="${esc(o)}"${st?.origin === o ? " selected" : ""}>${esc(o)}</option>`).join("");
+  const tagHtml = tags.map(t => `<label><input type="checkbox" data-qtag="${esc(t)}"${st?.tags?.includes(t) ? " checked" : ""} onchange="qEditMeta(${c.id}, this)" />${esc(t)}</label>`).join("");
+  return `<div class="g-card${sel ? " selected" : ""}${st ? " staged" : ""}" data-q="${c.id}">
     <label class="g-sel-wrap" title="Select"><input type="checkbox" class="g-sel" aria-label="Select question ${c.id}" ${sel ? "checked" : ""} onclick="qToggle(${c.id}, this.checked)" /></label>
     <div class="g-thumb" style="cursor:zoom-in;" title="Click: the context image" onclick="openLightbox('/api/queue/image/${c.id}/context')">
       <img loading="lazy" src="/api/queue/image/${c.id}/unit" alt="unit" onerror="this.outerHTML='No image'" />
@@ -2119,21 +2631,23 @@ function qCardHtml(c) {
         <span class="badge meta">${esc(c.kind)}</span>
         <span class="badge q-${c.state}">${QSTATES[c.state]}${c.state === "held" ? (c.unsure ? ": unsure" : ": stuck") : ""}</span>
         ${ml}
-        <span class="q-mark">${qMarkHtml(marked)}</span>
+        <span class="q-mark">${qMarkHtml(st)}</span>
       </div>
       <div class="g-title" title="${esc(c.series_key)}">${esc(c.series)}</div>
       <div style="color:var(--muted); font-size:11px;">${esc(c.reason)}</div>
       <div style="color:var(--muted); font-size:11px;">reviews ${c.reviews} · chapters ${c.chapters.join(" ") || "-"}</div>
       ${c.seams ? `<div style="font-size:11px;" title="Draw its chapter seam sheets, for a unit that needs a cut"><code>${esc(c.seams)}</code></div>` : ""}
       <div style="margin-top:4px; display:flex; gap:4px;">
-        <select class="q-subj" style="font-size:11px;"><option value="">subject</option>${subjOpts}</select>
-        <select class="q-orig" style="font-size:11px;"><option value="">origin</option>${origOpts}</select>
+        <select class="q-subj" style="font-size:11px;" onchange="qEditMeta(${c.id}, this)"><option value="">subject</option>${subjOpts}</select>
+        <select class="q-orig" style="font-size:11px;" onchange="qEditMeta(${c.id}, this)"><option value="">origin</option>${origOpts}</select>
       </div>
+      <div class="q-tags">${tagHtml}</div>
+      <div class="q-err">${st?.error ? esc(st.error) : ""}</div>
     </div>
     <div class="g-actions">
-      <button class="btn ok" onclick="qCard(${c.id}, 'content', this)">Content</button>
-      <button class="btn flip" onclick="qCard(${c.id}, 'junk', this)">Junk</button>
-      <button class="btn flag" onclick="qCard(${c.id}, 'contains junk', this)">Contains junk</button>
+      <button class="btn ok${st?.verdict === "content" ? " staged-active" : ""}" data-qv="content" onclick="qCard(${c.id}, 'content', this)">Content</button>
+      <button class="btn flip${st?.verdict === "junk" ? " staged-active" : ""}" data-qv="junk" onclick="qCard(${c.id}, 'junk', this)">Junk</button>
+      <button class="btn flag${st?.verdict === "contains junk" ? " staged-active" : ""}" data-qv="contains junk" onclick="qCard(${c.id}, 'contains junk', this)">Contains junk</button>
     </div>
   </div>`;
 }
@@ -2148,44 +2662,71 @@ function heldChapterHtml(ch, byId) {
   </div>`;
 }
 
-function qMarkHtml(marked) {
-  return marked ? `<span class="badge ${marked}">→ ${marked}</span>` : "";
+function qMarkHtml(st) {
+  return st ? `<span class="badge staged">staged: ${esc(st.verdict)}</span>` : "";
 }
 
-// the checkboxes, marks and bar repainted in place: a whole render would fetch every thumbnail again
+// the checkboxes, staged badges, dropdowns, tags, errors and bar repainted in place across all duplicate cards
 function qPaint() {
   document.querySelectorAll(".g-card[data-q]").forEach(card => {
     const id = Number(card.dataset.q);
+    const st = STAGED.queue[String(id)] || null;
     card.classList.toggle("selected", QSEL.has(id));
+    card.classList.toggle("staged", !!st);
     card.querySelector(".g-sel").checked = QSEL.has(id);
-    card.querySelector(".q-mark").innerHTML = qMarkHtml(QSEL.get(id));
+    card.querySelector(".q-mark").innerHTML = qMarkHtml(st);
+    card.querySelectorAll("button[data-qv]").forEach(b => b.classList.toggle("staged-active", st?.verdict === b.dataset.qv));
+    const subjEl = card.querySelector(".q-subj");
+    const origEl = card.querySelector(".q-orig");
+    if (subjEl && st) subjEl.value = st.subject || "";
+    if (origEl && st) origEl.value = st.origin || "";
+    if (st) {
+      card.querySelectorAll("input[data-qtag]").forEach(cb => { cb.checked = (st.tags || []).includes(cb.dataset.qtag); });
+    }
+    const errEl = card.querySelector(".q-err");
+    if (errEl) errEl.textContent = st?.error || "";
   });
-  document.getElementById("qSelBar").innerHTML = qSelBarHtml();
+  const bar = document.getElementById("qSelBar");
+  if (bar) bar.innerHTML = qSelBarHtml();
 }
 
 function qToggle(id, on) {
-  if (on) QSEL.set(id, QSEL.get(id) ?? null); else QSEL.delete(id);
+  if (on) QSEL.set(id, null); else QSEL.delete(id);
   qPaint();
 }
 
-// the bundle's members shown now: a candidate is never selected unseen
-function qSelectBundle(id) {
-  const shown = new Set([...document.querySelectorAll(".g-card[data-q]")].map(card => Number(card.dataset.q)));
-  for (const m of QDATA.items.find(c => c.id === id).bundle) if (shown.has(m) && !QSEL.has(m)) QSEL.set(m, null);
-  qPaint();
+function qReadCardMeta(card) {
+  const subject = card?.querySelector(".q-subj")?.value || null;
+  const origin = card?.querySelector(".q-orig")?.value || null;
+  const tags = canonicalTags([...card.querySelectorAll("input[data-qtag]:checked")].map(el => el.dataset.qtag));
+  return { subject, origin, tags };
 }
 
-// A selected card's button marks it; an unselected card's decides it at once.
+// Clicking a verdict stages it in localStorage; clicking the already-staged verdict toggles it off.
 function qCard(id, verdict, btn) {
-  const card = btn ? btn.closest(".g-card") : null;
-  const subj = card?.querySelector(".q-subj")?.value || null;
-  const orig = card?.querySelector(".q-orig")?.value || null;
-  const entry = [id, verdict, subj, orig];
-  if (QSEL.has(id)) { QSEL.set(id, entry); qPaint(); }
-  else qDecide([entry]);
+  const key = String(id);
+  if (STAGED.queue[key]?.verdict === verdict) {
+    delete STAGED.queue[key];
+  } else {
+    const meta = qReadCardMeta(btn.closest(".g-card"));
+    STAGED.queue[key] = { verdict, ...meta };
+  }
+  saveStaged();
+  renderStageBar();
+  qPaint();
 }
 
-// a new list or filter clears the selection: bulk decisions take only cards in view
+function qEditMeta(id, el) {
+  const key = String(id);
+  if (!STAGED.queue[key]) return;
+  const meta = qReadCardMeta(el.closest(".g-card"));
+  STAGED.queue[key] = { verdict: STAGED.queue[key].verdict, ...meta };
+  saveStaged();
+  renderStageBar();
+  qPaint();
+}
+
+// a new list or filter clears the selection: bulk staging takes only cards in view
 function qFilter(key, value) {
   UI[key] = value;
   QSEL.clear();
@@ -2195,42 +2736,24 @@ function qFilter(key, value) {
 
 function qSelBarHtml() {
   if (!QSEL.size) return "";
-  const all = [...QSEL.values()].every(v => v);
   return `<span><b>${QSEL.size}</b> selected</span>
     <button class="btn ok" onclick="qSelAll('content')">Content all</button>
     <button class="btn flip" onclick="qSelAll('junk')">Junk all</button>
     <button class="btn flag" onclick="qSelAll('contains junk')">Contains junk all</button>
-    <button class="btn primary" onclick="qDecide([...QSEL.values()])" ${all ? "" : `disabled title="Mark each selected card first"`}>Decide as marked</button>
     <button class="btn" onclick="QSEL.clear(); qPaint()">Clear selection</button>
-    <span style="color:var(--muted); font-size:11px;">a selected card's button marks it; all or none</span>`;
+    <span style="color:var(--muted); font-size:11px;">bulk-stages into Apply bar</span>`;
 }
 
 function qSelAll(verdict) {
-  if (confirm(`Decide all ${QSEL.size} selected question(s) ${verdict}?`)) qDecide([...QSEL.keys()].map(id => [id, verdict]));
-}
-
-// A refused decision is shown as the program words it and nothing is written; a done one with the chapters it readied.
-async function qDecide(items) {
-  const bar = document.getElementById("actBar");
-  let res, out;
-  try {
-    res = await fetch("/api/queue/decide", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) });
-    out = await res.json();
-  } catch (e) {
-    bar.textContent = "No reply from the server (it may have stopped for new code): reload to see whether it was decided. " + e;
-    return;
+  for (const id of QSEL.keys()) {
+    const key = String(id);
+    const cur = STAGED.queue[key];
+    STAGED.queue[key] = { verdict, subject: cur?.subject ?? null, origin: cur?.origin ?? null, tags: cur?.tags ?? [] };
   }
-  if (res.status >= 500) bar.textContent = "The server failed: reload to see whether it was decided. " + (out.error || res.status);
-  else if (!res.ok) bar.textContent = "Refused, nothing decided: " + (out.error || res.status);
-  else {
-    const lines = [`decided ${out.decided.join(" ")} as a person` + (out.ready.length ? `; chapter(s) ${out.ready.join(" ")} ready again` : "")];
-    if (out.ready_error) lines.push(`readying failed (the decision stands; Needs human shows Ready): ${out.ready_error}`);
-    if (out.warning) lines.push(out.warning);
-    bar.innerHTML = lines.map(esc).join("<br>");
-    for (const [id] of items) QSEL.delete(id);
-    reloadDataset();  // the Decisions views list the new rows
-  }
-  await loadQueue();
+  QSEL.clear();
+  saveStaged();
+  renderStageBar();
+  qPaint();
 }
 
 async function qReady(chapter) {

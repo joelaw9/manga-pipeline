@@ -10,13 +10,14 @@ refreshes the map
 (refresh.py): a full pass at start, then a tick every REFRESH_MIN when the store or the sightings moved. The list reads
 the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. An OK is the decision's
 reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-tags); Later and a note are kept in
-<paths.review>/marks.json (marks.py). The act buttons (step 2, D5) run the program's undoable acts at once
-(redecide: re-decide, retire, no-train, undo) and tag the rows an act wrote reviewed. It writes nothing else to the
+<paths.review>/marks.json (marks.py). Staged Queue decisions, Decisions acts (retire, flip, labels, feedback tags,
+no-train), and Marks (ok, later, clear + note) apply in 1 batch through POST /api/apply (batch_apply.py); Undo runs
+immediately through POST /api/undo. It writes nothing else to the
 database and never applies a schema step (db.open_database, builds=False). A 2nd daemon thread scores the units with
 images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then
 scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
-The Queue tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters,
-decides candidates as `junk decide` does and makes ready again the chapters a decision frees. The
+The Queue tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters
+and makes ready again the chapters a decision frees. The
 Status tab reads the pipeline's state, read only (dashboard.py, plan status-dashboard E1: /api/status and
 /api/status/charts/<range>); its controls (plan status-controls E2: POST /api/status/<pause|stop|resume|rebuild>)
 pause, stop and resume the automation in-process as `state pause [--stop-runs]` and `state resume` do, and rebuild
@@ -52,14 +53,14 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
-from manga_pipeline.junk import decision_store, question_store, redecide, review
+from manga_pipeline.junk import decision_store, question_store, redecide
 from scripts.human_review import (
+    batch_apply,
     dashboard,
     junk_queue,
     marks,
     recover,
     refresh,
-    reviewed,
     score,
     translate,
 )
@@ -120,21 +121,7 @@ WATCH = """SELECT (SELECT count(*) FROM sighting),
     (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step),
     (SELECT max(id) FROM decision), (SELECT max(id) FROM act)"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
-UNITS = """SELECT d.id, d.series_key, pk.key_kind, md5(pk.key_value) AS digest
-    FROM decision d
-    LEFT JOIN LATERAL (
-        SELECT dk.key_kind, dk.key_value FROM decision_key dk
-        WHERE dk.decision_id = d.id
-        ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
-        LIMIT 1
-    ) pk ON TRUE
-    WHERE d.id = ANY(%s)"""
 UNITS_MAX = 20000
-ID_MAX = 2**63 - 1
-PAIR = 2
-_SUBJ_LEN = 3
-QUEUE_ITEM_MAX = 4  # [question id, nature] or [question id, nature, subject, origin]
-ACTS = ("flip", "retire", "no-train", "clear-no-train", "undo", "set-labels", "set-tags")
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 
@@ -327,16 +314,10 @@ def ml_of(entry: score.Entry | None, image: str, meta: score.Meta | None) -> dic
     return {"status": "not_scorable", "ml_verdict": None, "prob": None, "lin_prob": None}
 
 
-def _unit_key(series_key: str, key_kind: object, digest: object, decision_id: int) -> refresh.Unit:
-    if key_kind is not None and digest is not None:
-        return (series_key, str(key_kind), str(digest))
-    return (series_key, "decision", refresh.md5(str(decision_id)))
-
-
 def units_of(cfg: config.Config, body: dict[object, object]) -> dict[str, Json]:
     """Return a batch link's units: `{ids: [decision id]}` -> `{units: {id: unit id}, missing: [id]}`."""
     raw = body.get("ids")
-    ids = [i for i in raw if type(i) is int and 0 < i <= ID_MAX] if _is_obj_list(raw) else []
+    ids = [i for i in raw if type(i) is int and 0 < i <= batch_apply.ID_MAX] if _is_obj_list(raw) else []
     if not ids or not _is_obj_list(raw) or len(ids) != len(raw):
         msg = "ids: a list of positive decision ids"
         raise TypeError(msg)
@@ -344,9 +325,9 @@ def units_of(cfg: config.Config, body: dict[object, object]) -> dict[str, Json]:
         msg = f"{len(ids)} ids: a link takes at most {UNITS_MAX}; split the list"
         raise ValueError(msg)
     with db.read_only_snapshot(cfg) as conn:
-        rows = conn.execute(UNITS, (ids,)).fetchall()
+        rows = conn.execute(batch_apply.UNITS, (ids,)).fetchall()
     found = {
-        int(r["id"]): refresh.unit_id(_unit_key(str(r["series_key"]), r["key_kind"], r["digest"], int(r["id"])))
+        int(r["id"]): refresh.unit_id(refresh.unit_key(str(r["series_key"]), r["key_kind"], r["digest"], int(r["id"])))
         for r in rows
     }
     units: dict[str, Json] = {str(i): u for i, u in found.items()}
@@ -416,6 +397,7 @@ class App:
     def dataset(self) -> dict[str, Json]:
         """Return the live list: every active decision with its stats, marks, and refresh state."""
         with db.read_only_snapshot(self.cfg) as conn:
+            database_id = db.database_id(conn)
             rows = conn.execute(LIST).fetchall()
             names = dict(conn.execute("SELECT rules_key, name FROM series WHERE rules_key IS NOT NULL").fetchall())
         result = self.refresher.result
@@ -427,7 +409,7 @@ class App:
         decision_ids: dict[str, int] = {}
         for r in rows:
             did = int(r["id"])
-            unit = _unit_key(str(r["series_key"]), r["key_kind"], r["digest"], did)
+            unit = refresh.unit_key(str(r["series_key"]), r["key_kind"], r["digest"], did)
             uid = refresh.unit_id(unit)
             units[uid] = unit
             decision_ids[uid] = did
@@ -472,6 +454,7 @@ class App:
         self._units = units
         self._decision_ids = decision_ids
         return {
+            "database_id": database_id,
             "items": items,
             "marks": cast("Json", self.marks.all()),
             "refresh": {
@@ -624,138 +607,37 @@ class App:
                 out["chapter_label"] = local.stem
         return out
 
-    def mark(self, body: object) -> dict[str, Json]:
-        """Mark units: {units: {unit id: decision id shown}, mark: ok | later | clear, note}; return their state.
-
-        ok: each decision shown gets the reviewed tag (reviewed.set_reviewed), the unit's Later goes, its note stays (a
-        note sent replaces it, as for Later);
-        later: a Later mark with the note in marks.json; clear: the tag and the unit's mark and note go. The tags change
-        in 1 write transaction (db.transaction: never beside an act's), checked there first. Returns every mark and the
-        reviewed state of the decisions shown. TypeError or ValueError for a bad body; StaleError when a unit's active
-        decision is no longer the one shown: nothing changes then.
-        """
-        units, kind, note = (body.get(k) for k in ("units", "mark", "note")) if _is_obj_dict(body) else (None,) * 3
-        shown = {str(u): d for u, d in units.items() if type(d) is int} if _is_obj_dict(units) else {}
-        if not shown or not _is_obj_dict(units) or len(shown) != len(units):
-            msg = "units: {unit id: decision id}"
-            raise TypeError(msg)
-        if kind not in ("ok", "clear", *marks.KINDS) or not isinstance(note, str):
-            msg = "mark: ok, later or clear; note: text"
-            raise TypeError(msg)
-        at = time.strftime("%Y-%m-%dT%H:%M:%S")
-        with closing(db.open_database(self.cfg, builds=False)) as conn, db.transaction(conn):
-            rows = self._shown(conn, shown)
-            if kind != "later":
-                reviewed.set_reviewed(conn, list(shown.values()), on=kind == "ok")
-
-        def change(now: dict[str, marks.Mark]) -> None:
-            for u, r in rows.items():
-                old = now.pop(u, None)
-                if kind == "clear":
-                    continue
-                kept = note or (old["note"] if old else "")
-                if kind == "later" or kept:
-                    now[u] = marks.Mark(
-                        mark="later" if kind == "later" else None,
-                        verdict=str(r["nature"]),
-                        decider=str(r["determiner"]),
-                        at=at,
-                        note=kept,
-                        decision=int(r["id"]),
-                    )
-
-        now = self.marks.apply(change)
-        return {
-            "marks": cast("Json", now),
-            "reviewed": {
-                str(r["id"]): kind == "ok" or (kind == "later" and decision_store.REVIEWED in r["tags"])
-                for r in rows.values()
-            },
-        }
-
-    def act(self, body: object) -> dict[str, Json]:
-        """Run 1 act or label/tag edit on active decisions."""
-        name = body.get("act") if _is_obj_dict(body) else None
-        if not _is_obj_dict(body) or name not in ACTS:
-            msg = f"act: one of {ACTS}"
-            raise TypeError(msg)
-        undone, raw, verdict = body.get("undo"), body.get("ids"), body.get("verdict")
-        ids = [i for i in raw if type(i) is int] if _is_obj_list(raw) else []
-        if name == "undo" and type(undone) is not int:
-            msg = "undo: an act id"
-            raise TypeError(msg)
-        if name != "undo" and (not ids or not _is_obj_list(raw) or len(ids) != len(raw)):
-            msg = "ids: a list of decision ids"
-            raise TypeError(msg)
-        if name == "flip" and (not isinstance(verdict, str) or verdict not in (*redecide.NATURES, "contains-junk")):
-            msg = f"verdict: one of {(*redecide.NATURES, 'contains-junk')}"
-            raise TypeError(msg)
+    def apply_batch(self, body: object) -> dict[str, Json]:
+        """Validate and apply staged queue, act, and mark entries in 1 request (`POST /api/apply`)."""
+        req = batch_apply.parse_request(body)
         with closing(self._writer()) as conn:
-            if name == "set-labels":
-                return self._set_labels(conn, ids, body)
-            if name == "set-tags":
-                return self._set_tags(conn, ids, body)
-            at = db.now(conn)
-            if type(undone) is int and name == "undo":
-                new = redecide.undo(conn, undone, at)
-                log.info("review tool: junk act %d undid act %d", new, undone)
-                return {"act": new, "did": f"undid act {undone}"}
-            act, did = self._run(conn, str(name), ids, str(verdict) if isinstance(verdict, str) else "", at)
-            log.info("review tool: junk act %d: %s (decisions %s)", act, did, ids)
-            out: dict[str, Json] = {"act": act, "did": did}
-            try:
-                wrote = decision_store.act_rows(conn, act, "wrote")
-                if wrote:
-                    out["units"] = [
-                        refresh.unit_id(_unit_key(str(r["series_key"]), r["key_kind"], r["digest"], int(r["id"])))
-                        for r in conn.execute(UNITS, (wrote,))
-                    ]
-                    with db.transaction(conn):
-                        reviewed.set_reviewed(conn, wrote, on=True)
-            except (ValueError, db.Error) as e:
-                log.exception("review tool: junk act %d's rows not tagged reviewed", act)
-                out["warning"] = f"its rows are not tagged reviewed: {e}"
+            out = batch_apply.apply(self.cfg, conn, self.marks, req)
+        q_out = cast("dict[str, Json]", out["queue"])
+        a_out = cast("dict[str, Json]", out["acts"])
+        m_out = cast("dict[str, Json]", out["marks"])
+        if req.queue:
+            log.info("review tool: apply queue %d item(s); chapters ready %s", len(req.queue), q_out["ready"])
+            for failure in (q_out["ready_error"], q_out["warning"]):
+                if failure:
+                    log.error("review tool: apply queue: %s", failure)
+        for created in cast("list[dict[str, Json]]", a_out["created"]):
+            log.info("review tool: junk act %s: %s", created["act"], created["did"])
+        for warning in cast("list[str]", a_out["warnings"]):
+            log.error("review tool: apply acts: %s", warning)
+        if m_out["error"]:
+            log.error("review tool: apply marks: %s", m_out["error"])
         return out
 
-    @staticmethod
-    def _set_labels(conn: db.Connection, ids: list[int], body: dict[object, object]) -> dict[str, Json]:
-        subject = body.get("subject")
-        origin = body.get("origin")
-        if subject is not None and not isinstance(subject, str):
-            msg = "subject: string or null"
+    def undo(self, body: object) -> dict[str, Json]:
+        """Undo 1 act by id: `{act: act_id}` (`POST /api/undo`)."""
+        act_id = body.get("act") if _is_obj_dict(body) else None
+        if type(act_id) is not int or not (0 < act_id <= batch_apply.ID_MAX):
+            msg = f"act: must be a positive integer <= {batch_apply.ID_MAX}"
             raise TypeError(msg)
-        if origin is not None and not isinstance(origin, str):
-            msg = "origin: string or null"
-            raise TypeError(msg)
-        with db.transaction(conn):
-            for did in ids:
-                decision_store.set_subject_origin(conn, did, subject, origin)
-        return {"did": "labels updated", "ids": cast("Json", ids)}
-
-    @staticmethod
-    def _set_tags(conn: db.Connection, ids: list[int], body: dict[object, object]) -> dict[str, Json]:
-        raw_tags = body.get("tags")
-        if not _is_obj_list(raw_tags) or not all(isinstance(t, str) for t in raw_tags):
-            msg = "tags: list of strings"
-            raise TypeError(msg)
-        tags = {str(t) for t in raw_tags}
-        if decision_store.NO_TRAIN in tags:
-            msg = "set-tags cannot set no-train; use no-train / clear-no-train"
-            raise ValueError(msg)
-        unknown = sorted(tags - set(decision_store.TAGS))
-        if unknown:
-            msg = f"unknown tag(s): {unknown}"
-            raise ValueError(msg)
-        with db.transaction(conn):
-            for did in ids:
-                old = decision_store.get(conn, did)
-                if old is None or not old.active:
-                    msg = f"decision {did} is not active"
-                    raise ValueError(msg)
-                keep = tags | {decision_store.NO_TRAIN} if decision_store.NO_TRAIN in old.tags else tags
-                ordered = [t for t in decision_store.TAGS if t in keep]
-                decision_store.set_tags(conn, did, ordered)
-        return {"did": "tags updated", "ids": cast("Json", ids)}
+        with closing(self._writer()) as conn:
+            new = redecide.undo(conn, act_id, db.now(conn))
+        log.info("review tool: junk act %d undid act %d", new, act_id)
+        return {"act": new, "did": f"undid act {act_id}"}
 
     def queue_list(self) -> junk_queue.Listing:
         """Return the Queue tab's list, read live in 1 snapshot."""
@@ -776,34 +658,6 @@ class App:
             raise StaleCodeError(msg)
         return conn
 
-    def queue_decide(self, body: dict[object, object]) -> junk_queue.Outcome:
-        """Decide questions: `{items: [[id, nature[, subject, origin]], ...]}`."""
-        raw = body.get("items")
-        if not _is_obj_list(raw) or not raw:
-            msg = "items: [[question id, nature[, subject, origin]], ...]"
-            raise TypeError(msg)
-        items: list[review.BatchItem] = []
-        for entry in raw:
-            if not _is_obj_list(entry) or not (PAIR <= len(entry) <= QUEUE_ITEM_MAX):
-                msg = "items: [[question id, nature[, subject, origin]], ...]"
-                raise TypeError(msg)
-            if type(entry[0]) is not int or not isinstance(entry[1], str):
-                msg = "items: [[question id, nature[, subject, origin]], ...]"
-                raise TypeError(msg)
-            subj = entry[2] if len(entry) >= _SUBJ_LEN and entry[2] is not None else None
-            orig = entry[3] if len(entry) >= QUEUE_ITEM_MAX and entry[3] is not None else None
-            if (subj is not None and not isinstance(subj, str)) or (orig is not None and not isinstance(orig, str)):
-                msg = "items: subject and origin must be strings or null"
-                raise TypeError(msg)
-            items.append(review.BatchItem(entry[0], review.normalize_verdict(entry[1]), subj, orig))
-        with closing(self._writer()) as conn:
-            out = junk_queue.decide(self.cfg, conn, items)
-        log.info("review tool: junk decide %s; chapters ready %s", items, out["ready"])
-        for failure in (out["ready_error"], out["warning"]):
-            if failure:
-                log.error("review tool: junk decide %s: %s", items, failure)
-        return out
-
     def queue_ready(self, body: dict[object, object]) -> dict[str, Json]:
         """Make 1 freed candidate-held chapter ready again: {chapter: id}; TypeError for a bad body."""
         chapter = body.get("chapter")
@@ -814,49 +668,6 @@ class App:
             done = junk_queue.ready(self.cfg, conn, chapter)
         log.info("review tool: chapter %d ready again", chapter)
         return {"ready": cast("Json", done)}
-
-    @staticmethod
-    def _run(conn: db.Connection, name: str, ids: list[int], verdict: str, at: str) -> tuple[int, str]:
-        if name in ("no-train", "clear-no-train"):
-            clear = name == "clear-no-train"
-            return redecide.no_train(conn, ids, at, clear=clear), f"no-train tag {'cleared' if clear else 'set'}"
-        if name == "retire":
-            return redecide.retire(conn, ids, at), "retired"
-        norm = redecide.normalize_nature(verdict)
-        return redecide.redecide(conn, ids, norm, at), f"re-decided {norm}"
-
-    @staticmethod
-    def _shown(conn: db.Connection, shown: dict[str, int]) -> dict[str, db.Row]:
-        rows: dict[str, db.Row] = {}
-        for u, did in shown.items():
-            row = conn.execute(
-                """SELECT d.id, d.series_key, d.nature, d.determiner, d.tags, d.superseded_by, d.retired_by,
-                    pk.key_kind, md5(pk.key_value) AS digest
-                FROM decision d
-                LEFT JOIN LATERAL (
-                    SELECT dk.key_kind, dk.key_value FROM decision_key dk
-                    WHERE dk.decision_id = d.id AND dk.active
-                    ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
-                    LIMIT 1
-                ) pk ON TRUE
-                WHERE d.id = %s""",
-                (did,),
-            ).fetchone()
-            active = row is not None and row["superseded_by"] is None and row["retired_by"] is None
-            if (
-                row is None
-                or not active
-                or refresh.unit_id(_unit_key(str(row["series_key"]), row["key_kind"], row["digest"], int(row["id"])))
-                != u
-            ):
-                msg = f"unit {u}'s decision changed since the page loaded: reload"
-                raise StaleError(msg)
-            rows[u] = row
-        return rows
-
-
-class StaleError(Exception):
-    """A mark's unit is no longer decided by the decision the page showed (409)."""
 
 
 class StaleCodeError(Exception):
@@ -1030,7 +841,7 @@ class Handler(BaseHTTPRequestHandler):
             self._post(parts, body if _is_obj_dict(body) else {})
         except redecide.Blocked as e:  # shown as is, with the decisions that block it (the page offers them along)
             self._json({"error": str(e), "blockers": list(e.blockers)}, 409)
-        except (StaleError, errors.Refused) as e:  # a Refused is shown as is
+        except errors.Refused as e:  # a Refused is shown as is
             self._json({"error": str(e)}, 409)
         except StaleCodeError as e:
             self._json({"error": str(e)}, 503)
@@ -1050,16 +861,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self, parts: list[str], body: dict[object, object]) -> None:
         match parts:
-            case ["api", "mark"]:
-                self._json(self.app.mark(body))
-            case ["api", "act"]:
-                self._json(self.app.act(body))
+            case ["api", "apply"]:
+                self._json(self.app.apply_batch(body))
+            case ["api", "undo"]:
+                self._json(self.app.undo(body))
             case ["api", "units"]:
                 self._json(units_of(self.app.cfg, body))
-            case ["api", "queue", ("decide" | "ready") as button]:
-                self._json(
-                    cast("Json", self.app.queue_decide(body)) if button == "decide" else self.app.queue_ready(body)
-                )
+            case ["api", "queue", "ready"]:
+                self._json(self.app.queue_ready(body))
             case ["api", "recover", uid]:
                 reply, status = self.app.recover(
                     uid, use_suwayomi=body.get("suwayomi") is True, force=body.get("force") is True

@@ -111,6 +111,9 @@ def test_queue_list_returns_open_rows_with_states_and_seams_hint(site):
     states = {c["id"]: c["state"] for c in data["items"]}
     assert states == {held: "held", stuck: "held", offered: "offered", in_review: "review", queued: "queued"}
     assert all(c["seams"] == f"junk cut --seams {c['id']}" for c in data["items"])
+    assert data["subjects"] == list(decision_store.SUBJECTS)
+    assert data["origins"] == list(decision_store.ORIGINS)
+    assert data["tags"] == list(decision_store.FEEDBACK_TAGS)
 
 
 @budget(load="db", seconds=10)
@@ -122,21 +125,28 @@ def test_queue_decide_supports_natures_labels_tags_reviewed_and_readies_chapter(
 
     status, out = _post(
         app,
-        "/api/queue/decide",
-        {"items": [[q1, "junk", "credit", "scanlator"], [q2, "contains junk", None, None]]},
+        "/api/apply",
+        {
+            "queue": [
+                {"id": q1, "verdict": "junk", "subject": "credit", "origin": "scanlator", "tags": ["hard", "bad-text"]},
+                {"id": q2, "verdict": "contains junk", "subject": None, "origin": None, "tags": []},
+            ]
+        },
     )
     assert status == 200, out
-    assert out["decided"] == [q1, q2]
-    assert out["ready"] == [ch]
-    assert out["warning"] is None
-    assert out["ready_error"] is None
-    assert len(out["decision_ids"]) == 2
+    q_out = out["queue"]
+    assert q_out["results"] == [{"id": q1, "ok": True}, {"id": q2, "ok": True}]
+    assert q_out["ready"] == [ch]
+    assert q_out["warning"] is None
+    assert q_out["ready_error"] is None
 
-    d1 = decision_store.get(conn, out["decision_ids"][0])
-    d2 = decision_store.get(conn, out["decision_ids"][1])
+    ids = [int(r[0]) for r in conn.execute("SELECT id FROM decision ORDER BY id").fetchall()]
+    assert len(ids) == 2
+    d1 = decision_store.get(conn, ids[0])
+    d2 = decision_store.get(conn, ids[1])
     assert d1 is not None
     assert (d1.nature, d1.subject, d1.origin) == ("junk", "credit", "scanlator")
-    assert decision_store.REVIEWED in d1.tags
+    assert d1.tags == ("bad-text", "hard", "reviewed")
     assert d2 is not None
     assert d2.nature == "contains junk"
     assert decision_store.REVIEWED in d2.tags
@@ -144,6 +154,45 @@ def test_queue_decide_supports_natures_labels_tags_reviewed_and_readies_chapter(
     st, att = conn.execute("SELECT status, attempts FROM chapter WHERE id = %s", (ch,)).fetchone()
     assert st == "ready"
     assert att == 0
+
+
+@budget(load="db", seconds=10)
+def test_apply_queue_filters_closed_and_refuses_intra_batch_conflict(site):
+    _cfg, conn, app, sid = site
+    q_closed = _question(conn, "S", 0x5555555555555555, flags=(True, False, 0, 0))
+    q_open = _question(conn, "S", 0x6666666666666666, flags=(True, False, 0, 0))
+    _chapter(conn, sid, [q_closed, q_open], reason=HOLD)
+    with db.transaction(conn):
+        conn.execute("UPDATE question SET closed_at = %s WHERE id = %s", (AT, q_closed))
+
+    status, out = _post(
+        app,
+        "/api/apply",
+        {
+            "queue": [
+                {"id": q_closed, "verdict": "content"},
+                {"id": q_open, "verdict": "junk", "tags": ["hard"]},
+            ]
+        },
+    )
+    assert status == 200
+    by_id = {r["id"]: r for r in out["queue"]["results"]}
+    assert by_id[q_closed]["ok"] is False
+    assert "not open" in by_id[q_closed]["error"]
+    assert by_id[q_open]["ok"] is True
+
+    # Conflicting verdicts on matching questions in the same batch fail both without writing.
+    q_a = _question(conn, "S", 0x7777777777777770, flags=(True, False, 0, 0))
+    q_b = _question(conn, "S", 0x7777777777777771, flags=(True, False, 0, 0))
+    _chapter(conn, sid, [q_a, q_b], reason=HOLD)
+    status, out = _post(
+        app,
+        "/api/apply",
+        {"queue": [{"id": q_a, "verdict": "junk"}, {"id": q_b, "verdict": "content"}]},
+    )
+    assert status == 200
+    assert all(not r["ok"] and "conflicts" in r["error"] for r in out["queue"]["results"])
+    assert conn.execute("SELECT count(*) FROM decision").fetchone()[0] == 1
 
 
 @budget(load="db", seconds=10)
@@ -155,7 +204,7 @@ def test_queue_ready_refuses_when_held_question_still_open_and_succeeds_after_de
     status, _ = _post(app, "/api/queue/ready", {"chapter": ch})
     assert status == 409
 
-    status, _ = _post(app, "/api/queue/decide", {"items": [[q1, "content"]]})
+    status, _ = _post(app, "/api/apply", {"queue": [{"id": q1, "verdict": "content"}]})
     assert status == 200
     assert conn.execute("SELECT status FROM chapter WHERE id = %s", (ch,)).fetchone()[0] == "ready"
 
@@ -175,7 +224,7 @@ def test_queue_recognizes_and_readies_d18_offer_conflict_holds(site):
     status, _ = _post(app, "/api/queue/ready", {"chapter": ch})
     assert status == 409
 
-    status, out = _post(app, "/api/queue/decide", {"items": [[q1, "junk"]]})
+    status, out = _post(app, "/api/apply", {"queue": [{"id": q1, "verdict": "junk"}]})
     assert status == 200
-    assert out["ready"] == [ch]
+    assert out["queue"]["ready"] == [ch]
     assert conn.execute("SELECT status FROM chapter WHERE id = %s", (ch,)).fetchone()[0] == "ready"

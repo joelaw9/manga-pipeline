@@ -76,6 +76,7 @@ UNIT_KINDS = ("leaf", "block", "page_end", "spot")
 FOUND_BY = ("search", "spot")
 NO_TRAIN = "no-train"
 REVIEWED = "reviewed"
+FEEDBACK_TAGS: tuple[str, ...] = tuple(t for t in TAGS if t not in (NO_TRAIN, REVIEWED))
 ML = "ml"
 AGREEMENT = "agreement"
 AGREE_SERIES = 2

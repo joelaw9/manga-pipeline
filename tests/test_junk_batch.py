@@ -424,6 +424,40 @@ def test_decide_batch_records_mixed_verdicts_and_labels_across_series_in_one_tra
 
 
 @budget(load="db")
+def test_decide_batch_tags_validation_and_split_open(site):
+    """BatchItem.tags validates feedback tags (refused on unsure / non-feedback) and split_open separates closed."""
+    cfg, conn = site
+    c1 = Series(cfg, conn, "A").question(FAR[0])
+    c2 = Series(cfg, conn, "A").question(FAR[1])
+    c3 = Series(cfg, conn, "A").question(FAR[2])
+    review.listing(conn, cfg, "r1")
+
+    for bad_item in (
+        review.BatchItem(c1, "unsure", tags=("hard",)),
+        review.BatchItem(c1, "junk", tags=("reviewed",)),
+        review.BatchItem(c1, "junk", tags=("no-train",)),
+        review.BatchItem(c1, "junk", tags=("bogus",)),
+    ):
+        with pytest.raises(errors.Refused):
+            review.decide_batch(conn, [bad_item], "r1", AT)
+    assert one(conn, "SELECT count(*) FROM decision") == 0
+
+    written = review.decide_batch(conn, [review.BatchItem(c1, "junk", tags=("hard", "bad-text"))], "r1", AT)
+    d1 = decision_store.get(conn, written[0])
+    assert d1 is not None
+    assert d1.tags == ("bad-text", "hard")
+
+    opened, refused = review.split_open(conn, [c1, c2, 999999], "r1")
+    assert [r.id for r in opened] == [c2]
+    assert set(refused) == {c1, 999999}
+    assert "not open" in refused[c1]
+    assert "no such question" in refused[999999]
+    with pytest.raises(errors.Refused, match="named twice"):
+        review.split_open(conn, [c2, c2], "r1")
+    assert c3 > 0
+
+
+@budget(load="db")
 def test_decide_batch_is_atomic_and_refuses_duplicates_and_bad_tokens(site):
     """Duplicate IDs, closed IDs or bad tokens refuse the entire batch with nothing written."""
     cfg, conn = site
