@@ -15,7 +15,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, names
-from manga_pipeline.junk import decision_store, dossier_store, ml_scorer, ocr, store
+from manga_pipeline.junk import decision_store, dossier_store, marks, ml_scorer, ocr, store
 from scripts import archive_regression_packs as archiver
 
 from tests import base_cfg, builders, e2e_regression
@@ -1190,3 +1190,100 @@ def test_e2e_stop_for_human_resume_and_journal_replay(tmp_path):
     )
     assert replayed_rep["passed"] is True
     assert replayed_rep["series"][0]["junk"] == 1
+
+
+@budget(load="db")
+def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
+    """Band oracle entries are re-signed from unit.png, and --resume rejects conflicting flags / missing token."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    band_png = credit_page()
+    expected_sig = images.sig_to_str(images.signature(Image.open(io.BytesIO(band_png))))
+    band_dir = Path(src_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR / "b1"
+    band_dir.mkdir(parents=True, exist_ok=True)
+    (band_dir / "unit.png").write_bytes(band_png)
+
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
+        with db.transaction(conn):
+            store.upsert(
+                conn,
+                [
+                    {
+                        "series_key": "Old Rules Key",
+                        "kind": "band",
+                        "key": "1234567890abcdef|0.5",
+                        "verdict": "junk",
+                        "decider": "human",
+                        "decided_at": "2026-01-01T00:00:00Z",
+                        "source": "review",
+                        "images": "b1",
+                    }
+                ],
+            )
+            # Also seed a superseded legacy decision on the target series (guards restore_and_convert CHECK).
+            new_id = int(
+                db.one_row(
+                    conn,
+                    """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
+                    VALUES ('Old Rules Key', 'page', '9999000099990000|0.7', 'junk', 'human',
+                            '2026-01-02T00:00:00Z', 'review')
+                    RETURNING id""",
+                )[0]
+            )
+            conn.execute(
+                """INSERT INTO junk_decision
+                    (series_key, kind, key, verdict, decider, decided_at, source, superseded_by)
+                VALUES ('Old Rules Key', 'page', '9999000099990000|0.7', 'keep', 'human',
+                        '2026-01-01T00:00:00Z', 'review', %s)""",
+                (new_id,),
+            )
+    out_dir = tmp_path / "regression"
+    archiver.archive_packs(
+        src_cfg,
+        out_dir,
+        ml_model="",
+        specs=(archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ()),),
+    )
+    dst_cfg = builders.site_cfg(tmp_path / "dst")
+    dst_decided = tmp_path / "dst_decided"
+    dst_decided.mkdir()
+    with closing(db.connect(dst_cfg)) as dst_conn:
+        e2e_regression.restore_and_convert(dst_conn, out_dir / "knowledge", dst_decided, ["Old Rules Key"])
+        left = dst_conn.execute("SELECT count(*) FROM decision WHERE series_key = 'Old Rules Key'").fetchone()
+        assert left is not None
+        assert int(left[0]) == 0
+    oracle = json.loads((out_dir / "knowledge" / archiver.ORACLE_FILE).read_text(encoding="utf-8"))
+    band_entries = [d for d in oracle["series"][str(sid)]["series_decisions"] if d["kind"] == "band"]
+    assert len(band_entries) == 1
+    assert band_entries[0]["key"] == expected_sig
+
+    with pytest.raises(ValueError, match="Claude token"):
+        e2e_regression.run_e2e(
+            out_dir,
+            base_cfg(),
+            e2e_regression.RunOptions(resume_dir=tmp_path, use_claude=True, claude_token=None),
+        )
+    with pytest.raises(ValueError, match="--resume cannot be combined"):
+        e2e_regression.run_e2e(
+            out_dir,
+            base_cfg(),
+            e2e_regression.RunOptions(resume_dir=tmp_path, journal_path=tmp_path / "j.json"),
+        )
+
+
+@budget(load="pure")
+def test_keys_match_uses_same_variant_for_spot_templates():
+    """Spot template keys match perceptually via marks.same_variant, matching question_store."""
+    arr = np.full((12, 12), 200, dtype=np.uint8)
+    arr[2:10, 2:10] = 20
+    buf_a = io.BytesIO()
+    Image.fromarray(arr, mode="L").save(buf_a, format="PNG")
+    tpl_a = marks.Template.from_png(buf_a.getvalue())
+    arr_b = arr.copy()
+    arr_b[3, 3] = 25
+    buf_b = io.BytesIO()
+    Image.fromarray(arr_b, mode="L").save(buf_b, format="PNG")
+    tpl_b = marks.Template.from_png(buf_b.getvalue())
+    key_a, key_b = tpl_a.key_text(), tpl_b.key_text()
+    assert key_a != key_b
+    assert e2e_regression.keys_match("template", key_a, key_b) is True

@@ -1,9 +1,11 @@
 """Decision journal export and replay over the redesigned junk decision store (D5.6).
 
-Exports active decisions (non-geometry before geometry, with `resolves` serialized by target key),
-explicit retirements, and optional `decided/` image folders. Replays a journal idempotently in 3
-passes inside 1 transaction: non-geometry decisions, geometry decisions (remapping `resolves` by
-target key), and retirements. Shared by `tests/e2e_regression.py` and Phase 8b's live cutover.
+Exports active non-`import` decisions (non-geometry before geometry, with `resolves` serialized by
+target key and original `decided_at`), explicit retirements, and optional `decided/` image folders.
+Note: in-place `set_tags`/`set_subject_origin`/`set_reviewed` edits preserve `decision.id`, so a
+full export (`--since-decision-id 0`) is required to capture them. Replays a journal idempotently
+in 3 passes inside 1 transaction: non-geometry decisions, geometry decisions (remapping `resolves`
+by target key), and retirements. Shared by `tests/e2e_regression.py` and Phase 8b's cutover script.
 
 Usage, from the project root:
     python -m scripts.junk_journal export --out FILE [--config PATH] [--since-decision-id N] [--since-act-id N]
@@ -29,7 +31,8 @@ type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 _ACTIVE_SQL = """SELECT id, series_key, nature, determiner, subject, origin, tags, command,
         found_by, resolves, images, decided_at, geometry
     FROM decision
-    WHERE active AND id > %s AND (%s::text[] IS NULL OR series_key = ANY(%s::text[]))
+    WHERE active AND determiner <> 'import' AND id > %s
+      AND (%s::text[] IS NULL OR series_key = ANY(%s::text[]))
     ORDER BY (geometry IS NOT NULL), id"""
 _RETIRED_SQL = """SELECT id, series_key, retired_by
     FROM decision
@@ -91,6 +94,7 @@ class _DecideEntry:
     keys: tuple[decision_store.KeySpec, ...]
     resolves_key: _ResolvesKey | None
     images: str | None
+    decided_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -135,9 +139,17 @@ def _primary_unit_key(keys: Sequence[decision_store.KeySpec]) -> decision_store.
     return None
 
 
+def _check_images_folder(folder: str, label: str) -> str:
+    if folder in ("", ".", "..") or "/" in folder or "\\" in folder or Path(folder).name != folder:
+        msg = f"{label}: invalid images folder name {folder!r}"
+        raise ValueError(msg)
+    return folder
+
+
 def _copy_image_folder(src_root: Path | None, dst_root: Path | None, folder: str | None) -> None:
     if src_root is None or dst_root is None or not folder:
         return
+    _check_images_folder(folder, "images")
     src = src_root / folder
     dst = dst_root / folder
     if src.is_dir() and not dst.exists():
@@ -198,6 +210,7 @@ def export_journal(conn: db.Connection, opts: ExportOptions | None = None) -> di
                 "keys": [_key_to_json(k) for k in keys],
                 "resolves_key": _resolves_key_json(conn, None if r["resolves"] is None else int(r["resolves"])),
                 "images": images_dir,
+                "decided_at": str(r["decided_at"]),
             }
         )
 
@@ -281,7 +294,7 @@ def _parse_decide_entry(raw: dict[object, object], idx: int) -> _DecideEntry:
         msg = f"{label}.nature: invalid {nature!r}"
         raise ValueError(msg)
     determiner = _req_str(raw.get("determiner"), f"{label}.determiner")
-    if determiner not in decision_store.DECIDERS:
+    if determiner not in decision_store.DECIDERS or determiner == "import":
         msg = f"{label}.determiner: invalid {determiner!r}"
         raise ValueError(msg)
     subject = _opt_str(raw.get("subject"), f"{label}.subject")
@@ -311,6 +324,9 @@ def _parse_decide_entry(raw: dict[object, object], idx: int) -> _DecideEntry:
     if found_by is not None and found_by not in decision_store.FOUND_BY:
         msg = f"{label}.found_by: invalid {found_by!r}"
         raise ValueError(msg)
+    images_dir = _opt_str(raw.get("images"), f"{label}.images")
+    if images_dir is not None:
+        _check_images_folder(images_dir, f"{label}.images")
     return _DecideEntry(
         series_key=sk,
         nature=nature,
@@ -323,7 +339,8 @@ def _parse_decide_entry(raw: dict[object, object], idx: int) -> _DecideEntry:
         geometry=geometry,
         keys=_parse_keys(raw.get("keys"), f"{label}.keys"),
         resolves_key=_parse_resolves_key(raw.get("resolves_key"), f"{label}.resolves_key"),
-        images=_opt_str(raw.get("images"), f"{label}.images"),
+        images=images_dir,
+        decided_at=_opt_str(raw.get("decided_at"), f"{label}.decided_at"),
     )
 
 
@@ -390,6 +407,47 @@ def _update_in_place(
         state.copied_images.add(entry.images)
 
 
+def _reconcile_written_tags(
+    conn: db.Connection,
+    new_id: int,
+    entry: _DecideEntry,
+    act_id: int,
+) -> None:
+    """Undo `_inherited_tags` additions when a journal entry explicitly clears `no-train` or `reviewed`."""
+    written = decision_store.get(conn, new_id)
+    if written is None or written.tags == entry.tags:
+        return
+    cur_id = new_id
+    if (
+        (decision_store.NO_TRAIN in written.tags) != (decision_store.NO_TRAIN in entry.tags)
+        and written.determiner != decision_store.ML
+        and written.found_by != "search"
+    ):
+        cur_id = decision_store.set_no_train(conn, cur_id, on=decision_store.NO_TRAIN in entry.tags, act_id=act_id)
+        written = decision_store.get(conn, cur_id)
+        if written is None:
+            return
+    if written.tags != entry.tags and (decision_store.NO_TRAIN in written.tags) == (
+        decision_store.NO_TRAIN in entry.tags
+    ):
+        decision_store.set_tags(conn, cur_id, entry.tags)
+
+
+def _record_superseded(
+    conn: db.Connection,
+    state: _ReplayState,
+    sup_ids: Sequence[int],
+    new_nature: str,
+) -> None:
+    for old_id in sup_ids:
+        old = decision_store.get(conn, old_id)
+        if old is None:
+            continue
+        pk = _primary_unit_key(decision_store.keys_of(conn, old_id))
+        kk, kv = (pk.key_kind, pk.key_value) if pk is not None else ("", "")
+        state.superseded.append(SupersededEntry(old.series_key, kk, kv, old.id, old.nature, new_nature))
+
+
 def _apply_one_decide(
     conn: db.Connection,
     state: _ReplayState,
@@ -439,7 +497,7 @@ def _apply_one_decide(
         series_key=entry.series_key,
         nature=entry.nature,
         determiner=entry.determiner,
-        decided_at=state.at,
+        decided_at=entry.decided_at if entry.decided_at is not None else state.at,
         keys=entry.keys,
         subject=entry.subject,
         origin=entry.origin,
@@ -450,11 +508,12 @@ def _apply_one_decide(
         images=entry.images,
         geometry=entry.geometry,
     )
-    decision_store.upsert(conn, write, act_id=act_id, supersede=True)
-    if existing is not None:
-        state.superseded.append(
-            SupersededEntry(entry.series_key, pk.key_kind, pk.key_value, existing.id, existing.nature, entry.nature)
-        )
+    res = decision_store.upsert(conn, write, act_id=act_id, supersede=True)
+    if res.decision_id is None:
+        state.skipped += 1
+        return
+    _reconcile_written_tags(conn, res.decision_id, entry, act_id)
+    _record_superseded(conn, state, res.superseded_ids, entry.nature)
     state.applied += 1
     if entry.images:
         state.copied_images.add(entry.images)
@@ -530,7 +589,12 @@ def main(argv: list[str] | None = None) -> int:
     exp = sub.add_parser("export", help="export active decisions and retirements to JSON")
     exp.add_argument("--config", help="config file (default: config.yaml)")
     exp.add_argument("--out", type=Path, required=True, help="output journal JSON path")
-    exp.add_argument("--since-decision-id", type=int, default=0)
+    exp.add_argument(
+        "--since-decision-id",
+        type=int,
+        default=0,
+        help="only export decisions with id > N (0 captures in-place tag/label edits too)",
+    )
     exp.add_argument("--since-act-id", type=int, default=0)
     exp.add_argument("--series", action="append", default=None, help="limit to rules_key (repeatable)")
     exp.add_argument("--decided-src", type=Path, default=None)
@@ -570,6 +634,11 @@ def main(argv: list[str] | None = None) -> int:
         f"retired={report.retired} skipped={report.skipped} "
         f"superseded={len(report.superseded)} unresolved_resolves={len(report.unresolved_resolves)}\n"
     )
+    for sup in report.superseded:
+        sys.stdout.write(
+            f"  superseded {sup.series_key} {sup.key_kind}={sup.key_value}: "
+            f"id={sup.old_id} {sup.old_nature} -> {sup.new_nature}\n"
+        )
     return 0
 
 

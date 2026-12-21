@@ -59,6 +59,7 @@ from manga_pipeline.junk import (
     convert_decisions,
     decision_store,
     dossier_store,
+    marks,
     ml_scorer,
     propose,
     question_store,
@@ -397,12 +398,6 @@ def restore_and_convert(
                 """UPDATE decision SET resolves = NULL
                 WHERE resolves IN (SELECT id FROM decision WHERE series_key = ANY(%s))""",
                 (keys,),
-            )
-            conn.execute(
-                """UPDATE decision SET superseded_by = NULL
-                WHERE series_key = ANY(%s)
-                   OR superseded_by IN (SELECT id FROM decision WHERE series_key = ANY(%s))""",
-                (keys, keys),
             )
             conn.execute(
                 """DELETE FROM embedding
@@ -753,12 +748,17 @@ def _oracle_nature(dec: Mapping[str, Any]) -> str:
     return raw
 
 
-def _keys_match(key_kind: str, a: str, b: str) -> bool:
+def keys_match(key_kind: str, a: str, b: str) -> bool:
+    """Return True if oracle key `a` matches open question / dossier key `b` under `key_kind`."""
     try:
         if key_kind == "signature":
             return images.matches(images.sig_from_str(a), images.sig_from_str(b))
         if key_kind == "template":
-            return a == b
+            if a == b:
+                return True
+            if "|" not in a and "|" not in b:
+                return bool(marks.same_variant(marks.Template.from_key(a), marks.Template.from_key(b)))
+            return False
     except (ValueError, OSError):
         return False
     return a == b
@@ -792,7 +792,7 @@ def _match_oracle_question(
         for dec in ser_oracle.get(bucket, []):
             d_kk = _oracle_key_kind(dec)
             d_kv = str(dec.get("key", ""))
-            if any(kk == d_kk and _keys_match(kk, d_kv, kv) for kk, kv in qkeys):
+            if any(kk == d_kk and keys_match(kk, d_kv, kv) for kk, kv in qkeys):
                 return dict(dec)
     return None
 
@@ -964,7 +964,7 @@ def _check_one_must_catch(
             ju.nature == "junk"
             and ju.resolution == "removed"
             and ju.key_kind == "signature"
-            and _keys_match("signature", sig_val, ju.key_value)
+            and keys_match("signature", sig_val, ju.key_value)
             for ju in judged
         )
     removed_spans = _removed_canvas_spans(conn, ch_id, ops)
@@ -2039,8 +2039,15 @@ def _init_scratch_db(
             )
             _log(
                 f"Replayed journal {opts.journal_path}: applied={jrep.applied} updated={jrep.updated} "
-                f"retired={jrep.retired} skipped={jrep.skipped} superseded={len(jrep.superseded)}"
+                f"retired={jrep.retired} skipped={jrep.skipped} superseded={len(jrep.superseded)} "
+                f"unresolved_resolves={len(jrep.unresolved_resolves)}"
             )
+            for sup in jrep.superseded[:20]:
+                _log(
+                    f"  superseded {sup.series_key} {sup.key_kind}={sup.key_value}: {sup.old_nature}->{sup.new_nature}"
+                )
+            for unres in jrep.unresolved_resolves[:20]:
+                _log(f"  unresolved resolves_key: {unres}")
     _log(
         f"Seeded scratch DB in {time.monotonic() - t0:.1f}s: "
         f"decisions={restored.get('decision', 0)}, "
@@ -2251,9 +2258,6 @@ def _prepare_run(regression_dir: Path, opts: RunOptions) -> _PreparedRun:
         raise ValueError(msg)
     eff_ml_model = str(manifest.get("ml_model_id", "")) if opts.ml_model is None else opts.ml_model
     eff_db_name = opts.db_name or f"mp_test_e2e_{os.getpid()}"
-    if opts.use_claude and not opts.claude_token:
-        msg = "--claude requires a Claude token (config junk.claude_token or --claude-token-env)"
-        raise ValueError(msg)
     return _PreparedRun(
         manifest=manifest,
         oracle_data=oracle_data,
@@ -2268,7 +2272,8 @@ def _prepare_run(regression_dir: Path, opts: RunOptions) -> _PreparedRun:
 def _load_resume_prep(scratch_dir: Path) -> tuple[Path, _PreparedRun, dict[str, Any]]:
     saved = _load_json(scratch_dir / STATE_FILE)
     regression_dir = Path(str(saved["regression_dir"]))
-    oracle_data = _load_json(regression_dir / "knowledge" / archiver.ORACLE_FILE)
+    oracle_path = regression_dir / "knowledge" / archiver.ORACLE_FILE
+    oracle_data = _load_json(oracle_path)
     manifest = _load_json(regression_dir / archiver.MANIFEST_FILE)
     prep = _PreparedRun(
         manifest=manifest,
@@ -2277,7 +2282,7 @@ def _load_resume_prep(scratch_dir: Path) -> tuple[Path, _PreparedRun, dict[str, 
         eff_ml_model=str(saved["ml_model"]),
         eff_db_name=str(saved["db_name"]),
         manifest_sha256=str(saved["manifest_sha256"]),
-        oracle_sha256=str(saved["oracle_sha256"]),
+        oracle_sha256=archiver.sha256_file(oracle_path),
     )
     return regression_dir, prep, saved
 
@@ -2375,6 +2380,15 @@ def _paused_report(
     return rep
 
 
+def _validate_run_opts(opts: RunOptions) -> None:
+    if opts.use_claude and not opts.claude_token:
+        msg = "--claude requires a Claude token (config junk.claude_token or --claude-token-env)"
+        raise ValueError(msg)
+    if opts.resume_dir is not None and (opts.journal_path is not None or opts.keep_series_decisions):
+        msg = "--resume cannot be combined with --journal or --keep-series-decisions"
+        raise ValueError(msg)
+
+
 def run_e2e(
     regression_dir: Path,
     machine_cfg: config.Config,
@@ -2382,6 +2396,7 @@ def run_e2e(
 ) -> dict[str, Any]:
     """Run the full isolated E2E pipeline (or `--resume` a paused scratch dir); return structured report."""
     opts = opts or RunOptions()
+    _validate_run_opts(opts)
     t0 = time.monotonic()
     started_at = datetime.now(UTC).isoformat(timespec="seconds")
     selection = _selection_label(opts)

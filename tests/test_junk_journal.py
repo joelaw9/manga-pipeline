@@ -247,3 +247,115 @@ def test_journal_validation_and_cli_export_replay(tmp_path: Path) -> None:
     assert junk_journal.main(["replay", "--config", dst_path, "--journal", str(jpath)]) == 0
     with closing(db.connect(dst_cfg)) as dst:
         assert decision_store.active_on(dst, "S", "signature", SIG_A) is not None
+
+
+@budget(load="db")
+def test_journal_import_excluded_ml_blocked_secondary_supersede_and_tag_clear(tmp_path: Path) -> None:
+    src_cfg = adopted(tmp_path / "src")
+    dst_cfg = adopted(tmp_path / "dst")
+    with closing(db.connect(src_cfg)) as src, closing(db.connect(dst_cfg)) as dst:
+        # Insert an `import` row directly via SQL (upsert refuses it per D59).
+        with db.transaction(src):
+            act = decision_store.new_act(src, "seed import", AT)
+            imp_id = int(
+                db.one_row(
+                    src,
+                    """INSERT INTO decision
+                        (series_key, nature, determiner, tags, decided_at, written_by)
+                    VALUES ('S', 'junk', 'import', '{}', %s, %s) RETURNING id""",
+                    (AT, act),
+                )[0]
+            )
+            src.execute(
+                """INSERT INTO decision_key
+                    (decision_id, series_key, key_kind, key_value, active)
+                VALUES (%s, 'S', 'signature', %s, TRUE)""",
+                (imp_id, SIG_A),
+            )
+        exported_imp = junk_journal.export_journal(src)
+        assert exported_imp["entries"] == []
+        bad_imp = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "junk",
+                    "determiner": "import",
+                    "keys": [{"key_kind": "signature", "key_value": SIG_A, "unit_height": None}],
+                }
+            ],
+        }
+        with pytest.raises(ValueError, match="determiner"):
+            junk_journal.replay_journal(dst, bad_imp)
+
+        # Path traversal in `images` is rejected.
+        bad_img = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "junk",
+                    "determiner": "human",
+                    "images": "../evil",
+                    "keys": [{"key_kind": "signature", "key_value": SIG_A, "unit_height": None}],
+                }
+            ],
+        }
+        with pytest.raises(ValueError, match="images"):
+            junk_journal.replay_journal(dst, bad_img)
+
+        # ML entry colliding with an existing human row is skipped (not falsely applied/superseded).
+        _upsert(
+            dst,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="content",
+                determiner="human",
+                decided_at=AT,
+                tags=("no-train", "reviewed"),
+                keys=(decision_store.KeySpec("signature", SIG_B),),
+            ),
+        )
+        ml_journal = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "junk",
+                    "determiner": "ml",
+                    "keys": [{"key_kind": "signature", "key_value": SIG_B, "unit_height": None}],
+                }
+            ],
+        }
+        rep_ml = junk_journal.replay_journal(dst, ml_journal)
+        assert (rep_ml.applied, rep_ml.skipped, len(rep_ml.superseded)) == (0, 1, 0)
+
+        # Option A secondary-key supersession + clearing inherited no-train/reviewed on replay 1 + decided_at kept.
+        orig_ts = "2026-02-03T04:05:06Z"
+        multi_journal = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "content",
+                    "determiner": "human",
+                    "tags": [],
+                    "decided_at": orig_ts,
+                    "keys": [
+                        {"key_kind": "signature", "key_value": SIG_C, "unit_height": None},
+                        {"key_kind": "signature", "key_value": SIG_B, "unit_height": None},
+                    ],
+                }
+            ],
+        }
+        rep_multi = junk_journal.replay_journal(dst, multi_journal)
+        assert (rep_multi.applied, len(rep_multi.superseded)) == (1, 1)
+        assert rep_multi.superseded[0].key_value == SIG_B
+        row_c = decision_store.active_on(dst, "S", "signature", SIG_C)
+        assert row_c is not None
+        assert row_c.tags == ()
+        assert row_c.decided_at == orig_ts

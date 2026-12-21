@@ -25,7 +25,7 @@ import yaml
 from manga_pipeline import archive, config, db, names
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.junk import ml_scorer
+from manga_pipeline.junk import convert_decisions, ml_scorer
 
 SCHEMA_VERSION = 1
 MANIFEST_FILE = "manifest.json"
@@ -399,8 +399,6 @@ _LEGACY_KEY_KIND: dict[str, str] = {
     "probe": "signature",
     "logo": "template",
     "badge": "template",
-    "frame": "frame",
-    "cut": "cut",
 }
 
 
@@ -410,19 +408,39 @@ def _legacy_nature(verdict: str, mixed_note: object) -> str:
     return "content" if verdict == "keep" else "junk"
 
 
-def _export_decided_folders(cfg: config.Config, knowledge_dir: Path, folders: Sequence[str]) -> int:
+def _export_decided_folders(cfg: config.Config, knowledge_dir: Path, folders: Sequence[str]) -> tuple[int, list[str]]:
     """Copy existing `candidates/decided/<folder>` dirs referenced by legacy decisions into `knowledge/decided/`."""
     src_root = config.abs_path(cfg["paths"]["candidates"]) / DECIDED_DIR
+    if folders and not src_root.is_dir():
+        msg = f"decided source folder missing: {src_root}"
+        raise FileNotFoundError(msg)
     dst_root = knowledge_dir / DECIDED_DIR
     dst_root.mkdir(parents=True, exist_ok=True)
     copied = 0
+    missing: list[str] = []
     for folder in folders:
         src = src_root / folder
         if not src.is_dir():
+            missing.append(folder)
             continue
         shutil.copytree(src, dst_root / folder, dirs_exist_ok=True)
         copied += 1
-    return copied
+    return copied, missing
+
+
+def _resign_oracle_bands(
+    knowledge_dir: Path,
+    band_images: Sequence[tuple[OracleDecision, str]],
+) -> int:
+    """Re-sign `kind='band'` oracle entries from copied `unit.png` via `convert_decisions.read_band_sig`."""
+    decided_root = knowledge_dir / DECIDED_DIR
+    resigned = 0
+    for entry, folder in band_images:
+        sig, drop, _ = convert_decisions.read_band_sig(decided_root / folder / "unit.png")
+        if drop is None and sig is not None:
+            entry["key"] = sig
+            resigned += 1
+    return resigned
 
 
 def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str) -> list[str]:
@@ -564,6 +582,7 @@ def _load_series_rows(
     dict[int, list[FetchedEntry]],
     dict[int, list[db.Row]],
     dict[str, tuple[list[OracleDecision], list[OracleDecision]]],
+    list[tuple[OracleDecision, str]],
 ]:
     """Load all DB state for `specs` inside the caller's single read-only snapshot."""
     sids = [s.prod_series_id for s in specs]
@@ -638,13 +657,21 @@ def _load_series_rows(
         files_by_series[spec.prod_series_id] = rows
 
     rules_keys = [str(series_rows[sid]["rules_key"]) for sid in sids]
+    decisions, band_images = _load_oracle_decisions(conn, rules_keys)
+    return series_rows, source_ids, fetched, files_by_series, decisions, band_images
+
+
+def _load_oracle_decisions(
+    conn: db.Connection, rules_keys: Sequence[str]
+) -> tuple[dict[str, tuple[list[OracleDecision], list[OracleDecision]]], list[tuple[OracleDecision, str]]]:
     decisions: dict[str, tuple[list[OracleDecision], list[OracleDecision]]] = {rk: ([], []) for rk in rules_keys}
+    band_images: list[tuple[OracleDecision, str]] = []
     for r in conn.execute(
-        """SELECT series_key, kind, key, verdict, decider, chain, credit, bundle, mixed_note
+        """SELECT series_key, kind, key, verdict, decider, chain, credit, bundle, mixed_note, images
         FROM junk_decision
         WHERE series_key = ANY(%s) AND superseded_by IS NULL AND retired_by IS NULL
         ORDER BY id""",
-        (rules_keys,),
+        (list(rules_keys),),
     ):
         kind = str(r["kind"])
         verdict = str(r["verdict"])
@@ -659,13 +686,14 @@ def _load_series_rows(
             "credit": bool(r["credit"]),
             "bundle": bool(r["bundle"]),
         }
+        if kind == "band" and r["images"] is not None:
+            band_images.append((entry, str(r["images"])))
         non_ml, ml_list = decisions[str(r["series_key"])]
         if entry["decider"] == "ml":
             ml_list.append(entry)
         else:
             non_ml.append(entry)
-
-    return series_rows, source_ids, fetched, files_by_series, decisions
+    return decisions, band_images
 
 
 def _build_series_entry(
@@ -753,9 +781,14 @@ def archive_packs(
 
     with db.read_only_snapshot(cfg) as conn:
         archived_at = db.now(conn)
-        series_rows, source_ids, fetched, files_by_series, decisions = _load_series_rows(conn, specs)
+        series_rows, source_ids, fetched, files_by_series, decisions, band_images = _load_series_rows(conn, specs)
         decided_folders = _export_knowledge(conn, knowledge_dir, clip_sha)
-    _export_decided_folders(cfg, knowledge_dir, decided_folders)
+    _, missing_folders = _export_decided_folders(cfg, knowledge_dir, decided_folders)
+    if missing_folders:
+        sys.stderr.write(
+            f"Warning: {len(missing_folders)} referenced decided/ folder(s) missing: {missing_folders[:10]}\n"
+        )
+    _resign_oracle_bands(knowledge_dir, band_images)
 
     series_entries: list[SeriesEntry] = []
     packs_map: dict[str, list[int]] = {}
