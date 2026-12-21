@@ -3,8 +3,8 @@
 Implements Phase 4.2 resolution rules (`junk-redesign-spec.md` "Outcome" / `phase4/plan.md` §2):
 - `ground == "own"` (`block`, `leaf`, passing remembered `cut` placement): `removed` (`remove_rows`).
 - `ground == "plain"` (paint template or spot overlay): `blanked` (under paint mask for template, padded box for spot).
-  Per Decision 4.10, `paint_mask_covers_search` is enforced on `ground == "art"` (`infill`) and future stored/resolver
-  paint masks only, not legacy `badges._mark_paint` plain-ground blanks.
+  Per Decision 4.10, plain-ground masks from `badges.find` are not gated by `paint_mask_covers_search`; when stored or
+  resolver paint masks are added (Phase 5/7), they must carry a mask-source marker and run the check.
 - `ground == "art"` (paint template): `infilled` when `infill=True`, `determiner != "ml"`, paint mask covers search
   mask, exterior contour `ring_frac >= INFILL_PLAIN_MIN`, and `art_crossings <= INFILL_CROSSINGS_MAX`; else `kept`.
 - `subtract` is deferred to Phase 6 (Decision 4.3).
