@@ -1,12 +1,11 @@
 """Recovery of a unit's images from a chapter file (plan human-review, Plan B, step 1b).
 
-A unit whose decision kept no images is found again in a chapter that shows it: the edits citing it (the download and
-its published original, with the rows the edit removed) first, then the unit's sample chapters (refresh.Stats) through
-their published files (a keep: the library file, then the original; a junk: the original only, the library file had
-it removed), at most MAX_SOURCES files that exist. A strip chapter's unit is the edit's rows when their render matches
-the unit's key (a cut, which has no key: the rows alone), else the edge scan's block, join or short block matching it;
-a page chapter's is the edge page, frame or band matching it, else any content page matching it. On request, when no
-file holds it, Suwayomi's reader serves sample chapters of the sample series' manga (nothing downloaded).
+A unit whose decision kept no images is found again in a chapter that shows it: the unit's sample chapters
+(refresh.Stats) through their published files (a keep: the library file, then the original; a junk: the original only,
+the library file had it removed), at most MAX_SOURCES files that exist. A strip chapter's unit is the edge scan's
+block, join or short block matching it; a page chapter's is the edge page, frame or band matching it, else any content
+page matching it. On request, when no file holds it, Suwayomi's reader serves sample chapters of the sample series'
+manga (nothing downloaded).
 
 Written to <paths.review>/recovered/<unit id>/ whole (built beside it, then swapped in): unit.png and context.png
 (candidates.fit), info.json (candidates.decided_info: OCR text read on the cpu and the unit's position) and
@@ -35,23 +34,11 @@ from manga_pipeline.stages import junk as junk_stage
 from scripts.human_review import refresh
 
 MAX_SOURCES = 5  # chapter files tried per unit
-CITED_MAX = 12  # edit citations read per unit
 HINT_SERIES = 3  # sample series whose manga Suwayomi's reader is asked for
 DEVICE = "cpu"  # never the LXC's GPU, which process uses (plan B, Opus m7)
 STRIP_KINDS = ("block", "probe", "piece", "cut")
 ELIGIBLE = ("block", "probe", "band", "page", "piece")  # the kinds backfill may copy into decided/
 FOLDER = "recovered"
-# The rows each chapter edit removed for a decision of the unit (history rows too), its download and series.
-CITED = """SELECT s.id AS series_id, s.rules_key, c.identity, c.download_path,
-        (e.item ->> 'start')::int AS start, (e.item ->> 'end')::int AS "end"
-    FROM chapter_edit ce
-    JOIN chapter c ON c.id = ce.chapter_id
-    JOIN series s ON s.id = c.series_id
-    CROSS JOIN LATERAL jsonb_array_elements(coalesce(ce.edit::jsonb -> 'strip_removed', '[]'::jsonb)) AS e (item)
-    JOIN junk_decision d ON d.id = (e.item ->> 'decision')::bigint
-    WHERE jsonb_typeof(e.item -> 'decision') = 'number' AND s.rules_key IS NOT NULL
-        AND d.series_key = %s AND d.kind = %s AND md5(d.key) = %s
-    ORDER BY ce.chapter_id LIMIT %s"""
 FILES = """SELECT s.id AS series_id, s.rules_key, pf.identity, pf.library_path, pf.original
     FROM published_file pf JOIN series s ON s.id = pf.series_id
     JOIN unnest(%s::text[], %s::text[]) AS w (rules_key, identity) ON w.rules_key = s.rules_key
@@ -134,19 +121,12 @@ def _layouts(conn: db.Connection, series_keys: Sequence[str]) -> dict[str, plan.
 
 def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequence[refresh.Chapter]) -> list[Source]:
     """Return the files that may show the unit, in the order they are tried (none checked on the share)."""
-    digest = refresh.md5(unit.key)
-    cited = conn.execute(CITED, (unit.series_key, unit.kind, digest, CITED_MAX)).fetchall()
-    chapters = [(r["rules_key"], r["identity"]) for r in cited] + list(samples)
+    chapters = list(samples)
     files: dict[refresh.Chapter, list[db.Row]] = {}
     for r in conn.execute(FILES, ([c[0] for c in chapters], [c[1] for c in chapters])):
         files.setdefault((r["rules_key"], r["identity"]), []).append(r)
     layouts = _layouts(conn, sorted({c[0] for c in chapters}))
     found: list[tuple[refresh.Chapter, str, str | None, tuple[int, int] | None]] = []
-    for r in cited:
-        chapter = (r["rules_key"], r["identity"])
-        rows = (r["start"], r["end"])
-        found.append((chapter, "download", r["download_path"], rows))
-        found += [(chapter, "original", f["original"], rows) for f in files.get(chapter, [])]
     for chapter in samples:
         for f in files.get(chapter, []):
             if unit.verdict == "keep":

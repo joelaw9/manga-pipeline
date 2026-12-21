@@ -25,7 +25,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.db import sql
-from manga_pipeline.junk import late, redecide, review
+from manga_pipeline.junk import redecide, review
 
 from tests import base_cfg
 from tests.builders import config_file
@@ -727,24 +727,6 @@ def test_rebuild_does_not_touch_a_dropped_adopted_files_mtime(world, monkeypatch
     monkeypatch.setattr(conversions.os, "utime", no_utime)
     assert rebuild(world, before["id"]) == (1, [])
     assert abs(library_file.stat().st_mtime - old) < 2, "library file mtime is unchanged"
-
-
-@budget(load="db", seconds=20)
-def test_junk_late_ignores_a_dropped_adopted_file(world):
-    before = dropped_adopted(world, data=pages_cbz(1))
-    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s", before["id"])
-    world.rows(
-        """INSERT INTO chapter_edit (chapter_id, edit, scan, scan_at)
-        VALUES (%s, '{}', '{"layout": "pages"}', '2026-01-01T00:00:00+00:00')
-        RETURNING chapter_id""",
-        chapter_id,
-    )
-    world.rows("UPDATE published_file SET junk_chapter = %s WHERE id = %s RETURNING 1", chapter_id, before["id"])
-    with closing(db.read_only(world.cfg)) as conn:
-        lines = late.run(world.cfg, conn)
-    assert lines == ["files with a kept scan 0, listed 0 (rewrite rebuild takes their ids)"], (
-        "REBUILD_TAKES still excludes adopted files"
-    )
 
 
 @budget(load="db", seconds=20)

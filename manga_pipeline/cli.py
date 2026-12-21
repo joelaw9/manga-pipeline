@@ -68,7 +68,6 @@ from manga_pipeline.junk import (
     check,
     cut,
     inspect_pages,
-    late,
     offer,
     redecide,
     review,
@@ -133,8 +132,6 @@ BLANK_CHECKS = (*LOCKED_CHECKS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE
 REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.SHARE_OWNERSHIP)
 # junk inspect reads downloads and retention originals on the share and writes sheets (no OCR).
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
-# junk late reads only the database: the scope settings.
-LATE_CHECKS = (preflight.WORKFLOW_SETTINGS,)
 # junk sweep reads the published files on the share and extracts them into the scratch folder.
 SHARE_READ_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE)
 # junk check also selects candidates (the word lists) and reads the series' override files.
@@ -704,15 +701,6 @@ def junk_settle(cfg: config.Config, args: argparse.Namespace) -> None:
     log.info("junk candidate(s) %s settled", args.ids)
 
 
-def junk_late(cfg: config.Config, _args: argparse.Namespace) -> None:
-    """Print the published files whose junk edit was decided under decisions changed since (`junk late`).
-
-    Read only, database only. errors.CommandError (exit 1) for a kept scan or edit that cannot be read.
-    """
-    with _read_only(cfg, "list") as conn:
-        _lines(late.run(cfg, conn))
-
-
 def junk_check(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print what retry or the next wait pass would make of chapters at junk (`junk check`, read only).
 
@@ -1187,7 +1175,6 @@ COMMANDS = {
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
     "junk settle": Command((), None, None, (), _unlocked(junk_settle)),
-    "junk late": Command((), None, None, LATE_CHECKS, _unlocked(junk_late)),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
     "junk sweep": Command((), None, None, SHARE_READ_CHECKS, _unlocked(junk_sweep)),
     "junk restore": Command(
@@ -1540,11 +1527,7 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
 
 
 def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add the read-only junk reports `junk late`, `junk check` and `junk sweep`."""
-    late_ = add_parser(
-        "late", help="published files whose junk edit was decided under decisions changed since (read only)"
-    )
-    late_.set_defaults(command="junk late")
+    """Add the read-only junk reports `junk check` and `junk sweep`."""
     check_ = add_parser("check", help="what retry or the next wait pass would make of chapters at junk (read only)")
     check_.add_argument("chapters", nargs="+", type=int, metavar="CHAPTER", help="chapter id")
     check_.set_defaults(command="junk check")

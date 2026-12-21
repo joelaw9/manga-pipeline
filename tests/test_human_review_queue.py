@@ -12,7 +12,7 @@ import pytest
 from manga_pipeline import config, db
 from manga_pipeline.junk import candidates, review
 from manga_pipeline.stages import junk as junk_stage
-from scripts.human_review import junk_queue, mixed, mixed_tab, score, server
+from scripts.human_review import junk_queue, score, server
 
 from tests.builders import AT, add_chapter, adopted, candidate, series_of
 from tests.test_human_review_server import HOST, request
@@ -33,8 +33,7 @@ def site(tmp_path, monkeypatch):
         review_dir = server.check_folder(cfg)
         review_dir.mkdir()
         scorer = score.Scorer(cfg, review_dir, lambda: refresher.result.twins)
-        tab = mixed_tab.Tab(cfg, None, mixed.Runner(cfg, review_dir, refresher.current))
-        app = server.App(cfg, refresher, scorer, review_dir, tab)
+        app = server.App(cfg, refresher, scorer, review_dir)
         yield cfg, conn, app, sid
 
 
