@@ -80,7 +80,6 @@ ARGV = {
     "file remove": ["file", "remove", "1", "--yes"],
     "junk inspect": ["junk", "inspect", "1"],
     "junk offer": ["junk", "offer", "1", "3"],
-    "junk late": ["junk", "late"],
     "junk check": ["junk", "check", "1"],
     "junk sweep": ["junk", "sweep", "1"],
     "junk restore": ["junk", "restore", "bak"],
@@ -221,7 +220,6 @@ SPEC = {
     "file remove": ({"idle"}, None, [*LOCKED, "workflow settings", "share ownership"]),
     "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
     "junk offer": (set(), None, []),
-    "junk late": (set(), None, ["workflow settings"]),
     "junk check": (
         set(),
         None,
@@ -888,7 +886,6 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
     [
         ["series", "names"],
         ["naming", "diff"],
-        ["junk", "late"],
         ["source", "survey"],
         ["source", "measure", "1"],
         ["source", "search", "1"],
@@ -896,7 +893,7 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
     ],
 )
 def test_unlocked_read_only_commands_exit_2_without_database(tmp_path, monkeypatch, capsys, argv):
-    """M26: all 7 unlocked read-only commands exit 2 (Refused) when no database is built."""
+    """M26: all 6 unlocked read-only commands exit 2 (Refused) when no database is built."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["database"]["name"] = f"{cfg['database']['name']}_missing"

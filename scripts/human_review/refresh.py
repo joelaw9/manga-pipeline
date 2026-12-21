@@ -36,15 +36,6 @@ CHANGED = (
     "SELECT * FROM junk_decision WHERE id > %(decision)s OR superseded_by > %(decision)s"
     " OR id IN (SELECT decision FROM junk_act_row WHERE act > %(act)s)"
 )
-# Each strip range a chapter's edit removed, as the unit of the decision it cites (any junk_decision row, history
-# included: an act's new id keeps the unit's citations) and the chapter.
-EDITS = """SELECT d.series_key AS unit_series, d.kind, md5(d.key) AS digest, s.rules_key, c.identity
-    FROM chapter_edit ce
-    JOIN chapter c ON c.id = ce.chapter_id
-    JOIN series s ON s.id = c.series_id
-    CROSS JOIN LATERAL jsonb_array_elements(coalesce(ce.edit::jsonb -> 'strip_removed', '[]'::jsonb)) AS e (item)
-    JOIN junk_decision d ON d.id = (e.item ->> 'decision')::bigint
-    WHERE jsonb_typeof(e.item -> 'decision') = 'number' AND s.rules_key IS NOT NULL"""
 
 
 class Answer(NamedTuple):
@@ -63,7 +54,6 @@ class Read(NamedTuple):
     sightings: dict[Unit, frozenset[str]]  # every sighted unit and the identities of its chapters
     keys: dict[Unit, str]  # the key text of each sighted unit the map did not hold
     changed: list[db.Row]  # decision rows written, superseded or named by an act past the map's baseline
-    edits: dict[Unit, frozenset[Chapter]]  # the chapters whose edit cites a decision of the unit
 
 
 @dataclass
@@ -78,7 +68,6 @@ class State:
     keys: dict[Unit, store.ParsedKey]
     answers: dict[Unit, Answer | None]  # None: undecided
     identities: dict[Unit, frozenset[str]]
-    edits: dict[Unit, frozenset[Chapter]]
 
 
 def read(conn: db.Connection, state: State | None) -> Read:
@@ -95,9 +84,6 @@ def read(conn: db.Connection, state: State | None) -> Read:
         columns = ([u[0] for u in new], [u[1] for u in new], [u[2] for u in new])
         keys = {(sk, kind, digest): key for sk, kind, digest, key in conn.execute(KEYS_OF, columns)}
         changed = conn.execute(CHANGED, {"decision": state.max_decision, "act": state.max_act}).fetchall()
-    edits: dict[Unit, set[Chapter]] = defaultdict(set)
-    for unit_series, kind, digest, rules_key, identity in conn.execute(EDITS):
-        edits[unit_series, kind, digest].add((rules_key, identity))
     return Read(
         version=version,
         active=conn.execute(ACTIVE).fetchall(),
@@ -105,7 +91,6 @@ def read(conn: db.Connection, state: State | None) -> Read:
         sightings={u: frozenset(ids) for u, ids in sightings.items()},
         keys=keys,
         changed=changed,
-        edits={u: frozenset(c) for u, c in edits.items()},
     )
 
 
@@ -148,7 +133,6 @@ def full(read_: Read) -> State:
         keys=keys,
         answers=_decide(read_, keys, keys),
         identities=dict(read_.sightings),
-        edits=dict(read_.edits),
     )
 
 
@@ -213,20 +197,18 @@ def tick(state: State, read_: Read) -> set[Unit]:
     state.active_ids = frozenset(r["id"] for r in read_.active)
     state.unsure = unsure
     state.identities = dict(read_.sightings)
-    state.edits = dict(read_.edits)
     return redo
 
 
 class Impact(NamedTuple):
-    """1 active decision's impact: the chapters it decides directly, through agreement, and by edit citation."""
+    """1 active decision's impact: the chapters it decides directly and through agreement."""
 
     direct: frozenset[Chapter]
     agreed: frozenset[Chapter]
-    edited: frozenset[Chapter]
 
     def chapters(self) -> frozenset[Chapter]:
         """Return every chapter the decision acts in."""
-        return self.direct | self.agreed | self.edited
+        return self.direct | self.agreed
 
 
 def impact(state: State, active: Iterable[db.Row]) -> dict[int, Impact]:
@@ -242,13 +224,12 @@ def impact(state: State, active: Iterable[db.Row]) -> dict[int, Impact]:
     out: dict[int, Impact] = {}
     for row in active:
         did = row["id"]
-        edited = state.edits.get(unit_of(row), frozenset())
-        if did in direct or did in agreed or edited:
-            out[did] = Impact(frozenset(direct.get(did, ())), frozenset(agreed.get(did, ())), edited)
+        if did in direct or did in agreed:
+            out[did] = Impact(frozenset(direct.get(did, ())), frozenset(agreed.get(did, ())))
     return out
 
 
-SAMPLES = 5  # sample sightings and edit citations kept per unit
+SAMPLES = 5  # sample sightings kept per unit
 TOP_SERIES = 15  # series listed per unit, most chapters first
 
 
@@ -257,12 +238,10 @@ class Stats(NamedTuple):
 
     direct: int  # chapters it decides itself
     agreed: int  # chapters it decides through other series' agreement
-    edited: int  # chapters whose edit cites it
     chapters: int  # every chapter it acts in
     series: int  # the series of those chapters
     top: tuple[tuple[str, int], ...]  # (series key, chapters), most first
     samples: tuple[Chapter, ...]  # chapters it decides
-    cites: tuple[Chapter, ...]  # chapters whose edit cites it
     cluster: int  # the smallest id of the decisions it agrees with (its own id when none)
     cluster_chapters: int  # every chapter its cluster's decisions act in
     cluster_series: int  # the series of those chapters
@@ -314,12 +293,10 @@ def stats(state: State, active: Iterable[db.Row]) -> dict[Unit, Stats]:
         out[unit_of(row)] = Stats(
             direct=len(found.direct),
             agreed=len(found.agreed),
-            edited=len(found.edited),
             chapters=len(chapters),
             series=len(per_series),
             top=tuple(per_series.most_common(TOP_SERIES)),
             samples=tuple(sorted(found.direct | found.agreed)[:SAMPLES]),
-            cites=tuple(sorted(found.edited)[:SAMPLES]),
             cluster=cluster,
             cluster_chapters=len(by_cluster[cluster]),
             cluster_series=len({sk for sk, _ in by_cluster[cluster]}),

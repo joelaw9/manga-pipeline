@@ -15,15 +15,12 @@ reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-ta
 database and never applies a schema step (db.open_database, builds=False). A 2nd daemon thread scores the units with
 images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then
 scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
-A 3rd daemon thread sends the open mixed marks' files to Claude, whose proposed cuts it keeps in
-<paths.review>/mixed.json (mixed.py, plan mixed-review step 2); the Mixed tab lists them and applies, revises,
-rejects or rebuilds a file, or ends a mark (mixed_tab.py, step 3), the mark itself set by the act `mixed`. The Queue
-tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters, decides
-candidates as `junk decide` does and makes ready again the chapters a decision frees. The
+The Queue tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters,
+decides candidates as `junk decide` does and makes ready again the chapters a decision frees. The
 Status tab reads the pipeline's state, read only (dashboard.py, plan status-dashboard E1: /api/status and
-/api/status/charts/<range>); its controls (plan status-controls E2: POST /api/status/<pause|stop|resume|late|rebuild>)
-pause, stop and resume the automation in-process as `state pause [--stop-runs]` and `state resume` do, list `junk
-late`'s files and rebuild chosen ones in chunks through `rewrite rebuild` (dashboard.Controls). A batch link (plan
+/api/status/charts/<range>); its controls (plan status-controls E2: POST /api/status/<pause|stop|resume|rebuild>)
+pause, stop and resume the automation in-process as `state pause [--stop-runs]` and `state resume` do, and rebuild
+chosen files in chunks through `rewrite rebuild` (dashboard.Controls). A batch link (plan
 gallery-batches) names decision ids; POST /api/units resolves them, any state, to units, read only.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
@@ -34,7 +31,7 @@ code now on disk.
 Exit 2: refused (a bind beyond loopback with no token or a short one; a token with other than URL-safe characters; an
 --allow-host value that is no host:port; paths.review under a folder the program empties or scans; the database's
 fleet version not this program's; a marks.json that is no marks file or still holds migrate.py's ok marks:
-backfill_reviewed.py turns them; an ml_scores.json, translations.json or mixed.json that is no such file).
+backfill_reviewed.py turns them; an ml_scores.json or translations.json that is no such file).
 """
 
 import argparse
@@ -61,8 +58,6 @@ from scripts.human_review import (
     dashboard,
     junk_queue,
     marks,
-    mixed,
-    mixed_tab,
     recover,
     refresh,
     reviewed,
@@ -110,7 +105,7 @@ CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.lib
     FROM series s LEFT JOIN chapter c ON c.series_id = s.id AND c.identity = %s
     LEFT JOIN published_file pf ON pf.id = c.published_file_id
     WHERE s.rules_key = %s ORDER BY pf.id DESC NULLS LAST LIMIT 1"""
-WATCH = """SELECT (SELECT count(*) FROM junk_seen), (SELECT count(*) FROM chapter_edit),
+WATCH = """SELECT (SELECT count(*) FROM junk_seen),
     (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
 # A batch link's decisions (plan gallery-batches, D1): each id's unit, active or not.
@@ -210,7 +205,7 @@ class Refresher:
             problem = fleet.problem(conn, cfg)
             if problem:
                 raise RefusedError(problem)
-            _, _, self.fleet, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            _, self.fleet, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
         self.result = Result()
         self._state: refresh.State | None = None
         self._watch: tuple[object, ...] = ()
@@ -259,10 +254,10 @@ class Refresher:
     def once(self) -> None:
         """Refresh: a full pass with no map or a stale one, else a tick; skipped when nothing moved since."""
         with db.read_only_snapshot(self.cfg) as conn:
-            seen, edits, fleet_version, steps = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            seen, fleet_version, steps = db.one_row(conn, WATCH, (fleet.META_KEY,))
             if self._guard(fleet_version, steps):
                 return
-            watch = (store.version(conn), seen, edits)
+            watch = (store.version(conn), seen)
             if self._state is not None and watch == self._watch:
                 return
             read = refresh.read(conn, self._state)
@@ -415,15 +410,18 @@ class App:
     """What the handlers serve: the live list, an item's details, images, marks, scores, recovery and translation."""
 
     def __init__(
-        self, cfg: config.Config, refresher: Refresher, scorer: score.Scorer, review: Path, tab: mixed_tab.Tab
+        self,
+        cfg: config.Config,
+        refresher: Refresher,
+        scorer: score.Scorer,
+        review: Path,
+        config_path: str | None,
     ) -> None:
-        """Serve cfg's database, the refresher's result, the scorer's scores, the Mixed tab and review's files."""
+        """Serve cfg's database, the refresher's result, the scorer's scores and review's files."""
         self.cfg = cfg
         self.refresher = refresher
         self.scorer = scorer
-        self.tab = tab
-        self.controls = dashboard.Controls(cfg, tab.config_path, self._writer)
-        self._previews = review / mixed.FOLDER
+        self.controls = dashboard.Controls(cfg, config_path, self._writer)
         self.marks = marks.Store(review)
         self.translations = translate.Store(review)
         self.recoverer = recover.Recoverer(cfg, review)
@@ -475,7 +473,6 @@ class App:
                 item |= {
                     "dc": s.direct,
                     "ac": s.agreed,
-                    "ec": s.edited,
                     "tc": s.chapters,
                     "ts": s.series,
                     "top": [names.get(sk, sk) for sk, _ in s.top[:TOP_SHOWN]],
@@ -493,7 +490,6 @@ class App:
                 "Json", {**(scoring.meta or {}), "off": scoring.off, "done": scoring.done, "error": scoring.error}
             ),
             "recovered_eligible_count": eligible,
-            "mixed": self.tab.runner.status,
         }
 
     def item(self, uid: str) -> dict[str, Json] | None:
@@ -521,7 +517,6 @@ class App:
             "info": info,
             "top": [] if s is None else [[names.get(sk, sk), n] for sk, n in s.top],
             "samples": [] if s is None else [list(c) for c in s.samples],
-            "cites": [] if s is None else [list(c) for c in s.cites],
             "translation": cast("Json", self.translations.get(uid)),
         }
 
@@ -782,31 +777,6 @@ class App:
         log.info("review tool: chapter %d ready again", chapter)
         return {"ready": cast("Json", done)}
 
-    def preview(self, unit: str, fid: str, name: str) -> Path | None:
-        """Return a pair's preview PNG (a name its pair lists), None for none."""
-        pair = self.tab.store.all().get(unit, {}).get(int(fid)) if fid.isdecimal() else None
-        if pair is None or name not in pair["previews"]:
-            return None
-        path = self._previews / unit / fid / name
-        return path if path.is_file() else None
-
-    def mixed_button(self, button: str, body: dict[object, object]) -> dict[str, Json]:
-        """Run 1 of the Mixed tab's buttons: body {unit, file, note}; TypeError for a bad body, errors.Refused."""
-        unit, fid, note = body.get("unit"), body.get("file"), body.get("note")
-        if not isinstance(unit, str) or (button != "done" and type(fid) is not int):
-            msg = "unit: a unit id; file: a file id"
-            raise TypeError(msg)
-        if button == "done":
-            return self.tab.done(unit)
-        file_id = int(str(fid))
-        if button == "revise":
-            if not isinstance(note, str):
-                msg = "note: text"
-                raise TypeError(msg)
-            return self.tab.revise(unit, file_id, note)
-        buttons = {"apply": self.tab.apply, "reject": self.tab.reject, "rebuild": self.tab.rebuild, "add": self.tab.add}
-        return buttons[button](unit, file_id)
-
     @staticmethod
     def _run(conn: db.Connection, name: str, ids: list[int], verdict: str, at: str) -> tuple[int, str]:
         """Run act name over the decisions ids; return the act's id and what it did."""
@@ -970,8 +940,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._get_queue(rest)
             case ["api", "precache", "status"]:
                 self._json(self.app.precache.status)
-            case ["api", "mixed", *rest]:
-                self._get_mixed(rest)
             case ["api", "image", uid, ("unit" | "context") as which]:
                 self._png(self.app.image(uid, which))
             case _:
@@ -984,16 +952,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(cast("Json", dashboard.snapshot(self.app.cfg)))
             case ["charts", range_name] if range_name in dashboard.RANGES:
                 self._json(cast("Json", dashboard.charts(self.app.cfg, range_name)))
-            case _:
-                self._json({"error": "not found"}, 404)
-
-    def _get_mixed(self, rest: list[str]) -> None:
-        """Serve the Mixed tab's list or a pair's preview (/api/mixed/...)."""
-        match rest:
-            case []:
-                self._json(self.app.tab.listing())
-            case ["preview", unit, fid, name]:
-                self._png(self.app.preview(unit, fid, name))
             case _:
                 self._json({"error": "not found"}, 404)
 
@@ -1071,10 +1029,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(reply, status)
             case ["api", "precache"]:
                 self._precache(body)
-            case ["api", "status", ("pause" | "stop" | "resume" | "late" | "rebuild") as action]:
+            case ["api", "status", ("pause" | "stop" | "resume" | "rebuild") as action]:
                 self._json(cast("Json", self._control(action, body)))
-            case ["api", "mixed", ("apply" | "revise" | "reject" | "rebuild" | "add" | "done") as button]:
-                self._json(self.app.mixed_button(button, body))
             case ["api", "translate"]:
                 self._translate(body)
             case _:
@@ -1100,7 +1056,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def _control(self, action: str, body: dict[object, object]) -> object:
-        """Run 1 of the Status tab's controls (dashboard.Controls): pause, stop, resume, late or rebuild.
+        """Run 1 of the Status tab's controls (dashboard.Controls): pause, stop, resume or rebuild.
 
         rebuild's body: {ids: [file id, ...]}; TypeError for a bad body.
         """
@@ -1110,8 +1066,6 @@ class Handler(BaseHTTPRequestHandler):
         if action == "resume":
             controls.resume()
             return {"did": "automation resumed"}
-        if action == "late":
-            return controls.late()
         raw = body.get("ids")
         ids = [i for i in raw if type(i) is int and i > 0] if _is_obj_list(raw) else []
         if not _is_obj_list(raw) or len(ids) != len(raw):
@@ -1123,7 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
 def serve(cfg: config.Config, config_path: str | None, port: int, bind: ipaddress.IPv4Address, allow: list[str]) -> int:
     """Run the server until the refresher finds the code stale (exit 1); RefusedError when it cannot start.
 
-    config_path: the --config the server was started with, which the Mixed tab's commands run with.
+    config_path: the --config the server was started with, which the Status tab's commands run with.
     """
     token, allowed = check_access(cfg, bind, allow)
     review = check_folder(cfg)
@@ -1136,17 +1090,14 @@ def serve(cfg: config.Config, config_path: str | None, port: int, bind: ipaddres
     refresher = Refresher(cfg, httpd.shutdown)
     try:
         translate.read(review / translate.FILE)
-        mixed.read(review / mixed.FILE)
         scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)
-    except (score.ScoresError, translate.TranslationsError, mixed.MixedError) as e:
+    except (score.ScoresError, translate.TranslationsError) as e:
         raise RefusedError(str(e)) from e
-    runner = mixed.Runner(cfg, review, refresher.current)
-    Handler.app = App(cfg, refresher, scorer, review, mixed_tab.Tab(cfg, config_path, runner))
+    Handler.app = App(cfg, refresher, scorer, review, config_path)
     Handler.hosts = allowed | {f"{HOST}:{port}", f"localhost:{port}"}
     Handler.token = token
     threading.Thread(target=refresher.run, name="refresh", daemon=True).start()
     threading.Thread(target=scorer.run, name="score", daemon=True).start()
-    threading.Thread(target=runner.run, name="mixed", daemon=True).start()
     log.info("serving http://%s:%d/ (auth %s)", bind, port, "off" if token is None else "on")
     with httpd:
         httpd.serve_forever()

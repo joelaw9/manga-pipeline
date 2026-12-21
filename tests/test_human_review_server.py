@@ -15,7 +15,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import candidates, ocr, redecide, store
-from scripts.human_review import dashboard, marks, mixed, mixed_tab, reviewed, score, server, translate
+from scripts.human_review import dashboard, marks, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -75,8 +75,7 @@ def site(tmp_path, monkeypatch):
         review = server.check_folder(cfg)
         review.mkdir()  # as serve() makes it
         scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)  # junk.ml_model empty: off
-        tab = mixed_tab.Tab(cfg, None, mixed.Runner(cfg, review, refresher.current))
-        app = server.App(cfg, refresher, scorer, review, tab)
+        app = server.App(cfg, refresher, scorer, review, None)
         yield cfg, conn, app, stopped
 
 
@@ -344,7 +343,7 @@ def test_a_mark_sent_after_a_restart_is_kept(site):
     cfg, _, app, _ = site
     _, data = api(app, "/api/dataset")
     item = data["items"][0]
-    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), app.tab)  # no list served
+    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), None)  # no list served
     status, got = post(restarted, {"units": {item["u"]: item["id"]}, "mark": "later", "note": ""})
     assert (status, got["marks"][item["u"]]["mark"]) == (200, "later"), "a mark names its decision: no list needed"
 
@@ -803,23 +802,6 @@ def test_a_mark_with_no_note_is_refused_as_the_program_words_it(site):
     status, got = act(app, {"act": "mixed", "ids": [did_of(conn, "S")], "note": " "})
     assert status == 409, "refused"
     assert "note" in got["error"], "with the program's words"
-
-
-@budget(load="db", seconds=10)
-def test_the_mixed_tab_lists_open_marks_and_its_buttons_answer(site):
-    _, conn, app, _ = site
-    act(app, {"act": "mixed", "ids": [did_of(conn, "S")], "note": "credit over the title"})
-    status, listed = api(app, "/api/mixed")
-    assert status == 200, "the tab's list is served"
-    (mark,) = listed["marks"]
-    assert (mark["note"], mark["files"]) == ("credit over the title", []), "the open mark, no file found"
-    assert listed["retention_days"] == app.cfg["export"]["retention_days"], "the retention window shown"
-    status, reply = post_to(app, "/api/mixed/apply", {"unit": mark["unit"], "file": 1})
-    assert (status, reply["error"]) == (409, "only a proposed cut is applied: reload"), "a button's refusal shown"
-    status, _ = post_to(app, "/api/mixed/apply", {"unit": mark["unit"]})
-    assert status == 400, "a body with no file is refused"
-    status, _ = request(app, "GET", f"/api/mixed/preview/{mark['unit']}/1/cut.png")
-    assert status == 404, "a preview no pair lists is not served"
 
 
 @budget(load="db")

@@ -1,4 +1,4 @@
-"""The Status tab's controls (plan status-controls, E2): Pause, Stop runs, Resume, Junk late and Rebuild.
+"""The Status tab's controls (plan status-controls, E2): Pause, Stop runs, Resume and Rebuild.
 
 Requests go through the handler in memory (test_human_review_server's exchange); a Rebuild's command is a fake.
 """
@@ -12,8 +12,7 @@ from contextlib import closing
 import pytest
 
 from manga_pipeline import cli, db, errors, lock, pause, workflow
-from manga_pipeline.junk import late
-from scripts.human_review import dashboard, mixed, mixed_tab, score, server
+from scripts.human_review import dashboard, score, server
 
 from tests.builders import add_chapter, add_series, adopted, one
 from tests.test_human_review_server import HOST, request
@@ -47,8 +46,7 @@ def site(tmp_path, monkeypatch):
     review = server.check_folder(cfg)
     review.mkdir()
     scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)
-    tab = mixed_tab.Tab(cfg, CONFIG, mixed.Runner(cfg, review, refresher.current))
-    app = server.App(cfg, refresher, scorer, review, tab)
+    app = server.App(cfg, refresher, scorer, review, CONFIG)
     fake = Fake()
     app.controls = dashboard.Controls(cfg, CONFIG, lambda: db.open_database(cfg, builds=False), fake)
     with closing(db.connect(cfg)) as conn:
@@ -145,48 +143,6 @@ def test_the_now_panel_counts_the_scheduled_runs_still_running(site):
     finally:
         other.close()
     assert dashboard.snapshot(cfg)["now"]["waiting"] == 0
-
-
-# ---------------------------------------------------------------- Junk late
-
-
-@budget(load="db", seconds=10)
-def test_a_junk_late_failure_is_answered_500_with_its_text(site, monkeypatch):
-    _, _, app, _ = site
-
-    def fails(_cfg, _conn):
-        msg = "file 7: its kept scan cannot be read: KeyError('edges')"
-        raise errors.CommandError(msg)
-
-    monkeypatch.setattr(late, "listed", fails)
-    status, reply = control(app, "late")
-    assert status == 500, reply
-    assert reply["error"] == "CommandError: file 7: its kept scan cannot be read: KeyError('edges')"
-
-
-@budget(load="db", seconds=10)
-def test_a_second_junk_late_while_one_runs_gets_409(site, monkeypatch):
-    _, _, app, _ = site
-    entered, release = threading.Event(), threading.Event()
-
-    def slow(_cfg, _conn):
-        entered.set()
-        release.wait(5)
-        return late.Listing([], 0)
-
-    monkeypatch.setattr(late, "listed", slow)
-    first: list[tuple[int, dict]] = []
-    thread = threading.Thread(target=lambda: first.append(control(app, "late")))
-    thread.start()
-    try:
-        assert entered.wait(5), "set up: the first junk late runs"
-        status, reply = control(app, "late")
-        assert (status, reply["error"]) == (409, "junk late runs now: wait for its result")
-    finally:
-        release.set()
-        thread.join(5)
-    assert first[0][0] == 200, "the first finishes"
-    assert first[0][1]["rebuild_max"] == dashboard.REBUILD_MAX
 
 
 # ---------------------------------------------------------------- Rebuild

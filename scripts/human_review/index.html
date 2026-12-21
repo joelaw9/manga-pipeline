@@ -507,11 +507,6 @@
   .badge.q-review { background: var(--accent-bg); color: var(--accent); text-transform: none; }
   .badge.q-queued { background: var(--panel-2); color: var(--muted); text-transform: none; }
   .q-chapter { padding: 12px; margin-bottom: 12px; }
-  .mx-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; overflow: hidden; }
-  .mx-file { border-top: 1px solid var(--border); padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; }
-  .mx-file img { max-width: 100%; max-height: 60vh; cursor: zoom-in; box-shadow: 0 0 0 1px rgba(255,255,255,0.12); }
-  .mx-previews { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
-  .mx-out { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); white-space: pre-wrap; max-height: 200px; overflow: auto; background: #0c0e12; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
   .lightbox img { max-width: 95vw; max-height: 92vh; box-shadow: 0 10px 40px rgba(0,0,0,0.8); cursor: zoom-out; }
 </style>
 <style>
@@ -535,7 +530,6 @@
   .st-list { margin: 0; padding-left: 16px; font-size: 12px; }
   .st-ctl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
   .st-ctl code, .st-line { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
-  .st-late-file td { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -561,7 +555,6 @@
     <button data-vw="focus" class="active">Focus <span class="kbd">G</span></button>
     <button data-vw="gallery">Gallery</button>
     <button data-vw="queue" title="The open junk candidates and the needs_human junk chapters: decide them as junk decide does">Queue</button>
-    <button data-vw="mixed" title="Claude's proposed cuts for the mixed marks' files">Mixed</button>
     <button data-vw="status" title="The pipeline now: workers, stages, charts over time (read only)">Status</button>
   </div>
   <select id="sortSel" title="Sort order">
@@ -569,7 +562,6 @@
     <option value="total_series">Sort: Series Reached ↓</option>
     <option value="direct_chapters">Sort: Direct Chapters ↓</option>
     <option value="agreed_chapters">Sort: Agreed Chapters ↓</option>
-    <option value="edit_chapters">Sort: Strip Edits ↓</option>
     <option value="ml_disagree">Sort: ML Disagreement Strength ↓</option>
     <option value="ml_prob_desc">Sort: ML P(junk) ↓</option>
     <option value="ml_prob_asc">Sort: ML P(junk) ↑</option>
@@ -959,7 +951,6 @@ function updateHeaderStats() {
     <span class="stat-chip flip">Changed since marked <b>${changed}</b></span>
     ${refresh}
     ${ml}
-    ${mixedChip(DATA.mixed)}
     <span class="stat-chip ml" title="Recovered images of block, probe, page and band decisions not made by ML: ready to backfill into decided/">ML Backfill Ready <b>${DATA.recovered_eligible_count || 0}</b></span>
   `;
   document.getElementById("notice").textContent = r.done || r.error ? ""
@@ -1060,7 +1051,6 @@ function renderItemDetails(unit) {
     <div class="series-list">${d.top.map(s => `<span class="series-tag">${esc(s[0])}<b>${s[1]}</b></span>`).join("") || '<span style="color:var(--muted)">none</span>'}</div>
     ${d.info.reason ? `<div style="margin-top:8px; font-size:11px; color:var(--muted);">Reason: ${esc(d.info.reason)}</div>` : ""}
     <div style="margin-top:8px; font-size:11px; color:var(--muted);">Sample chapters: ${d.samples.map(ch).join(" · ") || "none"}</div>
-    <div style="font-size:11px; color:var(--muted);">Edit citations: ${d.cites.map(ch).join(" · ") || "none"}</div>
     <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Verdict</th><th>Decider</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
       ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.verdict)}</td><td>${esc(r.decider)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
         <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}${r.tags.includes("blanked") ? " · blanked" : ""}</td></tr>`).join("")}
@@ -1098,7 +1088,7 @@ function renderFocus() {
                 <td>${esc(md.decider)}</td>
                 <td>${esc(md.kind)}</td>
                 <td>${md.scope === "global" ? '<span class="badge global">global</span>' : esc(md.series_key)}</td>
-                <td>${md.total_chapters} <span style="color:var(--muted)">(d:${md.direct_chapters} a:${md.agreed_chapters} e:${md.edit_chapters})</span></td>
+                <td>${md.total_chapters} <span style="color:var(--muted)">(d:${md.direct_chapters} a:${md.agreed_chapters})</span></td>
                 <td>${md.total_series}</td>
                 <td>${mlCell}</td>
                 <td>${esc(md.img_source)}</td>
@@ -1178,7 +1168,7 @@ function renderFocus() {
           ${rep.pending ? `<div class="sub">counts pending</div>` : ""}
           <div><span class="big">${item.total_chapters.toLocaleString()}</span> <span class="sub">chapters</span></div>
           <div><span class="big">${item.total_series.toLocaleString()}</span> <span class="sub">series</span></div>
-          <div class="sub">dir ${item.direct_chapters} · agr ${item.agreed_chapters} · edit ${item.edit_chapters}</div>
+          <div class="sub">dir ${item.direct_chapters} · agr ${item.agreed_chapters}</div>
         </div>
       </div>
 
@@ -1496,15 +1486,12 @@ function drawStatus() {
   </div>`;
   document.querySelectorAll("#rangeSeg button").forEach(b => b.onclick = () => { UI.range = b.dataset.r; PUSH = true; render(); });
   document.querySelectorAll("select[data-chart]").forEach(el => el.onchange = () => { ST_SPLIT[el.dataset.chart] = el.value; drawStatus(); });
-  stLateWire();
 }
 
 // The Status tab's controls (plan status-controls, E2): each button names its CLI line and asks first. Pause, Stop runs
-// and Resume do not wait: Refresh shows the scheduled runs still running. Junk late's result lives in the page only
-// (LATE); Rebuild sends the selected files in chunks of at most rebuild_max ids, 1 after another, and marks the files
-// the database shows with an open rebuild chapter after each chunk.
-let LATE = null;  // {files, seen, opened, rebuild_max, selected: Set, open: Set of series ids, rebuilt: Set, log: [], anchor}
-let ST_BUSY = "";  // what runs now: "late" or "rebuild"
+// and Resume do not wait: Refresh shows the scheduled runs still running. Rebuild sends comma/space-separated file ids
+// to POST /api/status/rebuild.
+let ST_REBUILD = false;
 
 function stControls(now) {
   const state = now.paused
@@ -1513,10 +1500,10 @@ function stControls(now) {
   const button = (action, label, line, cls = "") => `<button class="btn ${cls}" onclick="stPause('${action}')">${label} <code>${line}</code></button>`;
   return `<div class="st-card"><h3>Controls</h3>
     <div class="st-ctl">Automation: ${state}</div>
-    <div class="st-ctl">${button("pause", "Pause", "state pause", "retire")}${button("stop", "Stop runs", "state pause --stop-runs", "flip")}${button("resume", "Resume", "state resume", "ok")}
-      <button class="btn primary" ${ST_BUSY ? "disabled" : ""} onclick="stLate()">${ST_BUSY === "late" ? "Junk late running..." : "Junk late"} <code>junk late</code></button></div>
-    <div id="stBar" class="st-note"></div>
-    ${stLateView()}</div>`;
+    <div class="st-ctl">${button("pause", "Pause", "state pause", "retire")}${button("stop", "Stop runs", "state pause --stop-runs", "flip")}${button("resume", "Resume", "state resume", "ok")}</div>
+    <div class="st-ctl"><input type="text" id="stRebuildIds" placeholder="file ids (e.g. 12, 34)" style="width:220px;" />
+      <button class="btn primary" ${ST_REBUILD ? "disabled" : ""} onclick="stRebuild()">${ST_REBUILD ? "Rebuilding..." : "Rebuild"} <code>rewrite rebuild ID...</code></button></div>
+    <div id="stBar" class="st-note"></div></div>`;
 }
 
 async function stPost(action, body = {}) {
@@ -1554,109 +1541,33 @@ async function stPause(action) {
   stSay(said);
 }
 
-async function stLate() {
-  if (!confirm("Run junk late? It reads the database for about 70 s and lists the files decided under decisions changed since.")) return;
-  ST_BUSY = "late";
-  drawStatus();
-  stSay("junk late is running (about 70 s)...");
-  let out;
-  try { out = await stPost("late"); } catch (e) { out = null; stSay("No reply from the server: " + esc(e)); }
-  ST_BUSY = "";
-  if (out && out.res.ok) LATE = { ...out.json, selected: new Set(), open: new Set(), rebuilt: new Set(), log: [] };
-  if (UI.view === "status") drawStatus();
-  if (out && !out.res.ok) stSay((out.res.status === 409 ? "Refused: " : "junk late failed: ") + esc(out.json.error || out.res.status));
-}
-
-function stLateSeries() {
-  const by = new Map();  // series id -> {name, files}
-  for (const f of LATE.files) {
-    if (!by.has(f.series_id)) by.set(f.series_id, { id: f.series_id, name: f.series, files: [] });
-    by.get(f.series_id).files.push(f);
-  }
-  return [...by.values()];
-}
-
-const stPickable = f => f.original && !LATE.rebuilt.has(f.id);
-
-function stLateView() {
-  if (!LATE) return "";
-  const series = stLateSeries();
-  const rows = series.map(s => {
-    const pick = s.files.filter(stPickable);
-    const all = pick.length && pick.every(f => LATE.selected.has(f.id));
-    const head = `<tr><td><input type="checkbox" data-series="${s.id}" ${all ? "checked" : ""} ${pick.length ? "" : "disabled"}></td>
-      <td><a href="#" data-toggle="${s.id}">${LATE.open.has(s.id) ? "hide" : "show"}</a></td><td>${esc(s.name)} <span class="st-note">(series ${s.id})</span></td>
-      <td>${s.files.length} file(s)${s.files.some(f => LATE.rebuilt.has(f.id)) ? `, ${s.files.filter(f => LATE.rebuilt.has(f.id)).length} rebuilding` : ""}</td></tr>`;
-    if (!LATE.open.has(s.id)) return head;
-    return head + s.files.map(f => `<tr class="st-late-file"><td></td>
-      <td><input type="checkbox" data-file="${f.id}" ${LATE.selected.has(f.id) ? "checked" : ""} ${stPickable(f) ? "" : "disabled"}></td>
-      <td>file ${f.id} ${esc(f.path)}${f.original ? "" : " <b>no original recorded</b>"}${LATE.rebuilt.has(f.id) ? ` <span class="st-pill st-green">rebuild chapter</span>` : ""}</td>
-      <td style="white-space:normal">${esc(f.reasons.join("; "))}</td></tr>`).join("");
-  }).join("");
-  const n = LATE.selected.size;
-  const pickAll = LATE.files.filter(stPickable);
-  const allOn = pickAll.length && pickAll.every(f => LATE.selected.has(f.id));
-  const log = LATE.log.length ? `<pre class="mx-out">${esc(LATE.log.join("\n"))}</pre>` : "";
-  return `<h3>Junk late: ${LATE.files.length} of ${LATE.seen} files with a kept scan listed, in ${series.length} series</h3>
-    <div class="st-ctl"><label><input type="checkbox" data-all ${allOn ? "checked" : ""} ${pickAll.length ? "" : "disabled"}> Select all (${pickAll.length})</label>
-      <button class="btn primary" ${n && !ST_BUSY ? "" : "disabled"} onclick="stRebuild()">${ST_BUSY === "rebuild" ? "Rebuilding..." : `Rebuild ${n} selected`} <code>rewrite rebuild ID...</code></button>
-      <span class="st-note" style="margin:0">open conversions and rebuilds: ${LATE.opened.open} of ${LATE.opened.cap} (export.rewrites_open); chunks of at most ${LATE.rebuild_max} ids</span></div>
-    ${log}<table><tbody>${rows}</tbody></table>`;
-}
-
-function stLateWire() {
-  document.querySelectorAll("input[data-all]").forEach(el => el.onchange = () => {
-    for (const f of LATE.files.filter(stPickable)) el.checked ? LATE.selected.add(f.id) : LATE.selected.delete(f.id);
-    drawStatus();
-  });
-  // a series' or a file's box; shift-click sets every box shown between it and the last one clicked (LATE.anchor) alike
-  const boxes = [...document.querySelectorAll("input[data-series], input[data-file]")];
-  const key = el => el.dataset.series ? "s" + el.dataset.series : "f" + el.dataset.file;
-  const apply = (el, on) => {
-    const files = el.dataset.series ? stLateSeries().find(x => String(x.id) === el.dataset.series).files.filter(stPickable)
-      : LATE.files.filter(f => String(f.id) === el.dataset.file && stPickable(f));
-    for (const f of files) on ? LATE.selected.add(f.id) : LATE.selected.delete(f.id);
-  };
-  boxes.forEach(el => el.onclick = e => {
-    const from = boxes.findIndex(b => key(b) === LATE.anchor), to = boxes.indexOf(el);
-    const range = e.shiftKey && from >= 0 ? boxes.slice(Math.min(from, to), Math.max(from, to) + 1) : [el];
-    for (const b of range) apply(b, el.checked);
-    LATE.anchor = key(el);
-    drawStatus();
-  });
-  document.querySelectorAll("a[data-toggle]").forEach(el => el.onclick = e => {
-    e.preventDefault();
-    const id = Number(el.dataset.toggle);
-    LATE.open.has(id) ? LATE.open.delete(id) : LATE.open.add(id);
-    drawStatus();
-  });
-}
-
 async function stRebuild() {
-  const ids = LATE.files.filter(f => LATE.selected.has(f.id) && stPickable(f)).map(f => f.id);
-  const chunks = [];
-  for (let i = 0; i < ids.length; i += LATE.rebuild_max) chunks.push(ids.slice(i, i + LATE.rebuild_max));
-  const shown = ids.length > 20 ? ids.slice(0, 20).join(" ") + " ..." : ids.join(" ");
-  if (!confirm(`Run rewrite rebuild ${shown}? ${ids.length} file(s) in ${chunks.length} command(s) of at most ${LATE.rebuild_max}; each queues a rebuild chapter (rewrite restore undoes a rebuilt file).`)) return;
-  ST_BUSY = "rebuild";
-  drawStatus();
-  for (const [i, chunk] of chunks.entries()) {
-    stSay(`rewrite rebuild: command ${i + 1} of ${chunks.length} (${chunk.length} files) is running...`);
-    let out;
-    try { out = await stPost("rebuild", { ids: chunk }); } catch (e) { LATE.log.push("no reply from the server: " + e); break; }
-    const { res, json } = out;
-    LATE.log.push(`$ rewrite rebuild ${chunk.join(" ")}`);
-    if (!res.ok) { LATE.log.push((res.status === 409 ? "refused: " : "failed (run Junk late again to see what was queued): ") + (json.error || res.status)); break; }
-    const reported = json.exit === 1 && json.output.startsWith("rebuilds queued ");  // else exit 1 is a failure
-    LATE.log.push(json.output.trimEnd() + `\n(exit ${json.exit === null ? "timed out" : json.exit}${reported ? ": some files not queued" : ""})`);
-    for (const id of json.rebuilt) { LATE.rebuilt.add(id); LATE.selected.delete(id); }
-    LATE.opened = json.opened;
-    if (UI.view === "status") drawStatus();
-    if (json.exit !== 0 && !reported) break;  // timed out or the command failed: the rest wait
+  const input = document.getElementById("stRebuildIds");
+  const raw = (input ? input.value : "").trim();
+  const parts = raw ? raw.split(/[\s,]+/).filter(Boolean) : [];
+  const ids = parts.map(Number);
+  if (!parts.length || !parts.every(p => /^\d+$/.test(p)) || !ids.every(n => Number.isSafeInteger(n) && n > 0)) {
+    stSay("Enter 1 or more positive file ids, separated by spaces or commas.");
+    return;
   }
-  ST_BUSY = "";
+  if (!confirm(`Run rewrite rebuild ${ids.join(" ")}?`)) return;
+  ST_REBUILD = true;
+  drawStatus();
+  const runningInput = document.getElementById("stRebuildIds");
+  if (runningInput) runningInput.value = raw;
+  stSay(`rewrite rebuild ${ids.join(" ")} is running...`);
+  let out = null, err = null;
+  try { out = await stPost("rebuild", { ids }); } catch (e) { err = e; }
+  ST_REBUILD = false;
   if (UI.view === "status") drawStatus();
-  stSay(`rewrite rebuild ended: ${LATE.rebuilt.size} file(s) now have a rebuild chapter; the command output is below`);
+  if (err || !out.res.ok) {
+    const again = document.getElementById("stRebuildIds");
+    if (again) again.value = raw;
+  }
+  if (err) { stSay("No reply from the server: " + esc(err)); return; }
+  if (!out.res.ok) stSay((out.res.status === 409 ? "Refused: " : "Failed: ") + esc(out.json.error || out.res.status));
+  else stSay(`rewrite rebuild exit ${out.json.exit === null ? "timed out" : out.json.exit}: ${out.json.rebuilt.length} file(s) queued; open ${out.json.opened.open} of ${out.json.opened.cap}`
+    + (out.json.output ? `<pre class="st-line">${esc(out.json.output.trimEnd())}</pre>` : ""));
 }
 
 function stChart(name, c, buckets) {
@@ -1697,141 +1608,6 @@ function stChart(name, c, buckets) {
   const pick = dims.length > 1 ? `<select data-chart="${name}" title="Stack by">${dims.map(d => `<option value="${d}" ${d === split ? "selected" : ""}>by ${d}</option>`).join("")}</select>` : "";
   const legend = `<div class="st-legend">${series.map(s => `<span><i style="background:${colour(s)}"></i>${esc(s)} ${totals[s]}</span>`).join("") || "no rows in this range"}</div>`;
   return `<div class="st-card">${head}${pick}${svg}${legend}</div>`;
-}
-
-// The Mixed tab (plan mixed-review, Plan C step 3): each open mark's files with Claude's proposal and its buttons.
-// Its data comes from /api/mixed on each draw; a button posts to /api/mixed/<button> and the tab is drawn again.
-function mixedChip(m) {
-  if (!m) return "";
-  if (m.stopped) return `<span class="stat-chip flip" title="${esc(m.stopped)}">Mixed runner stopped</span>`;
-  if (m.running) return `<span class="stat-chip ml">Mixed: Claude running</span>`;
-  return m.last ? `<span class="stat-chip" title="${esc(m.last)}">Mixed: ${esc(m.last.slice(0, 40))}</span>` : "";
-}
-
-let MIXED = null;
-
-async function renderMixed() {
-  const app = document.getElementById("app");
-  if (!MIXED) app.innerHTML = "Loading the mixed marks...";
-  let res, json;
-  try {
-    res = await fetch("/api/mixed");
-    json = await res.json();
-  } catch (e) {
-    app.textContent = "No reply from the server: " + e;
-    return;
-  }
-  if (UI.view !== "mixed") return;  // the person moved on meanwhile
-  if (!res.ok) { app.textContent = "Could not load the mixed marks: " + (json.error || res.status); return; }
-  MIXED = json;
-  const r = json.runner || {};
-  const head = `<div class="focus-nav"><div style="font-size:13px; color:var(--muted);">
-      Runner: ${r.stopped ? `<b style="color:var(--junk)">stopped: ${esc(r.stopped)}</b>` : r.running ? "<b>Claude running</b>" : "idle"}
-      ${r.last ? ` · last: ${esc(r.last)}` : ""} · an applied cut is undone with <code>rewrite restore FILE</code> for ${json.retention_days} day(s) after its rewrite</div>
-      <button class="btn" onclick="renderMixed()">Reload</button></div>`;
-  app.innerHTML = head + (json.marks.length ? json.marks.map(mixedMarkHtml).join("")
-    : `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No open mixed mark. Mark a unit with Mixed… on its card.</div>`);
-}
-
-function mixedMarkHtml(m) {
-  const proposed = m.files.filter(f => f.pair?.state === "proposed").length;
-  const d = DATA?.decisions[String(m.decision)];
-  return `<div class="mx-card">
-    <div class="card-head"><div>
-        <div class="badges" style="margin-bottom:6px;"><span class="badge status-flag">mixed</span><span class="badge meta">#${m.decision}</span>
-          <span class="badge meta">${esc(m.kind)}</span>${d ? `<span class="badge meta">${esc(d.series_key)}</span>` : ""}</div>
-        <div style="font-size:13px;">${esc(m.note)}</div></div>
-      <div class="action-group">
-        <input type="text" id="add-${m.unit}" placeholder="file id" style="width:90px;" />
-        <button class="btn" onclick="mixedAdd('${m.unit}')">Add file</button>
-        <button class="btn ok" ${m.running ? "disabled" : ""} onclick="mixedDone('${m.unit}', ${proposed})" title="junk mixed ID --done: the mark ends, its verdict and no-train tag stay">Done</button>
-      </div></div>
-    <div class="media-grid">
-      <div class="img-pane"><div class="img-pane-head"><span>UNIT</span></div><div class="img-stage"><img src="/api/image/${m.unit}/unit" alt="unit" onclick="openLightbox(this.src)" /></div></div>
-      <div class="img-pane"><div class="img-pane-head"><span>CONTEXT</span></div><div class="img-stage"><img src="/api/image/${m.unit}/context" alt="context" onclick="openLightbox(this.src)" /></div></div>
-    </div>
-    ${m.files.length ? m.files.map(f => mixedFileHtml(m, f)).join("") : `<div class="mx-file" style="color:var(--muted);">No file found for this unit: add one by its id.</div>`}
-  </div>`;
-}
-
-function mixedFileHtml(m, f) {
-  const p = f.pair || { state: null, attempts: 0, notes: [], previews: [], lines: [], error: "" };
-  const st = p.state || (f.cited ? "rebuild first" : f.refused ? "not sent" : "waiting for Claude");
-  const why = [];
-  if (f.cited) why.push("content removed with the unit at junk: rebuild first");
-  if (f.refused && !f.cited && p.state !== "queued") why.push(f.refused);
-  if (f.pending_error) why.push("rewrite failed: " + f.pending_error);
-  if (p.error) why.push(p.error);
-  const prop = p.proposal;
-  const off = f.running ? "disabled" : "";
-  const b = [];
-  const u = `'${m.unit}', ${f.id}`;
-  if (p.state === "proposed" && prop?.answer === "cut") b.push(`<button class="btn primary" ${off} onclick="mixedApply(${u})">Apply</button>`);
-  if (["proposed", "failed", "rejected", "applied"].includes(p.state)) b.push(`<input type="text" id="note-${m.unit}-${f.id}" placeholder="note for Claude" style="width:240px;" /><button class="btn flag" ${off} onclick="mixedRevise(${u})">Revise</button>`);
-  if ([null, "proposed", "revise", "failed"].includes(p.state)) b.push(`<button class="btn flip" ${off} onclick="mixedPost('reject', {unit: '${m.unit}', file: ${f.id}})">${prop && prop.answer !== "cut" ? "Accept (no cut)" : "Reject"}</button>`);
-  if (f.cited) b.push(`<button class="btn retire" ${off} onclick="mixedRebuild(${u})">Rebuild</button>`);
-  const run = p.run ? `<div style="font-size:11px; color:var(--muted);">Last command (${esc(p.run.at)}): <code>${esc(p.run.argv.slice(3).join(" "))}</code> → ${p.run.exit === null ? "timed out" : "exit " + p.run.exit}</div><pre class="mx-out">${esc(p.run.output)}</pre>` : "";
-  return `<div class="mx-file">
-    <div class="badges"><b>file ${f.id}</b><span style="color:var(--muted); font-size:12px;">${esc(f.path || "")}</span>
-      <span class="badge meta">${esc(st)}</span>${p.added ? `<span class="badge meta">added</span>` : ""}
-      ${f.pending ? `<span class="badge status-retire">rewrite in flight</span>` : ""}${f.running ? `<span class="badge status-retire">command running</span>` : ""}
-      ${p.attempts ? `<span class="badge meta">attempts ${p.attempts}</span>` : ""}</div>
-    ${why.map(w => `<div style="font-size:12px; color:var(--warn);">${esc(w)}</div>`).join("")}
-    ${prop ? `<div style="font-size:13px;">Claude: <b>${esc(prop.answer)}</b>${prop.spec ? ` <code>${esc(prop.spec)}</code>` : ""} — ${esc(prop.why)}</div>` : ""}
-    ${p.previews.length ? `<div class="mx-previews">${p.previews.map(n => `<img src="/api/mixed/preview/${m.unit}/${f.id}/${encodeURIComponent(n)}" alt="${esc(n)}" onclick="openLightbox(this.src)" />`).join("")}</div>` : ""}
-    ${p.lines.length ? `<pre class="mx-out">${esc(p.lines.join("\n"))}</pre>` : ""}
-    ${p.notes.map(n => `<div style="font-size:12px; color:var(--muted);">Note (${esc(n.at)}): ${esc(n.text)}</div>`).join("")}
-    ${p.state === "applied" ? `<div style="font-size:12px; color:var(--keep);">Applied. Undo: <code>rewrite restore ${f.id}</code> within ${MIXED.retention_days} day(s) of the rewrite; then Revise sends the restored file back to Claude.</div>` : ""}
-    ${run}
-    <div class="action-group">${b.join("")}</div>
-  </div>`;
-}
-
-// A button's reply in the bar above: what was done and the command's exit and output; the tab is drawn again.
-async function mixedPost(button, body) {
-  const bar = document.getElementById("actBar");
-  bar.textContent = "Running...";
-  let res, json;
-  try {
-    res = await fetch(`/api/mixed/${button}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    json = await res.json();
-  } catch (e) {
-    bar.textContent = "No reply from the server (it may have stopped for new code): reload to see what ran. " + e;
-    return;
-  }
-  bar.innerHTML = !res.ok ? "Refused: " + esc(json.error || res.status)
-    : esc(json.did) + (json.exit !== undefined ? ` (exit ${json.exit === null ? "timed out" : json.exit})<pre class="mx-out">${esc(json.output)}</pre>` : "");
-  if (button === "done") await reloadDataset();
-  else await renderMixed();
-}
-
-function mixedApply(unit, fid) {
-  const f = MIXED.marks.find(m => m.unit === unit).files.find(x => x.id === fid);
-  const how = f.layout === "strip" ? "cut-strip" : "crop-page";
-  if (confirm(`Run rewrite ${how} ${fid} ${f.pair.proposal.spec}? Export writes the cut file; rewrite restore ${fid} undoes it for ${MIXED.retention_days} day(s).`)) {
-    mixedPost("apply", { unit, file: fid });
-  }
-}
-
-function mixedRevise(unit, fid) {
-  const note = document.getElementById(`note-${unit}-${fid}`).value.trim();
-  if (!note) { alert("Revise needs a note for Claude."); return; }
-  mixedPost("revise", { unit, file: fid, note });
-}
-
-function mixedRebuild(unit, fid) {
-  if (confirm(`Run rewrite rebuild ${fid}? The file is converted again from its original with today's decisions.`)) mixedPost("rebuild", { unit, file: fid });
-}
-
-function mixedAdd(unit) {
-  const fid = Number(document.getElementById(`add-${unit}`).value.trim());
-  if (!Number.isInteger(fid) || fid <= 0) { alert("A file id: a whole number."); return; }
-  mixedPost("add", { unit, file: fid });
-}
-
-function mixedDone(unit, proposed) {
-  const ask = proposed ? `${proposed} file(s) still have a proposal. End the mark anyway?` : "End the mark (its verdict and no-train tag stay)?";
-  if (confirm(ask)) mixedPost("done", { unit });
 }
 
 // A batch link (plan gallery-batches): #view=gallery&ids=1,2,3&title=T shows only those decisions' units, in
@@ -1964,7 +1740,6 @@ function render() {
   document.body.classList.toggle("queue-view", UI.view === "queue");
   if (UI.view === "focus") renderFocus();
   else if (UI.view === "queue") renderQueue();
-  else if (UI.view === "mixed") renderMixed();
   else if (UI.view === "status") {
     // fetched on entering the tab, a range change and Refresh only (plan E1: on demand); a dataset reload redraws
     if (STATUS && LAST_VIEW === "status" && STATUS.charts.range === UI.range) drawStatus();
@@ -1979,13 +1754,6 @@ function render() {
 function step(delta) {
   IDX = Math.max(0, Math.min(FILTERED.length - 1, IDX + delta));
   render();
-}
-function openView(view) {
-  UI.view = view;
-  document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === view));
-  PUSH = true;
-  render();
-  window.scrollTo(0, 0);
 }
 function goPage(p) { PAGE = p; PUSH = true; render(); window.scrollTo(0, 0); }
 function openFocus(i) {
@@ -2022,16 +1790,16 @@ function actButtonsHtml(item, rep, ids) {
     ${markHtml(rep, list)}`;
 }
 
-// The Mark button (plan mixed-review): a unit holding junk and content in 1 piece, for Claude to propose its cut.
+// The Mark button: records that a unit holds both junk and content in 1 piece.
 // The program takes no mark on a global, frame, logo or cut decision, or one with no kept image.
 function markHtml(rep, list) {
-  if (rep.mixed_note) return `<button class="btn flag" onclick="openView('mixed')" title="Open the Mixed tab">Mixed: ${esc(rep.mixed_note)}</button>`;
+  if (rep.mixed_note) return `<span class="badge status-flag">Mixed: ${esc(rep.mixed_note)}</span>`;
   if (rep.scope === "global" || ["frame", "logo", "cut"].includes(rep.kind) || rep.img_source !== "own") return "";
-  return `<button class="btn flag" onclick="markMixed(${list})" title="Junk and content share this unit: Claude proposes the cut of its junk part per file">Mixed…</button>`;
+  return `<button class="btn flag" onclick="markMixed(${list})" title="Record that junk and content share this unit">Mixed…</button>`;
 }
 
 function markMixed(ids) {
-  const note = prompt("Mixed: what is junk and what is content in this unit? (Claude reads this note)");
+  const note = prompt("Mixed: what is junk and what is content in this unit?");
   if (note === null) return;
   if (confirmClusterAction(ids, "mixed")) runAct({ act: "mixed", ids, note });
 }
@@ -2216,7 +1984,7 @@ function adapt(raw) {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
       scope: it.s === "" ? "global" : "series", series_key: it.s, decided_at: it.at, source: it.src,
       has_chain: it.ch, credit: it.cr, bundle: it.b, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
-      direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0, edit_chapters: it.ec || 0,
+      direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
       img_source: it.img, ocr_text: it.t, pending: it.p && it.tc === undefined,
@@ -2234,13 +2002,13 @@ function adapt(raw) {
       scopes: [...new Set(ms.map(m => m.scope))].sort(), series_key: rep.series_key,
       total_chapters: rep.cluster_chapters, total_series: rep.cluster_series,
       direct_chapters: ms.reduce((n, m) => n + m.direct_chapters, 0), agreed_chapters: ms.reduce((n, m) => n + m.agreed_chapters, 0),
-      edit_chapters: ms.reduce((n, m) => n + m.edit_chapters, 0), top_series: rep.top_series,
+      top_series: rep.top_series,
       img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml,
     };
   });
   const data = { decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
-    recovered_eligible_count: raw.recovered_eligible_count, mixed: raw.mixed,
-    scope_note: "Every active junk decision, read live; counts from the last refresh (all of junk_seen and chapter_edit citations)." };
+    recovered_eligible_count: raw.recovered_eligible_count,
+    scope_note: "Every active junk decision, read live; counts from the last refresh (all of junk_seen)." };
   return data;
 }
 

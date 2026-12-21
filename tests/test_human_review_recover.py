@@ -9,14 +9,14 @@ from manga_pipeline import config, db
 from manga_pipeline.junk import ocr, store
 from scripts.human_review import recover
 
-from tests.builders import add_chapter, add_series, one, site_cfg
+from tests.builders import add_series, one, site_cfg
 from tests.timing import budget
 
 KEY = "0f0f0f0f0f0f0f0f|0.7"
 
 
 @budget(load="db")
-def test_cited_downloads_come_first_then_the_samples_files(tmp_path):
+def test_the_samples_files_are_ordered_with_library_first_for_keeps(tmp_path):
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
         series = add_series(conn, "S")
@@ -37,10 +37,7 @@ def test_cited_downloads_come_first_then_the_samples_files(tmp_path):
                 ],
             )
             decision = one(conn, "SELECT id FROM junk_decision")
-        cited = add_chapter(conn, series, "c1", download_path="downloads/S/c1.cbz")
         with db.transaction(conn):
-            edit = {"strip_removed": [{"decision": decision, "start": 10, "end": 20}, {"decision": "x"}]}
-            conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, %s)", (cited, json.dumps(edit)))
             for identity in ("c1", "c2"):
                 conn.execute(
                     """INSERT INTO published_file (library_path, series_id, identity, state, origin, original)
@@ -51,13 +48,12 @@ def test_cited_downloads_come_first_then_the_samples_files(tmp_path):
         with closing(db.read_only(cfg)) as ro, ro.transaction():
             got = recover.sources(cfg, ro, unit, [("S", "c2"), ("S", "c1")])
         local = config.to_local
-        assert [(s.identity, s.kind, s.path, s.rows) for s in got] == [
-            ("c1", "download", local(cfg, "downloads/S/c1.cbz"), (10, 20)),
-            ("c1", "original", local(cfg, "retention/S/c1.cbz"), (10, 20)),
-            ("c2", "library", local(cfg, "library/S/c2.cbz"), None),
-            ("c2", "original", local(cfg, "retention/S/c2.cbz"), None),
-            ("c1", "library", local(cfg, "library/S/c1.cbz"), None),
-        ], "the edit's download and original with its rows, then each sample's files (a keep: library first), once each"
+        assert [(s.identity, s.kind, s.path) for s in got] == [
+            ("c2", "library", local(cfg, "library/S/c2.cbz")),
+            ("c2", "original", local(cfg, "retention/S/c2.cbz")),
+            ("c1", "library", local(cfg, "library/S/c1.cbz")),
+            ("c1", "original", local(cfg, "retention/S/c1.cbz")),
+        ], "each sample's files (a keep: library first), once each"
 
         junk = unit._replace(verdict="junk")
         with closing(db.read_only(cfg)) as ro, ro.transaction():
@@ -70,7 +66,7 @@ def test_a_recovered_folder_is_replaced_whole(tmp_path, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: "scan by x")
     recoverer = recover.Recoverer(site_cfg(tmp_path, built=False), tmp_path / "review")
     unit = recover.Unit(1, "S", "block", KEY, "keep", "claude")
-    source = recover.Source("S", "c1", "original", tmp_path / "c1.cbz", None, "strip", None)
+    source = recover.Source("S", "c1", "original", tmp_path / "c1.cbz", "strip", None)
     found = recover.Found(
         Image.new("RGB", (40, 20), "black"), Image.new("RGB", (40, 60), "white"), {"where": "tail"}, "strip tail"
     )
