@@ -568,6 +568,7 @@ def _merge_held(conn: db.Connection, held_id: int, series_id: int) -> None:
         (series_id, held_id),
     )
     conn.execute("DELETE FROM junk_scan WHERE series_id = %s", (held_id,))
+    conn.execute("DELETE FROM scan WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_conversion WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_calibration WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series WHERE id = %s", (held_id,))

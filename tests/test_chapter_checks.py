@@ -17,6 +17,7 @@ from manga_pipeline import (
     chapter_checks,
     config,
     db,
+    edit,
     handled,
     intake,
     library_copy,
@@ -24,7 +25,6 @@ from manga_pipeline import (
     process,
     workflow,
 )
-from manga_pipeline.convert import plan
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import builders
@@ -57,16 +57,8 @@ def _stub_ctx() -> workflow.Context:
     return cast("workflow.Context", SimpleNamespace(cfg={}, conn=None))
 
 
-def _empty_edit() -> plan.ChapterEdit:
-    return {
-        "drop_pages": [],
-        "strip_removed": [],
-        "bands": [],
-        "join": [],
-        "split": False,
-        "split_pages": None,
-        "blank": [],
-    }
+def _empty_edit() -> edit.Edit:
+    return edit.empty_edit()
 
 
 @budget(load="pure")

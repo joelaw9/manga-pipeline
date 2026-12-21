@@ -7,6 +7,7 @@ export, restored once Kavita has re-read it.
 
 import errno
 import io
+import json
 import os
 import sys
 import time
@@ -21,6 +22,7 @@ from manga_pipeline import (
     chapter_names,
     config,
     db,
+    edit,
     export,
     intake,
     names,
@@ -31,6 +33,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline import comicinfo as comicinfo_xml
+from manga_pipeline.junk import dossier_store
 from manga_pipeline.metadata import naming
 from manga_pipeline.stages import publish
 
@@ -1046,6 +1049,25 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
         SERIES,
     )
     with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            series_key = db.one_row(conn, "SELECT rules_key FROM series WHERE id = %s", (sid,))[0] or f"s{sid}"
+            dossier_store.save_dossier(
+                conn,
+                dossier_store.DossierDraft(
+                    series_key=series_key,
+                    chapter_id=cid,
+                    content_digest="digest-fresh3",
+                    decided_at="2026-01-01T00:00:00+00:00",
+                    rounds=1,
+                    units=0,
+                    proposals=0,
+                    natures={},
+                    resolutions={},
+                    segment_version=1,
+                    ocr_version=None,
+                    document=json.loads(json.dumps({"edit": edit.empty_edit()})),
+                ),
+            )
         ctx = world.context(conn, "export")
         chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
         outcome = publish.run(ctx, chapter)
@@ -1078,7 +1100,8 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
     assert row["wait_charges"] == 0, f"wait_charges was not reset: {row['wait_charges']!r}"
     assert row["pending_attempts"] == 0, f"pending_attempts was not reset: {row['pending_attempts']!r}"
     assert row["state"] == "unconfirmed"
-    assert row["junk_chapter"] == cid
+    assert row["junk_chapter"] is None
+    assert row["junk_dossier"] is not None
 
 
 @budget(load="db", seconds=15)

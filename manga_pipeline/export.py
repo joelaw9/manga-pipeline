@@ -1,12 +1,14 @@
 """Part export (SPEC "Parts", "Publishing").
 
-Empties expired retention files and clears the kept junk scans past retention, adds ComicInfo.xml, publishes series
+Empties expired retention files and unnamed dossiers, adds ComicInfo.xml, publishes series
 by series (each Kavita series only while its files lie in its recorded folder), then does what needs Kavita: ends
 kavita_scan waits, confirms, publishes the new series that are ready, writes series fields when no scan is awaited, and
 requests at most 1 library scan. Last, it sends the queued reports to Discord (SPEC "Needs human").
 """
 
+import contextlib
 import logging
+import shutil
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
 
@@ -27,6 +29,7 @@ from manga_pipeline import (
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.db import sql
+from manga_pipeline.junk import dossier_store
 from manga_pipeline.metadata import kavita_write
 from manga_pipeline.stages import comicinfo, confirm, publish
 
@@ -62,7 +65,7 @@ def _work(ctx: workflow.Context) -> None:
     workflow.free_dead_claims(ctx.conn, ctx.cfg)
     with workflow.share_errors():
         retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
-    clear_kept_scans(ctx)
+    clean_dossiers(ctx)
     # The comparison (SPEC "Retroactive updates"): rewrite chapters for comicinfo and publish below
     with workflow.share_errors():
         rewrite.compare(ctx)
@@ -91,15 +94,21 @@ def _work(ctx: workflow.Context) -> None:
     request_scan(ctx)
 
 
-def clear_kept_scans(ctx: workflow.Context) -> None:
-    """Clear the kept junk scans older than export.retention_days (SPEC "Junk decisions"), in 1 statement."""
-    cutoff = workflow.after(db.now(ctx.conn), -timedelta(days=ctx.cfg["export"]["retention_days"]))
+def clean_dossiers(ctx: workflow.Context) -> None:
+    """Delete unnamed dossiers and remove their returned infill-audit image folders after commit."""
     with db.transaction(ctx.conn):
-        ctx.conn.execute(
-            """UPDATE chapter_edit SET scan = NULL, scan_watermarks = NULL, scan_at = NULL
-            WHERE scan IS NOT NULL AND scan_at <= %s""",
-            (cutoff,),
-        )
+        removed = dossier_store.delete_unnamed(ctx.conn)
+    if not removed:
+        return
+    cand_root = config.abs_path(ctx.cfg["paths"]["candidates"]).resolve()
+    with workflow.share_errors():
+        for rel in removed:
+            target = (cand_root / rel).resolve()
+            if not target.is_relative_to(cand_root) or target == cand_root:
+                log.warning("export: refusing to remove infill-audit path outside candidates root: %r", rel)
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                shutil.rmtree(target)
 
 
 # A stage a new series' chapter is still on its way through (SPEC "Publishing": it lands whole)

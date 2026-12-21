@@ -234,7 +234,8 @@ def test_a_re_sliced_page_file_is_planned_split_as_junk_would(site, monkeypatch)
     build = plan.build
 
     def recorded(name, measured, files, edit, layout):
-        planned.append((name, edit["split"], edit["split_pages"]))
+        div = next((op for op in edit["ops"] if op["op"] == "divide"), None)
+        planned.append((name, div is not None, None if div is None else div["pages"]))
         return build(name, measured, files, edit, layout)
 
     monkeypatch.setattr(plan, "build", recorded)

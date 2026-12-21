@@ -70,11 +70,23 @@ def link(w, manga_id, series_id=1):
 
 
 def pages(width=16, n=3, seed=""):
-    """Return n PNG pages `width` px wide, 1.5 times as tall, each its own colour."""
+    """Return n PNG pages `width` px wide, 1.5 times as tall, deterministic and non-blank with contrasting stripes."""
+    height = width * 3 // 2
     out = []
     for i in range(1, n + 1):
+        base = 40 + (i * 25) % 80
+        dark = (base, 70, max(0, 200 - i * 20 + len(seed)) % 256)
+        light = (min(255, base + 120), 210, 40)
+        im = Image.new("RGB", (width, height), dark)
+        px = im.load()
+        assert px is not None
+        step = max(2, width // 4)
+        for y in range(height):
+            for x in range(width):
+                if ((x + i) // step + y // step) % 2 == 0:
+                    px[x, y] = light
         data = io.BytesIO()
-        Image.new("RGB", (width, width * 3 // 2), (40 + i * 30, 90, 200 - i * 20 + len(seed))).save(data, "PNG")
+        im.save(data, "PNG")
         out.append(data.getvalue())
     return out
 

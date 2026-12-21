@@ -30,7 +30,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import archive, db, images, measures
+from manga_pipeline import archive, db, edit, images
 
 
 class Restitch(TypedDict):
@@ -1087,8 +1087,8 @@ def content_indexes(pages: Sequence[str | Path]) -> list[int]:
 def junk_width(sizes: Sequence[Size], names: Sequence[str | Path]) -> int:
     """Return the strip target width (strip_layout) over a chapter's content pages (content_indexes), or 0 if none.
 
-    The width a strip's removed rows (chapter_edit.strip_removed) are measured at, so measures.junk divides by the
-    same width the junk scan laid the strip out at. Raises ValueError when sizes and names differ in length.
+    The width a legacy strip's removed rows were measured at (used by `baseline.chapter_junk` for bulk records). Raises
+    ValueError when sizes and names differ in length.
     """
     if len(sizes) != len(names):
         msg = f"sizes ({len(sizes)}) and names ({len(names)}) must have the same length"
@@ -1097,12 +1097,9 @@ def junk_width(sizes: Sequence[Size], names: Sequence[str | Path]) -> int:
     return strip_layout(content)[0]
 
 
-def junk_of(edit: measures.JunkEdit, layout: str, pages: Sequence[images.MeasuredPage]) -> float:
-    """Return measures.junk for a chapter's measured pages, using junk_width for strip chapters."""
-    width = (
-        junk_width([(p["width"], p["height"]) for p in pages], [p["name"] for p in pages]) if layout == "strip" else 0
-    )
-    return measures.junk(edit, layout, width)
+def junk_of(ch_edit: edit.Edit, layout: str, pages: Sequence[images.MeasuredPage]) -> float:
+    """Return `edit.junk_measure` for a chapter's measured pages."""
+    return edit.junk_measure(ch_edit, layout, pages)
 
 
 def band_pages(

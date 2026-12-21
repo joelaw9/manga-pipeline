@@ -19,7 +19,6 @@ from manga_pipeline import (
     db,
     errors,
     images,
-    measures,
     names,
     rewrite_covers,
     strip,
@@ -246,19 +245,20 @@ def record_covers(record: record_reader.Record) -> dict[str, str]:
 
 
 def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str) -> float | None:
-    """Return measures.junk for a bulk record chapter, or None when unknown or its strip CBZ cannot be read.
+    """Return junk removed for a bulk record chapter, or None when unknown or its strip CBZ cannot be read.
 
-    Pages and zero-removal strip chapters compute junk from the record alone; strip chapters with non-join removed rows
-    read strip.junk_width from the library CBZ headers (content pages only). Share errors re-raise.
+    Historical bulk-record calculation (Decision 4.7): pages and zero-removal strip chapters compute junk from the
+    record alone; strip chapters with non-join removed rows read strip.junk_width from the library CBZ headers
+    (content pages only). Share errors re-raise.
     """
     edits = chapter.get("edits")
     if not isinstance(edits, dict):
         return None
-    removed = (edits.get("reshape") or {}).get("removed") or []
-    edit: measures.JunkEdit = {"drop_pages": edits.get("drops") or [], "strip_removed": removed}
     if layout == "pages":
-        return measures.junk(edit, layout, 0)
-    if measures.removed_rows(edit["strip_removed"]) == 0:
+        return float(len(edits.get("drops") or []))
+    removed = (edits.get("reshape") or {}).get("removed") or []
+    rows = sum(r["end"] - r["start"] for r in removed if r["why"] != "join")
+    if rows == 0:
         return 0.0
     path = folder / chapter["output"]
     try:
@@ -276,7 +276,7 @@ def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str
         log.warning("bulk junk width not read for %s: page sizes cannot be read", path)
         return None
     width = strip.junk_width(known, content_names)
-    return measures.junk(edit, layout, width) if width else None
+    return rows * 1000 / width if width else None
 
 
 class _RecordBaseline(NamedTuple):

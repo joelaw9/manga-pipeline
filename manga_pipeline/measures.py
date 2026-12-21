@@ -36,21 +36,6 @@ class Summary(TypedDict):
     page_phashes: list[str] | None
 
 
-class RemovedRows(TypedDict):
-    """Strip rows [start, end) an edit removed, and why ("join": the gutter rule's)."""
-
-    start: ReadOnly[int]
-    end: ReadOnly[int]
-    why: ReadOnly[str]
-
-
-class JunkEdit(TypedDict):
-    """What junk reads of an edit: its dropped pages (only counted) and its removed strip rows."""
-
-    drop_pages: ReadOnly[Sequence[object]]
-    strip_removed: ReadOnly[Sequence[RemovedRows]]
-
-
 def strip_length(pages: Iterable[PageSize]) -> int:
     """Sum of height x 1000 / width over pages ({width, height}): a strip's length at a width of 1000."""
     return round(sum(p["height"] * 1000 / p["width"] for p in pages))
@@ -76,19 +61,3 @@ def bits_per_pixel(pages: Sequence[StoredPage]) -> float:
     """Return the download's bits per pixel: 8 times its pages' bytes over their pixels (pages: stored page rows)."""
     pixels = sum(p["width"] * p["height"] for p in pages)
     return 8 * sum(p["bytes"] for p in pages) / pixels if pixels else 0.0
-
-
-def junk(edit: JunkEdit, layout: str, width: int) -> float:
-    """Return how much junk an edit removes (SPEC "Library copies").
-
-    Pages dropped (layout pages), or strip rows removed per 1000 px of the strip width (layout strip; the gutter
-    rule's join rows left out).
-    """
-    if layout == "pages":
-        return len(edit["drop_pages"])
-    return removed_rows(edit["strip_removed"]) * 1000 / width if width else 0.0
-
-
-def removed_rows(ranges: Iterable[RemovedRows]) -> int:
-    """Return the strip rows the ranges remove, the gutter rule's join rows left out."""
-    return sum(r["end"] - r["start"] for r in ranges if r["why"] != "join")

@@ -229,8 +229,15 @@ def page_manga_cbz(pages=4):
 def test_a_new_series_layout_is_measured_over_a_sample_of_its_chapters(world):
     manga = world.manga("Brand New Thing")
     world.download(manga, "Chapter 1", data=page_manga_cbz())  # alone, it measures as pages
-    for n in (2, 3):  # 1-colour pages: every join continuous, as a strip's slices
-        world.download(manga, f"Chapter {n}", data=cbz(seed=str(n), pages=4))
+    for n in (2, 3):  # identical 1-colour pages: every join continuous, as a strip's slices
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            buf = io.BytesIO()
+            Image.new("RGB", (16, 24), (80 + n * 20, 120, 160)).save(buf, "PNG")
+            raw = buf.getvalue()
+            for i in range(1, 5):
+                z.writestr(f"{i:03}.png", raw)
+        world.download(manga, f"Chapter {n}", data=data.getvalue())
     world.run(intake)
     world.run(process)
     assert world.rows("SELECT layout, origin FROM series_conversion") == [("strip", "computed")], (

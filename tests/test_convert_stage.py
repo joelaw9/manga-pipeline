@@ -74,7 +74,7 @@ class Site:
     def chapter(self, series_id, members, edit=NO_EDIT):
         """Add a convert-stage chapter of the series whose download holds `members`; return its id.
 
-        Its chapter_edit row holds `edit`; edit=None adds none.
+        Its dossier row holds `edit`; edit=None adds none.
         """
         self.n += 1
         path = download(self.cfg, "S", f"Ch {self.n}")
@@ -87,10 +87,13 @@ class Site:
             download_path=config.to_stored(self.cfg, path),
         )
         if edit is not None:
+            doc = edit if isinstance(edit, str) else json.dumps({"edit": edit})
             with db.transaction(self.conn):
                 self.conn.execute(
-                    "INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, %s)",
-                    (chapter_id, edit if isinstance(edit, str) else json.dumps(edit)),
+                    """INSERT INTO dossier (series_key, chapter_id, content_digest, decided_at, rounds, units,
+                        proposals, natures, resolutions, segment_version, ocr_version, document)
+                    VALUES ('s', %s, 'd', '2026-01-01T00:00:00Z', 1, 0, 0, '{}', '{}', 1, 'v', %s)""",
+                    (chapter_id, doc),
                 )
         return chapter_id
 
@@ -154,15 +157,15 @@ def test_a_chapter_with_no_edit_row_needs_a_human(site):
     chapter_id = site.chapter(site.series(), pages(1), edit=None)
     outcome = site.run(chapter_id)
     assert isinstance(outcome, workflow.NeedsHuman)
-    assert "no chapter_edit row" in outcome.reason
+    assert "no dossier for chapter" in outcome.reason
 
 
 @budget(load="pool")
 def test_a_malformed_edit_needs_a_human_naming_the_key(site):
-    chapter_id = site.chapter(site.series(), pages(1), edit={**NO_EDIT, "split": "no"})
+    chapter_id = site.chapter(site.series(), pages(1), edit='{"edit": {"version": 99, "ops": []}}')
     outcome = site.run(chapter_id)
     assert isinstance(outcome, workflow.NeedsHuman)
-    assert "split must be a bool" in outcome.reason
+    assert "version" in outcome.reason
 
 
 @budget(load="pool")
@@ -454,11 +457,15 @@ def test_choose_follows_the_bulk_converters_rule():
 # ---------------------------------------------------------------- strip and page repairs through the stage
 
 
+_U = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+_STITCH = {"version": 1, "ops": [{"op": "divide", "pages": None, "cause": {"kind": "cleanup", "reason": "stitched"}}]}
+
+
 @budget(load="pool")
 def test_a_strip_chapter_is_restitched_with_its_removed_rows_cut_out(site):
     tall = [(f"{i:03d}.jpg", jpeg(colour((200, 1400), seed=i))) for i in range(1, 4)]
     members = [("000_cover.jpg", jpeg(colour((200, 300), seed=9))), *tall]
-    edit = {**NO_EDIT, "strip_removed": [{"start": 3900, "end": 4200, "why": "credits"}]}
+    edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 3, "rows": [1100, 1400], "cause": _U}]}
     chapter_id = site.chapter(site.series(layout="strip"), members, edit=edit)
     site.record(site.run(chapter_id))
     result = json.loads(chapter(site.conn, chapter_id)["convert_result"])
@@ -472,15 +479,14 @@ def test_a_strip_chapter_is_restitched_with_its_removed_rows_cut_out(site):
 
 @budget(load="pool")
 def test_a_split_chapter_is_split_at_its_series_page_aspect(site):
-    edit = {**NO_EDIT, "split": True}
-    split_id = site.chapter(site.series("T", aspect=[1.4]), [("001.jpg", jpeg(colour((100, 280))))], edit=edit)
+    split_id = site.chapter(site.series("T", aspect=[1.4]), [("001.jpg", jpeg(colour((100, 280))))], edit=_STITCH)
     site.record(site.run(split_id))
     assert json.loads(chapter(site.conn, split_id)["convert_result"])["pages_out"] == 2
 
 
 @budget(load="pool")
 def test_a_re_sliced_chapter_is_cut_into_its_recorded_pages_whatever_the_aspect_at_convert(site):
-    edit = {**NO_EDIT, "split": True, "split_pages": 4}
+    edit = {"version": 1, "ops": [{"op": "divide", "pages": 4, "cause": {"kind": "cleanup", "reason": "resliced"}}]}
     members = [(f"00{k}.jpg", jpeg(colour((100, 186), seed=k))) for k in (1, 2, 3)]  # 3 x 186 = 4 pages of 139.5
     chapter_id = site.chapter(site.series("R", aspect=[1.0]), members, edit=edit)  # the aspect changed since junk
     (line,) = converted(site, chapter_id)
@@ -519,7 +525,7 @@ def test_a_strip_chapter_whose_avif_fails_is_published_restitched_and_lossless(s
     fake.SCORE[0] = lambda _ref, _dec: 50.0
     tall = [(f"{i:03d}.jpg", jpeg(colour((200, 1400), seed=i))) for i in range(1, 4)]
     members = [("000_cover.jpg", jpeg(colour((200, 300), seed=9))), *tall]
-    edit = {**NO_EDIT, "strip_removed": [{"start": 3900, "end": 4200, "why": "credits"}]}
+    edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 3, "rows": [1100, 1400], "cause": _U}]}
     chapter_id = site.chapter(site.series(layout="strip"), members, edit=edit)
     result, out = staged_result(site, chapter_id)
     assert result["outcome"] == "lossless", "A4: never the original slices with their junk"
@@ -624,7 +630,11 @@ def test_a_luma_check_on_a_colour_page_is_done_exactly(tmp_path):
 
 @budget(load="pool")
 def test_an_edit_dropping_every_page_needs_a_human(site):
-    chapter_id = site.chapter(site.series(), pages(2), edit={**NO_EDIT, "drop_pages": [0, 1]})
+    edit = {
+        "version": 1,
+        "ops": [{"op": "remove_page", "page": 0, "cause": _U}, {"op": "remove_page", "page": 1, "cause": _U}],
+    }
+    chapter_id = site.chapter(site.series(), pages(2), edit=edit)
     outcome = site.run(chapter_id)
     assert isinstance(outcome, workflow.NeedsHuman)
     assert "drops every page" in outcome.reason
@@ -633,7 +643,10 @@ def test_an_edit_dropping_every_page_needs_a_human(site):
 @budget(load="pool")
 def test_a_strip_edit_removing_every_row_needs_a_human(site):
     members = [(f"{i:03d}.jpg", jpeg(colour((200, 1400), seed=i))) for i in range(1, 4)]
-    edit = {**NO_EDIT, "strip_removed": [{"start": 0, "end": 4200, "why": "credits"}]}
+    edit = {
+        "version": 1,
+        "ops": [{"op": "remove_page", "page": i, "cause": _U} for i in range(3)],
+    }
     chapter_id = site.chapter(site.series(layout="strip"), members, edit=edit)
     outcome = site.run(chapter_id)
     assert isinstance(outcome, workflow.NeedsHuman), (
@@ -830,9 +843,11 @@ def test_a_blanked_rendered_chapter_samples_its_unblanked_render_and_records_the
 
     monkeypatch.setattr(calibrate, "units", units)
     edit = {
-        **NO_EDIT,
-        "bands": [{"page": 0, "box": [0, 0, 96, 100]}],
-        "blank": [{"page": 1, "box": [10, 10, 40, 30], "fill": [200, 30, 30]}],
+        "version": 1,
+        "ops": [
+            {"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U},
+            {"op": "blank", "page": 1, "box": [10, 10, 40, 30], "fill": [200, 30, 30], "cause": _U},
+        ],
     }
     chapter_id = site.chapter(site.series(), pages(2), edit=edit)
     outcome = site.run(chapter_id)
@@ -898,7 +913,7 @@ def test_a_cover_page_already_there_is_replaced(site):
 def test_a_rendered_chapter_whose_avif_fails_takes_the_cover_as_png_in_place_of_its_cover_page(site):
     fake.SCORE[0] = lambda _ref, _dec: 50.0  # every AVIF fails: the cover's too
     members = [("000_cover.jpg", jpeg(colour(seed=5))), *pages(2)]
-    edit = {**NO_EDIT, "bands": [{"page": 1, "box": [0, 0, 96, 64]}]}
+    edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 1, "rows": [64, 128], "cause": _U}]}
     chapter_id = site.chapter(site.series(), members, edit=edit)
     add_cover(site, chapter_id, COVER)
     result, out = staged_result(site, chapter_id)
@@ -1040,9 +1055,11 @@ def test_a_blanked_rendered_chapter_of_a_fixed_series_is_rendered_once(site, mon
     real = image.render
     monkeypatch.setattr(image, "render", lambda p, src, out: renders.append(out.name) or real(p, src, out))
     edit = {
-        **NO_EDIT,
-        "bands": [{"page": 0, "box": [0, 0, 96, 100]}],
-        "blank": [{"page": 1, "box": [10, 10, 40, 30], "fill": [200, 30, 30]}],
+        "version": 1,
+        "ops": [
+            {"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U},
+            {"op": "blank", "page": 1, "box": [10, 10, 40, 30], "fill": [200, 30, 30], "cause": _U},
+        ],
     }
     result, _ = staged_result(site, site.chapter(series_id, pages(2), edit=edit))
     assert renders == ["render-blanked"], "no group wants samples: 1 render"
@@ -1050,9 +1067,11 @@ def test_a_blanked_rendered_chapter_of_a_fixed_series_is_rendered_once(site, mon
 
 
 BLANKED_RENDER_EDIT = {
-    **NO_EDIT,
-    "bands": [{"page": 0, "box": [0, 0, 96, 100]}],
-    "blank": [{"page": 1, "box": [10, 10, 40, 30], "fill": [200, 30, 30]}],
+    "version": 1,
+    "ops": [
+        {"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U},
+        {"op": "blank", "page": 1, "box": [10, 10, 40, 30], "fill": [200, 30, 30], "cause": _U},
+    ],
 }
 
 
@@ -1180,7 +1199,7 @@ def test_a_rejected_avif_is_noted_with_what_was_published(site):
 @budget(load="pool")
 def test_a4_is_noted_with_its_rendered_pages(site):
     fake.SCORE[0] = lambda _ref, _dec: 50.0
-    edit = {**NO_EDIT, "bands": [{"page": 0, "box": [0, 0, 96, 64]}]}
+    edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 0, "rows": [64, 128], "cause": _U}]}
     chapter_id = site.chapter(site.series(), [("001.jpg", jpeg(colour())), ("002.png", png(colour(seed=3)))], edit)
     (line,) = converted(site, chapter_id)
     assert "published its rendered pages lossless" in line
@@ -1203,8 +1222,7 @@ def test_a_group_scoring_low_at_its_calibrated_quality_is_noted_as_drift(site):
 
 @budget(load="pool")
 def test_an_irregular_split_image_is_noted(site):
-    edit = {**NO_EDIT, "split": True}
-    chapter_id = site.chapter(site.series("T", aspect=[1.4]), [("001.jpg", jpeg(colour((100, 330))))], edit=edit)
+    chapter_id = site.chapter(site.series("T", aspect=[1.4]), [("001.jpg", jpeg(colour((100, 330))))], edit=_STITCH)
     (line,) = converted(site, chapter_id)
     assert "convert: split: 1 irregular image(s): 001.jpg" in line, "2.36 pages tall: off the snap window"
 
@@ -1213,7 +1231,10 @@ def test_an_irregular_split_image_is_noted(site):
 def test_a_staged_file_under_10_percent_of_its_download_is_noted(site):
     noise = Image.fromarray(np.random.default_rng(1).integers(0, 255, (900, 900, 3), dtype=np.uint8), "RGB")
     members = [("001.jpg", jpeg(colour())), ("002.png", png(noise))]
-    (line,) = converted(site, site.chapter(site.series(), members, {**NO_EDIT, "drop_pages": [1]}))
+    (line,) = converted(
+        site,
+        site.chapter(site.series(), members, {"version": 1, "ops": [{"op": "remove_page", "page": 1, "cause": _U}]}),
+    )
     assert "convert: staged file " in line
     assert "< 10% of the download's" in line
 
@@ -1363,7 +1384,7 @@ def test_a_gray_rendered_page_that_classes_colour_after_its_crop_is_kept_exact(s
     assert classify(page, images.COLOUR_BLOCK, images.TINT_P99, images.MARK_LIMITS)[0] == images.GRAY
     assert classify(page[4:], images.COLOUR_BLOCK, images.TINT_P99, images.MARK_LIMITS)[0] == images.COLOUR
     members = [("001.png", png(Image.fromarray(page, "RGB"))), ("002.png", png(gray(seed=4).convert("RGB")))]
-    edit = {**NO_EDIT, "bands": [{"page": 0, "box": [0, 4, 96, 256]}]}  # the region kept: 4 rows cut
+    edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 0, "rows": [0, 4], "cause": _U}]}  # 4 rows cut
     result, out = staged_result(site, site.chapter(site.series(), members, edit))
     assert result["outcome"] == "lossless", "the post-check passes: the page is kept colour, compared exactly"
     assert result["gray"] is False, "BlackAndWhite: a page kept in colour is not gray"
@@ -1399,7 +1420,7 @@ def test_a_chapter_whose_only_page_a_volume_cover_replaced_gets_no_mixed_format_
 
 @budget(load="pool")
 def test_an_animated_page_of_a_rendered_chapter_is_no_cover_note(site):
-    edit = {**NO_EDIT, "bands": [{"page": 0, "box": [0, 0, 96, 64]}]}
+    edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 0, "rows": [64, 128], "cause": _U}]}
     members = [("001.jpg", jpeg(colour())), ("002.gif", encoded(colour(seed=3), "GIF"))]
     found = converted(site, site.chapter(site.series(), members, edit))
     assert not any("volume cover" in line for line in found), "only a volume cover's force_avif is noted"

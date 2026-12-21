@@ -7,8 +7,7 @@ the same points of a chapter's flow with unchanged outcomes (called by `process.
 import dataclasses
 from collections.abc import Callable
 
-from manga_pipeline import db, handled, library_copy, notices, workflow
-from manga_pipeline.convert import plan
+from manga_pipeline import db, edit, handled, library_copy, notices, workflow
 
 
 def before_junk(
@@ -31,7 +30,7 @@ def before_junk(
 def after_junk(
     ctx: workflow.Context,
     chapter: db.Row,
-    edit: plan.ChapterEdit,
+    ch_edit: edit.Edit,
     done: workflow.Done,
     closed: Callable[[db.Connection], None],
 ) -> workflow.OUTCOMES:
@@ -40,7 +39,7 @@ def after_junk(
     On Dropped or NeedsHuman, `closed(conn)` runs before `copy.record(conn)` (no edit written). On Take,
     `copy.record(conn)` runs before `done.record(conn)`. On None, `done` is returned as is.
     """
-    copy = library_copy.after_junk(ctx, chapter, edit)
+    copy = library_copy.after_junk(ctx, chapter, ch_edit)
     if isinstance(copy, (workflow.Dropped, workflow.NeedsHuman)):
         copy_record = copy.record
 

@@ -27,6 +27,7 @@ from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.db import sql
 from manga_pipeline.errors import Refused, Unreachable, is_share_error
+from manga_pipeline.junk import ocr, scan_store, segment
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.replies import Json
 from manga_pipeline.replies import kavita as kavita_replies
@@ -73,6 +74,7 @@ _SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT
         WHERE d.kind = 'badge' AND d.series_key = bs.rules_key AND d.superseded_by IS NULL AND d.retired_by IS NULL)
     AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(j.doc -> 'badges', '[]')
         || coalesce(j.doc -> 'badge_skipped', '[]')) b WHERE NOT b ? 'shape')"""
+# LEGACY (drop in Phase 5): still referenced by junk/band_cut.py, junk/cut.py, junk/show.py, and stages/junk.py.
 SCANNED = sql.SQL(_SCANNED_HEAD + ")")
 _SCANNED_CLIP = sql.SQL(
     _SCANNED_HEAD
@@ -81,7 +83,7 @@ _SCANNED_CLIP = sql.SQL(
 
 
 def scanned_sql(c: sql.Identifier, clip_sha: str = "") -> sql.Composable:
-    """Return the SQL predicate for chapter `c` holding a current junk scan (plus `clip_sha` when non-empty)."""
+    """Return the SQL predicate for chapter `c` holding a current legacy junk scan (plus `clip_sha` when non-empty)."""
     if not clip_sha:
         return SCANNED.format(c=c)
     return _SCANNED_CLIP.format(c=c, clip_sha=sql.Literal(clip_sha))
@@ -251,6 +253,8 @@ class Done:
 
     # Writes that belong with the outcome (e.g. the published_file row of a rename): run in the outcome's transaction.
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
+    # Side effects that must run only after the outcome's transaction commits (e.g. moving infill-audit PNGs).
+    after_commit: Callable[[], object] | None = None  # its result is ignored
 
 
 @dataclass(frozen=True)
@@ -484,8 +488,18 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
                 j_not_paused=NOT_PAUSED.format(c=sql.Identifier("j")),
                 d_at_discover=AT_DISCOVER.format(c=sql.Identifier("d")),
                 u_not_paused=NOT_PAUSED.format(c=sql.Identifier("u")),
-                c_scanned=scanned_sql(sql.Identifier("c"), clip_sha),
-                u_scanned=scanned_sql(sql.Identifier("u"), clip_sha),
+                c_scanned=scan_store.scanned_sql(
+                    sql.Identifier("c"),
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=clip_sha or None,
+                ),
+                u_scanned=scan_store.scanned_sql(
+                    sql.Identifier("u"),
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=clip_sha or None,
+                ),
             ),
             params,
         ).fetchone()
@@ -955,7 +969,9 @@ def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
     """Return why a lost-staged chapter at publish was already published or queued (by its file row), else None."""
     if row["published_file_id"] is not None:
         pf = conn.execute(
-            "SELECT pending_path, pending_staged, junk_chapter FROM published_file WHERE id = %s",
+            """SELECT p.pending_path, p.pending_staged, d.chapter_id AS dossier_chapter
+            FROM published_file p LEFT JOIN dossier d ON d.id = p.junk_dossier
+            WHERE p.id = %s""",
             (row["published_file_id"],),
         ).fetchone()
         if pf is not None:
@@ -964,13 +980,17 @@ def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
                     f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
                     " already has it queued"
                 )
-            if pf["junk_chapter"] == row["id"]:
+            if pf["dossier_chapter"] == row["id"]:
                 return (
                     f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
                     " was already replaced"
                 )
         return None
-    pf = conn.execute("SELECT id FROM published_file WHERE junk_chapter = %s LIMIT 1", (row["id"],)).fetchone()
+    pf = conn.execute(
+        """SELECT p.id FROM published_file p JOIN dossier d ON d.id = p.junk_dossier
+        WHERE d.chapter_id = %s LIMIT 1""",
+        (row["id"],),
+    ).fetchone()
     if pf is not None:
         return f"chapter {row['id']}: staged file is gone, but published file {pf['id']} was already published"
     return None
@@ -1612,6 +1632,14 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
             ctx.conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter["id"],))
         if isinstance(outcome, RECORDED) and outcome.record:
             outcome.record(ctx.conn)
+    if isinstance(outcome, Done) and outcome.after_commit is not None:
+        try:
+            outcome.after_commit()
+        except Exception:
+            log.exception(
+                "chapter %s: after_commit hook failed after Done committed",
+                chapter["id"],
+            )
     return True
 
 

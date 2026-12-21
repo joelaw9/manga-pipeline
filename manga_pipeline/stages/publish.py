@@ -8,9 +8,21 @@ import json
 from pathlib import PurePosixPath
 from typing import Literal, TypedDict
 
-from manga_pipeline import archive, config, db, errors, handled, measures, page_store, rewrite_covers, strip, workflow
-from manga_pipeline.convert import plan
+from manga_pipeline import (
+    archive,
+    config,
+    db,
+    edit,
+    errors,
+    handled,
+    measures,
+    page_store,
+    rewrite_covers,
+    strip,
+    workflow,
+)
 from manga_pipeline.db import sql
+from manga_pipeline.junk import dossier_store
 from manga_pipeline.stages import convert
 
 
@@ -39,7 +51,7 @@ class FileValues(TypedDict):
     kind: str
     volume_source: str
     cover_state: str
-    junk_chapter: int  # the chapter whose junk edit its pages carry (SPEC "Publishing")
+    junk_dossier: int | None  # the dossier whose edit its pages carry (SPEC "Publishing")
 
 
 ROW_VALUES = tuple(FileValues.__annotations__)  # row_values' columns, in order
@@ -58,13 +70,16 @@ def row_values(conn: db.Connection, chapter: db.Row) -> FileValues:
     lengths = measures.summary(rewrite_covers.content_pages(pages))
     result = convert.read_result(chapter["convert_result"])
     cover, reshape = result["cover"], result["reshape"]
-    edit = conn.execute("SELECT edit FROM chapter_edit WHERE chapter_id = %s", (chapter["id"],)).fetchone()
+    dossier = dossier_store.latest_for_chapter(conn, chapter["id"])
     layout = conn.execute(
         "SELECT layout FROM series_conversion WHERE series_id = %s", (chapter["series_id"],)
     ).fetchone()
     junk = None
-    if pages and edit is not None and layout is not None:
-        junk = strip.junk_of(plan.check_edit(edit["edit"]), layout["layout"], pages)
+    if pages and dossier is not None and layout is not None:
+        if "edit" not in dossier.document:
+            msg = f"dossier {dossier.id} for chapter {chapter['id']} has no 'edit' key"
+            raise edit.EditError(msg)
+        junk = strip.junk_of(edit.validate_edit(dossier.document["edit"]), layout["layout"], pages)
     return {
         "series_id": chapter["series_id"],
         "identity": chapter["identity"],
@@ -95,7 +110,7 @@ def row_values(conn: db.Connection, chapter: db.Row) -> FileValues:
         "cover_state": rewrite_covers.current_state(
             conn, chapter["id"], chapter["series_id"], f"volume:{cover['volume']}" if cover else "none"
         ),
-        "junk_chapter": chapter["id"],
+        "junk_dossier": None if dossier is None else dossier.id,
     }
 
 
@@ -185,6 +200,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
             "state": "unconfirmed",
             **row_values(conn, chapter),
             # a reused row's are a gone file's: reset every non-PK column cleanly
+            "junk_chapter": None,
             "original": None,
             "previous": None,
             "previous_values": None,

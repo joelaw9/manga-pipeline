@@ -31,6 +31,7 @@ def _sheets(out: str) -> list[Path]:
     return [Path(line.removeprefix("sheet: ")) for line in out.splitlines() if line.startswith("sheet: ")]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_inspect_chapter_renders_edge_and_middle_candidate_pages_and_marks_open_candidates(site, tmp_path, capsys):
     """Without PAGE, draws edge non-cover pages unioned with any middle page matching an open candidate."""
@@ -62,6 +63,7 @@ def test_inspect_chapter_renders_edge_and_middle_candidate_pages_and_marks_open_
     assert not stale_dir.exists(), "manual scratch folders older than 24h are swept"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_inspect_single_page_renders_page_with_neighbours(site, tmp_path, capsys):
     """With PAGE, renders page PAGE among its neighbours boxed red (including 0 and last-page boundaries)."""
@@ -114,6 +116,7 @@ def test_inspect_uses_retention_original_when_download_is_gone_and_skips_retenti
     assert "no usable download" in err, "null content_digest skips retention.find"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_inspect_under_review_writes_to_review_folder_enforces_scope_and_cleans_up(site, tmp_path, monkeypatch, capsys):
     """Inside a review, enforces listed-series scope, handles null rules_key, writes to review folder, cleans up."""
@@ -219,6 +222,7 @@ def test_inspect_refuses_no_db_unknown_chapter_empty_cover_only_out_of_range_pag
     _assert_refused(str(config_file(unbuilt_dir, unbuilt)), capsys, str(ch_id), needle="no database")
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_inspect_handles_logo_split_strip_and_stale_scans_and_reraises_share_errors(site, monkeypatch):
     """Logo matching works; stale, split, and strip junk_scan rows never crash; share OSErrors re-raise."""
@@ -314,6 +318,7 @@ def test_a_scratch_folder_sweeps_other_calls_old_folders_only(tmp_path):
     assert stray.exists(), "only folders are swept"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_inspect_draws_and_tags_open_candidate_on_activated_reserve_page(site):
     """When p0 drops and activates reserve p2 as an open candidate, `junk inspect` draws and tags page 2."""

@@ -18,7 +18,7 @@ from tests import pages as fx
 from tests.timing import budget
 
 if TYPE_CHECKING:
-    from manga_pipeline.convert import plan
+    from manga_pipeline.junk import legacy_types
 
 INK_BOX = (55, 0, 298, 50)  # the mark in badge_likemanga_ink.png
 STIC_BOX = (18, 30, 244, 68)  # the upper mark in badge_mangastic9.png
@@ -298,7 +298,7 @@ def test_a_logo_inside_a_badge_match_is_no_unit_of_its_own():
 
 @budget(load="pure")
 def test_a_badge_match_on_a_dropped_or_cropped_away_area_gives_no_blank():
-    edit: plan.PageLayoutEdit = {
+    edit: legacy_types.PageLayoutEdit = {
         "split": False,
         "split_pages": None,
         "drop_pages": [1],
@@ -308,7 +308,7 @@ def test_a_badge_match_on_a_dropped_or_cropped_away_area_gives_no_blank():
     survives = logo_units.page_survives(edit)
     hits = [found(1, [0, 0, 10, 10]), found(2, [0, 0, 10, 10]), found(2, [0, 200, 10, 210])]
     kept = [h for h in hits if survives(h)]
-    want: list[plan.Blank] = [
+    want: list[legacy_types.Blank] = [
         {"page": 2, "box": [0, 200, 10, 210], "fill": [0, 0, 0], "mask": hits[2]["mask"], "flat": True}
     ]
     assert chapter_scan.badge_blanks(kept) == want, (

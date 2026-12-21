@@ -12,7 +12,7 @@ from PIL import Image
 from manga_pipeline import edit, images
 from manga_pipeline.convert import image, notes, plan
 
-from tests.convert_pages import NO_EDIT, Chapter, png
+from tests.convert_pages import Chapter, png
 from tests.fakes import convert as fake
 from tests.timing import budget
 
@@ -421,59 +421,7 @@ def test_blank_combined_with_remove_rows_paints_native_coords_before_crop(tmp_pa
     assert np.array_equal(_arr(ch.rendered_dir / "001.png"), want)
 
 
-# ---------------------------------------------------------------- 9. legacy ops exact-pixel parity (PR 4.5a)
-
-
-@budget(load="pool")
-def test_legacy_ops_drop_bands_join_strip_and_blank_render_exact_pixels(tmp_path, monkeypatch):
-    monkeypatch.setattr(image, "MAX_SIZE_RATIO", 100.0)
-    # drop_pages + bands + join + blank (box + masked flat)
-    p0 = _stripe_img([(10, (255, 0, 0)), (10, (10, 20, 30))], width=20)
-    p1 = _stripe_img([(20, (255, 0, 0))], width=20)
-    p2 = _stripe_img([(10, (50, 60, 70))], width=20)
-    mask = np.zeros((4, 4), dtype=bool)
-    mask[1:3, 1:3] = True
-    mask_txt = images.mask_text(mask)
-    ch_p = Chapter(tmp_path / "pages", [("001.png", png(p0)), ("002.png", png(p1)), ("003.png", png(p2))])
-    leg_p: plan.ChapterEdit = {
-        **NO_EDIT,
-        "drop_pages": [1],
-        "bands": [{"page": 0, "box": [0, 10, 20, 20]}],
-        "join": [[0, 2]],
-        "blank": [
-            {"page": 0, "box": [2, 12, 6, 16], "fill": [1, 2, 3]},
-            {"page": 2, "box": [4, 2, 8, 6], "fill": [4, 5, 6], "mask": mask_txt, "flat": True},
-        ],
-    }
-    rec_p = ch_p.run(ch_p.plan(leg_p, layout="pages"))
-    assert rec_p["outcome"] == "avif"
-    want_p = np.asarray(_stripe_img([(10, (10, 20, 30)), (10, (50, 60, 70))], width=20)).copy()
-    want_p[2:6, 2:6] = (1, 2, 3)
-    want_p[12:16, 4:8][mask] = (4, 5, 6)
-    assert np.array_equal(_arr(ch_p.rendered_dir / "001.png"), want_p)
-
-    # legacy strip_removed
-    s0 = _stripe_img([(100, (255, 0, 0)), (400, (30, 130, 230))], width=20)
-    ch_s = Chapter(tmp_path / "strip", [("001.png", png(s0))])
-    leg_s: plan.ChapterEdit = {**NO_EDIT, "strip_removed": [{"start": 0, "end": 100, "why": "match"}]}
-    rec_s = ch_s.run(ch_s.plan(leg_s, layout="strip"))
-    assert rec_s["outcome"] == "avif"
-    assert np.array_equal(_arr(ch_s.rendered_dir / "001.png"), np.asarray(_stripe_img([(400, (30, 130, 230))])))
-
-    # legacy split (stitched) & split_pages (re-sliced)
-    sp0 = _stripe_img([(30, (10, 90, 180)), (30, (180, 90, 10))], width=20)
-    ch_sp = Chapter(tmp_path / "split", [("001.png", png(sp0))])
-    p_st = ch_sp.plan({**NO_EDIT, "split": True}, layout="pages", page_aspect=[1.5])
-    rendered_st = image.render(p_st, ch_sp.x, ch_sp.rendered_dir)
-    assert np.array_equal(_arr(rendered_st[0]), np.asarray(_stripe_img([(30, (10, 90, 180))])))
-    assert np.array_equal(_arr(rendered_st[1]), np.asarray(_stripe_img([(30, (180, 90, 10))])))
-
-    p_rs = ch_sp.plan({**NO_EDIT, "split": True, "split_pages": 3}, layout="pages")
-    rendered_rs = image.render(p_rs, ch_sp.x, tmp_path / "reslice_out")
-    assert [(_arr(path).shape[0]) for path in rendered_rs] == [20, 20, 20]
-
-
-# ---------------------------------------------------------------- 10. guards
+# ---------------------------------------------------------------- 9. guards
 
 
 @budget(load="fs")

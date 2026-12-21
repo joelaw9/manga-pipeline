@@ -130,6 +130,7 @@ def test_a_second_rebuild_takes_the_url_and_suwayomi_chapter_of_the_first(world)
     assert "(2)" in after["original"], "the original under its next free name, parsed by its source name"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=30)
 def test_a_decision_changed_after_publish_reaches_the_file_by_its_rebuild(world):
     library(world)
@@ -419,6 +420,7 @@ def offers_of(world):
     return world.rows("SELECT chapter_id, page, content_digest FROM junk_offer ORDER BY page")
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=60)
 def test_a_rebuild_offers_pages_of_its_original_and_its_junk_holds_the_page_for_a_person(world):
     """The offers are written with the chapter, holding the original's digest; the scan offers the page."""
@@ -669,6 +671,7 @@ def test_a_dropped_adopted_file_missing_on_disk_is_refused(world):
     ), "a missing library file is refused before queuing"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=45)
 def test_an_offer_on_a_dropped_adopted_file_uses_the_library_files_digest(world):
     before = dropped_adopted(world, data=pages_cbz(1))

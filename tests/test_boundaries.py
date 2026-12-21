@@ -58,7 +58,6 @@ READERS = {
     ("config.py", "_convert"),
     ("config.py", "_read"),
     ("convert/calibrate.py", "_samples"),
-    ("convert/plan.py", "check_edit"),
     ("convert/plan.py", "read_page_aspect"),
     ("convert/record_reader.py", "load"),
     ("edit.py", "check_edit"),

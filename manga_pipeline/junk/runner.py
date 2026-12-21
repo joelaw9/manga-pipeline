@@ -314,7 +314,7 @@ def _render_infill_audits(
     unit_no_by_id: Mapping[int, int],
 ) -> tuple[list[dossier_store.InfillAuditDraft], list[tuple[Path, str]]]:
     opts = state.opts
-    if opts.write_nothing:
+    if opts.write_nothing or outcome.INFILL_AUDIT_RATE <= 0:
         return [], []
     surviving_keys = {
         (op["page"], tuple(op["box"]), op["cause"]["unit"])

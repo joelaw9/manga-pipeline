@@ -575,16 +575,20 @@ def test_bad_config_is_a_usage_error(tmp_path, capsys):
 
 @budget(load="db", seconds=10)
 def test_stored_text_prints_on_a_console_of_another_encoding(tmp_path, monkeypatch):
-    """The entry point makes stdout UTF-8: junk show of a reason holding CJK text, stdout a cp1252 stream, prints it."""
+    """The entry point makes stdout UTF-8: status of a needs_human chapter holding CJK text prints it on cp1252."""
     site = Site(tmp_path, monkeypatch)
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
-    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    ((cid,),) = site.rows("SELECT id FROM chapter")
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE junk_candidate SET reason = %s WHERE id = %s", ("text '丘': \"丘\"", cid))
+        conn.execute(
+            "UPDATE chapter SET status = 'needs_human', waiting_on = NULL, wait_data = NULL, last_error = %s"
+            " WHERE id = %s",
+            ("text '丘': \"丘\"", cid),
+        )
     out = io.BytesIO()
     monkeypatch.setattr("sys.stdout", io.TextIOWrapper(out, encoding="cp1252"))
-    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "show", str(cid)]) == 0
+    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "status"]) == 0
     sys.stdout.flush()
     assert "丘" in out.getvalue().decode("utf-8"), "the reason is printed whole, as UTF-8"
 

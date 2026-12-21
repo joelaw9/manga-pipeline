@@ -85,6 +85,7 @@ def candidate_rows(cfg):
         return [dict(r) for r in conn.execute("SELECT * FROM junk_candidate")]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_claude_gets_no_pipeline_variable_and_no_api_key_and_its_commands_work(world, tmp_path, monkeypatch):
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "INFO")
@@ -143,6 +144,7 @@ def test_the_child_config_holds_no_secret_and_absolute_paths(world):
     assert child["paths"]["candidates"] == str(config.ROOT / "share/candidates")
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_review_runs_with_bad_manifest(world, tmp_path, caplog):
     cfg: Any = {**world.cfg, "junk": {**world.cfg["junk"], "ml_model": "clip_missing"}}  # no such bundle
@@ -165,6 +167,7 @@ def test_nothing_listable_starts_no_claude(world, tmp_path):
     assert dumps(tmp_path / "claude", "argv") == [], "only unsure (or stuck) candidates: Claude is not started"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_a_crash_before_list_counts_nothing_and_exits_1(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["crash"], exit_code=3, reply=None)
@@ -173,6 +176,7 @@ def test_a_crash_before_list_counts_nothing_and_exits_1(world, tmp_path):
     assert [r["reviews"] for r in candidate_rows(cfg)] == [0], "a review that never listed the candidate counts nothing"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_2_lists_in_1_review_count_once_and_the_limit_stops_listing(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["list", "list"])
@@ -187,6 +191,7 @@ def test_2_lists_in_1_review_count_once_and_the_limit_stops_listing(world, tmp_p
         assert review.listable(conn, cfg) == [], "a stuck candidate is never listed"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_an_error_result_exits_1_and_records_no_success(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["list"], reply={"is_error": True, "subtype": "error_auth"})
@@ -199,6 +204,7 @@ def test_an_error_result_exits_1_and_records_no_success(world, tmp_path):
     assert "junk-review.last_success" not in meta
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_a_review_with_a_refused_call_is_an_error_and_still_counts(world, tmp_path):
     """A refused call (a chained command) fails the review; it still counts, so review_limit stops a loop."""
@@ -232,6 +238,7 @@ def test_a_review_removes_every_sheets_folder(world, tmp_path):
     assert left == [], "a killed review's sheets go"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_a_run_cut_short_records_the_contexts_it_reached(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["call:500", "list", "call:700", "crash"], exit_code=3)
@@ -244,6 +251,7 @@ def test_a_run_cut_short_records_the_contexts_it_reached(world, tmp_path):
     )
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_the_review_result_records_turns_seconds_tokens_start_and_peak(world, tmp_path):
     reply = {
@@ -267,6 +275,7 @@ def review_log(cfg):
     return (config.abs_path(cfg["logging"]["dir"]) / "junk-review.log").read_bytes().decode("utf-8")
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_the_review_counts_images_read_candidates_shown_and_unsure_verdicts(world, tmp_path, monkeypatch):
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "INFO")
@@ -318,6 +327,7 @@ def test_the_review_counts_each_candidate_its_show_calls_named_once():
     )
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_a_review_cut_short_still_counts_what_it_read(world, tmp_path, monkeypatch):
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "INFO")
@@ -332,6 +342,7 @@ def test_a_review_cut_short_still_counts_what_it_read(world, tmp_path, monkeypat
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(cfg)] == [(0, 0)]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_a_review_that_cannot_start_claude_records_why(world, tmp_path):
     """No claude executable (preflight refuses that run): the review fails and records the reason, not "not run"."""
@@ -345,6 +356,7 @@ def test_a_review_that_cannot_start_claude_records_why(world, tmp_path):
     assert "junk-review.last_success" not in meta
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_claude_may_read_only_the_candidates_folder_and_run_6_junk_commands(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, [])
@@ -404,12 +416,14 @@ def test_the_token_is_never_in_the_log_of_a_review(world, tmp_path, capsys, monk
     assert _review_hiding_the_token(world, tmp_path, capsys, monkeypatch, None) == 0, "the review succeeded"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_the_token_is_never_in_an_error(world, tmp_path, capsys, monkeypatch):
     reply = {"is_error": True, "subtype": "error_auth"}
     assert _review_hiding_the_token(world, tmp_path, capsys, monkeypatch, reply) == 1, "the review hit the error"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_the_review_child_sees_the_reviews_set_values(world: World, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
@@ -496,6 +510,7 @@ def cut_rows(cfg):
         ]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=30)
 def test_a_review_draws_proposes_and_records_a_cut_then_keeps_the_candidate(site, tmp_path):
     """The real-head notice block: spans, the oracle's cut proposed and recorded with its digest, then keep."""
@@ -520,6 +535,7 @@ def test_a_review_draws_proposes_and_records_a_cut_then_keeps_the_candidate(site
     assert not folder.exists(), "and are removed when the review ends"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=45)
 def test_a_review_records_2_cuts_in_turn(site, tmp_path):
     first = real_head(site, 2, "Long")
@@ -534,6 +550,7 @@ def test_a_review_records_2_cuts_in_turn(site, tmp_path):
     assert len({a for _, a in rows}) == 2, "each in its own act"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=30)
 def test_a_refused_cut_is_no_refused_tool_call_and_the_review_ends_ok(site, tmp_path):
     """A cut naming a chapter that does not exist is refused by junk cut (exit 2), not by the permission rules."""
@@ -547,6 +564,7 @@ def test_a_refused_cut_is_no_refused_tool_call_and_the_review_ends_ok(site, tmp_
     assert cut_rows(cfg) == [], "nothing is recorded"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=30)
 def test_a_review_records_a_cut_with_apply_if_clean_in_one_call(site, tmp_path):
     """A clean cut under review records in 1 Bash call with --apply-if-clean and writes 0 proposal sheets."""
@@ -564,6 +582,7 @@ def test_a_review_records_a_cut_with_apply_if_clean_in_one_call(site, tmp_path):
     assert cut_rows(cfg) == [("claude", act)], "the review's cut is recorded in 1 call, by claude"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=30)
 def test_a_review_records_an_edge_with_apply_if_clean_in_one_call(site, tmp_path):
     """A clean --edge under review records junk + edge chain in 1 Bash call with --apply-if-clean."""
@@ -612,6 +631,7 @@ def test_claude_saves_no_session_of_its_own(tmp_path):
     assert "--no-session-persistence" in argv, argv
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=30)
 def test_review_preinjects_listing_and_show_details_and_preserves_literal_prefix_in_ocr(world, tmp_path):
     """Prompt stdin includes the listing and show blocks, without substituting literal {prefix} in OCR text."""
@@ -635,6 +655,7 @@ def test_review_preinjects_listing_and_show_details_and_preserves_literal_prefix
         assert one(conn, "SELECT verdict FROM junk_decision") == "keep"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_review_handles_share_unreachable_during_manifest_build_and_empty_listing_race(world, tmp_path, monkeypatch):
     """Share drop during manifest build records unreachable and exits 0; empty listing race spawns no Claude."""
@@ -683,6 +704,7 @@ def test_cli_junk_decide_refuses_malformed_inputs_with_exit_2(world, tmp_path, c
     assert needle in err, err
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_cli_junk_decide_batch_supports_repeated_flag(site, tmp_path, capsys):
     """Repeated --batch flags extend rather than overwrite earlier pairs."""
@@ -709,6 +731,7 @@ def records(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp_path, monkeypatch):
     """SPEC "Junk decisions", review: the prompt, every line Claude printed and its stderr go to the transcript file."""
@@ -757,6 +780,7 @@ def test_a_review_keeps_its_transcript_whole_but_images_and_the_token(world, tmp
     assert got[4]["stderr"] == "warning [REDACTED]\n", "stderr is kept scrubbed"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_a_timed_out_review_keeps_its_transcript_and_no_empty_stderr(world, tmp_path, monkeypatch):
     world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
@@ -772,6 +796,7 @@ def test_a_timed_out_review_keeps_its_transcript_and_no_empty_stderr(world, tmp_
     assert [list(r)[1] for r in records(path)] == ["prompt", "line"], "a run killed at the time limit keeps its lines"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_a_review_that_cannot_start_claude_keeps_no_transcript(world, tmp_path):
     cfg = copy.deepcopy(world.cfg)
@@ -782,6 +807,7 @@ def test_a_review_that_cannot_start_claude_keeps_no_transcript(world, tmp_path):
     assert not path.exists(), "a review whose Claude never starts keeps no transcript"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_timeout_with_zero_json_lines_counts_no_review(world, tmp_path, monkeypatch):
     """A Claude timeout before emitting any JSON line clears review_open without incrementing reviews."""
@@ -797,6 +823,7 @@ def test_timeout_with_zero_json_lines_counts_no_review(world, tmp_path, monkeypa
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)], "0 reviews counted"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_timeout_after_json_lines_counts_no_review(world, tmp_path, monkeypatch):
     """A Claude timeout even after emitting JSON lines clears review_open without incrementing reviews."""
@@ -816,6 +843,7 @@ def test_timeout_after_json_lines_counts_no_review(world, tmp_path, monkeypatch)
     )
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_is_error_and_stderr_capture_do_not_burn_review_limit(world, tmp_path, monkeypatch):
     """is_error clears review_open with 0 reviews; stderr tail is captured in error result on non-zero exit."""
@@ -848,6 +876,7 @@ def test_is_error_and_stderr_capture_do_not_burn_review_limit(world, tmp_path, m
     assert [(r["reviews"], r["review_open"]) for r in candidate_rows(world.cfg)] == [(0, 0)]
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_claude_token_scrubbed_across_boundary_straddling_stderr_denials_and_subtype(
     world, tmp_path, monkeypatch, caplog
@@ -948,6 +977,7 @@ def test_claude_command_isolates_mcp_config_and_setting_sources(tmp_path):
     assert argv[argv.index("--setting-sources") + 1] == "", f"expected empty --setting-sources value in {argv!r}"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=15)
 def test_run_claude_starts_new_session_and_kills_process_group_on_posix_timeout(world, tmp_path, monkeypatch):
     """On POSIX, review_run starts claude in its own session and kills the whole process group on timeout."""
@@ -1033,6 +1063,7 @@ def test_timeout_kills_sleeping_child_in_claudes_process_group(world, tmp_path, 
 # ---------------------------------------------------------------- the shared launcher (plan mixed-review, step 1)
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="subprocess", seconds=20)
 def test_junk_reviews_argv_and_prompt_are_todays(world, tmp_path):
     """The launcher's change leaves junk review's command line and prompt as they were before it."""

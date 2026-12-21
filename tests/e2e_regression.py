@@ -50,7 +50,6 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.convert import image as convert_image
-from manga_pipeline.convert import plan as convert_plan
 from manga_pipeline.convert import tools as convert_tools
 from manga_pipeline.convert import vship as convert_vship
 from manga_pipeline.db import sql
@@ -893,7 +892,7 @@ def _check_one_must_catch(
     row = conn.execute("SELECT edit FROM chapter_edit WHERE chapter_id = %s", (ch_id,)).fetchone()
     if row is None:
         return f"s{sid} pf={orig_pf_id} (ch={ch_id}): no chapter_edit row"
-    edit = convert_plan.check_edit(str(row["edit"]))
+    edit = json.loads(str(row["edit"]))
     if mc["kind"] == "page":
         page_idx = int(mc["page"])
         if page_idx not in edit["drop_pages"]:
@@ -1525,7 +1524,7 @@ def _collect_junk_stats(
     ).fetchall()
     for erow in edit_rows:
         sk = str(erow["rules_key"])
-        edit = convert_plan.check_edit(str(erow["edit"]))
+        edit = json.loads(str(erow["edit"]))
         sc = json.loads(str(erow["scan"])) if erow["scan"] else {}
         if sk not in dec_cache:
             dec_cache[sk] = store.Decisions(conn, sk)

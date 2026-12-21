@@ -21,6 +21,7 @@ from manga_pipeline import (
     cli,
     config,
     db,
+    edit,
     export,
     images,
     intake,
@@ -31,8 +32,7 @@ from manga_pipeline import (
     retention,
     workflow,
 )
-from manga_pipeline.convert import plan
-from manga_pipeline.junk import ocr, review
+from manga_pipeline.junk import dossier_store, ocr
 from manga_pipeline.stages import junk, publish
 
 from tests import pages as fx
@@ -40,7 +40,7 @@ from tests import test_rewrites as rewrites
 from tests.builders import add_chapter, add_series, present, site_cfg
 from tests.fakes.suwayomi import page as fake_page
 from tests.timing import budget
-from tests.world import World, cbz, decide_junk
+from tests.world import World, cbz, credit_page, decide_junk
 
 
 class CopyWorld(World):
@@ -216,10 +216,10 @@ def test_a_higher_rated_copy_already_scanned_takes_its_file_in_1_junk_call(world
         raise KeyboardInterrupt
 
     with monkeypatch.context() as m:
-        m.setattr(junk, "decide", killed)
+        m.setattr(junk, "_decide_pass", killed)
         with pytest.raises(KeyboardInterrupt):  # process killed once the scan is stored
             world.run(process)
-    assert world.rows("SELECT count(*) FROM junk_scan") == [(1,)], "set up: the scan is stored"
+    assert world.rows("SELECT count(*) FROM scan") == [(1,)], "set up: the scan is stored"
     published_copy(world)  # untagged, the same width: the uncensored copy is better by its rating alone
     world.run(process)
     ((stage, status, file_id),) = world.rows("SELECT stage, status, published_file_id FROM chapter")
@@ -527,16 +527,15 @@ def test_the_later_copy_waits_until_the_earlier_is_confirmed_then_is_judged(worl
 
 @budget(load="db", seconds=10)
 def test_the_later_copy_waits_on_an_earlier_held_for_a_person_until_it_is_dropped(world):
-    """An earlier copy needs_human at junk (an unsure candidate) holds the later; chapter drop lets it publish."""
-    _, earlier = world.download(world.manga_id, "Chapter 5", "Alpha", data=cbz(seed="alpha 5", credit=True))
+    """An earlier copy needs_human at junk holds the later; chapter drop lets it publish."""
+    one_credit = zipped({"001.png": credit_page("alpha-only")})
+    _, earlier = world.download(world.manga_id, "Chapter 5", "Alpha", data=one_credit)
     world.run(intake)
     world.run(process)
-    assert state(world, earlier)[:3] == ("junk", "waiting", "junk_decision"), "set up: its credit page is a candidate"
-    with closing(db.connect(world.cfg)) as conn:
-        ((candidate,),) = conn.execute("SELECT id FROM junk_candidate").fetchall()
-        review.decide(conn, [candidate], "unsure", None, db.now(conn))
+    assert state(world, earlier)[:3] == ("junk", "waiting", "junk_decision"), "set up: its credit page waits"
+    assert decide_junk(world.cfg, "junk") >= 1
     world.run(process)
-    assert state(world, earlier)[:2] == ("junk", "needs_human"), "set up: unsure, a person decides"
+    assert state(world, earlier)[:2] == ("junk", "needs_human"), "set up: removing all pages needs a person"
     _, later = world.download(world.manga_id, "Chapter 5", "Beta", data=cbz(seed="beta 5"))
     world.run(intake)
     world.run(process)
@@ -1016,13 +1015,13 @@ def test_no_verdict_but_same_pages_before_junk(world, monkeypatch, published, ve
         raise KeyboardInterrupt
 
     with monkeypatch.context() as m:
-        m.setattr(junk, "decide", killed)  # process killed once the scan is stored
+        m.setattr(junk, "_decide_pass", killed)  # process killed once the scan is stored
         if verdict is None:
             with pytest.raises(KeyboardInterrupt):
                 world.run(process)
         else:
             world.run(process)
-    scans = world.rows("SELECT count(*) FROM junk_scan")
+    scans = world.rows("SELECT count(*) FROM scan")
     if verdict is None:
         assert scans == [(1,)], "no verdict before junk: it is scanned first"
         assert world.rows("SELECT count(*) FROM handled_chapter WHERE outcome = 'duplicate'") == [(0,)], (
@@ -1213,14 +1212,16 @@ def test_publish_row_values_uses_strip_junk_width_not_median_width(tmp_path):
             comicinfo_number="5",
             convert_result=json.dumps({"cover": None, "reshape": None}),
         )
-        edit: plan.ChapterEdit = {
-            "drop_pages": [],
-            "bands": [],
-            "join": [],
-            "split": False,
-            "split_pages": None,
-            "strip_removed": [{"start": 0, "end": 100, "why": "credit"}],
-            "blank": [],
+        ch_edit: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {
+                    "op": "remove_rows",
+                    "page": 3,
+                    "rows": [0, 100],
+                    "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None},
+                }
+            ],
         }
         with db.transaction(conn):
             conn.execute(
@@ -1228,11 +1229,27 @@ def test_publish_row_values_uses_strip_junk_width_not_median_width(tmp_path):
             )
             conn.execute("UPDATE chapter SET naming_kind = 'main', naming_volume_source = 'none' WHERE id = %s", (cid,))
             page_store.save(conn, cid, _measured_strip_pages())
-            conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, %s)", (cid, json.dumps(edit)))
+            dossier_store.save_dossier(
+                conn,
+                dossier_store.DossierDraft(
+                    series_key="solo-leveling",
+                    chapter_id=cid,
+                    content_digest="d",
+                    decided_at="2026-01-01T00:00:00Z",
+                    rounds=1,
+                    units=0,
+                    proposals=0,
+                    natures={},
+                    resolutions={},
+                    segment_version=1,
+                    ocr_version="v",
+                    document=json.loads(json.dumps({"edit": ch_edit})),
+                ),
+            )
         chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
         values = publish.row_values(conn, chapter)
     assert values["median_page_width"] == 900, "median_page_width stays the median over all pages"
-    assert values["junk"] == 100.0, "strip junk divides removed rows by strip.junk_width (1000), not median (900)"
+    assert values["junk"] == 100.0, "strip junk scales removed rows by page width (1000), not median (900)"
 
 
 @budget(load="db")
@@ -1267,22 +1284,24 @@ def test_library_copy_after_junk_uses_strip_junk_width_not_median_width(tmp_path
             )
             page_store.save(conn, cid, _measured_strip_pages())
         chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
-        edit = plan.check_edit(
+        ch_edit = edit.check_edit(
             json.dumps(
                 {
-                    "drop_pages": [],
-                    "bands": [],
-                    "join": [],
-                    "split": False,
-                    "split_pages": None,
-                    "strip_removed": [{"start": 0, "end": 1000, "why": "credit"}],
-                    "blank": [],
+                    "version": 1,
+                    "ops": [
+                        {
+                            "op": "remove_rows",
+                            "page": 3,
+                            "rows": [0, 1000],
+                            "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None},
+                        }
+                    ],
                 }
             )
         )
-        verdict = library_copy.after_junk(workflow.context(cfg, conn, "process"), chapter, edit)
+        verdict = library_copy.after_junk(workflow.context(cfg, conn, "process"), chapter, ch_edit)
     assert isinstance(verdict, library_copy.Take), (
-        "at strip.junk_width 1000, junk is 1000.0 (< 1550 - 500), so the copy is better; at median 900 it would drop"
+        "at page width 1000, junk is 1000.0 (< 1550 - 500), so the copy is better; at median 900 it would drop"
     )
 
 

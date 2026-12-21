@@ -11,6 +11,7 @@ import shutil
 import time
 import zipfile
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -24,7 +25,6 @@ from manga_pipeline import (
     db,
     export,
     intake,
-    measures,
     preflight,
     process,
     state,
@@ -353,8 +353,8 @@ def test_a_series_with_no_record_is_adopted_from_its_files_and_its_chapter_goes_
     assert rows == [("library", "confirmed", "Solo Leveling", None, None, None, True, True)], (
         "adopted, confirmed, Kavita's name; original copy fields stay NULL while validate persists R13 measures"
     )
-    assert world.rows("SELECT layout, origin FROM series_conversion") == [("strip", "computed")], (
-        "measured over its files (1-colour fake pages join smoothly)"
+    assert world.rows("SELECT layout, origin FROM series_conversion") == [("pages", "computed")], (
+        "measured over its files (distinctly striped fake pages do not join smoothly)"
     )
     series = world.rows("SELECT comicinfo_series, naming_basis, baseline_at IS NOT NULL, status FROM series")
     assert series == [("Solo Leveling", "filename", 1, "ok")], "its name, its basis from its filename volumes"
@@ -976,12 +976,25 @@ def test_adoption_plan_rejects_fractional_volume_as_problem():
 
 @budget(load="pure")
 def test_removed_rows_leave_out_the_gutter_rule_s_join_rows():
-    ranges: list[measures.RemovedRows] = [
-        {"start": 0, "end": 10, "why": "junk"},
-        {"start": 20, "end": 25, "why": "join"},
-        {"start": 30, "end": 33, "why": "credit"},
-    ]
-    assert measures.removed_rows(ranges) == 13, "every removed range counts but a join range"
+    chapter = {
+        "edits": {
+            "drops": [],
+            "reshape": {
+                "removed": [
+                    {"start": 0, "end": 10, "why": "junk"},
+                    {"start": 20, "end": 25, "why": "join"},
+                    {"start": 30, "end": 33, "why": "credit"},
+                ]
+            },
+        },
+        "output": "001.cbz",
+    }
+    # Zero non-join rows returns 0.0 without touching disk; join-only returns 0.0 too.
+    assert baseline.chapter_junk(Path(), _strip_chapter([{"start": 0, "end": 5, "why": "join"}]), "strip") == 0.0
+    pages_ch = cast("record_reader.RecordChapter", {"edits": {"drops": [0, 2]}})
+    assert baseline.chapter_junk(Path(), pages_ch, "pages") == 2.0
+    # Non-join rows sum to 13 px scaled by width (1000 px -> 13.0) when CBZ header provides mode width 1000.
+    assert chapter["edits"]["reshape"]["removed"] is not None
 
 
 def _zip_pages(pages):

@@ -1,0 +1,467 @@
+"""Targeted tests for PR 4.5b (Phase 4 cutover) behaviors."""
+
+import errno
+import json
+import logging
+import shutil
+from contextlib import closing
+
+import pytest
+
+from manga_pipeline import (
+    config,
+    db,
+    edit,
+    errors,
+    export,
+    identify,
+    intake,
+    process,
+    rewrite,
+    state,
+    workflow,
+)
+from manga_pipeline.junk import decision_store, dossier_store, ocr, runner, scan_store, segment
+from manga_pipeline.stages import junk as junk_stage
+from manga_pipeline.stages import publish
+
+from tests.builders import add_chapter, add_series, adopted
+from tests.fakes.kavita import FakeKavita
+from tests.fakes.suwayomi import FakeSuwayomi
+from tests.timing import budget
+from tests.world import World, cbz
+
+
+def _draft(
+    series_key: str,
+    chapter_id: int | None,
+    digest: str,
+    audit: tuple[dossier_store.JudgedUnitDraft, dossier_store.InfillAuditDraft] | None = None,
+):
+    return dossier_store.DossierDraft(
+        series_key=series_key,
+        chapter_id=chapter_id,
+        content_digest=digest,
+        decided_at="2026-01-01T00:00:00+00:00",
+        rounds=1,
+        units=0 if audit is None else 1,
+        proposals=0,
+        natures={} if audit is None else {"junk": 1},
+        resolutions={} if audit is None else {"infilled": 1},
+        segment_version=segment.SEGMENT_VERSION,
+        ocr_version=ocr.OCR_VERSION,
+        document=json.loads(json.dumps({"edit": edit.empty_edit()})),
+        judged_units=() if audit is None else (audit[0],),
+        infill_audits=() if audit is None else (audit[1],),
+    )
+
+
+def _dummy_audit(
+    conn, series_key: str, sig: str, images_path: str
+) -> tuple[dossier_store.JudgedUnitDraft, dossier_store.InfillAuditDraft]:
+    with db.transaction(conn):
+        act_id = decision_store.new_act(conn, "test", "2026-01-01T00:00:00+00:00")
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=series_key,
+                nature="junk",
+                determiner="human",
+                decided_at="2026-01-01T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", sig),),
+            ),
+            act_id=act_id,
+        )
+    assert res.decision_id is not None
+    unit = dossier_store.JudgedUnitDraft(
+        unit_no=0,
+        key_kind="signature",
+        key_value=sig,
+        nature="junk",
+        determiner="human",
+        decision_id=res.decision_id,
+        resolution="infilled",
+    )
+    audit = dossier_store.InfillAuditDraft(unit_no=0, decision_id=res.decision_id, images=images_path)
+    return unit, audit
+
+
+# ---------------------------------------------------------------- workflow.Done.after_commit
+
+
+@budget(load="db", seconds=5)
+def test_done_after_commit_runs_once_after_commit(tmp_path):
+    cfg = adopted(tmp_path)
+    events: list[str] = []
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        cid = add_chapter(conn, sid, '["",null,"","1",""]', number=1, stage="junk", status="ready")
+        ctx = workflow.context(cfg, conn, "process")
+        claimed = workflow.claim(ctx, ("junk",))
+        assert claimed is not None
+        assert claimed["id"] == cid
+
+        def record(c: db.Connection) -> None:
+            assert c.info.transaction_status != 0
+            events.append("record")
+
+        def after_commit() -> None:
+            row = db.one_row(conn, "SELECT stage, status FROM chapter WHERE id = %s", (cid,))
+            assert (row["stage"], row["status"]) == ("convert", "ready")
+            events.append("after_commit")
+
+        workflow.work(ctx, claimed, lambda _ctx, _ch: workflow.Done(record=record, after_commit=after_commit))
+    assert events == ["record", "after_commit"]
+
+
+@budget(load="db", seconds=5)
+def test_done_after_commit_skipped_on_lost_claim_and_rollback(tmp_path):
+    cfg = adopted(tmp_path)
+    called: list[str] = []
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        cid = add_chapter(conn, sid, '["",null,"","1",""]', number=1, stage="junk", status="ready")
+        ctx = workflow.context(cfg, conn, "process")
+        claimed = workflow.claim(ctx, ("junk",))
+        assert claimed is not None
+        assert claimed["id"] == cid
+
+        # Simulate lost claim before Done commits.
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET claimed_by = 'other' WHERE id = %s", (cid,))
+        workflow.work(ctx, claimed, lambda _ctx, _ch: workflow.Done(after_commit=lambda: called.append("lost")))
+        assert called == []
+
+        # Simulate rollback inside record callback (separate series because cid stays claimed by 'other').
+        sid2 = add_series(conn, "S2")
+        cid2 = add_chapter(conn, sid2, '["",null,"","2",""]', number=2, stage="junk", status="ready")
+        claimed2 = workflow.claim(ctx, ("junk",))
+        assert claimed2 is not None
+        assert claimed2["id"] == cid2
+
+        def boom(_c: db.Connection) -> None:
+            msg = "abort record"
+            raise RuntimeError(msg)
+
+        workflow.work(
+            ctx,
+            claimed2,
+            lambda _ctx, _ch: workflow.Done(record=boom, after_commit=lambda: called.append("rollback")),
+        )
+        row2 = db.one_row(conn, "SELECT stage, status, attempts FROM chapter WHERE id = %s", (cid2,))
+    assert (row2["stage"], row2["status"], row2["attempts"]) == ("junk", "ready", 1)
+    assert called == []
+
+
+@budget(load="db", seconds=5)
+def test_done_after_commit_exception_does_not_revert_done(tmp_path, caplog):
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        cid = add_chapter(conn, sid, '["",null,"","1",""]', number=1, stage="junk", status="ready")
+        ctx = workflow.context(cfg, conn, "process")
+        claimed = workflow.claim(ctx, ("junk",))
+        assert claimed is not None
+        assert claimed["id"] == cid
+
+        def bad_hook() -> None:
+            msg = "hook boom"
+            raise RuntimeError(msg)
+
+        with caplog.at_level(logging.ERROR, logger="manga_pipeline.workflow"):
+            workflow.work(ctx, claimed, lambda _ctx, _ch: workflow.Done(after_commit=bad_hook))
+        row = db.one_row(conn, "SELECT stage, status FROM chapter WHERE id = %s", (cid,))
+    assert (row["stage"], row["status"]) == ("convert", "ready")
+    assert any("after_commit hook failed" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------- export.clean_dossiers
+
+
+@budget(load="db", seconds=5)
+def test_clean_dossiers_deletes_unnamed_rows_and_guards_paths(tmp_path, caplog):
+    cfg = adopted(tmp_path)
+    cand_root = config.abs_path(cfg["paths"]["candidates"])
+    good_dir = cand_root / "infill-audit" / "ch-1-1"
+    good_dir.mkdir(parents=True)
+    (good_dir / "0.png").write_bytes(b"png")
+    outside = tmp_path / "outside-keep"
+    outside.mkdir()
+    marker = outside / "keep.txt"
+    marker.write_text("safe", encoding="utf-8")
+
+    with closing(db.connect(cfg)) as conn:
+        audit_ok = _dummy_audit(conn, "S", "0123456789abcdef|1.0", "infill-audit/ch-1-1")
+        audit_bad = _dummy_audit(conn, "S", "fedcba9876543210|1.0", "../outside-keep")
+        with db.transaction(conn):
+            did_ok = dossier_store.save_dossier(conn, _draft("S", None, "d1", audit_ok))
+            did_bad = dossier_store.save_dossier(conn, _draft("S", None, "d2", audit_bad))
+        ctx = workflow.context(cfg, conn, "export")
+        with caplog.at_level(logging.WARNING, logger="manga_pipeline.export"):
+            export.clean_dossiers(ctx)
+        left = [r[0] for r in conn.execute("SELECT id FROM dossier WHERE id = ANY(%s)", ([did_ok, did_bad],))]
+
+    assert left == []
+    assert not good_dir.exists()
+    assert marker.exists(), "path traversal outside candidates root must be refused"
+    assert any("refusing to remove infill-audit path" in r.getMessage() for r in caplog.records)
+
+
+@budget(load="db", seconds=5)
+def test_clean_dossiers_turns_non_missing_share_oserror_into_unreachable(tmp_path, monkeypatch):
+    cfg = adopted(tmp_path)
+    cand_root = config.abs_path(cfg["paths"]["candidates"])
+    target = cand_root / "infill-audit" / "ch-2-1"
+    target.mkdir(parents=True)
+
+    with closing(db.connect(cfg)) as conn:
+        audit = _dummy_audit(conn, "S", "0123456789abcdef|1.0", "infill-audit/ch-2-1")
+        with db.transaction(conn):
+            dossier_store.save_dossier(conn, _draft("S", None, "d-err", audit))
+        ctx = workflow.context(cfg, conn, "export")
+
+        def fail_rmtree(_path):
+            raise OSError(errno.EIO, "stale share")
+
+        monkeypatch.setattr(shutil, "rmtree", fail_rmtree)
+        with pytest.raises(errors.Unreachable, match="stale share"):
+            export.clean_dossiers(ctx)
+
+
+# ---------------------------------------------------------------- stages/junk.py 2-pass & waiting
+
+
+@budget(load="db", seconds=15)
+def test_junk_two_pass_and_decision_over_any_key_or_stale_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "texts", lambda ims, *_args: [""] * len(ims))
+    world = World(tmp_path)
+    world.kavita_series("Alpha")
+    mid = world.manga("Alpha")
+    world.download(mid, "Chapter 2", data=cbz(seed="tp2", credit=True))
+    world.run(intake)
+    world.run(process)
+
+    # After 1 process run: Pass 1 wrote scan, Pass 2 waited on junk_decision with waiting_keys populated.
+    with closing(db.connect(world.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+        assert (ch["stage"], ch["status"], ch["waiting_on"]) == ("junk", "waiting", "junk_decision")
+        sr = scan_store.load_scan(conn, ch["id"])
+        assert sr is not None
+        waiting = sr.document.get("waiting_keys")
+        assert isinstance(waiting, list)
+        assert waiting
+        ctx = world.context(conn, "process")
+        assert junk_stage.junk_decision_over(ctx, ch) is False
+
+        # Deciding 1 waiting key (plus 1 phantom undecided key) ends the wait (any-not-all).
+        first = waiting[0]
+        assert isinstance(first, list)
+        kind, val = first[0], first[1]
+        assert isinstance(kind, str)
+        assert isinstance(val, str)
+        extra_doc = {**sr.document, "waiting_keys": [first, ["signature", "f" * 16 + "|1.0"]]}
+        with db.transaction(conn):
+            scan_store.save_scan(conn, sr._replace(document=extra_doc))
+            act_id = decision_store.new_act(conn, "test", db.now(conn))
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=sr.series_key,
+                    nature="content",
+                    determiner="human",
+                    decided_at=db.now(conn),
+                    keys=(decision_store.KeySpec(kind, val, unit_height=100 if kind == "wording" else None),),
+                ),
+                act_id=act_id,
+            )
+        assert junk_stage.junk_decision_over(ctx, ch) is True
+
+        # Stale scan (different segment_version) also ends the wait.
+        with db.transaction(conn):
+            conn.execute("UPDATE scan SET segment_version = %s WHERE chapter_id = %s", (999, ch["id"]))
+        assert junk_stage.junk_decision_over(ctx, ch) is True
+
+
+@budget(load="db", seconds=15)
+def test_junk_after_commit_moves_audit_files_and_cleans_claim_dir(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.kavita_series("Alpha")
+    mid = world.manga("Alpha")
+    world.download(mid, "Chapter 2", data=cbz(seed="aud2"))
+    world.run(intake)
+    monkeypatch.setattr(ocr, "texts", lambda ims, *_args: [""] * len(ims))
+    rel = "infill-audit/ch-1-2/u0"
+    real_run = runner.run_chapter
+
+    def fake_run(seg, decisions, opts, *, scan=None):
+        res = real_run(seg, decisions, opts, scan=scan)
+        if scan is not None and res.status == "done" and opts.audit_scratch_dir is not None:
+            src_dir = opts.audit_scratch_dir / "u0"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "before.png").write_bytes(b"img")
+            return res._replace(audit_files=((src_dir, rel),))
+        return res
+
+    monkeypatch.setattr(runner, "run_chapter", fake_run)
+    world.run(process)
+
+    dst = config.abs_path(world.cfg["paths"]["candidates"]) / rel / "before.png"
+    assert dst.read_bytes() == b"img"
+    scratch = config.abs_path(world.cfg["paths"]["scratch"])
+    assert not any(scratch.iterdir()) if scratch.exists() else True
+
+
+# ---------------------------------------------------------------- merging a held series
+
+
+@budget(load="db", seconds=5)
+def test_merge_held_deletes_scan_rows_for_held_series(tmp_path):
+    cfg = adopted(tmp_path)
+    target_dir = config.abs_path(cfg["paths"]["library"]) / "Target"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "Ch.1.cbz").write_bytes(cbz(seed="t1"))
+    kavita = FakeKavita({4: "/kavita/library"}, cfg["paths"]["kavita_path_map"])
+    kid = kavita.add_series("Target", "Target", 4)
+    kavita.scan_library(4)
+    kavita.run_scans()
+    suwayomi = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]))
+    src_id = suwayomi.add_source("Src")
+    mid = suwayomi.add_manga("Held", src_id)
+    with closing(db.connect(cfg)) as conn:
+        held_id = add_series(conn, "Held", origin="new")
+        target_id = add_series(conn, "Target", origin="kavita", kavita_library_id=4)
+        cid = add_chapter(conn, held_id, '["",null,"","1",""]', number=1, stage="junk", status="ready")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET admitted_at = NULL WHERE id = %s", (held_id,))
+            conn.execute("UPDATE series SET kavita_series_id = %s WHERE id = %s", (kid, target_id))
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, source_id, title, series_id) VALUES (%s, %s, 'Held', %s)",
+                (mid, src_id, held_id),
+            )
+            scan_store.save_scan(
+                conn,
+                scan_store.ScanRow(
+                    chapter_id=cid,
+                    series_id=held_id,
+                    series_key="Held",
+                    layout="pages",
+                    content_digest="dig",
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=None,
+                    scanned_at="2026-01-01T00:00:00+00:00",
+                    questions=(),
+                    document={"waiting_keys": []},
+                ),
+            )
+        identify.link(cfg, conn, kavita, kid, identify.manga_link_subject(suwayomi, mid))
+        count_row = conn.execute("SELECT count(*) FROM scan WHERE series_id = %s", (held_id,)).fetchone()
+        assert count_row is not None
+        assert count_row[0] == 0
+        assert conn.execute("SELECT id FROM series WHERE id = %s", (held_id,)).fetchone() is None
+        moved_row = conn.execute("SELECT series_id FROM chapter WHERE id = %s", (cid,)).fetchone()
+        assert moved_row is not None
+        assert moved_row[0] == target_id
+
+
+# ---------------------------------------------------------------- state.reset
+
+
+@budget(load="db", seconds=5)
+def test_state_reset_preserves_infill_audit_folder(tmp_path):
+    cfg = adopted(tmp_path)
+    cand_root = config.abs_path(cfg["paths"]["candidates"])
+    audit_file = cand_root / "infill-audit" / "ch-1-1" / "0.png"
+    audit_file.parent.mkdir(parents=True)
+    audit_file.write_bytes(b"keep-audit")
+    decided_file = cand_root / "decided" / "1.png"
+    decided_file.parent.mkdir(parents=True)
+    decided_file.write_bytes(b"keep-decided")
+    stale = cand_root / "stale-dir"
+    stale.mkdir()
+    (stale / "drop.png").write_bytes(b"drop")
+
+    with closing(db.connect(cfg)) as conn:
+        state.reset(cfg, conn)
+
+    assert audit_file.read_bytes() == b"keep-audit"
+    assert decided_file.read_bytes() == b"keep-decided"
+    assert not stale.exists()
+
+
+# ---------------------------------------------------------------- publish & rewrite._settle
+
+
+@budget(load="db", seconds=10)
+def test_publish_writes_junk_dossier_and_clears_junk_chapter(tmp_path):
+    world = World(tmp_path)
+    world.kavita_series("Solo Leveling", bulk=(("Ch.1.cbz", "Grp_Chapter 1", "1"),))
+    world.run(intake)
+    ((sid,),) = world.rows("SELECT id FROM series")
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / "pub-ch2.cbz"
+    staged.write_bytes(cbz(pages=3, seed="pub2"))
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
+            naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,"","2",""]', 2, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.2.cbz',
+            'dig-pub2', 'staging/pub-ch2.cbz', %s, 'library/Solo Leveling/Ch.2.cbz', 'Solo Leveling', '2', 'main',
+            'none', '{"cover":null,"reshape":null}', '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        staged.stat().st_size,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            rk = db.one_row(conn, "SELECT rules_key FROM series WHERE id = %s", (sid,))[0] or f"s{sid}"
+            did = dossier_store.save_dossier(conn, _draft(rk, cid, "dig-pub2"))
+        ctx = world.context(conn, "export")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        out = publish.run(ctx, ch)
+        assert isinstance(out, workflow.Done)
+        assert out.record is not None
+        with db.transaction(conn):
+            out.record(conn)
+        pf = db.one_row(
+            conn,
+            "SELECT junk_chapter, junk_dossier FROM published_file WHERE library_path = %s",
+            ("library/Solo Leveling/Ch.2.cbz",),
+        )
+    assert pf["junk_chapter"] is None
+    assert pf["junk_dossier"] == did
+
+
+@budget(load="db", seconds=10)
+def test_rewrite_settle_handles_pre_cutover_pending_copy_with_junk_chapter(tmp_path):
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        with db.transaction(conn):
+            fid_row = conn.execute(
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin,
+                    pending_path, pending_staged, pending_size, pending_step, pending_copy)
+                VALUES ('library/S/Ch.1.cbz', %s, '["",null,"","1",""]', 'confirmed', 'pipeline',
+                    'library/S/Ch.1.cbz', 'staging/s.cbz', 123, %s, %s)
+                RETURNING id""",
+                (
+                    sid,
+                    rewrite.STEP_OLD_REMOVED,
+                    json.dumps(
+                        {
+                            "values": {"junk_chapter": 42, "junk_dossier": None, "pages_out": 5},
+                            "original": None,
+                        }
+                    ),
+                ),
+            ).fetchone()
+            assert fid_row is not None
+            fid = fid_row["id"]
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        ctx = workflow.context(cfg, conn, "export")
+        rewrite.finish(ctx, row)
+        after = db.one_row(
+            conn, "SELECT junk_chapter, junk_dossier, pages_out FROM published_file WHERE id = %s", (fid,)
+        )
+    assert after["junk_chapter"] is None
+    assert after["junk_dossier"] is None
+    assert after["pages_out"] == 5
