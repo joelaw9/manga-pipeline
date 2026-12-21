@@ -221,27 +221,22 @@ def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]
         by_id[copy_u["id"]] = copy_u
 
     merged_all = _merge_taken(state.all_taken)
-    existing_by_rows: dict[tuple[int, int], int] = {u["rows"]: u["id"] for u in out_units if u["kind"] == "block"}
+    existing_rows: set[tuple[int, int]] = {u["rows"] for u in out_units if u["kind"] == "block"}
     next_id = _next_unit_id(out_units, state.retired_ids)
     for lo, hi in _merge_taken(affected_regions):
         remainders = segment.resegment_range(
             state.seg, (lo, hi), next_id=next_id, taken=merged_all, cache=state.render_cache
         )
-        skipped_remap: dict[int, int] = {}
         for rem in remainders:
             next_id = max(next_id, rem["id"] + 1)
-            if rem["rows"] in existing_by_rows:
-                skipped_remap[rem["id"]] = existing_by_rows[rem["rows"]]
+            if rem["rows"] in existing_rows:
                 continue
-            unit_rem: segment.Unit = (
-                {**rem, "parent": skipped_remap[rem["parent"]]} if rem["parent"] in skipped_remap else rem
-            )
-            existing_by_rows[unit_rem["rows"]] = unit_rem["id"]
-            out_units.append(unit_rem)
-            by_id[unit_rem["id"]] = unit_rem
-            state.all_units_by_id[unit_rem["id"]] = unit_rem
-            if unit_rem["parent"] is not None and unit_rem["parent"] in by_id:
-                by_id[unit_rem["parent"]]["members"].append(unit_rem["id"])
+            existing_rows.add(rem["rows"])
+            out_units.append(rem)
+            by_id[rem["id"]] = rem
+            state.all_units_by_id[rem["id"]] = rem
+            if rem["parent"] is not None and rem["parent"] in by_id:
+                by_id[rem["parent"]]["members"].append(rem["id"])
     state.active_units = out_units
     state.extras = _reparent_overlays(state.extras, state.active_units, merged_all)
 
@@ -339,7 +334,8 @@ def _render_infill_audits(
         unit_no = unit_no_by_id.get(uid)
         lp = next((p for p in state.seg.cv.pages if p["page"] == cand.page), None)
         if unit_no is None or lp is None:
-            continue
+            msg = f"surviving infill candidate {uid} missing unit_no ({unit_no}) or page {cand.page}"
+            raise ValueError(msg)
         im = state.native_cache.get(lp["path"])
         if im is None:
             im = strip.open_page(lp["path"])
@@ -391,7 +387,7 @@ def _build_dossier(
 
     audit_drafts, audit_files = _render_infill_audits(state, ed["ops"], unit_no_by_id)
     units_count = (
-        len(state.active_units) + len(state.retired_ids) + len(state.extras.placements) + len(state.extras.spots)
+        len(state.active_units) + len(state.retired_ids) + len(state.extras.placements) + len(state.all_spots_by_id)
     )
     opts = state.opts
     doc: dict[str, Json] = {"edit": _edit_to_json(ed), "rounds": rounds_run}
