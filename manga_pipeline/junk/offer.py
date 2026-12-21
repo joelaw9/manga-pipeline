@@ -3,16 +3,13 @@
 Stores offers in the redesigned `offer` table (`region` JSON: `{"kind": "page"}` or `{"kind": "rows", "start": s,
 "end": e}` in native page pixels). Supports both `pages` and `strip` chapters. Offering or withdrawing deletes the
 chapter's open scans (`junk_scan` and `scan`) so the next process run evaluates the updated offers.
-
-Temporary `# LEGACY (drop in PR 5.2 with band_cut.py)` shims (`held_offer`, `write_offer`) keep `band_cut.py` working
-on `junk_offer` until PR 5.2 deletes `band_cut.py`.
 """
 
 import json
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from manga_pipeline import db, images, strip, workflow
-from manga_pipeline.junk import decision_store, page_units, question_store
+from manga_pipeline.junk import decision_store, question_store
 
 if TYPE_CHECKING:
     from manga_pipeline.replies import Json
@@ -332,27 +329,3 @@ def _next_step(conn: db.Connection, chapter: db.Row) -> str:
     if conn.execute("SELECT 1 FROM scan WHERE chapter_id = %s", (chapter["id"],)).fetchone() is None:
         return "next: process scans it with the offers"
     return "next: its scan is deleted; process scans it again with the offers"
-
-
-# ================================================================ LEGACY (drop in PR 5.2 with band_cut.py)
-
-
-def held_offer(conn: db.Connection, chapter_id: int, page: int) -> db.Row | None:
-    """LEGACY (drop in PR 5.2 with band_cut.py): return a page's legacy `junk_offer` row, or None."""
-    return conn.execute(
-        "SELECT content_digest, band_where, band_at FROM junk_offer WHERE chapter_id = %s AND page = %s",
-        (chapter_id, page),
-    ).fetchone()
-
-
-def write_offer(conn: db.Connection, chapter: db.Row, page: int, band: page_units.BandOffer | None) -> None:
-    """LEGACY (drop in PR 5.2 with band_cut.py): upsert a page's legacy `junk_offer` row."""
-    where, at = (None, None) if band is None else (band.where, band.at)
-    conn.execute(
-        """INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at, band_where, band_at)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        ON CONFLICT (chapter_id, page) DO UPDATE
-        SET content_digest = excluded.content_digest, offered_at = excluded.offered_at,
-            band_where = excluded.band_where, band_at = excluded.band_at""",
-        (chapter["id"], page, chapter["content_digest"], db.now(conn), where, at),
-    )

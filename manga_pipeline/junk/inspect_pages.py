@@ -14,7 +14,7 @@ import zipfile
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
-from PIL import Image, ImageCms
+from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
 from manga_pipeline.junk import candidates, chapter_scan, groups, page_units, review, store
@@ -22,7 +22,6 @@ from manga_pipeline.stages import junk as junk_stage
 
 SCRATCH = "junk-inspect"
 PAGE_KINDS = ("page", "frame", "band", "logo")
-DECODE_ERRORS = (*archive.UNREADABLE, SyntaxError, ImageCms.PyCMSError, OSError)
 
 
 def _scan_units(sc: chapter_scan.Scan) -> Iterator[tuple[int, str, str]]:
@@ -112,7 +111,7 @@ def _open_zip(cbz: Path, chapter_id: int) -> zipfile.ZipFile:
     """Open `cbz` as a ZipFile, translating non-share archive errors into workflow.Refused."""
     try:
         return zipfile.ZipFile(cbz)
-    except DECODE_ERRORS as e:
+    except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         msg = f"chapter {chapter_id}: cannot read archive or page image ({e})"
@@ -134,7 +133,7 @@ def _read_contact_pages(
             raise workflow.Refused(msg)
         try:
             decoded = {i: images.open_flat(z.read(names[i]))[0].convert("RGB") for i in selected}
-        except DECODE_ERRORS as e:
+        except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             msg = f"chapter {chapter_id}: cannot read archive or page image ({e})"
@@ -157,7 +156,7 @@ def _read_single_page(cbz: Path, chapter_id: int, page: int) -> tuple[int, tuple
             raw = [z.read(names[j]) for j in range(lo, hi)]
             target = images.open_flat(raw[page - lo])[0].convert("RGB")
             context = junk_stage.page_context(raw, page - lo, page=target)
-        except DECODE_ERRORS as e:
+        except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             msg = f"chapter {chapter_id}: cannot read archive or page image ({e})"

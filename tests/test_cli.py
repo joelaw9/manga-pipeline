@@ -75,7 +75,7 @@ ARGV = {
     "junk mixed-preview": ["junk", "mixed-preview", "1", "cut-strip", "head:10"],
     "junk undo": ["junk", "undo", "1"],
     "junk backup": ["junk", "backup", "bak"],
-    "junk cut": ["junk", "cut", "--spans", "1"],
+    "junk cut": ["junk", "cut", "--seams", "1"],
     "junk blank": ["junk", "blank", "1:0", "0,0,10,10"],
     "file remove": ["file", "remove", "1", "--yes"],
     "junk inspect": ["junk", "inspect", "1"],
@@ -1044,7 +1044,7 @@ def test_junk_cut_with_stale_fleet_digest_exits_4(tmp_path, monkeypatch, capsys)
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         fleet.store(conn, cfg, built={"program": "stale"})
     cfg_path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", cfg_path, "junk", "cut", "--spans", "1"]) == 4, (
+    assert cli.main(["--config", cfg_path, "junk", "cut", "--seams", "1"]) == 4, (
         "junk cut must stop with exit 4 when the fleet digest is stale"
     )
     assert "fleet version" in capsys.readouterr().err

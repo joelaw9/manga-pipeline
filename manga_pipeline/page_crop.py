@@ -40,13 +40,13 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import calibrate
-from manga_pipeline.junk import band_cut, candidates, chapter_scan, legacy_types, ocr, page_units, sheet_draw, store
+from manga_pipeline.junk import candidates, chapter_scan, legacy_types, ocr, page_units, sheet_draw, store
 
 log = logging.getLogger(__name__)
 
 SOURCE = "rewrite crop-page"  # junk_decision.source written by --decide
 _SPEC_PARTS = 3  # PAGE:top|bottom:ROW
-_SHEET_H = 1400  # dry-run max height (px), matching band_cut.SHEET_H
+_SHEET_H = 1400  # dry-run max height (px)
 _RULER_W = 56  # dry-run row ruler column width (px)
 _RULER_STEP = 50  # dry-run tick interval (rows); number printed every 2nd tick (100 rows)
 _SHADE = (255, 0, 0)  # band tint RGB
@@ -192,7 +192,7 @@ def _page_size(arch_idx: int, name: str, data: bytes) -> strip.Size:
         return size
     try:
         return images.open_image(data)[0].size
-    except band_cut.DECODE_ERRORS as e:
+    except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         msg = f"page {arch_idx} ({name}) cannot be decoded: {e}"
@@ -261,7 +261,7 @@ def _plan_page(
     rebuild_encode.check_format(page, name, fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page")
     try:
         decoded, alpha = images.open_image(raw)
-    except band_cut.DECODE_ERRORS as e:
+    except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         msg = f"page {page} ({name}) cannot be decoded: {e}"
@@ -717,7 +717,7 @@ def _read_boxes_plan(
                 rebuild_encode.check_format(page, name, fmt, allowed=allowed, unit_label="page")
                 try:
                     decoded, _ = images.open_image(raw)
-                except band_cut.DECODE_ERRORS as e:
+                except images.DECODE_ERRORS as e:
                     if errors.is_share_error(e):
                         raise
                     msg = f"page {page} ({name}) cannot be decoded: {e}"

@@ -31,8 +31,10 @@ from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import image
 from manga_pipeline.db import sql
-from manga_pipeline.junk import band_cut, candidates, cut, frames, ocr, page_units, store
+from manga_pipeline.junk import candidates, frames, ocr, page_units, store
 from manga_pipeline.stages import junk as junk_stage
+
+NEW_ADDED = "9999-12-31T23:59:59+00:00"
 
 log = logging.getLogger(__name__)
 
@@ -485,7 +487,7 @@ def _proposed_row(series_key_: str, kind: str, key: str, source: str, row_id: in
         key=key,
         verdict="junk",
         decider="human",
-        decided_at=cut.NEW_ADDED,
+        decided_at=NEW_ADDED,
         source=source,
         images=None,
         chain=None,
@@ -620,7 +622,7 @@ def page_context_image(
     near_raw = [raw_by_page[j] for j in range(lo, hi)]
     try:
         return junk_stage.page_context(near_raw, page - lo, box, page=page_rgb)
-    except band_cut.DECODE_ERRORS as e:
+    except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         msg = f"page {page} neighbour cannot be decoded: {e}"
@@ -827,7 +829,7 @@ def _read_keys(
             if keep_media:
                 decoded[i] = im
                 raw_by_page[i] = raw
-        except band_cut.DECODE_ERRORS as e:
+        except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             msg = f"page {i} ({names[i]}) cannot be decoded: {e}"

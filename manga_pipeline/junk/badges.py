@@ -47,6 +47,13 @@ MARK_LINE = 60  # a pixel off the extended template by more than this is never p
 MARK_DILATE = 3  # px the agreeing pixels grow
 DELTA_MAX = 28  # mean |luma difference| over the mask a match may have
 CORR_MIN = 0.5  # Pearson correlation of the template's and the match's luma over the whole tight box
+# Remembered cuts (full-ones anchor templates skipping _stands_out): calibrated in PR 5.2 Step 0 across 36 real-fixture
+# + 12 adversarial-banner TPs (48/48 pass; max TP delta=10.03, min TP corr=0.915) and simple-shape FPs (43/64 -> 6/64).
+CUT_DELTA_MAX = 18
+CUT_CORR_MIN = 0.80
+CUT_INK_TOL = 20  # luma delta from band median marking ink when locating a cut anchor box
+CUT_MIN_H = 4
+CUT_MIN_W = 4
 CONTRAST_SHARE = 0.6  # share of a match's mask pixels that must differ from its ring's median by > MASK_TOL / 2
 DOWN = 4  # the candidate search runs on copies this many times smaller
 MIN_SEARCH_PX = 6  # a template is searched at full scale when DOWN would leave it under this many px on a side
@@ -202,6 +209,57 @@ def make_shape(
     return Badge(luma(rgb)[y0:y1, x0:x1].copy(), mask[y0:y1, x0:x1].copy(), width, fill, shape=True)
 
 
+def search_key(badge: Badge) -> str:
+    """Return the 2-part `<base64_la_png>|<width>` key stored in `decision_key` for `found_by='search'` decisions."""
+    la = np.dstack([badge.luma, badge.mask.astype(np.uint8) * 255])
+    buf = io.BytesIO()
+    Image.fromarray(la, "LA").save(buf, "PNG")
+    return f"{base64.b64encode(buf.getvalue()).decode('ascii')}|{badge.width}"
+
+
+def make_cut_template(
+    rgb: NDArray[np.uint8],
+    y0: int,
+    y1: int,
+    width: int,
+    box: images.Box | None = None,
+) -> tuple[Badge, int, int]:
+    """Build a full-ones anchor `Badge` for a remembered cut over `rgb[y0:y1]`.
+
+    Returns `(badge, pad_top, pad_bottom)` in native pixel rows. Raises `ValueError` for invalid bounds or
+    insufficient ink inside `[y0, y1)`.
+    """
+    h, w = rgb.shape[:2]
+    if not (0 <= y0 < y1 <= h):
+        msg = f"cut row range [{y0}, {y1}) is not inside page height {h}"
+        raise ValueError(msg)
+    lu = luma(rgb)
+    if box is not None:
+        bx0, by0, bx1, by1 = box
+        if not (0 <= bx0 < bx1 <= w and y0 <= by0 < by1 <= y1):
+            msg = f"cut anchor box {box} must lie inside width {w} and rows [{y0}, {y1})"
+            raise ValueError(msg)
+        if by1 - by0 < CUT_MIN_H or bx1 - bx0 < CUT_MIN_W:
+            msg = f"cut anchor box {box} is too small (minimum {CUT_MIN_W}x{CUT_MIN_H})"
+            raise ValueError(msg)
+        sub = lu[by0:by1, bx0:bx1].copy()
+        return Badge(sub, np.ones(sub.shape, dtype=bool), width, None, shape=False), by0 - y0, y1 - by1
+    band = lu[y0:y1]
+    med = float(np.median(band))
+    ink = np.abs(band.astype(np.int16) - round(med)) > CUT_INK_TOL
+    if int(ink.sum()) < MIN_PX:
+        msg = f"rows [{y0}, {y1}) hold {int(ink.sum())} ink pixels: need at least {MIN_PX} (or pass --box)"
+        raise ValueError(msg)
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    ay0, ay1 = y0 + int(rows[0]), y0 + int(rows[-1]) + 1
+    ax0, ax1 = int(cols[0]), int(cols[-1]) + 1
+    if ay1 - ay0 < CUT_MIN_H or ax1 - ax0 < CUT_MIN_W:
+        msg = f"ink box ({ax0}, {ay0}, {ax1}, {ay1}) is too small (minimum {CUT_MIN_W}x{CUT_MIN_H})"
+        raise ValueError(msg)
+    sub = lu[ay0:ay1, ax0:ax1].copy()
+    return Badge(sub, np.ones(sub.shape, dtype=bool), width, None, shape=False), ay0 - y0, y1 - ay1
+
+
 def scaled(badge: Badge, width: int) -> Badge:
     """Return the badge scaled to a chapter `width` wide (its luma by area, its mask by nearest)."""
     if width == badge.width:
@@ -354,6 +412,43 @@ class Finds(NamedTuple):
     skipped: list[Match]
 
 
+class _BoxSearch(NamedTuple):
+    rgb: NDArray[np.uint8]
+    page: NDArray[np.uint8]
+    taken: NDArray[np.bool_]
+    found: list[Match]
+    skipped: list[Match]
+
+
+def _find_box(state: _BoxSearch, i: int, badge: Badge, b: Badge, *, is_cut: bool) -> None:
+    th, tw = b.luma.shape
+    h, w = state.page.shape
+    for x, y in _candidates(state.page, b):
+        bx, by, delta = _place(state.page, b, x, y)
+        tight = (bx, by, bx + tw, by + th)
+        if delta > (CUT_DELTA_MAX if is_cut else DELTA_MAX) or any(
+            overlaps(tight, m.tight) for m in [*state.found, *state.skipped]
+        ):
+            continue
+        corr = _corr(state.page, b, tight)
+        if is_cut:
+            if corr < CUT_CORR_MIN:
+                continue
+            m = Match(i, tight, tight, badge.fill or (255, 255, 255), 1.0, delta, corr, "", flat=True, shape=False)
+            state.found.append(m)
+            state.taken[by : by + th, bx : bx + tw] = True
+            continue
+        if corr < CORR_MIN or not _stands_out(state.page, b, tight):
+            continue
+        fill, frac = _ring_fill(state.rgb, _grown(tight, PAD, w, h))
+        paint = _mark_paint(state.page, b, tight, _luma_of(fill))
+        if paint is None:
+            continue
+        m = Match(i, tight, paint[0], badge.fill or fill, frac, delta, corr, paint[1], flat=True, shape=False)
+        (state.skipped if _on_art(badge, frac) else state.found).append(m)
+        state.taken[by : by + th, bx : bx + tw] = True
+
+
 def find(
     rgb: NDArray[np.uint8],
     badges: Sequence[Badge],
@@ -373,6 +468,7 @@ def find(
     found: list[Match] = []
     skipped: list[Match] = []
     taken = np.zeros((h, w), dtype=bool)
+    box_state = _BoxSearch(rgb, page, taken, found, skipped)
     order = [i for i, b in enumerate(badges) if not b.shape] + [i for i, b in enumerate(badges) if b.shape]
     for i in order:
         badge = badges[i]
@@ -397,23 +493,7 @@ def find(
                 )
                 (skipped if _on_art(badge, s.ring_frac) else found).append(m)
             continue
-        for x, y in _candidates(page, b):
-            bx, by, delta = _place(page, b, x, y)
-            tight = (bx, by, bx + tw, by + th)
-            if delta > DELTA_MAX or any(overlaps(tight, m.tight) for m in [*found, *skipped]):
-                continue
-            corr = _corr(page, b, tight)
-            if corr < CORR_MIN or not _stands_out(page, b, tight):
-                continue
-            fill, frac = _ring_fill(rgb, _grown(tight, PAD, w, h))
-            paint = _mark_paint(page, b, tight, _luma_of(fill))
-            if paint is None:
-                if i not in cut_indices:
-                    continue
-                paint = (tight, "")
-            m = Match(i, tight, paint[0], badge.fill or fill, frac, delta, corr, paint[1], flat=True, shape=False)
-            (skipped if _on_art(badge, frac) else found).append(m)
-            taken[by : by + th, bx : bx + tw] = True
+        _find_box(box_state, i, badge, b, is_cut=i in cut_indices)
     return Finds(sorted(found, key=lambda m: m.delta), sorted(skipped, key=lambda m: m.delta))
 
 

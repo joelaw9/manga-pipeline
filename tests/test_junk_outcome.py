@@ -110,7 +110,7 @@ def test_parse_search_template_cut_and_validation():
 def test_badges_find_bypasses_mark_paint_for_cut_indices():
     badge = _make_badge(size=(20, 12), width=200)
     page = np.full((100, 200, 3), 255, dtype=np.uint8)
-    page[40:52, 80:100] = 20
+    page[42:50, 82:98] = 20
     finds = badges.find(page, [badge], 200, cut_indices={0})
     assert len(finds.matches) == 1, "expected cut badge match"
     # Template has a 2-px white border, so the matched dark rectangle lies strictly inside tight box.

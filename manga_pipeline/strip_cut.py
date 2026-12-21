@@ -46,7 +46,7 @@ from manga_pipeline import (
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.convert import calibrate, image
 from manga_pipeline.junk import anchored as an
-from manga_pipeline.junk import band_cut, candidates, groups, ocr, sheet_draw, store, strip_units
+from manga_pipeline.junk import candidates, groups, ocr, sheet_draw, store, strip_units
 from manga_pipeline.stages import junk as junk_stage
 
 log = logging.getLogger(__name__)
@@ -229,7 +229,7 @@ def _slice_size(arch_idx: int, name: str, data: bytes) -> tuple[int, int]:
         return size
     try:
         return images.open_image(data)[0].size
-    except band_cut.DECODE_ERRORS as e:
+    except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         msg = f"slice {arch_idx} ({name}) cannot be decoded: {e}"
@@ -337,7 +337,7 @@ def _decode_slice_at_width(z: zipfile.ZipFile, s: ContentSlice, width: int) -> I
     """Decode 1 content slice from `z` onto white RGB and resize to modal `width` if needed."""
     try:
         im = images.open_flat(z.read(s.name))[0].convert("RGB")
-    except band_cut.DECODE_ERRORS as e:
+    except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         msg = f"slice {s.archive_index} ({s.name}) cannot be decoded: {e}"
@@ -609,7 +609,7 @@ def _encode_rebuilt(
         orig = raw_by_name[r.slice.name]
         try:
             im, _ = images.open_image(orig)
-        except band_cut.DECODE_ERRORS as e:
+        except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             msg = f"slice {r.slice.archive_index} ({r.slice.name}) cannot be decoded: {e}"

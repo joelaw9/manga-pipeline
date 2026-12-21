@@ -63,16 +63,3 @@ def load(conn: db.Connection, chapter_id: int) -> dict[int, images.MeasuredPage]
     """{index: {field: value}} of the chapter's page rows, every field (None included), blank as a bool."""
     query = sql.SQL("SELECT {} FROM page WHERE chapter_id = %s ORDER BY page_index").format(_columns())
     return {row["page_index"]: _measured(row) for row in conn.execute(query, (chapter_id,))}
-
-
-def load_many(conn: db.Connection, chapter_ids: Sequence[int]) -> dict[int, dict[int, images.MeasuredPage]]:
-    """{chapter_id: {index: {field: value}}} for every chapter in chapter_ids, in 1 query."""
-    out: dict[int, dict[int, images.MeasuredPage]] = {cid: {} for cid in chapter_ids}
-    if not out:
-        return out
-    query = sql.SQL(
-        "SELECT chapter_id, {} FROM page WHERE chapter_id = ANY(%s) ORDER BY chapter_id, page_index"
-    ).format(_columns())
-    for row in conn.execute(query, (list(out),)):
-        out[row["chapter_id"]][row["page_index"]] = _measured(row)
-    return out

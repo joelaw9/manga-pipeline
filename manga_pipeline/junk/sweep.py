@@ -44,7 +44,6 @@ from manga_pipeline.db import sql
 from manga_pipeline.junk import anchored as an
 from manga_pipeline.junk import (
     badges,
-    band_cut,
     blank,
     chapter_scan,
     groups,
@@ -346,7 +345,7 @@ def _sweep_pages(
             if not errors.exists(cbz):
                 return SweepEntry(file, unreadable=f"missing ({file.library_path})")
         names, content, decoded = _read_page_cbz(cbz)
-    except band_cut.DECODE_ERRORS as e:
+    except images.DECODE_ERRORS as e:
         return SweepEntry(file, unreadable=str(e))
     if not content:
         return SweepEntry(file, unreadable="no content pages")
@@ -550,7 +549,7 @@ def _sweep_strip(
             laid = strip_cut.read_strip(cbz, require_comicinfo=False)
             sc = strip_cut.scan_edges(cbz, laid)
         searched, paths = _strip_badges(cbz, badge_rows, work)
-    except (errors.CommandError, config.PathError, *band_cut.DECODE_ERRORS) as e:
+    except (errors.CommandError, config.PathError, *images.DECODE_ERRORS) as e:
         return SweepEntry(file, unreadable=str(e))
 
     def approve(kind: str, sig: str) -> tuple[str, db.Row] | None:
