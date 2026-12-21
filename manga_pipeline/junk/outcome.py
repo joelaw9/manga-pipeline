@@ -3,6 +3,8 @@
 Implements Phase 4.2 resolution rules (`junk-redesign-spec.md` "Outcome" / `phase4/plan.md` §2):
 - `ground == "own"` (`block`, `leaf`, passing remembered `cut` placement): `removed` (`remove_rows`).
 - `ground == "plain"` (paint template or spot overlay): `blanked` (under paint mask for template, padded box for spot).
+  Per Decision 4.10, plain-ground masks from `badges.find` are not gated by `paint_mask_covers_search`; when stored or
+  resolver paint masks are added (Phase 5/7), they must carry a mask-source marker and run the check.
 - `ground == "art"` (paint template): `infilled` when `infill=True`, `determiner != "ml"`, paint mask covers search
   mask, exterior contour `ring_frac >= INFILL_PLAIN_MIN`, and `art_crossings <= INFILL_CROSSINGS_MAX`; else `kept`.
 - `subtract` is deferred to Phase 6 (Decision 4.3).
@@ -324,8 +326,6 @@ def _resolve_paint_placement(
     pid = p["id"]
     if not p["mask"]:
         return _kept_res(pid, key, j, "template match has no paint mask"), None
-    if not paint_mask_covers_search(p["mask"], p["box"], tpl.badge.mask, p["tight"]):
-        return _kept_res(pid, key, j, "paint mask does not cover search mask"), None
     if p["ground"] == "plain":
         b_op: edit.BlankOp = {
             "op": "blank",
@@ -339,6 +339,8 @@ def _resolve_paint_placement(
             pid, key[0], key[1], j.nature, j.determiner, j.decision_id, j.rule, "blanked", None, (b_op,)
         )
         return res, None
+    if not paint_mask_covers_search(p["mask"], p["box"], tpl.badge.mask, p["tight"]):
+        return _kept_res(pid, key, j, "paint mask does not cover search mask"), None
     return _resolve_infill_placement(p, j, key, rgb)
 
 

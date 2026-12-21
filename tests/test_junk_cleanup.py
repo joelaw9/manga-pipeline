@@ -123,16 +123,19 @@ def test_cleanup_pages_midpage_keeps_sub_gutter_and_protects_content(tmp_path: P
 
 @budget(load="fs")
 def test_cleanup_kept_problem_refuses_all_blank_or_empty(tmp_path: Path):
+    # A 2-page chapter where removing the only art page leaves only a blank page -> refused.
+    art = _art_band(200, 200)
     white = np.full((200, 200, 3), 255, dtype=np.uint8)
-    cv, cs = _canvas_and_seams(tmp_path, [white], layout="pages")
-    res = cleanup.clean(cv, cs, [], [])
+    cv, cs = _canvas_and_seams(tmp_path, [art, white], layout="pages")
+    cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+    rm_art: edit.RemovePageOp = {"op": "remove_page", "page": 0, "cause": cause}
+    res = cleanup.clean(cv, cs, [rm_art], [(0, 200)])
     assert res.kept_problem is not None
     assert "blank" in res.kept_problem
 
     h_full = cleanup.MIN_PAGE + 200
     strip_art = _art_band(h_full, 400)
     cv_s, cs_s = _canvas_and_seams(tmp_path, [strip_art], layout="strip")
-    cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
     take_op: edit.RemoveRowsOp = {"op": "remove_rows", "page": 0, "rows": [0, h_full - 100], "cause": cause}
     res_s = cleanup.clean(cv_s, cs_s, [take_op], [(0, h_full - 100)])
     assert res_s.kept_problem is not None
@@ -225,3 +228,20 @@ def test_cleanup_pages_halved_takes_precedence_over_slice_and_skips_removed(tmp_
     rm0: edit.RemovePageOp = {"op": "remove_page", "page": 0, "cause": cause}
     res_rm = cleanup.clean(cv, cs0, [rm0], [])
     assert not any(op["op"] == "merge" for op in res_rm.edit["ops"])
+
+
+@budget(load="fs")
+def test_kept_problem_skipped_when_no_rows_or_pages_removed(tmp_path: Path):
+    blank = np.full((1280, 800, 3), 255, dtype=np.uint8)
+    cv, cs = _canvas_and_seams(tmp_path, [blank], layout="strip")
+
+    res_empty = cleanup.clean(cv, cs, [], [])
+    assert res_empty.edit["ops"] == []
+    assert res_empty.kept_problem is None
+
+    # Removing rows from an all-blank strip triggers gap_trim -> 0 rows left -> still refused.
+    cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+    rm_rows: edit.RemoveRowsOp = {"op": "remove_rows", "page": 0, "rows": [0, 100], "cause": cause}
+    res_removed = cleanup.clean(cv, cs, [rm_rows], [(0, 100)])
+    assert res_removed.kept_problem is not None
+    assert "0 rows" in res_removed.kept_problem

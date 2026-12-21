@@ -383,6 +383,8 @@ def _step_divide_op(cv: canvas.Canvas) -> list[edit.EditOp]:
 
 
 def _kept_problem(cv: canvas.Canvas, ed: edit.Edit, blank: NDArray[np.bool_]) -> str | None:
+    if not any(op["op"] in ("remove_page", "remove_rows") for op in ed["ops"]):
+        return None
     removed_pages = {op["page"] for op in ed["ops"] if op["op"] == "remove_page"}
     surviving_pages = [lp for lp in cv.pages if lp["page"] not in removed_pages]
     if not surviving_pages:

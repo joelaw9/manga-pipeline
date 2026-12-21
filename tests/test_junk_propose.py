@@ -691,3 +691,55 @@ def test_undecided_spot_receives_ocr_evidence(tmp_path):
     assert res.evidence[sid].clip_b64 is None, "spot must not run CLIP"
     idx = scan_store.SightingIndex([("ch1", s.key_kind, s.key_value) for s in res.sightings])
     assert idx.count_template(res.lookup.extras.spots[0]["template"]) == 1
+
+
+@budget(load="fs")
+def test_leaf_wording_agreement_does_not_mask_inherited_children(tmp_path):
+    arr = np.full((1000, 1000, 3), 255, dtype=np.uint8)
+    arr[0:200, :] = (255, 0, 0)  # child 1: inherits junk from leaf 0
+    arr[300:500, :] = (0, 255, 0)  # child 2: own independent junk decision
+    path = tmp_path / "self_mask.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 1000, 1000, layout="pages")
+
+    leaf_wording = "read this series on example scanlations"
+    sig_leaf = _sig(0x1111_2222_3333_4444)
+    sig_inherited = _sig(0x2222_3333_4444_5555)
+    sig_own_junk = _sig(0x3333_4444_5555_6666)
+    units = [
+        _unit(0, "leaf", (0, 1000), sig_leaf, zone="last", page=0, members=[1, 2]),
+        _unit(1, "block", (0, 200), sig_inherited, zone="last", page=0, parent=0),
+        _unit(2, "block", (300, 500), sig_own_junk, zone="last", page=0, parent=0),
+    ]
+    # Two other series agree that `leaf_wording` is junk; own series marks child 2 junk directly.
+    d_rows = [_drow(1, "other-a", "junk"), _drow(2, "other-b", "junk"), _drow(3, "s1", "junk")]
+    k_rows = [
+        (1, "wording", leaf_wording, 1000),
+        (2, "wording", leaf_wording, 1000),
+        (3, "signature", sig_own_junk, None),
+    ]
+    dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
+
+    seen_red: list[float] = []
+    seen_green: list[float] = []
+
+    def _ocr(im: Image.Image) -> str:
+        if im.height == 1000:
+            a = np.asarray(im)
+            red = float(((a[..., 0] > 200) & (a[..., 1] < 50)).mean())
+            green = float(((a[..., 1] > 200) & (a[..., 0] < 50)).mean())
+            seen_red.append(red)
+            seen_green.append(green)
+            return leaf_wording if red > 0.05 else "blank"
+        return "child text"
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
+    assert res.lookup.judgements[0].nature == "junk"
+    assert res.lookup.judgements[0].matched_by == "agreement"
+    assert res.lookup.judgements[1].from_parent == 0
+    assert res.lookup.judgements[2].matched_by == "own"
+    assert res.evidence[0].masked_ids == frozenset({2}), "leaf must mask own junk child 2, not inherited child 1"
+    assert seen_red, "leaf 0 must be OCR'd"
+    assert all(r > 0.05 for r in seen_red), "inherited child 1 must never be masked out of leaf 0"
+    assert seen_green, "leaf 0 must be OCR'd"
+    assert all(g < 0.01 for g in seen_green), "own junk child 2 must stay masked out of leaf 0"
