@@ -53,7 +53,7 @@ from manga_pipeline.convert import image as convert_image
 from manga_pipeline.convert import tools as convert_tools
 from manga_pipeline.convert import vship as convert_vship
 from manga_pipeline.db import sql
-from manga_pipeline.junk import auto_rules, candidates, marks, ml_scorer, ocr, page_units, review, settle, store
+from manga_pipeline.junk import auto_rules, candidates, marks, ml_scorer, ocr, page_units, review, store
 from manga_pipeline.metadata import ids as metadata_ids
 from scripts import archive_regression_packs as archiver
 
@@ -762,9 +762,9 @@ def _apply_series_cuts(
     return settled
 
 
-def _resolve_candidates_oracle(conn: db.Connection, cfg: config.Config, ostate: _OracleState) -> None:
+def _resolve_candidates_oracle(conn: db.Connection, _cfg: config.Config, ostate: _OracleState) -> None:
     """Resolve open candidates from `oracle.json`, or fail fast naming unmatched candidates."""
-    open_rows = review.listing(conn, cfg, everything=True)
+    open_rows = candidates.open_rows(conn)
     if not open_rows:
         return
 
@@ -804,11 +804,12 @@ def _resolve_candidates_oracle(conn: db.Connection, cfg: config.Config, ostate: 
     if settled_series:
         strip_open = [
             int(r["id"])
-            for r in review.listing(conn, cfg, everything=True)
+            for r in candidates.open_rows(conn)
             if str(r["series_key"]) in settled_series and str(r["kind"]) in STRIP_KINDS
         ]
         if strip_open:
-            settle.run(conn, strip_open, None)
+            msg = "junk.settle removed in PR 5.3; ported in PR 5.4"
+            raise NotImplementedError(msg)
         return
 
     if unmatched and not acted:

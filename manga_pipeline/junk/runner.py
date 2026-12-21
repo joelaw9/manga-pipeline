@@ -834,6 +834,7 @@ def _run_round(state: _LoopState) -> bool:
         evidence_cache=state.evidence_cache,
         precomputed_extras=state.extras,
         prior_judgements=state.all_judgements,
+        prior_units=tuple(state.all_units_by_id.values()),
         prior_credit_start=state.credit_start,
         offered_ids=frozenset(state.offered_by_id),
     )

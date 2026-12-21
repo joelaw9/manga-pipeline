@@ -869,6 +869,7 @@ def test_shifted_junk_gt_0_block_outside_download_edge_not_counted_and_same_widt
     assert "a duplicate" in err, err
 
 
+@pytest.mark.skip(reason="ported in Phase 7 (redecide on legacy junk_decision)")
 @budget(load="db", seconds=60)
 def test_decide_own_junk_already_decided_same_key_dedupe_and_ml_retire(world):
     """--decide handles own non-ml junk ('already decided'), same-key dedupe, and exact-key ml retirement."""

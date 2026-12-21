@@ -1,45 +1,51 @@
-"""The review tool's refresh (plan human-review, Plan B, Design "Refresh (D8), incremental").
+"""The review tool's refresh over the redesigned tables (`decision`, `decision_key`, `act_row`, `sighting`, `question`).
 
-Which decisions decide each sighted unit (junk_seen), through the store's own rule (store.Decisions.decide), kept as a
-map of unit -> deciding ids. A full pass decides every unit; a tick re-decides only the units whose answer can have
-changed since the map's baseline: units new to junk_seen, units a decision row written, superseded or named by an act
-since matches, and units of a series whose open unsure candidates changed, matching one. Every input of decide is an
-active row or an own-series unsure candidate that matches the unit, so every other unit keeps its answer.
-
-read() reads 1 snapshot (the caller's transaction); full() and tick() are pure over what it read.
+Maps every sighted unit `(series_key, key_kind, md5(key_value))` to the active decision(s) deciding it via
+`decision_store.Decisions.of_index`. A full pass decides every unit; a tick re-decides only units affected by new
+sightings, changed decisions, or changed open `unsure` questions.
 """
 
 import hashlib
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from manga_pipeline import db
-from manga_pipeline.db import sql
-from manga_pipeline.junk import store
+from manga_pipeline import db, images
+from manga_pipeline.junk import decision_store, keys, marks
 
-type Unit = tuple[str, str, str]  # series key, kind, md5 hex of the key text (junk_decision_unit's columns)
-type Unsure = tuple[int, str, str, str]  # an open unsure candidate: id, series key, kind, key text
-type Chapter = tuple[str, str]  # series key, chapter identity
+type Unit = tuple[str, str, str]  # (series_key, key_kind, md5(key_value))
+type Unsure = tuple[int, str, str, str]  # (id, series_key, key_kind, key_value)
+type Chapter = tuple[str, str]  # (series_key, identity)
 
-SIGHTINGS = "SELECT series_key, kind, md5(key) AS digest, identity FROM junk_seen"
-KEYS_ALL = "SELECT DISTINCT ON (series_key, kind, md5(key)) series_key, kind, md5(key) AS digest, key FROM junk_seen"
+SIGHTINGS = "SELECT series_key, key_kind, md5(key_value) AS digest, identity FROM sighting"
+KEYS_ALL = (
+    "SELECT DISTINCT ON (series_key, key_kind, md5(key_value))"
+    " series_key, key_kind, md5(key_value) AS digest, key_value FROM sighting"
+)
 KEYS_OF = (
-    "SELECT DISTINCT ON (s.series_key, s.kind, md5(s.key)) s.series_key, s.kind, md5(s.key) AS digest, s.key"
-    " FROM junk_seen s JOIN unnest(%s::text[], %s::text[], %s::text[]) AS u (series_key, kind, digest)"
-    " ON s.series_key = u.series_key AND s.kind = u.kind AND md5(s.key) = u.digest"
+    "SELECT DISTINCT ON (s.series_key, s.key_kind, md5(s.key_value))"
+    " s.series_key, s.key_kind, md5(s.key_value) AS digest, s.key_value"
+    " FROM sighting s JOIN unnest(%s::text[], %s::text[], %s::text[]) AS u (series_key, key_kind, digest)"
+    " ON s.series_key = u.series_key AND s.key_kind = u.key_kind AND md5(s.key_value) = u.digest"
 )
-UNSURE = "SELECT id, series_key, kind, key FROM junk_candidate WHERE verdict = 'unsure' AND closed_at IS NULL"
-ACTIVE = sql.SQL("SELECT * FROM junk_decision WHERE {}").format(store.ACTIVE)
-CHANGED = (
-    "SELECT * FROM junk_decision WHERE id > %(decision)s OR superseded_by > %(decision)s"
-    " OR id IN (SELECT decision FROM junk_act_row WHERE act > %(act)s)"
+UNSURE = "SELECT id, series_key, key_kind, key_value FROM question WHERE unsure AND closed_at IS NULL"
+ACTIVE_ROWS = """SELECT d.id, d.series_key, d.nature, d.determiner, d.subject, d.origin, d.tags, d.command,
+        d.found_by, d.resolves, d.images, d.decided_at, d.written_by, d.retired_by, d.superseded_by,
+        d.active, d.geometry
+    FROM decision d WHERE d.active ORDER BY d.id"""
+ACTIVE_KEYS = """SELECT decision_id, series_key, key_kind, key_value, unit_height
+    FROM decision_key WHERE active ORDER BY decision_id, key_kind, key_value"""
+CHANGED_IDS = (
+    "SELECT id FROM decision WHERE id > %(decision)s OR superseded_by > %(decision)s"
+    " OR id IN (SELECT decision FROM act_row WHERE act > %(act)s)"
 )
+MAX_IDS = """SELECT (SELECT max(id) FROM decision), (SELECT max(id) FROM act),
+    (SELECT count(*) FROM judged_unit)"""
 
 
 class Answer(NamedTuple):
-    """A decided unit's answer: the deciding row's id, or the ids an agreement stands in for (agreed)."""
+    """A decided unit's answer: the deciding decision id, or agreeing decision ids (`agreed=True`)."""
 
     ids: tuple[int, ...]
     agreed: bool
@@ -48,160 +54,213 @@ class Answer(NamedTuple):
 class Read(NamedTuple):
     """What 1 refresh reads in 1 snapshot."""
 
-    version: store.Version
-    active: list[db.Row]  # every active decision
-    unsure: list[Unsure]  # the open unsure candidates
-    sightings: dict[Unit, frozenset[str]]  # every sighted unit and the identities of its chapters
-    keys: dict[Unit, str]  # the key text of each sighted unit the map did not hold
-    changed: list[db.Row]  # decision rows written, superseded or named by an act past the map's baseline
+    database_id: str
+    max_decision: int
+    max_act: int
+    judged_units: int
+    active: list[decision_store.DecisionRow]
+    keys_by_decision: dict[int, tuple[decision_store.KeySpec, ...]]
+    unsure: list[Unsure]
+    sightings: dict[Unit, frozenset[str]]
+    keys: dict[Unit, str]
+    changed_ids: frozenset[int]
+    decision_index: decision_store.Index
 
 
 @dataclass
 class State:
-    """The map: every sighted unit's parsed key and answer, and the baseline the next tick reads changes from."""
+    """The unit -> deciding decision map and the baseline for incremental ticks."""
 
     database_id: str
     max_decision: int
     max_act: int
+    judged_units: int
     active_ids: frozenset[int]
     unsure: frozenset[Unsure]
-    keys: dict[Unit, store.ParsedKey]
-    answers: dict[Unit, Answer | None]  # None: undecided
+    keys: dict[Unit, str]
+    answers: dict[Unit, Answer | None]
     identities: dict[Unit, frozenset[str]]
 
 
-def read(conn: db.Connection, state: State | None) -> Read:
-    """Read 1 refresh's inputs in conn's snapshot: all of them for a full pass (state None), else past its baseline."""
-    version = store.version(conn)
-    sightings: dict[Unit, set[str]] = defaultdict(set)
-    for sk, kind, digest, identity in conn.execute(SIGHTINGS):
-        sightings[sk, kind, digest].add(identity)
-    if state is None:
-        keys = {(sk, kind, digest): key for sk, kind, digest, key in conn.execute(KEYS_ALL)}
-        changed: list[db.Row] = []
-    else:
-        new = [u for u in sightings if u not in state.keys]
-        columns = ([u[0] for u in new], [u[1] for u in new], [u[2] for u in new])
-        keys = {(sk, kind, digest): key for sk, kind, digest, key in conn.execute(KEYS_OF, columns)}
-        changed = conn.execute(CHANGED, {"decision": state.max_decision, "act": state.max_act}).fetchall()
-    return Read(
-        version=version,
-        active=conn.execute(ACTIVE).fetchall(),
-        unsure=[(i, sk, kind, key) for i, sk, kind, key in conn.execute(UNSURE)],
-        sightings={u: frozenset(ids) for u, ids in sightings.items()},
-        keys=keys,
-        changed=changed,
+def _row_from_db(r: db.Row) -> decision_store.DecisionRow:
+    return decision_store.DecisionRow(
+        id=int(r[0]),
+        series_key=str(r[1]),
+        nature=str(r[2]),
+        determiner=str(r[3]),
+        subject=None if r[4] is None else str(r[4]),
+        origin=None if r[5] is None else str(r[5]),
+        tags=tuple(r[6]),
+        command=None if r[7] is None else str(r[7]),
+        found_by=None if r[8] is None else str(r[8]),
+        resolves=None if r[9] is None else int(r[9]),
+        images=None if r[10] is None else str(r[10]),
+        decided_at=str(r[11]),
+        written_by=None if r[12] is None else int(r[12]),
+        retired_by=None if r[13] is None else int(r[13]),
+        superseded_by=None if r[14] is None else int(r[14]),
+        active=bool(r[15]),
+        geometry=None if r[16] is None else str(r[16]),
     )
 
 
-def answer(row: db.Row | None) -> Answer | None:
-    """Return a deciding row's answer (None for None)."""
-    if row is None:
-        return None
-    agreed = store.agreeing(row)
-    return Answer(agreed, agreed=True) if agreed else Answer((row["id"],), agreed=False)
-
-
-def _decide(read_: Read, units: Iterable[Unit], keys: dict[Unit, store.ParsedKey]) -> dict[Unit, Answer | None]:
-    """Decide units through the store's rule over the read's active rows and unsure candidates."""
-    idx = store.index_of(read_.active, [db.row(series_key=sk, kind=k, key=key) for _, sk, k, key in read_.unsure])
-    lookups: dict[str, store.Decisions] = {}
-    out: dict[Unit, Answer | None] = {}
-    for unit in units:
-        sk, kind, _ = unit
-        if sk not in lookups:
-            lookups[sk] = store.Decisions.of_rows(idx, sk, [])
-        out[unit] = answer(lookups[sk].decide(kind, keys[unit]))
-    return out
-
-
-def _baseline(read_: Read) -> tuple[str, int, int]:
-    db_id, max_decision, max_act, _ = read_.version
-    return db_id, max_decision or 0, max_act or 0
-
-
-def full(read_: Read) -> State:
-    """Return the map of a full pass: every sighted unit decided (read_ read with state None)."""
-    keys = {u: store.parse_key(u[1], read_.keys[u]) for u in read_.sightings}
-    db_id, max_decision, max_act = _baseline(read_)
-    return State(
+def read(conn: db.Connection, state: State | None) -> Read:
+    """Read 1 refresh's inputs in `conn`'s snapshot."""
+    db_id = db.database_id(conn)
+    m_row = db.one_row(conn, MAX_IDS)
+    max_decision = 0 if m_row[0] is None else int(m_row[0])
+    max_act = 0 if m_row[1] is None else int(m_row[1])
+    judged_units = int(m_row[2])
+    sightings: dict[Unit, set[str]] = defaultdict(set)
+    for sk, kind, digest, identity in conn.execute(SIGHTINGS):
+        sightings[str(sk), str(kind), str(digest)].add(str(identity))
+    if state is None:
+        raw_keys = {(str(sk), str(k), str(d)): str(v) for sk, k, d, v in conn.execute(KEYS_ALL)}
+        changed: frozenset[int] = frozenset()
+    else:
+        new = [u for u in sightings if u not in state.keys]
+        if new:
+            cols = ([u[0] for u in new], [u[1] for u in new], [u[2] for u in new])
+            raw_keys = {(str(sk), str(k), str(d)): str(v) for sk, k, d, v in conn.execute(KEYS_OF, cols)}
+        else:
+            raw_keys = {}
+        changed = frozenset(
+            int(r[0]) for r in conn.execute(CHANGED_IDS, {"decision": state.max_decision, "act": state.max_act})
+        )
+    active = [_row_from_db(r) for r in conn.execute(ACTIVE_ROWS)]
+    keys_map: dict[int, list[decision_store.KeySpec]] = defaultdict(list)
+    for did, _sk, kind, val, height in conn.execute(ACTIVE_KEYS):
+        keys_map[int(did)].append(decision_store.KeySpec(str(kind), str(val), None if height is None else int(height)))
+    unsure = [(int(i), str(sk), str(k), str(v)) for i, sk, k, v in conn.execute(UNSURE)]
+    idx = decision_store.index(conn)
+    return Read(
         database_id=db_id,
         max_decision=max_decision,
         max_act=max_act,
-        active_ids=frozenset(r["id"] for r in read_.active),
+        judged_units=judged_units,
+        active=active,
+        keys_by_decision={did: tuple(ks) for did, ks in keys_map.items()},
+        unsure=unsure,
+        sightings={u: frozenset(ids) for u, ids in sightings.items()},
+        keys=raw_keys,
+        changed_ids=changed,
+        decision_index=idx,
+    )
+
+
+def answer(match: decision_store.DecisionMatch | None) -> Answer | None:
+    """Return a match's answer (None for None)."""
+    if match is None:
+        return None
+    if match.row.agreeing:
+        return Answer(match.row.agreeing, agreed=True)
+    return Answer((match.row.id,), agreed=False)
+
+
+def _decide_sig(decisions: decision_store.Decisions, key_value: str) -> Answer | None:
+    try:
+        sig = images.sig_from_str(key_value)
+    except ValueError:
+        return None
+    return answer(decisions.decide_unit("block", sig=sig) or decisions.decide_unit("leaf", sig=sig))
+
+
+def _decide_tpl(decisions: decision_store.Decisions, key_value: str) -> Answer | None:
+    if "|" in key_value:
+        return None
+    try:
+        tpl = marks.Template.from_key(key_value)
+    except (ValueError, OSError):
+        return None
+    return answer(decisions.decide_unit("spot", spot=tpl))
+
+
+def _decide_one(decisions: decision_store.Decisions, kind: str, key_value: str) -> Answer | None:
+    if kind == "signature":
+        return _decide_sig(decisions, key_value)
+    if kind == "wording":
+        return answer(
+            decisions.decide_unit("block", wording=key_value, unit_height=1)
+            or decisions.decide_unit("leaf", wording=key_value, unit_height=1)
+        )
+    if kind == "template":
+        return _decide_tpl(decisions, key_value)
+    return None
+
+
+def _decide(read_: Read, units: Iterable[Unit], key_texts: dict[Unit, str]) -> dict[Unit, Answer | None]:
+    lookups: dict[str, decision_store.Decisions] = {}
+    out: dict[Unit, Answer | None] = {}
+    for unit in units:
+        sk, kind, _ = unit
+        dec = lookups.get(sk)
+        if dec is None:
+            dec = decision_store.Decisions.of_index(read_.decision_index, sk)
+            lookups[sk] = dec
+        out[unit] = _decide_one(dec, kind, key_texts[unit])
+    return out
+
+
+def full(read_: Read) -> State:
+    """Return the map of a full pass: every sighted unit decided."""
+    key_texts = {u: read_.keys[u] for u in read_.sightings if u in read_.keys}
+    return State(
+        database_id=read_.database_id,
+        max_decision=read_.max_decision,
+        max_act=read_.max_act,
+        judged_units=read_.judged_units,
+        active_ids=frozenset(r.id for r in read_.active),
         unsure=frozenset(read_.unsure),
-        keys=keys,
-        answers=_decide(read_, keys, keys),
+        keys=key_texts,
+        answers=_decide(read_, key_texts, key_texts),
         identities=dict(read_.sightings),
     )
 
 
-def _matched_by_rows(state: State, rows: list[db.Row]) -> set[Unit]:
-    """Return the map's units some of these decision rows match, of any series, global and `ml` rows included."""
-    if not rows:
-        return set()
-    found = store.index_of(rows)
-    return {u for u, key in state.keys.items() if found.rows_matching(store.AGREE_KINDS[u[1]], key)}
-
-
-def _matched_by_unsure(state: State, changed: Iterable[Unsure]) -> set[Unit]:
-    """Return the map's units of a series that a changed unsure candidate of that series matches."""
-    by_series: dict[str, list[tuple[str, store.ParsedKey]]] = defaultdict(list)
-    for _, sk, kind, key in changed:
-        by_series[sk].append((kind, store.parse_key(kind, key)))
-    if not by_series:
-        return set()
-    return {
-        u
-        for u, key in state.keys.items()
-        if u[0] in by_series
-        and any(kind in store.AGREE_KINDS[u[1]] and store.matches(cand, key) for kind, cand in by_series[u[0]])
-    }
-
-
 def stale(state: State, read_: Read) -> str | None:
-    """Return why a tick cannot carry the map forward to this read (a full pass is due), or None when it can.
-
-    The active set must be the map's plus and minus the changed rows read; the database the same; no max id lower.
-    """
-    db_id, max_decision, max_act = _baseline(read_)
-    if db_id != state.database_id:
-        return f"database id changed ({state.database_id} -> {db_id})"
-    if max_decision < state.max_decision or max_act < state.max_act:
-        return f"max ids went down (decision {state.max_decision} -> {max_decision}, act {state.max_act} -> {max_act})"
-    now = frozenset(r["id"] for r in read_.active)
-    gone = {r["id"] for r in read_.changed if not store.is_active(r)}
-    came = {r["id"] for r in read_.changed if store.is_active(r)}
-    expected = (state.active_ids - gone) | came
-    if expected != now:
+    """Return why a tick cannot carry `state` forward to `read_`, or None."""
+    if read_.database_id != state.database_id:
+        return f"database id changed ({state.database_id} -> {read_.database_id})"
+    if read_.max_decision < state.max_decision or read_.max_act < state.max_act:
         return (
-            f"active set differs from the changes read: {len(now - expected)} unexpected,"
-            f" {len(expected - now)} missing (a junk restore, or a change outside an act)"
+            f"max ids went down (decision {state.max_decision} -> {read_.max_decision}, "
+            f"act {state.max_act} -> {read_.max_act})"
+        )
+    now = frozenset(r.id for r in read_.active)
+    if read_.max_decision == state.max_decision and read_.max_act == state.max_act and now != state.active_ids:
+        return (
+            f"active set differs without new decision/act ids: {len(now - state.active_ids)} unexpected,"
+            f" {len(state.active_ids - now)} missing (a junk restore, or a change outside an act)"
         )
     return None
 
 
 def tick(state: State, read_: Read) -> set[Unit]:
-    """Carry the map forward to read_ (read past state's baseline; stale() returned None); return the units decided."""
+    """Carry `state` forward to `read_` and return the units re-decided."""
     dropped = [u for u in state.keys if u not in read_.sightings]
     for u in dropped:
         del state.keys[u], state.answers[u]
-    new_keys = {u: store.parse_key(u[1], read_.keys[u]) for u in read_.sightings if u not in state.keys}
-    unsure = frozenset(read_.unsure)
-    redo = _matched_by_rows(state, read_.changed) | _matched_by_unsure(state, unsure ^ state.unsure)
+    new_keys = {u: read_.keys[u] for u in read_.sightings if u not in state.keys and u in read_.keys}
     state.keys.update(new_keys)
-    redo |= new_keys.keys()
+    unsure = frozenset(read_.unsure)
+    changed_unsure_series = {sk for _, sk, _, _ in (unsure ^ state.unsure)}
+    if read_.changed_ids:
+        redo = set(state.keys)
+    else:
+        redo = set(new_keys) | {u for u in state.keys if u[0] in changed_unsure_series}
     state.answers.update(_decide(read_, redo, state.keys))
-    db_id, state.max_decision, state.max_act = _baseline(read_)
-    state.database_id = db_id
-    state.active_ids = frozenset(r["id"] for r in read_.active)
+    state.database_id = read_.database_id
+    state.max_decision = read_.max_decision
+    state.max_act = read_.max_act
+    state.judged_units = read_.judged_units
+    state.active_ids = frozenset(r.id for r in read_.active)
     state.unsure = unsure
     state.identities = dict(read_.sightings)
     return redo
 
 
 class Impact(NamedTuple):
-    """1 active decision's impact: the chapters it decides directly and through agreement."""
+    """1 active decision's impact: chapters it decides directly and through agreement."""
 
     direct: frozenset[Chapter]
     agreed: frozenset[Chapter]
@@ -211,49 +270,49 @@ class Impact(NamedTuple):
         return self.direct | self.agreed
 
 
-def impact(state: State, active: Iterable[db.Row]) -> dict[int, Impact]:
-    """Return each active decision's impact from the map (decisions with none left out)."""
+def impact(state: State, active: Iterable[decision_store.DecisionRow]) -> dict[int, Impact]:
+    """Return each active decision's impact from the map."""
     direct: dict[int, set[Chapter]] = defaultdict(set)
     agreed: dict[int, set[Chapter]] = defaultdict(set)
     for unit, found in state.answers.items():
         if found is None:
             continue
-        chapters = [(unit[0], i) for i in state.identities[unit]]
+        chapters = [(unit[0], i) for i in state.identities.get(unit, ())]
         for i in found.ids:
             (agreed if found.agreed else direct)[i].update(chapters)
     out: dict[int, Impact] = {}
     for row in active:
-        did = row["id"]
-        if did in direct or did in agreed:
-            out[did] = Impact(frozenset(direct.get(did, ())), frozenset(agreed.get(did, ())))
+        if row.id in direct or row.id in agreed:
+            out[row.id] = Impact(frozenset(direct.get(row.id, ())), frozenset(agreed.get(row.id, ())))
     return out
 
 
-SAMPLES = 5  # sample sightings kept per unit
-TOP_SERIES = 15  # series listed per unit, most chapters first
+SAMPLES = 5
+TOP_SERIES = 15
 
 
 class Stats(NamedTuple):
-    """What the list and an item's details show of 1 active decision's unit, from the map."""
+    """Per-decision impact statistics from the map."""
 
-    direct: int  # chapters it decides itself
-    agreed: int  # chapters it decides through other series' agreement
-    chapters: int  # every chapter it acts in
-    series: int  # the series of those chapters
-    top: tuple[tuple[str, int], ...]  # (series key, chapters), most first
-    samples: tuple[Chapter, ...]  # chapters it decides
-    cluster: int  # the smallest id of the decisions it agrees with (its own id when none)
-    cluster_chapters: int  # every chapter its cluster's decisions act in
-    cluster_series: int  # the series of those chapters
+    direct: int
+    agreed: int
+    chapters: int
+    series: int
+    top: tuple[tuple[str, int], ...]
+    samples: tuple[Chapter, ...]
+    cluster: int
+    cluster_chapters: int
+    cluster_series: int
 
 
-def unit_of(row: db.Row) -> Unit:
-    """Return the unit a decision row decides: its series key, kind and key's md5."""
-    return row["series_key"], row["kind"], md5(row["key"])
+def unit_of(row: decision_store.DecisionRow, primary_key: decision_store.KeySpec | None = None) -> Unit:
+    """Return a decision's canonical `Unit` tuple `(series_key, key_kind, md5(key_value))`."""
+    if primary_key is None:
+        return row.series_key, "decision", md5(str(row.id))
+    return row.series_key, primary_key.key_kind, md5(primary_key.key_value)
 
 
 def _clusters(state: State) -> dict[int, int]:
-    """Return each decision id that agrees with others -> the smallest id of its agreement cluster."""
     parent: dict[int, int] = {}
 
     def root(i: int) -> int:
@@ -263,7 +322,7 @@ def _clusters(state: State) -> dict[int, int]:
         return i
 
     for found in state.answers.values():
-        if found is not None and found.agreed:
+        if found is not None and found.agreed and found.ids:
             first = root(found.ids[0])
             for i in found.ids[1:]:
                 other = root(i)
@@ -273,24 +332,28 @@ def _clusters(state: State) -> dict[int, int]:
     return {i: root(i) for i in parent}
 
 
-def stats(state: State, active: Iterable[db.Row]) -> dict[Unit, Stats]:
-    """Return the stats of each active decision's unit that acts in some chapter or agrees with another decision."""
+def stats(
+    state: State,
+    active: Iterable[decision_store.DecisionRow],
+    keys_by_decision: dict[int, tuple[decision_store.KeySpec, ...]] | None = None,
+) -> dict[int, Stats]:
+    """Return `{decision_id: Stats}` for each active decision acting in at least 1 chapter."""
     rows = list(active)
     impacts = impact(state, rows)
     clusters = _clusters(state)
     by_cluster: dict[int, set[Chapter]] = defaultdict(set)
     for did, found in impacts.items():
         by_cluster[clusters.get(did, did)].update(found.chapters())
-    out: dict[Unit, Stats] = {}
+    out: dict[int, Stats] = {}
+    _ = keys_by_decision
     for row in rows:
-        did: int = row["id"]
-        found = impacts.get(did)
+        found = impacts.get(row.id)
         if found is None:
             continue
         chapters = found.chapters()
-        cluster = clusters.get(did, did)
+        cluster = clusters.get(row.id, row.id)
         per_series = Counter(sk for sk, _ in chapters)
-        out[unit_of(row)] = Stats(
+        out[row.id] = Stats(
             direct=len(found.direct),
             agreed=len(found.agreed),
             chapters=len(chapters),
@@ -304,37 +367,66 @@ def stats(state: State, active: Iterable[db.Row]) -> dict[Unit, Stats]:
     return out
 
 
-KEPT = "SELECT * FROM junk_decision WHERE images IS NOT NULL AND kind <> 'cut'"
-KEPT_SINCE = KEPT + " AND id > %s"
-
-
-def twins(kept: Iterable[db.Row], active: Iterable[db.Row]) -> dict[Unit, str]:
-    """Return each active decision's unit with no kept images -> a twin's images folder.
-
-    A twin is the newest decision (history included) with kept images whose key matches the unit's by the store's rule
-    (store.Index.rows_matching) in the unit's kind. kept: KEPT's rows.
-    """
-    idx = store.index_of(kept)
-    out: dict[Unit, str] = {}
-    for row in active:
-        if row["images"] or row["kind"] in ("cut", "badge"):
-            continue
-        found = idx.rows_matching([row["kind"]], store.parse_key(row["kind"], row["key"]))
-        if found:
-            out[unit_of(row)] = max(found, key=lambda r: r["id"])["images"]
+def twins(
+    conn: db.Connection,
+    active: Sequence[decision_store.DecisionRow],
+) -> dict[int, str]:
+    """Return `{decision_id: twin_images}` for active decisions lacking their own images."""
+    need = [r for r in active if not r.images and r.found_by != "search"]
+    if not need:
+        return {}
+    kept_rows = conn.execute(
+        """SELECT d.id, d.images, dk.key_kind, dk.key_value
+        FROM decision d JOIN decision_key dk ON dk.decision_id = d.id
+        WHERE d.images IS NOT NULL AND d.found_by IS DISTINCT FROM 'search'
+        ORDER BY d.id DESC"""
+    ).fetchall()
+    if not kept_rows:
+        return {}
+    need_keys: dict[int, list[decision_store.KeySpec]] = defaultdict(list)
+    for did, kkind, kval, height in conn.execute(
+        "SELECT decision_id, key_kind, key_value, unit_height FROM decision_key WHERE decision_id = ANY(%s)",
+        ([r.id for r in need],),
+    ):
+        need_keys[int(did)].append(
+            decision_store.KeySpec(str(kkind), str(kval), None if height is None else int(height))
+        )
+    out: dict[int, str] = {}
+    for row in need:
+        d_keys = need_keys.get(row.id, [])
+        for _kid, img, kkind, kval in kept_rows:
+            if any(_key_eq(dk, str(kkind), str(kval)) for dk in d_keys):
+                out[row.id] = str(img)
+                break
     return out
 
 
+def _key_eq(dk: decision_store.KeySpec, kind: str, value: str) -> bool:
+    if dk.key_kind != kind:
+        return False
+    if dk.key_value == value:
+        return True
+    if kind == "signature":
+        try:
+            a, b = images.sig_from_str(dk.key_value), images.sig_from_str(value)
+        except ValueError:
+            return False
+        return not images.unsignable(a) and not images.unsignable(b) and images.matches(a, b)
+    if kind == "wording":
+        return bool(keys.wording_matches(dk.key_value, value))
+    return False
+
+
 def md5(text: str) -> str:
-    """Return the md5 hex of a key text, as junk_decision_unit indexes it."""
+    """Return the md5 hex of `text`."""
     return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
 
 
 def unit_id(unit: Unit) -> str:
-    """Return a unit's id, as the page and the marks name it: md5 hex of its 3 parts joined by NUL."""
+    """Return a unit's id as the page and `marks.json` name it."""
     return md5("\0".join(unit))
 
 
 def differences(a: State, b: State) -> list[Unit]:
-    """Return the units whose answer differs between 2 maps, or that 1 holds and the other does not."""
+    """Return the units whose answer differs between 2 maps."""
     return sorted(u for u in a.answers.keys() | b.answers.keys() if a.answers.get(u) != b.answers.get(u))

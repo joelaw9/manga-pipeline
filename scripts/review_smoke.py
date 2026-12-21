@@ -41,7 +41,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from manga_pipeline import config, db, fleet, images, preflight, state
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, store
+from manga_pipeline.junk import decision_store, question_store
 from scripts import set_config
 
 TOKEN = f"{config.ENV_PREFIX}_JUNK_CLAUDE_TOKEN"
@@ -156,16 +156,17 @@ def setup(cfg: config.Config) -> None:
             conn.execute(
                 "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'strip', 'computed')", (sid,)
             )
-            band: store.Decision = {
-                "series_key": SERIES,
-                "kind": "block",
-                "key": band_key(),
-                "verdict": "junk",
-                "decider": "human",
-                "decided_at": db.now(conn),
-                "source": "review_smoke",
-            }
-            store.upsert(conn, [band])
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=SERIES,
+                    nature="junk",
+                    determiner="human",
+                    decided_at=db.now(conn),
+                    keys=(decision_store.KeySpec("signature", band_key()),),
+                    command="review_smoke",
+                ),
+            )
             for n in (1, 2, 3):
                 cbz = downloads / f"Chapter {n}.cbz"
                 cbz.write_bytes(chapter_cbz(n))
@@ -190,33 +191,37 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
     with closing(db.connect(cfg)) as conn:
         waiting = conn.execute("SELECT stage, status, waiting_on FROM chapter ORDER BY id").fetchall()
         result = conn.execute("SELECT value FROM meta WHERE key = 'junk-review.last_result'").fetchone()
-        rows = conn.execute("SELECT * FROM junk_candidate ORDER BY id").fetchall()
-        decisions = store.by_series(conn)
+        q_rows = question_store.open_by_ids(
+            conn, [int(r[0]) for r in conn.execute("SELECT id FROM question ORDER BY id")]
+        )
+        decisions = decision_store.Decisions(conn, SERIES)
         verdicts: dict[str, list[str]] = {"credit": [], "ornament": [], "localization": [], "other": []}
-        for row in rows:
-            info = candidates.read_info(candidates.folder(cfg, row["folder"]))
-            text, rows = info["text"].lower(), (info.get("position") or {}).get("rows")
+        for q in q_rows:
+            info = question_store.read_info(question_store.folder(cfg, q.folder))
+            text = info["text"].lower() if "text" in info else ""
+            row_span = info["position"]["rows"] if "position" in info else None
             which = (
                 "credit"
                 if "discord" in text
                 else "localization"
                 if "translat" in text
                 else "ornament"
-                if rows == list(ORNAMENT)
+                if row_span == list(ORNAMENT)
                 else "other"
             )
-            d = candidates.covering(decisions, row)
-            verdicts[which].append(d["verdict"] if d is not None else row["verdict"] or "undecided")
+            sig = images.sig_from_str(q.key_value) if q.key_kind == "signature" else None
+            d = decisions.decide_unit(q.meta.unit_kind, sig=sig)
+            verdicts[which].append(d.row.nature if d is not None else ("unsure" if q.unsure else "undecided"))
     line = result["value"] if result is not None else "no review ran"
     head = line.partition("; stderr:")[0]
     counts = {name: int(n) for name, _, n in (p.partition(" ") for p in head.split(", ")) if name in ("reads", "shown")}
     lines = [
         f"chapters: {', '.join('/'.join(str(v) for v in c) for c in waiting)}",
         f"review: {line}",
-        f"credit: {', '.join(verdicts['credit']) or 'no candidate'}",
-        f"ornament: {', '.join(verdicts['ornament']) or 'no candidate'}",
-        f"localization: {', '.join(verdicts['localization']) or 'no candidate'}",
-        *([f"other candidates: {', '.join(verdicts['other'])}"] if verdicts["other"] else []),
+        f"credit: {', '.join(verdicts['credit']) or 'no question'}",
+        f"ornament: {', '.join(verdicts['ornament']) or 'no question'}",
+        f"localization: {', '.join(verdicts['localization']) or 'no question'}",
+        *([f"other questions: {', '.join(verdicts['other'])}"] if verdicts["other"] else []),
     ]
     acted = (
         line.startswith("ok")
@@ -225,10 +230,10 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
         and bool(verdicts["credit"])
         and bool(verdicts["ornament"])
         and bool(verdicts["localization"])
-        and not verdicts["other"]  # the fixture opens exactly the 3
+        and not verdicts["other"]
     )
     right = set(verdicts["credit"]) == {"junk"} and set(verdicts["ornament"]) == set(verdicts["localization"]) == {
-        "keep"
+        "content"
     }
     return lines, acted and right, acted and not right
 

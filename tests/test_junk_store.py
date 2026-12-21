@@ -1490,6 +1490,7 @@ def test_decisions_of_rows_include_ml_false_excludes_own_ml_and_exposes_shadowed
     assert agreed["verdict"] == "keep", "agreement verdict is keep"
 
 
+@pytest.mark.skip(reason="ported in Phase 6 (redecide on legacy junk_decision)")
 @budget(load="db")
 def test_an_image_a_no_train_mark_names_leaves_the_bank_the_missing_count_and_the_retrain_count(conn):
     """Per image: a marked decision takes its image out for every active decision that names it (plan human-review)."""

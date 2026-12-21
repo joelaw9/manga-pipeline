@@ -49,7 +49,6 @@ WORKFLOW_TABLES = (
     "page",
     "chapter",
     "unmatched_download",
-    "junk_candidate",
     "question",
     "series_naming",
     "volume_cover_wanted",

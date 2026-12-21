@@ -53,7 +53,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
-from manga_pipeline.junk import candidates, ml_features, ml_scorer, redecide, store, where
+from manga_pipeline.junk import decision_store, question_store, redecide, review
 from scripts.human_review import (
     dashboard,
     junk_queue,
@@ -80,40 +80,62 @@ TOP_SHOWN = 3  # series names the list carries per item
 PRECACHE_MAX = 50  # units 1 background recovery run takes
 # Folders the program empties, purges, scans or lists: paths.review must not be in one (plan B2 F6).
 NOT_UNDER = ("staging", "scratch", "candidates", "retention", "library", "downloads")
-# The list's columns of each active decision (the key's md5 alone: a frame key is 6 KB).
-LIST = store.ACTIVE.join(
-    [
-        db.sql.SQL(
-            "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, decided_at, source,"
-            " chain IS NOT NULL AS chained, credit, bundle, tags, written_by, images, mixed_note"
-            " FROM junk_decision WHERE "
-        ),
-        db.sql.SQL(" ORDER BY id"),
-    ]
-)
-# A unit's active decision, as recovery takes it.
+LIST = db.sql.SQL(
+    """SELECT d.id, d.series_key, d.nature, d.determiner, d.subject, d.origin, d.tags, d.command,
+        d.found_by, d.resolves, d.images, d.decided_at, d.written_by, d.geometry,
+        pk.key_kind, md5(pk.key_value) AS digest
+    FROM decision d
+    LEFT JOIN LATERAL (
+        SELECT dk.key_kind, dk.key_value FROM decision_key dk
+        WHERE dk.decision_id = d.id AND dk.active
+        ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
+        LIMIT 1
+    ) pk ON TRUE
+    WHERE d.{} ORDER BY d.id"""
+).format(decision_store.ACTIVE)
 ACTIVE_ROW = db.sql.SQL(
-    "SELECT id, series_key, kind, key, verdict, decider FROM junk_decision"
-    " WHERE series_key = %s AND kind = %s AND md5(key) = %s AND {}"
-).format(store.ACTIVE)
-UNIT_ROWS = (
-    "SELECT id, verdict, decider, decided_at, source, written_by, superseded_by, retired_by, tags, images"
-    " FROM junk_decision WHERE series_key = %s AND kind = %s AND md5(key) = %s ORDER BY id"
-)
-# A sample chapter's published file and its series' Kavita ids (the Kavita links of an item).
+    """SELECT d.id, d.series_key, d.nature, d.determiner, pk.key_kind, pk.key_value
+    FROM decision d
+    LEFT JOIN LATERAL (
+        SELECT dk.key_kind, dk.key_value FROM decision_key dk
+        WHERE dk.decision_id = d.id AND dk.active
+        ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
+        LIMIT 1
+    ) pk ON TRUE
+    WHERE d.series_key = %s AND pk.key_kind = %s AND md5(pk.key_value) = %s AND d.{}"""
+).format(decision_store.ACTIVE)
+UNIT_ROWS = """SELECT d.id, d.nature, d.determiner, d.subject, d.origin, d.decided_at, d.command,
+        d.written_by, d.superseded_by, d.retired_by, d.tags, d.images
+    FROM decision d
+    WHERE d.id IN (
+        SELECT dk.decision_id FROM decision_key dk
+        WHERE dk.series_key = %s AND dk.key_kind = %s AND md5(dk.key_value) = %s
+    )
+    ORDER BY d.id"""
 CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.library_path
     FROM series s LEFT JOIN chapter c ON c.series_id = s.id AND c.identity = %s
     LEFT JOIN published_file pf ON pf.id = c.published_file_id
     WHERE s.rules_key = %s ORDER BY pf.id DESC NULLS LAST LIMIT 1"""
-WATCH = """SELECT (SELECT count(*) FROM junk_seen),
-    (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"""
+WATCH = """SELECT (SELECT count(*) FROM sighting),
+    (SELECT value FROM meta WHERE key = %s),
+    (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step),
+    (SELECT max(id) FROM decision), (SELECT max(id) FROM act)"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
-# A batch link's decisions (plan gallery-batches, D1): each id's unit, active or not.
-UNITS = "SELECT id, series_key, kind, md5(key) AS digest FROM junk_decision WHERE id = ANY(%s)"
-UNITS_MAX = 20000  # ids 1 link may carry (plan gallery-batches step 0: a 180 KB link; 0.18 s to resolve)
-ID_MAX = 2**63 - 1  # junk_decision.id is a BIGINT
-PAIR = 2  # a Queue decision's item: [candidate id, verdict]
-ACTS = ("flip", "retire", "no-train", "clear-no-train", "mixed", "undo")  # the page's act buttons (plan D5, Plan C)
+UNITS = """SELECT d.id, d.series_key, pk.key_kind, md5(pk.key_value) AS digest
+    FROM decision d
+    LEFT JOIN LATERAL (
+        SELECT dk.key_kind, dk.key_value FROM decision_key dk
+        WHERE dk.decision_id = d.id
+        ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
+        LIMIT 1
+    ) pk ON TRUE
+    WHERE d.id = ANY(%s)"""
+UNITS_MAX = 20000
+ID_MAX = 2**63 - 1
+PAIR = 2
+_SUBJ_LEN = 3
+QUEUE_ITEM_MAX = 4  # [question id, nature] or [question id, nature, subject, origin]
+ACTS = ("flip", "retire", "no-train", "clear-no-train", "undo", "set-labels", "set-tags")
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 
@@ -167,12 +189,13 @@ def check_access(
 
 @dataclass
 class Result:
-    """The last refresh's output: the map's stats by unit, the OCR texts by images folder, and when and how it ended."""
+    """The last refresh's output: per-decision stats, OCR texts by folder, twins, and timestamps."""
 
-    stats: dict[refresh.Unit, refresh.Stats] = field(default_factory=dict[refresh.Unit, refresh.Stats])
+    stats: dict[int, refresh.Stats] = field(default_factory=dict[int, refresh.Stats])
     texts: dict[str, str] = field(default_factory=dict[str, str])
-    twins: dict[refresh.Unit, str] = field(default_factory=dict[refresh.Unit, str])  # unit -> a twin's images folder
-    baseline: int = 0  # the map's max decision id: a newer decision's counts are pending
+    twins: dict[int, str] = field(default_factory=dict[int, str])
+    baseline: int = 0
+    judged_units: int = 0
     done: bool = False
     at: str = ""
     error: str = ""
@@ -180,11 +203,12 @@ class Result:
 
 def _read_text(root: Path, folder: str) -> str:
     """Return the OCR text of a decision's kept images (info.json), '' when there is none or it is unreadable."""
-    for base in (root / candidates.DECIDED, root):
+    for base in (root / question_store.DECIDED, root):
         try:
-            return str(candidates.read_info(base / folder).get("text") or "")
+            info = question_store.read_info(base / folder)
         except (OSError, ValueError, AttributeError):
             continue
+        return info["text"] if "unit_kind" in info else ""
     return ""
 
 
@@ -192,10 +216,7 @@ class Refresher:
     """The refresh thread: the map, its stats and the stale-code guard."""
 
     def __init__(self, cfg: config.Config, stop: Callable[[], object]) -> None:
-        """Record the code it was loaded with; RefusedError when the database's fleet version is not this program's.
-
-        stop: ends the server (called from this thread) when the code is stale.
-        """
+        """Record the code it was loaded with; RefusedError when the database's fleet version is not this program's."""
         self.cfg = cfg
         self._stop = stop
         self.stale = False
@@ -205,40 +226,13 @@ class Refresher:
             problem = fleet.problem(conn, cfg)
             if problem:
                 raise RefusedError(problem)
-            _, self.fleet, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            _, self.fleet, _, _, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
         self.result = Result()
         self._state: refresh.State | None = None
         self._watch: tuple[object, ...] = ()
-        # Twins (52 s for all of them on Celestia): each active decision with no images is matched once against every
-        # decision with kept images, and every one again against those kept since (_kept_max): a newer twin wins.
-        self._looked: set[int] = set()
-        self._kept_max = 0
-        self._twins: dict[refresh.Unit, str] = {}
-
-    def _find_twins(self, active: list[db.Row]) -> dict[refresh.Unit, str]:
-        """Return the twins of the active decisions with no images (new ones: all kept images; the rest: newer ones)."""
-        bare = [r for r in active if not r["images"]]
-        fresh = [r for r in bare if r["id"] not in self._looked]
-        with db.read_only_snapshot(self.cfg) as conn:
-            if fresh:
-                kept = conn.execute(refresh.KEPT).fetchall()
-            else:
-                kept = conn.execute(refresh.KEPT_SINCE, (self._kept_max,)).fetchall()
-        newer = [r for r in kept if r["id"] > self._kept_max]
-        rest = [r for r in bare if r["id"] in self._looked]  # looked at before against the older kept rows
-        if newer and rest:
-            self._twins |= refresh.twins(newer, rest)
-        if newer:
-            self._kept_max = max(r["id"] for r in newer)
-        if fresh:
-            self._twins |= refresh.twins(kept, fresh)
-            self._looked |= {r["id"] for r in fresh}
-        units = {refresh.unit_of(r) for r in active}
-        self._twins = {u: f for u, f in self._twins.items() if u in units}
-        return dict(self._twins)
+        self._twins: dict[int, str] = {}
 
     def _guard(self, fleet_version: object, steps: object) -> bool:
-        """Stop the server when the database's fleet version or schema steps are no longer those it started with."""
         if fleet_version == self.fleet and steps == self.steps:
             return False
         log.error("the database's fleet version or schema steps changed since start: stopping for the new code")
@@ -247,17 +241,17 @@ class Refresher:
         return True
 
     def current(self, conn: db.Connection) -> bool:
-        """Whether conn's database still holds the code the server started with; stops the server when it does not."""
+        """Return whether the database still holds the fleet version and schema steps recorded at start."""
         fleet_version, steps = db.one_row(conn, CODE, (fleet.META_KEY,))
         return not self._guard(fleet_version, steps)
 
     def once(self) -> None:
         """Refresh: a full pass with no map or a stale one, else a tick; skipped when nothing moved since."""
         with db.read_only_snapshot(self.cfg) as conn:
-            seen, fleet_version, steps = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            seen, fleet_version, steps, max_dec, max_act = db.one_row(conn, WATCH, (fleet.META_KEY,))
             if self._guard(fleet_version, steps):
                 return
-            watch = (store.version(conn), seen)
+            watch = (max_dec, max_act, seen)
             if self._state is not None and watch == self._watch:
                 return
             read = refresh.read(conn, self._state)
@@ -269,7 +263,7 @@ class Refresher:
             try:
                 redone = len(refresh.tick(state, read))
             except Exception:
-                self._state = None  # a tick that failed part way leaves the map neither old nor new: a full pass next
+                self._state = None
                 raise
             log.info("refresh tick: %d units decided again in %.1fs", redone, time.monotonic() - started)
         else:
@@ -278,28 +272,30 @@ class Refresher:
                 with db.read_only_snapshot(self.cfg) as conn:
                     read = refresh.read(conn, None)
             state = self._state = refresh.full(read)
-            self._looked, self._kept_max, self._twins = set(), 0, {}
             log.info("refresh full pass: %d units in %.0fs", len(state.answers), time.monotonic() - started)
-        texts = {} if full_pass else dict(self.result.texts)  # once per folder; a full pass reads all again
+        texts = {} if full_pass else dict(self.result.texts)
         for row in read.active:
-            if row["images"] and row["images"] not in texts:
-                texts[row["images"]] = _read_text(self._root, row["images"])
-        twins = self._find_twins(read.active)
+            if row.images and row.images not in texts:
+                texts[row.images] = _read_text(self._root, row.images)
+        with db.read_only_snapshot(self.cfg) as conn:
+            twins = refresh.twins(conn, read.active)
         for folder in twins.values():
             if folder not in texts:
                 texts[folder] = _read_text(self._root, folder)
+        self._twins = twins
         self.result = Result(
-            stats=refresh.stats(state, read.active),
+            stats=refresh.stats(state, read.active, read.keys_by_decision),
             texts=texts,
             twins=twins,
             baseline=state.max_decision,
+            judged_units=state.judged_units,
             done=True,
             at=time.strftime("%Y-%m-%d %H:%M:%S"),
         )
-        self._watch = watch  # last: a refresh that failed is tried again at the next interval
+        self._watch = watch
 
     def run(self) -> None:
-        """Refresh at once, then every REFRESH_MIN; a failure keeps the last result and shows its error."""
+        """Refresh on start and every `REFRESH_MIN` minutes until stale."""
         while not self.stale:
             try:
                 self.once()
@@ -310,6 +306,7 @@ class Refresher:
                     self.result.texts,
                     self.result.twins,
                     self.result.baseline,
+                    self.result.judged_units,
                     self.result.done,
                     self.result.at,
                     f"{type(e).__name__}: {e}",
@@ -325,37 +322,20 @@ def _is_obj_list(value: object) -> TypeIs[list[object]]:
     return isinstance(value, list)
 
 
-def ml_of(entry: score.Entry | None, kind: str, verdict: str, image: str, meta: score.Meta | None) -> dict[str, Json]:
-    """Return an item's ML state as the page shows it: its status against the live verdict, prob, lin, gate.
+def ml_of(entry: score.Entry | None, image: str, meta: score.Meta | None) -> dict[str, Json]:
+    """Return an item's ML state (disabled until Phase 6 ML retrain, D5.7)."""
+    _ = (entry, image, meta)
+    return {"status": "not_scorable", "ml_verdict": None, "prob": None, "lin_prob": None}
 
-    status: not_scorable (a kind the model never scores), no_image, pending (an image not scored yet), error (its image
-    could not be read), else undecided, agrees or disagrees (the score's verdict against the decision's).
-    """
-    out: dict[str, Json] = {"status": "pending", "ml_verdict": None, "prob": None, "lin_prob": None}
-    if kind not in ml_features.KINDS:
-        return out | {"status": "not_scorable"}
-    if entry is None or meta is None:
-        return out | {"status": "no_image"} if image == "none" else out
-    if "error" in entry:
-        return out | {"status": "error", "error": entry["error"]}
-    prob = entry.get("prob", 0.0)
-    ml = ml_scorer.verdict(prob, meta["junk_threshold"], meta["keep_threshold"])
-    status = "undecided" if ml is None else "agrees" if ml == verdict else "disagrees"
-    return {
-        "status": status,
-        "ml_verdict": ml or "undecided",
-        "prob": prob,
-        "lin_prob": entry.get("lin"),
-        "scorable_gate": entry.get("gate"),
-    }
+
+def _unit_key(series_key: str, key_kind: object, digest: object, decision_id: int) -> refresh.Unit:
+    if key_kind is not None and digest is not None:
+        return (series_key, str(key_kind), str(digest))
+    return (series_key, "decision", refresh.md5(str(decision_id)))
 
 
 def units_of(cfg: config.Config, body: dict[object, object]) -> dict[str, Json]:
-    """Return a batch link's units: {ids: [decision id]} -> {units: {id: unit id}, missing: [id]}, any state.
-
-    1 query in 1 read-only snapshot. TypeError for ids that are not a list of positive whole numbers, ValueError for
-    more than UNITS_MAX of them.
-    """
+    """Return a batch link's units: `{ids: [decision id]}` -> `{units: {id: unit id}, missing: [id]}`."""
     raw = body.get("ids")
     ids = [i for i in raw if type(i) is int and 0 < i <= ID_MAX] if _is_obj_list(raw) else []
     if not ids or not _is_obj_list(raw) or len(ids) != len(raw):
@@ -366,7 +346,10 @@ def units_of(cfg: config.Config, body: dict[object, object]) -> dict[str, Json]:
         raise ValueError(msg)
     with db.read_only_snapshot(cfg) as conn:
         rows = conn.execute(UNITS, (ids,)).fetchall()
-    found = {r["id"]: refresh.unit_id((r["series_key"], r["kind"], r["digest"])) for r in rows}
+    found = {
+        int(r["id"]): refresh.unit_id(_unit_key(str(r["series_key"]), r["key_kind"], r["digest"], int(r["id"])))
+        for r in rows
+    }
     units: dict[str, Json] = {str(i): u for i, u in found.items()}
     return {"units": units, "missing": list[Json](sorted(set(ids) - found.keys()))}
 
@@ -428,47 +411,53 @@ class App:
         self.precache = Precache()
         self._root = config.abs_path(cfg["paths"]["candidates"])
         self._recovered = review / recover.FOLDER
-        self._units: dict[str, refresh.Unit] = {}  # unit id -> unit, of the decisions the last list showed
+        self._units: dict[str, refresh.Unit] = {}
+        self._decision_ids: dict[str, int] = {}
 
     def dataset(self) -> dict[str, Json]:
-        """Return the live list: every active decision with its unit's stats, the marks and the refresh's state."""
+        """Return the live list: every active decision with its stats, marks, and refresh state."""
         with db.read_only_snapshot(self.cfg) as conn:
             rows = conn.execute(LIST).fetchall()
             names = dict(conn.execute("SELECT rules_key, name FROM series WHERE rules_key IS NOT NULL").fetchall())
         result = self.refresher.result
         recovered = {p.name for p in self._recovered.iterdir()} if self._recovered.is_dir() else set[str]()
         scores, scoring = self.scorer.scores(), self.scorer.state()
-        eligible = 0  # recovered units backfill may copy into decided/
+        eligible = 0
         items: list[Json] = []
         units: dict[str, refresh.Unit] = {}
+        decision_ids: dict[str, int] = {}
         for r in rows:
-            unit: refresh.Unit = (r["series_key"], r["kind"], r["digest"])
+            did = int(r["id"])
+            unit = _unit_key(str(r["series_key"]), r["key_kind"], r["digest"], did)
             uid = refresh.unit_id(unit)
             units[uid] = unit
-            s = result.stats.get(unit)
-            twin = result.twins.get(unit)
+            decision_ids[uid] = did
+            s = result.stats.get(did)
+            twin = result.twins.get(did)
             image = "own" if r["images"] else "twin" if twin else "recovered" if uid in recovered else "none"
+            nature = str(r["nature"])
+            subject = None if r["subject"] is None else str(r["subject"])
             item: dict[str, Json] = {
                 "u": uid,
-                "id": r["id"],
-                "s": r["series_key"],
-                "k": r["kind"],
-                "v": r["verdict"],
-                "d": r["decider"],
-                "at": r["decided_at"],
-                "src": r["source"],
-                "ch": r["chained"],
-                "cr": r["credit"],
-                "b": r["bundle"],
-                "tg": r["tags"],
-                "wb": r["written_by"],
-                "mx": r["mixed_note"],
+                "id": did,
+                "s": str(r["series_key"]),
+                "k": str(r["key_kind"] or "search"),
+                "v": nature,
+                "d": str(r["determiner"]),
+                "sb": subject,
+                "or": None if r["origin"] is None else str(r["origin"]),
+                "sd": decision_store.subject_disagrees(nature, subject),
+                "fb": None if r["found_by"] is None else str(r["found_by"]),
+                "at": str(r["decided_at"]),
+                "src": None if r["command"] is None else str(r["command"]),
+                "tg": list(r["tags"]),
+                "wb": None if r["written_by"] is None else int(r["written_by"]),
                 "img": image,
-                "t": result.texts.get(r["images"] or twin or "", "")[:TEXT_SHOWN],
-                "p": not result.done or r["id"] > result.baseline,
-                "ml": ml_of(scores.get(uid), r["kind"], r["verdict"], image, scoring.meta),
+                "t": result.texts.get(str(r["images"] or twin or ""), "")[:TEXT_SHOWN],
+                "p": not result.done or did > result.baseline,
+                "ml": ml_of(scores.get(uid), image, scoring.meta),
             }
-            eligible += image == "recovered" and r["kind"] in recover.ELIGIBLE and r["decider"] != store.ML
+            eligible += image == "recovered" and str(r["determiner"]) != decision_store.ML
             if s is not None:
                 item |= {
                     "dc": s.direct,
@@ -482,36 +471,49 @@ class App:
                 }
             items.append(item)
         self._units = units
+        self._decision_ids = decision_ids
         return {
             "items": items,
             "marks": cast("Json", self.marks.all()),
-            "refresh": {"done": result.done, "at": result.at, "error": result.error},
+            "refresh": {
+                "done": result.done,
+                "at": result.at,
+                "error": result.error,
+                "judged_units": result.judged_units,
+            },
             "ml_meta": cast(
                 "Json", {**(scoring.meta or {}), "off": scoring.off, "done": scoring.done, "error": scoring.error}
             ),
             "recovered_eligible_count": eligible,
+            "subjects": list(decision_store.SUBJECTS),
+            "origins": list(decision_store.ORIGINS),
+            "tags": list(decision_store.TAGS),
         }
 
     def item(self, uid: str) -> dict[str, Json] | None:
-        """Return 1 unit's details: its decision rows (history too), its stats in full and its kept images' info."""
+        """Return 1 unit's details: its decision rows, stats, and kept images' info."""
         unit = self._units.get(uid)
-        if unit is None:
+        did = self._decision_ids.get(uid)
+        if unit is None or did is None:
             return None
         with db.read_only_snapshot(self.cfg) as conn:
-            rows = conn.execute(UNIT_ROWS, unit).fetchall()
+            rows = conn.execute(UNIT_ROWS, unit).fetchall() if unit[1] != "decision" else []
             names = dict(conn.execute("SELECT rules_key, name FROM series WHERE rules_key IS NOT NULL").fetchall())
         active = next((r for r in rows if r["superseded_by"] is None and r["retired_by"] is None), None)
         info: dict[str, Json] = {}
-        folder = (active["images"] if active is not None else None) or self.refresher.result.twins.get(unit)
+        folder = (active["images"] if active is not None else None) or self.refresher.result.twins.get(did)
         if folder:
-            for base in (self._root / candidates.DECIDED, self._root):
+            for base in (self._root / question_store.DECIDED, self._root):
                 try:
-                    read = candidates.read_info(base / folder)
+                    read = question_store.read_info(base / str(folder))
                 except (OSError, ValueError):
                     continue
-                info = {"text": read.get("text", ""), "reason": read.get("reason", "")}
+                if "text" in read:
+                    info = {"text": read["text"], "reason": "; ".join(read["reasons"])}
+                else:
+                    info = {"text": "", "reason": read["command"]}
                 break
-        s = self.refresher.result.stats.get(unit)
+        s = self.refresher.result.stats.get(did)
         return {
             "rows": [dict(zip(r.keys(), r, strict=True)) for r in rows],
             "info": info,
@@ -521,58 +523,55 @@ class App:
         }
 
     def _image_of(self, uid: str) -> score.Found | None:
-        """Return the image a unit of the last list shows (score.image_of), None for none or an unknown unit."""
         unit = self._units.get(uid)
-        if unit is None:
+        did = self._decision_ids.get(uid)
+        if unit is None or did is None:
             return None
         with db.read_only_snapshot(self.cfg) as conn:
             row = conn.execute(
-                db.sql.SQL(
-                    "SELECT images FROM junk_decision WHERE series_key = %s AND kind = %s AND md5(key) = %s AND "
-                )
-                + store.ACTIVE,
-                unit,
+                db.sql.SQL("SELECT images FROM decision WHERE id = %s AND {}").format(decision_store.ACTIVE),
+                (did,),
             ).fetchone()
-        twin = self.refresher.result.twins.get(unit)
+        twin = self.refresher.result.twins.get(did)
         return score.image_of(self._root, self._recovered, None if row is None else row["images"], twin, uid)
 
     def image(self, uid: str, which: str) -> Path | None:
-        """Return a unit's image (unit or context) of the image it shows."""
+        """Return a unit's `unit.png` or `context.png` path, or None."""
         found = self._image_of(uid)
         path = None if found is None else found.folder / f"{which}.png"
         return path if path is not None and path.is_file() else None
 
     def _active(self, uid: str) -> recover.Unit | None:
-        """Return a unit of the last list's active decision now, None when the unit is unknown or has none."""
         unit = self._units.get(uid)
         if unit is None:
             return None
         with db.read_only_snapshot(self.cfg) as conn:
             row = conn.execute(ACTIVE_ROW, unit).fetchone()
-        if row is None:
+        if row is None or row["key_kind"] is None or row["key_value"] is None:
             return None
-        return recover.Unit(row["id"], row["series_key"], row["kind"], row["key"], row["verdict"], row["decider"])
+        return recover.Unit(
+            int(row["id"]),
+            str(row["series_key"]),
+            str(row["key_kind"]),
+            str(row["key_value"]),
+            str(row["nature"]),
+            str(row["determiner"]),
+        )
 
     def recover(self, uid: str, *, use_suwayomi: bool, force: bool) -> tuple[dict[str, Json], int]:
-        """Recover a unit's images, then score it; return the reply and its HTTP status (404 unknown, 422 not found)."""
+        """Recover a unit's images from a chapter file and return `(reply, http_status)`."""
         unit = self._units.get(uid)
+        did = self._decision_ids.get(uid)
         active = None if unit is None else self._active(uid)
-        if unit is None or active is None:
+        if unit is None or did is None or active is None:
             return {"ok": False, "error": "unknown unit or no active decision: reload"}, 404
-        s = self.refresher.result.stats.get(unit)
+        s = self.refresher.result.stats.get(did)
         samples = [] if s is None else list(s.samples)
         outcome = self.recoverer.recover(active, samples, use_suwayomi=use_suwayomi, force=force)
         if not outcome.ok:
             return {"ok": False, "error": outcome.note}, 422
         out: dict[str, Json] = {"ok": True, "note": outcome.note}
-        try:
-            entry = self.scorer.rescore(unit)
-        except Exception as e:  # recovered: a scoring failure is shown, not lost
-            log.exception("scoring unit %s after its recovery failed", uid)
-            out["ml_error"] = f"{type(e).__name__}: {e}"
-        else:
-            meta = self.scorer.state().meta
-            out["ml"] = ml_of(entry, active.kind, active.verdict, "recovered", meta)
+        out["ml"] = ml_of(None, "recovered", self.scorer.state().meta)
         return out, 200
 
     def start_precache(self, units: list[str]) -> dict[str, Json]:
@@ -596,11 +595,12 @@ class App:
         return cast("dict[str, Json]", {"ok": True, **entry})
 
     def kavita(self, uid: str) -> dict[str, Json] | None:
-        """Return a unit's Kavita links: its series (its own, else its top series) and a sample chapter's file."""
+        """Return a unit's Kavita links: its series and a sample chapter's file."""
         unit = self._units.get(uid)
-        if unit is None:
+        did = self._decision_ids.get(uid)
+        if unit is None or did is None:
             return None
-        s = self.refresher.result.stats.get(unit)
+        s = self.refresher.result.stats.get(did)
         series_key = unit[0] or (s.top[0][0] if s and s.top else "")
         if not series_key:
             return {"error": "a global decision seen in no series"}
@@ -651,48 +651,36 @@ class App:
 
         def change(now: dict[str, marks.Mark]) -> None:
             for u, r in rows.items():
-                old = now.pop(u, None)  # Clear: the mark and the note go
+                old = now.pop(u, None)
                 if kind == "clear":
                     continue
-                kept = note or (old["note"] if old else "")  # a mark sent with no note keeps the unit's
+                kept = note or (old["note"] if old else "")
                 if kind == "later" or kept:
                     now[u] = marks.Mark(
                         mark="later" if kind == "later" else None,
-                        verdict=r["verdict"],
-                        decider=r["decider"],
+                        verdict=str(r["nature"]),
+                        decider=str(r["determiner"]),
                         at=at,
                         note=kept,
-                        decision=r["id"],
+                        decision=int(r["id"]),
                     )
 
-        # marks.json once the tags are committed: a failed write leaves them set, shown so on reload
         now = self.marks.apply(change)
         return {
             "marks": cast("Json", now),
             "reviewed": {
-                str(r["id"]): kind == "ok" or (kind == "later" and store.REVIEWED in r["tags"]) for r in rows.values()
+                str(r["id"]): kind == "ok" or (kind == "later" and decision_store.REVIEWED in r["tags"])
+                for r in rows.values()
             },
         }
 
     def act(self, body: object) -> dict[str, Json]:
-        """Run 1 act at once (plan D5); return its id and what it did.
-
-        body: {act: flip | retire | no-train | clear-no-train, ids: [decision id], verdict}, {act: mixed, ids, note}
-        or {act: undo, undo: act id}; the reply's units: the units of the rows it wrote (a batch link adds them).
-        ids are a cluster's members or 1 decision: 1 act over them, all or none. flip:
-        redecide.redecide to verdict, but a global junk seen in no series is retired (redecide.retire) and the reply
-        says so; retire: redecide.retire (verdict: the other one, as `junk redecide --retire` takes it); no-train,
-        clear-no-train: redecide.no_train; mixed: redecide.mixed with note (plan mixed-review: the Mark button); undo:
-        redecide.undo. The rows an act wrote then get the reviewed tag (a person's act is a review, plan junk-tags), in
-        a 2nd transaction: an act opens its own. An undo tags nothing: the rows it makes active again stay as they
-        were. TypeError for a bad body; errors.Refused as the act refuses; StaleCodeError
-        when the database's fleet version or schema steps changed since start: nothing runs and the server stops.
-        """
+        """Run 1 act or label/tag edit on active decisions."""
         name = body.get("act") if _is_obj_dict(body) else None
         if not _is_obj_dict(body) or name not in ACTS:
             msg = f"act: one of {ACTS}"
             raise TypeError(msg)
-        undone, raw, verdict, note = body.get("undo"), body.get("ids"), body.get("verdict"), body.get("note")
+        undone, raw, verdict = body.get("undo"), body.get("ids"), body.get("verdict")
         ids = [i for i in raw if type(i) is int] if _is_obj_list(raw) else []
         if name == "undo" and type(undone) is not int:
             msg = "undo: an act id"
@@ -700,36 +688,62 @@ class App:
         if name != "undo" and (not ids or not _is_obj_list(raw) or len(ids) != len(raw)):
             msg = "ids: a list of decision ids"
             raise TypeError(msg)
-        if name in ("flip", "retire") and verdict not in redecide.VERDICTS:
-            msg = f"verdict: one of {redecide.VERDICTS}"
-            raise TypeError(msg)
-        if name == "mixed" and not isinstance(note, str):
-            msg = "note: text"
+        if name == "flip" and (not isinstance(verdict, str) or verdict not in (*redecide.NATURES, "contains-junk")):
+            msg = f"verdict: one of {(*redecide.NATURES, 'contains-junk')}"
             raise TypeError(msg)
         with closing(self._writer()) as conn:
+            if name == "set-labels":
+                return self._set_labels(conn, ids, body)
+            if name == "set-tags":
+                return self._set_tags(conn, ids, body)
             at = db.now(conn)
             if type(undone) is int and name == "undo":
                 new = redecide.undo(conn, undone, at)
                 log.info("review tool: junk act %d undid act %d", new, undone)
                 return {"act": new, "did": f"undid act {undone}"}
-            if name == "mixed":
-                act, did = redecide.mixed(conn, ids, str(note), at), "mixed mark set"
-            else:
-                act, did = self._run(conn, str(name), ids, str(verdict), at)
+            act, did = self._run(conn, str(name), ids, str(verdict) if isinstance(verdict, str) else "", at)
             log.info("review tool: junk act %d: %s (decisions %s)", act, did, ids)
             out: dict[str, Json] = {"act": act, "did": did}
-            try:  # the act is committed: its id goes back whatever happens to the tag
-                wrote = store.act_rows(conn, act, "wrote")
-                # the units it wrote: a batch link keeps them in view (a global junk's keeps are series units)
-                out["units"] = [
-                    refresh.unit_id((r["series_key"], r["kind"], r["digest"])) for r in conn.execute(UNITS, (wrote,))
-                ]
-                with db.transaction(conn):
-                    reviewed.set_reviewed(conn, wrote, on=True)
-            except (ValueError, db.Error) as e:  # ValueError: a row it wrote changed between the 2 transactions
+            try:
+                wrote = decision_store.act_rows(conn, act, "wrote")
+                if wrote:
+                    out["units"] = [
+                        refresh.unit_id(_unit_key(str(r["series_key"]), r["key_kind"], r["digest"], int(r["id"])))
+                        for r in conn.execute(UNITS, (wrote,))
+                    ]
+                    with db.transaction(conn):
+                        reviewed.set_reviewed(conn, wrote, on=True)
+            except (ValueError, db.Error) as e:
                 log.exception("review tool: junk act %d's rows not tagged reviewed", act)
                 out["warning"] = f"its rows are not tagged reviewed: {e}"
         return out
+
+    @staticmethod
+    def _set_labels(conn: db.Connection, ids: list[int], body: dict[object, object]) -> dict[str, Json]:
+        subject = body.get("subject")
+        origin = body.get("origin")
+        if subject is not None and not isinstance(subject, str):
+            msg = "subject: string or null"
+            raise TypeError(msg)
+        if origin is not None and not isinstance(origin, str):
+            msg = "origin: string or null"
+            raise TypeError(msg)
+        with db.transaction(conn):
+            for did in ids:
+                decision_store.set_subject_origin(conn, did, subject, origin)
+        return {"did": "labels updated", "ids": cast("Json", ids)}
+
+    @staticmethod
+    def _set_tags(conn: db.Connection, ids: list[int], body: dict[object, object]) -> dict[str, Json]:
+        raw_tags = body.get("tags")
+        if not _is_obj_list(raw_tags) or not all(isinstance(t, str) for t in raw_tags):
+            msg = "tags: list of strings"
+            raise TypeError(msg)
+        tags = [str(t) for t in raw_tags]
+        with db.transaction(conn):
+            for did in ids:
+                decision_store.set_tags(conn, did, tags)
+        return {"did": "tags updated", "ids": cast("Json", ids)}
 
     def queue_list(self) -> junk_queue.Listing:
         """Return the Queue tab's list, read live in 1 snapshot."""
@@ -751,13 +765,25 @@ class App:
         return conn
 
     def queue_decide(self, body: dict[object, object]) -> junk_queue.Outcome:
-        """Decide candidates: {items: [[candidate id, junk | keep], ...]}; TypeError for a bad body."""
+        """Decide questions: `{items: [[id, nature[, subject, origin]], ...]}`."""
         raw = body.get("items")
-        pairs = [p for p in raw if _is_obj_list(p)] if _is_obj_list(raw) else []
-        items = [(p[0], p[1]) for p in pairs if len(p) == PAIR and type(p[0]) is int and isinstance(p[1], str)]
-        if not items or not _is_obj_list(raw) or len(items) != len(raw):
-            msg = "items: [[candidate id, verdict], ...]"
+        if not _is_obj_list(raw) or not raw:
+            msg = "items: [[question id, nature[, subject, origin]], ...]"
             raise TypeError(msg)
+        items: list[review.BatchItem] = []
+        for entry in raw:
+            if not _is_obj_list(entry) or not (PAIR <= len(entry) <= QUEUE_ITEM_MAX):
+                msg = "items: [[question id, nature[, subject, origin]], ...]"
+                raise TypeError(msg)
+            if type(entry[0]) is not int or not isinstance(entry[1], str):
+                msg = "items: [[question id, nature[, subject, origin]], ...]"
+                raise TypeError(msg)
+            subj = entry[2] if len(entry) >= _SUBJ_LEN and entry[2] is not None else None
+            orig = entry[3] if len(entry) >= QUEUE_ITEM_MAX and entry[3] is not None else None
+            if (subj is not None and not isinstance(subj, str)) or (orig is not None and not isinstance(orig, str)):
+                msg = "items: subject and origin must be strings or null"
+                raise TypeError(msg)
+            items.append(review.BatchItem(entry[0], review.normalize_verdict(entry[1]), subj, orig))
         with closing(self._writer()) as conn:
             out = junk_queue.decide(self.cfg, conn, items)
         log.info("review tool: junk decide %s; chapters ready %s", items, out["ready"])
@@ -779,37 +805,37 @@ class App:
 
     @staticmethod
     def _run(conn: db.Connection, name: str, ids: list[int], verdict: str, at: str) -> tuple[int, str]:
-        """Run act name over the decisions ids; return the act's id and what it did."""
         if name in ("no-train", "clear-no-train"):
             clear = name == "clear-no-train"
             return redecide.no_train(conn, ids, at, clear=clear), f"no-train tag {'cleared' if clear else 'set'}"
         if name == "retire":
-            return redecide.retire(conn, ids, verdict, at), "retired"
-        row = store.get(conn, ids[0]) if len(ids) == 1 else None
-        if (
-            row is not None
-            and store.is_active(row)
-            and row["series_key"] == store.GLOBAL
-            and (row["verdict"], verdict) == ("junk", "keep")
-            and not where.decided_by(conn, row)
-        ):
-            return redecide.retire(conn, ids, verdict, at), "retired: a global junk decision seen in no series"
-        return redecide.redecide(conn, ids, verdict, at), f"re-decided {verdict}"
+            return redecide.retire(conn, ids, at), "retired"
+        norm = redecide.normalize_nature(verdict)
+        return redecide.redecide(conn, ids, norm, at), f"re-decided {norm}"
 
     @staticmethod
     def _shown(conn: db.Connection, shown: dict[str, int]) -> dict[str, db.Row]:
-        """Return each unit's decision shown, by unit; StaleError when it is not the unit's active decision now."""
         rows: dict[str, db.Row] = {}
-        for u, did in shown.items():  # by the decision id shown: works after a server restart too
+        for u, did in shown.items():
             row = conn.execute(
-                "SELECT id, series_key, kind, md5(key) AS digest, verdict, decider, tags, superseded_by, retired_by"
-                " FROM junk_decision WHERE id = %s",
+                """SELECT d.id, d.series_key, d.nature, d.determiner, d.tags, d.superseded_by, d.retired_by,
+                    pk.key_kind, md5(pk.key_value) AS digest
+                FROM decision d
+                LEFT JOIN LATERAL (
+                    SELECT dk.key_kind, dk.key_value FROM decision_key dk
+                    WHERE dk.decision_id = d.id AND dk.active
+                    ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
+                    LIMIT 1
+                ) pk ON TRUE
+                WHERE d.id = %s""",
                 (did,),
             ).fetchone()
+            active = row is not None and row["superseded_by"] is None and row["retired_by"] is None
             if (
                 row is None
-                or not store.is_active(row)
-                or refresh.unit_id((row["series_key"], row["kind"], row["digest"])) != u
+                or not active
+                or refresh.unit_id(_unit_key(str(row["series_key"]), row["key_kind"], row["digest"], int(row["id"])))
+                != u
             ):
                 msg = f"unit {u}'s decision changed since the page loaded: reload"
                 raise StaleError(msg)

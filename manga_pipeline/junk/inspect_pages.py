@@ -2,7 +2,7 @@
 
 Reads only the needed pages' bytes directly from the chapter's CBZ (0 disk unpack):
 - Without PAGE: draws a contact sheet of the sorted union of the chapter's edge non-cover pages (first 2 and last 3)
-  and any scanned non-cover page matching an open page, frame, band or logo candidate of the chapter.
+  and any non-cover page named by an open `question` waiting on `chapter` (via `scan.questions` and `info.json`).
 - With PAGE (0-indexed in archive order): draws page PAGE among its neighbours (PAGE-1, PAGE, PAGE+1) boxed red.
 
 Database reads finish in 1 read-only snapshot before any share or archive I/O. Inside a review, sheets go to
@@ -11,54 +11,42 @@ Database reads finish in 1 read-only snapshot before any share or archive I/O. I
 """
 
 import zipfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
-from manga_pipeline.junk import candidates, chapter_scan, groups, page_units, review, store
+from manga_pipeline.junk import decision_store, groups, question_store, review, scan_store
 from manga_pipeline.stages import junk as junk_stage
 
 SCRATCH = "junk-inspect"
-PAGE_KINDS = ("page", "frame", "band", "logo")
 
 
-def _scan_units(sc: chapter_scan.Scan) -> Iterator[tuple[int, str, str]]:
-    """Yield `(page_index, kind, key_text)` for each page/frame/band/logo unit in `sc`."""
-    if sc["layout"] == "pages":
-        for edge in page_units.scan_edges(sc):
-            if edge["sig"]:
-                yield edge["page"], "page", edge["sig"]
-            if edge["frame"]:
-                yield edge["page"], "frame", edge["frame"]
-        for page_text, bands in page_units.scan_bands(sc).items():
-            page_idx = int(page_text)
-            for band in bands:
-                yield page_idx, "band", band["sig"]
-    for mark in sc.get("marks", []):
-        yield mark["page"], "logo", mark["template"]
-
-
-def _open_candidates_by_page(conn: db.Connection, series: db.Row, chapter: db.Row) -> dict[int, list[int]]:
-    """Return {page_index: sorted open candidate ids} for page/frame/band/logo units of chapter's current scan."""
+def _open_questions_by_page(
+    cfg: config.Config,
+    conn: db.Connection,
+    series: db.Row,
+    chapter: db.Row,
+) -> dict[int, list[int]]:
+    """Return `{page_index: sorted open question ids}` for `chapter` from `scan.questions` and `info.json`."""
     if series["rules_key"] is None:
         return {}
-    key = store.series_key(series)
-    open_rows = [r for r in candidates.open_rows(conn) if r["series_key"] == key and r["kind"] in PAGE_KINDS]
-    if not open_rows:
+    scan_row = scan_store.load_scan(conn, int(chapter["id"]))
+    if scan_row is None or not scan_row.questions:
         return {}
-    scan_row = junk_stage.current_scan(conn, chapter)
-    if scan_row is None:
-        return {}
-    sc = junk_stage.read_scan(scan_row["scan"])
-    parsed = [(int(r["id"]), str(r["kind"]), store.parse_key(r["kind"], r["key"])) for r in open_rows]
+    key = decision_store.series_key(series)
+    open_ids = {r.id for r in question_store.open_rows(conn) if r.series_key == key}
+    q_rows = [r for r in question_store.open_by_ids(conn, scan_row.questions) if r.id in open_ids]
     by_page: dict[int, set[int]] = {}
-    for page_idx, kind, key_text in _scan_units(sc):
-        unit = store.parse_key(kind, key_text)
-        for cid, ckind, stored in parsed:
-            if ckind == kind and store.matches(stored, unit):  # stored first: logo matching is asymmetric
-                by_page.setdefault(page_idx, set()).add(cid)
+    for q in q_rows:
+        dest = question_store.folder(cfg, q.folder)
+        try:
+            info = question_store.read_info(dest)
+        except (OSError, ValueError):
+            continue
+        if "position" in info and info["position"]["chapter"] == int(chapter["id"]):
+            by_page.setdefault(int(info["position"]["page"]), set()).add(q.id)
     return {p: sorted(ids) for p, ids in by_page.items()}
 
 
@@ -121,7 +109,7 @@ def _open_zip(cbz: Path, chapter_id: int) -> zipfile.ZipFile:
 def _read_contact_pages(
     cbz: Path, chapter_id: int, by_page: Mapping[int, Sequence[int]]
 ) -> tuple[int, list[int], dict[int, Image.Image]]:
-    """Open `cbz`, pick edge + open-candidate non-cover pages, and decode only those pages in memory."""
+    """Open `cbz`, pick edge + open-question non-cover pages, and decode only those pages in memory."""
     with _open_zip(cbz, chapter_id) as z:
         names = archive.archive_pages(z.namelist())
         content = strip.content_indexes(names)
@@ -165,7 +153,7 @@ def _read_single_page(cbz: Path, chapter_id: int, page: int) -> tuple[int, tuple
 
 
 def inspect_chapter(cfg: config.Config, chapter_id: int, page: int | None, review_id: str | None = None) -> list[str]:
-    """Render edge + open-candidate pages (or 1 page with neighbours) of `chapter_id`; return summary lines."""
+    """Render edge + open-question pages (or 1 page with neighbours) of `chapter_id`; return summary lines."""
     with db.read_only_snapshot(cfg) as conn:
         chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
         if chapter is None:
@@ -173,7 +161,7 @@ def inspect_chapter(cfg: config.Config, chapter_id: int, page: int | None, revie
             raise workflow.Refused(msg)
         series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
         review.check_series_in_scope(conn, series, f"chapter {chapter_id}", review_id)
-        by_page = _open_candidates_by_page(conn, series, chapter)
+        by_page = _open_questions_by_page(cfg, conn, series, chapter)
     cbz = _find_cbz(cfg, chapter)
     if cbz is None:
         msg = f"chapter {chapter_id}: no usable download or retention original found"

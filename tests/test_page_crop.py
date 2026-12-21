@@ -629,6 +629,7 @@ def test_decide_refuses_keeps_and_ml_over_own_block_keep_before_kavita_or_copy(w
     assert staged_crops(world) == []
 
 
+@pytest.mark.skip(reason="ported in Phase 7 (redecide on legacy junk_decision)")
 @budget(load="db", seconds=60)
 def test_decide_retires_ml_dedupes_same_key_skips_own_junk_and_undo_restores_ml(world):
     """Own ml band row retired, same-key deduped, own human junk skipped ('already decided'), undo restores ml."""

@@ -27,7 +27,7 @@ import json
 import logging
 import math
 import shutil
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -58,7 +58,6 @@ from manga_pipeline.junk import (
     decision_store,
     dossier_store,
     groups,
-    legacy_types,
     marks,
     ml_scorer,
     ocr,
@@ -70,8 +69,6 @@ from manga_pipeline.junk import (
     scan_store,
     segment,
     sheet_draw,
-    store,
-    strip_units,
 )
 from manga_pipeline.metadata import merge
 from manga_pipeline.replies import Json
@@ -137,41 +134,6 @@ def fit_unit_rgb(im: Image.Image) -> NDArray[np.uint8]:
 
 def _scratch(ctx: workflow.Context, chapter: db.Row) -> Path:
     return config.abs_path(ctx.cfg["paths"]["scratch"]) / workflow.claim_name(chapter) / "junk"
-
-
-class Pages:
-    """A download's pages for 1 decide: extracted into the claim's scratch folder on first use, at most once.
-
-    The caller removes the claim's folder when the decide ends. render(a, b) draws strip rows [a, b) over the content
-    pages as the scan laid them (the matcher's pixels, SPEC "Junk decisions": chains and cuts).
-    """
-
-    def __init__(
-        self,
-        cfg: config.Config,
-        chapter: db.Row,
-        known: Callable[[], Mapping[int, images.KnownPage]],
-        work: Path,
-    ) -> None:
-        """Hold the chapter whose download is extracted into `work` on first use; known: its page rows' loader."""
-        self._cfg, self._chapter, self._known, self._work = cfg, chapter, known, work
-        self._files: tuple[list[Path], list[str], list[strip.Size]] | None = None
-        self._render: Callable[[int, int], Image.Image] | None = None
-
-    def files(self) -> tuple[list[Path], list[str], list[strip.Size]]:
-        """Return the extracted pages' (paths, names, sizes), in archive order, extracting them the first time."""
-        if self._files is None:
-            paths, names, sizes, _ = extract(
-                config.to_local(self._cfg, self._chapter["download_path"]), self._known(), self._work
-            )
-            self._files = (paths, names, sizes)
-        return self._files
-
-    def render(self, start: int, end: int) -> Image.Image:
-        """Return the image of strip rows [start, end) over the download's content pages."""
-        if self._render is None:
-            self._render = chapter_scan.renderer(chapter_scan.Extracted(*self.files()))
-        return self._render(start, end)
 
 
 def extract(
@@ -916,29 +878,47 @@ def _unit_decided(decisions: decision_store.Decisions, wu: runner.WaitingUnit) -
         return True
 
 
-def _questions_wait_state(
-    ctx: workflow.Context,
+def _scan_wait_state(
+    conn: db.Connection,
+    cfg: config.Config,
+    series_id: int,
     scan_row: scan_store.ScanRow,
-    decisions: decision_store.Decisions,
 ) -> bool | workflow.NeedsHuman:
-    """Return NeedsHuman if any waited open question is unsure/at review limit, True if any closed/answered."""
-    if not scan_row.questions:
-        return False
-    limit = int(ctx.cfg["junk"]["review_limit"])
-    q_rows = question_store.open_by_ids(ctx.conn, scan_row.questions)
-    if len(q_rows) < len(set(scan_row.questions)):
-        return True
-    offer_states = question_store.active_d18_offers(ctx.conn, [qr.id for qr in q_rows if qr.offered and qr.unsure])
-    if any(
-        qr.closed_at is not None or not question_store.is_open(qr, decisions, offer_state=offer_states.get(qr.id))
-        for qr in q_rows
+    if scan_row.layout == "pages" and (
+        (plan.series_layout(conn, series_id).page_aspect or None) != (scan_row.document.get("aspects") or None)
     ):
         return True
-    for qr in q_rows:
-        if qr.unsure or qr.reviews >= limit:
-            why = "marked unsure" if qr.unsure else f"reached review limit ({limit})"
-            return workflow.NeedsHuman(f"junk question {qr.id} {why}")
-    return False
+    waiting = _waiting_units_from_doc(scan_row.document.get("waiting_units"))
+    if not waiting and not scan_row.questions:
+        return True
+    decisions = decision_store.Decisions(conn, scan_row.series_key)
+    if scan_row.questions:
+        limit = int(cfg["junk"]["review_limit"])
+        q_rows = question_store.open_by_ids(conn, scan_row.questions)
+        if len(q_rows) < len(set(scan_row.questions)):
+            return True
+        offer_states = question_store.active_d18_offers(conn, [qr.id for qr in q_rows if qr.offered and qr.unsure])
+        if any(
+            qr.closed_at is not None or not question_store.is_open(qr, decisions, offer_state=offer_states.get(qr.id))
+            for qr in q_rows
+        ):
+            return True
+        for qr in q_rows:
+            if qr.unsure or qr.reviews >= limit:
+                why = "marked unsure" if qr.unsure else f"reached review limit ({limit})"
+                return workflow.NeedsHuman(f"junk question {qr.id} {why}")
+    return any(_unit_decided(decisions, wu) for wu in waiting)
+
+
+def _current_scan_row(conn: db.Connection, chapter_id: int, emb_ver: str | None) -> scan_store.ScanRow | None:
+    current = scan_store.is_current(
+        conn,
+        chapter_id,
+        segment_version=segment.SEGMENT_VERSION,
+        ocr_version=ocr.OCR_VERSION,
+        embedding_version=emb_ver,
+    )
+    return scan_store.load_scan(conn, chapter_id) if current else None
 
 
 def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflow.NeedsHuman:
@@ -954,198 +934,107 @@ def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflo
         _sync_override_layout(ctx, series["id"], series["rules_key"])
     except volumes.VolumeError as e:
         return workflow.NeedsHuman(str(e))
-    emb_ver = want_clip_sha(ctx.cfg) or None
-    current = scan_store.is_current(
-        ctx.conn,
-        chapter["id"],
-        segment_version=segment.SEGMENT_VERSION,
-        ocr_version=ocr.OCR_VERSION,
-        embedding_version=emb_ver,
-    )
-    scan_row = scan_store.load_scan(ctx.conn, chapter["id"]) if current else None
+    scan_row = _current_scan_row(ctx.conn, chapter["id"], want_clip_sha(ctx.cfg) or None)
     if scan_row is None:
         return True
-    if scan_row.layout == "pages" and (
-        (plan.series_layout(ctx.conn, series["id"]).page_aspect or None) != (scan_row.document.get("aspects") or None)
-    ):
-        return True
-    waiting = _waiting_units_from_doc(scan_row.document.get("waiting_units"))
-    if not waiting and not scan_row.questions:
-        return True
-    decisions = decision_store.Decisions(ctx.conn, scan_row.series_key)
-    q_state = _questions_wait_state(ctx, scan_row, decisions)
-    if q_state is not False:
-        return q_state
-    return any(_unit_decided(decisions, wu) for wu in waiting)
+    return _scan_wait_state(ctx.conn, ctx.cfg, int(series["id"]), scan_row)
 
 
-# ================================================================ LEGACY (drop in Phase 5)
-# Only the non-chapter_edit helpers still called by Phase 5/7 modules live below this line.
+class PredictTarget(NamedTuple):
+    """Inputs for `predict_scan` (used by read-only `junk check`)."""
+
+    chapter: db.Row
+    series: db.Row
+    scan_row: scan_store.ScanRow
+    known: Mapping[int, images.KnownPage]
+    work: Path
 
 
-def read_scan(text: str) -> chapter_scan.Scan:
-    """LEGACY (drop in Phase 5): return a chapter's stored legacy scan (`junk_scan.scan`, JSON text). Unchecked."""
-    return json.loads(text)
+def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget) -> runner.RunResult:
+    """Run `runner.run_chapter(..., write_nothing=True)` from a stored `scan` row without writing DB or share files."""
+    chapter, series, scan_row, known, work = target
+    layout = scan_row.layout
+    aspects = (plan.series_layout(conn, series["id"]).page_aspect or None) if layout == "pages" else None
+    key = scan_row.series_key
+    pages_dir = work / "pages"
+    try:
+        cbz = config.to_local(cfg, chapter["download_path"])
+        paths, names, sizes, _ = extract(cbz, known, pages_dir)
+        seg = segment.segment_chapter(
+            paths,
+            names,
+            sizes,
+            layout="strip" if layout == "strip" else "pages",
+            aspects=aspects,
+        )
+        decisions = decision_store.Decisions(conn, key)
+        opts = runner.RunOptions(
+            series_key=key,
+            chapter_id=int(chapter["id"]),
+            content_digest=chapter["content_digest"],
+            decided_at=db.now(conn),
+            words=ocr.word_lists(cfg["junk"]),
+            sightings=scan_store.SightingIndex.from_db(conn, key),
+            current_identity=chapter["identity"],
+            known_repeating=scan_store.load_repeating_keys(conn, key),
+            modal_width=seg.cv.width if layout == "strip" else None,
+            series_aspects=aspects,
+            ocr_version=ocr.OCR_VERSION,
+            write_nothing=True,
+            offers=offer.chapter_offers(conn, int(chapter["id"]), chapter["content_digest"]),
+        )
+        extras = propose_lookup.scan_page_extras(
+            seg.cv,
+            seg.units,
+            list(decisions.search_templates().values()),
+            next_id=runner.overlay_start_id(seg),
+            modal_width=opts.modal_width,
+        )
+        scan_obj = runner.ScanChapterResult(
+            seg=seg,
+            extras=extras,
+            evidence=_evidence_from_json(
+                scan_row.document.get("evidence"),
+                units=seg.units,
+                stored_unit_rows=scan_row.document.get("unit_rows"),
+            ),
+            sightings=(),
+            repeating=propose_lookup.RepeatingResult(
+                _key_pairs_from_doc(scan_row.document.get("repeating_keys")), None, frozenset()
+            ),
+            skipped_ocr_ids=frozenset(),
+        )
+        return runner.run_chapter(seg, decisions, opts, scan=scan_obj)
+    finally:
+        shutil.rmtree(pages_dir, ignore_errors=True)
 
 
-def _candidate_ids(text: str) -> list[int]:
-    """LEGACY (drop in Phase 5): return candidate ids from `junk_scan.candidates` JSON text. Unchecked."""
-    return json.loads(text)
-
-
-def current_scan(conn: db.Connection, chapter: db.Row, *, clip_sha: str = "") -> db.Row | None:
-    """LEGACY (drop in Phase 5): return the chapter's legacy `junk_scan` row when current (`workflow.scanned_sql`)."""
-    current = workflow.scanned_sql(sql.Identifier("c"), clip_sha)
-    query = sql.SQL("SELECT s.* FROM chapter c JOIN junk_scan s ON s.chapter_id = c.id WHERE c.id = %s AND {}")
-    return conn.execute(query.format(current), (chapter["id"],)).fetchone()
-
-
-type Memo = dict[tuple[str, str], db.Row | None]  # a legacy decide's lookups: (unit kind, key text) -> deciding row
-
-
-class DecideInputs(NamedTuple):
-    """LEGACY (drop in Phase 5): a legacy decide's inputs minus its scan."""
-
-    decide_unit: store.DecideUnit
-    memo: Memo
-    watermarks: list[str]
-    cuts: list[db.Row]
-    decisions: store.Decisions
-    semantic: tuple[str, ml_scorer.SemanticLookup] | None = None
-
-
-def decide_inputs(
-    conn: db.Connection,
-    decisions: store.Decisions,
-    *,
-    semantic: tuple[str, ml_scorer.SemanticLookup] | None = None,
-) -> DecideInputs:
-    """LEGACY (drop in Phase 5): return a legacy decide's inputs over a series' legacy decisions."""
-    memo: Memo = {}
-
-    def decide_unit(kind: str, text: str) -> db.Row | None:
-        if (kind, text) not in memo:
-            memo[kind, text] = decisions.decide(kind, store.parse_key(kind, text))
-        return memo[kind, text]
-
-    known = conn.execute(
-        "SELECT key FROM junk_watermark WHERE series_key = %s ORDER BY key", (decisions.series_key,)
-    ).fetchall()
-    return DecideInputs(decide_unit, memo, [r["key"] for r in known], decisions.cuts(), decisions, semantic)
-
-
-class Verdict(NamedTuple):
-    """LEGACY (drop in Phase 5): what a legacy decide makes of a stored `junk_scan`."""
-
-    applied: chapter_scan.Applied
-    members: list[strip_units.RestPiece]
-    picks: list[candidates.Candidate]
-    rows: list[db.Row | None]
-    held: list[db.Row]
-
-
-def verdict(
+def wait_over_with_scan(
     conn: db.Connection,
     cfg: config.Config,
-    sc: chapter_scan.Scan,
-    inputs: DecideInputs,
-    render: Callable[[int, int], Image.Image] | None,
-) -> Verdict:
-    """LEGACY (drop in Phase 5): compute a legacy verdict over a stored `junk_scan`; writes nothing."""
-    decisions = inputs.decisions
-    words = ocr.word_lists(cfg["junk"])
-    opts = chapter_scan.ApplyOptions(inputs.watermarks, inputs.cuts, render, words)
-    applied = chapter_scan.apply(sc, inputs.decide_unit, opts)
-    applied = applied._replace(
-        watermarks=own_watermarks(applied.watermarks, applied.edit["strip_removed"], inputs.memo)
-    )
-    members = strip_units.rest_members(applied.rest, lambda sig: decisions.judged_keep(images.sig_from_str(sig)))
-    if applied.problem:
-        return Verdict(applied, members, [], [], [])
-    lookup = inputs.semantic[1] if inputs.semantic is not None and sc.get("clip_sha") == inputs.semantic[0] else None
-    picks = candidates.select(conn, decisions.series_key, applied.undecided, words, semantic=lookup)
-    limit = cfg["junk"]["review_limit"]
-    rows = [candidates.find(conn, decisions, p["kind"], p["key"]) for p in picks]
-    held = [r for r in rows if r is not None and (r["verdict"] == "unsure" or candidates.stuck(r, limit))]
-    return Verdict(applied, members, picks, rows, held)
+    chapter: db.Row,
+    *,
+    emb_ver: str | None,
+) -> bool | workflow.NeedsHuman:
+    """Read-only check of whether a `junk_decision` wait is over (used by `junk check` without a `workflow.Context`)."""
+    series = db.one_row(conn, "SELECT id, rules_key FROM series WHERE id = %s", (chapter["series_id"],))
+    try:
+        if series["rules_key"]:
+            with workflow.share_errors():
+                wanted = volumes.override_layout(config.abs_path(cfg["paths"]["naming_overrides"]), series["rules_key"])
+            stored = plan.series_layout(conn, series["id"]).kind
+            if wanted and wanted != stored:
+                return True
+    except volumes.VolumeError as e:
+        return workflow.NeedsHuman(str(e))
+    scan_row = _current_scan_row(conn, chapter["id"], emb_ver)
+    if scan_row is None:
+        return True
+    return _scan_wait_state(conn, cfg, int(series["id"]), scan_row)
 
 
-def own_watermarks(found: Sequence[str], removed: Sequence[legacy_types.RemovedRange], memo: Memo) -> list[str]:
-    """LEGACY (drop in Phase 5): return watermark keys found without agreement-only or ML-only rows."""
-    rows = _removing(removed, memo)
-    excluded = {r["key"] for _, r in rows if store.agreeing(r) or r["decider"] == store.ML} - {
-        r["key"] for _, r in rows if not store.agreeing(r) and r["decider"] != store.ML
-    }
-    return [k for k in found if k not in excluded]
-
-
-def _removing(removed: Sequence[legacy_types.RemovedRange], memo: Memo) -> list[tuple[str, db.Row]]:
-    out: list[tuple[str, db.Row]] = []
-    for r in removed:
-        for kind in ("block", "probe"):
-            row = memo.get((kind, r["hash"])) if "hash" in r else None
-            if row is not None and row["id"] == r.get("decision"):
-                out.append((kind, row))
-                break
-    return out
-
-
-def bundle_record(
-    picks: Sequence[candidates.Candidate], ids: Sequence[int | None], members: Sequence[strip_units.RestPiece]
-) -> list[candidates.Bundle]:
-    """LEGACY (drop in Phase 5): return a chapter's rest-of-card bundle as `junk_scan.bundles` records it."""
-    rows = {(m["start"], m["end"]) for m in members}
-    found: set[int] = set()
-    for p, i in zip(picks, ids, strict=True):
-        unit = p["unit"]
-        if i is not None and p["kind"] == "piece" and "start" in unit and (unit["start"], unit["end"]) in rows:
-            found.add(i)
-    return [{"ids": sorted(found), "size": len(members)}] if found else []
-
-
-HELD_CANDIDATE = "junk candidate "
-
-
-def held_reason(rows: Sequence[db.Row], limit: int, bundles: Iterable[candidates.Bundle]) -> str:
-    """LEGACY (drop in Phase 5): return needs_human reason naming held legacy candidates."""
-    parts = [
-        HELD_CANDIDATE
-        + "; candidate ".join(
-            f"{r['id']} ({r['kind']}): "
-            + ("Claude was unsure" if r["verdict"] == "unsure" else f"undecided after {limit} reviews")
-            for r in rows
-        )
-    ]
-    held = {r["id"] for r in rows}
-    for b in bundles:
-        if b["size"] > 1 and held & set(b["ids"]):
-            ids = " ".join(map(str, b["ids"]))
-            parts.append(
-                f"rest of card {ids}: judge them together (junk decide {ids} junk|keep), or for junk among content"
-                " junk cut CHAPTER:A:B --record DIGEST and keep the content members"
-            )
-    return "; ".join(parts) + " -> junk decide ID junk|keep, then retry"
-
-
-def wait_state(conn: db.Connection, row: db.Row, limit: int) -> bool | workflow.NeedsHuman:
-    """LEGACY (drop in Phase 5): return whether a legacy `junk_scan` wait is over; reads only."""
-    ids = _candidate_ids(row["candidates"])
-    held: list[db.Row] = []
-    decisions = store.by_series(conn)
-    by_id = {c["id"]: c for c in conn.execute("SELECT * FROM junk_candidate WHERE id = ANY(%s)", (ids,)).fetchall()}
-    for cid in ids:
-        c = by_id.get(cid)
-        if c is None:
-            return True
-        if store.unsignable(c["kind"], c["key"]):
-            return True
-        if decisions(c["series_key"]).decide(c["kind"], store.parse_key(c["kind"], c["key"])) is not None:
-            return True
-        if c["verdict"] == "unsure" or candidates.stuck(c, limit):
-            held.append(c)
-    if held:
-        return workflow.NeedsHuman(held_reason(held, limit, candidates.read_bundles(row["bundles"])))
-    return not ids
+# ================================================================ LEGACY (drop in Phase 7)
+# Only the context-rendering helpers still called by Phase 7 (`strip_cut.py`, `page_removal.py`) live below this line.
 
 
 BAR_W, BAR_LANE = 6, 14  # px: the red bar beside a strip unit's rows in its context image, and its lane

@@ -212,6 +212,7 @@ ignore_names = [
     "MAX_IMAGE_PIXELS",  # Pillow's module setting (images.py)
     "intra_op_num_threads",  # onnxruntime.SessionOptions attributes the session reads (junk/ocr.py, junk/ml_scorer.py)
     "inter_op_num_threads",
+    "ready_junk",  # called by scripts/human_review/junk_queue.py (D5.8)
 ]
 # TypedDict fields are read by key, which vulture cannot see: scripts/vulture_check.py drops the findings on them.
 

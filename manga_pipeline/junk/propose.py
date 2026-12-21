@@ -121,6 +121,7 @@ class ProposeOptions(NamedTuple):
     unit_is_reserve: Callable[[segment.Unit], bool] | None = None
     precomputed_extras: propose_lookup.PageScanExtras | None = None
     prior_judgements: Mapping[int, propose_lookup.Judgement] | None = None
+    prior_units: Sequence[segment.Unit] = ()
     prior_credit_start: int | None = None
     offered_ids: frozenset[int] = frozenset()
 
@@ -201,6 +202,44 @@ def _lone_junction_pages(
     return out
 
 
+def _page_end_scope(
+    cv: canvas.Canvas,
+    units: Sequence[segment.Unit],
+    judgements: Mapping[int, propose_lookup.Judgement],
+    opts: ProposeOptions,
+) -> tuple[list[strip.Size], page_units.SizeScope]:
+    page_pos = {lp["page"]: i for i, lp in enumerate(cv.pages)}
+    sizes = [(lp["w"], lp["h"]) for lp in cv.pages]
+    banded_pos: set[int] = set()
+    top_cuts: dict[int, int] = {}
+    bot_cuts: dict[int, int] = {}
+    shape_units = {u["id"]: u for u in opts.prior_units}
+    shape_units.update({u["id"]: u for u in units})
+    prior_j = opts.prior_judgements or {}
+    for u in shape_units.values():
+        if u["kind"] != "block" or u["page_end"] is None:
+            continue
+        j = judgements.get(u["id"]) or prior_j.get(u["id"])
+        is_junk = j is not None and j.nature == "junk"
+        for sp in u["pages"]:
+            pos = page_pos.get(sp["page"])
+            if pos is None:
+                continue
+            banded_pos.add(pos)
+            if not is_junk:
+                continue
+            if u["page_end"] == "top":
+                top_cuts[pos] = max(top_cuts.get(pos, 0), 0, sp["y1"])
+            else:
+                bot_cuts[pos] = max(bot_cuts.get(pos, 0), 0, cv.pages[pos]["h"] - sp["y0"])
+    cropped: dict[int, strip.Size] = {
+        pos: (sizes[pos][0], max(1, sizes[pos][1] - top_cuts.get(pos, 0) - bot_cuts.get(pos, 0)))
+        for pos in set(top_cuts) | set(bot_cuts)
+    }
+    edge_pos = sorted({*cv.end_zones.first_pages, *cv.end_zones.last_pages})
+    return sizes, page_units.SizeScope(edge=edge_pos, mid_exclude=banded_pos, cropped=cropped)
+
+
 def _shape_outlier_reasons(
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
@@ -214,28 +253,8 @@ def _shape_outlier_reasons(
     leaves_by_page: dict[int, segment.Unit] = {
         u["page_index"]: u for u in units if u["kind"] == "leaf" and u["page_index"] is not None
     }
-    page_pos = {lp["page"]: i for i, lp in enumerate(cv.pages)}
-    sizes = [(lp["w"], lp["h"]) for lp in cv.pages]
-    banded_pos: set[int] = set()
-    cropped: dict[int, strip.Size] = {}
-    for u in units:
-        if u["kind"] != "block" or u["page_end"] is None:
-            continue
-        j = judgements.get(u["id"])
-        for sp in u["pages"]:
-            pos = page_pos.get(sp["page"])
-            if pos is None:
-                continue
-            banded_pos.add(pos)
-            if j is not None and j.nature == "junk":
-                lp = cv.pages[pos]
-                w, h = cropped.get(pos, sizes[pos])
-                cut_h = sp["y1"] if u["page_end"] == "top" else (lp["h"] - sp["y0"])
-                cropped[pos] = (w, max(1, h - max(0, cut_h)))
-
-    edge_pos = sorted({*cv.end_zones.first_pages, *cv.end_zones.last_pages})
+    sizes, scope = _page_end_scope(cv, units, judgements, opts)
     aspects = opts.series_aspects if opts.series_aspects is not None else ([cv.page_shape] if cv.page_shape else None)
-    scope = page_units.SizeScope(edge=edge_pos, mid_exclude=banded_pos, cropped=cropped)
     lone_pages = _lone_junction_pages(cv, units, opts.lone_junction_pages)
     for pos, why in page_units.page_candidates(sizes, aspects, (), (), scope=scope):
         page_idx = cv.pages[pos]["page"]

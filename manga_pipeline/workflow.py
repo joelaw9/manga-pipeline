@@ -55,40 +55,6 @@ ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
 # page scan with offered pages with its content-page list (one without offers.content is not current), for a strip
 # scan with short blocks (one without "short" is not current), under the series' layout (SPEC "State": an
 # override file may change it), and searched for exactly the series' active badge decisions (the scan's badge_keys:
-# store.badge_id of each, sorted; a badge decision made, undone or retired makes the scan stale), each badge match
-# blanked or skipped, with its badge kind (one without "shape" predates mark-only paint). The one test of a current
-# scan. Fill {c} with sql.Identifier(alias): a plain str becomes a quoted literal.
-_SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
-    JOIN series_conversion sc ON sc.series_id = js.series_id
-    WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
-    AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout
-    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' = 'true'
-        OR (jsonb_typeof(j.doc -> 'halves') = 'array' AND jsonb_typeof(j.doc -> 'edge_ocr') = 'object'
-            AND j.doc -> 'real_pages' = 'true'::jsonb))
-    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' <> 'true'
-        OR coalesce(jsonb_array_length(j.doc -> 'offers' -> 'edges'), 0) = 0
-        OR jsonb_typeof(j.doc -> 'offers' -> 'content') = 'array')
-    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array')
-    AND j.doc -> 'badge_keys' = (SELECT coalesce(jsonb_agg(md5(d.key) ORDER BY md5(d.key) COLLATE "C"), '[]')
-        FROM junk_decision d JOIN series bs ON bs.id = js.series_id
-        WHERE d.kind = 'badge' AND d.series_key = bs.rules_key AND d.superseded_by IS NULL AND d.retired_by IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(j.doc -> 'badges', '[]')
-        || coalesce(j.doc -> 'badge_skipped', '[]')) b WHERE NOT b ? 'shape')"""
-# LEGACY (drop in Phase 5): still referenced by junk/band_cut.py, junk/cut.py, junk/show.py, and stages/junk.py.
-SCANNED = sql.SQL(_SCANNED_HEAD + ")")
-_SCANNED_CLIP = sql.SQL(
-    _SCANNED_HEAD
-    + " AND ((j.doc ->> 'layout' = 'pages' AND j.doc ->> 'split' = 'true') OR j.doc ->> 'clip_sha' = {clip_sha}))"
-)
-
-
-def scanned_sql(c: sql.Identifier, clip_sha: str = "") -> sql.Composable:
-    """Return the SQL predicate for chapter `c` holding a current legacy junk scan (plus `clip_sha` when non-empty)."""
-    if not clip_sha:
-        return SCANNED.format(c=c)
-    return _SCANNED_CLIP.format(c=c, clip_sha=sql.Literal(clip_sha))
-
-
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
 LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no

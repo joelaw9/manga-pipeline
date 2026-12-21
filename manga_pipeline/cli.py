@@ -63,17 +63,16 @@ from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     backup,
     blank,
-    candidates,
     check,
     cut,
+    decision_store,
     inspect_pages,
     offer,
+    question_store,
     redecide,
     review,
     review_run,
-    settle,
     show,
-    store,
     sweep,
     where,
 )
@@ -691,15 +690,6 @@ def _junk_db(cfg: config.Config) -> closing[db.Connection]:
     return _database(cfg, "list, show, decide or re-decide")
 
 
-def junk_settle(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Make the chapters waiting on named candidates ready again, to be decided with the cuts now (`junk settle`)."""
-    review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
-    with _junk_db(cfg) as conn:
-        lines = settle.run(conn, args.ids, review_id)
-    _lines(lines)
-    log.info("junk candidate(s) %s settled", args.ids)
-
-
 def junk_check(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print what retry or the next wait pass would make of chapters at junk (`junk check`, read only).
 
@@ -763,41 +753,35 @@ def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
 
 def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: str | None, decider: str) -> None:
     if args.tokens:
-        msg = "--batch takes ID:VERDICT pairs, not positional arguments"
+        msg = "--batch takes ID:NATURE[:SUBJECT[:ORIGIN]] items, not positional arguments"
         raise workflow.Refused(msg)
     if args.keep_rest:
         msg = "--keep-rest goes with positional IDs junk, not --batch"
         raise workflow.Refused(msg)
+    if args.subject is not None or args.origin is not None:
+        msg = "--subject and --origin go with positional IDs, not --batch (use ID:NATURE:SUBJECT:ORIGIN)"
+        raise workflow.Refused(msg)
     items = [review.parse_batch_item(t) for t in args.batch]
     with _junk_db(cfg) as conn:
-        overrides = review.decide_batch(conn, items, review_id, db.now(conn))
-    log.info("junk candidate(s) %s decided in batch by %s", items, decider)
-    for o in overrides:
-        log.warning("%s", review.override_text(o))
+        written = review.decide_batch(conn, items, review_id, db.now(conn))
+    log.info("junk question(s) %s decided in batch by %s (decisions %s)", items, decider, written)
 
 
 def _parse_decide_tokens(tokens: Sequence[str]) -> tuple[list[int], str]:
-    min_decide_tokens = 2  # at least 1 candidate ID and 1 verdict
+    min_decide_tokens = 2  # at least 1 question ID and 1 verdict
     if len(tokens) < min_decide_tokens:
-        msg = "junk decide takes ID [ID ...] junk|keep|unsure, or --batch ID:VERDICT ..."
+        msg = "junk decide takes ID [ID ...] content|junk|contains-junk|unsure, or --batch ID:NATURE ..."
         raise workflow.Refused(msg)
-    *id_tokens, verdict = tokens
+    *id_tokens, raw_verdict = tokens
     if not all(t.isdecimal() for t in id_tokens):
         bad = next(t for t in id_tokens if not t.isdecimal())
-        msg = f"candidate id must be a whole number, got {bad!r} (use --batch for ID:VERDICT pairs)"
+        msg = f"question id must be a whole number, got {bad!r} (use --batch for ID:NATURE items)"
         raise workflow.Refused(msg)
-    if verdict not in review.VERDICTS:
-        msg = f"verdict must be one of {review.VERDICTS}, got {verdict!r}"
-        raise workflow.Refused(msg)
-    return [int(t) for t in id_tokens], verdict
+    return [int(t) for t in id_tokens], review.normalize_verdict(raw_verdict)
 
 
 def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Record a verdict on junk candidates, by claude under a review run, else by a human (`junk decide`), all or none.
-
-    Supports either positional `ID [ID ...] junk|keep|unsure [--keep-rest]` or `--batch ID:VERDICT [ID:VERDICT ...]`.
-    Then logs a warning for each page keep that overrides a frame junk decision it leaves (A24, review.page_keeps_over).
-    """
+    """Record a verdict on junk questions, by claude under a review run, else by a human (`junk decide`)."""
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
     decider = "claude" if review_id else "human"
     if args.batch:
@@ -807,107 +791,119 @@ def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
     if args.keep_rest and verdict != "junk":
         msg = f"--keep-rest goes with junk, not {verdict}"
         raise workflow.Refused(msg)
+    labels = review.DecideLabels(subject=args.subject, origin=args.origin)
     with _junk_db(cfg) as conn:
         if args.keep_rest:
-            kept, overrides = review.decide_junk_keeping_rest(conn, ids, review_id, db.now(conn))
-        else:
-            overrides = review.decide(conn, ids, verdict, review_id, db.now(conn))
+            kept, written = review.decide_junk_keeping_rest(conn, ids, review_id, db.now(conn), labels=labels)
+        elif args.subject is not None or args.origin is not None:
+            items = [review.BatchItem(i, verdict, args.subject, args.origin) for i in ids]
+            written = review.decide_batch(conn, items, review_id, db.now(conn))
             kept = []
-    log.info("junk candidate(s) %s decided %s by %s", ids, verdict, decider)
+        else:
+            written = review.decide(conn, ids, verdict, review_id, db.now(conn))
+            kept = []
+    log.info("junk question(s) %s decided %s by %s (decisions %s)", ids, verdict, decider, written)
     if kept:
-        log.info("junk candidate(s) %s kept as the rest by %s", [r["id"] for r in kept], decider)
-    for o in overrides:
-        log.warning("%s", review.override_text(o))
+        log.info("junk question(s) %s kept as content by %s", [r.id for r in kept], decider)
 
 
-def _decision_line(row: db.Row, acts: dict[int, list[str]]) -> str:
+def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) -> str:
     """Return a decision as `junk rows` and `junk row` print it, its state and the acts that changed it."""
-    if row["superseded_by"] is not None:
-        state = f"superseded by {row['superseded_by']}"
-    elif row["retired_by"] is not None:
-        state = f"retired by act {row['retired_by']}"
+    if row.superseded_by is not None:
+        state = f"superseded by {row.superseded_by}"
+    elif row.retired_by is not None:
+        state = f"retired by act {row.retired_by}"
     else:
         state = "active"
     fields = [
-        str(row["id"]),
-        row["series_key"] or "global",
-        row["kind"],
-        row["verdict"],
-        row["decider"],
-        row["decided_at"],
-        row["source"] or "-",
+        str(row.id),
+        row.series_key,
+        row.nature,
+        row.determiner,
+        row.subject or "-",
+        row.origin or "-",
+        row.decided_at,
+        row.command or "-",
         state,
-        "acts: " + (", ".join(acts.get(row["id"], [])) or "-"),
-        "images" if row["images"] else "no images",
-        ("chained" if row["chain"] else "no chain") + (", credit" if row["credit"] else ""),
-        ", ".join(row["tags"]) or "no tags",
-        "not mixed" if row["mixed_note"] is None else f"mixed: {row['mixed_note']}",
+        "acts: " + (", ".join(acts.get(row.id, [])) or "-"),
+        "images" if row.images else "no images",
+        row.found_by or "-",
+        ", ".join(row.tags) or "no tags",
     ]
     return "\t".join(fields)
 
 
 def junk_rows(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print the decisions of a series and the global ones, or every decision, active and not (`junk rows`)."""
+    """Print the decisions of a series, or every decision, active and not (`junk rows`)."""
     with _junk_db(cfg) as conn:
-        if args.series is not None and store.unknown_series(conn, [args.series]):
+        if args.series is not None and decision_store.unknown_series(conn, [args.series]):
             msg = f"no series has the key {args.series!r}"
             raise workflow.Refused(msg)
-        rows, acts = store.history(conn, args.series)
+        rows, acts = decision_store.history(conn, args.series)
         for row in rows:
             print(_decision_line(row, acts))
 
 
 def junk_row(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print decisions with their kept images, or (--where) the sighted units each decides now (`junk row`).
-
-    An active frame junk decision also lists the page keeps that override it (A24, review.page_keeps_over).
-    """
+    """Print decisions with their kept images, or (--where) the sighted units each decides now (`junk row`)."""
     if args.series and not args.where:
         msg = "--series goes with --where"
         raise workflow.Refused(msg)
     with _junk_db(cfg) as conn:
-        rows: list[db.Row] = []
+        rows: list[decision_store.DecisionRow] = []
         for i in args.ids:
-            row = store.get(conn, i)
+            row = decision_store.get(conn, i)
             if row is None:
                 msg = f"no junk decision {i}"
                 raise workflow.Refused(msg)
-            if args.series and row["series_key"] != store.GLOBAL:
-                msg = f"junk decision {i} is series {row['series_key']!r}'s: --series is for a global one"
-                raise workflow.Refused(msg)
             rows.append(row)
-        missing = store.unknown_series(conn, args.series)
+        missing = decision_store.unknown_series(conn, args.series)
         if missing:
             msg = f"no series has the key(s) {missing}"
             raise workflow.Refused(msg)
-        acts = store.acts_of(conn, args.ids)
+        acts = decision_store.acts_of(conn, args.ids)
         for row in rows:
             print(_decision_line(row, acts))
             if args.where:
                 units = where.decided_by(conn, row, args.series)
-                print("\n".join(f"  {u.series_key}\t{u.identity}\t{u.kind}" for u in units) or "  no sighted unit")
+                print("\n".join(f"  {u.series_key}\t{u.identity}\t{u.key_kind}" for u in units) or "  no sighted unit")
             else:
-                print(f"  {candidates.kept_images(cfg, row['images'])}")
-                if row["kind"] == "frame" and row["verdict"] == "junk" and store.is_active(row):
-                    for o in review.page_keeps_over(conn, [row]):
-                        print(f"  {review.override_text(o)}")
+                print(f"  {question_store.kept_images(cfg, row.images)}")
+
+
+def _parse_redecide_tokens(tokens: Sequence[str], *, retire: bool) -> tuple[list[int], str | None]:
+    if retire:
+        if not all(t.isdecimal() for t in tokens):
+            msg = "--retire takes only decision ids and no new nature"
+            raise workflow.Refused(msg)
+        return [int(t) for t in tokens], None
+    min_tokens = 2  # at least 1 decision id and 1 nature
+    if len(tokens) < min_tokens:
+        msg = "junk redecide requires a new nature (content, junk, or contains-junk) or --retire"
+        raise workflow.Refused(msg)
+    *id_tokens, raw_verdict = tokens
+    if not all(t.isdecimal() for t in id_tokens):
+        bad = next(t for t in id_tokens if not t.isdecimal())
+        msg = f"decision id must be a whole number, got {bad!r}"
+        raise workflow.Refused(msg)
+    return [int(t) for t in id_tokens], redecide.normalize_nature(raw_verdict)
 
 
 def junk_redecide(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Re-decide decisions in 1 act (`junk redecide`): default, --series S… or --retire."""
-    if args.series and args.retire:
-        msg = "--series and --retire go apart: name series to opt out, or retire the decision"
-        raise workflow.Refused(msg)
+    """Re-decide or retire decisions in 1 act (`junk redecide`)."""
+    ids, verdict = _parse_redecide_tokens(args.tokens, retire=args.retire)
     with _junk_db(cfg) as conn:
         at = db.now(conn)
-        if args.series:
-            act = redecide.redecide_in(conn, args.ids, args.verdict, args.series, at)
-        elif args.retire:
-            act = redecide.retire(conn, args.ids, args.verdict, at)
+        if args.retire:
+            act = redecide.retire(conn, ids, at)
         else:
-            act = redecide.redecide(conn, args.ids, args.verdict, at)
+            if verdict is None:
+                msg = "junk redecide requires a new nature (content, junk, or contains-junk) or --retire"
+                raise workflow.Refused(msg)
+            act = redecide.redecide(conn, ids, verdict, at)
     print(f"junk act {act}: undo it with junk undo {act}")
-    log.info("junk act %s: decision(s) %s re-decided %s", act, args.ids, args.verdict)
+    what = "retired" if args.retire else f"re-decided {verdict}"
+    log.info("junk act %s: decision(s) %s %s", act, ids, what)
 
 
 def junk_no_train(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -916,23 +912,6 @@ def junk_no_train(cfg: config.Config, args: argparse.Namespace) -> None:
         act = redecide.no_train(conn, args.ids, db.now(conn), clear=args.clear)
     print(f"junk act {act}: undo it with junk undo {act}")
     log.info("junk act %s: decision(s) %s no-train %s", act, args.ids, "cleared" if args.clear else "set")
-
-
-def junk_mixed(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Set the mixed mark with a note on decisions, or end it (--done), in 1 act (`junk mixed`)."""
-    with _junk_db(cfg) as conn:
-        at = db.now(conn)
-        act = redecide.mixed_done(conn, args.ids, at) if args.done else redecide.mixed(conn, args.ids, args.note, at)
-    print(f"junk act {act}: undo it with junk undo {act}")
-    log.info("junk act %s: decision(s) %s mixed mark %s", act, args.ids, "ended" if args.done else "set")
-
-
-def junk_blanked(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Tag keeps whose mark a badge blanks, ending their mixed marks, in 1 act (`junk blanked`)."""
-    with _junk_db(cfg) as conn:
-        act = redecide.blanked(conn, args.ids, args.badge, db.now(conn))
-    print(f"junk act {act}: undo it with junk undo {act}")
-    log.info("junk act %s: decision(s) %s blanked by badge %s", act, args.ids, args.badge)
 
 
 def junk_mixed_preview(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -968,8 +947,7 @@ def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
 
 
 def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Draw seam sheets (`--seams`), or propose/record a remembered cut (`junk cut`)."""
-    review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
+    """Draw seam sheets (`--seams`), or propose/record a remembered cut (`junk cut`, human-only)."""
     if args.seams:
         if (
             args.where
@@ -981,7 +959,7 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
         ):
             msg = "--seams draws sheets only: no position, range, --box, --resolves, --record, or --apply-if-clean"
             raise workflow.Refused(msg)
-        _lines(cut.seams_sheet(cfg, args.seams, review_id))
+        _lines(cut.seams_sheet(cfg, args.seams))
         return
     if not args.where or not args.range:
         msg = "junk cut takes --seams ... or CHAPTER[:PAGE] START:END"
@@ -991,15 +969,15 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
         raise workflow.Refused(msg)
     request = cut.parse(args.where, args.range, args.box, args.resolves)
     if args.apply_if_clean:
-        act, lines = cut.apply_if_clean(cfg, locked_connection(conn), request, review_id)
+        act, lines = cut.apply_if_clean(cfg, locked_connection(conn), request)
         _lines(lines)
         if act is not None:
             log.info("junk act %s: %s", act, cut.command_text(request))
         return
     if args.record is None:
-        _lines(cut.propose(cfg, request, review_id))
+        _lines(cut.propose(cfg, request))
         return
-    act, lines = cut.record(cfg, locked_connection(conn), request, args.record, review_id)
+    act, lines = cut.record(cfg, locked_connection(conn), request, args.record)
     _lines(lines)
     log.info("junk act %s: %s", act, cut.command_text(request))
 
@@ -1126,8 +1104,6 @@ COMMANDS = {
     "junk row": Command((), None, None, (), _unlocked(junk_row)),
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
-    "junk mixed": Command((), None, None, (), _unlocked(junk_mixed)),
-    "junk blanked": Command((), None, None, (), _unlocked(junk_blanked)),
     "junk mixed-preview": Command(
         (), None, None, (preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE), _unlocked(junk_mixed_preview)
     ),
@@ -1137,7 +1113,6 @@ COMMANDS = {
     "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
-    "junk settle": Command((), None, None, (), _unlocked(junk_settle)),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
     "junk sweep": Command((), None, None, SHARE_READ_CHECKS, _unlocked(junk_sweep)),
     "junk restore": Command(
@@ -1376,27 +1351,7 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
 
 
 def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add `junk mixed`, `junk blanked` and `junk mixed-preview`."""
-    mixed = add_parser(
-        "mixed", help="mark decisions whose unit holds junk and content, so its junk part is cut out of the files"
-    )
-    mixed.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids, marked together or not")
-    how = mixed.add_mutually_exclusive_group(required=True)
-    how.add_argument("--note", help="what in the unit is junk and what is content")
-    how.add_argument("--done", action="store_true", help="end the mark (the keep and no-train mark stay)")
-    mixed.set_defaults(command="junk mixed")
-    blanked = add_parser(
-        "blanked", help="tag keeps whose mark a badge of their series blanks, ending their mixed marks, in 1 act"
-    )
-    blanked.add_argument("ids", type=int, nargs="+", metavar="ROW", help="keep decision ids, tagged together or not")
-    blanked.add_argument(
-        "--badge",
-        type=int,
-        required=True,
-        metavar="ID",
-        help="the badge decision's id, as junk blank --record printed it",
-    )
-    blanked.set_defaults(command="junk blanked")
+    """Add `junk mixed-preview` (kept until Phase 7)."""
     preview = add_parser(
         "mixed-preview", help="preview a cut of a published file as ruled PNGs (read only, no service key)"
     )
@@ -1411,47 +1366,46 @@ def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> 
 def _junk_commands(command: argparse.ArgumentParser) -> None:
     """Add the junk command's actions to its parser."""
     junk = command.add_subparsers(dest="junk_command", required=True, metavar="ACTION")
-    _junk_list_command(junk.add_parser("list", help="the open junk candidates to decide"))
-    show = junk.add_parser("show", help="candidates' images, OCR text and reason")
-    show.add_argument("ids", type=int, nargs="+", metavar="ID", help="candidate ids")
+    _junk_list_command(junk.add_parser("list", help="the open junk questions to decide"))
+    show = junk.add_parser("show", help="questions' images, OCR text and reasons")
+    show.add_argument("ids", type=int, nargs="+", metavar="ID", help="question ids")
     show.set_defaults(command="junk show")
-    decide = junk.add_parser("decide", help="record verdicts on candidates")
+    decide = junk.add_parser("decide", help="record verdicts on questions")
     decide.add_argument(
-        "tokens", nargs="*", metavar="ID... VERDICT", help="candidate ids followed by junk, keep or unsure"
+        "tokens",
+        nargs="*",
+        metavar="ID... NATURE",
+        help="question ids followed by content, junk, contains-junk or unsure",
     )
     decide.add_argument(
         "--batch",
         action="extend",
         nargs="+",
-        metavar="ID:VERDICT",
+        metavar="ID:NATURE[:SUBJECT[:ORIGIN]]",
         help="mixed verdicts recorded atomically in 1 transaction",
     )
+    decide.add_argument("--subject", choices=decision_store.SUBJECTS, help="optional subject label (not with unsure)")
+    decide.add_argument("--origin", choices=decision_store.ORIGINS, help="optional origin label (not with unsure)")
     decide.add_argument(
-        "--keep-rest", action="store_true", help="with junk, inside a review: keep the rest of the series it listed"
+        "--keep-rest",
+        action="store_true",
+        help="with junk, inside a review: keep the rest of the series it listed as content",
     )
     decide.set_defaults(command="junk decide")
-    _junk_settle_command(
-        junk.add_parser("settle", help="re-decide the chapters waiting on candidates once their cuts are recorded")
-    )
-    rows = junk.add_parser(
-        "rows", help="the decisions of a series and the global ones, or every decision, with history"
-    )
+    rows = junk.add_parser("rows", help="the decisions of a series, or every decision, with history")
     rows.add_argument("series", nargs="?", help="a series key (its rules key); none: every decision")
     rows.set_defaults(command="junk rows")
     row = junk.add_parser("row", help="decisions with their kept images, or (--where) what each decides now")
     row.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids")
     row.add_argument("--where", action="store_true", help="the sighted chapter units each decides now")
-    row.add_argument("--series", nargs="+", default=[], help="with --where, for a global decision: only these series")
+    row.add_argument("--series", nargs="+", default=[], help="with --where: only these series")
     row.set_defaults(command="junk row")
-    redecide_ = junk.add_parser("redecide", help="re-decide decisions in 1 act, which junk undo reverses")
-    redecide_.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids, re-decided together or not")
-    redecide_.add_argument("verdict", choices=redecide.VERDICTS, help="the new verdict")
+    redecide_ = junk.add_parser("redecide", help="re-decide or retire decisions in 1 act, which junk undo reverses")
     redecide_.add_argument(
-        "--series",
+        "tokens",
         nargs="+",
-        default=[],
-        help="a global decision: decide it so in these series only; a series decision: these other series get their"
-        " own decision of the verdict (opting out of an agreement it is part of)",
+        metavar="ROW... [NATURE]",
+        help="decision ids, followed by content, junk or contains-junk (omit nature with --retire)",
     )
     redecide_.add_argument("--retire", action="store_true", help="retire the decisions, write nothing")
     redecide_.set_defaults(command="junk redecide")
@@ -1522,12 +1476,6 @@ def _junk_list_command(list_: argparse.ArgumentParser) -> None:
     mode.add_argument("--all", action="store_true", help="every open candidate, stuck and unsure ones included")
     mode.add_argument("--unsure", action="store_true", help="only open unsure candidates, with the chapters held")
     list_.set_defaults(command="junk list")
-
-
-def _junk_settle_command(settle_: argparse.ArgumentParser) -> None:
-    """Add the `junk settle` arguments to its subparser."""
-    settle_.add_argument("ids", type=int, nargs="+", metavar="ID", help="candidate ids")
-    settle_.set_defaults(command="junk settle")
 
 
 def _junk_cut_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:

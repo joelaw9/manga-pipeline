@@ -14,12 +14,11 @@ from manga_pipeline import cli, config, db, workflow
 from manga_pipeline.junk import badges, cut, decision_store, ocr, question_store, staff_credits
 
 from tests.builders import config_file
-from tests.test_junk_stage import Site, panels_cbz
+from tests.test_junk_stage import Site
 from tests.timing import budget
 
 FIX = Path(__file__).parent / "fixtures_pages" / "junk" / "s5_2_real_head_c0003"
 CROP = 111380
-PANELS = ["a", "b", "c", "d", "e", "f"]  # TEMP: imported by skipped tests/test_junk_review.py until PR 5.3
 
 
 def _banner_page(height=1800, width=400, *, y=100, banner_h=80, seed=1):
@@ -112,9 +111,6 @@ def _digest(out):
     return next(ln.split()[1] for ln in out.splitlines() if ln.startswith("digest: "))
 
 
-digest_of = _digest  # TEMP: imported by skipped tests/test_junk_check.py until PR 5.3
-
-
 def _seed_paint_decision(site, key, page_arr, box):
     tpl = badges.make(page_arr, box, page_arr.shape[1], (0, 0, 0))
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
@@ -164,6 +160,12 @@ def test_command_text_formats_all_options():
         cut.command_text(cut.parse("42:1", "100:200", "10,110,90,190", 7))
         == "junk cut 42:1 100:200 --box 10,110,90,190 --resolves 7"
     )
+
+
+def sheets_of(out):
+    out_paths = [Path(ln.split(" ", 1)[1]) for ln in out.splitlines() if ln.startswith("sheet: ")]
+    assert out_paths, out
+    return out_paths
 
 
 # ---------------------------------------------------------------- --seams
@@ -407,35 +409,3 @@ def test_exact_template_key_collision_with_paint_refuses_cleanly(site, run):
     assert after_dirs == before_dirs, "refused write must clean up its decided/ folder"
     with closing(db.connect(site.cfg)) as conn:
         assert db.one_row(conn, "SELECT count(*) FROM act")[0] == 1, "no orphan act committed"
-
-
-# ---------------------------------------------------------------- TEMP helpers for skipped tests/test_junk_review.py
-
-
-def real_head(site, number=2, series="Long"):
-    data = _cbz([np.asarray(Image.open(FIX / "strip.png").convert("RGB"))])
-    return _download_chapter(site, data, series=series, number=number)
-
-
-def oracle(chapter):
-    return [
-        f"{chapter}:{111830 - CROP}:{111847 - CROP}:keep",
-        f"{chapter}:{111751 - CROP}:{111787 - CROP}:keep",
-        f"{chapter}:{111612 - CROP}:{111684 - CROP}",
-    ]
-
-
-def panel_strip(site, panels, number=2, series="Long"):
-    return _download_chapter(site, panels_cbz(panels), series=series, number=number)
-
-
-def candidate_for(site: Site, _chapter: int, _start: int) -> tuple[int, dict[str, object]]:
-    del site
-    msg = "legacy candidate_for removed in PR 5.2 (test_junk_review.py ported in PR 5.3)"
-    raise NotImplementedError(msg)
-
-
-def sheets_of(out):
-    out_paths = [Path(ln.split(" ", 1)[1]) for ln in out.splitlines() if ln.startswith("sheet: ")]
-    assert out_paths, out
-    return out_paths

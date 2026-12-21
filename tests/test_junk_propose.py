@@ -15,6 +15,7 @@ from manga_pipeline.junk import (
     ml_scorer,
     ocr,
     propose,
+    propose_lookup,
     scan_store,
     segment,
 )
@@ -743,3 +744,59 @@ def test_leaf_wording_agreement_does_not_mask_inherited_children(tmp_path):
     assert all(r > 0.05 for r in seen_red), "inherited child 1 must never be masked out of leaf 0"
     assert seen_green, "leaf 0 must be OCR'd"
     assert all(g < 0.01 for g in seen_green), "own junk child 2 must stay masked out of leaf 0"
+
+
+@budget(load="fs")
+def test_retired_page_end_junk_in_prior_units_still_excludes_page_from_mid(tmp_path):
+    """Retired `page_end` junk bands passed via `prior_units` keep excluding their page from `mid`."""
+    p_norm = _blank_page(tmp_path, "n.png", 600, 852)
+    p_tall = _blank_page(tmp_path, "t.png", 600, 1120)
+    pages: list[canvas.CanvasPage] = []
+    top = 0
+    for i in range(8):
+        h = 1120 if i == 3 else 852
+        pages.append({"page": i, "w": 600, "h": h, "top": top, "th": h, "path": p_tall if i == 3 else p_norm})
+        top += h
+    ez = canvas.EndZones(2556, 4528, (0, 1, 2), (5, 6, 7))
+    cv = canvas.Canvas(600, top, tuple(pages), ez, None, "pages", 1.4)
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+
+    active_units: list[segment.Unit] = [
+        _unit(i, "leaf", (pages[i]["top"], pages[i]["top"] + 852), _sig(100 + i), page=i) for i in (0, 1, 2, 5, 6, 7)
+    ] + [
+        _unit(
+            10 + i,
+            "block",
+            (pages[i]["top"] + 1, pages[i]["top"] + 12),
+            _sig(200 + i),
+            page=i,
+            page_end="top",
+            y0=1,
+            y1=12,
+        )
+        for i in (0, 1, 2, 4, 5, 6, 7)
+    ]
+    retired_band = _unit(
+        99, "block", (pages[3]["top"], pages[3]["top"] + 240), _sig(999), page=3, page_end="top", y0=0, y1=240
+    )
+    retired_j = propose_lookup.Judgement(
+        nature="junk", determiner="human", decision_id=1, key_kind="signature", matched_by="own"
+    )
+
+    without = propose.run(cv, active_units, dec, propose.ProposeOptions(words=WORDS, series_aspects=[1.4]))
+    assert any("shape_outlier" in p.reasons for p in without.proposals.values()), (
+        "without prior_units, uncropped tall page 3 alone becomes mid and flags normal edge pages"
+    )
+
+    with_prior = propose.run(
+        cv,
+        active_units,
+        dec,
+        propose.ProposeOptions(
+            words=WORDS,
+            series_aspects=[1.4],
+            prior_units=(retired_band,),
+            prior_judgements={99: retired_j},
+        ),
+    )
+    assert not any("shape_outlier" in p.reasons for p in with_prior.proposals.values()), with_prior.proposals

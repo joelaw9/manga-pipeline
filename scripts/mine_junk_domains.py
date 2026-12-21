@@ -1,4 +1,4 @@
-"""Mine strictly pure junk scanlator/aggregator domains from decided block/probe `info.json` files (read-only).
+"""Mine strictly pure junk scanlator/aggregator domains from decided `info.json` files (read-only).
 
 Prints a Python tuple ready for review and paste into `manga_pipeline/junk/junk_domains.py`.
 Usage: python scripts/mine_junk_domains.py [--min-series 3]
@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from manga_pipeline import config, db
-from manga_pipeline.junk import auto_rules, candidates
+from manga_pipeline.junk import auto_rules, decision_store, question_store
 
 # Official platforms and generic social networks are never pure-junk domains (author social links stay).
 EXCLUDED_DOMAINS = frozenset(
@@ -46,30 +46,33 @@ def _load_text(decided_root: Path, cand_root: Path, row: db.Row) -> tuple[str, s
         dest = root / folder
         if (dest / "info.json").exists():
             try:
-                info = candidates.read_info(dest)
+                info = question_store.read_info(dest)
             except (OSError, ValueError):
                 return None
-            txt = info.get("text", "").strip()
+            if "text" not in info:
+                return None
+            txt = info["text"].strip()
             if not txt:
                 return None
-            return row["series_key"], row["verdict"], " ".join(txt.lower().split())
+            return str(row["series_key"]), str(row["nature"]), " ".join(txt.lower().split())
     return None
 
 
 def main() -> None:
-    """Write domains seen in >= min_series distinct series with 0 keeps on blocks or probes to stdout."""
+    """Write domains seen in >= min_series distinct series with 0 keeps on active non-search decisions to stdout."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--min-series", type=int, default=3)
     args = ap.parse_args()
     cfg = config.load()
     cand_root = config.abs_path(cfg["paths"]["candidates"])
-    decided_root = cand_root / "decided"
+    decided_root = cand_root / question_store.DECIDED
 
     with db.read_only(cfg) as conn:
         rows = conn.execute(
-            "SELECT series_key, kind, verdict, images FROM junk_decision "
-            "WHERE superseded_by IS NULL AND retired_by IS NULL "
-            "AND kind IN ('block', 'probe') AND images IS NOT NULL AND images != ''"
+            db.sql.SQL(
+                "SELECT series_key, nature, images FROM decision "
+                "WHERE {} AND found_by IS DISTINCT FROM 'search' AND images IS NOT NULL AND images <> ''"
+            ).format(decision_store.ACTIVE)
         ).fetchall()
 
     junk_ser: dict[str, set[str]] = defaultdict(set)
@@ -79,11 +82,13 @@ def main() -> None:
         for res in pool.map(loader, rows):
             if res is None:
                 continue
-            sk, verdict, text = res
+            sk, nature, text = res
+            if nature == "contains junk":
+                continue
             for tok in set(auto_rules.DOMAIN_TOKEN.findall(text)):
                 if tok in EXCLUDED_DOMAINS:
                     continue
-                (junk_ser if verdict == "junk" else keep_ser)[tok].add(sk)
+                (junk_ser if nature == "junk" else keep_ser)[tok].add(sk)
 
     pure = sorted(d for d, s in junk_ser.items() if len(s) >= args.min_series and not keep_ser[d])
     lines = [

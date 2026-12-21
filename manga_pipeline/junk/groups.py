@@ -1,11 +1,11 @@
-"""Groups of near-identical candidates in a review's listing, and their sheets (SPEC "Junk decisions", review).
+"""Groups of near-identical questions in a review's listing, and their sheets (SPEC "Junk decisions", review).
 
-Within 1 series and 1 signature kind, candidates whose keys are near (images.matches at GROUP_DISTANCE and
-GROUP_ASPECT) are linked, and the chains form groups (single link). A group of 2 or more is shown on sheets: grids of
-its members' unit images, each labelled with its candidate id, every sheet within the model's image bounds
-(SHEET_LONG_EDGE, SHEET_PIXELS) so it is read without being scaled down. Frames and logos are never grouped. A
-rest-of-card bundle's listed members (review.listed_bundles) are shown on sheets the same way, written with the groups'.
-Also the junk commands' scratch folders (scratch_folder): 1 per process, swept once SCRATCH_AGE old.
+Within 1 series and 1 `unit_kind`, signature questions whose keys are near (`images.matches` at `GROUP_DISTANCE` and
+`GROUP_ASPECT`) are linked, and the chains form groups (single link). A group of 2 or more is shown on sheets: grids
+of its members' unit images, each labelled with its question id, every sheet within the model's image bounds
+(`SHEET_LONG_EDGE`, `SHEET_PIXELS`) so it is read without being scaled down. Template/spot and wording questions are
+never grouped.
+Also the junk commands' scratch folders (`scratch_folder`): 1 per process, swept once `SCRATCH_AGE` old.
 """
 
 import os
@@ -16,8 +16,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from manga_pipeline import config, db, images
-from manga_pipeline.junk import candidates, store
+from manga_pipeline import config, images
+from manga_pipeline.junk import question_store
 
 GROUP_DISTANCE = 10  # the bulk converter's review.group_threshold
 GROUP_ASPECT = 0.10  # the bulk converter's review.group_aspect_tolerance
@@ -29,8 +29,18 @@ SCRATCH_AGE = 86400  # s: an earlier call's scratch folder older than this is re
 FOLDER_PREFIX = "review-"  # a review's sheets folder: <paths.candidates>/review-<review id>
 
 
-def near_groups(rows: Sequence[db.Row]) -> list[list[db.Row]]:
-    """Return the groups of 2 or more near candidates among rows, each in the rows' order, in order of first member."""
+def _parse_sig(r: question_store.QuestionRow) -> images.Signature | None:
+    if r.key_kind != "signature":
+        return None
+    try:
+        sig = images.sig_from_str(r.key_value)
+    except ValueError:
+        return None
+    return None if images.unsignable(sig) else sig
+
+
+def near_groups(rows: Sequence[question_store.QuestionRow]) -> list[list[question_store.QuestionRow]]:
+    """Return groups of 2+ near signature questions among `rows`, grouped by `(series_key, meta.unit_kind)`."""
     parent = list(range(len(rows)))
 
     def root(i: int) -> int:
@@ -39,15 +49,17 @@ def near_groups(rows: Sequence[db.Row]) -> list[list[db.Row]]:
             i = parent[i]
         return i
 
-    sigs = [images.sig_from_str(r["key"]) if r["kind"] in store.SIGNATURE_KINDS else None for r in rows]
+    sigs = [_parse_sig(r) for r in rows]
     for i, (a, sa) in enumerate(zip(rows, sigs, strict=True)):
+        if sa is None:
+            continue
         for j in range(i + 1, len(rows)):
             b, sb = rows[j], sigs[j]
-            if sa is None or sb is None or (a["series_key"], a["kind"]) != (b["series_key"], b["kind"]):
+            if sb is None or (a.series_key, a.meta.unit_kind) != (b.series_key, b.meta.unit_kind):
                 continue
             if images.matches(sa, sb, GROUP_DISTANCE, GROUP_ASPECT):
                 parent[root(j)] = root(i)
-    members: dict[int, list[db.Row]] = {}
+    members: dict[int, list[question_store.QuestionRow]] = {}
     for i, r in enumerate(rows):
         members.setdefault(root(i), []).append(r)
     return [g for g in members.values() if len(g) > 1]
@@ -58,9 +70,9 @@ def folder(cfg: config.Config, review_id: str) -> Path:
     return config.abs_path(cfg["paths"]["candidates"]) / f"{FOLDER_PREFIX}{review_id}"
 
 
-def _cell(cfg: config.Config, row: db.Row, image: str = "unit.png") -> Image.Image:
+def _cell(cfg: config.Config, row: question_store.QuestionRow, image: str = "unit.png") -> Image.Image:
     """Return a member's image (`unit.png` or `context.png`) in RGB."""
-    with Image.open(candidates.folder(cfg, row["folder"]) / image) as im:
+    with Image.open(question_store.folder(cfg, row.folder) / image) as im:
         return im.convert("RGB")
 
 
@@ -105,40 +117,35 @@ def tile_sheets(items: Sequence[tuple[Image.Image, str]], dest: Path, prefix: st
 
 
 def sheets(
-    cfg: config.Config, review_id: str, name: str, members: Sequence[db.Row], image: str = "unit.png"
+    cfg: config.Config,
+    review_id: str,
+    name: str,
+    members: Sequence[question_store.QuestionRow],
+    image: str = "unit.png",
 ) -> list[Path]:
-    """Write the sheets of members named `name` (group-<n>, bundle-<n>), <name>-<m>.png; return their paths in order.
-
-    Each sheet holds up to PER_ROW members a row, each under SHEET_LONG_EDGE / PER_ROW px wide and labelled with its
-    id; a new sheet starts when the next row would pass SHEET_LONG_EDGE or SHEET_PIXELS.
-    """
-    items = [(_cell(cfg, r, image), f"id {r['id']}") for r in members]
+    """Write the sheets of `members` named `name` (`group-<n>`), `<name>-<m>.png`; return their paths in order."""
+    items = [(_cell(cfg, r, image), f"id {r.id}") for r in members]
     return tile_sheets(items, folder(cfg, review_id), name)
 
 
 def write_sheets(
-    cfg: config.Config, review_id: str, named: Sequence[tuple[str, Sequence[db.Row], str]]
-) -> list[tuple[Sequence[db.Row], list[Path]]]:
-    """Write sheets for every `(name, members, image)` set of a review, its folder emptied first.
-
-    Returns each set's members with its sheets, in order.
-    """
-    shutil.rmtree(folder(cfg, review_id), ignore_errors=True)  # a second list in 1 review writes them anew
+    cfg: config.Config,
+    review_id: str,
+    named: Sequence[tuple[str, Sequence[question_store.QuestionRow], str]],
+) -> list[tuple[Sequence[question_store.QuestionRow], list[Path]]]:
+    """Write sheets for every `(name, members, image)` set of a review, its folder emptied first."""
+    shutil.rmtree(folder(cfg, review_id), ignore_errors=True)
     return [(members, sheets(cfg, review_id, name, members, image)) for name, members, image in named]
 
 
 def remove_all(cfg: config.Config) -> None:
-    """Remove every review's sheets: junk review runs it at its start and end (1 review in the fleet at a time)."""
+    """Remove every review's sheets: `junk review` runs it at its start and end (1 review in the fleet at a time)."""
     for sheets_folder in config.abs_path(cfg["paths"]["candidates"]).glob(f"{FOLDER_PREFIX}*"):
         shutil.rmtree(sheets_folder, ignore_errors=True)
 
 
 def scratch_folder(cfg: config.Config, name: str) -> Path:
-    """Return this process's scratch folder <paths.scratch>/<name>/<pid>, created.
-
-    Other calls' folders there older than SCRATCH_AGE are removed first; a folder another call removes meanwhile is
-    passed over (Windows: PermissionError while delete-pending).
-    """
+    """Return this process's scratch folder `<paths.scratch>/<name>/<pid>`, created; sweep folders > `SCRATCH_AGE`."""
     root = config.abs_path(cfg["paths"]["scratch"]) / name
     own = root / str(os.getpid())
     if root.exists():

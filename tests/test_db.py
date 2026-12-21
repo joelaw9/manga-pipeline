@@ -1314,7 +1314,7 @@ def test_junk_redesign_tables_and_junk_dossier_column_exist(tmp_path):
     with closing(db.connect(db_cfg(tmp_path))) as conn:
         assert tables(conn) >= REDESIGN_TABLES
         assert "question" in db.WORKFLOW_TABLES
-        assert "junk_candidate" in db.WORKFLOW_TABLES
+        assert "junk_candidate" not in db.WORKFLOW_TABLES
         col = conn.execute(
             """SELECT data_type FROM information_schema.columns
             WHERE table_schema = 'public' AND table_name = 'published_file' AND column_name = 'junk_dossier'"""

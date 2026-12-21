@@ -13,7 +13,7 @@ from contextlib import closing
 import pytest
 
 from manga_pipeline import archive, config, db, discovery, errors, kavita_link, retention, workflow
-from manga_pipeline.junk import candidates, review_run
+from manga_pipeline.junk import question_store, review_run
 
 from tests import base_cfg
 from tests.builders import WinFileNotFoundError, add_chapter, add_series, adopted, one, share_paths, site_cfg
@@ -123,7 +123,7 @@ def test_junk_review_records_an_unreachable_share_and_exits_quietly(tmp_path, mo
     def unreachable(_cfg, _conn):
         raise OSError(errno.EIO, "share gone")
 
-    monkeypatch.setattr(candidates, "cleanup", unreachable)
+    monkeypatch.setattr(question_store, "cleanup", unreachable)
     with closing(db.connect(cfg)) as conn:
         review_run.run(cfg, conn)
         result = one(conn, "SELECT value FROM meta WHERE key = 'junk-review.last_result'")

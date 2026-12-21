@@ -17,7 +17,7 @@ from manga_pipeline import (
     source_review,
     workflow,
 )
-from manga_pipeline.junk import candidates, review, store
+from manga_pipeline.junk import candidates, question_store, store
 from manga_pipeline.metadata import admit, check, covers, library
 from manga_pipeline.stages import confirm
 
@@ -41,17 +41,18 @@ def test_review_waiting_counts_count_only_waiting_junk_scans(tmp_path):
             now = db.now(conn)
             cid = db.one_row(
                 conn,
-                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                VALUES ('Alpha', 'page', 'k1', 'r', 'f1', %s) RETURNING id""",
+                """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at)
+                VALUES ('Alpha', 'signature', 'k1', '["r"]', 'f1', %s) RETURNING id""",
                 (now,),
             )[0]
             for ch in (c_waiting, c_convert, c_done, c_human):
                 conn.execute(
-                    """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
-                    VALUES (%s, %s, 'd', '{}', %s, %s)""",
-                    (ch, sid, now, json.dumps([cid])),
+                    """INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest,
+                        segment_version, document, questions, scanned_at)
+                    VALUES (%s, %s, 'Alpha', 'strip', 'd', 1, '{}', %s, %s)""",
+                    (ch, sid, json.dumps([cid]), now),
                 )
-        got = review.waiting_counts(conn, [cid, cid + 1])
+        got = question_store.waiting_counts(conn, [cid, cid + 1])
         assert got == {cid: 2}, "only not-done junk-stage chapters are counted, needs_human ones included"
 
 

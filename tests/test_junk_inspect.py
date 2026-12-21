@@ -2,7 +2,6 @@
 
 import errno
 import io
-import json
 import os
 import time
 import zipfile
@@ -13,17 +12,18 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import cli, config, db, images, retention
-from manga_pipeline.junk import candidates, groups, inspect_pages, review, sheet_draw, store
+from manga_pipeline.junk import decision_store, groups, inspect_pages, ocr, question_store, review, sheet_draw
 
 from tests import pages as fx
 from tests.builders import config_file, site_cfg
-from tests.test_junk_stage import Site, band_cbz, open_candidates
+from tests.test_junk_stage import Site, band_cbz, band_ocr, open_questions
 from tests.timing import budget
 from tests.world import cbz, logo_cbz
 
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
     return Site(tmp_path, monkeypatch)
 
 
@@ -31,14 +31,16 @@ def _sheets(out: str) -> list[Path]:
     return [Path(line.removeprefix("sheet: ")) for line in out.splitlines() if line.startswith("sheet: ")]
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-def test_inspect_chapter_renders_edge_and_middle_candidate_pages_and_marks_open_candidates(site, tmp_path, capsys):
-    """Without PAGE, draws edge non-cover pages unioned with any middle page matching an open candidate."""
+def test_inspect_chapter_renders_edge_and_middle_question_pages_and_marks_open_questions(
+    site, tmp_path, monkeypatch, capsys
+):
+    """Without PAGE, draws edge non-cover pages unioned with any middle page matching an open question."""
+    monkeypatch.setattr(ocr, "text", band_ocr)
     site.download("Alpha", 2, band_cbz("insp1", on=4, pages=9))
     site.parts()
     ((ch_id,),) = site.rows("SELECT id FROM chapter")
-    (cand,) = open_candidates(site)
+    (q,) = open_questions(site)
     stale_dir = config.abs_path(site.cfg["paths"]["scratch"]) / inspect_pages.SCRATCH / "old-pid"
     stale_dir.mkdir(parents=True)
     old_time = time.time() - groups.SCRATCH_AGE - 60
@@ -49,7 +51,7 @@ def test_inspect_chapter_renders_edge_and_middle_candidate_pages_and_marks_open_
     out = capsys.readouterr().out
     assert code == 0, out
     assert f"chapter {ch_id}: 9 pages (6 drawn)" in out, out
-    assert f"page 4: 600x1120 #{cand['id']}" in out, "middle band page is included and tagged with its #CID"
+    assert f"page 4: 600x1120 #{q.id}" in out, "middle band page is included and tagged with its #QID"
     for p in (0, 1, 6, 7, 8):
         assert f"  page {p}: " in out, out
     sheets = _sheets(out)
@@ -63,25 +65,25 @@ def test_inspect_chapter_renders_edge_and_middle_candidate_pages_and_marks_open_
     assert not stale_dir.exists(), "manual scratch folders older than 24h are swept"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-def test_inspect_single_page_renders_page_with_neighbours(site, tmp_path, capsys):
+def test_inspect_single_page_renders_page_with_neighbours(site, tmp_path, monkeypatch, capsys):
     """With PAGE, renders page PAGE among its neighbours boxed red (including 0 and last-page boundaries)."""
+    monkeypatch.setattr(ocr, "text", band_ocr)
     site.download("Alpha", 2, band_cbz("insp2", on=4, pages=8))
     site.parts()
     ((ch_id,),) = site.rows("SELECT id FROM chapter")
-    (cand,) = open_candidates(site)
+    (q,) = open_questions(site)
 
     cfg_path = str(config_file(tmp_path, site.cfg))
     code = cli.main(["--config", cfg_path, "junk", "inspect", str(ch_id), "4"])
     out = capsys.readouterr().out
     assert code == 0, out
     assert f"chapter {ch_id}: 8 pages (page 4 with neighbours)" in out, out
-    assert f"  page 4: 600x1120 #{cand['id']}" in out, out
+    assert f"  page 4: 600x1120 #{q.id}" in out, out
     (sheet,) = _sheets(out)
     assert sheet.name == f"inspect-{ch_id}-p4.png"
     with Image.open(sheet) as im:
-        assert im.width <= candidates.UNIT_WIDTH
+        assert im.width <= question_store.UNIT_WIDTH
         assert im.getpixel((im.width // 2, 1)) == sheet_draw.RED, "target page boxed red among neighbours"
 
     for edge_page in (0, 7):
@@ -116,10 +118,10 @@ def test_inspect_uses_retention_original_when_download_is_gone_and_skips_retenti
     assert "no usable download" in err, "null content_digest skips retention.find"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_inspect_under_review_writes_to_review_folder_enforces_scope_and_cleans_up(site, tmp_path, monkeypatch, capsys):
     """Inside a review, enforces listed-series scope, handles null rules_key, writes to review folder, cleans up."""
+    monkeypatch.setattr(ocr, "text", band_ocr)
     site.download("Alpha", 2, band_cbz("rev1", on=3))
     site.download("Beta", 2, cbz(seed="rev2"))
     site.parts()
@@ -152,9 +154,9 @@ def test_inspect_under_review_writes_to_review_folder_enforces_scope_and_cleans_
     code = cli.main(["--config", cfg_path, "junk", "inspect", str(rows["Beta"])])
     err = capsys.readouterr().err
     assert code == 2, err
-    assert "listed no candidate" in err, err
+    assert "listed no question" in err, err
 
-    # Outside review, null rules_key series succeeds with 0 candidates mapped
+    # Outside review, null rules_key series succeeds with 0 questions mapped
     monkeypatch.delenv(review.REVIEW_ID_VARIABLE)
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         conn.execute("UPDATE series SET folder = NULL, rules_key = NULL WHERE name = 'Beta'")
@@ -222,74 +224,25 @@ def test_inspect_refuses_no_db_unknown_chapter_empty_cover_only_out_of_range_pag
     _assert_refused(str(config_file(unbuilt_dir, unbuilt)), capsys, str(ch_id), needle="no database")
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-def test_inspect_handles_logo_split_strip_and_stale_scans_and_reraises_share_errors(site, monkeypatch):
-    """Logo matching works; stale, split, and strip junk_scan rows never crash; share OSErrors re-raise."""
+def test_inspect_handles_spot_missing_scan_and_reraises_share_errors(site, monkeypatch):
+    """Spot question matching works; missing scan never crashes; share OSErrors re-raise."""
     site.download("Logo", 2, logo_cbz("logo1", pages=8, at=3))
     site.download("Alpha", 2, band_cbz("scan1", on=3))
     site.parts()
     by_series = dict(site.rows("SELECT s.name, c.id FROM chapter c JOIN series s ON s.id = c.series_id"))
     logo_ch, ch_id = by_series["Logo"], by_series["Alpha"]
-    (logo_cid,) = [c["id"] for c in open_candidates(site) if c["kind"] == "logo"]
+    (spot_q,) = [q for q in open_questions(site) if q.series_key == "Logo"]
 
-    # Middle-page logo candidate is included and tagged via asymmetric store.matches(stored, unit)
     logo_lines = inspect_pages.inspect_chapter(site.cfg, logo_ch, None)
-    assert any("page 3:" in line and f"#{logo_cid}" in line for line in logo_lines), logo_lines
+    assert any("page 3:" in line and f"#{spot_q.id}" in line for line in logo_lines), logo_lines
 
-    # Stale scan (content_digest mismatch) — middle candidate page 3 is not included
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE junk_scan SET content_digest = 'stale' WHERE chapter_id = %s", (ch_id,))
+        conn.execute("DELETE FROM scan WHERE chapter_id = %s", (ch_id,))
     lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
     assert any(line.startswith("sheet: ") for line in lines), lines
     assert not any("page 3:" in line for line in lines), lines
 
-    # Split page scan (no edges/bands keys)
-    split_scan = json.dumps({"layout": "pages", "split": True, "pages": None, "marks": []})
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute(
-            "UPDATE junk_scan SET content_digest = (SELECT content_digest FROM chapter WHERE id = %s), scan = %s"
-            " WHERE chapter_id = %s",
-            (ch_id, split_scan, ch_id),
-        )
-    lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
-    assert any(line.startswith("sheet: ") for line in lines), lines
-    assert not any("page 3:" in line for line in lines), lines
-
-    # Stitched scan whose offered band on page 3 is the open candidate's unit: it is listed
-    (band_key,) = [c["key"] for c in open_candidates(site) if c["kind"] == "band"]
-    offered = {"edges": [], "bands": {"3": [{"sig": band_key}]}, "sizes": {"3": [100, 142]}}
-    stitched = json.dumps(
-        {
-            "layout": "pages",
-            "split": True,
-            "pages": None,
-            "marks": [],
-            "badge_keys": [],
-            "badges": [],
-            "badge_skipped": [],
-            "offers": offered,
-        }
-    )
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE junk_scan SET scan = %s WHERE chapter_id = %s", (stitched, ch_id))
-    lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
-    assert any("page 3:" in line for line in lines), lines
-
-    # Strip scan with matching series_conversion.layout = 'strip' so current_scan returns it
-    strip_scan = json.dumps({"layout": "strip", "marks": []})
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute(
-            "UPDATE series_conversion SET layout = 'strip'"
-            " WHERE series_id = (SELECT series_id FROM chapter WHERE id = %s)",
-            (ch_id,),
-        )
-        conn.execute("UPDATE junk_scan SET scan = %s WHERE chapter_id = %s", (strip_scan, ch_id))
-    lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
-    assert any(line.startswith("sheet: ") for line in lines), lines
-    assert not any("page 3:" in line for line in lines), lines
-
-    # Share error during archive read re-raises OSError (not swallowed into Refused)
     def raise_share(*_a, **_kw):
         raise OSError(errno.EIO, "share dropped")
 
@@ -318,10 +271,9 @@ def test_a_scratch_folder_sweeps_other_calls_old_folders_only(tmp_path):
     assert stray.exists(), "only folders are swept"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-def test_inspect_draws_and_tags_open_candidate_on_activated_reserve_page(site):
-    """When p0 drops and activates reserve p2 as an open candidate, `junk inspect` draws and tags page 2."""
+def test_inspect_draws_and_tags_open_question_on_activated_reserve_page(site):
+    """When p0 drops and activates reserve p2 as an open question, `junk inspect` draws and tags page 2."""
     ims = [fx.manga_page((600, 852), seed=i + 1, noise=3) for i in range(8)]
     ims[2] = fx.manga_page((450, 852), seed=99, noise=3)  # off-width reserve p2
     buf = io.BytesIO()
@@ -334,25 +286,18 @@ def test_inspect_draws_and_tags_open_candidate_on_activated_reserve_page(site):
     p0_sig = images.junk_key(ims[0])
     assert p0_sig is not None
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        at = db.now(conn)
-        act = store.new_act(conn, "test", at)
-        store.write(
+        decision_store.upsert(
             conn,
-            [
-                {
-                    "series_key": "Alpha",
-                    "kind": "page",
-                    "key": p0_sig,
-                    "verdict": "junk",
-                    "decider": "human",
-                    "decided_at": at,
-                    "source": "t",
-                }
-            ],
-            act,
+            decision_store.DecisionWrite(
+                series_key="Alpha",
+                nature="junk",
+                determiner="human",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec("signature", p0_sig),),
+            ),
         )
     site.parts()
     ((ch_id,),) = site.rows("SELECT id FROM chapter")
-    (cand,) = open_candidates(site)
+    (q,) = open_questions(site)
     lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
-    assert any(f"page 2: 450x852 #{cand['id']}" in line for line in lines), lines
+    assert any(f"page 2: 450x852 #{q.id}" in line for line in lines), lines
