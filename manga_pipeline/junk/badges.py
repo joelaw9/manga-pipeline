@@ -21,7 +21,7 @@ Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 
 import base64
 import io
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Self
@@ -354,12 +354,19 @@ class Finds(NamedTuple):
     skipped: list[Match]
 
 
-def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> Finds:
+def find(
+    rgb: NDArray[np.uint8],
+    badges: Sequence[Badge],
+    width: int,
+    *,
+    cut_indices: Collection[int] = (),
+) -> Finds:
     """Return the badges found on a page (RGB) of a chapter `width` wide, best first.
 
     Box badges are searched first, then shape badges, each group in the order given, each badge's candidates best
     first. A box match never overlaps (tight boxes) a box match found or skipped before it; a shape match's mask never
     shares a pixel with an earlier match's (a box match's tight box, a shape match's mask, a skipped one's too).
+    Indices in `cut_indices` (remembered cuts) bypass `_mark_paint` returning None so the placement is still returned.
     """
     page = luma(rgb)
     h, w = page.shape
@@ -401,7 +408,9 @@ def find(rgb: NDArray[np.uint8], badges: Sequence[Badge], width: int) -> Finds:
             fill, frac = _ring_fill(rgb, _grown(tight, PAD, w, h))
             paint = _mark_paint(page, b, tight, _luma_of(fill))
             if paint is None:
-                continue
+                if i not in cut_indices:
+                    continue
+                paint = (tight, "")
             m = Match(i, tight, paint[0], badge.fill or fill, frac, delta, corr, paint[1], flat=True, shape=False)
             (skipped if _on_art(badge, frac) else found).append(m)
             taken[by : by + th, bx : bx + tw] = True

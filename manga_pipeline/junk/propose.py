@@ -71,6 +71,10 @@ class NeedsHumanError(Exception):
     """Raised when RapidOCR emits a NUL byte (chr 0) on a unit."""
 
 
+class NonConvergenceError(Exception):
+    """Raised when wording re-lookup fails to converge within `MAX_CONVERGE_ROUNDS`."""
+
+
 class UnitEvidence(NamedTuple):
     """Lazy evidence extracted for 1 masked unit or spot (plus untrimmed `band_metrics` on `page_end` blocks)."""
 
@@ -114,6 +118,9 @@ class ProposeOptions(NamedTuple):
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
     evidence_cache: Mapping[int, UnitEvidence] | None = None
     unit_is_reserve: Callable[[segment.Unit], bool] | None = None
+    precomputed_extras: propose_lookup.PageScanExtras | None = None
+    prior_judgements: Mapping[int, propose_lookup.Judgement] | None = None
+    prior_credit_start: int | None = None
 
 
 class ProposeResult(NamedTuple):
@@ -373,7 +380,13 @@ def _cheap_reasons(
     """Compute all 7 cheap proposal reasons plus undecided spots (pure over `lookup`)."""
     reasons: dict[int, list[str]] = {}
     judgements = lookup.judgements
-    credit_start = lookup.repeating.credit_start
+    cur_cs = lookup.repeating.credit_start
+    if opts.prior_credit_start is None:
+        credit_start = cur_cs
+    elif cur_cs is None:
+        credit_start = opts.prior_credit_start
+    else:
+        credit_start = min(opts.prior_credit_start, cur_cs)
 
     for u in units:
         if u["id"] in judgements:
@@ -843,6 +856,67 @@ def _collect_needed_evidence(
     return changed
 
 
+def _merge_prior(
+    judgements: dict[int, propose_lookup.Judgement],
+    active_ids: Container[int],
+    prior: Mapping[int, propose_lookup.Judgement] | None,
+) -> dict[int, propose_lookup.Judgement]:
+    if not prior:
+        return judgements
+    merged = dict(judgements)
+    for uid, j in prior.items():
+        if uid in active_ids and uid not in merged:
+            merged[uid] = j
+    return merged
+
+
+def _initial_lookup(
+    cv: canvas.Canvas,
+    units: Sequence[segment.Unit],
+    decisions: decision_store.Decisions,
+    opts: ProposeOptions,
+    active_ids: Container[int],
+) -> propose_lookup.LookupResult:
+    if opts.precomputed_extras is None:
+        lookup_opts = propose_lookup.RunOptions(known_repeating=opts.known_repeating, modal_width=opts.modal_width)
+        lookup = propose_lookup.run(cv, units, decisions, lookup_opts)
+    else:
+        extras = opts.precomputed_extras
+        j_init = propose_lookup.lookup_units(units, extras, decisions)
+        margined = propose_lookup.find_margined_leaves(units)
+        parent_of, members_of = propose_lookup.build_hierarchy(units, extras)
+        rep = propose_lookup.compute_repeating_and_credit_start(units, j_init, known_repeating=opts.known_repeating)
+        lookup = propose_lookup.LookupResult(j_init, margined, parent_of, members_of, extras, rep)
+    merged = _merge_prior(lookup.judgements, active_ids, opts.prior_judgements)
+    if merged == lookup.judgements:
+        return lookup
+    rep = propose_lookup.compute_repeating_and_credit_start(units, merged, known_repeating=opts.known_repeating)
+    return propose_lookup.LookupResult(
+        merged, lookup.margined_leaves, lookup.parent_of, lookup.members_of, lookup.extras, rep
+    )
+
+
+def _apply_spot_evidence_reasons(
+    spots: Sequence[propose_lookup.Spot],
+    evidence: Mapping[int, UnitEvidence],
+    judgements: Mapping[int, propose_lookup.Judgement],
+    reasons: dict[int, list[str]],
+) -> None:
+    for s in spots:
+        sid = s["id"]
+        if sid in judgements:
+            continue
+        ev = evidence.get(sid)
+        if ev is None:
+            continue
+        if ev.domain_hit:
+            _add_reason(reasons, sid, REASON_DOMAIN)
+        if ev.qr_junk:
+            _add_reason(reasons, sid, REASON_QR)
+        if ev.text_hits:
+            _add_reason(reasons, sid, REASON_KEYWORD)
+
+
 def run(
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
@@ -850,22 +924,32 @@ def run(
     opts: ProposeOptions,
 ) -> ProposeResult:
     """Execute the full Phase 3.4 propose pass, converging masks and cheap reasons across wording re-lookup."""
-    lookup_opts = propose_lookup.RunOptions(known_repeating=opts.known_repeating, modal_width=opts.modal_width)
-    lookup = propose_lookup.run(cv, units, decisions, lookup_opts)
     by_id = {u["id"]: u for u in units}
+    base_active: set[int] = set(by_id)
+    if opts.precomputed_extras is not None:
+        base_active.update(p["id"] for p in opts.precomputed_extras.placements)
+        base_active.update(s["id"] for s in opts.precomputed_extras.spots)
+    lookup = _initial_lookup(cv, units, decisions, opts, base_active)
+    active_ids = set(by_id) | {p["id"] for p in lookup.extras.placements} | {s["id"] for s in lookup.extras.spots}
 
     skipped_ocr: set[int] = set()
     evidence: dict[int, UnitEvidence] = dict(opts.evidence_cache) if opts.evidence_cache else {}
     render_cache: dict[str, Image.Image] = {}
     native_cache: dict[str, Image.Image] = {}
     reasons: dict[int, list[str]] = {}
+    converged = False
 
     for _ in range(MAX_CONVERGE_ROUNDS):
+        skipped_ocr = set()
         reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
         ctx = _EvidenceContext(cv, by_id, lookup, opts, render_cache, native_cache)
         ev_changed = _collect_needed_evidence(ctx, units, reasons, evidence, skipped_ocr)
         wordings = {uid: (ev.wording, ev.unit_height) for uid, ev in evidence.items() if ev.wording is not None}
-        new_judgements = propose_lookup.lookup_units(units, lookup.extras, decisions, wordings=wordings)
+        new_judgements = _merge_prior(
+            propose_lookup.lookup_units(units, lookup.extras, decisions, wordings=wordings),
+            active_ids,
+            opts.prior_judgements,
+        )
         new_repeating = propose_lookup.compute_repeating_and_credit_start(
             units, new_judgements, known_repeating=opts.known_repeating
         )
@@ -874,11 +958,17 @@ def run(
             new_judgements, lookup.margined_leaves, lookup.parent_of, lookup.members_of, lookup.extras, new_repeating
         )
         if not ev_changed and not j_changed:
+            converged = True
             break
+
+    if not converged:
+        msg = f"propose failed to converge within {MAX_CONVERGE_ROUNDS} rounds"
+        raise NonConvergenceError(msg)
 
     reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
     undecided = [u for u in units if u["id"] not in lookup.judgements]
     _apply_evidence_reasons(undecided, evidence, decisions, opts, reasons)
+    _apply_spot_evidence_reasons(lookup.extras.spots, evidence, lookup.judgements, reasons)
     _filter_art_page_end(cv, units, evidence, lookup.judgements, reasons)
     _lift_margined_leaf_reasons(lookup.margined_leaves, lookup.judgements, reasons)
     proposals, suppressed = _suppress_parents(units, reasons, lookup.judgements, lookup.members_of)
