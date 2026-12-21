@@ -26,7 +26,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Iterable, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 
@@ -151,6 +151,18 @@ class SearchTemplate(NamedTuple):
     key_value: str
     badge: badges.Badge
     infill: bool
+    kind: Literal["paint", "cut"] = "paint"
+    pad_top: int = 0
+    pad_bottom: int = 0
+
+
+class _SearchGeometry(NamedTuple):
+    kind: Literal["paint", "cut"] = "paint"
+    fill: tuple[int, int, int] | None = None
+    shape: bool = False
+    infill: bool = False
+    pad_top: int = 0
+    pad_bottom: int = 0
 
 
 class _BinnedSig(NamedTuple):
@@ -229,13 +241,28 @@ def _best_row(rows: Iterable[DecisionRow]) -> DecisionRow | None:
     return items[0]
 
 
-def _parse_search_geometry(geometry: str | None) -> tuple[tuple[int, int, int] | None, bool, bool]:
-    """Parse `decision.geometry` for a `found_by='search'` paint template -> `(fill, shape, infill)`."""
+def _require_nonneg_int(val: "Json", label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        msg = f"{label} must be a non-negative integer, got {val!r}"
+        raise ValueError(msg)
+    return val
+
+
+def _parse_search_geometry(geometry: str | None) -> _SearchGeometry:
+    """Parse `decision.geometry` for a `found_by='search'` paint or cut template."""
     if geometry is None:
-        return None, False, False
+        return _SearchGeometry()
     raw: Json = json.loads(geometry)
     if not isinstance(raw, dict):
         msg = f"search template geometry must be a JSON object, got {type(raw).__name__}"
+        raise ValueError(msg)
+    kind = raw.get("kind", "paint")
+    if kind == "cut":
+        pad_top = _require_nonneg_int(raw.get("pad_top", 0), "cut geometry pad_top")
+        pad_bottom = _require_nonneg_int(raw.get("pad_bottom", 0), "cut geometry pad_bottom")
+        return _SearchGeometry(kind="cut", pad_top=pad_top, pad_bottom=pad_bottom)
+    if kind != "paint":
+        msg = f"search template geometry kind must be 'paint' or 'cut', got {kind!r}"
         raise ValueError(msg)
     raw_fill = raw.get("fill")
     fill: tuple[int, int, int] | None = None
@@ -255,16 +282,25 @@ def _parse_search_geometry(geometry: str | None) -> tuple[tuple[int, int, int] |
     if not isinstance(shape, bool) or not isinstance(infill, bool):
         msg = f"search template shape/infill must be bools, got shape={shape!r}, infill={infill!r}"
         raise ValueError(msg)
-    return fill, shape, infill
+    return _SearchGeometry(kind="paint", fill=fill, shape=shape, infill=infill)
 
 
 def parse_search_template(row: DecisionRow, key_value: str) -> SearchTemplate:
-    """Reconstruct a `SearchTemplate` (`badges.Badge` + `infill`) from a `found_by='search'` decision and key."""
-    fill, shape, infill = _parse_search_geometry(row.geometry)
-    fill_text = badges.RING_FILL if fill is None else ",".join(str(v) for v in fill)
-    suffix = f"|{badges.SHAPE}" if shape else ""
+    """Reconstruct a `SearchTemplate` (`badges.Badge` + geometry kind/pads/infill) from a search decision and key."""
+    geom = _parse_search_geometry(row.geometry)
+    fill_text = badges.RING_FILL if geom.fill is None else ",".join(str(v) for v in geom.fill)
+    suffix = f"|{badges.SHAPE}" if geom.shape else ""
     badge = badges.Badge.from_key(f"{key_value}|{fill_text}{suffix}")
-    return SearchTemplate(row, search_template_id(key_value), key_value, badge, infill)
+    return SearchTemplate(
+        row,
+        search_template_id(key_value),
+        key_value,
+        badge,
+        geom.infill,
+        kind=geom.kind,
+        pad_top=geom.pad_top,
+        pad_bottom=geom.pad_bottom,
+    )
 
 
 def _row_from_db(raw: db.Row) -> DecisionRow:
@@ -813,9 +849,9 @@ def _validate_template_key(w: DecisionWrite, key_value: str) -> None:
         if w.found_by == "spot":
             marks.Template.from_key(key_value)
         else:
-            fill, shape, _ = _parse_search_geometry(w.geometry)
-            fill_text = badges.RING_FILL if fill is None else ",".join(str(v) for v in fill)
-            suffix = f"|{badges.SHAPE}" if shape else ""
+            geom = _parse_search_geometry(w.geometry)
+            fill_text = badges.RING_FILL if geom.fill is None else ",".join(str(v) for v in geom.fill)
+            suffix = f"|{badges.SHAPE}" if geom.shape else ""
             badges.Badge.from_key(f"{key_value}|{fill_text}{suffix}")
     except (ValueError, OSError) as e:
         msg = f"invalid {w.found_by} template key: {e}"

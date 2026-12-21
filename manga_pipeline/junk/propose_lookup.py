@@ -47,7 +47,10 @@ class Placement(TypedDict):
     rows: tuple[int, int]
     fill: tuple[int, int, int]
     ring_frac: float
-    ground: Literal["plain", "art"]
+    ground: Literal["own", "plain", "art"]
+    tpl_kind: Literal["paint", "cut"]
+    pad_top: int
+    pad_bottom: int
     shape: bool
     mask: str
     flat: bool
@@ -129,11 +132,25 @@ REPEAT_LAST_MIN = 2  # same decision removing >= 2 last-zone own units marks a r
 def _make_placement(
     unit_id: int,
     cv: canvas.Canvas,
-    page: int,
+    lp: canvas.CanvasPage,
     m: badges.Match,
     tpl: decision_store.SearchTemplate,
 ) -> Placement:
-    r0, r1 = canvas.from_page_span(cv, page, m.tight[1], m.tight[3])
+    page = lp["page"]
+    if tpl.kind == "cut":
+        scale = lp["w"] / tpl.badge.width if tpl.badge.width > 0 else 1.0
+        spt = max(0, round(tpl.pad_top * scale))
+        spb = max(0, round(tpl.pad_bottom * scale))
+        ry0 = max(0, m.tight[1] - spt)
+        ry1 = min(lp["h"], m.tight[3] + spb)
+        if ry0 >= ry1:
+            ry0, ry1 = max(0, min(m.tight[1], lp["h"] - 1)), max(1, min(m.tight[3], lp["h"]))
+        r0, r1 = canvas.from_page_span(cv, page, ry0, ry1)
+        ground: Literal["own", "plain", "art"] = "own"
+    else:
+        spt, spb = 0, 0
+        r0, r1 = canvas.from_page_span(cv, page, m.tight[1], m.tight[3])
+        ground = "plain"
     return {
         "id": unit_id,
         "kind": "placement",
@@ -146,7 +163,10 @@ def _make_placement(
         "rows": (r0, r1),
         "fill": m.fill,
         "ring_frac": m.ring_frac,
-        "ground": "plain",
+        "ground": ground,
+        "tpl_kind": tpl.kind,
+        "pad_top": spt,
+        "pad_bottom": spb,
         "shape": m.shape,
         "mask": m.mask,
         "flat": m.flat,
@@ -155,7 +175,7 @@ def _make_placement(
     }
 
 
-def _innermost_parent(page: int, rows: tuple[int, int], units: Sequence[segment.Unit]) -> int | None:
+def innermost_parent(page: int, rows: tuple[int, int], units: Sequence[segment.Unit]) -> int | None:
     """Assign innermost strictly containing parent (`placement/spot -> block -> leaf`); straddlers get None."""
     r0, r1 = rows
     candidates: list[tuple[int, int, int]] = []
@@ -196,7 +216,7 @@ def _build_spots(
             tx0, ty0, tx1, ty1 = g["tight"]
             bx0, by0, bx1, by1 = g["box"]
             r0, r1 = canvas.from_page_span(cv, g["page"], ty0, ty1)
-            parent = _innermost_parent(g["page"], (r0, r1), units)
+            parent = innermost_parent(g["page"], (r0, r1), units)
             spot: Spot = {
                 "id": cur_id,
                 "kind": "spot",
@@ -233,7 +253,13 @@ def _match_page_badges(
     cur_id: int,
 ) -> tuple[list[Placement], list[badges.Found], int]:
     """Match search templates on 1 page RGB array and return `(placements, plain_found, next_id)`."""
-    finds = badges.find(rgb, [t.badge for t in scan.ordered_tpls], scan.width)
+    cut_indices = {i for i, t in enumerate(scan.ordered_tpls) if t.kind == "cut"}
+    badge_list = [t.badge for t in scan.ordered_tpls]
+    finds = (
+        badges.find(rgb, badge_list, scan.width, cut_indices=cut_indices)
+        if cut_indices
+        else badges.find(rgb, badge_list, scan.width)
+    )
     placements: list[Placement] = []
     plain_found: list[badges.Found] = []
     groups: tuple[tuple[Literal["plain", "art"], Sequence[badges.Match]], ...] = (
@@ -243,11 +269,12 @@ def _match_page_badges(
     for ground, matches in groups:
         for m in matches:
             tpl = scan.ordered_tpls[m.badge]
-            p = _make_placement(cur_id, scan.cv, lp["page"], m, tpl)
-            p["ground"] = ground
-            p["parent"] = _innermost_parent(lp["page"], p["rows"], scan.units)
+            p = _make_placement(cur_id, scan.cv, lp, m, tpl)
+            if tpl.kind != "cut":
+                p["ground"] = ground
+            p["parent"] = innermost_parent(lp["page"], p["rows"], scan.units)
             placements.append(p)
-            if ground == "plain":
+            if ground == "plain" and tpl.kind == "paint":
                 plain_found.append(badges.as_found(tpl.template_id, lp["page"], m))
             cur_id += 1
     return placements, plain_found, cur_id
@@ -429,10 +456,11 @@ def lookup_units(
     return judgements
 
 
-def _build_hierarchy(
+def build_hierarchy(
     units: Sequence[segment.Unit],
     extras: PageScanExtras,
 ) -> tuple[dict[int, int | None], dict[int, list[int]]]:
+    """Build `(parent_of, members_of)` maps across units, placements, and spots."""
     parent_of: dict[int, int | None] = {}
     members_of: dict[int, list[int]] = {}
     for u in units:
@@ -559,6 +587,6 @@ def run(
     extras = scan_page_extras(cv, units, search_tpls, modal_width=modal_width)
     judgements = lookup_units(units, extras, decisions, wordings=wordings)
     margined = find_margined_leaves(units)
-    parent_of, members_of = _build_hierarchy(units, extras)
+    parent_of, members_of = build_hierarchy(units, extras)
     repeating = compute_repeating_and_credit_start(units, judgements, known_repeating=known_repeating)
     return LookupResult(judgements, margined, parent_of, members_of, extras, repeating)
