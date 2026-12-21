@@ -151,6 +151,16 @@ def test_cleanup_blank_surviving_page_promotion_and_divide_ops(tmp_path: Path):
     assert res.kept_problem is None
     assert any(op["op"] == "remove_page" and op["page"] == 0 for op in res.edit["ops"])
 
+    # Exposed blank page behind a whole-page remove_rows outcome is dropped at Step 2 (T13).
+    blank = np.full((300, 400, 3), 255, dtype=np.uint8)
+    credit = _art_band(300, 400, val=60)
+    cv_exp, cs_exp = _canvas_and_seams(tmp_path, [p1, blank, credit], layout="pages")
+    full_rm: edit.RemoveRowsOp = {"op": "remove_rows", "page": 2, "rows": [0, 300], "cause": cause}
+    res_exp = cleanup.clean(cv_exp, cs_exp, [full_rm], [(600, 900)])
+    assert res_exp.kept_problem is None
+    removed_exp = {op["page"] for op in res_exp.edit["ops"] if op["op"] == "remove_page"}
+    assert removed_exp == {1, 2}, f"expected exposed blank page 1 dropped with credit page 2, got {removed_exp}"
+
     cv_st = canvas.Canvas(
         width=cv.width,
         height=cv.height,

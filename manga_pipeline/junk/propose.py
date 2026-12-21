@@ -120,6 +120,7 @@ class ProposeOptions(NamedTuple):
     unit_is_reserve: Callable[[segment.Unit], bool] | None = None
     precomputed_extras: propose_lookup.PageScanExtras | None = None
     prior_judgements: Mapping[int, propose_lookup.Judgement] | None = None
+    prior_credit_start: int | None = None
 
 
 class ProposeResult(NamedTuple):
@@ -379,7 +380,13 @@ def _cheap_reasons(
     """Compute all 7 cheap proposal reasons plus undecided spots (pure over `lookup`)."""
     reasons: dict[int, list[str]] = {}
     judgements = lookup.judgements
-    credit_start = lookup.repeating.credit_start
+    cur_cs = lookup.repeating.credit_start
+    if opts.prior_credit_start is None:
+        credit_start = cur_cs
+    elif cur_cs is None:
+        credit_start = opts.prior_credit_start
+    else:
+        credit_start = min(opts.prior_credit_start, cur_cs)
 
     for u in units:
         if u["id"] in judgements:

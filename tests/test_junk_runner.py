@@ -8,7 +8,18 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import images
-from manga_pipeline.junk import badges, decision_store, determine, marks, ocr, propose, propose_lookup, runner, segment
+from manga_pipeline.junk import (
+    badges,
+    cleanup,
+    decision_store,
+    determine,
+    marks,
+    ocr,
+    propose,
+    propose_lookup,
+    runner,
+    segment,
+)
 
 from tests.timing import budget
 
@@ -65,9 +76,11 @@ def test_runner_waiting_when_unit_proposed_and_undecided(tmp_path: Path):
     opts = _opts()._replace(words=words, ocr_fn=lambda _im: "join our discord server")
     res = runner.run_chapter(seg, dec, opts)
     assert res.status == "waiting"
+    assert res.rounds == 1
     assert res.dossier is None
     assert res.edit is None
     assert res.waiting_keys
+    assert any(kind == "wording" for kind, _ in res.waiting_keys)
 
 
 @budget(load="fs")
@@ -108,9 +121,10 @@ def test_runner_decided_junk_page_removed_and_keeps_other_page(tmp_path: Path):
 @budget(load="fs")
 def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tmp_path: Path):
     # Use a controlled `art` paint placement in ScanChapterResult to verify audit lifecycle deterministically.
-    # Keep a plain 240 region around the infill box while adding art elsewhere so page 0 is NOT dropped as blank_end.
+    # Keep a plain 240 region around the infill box with a dark mark inside and art elsewhere.
     p1_arr = np.full((120, 200, 3), 240, dtype=np.uint8)
     p1_arr[0:20, :] = _make_art(20, 200, seed=20)
+    p1_arr[42:50, 82:98] = 20
     p1, n1, s1 = _save_page(tmp_path, "001.png", p1_arr)
     p2, n2, s2 = _save_page(tmp_path, "002.png", _make_art(120, 200, seed=21))
     seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages", aspects=(0.6,))
@@ -201,6 +215,10 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
     assert res_aud.dossier.judged_units[audit.unit_no].resolution == "infilled"
     assert (scratch / f"1-1-{audit.unit_no}" / "before.png").is_file()
     assert (scratch / f"1-1-{audit.unit_no}" / "after.png").is_file()
+    # Verify images.paint_blank output was actually saved (after differs from before inside the mask).
+    before_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "before.png").convert("RGB"))
+    after_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "after.png").convert("RGB"))
+    assert not np.array_equal(before_arr, after_arr), "infill audit after.png must reflect painted pixels"
 
     # Removing page 0 suppresses the infill audit completely.
     leaf0 = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
@@ -215,6 +233,227 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
     assert res_rm.status == "done"
     assert res_rm.dossier is not None
     assert res_rm.dossier.infill_audits == ()
+
+
+@budget(load="fs")
+def test_runner_prunes_covered_spot_and_keeps_retired_sightings(tmp_path: Path):
+    # A spot inside a removed page must be pruned so the chapter finishes done, not stuck waiting.
+    p0, n0, s0 = _save_page(tmp_path, "001.png", _make_art(200, 200, seed=61))
+    p1, n1, s1 = _save_page(tmp_path, "002.png", _make_art(200, 200, seed=62))
+    seg = segment.segment_chapter([p0, p1], [n0, n1], [s0, s1], layout="pages", aspects=(1.0,))
+    leaf0 = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
+    rm_row = decision_store.DecisionRow(
+        id=60,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        written_by=None,
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index([rm_row], [(60, "signature", leaf0["signature"], None)]),
+        "s",
+    )
+    spot_key = _make_spot_key()
+    covered_spot: propose_lookup.Spot = {
+        "id": 1_000_400,
+        "kind": "spot",
+        "variant": 0,
+        "reps": (spot_key,),
+        "page": 0,
+        "tight": (40, 40, 80, 80),
+        "box": (36, 36, 84, 84),
+        "rows": (40, 80),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "template": spot_key,
+        "ground": "plain",
+        "parent": leaf0["id"],
+    }
+    extras = propose_lookup.PageScanExtras((), (covered_spot,), ((1_000_400,),), {})
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=extras,
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    res = runner.run_chapter(seg, dec, _opts()._replace(series_aspects=(1.0,)), scan=scan)
+    assert res.status == "done", f"covered spot must not stall chapter in waiting, got {res.status}"
+    assert any(s.key_kind == "signature" and s.key_value == leaf0["signature"] for s in res.sightings)
+
+
+@budget(load="fs")
+def test_runner_retired_content_block_stays_protected_from_inter_taken(tmp_path: Path, monkeypatch):
+    # Strip with a tall content block [0, 460) split by two inner junk cut placements [80, 120) and [130, 170).
+    # Keep [120, 130) uniform flat grey (skipped by segment) and [170, 420) >= BESIDE_HEIGHT_MAX so the run
+    # finishes `done` while asserting top_block's rows remain in cleanup's protected_ranges.
+    arr = np.full((520, 200, 3), 255, dtype=np.uint8)
+    arr[0:420, :] = _make_art(420, 200, seed=71)
+    arr[80:120, :] = 255
+    arr[90:110, 80:120] = 20
+    arr[120:130, :] = 128
+    arr[130:170, :] = 255
+    arr[140:160, 80:120] = 20
+    p, n, s = _save_page(tmp_path, "001.png", arr)
+    seg = segment.segment_chapter([p], [n], [s], layout="strip")
+    top_block = max((u for u in seg.units if u["kind"] == "block"), key=lambda u: u["rows"][1] - u["rows"][0])
+
+    luma = np.full((20, 40), 255, dtype=np.uint8)
+    bmask = np.zeros((20, 40), dtype=bool)
+    luma[2:18, 2:38] = 20
+    bmask[2:18, 2:38] = True
+    badge = badges.Badge(luma=luma, mask=bmask, width=200, fill=None, shape=False)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+
+    content_row = decision_store.DecisionRow(
+        id=70,
+        series_key="s",
+        nature="content",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        written_by=None,
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    cut_row = content_row._replace(
+        id=71,
+        nature="junk",
+        found_by="search",
+        geometry=json.dumps({"kind": "cut", "pad_top": 10, "pad_bottom": 10}),
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [content_row, cut_row],
+            [(70, "signature", top_block["signature"], None), (71, "template", raw_kv, None)],
+        ),
+        "s",
+    )
+    tpl = next(iter(dec.search_templates().values()))
+    p1: propose_lookup.Placement = {
+        "id": 1_000_500,
+        "kind": "placement",
+        "template_id": tpl.template_id,
+        "decision_id": 71,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 90, 120, 110),
+        "box": (80, 90, 120, 110),
+        "rows": (80, 120),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "own",
+        "tpl_kind": "cut",
+        "pad_top": 10,
+        "pad_bottom": 10,
+        "shape": False,
+        "mask": "",
+        "flat": True,
+        "infill": False,
+        "parent": top_block["id"],
+    }
+    p2: propose_lookup.Placement = {
+        **p1,
+        "id": 1_000_501,
+        "tight": (80, 140, 120, 160),
+        "box": (80, 140, 120, 160),
+        "rows": (130, 170),
+    }
+    extras = propose_lookup.PageScanExtras((p1, p2), (), (), {})
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=extras,
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    seen_protected: list[tuple[int, int]] = []
+    real_clean = cleanup.clean
+
+    def _spy_clean(cv, cs, ops, taken, opts=None):
+        if opts is not None:
+            seen_protected.extend(opts.protected_ranges)
+        return real_clean(cv, cs, ops, taken, opts)
+
+    monkeypatch.setattr(cleanup, "clean", _spy_clean)
+    res = runner.run_chapter(seg, dec, _opts(), scan=scan)
+    assert res.status == "done", f"expected done, got {res.status} ({res.waiting_keys})"
+    assert top_block["rows"] in seen_protected, "retired content block must stay in protected_ranges"
+    assert res.edit is not None
+    inter = [
+        op
+        for op in res.edit["ops"]
+        if op["op"] == "remove_rows" and op["cause"]["kind"] == "cleanup" and op["cause"]["reason"] == "inter_taken"
+    ]
+    assert inter == [], f"retired content block must stay protected from inter_taken, got {inter}"
+
+
+@budget(load="fs")
+def test_runner_preserves_credit_start_after_retiring_last_zone_junk(tmp_path: Path):
+    # Strip whose last zone holds decided junk block A, then a void > BESIDE_GAP_MAX, then undecided block C.
+    # Round 1 removes & retires A; Round 2 must still propose C via persisted credit_start (Neon #2).
+    arr = np.full((640, 200, 3), 255, dtype=np.uint8)
+    arr[0:180, :] = _make_art(180, 200, seed=81)
+    # Void [180, 360) -> both blocks below sit squarely in the 'last' zone (midpoint 320).
+    arr[360:420, :] = _make_art(60, 200, seed=82)  # block A (decided junk -> anchors credit_start)
+    # Void [420, 500) (80 px > BESIDE_GAP_MAX at 200 px width = 16 px)
+    arr[500:580, :] = _make_art(80, 200, seed=83)  # block C (undecided)
+    p, n, s = _save_page(tmp_path, "001.png", arr)
+    seg = segment.segment_chapter([p], [n], [s], layout="strip")
+    blocks = sorted((u for u in seg.units if u["kind"] == "block"), key=lambda u: u["rows"][0])
+    assert len(blocks) == 3, f"expected 3 strip blocks, got {[(b['id'], b['rows']) for b in blocks]}"
+    blk_a, blk_c = blocks[1], blocks[2]
+    assert blk_a["zone"] == "last"
+    assert blk_c["zone"] == "last"
+
+    junk_row = decision_store.DecisionRow(
+        id=80,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        written_by=None,
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index([junk_row], [(80, "signature", blk_a["signature"], None)]),
+        "s",
+    )
+    res = runner.run_chapter(seg, dec, _opts())
+    assert res.status == "waiting", f"block C must still be proposed via credit_start, got {res.status}"
+    assert ("signature", blk_c["signature"]) in res.waiting_keys
 
 
 @budget(load="fs")

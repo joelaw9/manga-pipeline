@@ -259,7 +259,7 @@ def _promote_blank_surviving_pages(
     blank: NDArray[np.bool_],
     page_heights: Mapping[int, int],
 ) -> edit.Edit:
-    """Promote any `pages` page exposed by `remove_rows` whose surviving rows are all blank (unless 0 pages remain)."""
+    """Promote any `pages` page exposed by `remove_rows` whose surviving rows are all blank; `kept_problem` checks 0."""
     if cv.layout != "pages":
         return ed
     removed_pages = {op["page"] for op in ed["ops"] if op["op"] == "remove_page"}
@@ -425,6 +425,9 @@ def clean(
 
     trim_ranges = _step_gutter_trim(cv, blank, taken_ranges)
     ops: list[edit.EditOp] = [*outcome_ops, *_project_rows_to_ops(cv, trim_ranges, "gap_trim")]
+    # Normalize Step 1 ops so whole-page `remove_rows` outcomes are promoted to `remove_page` before Step 2 (T13).
+    step1_ed = edit.normalize_ops(ops, page_heights, layout=cv.layout)
+    ops = list(step1_ed["ops"])
 
     initial_removed = {op["page"] for op in ops if op["op"] == "remove_page"}
     blank_ends = _step_blank_end_pages(cv, blank, initial_removed)

@@ -101,6 +101,10 @@ def test_parse_search_template_cut_and_validation():
     with pytest.raises(ValueError, match="paint"):
         decision_store.parse_search_template(bad_kind, raw_kv)
 
+    bad_shape_cut = _search_row(4, geometry={"kind": "cut", "shape": True, "pad_top": 2, "pad_bottom": 2})
+    with pytest.raises(ValueError, match="shape"):
+        decision_store.parse_search_template(bad_shape_cut, raw_kv)
+
 
 @budget(load="pure")
 def test_badges_find_bypasses_mark_paint_for_cut_indices():
@@ -280,3 +284,14 @@ def test_outcome_contains_junk_cleared_only_by_matching_resolves(tmp_path: Path)
     )
     assert res_match.resolutions[1].resolution is None
     assert res_match.kept_notes == []
+
+    # A straddling placement (rows start before u's rows[0]=20) must NOT clear contains junk.
+    p_straddle: propose_lookup.Placement = {**p_match, "rows": (10, 54)}
+    res_straddle = outcome.resolve(
+        cv,
+        [u],
+        propose_lookup.PageScanExtras((p_straddle,), (), (), {}),
+        {1: j_u, 100: j_pm},
+        outcome.ResolveOptions(decisions=dec_match),
+    )
+    assert res_straddle.resolutions[1].resolution == "kept"

@@ -248,6 +248,21 @@ def _require_nonneg_int(val: "Json", label: str) -> int:
     return val
 
 
+def _parse_paint_fill(raw_fill: "Json") -> tuple[int, int, int] | None:
+    if raw_fill is None:
+        return None
+    if not isinstance(raw_fill, list) or len(raw_fill) != images.RGB_CHANNELS:
+        msg = f"invalid search template fill: {raw_fill!r}"
+        raise ValueError(msg)
+    channels: list[int] = []
+    for v in raw_fill:
+        if not isinstance(v, int) or isinstance(v, bool) or not (0 <= v <= images.CHANNEL_MAX):
+            msg = f"invalid search template fill: {raw_fill!r}"
+            raise ValueError(msg)
+        channels.append(v)
+    return (channels[0], channels[1], channels[2])
+
+
 def _parse_search_geometry(geometry: str | None) -> _SearchGeometry:
     """Parse `decision.geometry` for a `found_by='search'` paint or cut template."""
     if geometry is None:
@@ -258,25 +273,16 @@ def _parse_search_geometry(geometry: str | None) -> _SearchGeometry:
         raise ValueError(msg)
     kind = raw.get("kind", "paint")
     if kind == "cut":
+        if raw.get("shape", False):
+            msg = "cut geometry cannot set shape=True"
+            raise ValueError(msg)
         pad_top = _require_nonneg_int(raw.get("pad_top", 0), "cut geometry pad_top")
         pad_bottom = _require_nonneg_int(raw.get("pad_bottom", 0), "cut geometry pad_bottom")
         return _SearchGeometry(kind="cut", pad_top=pad_top, pad_bottom=pad_bottom)
     if kind != "paint":
         msg = f"search template geometry kind must be 'paint' or 'cut', got {kind!r}"
         raise ValueError(msg)
-    raw_fill = raw.get("fill")
-    fill: tuple[int, int, int] | None = None
-    if raw_fill is not None:
-        if not isinstance(raw_fill, list) or len(raw_fill) != images.RGB_CHANNELS:
-            msg = f"invalid search template fill: {raw_fill!r}"
-            raise ValueError(msg)
-        channels: list[int] = []
-        for v in raw_fill:
-            if not isinstance(v, int) or isinstance(v, bool) or not (0 <= v <= images.CHANNEL_MAX):
-                msg = f"invalid search template fill: {raw_fill!r}"
-                raise ValueError(msg)
-            channels.append(v)
-        fill = (channels[0], channels[1], channels[2])
+    fill = _parse_paint_fill(raw.get("fill"))
     shape = raw.get("shape", False)
     infill = raw.get("infill", False)
     if not isinstance(shape, bool) or not isinstance(infill, bool):

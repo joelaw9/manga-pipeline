@@ -129,27 +129,35 @@ class RunOptions(NamedTuple):
 REPEAT_LAST_MIN = 2  # same decision removing >= 2 last-zone own units marks a repeating watermark
 
 
+def cut_row_span(tight: tuple[int, int, int, int], pad_top: int, pad_bottom: int, page_h: int) -> tuple[int, int]:
+    """Return clamped native pixel row span `[ry0, ry1)` for a remembered cut placement."""
+    ry0 = max(0, tight[1] - pad_top)
+    ry1 = min(page_h, tight[3] + pad_bottom)
+    if ry0 >= ry1:
+        msg = f"remembered cut span [{ry0}, {ry1}) is empty for page height {page_h}"
+        raise ValueError(msg)
+    return ry0, ry1
+
+
 def _make_placement(
     unit_id: int,
-    cv: canvas.Canvas,
+    scan: "_BadgeScan",
     lp: canvas.CanvasPage,
     m: badges.Match,
     tpl: decision_store.SearchTemplate,
 ) -> Placement:
     page = lp["page"]
     if tpl.kind == "cut":
-        scale = lp["w"] / tpl.badge.width if tpl.badge.width > 0 else 1.0
+        # Match badges.find's template scale factor (`scan.width / badge.width`) so padding aligns with `m.tight`.
+        scale = scan.width / tpl.badge.width if tpl.badge.width > 0 else 1.0
         spt = max(0, round(tpl.pad_top * scale))
         spb = max(0, round(tpl.pad_bottom * scale))
-        ry0 = max(0, m.tight[1] - spt)
-        ry1 = min(lp["h"], m.tight[3] + spb)
-        if ry0 >= ry1:
-            ry0, ry1 = max(0, min(m.tight[1], lp["h"] - 1)), max(1, min(m.tight[3], lp["h"]))
-        r0, r1 = canvas.from_page_span(cv, page, ry0, ry1)
+        ry0, ry1 = cut_row_span(m.tight, spt, spb, lp["h"])
+        r0, r1 = canvas.from_page_span(scan.cv, page, ry0, ry1)
         ground: Literal["own", "plain", "art"] = "own"
     else:
         spt, spb = 0, 0
-        r0, r1 = canvas.from_page_span(cv, page, m.tight[1], m.tight[3])
+        r0, r1 = canvas.from_page_span(scan.cv, page, m.tight[1], m.tight[3])
         ground = "plain"
     return {
         "id": unit_id,
@@ -269,12 +277,12 @@ def _match_page_badges(
     for ground, matches in groups:
         for m in matches:
             tpl = scan.ordered_tpls[m.badge]
-            p = _make_placement(cur_id, scan.cv, lp, m, tpl)
+            p = _make_placement(cur_id, scan, lp, m, tpl)
             if tpl.kind != "cut":
                 p["ground"] = ground
             p["parent"] = innermost_parent(lp["page"], p["rows"], scan.units)
             placements.append(p)
-            if ground == "plain" and tpl.kind == "paint":
+            if ground == "plain" or tpl.kind == "cut":
                 plain_found.append(badges.as_found(tpl.template_id, lp["page"], m))
             cur_id += 1
     return placements, plain_found, cur_id

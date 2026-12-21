@@ -273,8 +273,7 @@ def _resolve_cut_placement(
     tpl: decision_store.SearchTemplate,
 ) -> UnitResolution:
     lp, rgb = page_info
-    y0 = max(0, p["tight"][1] - p["pad_top"])
-    y1 = min(lp["h"], p["tight"][3] + p["pad_bottom"])
+    y0, y1 = propose_lookup.cut_row_span(p["tight"], p["pad_top"], p["pad_bottom"], lp["h"])
     ok, why = cut_rows_blank_outside_mask(rgb, y0, y1, p["tight"], tpl.badge.mask)
     if not ok:
         return _kept_res(p["id"], key, j, why or "non-blank pixels outside cut mask")
@@ -427,11 +426,25 @@ def _clear_resolved_contains_junk(
         u0, u1 = u["rows"]
         u_pages = {sp["page"] for sp in u["pages"]}
         matched = any(
-            resolves_id == res.decision_id and p_page in u_pages and p_rows[1] > u0 and p_rows[0] < u1
+            resolves_id == res.decision_id and p_page in u_pages and p_rows[0] >= u0 and p_rows[1] <= u1
             for resolves_id, p_page, p_rows in resolved_placements
         )
         if matched:
             resolutions[uid] = res._replace(resolution=None, note=None)
+
+
+def format_kept_notes(
+    resolutions: Mapping[int, UnitResolution],
+    by_id: Mapping[int, segment.Unit],
+    placements: Mapping[int, propose_lookup.Placement],
+    spots: Mapping[int, propose_lookup.Spot],
+) -> list[str]:
+    """Format 1 chapter note per `kept` resolution (`junk: kept <desc>: <reason>`, A6)."""
+    return [
+        f"junk: kept {_describe_unit(uid, by_id, placements, spots)}: {res.note or 'no safe resolution'}"
+        for uid, res in sorted(resolutions.items())
+        if res.resolution == "kept"
+    ]
 
 
 def _describe_unit(
@@ -531,11 +544,7 @@ def resolve(
     by_id = {u["id"]: u for u in units}
     p_by_id = {p["id"]: p for p in extras.placements}
     s_by_id = {s["id"]: s for s in extras.spots}
-    kept_notes = [
-        f"junk: kept {_describe_unit(uid, by_id, p_by_id, s_by_id)}: {res.note or 'no safe resolution'}"
-        for uid, res in sorted(st.resolutions.items())
-        if res.resolution == "kept"
-    ]
+    kept_notes = format_kept_notes(st.resolutions, by_id, p_by_id, s_by_id)
     return OutcomeResult(
         st.ops, st.resolutions, st.taken_ranges, st.non_repeating_taken, kept_notes, st.infill_candidates
     )

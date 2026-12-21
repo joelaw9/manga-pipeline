@@ -111,8 +111,13 @@ class _LoopState:
     seen_proposals: set[int] = field(default_factory=set)
     render_cache: dict[str, Image.Image] = field(default_factory=dict)
     native_cache: dict[str, Image.Image] = field(default_factory=dict)
-    last_sightings: tuple[scan_store.Sighting, ...] = ()
-    last_repeating: tuple[scan_store.Sighting, ...] = ()
+    last_sightings: list[scan_store.Sighting] = field(default_factory=list)
+    last_repeating: list[scan_store.Sighting] = field(default_factory=list)
+    seen_sightings: set[scan_store.Sighting] = field(default_factory=set)
+    seen_repeating: set[scan_store.Sighting] = field(default_factory=set)
+    credit_start: int | None = None
+    all_units_by_id: dict[int, segment.Unit] = field(default_factory=dict)
+    all_spots_by_id: dict[int, propose_lookup.Spot] = field(default_factory=dict)
     final_proposals: dict[int, propose.Proposal] = field(default_factory=dict)
 
 
@@ -131,17 +136,29 @@ def _lone_junction_pages(seg: segment.SegmentResult) -> frozenset[int]:
     return frozenset(j["page_after"] for j in seg.canvas_seams.junctions if not j["agreed"])
 
 
+def _is_covered(rows: tuple[int, int], merged_taken: Sequence[tuple[int, int]]) -> bool:
+    r0, r1 = rows
+    return any(a <= r0 and r1 <= b for a, b in merged_taken)
+
+
 def _reparent_overlays(
     extras: propose_lookup.PageScanExtras,
     active_units: Sequence[segment.Unit],
+    merged_taken: Sequence[tuple[int, int]] = (),
 ) -> propose_lookup.PageScanExtras:
     placements: list[propose_lookup.Placement] = [
         {**p, "parent": propose_lookup.innermost_parent(p["page"], p["rows"], active_units)} for p in extras.placements
     ]
     spots: list[propose_lookup.Spot] = [
-        {**s, "parent": propose_lookup.innermost_parent(s["page"], s["rows"], active_units)} for s in extras.spots
+        {**s, "parent": propose_lookup.innermost_parent(s["page"], s["rows"], active_units)}
+        for s in extras.spots
+        if not _is_covered(s["rows"], merged_taken)
     ]
-    return propose_lookup.PageScanExtras(tuple(placements), tuple(spots), extras.spot_groups, extras.text_features)
+    surviving_spot_ids = {s["id"] for s in spots}
+    spot_groups = tuple(
+        kept for g in extras.spot_groups if (kept := tuple(sid for sid in g if sid in surviving_spot_ids))
+    )
+    return propose_lookup.PageScanExtras(tuple(placements), tuple(spots), spot_groups, extras.text_features)
 
 
 def _merge_taken(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -204,23 +221,29 @@ def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]
         by_id[copy_u["id"]] = copy_u
 
     merged_all = _merge_taken(state.all_taken)
-    existing_block_rows = {u["rows"] for u in out_units if u["kind"] == "block"}
+    existing_by_rows: dict[tuple[int, int], int] = {u["rows"]: u["id"] for u in out_units if u["kind"] == "block"}
     next_id = _next_unit_id(out_units, state.retired_ids)
     for lo, hi in _merge_taken(affected_regions):
         remainders = segment.resegment_range(
             state.seg, (lo, hi), next_id=next_id, taken=merged_all, cache=state.render_cache
         )
+        skipped_remap: dict[int, int] = {}
         for rem in remainders:
-            if rem["rows"] in existing_block_rows:
-                continue
-            existing_block_rows.add(rem["rows"])
-            out_units.append(rem)
-            by_id[rem["id"]] = rem
-            if rem["parent"] is not None and rem["parent"] in by_id:
-                by_id[rem["parent"]]["members"].append(rem["id"])
             next_id = max(next_id, rem["id"] + 1)
+            if rem["rows"] in existing_by_rows:
+                skipped_remap[rem["id"]] = existing_by_rows[rem["rows"]]
+                continue
+            unit_rem: segment.Unit = (
+                {**rem, "parent": skipped_remap[rem["parent"]]} if rem["parent"] in skipped_remap else rem
+            )
+            existing_by_rows[unit_rem["rows"]] = unit_rem["id"]
+            out_units.append(unit_rem)
+            by_id[unit_rem["id"]] = unit_rem
+            state.all_units_by_id[unit_rem["id"]] = unit_rem
+            if unit_rem["parent"] is not None and unit_rem["parent"] in by_id:
+                by_id[unit_rem["parent"]]["members"].append(unit_rem["id"])
     state.active_units = out_units
-    state.extras = _reparent_overlays(state.extras, state.active_units)
+    state.extras = _reparent_overlays(state.extras, state.active_units, merged_all)
 
 
 def _cause_to_json(cause: edit_mod.Cause | edit_mod.MergeCause | edit_mod.DivideCause) -> dict[str, Json]:
@@ -266,21 +289,27 @@ def _waiting_keys(
     proposals: Mapping[int, propose.Proposal],
     active_units: Sequence[segment.Unit],
     extras: propose_lookup.PageScanExtras,
+    evidence: Mapping[int, propose.UnitEvidence],
 ) -> tuple[tuple[str, str], ...]:
     by_id = {u["id"]: u for u in active_units}
     s_by_id = {s["id"]: s for s in extras.spots}
     keys_out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for uid in sorted(proposals):
-        if (u := by_id.get(uid)) is not None:
-            pair = ("signature", u["signature"])
-        elif (s := s_by_id.get(uid)) is not None:
-            pair = ("template", s["template"])
-        else:
-            continue
+
+    def _add(pair: tuple[str, str]) -> None:
         if pair not in seen:
             seen.add(pair)
             keys_out.append(pair)
+
+    for uid in sorted(proposals):
+        if (u := by_id.get(uid)) is not None:
+            _add(("signature", u["signature"]))
+        elif (s := s_by_id.get(uid)) is not None:
+            _add(("template", s["template"]))
+        else:
+            continue
+        if (ev := evidence.get(uid)) is not None and ev.wording is not None:
+            _add(("wording", ev.wording))
     return tuple(keys_out)
 
 
@@ -305,7 +334,7 @@ def _render_infill_audits(
     drafts: list[dossier_store.InfillAuditDraft] = []
     files: list[tuple[Path, str]] = []
     for uid, cand in sorted(state.infill_candidates.items()):
-        if (cand.page, cand.box, uid) not in surviving_keys:
+        if (cand.page, tuple(cand.box), uid) not in surviving_keys:
             continue
         unit_no = unit_no_by_id.get(uid)
         lp = next((p for p in state.seg.cv.pages if p["page"] == cand.page), None)
@@ -317,8 +346,8 @@ def _render_infill_audits(
             state.native_cache[lp["path"]] = im
         x0, y0, x1, y1 = cand.box
         before = im.crop((x0, y0, x1, y1)).convert("RGB")
-        painted = np.array(im.convert("RGB"), copy=True)
-        images.paint_blank(painted, list(cand.box), [0, 0, 0], cand.mask, flat=False)
+        # images.paint_blank returns a painted copy and does not mutate its input array.
+        painted = images.paint_blank(np.asarray(im.convert("RGB")), list(cand.box), [0, 0, 0], cand.mask, flat=False)
         after = Image.fromarray(painted[y0:y1, x0:x1], "RGB")
         rel = f"infill-audit/{opts.audit_folder_prefix}-{unit_no}"
         folder = opts.audit_scratch_dir / f"{opts.audit_folder_prefix}-{unit_no}"
@@ -386,9 +415,10 @@ def _build_dossier(
 
 
 def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
-    rows_by_id: dict[int, tuple[int, int]] = {u["id"]: u["rows"] for u in state.active_units}
+    # Include retired units (e.g., content / contains-junk blocks split mid-loop) so D6 protection persists.
+    rows_by_id: dict[int, tuple[int, int]] = {uid: u["rows"] for uid, u in state.all_units_by_id.items()}
     rows_by_id.update({p["id"]: p["rows"] for p in state.extras.placements})
-    rows_by_id.update({s["id"]: s["rows"] for s in state.extras.spots})
+    rows_by_id.update({sid: s["rows"] for sid, s in state.all_spots_by_id.items()})
     return [
         rows_by_id[uid]
         for uid, res in state.all_resolutions.items()
@@ -396,14 +426,27 @@ def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
     ]
 
 
+def _accumulate_unique(
+    target: list[scan_store.Sighting],
+    seen: set[scan_store.Sighting],
+    items: Iterable[scan_store.Sighting],
+) -> None:
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            target.append(item)
+
+
 def _record_round_outcomes(
     state: _LoopState,
     det: determine.DetermineResult,
     out: outcome.OutcomeResult,
-) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]], bool]:
+    added_judgement = False
     for uid, j in det.judgements.items():
         if uid not in state.all_judgements:
             state.all_judgements[uid] = j
+            added_judgement = True
     new_taken: list[tuple[int, int]] = []
     new_non_rep: list[tuple[int, int]] = []
     rows_by_id: dict[int, tuple[int, int]] = {u["id"]: u["rows"] for u in state.active_units}
@@ -425,7 +468,7 @@ def _record_round_outcomes(
             state.all_resolutions[uid] = res
     for cand in out.infill_candidates:
         state.infill_candidates.setdefault(cand.unit_id, cand)
-    return new_taken, new_non_rep
+    return new_taken, new_non_rep, added_judgement
 
 
 def _run_round(state: _LoopState) -> bool:
@@ -449,15 +492,22 @@ def _run_round(state: _LoopState) -> bool:
         evidence_cache=state.evidence_cache,
         precomputed_extras=state.extras,
         prior_judgements=state.all_judgements,
+        prior_credit_start=state.credit_start,
     )
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     det = determine.apply_rules(
         state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
     )
     state.evidence_cache.update(p_res.evidence)
-    state.last_sightings = p_res.sightings
-    state.last_repeating = det.repeating.repeating_keys
+    _accumulate_unique(state.last_sightings, state.seen_sightings, p_res.sightings)
+    _accumulate_unique(state.last_repeating, state.seen_repeating, det.repeating.repeating_keys)
     state.known_repeating = list(dict.fromkeys([*state.known_repeating, *state.last_repeating]))
+    if det.repeating.credit_start is not None:
+        state.credit_start = (
+            det.repeating.credit_start
+            if state.credit_start is None
+            else min(state.credit_start, det.repeating.credit_start)
+        )
 
     out = outcome.resolve(
         state.seg.cv,
@@ -471,10 +521,7 @@ def _run_round(state: _LoopState) -> bool:
             native_cache=state.native_cache,
         ),
     )
-    new_taken, new_non_rep = _record_round_outcomes(state, det, out)
-    new_props = {
-        uid for uid in det.remaining_proposals if uid not in state.seen_proposals and uid not in state.all_judgements
-    }
+    new_taken, new_non_rep, added_judgement = _record_round_outcomes(state, det, out)
     state.seen_proposals.update(det.remaining_proposals)
     state.final_proposals = dict(det.remaining_proposals)
 
@@ -482,7 +529,7 @@ def _run_round(state: _LoopState) -> bool:
         state.all_taken.extend(new_taken)
         state.non_repeating_taken.extend(new_non_rep)
         _retire_and_resegment(state, new_taken)
-    return bool(new_taken or new_props or det.newly_unsuppressed_parents)
+    return bool(new_taken or added_judgement or det.newly_unsuppressed_parents)
 
 
 def scan_chapter(
@@ -490,7 +537,10 @@ def scan_chapter(
     decisions: decision_store.Decisions,
     opts: RunOptions,
 ) -> ScanChapterResult:
-    """Pass 1 (scan-only): scan overlays, extract initial Propose evidence/OCR, emit sightings, decide nothing."""
+    """Pass 1 (scan-only): scan overlays, extract initial Propose evidence/OCR, emit sightings, decide nothing.
+
+    Raises `propose.NonConvergenceError` or `propose.NeedsHumanError` for the caller (PR 4.5b) to report `needs_human`.
+    """
     search_tpls = list(decisions.search_templates().values())
     extras = propose_lookup.scan_page_extras(
         seg.cv,
@@ -558,6 +608,8 @@ def run_chapter(
         known_repeating=known_rep,
         lone_pages=_lone_junction_pages(seg),
         active_units=list(seg.units),
+        all_units_by_id={u["id"]: u for u in seg.units},
+        all_spots_by_id={s["id"]: s for s in extras.spots},
     )
     rounds_run = 0
     for round_no in range(1, opts.max_rounds + 1):
@@ -577,9 +629,9 @@ def run_chapter(
         return RunResult(
             status="waiting",
             rounds=rounds_run,
-            waiting_keys=_waiting_keys(state.final_proposals, state.active_units, state.extras),
-            sightings=state.last_sightings,
-            repeating_keys=state.last_repeating,
+            waiting_keys=_waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache),
+            sightings=tuple(state.last_sightings),
+            repeating_keys=tuple(state.last_repeating),
         )
 
     clean_res = cleanup.clean(
@@ -599,14 +651,17 @@ def run_chapter(
             rounds=rounds_run,
             edit=clean_res.edit,
             reason=clean_res.kept_problem,
-            sightings=state.last_sightings,
-            repeating_keys=state.last_repeating,
+            sightings=tuple(state.last_sightings),
+            repeating_keys=tuple(state.last_repeating),
         )
 
     kept_notes = tuple(
-        f"junk: kept unit {uid}: {res.note or 'no safe resolution'}"
-        for uid, res in sorted(state.all_resolutions.items())
-        if res.resolution == "kept"
+        outcome.format_kept_notes(
+            state.all_resolutions,
+            state.all_units_by_id,
+            {p["id"]: p for p in state.extras.placements},
+            state.all_spots_by_id,
+        )
     )
     dossier, audit_files = _build_dossier(state, clean_res.edit, rounds_run)
     return RunResult(
@@ -615,7 +670,7 @@ def run_chapter(
         edit=clean_res.edit,
         dossier=dossier,
         kept_notes=kept_notes,
-        sightings=state.last_sightings,
-        repeating_keys=state.last_repeating,
+        sightings=tuple(state.last_sightings),
+        repeating_keys=tuple(state.last_repeating),
         audit_files=audit_files,
     )
