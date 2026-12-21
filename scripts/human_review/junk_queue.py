@@ -80,6 +80,9 @@ class Listing(TypedDict):
     items: list[Card]
     chapters: list[HeldChapter]
     review_limit: int
+    subjects: list[str]
+    origins: list[str]
+    tags: list[str]
 
 
 class Outcome(TypedDict):
@@ -147,7 +150,14 @@ def listing(cfg: config.Config, conn: db.Connection) -> Listing:
                 "ready": hold and not listed_open,
             }
         )
-    return {"items": items, "chapters": chapters, "review_limit": limit}
+    return {
+        "items": items,
+        "chapters": chapters,
+        "review_limit": limit,
+        "subjects": list(decision_store.SUBJECTS),
+        "origins": list(decision_store.ORIGINS),
+        "tags": list(decision_store.FEEDBACK_TAGS),
+    }
 
 
 def freed(conn: db.Connection, chapter_ids: Sequence[int], limit: int) -> list[int]:
@@ -211,7 +221,7 @@ def decide(
     at = db.now(conn)
     single_key = {(p.verdict, p.subject, p.origin) for p in parsed}
     only = next(iter(single_key)) if len(single_key) == 1 else None
-    if only is not None and only[1] is None and only[2] is None:
+    if only is not None and only[1] is None and only[2] is None and not any(p.tags for p in parsed):
         decision_ids = review.decide(conn, ids, only[0], None, at)
     else:
         decision_ids = review.decide_batch(conn, parsed, None, at)

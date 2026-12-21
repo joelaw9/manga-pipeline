@@ -445,6 +445,13 @@ def md5(text: str) -> str:
     return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
 
 
+def unit_key(series_key: str, key_kind: object, digest: object, decision_id: int) -> Unit:
+    """Return a decision's canonical unit key, falling back to its decision id when keyless."""
+    if key_kind is not None and digest is not None:
+        return (series_key, str(key_kind), str(digest))
+    return (series_key, "decision", md5(str(decision_id)))
+
+
 def unit_id(unit: Unit) -> str:
     """Return a unit's id as the page and `marks.json` name it."""
     return md5("\0".join(unit))
