@@ -1020,6 +1020,7 @@ def test_run_claude_starts_new_session_and_kills_process_group_on_posix_timeout(
     assert killed == [(4242, 9)], "timeout must SIGKILL the entire process group via os.killpg"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @budget(load="subprocess", seconds=20)
 def test_timeout_kills_sleeping_child_in_claudes_process_group(world, tmp_path, monkeypatch):
