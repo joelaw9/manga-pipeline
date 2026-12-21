@@ -4,7 +4,8 @@ A slim builder in place of the bulk converter's planner: its route table and ren
 optimizer/plan_routes.py (volume covers and force_avif included), its page entry from optimizer/plan.py page_entry.
 
 Inputs: the download's measured pages (images.measure_pages), the extracted page files, the junk stage's edit
-(chapter_edit, checked by check_edit), the series' layout and page aspect, and the AVIF quality per encode group.
+(redesigned `edit.Edit`, or legacy `chapter_edit` temporarily during PR 4.5a), the series' layout and page aspect, and
+the AVIF quality per encode group.
 """
 
 import itertools
@@ -18,7 +19,7 @@ from typing import Literal, NamedTuple, TypedDict, final
 from manga_pipeline import archive, db, edit, images, strip
 from manga_pipeline.convert import pages as page_reads
 
-# LEGACY (dropped in PR 4.5b): re-exported so existing Phase 4 callers stay untouched in PR 4.5a.
+# LEGACY (dropped in PR 4.5b): re-exported via __all__ (avoids ruff F401/PLC0414) for existing Phase 4 callers.
 from manga_pipeline.junk.legacy_types import BandCrop, Blank, ChapterEdit, PageLayoutEdit, RemovedRange
 from manga_pipeline.replies import Json
 
@@ -571,6 +572,24 @@ def _strip_spec_from_ops(
     }
 
 
+def _mapped_surviving_spans(
+    page: EditPage,
+    laid: strip.LaidPage,
+    removed: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Map a kept page's surviving native rows to stack coords; raise `EditError` if rounding drops all rows."""
+    _, h = page["size"]
+    mapped = [
+        (laid["top"] + round(sy0 * laid["th"] / laid["h"]), laid["top"] + round(sy1 * laid["th"] / laid["h"]))
+        for sy0, sy1 in edit.surviving_row_spans(h, removed)
+    ]
+    mapped = [(s, e) for s, e in mapped if e > s]
+    if not mapped:
+        msg = f"edit remove_rows on split page {page['name']} leaves no row of the stack"
+        raise EditError(msg)
+    return mapped
+
+
 def _resliced_spec_from_ops(
     content: list[EditPage],
     dropped: set[int],
@@ -586,12 +605,7 @@ def _resliced_spec_from_ops(
     for q, p in zip(content, orig_laid, strict=True):
         if q["index"] in dropped:
             continue
-        _, h = q["size"]
-        for sy0, sy1 in edit.surviving_row_spans(h, rows_by_page.get(q["index"], ())):
-            s = p["top"] + round(sy0 * p["th"] / p["h"])
-            e = p["top"] + round(sy1 * p["th"] / p["h"])
-            if e > s:
-                raw_kept.append((s, e))
+        raw_kept.extend(_mapped_surviving_spans(q, p, rows_by_page.get(q["index"], ())))
     kept = _merge_row_spans(raw_kept)
     if not kept:
         raise NeedsHuman(DROPS_EVERY_PAGE)
@@ -600,8 +614,6 @@ def _resliced_spec_from_ops(
         h_i = sum(max(0, min(b, c1) - max(a, c0)) for a, b in kept)
         if h_i > 0:
             cuts.append(cuts[-1] + h_i)
-    if len(cuts) < strip.RESLICE_MIN_N:
-        raise NeedsHuman(DROPS_EVERY_PAGE)
     return {
         "width": orig_width,
         "pages": [{"name": q["name"], "top": p["top"], "th": p["th"]} for q, p in zip(content, orig_laid, strict=True)],
@@ -626,15 +638,7 @@ def _stitched_spec_from_ops(
     all_spans: list[tuple[int, int]] = []
     heights: list[strip.Size] = []
     for q, p in zip(kept_pages, laid, strict=True):
-        _, h = q["size"]
-        mapped = [
-            (p["top"] + round(sy0 * p["th"] / p["h"]), p["top"] + round(sy1 * p["th"] / p["h"]))
-            for sy0, sy1 in edit.surviving_row_spans(h, rows_by_page.get(q["index"], ()))
-        ]
-        mapped = [(s, e) for s, e in mapped if e > s]
-        if not mapped:
-            msg = f"edit remove_rows on split page {q['name']} leaves no row of the stack"
-            raise EditError(msg)
+        mapped = _mapped_surviving_spans(q, p, rows_by_page.get(q["index"], ()))
         all_spans.extend(mapped)
         heights.append((width, sum(e - s for s, e in mapped)))
     pl = strip.plan_pages([q["name"] for q in kept_pages], heights, page_aspect, pages_n=None)
@@ -709,12 +713,14 @@ def _edits_from_ops(
     by_index = {q["index"]: q for q in entries}
     content = [q for q in entries if not q["cover"]]
     dropped, rows_by_page, merges, divide_op, blanks = _collect_edit_ops(ch_edit, by_index)
-    out: PlannedEdits = {"drop": [], "crop": [], "join": [], "split": None, "strip": None, "blank": blanks}
+    if content and all(q["index"] in dropped for q in content):
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    drop_entries: list[Drop] = [{"page": by_index[i]["name"]} for i in sorted(dropped)]
+    out: PlannedEdits = {"drop": drop_entries, "crop": [], "join": [], "split": None, "strip": None, "blank": blanks}
     if layout.kind == "strip":
         if content:
             out["strip"] = _strip_spec_from_ops(content, dropped, rows_by_page, files[0].parent)
         return out
-    out["drop"] = [{"page": by_index[i]["name"]} for i in sorted(dropped)]
     out["join"] = [{"page": by_index[op["page"]]["name"], "sliver": by_index[op["sliver"]]["name"]} for op in merges]
     if divide_op is not None:
         out["split"] = _split_spec_from_ops(content, dropped, rows_by_page, divide_op["pages"], layout.page_aspect)
@@ -1195,15 +1201,10 @@ def reshaped(
         }
         for p in pages
     ]
-    split = _edits(entries, ch_edit, SeriesLayout("pages", page_aspect), [])["split"]
-    if "ops" in ch_edit:
-        if split is None:
-            return sum(1 for op in ch_edit["ops"] if op["op"] == "merge")
-        dropped = {op["page"] for op in ch_edit["ops"] if op["op"] == "remove_page"}
-        kept = sum(not q["cover"] and q["index"] not in dropped for q in entries)
-        return kept - (len(split["cuts"]) - 1)
+    planned = _edits(entries, ch_edit, SeriesLayout("pages", page_aspect), [])
+    split = planned["split"]
     if split is None:
-        return len(ch_edit["join"])
-    dropped = set(ch_edit["drop_pages"])
-    kept = sum(not q["cover"] and q["index"] not in dropped for q in entries)
+        return len(planned["join"])
+    dropped = {d["page"] for d in planned["drop"]}
+    kept = sum(not q["cover"] and q["name"] not in dropped for q in entries)
     return kept - (len(split["cuts"]) - 1)

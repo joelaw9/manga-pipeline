@@ -86,6 +86,9 @@ def _irregular(chapter_plan: plan.ChapterPlan) -> list[str]:
     if split is None:
         return []
     if split["resliced"] is not None:
+        emitted = len(split["cuts"]) - 1
+        if emitted != split["resliced"]:
+            return [f"split: re-sliced into {split['resliced']} pages ({emitted} kept)"]
         return [f"split: re-sliced into {split['resliced']} pages"]
     if not split["irregular"]:
         return []
