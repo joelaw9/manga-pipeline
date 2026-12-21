@@ -33,7 +33,7 @@ def site(tmp_path, monkeypatch):
         review_dir = server.check_folder(cfg)
         review_dir.mkdir()
         scorer = score.Scorer(cfg, review_dir, lambda: refresher.result.twins)
-        app = server.App(cfg, refresher, scorer, review_dir)
+        app = server.App(cfg, refresher, scorer, review_dir, None)
         yield cfg, conn, app, sid
 
 

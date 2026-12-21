@@ -48,11 +48,11 @@ def test_the_samples_files_are_ordered_with_library_first_for_keeps(tmp_path):
         with closing(db.read_only(cfg)) as ro, ro.transaction():
             got = recover.sources(cfg, ro, unit, [("S", "c2"), ("S", "c1")])
         local = config.to_local
-        assert [(s.identity, s.kind, s.path, s.rows) for s in got] == [
-            ("c2", "library", local(cfg, "library/S/c2.cbz"), None),
-            ("c2", "original", local(cfg, "retention/S/c2.cbz"), None),
-            ("c1", "library", local(cfg, "library/S/c1.cbz"), None),
-            ("c1", "original", local(cfg, "retention/S/c1.cbz"), None),
+        assert [(s.identity, s.kind, s.path) for s in got] == [
+            ("c2", "library", local(cfg, "library/S/c2.cbz")),
+            ("c2", "original", local(cfg, "retention/S/c2.cbz")),
+            ("c1", "library", local(cfg, "library/S/c1.cbz")),
+            ("c1", "original", local(cfg, "retention/S/c1.cbz")),
         ], "each sample's files (a keep: library first), once each"
 
         junk = unit._replace(verdict="junk")
@@ -66,7 +66,7 @@ def test_a_recovered_folder_is_replaced_whole(tmp_path, monkeypatch):
     monkeypatch.setattr(ocr, "text", lambda _im, _device: "scan by x")
     recoverer = recover.Recoverer(site_cfg(tmp_path, built=False), tmp_path / "review")
     unit = recover.Unit(1, "S", "block", KEY, "keep", "claude")
-    source = recover.Source("S", "c1", "original", tmp_path / "c1.cbz", None, "strip", None)
+    source = recover.Source("S", "c1", "original", tmp_path / "c1.cbz", "strip", None)
     found = recover.Found(
         Image.new("RGB", (40, 20), "black"), Image.new("RGB", (40, 60), "white"), {"where": "tail"}, "strip tail"
     )

@@ -68,13 +68,12 @@ class Unit(NamedTuple):
 
 
 class Source(NamedTuple):
-    """A chapter file that may show the unit: its chapter, what file it is, its path here, the edit's rows."""
+    """A chapter file that may show the unit: its chapter, what file it is and its path here."""
 
     series_key: str
     identity: str
-    kind: str  # download, original, library or suwayomi
+    kind: str  # original, library or suwayomi
     path: Path
-    rows: tuple[int, int] | None
     layout: str | None
     aspects: list[float] | None
 
@@ -126,15 +125,15 @@ def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequen
     for r in conn.execute(FILES, ([c[0] for c in chapters], [c[1] for c in chapters])):
         files.setdefault((r["rules_key"], r["identity"]), []).append(r)
     layouts = _layouts(conn, sorted({c[0] for c in chapters}))
-    found: list[tuple[refresh.Chapter, str, str | None, tuple[int, int] | None]] = []
+    found: list[tuple[refresh.Chapter, str, str | None]] = []
     for chapter in samples:
         for f in files.get(chapter, []):
             if unit.verdict == "keep":
-                found.append((chapter, "library", f["library_path"], None))
-            found.append((chapter, "original", f["original"], None))
+                found.append((chapter, "library", f["library_path"]))
+            found.append((chapter, "original", f["original"]))
     out: list[Source] = []
     seen: set[Path] = set()
-    for (series_key, identity), kind, stored, rows in found:
+    for (series_key, identity), kind, stored in found:
         if not stored:
             continue
         try:
@@ -151,7 +150,6 @@ def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequen
                 identity,
                 kind,
                 path,
-                rows,
                 None if layout is None else layout.kind,
                 None if layout is None else layout.page_aspect,
             )
@@ -184,13 +182,7 @@ def from_strip(source: Source, kind: str, parsed: store.ParsedKey | None) -> Fou
     laid = strip_cut.read_strip(source.path, require_comicinfo=False)
     height = laid.height
     hit: tuple[int, int, str] | None = None
-    if source.rows is not None:
-        a = max(0, min(source.rows[0], height))
-        b = max(a, min(source.rows[1], height))
-        # the edit's rows count only when their render matches the key (a chain's card rows, another download's)
-        if b > a and (parsed is None or _matches(strip_cut.render_window(source.path, laid, a, b), parsed)):
-            hit = (a, b, "head" if a + b <= height else "tail")
-    if hit is None and parsed is not None:
+    if parsed is not None:
         hit = _strip_hit(strip_cut.scan_edges(source.path, laid), kind, parsed)
     if hit is None or hit[1] <= hit[0]:
         return None
@@ -323,7 +315,6 @@ def _from_suwayomi(cfg: config.Config, unit: Unit, samples: Sequence[refresh.Cha
                         identity,
                         "suwayomi",
                         cbz,
-                        None,
                         None if layout is None else layout.kind,
                         None if layout is None else layout.page_aspect,
                     )

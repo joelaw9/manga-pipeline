@@ -415,7 +415,7 @@ class App:
         refresher: Refresher,
         scorer: score.Scorer,
         review: Path,
-        config_path: str | None = None,
+        config_path: str | None,
     ) -> None:
         """Serve cfg's database, the refresher's result, the scorer's scores and review's files."""
         self.cfg = cfg

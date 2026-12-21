@@ -1489,7 +1489,10 @@ function drawStatus() {
 }
 
 // The Status tab's controls (plan status-controls, E2): each button names its CLI line and asks first. Pause, Stop runs
-// and Resume do not wait: Refresh shows the scheduled runs still running.
+// and Resume do not wait: Refresh shows the scheduled runs still running. Rebuild sends comma/space-separated file ids
+// to POST /api/status/rebuild.
+let ST_REBUILD = false;
+
 function stControls(now) {
   const state = now.paused
     ? `<span class="st-pill st-grey">paused</span> since ${esc(now.paused)}; ${now.waiting} scheduled run(s) still running (Refresh to see it fall to 0)`
@@ -1498,6 +1501,8 @@ function stControls(now) {
   return `<div class="st-card"><h3>Controls</h3>
     <div class="st-ctl">Automation: ${state}</div>
     <div class="st-ctl">${button("pause", "Pause", "state pause", "retire")}${button("stop", "Stop runs", "state pause --stop-runs", "flip")}${button("resume", "Resume", "state resume", "ok")}</div>
+    <div class="st-ctl"><input type="text" id="stRebuildIds" placeholder="file ids (e.g. 12, 34)" style="width:220px;" />
+      <button class="btn primary" ${ST_REBUILD ? "disabled" : ""} onclick="stRebuild()">${ST_REBUILD ? "Rebuilding..." : "Rebuild"} <code>rewrite rebuild ID...</code></button></div>
     <div id="stBar" class="st-note"></div></div>`;
 }
 
@@ -1534,6 +1539,29 @@ async function stPause(action) {
   }
   await renderStatus();
   stSay(said);
+}
+
+async function stRebuild() {
+  const input = document.getElementById("stRebuildIds");
+  const raw = (input ? input.value : "").trim();
+  const parts = raw ? raw.split(/[\s,]+/) : [];
+  const ids = parts.map(Number);
+  if (!parts.length || !ids.every(n => Number.isInteger(n) && n > 0)) {
+    stSay("Enter 1 or more positive file ids, separated by spaces or commas.");
+    return;
+  }
+  if (!confirm(`Run rewrite rebuild ${ids.join(" ")}?`)) return;
+  ST_REBUILD = true;
+  drawStatus();
+  stSay(`rewrite rebuild ${ids.join(" ")} is running...`);
+  let out;
+  try { out = await stPost("rebuild", { ids }); } catch (e) { out = null; stSay("No reply from the server: " + esc(e)); }
+  ST_REBUILD = false;
+  if (UI.view === "status") drawStatus();
+  if (!out) return;
+  if (!out.res.ok) stSay((out.res.status === 409 ? "Refused: " : "Failed: ") + esc(out.json.error || out.res.status));
+  else stSay(`rewrite rebuild exit ${out.json.exit === null ? "timed out" : out.json.exit}: ${out.json.rebuilt.length} file(s) queued; open ${out.json.opened.open} of ${out.json.opened.cap}`
+    + (out.json.output ? `<pre class="st-line">${esc(out.json.output.trimEnd())}</pre>` : ""));
 }
 
 function stChart(name, c, buckets) {
@@ -1721,13 +1749,6 @@ function step(delta) {
   IDX = Math.max(0, Math.min(FILTERED.length - 1, IDX + delta));
   render();
 }
-function openView(view) {
-  UI.view = view;
-  document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === view));
-  PUSH = true;
-  render();
-  window.scrollTo(0, 0);
-}
 function goPage(p) { PAGE = p; PUSH = true; render(); window.scrollTo(0, 0); }
 function openFocus(i) {
   IDX = i;
@@ -1763,16 +1784,16 @@ function actButtonsHtml(item, rep, ids) {
     ${markHtml(rep, list)}`;
 }
 
-// The Mark button (plan mixed-review): a unit holding junk and content in 1 piece, for Claude to propose its cut.
+// The Mark button: records that a unit holds both junk and content in 1 piece.
 // The program takes no mark on a global, frame, logo or cut decision, or one with no kept image.
 function markHtml(rep, list) {
   if (rep.mixed_note) return `<span class="badge status-flag">Mixed: ${esc(rep.mixed_note)}</span>`;
   if (rep.scope === "global" || ["frame", "logo", "cut"].includes(rep.kind) || rep.img_source !== "own") return "";
-  return `<button class="btn flag" onclick="markMixed(${list})" title="Junk and content share this unit: Claude proposes the cut of its junk part per file">Mixed…</button>`;
+  return `<button class="btn flag" onclick="markMixed(${list})" title="Record that junk and content share this unit">Mixed…</button>`;
 }
 
 function markMixed(ids) {
-  const note = prompt("Mixed: what is junk and what is content in this unit? (Claude reads this note)");
+  const note = prompt("Mixed: what is junk and what is content in this unit?");
   if (note === null) return;
   if (confirmClusterAction(ids, "mixed")) runAct({ act: "mixed", ids, note });
 }
