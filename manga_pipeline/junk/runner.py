@@ -21,6 +21,7 @@ from manga_pipeline import edit as edit_mod
 from manga_pipeline import images, strip
 from manga_pipeline.junk import (
     auto_rules,
+    canvas,
     cleanup,
     decision_store,
     determine,
@@ -28,9 +29,11 @@ from manga_pipeline.junk import (
     junk_domains,
     ml_scorer,
     ocr,
+    offer,
     outcome,
     propose,
     propose_lookup,
+    question_store,
     scan_store,
     segment,
 )
@@ -74,6 +77,42 @@ class RunOptions(NamedTuple):
     audit_folder_prefix: str | None = None
     write_nothing: bool = False
     max_rounds: int = MAX_ROUNDS
+    offers: Sequence[offer.OfferRow] = ()
+
+
+class WaitingQuestion(NamedTuple):
+    """1 question payload emitted by `run_chapter` for `question_store.open_or_join` + image rendering."""
+
+    unit_id: int
+    unit_kind: str
+    key_kind: str
+    key_value: str
+    found_by: str | None
+    extra_keys: tuple[decision_store.KeySpec, ...]
+    spot_reps: tuple[str, ...]
+    reasons: tuple[str, ...]
+    offered: bool
+    unsure: bool
+    ocr_text: str
+    wording: str | None
+    unit_height: int | None
+    ground: str
+    zone: str
+    page: int
+    rows: tuple[int, int]
+    box: tuple[int, int, int, int] | None
+    cited: tuple[int, ...]
+    removed_ranges: tuple[question_store.QuestionRemovedRange, ...]
+
+
+class RefusedOffer(NamedTuple):
+    """1 D18 offer blocked by a stored `content` decision predating `offer.offered_at`."""
+
+    unit_id: int
+    offer_id: int
+    decision_id: int
+    page: int
+    rows: tuple[int, int]
 
 
 class WaitingUnit(NamedTuple):
@@ -101,6 +140,8 @@ class RunResult(NamedTuple):
     repeating_keys: tuple[scan_store.Sighting, ...] = ()
     reason: str | None = None
     audit_files: tuple[tuple[Path, str], ...] = ()
+    questions: tuple[WaitingQuestion, ...] = ()
+    refused_offers: tuple[RefusedOffer, ...] = ()
 
 
 @dataclass
@@ -131,6 +172,9 @@ class _LoopState:
     all_units_by_id: dict[int, segment.Unit] = field(default_factory=dict)
     all_spots_by_id: dict[int, propose_lookup.Spot] = field(default_factory=dict)
     final_proposals: dict[int, propose.Proposal] = field(default_factory=dict)
+    offered_by_id: dict[int, offer.OfferRow] = field(default_factory=dict)
+    refused_offers: dict[int, RefusedOffer] = field(default_factory=dict)
+    margined_leaves: dict[int, int] = field(default_factory=dict)
 
 
 def overlay_start_id(seg: segment.SegmentResult) -> int:
@@ -291,6 +335,240 @@ def _op_to_json(op: edit_mod.EditOp) -> dict[str, Json]:
 
 def _edit_to_json(ed: edit_mod.Edit) -> dict[str, Json]:
     return {"version": ed["version"], "ops": [_op_to_json(op) for op in ed["ops"]]}
+
+
+def _offer_canvas_rows(
+    lp: canvas.CanvasPage,
+    region: offer.OfferRegion,
+) -> tuple[tuple[int, int], int, int]:
+    """Map an `offer.OfferRegion` on `lp` to `(canvas_rows, native_y0, native_y1)`."""
+    if region.kind == "page" or region.start is None or region.end is None:
+        return (lp["top"], lp["top"] + lp["th"]), 0, lp["h"]
+    y0 = max(0, min(lp["h"], region.start))
+    y1 = max(y0, min(lp["h"], region.end))
+    if lp["h"] <= 0 or lp["th"] <= 0:
+        return (lp["top"], lp["top"] + lp["th"]), y0, y1
+    r0 = lp["top"] + round(y0 * lp["th"] / lp["h"])
+    r1 = lp["top"] + round(y1 * lp["th"] / lp["h"])
+    r1 = max(r0 + 1, min(lp["top"] + lp["th"], r1))
+    r0 = min(r0, r1 - 1)
+    return (r0, r1), y0, y1
+
+
+def _attach_offers(
+    seg: segment.SegmentResult,
+    offers: Sequence[offer.OfferRow],
+    content_digest: str,
+) -> tuple[list[segment.Unit], dict[int, offer.OfferRow], list[str]]:
+    """Attach active `offer` rows matching `content_digest` onto existing units or synthesize new units."""
+    units = list(seg.units)
+    offered_by_id: dict[int, offer.OfferRow] = {}
+    invalid: list[str] = []
+    if not offers:
+        return units, offered_by_id, invalid
+    retired: set[int] = set()
+    page_pos = {lp["page"]: lp for lp in seg.cv.pages}
+    for o in offers:
+        if o.content_digest != content_digest:
+            continue
+        lp = page_pos.get(o.page)
+        if lp is None:
+            invalid.append(
+                f"page {o.page}: out of range or cover page (withdraw with junk offer CHAPTER PAGE --withdraw)"
+            )
+            continue
+        rows, y0, y1 = _offer_canvas_rows(lp, o.region)
+        if o.region.kind == "page":
+            ukind: segment.UnitKind = "leaf" if seg.cv.layout == "pages" and seg.cv.split is None else "block"
+        else:
+            ukind = "block"
+        existing = next(
+            (
+                u
+                for u in units
+                if (o.region.kind == "page" and ukind == "leaf" and u["kind"] == "leaf" and u["page_index"] == o.page)
+                or (u["kind"] == ukind and u["rows"] == rows)
+            ),
+            None,
+        )
+        if existing is not None:
+            offered_by_id[existing["id"]] = o
+            continue
+        with Image.open(lp["path"]) as raw_im:
+            im = raw_im.convert("RGB")
+            crop = im if (y0 == 0 and y1 >= im.height) else im.crop((0, y0, im.width, y1))
+            uniform = images.is_uniform(crop)
+            sig = None if uniform else images.signature(crop)
+        if sig is None or images.unsignable(sig):
+            invalid.append(f"page {o.page}: uniform or unsignable (withdraw with junk offer CHAPTER PAGE --withdraw)")
+            continue
+        uid = _next_unit_id(units, retired)
+        if rows[1] <= seg.cv.end_zones.first_end:
+            zone: canvas.Zone = "first"
+        elif rows[0] >= seg.cv.end_zones.last_start:
+            zone = "last"
+        else:
+            zone = "body"
+        syn: segment.Unit = {
+            "id": uid,
+            "kind": ukind,
+            "rows": rows,
+            "box": (0, rows[0], seg.cv.width, rows[1]),
+            "pages": [{"page": o.page, "y0": y0, "y1": y1}],
+            "zone": zone,
+            "ground": "own",
+            "signature": images.sig_to_str(sig),
+            "parent": None,
+            "members": [],
+            "page_index": o.page if ukind == "leaf" else None,
+            "page_end": None,
+            "seams": [],
+        }
+        units.append(syn)
+        offered_by_id[uid] = o
+    return units, offered_by_id, invalid
+
+
+def _removed_ranges_for_context(state: _LoopState) -> tuple[question_store.QuestionRemovedRange, ...]:
+    out: list[question_store.QuestionRemovedRange] = []
+    for op in state.all_ops:
+        if op["op"] == "remove_rows":
+            lp = next((p for p in state.seg.cv.pages if p["page"] == op["page"]), None)
+            if lp is None or lp["h"] <= 0:
+                continue
+            r0 = lp["top"] + round(op["rows"][0] * lp["th"] / lp["h"])
+            r1 = lp["top"] + round(op["rows"][1] * lp["th"] / lp["h"])
+            cause = op["cause"]
+            label = (
+                f"decision {cause['decision']}"
+                if cause["kind"] == "unit" and cause["decision"] is not None
+                else cause["kind"]
+            )
+            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {label}"})
+        elif op["op"] == "remove_page":
+            lp = next((p for p in state.seg.cv.pages if p["page"] == op["page"]), None)
+            if lp is None:
+                continue
+            r0, r1 = lp["top"], lp["top"] + lp["th"]
+            cause = op["cause"]
+            label = (
+                f"decision {cause['decision']}"
+                if cause["kind"] == "unit" and cause["decision"] is not None
+                else cause["kind"]
+            )
+            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {label}"})
+    return tuple(out)
+
+
+def _check_d18_offers(state: _LoopState, det: determine.DetermineResult) -> None:
+    if not state.offered_by_id:
+        return
+    for uid, off in state.offered_by_id.items():
+        if uid in state.refused_offers:
+            continue
+        j = det.judgements.get(uid)
+        if j is None or j.nature != "content":
+            continue
+        dec_id: int | None = j.decision_id
+        dec_at: str | None = None
+        if dec_id is not None and (d_row := state.decisions.row_by_id(dec_id)) is not None:
+            dec_at = d_row.decided_at
+        elif j.agreeing:
+            matched_rows = [r for aid in j.agreeing if (r := state.decisions.row_by_id(aid)) is not None]
+            if matched_rows:
+                newest = max(matched_rows, key=lambda r: (r.decided_at, r.id))
+                dec_id, dec_at = newest.id, newest.decided_at
+        if dec_id is None or dec_at is None or dec_at >= off.offered_at:
+            continue
+        u = state.all_units_by_id.get(uid)
+        if u is None:
+            continue
+        page_idx = u["pages"][0]["page"] if u["pages"] else off.page
+        state.refused_offers[uid] = RefusedOffer(uid, off.id, dec_id, page_idx, u["rows"])
+
+
+def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
+    by_id = {u["id"]: u for u in state.active_units}
+    s_by_id = {s["id"]: s for s in state.extras.spots}
+    removed = _removed_ranges_for_context(state)
+    out: list[WaitingQuestion] = []
+    seen_spot_clusters: set[tuple[str, ...]] = set()
+    wanted: list[tuple[int, tuple[str, ...], bool, int | None]] = [
+        (uid, prop.reasons, False, None) for uid, prop in sorted(state.final_proposals.items())
+    ]
+    for uid, ref in sorted(state.refused_offers.items()):
+        if uid not in state.final_proposals:
+            wanted.append((uid, (propose.REASON_OFFERED,), True, ref.decision_id))
+    for uid, reasons, is_d18, d18_id in wanted:
+        ev = state.evidence_cache.get(uid)
+        ocr_text = ev.ocr_text if ev is not None else ""
+        wording = ev.wording if ev is not None else None
+        unit_height = ev.unit_height if ev is not None else None
+        offered = uid in state.offered_by_id
+        if (u := by_id.get(uid)) is not None:
+            extra: list[decision_store.KeySpec] = []
+            if u["kind"] == "leaf" and (block_id := state.margined_leaves.get(uid)) is not None:
+                blk = by_id.get(block_id) or state.all_units_by_id.get(block_id)
+                if blk is not None:
+                    extra.append(decision_store.KeySpec("signature", blk["signature"], None))
+            if wording is not None and unit_height is not None:
+                extra.append(decision_store.KeySpec("wording", wording, unit_height))
+            page_idx = u["page_index"] if u["page_index"] is not None else (u["pages"][0]["page"] if u["pages"] else 0)
+            cited = (d18_id,) if d18_id is not None else ()
+            out.append(
+                WaitingQuestion(
+                    unit_id=uid,
+                    unit_kind=propose_lookup.unit_kind(u),
+                    key_kind="signature",
+                    key_value=u["signature"],
+                    found_by=None,
+                    extra_keys=tuple(extra),
+                    spot_reps=(),
+                    reasons=reasons,
+                    offered=offered,
+                    unsure=is_d18,
+                    ocr_text=ocr_text,
+                    wording=wording,
+                    unit_height=unit_height,
+                    ground=u["ground"],
+                    zone=u["zone"],
+                    page=page_idx,
+                    rows=u["rows"],
+                    box=None,
+                    cited=cited,
+                    removed_ranges=removed,
+                )
+            )
+        elif (s := s_by_id.get(uid)) is not None:
+            reps = s["reps"] or (s["template"],)
+            if reps in seen_spot_clusters:
+                continue
+            seen_spot_clusters.add(reps)
+            out.append(
+                WaitingQuestion(
+                    unit_id=uid,
+                    unit_kind="spot",
+                    key_kind="template",
+                    key_value=reps[0],
+                    found_by="spot",
+                    extra_keys=(),
+                    spot_reps=reps,
+                    reasons=reasons,
+                    offered=offered,
+                    unsure=False,
+                    ocr_text=ocr_text,
+                    wording=wording,
+                    unit_height=unit_height,
+                    ground=s["ground"],
+                    zone="body",
+                    page=s["page"],
+                    rows=s["rows"],
+                    box=s["box"],
+                    cited=(),
+                    removed_ranges=removed,
+                )
+            )
+    return tuple(out)
 
 
 def _waiting_keys(
@@ -530,11 +808,14 @@ def _run_round(state: _LoopState) -> bool:
         precomputed_extras=state.extras,
         prior_judgements=state.all_judgements,
         prior_credit_start=state.credit_start,
+        offered_ids=frozenset(state.offered_by_id),
     )
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
+    state.margined_leaves.update(p_res.lookup.margined_leaves)
     det = determine.apply_rules(
         state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
     )
+    _check_d18_offers(state, det)
     state.evidence_cache.update(p_res.evidence)
     _accumulate_unique(state.last_sightings, state.seen_sightings, p_res.sightings)
     _accumulate_unique(state.last_repeating, state.seen_repeating, det.repeating.repeating_keys)
@@ -613,6 +894,81 @@ def scan_chapter(
     )
 
 
+def _d18_result(state: _LoopState, rounds_run: int) -> RunResult:
+    wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
+    questions = _build_questions(state)
+    first = min(state.refused_offers.values(), key=lambda r: r.offer_id)
+    reason = f"offer {first.offer_id} (page {first.page}) conflicts with content decision {first.decision_id} (D18)"
+    return RunResult(
+        status="needs_human",
+        rounds=rounds_run,
+        waiting_keys=wait_keys,
+        waiting_units=wait_units,
+        proposal_count=len(state.final_proposals) + len(state.refused_offers),
+        sightings=tuple(state.last_sightings),
+        repeating_keys=tuple(state.last_repeating),
+        reason=reason,
+        questions=questions,
+        refused_offers=tuple(state.refused_offers.values()),
+    )
+
+
+def _waiting_result(state: _LoopState, rounds_run: int) -> RunResult:
+    wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
+    questions = _build_questions(state)
+    partial_edit: edit_mod.Edit | None = None
+    if state.opts.write_nothing:
+        partial_clean = _clean_state(state)
+        partial_edit = partial_clean.edit if partial_clean.kept_problem is None else None
+    return RunResult(
+        status="waiting",
+        rounds=rounds_run,
+        edit=partial_edit,
+        waiting_keys=wait_keys,
+        waiting_units=wait_units,
+        proposal_count=len(state.final_proposals),
+        sightings=tuple(state.last_sightings),
+        repeating_keys=tuple(state.last_repeating),
+        questions=questions,
+    )
+
+
+def _run_to_result(state: _LoopState, rounds_run: int) -> RunResult:
+    if state.refused_offers:
+        return _d18_result(state, rounds_run)
+    if state.final_proposals:
+        return _waiting_result(state, rounds_run)
+    clean_res = _clean_state(state)
+    if clean_res.kept_problem is not None:
+        return RunResult(
+            status="needs_human",
+            rounds=rounds_run,
+            edit=clean_res.edit,
+            reason=clean_res.kept_problem,
+            sightings=tuple(state.last_sightings),
+            repeating_keys=tuple(state.last_repeating),
+        )
+    kept_notes = tuple(
+        outcome.format_kept_notes(
+            state.all_resolutions,
+            state.all_units_by_id,
+            {p["id"]: p for p in state.extras.placements},
+            state.all_spots_by_id,
+        )
+    )
+    dossier, audit_files = _build_dossier(state, clean_res.edit, rounds_run)
+    return RunResult(
+        status="done",
+        rounds=rounds_run,
+        edit=clean_res.edit,
+        dossier=dossier,
+        kept_notes=kept_notes,
+        sightings=tuple(state.last_sightings),
+        repeating_keys=tuple(state.last_repeating),
+        audit_files=audit_files,
+    )
+
+
 def run_chapter(
     seg: segment.SegmentResult,
     decisions: decision_store.Decisions,
@@ -636,6 +992,9 @@ def run_chapter(
         ev_cache = dict(scan.evidence)
         known_rep = list(dict.fromkeys([*opts.known_repeating, *scan.repeating.repeating_keys]))
 
+    active_units, offered_by_id, invalid_offers = _attach_offers(seg, opts.offers, opts.content_digest)
+    if invalid_offers:
+        return RunResult(status="needs_human", rounds=0, reason="; ".join(invalid_offers))
     state = _LoopState(
         seg=seg,
         decisions=decisions,
@@ -644,9 +1003,10 @@ def run_chapter(
         evidence_cache=ev_cache,
         known_repeating=known_rep,
         lone_pages=_lone_junction_pages(seg),
-        active_units=list(seg.units),
-        all_units_by_id={u["id"]: u for u in seg.units},
+        active_units=active_units,
+        all_units_by_id={u["id"]: u for u in active_units},
         all_spots_by_id={s["id"]: s for s in extras.spots},
+        offered_by_id=offered_by_id,
     )
     rounds_run = 0
     for round_no in range(1, opts.max_rounds + 1):
@@ -662,52 +1022,4 @@ def run_chapter(
             status="needs_human", rounds=rounds_run, reason=f"junk loop exceeded MAX_ROUNDS ({opts.max_rounds})"
         )
 
-    if state.final_proposals:
-        wait_keys, wait_units = _waiting_keys(
-            state.final_proposals, state.active_units, state.extras, state.evidence_cache
-        )
-        partial_edit: edit_mod.Edit | None = None
-        if opts.write_nothing:
-            partial_clean = _clean_state(state)
-            partial_edit = partial_clean.edit if partial_clean.kept_problem is None else None
-        return RunResult(
-            status="waiting",
-            rounds=rounds_run,
-            edit=partial_edit,
-            waiting_keys=wait_keys,
-            waiting_units=wait_units,
-            proposal_count=len(state.final_proposals),
-            sightings=tuple(state.last_sightings),
-            repeating_keys=tuple(state.last_repeating),
-        )
-
-    clean_res = _clean_state(state)
-    if clean_res.kept_problem is not None:
-        return RunResult(
-            status="needs_human",
-            rounds=rounds_run,
-            edit=clean_res.edit,
-            reason=clean_res.kept_problem,
-            sightings=tuple(state.last_sightings),
-            repeating_keys=tuple(state.last_repeating),
-        )
-
-    kept_notes = tuple(
-        outcome.format_kept_notes(
-            state.all_resolutions,
-            state.all_units_by_id,
-            {p["id"]: p for p in state.extras.placements},
-            state.all_spots_by_id,
-        )
-    )
-    dossier, audit_files = _build_dossier(state, clean_res.edit, rounds_run)
-    return RunResult(
-        status="done",
-        rounds=rounds_run,
-        edit=clean_res.edit,
-        dossier=dossier,
-        kept_notes=kept_notes,
-        sightings=tuple(state.last_sightings),
-        repeating_keys=tuple(state.last_repeating),
-        audit_files=audit_files,
-    )
+    return _run_to_result(state, rounds_run)

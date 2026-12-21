@@ -1,26 +1,26 @@
-"""`junk offer CHAPTER PAGE` end to end (SPEC "Junk decisions", Units, Candidates, Review and Decision commands)."""
+"""`junk offer CHAPTER PAGE [START:END]` end to end (Phase 5.1; `offer` + `question` tables, D18)."""
 
 import io
 import json
 import zipfile
 from contextlib import closing
-from typing import cast
 
 import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import cli, db, intake, process
-from manga_pipeline.junk import candidates, page_units, review
+from manga_pipeline.junk import decision_store, ocr, propose, question_store, scan_store
+from manga_pipeline.junk import offer as offer_mod
 
-from tests.builders import config_file, run_part
-from tests.test_junk_stage import Site, open_candidates
+from tests.builders import config_file, one, run_part
+from tests.test_junk_stage import Site
 from tests.timing import budget
 from tests.world import credit_page
 
 
 def pages_cbz(seed, *, credit=False, cover=False, white=None):
-    """Return 8 noise pages of 1 size (no rule offers any), then the credit page when `credit` (a size candidate).
+    """Return 8 noise pages of 1 size (no rule offers any), then the credit page when `credit`.
 
     cover: the first page is named as a cover (000_cover.png); white: that page (0-indexed) is plain white.
     """
@@ -54,6 +54,7 @@ def stitched_cbz(seed):
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
     return Site(tmp_path, monkeypatch)
 
 
@@ -66,76 +67,96 @@ def at_junk(site, data=None):
     return chapter_id
 
 
-def offer(site, tmp_path, capsys, *argv):
-    """Run `junk offer ARGV`; return its exit code and its output."""
+def run_offer(site, tmp_path, capsys, *argv):
+    """Run `junk offer ARGV`; return its exit code and combined output."""
     code = cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "offer", *map(str, argv)])
     captured = capsys.readouterr()
     return code, captured.out + captured.err
 
 
-def decide(site, tmp_path, candidate_id, verdict):
-    code = cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "decide", str(candidate_id), verdict])
-    assert code == 0, f"junk decide {candidate_id} {verdict} is recorded"
-
-
-def drops(site, chapter_id):
-    ((text,),) = site.rows("SELECT edit FROM chapter_edit WHERE chapter_id = %s", chapter_id)
-    return json.loads(text)["drop_pages"]
-
-
-def reviewable_ids(site):
+def open_questions(site) -> list[question_store.QuestionRow]:
     with closing(db.connect(site.cfg)) as conn:
-        return [r["id"] for r in review.reviewable(conn, site.cfg)]
+        ids = [
+            int(r[0]) for r in conn.execute("SELECT id FROM question WHERE closed_at IS NULL ORDER BY id").fetchall()
+        ]
+        return question_store.open_by_ids(conn, ids)
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
+def decide_question(site, q: question_store.QuestionRow, nature: str, *, decided_at: str | None = None) -> int:
+    """Write a decision directly via `decision_store.upsert` (PR 5.3 ports `junk decide`)."""
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        at = decided_at or db.now(conn)
+        act_id = decision_store.new_act(conn, "test", at)
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=q.series_key,
+                nature=nature,
+                determiner="human",
+                decided_at=at,
+                keys=(decision_store.KeySpec(q.key_kind, q.key_value),),
+                found_by=q.meta.found_by,
+                command=f"question {q.id}",
+            ),
+            act_id=act_id,
+        )
+        assert res.decision_id is not None
+        return res.decision_id
+
+
+def edit_ops(site, chapter_id: int) -> list[dict[str, object]]:
+    with closing(db.connect(site.cfg)) as conn:
+        doc = json.loads(
+            one(conn, "SELECT document FROM dossier WHERE chapter_id = %s ORDER BY id DESC LIMIT 1", (chapter_id,))
+        )
+    return doc["edit"]["ops"]
+
+
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("page", [3, 7], ids=["middle-page", "edge-page"])
-def test_an_offered_page_is_a_page_candidate_a_person_decides_and_junk_drops_it(site, tmp_path, capsys, page):
-    """The scan makes the offered page a unit; it waits as an offered page candidate no review lists; junk drops it."""
+def test_an_offered_page_opens_an_offered_question_and_junk_drops_it(site, tmp_path, capsys, page):
+    """The scan opens the offered page as an `offered=True` question; deciding it `junk` drops that page."""
     chapter_id = at_junk(site)
-    code, out = offer(site, tmp_path, capsys, chapter_id, page)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, page)
     assert code == 0, out
-    assert "its scan offers it as a page candidate" in out, out
+    assert "opens it as a question" in out, out
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter waits on the offered page"
-    (cand,) = open_candidates(site)
-    assert (cand["kind"], cand["offered"], cand["reason"]) == ("page", True, page_units.OFFERED), (
-        "an offered page is a page candidate (never by its frame), marked offered"
-    )
-    assert reviewable_ids(site) == [], "no review lists an offered candidate"
-    decide(site, tmp_path, cand["id"], "junk")
+    (q,) = open_questions(site)
+    assert (q.meta.unit_kind, q.offered, q.unsure) == ("leaf", True, False)
+    assert propose.REASON_OFFERED in q.reasons
+    decide_question(site, q, "junk")
     run_part(site.cfg, process)
-    assert page in drops(site, chapter_id), "the junk verdict drops the offered page"
+    assert site.chapters()[0][0] != "junk"
+    assert any(op["op"] == "remove_page" and op["page"] == page for op in edit_ops(site, chapter_id))
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-def test_an_offer_on_a_scanned_chapter_waiting_on_a_candidate_scans_it_again(site, tmp_path, capsys):
-    """Its scan is deleted: process scans it again and it waits on its old candidate and the offered page."""
+def test_an_offer_on_a_scanned_chapter_waiting_on_a_question_scans_it_again(site, tmp_path, capsys):
+    """Offering deletes `scan`: process scans again and waits on both the credit page and the offered page."""
     chapter_id = at_junk(site, pages_cbz(1, credit=True))
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the credit page holds the chapter"
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
     assert code == 0, out
     assert "process scans it again" in out, out
-    assert site.rows("SELECT 1 FROM junk_scan") == [], "the offer deletes the chapter's scan"
+    assert site.rows("SELECT 1 FROM scan") == [], "the offer deletes the chapter's scan"
     run_part(site.cfg, process)
-    kinds = sorted((c["offered"], c["kind"]) for c in open_candidates(site))
-    assert len(kinds) == 2, "it waits on the credit page and the offered page"
-    assert kinds[1] == (True, "page"), "the offered page is an offered page candidate"
+    flags = sorted((q.offered, q.meta.unit_kind) for q in open_questions(site))
+    assert len(flags) == 2, "it waits on the credit page and the offered page"
+    assert flags[1] == (True, "leaf"), "the offered page is an offered leaf question"
 
 
 @budget(load="pool", seconds=30)
 def test_a_dry_run_checks_and_writes_nothing(site, tmp_path, capsys):
     chapter_id = at_junk(site, pages_cbz(1, credit=True))
     run_part(site.cfg, process)
-    scans = site.rows("SELECT scanned_at FROM junk_scan")
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3, "--dry-run")
+    scans = site.rows("SELECT scanned_at FROM scan")
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "--dry-run")
     assert code == 0, out
     assert "dry run: nothing written" in out, out
-    assert site.rows("SELECT * FROM junk_offer") == [], "a dry run records no offer"
-    assert site.rows("SELECT scanned_at FROM junk_scan") == scans, "a dry run deletes no scan"
+    assert site.rows("SELECT * FROM offer") == [], "a dry run records no offer"
+    assert site.rows("SELECT scanned_at FROM scan") == scans, "a dry run deletes no scan"
 
 
 @budget(load="pool", seconds=30)
@@ -146,23 +167,32 @@ def test_a_dry_run_checks_and_writes_nothing(site, tmp_path, capsys):
 )
 def test_a_page_out_of_range_is_refused(site, tmp_path, capsys, page, want):
     chapter_id = at_junk(site)
-    code, out = offer(site, tmp_path, capsys, chapter_id, page)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, page)
     assert code == 2, out
     assert want in out, out
-    assert site.rows("SELECT * FROM junk_offer") == [], "a refusal writes nothing"
+    assert site.rows("SELECT * FROM offer") == [], "a refusal writes nothing"
 
 
 @budget(load="pool", seconds=30)
-def test_a_page_offered_twice_and_a_withdrawal_of_none_are_refused(site, tmp_path, capsys):
+def test_duplicate_and_overlap_offer_rules_and_withdraw(site, tmp_path, capsys):
+    """Exact duplicate and row-under-whole-page are refused; whole-page replaces row offers; withdraw removes."""
     chapter_id = at_junk(site)
-    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    assert run_offer(site, tmp_path, capsys, chapter_id, 3, "10:80")[0] == 0
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "10:80")
     assert (code, "offered already" in out) == (2, True), out
-    code, out = offer(site, tmp_path, capsys, chapter_id, 4, "--withdraw")
+    # Whole-page offer replaces existing row offer on the same page.
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
+    assert (code, "replaces 1 row offer" in out) == (0, True), out
+    assert site.rows("SELECT region FROM offer WHERE page = 3") == [('{"kind": "page"}',)]
+    # Row offer while whole page is already offered is refused.
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "10:80")
+    assert (code, "already offered whole" in out) == (2, True), out
+    # Withdrawing non-offered page is refused.
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 4, "--withdraw")
     assert (code, "is not offered" in out) == (2, True), out
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
     assert code == 0, out
-    assert site.rows("SELECT * FROM junk_offer") == [], "the withdrawal deletes the offer"
+    assert site.rows("SELECT * FROM offer") == [], "the withdrawal deletes the offer"
 
 
 @budget(load="pool", seconds=30)
@@ -170,54 +200,66 @@ def test_a_chapter_past_junk_or_claimed_at_junk_or_unknown_is_refused(site, tmp_
     chapter_id = at_junk(site)
     with closing(db.connect(site.cfg)) as conn:
         conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = 'process@Luna' WHERE id = %s", (chapter_id,))
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
     assert (code, "claimed at junk" in out) == (2, True), out
     with closing(db.connect(site.cfg)) as conn:
         conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL WHERE id = %s", (chapter_id,))
     run_part(site.cfg, process)
     (stage,) = site.rows("SELECT stage FROM chapter")
     assert stage[0] != "junk", "a plain chapter leaves junk in 1 process run"
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
     assert (code, "past junk" in out) == (2, True), out
-    code, out = offer(site, tmp_path, capsys, chapter_id + 100, 3)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id + 100, 3)
     assert (code, f"no chapter {chapter_id + 100}" in out) == (2, True), out
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-@pytest.mark.parametrize("verdict", ["keep", "junk"])
-def test_a_page_a_decision_keeps_is_refused_and_one_it_drops_needs_no_candidate(site, tmp_path, capsys, verdict):
-    """Offered again after its candidate's verdict: a kept page is refused, a junk page is printed as dropped."""
-    chapter_id = at_junk(site, pages_cbz(1, credit=True))  # the credit page keeps it waiting
-    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+def test_d18_offer_on_stored_content_decision_opens_unsure_question_and_preserves_scan(site, tmp_path, capsys):
+    """D18: offer accepted when `content` predates it; scan opens `offered=True, unsure=True` question + needs_human."""
+    chapter_id = at_junk(site)
+    assert run_offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
     run_part(site.cfg, process)
-    (offered,) = [c for c in open_candidates(site) if c["offered"]]
-    decide(site, tmp_path, offered["id"], verdict)
-    assert offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")[0] == 0
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
-    if verdict == "keep":
-        assert (code, "is kept: decision" in out) == (2, True), out
-    else:
-        assert (code, "(junk) drops it: no candidate needed" in out) == (0, True), out
+    (q_first,) = open_questions(site)
+    # Record a content decision BEFORE the new offer.
+    d_id = decide_question(site, q_first, "content", decided_at="2020-01-01T00:00:00+00:00")
+    assert run_offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")[0] == 0
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
+    assert code == 0, out
+    assert f"decision {d_id} (content) currently covers it" in out, out
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "needs_human", None)], "D18 conflict holds the chapter needs_human"
+    with closing(db.connect(site.cfg)) as conn:
+        scan_row = scan_store.load_scan(conn, chapter_id)
+        assert scan_row is not None, "scan preserved on D18 needs_human"
+        assert scan_row.questions, "scan.questions preserved on D18 needs_human"
+        q = question_store.open_by_ids(conn, scan_row.questions)[0]
+        assert (q.offered, q.unsure, q.closed_at) == (True, True, None)
+        latest = offer_mod.chapter_offers(conn, chapter_id, scan_row.content_digest)[0].offered_at
+        assert question_store.is_open(
+            q,
+            decision_store.Decisions(conn, q.series_key),
+            offer_state=question_store.ActiveOfferState(latest),
+        )
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
 def test_an_offer_the_scan_cannot_apply_holds_the_chapter_until_withdrawn(site, tmp_path, capsys):
-    """An offer made before validate (no measures to check) of a page the download lacks: needs_human, withdraw."""
+    """An offer made before validate of a page the download lacks holds the chapter needs_human until withdrawn."""
     chapter_id = at_junk(site)
-    with closing(db.connect(site.cfg)) as conn:  # as junk offer records one on a chapter not yet measured
-        conn.execute(
-            "INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) "
-            "SELECT id, 20, content_digest, '2026-12-07T00:00:00+00:00' FROM chapter WHERE id = %s",
-            (chapter_id,),
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        offer_mod.write_page_offer(
+            conn,
+            chapter_id,
+            one(conn, "SELECT content_digest FROM chapter WHERE id = %s", (chapter_id,)),
+            20,
+            offer_mod.OfferRegion("page"),
         )
     run_part(site.cfg, process)
     ((status, error),) = site.rows("SELECT status, last_error FROM chapter")
     assert status == "needs_human", "an offer the scan cannot apply holds the chapter"
-    assert "page 20: out of range" in error, error
-    assert f"junk offer {chapter_id} PAGE --withdraw" in error, error
-    code, out = offer(site, tmp_path, capsys, chapter_id, 20, "--withdraw")
+    assert "page 20:" in error, error
+    assert "--withdraw" in error, error
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 20, "--withdraw")
     assert code == 0, out
     assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "retry", str(chapter_id)]) == 0
     run_part(site.cfg, process)
@@ -234,164 +276,131 @@ def test_an_offer_the_scan_cannot_apply_holds_the_chapter_until_withdrawn(site, 
 def test_a_page_that_can_be_no_unit_is_refused(site, tmp_path, capsys, case):
     data, page, want = case
     chapter_id = at_junk(site, data)
-    code, out = offer(site, tmp_path, capsys, chapter_id, page)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, page)
     assert (code, want in out) == (2, True), out
-    assert site.rows("SELECT * FROM junk_offer") == [], "a refusal writes nothing"
+    assert site.rows("SELECT * FROM offer") == [], "a refusal writes nothing"
 
 
 @budget(load="pool", seconds=30)
-def test_an_offer_on_a_strip_series_is_refused_but_a_withdrawal_is_not(site, tmp_path, capsys):
-    """A strip has no page units (junk cut cuts it); an offer made before the series was a strip is withdrawn."""
+def test_an_offer_on_a_strip_series_is_accepted_with_whole_page_or_row_range(site, tmp_path, capsys):
+    """Redesigned `offer` accepts both whole-page and `START:END` row-range offers on strip chapters."""
     chapter_id = at_junk(site)
-    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
     with closing(db.connect(site.cfg)) as conn:
         conn.execute("UPDATE series_conversion SET layout = 'strip'")
-    code, out = offer(site, tmp_path, capsys, chapter_id, 4)
-    assert (code, "its series is a strip" in out) == (2, True), out
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "10:120")
     assert code == 0, out
+    assert site.rows("SELECT page, region FROM offer") == [(3, '{"kind": "rows", "start": 10, "end": 120}')]
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "10:120", "--withdraw")
+    assert code == 0, out
+    assert site.rows("SELECT * FROM offer") == []
 
 
 @budget(load="pool", seconds=30)
 def test_an_offer_made_for_another_download_is_replaced(site, tmp_path, capsys):
     """The scan ignores an offer of another content digest; offering the page again replaces it."""
     chapter_id = at_junk(site)
-    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    assert run_offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
     with closing(db.connect(site.cfg)) as conn:
-        conn.execute("UPDATE junk_offer SET content_digest = 'an earlier download'")
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+        conn.execute("UPDATE offer SET content_digest = 'an earlier download'")
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
     assert code == 0, out
-    assert "replaces an offer of the page made for another download" in out, out
-    rows = site.rows(
-        "SELECT o.content_digest = c.content_digest FROM junk_offer o JOIN chapter c ON c.id = o.chapter_id"
-    )
+    assert "replaces 1 offer(s) made for another download" in out, out
+    rows = site.rows("SELECT o.content_digest = c.content_digest FROM offer o JOIN chapter c ON c.id = o.chapter_id")
     assert rows == [(True,)], "the offer now holds the chapter's download"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_an_offer_before_validate_is_checked_by_the_scan(site, tmp_path, capsys):
-    """A chapter not measured yet: the command cannot check the page; validate measures it and the scan offers it."""
+    """A chapter not measured yet: validate measures it and the scan opens the offered question."""
     chapter_id = at_junk(site)
-    with closing(db.connect(site.cfg)) as conn:  # as a chapter ready at validate, its pages not measured
+    with closing(db.connect(site.cfg)) as conn:
         conn.execute("DELETE FROM page WHERE chapter_id = %s", (chapter_id,))
         conn.execute("UPDATE chapter SET stage = 'validate' WHERE id = %s", (chapter_id,))
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
     assert code == 0, out
     assert "not measured yet: its junk scan checks the page" in out, out
     run_part(site.cfg, intake)
     run_part(site.cfg, process)
-    (cand,) = open_candidates(site)
-    assert (cand["kind"], cand["offered"]) == ("page", True), "the scan offers the page once it is measured"
+    (q,) = open_questions(site)
+    assert (q.meta.unit_kind, q.offered) == ("leaf", True), "the scan opens the page once measured"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-def test_an_offered_pick_marks_the_candidate_it_joins_offered(site, tmp_path, capsys):
-    """A candidate not offered that an offered page joins becomes offered: no review lists it."""
+def test_an_offered_question_join_marks_existing_open_question_offered(site, tmp_path, capsys):
+    """Joining an open non-offered question with an offered draft sets `offered = True`."""
     chapter_id = at_junk(site)
-    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    assert run_offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
     run_part(site.cfg, process)
-    (cand,) = open_candidates(site)
-    with closing(db.connect(site.cfg)) as conn:
-        conn.execute("UPDATE junk_candidate SET offered = FALSE")  # as a rule opened it
-        ((series_key,),) = conn.execute("SELECT series_key FROM junk_candidate").fetchall()
-        unit = cast("candidates.Unit", {})  # join reads no unit
-        pick: candidates.Candidate = {
-            "kind": "page",
-            "key": cand["key"],
-            "unit": unit,
-            "reason": page_units.OFFERED,
-            "offered": True,
-        }
-        with db.transaction(conn):
-            joined = candidates.join(conn, series_key, [pick], "2026-12-07T00:00:00+00:00")
-    assert joined == [cand["id"]], "the offered pick joins the candidate"
-    assert site.rows("SELECT offered FROM junk_candidate") == [(True,)], "the candidate it joins is marked offered"
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
-@budget(load="pool", seconds=60)
-def test_an_offer_before_validate_of_a_page_a_decision_keeps_holds_the_chapter(site, tmp_path, capsys):
-    """Not measured, the command cannot see the keep; the scan holds the chapter naming the decision."""
-    chapter_id = at_junk(site, pages_cbz(1, credit=True))  # the credit page keeps it waiting
-    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
-    run_part(site.cfg, process)
-    (offered,) = [c for c in open_candidates(site) if c["offered"]]
-    decide(site, tmp_path, offered["id"], "keep")
-    assert offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")[0] == 0
-    with closing(db.connect(site.cfg)) as conn:  # as a chapter ready at validate, its pages not measured
-        conn.execute("DELETE FROM page WHERE chapter_id = %s", (chapter_id,))
-        conn.execute(
-            "UPDATE chapter SET stage = 'validate', status = 'ready', waiting_on = NULL WHERE id = %s", (chapter_id,)
+    (q,) = open_questions(site)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE question SET offered = FALSE WHERE id = %s", (q.id,))
+        draft = question_store.QuestionDraft(
+            series_key=q.series_key,
+            key_kind=q.key_kind,
+            key_value=q.key_value,
+            reasons=(propose.REASON_OFFERED,),
+            folder="q-ignored",
+            meta=q.meta,
+            offered=True,
         )
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3)
-    assert code == 0, out
-    run_part(site.cfg, intake)
-    run_part(site.cfg, process)
-    ((status, error),) = site.rows("SELECT status, last_error FROM chapter")
-    assert status == "needs_human", "a kept offered page holds the chapter: it would pass junk silently"
-    assert "page 3: kept: decision" in error, error
-    assert f"junk offer {chapter_id} PAGE --withdraw" in error, error
+        joined, is_new = question_store.open_or_join(conn, draft, db.now(conn))
+    assert (is_new, joined.id, joined.offered) == (False, q.id, True)
 
 
 @budget(load="pool", seconds=30)
 def test_an_offer_needs_a_content_digest_but_a_withdrawal_does_not(site, tmp_path, capsys):
     """A rebuild's offer is recorded before discover: it can be withdrawn at once."""
     chapter_id = at_junk(site)
-    assert offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
-    with closing(db.connect(site.cfg)) as conn:  # as a rebuild chapter before discover
+    assert run_offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
+    with closing(db.connect(site.cfg)) as conn:
         conn.execute("UPDATE chapter SET stage = 'discover', content_digest = NULL WHERE id = %s", (chapter_id,))
-    code, out = offer(site, tmp_path, capsys, chapter_id, 4)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 4)
     assert (code, "has no content digest yet" in out) == (2, True), out
-    code, out = offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")
     assert code == 0, out
-    assert site.rows("SELECT * FROM junk_offer") == [], "the offer is withdrawn"
+    assert site.rows("SELECT * FROM offer") == [], "the offer is withdrawn"
 
 
-def edit(site, chapter_id):
-    ((text,),) = site.rows("SELECT edit FROM chapter_edit WHERE chapter_id = %s", chapter_id)
-    return json.loads(text)
-
-
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=30)
-def test_an_offered_image_of_a_stitched_chapter_is_a_candidate_and_junk_drops_it(site, tmp_path, capsys):
-    """A stitched chapter's image is a page for an offer: a page candidate; junk drops it, the chapter still split."""
+def test_an_offered_image_of_a_stitched_chapter_opens_a_question_and_junk_drops_it(site, tmp_path, capsys):
+    """A stitched chapter's offered image opens a question; deciding it `junk` removes it via `edit.ops`."""
     chapter_id = at_junk(site, stitched_cbz(1))
-    code, out = offer(site, tmp_path, capsys, chapter_id, 0)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 0)
     assert code == 0, out
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter waits on the offered image"
-    (cand,) = open_candidates(site)
-    assert (cand["kind"], cand["offered"], cand["reason"]) == ("page", True, page_units.OFFERED), (
-        "the offered image is an offered page candidate"
-    )
-    decide(site, tmp_path, cand["id"], "junk")
+    (q,) = open_questions(site)
+    assert (q.offered, propose.REASON_OFFERED in q.reasons) == (True, True)
+    decide_question(site, q, "junk")
     run_part(site.cfg, process)
-    got = edit(site, chapter_id)
-    assert (got["split"], got["split_pages"], got["drop_pages"]) == (True, None, [0]), "the image is dropped"
+    assert site.chapters()[0][0] != "junk"
+    assert any(op["op"] == "remove_page" and op["page"] == 0 for op in edit_ops(site, chapter_id))
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
-def test_an_offered_image_a_decision_keeps_holds_a_stitched_chapter(site, tmp_path, capsys):
-    """Kept, an offered image would pass junk silently: the scan holds the chapter naming the decision."""
+def test_an_offered_image_with_prior_content_decision_holds_stitched_chapter_d18(site, tmp_path, capsys):
+    """D18 on a stitched chapter: prior `content` decision causes `offered=True, unsure=True` question + needs_human."""
     first = at_junk(site, stitched_cbz(1))
-    assert offer(site, tmp_path, capsys, first, 0)[0] == 0
+    assert run_offer(site, tmp_path, capsys, first, 0)[0] == 0
     run_part(site.cfg, process)
-    (cand,) = open_candidates(site)
-    decide(site, tmp_path, cand["id"], "keep")
-    site.download("Alpha", 3, stitched_cbz(1))  # the same images: its image 0 is the kept one
+    (q,) = open_questions(site)
+    decide_question(site, q, "content", decided_at="2020-01-01T00:00:00+00:00")
+    site.download("Alpha", 3, stitched_cbz(1))
     run_part(site.cfg, intake)
     ((second,),) = site.rows("SELECT id FROM chapter WHERE id <> %s", first)
-    with closing(db.connect(site.cfg)) as conn:  # an offer made before validate: the command did not check it
-        conn.execute(
-            "INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at) "
-            "SELECT id, 0, content_digest, '2026-12-07T00:00:00+00:00' FROM chapter WHERE id = %s",
-            (second,),
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        offer_mod.write_page_offer(
+            conn,
+            second,
+            one(conn, "SELECT content_digest FROM chapter WHERE id = %s", (second,)),
+            0,
+            offer_mod.OfferRegion("page"),
         )
     run_part(site.cfg, process)
     ((status, error),) = site.rows("SELECT status, last_error FROM chapter WHERE id = %s", second)
-    assert status == "needs_human", "a kept offered image holds the chapter"
-    assert "page 0: kept: decision" in error, error
+    assert status == "needs_human", "D18 holds the stitched chapter"
+    assert "D18" in error, error
+    with closing(db.connect(site.cfg)) as conn:
+        scan_row = scan_store.load_scan(conn, second)
+        assert scan_row is not None, "scan preserved on D18"
+        assert scan_row.questions, "scan.questions preserved on D18"

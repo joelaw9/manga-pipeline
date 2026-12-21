@@ -206,6 +206,35 @@ def test_the_orphan_sweep_never_touches_decided(site):
 
 
 @budget(load="db")
+def test_the_orphan_sweep_never_touches_infill_audit(site):
+    cfg, conn = site
+    audit_root = config.abs_path(cfg["paths"]["candidates"]) / "infill-audit"
+    old_audit = audit_root / "ch-1-1"
+    old_audit.mkdir(parents=True)
+    (old_audit / "audit.png").write_bytes(b"png")
+    day_ago = time.time() - 2 * 86400
+    os.utime(audit_root, (day_ago, day_ago))
+    candidates.cleanup(cfg, conn)
+    assert (old_audit / "audit.png").exists(), "infill-audit/ is never swept, however old"
+
+
+@budget(load="db")
+def test_legacy_orphan_sweep_spares_redesigned_question_folders(site):
+    cfg, conn = site
+    q_dir = folder(cfg, "q-10-1-3")
+    q_dir.mkdir(parents=True)
+    day_ago = time.time() - 2 * 86400
+    os.utime(q_dir, (day_ago, day_ago))
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at)
+            VALUES ('S', 'signature', 'abc|1.0', '[]', 'q-10-1-3', '2026-01-01T00:00:00+00:00')"""
+        )
+    candidates.cleanup(cfg, conn)
+    assert q_dir.exists(), "legacy cleanup spares folders named by question rows"
+
+
+@budget(load="db")
 def test_state_reset_keeps_a_just_decided_candidates_images(site):
     cfg, conn = site
     candidate(conn, cfg, "a-1-1")  # decided a minute ago: cleanup has not moved it yet

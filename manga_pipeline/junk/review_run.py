@@ -31,7 +31,7 @@ from typing import IO, Literal, NamedTuple, TypedDict
 import yaml
 
 from manga_pipeline import config, db, errors, workflow
-from manga_pipeline.junk import candidates, groups, ml_embeddings, review, show
+from manga_pipeline.junk import candidates, groups, ml_embeddings, question_store, review, show
 
 log = logging.getLogger(__name__)
 transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript file's logger (SPEC "Logging")
@@ -325,21 +325,31 @@ def _held(cfg: config.Config, conn: db.Connection) -> str | None:
     return f"ok: {len(rows)} candidate(s) waiting, under junk.review_min {least}"
 
 
+def _run_cleanup(cfg: config.Config, conn: db.Connection) -> bool:
+    """Clean up closed legacy candidates and redesigned questions; return False when unreachable."""
+    try:
+        with workflow.share_errors():
+            gone = candidates.cleanup(cfg, conn)
+            gone_q = question_store.cleanup(cfg, conn)
+    except workflow.Unreachable as e:  # as a part: recorded, exit 0, the next timer run tries again
+        log.warning("junk review: unreachable (%s), review ended", e)
+        _meta(conn, [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
+        return False
+    if gone:
+        log.info("junk review: %d closed candidate(s) cleaned up", gone)
+    if gone_q:
+        log.info("junk review: %d closed question(s) cleaned up", gone_q)
+    return True
+
+
 def run(cfg: config.Config, conn: db.Connection) -> None:
     """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
     start = db.now(conn)
     _meta(conn, [("last_start", start)], first_start=start)
     with db.transaction(conn):
         conn.execute("UPDATE junk_candidate SET review_open = 0 WHERE review_open = 1")  # left by a killed review
-    try:
-        with workflow.share_errors():
-            gone = candidates.cleanup(cfg, conn)
-    except workflow.Unreachable as e:  # as a part: recorded, exit 0, the next timer run tries again
-        log.warning("junk review: unreachable (%s), review ended", e)
-        _meta(conn, [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
+    if not _run_cleanup(cfg, conn):
         return
-    if gone:
-        log.info("junk review: %d closed candidate(s) cleaned up", gone)
     try:
         with workflow.share_errors():
             embedded = ml_embeddings.sync_missing(cfg, conn)

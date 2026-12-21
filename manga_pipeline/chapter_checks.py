@@ -5,7 +5,10 @@ the same points of a chapter's flow with unchanged outcomes (called by `process.
 """
 
 import dataclasses
+import shutil
 from collections.abc import Callable
+from pathlib import Path
+from typing import NamedTuple
 
 from manga_pipeline import db, edit, handled, library_copy, notices, workflow
 
@@ -27,20 +30,30 @@ def before_junk(
     return library_copy.judge(ctx, chapter) or (None if names_file else notices.judge(ctx, chapter))
 
 
+class JunkHooks(NamedTuple):
+    """Junk-stage hooks passed to `after_junk` alongside its edit."""
+
+    done: workflow.Done
+    closed: Callable[[db.Connection], None]
+    claim_dir: Path | None = None
+
+
 def after_junk(
     ctx: workflow.Context,
     chapter: db.Row,
     ch_edit: edit.Edit,
-    done: workflow.Done,
-    closed: Callable[[db.Connection], None],
+    hooks: JunkHooks,
 ) -> workflow.OUTCOMES:
     """Run the library-copy check after junk finishes deciding; pair its record hook with junk's in 1 transaction.
 
     On Dropped or NeedsHuman, `closed(conn)` runs before `copy.record(conn)` (no edit written). On Take,
     `copy.record(conn)` runs before `done.record(conn)`. On None, `done` is returned as is.
     """
+    done, closed, claim_dir = hooks
     copy = library_copy.after_junk(ctx, chapter, ch_edit)
     if isinstance(copy, (workflow.Dropped, workflow.NeedsHuman)):
+        if claim_dir is not None:
+            shutil.rmtree(claim_dir, ignore_errors=True)
         copy_record = copy.record
 
         def closed_record(conn: db.Connection) -> None:

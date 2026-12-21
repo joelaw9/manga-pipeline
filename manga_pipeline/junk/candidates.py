@@ -581,6 +581,7 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
         conn.execute("UPDATE junk_candidate SET closed_at = NULL WHERE id = ANY(%s)", (unstamp,))
         conn.execute("DELETE FROM junk_candidate WHERE id = ANY(%s)", ([row["id"] for row in gone],))
         named = {r[0] for r in conn.execute("SELECT folder FROM junk_candidate")}
+        named |= {r[0] for r in conn.execute("SELECT folder FROM question")}
     root = config.abs_path(cfg["paths"]["candidates"])
     keep_decided(cfg, conn)  # a decision's images move to decided/ before the gone rows' folders are removed
     for row in gone:
@@ -597,8 +598,8 @@ def _remove_orphans(root: Path, named: Container[str]) -> None:
     if root.is_dir():
         old = time.time() - ORPHAN_KEEP_S
         for entry in root.iterdir():
-            if entry.name == DECIDED:
-                continue  # decisions' images: never swept
+            if entry.name in (DECIDED, "infill-audit"):
+                continue  # decisions' and infill-audit images: never swept
             if entry.is_dir() and entry.name not in named and entry.stat().st_mtime < old:
                 shutil.rmtree(entry)
 

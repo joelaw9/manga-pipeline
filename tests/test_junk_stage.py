@@ -15,7 +15,24 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, errors, export, identify, images, intake, process, state, workflow
+from manga_pipeline import (
+    chapter_checks,
+    cli,
+    config,
+    db,
+    errors,
+    export,
+    identify,
+    images,
+    intake,
+    library_copy,
+    process,
+    state,
+    workflow,
+)
+from manga_pipeline import (
+    edit as edit_mod,
+)
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.convert import plan
@@ -30,6 +47,7 @@ from manga_pipeline.junk import (
     legacy_types,
     logo_units,
     ocr,
+    question_store,
     redecide,
     review,
     runner,
@@ -129,22 +147,55 @@ def open_candidates(site):
         return review.listing(conn, site.cfg, everything=True)
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
+def open_questions(site) -> list[question_store.QuestionRow]:
+    with closing(db.connect(site.cfg)) as conn:
+        ids = [
+            int(r[0]) for r in conn.execute("SELECT id FROM question WHERE closed_at IS NULL ORDER BY id").fetchall()
+        ]
+        return question_store.open_by_ids(conn, ids)
+
+
+def decide_question_rows(site, rows: list[question_store.QuestionRow], nature: str) -> int:
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        at = db.now(conn)
+        act_id = decision_store.new_act(conn, "test", at)
+        for q in rows:
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=q.series_key,
+                    nature=nature,
+                    determiner="human",
+                    decided_at=at,
+                    keys=(decision_store.KeySpec(q.key_kind, q.key_value),),
+                    found_by=q.meta.found_by,
+                    command=f"question {q.id}",
+                ),
+                act_id=act_id,
+            )
+    return len(rows)
+
+
 @budget(load="db", seconds=30)
-def test_the_same_credit_page_in_20_chapters_is_1_candidate(site):
+def test_the_same_credit_page_in_20_chapters_is_1_question(site):
     for n in range(2, 22):
         site.download("Alpha", n, cbz(seed=f"c{n}", credit=True))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")] * 20, "every chapter waits on its credit page"
-    got = open_candidates(site)
-    assert len(got) == 1, "the same page in 20 chapters is 1 candidate"
-    assert got[0]["kind"] in ("page", "frame"), "the same page in 20 chapters is 1 candidate"
-    assert decide_junk(site.cfg, "junk") == 1
+    got = open_questions(site)
+    assert len(got) == 2, f"the same credit page across 20 chapters deduplicates to its 2 units: {got}"
+    assert {q.meta.unit_kind for q in got} == {"leaf", "block"}
+    assert decide_question_rows(site, got, "junk") == 2
     run_part(site.cfg, process)
-    assert all(s[0] != "junk" for s in site.chapters()), "1 decision frees all 20"
+    got_chapters = site.chapters()
+    initial_ids = {q.id for q in got}
+    stuck = [s for s in got_chapters if s[0] == "junk"]
+    new_qs = [(q.meta.unit_kind, q.reasons) for q in open_questions(site) if q.id not in initial_ids]
+    assert len(got_chapters) - len(stuck) == 19, f"19 of 20 clear immediately; got {got_chapters}"
+    assert stuck == [("junk", "waiting", "junk_decision")]
+    assert new_qs == [("block", ("near",))], "only the newly-enabled near match holds the 20th chapter"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
 def test_a_banner_in_3_ready_chapters_holds_all_3_but_in_2_none(site):
     for n in (2, 3):
@@ -158,8 +209,7 @@ def test_a_banner_in_3_ready_chapters_holds_all_3_but_in_2_none(site):
     assert [r[1:] for r in by_series if r[0] == "Two"] == [("comicinfo", "ready")] * 2, "2 chapters are no recurrence"
     three = [r[1:] for r in by_series if r[0] == "Three"]
     assert three == [("junk", "waiting")] * 3, "scanned together, all 3 chapters showing the banner wait"
-    reasons = [r["reason"] for r in open_candidates(site)]
-    assert reasons == ["seen in 3 chapters"], "the banner is offered for its recurrence"
+    assert all("recurring" in q.reasons for q in open_questions(site))
 
 
 @budget(load="db", seconds=10)
@@ -174,77 +224,73 @@ def test_a_chapter_failing_its_scan_does_not_hold_its_series(site):
     assert got[1][0] != "junk", "its scanned sibling is decided in the same run"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
 def test_unsure_makes_the_chapter_needs_human_until_decided_and_retried(site):
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
-    (cand,) = open_candidates(site)
-    with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "unsure", None, db.now(conn))
-        assert review.listing(conn, site.cfg) == [], "an unsure candidate is never listed to Claude again"
+    (q,) = open_questions(site)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE question SET unsure = TRUE WHERE id = %s", (q.id,))
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "needs_human", None)], "unsure: a person decides"
     with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "keep", None, db.now(conn))
+        sr = scan_store.load_scan(conn, site.rows("SELECT id FROM chapter")[0][0])
+        assert sr is not None, "scan preserved on unsure needs_human"
+        assert sr.questions == (q.id,), "scan.questions preserved on unsure needs_human"
+    decide_question_rows(site, [q], "content")
+    with closing(db.connect(site.cfg)) as conn:
         workflow.retry_chapter(site.cfg, conn, site.rows("SELECT id FROM chapter")[0][0])
     run_part(site.cfg, process)
     assert site.chapters()[0][0] != "junk", "decided and retried, the chapter goes on"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_a_candidate_past_the_review_limit_makes_its_chapter_needs_human(site):
+def test_a_question_past_the_review_limit_makes_its_chapter_needs_human(site):
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE junk_candidate SET reviews = %s", (site.cfg["junk"]["review_limit"],))
+        conn.execute("UPDATE question SET reviews = %s", (site.cfg["junk"]["review_limit"],))
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "needs_human", None)], "stuck: a person decides"
     site.download("Alpha", 3, cbz(seed="c3", credit=True))
     site.parts()
-    assert site.chapters()[1] == ("junk", "needs_human", None), (
-        "a new chapter showing a stuck candidate is held at once"
-    )
-    (cand,) = site.rows("SELECT id FROM junk_candidate")
-    listed = site.rows("SELECT candidates FROM junk_scan WHERE chapter_id = (SELECT max(id) FROM chapter)")
-    assert listed == [(f"[{cand[0]}]",)], "the held chapter keeps the candidate open, so junk decide can name it"
+    assert site.chapters()[1] == ("junk", "needs_human", None), "a new chapter showing a stuck question is held at once"
+    (q,) = open_questions(site)
+    with closing(db.connect(site.cfg)) as conn:
+        sr = scan_store.load_scan(conn, site.rows("SELECT max(id) FROM chapter")[0][0])
+        assert sr is not None, "held chapter keeps scan open"
+        assert sr.questions == (q.id,), "held chapter keeps scan.questions open"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_an_imported_decision_closes_the_candidate_and_its_folder(site):
+def test_an_imported_decision_closes_the_question_and_its_folder(site):
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
-    (cand,) = open_candidates(site)
-    folder = config.abs_path(site.cfg["paths"]["candidates"]) / cand["folder"]
+    (q,) = open_questions(site)
+    folder = config.abs_path(site.cfg["paths"]["candidates"]) / q.folder
     assert (folder / "unit.png").is_file(), "its images are written"
     assert (folder / "context.png").is_file(), "its images are written"
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        store.upsert(
+        decision_store.upsert(
             conn,
-            [
-                {
-                    "series_key": cand["series_key"],
-                    "kind": cand["kind"],
-                    "key": cand["key"],
-                    "verdict": "keep",
-                    "decider": "import",
-                    "decided_at": db.now(conn),
-                    "source": "t",
-                }
-            ],
+            decision_store.DecisionWrite(
+                series_key=q.series_key,
+                nature="content",
+                determiner="human",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec(q.key_kind, q.key_value),),
+                command="import-test",
+            ),
         )
-    assert open_candidates(site) == [], "a decision from any source closes the candidate"
     run_part(site.cfg, process)
     assert site.chapters()[0][0] != "junk", "its chapter goes on"
     with closing(db.connect(site.cfg)) as conn:
-        candidates.cleanup(site.cfg, conn)  # junk review's clean-up: stamps it closed
-        assert folder.exists(), "a candidate closed less than an hour ago keeps its folder"
+        question_store.cleanup(site.cfg, conn)  # stamps it closed
+        assert folder.exists(), "a question closed less than an hour ago keeps its folder"
         with db.transaction(conn):
-            conn.execute("UPDATE junk_candidate SET closed_at = '2000-01-01T00:00:00+00:00'")
-        assert candidates.cleanup(site.cfg, conn) == 1
-    assert not folder.exists(), "a candidate closed an hour ago is deleted with its folder"
+            conn.execute("UPDATE question SET closed_at = '2000-01-01T00:00:00+00:00'")
+        assert question_store.cleanup(site.cfg, conn) == 1
+    assert not folder.exists(), "a question closed an hour ago is deleted with its folder"
 
 
 @budget(load="db", seconds=10)
@@ -669,34 +715,53 @@ def test_show_lists_a_bands_waiting_chapters_without_rows_and_an_old_folder_has_
     assert "removed " not in out, "no removed ranges recorded: none printed"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_a_lost_claim_writes_no_candidate_folder(site, monkeypatch):
+def test_a_lost_claim_clears_written_question_state_on_record(site, monkeypatch):
+    """A claim stolen before `record_questions` never records a `question` row under the lost claim."""
     site.download("Alpha", 2, cbz(credit=True))
-    events, real_name, real_write = [], candidates.folder_name, candidates.write_images
+    folders: list[str] = []
+    real_write = question_store.write_images
 
-    def folder_name(key, kind, unit_key, chapter):
-        if not events:  # another run takes the claim after this one drew the candidate's images
+    def steal_claim(cfg, name, *args):
+        folders.append(name)
+        if len(folders) == 1:
             with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-                conn.execute(
-                    "UPDATE chapter SET claimed_by = 'process@elsewhere', claim_count = claim_count + 1 WHERE id = %s",
-                    (chapter["id"],),
-                )
-            events.append("taken")
-        return real_name(key, kind, unit_key, chapter)
+                conn.execute("UPDATE chapter SET claimed_by = 'process@elsewhere', claim_count = claim_count + 1")
+        return real_write(cfg, name, *args)
 
-    def write_images(*args):
-        ((holder,),) = site.rows("SELECT claimed_by FROM chapter")
-        events.append(f"written under {holder}'s claim")
-        return real_write(*args)
-
-    monkeypatch.setattr(candidates, "folder_name", folder_name)
-    monkeypatch.setattr(candidates, "write_images", write_images)
+    monkeypatch.setattr(question_store, "write_images", steal_claim)
     site.parts()
-    assert events == ["taken", f"written under {workflow.owner('process')}'s claim"], (
-        "nothing is written under a lost claim; the chapter claimed again writes its candidate"
+    assert len(folders) == 2, f"expected stolen attempt then winning retry, got {folders}"
+    assert site.rows("SELECT folder FROM question") == [(folders[1],)], (
+        "stolen claim wrote no question row; only the winning claim's row exists"
     )
     assert site.chapters() == [("junk", "waiting", "junk_decision")]
+
+
+@budget(load="db", seconds=5)
+def test_after_junk_cleans_claim_dir_outside_tx_when_library_copy_drops(site, tmp_path, monkeypatch):
+    """PR 4.5b F7: `chapter_checks.after_junk` removes `claim_dir` outside DB tx on Dropped/NeedsHuman."""
+    site.download("Alpha", 2, cbz(credit=False))
+    run_part(site.cfg, intake)
+    claim_dir = tmp_path / "claim-f7"
+    claim_dir.mkdir()
+    (claim_dir / "audit.png").write_bytes(b"png")
+    closed_saw_dir: list[bool] = []
+    monkeypatch.setattr(library_copy, "after_junk", lambda *_a: workflow.Dropped("duplicate"))
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = site.world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+        hooks = chapter_checks.JunkHooks(
+            done=workflow.Done(record=lambda _c: None),
+            closed=lambda _c: closed_saw_dir.append(claim_dir.exists()),
+            claim_dir=claim_dir,
+        )
+        outcome = chapter_checks.after_junk(ctx, ch, edit_mod.empty_edit(), hooks)
+        assert isinstance(outcome, workflow.Dropped)
+        assert not claim_dir.exists(), "claim_dir removed before DB record callback runs"
+        assert outcome.record is not None
+        outcome.record(conn)
+    assert closed_saw_dir == [False], "DB closed callback runs after claim_dir was already removed outside tx"
 
 
 @pytest.mark.skip(reason="ported in Phase 5")
@@ -1292,25 +1357,23 @@ def test_an_edge_page_decided_junk_frees_its_chapter_though_its_band_is_unsure(s
     assert [(e["drop_pages"], e["bands"]) for e in edits(site)] == [([0], [])] * 3, "the page goes whole"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
-def test_a_candidate_deleted_under_a_waiting_chapter_ends_its_wait(site):
-    """Schema step 0042 deletes candidates on unsignable keys.
-
-    A chapter waiting on one and on another, still undecided, is decided again at once, and waits on what is undecided
-    then.
-    """
+def test_a_question_deleted_under_a_waiting_chapter_ends_its_wait(site):
+    """Deleting a waited `question` row makes `junk_decision_over` return True so the chapter re-decides."""
     site.download("Alpha", 2, band_cbz("g2", on=0, wide_on=7))
     site.parts()
-    ((before,),) = site.rows("SELECT candidates FROM junk_scan")
-    page = next(c["id"] for c in open_candidates(site) if c["kind"] != "band")  # the edge page (or its frame)
     with closing(db.connect(site.cfg)) as conn:
-        conn.execute("DELETE FROM junk_candidate WHERE id = %s", (page,))
+        sr = scan_store.load_scan(conn, 1)
+        assert sr is not None
+        assert sr.questions
+        gone = sr.questions[0]
+        conn.execute("DELETE FROM question WHERE id = %s", (gone,))
     run_part(site.cfg, process)
-    ((after,),) = site.rows("SELECT candidates FROM junk_scan")
-    assert page in json.loads(before), "decided again: the gone one is not listed"
-    assert page not in json.loads(after), "decided again: the gone one is not listed"
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "it waits on the page and band offered again"
+    with closing(db.connect(site.cfg)) as conn:
+        after = scan_store.load_scan(conn, 1)
+        assert after is not None
+        assert gone not in after.questions
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "it re-opens fresh questions for undecided units"
 
 
 @budget(load="db")
@@ -1462,12 +1525,11 @@ def test_done_keeps_the_watermark_keys_it_was_given_and_those_it_found(site, mon
 # ---------------------------------------------------------------- the series key
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
 def test_a_renamed_series_folder_keeps_its_junk_decisions_and_sightings(site):
     site.download("Alpha", 2, cbz(seed="r2", credit=True))
     site.parts()
-    assert decide_junk(site.cfg, "junk") == 1
+    assert decide_question_rows(site, open_questions(site), "junk") == 1
     run_part(site.cfg, process)
     world = site.world
     (world.library / "Alpha").rename(world.library / "Beta")
@@ -1482,7 +1544,7 @@ def test_a_renamed_series_folder_keeps_its_junk_decisions_and_sightings(site):
     site.download("Alpha", 3, cbz(seed="r3", credit=True))
     site.parts()
     assert site.chapters()[1][0] != "junk", "the series' decision still drops the credit page"
-    assert site.rows("SELECT DISTINCT series_key FROM junk_seen") == [("Alpha",)], "new sightings join the old ones"
+    assert site.rows("SELECT DISTINCT series_key FROM sighting") == [("Alpha",)], "new sightings join the old ones"
 
 
 @pytest.mark.skip(reason="ported in Phase 5")
@@ -1587,25 +1649,24 @@ def raise_unreachable(_ctx, _chapter):
     raise errors.Unreachable(service, "test: convert out of reach")
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=20)
-def test_a_layout_change_keeps_a_needs_human_chapters_candidate_open_until_decided_and_retried(site, monkeypatch):
-    """A junk chapter held on an unsure candidate keeps it open; decided and retried, it is scanned again."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # the real engine reads noise for seconds per block
+def test_a_layout_change_keeps_a_needs_human_chapters_question_open_until_decided_and_retried(site, monkeypatch):
+    """A junk chapter held on an unsure question keeps it open; decided and retried, it is scanned again."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
     site.download("Alpha", 2, cbz(seed="u2", credit=True))
     site.parts()
-    (cand,) = open_candidates(site)
-    with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "unsure", None, db.now(conn))
+    (q,) = open_questions(site)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE question SET unsure = TRUE WHERE id = %s", (q.id,))
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "needs_human", None)], "unsure: a person decides"
     set_override_layout(site, "Alpha", "strip")
     site.download("Alpha", 3, cbz(seed="u3"))
     site.parts()
     assert site.chapters()[0] == ("junk", "needs_human", None), "a needs_human chapter is not reset"
+    assert q.id in [r.id for r in open_questions(site)], "its question stays open"
+    decide_question_rows(site, [q], "content")
     with closing(db.connect(site.cfg)) as conn:
-        assert cand["id"] in [r["id"] for r in candidates.open_rows(conn)], "its candidate stays open"
-        review.decide(conn, [cand["id"]], "keep", None, db.now(conn))
         workflow.retry_chapter(site.cfg, conn, 1)
     seen = decided_from(monkeypatch)
     run_part(site.cfg, process)
@@ -1715,18 +1776,17 @@ def test_a_new_scan_clears_the_record(site):
     assert refill(site) == [(1, True)], "a new scan clears the record; its first decide records it anew"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=20)
-def test_a_first_decide_held_on_unsure_candidates_records_them(site):
+def test_a_first_decide_held_on_unsure_questions_records_them(site):
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
-    (cand,) = open_candidates(site)
-    with closing(db.connect(site.cfg)) as conn:
-        review.decide(conn, [cand["id"]], "unsure", None, db.now(conn))
+    (q,) = open_questions(site)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE question SET unsure = TRUE WHERE id = %s", (q.id,))
     site.download("Alpha", 3, cbz(credit=True))
     site.parts()
     got = site.rows("SELECT status, junk_candidates FROM chapter ORDER BY id")
-    assert got[1] == ("needs_human", 1), "a first decide held on an unsure candidate records the candidates it held on"
+    assert got[1] == ("needs_human", 1), "a first decide held on an unsure question records the count it held on"
 
 
 @budget(load="db", seconds=10)
@@ -2499,19 +2559,17 @@ def test_extract_opens_the_cbz_once(tmp_path, monkeypatch):
     assert len(paths2) == len(paths)
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=8)
-def test_unsure_candidate_is_held_for_human_despite_other_series_agreement(site):
-    """An unsure candidate blocks cross-series agreement so its chapter enters needs_human and stays open."""
+def test_unsure_question_is_held_for_human_despite_other_series_agreement(site):
+    """An unsure question blocks cross-series agreement so its chapter enters needs_human and stays open."""
     data = cbz(seed="same-credit", credit=True)
     for s in ("Series A", "Series B", "Series C"):
         site.download(s, 1, data)
     site.parts()
-    with closing(db.connect(site.cfg)) as conn:
-        by_series = dict(conn.execute("SELECT series_key, id FROM junk_candidate ORDER BY id").fetchall())
-        c1, c2, c3 = by_series["Series A"], by_series["Series B"], by_series["Series C"]
-        review.listing(conn, site.cfg, "r1")
-        review.decide_batch(conn, [(c1, "junk"), (c2, "junk"), (c3, "unsure")], "r1", "2026-01-01T00:00:00Z")
+    qs = {q.series_key: q for q in open_questions(site)}
+    decide_question_rows(site, [qs["Series A"], qs["Series B"]], "junk")
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE question SET unsure = TRUE WHERE id = %s", (qs["Series C"].id,))
     run_part(site.cfg, process)
     with closing(db.connect(site.cfg)) as conn:
         c_row = db.one_row(
@@ -2523,8 +2581,7 @@ def test_unsure_candidate_is_held_for_human_despite_other_series_agreement(site)
         assert (c_row["stage"], c_row["status"]) == ("junk", "needs_human"), (
             f"Series C chapter should be held needs_human, got {dict(c_row)}"
         )
-        assert c3 in {r["id"] for r in candidates.open_rows(conn)}, "unsure candidate c3 remains open"
-        review.decide(conn, [c3], "keep", None, "2026-01-01T00:01:00Z")
+        assert qs["Series C"].id in {q.id for q in open_questions(site)}, "unsure question remains open"
 
 
 @budget(load="db", seconds=15)

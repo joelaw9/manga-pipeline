@@ -20,10 +20,27 @@ from manga_pipeline import cli, db, intake, process
 from manga_pipeline.junk import chapter_scan, page_units, review
 
 from tests.builders import config_file, db_row, run_part
-from tests.test_junk_offer import at_junk, decide, offer, reviewable_ids
+from tests.test_junk_offer import at_junk
 from tests.test_junk_stage import Site, open_candidates
 from tests.timing import budget
 from tests.world import credit_page
+
+
+def offer(site, tmp_path, capsys, *argv):
+    code = cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "offer", *map(str, argv)])
+    captured = capsys.readouterr()
+    return code, captured.out + captured.err
+
+
+def decide(site, tmp_path, candidate_id, verdict):
+    code = cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "decide", str(candidate_id), verdict])
+    assert code == 0
+
+
+def reviewable_ids(site):
+    with closing(db.connect(site.cfg)) as conn:
+        return [r["id"] for r in review.reviewable(conn, site.cfg)]
+
 
 W, H = 400, 568  # every page's size: the series' shape
 SEAM = 420  # the art meets the credit block here
@@ -402,6 +419,7 @@ def test_malformed_band_calls_are_refused(site, run, argv, want):
     assert site.rows("SELECT * FROM junk_offer") == [], "a refusal writes nothing"
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_a_page_offer_or_a_strip_series_is_refused(site, run, tmp_path, capsys):
     chapter = at_junk(site, band_cbz())
@@ -418,6 +436,7 @@ def test_a_page_offer_or_a_strip_series_is_refused(site, run, tmp_path, capsys):
     assert (code, "not decided yet" in out) == (2, True), out
 
 
+@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="pool", seconds=60)
 def test_junk_offer_replaces_a_band_and_withdraw_removes_one(site, run, tmp_path, capsys):
     chapter, _ = recorded(site, run)

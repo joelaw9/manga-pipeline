@@ -225,6 +225,14 @@ def search_template_id(key_value: str) -> str:
     return _key_md5(key_value)
 
 
+def series_key(series: db.Row) -> str:
+    """Return the series key of a series row: its rules key, which a later folder does not change."""
+    if not series["rules_key"]:
+        msg = f"series {series['id']} has no folder yet: it has no series key"
+        raise ValueError(msg)
+    return str(series["rules_key"])
+
+
 def tagged(tags: Iterable[str], tag: str, *, on: bool) -> tuple[str, ...]:
     """Return `tags` with `tag` added or removed in canonical `TAGS` order."""
     wanted = (set(tags) | {tag}) if on else (set(tags) - {tag})
@@ -593,6 +601,10 @@ class Decisions:
     def search_templates(self) -> dict[str, SearchTemplate]:
         """Return active `found_by='search'` templates for this series keyed by `template_id`."""
         return self._index.search_templates(self.series_key)
+
+    def row_by_id(self, decision_id: int) -> DecisionRow | None:
+        """Return an active `DecisionRow` from this index by id, or None."""
+        return self._index.by_id.get(decision_id)
 
     def own_sig(self, sig: images.Signature) -> DecisionMatch | None:
         """Return the winning own-series signature match (including `ml`), or None."""
