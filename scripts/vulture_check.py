@@ -22,10 +22,12 @@ VULTURE_FOUND_CODE = 3  # vulture's exit status when it reports unused code
 TYPEDDICT_ORIGINS = frozenset({("typing", "TypedDict"), ("typing_extensions", "TypedDict")})
 # Branch-only allowlist of unwired junk-redesign modules during staged cutover (removed before merge to main).
 REDESIGN_IN_PROGRESS: tuple[str, ...] = (
+    "manga_pipeline/edit.py",
     "manga_pipeline/junk/canvas.py",
     "manga_pipeline/junk/convert_decisions.py",
     "manga_pipeline/junk/decision_store.py",
     "manga_pipeline/junk/determine.py",
+    "manga_pipeline/junk/dossier_store.py",
     "manga_pipeline/junk/keys.py",
     "manga_pipeline/junk/propose.py",
     "manga_pipeline/junk/propose_lookup.py",
