@@ -3,8 +3,9 @@
 Segments a chapter's stacked canvas into non-noise `block` and `leaf` units using voids, agreed junctions, and (for
 non-stitched tall `pages` pages across the whole chapter, D46) closest interior seams within `+-TALL_PAGE_WINDOW` of
 `excess` (no minimum block height, D3). `segment_chapter` runs in 1 streaming pass over `seams.find_seams`, signing
-end-zone leaves from native pages and blocks from scaled page crops without re-decoding pages (flushing at every
-settled agreed junction and void). All filtering of `page_end` blocks belongs in Propose/Determination, not Segment.
+end-zone leaves (`pages` layout with `cv.split is None` only; `strip` emits blocks only) from native pages and blocks
+from scaled page crops without re-decoding pages (flushing at every settled agreed junction and void). All filtering
+of `page_end` blocks belongs in Propose/Determination, not Segment.
 """
 
 from collections.abc import Sequence
@@ -20,7 +21,7 @@ from PIL import Image
 from manga_pipeline import images, strip
 from manga_pipeline.junk import canvas, seams
 
-SEGMENT_VERSION = 2
+SEGMENT_VERSION = 3
 BAND_SEARCH = 0.12  # page-end block reach share of canvas page_th (matches page_units.BAND["band_search"])
 TALL_PAGE_WINDOW = 0.03  # +-3% of page_th around excess (D46 exception, phase1/whole_chapter_tall_funnel.json)
 
@@ -296,7 +297,7 @@ class _BlockSigner:
 
     def on_page(self, k: int, native_im: Image.Image, scaled: Image.Image, blank_slice: NDArray[np.bool_]) -> None:
         p = self._cv.pages[k]
-        if self._cv.split is None and k in self._ez_set:
+        if self._cv.layout == "pages" and self._cv.split is None and k in self._ez_set:
             sig = _sign_crop(native_im)
             if sig is not None:
                 self.leaf_sigs[k] = sig
@@ -500,7 +501,7 @@ def _build_leaves(
 ) -> tuple[list[Unit], dict[int, Unit]]:
     leaves: list[Unit] = []
     leaf_by_pos: dict[int, Unit] = {}
-    if cv.split is not None:
+    if cv.layout != "pages" or cv.split is not None:
         return leaves, leaf_by_pos
     for pos in ez_pages:
         p = cv.pages[pos]

@@ -35,13 +35,19 @@ def test_segment_chapter_single_page_deduplicates_leaf_and_drops_exact_fill_bloc
     p = tmp_path / "001.png"
     size = _save(p, _textured(rng, 200, 200, seed_offset=30))
 
-    res = segment.segment_chapter([p], [p.name], [size], layout="strip")
+    res = segment.segment_chapter([p], [p.name], [size], layout="pages", aspects=[1.0])
     leaves = [u for u in res.units if u["kind"] == "leaf"]
     blocks = [u for u in res.units if u["kind"] == "block"]
     assert len(leaves) == 1, "1-page canvas must emit exactly 1 deduplicated leaf"
     assert blocks == [], "exact-fill block must be dropped in favor of the leaf"
     assert leaves[0]["page_index"] == 0
     assert leaves[0]["zone"] == "first"
+
+    res_strip = segment.segment_chapter([p], [p.name], [size], layout="strip")
+    assert [u for u in res_strip.units if u["kind"] == "leaf"] == [], "strip layout emits no leaf units"
+    strip_blocks = [u for u in res_strip.units if u["kind"] == "block"]
+    assert len(strip_blocks) == 1, "strip layout emits standalone block instead of leaf"
+    assert strip_blocks[0]["parent"] is None
 
 
 @budget(load="fs")
@@ -106,7 +112,7 @@ def test_segment_chapter_respects_short_blocks_and_resegment_range_assigns_new_i
     arr[130:220] = _textured(rng, 90, 200, 150)
     size = _save(p, arr)
 
-    res = segment.segment_chapter([p], [p.name], [size], layout="strip")
+    res = segment.segment_chapter([p], [p.name], [size], layout="pages", aspects=[1.1])
     blocks = sorted((u for u in res.units if u["kind"] == "block"), key=lambda u: u["rows"])
     assert len(blocks) == 3
     assert blocks[1]["rows"] == (100, 106), "short block must not be dropped for height"
@@ -312,7 +318,7 @@ def test_resegment_range_page_end_uses_full_page_and_validates_inputs(tmp_path):
     # Exact-fill leaf dedup inside resegment_range.
     p_full = tmp_path / "full.png"
     s_full = _save(p_full, _textured(rng, 200, 200, 33))
-    res_full = segment.segment_chapter([p_full], [p_full.name], [s_full], layout="strip")
+    res_full = segment.segment_chapter([p_full], [p_full.name], [s_full], layout="pages", aspects=[1.0])
     assert segment.resegment_range(res_full, (0, 200), next_id=10) == [], "exact-fill block must stay deduplicated"
 
 
@@ -323,7 +329,9 @@ def test_segment_chapter_all_blank_page_void_and_empty_chapter(tmp_path):
     s0 = _save(p0, _textured(rng, 60, 200, 10))
     s1 = _save(p1, np.full((20, 200, 3), 255, dtype=np.uint8))  # all-blank page >= void_min (10)
     s2 = _save(p2, _textured(rng, 60, 200, 90))
-    res = segment.segment_chapter([p0, p1, p2], [p0.name, p1.name, p2.name], [s0, s1, s2], layout="strip")
+    res = segment.segment_chapter(
+        [p0, p1, p2], [p0.name, p1.name, p2.name], [s0, s1, s2], layout="pages", aspects=[0.3]
+    )
     leaves = [u for u in res.units if u["kind"] == "leaf"]
     assert [u["page_index"] for u in leaves] == [0, 2], "all-blank noise page must not emit a leaf"
     assert [u for u in res.units if u["kind"] == "block"] == [], "exact-fill end-zone pages deduplicate to leaves"

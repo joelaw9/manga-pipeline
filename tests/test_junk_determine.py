@@ -176,54 +176,48 @@ def test_rule1_all_guards_pixel_break_qr_suppress_members_and_body(tmp_path):
 
 
 @budget(load="fs")
-def test_rule1_strip_margined_leaf_and_multi_block_leaf(tmp_path):
+def test_rule1_never_decides_leaves_and_decides_standalone_strip_block(tmp_path):
     arr = np.full((1800, 1000, 3), 255, dtype=np.uint8)
-    _paint_band(arr, 20, 180, (10, 200, 30))  # sole margined block inside leaf 0
-    _paint_band(arr, 600, 1200, (10, 200, 40))  # multi-block leaf 2
-    _paint_band(arr, 1320, 1480, (10, 200, 50))  # sole margined block 6 with stored content decision
-    path = tmp_path / "margined_leaf.png"
+    _paint_band(arr, 20, 180, (10, 200, 30))  # sole margined block inside pages leaf 0
+    _paint_band(arr, 600, 1200, (10, 200, 40))  # multi-block pages leaf 2
+    _paint_band(arr, 1320, 1480, (10, 200, 50))  # standalone strip credit block
+    path = tmp_path / "leaf_guard.png"
     Image.fromarray(arr, "RGB").save(path)
     lp: canvas.CanvasPage = {"page": 0, "w": 1000, "h": 1800, "top": 0, "th": 1800, "path": str(path)}
-    cv = canvas.Canvas(1000, 1800, (lp,), canvas.EndZones(0, 0, (0,), (0,)), None, "strip", 1.0)
-
-    units = [
+    cv_pages = canvas.Canvas(1000, 1800, (lp,), canvas.EndZones(0, 0, (0,), (0,)), None, "pages", 1.0)
+    # Rule 1 on pages covers page_end blocks only by design (find_margined_leaves requires page_end is None),
+    # so margined leaves and their sole blocks are proposed rather than auto-removed.
+    units_pages = [
         _unit(0, "leaf", (0, 200), _sig(0x1212_3434_5656_7878), zone="last", page=0, members=[1]),
         _unit(1, "block", (20, 180), _sig(0x2323_4545_6767_8989), zone="last", page=0, parent=0),
         _unit(2, "leaf", (600, 1200), _sig(0x3434_5656_7878_9A9A), zone="last", page=0, members=[3, 4]),
         _unit(3, "block", (620, 900), _sig(0x4545_6767_8989_ABAB), zone="last", page=0, parent=2),
         _unit(4, "block", (900, 1180), _sig(0x5656_7878_9A9A_BCBC), zone="last", page=0, parent=2),
-        _unit(5, "leaf", (1300, 1500), _sig(0x6767_8989_ABAB_CDCD), zone="last", page=0, members=[6]),
-        _unit(6, "block", (1320, 1480), _sig(0x7878_9A9A_BCBC_DEDE), zone="last", page=0, parent=5),
     ]
-    dec = decision_store.Decisions.of_index(
+    dec_pages = decision_store.Decisions.of_index(
         decision_store.index_of(
-            [_drow(1, "s1", "content"), _drow(2, "s1", "content"), _drow(3, "s1", "content")],
-            [
-                (1, "signature", units[3]["signature"], None),
-                (2, "signature", units[4]["signature"], None),
-                (3, "signature", units[6]["signature"], None),
-            ],
+            [_drow(1, "s1", "content"), _drow(2, "s1", "content")],
+            [(1, "signature", units_pages[3]["signature"], None), (2, "signature", units_pages[4]["signature"], None)],
         ),
         "s1",
     )
 
     def _ocr(im: Image.Image) -> str:
         c = _tag_color(im)
-        if c in ((10, 200, 30), (10, 200, 40)):
-            return "discord.gg/abc123"
-        # Leaf 5's own white margin image carries domain text while sole block 6 is stored content -> MUST NOT fire!
-        if c == (255, 255, 255) and im.height == 200 and float((np.asarray(im)[..., 2] == 50).mean()) > 0.1:
+        if c in ((10, 200, 30), (10, 200, 40), (10, 200, 50)):
             return "discord.gg/abc123"
         return ""
 
     opts = propose.ProposeOptions(words=WORDS, domains=("discord.gg/abc123",), ocr_fn=_ocr)
-    res = determine.run(cv, units, dec, opts)
-    assert res.rule_judgements[0].rule == auto_rules.RULE_DOMAIN_JUNK, "margined strip leaf judged via sole block"
-    assert res.judgements[1].nature == "junk"
-    assert res.judgements[1].from_parent == 0
-    assert 2 not in res.rule_judgements, "multi-block leaf is never decided by Rule 1"
-    assert 5 not in res.rule_judgements, "margined leaf over stored content sole block must NOT be ruled junk"
-    assert res.judgements[6].nature == "content"
+    res_pages = determine.run(cv_pages, units_pages, dec_pages, opts)
+    assert 0 not in res_pages.rule_judgements, "pages margined leaf is never decided by Rule 1"
+    assert 2 not in res_pages.rule_judgements, "pages multi-block leaf is never decided by Rule 1"
+
+    cv_strip = canvas.Canvas(1000, 1800, (lp,), canvas.EndZones(0, 0, (0,), (0,)), None, "strip", None)
+    units_strip = [_unit(10, "block", (1320, 1480), _sig(0x7878_9A9A_BCBC_DEDE), zone="last", page=0)]
+    dec_strip = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+    res_strip = determine.run(cv_strip, units_strip, dec_strip, opts)
+    assert res_strip.rule_judgements[10].rule == auto_rules.RULE_DOMAIN_JUNK
 
 
 @budget(load="fs")

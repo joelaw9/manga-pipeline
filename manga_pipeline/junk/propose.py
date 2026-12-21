@@ -684,10 +684,9 @@ def _unit_evidence_reasons(
         ):
             found.append(REASON_RECURRING)
         ukind = "page_end" if u["page_end"] is not None else u["kind"]
-        if (
-            decisions.decide_unit(ukind, wording=ev.wording, unit_height=ev.unit_height) is None
-            and decisions.decide_unit(ukind, wording=ev.wording, unit_height=1) is not None
-        ):
+        if decisions.decide_unit(
+            ukind, wording=ev.wording, unit_height=ev.unit_height
+        ) is None and decisions.has_wording_any_height(ev.wording):
             found.append(REASON_WORDING_SIZE)
     return found
 

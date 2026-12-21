@@ -52,7 +52,9 @@ def test_exact_length_and_interior_edit_boundaries():
 
 @budget(load="pure")
 def test_height_within_share_and_validation():
-    assert keys.height_within_share(200, 120) is True, "shorter unit always matches (missing line)"
+    assert keys.height_within_share(200, 174) is True, "200 <= 174 * 1.15 (200.1) passes symmetrically"
+    assert keys.height_within_share(200, 173) is False, "200 > 173 * 1.15 (198.95) fails symmetrically"
+    assert keys.height_within_share(3091, 68) is False, "3091 px mixed keep never matches 68 px banner"
     assert keys.height_within_share(200, 230) is True, "exactly +15% matches WORDING_HEIGHT_SHARE"
     assert keys.height_within_share(200, 231) is False, "over +15% fails height gate"
     assert keys.height_within_share(200, 200, share=0.0) is True, "zero share allows equal height"
@@ -87,7 +89,7 @@ def test_wording_index_matches_independent_oracle_and_validates():
     # Insert decision 30 before 20 to verify (-ratio, decision_id) tie-breaking.
     entries = [
         keys.WordingEntry(10, "abcdefghijkl", 200),  # len 12, exact match with 18-char query
-        keys.WordingEntry(30, "abcdefghijkl123456", 200),  # len 18, exact match, within height
+        keys.WordingEntry(30, "abcdefghijkl123456", 200),  # len 18, exact match, stored taller than 120 (+67%)
         keys.WordingEntry(20, "abcdefghijkl123456", 100),  # len 18, exact match, height too short for 120 (+20%)
         keys.WordingEntry(40, "abcdefghijkl1234567", 200),  # len 19, below min_len=20 for query len 30
         keys.WordingEntry(50, "abcdefghijkl12345678901234567", 200),  # len 29 > floor(3*18/2)=27 -> miss for 18
@@ -111,7 +113,7 @@ def test_wording_index_matches_independent_oracle_and_validates():
             keys.WordingMatch(
                 e.decision_id,
                 1.0 - Indel.distance(q, e.wording) / (len(q) + len(e.wording)),
-                qh * 100 <= e.unit_height * 115,
+                max(qh, e.unit_height) * 100 <= min(qh, e.unit_height) * 115,
             )
             for e in entries
             if 5 * Indel.distance(q, e.wording) <= len(q) + len(e.wording)
@@ -123,14 +125,16 @@ def test_wording_index_matches_independent_oracle_and_validates():
     assert [m.decision_id for m in hits[:2]] == [20, 30], "tied ratio must sort ascending by decision_id"
     by_id = {m.decision_id: m for m in hits}
     assert by_id[20].within_height is False, "entry 20 (stored 100 vs unit 120) flagged outside height share"
-    assert by_id[30].within_height is True, "entry 30 (stored 200 vs unit 120) flagged within height share"
-    assert by_id[10].within_height is True, "entry 10 (len 12 boundary) included"
-    assert by_id[70].within_height is True, "entry 70 (len 27 boundary) included"
+    assert by_id[30].within_height is False, "entry 30 (stored 200 vs unit 120) flagged outside height share"
+    assert by_id[10].within_height is False, "entry 10 (len 12 boundary, stored 200 vs unit 120) included"
+    assert by_id[70].within_height is False, "entry 70 (len 27 boundary, stored 200 vs unit 120) included"
     assert 50 not in by_id, "entry 50 (len 29 > 27) excluded"
 
     custom = keys.WordingIndex([keys.WordingEntry(1, "abcdefghijkl", 100)], height_share=0.25)
     assert custom.lookup("abcdefghijkl", 125)[0].within_height is True, "custom +25% share passes"
     assert custom.lookup("abcdefghijkl", 126)[0].within_height is False, "custom +26% share fails"
+    assert custom.lookup("abcdefghijkl", 80)[0].within_height is True, "custom symmetric lower 80*1.25==100 passes"
+    assert custom.lookup("abcdefghijkl", 79)[0].within_height is False, "custom symmetric lower 79*1.25<100 fails"
 
     for bad in (-0.1, float("nan"), float("inf"), False):
         with pytest.raises(ValueError, match="height share"):
