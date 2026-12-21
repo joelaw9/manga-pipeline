@@ -1,10 +1,12 @@
 """Stacked chapter canvas, end zones, and native page coordinate mapping (SPEC "Junk decisions").
 
 Implements the junk redesign's canvas model: a chapter's non-cover pages stacked into 1 column at their most common
-width, with raw-file end zones (first 3 and last 3 content pages, halved when 6 or fewer with the extra page in the
-last zone; Step 0 D76 A1 confirmed 0 missed split credit pages across 821 slice-merged edits), proportional mapping
-between canvas rows and native page coordinates (matching `strip.strip_layout` exactly, including `th == 0` extreme
-slivers), and the single canonical `Split` / `split_of` check for stitched or re-sliced page chapters.
+width, with end zones (`pages`: first 3 and last 3 content pages, halved when 6 or fewer with the extra page in the
+last zone, Step 0 D76 A1 confirmed 0 missed split credit pages across 821 slice-merged edits; `strip`: pixel-bounded
+`STRIP_END_ZONE_PX` normalized to 1,000 px width from each end, capped at chapter midpoint, Open Point 14),
+proportional mapping between canvas rows and native page coordinates (matching `strip.strip_layout` exactly, including
+`th == 0` extreme slivers), and the single canonical `Split` / `split_of` check for stitched or re-sliced page
+chapters.
 """
 
 from collections.abc import Callable, Sequence
@@ -16,7 +18,8 @@ from PIL import Image
 
 from manga_pipeline import strip
 
-END_ZONE_PAGES = 3  # first and last N content pages forming the end zones (halved when <= 2 * END_ZONE_PAGES)
+END_ZONE_PAGES = 3  # pages layout: first and last N content pages forming the end zones (halved when <= 6)
+STRIP_END_ZONE_PX = 8000  # strip layout: end zone depth from each end, normalized to 1,000 px width (Open Point 14)
 type Layout = Literal["strip", "pages"]
 type Zone = Literal["first", "last", "body"]
 
@@ -86,11 +89,21 @@ class Canvas:
     page_shape: float | None
 
 
-def _end_zones(pages: Sequence[CanvasPage], height: int) -> EndZones:
-    """Compute raw-file end zones: first/last END_ZONE_PAGES pages, halved when at most 2 * END_ZONE_PAGES."""
+def _end_zones(pages: Sequence[CanvasPage], width: int, height: int, layout: Layout) -> EndZones:
+    """Compute end zones: raw pages on `pages`, pixel-bounded `STRIP_END_ZONE_PX` (normalized) on `strip`."""
     n = len(pages)
-    if n == 0:
+    if n == 0 or height <= 0:
         return EndZones(0, 0, (), ())
+    if layout == "strip":
+        ez_px = max(1, round(STRIP_END_ZONE_PX * width / 1000))
+        if 2 * ez_px >= height:
+            mid = (height + 1) // 2
+            first_end, last_start = mid, mid
+        else:
+            first_end, last_start = ez_px, height - ez_px
+        first_pages = tuple(i for i, p in enumerate(pages) if p["th"] > 0 and p["top"] < first_end)
+        last_pages = tuple(i for i, p in enumerate(pages) if p["th"] > 0 and p["top"] + p["th"] > last_start)
+        return EndZones(first_end, last_start, first_pages, last_pages)
     if n == 1:
         mid = (height + 1) // 2
         return EndZones(mid, mid, (0,), (0,))
@@ -161,7 +174,7 @@ def build_canvas(
         width=width,
         height=height,
         pages=tuple(pages),
-        end_zones=_end_zones(pages, height),
+        end_zones=_end_zones(pages, width, height, layout),
         split=split,
         layout=layout,
         page_shape=page_shape,

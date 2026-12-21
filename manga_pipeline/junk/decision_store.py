@@ -559,10 +559,10 @@ class Decisions:
         row = _best_row(self._index.own_sig_table(self.series_key).matching(sig))
         return DecisionMatch(row, "signature", "own") if row is not None else None
 
-    def own_wording(self, wording: str, unit_height: int) -> DecisionMatch | None:
-        """Return the winning own-series `within_height=True` wording match (including `ml`), or None."""
+    def own_wording(self, wording: str, unit_height: int, *, ignore_height: bool = False) -> DecisionMatch | None:
+        """Return the winning own-series wording match (including `ml`), or None."""
         hits = self._index.own_wording_index(self.series_key).lookup(wording, unit_height)
-        within = [m for m in hits if m.within_height]
+        within = hits if ignore_height else [m for m in hits if m.within_height]
         if not within:
             return None
         rows = [(self._index.by_id[m.decision_id], m.ratio) for m in within if m.decision_id in self._index.by_id]
@@ -575,7 +575,7 @@ class Decisions:
         return DecisionMatch(best, "wording", "own", ratio=ratio)
 
     def wording_size_mismatch(self, wording: str, unit_height: int) -> list[tuple[DecisionRow, float]]:
-        """Return own-series wording matches that exceeded the height gate (`within_height=False`)."""
+        """Return own-series wording matches outside the height gate in either direction (`within_height=False`)."""
         hits = self._index.own_wording_index(self.series_key).lookup(wording, unit_height)
         return [
             (self._index.by_id[m.decision_id], m.ratio)
@@ -596,11 +596,12 @@ class Decisions:
             return None
         return DecisionMatch(_stand_in(self.series_key, qualified), "signature", "agreement")
 
-    def _agreed_wording(self, wording: str, unit_height: int) -> DecisionMatch | None:
+    def _agreed_wording(self, wording: str, unit_height: int, *, ignore_height: bool = False) -> DecisionMatch | None:
         """Decision 3.1(a): `junk` only, >= 2 other non-ML series, `within_height=True`, len >= 16, unanimous."""
         if len(wording) < WORDING_AGREE_MIN_LEN:
             return None
-        hits = [m for m in self._index.other_wording_index().lookup(wording, unit_height) if m.within_height]
+        raw_hits = self._index.other_wording_index().lookup(wording, unit_height)
+        hits = raw_hits if ignore_height else [m for m in raw_hits if m.within_height]
         others = [
             (self._index.by_id[m.decision_id], m.ratio)
             for m in hits
@@ -670,6 +671,14 @@ class Decisions:
         if wording is not None and self._index.has_unsure_wording(self.series_key, wording):
             return True
         return spot is not None and self._index.has_unsure_spot(self.series_key, spot)
+
+    def has_wording_any_height(self, wording: str) -> bool:
+        """Return True when pre-normalized `wording` would match own-series or qualified agreement ignoring height."""
+        if self.own_wording(wording, 1, ignore_height=True) is not None:
+            return True
+        if self._has_any_unsure(sig=None, wording=wording, spot=None):
+            return False
+        return self._agreed_wording(wording, 1, ignore_height=True) is not None
 
     def decide_unit(
         self,

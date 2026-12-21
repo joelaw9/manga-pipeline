@@ -1,11 +1,10 @@
 """Determination Phase 3.5 without ML/Claude/human judges (SPEC "Junk decisions").
 
 Applies deterministic Rules 1 & 2 on top of Lookup + Propose, strictly scoped to `zone != 'body'`:
-- Rule 1 (`auto_rules.RULE_DOMAIN_JUNK`, QR merged per D35): undecided proposed `block` (or a strip 1-block margined
-  credit `leaf` evaluated via its sole `block`), either in a `strip` chapter's end zone OR a `page_end` block,
-  `unit_height <= ocr.MAX_WEAK_PX` (800 px at 1000 px width), no interior `gutter`/`break` seam (checking pixel breaks
-  on demand via `seams.interior_seams`), no member inside it, with `domain_hit or qr_junk` (suppression already applied
-  by `propose`).
+- Rule 1 (`auto_rules.RULE_DOMAIN_JUNK`, QR merged per D35): undecided proposed `block`, either in a `strip` chapter's
+  end zone OR a `page_end` block, `unit_height <= ocr.MAX_WEAK_PX` (800 px at 1000 px width), no interior
+  `gutter`/`break` seam (checking pixel breaks on demand via `seams.interior_seams`), no member inside it, with
+  `domain_hit or qr_junk` (suppression already applied by `propose`).
 - Rule 2 (`RULE_BAND_OCR_JUNK`): undecided proposed `page_end` `block` in a `pages` chapter in `zone != 'body'`, with
   a strong keyword hit (not `weak` or `paired`, already suppression-filtered by `propose`) and
   `band_metrics['plain_frac'] >= auto_rules.BAND_JUNK_PLAIN_MIN` (0.75).
@@ -162,23 +161,10 @@ def _evaluate_candidate(
     ctx: _RuleContext,
     u: segment.Unit,
 ) -> str | None:
-    uid = u["id"]
-    evidence = ctx.propose_res.evidence
-    if u["kind"] == "block":
-        ev = evidence.get(uid)
-        return _rule_for_block(ctx, u, ev) if ev is not None else None
-    # Strip 1-block margined credit leaves absorb their sole block's reasons in propose.py: evaluate via that block.
-    sole_id = ctx.propose_res.lookup.margined_leaves.get(uid)
-    if sole_id is None or sole_id in ctx.judgements:
+    if u["kind"] != "block":
         return None
-    sole_block = ctx.by_id.get(sole_id)
-    if sole_block is None:
-        return None
-    ev = evidence.get(sole_id)
-    if ev is None:
-        return None
-    rule = _rule_for_block(ctx, sole_block, ev)
-    return rule if rule == auto_rules.RULE_DOMAIN_JUNK else None
+    ev = ctx.propose_res.evidence.get(u["id"])
+    return _rule_for_block(ctx, u, ev) if ev is not None else None
 
 
 def apply_rules(

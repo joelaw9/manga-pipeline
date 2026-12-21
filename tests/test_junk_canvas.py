@@ -65,7 +65,7 @@ def test_end_zones_by_content_page_count(tmp_path, n, first_pages, last_pages):
         names.append(p.name)
         sizes.append((100, 200))
 
-    cv = canvas.build_canvas(paths, names, sizes, layout="strip")
+    cv = canvas.build_canvas(paths, names, sizes, layout="pages", aspects=[2.0])
     assert cv.end_zones.first_pages == first_pages
     assert cv.end_zones.last_pages == last_pages
     if n == 1:
@@ -73,6 +73,52 @@ def test_end_zones_by_content_page_count(tmp_path, n, first_pages, last_pages):
     elif n > 1:
         assert cv.end_zones.first_end == (len(first_pages)) * 200
         assert cv.end_zones.last_start == last_pages[0] * 200
+
+
+@budget(load="fs")
+def test_strip_end_zones_pixel_bounded_and_capped_at_midpoint(tmp_path):
+    p = tmp_path / "slice.png"
+    _save_solid(p, (800, 100), (0, 0, 0))
+    # 10 pages of 800x4000 -> total height 40,000; STRIP_END_ZONE_PX=8000 scales to 6,400 px at width 800.
+    cv = canvas.build_canvas([p] * 10, [f"{i:03d}.png" for i in range(10)], [(800, 4000)] * 10, layout="strip")
+    assert cv.end_zones.first_end == 6400
+    assert cv.end_zones.last_start == 33600
+    assert cv.end_zones.first_pages == (0, 1)
+    assert cv.end_zones.last_pages == (8, 9)
+
+    # Short strip (2 * 6400 >= 10000) caps both zones at midpoint (height + 1) // 2.
+    cv_short = canvas.build_canvas([p] * 5, [f"{i:03d}.png" for i in range(5)], [(800, 2000)] * 5, layout="strip")
+    assert cv_short.end_zones.first_end == 5000
+    assert cv_short.end_zones.last_start == 5000
+    assert cv_short.end_zones.first_pages == (0, 1, 2)
+    assert cv_short.end_zones.last_pages == (2, 3, 4)
+
+    # Odd height 10001 -> midpoint 5001 (extra row in first).
+    cv_odd = canvas.build_canvas([p], ["001.png"], [(800, 10001)], layout="strip")
+    assert cv_odd.end_zones.first_end == 5001
+    assert cv_odd.end_zones.last_start == 5001
+
+    # Exact width 1000 and 2 * ez_px == height (16000): seamless boundary at 8000.
+    cv_eq = canvas.build_canvas([p] * 2, ["001.png", "002.png"], [(1000, 8000), (1000, 8000)], layout="strip")
+    assert (cv_eq.end_zones.first_end, cv_eq.end_zones.last_start) == (8000, 8000)
+    assert cv_eq.end_zones.first_pages == (0,)
+    assert cv_eq.end_zones.last_pages == (1,)
+
+    # 1-row strip: midpoint 1, zone_of reports 'first'.
+    cv_one = canvas.build_canvas([p], ["001.png"], [(1000, 1)], layout="strip")
+    assert (cv_one.end_zones.first_end, cv_one.end_zones.last_start) == (1, 1)
+    assert canvas.zone_of(cv_one, 0, 1) == "first"
+
+    # Sliver page with th == 0 is excluded from first_pages/last_pages.
+    cv_sliver = canvas.build_canvas(
+        [p] * 3,
+        ["001.png", "002.png", "003.png"],
+        [(1000, 4000), (2000, 1), (1000, 16000)],
+        layout="strip",
+    )
+    assert cv_sliver.pages[1]["th"] == 0
+    assert 1 not in cv_sliver.end_zones.first_pages
+    assert 1 not in cv_sliver.end_zones.last_pages
 
 
 @budget(load="fs")
@@ -109,7 +155,7 @@ def test_zone_of_handles_overlap_and_midpoint_tie_break(tmp_path):
         paths.append(p)
         names.append(p.name)
         sizes.append((100, 100))
-    cv = canvas.build_canvas(paths, names, sizes, layout="strip")
+    cv = canvas.build_canvas(paths, names, sizes, layout="pages", aspects=[1.0])
     assert canvas.zone_of(cv, 250, 350) == "first"  # straddles first/body
     assert canvas.zone_of(cv, 300, 500) == "body"
     assert canvas.zone_of(cv, 450, 550) == "last"  # straddles body/last
@@ -118,19 +164,19 @@ def test_zone_of_handles_overlap_and_midpoint_tie_break(tmp_path):
     assert canvas.zone_of(cv, 200, 650) == "last"
 
     # 1-page canvas (even, odd, and 1-row): midpoint tie-break -> first
-    cv1 = canvas.build_canvas(paths[:1], names[:1], sizes[:1], layout="strip")
+    cv1 = canvas.build_canvas(paths[:1], names[:1], sizes[:1], layout="pages", aspects=[1.0])
     assert canvas.zone_of(cv1, 0, 100) == "first"
     assert canvas.zone_of(cv1, 0, 50) == "first"
     assert canvas.zone_of(cv1, 50, 100) == "last"
 
     p_odd = tmp_path / "odd.png"
     _save_solid(p_odd, (100, 101), (0, 0, 0))
-    cv_odd = canvas.build_canvas([p_odd], ["odd.png"], [(100, 101)], layout="strip")
+    cv_odd = canvas.build_canvas([p_odd], ["odd.png"], [(100, 101)], layout="pages", aspects=[1.01])
     assert canvas.zone_of(cv_odd, 0, 101) == "first"
 
     p_one = tmp_path / "one.png"
     _save_solid(p_one, (100, 1), (0, 0, 0))
-    cv_one = canvas.build_canvas([p_one], ["one.png"], [(100, 1)], layout="strip")
+    cv_one = canvas.build_canvas([p_one], ["one.png"], [(100, 1)], layout="pages", aspects=[0.01])
     assert canvas.zone_of(cv_one, 0, 1) == "first"
 
 

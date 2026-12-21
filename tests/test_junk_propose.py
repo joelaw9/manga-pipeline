@@ -343,6 +343,83 @@ def test_wording_relookup_size_mismatch_and_sightings_exclusion(tmp_path):
 
 
 @budget(load="fs")
+def test_tall_content_wording_does_not_override_short_junk_banner(tmp_path):
+    # Regression for mp_trial id=85072 (h=3091 mixed keep wording) vs 68 px violetscans junk banner.
+    p = _blank_page(tmp_path, "tall_keep.png", 1000, 1000)
+    cv = _canvas_from(p, 1000, 1000)
+    banner_text = "read at violetscans.org to support us"
+    sig_banner = _sig(0x1111_AAAA_BBBB_CCCC)
+    sig_undec = _sig(0x2222_BBBB_CCCC_DDDD)
+    units = [
+        _unit(0, "block", (0, 68), sig_banner, zone="last"),
+        _unit(1, "block", (100, 168), sig_undec, zone="last"),
+    ]
+    d_rows = [_drow(85072, "s1", "content"), _drow(16838, "s1", "junk")]
+    k_rows = [(85072, "wording", banner_text, 3091), (16838, "signature", sig_banner, None)]
+    dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: banner_text))
+    assert res.lookup.judgements[0].nature == "junk", "3091 px content wording must not override 68 px junk banner"
+    assert res.lookup.judgements[0].decision_id == 16838
+    assert 1 in res.proposals
+    assert propose.REASON_WORDING_SIZE in res.proposals[1].reasons, "undecided 68 px banner flags wording_size_mismatch"
+
+
+@budget(load="fs")
+def test_wording_size_mismatch_respects_agreement_and_unsure_rules(tmp_path):
+    p = _blank_page(tmp_path, "wsm_agree.png", 1000, 1000)
+    cv = _canvas_from(p, 1000, 1000)
+    text_long = "support our translation group today"
+    text_short = "to support team"  # 15 chars < WORDING_AGREE_MIN_LEN (16)
+    u = _unit(0, "block", (0, 200), _sig(0x3333_CCCC_DDDD_EEEE), zone="last")
+    opts_long = propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: text_long)
+    opts_short = propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: text_short)
+
+    # 1 other-series content at exact same height -> must NOT fire wording_size_mismatch
+    dec_one_content = decision_store.Decisions.of_index(
+        decision_store.index_of([_drow(1, "s2", "content")], [(1, "wording", text_long, 200)]), "s1"
+    )
+    assert 0 not in propose.run(cv, [u], dec_one_content, opts_long).proposals
+
+    # 1 other-series junk at mismatched height -> must NOT fire wording_size_mismatch
+    dec_one_junk = decision_store.Decisions.of_index(
+        decision_store.index_of([_drow(2, "s2", "junk")], [(2, "wording", text_long, 600)]), "s1"
+    )
+    assert 0 not in propose.run(cv, [u], dec_one_junk, opts_long).proposals
+
+    # 2 other-series disagreeing (junk + content) -> must NOT fire wording_size_mismatch
+    dec_disagree = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_drow(3, "s2", "junk"), _drow(4, "s3", "content")],
+            [(3, "wording", text_long, 600), (4, "wording", text_long, 600)],
+        ),
+        "s1",
+    )
+    assert 0 not in propose.run(cv, [u], dec_disagree, opts_long).proposals
+
+    # 2 other-series unanimous junk < 16 chars -> must NOT fire wording_size_mismatch
+    dec_short = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_drow(5, "s2", "junk"), _drow(6, "s3", "junk")],
+            [(5, "wording", text_short, 600), (6, "wording", text_short, 600)],
+        ),
+        "s1",
+    )
+    assert 0 not in propose.run(cv, [u], dec_short, opts_short).proposals
+
+    # 2 other-series unanimous junk >= 16 chars at mismatched height -> MUST fire wording_size_mismatch
+    dec_agree = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_drow(7, "s2", "junk"), _drow(8, "s3", "junk")],
+            [(7, "wording", text_long, 600), (8, "wording", text_long, 600)],
+        ),
+        "s1",
+    )
+    res_agree = propose.run(cv, [u], dec_agree, opts_long)
+    assert propose.REASON_WORDING_SIZE in res_agree.proposals[0].reasons
+
+
+@budget(load="fs")
 def test_art_page_end_filter_and_margined_leaf_lift(tmp_path):
     # High-contrast alternating rows produce seam_ink > 0.25 at both cut edges.
     arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)

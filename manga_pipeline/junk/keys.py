@@ -100,17 +100,22 @@ def wording_ratio(a: str, b: str) -> float:
     return float(Indel.normalized_similarity(a, b))
 
 
+def _height_within_factor(a: int, b: int, factor: Decimal) -> bool:
+    lo, hi = (a, b) if a <= b else (b, a)
+    return Decimal(hi) <= Decimal(lo) * factor
+
+
 def height_within_share(
     stored_height: int,
     unit_height: int,
     *,
     share: float = WORDING_HEIGHT_SHARE,
 ) -> bool:
-    """Return True when `unit_height` does not exceed `stored_height * (1 + share)` (shorter units always match)."""
+    """Return True when both heights are within `share` symmetrically (`max <= min * (1 + share)`)."""
     _check_positive("stored_height", stored_height)
     _check_positive("unit_height", unit_height)
     _check_share(share)
-    return Decimal(unit_height) <= Decimal(stored_height) * (1 + Decimal(str(share)))
+    return _height_within_factor(stored_height, unit_height, 1 + Decimal(str(share)))
 
 
 def wording_matches(
@@ -184,7 +189,6 @@ class WordingIndex:
             return []
         min_len, max_len = _length_bounds(length)
         matches: list[WordingMatch] = []
-        unit_dec = Decimal(unit_height)
         for blen in range(min_len, max_len + 1):
             bucket = self._buckets.get(blen)
             if not bucket:
@@ -192,7 +196,7 @@ class WordingIndex:
             for entry in bucket:
                 ratio = _indel_match_ratio(wording, entry.wording)
                 if ratio is not None:
-                    within = unit_dec <= Decimal(entry.unit_height) * self._height_factor
+                    within = _height_within_factor(entry.unit_height, unit_height, self._height_factor)
                     matches.append(WordingMatch(entry.decision_id, ratio, within))
         matches.sort(key=lambda m: (-m.ratio, m.decision_id))
         return matches
