@@ -17,9 +17,8 @@ from typing import NamedTuple
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, page_store, strip, volumes, workflow
-from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, chapter_scan, ml_scorer, store
+from manga_pipeline.junk import candidates, chapter_scan, legacy_types, ml_scorer, store
 from manga_pipeline.stages import junk as junk_stage
 
 FOLDER = "junk-check"  # below paths.scratch: each run's folder, <pid>
@@ -223,7 +222,7 @@ def _applies(got: junk_stage.Verdict) -> list[str]:
     return out
 
 
-def _why(r: plan.RemovedRange) -> str:
+def _why(r: legacy_types.RemovedRange) -> str:
     return f"{r['why']} (decision {r['decision']})" if "decision" in r else r["why"]
 
 
@@ -247,7 +246,7 @@ def holds(got: junk_stage.Verdict) -> list[str]:
     return out
 
 
-def _why_id(r: plan.RemovedRange) -> str:
+def _why_id(r: legacy_types.RemovedRange) -> str:
     return str(r["decision"]) if "decision" in r else "?"
 
 

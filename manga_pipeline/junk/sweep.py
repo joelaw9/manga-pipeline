@@ -12,8 +12,8 @@ Strip-layout files are scanned in memory over edge slices (`strip_cut.read_strip
 `strip_cut.scan_edges`) and matched through `strip_units.match_blocks` (junk rows only) with
 `strip_units.kept_problem` checked over settled removals. Both layouts are searched for the series' badges
 (`badges.search_pages` through the page scan, `badges.search_strip` over a strip's extracted pages, only when the series
-has a badge decision); each match the edit leaves is a blank (`plan.Blank`). Cut chains, tail pieces and logos are not
-swept.
+has a badge decision); each match the edit leaves is a blank (`legacy_types.Blank`). Cut chains, tail pieces and logos
+are not swept.
 """
 
 import contextlib
@@ -48,6 +48,7 @@ from manga_pipeline.junk import (
     blank,
     chapter_scan,
     groups,
+    legacy_types,
     logo_units,
     page_units,
     store,
@@ -99,7 +100,7 @@ class SweepEntry(NamedTuple):
     band_crops: tuple[tuple[int, images.Box], ...] = ()
     cut_ranges: tuple[strip.Rows, ...] = ()
     matched_units: tuple[MatchedUnit, ...] = ()
-    blanks: tuple[plan.Blank, ...] = ()
+    blanks: tuple[legacy_types.Blank, ...] = ()
     skipped: tuple[str, ...] = ()  # its badge matches skipped on art, listed apart: no junk, nothing to queue
     sheet: Path | None = None  # its badge matches' sheet (blank.matches_sheet), when sheets were asked for
 
@@ -383,7 +384,7 @@ def _sweep_pages(
 
 def _blank_items(
     hits: Sequence[badges.Found], skipped: Sequence[badges.Found], badge_rows: BadgeRows
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[plan.Blank, ...]]:
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[legacy_types.Blank, ...]]:
     """Return each badge match's line, naming its decision, each skipped match's, and the blanks."""
     items = tuple(
         f"page {h['page']} badge blank box {','.join(map(str, h['box']))}"
@@ -473,7 +474,7 @@ def _write_extracted(
 
 def _page_items(
     sc: page_units.PageScan,
-    edit: plan.PageLayoutEdit,
+    edit: legacy_types.PageLayoutEdit,
     decide_unit: store.DecideUnit,
 ) -> tuple[tuple[str, ...], tuple[int, ...], tuple[tuple[int, images.Box], ...]]:
     """Attribute each dropped page and each cropped band in `edit` to its deciding junk row; return edit payloads."""
