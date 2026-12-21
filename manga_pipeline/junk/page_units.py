@@ -29,7 +29,7 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import auto_rules, badges, frames, logo_units, ml_scorer, ocr, store
+from manga_pipeline.junk import auto_rules, badges, frames, legacy_types, logo_units, ml_scorer, ocr, store
 from manga_pipeline.junk.canvas import split_of
 
 log = logging.getLogger(__name__)
@@ -255,7 +255,7 @@ class PageDecision(TypedDict):
     kept_problem: why the edit is refused (every content page dropped), else None.
     """
 
-    edit: plan.PageLayoutEdit
+    edit: legacy_types.PageLayoutEdit
     undecided: list[PageUnit | BandUnit]
     kept_problem: str | None
 
@@ -1453,7 +1453,7 @@ def _split_decide(sc: SplitScan, decide_unit: store.DecideUnit) -> PageDecision:
         {"kind": kind, "key": key, "page": i, "reasons": [OFFERED], "offered": True}
         for i, (kind, key) in sorted(edge.undecided.items())
     ]
-    edit: plan.PageLayoutEdit = {
+    edit: legacy_types.PageLayoutEdit = {
         "split": True,
         "split_pages": sc["pages"],
         "drop_pages": sorted(edge.drops),

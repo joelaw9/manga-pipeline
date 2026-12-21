@@ -36,9 +36,8 @@ import numpy as np
 from PIL import Image
 
 from manga_pipeline import db, images, strip
-from manga_pipeline.convert import plan
 from manga_pipeline.junk import anchored as an
-from manga_pipeline.junk import auto_rules, ml_scorer, ocr, store
+from manga_pipeline.junk import auto_rules, legacy_types, ml_scorer, ocr, store
 
 log = logging.getLogger(__name__)
 
@@ -276,7 +275,7 @@ class StripDecision(TypedDict):
     (seeds_left: where junk cut anchors a proposal), and its remnant gaps (remnant_gaps: rest_members' input).
     """
 
-    removed: list[plan.RemovedRange]
+    removed: list[legacy_types.RemovedRange]
     undecided: list[PieceUnit | BlockUnit]
     kept_problem: str | None
     watermarks: list[str]
@@ -993,9 +992,9 @@ def _anchors(
     return out
 
 
-def _entry(r: Range) -> plan.RemovedRange:
+def _entry(r: Range) -> legacy_types.RemovedRange:
     """Return a final range as strip_removed holds it: rows and why, and for a decision's range its id and the sig."""
-    out: plan.RemovedRange = {"start": r["start"], "end": r["end"], "why": r["why"]}
+    out: legacy_types.RemovedRange = {"start": r["start"], "end": r["end"], "why": r["why"]}
     if r["decision"] is not None:
         out["decision"] = r["decision"]
         if r["sig"] is not None:

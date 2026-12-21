@@ -4,19 +4,26 @@ A slim builder in place of the bulk converter's planner: its route table and ren
 optimizer/plan_routes.py (volume covers and force_avif included), its page entry from optimizer/plan.py page_entry.
 
 Inputs: the download's measured pages (images.measure_pages), the extracted page files, the junk stage's edit
-(chapter_edit, checked by check_edit), the series' layout and page aspect, and the AVIF quality per encode group.
+(redesigned `edit.Edit`, or legacy `chapter_edit` temporarily during PR 4.5a), the series' layout and page aspect, and
+the AVIF quality per encode group.
 """
 
+import itertools
 import json
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Literal, NamedTuple, NotRequired, TypedDict, final
+from typing import Literal, NamedTuple, TypedDict, final
 
-from manga_pipeline import archive, db, images, strip
+from manga_pipeline import archive, db, edit, images, strip
 from manga_pipeline.convert import pages as page_reads
+
+# LEGACY (dropped in PR 4.5b): re-exported via __all__ (avoids ruff F401/PLC0414) for existing Phase 4 callers.
+from manga_pipeline.junk.legacy_types import BandCrop, Blank, ChapterEdit, PageLayoutEdit, RemovedRange
 from manga_pipeline.replies import Json
+
+__all__ = ["BandCrop", "Blank", "ChapterEdit", "PageLayoutEdit", "RemovedRange"]
 
 RENDERED = "rendered-avif"
 AVIF_SOURCES = frozenset({images.JPEG, images.PNG, images.WEBP_LOSSLESS})  # chapters of only these: AVIF, else lossless
@@ -38,60 +45,6 @@ EDIT_KEYS: dict[str, tuple[type[object], ...]] = {
 }
 BOX_SIDES = 4  # a box: [left, top, right, bottom]
 PAIR_LEN = 2  # a join entry: [page, sliver]
-
-
-class RemovedRange(strip.RowRange):
-    """A strip_removed entry: strip rows [start, end) taken out, and why (the junk rule that removed them).
-
-    A range a junk decision removed also names it (decision: its id) and, for a unit (match, piece), the unit's
-    signature text (hash); a range a rule removed (blank, wedge, join) names neither (SPEC "Junk decisions").
-    """
-
-    why: str
-    decision: NotRequired[int]
-    hash: NotRequired[str]
-
-
-class BandCrop(TypedDict):
-    """A bands entry: a page (download index) cropped to its box [left, top, right, bottom], end-exclusive."""
-
-    page: int
-    box: list[int]
-
-
-class Blank(TypedDict):
-    """A blank entry: a box [left, top, right, bottom] on a page (download index) filled with fill [r, g, b].
-
-    mask: a badge match's blank mask (images.mask_text, the size of box): the pixels under it are filled with fill when
-    flat (every badge match; flat is only ever True, and only with a mask), else inpainted (images.paint_blank: a box
-    match on art in an edit planned before mark-only paint).
-    """
-
-    page: int
-    box: list[int]
-    fill: list[int]
-    mask: NotRequired[str]
-    flat: NotRequired[bool]
-
-
-class PageLayoutEdit(TypedDict):
-    """The page-layout keys of a chapter edit: split, the dropped pages, the band crops and the [page, sliver] joins.
-
-    split_pages: a re-sliced chapter's page count (junk's record; convert cuts its stack into that many), else None.
-    """
-
-    split: bool
-    split_pages: int | None
-    drop_pages: list[int]
-    bands: list[BandCrop]
-    join: list[list[int]]
-
-
-class ChapterEdit(PageLayoutEdit):
-    """A chapter_edit (EDIT_KEYS, checked by check_edit): the page-layout keys, the strip rows taken out, the blanks."""
-
-    strip_removed: list[RemovedRange]
-    blank: list[Blank]
 
 
 class EditPage(TypedDict):
@@ -280,8 +233,7 @@ class Outcomes(NamedTuple):
     last: LastOutcome
 
 
-class EditError(ValueError):
-    """A chapter_edit whose keys or value types are wrong."""
+EditError = edit.EditError
 
 
 DROPS_EVERY_PAGE = "the chapter edit drops every page"  # NeedsHuman's reason when nothing is left
@@ -569,13 +521,237 @@ def route(fmts: Iterable[str]) -> str:
     return "untouched-flag"  # GIF / AVIF / unknown mixed with something else (a JXL page renders: build)
 
 
-def _edits(entries: Sequence[EditPage], edit: ChapterEdit, layout: SeriesLayout, files: Sequence[Path]) -> PlannedEdits:
+def _merge_row_spans(spans: Sequence[tuple[int, int]]) -> list[list[int]]:
+    """Return sorted spans with overlapping or adjacent intervals merged."""
+    merged: list[list[int]] = []
+    for s, e in sorted(spans):
+        if e <= s:
+            continue
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def _strip_spec_from_ops(
+    content: list[EditPage],
+    dropped: set[int],
+    rows_by_page: Mapping[int, Sequence[tuple[int, int]]],
+    x_dir: Path,
+) -> StripSpec:
+    """Build a strip chapter's `StripSpec` from `remove_page` and `remove_rows` ops."""
+    sizes = [q["size"] for q in content]
+    rows = [strip.page_rows(images.open_flat(x_dir / q["name"])[0]) for q in content]
+    st = strip.make_strip([x_dir / q["name"] for q in content], sizes, rows)
+    raw_removed: list[tuple[int, int]] = []
+    for q, p in zip(content, st.pages, strict=True):
+        idx = q["index"]
+        if idx in dropped:
+            raw_removed.append((p["top"], p["top"] + p["th"]))
+            continue
+        for y0, y1 in rows_by_page.get(idx, ()):
+            s = p["top"] + round(y0 * p["th"] / p["h"])
+            e = p["top"] + round(y1 * p["th"] / p["h"])
+            if e > s:
+                raw_removed.append((s, e))
+    removed: list[strip.RowRange] = [{"start": s, "end": e} for s, e in _merge_row_spans(raw_removed)]
+    cut = strip.cut_strip(st.height, strip.find_gaps(st), removed)
+    if not cut["kept"]:
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    pages: list[strip.NamedRows] = [
+        {"name": q["name"], "top": p["top"], "th": p["th"]} for q, p in zip(content, st.pages, strict=True)
+    ]
+    return {
+        "width": st.width,
+        "pages": pages,
+        "kept": cut["kept"],
+        "cuts": cut["cuts"],
+        "irregular": [],
+        "resliced": None,
+    }
+
+
+def _mapped_surviving_spans(
+    page: EditPage,
+    laid: strip.LaidPage,
+    removed: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Map a kept page's surviving native rows to stack coords; raise `EditError` if rounding drops all rows."""
+    _, h = page["size"]
+    mapped = [
+        (laid["top"] + round(sy0 * laid["th"] / laid["h"]), laid["top"] + round(sy1 * laid["th"] / laid["h"]))
+        for sy0, sy1 in edit.surviving_row_spans(h, removed)
+    ]
+    mapped = [(s, e) for s, e in mapped if e > s]
+    if not mapped:
+        msg = f"edit remove_rows on split page {page['name']} leaves no row of the stack"
+        raise EditError(msg)
+    return mapped
+
+
+def _resliced_spec_from_ops(
+    content: list[EditPage],
+    dropped: set[int],
+    rows_by_page: Mapping[int, Sequence[tuple[int, int]]],
+    pages_n: int,
+) -> StripSpec:
+    """Build a re-sliced chapter's `StripSpec` by intersecting original equal cuts with surviving rows."""
+    if not content:
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    orig_width, orig_laid, orig_height = strip.strip_layout([q["size"] for q in content])
+    orig_cuts = strip.page_cuts(orig_height, pages_n)
+    raw_kept: list[tuple[int, int]] = []
+    for q, p in zip(content, orig_laid, strict=True):
+        if q["index"] in dropped:
+            continue
+        raw_kept.extend(_mapped_surviving_spans(q, p, rows_by_page.get(q["index"], ())))
+    kept = _merge_row_spans(raw_kept)
+    if not kept:
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    cuts = [0]
+    for c0, c1 in itertools.pairwise(orig_cuts):
+        h_i = sum(max(0, min(b, c1) - max(a, c0)) for a, b in kept)
+        if h_i > 0:
+            cuts.append(cuts[-1] + h_i)
+    return {
+        "width": orig_width,
+        "pages": [{"name": q["name"], "top": p["top"], "th": p["th"]} for q, p in zip(content, orig_laid, strict=True)],
+        "kept": kept,
+        "cuts": cuts,
+        "irregular": [],
+        "resliced": pages_n,
+    }
+
+
+def _stitched_spec_from_ops(
+    content: list[EditPage],
+    dropped: set[int],
+    rows_by_page: Mapping[int, Sequence[tuple[int, int]]],
+    page_aspect: list[float] | None,
+) -> StripSpec:
+    """Build a stitched chapter's `StripSpec` summing surviving heights per kept image."""
+    kept_pages = [q for q in content if q["index"] not in dropped]
+    if not kept_pages:
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    width, laid, _ = strip.strip_layout([q["size"] for q in kept_pages])
+    all_spans: list[tuple[int, int]] = []
+    heights: list[strip.Size] = []
+    for q, p in zip(kept_pages, laid, strict=True):
+        mapped = _mapped_surviving_spans(q, p, rows_by_page.get(q["index"], ()))
+        all_spans.extend(mapped)
+        heights.append((width, sum(e - s for s, e in mapped)))
+    pl = strip.plan_pages([q["name"] for q in kept_pages], heights, page_aspect, pages_n=None)
+    return {
+        "width": width,
+        "pages": [{"name": q["name"], "top": p["top"], "th": p["th"]} for q, p in zip(kept_pages, laid, strict=True)],
+        "kept": _merge_row_spans(all_spans),
+        "cuts": list(pl["cuts"]),
+        "irregular": [i["page"] for i in pl["irregular"]],
+        "resliced": None,
+    }
+
+
+def _split_spec_from_ops(
+    content: list[EditPage],
+    dropped: set[int],
+    rows_by_page: Mapping[int, Sequence[tuple[int, int]]],
+    pages_n: int | None,
+    page_aspect: list[float] | None,
+) -> StripSpec:
+    """Build a divided `pages` chapter's `StripSpec` from `remove_page`, `remove_rows`, and `divide` ops."""
+    if pages_n is not None:
+        return _resliced_spec_from_ops(content, dropped, rows_by_page, pages_n)
+    return _stitched_spec_from_ops(content, dropped, rows_by_page, page_aspect)
+
+
+def _blank_from_op(op: edit.BlankOp | edit.InfillOp, page_name: str) -> PlannedBlank:
+    if op["op"] == "blank":
+        return {
+            "page": page_name,
+            "box": list(op["box"]),
+            "fill": list(op["fill"]),
+            "mask": op.get("mask"),
+            "flat": "mask" in op,
+        }
+    return {
+        "page": page_name,
+        "box": list(op["box"]),
+        "fill": [0, 0, 0],
+        "mask": op["mask"],
+        "flat": False,
+    }
+
+
+def _collect_edit_ops(
+    ch_edit: edit.Edit, by_index: Mapping[int, EditPage]
+) -> tuple[set[int], dict[int, list[tuple[int, int]]], list[edit.MergeOp], edit.DivideOp | None, list[PlannedBlank]]:
+    dropped: set[int] = set()
+    rows_by_page: dict[int, list[tuple[int, int]]] = {}
+    merges: list[edit.MergeOp] = []
+    divide_op: edit.DivideOp | None = None
+    blanks: list[PlannedBlank] = []
+    for op in ch_edit["ops"]:
+        if op["op"] == "remove_page":
+            dropped.add(op["page"])
+        elif op["op"] == "remove_rows":
+            rows_by_page.setdefault(op["page"], []).append((op["rows"][0], op["rows"][1]))
+        elif op["op"] == "blank" or op["op"] == "infill":
+            blanks.append(_blank_from_op(op, by_index[op["page"]]["name"]))
+        elif op["op"] == "merge":
+            merges.append(op)
+        else:
+            divide_op = op
+    return dropped, rows_by_page, merges, divide_op, blanks
+
+
+def _edits_from_ops(
+    entries: Sequence[EditPage], ch_edit: edit.Edit, layout: SeriesLayout, files: Sequence[Path]
+) -> PlannedEdits:
+    """Convert a redesigned `edit.Edit` into `PlannedEdits` (page names, multi-slice crops, infill, strip/divide)."""
+    edit.validate_against_pages(ch_edit, entries, layout.kind)
+    by_index = {q["index"]: q for q in entries}
+    content = [q for q in entries if not q["cover"]]
+    dropped, rows_by_page, merges, divide_op, blanks = _collect_edit_ops(ch_edit, by_index)
+    if content and all(q["index"] in dropped for q in content):
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    drop_entries: list[Drop] = [{"page": by_index[i]["name"]} for i in sorted(dropped)]
+    out: PlannedEdits = {"drop": drop_entries, "crop": [], "join": [], "split": None, "strip": None, "blank": blanks}
+    if layout.kind == "strip":
+        if content:
+            out["strip"] = _strip_spec_from_ops(content, dropped, rows_by_page, files[0].parent)
+        return out
+    out["join"] = [{"page": by_index[op["page"]]["name"], "sliver": by_index[op["sliver"]]["name"]} for op in merges]
+    if divide_op is not None:
+        out["split"] = _split_spec_from_ops(content, dropped, rows_by_page, divide_op["pages"], layout.page_aspect)
+        return out
+    for q in content:
+        idx = q["index"]
+        if idx in dropped or idx not in rows_by_page:
+            continue
+        w, h = q["size"]
+        for sy0, sy1 in edit.surviving_row_spans(h, rows_by_page[idx]):
+            out["crop"].append({"page": q["name"], "box": [0, sy0, w, sy1]})
+    return out
+
+
+def _edits(
+    entries: Sequence[EditPage], ch_edit: edit.Edit | ChapterEdit, layout: SeriesLayout, files: Sequence[Path]
+) -> PlannedEdits:
     """Return the edit in page names (the bulk converter's planned-edit shape).
 
-    Drops and bands first, then join and split (page layout); a strip chapter's strip spec over its non-cover pages with
-    the edit's removed rows taken out. Raises EditError for an edit the junk stage never writes (SPEC "The chapter
-    edit"), NeedsHuman for removed rows that leave nothing of the strip.
+    Supports both the redesigned `edit.Edit` (`_edits_from_ops`) and, temporarily during PR 4.5a, legacy `ChapterEdit`.
     """
+    if "ops" in ch_edit:
+        return _edits_from_ops(entries, ch_edit, layout, files)
+    # LEGACY (dropped in PR 4.5b)
+    return _legacy_edits(entries, ch_edit, layout, files)
+
+
+def _legacy_edits(
+    entries: Sequence[EditPage], edit: ChapterEdit, layout: SeriesLayout, files: Sequence[Path]
+) -> PlannedEdits:
+    """LEGACY (dropped in PR 4.5b): convert a legacy `ChapterEdit` into `PlannedEdits`."""
     by_index = {q["index"]: q for q in entries}
 
     def name(i: int, what: str) -> str:
@@ -818,7 +994,9 @@ def render_pages(plan: ChapterPlan) -> list[RenderPage]:
             cls, yuv = classed(src)
             out.append({"name": strip.output_name(n), "rows": [a, b], "src": src, "class": cls, "yuv": yuv})
     else:
-        boxes = {cr["page"]: cr["box"] for cr in e["crop"]}
+        boxes_by_page: dict[str, list[list[int]]] = {}
+        for cr in e["crop"]:
+            boxes_by_page.setdefault(cr["page"], []).append(cr["box"])
         attach = {j["page"]: j["sliver"] for j in e["join"]}
         slivers, n = set(attach.values()), 0
         for q in plan.pages:
@@ -829,10 +1007,13 @@ def render_pages(plan: ChapterPlan) -> list[RenderPage]:
                 chain.append(attach[chain[-1]])
             n += 1
             cls, yuv = classed(chain)
+            parts: list[tuple[str, Sequence[int] | None]] = [
+                (x, b) for x in chain for b in (boxes_by_page.get(x) or [None])
+            ]
             out.append(
                 {
                     "name": strip.output_name(n),
-                    "parts": [(x, boxes.get(x)) for x in chain],
+                    "parts": parts,
                     "src": chain,
                     "class": cls,
                     "yuv": yuv,
@@ -965,13 +1146,17 @@ def avif_groups(plan: RoutedPlan) -> list[str]:
 
 
 def build(
-    name: str, measured: Sequence[images.MeasuredPage], files: Sequence[Path], edit: ChapterEdit, layout: SeriesLayout
+    name: str,
+    measured: Sequence[images.MeasuredPage],
+    files: Sequence[Path],
+    ch_edit: edit.Edit | ChapterEdit,
+    layout: SeriesLayout,
 ) -> ChapterPlan:
     """Build the ChapterPlan of 1 chapter.
 
     measured: images.measure_pages of the download; files: its pages' extracted files (pages.extract_members), in the
-    same order; edit: check_edit's dict; layout: the series' SeriesLayout. Raises NeedsHuman (an EXIF rotation, a strip
-    edit that removes every row) and EditError.
+    same order; ch_edit: redesigned `edit.Edit` (or legacy `ChapterEdit` during PR 4.5a); layout: the series'
+    SeriesLayout. Raises NeedsHuman (an EXIF rotation, a strip/split edit that removes every row) and EditError.
     Route and outcomes are set after, by routes: they depend on the volume cover's AVIF encode; the quality is set by
     the caller once calibration chose it.
     """
@@ -980,7 +1165,7 @@ def build(
     plan = ChapterPlan(
         name=name,
         pages=entries,
-        edits=_edits(entries, edit, layout, files),
+        edits=_edits(entries, ch_edit, layout, files),
         classes={q["name"]: p["colour_class"] for q, p in zip(entries, measured, strict=True)},
     )
     if edit_renders(plan.edits) or any(q["format"] == images.JXL for q in plan.kept()):
@@ -996,13 +1181,16 @@ def edit_renders(edits: PlannedEdits) -> bool:
     return bool(edits["crop"] or edits["join"] or edits["split"] or edits["strip"] or edits["blank"])
 
 
-def reshaped(pages: Sequence[images.MeasuredPage], edit: ChapterEdit, page_aspect: list[float] | None) -> int:
+def reshaped(
+    pages: Sequence[images.MeasuredPage], ch_edit: edit.Edit | ChapterEdit, page_aspect: list[float] | None
+) -> int:
     """Return how many fewer pages a page-layout edit's joins and split make than the images they are made of.
 
-    pages: a download's measured pages (page rows), in order; edit: check_edit's dict; page_aspect: the series'. A
-    join's sliver is no page; a split chapter's kept images become its cut pages (a stitched one's more pages than
-    images: negative). Drops and crops change no count here (SPEC "Library copies"). Through _edits, as convert plans
-    it: EditError for an edit convert would refuse, NeedsHuman for one that drops every image.
+    pages: a download's measured pages (page rows), in order; ch_edit: redesigned `edit.Edit` (or legacy `ChapterEdit`
+    during PR 4.5a); page_aspect: the series'. A join's sliver is no page; a split chapter's kept images become its cut
+    pages (a stitched one's more pages than images: negative). Drops and crops change no count here (SPEC "Library
+    copies"). Through _edits, as convert plans it: EditError for an edit convert would refuse, NeedsHuman for one that
+    drops every image.
     """
     entries: list[EditPage] = [
         {
@@ -1013,9 +1201,10 @@ def reshaped(pages: Sequence[images.MeasuredPage], edit: ChapterEdit, page_aspec
         }
         for p in pages
     ]
-    split = _edits(entries, edit, SeriesLayout("pages", page_aspect), [])["split"]
+    planned = _edits(entries, ch_edit, SeriesLayout("pages", page_aspect), [])
+    split = planned["split"]
     if split is None:
-        return len(edit["join"])
-    dropped = set(edit["drop_pages"])
-    kept = sum(not q["cover"] and q["index"] not in dropped for q in entries)
+        return len(planned["join"])
+    dropped = {d["page"] for d in planned["drop"]}
+    kept = sum(not q["cover"] and q["name"] not in dropped for q in entries)
     return kept - (len(split["cuts"]) - 1)

@@ -39,8 +39,8 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.convert import calibrate, plan
-from manga_pipeline.junk import band_cut, candidates, chapter_scan, ocr, page_units, sheet_draw, store
+from manga_pipeline.convert import calibrate
+from manga_pipeline.junk import band_cut, candidates, chapter_scan, legacy_types, ocr, page_units, sheet_draw, store
 
 log = logging.getLogger(__name__)
 
@@ -122,7 +122,7 @@ class BoxEdits(NamedTuple):
     """A swept file's exact page edits (`run_boxes`): crop boxes by page, badge blanks, and its series' layout."""
 
     boxes: Mapping[int, images.Box]
-    blanks: Sequence[plan.Blank]
+    blanks: Sequence[legacy_types.Blank]
     layout: str
 
 
@@ -667,7 +667,7 @@ def _validate_box(page: int, name: str, box: images.Box, size: strip.Size) -> No
         raise errors.CommandError(msg)
 
 
-def _blanked(page: int, name: str, im: Image.Image, blanks: Sequence[plan.Blank]) -> Image.Image:
+def _blanked(page: int, name: str, im: Image.Image, blanks: Sequence[legacy_types.Blank]) -> Image.Image:
     """Return the page with its blanks painted in order, alpha kept, as convert paints them (`image.blank_pages`)."""
     a = np.asarray(im.convert("RGB"))
     try:
@@ -685,7 +685,7 @@ def _blanked(page: int, name: str, im: Image.Image, blanks: Sequence[plan.Blank]
 def _read_boxes_plan(
     source: Path,
     boxes: Mapping[int, images.Box],
-    blanks: Mapping[int, Sequence[plan.Blank]],
+    blanks: Mapping[int, Sequence[legacy_types.Blank]],
     allowed: frozenset[str],
 ) -> tuple[list[str], dict[str, str], list[dict[str, str]], list[rebuild_encode.RebuiltMember]]:
     """Read a library CBZ and build `RebuiltMember`s: each page's blanks painted, then its exact-box crop, alpha kept.
@@ -767,7 +767,7 @@ def run_boxes(
     if layout == "strip" and boxes:
         msg = "a strip file takes no crop boxes"
         raise ValueError(msg)
-    by_page: dict[int, list[plan.Blank]] = {}
+    by_page: dict[int, list[legacy_types.Blank]] = {}
     for b in blanks:
         by_page.setdefault(b["page"], []).append(b)
     allowed = rebuild_encode.STRIP_FORMATS if layout == "strip" else rebuild_encode.PAGE_FORMATS

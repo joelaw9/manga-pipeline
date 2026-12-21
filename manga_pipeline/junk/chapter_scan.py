@@ -14,7 +14,18 @@ from PIL import Image
 
 from manga_pipeline import db, images, strip
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import badges, candidates, logo_units, marks, ml_scorer, ocr, page_units, store, strip_units
+from manga_pipeline.junk import (
+    badges,
+    candidates,
+    legacy_types,
+    logo_units,
+    marks,
+    ml_scorer,
+    ocr,
+    page_units,
+    store,
+    strip_units,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -253,7 +264,7 @@ class Applied(NamedTuple):
     (strip_units.rest_members' input; none for pages or a refused edit).
     """
 
-    edit: plan.ChapterEdit
+    edit: legacy_types.ChapterEdit
     watermarks: list[str]
     undecided: Sequence[candidates.Unit]
     problem: str | None
@@ -274,7 +285,7 @@ class ApplyOptions(NamedTuple):
 def apply(sc: Scan, decide_unit: store.DecideUnit, opts: ApplyOptions | None = None) -> Applied:
     """Apply the decisions and optional deterministic rules on a scan: its layout's, then the logos'."""
     watermarks, cuts, render, words = opts or ApplyOptions()
-    edit: plan.ChapterEdit = {
+    edit: legacy_types.ChapterEdit = {
         "drop_pages": [],
         "bands": [],
         "join": [],
@@ -337,11 +348,11 @@ def unbadged[L: marks.Placed](logos: Sequence[L], hits: Sequence[badges.Found]) 
     return [g for g in logos if not covered(g)]
 
 
-def badge_blanks(hits: Sequence[badges.Found]) -> list[plan.Blank]:
+def badge_blanks(hits: Sequence[badges.Found]) -> list[legacy_types.Blank]:
     """Return the chapter edit's blank entries of the badge matches it keeps, in the scan's order, with their masks."""
-    out: list[plan.Blank] = []
+    out: list[legacy_types.Blank] = []
     for h in hits:
-        b: plan.Blank = {"page": h["page"], "box": list(h["box"]), "fill": list(h["fill"])}
+        b: legacy_types.Blank = {"page": h["page"], "box": list(h["box"]), "fill": list(h["fill"])}
         b["mask"] = h["mask"]
         if h["flat"]:
             b["flat"] = True

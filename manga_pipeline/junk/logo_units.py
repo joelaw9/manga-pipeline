@@ -15,8 +15,7 @@ import numpy as np
 from PIL import Image
 
 from manga_pipeline import images, strip
-from manga_pipeline.convert import plan
-from manga_pipeline.junk import marks, store
+from manga_pipeline.junk import legacy_types, marks, store
 
 REASON = "logo badge"
 UNIT_HEIGHT = 300  # px: the before / after crops of a logo candidate are shown at this height
@@ -57,7 +56,7 @@ class LogoUnit(TypedDict):
 class LogoDecision(TypedDict):
     """What decisions make of a scan's logos: the chapter edit's blank entries and the undecided variants."""
 
-    blank: list[plan.Blank]
+    blank: list[legacy_types.Blank]
     undecided: list[LogoUnit]
 
 
@@ -80,7 +79,7 @@ def measure(index: int, rgb: Image.Image) -> Logo | None:
     }
 
 
-def page_survives(edit: plan.PageLayoutEdit) -> Callable[[marks.Placed], bool]:
+def page_survives(edit: legacy_types.PageLayoutEdit) -> Callable[[marks.Placed], bool]:
     """Return whether a mark (a logo, a badge match) survives a page-layout edit.
 
     Its page is not dropped, and any of its tight box lies inside the page's kept band crop.
@@ -122,7 +121,7 @@ def decide[L: Logo](found: Sequence[L], survives: Callable[[L], bool], decide_un
     """
     live = [g for g in found if marks.blankable(g["ring_frac"]) and survives(g)]
     templates = [marks.Template.from_key(g["template"]) for g in live]
-    blank: list[plan.Blank]
+    blank: list[legacy_types.Blank]
     undecided: list[LogoUnit]
     blank, undecided = [], []
     for group in marks.cluster(templates):
