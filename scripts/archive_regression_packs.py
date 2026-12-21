@@ -20,14 +20,17 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 
+import yaml
+
 from manga_pipeline import archive, config, db, names
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.junk import ml_scorer
+from manga_pipeline.junk import convert_decisions, ml_scorer
 
 SCHEMA_VERSION = 1
 MANIFEST_FILE = "manifest.json"
 ORACLE_FILE = "oracle.json"
+DECIDED_DIR = "decided"
 EMBEDDING_TABLE = "junk_decision_embedding"
 EMBEDDING_COLUMNS_FILE = "embedding_columns.txt"
 EMBEDDING_COPY_FILE = "junk_decision_embedding.copy"
@@ -132,6 +135,8 @@ class OracleDecision(TypedDict):
     kind: str
     key: str
     verdict: str
+    key_kind: NotRequired[str]
+    nature: NotRequired[str]
     decider: str
     chain: str | None
     credit: bool
@@ -382,13 +387,72 @@ def _copy_table(
         raise
 
 
-# Temporary B1 legacy-pack table list (removed in Phase 5 when archiver ports to the redesign tables).
+# Temporary legacy-pack table list (kept while production runs on legacy junk_* tables until Phase 8b).
 LEGACY_TABLES = ("junk_act", "junk_decision", "junk_act_row", "junk_seen", "junk_watermark")
 COLUMNS_FILE = "columns.txt"
 
+_LEGACY_KEY_KIND: dict[str, str] = {
+    "page": "signature",
+    "block": "signature",
+    "band": "signature",
+    "piece": "signature",
+    "probe": "signature",
+    "logo": "template",
+    "badge": "template",
+}
 
-def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str) -> None:
-    """Export LEGACY_TABLES (`columns.txt`) and filtered `junk_decision_embedding` (`embedding_columns.txt`)."""
+
+def _legacy_nature(verdict: str, mixed_note: object) -> str:
+    if mixed_note is not None:
+        return "contains junk"
+    return "content" if verdict == "keep" else "junk"
+
+
+def _export_decided_folders(cfg: config.Config, knowledge_dir: Path, folders: Sequence[str]) -> tuple[int, list[str]]:
+    """Copy existing `candidates/decided/<folder>` dirs referenced by legacy decisions into `knowledge/decided/`."""
+    src_root = config.abs_path(cfg["paths"]["candidates"]) / DECIDED_DIR
+    if folders and not src_root.is_dir():
+        msg = f"decided source folder missing: {src_root}"
+        raise FileNotFoundError(msg)
+    dst_root = knowledge_dir / DECIDED_DIR
+    dst_root.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    missing: list[str] = []
+    for folder in folders:
+        src = src_root / folder
+        if not src.is_dir():
+            missing.append(folder)
+            continue
+        shutil.copytree(src, dst_root / folder, dirs_exist_ok=True)
+        copied += 1
+    return copied, missing
+
+
+def _resign_oracle_bands(
+    knowledge_dir: Path,
+    band_images: Sequence[tuple[OracleDecision, str]],
+) -> int:
+    """Re-sign `kind='band'` oracle entries from copied `unit.png` via `convert_decisions.read_band_sig`."""
+    decided_root = knowledge_dir / DECIDED_DIR
+    resigned = 0
+    unresigned: list[str] = []
+    for entry, folder in band_images:
+        if not folder:
+            unresigned.append(f"{entry['key']} (no images folder)")
+            continue
+        sig, drop, _ = convert_decisions.read_band_sig(decided_root / folder / "unit.png")
+        if drop is None and sig is not None:
+            entry["key"] = sig
+            resigned += 1
+        else:
+            unresigned.append(f"{entry['key']} ({drop or 'unsignable'}, {folder})")
+    if unresigned:
+        sys.stderr.write(f"Warning: {len(unresigned)} band oracle entry(s) could not be re-signed: {unresigned[:10]}\n")
+    return resigned
+
+
+def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str) -> list[str]:
+    """Export LEGACY_TABLES (`columns.txt`) and filtered `junk_decision_embedding`; return `images` folder names."""
     knowledge_dir.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for table in LEGACY_TABLES:
@@ -405,6 +469,46 @@ def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str
     emb_part = knowledge_dir / f"{EMBEDDING_COLUMNS_FILE}.part"
     emb_part.write_bytes(f"{EMBEDDING_TABLE}: {', '.join(emb_cols)}\n".encode())
     emb_part.replace(knowledge_dir / EMBEDDING_COLUMNS_FILE)
+
+    rows = conn.execute("SELECT DISTINCT images FROM junk_decision WHERE images IS NOT NULL ORDER BY images").fetchall()
+    return [str(r[0]) for r in rows]
+
+
+def _parse_expected_new_item(item: object, oracle_path: Path, key: str, idx: int) -> OracleDecision:
+    if not _is_dict(item):
+        msg = f"malformed {oracle_path}: series {key!r} expected_new[{idx}] is not an object"
+        raise ValueError(msg)
+    has_legacy = "kind" in item and "key" in item and "verdict" in item
+    has_new = "key_kind" in item and "key" in item and "nature" in item
+    if not (has_legacy or has_new):
+        msg = (
+            f"malformed {oracle_path}: series {key!r} expected_new[{idx}] "
+            "missing kind/key/verdict or key_kind/key/nature"
+        )
+        raise ValueError(msg)
+    raw_kind = str(item["kind"]) if "kind" in item else str(item["key_kind"])
+    default_verdict = "keep" if item.get("nature") == "content" else "junk"
+    raw_verdict = str(item["verdict"]) if "verdict" in item else default_verdict
+    entry: OracleDecision = {
+        "kind": raw_kind,
+        "key": str(item["key"]),
+        "verdict": raw_verdict,
+        "decider": str(item.get("decider", "human")),
+        "chain": None if item.get("chain") is None else str(item["chain"]),
+        "credit": bool(item.get("credit", False)),
+        "bundle": bool(item.get("bundle", False)),
+    }
+    if isinstance(item.get("key_kind"), str):
+        entry["key_kind"] = str(item["key_kind"])
+    elif raw_kind in _LEGACY_KEY_KIND:
+        entry["key_kind"] = _LEGACY_KEY_KIND[raw_kind]
+    if isinstance(item.get("nature"), str):
+        entry["nature"] = str(item["nature"])
+    else:
+        entry["nature"] = _legacy_nature(raw_verdict, None)
+    if isinstance(item.get("note"), str):
+        entry["note"] = str(item["note"])
+    return entry
 
 
 def _existing_expected_new(oracle_path: Path) -> dict[str, list[OracleDecision]]:
@@ -425,24 +529,7 @@ def _existing_expected_new(oracle_path: Path) -> dict[str, list[OracleDecision]]
         if not _is_list(new_raw):
             msg = f"malformed {oracle_path}: series {key!r} expected_new is not a list"
             raise ValueError(msg)
-        items: list[OracleDecision] = []
-        for idx, item in enumerate(new_raw):
-            if not _is_dict(item) or "kind" not in item or "key" not in item or "verdict" not in item:
-                msg = f"malformed {oracle_path}: series {key!r} expected_new[{idx}] missing kind/key/verdict"
-                raise ValueError(msg)
-            entry: OracleDecision = {
-                "kind": str(item["kind"]),
-                "key": str(item["key"]),
-                "verdict": str(item["verdict"]),
-                "decider": str(item.get("decider", "human")),
-                "chain": None if item.get("chain") is None else str(item["chain"]),
-                "credit": bool(item.get("credit", False)),
-                "bundle": bool(item.get("bundle", False)),
-            }
-            if isinstance(item.get("note"), str):
-                entry["note"] = str(item["note"])
-            items.append(entry)
-        preserved[key] = items
+        preserved[key] = [_parse_expected_new_item(item, oracle_path, key, idx) for idx, item in enumerate(new_raw)]
     return preserved
 
 
@@ -503,6 +590,7 @@ def _load_series_rows(
     dict[int, list[FetchedEntry]],
     dict[int, list[db.Row]],
     dict[str, tuple[list[OracleDecision], list[OracleDecision]]],
+    list[tuple[OracleDecision, str]],
 ]:
     """Load all DB state for `specs` inside the caller's single read-only snapshot."""
     sids = [s.prod_series_id for s in specs]
@@ -577,30 +665,43 @@ def _load_series_rows(
         files_by_series[spec.prod_series_id] = rows
 
     rules_keys = [str(series_rows[sid]["rules_key"]) for sid in sids]
+    decisions, band_images = _load_oracle_decisions(conn, rules_keys)
+    return series_rows, source_ids, fetched, files_by_series, decisions, band_images
+
+
+def _load_oracle_decisions(
+    conn: db.Connection, rules_keys: Sequence[str]
+) -> tuple[dict[str, tuple[list[OracleDecision], list[OracleDecision]]], list[tuple[OracleDecision, str]]]:
     decisions: dict[str, tuple[list[OracleDecision], list[OracleDecision]]] = {rk: ([], []) for rk in rules_keys}
+    band_images: list[tuple[OracleDecision, str]] = []
     for r in conn.execute(
-        """SELECT series_key, kind, key, verdict, decider, chain, credit, bundle
+        """SELECT series_key, kind, key, verdict, decider, chain, credit, bundle, mixed_note, images
         FROM junk_decision
         WHERE series_key = ANY(%s) AND superseded_by IS NULL AND retired_by IS NULL
         ORDER BY id""",
-        (rules_keys,),
+        (list(rules_keys),),
     ):
+        kind = str(r["kind"])
+        verdict = str(r["verdict"])
         entry: OracleDecision = {
-            "kind": str(r["kind"]),
+            "kind": kind,
             "key": str(r["key"]),
-            "verdict": str(r["verdict"]),
+            "verdict": verdict,
+            "key_kind": _LEGACY_KEY_KIND.get(kind, kind),
+            "nature": _legacy_nature(verdict, r["mixed_note"]),
             "decider": str(r["decider"]),
             "chain": None if r["chain"] is None else str(r["chain"]),
             "credit": bool(r["credit"]),
             "bundle": bool(r["bundle"]),
         }
+        if kind == "band":
+            band_images.append((entry, "" if r["images"] is None else str(r["images"])))
         non_ml, ml_list = decisions[str(r["series_key"])]
         if entry["decider"] == "ml":
             ml_list.append(entry)
         else:
             non_ml.append(entry)
-
-    return series_rows, source_ids, fetched, files_by_series, decisions
+    return decisions, band_images
 
 
 def _build_series_entry(
@@ -688,8 +789,14 @@ def archive_packs(
 
     with db.read_only_snapshot(cfg) as conn:
         archived_at = db.now(conn)
-        series_rows, source_ids, fetched, files_by_series, decisions = _load_series_rows(conn, specs)
-        _export_knowledge(conn, knowledge_dir, clip_sha)
+        series_rows, source_ids, fetched, files_by_series, decisions, band_images = _load_series_rows(conn, specs)
+        decided_folders = _export_knowledge(conn, knowledge_dir, clip_sha)
+    _, missing_folders = _export_decided_folders(cfg, knowledge_dir, decided_folders)
+    if missing_folders:
+        sys.stderr.write(
+            f"Warning: {len(missing_folders)} referenced decided/ folder(s) missing: {missing_folders[:10]}\n"
+        )
+    _resign_oracle_bands(knowledge_dir, band_images)
 
     series_entries: list[SeriesEntry] = []
     packs_map: dict[str, list[int]] = {}
@@ -770,6 +877,10 @@ def _verify_knowledge(knowledge_dir: Path) -> list[str]:
     if err := _check_copy_file(emb_copy):
         problems.append(err)
 
+    decided_dir = knowledge_dir / DECIDED_DIR
+    if not decided_dir.is_dir():
+        problems.append(f"missing {decided_dir}")
+
     oracle_path = knowledge_dir / ORACLE_FILE
     if not oracle_path.is_file():
         problems.append(f"missing {oracle_path}")
@@ -836,12 +947,86 @@ def verify(out_dir: Path) -> list[str]:
     return problems
 
 
+def _parse_must_catch(raw: object, label: str) -> tuple[MustCatch, ...]:
+    if not _is_list(raw):
+        msg = f"{label}: must_catch must be a list"
+        raise ValueError(msg)
+    out: list[MustCatch] = []
+    for i, item in enumerate(raw):
+        if not _is_dict(item):
+            msg = f"{label}[{i}]: expected object"
+            raise ValueError(msg)
+        pf_id = item.get("orig_pf_id")
+        kind = item.get("kind")
+        note = item.get("note")
+        if type(pf_id) is not int or kind not in ("page", "block") or not isinstance(note, str):
+            msg = f"{label}[{i}]: requires int orig_pf_id, kind ('page'|'block'), and str note"
+            raise ValueError(msg)
+        entry: MustCatch = {
+            "orig_pf_id": pf_id,
+            "kind": "page" if kind == "page" else "block",
+            "note": note,
+        }
+        page_val = item.get("page")
+        if type(page_val) is int:
+            entry["page"] = page_val
+        sig_val = item.get("sig")
+        if isinstance(sig_val, str):
+            entry["sig"] = sig_val
+        span = item.get("row_span")
+        if _is_list(span) and all(type(x) is int for x in span):
+            entry["row_span"] = [x for x in span if type(x) is int]
+        where = item.get("where")
+        if where in ("head", "tail"):
+            entry["where"] = "head" if where == "head" else "tail"
+        out.append(entry)
+    return tuple(out)
+
+
+def load_chapter_specs(path: Path) -> tuple[SeriesSpec, ...]:
+    """Load custom `SeriesSpec` entries from a JSON or YAML `--chapters` file."""
+    text = path.read_text(encoding="utf-8")
+    raw: object = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+    if not _is_list(raw) or not raw:
+        msg = f"{path}: expected non-empty list of series specs"
+        raise ValueError(msg)
+    specs: list[SeriesSpec] = []
+    for i, item in enumerate(raw):
+        if not _is_dict(item):
+            msg = f"{path}[{i}]: expected object"
+            raise ValueError(msg)
+        sid = item.get("prod_series_id")
+        layout = item.get("layout")
+        packs_raw = item.get("packs")
+        if (
+            type(sid) is not int
+            or layout not in ("pages", "strip")
+            or not _is_list(packs_raw)
+            or not packs_raw
+            or not all(isinstance(p, str) for p in packs_raw)
+        ):
+            msg = f"{path}[{i}]: requires int prod_series_id, layout ('pages'|'strip'), and non-empty packs list"
+            raise ValueError(msg)
+        pf_raw = item.get("pf_ids")
+        pf_ids: tuple[int, ...] | None = None
+        if pf_raw is not None:
+            if not _is_list(pf_raw) or not all(type(p) is int for p in pf_raw):
+                msg = f"{path}[{i}]: pf_ids must be null or a list of ints"
+                raise ValueError(msg)
+            pf_ids = tuple(p for p in pf_raw if type(p) is int)
+        mc = _parse_must_catch(item.get("must_catch", []), f"{path}[{i}].must_catch")
+        eff_layout: Layout = "pages" if layout == "pages" else "strip"
+        specs.append(SeriesSpec(sid, tuple(str(p) for p in packs_raw), eff_layout, pf_ids, mc))
+    return tuple(specs)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: archive or verify the E2E regression packs."""
     parser = argparse.ArgumentParser(description="Archive or verify E2E regression packs from a read-only snapshot.")
     parser.add_argument("--config", help="machine config file (default: config.yaml)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="regression archive directory")
     parser.add_argument("--ml-model", default=None, help="override junk.ml_model for embedding export")
+    parser.add_argument("--chapters", type=Path, default=None, help="JSON/YAML file of custom SeriesSpec entries")
     parser.add_argument("--verify-only", action="store_true", help="only verify an existing archive")
     args = parser.parse_args(argv)
 
@@ -854,7 +1039,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     cfg = config.load(args.config)
-    manifest = archive_packs(cfg, args.out, ml_model=args.ml_model)
+    specs = SERIES_SPECS if args.chapters is None else load_chapter_specs(args.chapters)
+    manifest = archive_packs(cfg, args.out, ml_model=args.ml_model, specs=specs)
     n_series = len(manifest["series"])
     n_chapters = sum(len(s["chapters"]) for s in manifest["series"])
     total_mb = sum(c["size_bytes"] for s in manifest["series"] for c in s["chapters"]) / 1e6

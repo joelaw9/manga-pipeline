@@ -164,7 +164,8 @@ def _key_md5(value: str) -> str:
     return hashlib.md5(value.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
-def _read_band_sig(unit_path: Path) -> tuple[str | None, str | None, tuple[int, int] | None]:
+def read_band_sig(unit_path: Path) -> tuple[str | None, str | None, tuple[int, int] | None]:
+    """Read a legacy band's `unit.png` and return `(sig_text, drop_reason, image_size)`."""
     try:
         with Image.open(unit_path) as im:
             band_size = im.size
@@ -217,7 +218,7 @@ def _load_folder(decided_root: Path, folder: str, need: _FolderNeed) -> _FolderD
     band_drop: str | None = None
     band_size: tuple[int, int] | None = None
     if need.need_band_sig:
-        band_sig, band_drop, band_size = _read_band_sig(folder_path / "unit.png")
+        band_sig, band_drop, band_size = read_band_sig(folder_path / "unit.png")
     wording: str | None = None
     unit_height: int | None = None
     wording_nul = False
