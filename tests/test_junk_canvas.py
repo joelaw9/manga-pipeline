@@ -98,6 +98,28 @@ def test_strip_end_zones_pixel_bounded_and_capped_at_midpoint(tmp_path):
     assert cv_odd.end_zones.first_end == 5001
     assert cv_odd.end_zones.last_start == 5001
 
+    # Exact width 1000 and 2 * ez_px == height (16000): seamless boundary at 8000.
+    cv_eq = canvas.build_canvas([p] * 2, ["001.png", "002.png"], [(1000, 8000), (1000, 8000)], layout="strip")
+    assert (cv_eq.end_zones.first_end, cv_eq.end_zones.last_start) == (8000, 8000)
+    assert cv_eq.end_zones.first_pages == (0,)
+    assert cv_eq.end_zones.last_pages == (1,)
+
+    # 1-row strip: midpoint 1, zone_of reports 'first'.
+    cv_one = canvas.build_canvas([p], ["001.png"], [(1000, 1)], layout="strip")
+    assert (cv_one.end_zones.first_end, cv_one.end_zones.last_start) == (1, 1)
+    assert canvas.zone_of(cv_one, 0, 1) == "first"
+
+    # Sliver page with th == 0 is excluded from first_pages/last_pages.
+    cv_sliver = canvas.build_canvas(
+        [p] * 3,
+        ["001.png", "002.png", "003.png"],
+        [(1000, 4000), (2000, 1), (1000, 16000)],
+        layout="strip",
+    )
+    assert cv_sliver.pages[1]["th"] == 0
+    assert 1 not in cv_sliver.end_zones.first_pages
+    assert 1 not in cv_sliver.end_zones.last_pages
+
 
 @budget(load="fs")
 def test_to_page_spans_and_from_page_span_handle_scaling_and_upscaled_slice(tmp_path):

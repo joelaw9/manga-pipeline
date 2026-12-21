@@ -100,6 +100,11 @@ def wording_ratio(a: str, b: str) -> float:
     return float(Indel.normalized_similarity(a, b))
 
 
+def _height_within_factor(a: int, b: int, factor: Decimal) -> bool:
+    lo, hi = (a, b) if a <= b else (b, a)
+    return Decimal(hi) <= Decimal(lo) * factor
+
+
 def height_within_share(
     stored_height: int,
     unit_height: int,
@@ -110,8 +115,7 @@ def height_within_share(
     _check_positive("stored_height", stored_height)
     _check_positive("unit_height", unit_height)
     _check_share(share)
-    lo, hi = (stored_height, unit_height) if stored_height <= unit_height else (unit_height, stored_height)
-    return Decimal(hi) <= Decimal(lo) * (1 + Decimal(str(share)))
+    return _height_within_factor(stored_height, unit_height, 1 + Decimal(str(share)))
 
 
 def wording_matches(
@@ -192,12 +196,7 @@ class WordingIndex:
             for entry in bucket:
                 ratio = _indel_match_ratio(wording, entry.wording)
                 if ratio is not None:
-                    lo, hi = (
-                        (entry.unit_height, unit_height)
-                        if entry.unit_height <= unit_height
-                        else (unit_height, entry.unit_height)
-                    )
-                    within = Decimal(hi) <= Decimal(lo) * self._height_factor
+                    within = _height_within_factor(entry.unit_height, unit_height, self._height_factor)
                     matches.append(WordingMatch(entry.decision_id, ratio, within))
         matches.sort(key=lambda m: (-m.ratio, m.decision_id))
         return matches

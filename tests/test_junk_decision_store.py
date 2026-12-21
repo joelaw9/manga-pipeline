@@ -470,6 +470,9 @@ def test_agreement_precedence_and_near(tmp_path):
         assert dec_s1.near(images.sig_from_str(sig_h6)) is not None
         assert dec_s1.near(images.sig_from_str(sig_h11)) is None
 
+        assert dec_s1.has_wording_any_height(keys.normalize_wording(wording)) is True
+        assert dec_s1.has_wording_any_height("short junk txt") is False
+
         # Unit-level unsure question on sig blocks wording agreement too.
         with db.transaction(conn):
             conn.execute(
@@ -477,7 +480,13 @@ def test_agreement_precedence_and_near(tmp_path):
                 VALUES ('s1', 'signature', %s, TRUE, '[]', 'f1', '2026-12-20T00:10:00Z')""",
                 (sig_exact,),
             )
+            conn.execute(
+                """INSERT INTO question (series_key, key_kind, key_value, unsure, reasons, folder, created_at)
+                VALUES ('s1', 'wording', %s, TRUE, '[]', 'f1', '2026-12-20T00:10:00Z')""",
+                (keys.normalize_wording(wording),),
+            )
         dec_s1_blocked = decision_store.Decisions(conn, "s1")
+        assert dec_s1_blocked.has_wording_any_height(keys.normalize_wording(wording)) is False
         assert (
             dec_s1_blocked.decide_unit(
                 "page_end",
