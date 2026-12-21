@@ -96,6 +96,7 @@ class RunResult(NamedTuple):
     kept_notes: tuple[str, ...] = ()
     waiting_keys: tuple[tuple[str, str], ...] = ()
     waiting_units: tuple[WaitingUnit, ...] = ()
+    proposal_count: int = 0
     sightings: tuple[scan_store.Sighting, ...] = ()
     repeating_keys: tuple[scan_store.Sighting, ...] = ()
     reason: str | None = None
@@ -326,13 +327,12 @@ def _waiting_keys(
             if wording is not None:
                 _add(("wording", wording))
         elif (s := s_by_id.get(uid)) is not None:
-            _add(("template", s["template"]))
             # Spots resolve solely via cluster representative template keys in `propose_lookup._lookup_spots`
             # (never by wording).
-            units_out.extend(
-                WaitingUnit(unit_kind="spot", spot_template=rep_key) for rep_key in (s["reps"] or (s["template"],))
-            )
-    return tuple(keys_out), tuple(units_out)
+            for rep_key in s["reps"] or (s["template"],):
+                _add(("template", rep_key))
+                units_out.append(WaitingUnit(unit_kind="spot", spot_template=rep_key))
+    return tuple(keys_out), tuple(dict.fromkeys(units_out))
 
 
 def _clean_state(state: _LoopState) -> cleanup.CleanupResult:
@@ -676,6 +676,7 @@ def run_chapter(
             edit=partial_edit,
             waiting_keys=wait_keys,
             waiting_units=wait_units,
+            proposal_count=len(state.final_proposals),
             sightings=tuple(state.last_sightings),
             repeating_keys=tuple(state.last_repeating),
         )

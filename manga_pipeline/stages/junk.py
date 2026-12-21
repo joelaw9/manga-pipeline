@@ -670,9 +670,9 @@ def _decide_outcome(
             scan_store.save_scan(conn, updated_scan)
             scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
             scan_store.write_repeating_keys(conn, key, res.repeating_keys)
-            _refill(conn, chapter, key, len(res.waiting_units))
+            _refill(conn, chapter, key, res.proposal_count)
 
-        return workflow.Waiting("junk_decision", {"proposals": len(res.waiting_units)}, record=wait)
+        return workflow.Waiting("junk_decision", {"proposals": res.proposal_count}, record=wait)
 
     if res.edit is None or res.dossier is None:
         msg = f"chapter {chapter['id']}: runner returned done without edit or dossier"

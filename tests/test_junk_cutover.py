@@ -815,6 +815,8 @@ def test_junk_decision_over_spot_ignores_wording_and_checks_reps(tmp_path):
         res = runner.run_chapter(seg, dec, opts, scan=scan_res)
         assert res.status == "waiting"
         assert res.waiting_units == (runner.WaitingUnit(unit_kind="spot", spot_template=rep_key),)
+        assert res.waiting_keys == (("template", rep_key),)
+        assert res.proposal_count == 1
         assert all(k != "wording" for k, _ in res.waiting_keys)
         with db.transaction(conn):
             scan_store.save_scan(
