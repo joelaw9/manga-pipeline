@@ -15,7 +15,7 @@ import json
 import math
 import shutil
 import time
-from collections.abc import Container, Sequence
+from collections.abc import Callable, Container, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple, TypedDict
@@ -164,7 +164,10 @@ def _parse_meta(raw_text: str) -> QuestionMeta:
         raise ValueError(msg)
     if not raw:
         return QuestionMeta(unit_kind="block")
-    unit_kind = raw.get("unit_kind", "block")
+    if "unit_kind" not in raw:
+        msg = f"question.meta non-empty object must include 'unit_kind', got {raw!r}"
+        raise ValueError(msg)
+    unit_kind = raw["unit_kind"]
     if not isinstance(unit_kind, str) or unit_kind not in decision_store.UNIT_KINDS:
         msg = f"question.meta.unit_kind must be one of {decision_store.UNIT_KINDS}, got {unit_kind!r}"
         raise ValueError(msg)
@@ -353,14 +356,19 @@ def open_by_ids(conn: db.Connection, question_ids: Sequence[int]) -> list[Questi
     return [_row_from_db(r) for r in rows]
 
 
+_WAITED_FILTER = "c.stage = 'junk' AND c.status <> 'done'"
+
+
 def waited_on(conn: db.Connection) -> set[int]:
-    """Return every question id listed in `scan.questions` of a waiting or needs_human junk chapter."""
+    """Return every question id listed in `scan.questions` of an open junk chapter (`status <> 'done'`)."""
     rows = conn.execute(
-        """SELECT e.val::bigint
-        FROM chapter c
-        JOIN scan s ON s.chapter_id = c.id
-        CROSS JOIN LATERAL jsonb_array_elements_text(s.questions::jsonb) AS e(val)
-        WHERE c.stage = 'junk' AND c.status IN ('waiting', 'needs_human')"""
+        sql.SQL(
+            """SELECT e.val::bigint
+            FROM chapter c
+            JOIN scan s ON s.chapter_id = c.id
+            CROSS JOIN LATERAL jsonb_array_elements_text(s.questions::jsonb) AS e(val)
+            WHERE {}"""
+        ).format(sql.SQL(_WAITED_FILTER))
     ).fetchall()
     return {int(r[0]) for r in rows}
 
@@ -414,22 +422,36 @@ def _question_match(decisions: decision_store.Decisions, row: QuestionRow) -> de
     return None
 
 
-def _active_d18_offers(conn: db.Connection, question_ids: Sequence[int]) -> dict[int, ActiveOfferState]:
-    """Return latest `offer.offered_at` across waited chapters for each D18 `offered AND unsure` question."""
+def active_d18_offers(conn: db.Connection, question_ids: Sequence[int]) -> dict[int, ActiveOfferState]:
+    """Return latest `offer.offered_at` across open junk chapters for each D18 `offered AND unsure` question."""
     if not question_ids:
         return {}
     rows = conn.execute(
-        """SELECT e.val::bigint AS qid, max(o.offered_at) AS latest
-        FROM chapter c
-        JOIN scan s ON s.chapter_id = c.id
-        JOIN offer o ON o.chapter_id = c.id AND o.content_digest = c.content_digest
-        CROSS JOIN LATERAL jsonb_array_elements_text(s.questions::jsonb) AS e(val)
-        WHERE c.stage = 'junk' AND c.status IN ('waiting', 'needs_human')
-          AND e.val::bigint = ANY(%s)
-        GROUP BY e.val::bigint""",
+        sql.SQL(
+            """SELECT e.val::bigint AS qid, max(o.offered_at) AS latest
+            FROM chapter c
+            JOIN scan s ON s.chapter_id = c.id
+            JOIN offer o ON o.chapter_id = c.id AND o.content_digest = c.content_digest
+            CROSS JOIN LATERAL jsonb_array_elements_text(s.questions::jsonb) AS e(val)
+            WHERE {} AND e.val::bigint = ANY(%s)
+            GROUP BY e.val::bigint"""
+        ).format(sql.SQL(_WAITED_FILTER)),
         (list(question_ids),),
     ).fetchall()
     return {int(r[0]): ActiveOfferState(str(r[1])) for r in rows if r[1] is not None}
+
+
+def _matches_open_rule(
+    row: QuestionRow,
+    decisions: decision_store.Decisions,
+    offer_state: ActiveOfferState | None,
+) -> bool:
+    m = _question_match(decisions, row)
+    if m is None:
+        return True
+    if row.offered and row.unsure and m.row.nature == "content" and offer_state is not None:
+        return m.row.decided_at < offer_state.latest_offered_at
+    return False
 
 
 def is_open(
@@ -441,28 +463,7 @@ def is_open(
     """Return whether `row` is still open against `decisions` (preserving D18 refused-offer questions)."""
     if row.closed_at is not None:
         return False
-    m = _question_match(decisions, row)
-    if m is None:
-        return True
-    if row.offered and row.unsure and m.row.nature == "content" and offer_state is not None:
-        return m.row.decided_at < offer_state.latest_offered_at
-    return False
-
-
-def _undecided_or_d18(
-    row: QuestionRow,
-    decisions: decision_store.Decisions,
-    offer_state: ActiveOfferState | None,
-) -> bool:
-    m = _question_match(decisions, row)
-    if m is None:
-        return True
-    return (
-        row.offered
-        and row.unsure
-        and m.row.nature == "content"
-        and (offer_state is not None and m.row.decided_at < offer_state.latest_offered_at)
-    )
+    return _matches_open_rule(row, decisions, offer_state)
 
 
 def keep_decided(cfg: config.Config, conn: db.Connection) -> int:
@@ -504,6 +505,42 @@ def _remove_orphans(root: Path, named: Container[str]) -> None:
             shutil.rmtree(entry)
 
 
+def _plan_cleanup(
+    all_rows: Sequence[QuestionRow],
+    waited: set[int],
+    cutoff: str,
+    lookup: Callable[[str], decision_store.Decisions],
+    offer_states: dict[int, ActiveOfferState],
+) -> tuple[list[int], list[int], list[QuestionRow]]:
+    stamp: list[int] = []
+    closed_active: list[QuestionRow] = []
+    gone: list[QuestionRow] = []
+    surviving_open_keys: set[tuple[str, str, str]] = set()
+    for row in all_rows:
+        if row.review_open:
+            if row.closed_at is None:
+                surviving_open_keys.add((row.series_key, row.key_kind, _key_md5(row.key_value)))
+            continue
+        active_now = row.id in waited and _matches_open_rule(row, lookup(row.series_key), offer_states.get(row.id))
+        if active_now:
+            if row.closed_at is None:
+                surviving_open_keys.add((row.series_key, row.key_kind, _key_md5(row.key_value)))
+            else:
+                closed_active.append(row)
+        elif row.closed_at is None:
+            stamp.append(row.id)
+        elif row.closed_at <= cutoff:
+            gone.append(row)
+    unstamp: list[int] = []
+    for row in closed_active:
+        k = (row.series_key, row.key_kind, _key_md5(row.key_value))
+        # Guard `question_open_unit`: never unstamp if a surviving open row owns the key.
+        if k not in surviving_open_keys:
+            unstamp.append(row.id)
+            surviving_open_keys.add(k)
+    return stamp, unstamp, gone
+
+
 def cleanup(cfg: config.Config, conn: db.Connection) -> int:
     """Close answered questions, guard `question_open_unit` on reopen, delete >1 h closed, sweep >24 h orphans.
 
@@ -512,39 +549,23 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
     with db.transaction(conn):
         now = db.now(conn)
         cutoff = (datetime.fromisoformat(now) - CLOSED_KEEP).isoformat(timespec="seconds")
-        lookup = decision_store.by_series(conn)
-        waited = waited_on(conn)
         all_rows = [
             _row_from_db(r)
             for r in conn.execute(sql.SQL("SELECT {} FROM question").format(sql.SQL(_QUESTION_COLS))).fetchall()
         ]
-        d18_ids = [r.id for r in all_rows if r.offered and r.unsure]
-        offer_states = _active_d18_offers(conn, d18_ids)
-        open_keys = {(r.series_key, r.key_kind, _key_md5(r.key_value)) for r in all_rows if r.closed_at is None}
-        stamp: list[int] = []
-        unstamp: list[int] = []
-        gone: list[QuestionRow] = []
-        for row in all_rows:
-            if row.review_open:
-                continue
-            dec = lookup(row.series_key)
-            active_now = row.id in waited and _undecided_or_d18(row, dec, offer_states.get(row.id))
-            if active_now:
-                if row.closed_at is not None:
-                    k = (row.series_key, row.key_kind, _key_md5(row.key_value))
-                    # Guard `question_open_unit`: never unstamp if another open row already owns the key.
-                    if k not in open_keys:
-                        unstamp.append(row.id)
-                        open_keys.add(k)
-            elif row.closed_at is None:
-                stamp.append(row.id)
-            elif row.closed_at <= cutoff:
-                gone.append(row)
+        offer_states = active_d18_offers(conn, [r.id for r in all_rows if r.offered and r.unsure])
+        stamp, unstamp, gone = _plan_cleanup(
+            all_rows, waited_on(conn), cutoff, decision_store.by_series(conn), offer_states
+        )
         conn.execute("UPDATE question SET closed_at = %s WHERE id = ANY(%s)", (now, stamp))
         conn.execute("UPDATE question SET closed_at = NULL WHERE id = ANY(%s)", (unstamp,))
         conn.execute("DELETE FROM question WHERE id = ANY(%s)", ([r.id for r in gone],))
         named = {str(r[0]) for r in conn.execute("SELECT folder FROM question").fetchall()}
+        named |= {str(r[0]) for r in conn.execute("SELECT folder FROM junk_candidate").fetchall()}
         named |= {str(r[0]) for r in conn.execute("SELECT images FROM decision WHERE images IS NOT NULL").fetchall()}
+        named |= {
+            str(r[0]) for r in conn.execute("SELECT images FROM junk_decision WHERE images IS NOT NULL").fetchall()
+        }
     root = config.abs_path(cfg["paths"]["candidates"])
     keep_decided(cfg, conn)
     for row in gone:
@@ -600,32 +621,54 @@ def render_strip_context(
     return out
 
 
+def wash_canvas_ranges(
+    im: Image.Image,
+    lp: canvas.CanvasPage,
+    removed: Sequence[QuestionRemovedRange],
+) -> Image.Image:
+    """Wash any `removed` canvas row ranges overlapping `lp` grey onto `im` (resized to `im.height`)."""
+    pbot = lp["top"] + lp["th"]
+    if not removed or lp["th"] <= 0:
+        return im
+    overlapping = [
+        (max(lp["top"], r["start"]), min(pbot, r["end"])) for r in removed if r["end"] > lp["top"] and r["start"] < pbot
+    ]
+    if not overlapping:
+        return im
+    pg = sheet_draw.SheetPage(lp["top"], pbot, im.height / lp["th"], im.height)
+    return sheet_draw.washed(im, pg, overlapping)
+
+
 def render_page_context(
     cv: canvas.Canvas,
     page_index: int,
     box: Sequence[int] | None = None,
     *,
     page_im: Image.Image | None = None,
+    removed: Sequence[QuestionRemovedRange] = (),
 ) -> Image.Image:
-    """Render page `page_index` among its canvas neighbours with the unit or box outlined in red."""
-    pos = next((i for i, lp in enumerate(cv.pages) if lp["page"] == page_index), 0)
+    """Render page `page_index` among its canvas neighbours, washing removed ranges grey and outlining the unit red."""
+    pos = next((i for i, lp in enumerate(cv.pages) if lp["page"] == page_index), None)
+    if pos is None:
+        msg = f"page {page_index} not in canvas"
+        raise ValueError(msg)
     indices = [i for i in (pos - 1, pos, pos + 1) if 0 <= i < len(cv.pages)]
-    near: list[tuple[int, Image.Image]] = []
+    near: list[tuple[int, canvas.CanvasPage, Image.Image]] = []
     target_h = 1
     for i in indices:
         lp = cv.pages[i]
         im = page_im if (i == pos and page_im is not None) else images.open_flat(Path(lp["path"]))[0].convert("RGB")
         if i == pos:
             target_h = im.height
-        near.append((i, im))
+        near.append((i, lp, im))
     gaps = _PAGE_GAP * (len(near) - 1)
-    h = _px(min(_PAGE_CONTEXT_H, (UNIT_WIDTH - gaps) / sum(im.width / im.height for _, im in near)))
-    resized = [(i, im.resize((_px(im.width * h / im.height), h))) for i, im in near]
-    out = Image.new("RGB", (sum(im.width for _, im in resized) + gaps, h), "white")
+    h = _px(min(_PAGE_CONTEXT_H, (UNIT_WIDTH - gaps) / sum(im.width / im.height for _, _, im in near)))
+    resized = [(i, lp, im.resize((_px(im.width * h / im.height), h))) for i, lp, im in near]
+    out = Image.new("RGB", (sum(im.width for _, _, im in resized) + gaps, h), "white")
     draw = ImageDraw.Draw(out)
     x = 0
-    for i, im in resized:
-        out.paste(im, (x, 0))
+    for i, lp, im in resized:
+        out.paste(wash_canvas_ranges(im, lp, removed), (x, 0))
         if i == pos:
             scale = h / max(1, target_h)
             x0, y0, x1, y1 = (

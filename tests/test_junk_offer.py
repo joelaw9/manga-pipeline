@@ -404,3 +404,40 @@ def test_an_offered_image_with_prior_content_decision_holds_stitched_chapter_d18
         scan_row = scan_store.load_scan(conn, second)
         assert scan_row is not None, "scan preserved on D18"
         assert scan_row.questions, "scan.questions preserved on D18"
+
+
+@budget(load="pool", seconds=30)
+def test_row_range_offer_runs_end_to_end_and_removes_rows(site, tmp_path, capsys):
+    """Neon #6: `junk offer CHAPTER PAGE START:END` opens a block question; deciding it junk removes those rows."""
+    chapter_id = at_junk(site)
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "10:100")
+    assert code == 0, out
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")]
+    (q,) = open_questions(site)
+    assert (q.meta.unit_kind, q.offered) == ("block", True)
+    q_dir = question_store.folder(site.cfg, q.folder)
+    assert (q_dir / "unit.png").is_file()
+    assert (q_dir / "context.png").is_file()
+    decide_question(site, q, "junk")
+    run_part(site.cfg, process)
+    assert site.chapters()[0][0] != "junk"
+    assert any(op["op"] == "remove_rows" and op["page"] == 3 for op in edit_ops(site, chapter_id))
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("rng_str", ["100:250", "200:300"], ids=["partially-past", "wholly-past"])
+def test_pre_validate_out_of_height_row_offer_holds_needs_human(site, tmp_path, capsys, rng_str):
+    """Neon #4 / Opus #5: unmeasured `START:END` exceeding page height holds `needs_human` without crashing."""
+    chapter_id = at_junk(site)
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("DELETE FROM page WHERE chapter_id = %s", (chapter_id,))
+        conn.execute("UPDATE chapter SET stage = 'validate' WHERE id = %s", (chapter_id,))
+    code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, rng_str)
+    assert code == 0, out
+    run_part(site.cfg, intake)
+    run_part(site.cfg, process)
+    ((status, error),) = site.rows("SELECT status, last_error FROM chapter WHERE id = %s", chapter_id)
+    assert status == "needs_human"
+    assert f"rows {rng_str} exceed height" in error
+    assert "--withdraw" in error

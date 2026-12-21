@@ -1547,35 +1547,51 @@ def test_a_renamed_series_folder_keeps_its_junk_decisions_and_sightings(site):
     assert site.rows("SELECT DISTINCT series_key FROM sighting") == [("Alpha",)], "new sightings join the old ones"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
 @budget(load="db", seconds=10)
-def test_a_chapter_joining_a_candidate_cleaned_up_meanwhile_stays_ready_then_writes_its_images(
+def test_a_chapter_joining_a_question_cleaned_up_meanwhile_stays_ready_then_writes_its_images(
     site, monkeypatch, caplog
 ):
-    """A candidate deleted between decide and record leaves the chapter ready at no attempt, retried next run."""
+    """A question deleted between `find_open` and `record_questions` raises `RecordRetryError` (no imageless row)."""
     site.download("Alpha", 2, cbz(credit=True))
-    site.parts()  # chapter 2 opens the credit page's candidate and waits on it
+    site.parts()
     site.download("Alpha", 3, cbz(credit=True))
-    real = candidates.join
+    real_find = question_store.find_open
+    calls = {"n": 0}
 
-    def cleaned_up_first(conn, series_key, picks, at):  # junk review's clean-up lands between decide and record
-        conn.execute("DELETE FROM junk_candidate")
-        return real(conn, series_key, picks, at)
+    def find_then_delete(conn, series_key, key_kind, key_value):
+        if db.in_transaction(conn) and calls["n"] == 0:
+            calls["n"] += 1
+            conn.execute("DELETE FROM question")
+        return real_find(conn, series_key, key_kind, key_value)
 
-    monkeypatch.setattr(candidates, "join", cleaned_up_first)
+    monkeypatch.setattr(question_store, "find_open", find_then_delete)
     with caplog.at_level("INFO", logger="manga_pipeline.workflow"):
         site.parts()
     (third,) = site.rows(
         "SELECT status, attempts, last_error, retry_after FROM chapter WHERE identity LIKE '%%\"3\"%%'"
     )
-    assert third == ("ready", 0, None, None), "a deleted candidate leaves the chapter ready with no attempt or pause"
-    assert "its candidates changed, ready again" in caplog.text, "logs the candidate-change retry reason"
-    monkeypatch.setattr(candidates, "join", real)
+    assert third == ("ready", 0, None, None), "a deleted question leaves the chapter ready with no attempt or pause"
+    assert "its state changed, ready again" in caplog.text
+    monkeypatch.setattr(question_store, "find_open", real_find)
     site.parts()
-    assert [c[1:] for c in site.chapters()] == [("waiting", "junk_decision")] * 2, "both wait on the candidate again"
-    (cand,) = open_candidates(site)
-    images = config.abs_path(site.cfg["paths"]["candidates"]) / cand["folder"]
-    assert (images / "unit.png").is_file(), "the next run wrote the candidate's images anew"
+    assert [c[1:] for c in site.chapters()] == [("waiting", "junk_decision")] * 2
+    for q in open_questions(site):
+        assert (question_store.folder(site.cfg, q.folder) / "unit.png").is_file()
+
+
+@budget(load="db", seconds=10)
+def test_unsure_question_answered_without_closed_at_ends_wait_instead_of_needs_human(site):
+    """Neon #1: `junk_decision_over` returns True when an `unsure` question (`closed_at IS NULL`) is answered."""
+    site.download("Alpha", 2, cbz(credit=True))
+    site.parts()
+    qs = open_questions(site)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE question SET unsure = TRUE WHERE id = %s", (qs[0].id,))
+    decide_question_rows(site, qs, "content")
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = site.world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+        assert junk_stage.junk_decision_over(ctx, ch) is True
 
 
 # ---------------------------------------------------------------- an override's layout change (SPEC "State")

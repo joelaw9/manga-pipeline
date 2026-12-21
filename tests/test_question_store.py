@@ -88,9 +88,10 @@ def _wait_chapter_on(conn: db.Connection, chapter_id: int, q_ids: tuple[int, ...
     digest = one(conn, "SELECT content_digest FROM chapter WHERE id = %s", (chapter_id,)) or "d"
     with db.transaction(conn):
         waiting_on = "junk_decision" if status == "waiting" else None
+        claimed_by = "process@test" if status == "claimed" else None
         conn.execute(
-            "UPDATE chapter SET status = %s, waiting_on = %s, content_digest = %s WHERE id = %s",
-            (status, waiting_on, digest, chapter_id),
+            "UPDATE chapter SET status = %s, waiting_on = %s, claimed_by = %s, content_digest = %s WHERE id = %s",
+            (status, waiting_on, claimed_by, digest, chapter_id),
         )
         scan_store.save_scan(
             conn,
@@ -327,10 +328,19 @@ def test_waited_on_includes_waiting_and_needs_human_junk_chapters(site):
     [
         ("[1, 2]", "{}", "question.reasons must be a JSON array of strings"),
         ("[]", json.dumps({"unit_kind": "bogus"}), "question.meta.unit_kind"),
-        ("[]", json.dumps({"found_by": "bogus"}), "question.meta.found_by"),
-        ("[]", json.dumps({"extra_keys": [["signature", "x"]]}), "extra_keys entries must be"),
-        ("[]", json.dumps({"extra_keys": [["wording", "x", 0]]}), "invalid extra_key height"),
-        ("[]", json.dumps({"spot_reps": [123]}), "question.meta.spot_reps"),
+        ("[]", json.dumps({"found_by": "spot"}), "must include 'unit_kind'"),
+        ("[]", json.dumps({"unit_kind": "block", "found_by": "bogus"}), "question.meta.found_by"),
+        (
+            "[]",
+            json.dumps({"unit_kind": "block", "extra_keys": [["signature", "x"]]}),
+            "extra_keys entries must be",
+        ),
+        (
+            "[]",
+            json.dumps({"unit_kind": "block", "extra_keys": [["wording", "x", 0]]}),
+            "invalid extra_key height",
+        ),
+        ("[]", json.dumps({"unit_kind": "block", "spot_reps": [123]}), "question.meta.spot_reps"),
     ],
 )
 def test_open_by_ids_rejects_malformed_reasons_and_meta(site, reasons, meta, match):
@@ -415,15 +425,136 @@ def test_cleanup_guards_question_open_unit_on_reopen_and_spares_reserved_dirs(si
         os.utime(p, (old_mtime, old_mtime))
 
     gone = question_store.cleanup(cfg, conn)
-    assert gone == 0, "q_open stays closed (never violates question_open_unit) while q_dup owns the key"
-    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q_open.id,)) == OLD_STAMP
+    assert gone == 0, "q_dup is stamped and q_open is reopened in 1 cleanup pass"
     assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q_dup.id,)) is not None
+    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q_open.id,)) is None
     assert not orphan.exists(), "aged orphan folder is swept"
     assert audit_dir.exists(), "infill-audit/ is in RESERVED_DIRS and must survive >24h cleanup"
     assert decided_dir.exists(), "decided/ is in RESERVED_DIRS and must survive >24h cleanup"
-    # Once q_dup is stamped closed, a second cleanup pass cleanly reopens q_open.
+
+
+@budget(load="db")
+def test_cleanup_never_unstamps_duplicate_when_other_row_stays_open(site):
+    """When `q_active` is still open and waited on, `cleanup` leaves closed `q_closed` closed (no UniqueViolation)."""
+    cfg, conn = site
+    sid = add_series(conn, "S")
+    ch1 = add_chapter(conn, sid, "c1", "junk", number=1)
+    ch2 = add_chapter(conn, sid, "c2", "junk", number=2)
+    sig = _noise_sig(22)
+    with db.transaction(conn):
+        q_closed, _ = question_store.open_or_join(conn, _draft(sig, opts=_DraftOpts(folder="q-c1")), DECIDED_EARLY)
+        conn.execute("UPDATE question SET closed_at = %s WHERE id = %s", (OLD_STAMP, q_closed.id))
+        q_active, _ = question_store.open_or_join(conn, _draft(sig, opts=_DraftOpts(folder="q-c2")), DECIDED_EARLY)
+    _wait_chapter_on(conn, ch1, (q_closed.id,))
+    _wait_chapter_on(conn, ch2, (q_active.id,))
+    question_store.cleanup(cfg, conn)
+    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q_active.id,)) is None
+    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q_closed.id,)) == OLD_STAMP
+
+
+@budget(load="db")
+@pytest.mark.parametrize("status", ["ready", "claimed"])
+def test_cleanup_spares_questions_of_ready_and_claimed_junk_chapters(site, status):
+    """Opus #1: `waited_on` covers `stage='junk' AND status <> 'done'` so retried/claimed chapters keep questions."""
+    cfg, conn = site
+    sid = add_series(conn, "S")
+    ch = add_chapter(conn, sid, "c1", "junk", number=1)
+    with db.transaction(conn):
+        q, _ = question_store.open_or_join(
+            conn, _draft(_noise_sig(23), opts=_DraftOpts(folder="q-live")), DECIDED_EARLY
+        )
+    _wait_chapter_on(conn, ch, (q.id,), status=status)
+    assert q.id in question_store.waited_on(conn)
     assert question_store.cleanup(cfg, conn) == 0
-    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q_open.id,)) is None
+    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q.id,)) is None
+
+
+@budget(load="db")
+def test_cleanup_preserves_d18_question_until_newer_decision_lands(site):
+    """Opus #4: `cleanup` keeps an `offered AND unsure` question open while `content` predates `offer.offered_at`."""
+    cfg, conn = site
+    sid = add_series(conn, "S")
+    ch = add_chapter(conn, sid, "c1", "junk", number=1)
+    sig = _noise_sig(24)
+    key = decision_store.KeySpec("signature", sig)
+    _insert_decision(
+        conn,
+        decision_store.DecisionWrite(
+            series_key="S", nature="content", determiner="human", decided_at=DECIDED_EARLY, keys=(key,)
+        ),
+    )
+    with db.transaction(conn):
+        q, _ = question_store.open_or_join(
+            conn, _draft(sig, opts=_DraftOpts(folder="q-d18", offered=True, unsure=True)), OFFERED_LATER
+        )
+        conn.execute("UPDATE chapter SET content_digest = 'd' WHERE id = %s", (ch,))
+        conn.execute(
+            "INSERT INTO offer (chapter_id, content_digest, page, region, offered_at) "
+            "VALUES (%s, 'd', 0, '{\"kind\": \"page\"}', %s)",
+            (ch, OFFERED_LATER),
+        )
+    _wait_chapter_on(conn, ch, (q.id,), status="needs_human")
+    question_store.cleanup(cfg, conn)
+    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q.id,)) is None, "D18 stays open"
+    _insert_decision(
+        conn,
+        decision_store.DecisionWrite(
+            series_key="S", nature="content", determiner="human", decided_at=DECIDED_AFTER, keys=(key,)
+        ),
+        supersede=True,
+    )
+    question_store.cleanup(cfg, conn)
+    assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q.id,)) is not None, "newer decision closes D18"
+
+
+@budget(load="db")
+def test_cleanup_orphan_sweep_spares_legacy_candidate_and_decision_folders(site):
+    """Neon #3 / Opus #2: `question_store.cleanup` spares `junk_candidate.folder` and `junk_decision.images`."""
+    cfg, conn = site
+    root = config.abs_path(cfg["paths"]["candidates"])
+    cand_dir = root / "legacy-cand-1"
+    dec_dir = root / "legacy-dec-1"
+    for p in (cand_dir, dec_dir):
+        p.mkdir(parents=True, exist_ok=True)
+        os.utime(p, (time.time() - 2 * 86400, time.time() - 2 * 86400))
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at) "
+            "VALUES ('S', 'page', 'k1|1.0', 'r', 'legacy-cand-1', %s)",
+            (DECIDED_EARLY,),
+        )
+        conn.execute(
+            "INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, images) "
+            "VALUES ('S', 'page', 'k2|1.0', 'junk', 'human', %s, 'legacy-dec-1')",
+            (DECIDED_EARLY,),
+        )
+    question_store.cleanup(cfg, conn)
+    assert cand_dir.exists(), "open legacy candidate folder survives question_store sweep"
+    assert dec_dir.exists(), "legacy decision images folder survives question_store sweep"
+
+
+@budget(load="fs")
+def test_render_page_context_washes_removed_ranges_and_refuses_unknown_page(tmp_path):
+    """Opus #3 / #6: `render_page_context` washes removed rows grey and raises `ValueError` for missing page."""
+    p0 = tmp_path / "p0.png"
+    bright = Image.new("RGB", (200, 400), (255, 0, 0))
+    bright.save(p0, "PNG")
+    cv = canvas.Canvas(
+        layout="pages",
+        width=200,
+        height=400,
+        pages=(canvas.CanvasPage(page=0, path=p0, w=200, h=400, top=0, th=400),),
+        end_zones=canvas.EndZones(first_end=400, last_start=0, first_pages=(0,), last_pages=(0,)),
+        split=None,
+        page_shape=None,
+    )
+    removed: list[question_store.QuestionRemovedRange] = [{"start": 0, "end": 100, "label": "d1"}]
+    ctx = question_store.render_page_context(cv, 0, page_im=bright, removed=removed)
+    top_px = ctx.getpixel((ctx.width // 2, 20))
+    bot_px = ctx.getpixel((ctx.width // 2, ctx.height - 20))
+    assert top_px != bot_px, f"removed top band should be washed grey relative to live bottom: {top_px} vs {bot_px}"
+    with pytest.raises(ValueError, match="page 99 not in canvas"):
+        question_store.render_page_context(cv, 99)
 
 
 @budget(load="db")

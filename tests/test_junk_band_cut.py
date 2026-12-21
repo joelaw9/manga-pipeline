@@ -419,7 +419,7 @@ def test_malformed_band_calls_are_refused(site, run, argv, want):
     assert site.rows("SELECT * FROM junk_offer") == [], "a refusal writes nothing"
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
+@pytest.mark.skip(reason="band_cut deleted in PR 5.2")
 @budget(load="pool", seconds=60)
 def test_a_page_offer_or_a_strip_series_is_refused(site, run, tmp_path, capsys):
     chapter = at_junk(site, band_cbz())
@@ -436,7 +436,7 @@ def test_a_page_offer_or_a_strip_series_is_refused(site, run, tmp_path, capsys):
     assert (code, "not decided yet" in out) == (2, True), out
 
 
-@pytest.mark.skip(reason="ported in Phase 5")
+@pytest.mark.skip(reason="band_cut deleted in PR 5.2")
 @budget(load="pool", seconds=60)
 def test_junk_offer_replaces_a_band_and_withdraw_removes_one(site, run, tmp_path, capsys):
     chapter, _ = recorded(site, run)

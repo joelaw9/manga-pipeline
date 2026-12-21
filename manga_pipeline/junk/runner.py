@@ -355,6 +355,56 @@ def _offer_canvas_rows(
     return (r0, r1), y0, y1
 
 
+def _offer_bounds_error(o: offer.OfferRow, lp: canvas.CanvasPage | None) -> str | None:
+    if lp is None:
+        return f"page {o.page}: out of range or cover page (withdraw with junk offer CHAPTER PAGE --withdraw)"
+    if o.region.kind == "rows" and (
+        o.region.start is None or o.region.end is None or o.region.start >= lp["h"] or o.region.end > lp["h"]
+    ):
+        return (
+            f"page {o.page}: rows {o.region.start}:{o.region.end} exceed height {lp['h']} "
+            "(withdraw with junk offer CHAPTER PAGE --withdraw)"
+        )
+    return None
+
+
+def _synth_offer_unit(
+    cv: canvas.Canvas,
+    o: offer.OfferRow,
+    lp: canvas.CanvasPage,
+    uid: int,
+    ukind: segment.UnitKind,
+) -> segment.Unit | str:
+    rows, y0, y1 = _offer_canvas_rows(lp, o.region)
+    im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+    crop = im if (y0 == 0 and y1 >= im.height) else im.crop((0, y0, im.width, y1))
+    uniform = images.is_uniform(crop)
+    sig = None if uniform else images.signature(crop)
+    if sig is None or images.unsignable(sig):
+        return f"page {o.page}: uniform or unsignable (withdraw with junk offer CHAPTER PAGE --withdraw)"
+    if rows[1] <= cv.end_zones.first_end:
+        zone: canvas.Zone = "first"
+    elif rows[0] >= cv.end_zones.last_start:
+        zone = "last"
+    else:
+        zone = "body"
+    return {
+        "id": uid,
+        "kind": ukind,
+        "rows": rows,
+        "box": (0, rows[0], cv.width, rows[1]),
+        "pages": [{"page": o.page, "y0": y0, "y1": y1}],
+        "zone": zone,
+        "ground": "own",
+        "signature": images.sig_to_str(sig),
+        "parent": None,
+        "members": [],
+        "page_index": o.page if ukind == "leaf" else None,
+        "page_end": None,
+        "seams": [],
+    }
+
+
 def _attach_offers(
     seg: segment.SegmentResult,
     offers: Sequence[offer.OfferRow],
@@ -372,16 +422,16 @@ def _attach_offers(
         if o.content_digest != content_digest:
             continue
         lp = page_pos.get(o.page)
-        if lp is None:
-            invalid.append(
-                f"page {o.page}: out of range or cover page (withdraw with junk offer CHAPTER PAGE --withdraw)"
-            )
+        if (err := _offer_bounds_error(o, lp)) is not None:
+            invalid.append(err)
             continue
-        rows, y0, y1 = _offer_canvas_rows(lp, o.region)
-        if o.region.kind == "page":
-            ukind: segment.UnitKind = "leaf" if seg.cv.layout == "pages" and seg.cv.split is None else "block"
-        else:
-            ukind = "block"
+        if lp is None:
+            msg = f"page {o.page}: missing canvas page after bounds check"
+            raise ValueError(msg)
+        rows, _, _ = _offer_canvas_rows(lp, o.region)
+        ukind: segment.UnitKind = (
+            "leaf" if (o.region.kind == "page" and seg.cv.layout == "pages" and seg.cv.split is None) else "block"
+        )
         existing = next(
             (
                 u
@@ -394,38 +444,12 @@ def _attach_offers(
         if existing is not None:
             offered_by_id[existing["id"]] = o
             continue
-        with Image.open(lp["path"]) as raw_im:
-            im = raw_im.convert("RGB")
-            crop = im if (y0 == 0 and y1 >= im.height) else im.crop((0, y0, im.width, y1))
-            uniform = images.is_uniform(crop)
-            sig = None if uniform else images.signature(crop)
-        if sig is None or images.unsignable(sig):
-            invalid.append(f"page {o.page}: uniform or unsignable (withdraw with junk offer CHAPTER PAGE --withdraw)")
+        built = _synth_offer_unit(seg.cv, o, lp, _next_unit_id(units, retired), ukind)
+        if isinstance(built, str):
+            invalid.append(built)
             continue
-        uid = _next_unit_id(units, retired)
-        if rows[1] <= seg.cv.end_zones.first_end:
-            zone: canvas.Zone = "first"
-        elif rows[0] >= seg.cv.end_zones.last_start:
-            zone = "last"
-        else:
-            zone = "body"
-        syn: segment.Unit = {
-            "id": uid,
-            "kind": ukind,
-            "rows": rows,
-            "box": (0, rows[0], seg.cv.width, rows[1]),
-            "pages": [{"page": o.page, "y0": y0, "y1": y1}],
-            "zone": zone,
-            "ground": "own",
-            "signature": images.sig_to_str(sig),
-            "parent": None,
-            "members": [],
-            "page_index": o.page if ukind == "leaf" else None,
-            "page_end": None,
-            "seams": [],
-        }
-        units.append(syn)
-        offered_by_id[uid] = o
+        units.append(built)
+        offered_by_id[built["id"]] = o
     return units, offered_by_id, invalid
 
 
@@ -568,6 +592,9 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
                     removed_ranges=removed,
                 )
             )
+        else:
+            msg = f"proposed unit {uid} missing from active units and spots"
+            raise ValueError(msg)
     return tuple(out)
 
 

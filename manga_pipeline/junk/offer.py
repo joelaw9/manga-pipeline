@@ -334,12 +334,6 @@ def _next_step(conn: db.Connection, chapter: db.Row) -> str:
     return "next: its scan is deleted; process scans it again with the offers"
 
 
-def series_layout(conn: db.Connection, series_id: int) -> str | None:
-    """Return the series' stored layout (series_conversion), None when none is stored."""
-    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
-    return None if row is None else row["layout"]
-
-
 # ================================================================ LEGACY (drop in PR 5.2 with band_cut.py)
 
 

@@ -658,23 +658,21 @@ def _render_question_images(
     cv = seg.cv
     if q.box is not None:
         lp = next((p for p in cv.pages if p["page"] == q.page), None)
-        if lp is not None:
-            page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
-            x0, y0, x1, y1 = q.box
-            unit_im = page_im.crop((x0, y0, x1, y1))
-            context_im = question_store.render_page_context(cv, q.page, q.box, page_im=page_im)
-        else:
-            unit_im = Image.new("RGB", (64, 64), "white")
-            context_im = unit_im
+        if lp is None:
+            msg = f"chapter {chapter_id}: page {q.page} not in canvas"
+            raise ValueError(msg)
+        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        x0, y0, x1, y1 = q.box
+        unit_im = page_im.crop((x0, y0, x1, y1))
+        context_im = question_store.render_page_context(cv, q.page, q.box, page_im=page_im, removed=q.removed_ranges)
     elif cv.layout == "pages" and q.unit_kind == "leaf":
         lp = next((p for p in cv.pages if p["page"] == q.page), None)
-        if lp is not None:
-            page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
-            unit_im = page_im
-            context_im = question_store.render_page_context(cv, q.page, page_im=page_im)
-        else:
-            unit_im = Image.new("RGB", (64, 64), "white")
-            context_im = unit_im
+        if lp is None:
+            msg = f"chapter {chapter_id}: page {q.page} not in canvas"
+            raise ValueError(msg)
+        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        unit_im = question_store.wash_canvas_ranges(page_im, lp, q.removed_ranges)
+        context_im = question_store.render_page_context(cv, q.page, page_im=page_im, removed=q.removed_ranges)
     else:
         r0, r1 = q.rows
         lo = max(0, r0 - question_store.CONTEXT_PX)
@@ -755,10 +753,12 @@ def _question_outcome(
     ]
     limit = int(ctx.cfg["junk"]["review_limit"])
     held_reasons: list[str] = [res.reason] if (res.status == "needs_human" and res.reason) else []
+    rendered: set[str] = set()
     for q, qd in zip(res.questions, q_drafts, strict=True):
         existing = question_store.find_open(ctx.conn, qd.series_key, qd.key_kind, qd.key_value)
         if existing is None:
             _render_question_images(ctx.cfg, int(chapter["id"]), seg, key, (q, qd.folder))
+            rendered.add(qd.folder)
         elif not qd.unsure and (existing.unsure or existing.reviews >= limit):
             held_reasons.append(f"junk question {existing.id} held for human review")
     doc: dict[str, Json] = {
@@ -768,6 +768,13 @@ def _question_outcome(
     }
 
     def record_questions(conn: db.Connection) -> None:
+        for qd in q_drafts:
+            if (
+                qd.folder not in rendered
+                and question_store.find_open(conn, qd.series_key, qd.key_kind, qd.key_value) is None
+            ):
+                msg = "its questions changed, ready again"
+                raise errors.RecordRetryError(msg)
         q_ids = tuple(dict.fromkeys(question_store.open_or_join(conn, qd, db.now(conn))[0].id for qd in q_drafts))
         scan_store.save_scan(conn, scan_row._replace(questions=q_ids, document=doc))
         scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
@@ -920,13 +927,19 @@ def _questions_wait_state(
         return False
     limit = int(ctx.cfg["junk"]["review_limit"])
     q_rows = question_store.open_by_ids(ctx.conn, scan_row.questions)
-    for qr in q_rows:
-        if qr.closed_at is None and (qr.unsure or qr.reviews >= limit):
-            why = "marked unsure" if qr.unsure else f"reached review limit ({limit})"
-            return workflow.NeedsHuman(f"junk question {qr.id} {why}")
     if len(q_rows) < len(set(scan_row.questions)):
         return True
-    return any(qr.closed_at is not None or not question_store.is_open(qr, decisions) for qr in q_rows)
+    offer_states = question_store.active_d18_offers(ctx.conn, [qr.id for qr in q_rows if qr.offered and qr.unsure])
+    if any(
+        qr.closed_at is not None or not question_store.is_open(qr, decisions, offer_state=offer_states.get(qr.id))
+        for qr in q_rows
+    ):
+        return True
+    for qr in q_rows:
+        if qr.unsure or qr.reviews >= limit:
+            why = "marked unsure" if qr.unsure else f"reached review limit ({limit})"
+            return workflow.NeedsHuman(f"junk question {qr.id} {why}")
+    return False
 
 
 def junk_decision_over(ctx: workflow.Context, chapter: db.Row) -> bool | workflow.NeedsHuman:

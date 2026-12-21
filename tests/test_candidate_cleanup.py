@@ -235,6 +235,22 @@ def test_legacy_orphan_sweep_spares_redesigned_question_folders(site):
 
 
 @budget(load="db")
+def test_legacy_orphan_sweep_spares_redesigned_decision_images(site):
+    cfg, conn = site
+    d_dir = folder(cfg, "q-dec-10-1")
+    d_dir.mkdir(parents=True)
+    day_ago = time.time() - 2 * 86400
+    os.utime(d_dir, (day_ago, day_ago))
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, images)
+            VALUES ('S', 'junk', 'human', '2026-01-01T00:00:00+00:00', 'q-dec-10-1')"""
+        )
+    candidates.cleanup(cfg, conn)
+    assert d_dir.exists(), "legacy cleanup spares folders named by decision.images"
+
+
+@budget(load="db")
 def test_state_reset_keeps_a_just_decided_candidates_images(site):
     cfg, conn = site
     candidate(conn, cfg, "a-1-1")  # decided a minute ago: cleanup has not moved it yet

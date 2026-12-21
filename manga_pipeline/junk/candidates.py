@@ -582,6 +582,8 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
         conn.execute("DELETE FROM junk_candidate WHERE id = ANY(%s)", ([row["id"] for row in gone],))
         named = {r[0] for r in conn.execute("SELECT folder FROM junk_candidate")}
         named |= {r[0] for r in conn.execute("SELECT folder FROM question")}
+        named |= {r[0] for r in conn.execute("SELECT images FROM junk_decision WHERE images IS NOT NULL")}
+        named |= {r[0] for r in conn.execute("SELECT images FROM decision WHERE images IS NOT NULL")}
     root = config.abs_path(cfg["paths"]["candidates"])
     keep_decided(cfg, conn)  # a decision's images move to decided/ before the gone rows' folders are removed
     for row in gone:

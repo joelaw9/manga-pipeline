@@ -50,7 +50,12 @@ def after_junk(
     `copy.record(conn)` runs before `done.record(conn)`. On None, `done` is returned as is.
     """
     done, closed, claim_dir = hooks
-    copy = library_copy.after_junk(ctx, chapter, ch_edit)
+    try:
+        copy = library_copy.after_junk(ctx, chapter, ch_edit)
+    except BaseException:
+        if claim_dir is not None:
+            shutil.rmtree(claim_dir, ignore_errors=True)
+        raise
     if isinstance(copy, (workflow.Dropped, workflow.NeedsHuman)):
         if claim_dir is not None:
             shutil.rmtree(claim_dir, ignore_errors=True)
