@@ -1198,7 +1198,6 @@ function stageMark(ids, action, note = "", advance = false) {
     if (!d) continue;
     if (isFlippedOrRetired(id)) {
       skippedConflict++;
-      if (mark !== "ok") continue;
       continue;
     }
     const liveReviewed = d.tags.includes("reviewed");
@@ -1323,6 +1322,11 @@ let DRAWER_BLOCKER_GROUPS = [];
 function stageBlockerGroup(i) {
   const g = DRAWER_BLOCKER_GROUPS[i];
   if (g) stageAct(g.blockers, { flip: g.flip });
+}
+
+function stageFocusBlockers(id) {
+  const e = STAGED.acts[String(id)];
+  if (e?.blockers?.length && e.flip !== undefined) stageAct(e.blockers, { flip: e.flip });
 }
 
 function actSummaryText(e) {
@@ -1456,9 +1460,14 @@ async function applyStaged() {
     renderStageBar();
     return;
   }
-  let fresh = null;
-  try { fresh = parseStaged(localStorage.getItem(stagedKey(STAGED_DB_ID))); } catch {}
-  if (!fresh) fresh = STAGED;
+  let fresh = STAGED;
+  try {
+    const raw = localStorage.getItem(stagedKey(STAGED_DB_ID));
+    if (raw) {
+      const parsed = parseStaged(raw);
+      if (parsed) fresh = parsed;
+    }
+  } catch {}
   let qOk = 0, qFail = 0, aOk = 0, aFail = 0, mOk = 0, mFail = 0;
   for (const r of json.queue.results) {
     const k = String(r.id);
@@ -1486,7 +1495,7 @@ async function applyStaged() {
     if (r.ok) mOk++; else mFail++;
     if (fresh.marks[k] && markPayloadKey(fresh.marks[k]) === sentMarks[k]) {
       if (r.ok) delete fresh.marks[k];
-      else fresh.marks[k] = { ...fresh.marks[k], error: r.error };
+      else fresh.marks[k] = { ...fresh.marks[k], decision_id: r.new_id ?? fresh.marks[k].decision_id, error: r.error };
     }
   }
   STAGED = fresh;
@@ -1599,7 +1608,7 @@ function renderFocus() {
           <tbody>
             ${ids.map(mid => {
               const md = DATA.decisions[String(mid)];
-              const mst = STATE[String(mid)]?.action || "-";
+              const mst = effectiveStatus(md) || "-";
               const mml = md.ml || {};
               const mlCell = mml.prob !== null && mml.prob !== undefined
                 ? `<span class="badge ml-${mml.status}">${mml.status === "agrees" ? mml.ml_verdict : mml.status} (${mml.prob.toFixed(2)})</span>`
@@ -1706,7 +1715,7 @@ function renderFocus() {
         </div>
         <div class="action-group">${actButtonsHtml(item, rep, ids)}</div>
       </div>
-      ${STAGED.acts[String(rep.id)]?.error ? `<div class="notice" style="display:block; margin-bottom:8px;">${esc(STAGED.acts[String(rep.id)].error)}${STAGED.acts[String(rep.id)].blockers?.length ? ` <button class="btn flip" style="margin-left:6px;" onclick="stageAct(${JSON.stringify(STAGED.acts[String(rep.id)].blockers)}, { flip: ${JSON.stringify(STAGED.acts[String(rep.id)].flip)} })">Stage blockers too</button>` : ""}</div>` : ""}
+      ${STAGED.acts[String(rep.id)]?.error ? `<div class="notice" style="display:block; margin-bottom:8px;">${esc(STAGED.acts[String(rep.id)].error)}${STAGED.acts[String(rep.id)].blockers?.length ? ` <button class="btn flip" style="margin-left:6px;" onclick="stageFocusBlockers(${rep.id})">Stage blockers too</button>` : ""}</div>` : ""}
       ${STAGED.marks[rep.unit]?.error ? `<div class="notice" style="display:block; margin-bottom:8px;">${esc(STAGED.marks[rep.unit].error)}</div>` : ""}
 
       ${imgArea}

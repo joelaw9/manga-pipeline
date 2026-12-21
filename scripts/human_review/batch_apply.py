@@ -423,16 +423,21 @@ def _record_flip_success(
     committed_ids: list[int],
     nature: str,
 ) -> None:
-    wrote = decision_store.act_rows(conn, act_id, "wrote")
-    if len(wrote) != len(committed_ids):
-        msg = f"act {act_id} wrote {len(wrote)} rows for {len(committed_ids)} flips: cannot map new ids"
-        log.error("review tool: %s", msg)
+    try:
+        wrote = decision_store.act_rows(conn, act_id, "wrote")
+        if len(wrote) != len(committed_ids):
+            msg = f"act {act_id} wrote {len(wrote)} rows for {len(committed_ids)} flips: cannot map new ids"
+            log.error("review tool: %s", msg)
+            state.warnings.append(msg)
+        else:
+            for old_id, new_id in zip(committed_ids, wrote, strict=True):
+                state.resolved[old_id] = new_id
+        state.units.extend(units_for_ids(conn, wrote))
+        _tag_reviewed_guarded(conn, state, act_id, wrote)
+    except db.Error as e:
+        msg = f"act {act_id} committed but post-commit lookup failed: {e}"
+        log.exception("review tool: %s", msg)
         state.warnings.append(msg)
-    else:
-        for old_id, new_id in zip(committed_ids, wrote, strict=True):
-            state.resolved[old_id] = new_id
-    state.units.extend(units_for_ids(conn, wrote))
-    _tag_reviewed_guarded(conn, state, act_id, wrote)
     state.created.append({"act": act_id, "did": f"re-decided {nature} ({len(committed_ids)})"})
 
 
@@ -577,19 +582,24 @@ def _commit_no_train_group(
         for item, _ in ordered:
             _fail_act(state, item, str(e), remaining=_remaining_dict(item, include_flip=False, include_meta=False))
         return
-    wrote = decision_store.act_rows(conn, act_id, "wrote")
-    to_review: list[int] = []
-    if len(wrote) != len(ordered):
-        msg = f"act {act_id} wrote {len(wrote)} rows for {len(ordered)} no-train edits: cannot map new ids"
-        log.error("review tool: %s", msg)
+    try:
+        wrote = decision_store.act_rows(conn, act_id, "wrote")
+        to_review: list[int] = []
+        if len(wrote) != len(ordered):
+            msg = f"act {act_id} wrote {len(wrote)} rows for {len(ordered)} no-train edits: cannot map new ids"
+            log.error("review tool: %s", msg)
+            state.warnings.append(msg)
+        else:
+            for (item, _), new_id in zip(ordered, wrote, strict=True):
+                state.resolved[item.id] = new_id
+                if item.id not in state.skip_reviewed_orig:
+                    to_review.append(new_id)
+        state.units.extend(units_for_ids(conn, wrote))
+        _tag_reviewed_guarded(conn, state, act_id, to_review)
+    except db.Error as e:
+        msg = f"act {act_id} committed but post-commit lookup failed: {e}"
+        log.exception("review tool: %s", msg)
         state.warnings.append(msg)
-    else:
-        for (item, _), new_id in zip(ordered, wrote, strict=True):
-            state.resolved[item.id] = new_id
-            if item.id not in state.skip_reviewed_orig:
-                to_review.append(new_id)
-    state.units.extend(units_for_ids(conn, wrote))
-    _tag_reviewed_guarded(conn, state, act_id, to_review)
     label = "cleared" if clear else "set"
     state.created.append({"act": act_id, "did": f"no-train tag {label} ({len(cur_ids)})"})
 
@@ -601,8 +611,12 @@ def _run_no_train(conn: db.Connection, state: _ActsState, items: Sequence[ActReq
         if item.id in state.failed or item.no_train is None:
             continue
         target_id = state.resolved.get(item.id, item.id)
-        cur = decision_store.get(conn, target_id)
         rem = _remaining_dict(item, include_flip=False, include_meta=False)
+        try:
+            cur = decision_store.get(conn, target_id)
+        except db.Error as e:
+            _fail_act(state, item, str(e), remaining=rem)
+            continue
         if cur is None or not cur.active:
             _fail_act(state, item, f"decision {target_id} is no longer active (reload)", remaining=rem)
             continue
@@ -723,11 +737,20 @@ def _write_marks_file(
 
     try:
         marks_store.apply(change)
-    except OSError as e:
+    except (OSError, marks.MarksError) as e:
         marks_error = f"marks.json write failed: {e}"
         log.exception("review tool: %s", marks_error)
-        for m, _ in valid:
-            m_results[m.unit] = {"unit": m.unit, "decision_id": m.decision_id, "ok": False, "error": marks_error}
+        for m, r in valid:
+            entry: dict[str, Json] = {
+                "unit": m.unit,
+                "decision_id": m.decision_id,
+                "ok": False,
+                "error": marks_error,
+            }
+            resolved_id = int(r["id"])
+            if resolved_id != m.decision_id:
+                entry["new_id"] = resolved_id
+            m_results[m.unit] = entry
         return marks_error
     for m, _ in valid:
         m_results[m.unit] = {"unit": m.unit, "decision_id": m.decision_id, "ok": True}

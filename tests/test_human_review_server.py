@@ -612,3 +612,27 @@ def test_apply_partial_commit_concurrent_inactive_and_marks_oserror(site, monkey
     assert got["marks"]["error"] is not None
     assert "disk full" in got["marks"]["error"]
     assert got["marks"]["results"][0]["ok"] is False
+
+
+@budget(load="db", seconds=10)
+def test_apply_corrupt_marks_json_returns_200_with_new_id(site):
+    cfg, conn, app, _ = site
+    _, data = api(app, "/api/dataset")
+    u1, d1 = data["items"][0]["u"], data["items"][0]["id"]
+    (server.check_folder(cfg) / marks.FILE).write_text("{not json", encoding="utf-8")
+
+    status, got = apply(
+        app,
+        {
+            "acts": [{"id": d1, "no_train": True}],
+            "marks": [{"unit": u1, "decision_id": d1, "mark": "later", "note": "n"}],
+        },
+    )
+    assert status == 200, got
+    assert got["acts"]["results"] == [{"id": d1, "ok": True}]
+    nt_act = got["acts"]["created"][0]["act"]
+    new_id = decision_store.act_rows(conn, nt_act, "wrote")[0]
+    assert got["marks"]["error"] is not None
+    assert "marks.json write failed" in got["marks"]["error"]
+    assert got["marks"]["results"][0]["ok"] is False
+    assert got["marks"]["results"][0]["new_id"] == new_id
