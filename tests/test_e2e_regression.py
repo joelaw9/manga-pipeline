@@ -1748,10 +1748,17 @@ def test_seed_series_conversion_preserves_layout_and_page_aspect(tmp_path):
     assert rows[s_strip] == ("strip", None, None, "record")
     assert rows[s_exist] == ("pages", "[1.5]", "computed", "override")
 
+    with pytest.raises(e2e_regression.E2EAssertionError, match="page_aspect"):
+        e2e_regression.seed_series_conversion(
+            cfg,
+            [{"prod_series_id": 1, "layout": "pages", "page_aspect": '["bad"]'}],
+            p2s,
+        )
+
 
 @budget(load="db")
 def test_run_intake_phase_runs_third_pass_when_human_ids_replayed(tmp_path, monkeypatch):
-    """_run_intake_phase runs a 3rd intake pass only when replay_human_source_ids returns > 0."""
+    """run_intake_phase runs pass 1 -> replay -> pass 2, adding pass 3 only when replay returns > 0."""
     cfg = builders.site_cfg(tmp_path / "site")
     with closing(db.connect(cfg)) as conn:
         sid = builders.add_series(conn, "Replayed", origin="new", kavita_library_id=4)
@@ -1765,18 +1772,26 @@ def test_run_intake_phase_runs_third_pass_when_human_ids_replayed(tmp_path, monk
                 (sid,),
             )
 
-    parts_run: list[object] = []
-    monkeypatch.setattr(e2e_regression, "_run_part", lambda _cfg, part, _fakes: parts_run.append(part))
-    monkeypatch.setattr(e2e_regression, "replay_human_source_ids", lambda *_a: 1)
+    events: list[str] = []
+    monkeypatch.setattr(e2e_regression, "_run_part", lambda _cfg, _part, _fakes: events.append("intake"))
 
+    def spy_replay_one(*_a):
+        events.append("replay")
+        return 1
+
+    def spy_replay_zero(*_a):
+        events.append("replay")
+        return 0
+
+    monkeypatch.setattr(e2e_regression, "replay_human_source_ids", spy_replay_one)
     fakes = e2e_regression.populate_fakes(cfg, [], tmp_path)
     fakes.manga_to_prod[201] = 42
     selected = [{"prod_series_id": 42, "prod_rules_key": "Replayed", "layout": "pages", "has_override": False}]
     timings = e2e_regression.StageTimings()
     e2e_regression.run_intake_phase(cfg, fakes, selected, timings, keep_series_decisions=False)
-    assert len(parts_run) == 3
+    assert events == ["intake", "replay", "intake", "intake"]
 
-    parts_run.clear()
-    monkeypatch.setattr(e2e_regression, "replay_human_source_ids", lambda *_a: 0)
+    events.clear()
+    monkeypatch.setattr(e2e_regression, "replay_human_source_ids", spy_replay_zero)
     e2e_regression.run_intake_phase(cfg, fakes, selected, timings, keep_series_decisions=False)
-    assert len(parts_run) == 2
+    assert events == ["intake", "replay", "intake"]

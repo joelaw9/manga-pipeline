@@ -1841,7 +1841,8 @@ def replay_human_source_ids(
         rows = conn.execute(
             """SELECT s.id, s.admitted_at, s.status, sm.manga_id
             FROM series s
-            JOIN suwayomi_manga sm ON sm.series_id = s.id"""
+            JOIN suwayomi_manga sm ON sm.series_id = s.id
+            ORDER BY s.id"""
         ).fetchall()
         for r in rows:
             mid = int(r["manga_id"])
@@ -1877,6 +1878,9 @@ def seed_series_conversion(
             if layout == "pages" and isinstance(raw_pa, str) and raw_pa.strip():
                 parsed = json.loads(raw_pa)
                 if isinstance(parsed, list) and parsed:
+                    if not all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in parsed):
+                        msg = f"s{entry['prod_series_id']} page_aspect must be a list of numbers, got {raw_pa!r}"
+                        raise E2EAssertionError(msg)
                     pa = raw_pa
             aspect_origin = "record" if pa is not None else None
             cur = conn.execute(
