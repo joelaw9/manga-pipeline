@@ -53,7 +53,7 @@ CREDIT = ("JOIN OUR DISCORD", "for early chapters")  # junk
 LOCALIZATION = ("Translated by Lezhin Entertainment", "Lettering by Kim Min")  # keep: an official credit
 MIN_READS, MIN_SHOWN = 2, 0  # 1 context.png read per strip candidate; show is pre-injected into the prompt
 WIDTH, PAGE_H, PAGES = 800, 2000, 3
-BAND_TOP, ORNAMENT = 40, (260, 280)  # page 1 rows: the band (190 px tall), the ornament (within 80 rows below it)
+BAND_TOP, ORNAMENT = 40, (280, 300)  # band 190 px, 50 px gap (>= 40 px void split, <= 80 norm beside_taken)
 TOOLS = ("avifenc", "jpegtran", "oxipng", "vship")  # config.ToolsConfig
 Run = Callable[[Path, list[str]], None]  # runs 1 pipeline command with a config file
 
