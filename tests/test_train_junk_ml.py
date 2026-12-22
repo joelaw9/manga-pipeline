@@ -1,4 +1,4 @@
-"""Tests for scripts/train_junk_ml.py (plan ml-audit, PRs 3a and 3b): the trainer's parts, its cache and its bundle."""
+"""Tests for scripts/train_junk_ml.py (v3 features, redesigned decision store, dual info.json parser)."""
 
 import json
 
@@ -9,8 +9,8 @@ import pytest
 from onnx import TensorProto, helper
 from PIL import Image
 
-from manga_pipeline import config, db, strip_cut
-from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
+from manga_pipeline import config, db
+from manga_pipeline.junk import decision_store, ml_features, ml_scorer, ocr, question_store
 from scripts import train_junk_ml as tr
 
 from tests.builders import config_file, site_cfg
@@ -41,54 +41,50 @@ def test_pick_threshold_low():
 
 @budget()
 def test_matched_strings_are_pinned():
-    # The trainer matches these in stored info.json reasons and junk_decision.source; rewording one would silently
-    # stop it matching every decision written before the change.
     assert tr.KEEP_SKIPPED_REASONS == (
         "CLIP similarity to own decision",
         "offered by a person",
+        "offered",
         "cut by junk cut at row",
         "rewrite crop-page",
         "rewrite remove-pages",
         "rewrite cut-strip",
     ), "keep-skipped reasons are stored text: a new wording needs the stored rows migrated"
-    assert tr.REWRITE_SOURCES == ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip"), (
-        "the rewrite sources are stored text too"
-    )
-    assert candidates.REST_REASON == "the rest of a block whose edge piece is junk", "the rest reason is stored text"
+    assert tr.REWRITE_SOURCES == ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip")
+    assert tr.REST_REASON == "the rest of a block whose edge piece is junk"
+    assert tr.CACHE_VERSION == 5
 
 
 @budget()
 def test_thresholds_are_picked_on_eligible_rows_only():
-    # 40 eligible rows: junk above 0.5 only; 200 probes (never scored) where junk sits low and keep high
     oof = np.concatenate([np.linspace(0.0, 1.0, 40), np.linspace(0.0, 1.0, 200)])
     y = np.concatenate([(np.linspace(0.0, 1.0, 40) > 0.5).astype(np.int8), np.r_[np.ones(100), np.zeros(100)]])
     y = y.astype(np.int8)
     eligible = np.r_[np.ones(40, dtype=bool), np.zeros(200, dtype=bool)]
     junk_t, keep_t = tr.thresholds(oof, y, eligible, eligible, (1.0, 1.0))
     want = (tr.pick_threshold_high(oof[:40], y[:40], 1.0), tr.pick_threshold_low(oof[:40], y[:40], 1.0))
-    assert (junk_t, keep_t) == want, "the thresholds come from the units the gate scores"
+    assert (junk_t, keep_t) == want
     assert (junk_t, keep_t) != (
         tr.pick_threshold_high(oof, y, 1.0),
         tr.pick_threshold_low(oof, y, 1.0),
-    ), "the probes would move them"
+    )
 
 
 @budget()
 def test_the_keep_threshold_is_picked_on_acted_like_rows():
-    # 40 acted-like rows (keep below 0.5); 40 more eligible rows recurring in 3+ chapters, all keep up to 0.9
     oof = np.r_[np.linspace(0.0, 1.0, 40), np.linspace(0.0, 0.9, 40)]
     y = np.r_[(np.linspace(0.0, 1.0, 40) > 0.5), np.zeros(40)].astype(np.int8)
     eligible = np.ones(80, dtype=bool)
     acted_like = np.r_[np.ones(40, dtype=bool), np.zeros(40, dtype=bool)]
     junk_t, keep_t = tr.thresholds(oof, y, eligible, acted_like, (0.9, 0.9))
-    assert keep_t == tr.pick_threshold_low(oof[:40], y[:40], 0.9), "keep: the rows Auto-KEEP acts on"
-    assert keep_t < tr.pick_threshold_low(oof, y, 0.9), "the recurring keeps would raise it"
-    assert junk_t == tr.pick_threshold_high(oof, y, 0.9), "junk: every eligible row"
+    assert keep_t == tr.pick_threshold_low(oof[:40], y[:40], 0.9)
+    assert keep_t < tr.pick_threshold_low(oof, y, 0.9)
+    assert junk_t == tr.pick_threshold_high(oof, y, 0.9)
 
 
 def _folder(root, name, info):
     d = root / name
-    d.mkdir()
+    d.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (32, 48), "white").save(d / "unit.png")
     if info is not None:
         (d / "info.json").write_bytes(info)
@@ -98,59 +94,149 @@ def _folder(root, name, info):
 @pytest.mark.parametrize(
     ("info", "want"),
     [
+        # Redesigned QuestionInfo: block keeps rows/height/unit_height; leaf/page_end drop rows/height (D6.2)
         (
             {
+                "unit_kind": "block",
+                "zone": "last",
+                "page_end": None,
                 "text": "visit site",
+                "reasons": ["ocr"],
+                "unit_height": 222,
+                "chapters": 2,
+                "position": {"chapter": 1, "page": 0, "rows": [100, 260], "box": None, "height": 900},
+                "removed": [{"start": 10, "end": 90, "label": "d1"}],
+                "semantic_own_series": False,
+            },
+            ("block", "last", None, "visit site", True, (100, 260), 900, 222, ((10, 90),), 2, False, False),
+        ),
+        (
+            {
+                "unit_kind": "leaf",
+                "zone": "first",
+                "page_end": None,
+                "text": "cover",
+                "reasons": ["semantic"],
+                "chapters": 1,
+                "position": {"chapter": 1, "page": 0, "rows": [0, 1200], "box": None, "height": 5000},
+                "removed": [],
+                "semantic_own_series": True,
+            },
+            ("leaf", "first", None, "cover", True, (-1, -1), -1, -1, (), 1, False, True),
+        ),
+        (
+            {
+                "unit_kind": "page_end",
+                "zone": "body",
+                "page_end": "top",
+                "text": "",
+                "reasons": ["offered"],
+                "chapters": 3,
+                "position": {"chapter": 1, "page": 0, "rows": [0, 120], "box": None, "height": 5000},
+                "removed": [],
+            },
+            ("page_end", "body", "top", "", True, (-1, -1), -1, -1, (), 3, False, True),
+        ),
+        # Legacy info.json translation
+        (
+            {
+                "kind": "band",
+                "text": "",
                 "reason": "kw",
                 "chapters": 2,
                 "position": {"where": "bottom", "rows": [100, 260], "height": 900},
                 "removed": [{"start": 10, "end": 90, "why": "join"}],
             },
-            ("visit site", "bottom", True, (100, 260), 900, ((10, 90),), 2, False, False),
+            ("page_end", "body", "bottom", "", True, (-1, -1), -1, -1, ((10, 90),), 2, False, False),
         ),
         (
-            {"text": None, "reason": f"x; {candidates.REST_REASON}"},
-            ("", "", True, (-1, -1), -1, (), -1, True, False),
+            {"kind": "piece", "text": None, "reason": f"x; {tr.REST_REASON}"},
+            ("block", "body", None, "", True, (-1, -1), -1, -1, (), -1, True, False),
         ),
         (
-            {"text": "", "reason": f"{ml_scorer.OWN_SEMANTIC_REASON} 12 0.970, margin +0.040", "chapters": 1},
-            ("", "", True, (-1, -1), -1, (), 1, False, True),
+            {
+                "kind": "page",
+                "text": "",
+                "reason": f"{ml_scorer.OWN_SEMANTIC_REASON} 12 0.970, margin +0.040",
+                "chapters": 1,
+            },
+            ("leaf", "body", None, "", True, (-1, -1), -1, -1, (), 1, False, True),
         ),
         (
-            {"text": "", "reason": strip_cut.SOURCE, "chapters": 1, "position": {"where": "head", "rows": [0, 9]}},
-            ("", "head", True, (0, 9), -1, (), 1, False, True),
+            {
+                "kind": "block",
+                "text": "",
+                "reason": "rewrite cut-strip",
+                "chapters": 1,
+                "position": {"where": "head", "rows": [0, 9]},
+            },
+            ("block", "first", None, "", True, (0, 9), -1, -1, (), 1, False, True),
         ),
-        (None, ("", "", False, (-1, -1), -1, (), -1, False, False)),
-        (b"{not json", ("", "", False, (-1, -1), -1, (), -1, False, False)),
+        (None, ("", "body", None, "", False, (-1, -1), -1, -1, (), -1, False, False)),
+        (b"{not json", ("", "body", None, "", False, (-1, -1), -1, -1, (), -1, False, False)),
     ],
-    ids=["info", "rest-no-position", "own-semantic", "rewrite-decide", "missing", "corrupt"],
+    ids=[
+        "v3-block",
+        "v3-leaf-own-sem",
+        "v3-page-end-offered",
+        "legacy-band",
+        "legacy-piece-rest",
+        "legacy-page-own-sem",
+        "legacy-block-rewrite",
+        "missing",
+        "corrupt",
+    ],
 )
 @budget(load="fs")
-def test_prep_row_reads_the_decided_folder(tmp_path, info, want):
+def test_prep_row_reads_redesigned_and_legacy_folders(tmp_path, info, want):
     _folder(tmp_path, "u1", json.dumps(info).encode() if isinstance(info, dict) else info)
     got = tr.prep_row(db.row(id=7, images="u1"), tmp_path)
-    assert got is not None, "a readable unit is prepped"
+    assert got is not None
     u = got.unit
-    got_fields = (u.text, u.where, u.has_info, u.rows, u.height, u.removed, u.chapters, u.rest, u.keep_skipped)
-    assert got_fields == want, "info.json fields as stored"
-    assert u.row_id == 7, "the row's id"
-    assert got.clip_in.shape == (1, 3, 224, 224), "CLIP's input batch of 1 (ml_scorer.prep_clip)"
-    assert (u.pix.width, u.pix.height) == (32, 48), "the unit's size"
-    want_red = (1.0 - 0.48145466) / 0.26862954  # (1 - CLIP's red mean) / its std: a white pixel's red input
-    assert abs(float(got.clip_in[0, 0, 0, 0]) - want_red) < 1e-6, "CLIP's normalisation, channels first"
-    assert got.clip_in.dtype == np.float32, "CLIP's input is float32"
+    got_fields = (
+        u.unit_kind,
+        u.zone,
+        u.page_end,
+        u.text,
+        u.has_info,
+        u.rows,
+        u.height,
+        u.unit_height,
+        u.removed,
+        u.chapters,
+        u.rest,
+        u.keep_skipped,
+    )
+    assert got_fields == want
+    assert got.clip_in.shape == (1, 3, 224, 224)
+    want_red = (1.0 - 0.48145466) / 0.26862954
+    assert abs(float(got.clip_in[0, 0, 0, 0]) - want_red) < 1e-6
 
 
 @budget(load="fs")
-def test_prep_row_leaves_out_an_unreadable_unit(tmp_path):
-    (tmp_path / "u1").mkdir()
-    (tmp_path / "u1" / "unit.png").write_bytes(b"broken")
-    assert tr.prep_row(db.row(id=1, images="u1"), tmp_path) is None, "an unreadable unit is left out"
+def test_prep_row_raises_on_malformed_info_fields(tmp_path):
+    bad = {"unit_kind": "block", "chapters": "not-an-int"}
+    _folder(tmp_path, "bad-field", json.dumps(bad).encode("utf-8"))
+    with pytest.raises(ValueError, match="malformed field"):
+        tr.prep_row(db.row(id=1, images="bad-field"), tmp_path)
+
+
+@budget(load="fs")
+def test_prep_row_searches_extra_decided_dirs_and_skips_unreadable(tmp_path):
+    primary = tmp_path / "primary"
+    extra = tmp_path / "extra"
+    primary.mkdir()
+    _folder(extra, "u-extra", json.dumps({"unit_kind": "leaf", "zone": "last", "text": "credits"}).encode())
+    got = tr.prep_row(db.row(id=9, images="u-extra"), (primary, extra))
+    assert got is not None
+    assert (got.unit.unit_kind, got.unit.zone, got.unit.text) == ("leaf", "last", "credits")
+
+    (primary / "bad").mkdir()
+    (primary / "bad" / "unit.png").write_bytes(b"broken")
+    assert tr.prep_row(db.row(id=1, images="bad"), (primary, extra)) is None
 
 
 class _FakeClip:
-    """A CLIP session that embeds each input as its first 512 values, as (batch, 1, 512)."""
-
     def __init__(self):
         self.shapes = []
 
@@ -161,7 +247,7 @@ class _FakeClip:
         return [_Arg("last_hidden_state"), _Arg("image_embeds")]
 
     def run(self, output_names, input_feed):
-        assert output_names == ["image_embeds"], "the image embedding output is read"
+        assert output_names == ["image_embeds"]
         x = input_feed["pixel_values"]
         self.shapes.append(x.shape)
         return [x.reshape(len(x), -1)[:, None, :512] + 3.0]
@@ -180,37 +266,47 @@ def test_build_cache_round_trips(tmp_path):
         d.mkdir()
         Image.fromarray(rng.integers(0, 255, (24, 24, 3), dtype=np.uint8)).save(d / "unit.png")
     (tmp_path / "c" / "unit.png").write_bytes(b"broken")
-    info = {"chapters": 2, "position": {"rows": [5, 9], "height": 40}, "removed": [{"start": 1, "end": 4}]}
+    info = {
+        "unit_kind": "block",
+        "zone": "last",
+        "chapters": 2,
+        "unit_height": 120,
+        "position": {"rows": [5, 9], "height": 40},
+        "removed": [{"start": 1, "end": 4}],
+    }
     (tmp_path / "a" / "info.json").write_text(json.dumps(info), encoding="utf-8")
     rows = [db.row(id=1, images="a"), db.row(id=2, images="b"), db.row(id=3, images="c")]
     clip = _FakeClip()
     c = tr.build_cache(rows, tmp_path, clip)
-    assert clip.shapes == [(1, 3, 224, 224)] * 2, "each image is run alone (ml_scorer.embed_one)"
-    assert c.ids.tolist() == [1, 2], "the unreadable unit is left out"
-    assert c.removed.tolist() == [((1, 4),), ()], "the removed ranges, 1 tuple per row"
-    assert np.allclose(np.linalg.norm(c.emb, axis=1), 1.0, atol=1e-3), "embeddings are unit length"
-    assert np.array_equal(c.emb, c.emb.astype(np.float16).astype(np.float32)), "rounded to float16, as cached"
+    assert clip.shapes == [(1, 3, 224, 224)] * 2
+    assert c.ids.tolist() == [1, 2]
+    assert c.removed.tolist() == [((1, 4),), ()]
+    assert c.unit_height.tolist() == [120, -1]
+    assert np.allclose(np.linalg.norm(c.emb, axis=1), 1.0, atol=1e-3)
+    assert np.array_equal(c.emb, c.emb.astype(np.float16).astype(np.float32))
     cache = tmp_path / "cache.npz"
     tr.save_cache(cache, c)
     with np.load(cache, allow_pickle=True) as stored:
         assert stored["emb"].dtype == np.float16, "the cache stores embeddings as float16"
     back = tr.load_cache(cache)
     for name, a, b in zip(tr.Cached._fields, c, back, strict=True):
-        assert np.array_equal(a, b), f"{name} round-trips the cache"
-        assert a.dtype == b.dtype, f"{name} keeps its type through the cache"
+        assert np.array_equal(a, b), f"{name} round-trips"
+        assert a.dtype == b.dtype
 
 
 @budget()
-def test_cache_name_follows_the_rows_clip_and_layout(monkeypatch):
-    rows = [db.row(id=1, verdict="junk", images="a"), db.row(id=2, verdict="keep", images="b")]
-    name = tr.cache_name(rows)
-    assert tr.cache_name(rows) == name, "the same rows: the same cache"
-    assert tr.cache_name(rows[:1]) != name, "a row gone: another cache"
-    assert tr.cache_name([rows[0], db.row(id=2, verdict="junk", images="b")]) != name, "a verdict changed"
+def test_cache_name_follows_the_rows_roots_clip_and_layout(tmp_path, monkeypatch):
+    rows = [db.row(id=1, nature="junk", images="a"), db.row(id=2, nature="content", images="b")]
+    r1, r2 = tmp_path / "d1", tmp_path / "d2"
+    name = tr.cache_name(rows, (r1,))
+    assert tr.cache_name(rows, (r1,)) == name
+    assert tr.cache_name(rows, (r1, r2)) != name, "adding --extra-decided-dir changes cache key"
+    assert tr.cache_name(rows[:1], (r1,)) != name
+    assert tr.cache_name([rows[0], db.row(id=2, nature="junk", images="b")], (r1,)) != name
     monkeypatch.setattr(tr, "CACHE_VERSION", tr.CACHE_VERSION + 1)
-    assert tr.cache_name(rows) != name, "another cache layout"
+    assert tr.cache_name(rows, (r1,)) != name
     monkeypatch.setattr(tr, "CLIP_REVISION", "0" * 40)
-    assert "_000000000000_" in tr.cache_name(rows), "the CLIP revision names the cache"
+    assert "_000000000000_" in tr.cache_name(rows, (r1,))
 
 
 @budget(load="fs")
@@ -228,26 +324,18 @@ def test_save_cache_deletes_older_caches(tmp_path):
 
 @budget(load="fs", seconds=2.0)
 def test_cached_rows_rebuild_reloads_updated_info_json(tmp_path, monkeypatch):
-    cfg = site_cfg(tmp_path, built=False)
-    decided = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED
-    decided.mkdir(parents=True, exist_ok=True)
-    _folder(decided, "u1", json.dumps({"text": ""}).encode("utf-8"))
-    rows = [db.row(id=1, verdict="junk", images="u1")]
+    decided = tmp_path / question_store.DECIDED
+    _folder(decided, "u1", json.dumps({"unit_kind": "block", "text": ""}).encode("utf-8"))
+    rows = [db.row(id=1, nature="junk", images="u1")]
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     monkeypatch.setattr(tr.ort, "InferenceSession", lambda *_a, **_kw: _FakeClip())
 
-    first = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx")
-    assert first.text.tolist() == [""]
-
-    (decided / "u1" / "info.json").write_bytes(json.dumps({"text": "원작작화"}).encode("utf-8"))
-    stale = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx")
-    assert stale.text.tolist() == [""], "without rebuild, existing cache is reused"
-
-    rebuilt = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx", rebuild=True)
-    assert rebuilt.text.tolist() == ["원작작화"], "rebuild=True re-reads updated info.json and replaces cache"
-    reloaded = tr.cached_rows(cfg, rows, cache_dir, tmp_path / "clip.onnx")
-    assert reloaded.text.tolist() == ["원작작화"], "replaced cache holds updated text on subsequent loads"
+    target = tr.CacheTarget(cache_dir, tmp_path / "clip.onnx")
+    assert tr.cached_rows((decided,), rows, target).text.tolist() == [""]
+    (decided / "u1" / "info.json").write_bytes(json.dumps({"unit_kind": "block", "text": "원작작화"}).encode("utf-8"))
+    assert tr.cached_rows((decided,), rows, target).text.tolist() == [""]
+    assert tr.cached_rows((decided,), rows, target._replace(rebuild=True)).text.tolist() == ["원작작화"]
 
 
 @budget(load="fs", seconds=2.0)
@@ -258,13 +346,14 @@ def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
     clip_path.write_bytes(b"fake")
     seen_rebuild = []
     rows = [_row(1, "s1", "junk", images="u1")]
+    loaded = tr.LoadedRows(rows, rows, tr.IndexData([], []), [])
     c = _cached(np.array([1], dtype=np.int64), np.ones((1, DIM), dtype=np.float32))
 
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_kw: str(clip_path))
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg: (rows, [r for r in rows if r["images"] is not None]))
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg, **_kw: loaded)
 
-    def fake_cached_rows(_cfg, _rows, _cache_dir, _clip, *, rebuild=False):
-        seen_rebuild.append(rebuild)
+    def fake_cached_rows(_roots, _rows, target):
+        seen_rebuild.append(target.rebuild)
         return c
 
     monkeypatch.setattr(tr, "cached_rows", fake_cached_rows)
@@ -273,41 +362,62 @@ def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
 
     assert tr.main(["--config", str(cfg_path), "--cache", str(tmp_path / "cache")]) == 0
     assert tr.main(["--config", str(cfg_path), "--cache", str(tmp_path / "cache"), "--rebuild-cache"]) == 0
-    assert seen_rebuild == [False, True], "CLI --rebuild-cache wires through main() to cached_rows"
+    assert seen_rebuild == [False, True]
 
 
-def _row(i, series, verdict, **cols):
-    """Return a decision row as ROWS reads it; cols: images, kind, decided_at, source."""
+def _row(i, series, nature, **cols):
     return db.row(
         id=i,
         series_key=series,
-        kind=cols.get("kind", "block"),
-        key=KEY,
-        verdict=verdict,
-        decider="claude",
+        nature=nature,
+        determiner="claude",
+        command=cols.get("command"),
         decided_at=cols.get("decided_at", "2026-01-01"),
         images=cols.get("images"),
-        superseded_by=None,
-        retired_by=None,
-        source=cols.get("source"),
-        chain=None,
-        credit=False,
-        bundle=False,
-        written_by=None,
+        key_value=cols.get("key_value", KEY),
     )
 
 
-def _cached(ids, emb, *, text=None, span=100):
+def _drow(i, series, nature, *, images=None):
+    return decision_store.DecisionRow(
+        id=i,
+        series_key=series,
+        nature=nature,
+        determiner="claude",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=images,
+        decided_at="2026-01-01",
+        written_by=None,
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+
+
+def _rows(spans):
+    return np.array([(1000, 1000 + s) if s >= 0 else (-1, -1) for s in spans], dtype=np.int32)
+
+
+def _cached(ids, emb, *, text=None, span=100, unit_kind="block"):
     n = len(ids)
     return tr.Cached(
         np.asarray(ids, dtype=np.int64),
         np.full((n, 11), 0.5, dtype=np.float32),
-        np.tile(np.array([[100, 50]], dtype=np.int32), (n, 1)),
+        np.tile(np.array([[1000, max(span, 50)]], dtype=np.int32), (n, 1)),
+        np.array([unit_kind] * n, dtype=object),
+        np.array(["last"] * n, dtype=object),
+        np.array([None] * n, dtype=object),
         np.array(text if text is not None else [""] * n, dtype=object),
-        np.array(["tail"] * n, dtype=object),
         np.ones(n, dtype=np.int8),
         _rows([span] * n),
         np.full(n, 5000, dtype=np.int32),
+        np.full(n, -1, dtype=np.int32),
         tr.object_array([((0, 10),)] * n),
         np.ones(n, dtype=np.int32),
         np.zeros(n, dtype=np.int8),
@@ -316,68 +426,71 @@ def _cached(ids, emb, *, text=None, span=100):
     )
 
 
-def _rows(spans):
-    """Return stored strip rows [1000, 1000 + span) per span, (-1, -1) for a span of -1."""
-    return np.array([(1000, 1000 + s) if s >= 0 else (-1, -1) for s in spans], dtype=np.int32)
-
-
 @budget()
 def test_tabular_reads_the_index_and_the_current_words():
-    rows = [_row(1, "s1", "keep", images="u1")]
-    lone_junk = _row(2, "s2", "junk")  # imageless (an import): the only near neighbour
+    rows = [_row(1, "s1", "content", images="u1")]
     cp = tr.corpus(_cached([1], np.zeros((1, DIM)), text=["join our discord"]), rows)
     words = ocr.word_lists(config.load()["junk"])
-    without = tr.tabular(cp, store.index_of(rows), words)
-    with_import = tr.tabular(cp, store.index_of([*rows, lone_junk]), words)
-    assert without[0, -4] == 64.0, "no other-series junk row: the max distance"
-    assert with_import[0, -4] == 0.0, "the imageless junk row is the pHash index's, as serving's"
-    assert with_import[0, -2] == 1.0, "and counts as a near junk row"
+    idx_own = decision_store.index_of([_drow(1, "s1", "content", images="u1")], [(1, "signature", KEY, None)])
+    idx_with_junk = decision_store.index_of(
+        [_drow(1, "s1", "content", images="u1"), _drow(2, "s2", "junk")],
+        [(1, "signature", KEY, None), (2, "signature", KEY, None)],
+    )
+    without = tr.tabular(cp, idx_own, words)
+    with_import = tr.tabular(cp, idx_with_junk, words)
+    assert without[0, -4] == 64.0
+    assert with_import[0, -4] == 0.0
+    assert with_import[0, -2] == 1.0
     no_words: ocr.WordLists = {"keywords": [], "weak": [], "paired": [], "suppress": []}
-    assert tr.tabular(cp, store.index_of(rows), no_words)[0, 25] != without[0, 25], "text features use today's words"
+    assert tr.tabular(cp, idx_own, no_words)[0, 25] != without[0, 25]
 
 
 @budget()
-def test_corpus_marks_the_units_the_gate_scores():
-    kinds = ["block", "block", "block", "probe", "band", "piece"]
-    rows = [_row(i, "s1", "junk", images=f"u{i}", kind=k) for i, k in enumerate(kinds)]
-    c = _cached(range(6), np.zeros((6, DIM)))
-    c = c._replace(rows=_rows([100, 900, -1, 100, -1, 20]))
-    c = c._replace(rest=np.array([0, 0, 0, 0, 0, 0], dtype=np.int8))
-    assert tr.corpus(c, rows).eligible.tolist() == [True, False, False, False, True, True], (
-        "a block of 40 to 800 rows, never a probe; band and piece always"
+def test_corpus_marks_d61_eligible_norm_height_rest_and_no_context():
+    rows = [
+        _row(i, "s1", "junk", images=f"u{i}", command=cmd)
+        for i, cmd in enumerate([None, *tr.REWRITE_SOURCES, None, None, None])
+    ]
+    c = _cached(range(7), np.zeros((7, DIM)))
+    # Row 0: 1000x100 -> eligible; Row 1: 720x1400 -> norm_h 1944 > 1600 -> ineligible;
+    # Row 2: 1000x1125 (1600px strip fitted) -> norm_h 1125 <= 1600 -> eligible;
+    # Row 3: rest=1 -> ineligible; Row 4: leaf -> eligible; Row 5: page_end -> eligible; Row 6: probe -> ineligible.
+    c = c._replace(
+        unit_kind=np.array(["block", "block", "block", "block", "leaf", "page_end", "probe"], dtype=object),
+        size=np.array(
+            [[1000, 100], [720, 1400], [1000, 1125], [1000, 100], [1000, 2000], [1000, 200], [1000, 100]],
+            dtype=np.int32,
+        ),
+        rows=_rows([100, 1400, 1800, 100, -1, -1, 100]),
+        unit_height=np.array([-1, -1, -1, -1, -1, -1, -1], dtype=np.int32),
+        rest=np.array([0, 0, 0, 1, 0, 0, 0], dtype=np.int8),
     )
-    c = c._replace(rest=np.array([1, 0, 0, 0, 0, 0], dtype=np.int8))
-    assert not tr.corpus(c, rows).eligible[0], "a rest block is never scored"
+    cp = tr.corpus(c, rows)
+    assert cp.eligible.tolist() == [True, False, True, False, True, True, False]
+    # Explicit stored unit_height overrides pixel size.
+    cp_ov = tr.corpus(c._replace(unit_height=np.array([1700, 1200, -1, -1, -1, -1, -1], dtype=np.int32)), rows)
+    assert cp_ov.eligible[:2].tolist() == [False, True]
+    assert cp.no_context.tolist() == [False, True, True, True, False, False, False]
+    ctx = tr.context(cp)
+    assert (ctx[1:4] == -1).all()
 
 
 @budget()
 def test_corpus_marks_the_rows_auto_keep_acts_on():
-    rows = [_row(i, "s1", "keep", images=f"u{i}", kind="piece") for i in range(5)]
-    c = _cached(range(5), np.zeros((5, DIM)))
+    rows = [_row(i, "s1", "content", images=f"u{i}") for i in range(5)]
+    c = _cached(range(5), np.zeros((5, DIM)), unit_kind="leaf")
     c = c._replace(chapters=np.array([0, 2, 3, -1, 1], dtype=np.int32))
     c = c._replace(keep_skipped=np.array([0, 0, 0, 0, 1], dtype=np.int8))
-    assert tr.corpus(c, rows).acted_like.tolist() == [True, True, False, False, False], (
-        "shown in fewer than RECUR_CHAPTERS chapters, a stored count, no own-series semantic hit"
+    assert tr.corpus(c, rows).acted_like.tolist() == [True, True, False, False, False]
+    c = c._replace(
+        unit_kind=np.array(["block", "probe", "block", "probe", "page_end"], dtype=object),
+        chapters=np.zeros(5, dtype=np.int32),
+        keep_skipped=np.zeros(5, dtype=np.int8),
     )
-    c = c._replace(rows=_rows([100, 100, 100, 100, 100]), chapters=np.zeros(5, dtype=np.int32))
-    c = c._replace(keep_skipped=np.zeros(5, dtype=np.int8))
-    blocks = [_row(i, "s1", "keep", images=f"u{i}", kind=k) for i, k in enumerate(["block", "probe"] * 2 + ["band"])]
-    assert tr.corpus(c, blocks).acted_like.tolist() == [True, False, True, False, True], "only eligible rows"
-
-
-@budget(load="pure")
-def test_a_rewrite_decide_rows_context_is_unknown():
-    sources = [None, tr.strip_cut.SOURCE, tr.page_crop.SOURCE, tr.page_removal.SOURCE, "claude review"]
-    rows = [_row(i, "s1", "junk", images=f"u{i}", source=src) for i, src in enumerate(sources)]
-    cp = tr.corpus(_cached(range(5), np.zeros((5, DIM))), rows)
-    assert cp.no_context.tolist() == [False, True, True, True, False], "rows a rewrite's --decide wrote"
-    ctx = tr.context(cp)
-    assert (ctx[1:4] == -1).all(), "their 7 context features are unknown: info.json holds no candidate's context"
-    assert ctx[0].tolist() == ctx[4].tolist() != [-1.0] * ml_features.CONTEXT_DIM, "the others' are their own"
+    assert tr.corpus(c, rows).acted_like.tolist() == [True, False, True, False, True]
 
 
 def _tiny_clip(path):
-    """Write a real ONNX CLIP stand-in: the first DIM values of each flattened input, named image_embeds."""
     nodes = [
         helper.make_node("Flatten", ["pixel_values"], ["flat"], axis=1),
         helper.make_node("Slice", ["flat", "starts", "ends", "axes"], ["image_embeds"]),
@@ -400,10 +513,6 @@ def _tiny_clip(path):
 
 
 def quant_clip(path, dim):
-    """Write an ONNX CLIP stand-in that quantizes as the int8 CLIP does: 1 scale over the whole run, then dim values.
-
-    DynamicQuantizeLinear picks its scale from the run's min and max, so an image run with others gets other values.
-    """
     nodes = [
         helper.make_node("Flatten", ["pixel_values"], ["flat"], axis=1),
         helper.make_node("DynamicQuantizeLinear", ["flat"], ["q", "scale", "zero"]),
@@ -428,11 +537,8 @@ def quant_clip(path, dim):
 
 
 def ranged_images():
-    """Return 2 RGB images whose value ranges differ: a run of both quantizes the dark one coarser than alone."""
     rng = np.random.default_rng(5)
-    dark = rng.integers(0, 40, (224, 224, 3), dtype=np.uint8)
-    full = rng.integers(0, 256, (224, 224, 3), dtype=np.uint8)
-    return dark, full
+    return rng.integers(0, 40, (224, 224, 3), dtype=np.uint8), rng.integers(0, 256, (224, 224, 3), dtype=np.uint8)
 
 
 @budget(load="fs")
@@ -446,16 +552,10 @@ def test_build_cache_embeds_each_image_alone(tmp_path):
     c = tr.build_cache([db.row(id=1, images="a"), db.row(id=2, images="b")], tmp_path, sess)
     for i, rgb in enumerate(ranged_images()):
         alone = ml_scorer.embed_one(ml_scorer.clip_run(sess, "pixel_values", "image_embeds"), ml_scorer.prep_clip(rgb))
-        assert np.array_equal(c.emb[i], alone.astype(np.float16).astype(np.float32)), (
-            "a cached embedding is its image's embedding run alone, as serving makes it"
-        )
+        assert np.array_equal(c.emb[i], alone.astype(np.float16).astype(np.float32))
 
 
 def _synthetic():
-    """Return a separable corpus (rows and cache): N_SERIES series of PER rows with images, half junk, 1 import.
-
-    Junk rows' text names a site, keep rows' is a closing line or none.
-    """
     rng = np.random.default_rng(11)
     n = N_SERIES * PER
     y = (np.arange(n) % 2).astype(np.int8)
@@ -463,84 +563,89 @@ def _synthetic():
         _row(
             i + 1,
             f"s{i // PER:02d}",
-            "junk" if y[i] else "keep",
+            "junk" if y[i] else "content",
             images=f"u{i}",
             decided_at=f"2026-01-{1 + i // PER:02d}",
         )
         for i in range(n)
     ]
-    rows.append(_row(n + 1, store.GLOBAL, "junk"))  # an imageless global decision
+    decs = [_drow(i + 1, f"s{i // PER:02d}", "junk" if y[i] else "content", images=f"u{i}") for i in range(n)]
+    keys = [(i + 1, "signature", KEY, None) for i in range(n)]
     e = rng.standard_normal((n, DIM)).astype(np.float32)
     e[:, 0] += 3 * y
     e /= np.linalg.norm(e, axis=1, keepdims=True)
-    texts = ["read more at scans.com" if y[i] else ("the end" if i % 4 else "") for i in range(n)]  # some none
+    texts = ["read more at scans.com" if y[i] else ("the end" if i % 4 else "") for i in range(n)]
     c = _cached(np.arange(1, n + 1), e.astype(np.float16).astype(np.float32), text=texts)
     c = c._replace(stats=(c.stats + y[:, None]).astype(np.float32))
-    return rows, c
+    return tr.LoadedRows(rows, rows, tr.IndexData(decs, keys), []), c
 
 
-SEPARABLE_TARGETS = ("--junk-oof-target", "1.0", "--keep-oof-target", "1.0")  # ordered cuts on separable data
+SEPARABLE_TARGETS = ("--junk-oof-target", "1.0", "--keep-oof-target", "1.0")
 
 
 @pytest.fixture
 def trained(tmp_path, monkeypatch):
-    """Return a cache of the synthetic rows, the rows load_rows returns, and a real tiny CLIP."""
-    rows, c = _synthetic()
+    loaded, c = _synthetic()
     clip = tmp_path / "clip.onnx"
     _tiny_clip(clip)
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_: str(clip))
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg: (rows, [r for r in rows if r["images"] is not None]))
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg, **_kw: loaded)
+    cfg = site_cfg(tmp_path, built=False)
+    cfg_path = config_file(tmp_path, cfg)
+    decided = config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED
     cache = tmp_path / "cache"
     cache.mkdir()
-    tr.save_cache(cache / tr.cache_name([r for r in rows if r["images"] is not None]), c)
-    return tmp_path, cache
+    tr.save_cache(cache / tr.cache_name(loaded.train_rows, (decided,)), c)
+    return tmp_path, cache, loaded, cfg_path
 
 
 @budget(seconds=30.0, load="pool")
-def test_main_writes_a_bundle_the_program_loads(trained):
-    tmp_path, cache = trained
-    out = tmp_path / "clip_b32_v9"
-    args = ["--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]
-    assert tr.main(args) == 0, "trains, reports and writes the bundle"
-    manifest = json.loads((out / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
-    assert set(manifest) == set(ml_scorer.Manifest.__annotations__), "every manifest field written"
-    assert manifest["model_id"] == "clip_b32_v9", "the model id is the folder's name"
-    assert len(manifest["linear_weights"]) == DIM, "the linear probe's weights, 1 per embedding dimension"
-    assert ml_scorer.open_bundle(out, "clip_b32_v9").head.get_inputs()[0].shape[-1] == ml_features.HEAD_DIM, (
-        "the program loads it; the head takes every input"
+def test_main_writes_v3_bundle_and_reports_d61_and_a2(trained, capsys):
+    tmp_path, cache, loaded, cfg_path = trained
+    decided = config.abs_path(site_cfg(tmp_path, built=False)["paths"]["candidates"]) / question_store.DECIDED
+    tr.save_cache(
+        cache / tr.cache_name(loaded.train_rows, (decided, tmp_path)), tr.load_cache(next(cache.glob("*.npz")))
     )
-    assert (out / manifest["text_file"]).is_file(), "with its text model"
-    assert not out.with_name("clip_b32_v9.part").exists(), "the staging folder was renamed"
-
-
-@budget(seconds=30.0, load="pool")
-def test_the_report_judges_keeps_on_acted_like_rows_beside_todays_rule(trained, capsys):
-    cache = trained[1]
-    assert tr.main(["--cache", str(cache), *SEPARABLE_TARGETS]) == 0, "trains and reports"
+    out = tmp_path / "clip_b32_v3"
+    args = [
+        "--config",
+        str(cfg_path),
+        "--cache",
+        str(cache),
+        "--out",
+        str(out),
+        "--extra-decided-dir",
+        str(tmp_path),
+        *SEPARABLE_TARGETS,
+    ]
+    assert tr.main(args) == 0
+    manifest = json.loads((out / ml_scorer.MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert manifest["feature_version"] == 3
+    assert set(manifest) == set(ml_scorer.Manifest.__annotations__)
+    assert ml_scorer.open_bundle(out, "clip_b32_v3").head.get_inputs()[0].shape[-1] == ml_features.HEAD_DIM
+    assert (out / manifest["text_file"]).is_file()
+    assert not out.with_name("clip_b32_v3.part").exists()
     report = capsys.readouterr().out
-    assert "Auto-KEEP on ACTED-LIKE unseen-series items" in report, "keeps are judged on the acted-like rows"
-    assert f"today {tr.TODAY_KEEP * 100:4.1f}%" in report, "beside today's rule, on the same rows"
-    assert "Acted-like (keep threshold rows): train=" in report, "with the acted-like row counts"
-    assert f"RESULTS, {ml_features.HEAD_DIM} inputs" in report, "the head with every input"
-    assert "RESULTS, 40 inputs" in report, "beside the 40-input head, trained on the same split"
-    assert "Equal-count vs the 40-input head: keep errors at" in report, "compared at the 40-input head's counts"
+    assert "A2 leaf linear probe" in report
+    assert "D6.1 block height breakdown" in report
+    assert f"RESULTS, {ml_features.HEAD_DIM} inputs" in report
 
 
 @budget(load="fs")
 def test_main_refuses_an_existing_out(trained):
-    tmp_path, cache = trained
+    tmp_path, cache, _, cfg_path = trained
     live = tmp_path / "clip_b32_v1"
     live.mkdir()
     (live / "manifest.json").write_text("{}", encoding="utf-8")
-    assert tr.main(["--cache", str(cache), "--out", str(live)]) == 2, "an existing bundle folder exits 2"
-    assert (live / "manifest.json").read_text(encoding="utf-8") == "{}", "and is left untouched"
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--out", str(live)]) == 2
+    assert (live / "manifest.json").read_text(encoding="utf-8") == "{}"
     (tmp_path / "clip_b32_v2.part").mkdir()
-    assert tr.main(["--cache", str(cache), "--out", str(tmp_path / "clip_b32_v2")]) == 2, "a staging folder too"
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--out", str(tmp_path / "clip_b32_v2")]) == 2
 
 
 @budget(seconds=30.0, load="pool")
 def test_main_exits_1_on_a_refused_bundle(trained, monkeypatch):
-    tmp_path, cache = trained
+    tmp_path, cache, _, cfg_path = trained
 
     def refuse(folder, want_id):
         msg = f"ML manifest model_id {want_id!r} refused in {folder}"
@@ -548,30 +653,30 @@ def test_main_exits_1_on_a_refused_bundle(trained, monkeypatch):
 
     monkeypatch.setattr(tr.ml_scorer, "open_bundle", refuse)
     out = tmp_path / "clip_b32_v2"
-    assert tr.main(["--cache", str(cache), "--out", str(out)]) == 1, "a bundle the program refuses exits 1"
-    assert not out.exists(), "no bundle written"
-    assert not out.with_name("clip_b32_v2.part").exists(), "and no staging folder left"
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--out", str(out)]) == 1
+    assert not out.exists()
+    assert not out.with_name("clip_b32_v2.part").exists()
 
 
 @budget(seconds=30.0, load="pool")
 def test_main_exits_1_on_a_parity_failure(trained, monkeypatch):
-    _, cache = trained
+    _, cache, _, cfg_path = trained
 
     def fail(*_):
         msg = "ONNX parity failed: 1.0"
         raise tr.ParityError(msg)
 
     monkeypatch.setattr(tr, "check_parity", fail)
-    assert tr.main(["--cache", str(cache)]) == 1, "a parity failure exits 1"
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache)]) == 1
 
 
 @budget(seconds=30.0, load="pool")
 def test_main_exits_1_on_a_text_parity_failure(trained, monkeypatch):
-    tmp_path, cache = trained
-    monkeypatch.setattr(tr.ml_features, "text_score", lambda *_: 0.5)  # the scorer drifts from scikit-learn
+    tmp_path, cache, _, cfg_path = trained
+    monkeypatch.setattr(tr.ml_features, "text_score", lambda *_: 0.5)
     out = tmp_path / "clip_b32_v4"
-    assert tr.main(["--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]) == 1, "a text parity failure exits 1"
-    assert not out.exists(), "no bundle written"
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]) == 1
+    assert not out.exists()
 
 
 @budget(load="pure")
@@ -581,42 +686,48 @@ def test_compare_counts_errors_at_the_base_heads_counts():
     new = np.array([0.1, 0.2, 0.5, 0.15, 0.6, 0.7, 0.95, 0.9])
     every = np.ones(8, dtype=bool)
     line = tr.compare(tr.Compared(new, base, y, every, every), junk_t=0.75, keep_t=0.35)
-    # base: 3 auto-keeps (0.1, 0.2, 0.3: 1 junk), 2 auto-junks (0.8, 0.9: 1 keep); new's 3 lowest are all keep and
-    # its 2 highest (0.95, 0.9) still hold the keep
     assert line == (
         "Equal-count vs the 40-input head: keep errors at 3 auto-keeps 0 (40-input 1); "
         "junk errors at 2 auto-junks 1 (40-input 1)"
-    ), "each head's wrong calls among as many units as the base head acts on"
+    )
 
 
 @budget(seconds=30.0, load="pool")
 def test_evaluation_index_leaves_out_only_the_test_series(trained, monkeypatch):
-    _, cache = trained
+    _, cache, _, cfg_path = trained
     indexed = []
-    real = store.index_of
-    monkeypatch.setattr(tr.store, "index_of", lambda rs: indexed.append(list(rs)) or real(indexed[-1]))
-    assert tr.main(["--cache", str(cache)]) == 0
-    keys = {r["series_key"] for r in indexed[0]}
-    assert store.GLOBAL in keys, "the global decisions are in the evaluation index"
-    assert keys == {f"s{i:02d}" for i in range(16)} | {store.GLOBAL}, "every series but the test series"
+    real = tr.decision_store.index_of
+
+    def spy(decs, keys):
+        indexed.append(list(decs))
+        return real(decs, keys)
+
+    monkeypatch.setattr(tr.decision_store, "index_of", spy)
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache)]) == 0
     assert len(indexed) == 1, "without --out the full index is not built"
+    assert {d.series_key for d in indexed[0]} == {f"s{i:02d}" for i in range(16)}
 
 
 @budget(seconds=30.0, load="pool")
 def test_the_bundle_is_built_on_every_index_row(trained, monkeypatch):
-    tmp_path, cache = trained
+    tmp_path, cache, _, cfg_path = trained
     indexed = []
-    real = store.index_of
-    monkeypatch.setattr(tr.store, "index_of", lambda rs: indexed.append(list(rs)) or real(indexed[-1]))
-    assert tr.main(["--cache", str(cache), "--out", str(tmp_path / "clip_b32_v3"), *SEPARABLE_TARGETS]) == 0
-    assert len(indexed) == 2, "the evaluation's index, then the bundle's"
-    keys = {r["series_key"] for r in indexed[1]}
-    assert keys == {f"s{i:02d}" for i in range(N_SERIES)} | {store.GLOBAL}, "the bundle's index holds every row"
+    real = tr.decision_store.index_of
+
+    def spy(decs, keys):
+        indexed.append(list(decs))
+        return real(decs, keys)
+
+    monkeypatch.setattr(tr.decision_store, "index_of", spy)
+    out = tmp_path / "clip_b32_v3"
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]) == 0
+    assert len(indexed) == 2
+    assert {d.series_key for d in indexed[1]} == {f"s{i:02d}" for i in range(N_SERIES)}
 
 
 @budget(load="fs")
 def test_main_exits_2_on_a_bad_config(tmp_path):
-    assert tr.main(["--config", str(tmp_path / "missing.yaml")]) == 2, "a config that does not load exits 2"
+    assert tr.main(["--config", str(tmp_path / "missing.yaml")]) == 2
 
 
 @budget(load="pool")
@@ -633,7 +744,6 @@ def test_check_parity_raises_on_a_mismatch():
 
 
 def _old_knn(emb, series_key, matrix, verdicts, series):
-    """Return serving's kNN as it was before plan ml-audit 3b, 1 bank row at a time: knn_matrix's reference."""
     if matrix.shape[0] == 0:
         return (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)
     sims = matrix @ emb
@@ -665,18 +775,17 @@ def _clustered(rng, n_centres, per, dim, spread):
 @budget()
 def test_knn_matrix_matches_the_old_serving_loop():
     rng = np.random.default_rng(7)
-    bank = _clustered(rng, 6, 20, 32, 0.15)  # 6 tight clusters: many similarities above 0.85
+    bank = _clustered(rng, 6, 20, 32, 0.15)
     ser = np.array([f"s{i % 9}" for i in range(len(bank))], dtype=object)
     y = (rng.random(len(bank)) < 0.4).astype(np.int8)
     verdicts = ["junk" if v else "keep" for v in y.tolist()]
-    # own rows included (same-series duplicates); over 512 queries: more than 1 chunk
     queries = np.vstack([bank[:40], _clustered(rng, 30, 20, 32, 0.15)])
     q_ser = np.array([f"s{i % 11}" for i in range(len(queries))], dtype=object)
-    codes, _ = store.series_codes(np.concatenate([ser, q_ser]))
+    codes, _ = decision_store.series_codes(np.concatenate([ser, q_ser]))
     got = ml_features.knn_matrix(queries, codes[len(ser) :], bank, y, codes[: len(ser)])
     want = np.array([_old_knn(q, s, bank, verdicts, ser.tolist()) for q, s in zip(queries, q_ser, strict=True)])
-    assert np.abs(got - want).max() <= 1e-5, "the vectorised kNN equals the old loop"
-    assert got[:, 4].max() >= 2, "the series counts are exercised"
+    assert np.abs(got - want).max() <= 1e-5
+    assert got[:, 4].max() >= 2
 
 
 @pytest.mark.parametrize(
@@ -689,58 +798,93 @@ def test_knn_matrix_edge_banks(bank_ser, bank_y):
     rng = np.random.default_rng(3)
     q = _clustered(rng, 1, 1, 8, 0.0)
     bank = _clustered(rng, len(bank_ser), 1, 8, 0.0) if bank_ser else np.zeros((0, 0), dtype=np.float32)
-    codes, _ = store.series_codes(np.array([*bank_ser, "own"], dtype=object))
+    codes, _ = decision_store.series_codes(np.array([*bank_ser, "own"], dtype=object))
     got = ml_features.knn_matrix(q, codes[-1:], bank, np.array(bank_y, dtype=np.int8), codes[:-1])
     want = _old_knn(q[0], "own", bank, ["junk" if v else "keep" for v in bank_y], bank_ser)
-    assert np.allclose(got[0], want, atol=1e-6), "the edge cases give the old loop's values"
+    assert np.allclose(got[0], want, atol=1e-6)
 
 
 @budget()
 def test_keep_lines_judge_every_threshold_on_the_acted_like_test_rows():
-    # train: 30 acted-like rows (keep below 0.5), 30 more eligible rows all keep up to 0.9 (recurring)
     oof = np.r_[np.linspace(0.0, 1.0, 30), np.linspace(0.0, 0.9, 30)]
     y = np.r_[(np.linspace(0.0, 1.0, 30) > 0.5), np.zeros(30)].astype(np.int8)
     split = tr.KeepSplit(oof, y, np.ones(60, dtype=bool), np.r_[np.ones(30, dtype=bool), np.zeros(30, dtype=bool)])
-    # test: 4 acted-like rows at 0.1 (keep), 0.3 (keep), 0.6 (junk), 0.8 (junk); 2 others at 0.1 (junk)
     probs = np.array([0.1, 0.3, 0.6, 0.8, 0.1, 0.1])
     y_te = np.array([0, 0, 1, 1, 1, 1], dtype=np.int8)
     al_te = np.array([True, True, True, True, False, False])
     lines = tr.keep_lines(split, probs, y_te, al_te, 0.99)
     today = lines[-1]
-    assert today.label.startswith("today"), "today's rule comes last"
-    assert today.threshold == tr.pick_threshold_low(oof, y, tr.TODAY_KEEP), "today: picked on every eligible row"
+    assert today.label.startswith("today")
+    assert today.threshold == tr.pick_threshold_low(oof, y, tr.TODAY_KEEP)
     run = [line for line in lines if line.run]
-    assert len(run) == 1, "1 line is the run's target"
-    assert run[0].threshold == tr.pick_threshold_low(oof[:30], y[:30], 0.99), "the run: picked on acted-like rows"
+    assert len(run) == 1
+    assert run[0].threshold == tr.pick_threshold_low(oof[:30], y[:30], 0.99)
     for line in lines:
         want = int(((probs <= line.threshold) & al_te).sum())
-        assert line.hits == want, f"{line.label}: hits counted on acted-like test rows only"
-        assert line.ok == int(((probs <= line.threshold) & al_te & (y_te == 0)).sum()), f"{line.label}: keeps"
-    assert today.hits > run[0].hits, "today's looser threshold keeps more of the acted-like rows"
+        assert line.hits == want
+        assert line.ok == int(((probs <= line.threshold) & al_te & (y_te == 0)).sum())
+    assert today.hits > run[0].hits
+
+
+@budget(seconds=30.0, load="pool")
+def test_evaluate_3class_runs_and_skips_cleanly(trained, capsys, monkeypatch):
+    _tmp_path, cache, loaded, cfg_path = trained
+    c = tr.load_cache(next(cache.glob("full_dataset_*.npz")))
+    cp = tr.corpus(c, loaded.train_rows)
+    words = ocr.word_lists(config.load()["junk"])
+    eval_idx = tr.build_phash_index(loaded.index_data, exclude_series={str(s) for s in cp.series[cp.is_test].tolist()})
+    ectx = tr.EvalContext(eval_idx, tr.tabular(cp, eval_idx, words), words)
+
+    # 1. All 'contains junk' rows in test series -> skip instead of fitting 2-class model.
+    ex_test_only = [_row(9002, "s19", "contains junk", images="cj2")]
+    ex_cache_1 = _cached([9002], np.ones((1, DIM), dtype=np.float32) / np.sqrt(DIM))
+    tr.evaluate_3class(cp, ex_test_only, ex_cache_1, ectx)
+    assert "0 training 'contains junk' rows" in capsys.readouterr().out
+
+    # 2. Both train and test 'contains junk' rows -> runs 3-class report.
+    extra_rows = [_row(9001, "s00", "contains junk", images="cj1"), _row(9002, "s19", "contains junk", images="cj2")]
+    ex_cache = _cached([9001, 9002], np.ones((2, DIM), dtype=np.float32) / np.sqrt(DIM))
+    tr.evaluate_3class(cp, extra_rows, ex_cache, ectx)
+    out_text = capsys.readouterr().out
+    assert "3-class evaluation (train contains_junk=1, test contains_junk=1)" in out_text
+    assert "contains junk" in out_text
+    assert "junk vs non-junk precision:" in out_text
+
+    # 3. Unreadable extra_3class images in main() skip cleanly without crashing.
+    loaded_bad = loaded._replace(extra_3class=[_row(9003, "s00", "contains junk", images="missing-cj")])
+    monkeypatch.setattr(tr, "load_rows", lambda _cfg, **_kw: loaded_bad)
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--evaluate-3class"]) == 0
+    assert "0 readable 'contains junk' images" in capsys.readouterr().out
 
 
 @budget(load="db")
-def test_load_rows_leaves_a_marked_image_out_of_training_but_in_every_row(tmp_path):
-    """The pHash index takes every row; training drops each row whose image a no-train mark names."""
+def test_load_rows_excludes_no_train_and_dedups_dual_key(tmp_path):
     cfg = site_cfg(tmp_path)
     with db.connect(cfg) as conn, db.transaction(conn):
-        store.upsert(
-            conn,
-            [
-                {
-                    "series_key": s,
-                    "kind": "block",
-                    "key": KEY,
-                    "verdict": v,
-                    "decider": "claude",
-                    "decided_at": "2026-11-01T00:00:00+00:00",
-                    "source": None,
-                    "images": img,
-                }
-                for s, v, img in [("S1", "junk", "shared"), ("S2", "keep", "shared"), ("S3", "junk", "own")]
-            ],
-        )
-        conn.execute("UPDATE junk_decision SET tags = '{no-train}' WHERE series_key = 'S1'")
-    rows, train_rows = tr.load_rows(cfg)
-    assert len(rows) == 3, "every active row is kept for the pHash index"
-    assert [r["images"] for r in train_rows] == ["own"], "both rows naming the marked image leave training"
+        for s, nature, img, tags in (
+            ("S1", "junk", "shared", (decision_store.NO_TRAIN,)),
+            ("S2", "content", "shared", ()),
+            ("S3", "junk", "own", ()),
+            ("S4", "contains junk", "cj", ()),
+            ("S5", "contains junk", None, ()),
+        ):
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=s,
+                    nature=nature,
+                    determiner="claude",
+                    decided_at="2026-11-01T00:00:00+00:00",
+                    keys=(
+                        decision_store.KeySpec("signature", KEY),
+                        decision_store.KeySpec("signature", "a1b2c3d4e5f60718|1.0"),
+                    ),
+                    tags=tags,
+                    images=img,
+                ),
+            )
+    loaded = tr.load_rows(cfg, include_3class=True)
+    assert len(loaded.rows) == 3, "DISTINCT ON (d.id) keeps 1 row per binary decision"
+    assert [r["images"] for r in loaded.train_rows] == ["own"], "both rows sharing no-train image leave training"
+    assert [r["images"] for r in loaded.extra_3class] == ["cj"], "NULL-image contains junk row excluded"
+    assert len(loaded.index_data.decisions) == 5, "index keeps all active non-ML decisions"

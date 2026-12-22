@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 
-from manga_pipeline import chapter_checks, config, db, errors, incidents, process, status, strip, workflow
+from manga_pipeline import chapter_checks, config, db, errors, incidents, process, status, workflow
 from manga_pipeline.junk import (
     candidates,
     decision_store,
@@ -121,12 +121,14 @@ def _make_bundle(
 CLIP_SHA = hashlib.sha256(b"fake-clip-onnx").hexdigest()  # every test bundle's CLIP file: the bank's key
 
 
-def _bank(n: int = ml_scorer.MIN_BANK) -> store.EmbeddingBank:
+def _bank(n: int = ml_scorer.MIN_BANK) -> decision_store.EmbeddingBank:
     """Return a bank of n rows of other series (scoring needs MIN_BANK)."""
     matrix = np.tile(np.array([[0.0, 0.0, 1.0, 0.0]], dtype=np.float32), (n, 1))
     series = np.array(["Other"] * n, dtype=object)
     ids = np.arange(1, n + 1, dtype=np.int64)
-    return store.EmbeddingBank(matrix, np.zeros(n, dtype=np.int8), series, *store.series_codes(series), ids)
+    return decision_store.EmbeddingBank(
+        matrix, np.zeros(n, dtype=np.int8), series, *decision_store.series_codes(series), ids
+    )
 
 
 @budget(load="pure")
@@ -137,8 +139,8 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
         ml_features.TabularInput(
             "block",
             ml_features.pixels(rgb),
-            "tail",
-            is_joined=False,
+            "last",
+            None,
             text="Join our Discord!",
             phash=(64.0, 64.0, 0.0, 0.0),
         ),
@@ -149,13 +151,31 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
         "the head's input: tabular, linear probability, 7 kNN, 7 context, text score"
     )
     assert tab[25] == 1.0, "has_ocr_kw"
-    assert tab[18] == 1.0, "where_tail"
+    assert (tab[17], tab[18], tab[19]) == (0.0, 1.0, 0.0), "last -> is_last_or_bottom only"
 
-    bank = store.EmbeddingBank(
+    tab_pe = ml_features.tabular_vector(
+        ml_features.TabularInput(
+            "page_end", ml_features.pixels(rgb), "body", "top", text="", phash=(64.0, 64.0, 0.0, 0.0)
+        ),
+        WORDS,
+    )
+    assert (tab_pe[17], tab_pe[18], tab_pe[19]) == (1.0, 0.0, 0.0), "page_end='top' sets is_first_or_top"
+    tab_body = ml_features.tabular_vector(
+        ml_features.TabularInput("leaf", ml_features.pixels(rgb), "body", None, text="", phash=(64.0, 64.0, 0.0, 0.0)),
+        WORDS,
+    )
+    assert (tab_body[17], tab_body[18], tab_body[19]) == (0.0, 0.0, 1.0), "body with no page_end sets is_body"
+    tab_unknown = ml_features.tabular_vector(
+        ml_features.TabularInput("probe", ml_features.pixels(rgb), "body", None, text="", phash=(64.0, 64.0, 0.0, 0.0)),
+        WORDS,
+    )
+    assert tab_unknown[0] == -1.0, "unknown/legacy unit_kind maps to -1 without KeyError"
+
+    bank = decision_store.EmbeddingBank(
         np.array([[1.0, 0.0], [0.9, 0.43589], [0.0, 1.0]], dtype=np.float32),
         np.array([1, 1, 0], dtype=np.int8),
         np.array(["Own", "Other", "Other2"], dtype=object),
-        *store.series_codes(np.array(["Own", "Other", "Other2"], dtype=object)),
+        *decision_store.series_codes(np.array(["Own", "Other", "Other2"], dtype=object)),
         np.array([10, 20, 30], dtype=np.int64),
     )
     emb = np.array([1.0, 0.0], dtype=np.float32)
@@ -164,6 +184,38 @@ def test_ml_features_shapes_and_knn_excludes_own_series():
     assert pytest.approx(knn[0], abs=1e-4) == 0.9, "own series 1.0 match must be excluded"
     assert pytest.approx(knn[1], abs=1e-4) == 0.0
     assert knn[4] == 1.0, "1 other junk series >= 0.85"
+
+
+@budget(load="pure")
+def test_phash_features_skips_contains_junk():
+    sig = "c1d84387cf25a7a5|1.0"
+    cj = decision_store.DecisionRow(
+        id=1,
+        series_key="Other",
+        nature="contains junk",
+        determiner="claude",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-12-10T00:00:00Z",
+        written_by=None,
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    idx_cj = decision_store.index_of([cj], [(1, "signature", sig, None)])
+    assert ml_features.phash_features(sig, "Own", idx_cj) == (64.0, 64.0, 0.0, 0.0), (
+        "'contains junk' must be skipped (never lumped into 'content')"
+    )
+    idx_content = decision_store.index_of([cj._replace(nature="content")], [(1, "signature", sig, None)])
+    assert ml_features.phash_features(sig, "Own", idx_content) == (64.0, 0.0, 0.0, 1.0)
+    idx_junk = decision_store.index_of([cj._replace(nature="junk")], [(1, "signature", sig, None)])
+    assert ml_features.phash_features(sig, "Own", idx_junk) == (0.0, 64.0, 1.0, 0.0)
 
 
 @pytest.mark.parametrize(
@@ -278,14 +330,14 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
         lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else head,
     )
     bank = _bank()
-    idx = store.index_of([])
+    idx = decision_store.index_of([], [])
     inp = ml_scorer.ScoreInput(
         "block",
         "0000000000000000|1.0",
         "S",
         rgb,
-        "tail",
-        is_joined=False,
+        "last",
+        None,
         text="",
         rows=None,
         height=None,
@@ -297,6 +349,56 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
     assert pytest.approx(res.prob, abs=1e-5) == 0.995
     assert head.seen_shape == (1, ml_features.HEAD_DIM)
     assert len(ml_scorer.embed_rgbs(cfg_on, [rgb])[0]) == 4 * 2  # 4 float16 values = 8 bytes
+
+
+@budget(load="fs")
+def test_score_reuses_precomputed_emb_without_running_clip(tmp_path, monkeypatch):
+    cfg: config.Config = {
+        **config.load(),
+        "paths": {**config.load()["paths"], "ml_models": str(tmp_path)},
+        "junk": {**config.load()["junk"], "ml_model": "clip_precomp"},
+    }
+    _make_bundle(tmp_path, model_id="clip_precomp")
+    clip_calls = 0
+
+    class _CountingClip(_FakeClipSession):
+        def run(self, output_names: Any, input_feed: Any) -> list[object]:
+            nonlocal clip_calls
+            clip_calls += 1
+            return super().run(output_names, input_feed)
+
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _CountingClip() if path.name == "clip.onnx" else _FakeHeadSession(0.25),
+    )
+    rgb = np.full((64, 64, 3), 255, dtype=np.uint8)
+    vec = np.array([0.6, 0.8, 0.0, 0.0], dtype=np.float32)
+    inp = ml_scorer.ScoreInput(
+        "leaf",
+        "0000000000000000|1.0",
+        "S",
+        rgb,
+        "last",
+        None,
+        text="",
+        rows=None,
+        height=None,
+        removed=(),
+        chapters=1,
+        emb=vec,
+    )
+    res = ml_scorer.score(cfg, _bank(), decision_store.index_of([], []), WORDS, inp)
+    assert clip_calls == 1, "only open_bundle's smoke check ran CLIP; score() reused inp.emb"
+    assert pytest.approx(res.prob, abs=1e-5) == 0.25
+    with pytest.raises(ValueError, match="precomputed CLIP embedding"):
+        ml_scorer.score(
+            cfg,
+            _bank(),
+            decision_store.index_of([], []),
+            WORDS,
+            inp._replace(emb=np.array([1.0, 0.0], dtype=np.float32)),
+        )
 
 
 @budget(load="fs")
@@ -406,24 +508,26 @@ def test_ml_embeddings_sync_missing_embeds_active_non_ml_only(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(
-    ("kind", "span", "rest", "want"),
+    ("unit_kind", "norm_height", "want"),
     [
-        ("block", 200, False, True),
-        ("block", strip.MIN_EDGE_BLOCK_PX - 1, False, False),
-        ("block", ocr.MAX_WEAK_PX + 1, False, False),
-        ("block", ocr.MAX_WEAK_PX, False, True),
-        ("block", None, False, False),
-        ("block", 200, True, False),
-        ("probe", 200, False, False),
-        ("band", None, False, True),
-        ("page", None, False, True),
-        ("piece", 30, False, True),
-        ("logo", None, False, False),
+        ("block", 200, True),
+        ("block", 1, True),
+        ("block", 0, False),
+        ("block", ml_features.MAX_BLOCK_PX, True),
+        ("block", ml_features.MAX_BLOCK_PX + 1, False),
+        ("block", None, False),
+        ("leaf", None, True),
+        ("page_end", None, True),
+        ("probe", 200, False),
+        ("spot", None, False),
     ],
 )
 @budget(load="pure")
-def test_scorable_is_the_gates_rule(kind, span, rest, want):
-    assert ml_features.scorable(kind, span, rest=rest) is want, "the units the ML gate scores, by shape"
+def test_scorable_is_the_gates_rule(unit_kind, norm_height, want):
+    assert ml_features.scorable(unit_kind, norm_height) is want, "D6.1 v3 ML scoring eligibility"
+    assert ml_features.ml_unit_kind("block", "top") == "page_end"
+    assert ml_features.ml_unit_kind("block", None) == "block"
+    assert ml_features.ml_unit_kind("leaf", None) == "leaf"
 
 
 @pytest.mark.skip(reason="ported in Phase 6")
@@ -545,7 +649,7 @@ def test_the_gates_inputs_are_what_training_reads_back_from_info_json(tmp_path, 
         np.zeros(n, dtype=bool),
     )
     text_model = ml_scorer.read_text_model(bundle / "text.npz")
-    tab = tr.tabular(cp, store.index_of([]), ocr.word_lists(site.cfg["junk"]))  # no decisions: an empty index
+    tab = tr.tabular(cp, decision_store.index_of([], []), ocr.word_lists(site.cfg["junk"]))  # empty index
     trained = np.hstack([tab, tr.context(cp), tr.text_probs(text_model, c.text)[:, None]])
     learned = range(ml_features.TABULAR_DIM, ml_features.TABULAR_DIM + 1 + ml_features.KNN_DIM)  # probe and kNN
     from_info = [i for i in range(ml_features.HEAD_DIM) if i not in learned]
@@ -676,8 +780,8 @@ def test_small_bank_is_unreachable(tmp_path, monkeypatch):
         "0000000000000000|1.0",
         "S",
         rgb,
-        "tail",
-        is_joined=False,
+        "last",
+        None,
         text="",
         rows=None,
         height=None,
@@ -685,8 +789,8 @@ def test_small_bank_is_unreachable(tmp_path, monkeypatch):
         chapters=0,
     )
     with pytest.raises(errors.Unreachable, match="embedding bank"):
-        ml_scorer.score(cfg, _bank(ml_scorer.MIN_BANK - 1), store.index_of([]), WORDS, inp)
-    assert ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp).verdict is None
+        ml_scorer.score(cfg, _bank(ml_scorer.MIN_BANK - 1), decision_store.index_of([], []), WORDS, inp)
+    assert ml_scorer.score(cfg, _bank(), decision_store.index_of([], []), WORDS, inp).verdict is None
 
 
 @budget(load="db")
@@ -1202,8 +1306,8 @@ def test_ml_score_ort_session_error_is_unreachable_and_costs_no_attempt(tmp_path
         "0000000000000000|1.0",
         "S",
         rgb,
-        "tail",
-        is_joined=False,
+        "last",
+        None,
         text="",
         rows=None,
         height=None,
@@ -1217,7 +1321,7 @@ def test_ml_score_ort_session_error_is_unreachable_and_costs_no_attempt(tmp_path
         assert row["id"] == cid
 
         def stage(_ctx, _ch):
-            ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp)
+            ml_scorer.score(cfg, _bank(), decision_store.index_of([], []), WORDS, inp)
             return workflow.Done()
 
         outcome = workflow.work(ctx, row, stage)
@@ -1298,8 +1402,8 @@ def test_ml_score_nan_probability_stays_failed(tmp_path, monkeypatch):
         "0000000000000000|1.0",
         "S",
         rgb,
-        "tail",
-        is_joined=False,
+        "last",
+        None,
         text="",
         rows=None,
         height=None,
@@ -1312,7 +1416,7 @@ def test_ml_score_nan_probability_stays_failed(tmp_path, monkeypatch):
         row = present(workflow.claim(ctx, ("junk",)))
 
         def stage(_ctx, _ch):
-            ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp)
+            ml_scorer.score(cfg, _bank(), decision_store.index_of([], []), WORDS, inp)
             return workflow.Done()
 
         outcome = workflow.work(ctx, row, stage)
@@ -1455,11 +1559,11 @@ def test_semantic_match_other_own_cold_start_global_empty_and_page_linear():
     assert g_hit is not None
     assert not g_hit.own_series
 
-    # 6. Page linear probe triggers on 'page' only, never on 'block', and works on empty (0, 0) bank
+    # 6. Leaf linear probe triggers on 'leaf' only, never on 'block', and works on empty (0, 0) bank
     empty_bank = _make_semantic_bank([])
     spec_high = ml_scorer.SemanticSpec("clip_v2", CLIP_SHA, np.array([4.0, 0.0, 0.0, 0.0], dtype=np.float32), 0.0)
     assert ml_scorer.semantic_match(q, "MySeries", "block", empty_bank, spec_high) is None
-    page_hit = ml_scorer.semantic_match(q, "MySeries", "page", empty_bank, spec_high)
+    page_hit = ml_scorer.semantic_match(q, "MySeries", "leaf", empty_bank, spec_high)
     assert page_hit is not None
     assert not page_hit.own_series
     assert page_hit.cited == []
@@ -1467,7 +1571,7 @@ def test_semantic_match_other_own_cold_start_global_empty_and_page_linear():
 
     # 7. Wrong embedding dim raises ValueError
     with pytest.raises(ValueError, match="invalid CLIP embedding shape"):
-        ml_scorer.semantic_match(np.array([1.0, 0.0], dtype=np.float32), "MySeries", "page", empty_bank, spec_zero)
+        ml_scorer.semantic_match(np.array([1.0, 0.0], dtype=np.float32), "MySeries", "leaf", empty_bank, spec_zero)
 
 
 @budget(load="db")

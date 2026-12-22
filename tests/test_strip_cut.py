@@ -30,9 +30,8 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.convert import tools
-from manga_pipeline.junk import candidates, ml_features, ocr, redecide, review_run, store, strip_units
+from manga_pipeline.junk import candidates, ocr, redecide, review_run, store, strip_units
 from manga_pipeline.stages import convert
-from scripts import train_junk_ml
 
 from tests.builders import add_series, config_file
 from tests.fakes import convert as fake_convert
@@ -1234,52 +1233,10 @@ def _decided_folders(world) -> list[str]:
     return sorted(p.name for p in decided_root.iterdir()) if decided_root.is_dir() else []
 
 
+@pytest.mark.skip(reason="deleted in Phase 7 with strip_cut.py (D33)")
 @budget(load="db", seconds=60)
-def test_decide_writes_decided_images_with_ocr_text_and_strip_position(world, monkeypatch):
-    """`cut-strip --decide` runs batched OCR on new blocks, writes decided images, and feeds train_junk_ml.prep_row."""
-    card = _textured_block(201, 200, 300)
-    s1 = Image.new("RGB", (200, 1000), (255, 255, 255))
-    s1.paste(card, (0, 0))
-    s1.paste(_textured_block(202, 200, 660), (0, 340))
-    s2 = Image.new("RGB", (200, 1000), (255, 255, 255))
-    s2.paste(_textured_block(203, 200, 960), (0, 40))
-    row, _ = _seed_strip_file(world, [("001.avif", _avif_bytes(s1)), ("002.avif", _avif_bytes(s2))])
-
-    seen_sizes: list[tuple[int, int]] = []
-
-    def fake_ocr(ims, _dev, _workers):
-        seen_sizes.extend(im.size for im in ims)
-        return ["join our discord" for _ in ims]
-
-    monkeypatch.setattr(ocr, "texts", fake_ocr)
-    cut_run(world, row["id"], "head:340", decide=True)
-    assert seen_sizes == [(200, 300)], "OCR must receive the exact new block crop"
-    ((dec_id, folder_name),) = world.rows("SELECT id, images FROM junk_decision")
-    assert isinstance(folder_name, str)
-    assert folder_name
-    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
-    folder_path = decided_root / folder_name
-    assert (folder_path / "unit.png").is_file()
-    assert (folder_path / "context.png").is_file()
-    info = candidates.read_info(folder_path)
-    assert info == {
-        "series": SERIES,
-        "kind": "block",
-        "reason": strip_cut.SOURCE,
-        "text": "join our discord",
-        "chapters": 1,
-        "position": {"where": "head", "rows": [0, 300], "height": 2000},
-        "removed": [],
-        "cited": [],
-    }
-    prepped = train_junk_ml.prep_row(db.row(id=dec_id, images=folder_name), decided_root)
-    assert prepped is not None
-    assert prepped.unit.has_info is True
-    assert prepped.unit.where == "head"
-    assert prepped.unit.text == "join our discord"
-    assert prepped.unit.rows == (0, 300)
-    assert prepped.unit.chapters == 1
-    assert ml_features.scorable("block", prepped.unit.rows[1] - prepped.unit.rows[0], rest=False) is True
+def test_decide_writes_decided_images_with_ocr_text_and_strip_position():
+    """Deleted in Phase 7 with `strip_cut.py` (D33)."""
 
 
 @budget(load="db", seconds=60)

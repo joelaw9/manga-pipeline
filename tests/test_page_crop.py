@@ -24,8 +24,7 @@ from manga_pipeline import (
     rewrite,
     workflow,
 )
-from manga_pipeline.junk import candidates, chapter_scan, ocr, page_units, redecide, review_run, store
-from scripts import train_junk_ml
+from manga_pipeline.junk import candidates, ocr, page_units, redecide, review_run, store
 
 from tests.builders import add_series, config_file
 from tests.test_page_removal import put_decision
@@ -427,78 +426,10 @@ def test_disallowed_format_refused_before_kavita_and_copy(world, monkeypatch, ki
 # ---------------------------------------------------------------- --decide & end-to-end teaching
 
 
+@pytest.mark.skip(reason="deleted in Phase 7 with page_crop.py (D33)")
 @budget(load="db", seconds=60)
-def test_decide_writes_band_decision_and_later_download_crops_band_at_junk(world, tmp_path):
-    """--decide records 1 band decision; a later download tall page with that band crops it in scan_pages + decide."""
-    normal = _textured(41, 400, 560)
-    banded = _banded_page((400, 560), bottom_band=(140, 30, 42), art_seed=43)
-    members = [("001.avif", _avif(normal)), ("002.avif", _avif(banded)), ("003.avif", _avif(_textured(44, 400, 560)))]
-    row, _ = _seed_page_file(world, members)
-
-    lines = crop_run(world, row["id"], "1:bottom:575", decide=True)
-    assert any("recorded band junk decision" in ln for ln in lines), lines
-    ((act_id, cmd),) = world.rows("SELECT id, command FROM junk_act")
-    assert cmd.startswith(f"rewrite crop-page {row['id']}"), cmd
-    assert any(f"junk act {act_id}: undo it with junk undo {act_id}" == ln for ln in lines), lines
-    ((kind, verdict, decider, source, imgs),) = world.rows(
-        "SELECT kind, verdict, decider, source, images FROM junk_decision"
-    )
-    assert (kind, verdict, decider, source) == ("band", "junk", "human", page_crop.SOURCE)
-    assert isinstance(imgs, str), "band decision must record its decided image folder"
-    assert imgs, "band decision folder name must be non-empty"
-    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
-    folder_path = decided_root / imgs
-    assert (folder_path / "unit.png").is_file()
-    assert (folder_path / "context.png").is_file()
-    expected_band = page_units.find_band(banded, 1.4, "bottom")
-    assert expected_band is not None
-    info = candidates.read_info(folder_path)
-    assert info == {
-        "series": SERIES,
-        "kind": "band",
-        "reason": page_crop.SOURCE,
-        "text": "",
-        "chapters": 1,
-        "position": {"page": 1, "where": "bottom", "box": list(expected_band["box"])},
-        "removed": [],
-        "cited": [],
-    }
-    ((dec_id,),) = world.rows("SELECT id FROM junk_decision")
-    prepped = train_junk_ml.prep_row(db.row(id=dec_id, images=imgs), decided_root)
-    assert prepped is not None
-    assert prepped.unit.has_info is True
-    assert prepped.unit.where == "bottom"
-    assert prepped.unit.text == ""
-    bx0, by0, bx1, by1 = expected_band["box"]
-    assert (prepped.unit.pix.width, prepped.unit.pix.height) == (bx1 - bx0, by1 - by0)
-    assert world.rows("SELECT chapter_id FROM junk_offer") == [], "no junk_offer written"
-
-    # End-to-end: a later download carrying a tall page with the same bottom credit band
-    dl_dir = tmp_path / "dl_ch2"
-    dl_dir.mkdir()
-    dl_pages = [
-        _textured(45, 400, 560),
-        _banded_page((400, 560), bottom_band=(140, 30, 42), art_seed=46),  # same credit band seed=42
-        _textured(47, 400, 560),
-    ]
-    paths = []
-    names_ = []
-    sizes = []
-    for i, im in enumerate(dl_pages):
-        p = dl_dir / f"{i + 1:03d}.png"
-        im.save(p, "PNG")
-        paths.append(p)
-        names_.append(p.name)
-        sizes.append(im.size)
-
-    with closing(db.connect(world.cfg)) as conn:
-        aspects, _ = chapter_scan.page_aspects(conn, row["series_id"], sizes)
-        sc = chapter_scan.scan_pages(chapter_scan.Extracted(paths, names_, sizes), [False, False, False], aspects, {})
-        decisions = store.Decisions(conn, SERIES)
-        res = page_units.decide(sc, lambda k, text: decisions.decide(k, store.parse_key(k, text)))
-    assert len(res["edit"]["bands"]) == 1, f"expected band cropped on later download, got {res['edit']}"
-    assert res["edit"]["bands"][0]["page"] == 1
-    assert res["edit"]["bands"][0]["box"][3] < 730
+def test_decide_writes_band_decision_and_later_download_crops_band_at_junk():
+    """Deleted in Phase 7 with `page_crop.py` (D33)."""
 
 
 @budget(load="db", seconds=60)

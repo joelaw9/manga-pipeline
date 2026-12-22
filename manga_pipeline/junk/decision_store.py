@@ -192,7 +192,9 @@ class _SearchGeometry(NamedTuple):
     pad_bottom: int = 0
 
 
-class _BinnedSig(NamedTuple):
+class BinnedSig(NamedTuple):
+    """1 active signature entry stored in `Index._sig_bins` (includes ML rows)."""
+
     row: DecisionRow
     sig: images.Signature
     series_key: str
@@ -391,7 +393,7 @@ class Index:
         self.by_id: dict[int, DecisionRow] = {d.id: d for d in decisions}
         self._own_sigs: dict[str, list[tuple[DecisionRow, images.Signature]]] = {}
         self._all_sigs: list[tuple[DecisionRow, images.Signature]] = []
-        self._sig_bins: dict[tuple[int, int], list[_BinnedSig]] = {}
+        self._sig_bins: dict[tuple[int, int], list[BinnedSig]] = {}
         self._own_wordings: dict[str, list[keys.WordingEntry]] = {}
         self._other_wording_entries: list[keys.WordingEntry] = []
         self._other_wording_len: dict[int, int] = {}
@@ -422,7 +424,7 @@ class Index:
             self._own_sigs.setdefault(row.series_key, []).append((row, sig))
             self._all_sigs.append((row, sig))
             b = _aspect_bin(sig[1])
-            self._sig_bins.setdefault((len(sig[0]), b), []).append(_BinnedSig(row, sig, row.series_key, row.nature))
+            self._sig_bins.setdefault((len(sig[0]), b), []).append(BinnedSig(row, sig, row.series_key, row.nature))
             return
         if key_kind == "wording":
             if unit_height is None:
@@ -490,7 +492,7 @@ class Index:
         """Return active own-series `search` templates keyed by `template_id`."""
         return dict(self._own_search.get(series_key, {}))
 
-    def binned_sigs(self, tiles: int, aspect: float) -> list[_BinnedSig]:
+    def binned_sigs(self, tiles: int, aspect: float) -> list[BinnedSig]:
         """Return binned signature entries matching `tiles` in `aspect`'s bin and neighbours."""
         b = _aspect_bin(aspect)
         return [e for n in (b - 1, b, b + 1) for e in self._sig_bins.get((tiles, n), [])]
