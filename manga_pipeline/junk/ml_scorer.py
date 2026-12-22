@@ -26,7 +26,7 @@ from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
 from manga_pipeline import config, db, errors
-from manga_pipeline.junk import decision_store, ml_features, ocr, store
+from manga_pipeline.junk import decision_store, ml_features, ocr
 
 log = logging.getLogger(__name__)
 
@@ -85,19 +85,20 @@ class Manifest(TypedDict):
 
 
 class ScoreInput(NamedTuple):
-    """Inputs needed to score 1 undecided candidate unit."""
+    """Inputs needed to score 1 undecided candidate unit (v3, D6.2; optional precomputed `emb`)."""
 
-    kind: str
+    unit_kind: str
     key: str
     series_key: str
     rgb: NDArray[np.uint8]
-    where: str
-    is_joined: bool
+    zone: str
+    page_end: str | None
     text: str
-    rows: tuple[int, int] | None  # a strip unit's [start, end); None: a page unit
+    rows: tuple[int, int] | None  # a strip block's [start, end); None: a leaf or page_end unit
     height: int | None  # the chapter strip's rows; None: not known
     removed: Sequence[tuple[int, int]]  # the removed ranges its context shows
     chapters: int | None  # the chapters showing it (None: not known)
+    emb: NDArray[np.float32] | None = None
 
 
 class Score(NamedTuple):
@@ -341,7 +342,7 @@ def lin_prob(emb: NDArray[np.float32], lin_w: NDArray[np.float32], lin_b: float)
 def _semantic_knn_hits(
     emb: NDArray[np.float32],
     series_key: str,
-    bank: store.EmbeddingBank,
+    bank: decision_store.EmbeddingBank,
 ) -> tuple[list[str], list[int], bool]:
     """Evaluate other-series and own-series CLIP kNN candidate triggers against `bank`."""
     reasons: list[str] = []
@@ -391,7 +392,7 @@ def semantic_match(
     emb: NDArray[np.float32],
     series_key: str,
     kind: str,
-    bank: store.EmbeddingBank,
+    bank: decision_store.EmbeddingBank,
     spec: SemanticSpec,
 ) -> SemanticHit | None:
     """Evaluate semantic CLIP candidate triggers on 1 undecided unit; pure over embedding, bank, and linear probe."""
@@ -406,7 +407,7 @@ def semantic_match(
             msg = f"CLIP embedding dim {emb.shape[0]} != bank dim {bank.matrix.shape[1]}"
             raise ValueError(msg)
         reasons, cited, own_series = _semantic_knn_hits(emb, series_key, bank)
-    if kind in ("page", "leaf"):
+    if kind == "leaf":
         prob = lin_prob(emb, spec.lin_w, spec.lin_b)
         if prob >= SEMANTIC_PAGE_LIN_MIN:
             reasons.append(f"CLIP linear score {prob:.3f} ({spec.model_id})")
@@ -714,8 +715,8 @@ def head_row(
 
 def score(
     cfg: config.Config,
-    bank: store.EmbeddingBank,
-    index: store.Index,
+    bank: decision_store.EmbeddingBank,
+    index: decision_store.Index,
     words: ocr.WordLists,
     inp: ScoreInput,
 ) -> Score:
@@ -726,13 +727,19 @@ def score(
             f"embedding bank has {bank.matrix.shape[0]} row(s) (< {MIN_BANK}) for CLIP {b.manifest['clip_sha256'][:12]}"
         )
         raise errors.Unreachable(SERVICE, msg)
-    try:
-        emb = embed(b, inp.rgb)
-    except _ORT_ERRORS as e:
-        raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
-    phash = ml_features.phash_features(inp.kind, inp.key, inp.series_key, index)
+    if inp.emb is not None:
+        if inp.emb.ndim != 1 or inp.emb.shape != b.lin_w.shape or not np.all(np.isfinite(inp.emb)):
+            msg = f"invalid precomputed CLIP embedding shape {inp.emb.shape} for linear weights {b.lin_w.shape}"
+            raise ValueError(msg)
+        emb = inp.emb.astype(np.float32, copy=False)
+    else:
+        try:
+            emb = embed(b, inp.rgb)
+        except _ORT_ERRORS as e:
+            raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
+    phash = ml_features.phash_features(inp.key, inp.series_key, index)
     tab = ml_features.tabular_vector(
-        ml_features.TabularInput(inp.kind, ml_features.pixels(inp.rgb), inp.where, inp.is_joined, inp.text, phash),
+        ml_features.TabularInput(inp.unit_kind, ml_features.pixels(inp.rgb), inp.zone, inp.page_end, inp.text, phash),
         words,
     )
     full = head_row(
