@@ -1482,3 +1482,66 @@ def test_spy_candidates_reads_spot_and_placement_from_lookup_extras(monkeypatch)
         "semantic_only": False,
     }
     assert spy.semantic_only == {unit_ident}
+
+
+@budget(30.0, load="pool")
+def test_e2e_keep_series_decisions_aligns_prod_rules_key_and_override(tmp_path, monkeypatch):
+    """keep_series_decisions=True aligns admitted rules_key + override to prod_rules_key so kept decisions match."""
+    reg_dir, _ = _archive_synthetic_credit_pack(
+        tmp_path / "pack", with_credit=True, must_catch_page=3, clear_oracle=True
+    )
+    captured: dict[str, object] = {}
+    orig_align = e2e_regression.align_prod_rules_keys
+
+    def spy_align(cfg, selected, s2p, p2s):
+        out = orig_align(cfg, selected, s2p, p2s)
+        captured["s2p"] = dict(out)
+        captured["override_exists"] = (Path(cfg["paths"]["naming_overrides"]) / "Old Rules Key.yaml").is_file()
+        with closing(db.connect(cfg)) as conn:
+            captured["rules_key"] = str(db.one_row(conn, "SELECT rules_key FROM series")["rules_key"])
+        return out
+
+    monkeypatch.setattr(e2e_regression, "align_prod_rules_keys", spy_align)
+    rep = e2e_regression.run_e2e(
+        reg_dir,
+        base_cfg(),
+        e2e_regression.RunOptions(
+            pack="diverse",
+            ml_model="",
+            fast_convert=True,
+            keep_series_decisions=True,
+            db_name=f"mp_test_e2e_kpd_{os.getpid()}",
+            enforce_network_guard=False,
+        ),
+    )
+    assert rep["passed"] is True
+    assert rep.get("paused") is not True
+    assert rep["series"][0]["junk"] == 1
+    assert rep["stage_times"]["process_rounds"][0]["open_candidates"] == 0
+    s2p = captured["s2p"]
+    assert isinstance(s2p, dict)
+    assert "Old Rules Key" in s2p
+    assert "The Brand New Thing" not in s2p
+    assert captured["override_exists"] is True
+    assert captured["rules_key"] == "Old Rules Key"
+
+
+@budget(load="db")
+def test_run_claude_review_allow_unsure_behavior(tmp_path, monkeypatch):
+    """run_claude_review returns cleanly on unsure questions when allow_unsure=True, else raises."""
+    cfg = builders.site_cfg(tmp_path / "site")
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            """INSERT INTO question (
+                series_key, key_kind, key_value, reasons, folder, unsure, reviews, created_at, meta
+            ) VALUES ('Series A', 'signature', '0f0f0f0f0f0f0f0f|0.7', '["keyword"]', 'f1', TRUE, 1,
+                      '2026-01-01T00:00:00Z', '{}'::jsonb)"""
+        )
+
+    class _OkProc:
+        returncode = 0
+
+    monkeypatch.setattr(e2e_regression.subprocess, "run", lambda *_a, **_kw: _OkProc())
+    e2e_regression.run_claude_review(cfg, tmp_path / "config.yaml", "tok", allow_unsure=True)
+    with pytest.raises(e2e_regression.E2EAssertionError, match="unsure/stuck"):
+        e2e_regression.run_claude_review(cfg, tmp_path / "config.yaml", "tok", allow_unsure=False)

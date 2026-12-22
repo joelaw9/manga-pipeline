@@ -845,7 +845,13 @@ def _resolve_candidates_oracle(conn: db.Connection, _cfg: config.Config, ostate:
         raise UnmatchedCandidateError(msg)
 
 
-def _run_claude_review(cfg: config.Config, cfg_path: Path, token: str) -> None:
+def run_claude_review(
+    cfg: config.Config,
+    cfg_path: Path,
+    token: str,
+    *,
+    allow_unsure: bool = False,
+) -> None:
     """Invoke `python -m manga_pipeline.cli --config <cfg_path> junk review` and check for unsure/stuck outcomes."""
     prefix = f"{config.ENV_PREFIX}_"
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(prefix)} | {TOKEN_ENV: token}
@@ -867,6 +873,9 @@ def _run_claude_review(cfg: config.Config, cfg_path: Path, token: str) -> None:
             (limit,),
         ).fetchall()
     if stuck:
+        if allow_unsure:
+            _log(f"junk review left {len(stuck)} unsure/stuck question(s) for human review")
+            return
         sample = [dict(r) for r in stuck[:5]]
         msg = f"junk review left {len(stuck)} unsure/stuck question(s): {sample}"
         raise E2EAssertionError(msg)
@@ -1811,6 +1820,8 @@ def _run_intake_phase(
     fakes: _Fakes,
     selected: Sequence[Mapping[str, Any]],
     timings: StageTimings,
+    *,
+    keep_series_decisions: bool = False,
 ) -> tuple[dict[str, int], dict[int, int]]:
     """Run `intake`, assert all series admitted + overrides pre-staged + chapters at junk/ready."""
     t_stage = time.monotonic()
@@ -1866,7 +1877,79 @@ def _run_intake_phase(
             msg = f"chapters did not reach junk/ready after intake: {[dict(r) for r in bad_intake[:5]]}"
             raise E2EAssertionError(msg)
 
-    return scratch_to_prod, prod_to_scratch_sid
+    return (
+        align_prod_rules_keys(cfg, selected, scratch_to_prod, prod_to_scratch_sid)
+        if keep_series_decisions
+        else scratch_to_prod,
+        prod_to_scratch_sid,
+    )
+
+
+def _rules_key_targets(
+    selected: Sequence[Mapping[str, Any]],
+    scratch_to_prod: Mapping[str, int],
+    prod_to_scratch_sid: Mapping[int, int],
+) -> list[tuple[int, int, str, str, bool]]:
+    prod_to_scratch_rk = {prod_sid: rk for rk, prod_sid in scratch_to_prod.items()}
+    targets: list[tuple[int, int, str, str, bool]] = []
+    seen_prod_rks: dict[str, int] = {}
+    for entry in selected:
+        prod_sid = int(entry["prod_series_id"])
+        prod_rk = str(entry["prod_rules_key"])
+        if prod_rk in seen_prod_rks:
+            msg = f"prod_rules_key collision between s{seen_prod_rks[prod_rk]} and s{prod_sid}: {prod_rk!r}"
+            raise E2EAssertionError(msg)
+        seen_prod_rks[prod_rk] = prod_sid
+        targets.append(
+            (
+                prod_sid,
+                prod_to_scratch_sid[prod_sid],
+                prod_to_scratch_rk[prod_sid],
+                prod_rk,
+                bool(entry.get("has_override")),
+            )
+        )
+    return targets
+
+
+def align_prod_rules_keys(
+    cfg: config.Config,
+    selected: Sequence[Mapping[str, Any]],
+    scratch_to_prod: Mapping[str, int],
+    prod_to_scratch_sid: Mapping[int, int],
+) -> dict[str, int]:
+    """Align admitted `series.rules_key` values to archived `prod_rules_key` so kept decisions match."""
+    targets = _rules_key_targets(selected, scratch_to_prod, prod_to_scratch_sid)
+    to_change = [(ps, ss, srk, prk, ov) for ps, ss, srk, prk, ov in targets if srk != prk]
+    if to_change:
+        all_prod_rks = [prk for _ps, _ss, _srk, prk, _ov in targets]
+        selected_sids = [ss for _ps, ss, _srk, _prk, _ov in targets]
+        with closing(db.connect(cfg)) as conn:
+            clash = conn.execute(
+                "SELECT id, rules_key FROM series WHERE rules_key = ANY(%s) AND NOT (id = ANY(%s))",
+                (all_prod_rks, selected_sids),
+            ).fetchall()
+            if clash:
+                msg = f"prod_rules_key collides with unselected series: {[dict(r) for r in clash]}"
+                raise E2EAssertionError(msg)
+            with db.transaction(conn):
+                for _ps, ss, _srk, _prk, _ov in to_change:
+                    conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (f"__e2e_align_{ss}", ss))
+                for _ps, ss, _srk, prk, _ov in to_change:
+                    conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (prk, ss))
+
+        overrides_dir = config.abs_path(cfg["paths"]["naming_overrides"])
+        for _ps, _ss, srk, prk, has_ov in to_change:
+            src_ov = overrides_dir / f"{srk}.yaml"
+            if has_ov and src_ov.is_file():
+                shutil.copy2(src_ov, overrides_dir / f"{prk}.yaml")
+
+    removed_rks = {srk for _ps, _ss, srk, _prk, _ov in to_change}
+    aligned_s2p = {rk: ps for rk, ps in scratch_to_prod.items() if rk not in removed_rks} | {
+        prk: ps for ps, _ss, _srk, prk, _ov in targets
+    }
+    _log(f"Aligned rules_key for {len(to_change)}/{len(targets)} series to prod_rules_key")
+    return aligned_s2p
 
 
 def _verify_layouts(
@@ -1970,7 +2053,12 @@ def run_process_phase(pctx: ProcessCtx) -> tuple[int, bool]:
                 if pctx.opts.use_claude:
                     assert pctx.opts.claude_token is not None
                     prev_reviewable_sig = reviewable_sig
-                    _run_claude_review(pctx.cfg, pctx.cfg_path, pctx.opts.claude_token)
+                    run_claude_review(
+                        pctx.cfg,
+                        pctx.cfg_path,
+                        pctx.opts.claude_token,
+                        allow_unsure=pctx.opts.stop_for_human,
+                    )
                 else:
                     _resolve_candidates_oracle(conn, pctx.cfg, pctx.ostate)
                 r_elapsed = round(time.monotonic() - r_t0, 2)
@@ -2469,7 +2557,9 @@ def run_e2e(
         conv_ctx = _fast_convert_patch() if opts.fast_convert else nullcontext()
         with net_ctx, conv_ctx, spy_candidates(spy), _workflow_progress_logging():
             if saved is None:
-                s2p, p2s = _run_intake_phase(cfg, fakes, prep.selected, timings)
+                s2p, p2s = _run_intake_phase(
+                    cfg, fakes, prep.selected, timings, keep_series_decisions=opts.keep_series_decisions
+                )
                 id_maps = _IdMaps(s2p, p2s, fakes.suw_ch_to_pf)
                 _save_resume_state(scratch_dir, regression_dir, prep, fakes, id_maps)
             ostate = OracleState(prep.oracle_data, id_maps.scratch_to_prod, set(), opts.record_oracle_path)
