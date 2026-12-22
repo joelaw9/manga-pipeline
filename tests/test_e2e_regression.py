@@ -643,19 +643,22 @@ def test_e2e_main_writes_markdown_and_json_reports_on_pass_and_fail(tmp_path, mo
 
 @budget(load="db")
 def test_check_semantic_only_safety_rejects_non_held_ml_prediction(tmp_path):
-    """Any captured semantic_only key with a non-held ml_prediction outcome fails the safety check."""
+    """Only `nature='junk'` semantic_only keys with a non-held outcome fail the safety check."""
     cfg = builders.site_cfg(tmp_path)
-    key = "0f0f0f0f0f0f0f0f|0.7"
+    key_keep = "0f0f0f0f0f0f0f0f|0.7"
+    key_junk = "0f0f0f0f0f0f0f0e|0.7"
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
             conn.execute(
                 """INSERT INTO ml_prediction
                     (series_key, key_kind, key_value, model_id, prob, nature, outcome, chapter, predicted_at)
-                VALUES (%s, 'signature', %s, 'clip_b32_v2', 0.05, 'content', 'acted', 1, '2026-01-01T00:00:00Z')""",
-                ("Series A", key),
+                VALUES (%s, 'signature', %s, 'clip_b32_v2', 0.05, 'content', 'acted', 1, '2026-01-01T00:00:00Z'),
+                       (%s, 'signature', %s, 'clip_b32_v2', 0.99, 'junk', 'acted', 1, '2026-01-01T00:00:00Z')""",
+                ("Series A", key_keep, "Series A", key_junk),
             )
+        e2e_regression.check_semantic_only_safety(conn, {("Series A", "signature", key_keep)})
         with pytest.raises(e2e_regression.E2EAssertionError, match="non-held ML prediction"):
-            e2e_regression.check_semantic_only_safety(conn, {("Series A", "signature", key)})
+            e2e_regression.check_semantic_only_safety(conn, {("Series A", "signature", key_junk)})
 
 
 @budget(load="db")

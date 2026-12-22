@@ -2032,6 +2032,7 @@ def test_pass1_skips_semantic_lookup_and_pass2_writes_d58_info_json(site, monkey
         )
 
     monkeypatch.setattr(ml_scorer, "make_semantic_lookup", fake_lookup)
+    monkeypatch.setattr(ml_scorer, "score", lambda *_a, **_kw: ml_scorer.Score(0.5, None))
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))

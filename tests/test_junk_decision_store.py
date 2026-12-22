@@ -136,9 +136,10 @@ def test_upsert_option_a_free_leaf_kept_block_and_supersede(tmp_path):
         assert r2.decision_id is not None
         assert r2.kept_decision_ids == (r1.decision_id,)
         assert [k.key_value for k in r2.kept_keys] == [SIG_B]
-        assert {k.key_kind for k in r2.written_keys} == {"signature", "wording"}
-        assert SIG_A in {k.key_value for k in r2.written_keys}
-        assert SIG_B not in {k.key_value for k in r2.written_keys}
+        r2_keys = decision_store.keys_of(conn, r2.decision_id)
+        assert {k.key_kind for k in r2_keys} == {"signature", "wording"}
+        assert SIG_A in {k.key_value for k in r2_keys}
+        assert SIG_B not in {k.key_value for k in r2_keys}
 
         # ML write holding SIG_C + extra SIG_X superseded by human writing only SIG_C -> extra key NOT copied.
         sig_x = _sig(0x5555_AAAA_9988_7766, aspect=0.7)
@@ -453,7 +454,6 @@ def test_agreement_precedence_and_near(tmp_path):
         assert prec is not None
         assert prec.row.id == ids["content_word"]
         assert prec.row.nature == "content"
-        assert [r.id for r, _ in dec_s1.wording_size_mismatch(own_wording, 1000)] == [ids["content_word"]]
         leaf_hit = dec_s1.decide_unit("leaf", sig=images.sig_from_str(sig_h4))
         assert leaf_hit is not None
         assert leaf_hit.matched_by == "agreement"

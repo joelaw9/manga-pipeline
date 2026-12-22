@@ -78,6 +78,33 @@ class RunOptions(NamedTuple):
     write_nothing: bool = False
     max_rounds: int = MAX_ROUNDS
     offers: Sequence[offer.OfferRow] = ()
+    ml_score_fn: Callable[[ml_scorer.ScoreInput], ml_scorer.Score] | None = None
+    ml_auto_junk: bool = False
+    ml_retired_fn: Callable[[images.Signature], bool] | None = None
+    has_open_question_fn: Callable[[str], bool] | None = None
+
+
+class MlDecisionDraft(NamedTuple):
+    """1 ML Auto-JUNK decision staged by `run_chapter` with its `QuestionInfo` snapshot metadata."""
+
+    placeholder_id: int
+    unit_id: int
+    unit_kind: str
+    keys: tuple[decision_store.KeySpec, ...]
+    ground: str
+    zone: str
+    page_end: str | None
+    ocr_text: str
+    wording: str | None
+    unit_height: int | None
+    chapters: int
+    page: int
+    rows: tuple[int, int]
+    reasons: tuple[str, ...]
+    semantic_reasons: tuple[str, ...]
+    semantic_own_series: bool
+    cited: tuple[int, ...]
+    removed_ranges: tuple[question_store.QuestionRemovedRange, ...]
 
 
 class WaitingQuestion(NamedTuple):
@@ -146,6 +173,8 @@ class RunResult(NamedTuple):
     audit_files: tuple[tuple[Path, str], ...] = ()
     questions: tuple[WaitingQuestion, ...] = ()
     refused_offers: tuple[RefusedOffer, ...] = ()
+    ml_decisions: tuple[MlDecisionDraft, ...] = ()
+    ml_predictions: tuple[determine.MlPredictionDraft, ...] = ()
 
 
 @dataclass
@@ -179,6 +208,15 @@ class _LoopState:
     offered_by_id: dict[int, offer.OfferRow] = field(default_factory=dict)
     refused_offers: dict[int, RefusedOffer] = field(default_factory=dict)
     margined_leaves: dict[int, int] = field(default_factory=dict)
+    last_members_of: dict[int, list[int]] = field(default_factory=dict)
+    last_watermark_ids: frozenset[int] = field(default_factory=frozenset)
+    acted_ml_sigs: list[tuple[images.Signature, int]] = field(default_factory=list)
+    next_ml_placeholder_id: int = -1
+    ml_junk_acted: bool = False
+    ml_decisions: list[MlDecisionDraft] = field(default_factory=list)
+    ml_predictions: dict[tuple[str, str], determine.MlPredictionDraft] = field(default_factory=dict)
+    first_pass_keeps: list[determine.MlScoreCandidate] = field(default_factory=list)
+    ml_score_cache: dict[tuple[int, tuple[tuple[int, int], ...]], ml_scorer.Score] = field(default_factory=dict)
 
 
 def overlay_start_id(seg: segment.SegmentResult) -> int:
@@ -457,6 +495,13 @@ def _attach_offers(
     return units, offered_by_id, invalid
 
 
+def cause_label(cause: edit_mod.Cause | edit_mod.MergeCause | edit_mod.DivideCause) -> str:
+    """Return the `removed ... <label>` text for an edit op cause (`"ml"` for negative placeholders)."""
+    if cause["kind"] != "unit" or cause["decision"] is None:
+        return cause["kind"]
+    return "ml" if cause["decision"] < 0 else f"decision {cause['decision']}"
+
+
 def _removed_ranges_for_context(state: _LoopState) -> tuple[question_store.QuestionRemovedRange, ...]:
     out: list[question_store.QuestionRemovedRange] = []
     for op in state.all_ops:
@@ -466,26 +511,96 @@ def _removed_ranges_for_context(state: _LoopState) -> tuple[question_store.Quest
                 continue
             r0 = lp["top"] + round(op["rows"][0] * lp["th"] / lp["h"])
             r1 = lp["top"] + round(op["rows"][1] * lp["th"] / lp["h"])
-            cause = op["cause"]
-            label = (
-                f"decision {cause['decision']}"
-                if cause["kind"] == "unit" and cause["decision"] is not None
-                else cause["kind"]
-            )
-            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {label}"})
+            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {cause_label(op['cause'])}"})
         elif op["op"] == "remove_page":
             lp = next((p for p in state.seg.cv.pages if p["page"] == op["page"]), None)
             if lp is None:
                 continue
             r0, r1 = lp["top"], lp["top"] + lp["th"]
-            cause = op["cause"]
-            label = (
-                f"decision {cause['decision']}"
-                if cause["kind"] == "unit" and cause["decision"] is not None
-                else cause["kind"]
-            )
-            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {label}"})
+            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {cause_label(op['cause'])}"})
     return tuple(out)
+
+
+class UnitRenderTarget(NamedTuple):
+    """Geometry and removed ranges needed to render 1 unit's `unit.png` (and optional `context.png`)."""
+
+    unit_kind: str
+    page: int
+    rows: tuple[int, int]
+    box: tuple[int, int, int, int] | None
+    removed_ranges: Sequence[question_store.QuestionRemovedRange]
+
+
+def render_canvas_rows(cv: canvas.Canvas, lo: int, hi: int) -> Image.Image:
+    """Render canvas rows `[lo, hi)` at `cv.width` onto a white RGB image."""
+    out = Image.new("RGB", (max(1, cv.width), max(1, hi - lo)), "white")
+    for lp in cv.pages:
+        ptop = lp["top"]
+        pbot = ptop + lp["th"]
+        if pbot <= lo or ptop >= hi or lp["th"] <= 0:
+            continue
+        im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        if im.width != cv.width or im.height != lp["th"]:
+            im = im.resize((cv.width, lp["th"]))
+        y0 = max(lo, ptop) - ptop
+        y1 = min(hi, pbot) - ptop
+        if y1 > y0:
+            out.paste(im.crop((0, y0, cv.width, y1)), (0, max(lo, ptop) - lo))
+    return out
+
+
+def render_unit_image(chapter_id: int | None, cv: canvas.Canvas, target: UnitRenderTarget) -> Image.Image:
+    """Render 1 unit's `unit.png` image without building `context.png` (used by ML scoring)."""
+    if target.box is not None or (cv.layout == "pages" and target.unit_kind == "leaf"):
+        lp = next((p for p in cv.pages if p["page"] == target.page), None)
+        if lp is None:
+            msg = f"chapter {chapter_id}: page {target.page} not in canvas"
+            raise ValueError(msg)
+        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        if target.box is not None:
+            x0, y0, x1, y1 = target.box
+            return page_im.crop((x0, y0, x1, y1))
+        return question_store.wash_canvas_ranges(page_im, lp, target.removed_ranges)
+    r0, r1 = target.rows
+    if r1 <= r0:
+        return Image.new("RGB", (max(1, cv.width), 1), "white")
+    return render_canvas_rows(cv, max(0, r0), min(cv.height, r1))
+
+
+def render_unit_and_context(
+    chapter_id: int | None,
+    cv: canvas.Canvas,
+    target: UnitRenderTarget,
+) -> tuple[Image.Image, Image.Image]:
+    """Render `(unit.png, context.png)` on the edited-so-far canvas."""
+    if target.box is not None or (cv.layout == "pages" and target.unit_kind == "leaf"):
+        lp = next((p for p in cv.pages if p["page"] == target.page), None)
+        if lp is None:
+            msg = f"chapter {chapter_id}: page {target.page} not in canvas"
+            raise ValueError(msg)
+        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
+        if target.box is not None:
+            x0, y0, x1, y1 = target.box
+            unit_im = page_im.crop((x0, y0, x1, y1))
+            context_im = question_store.render_page_context(
+                cv, target.page, target.box, page_im=page_im, removed=target.removed_ranges
+            )
+            return unit_im, context_im
+        unit_im = question_store.wash_canvas_ranges(page_im, lp, target.removed_ranges)
+        context_im = question_store.render_page_context(cv, target.page, page_im=page_im, removed=target.removed_ranges)
+        return unit_im, context_im
+    r0, r1 = target.rows
+    lo = max(0, r0 - question_store.CONTEXT_PX)
+    hi = min(cv.height, r1 + question_store.CONTEXT_PX)
+    if hi <= lo:
+        unit_im = Image.new("RGB", (max(1, cv.width), 1), "white")
+        return unit_im, unit_im
+    ctx_strip = render_canvas_rows(cv, lo, hi)
+    u_top = max(0, r0 - lo)
+    u_bot = max(u_top + 1, min(ctx_strip.height, r1 - lo))
+    unit_im = ctx_strip.crop((0, u_top, ctx_strip.width, u_bot))
+    context_im = question_store.render_strip_context(ctx_strip, (lo, hi), (r0, r1), target.removed_ranges)
+    return unit_im, context_im
 
 
 def _check_d18_offers(state: _LoopState, det: determine.DetermineResult) -> None:
@@ -867,6 +982,272 @@ def _record_round_outcomes(
     return new_taken, new_non_rep, added_judgement
 
 
+def _sole_block_sig(state: _LoopState, u: segment.Unit) -> str | None:
+    if u["kind"] != "leaf":
+        return None
+    block_id = state.margined_leaves.get(u["id"])
+    if block_id is None:
+        return None
+    blk = state.all_units_by_id.get(block_id)
+    return blk["signature"] if blk is not None else None
+
+
+def _propagate_ml_to_children(
+    uid: int,
+    j: propose_lookup.Judgement,
+    by_id: Mapping[int, segment.Unit],
+    members_of: Mapping[int, Sequence[int]],
+    judgements: dict[int, propose_lookup.Judgement],
+) -> None:
+    stack = list(members_of.get(uid, ()))
+    seen: set[int] = set()
+    while stack:
+        mid = stack.pop()
+        if mid in seen:
+            continue
+        seen.add(mid)
+        child = by_id.get(mid)
+        if child is None or child["kind"] != "block":
+            continue
+        if mid not in judgements:
+            judgements[mid] = j._replace(from_parent=uid)
+        stack.extend(members_of.get(mid, ()))
+
+
+def _apply_acted_ml_sigs(
+    state: _LoopState,
+    det: determine.DetermineResult,
+    members_of: Mapping[int, Sequence[int]],
+) -> None:
+    """Reuse existing acted ML placeholder ids symmetrically across round 1 and later rounds."""
+    if not state.acted_ml_sigs:
+        return
+    by_id = {u["id"]: u for u in state.active_units}
+    for u in state.active_units:
+        uid = u["id"]
+        if uid not in det.remaining_proposals or uid in det.judgements:
+            continue
+        pid = determine.match_acted_ml_sig(u["signature"], _sole_block_sig(state, u), state.acted_ml_sigs)
+        if pid is None:
+            continue
+        j = propose_lookup.Judgement(
+            nature="junk",
+            determiner=decision_store.ML,
+            decision_id=pid,
+            key_kind="signature",
+            matched_by="own",
+        )
+        det.judgements[uid] = j
+        del det.remaining_proposals[uid]
+        _propagate_ml_to_children(uid, j, by_id, members_of, det.judgements)
+
+
+def _note_ml_prediction(
+    preds: dict[tuple[str, str], determine.MlPredictionDraft],
+    draft: determine.MlPredictionDraft,
+) -> None:
+    """Keep the first prediction per `(key_kind, key_value)`; a `held` row gives way to a non-`held` one."""
+    key = (draft.key_kind, draft.key_value)
+    old = preds.get(key)
+    if old is None or (old.outcome == "held" and draft.outcome != "held"):
+        preds[key] = draft
+
+
+def _score_proposals_for_ml(
+    state: _LoopState,
+    removed_ranges: tuple[question_store.QuestionRemovedRange, ...],
+) -> list[determine.MlScoreCandidate]:
+    score_fn = state.opts.ml_score_fn
+    if score_fn is None or not state.final_proposals:
+        return []
+    by_id = {u["id"]: u for u in state.active_units}
+    removed_spans = tuple((r["start"], r["end"]) for r in removed_ranges)
+    uctx = determine.UnsafeJunkContext(
+        state.all_units_by_id,
+        state.last_members_of,
+        state.margined_leaves,
+        state.final_proposals,
+    )
+    out: list[determine.MlScoreCandidate] = []
+    for uid, prop in sorted(state.final_proposals.items()):
+        u = by_id.get(uid)
+        if u is None:
+            continue
+        ev = state.evidence_cache.get(uid)
+        v3_kind = determine.ml_eligible(
+            state.seg.cv,
+            u,
+            ev,
+            offered_ids=frozenset(state.offered_by_id),
+            has_open_question=state.opts.has_open_question_fn,
+        )
+        if v3_kind is None:
+            continue
+        wording = ev.wording if ev is not None else None
+        chapters = _sighting_chapters(state.opts, "signature", u["signature"], wording=wording)
+        cache_key = (uid, removed_spans)
+        cached = state.ml_score_cache.get(cache_key)
+        if cached is None:
+            page_idx = u["page_index"] if u["page_index"] is not None else (u["pages"][0]["page"] if u["pages"] else 0)
+            unit_im = render_unit_image(
+                state.opts.chapter_id,
+                state.seg.cv,
+                UnitRenderTarget(u["kind"], page_idx, u["rows"], None, removed_ranges),
+            )
+            rgb = np.asarray(question_store.fit_unit(unit_im).convert("RGB"), dtype=np.uint8)
+            emb = ml_scorer.decode_embedding(ev.clip_b64) if (ev is not None and ev.clip_b64 is not None) else None
+            inp = ml_scorer.ScoreInput(
+                unit_kind=v3_kind,
+                key=u["signature"],
+                series_key=state.opts.series_key,
+                rgb=rgb,
+                zone=u["zone"],
+                page_end=u["page_end"],
+                text=ev.ocr_text if ev is not None else "",
+                rows=u["rows"] if v3_kind == "block" else None,
+                height=state.seg.cv.height if v3_kind == "block" else None,
+                removed=removed_spans,
+                chapters=chapters,
+                emb=emb,
+            )
+            cached = score_fn(inp)
+            state.ml_score_cache[cache_key] = cached
+        sem_ev = _question_semantic_ev(state, uid, u, prop.reasons, ev)
+        out.append(
+            determine.MlScoreCandidate(
+                unit=u,
+                v3_kind=v3_kind,
+                proposal=prop,
+                score=cached,
+                chapters=chapters,
+                semantic_own_series=sem_ev.semantic_own_series if sem_ev is not None else False,
+                sole_block_sig=_sole_block_sig(state, u),
+                unsafe_junk=determine.is_unsafe_junk(u, prop, uctx),
+            )
+        )
+    return out
+
+
+def _flush_held_keeps(state: _LoopState) -> None:
+    for cand in state.first_pass_keeps:
+        key = ("signature", cand.unit["signature"])
+        if key not in state.ml_predictions:
+            state.ml_predictions[key] = determine.MlPredictionDraft(
+                "signature", cand.unit["signature"], cand.score.prob, "content", "held"
+            )
+
+
+def _apply_ml_junk_resolutions(
+    state: _LoopState,
+    j_res: determine.MlJunkResult,
+    removed_ranges: tuple[question_store.QuestionRemovedRange, ...],
+) -> None:
+    by_id = {u["id"]: u for u in state.active_units}
+    cand_by_uid = {d.unit_id: d for d in j_res.decisions}
+    for uid, j in j_res.judgements.items():
+        u = by_id[uid]
+        if uid in cand_by_uid:
+            d = cand_by_uid[uid]
+            ev = state.evidence_cache.get(uid)
+            prop = state.final_proposals[uid]
+            sem_ev = _question_semantic_ev(state, uid, u, prop.reasons, ev)
+            wording = ev.wording if ev is not None else None
+            page_idx = u["page_index"] if u["page_index"] is not None else (u["pages"][0]["page"] if u["pages"] else 0)
+            state.ml_decisions.append(
+                MlDecisionDraft(
+                    placeholder_id=d.placeholder_id,
+                    unit_id=uid,
+                    unit_kind=d.unit_kind,
+                    keys=d.keys,
+                    ground=u["ground"],
+                    zone=u["zone"],
+                    page_end=u["page_end"],
+                    ocr_text=ev.ocr_text if ev is not None else "",
+                    wording=wording,
+                    unit_height=ev.unit_height if ev is not None else None,
+                    chapters=_sighting_chapters(state.opts, "signature", u["signature"], wording=wording),
+                    page=page_idx,
+                    rows=u["rows"],
+                    reasons=prop.reasons,
+                    semantic_reasons=sem_ev.semantic_reasons if sem_ev is not None else (),
+                    semantic_own_series=sem_ev.semantic_own_series if sem_ev is not None else False,
+                    cited=sem_ev.semantic_cited if sem_ev is not None else (),
+                    removed_ranges=removed_ranges,
+                )
+            )
+        state.all_judgements[uid] = j
+        state.final_proposals.pop(uid, None)
+        _propagate_ml_to_children(uid, j, by_id, state.last_members_of, state.all_judgements)
+    out = outcome.resolve(
+        state.seg.cv,
+        state.active_units,
+        state.extras,
+        state.all_judgements,
+        outcome.ResolveOptions(
+            decisions=state.decisions,
+            watermark_ids=state.last_watermark_ids,
+            evidence=state.evidence_cache,
+            native_cache=state.native_cache,
+        ),
+    )
+    det_stub = determine.DetermineResult(
+        state.all_judgements,
+        {},
+        state.final_proposals,
+        frozenset(),
+        propose_lookup.RepeatingResult(tuple(state.last_repeating), state.credit_start, state.last_watermark_ids),
+    )
+    new_taken, new_non_rep, _ = _record_round_outcomes(state, det_stub, out)
+    if new_taken:
+        state.all_taken.extend(new_taken)
+        state.non_repeating_taken.extend(new_non_rep)
+        _retire_and_resegment(state, new_taken)
+
+
+def _maybe_run_ml(state: _LoopState) -> bool:
+    """Run Determiner 2 (ML gate) once deterministic rounds converge; return True to trigger 1 re-pass."""
+    if state.opts.ml_score_fn is None:
+        return False
+    if not state.final_proposals:
+        _flush_held_keeps(state)
+        return False
+    removed_ranges = _removed_ranges_for_context(state)
+    scored = _score_proposals_for_ml(state, removed_ranges)
+    if not state.ml_junk_acted:
+        state.first_pass_keeps = [c for c in scored if c.score.verdict == "keep"]
+        j_ctx = determine.MlJunkContext(
+            series_key=state.opts.series_key,
+            ml_auto_junk=state.opts.ml_auto_junk,
+            ml_retired_fn=state.opts.ml_retired_fn,
+            acted_ml_sigs=state.acted_ml_sigs,
+            next_placeholder_id=state.next_ml_placeholder_id,
+            chapter_id=state.opts.chapter_id,
+        )
+        j_res = determine.apply_ml_junk(j_ctx, scored)
+        for p in j_res.predictions:
+            _note_ml_prediction(state.ml_predictions, p)
+        state.acted_ml_sigs = list(j_res.acted_ml_sigs)
+        state.next_ml_placeholder_id = j_res.next_placeholder_id
+        if j_res.judgements:
+            _apply_ml_junk_resolutions(state, j_res, removed_ranges)
+            state.ml_junk_acted = True
+            return True
+    else:
+        for c in scored:
+            if c.score.verdict == "junk":
+                _note_ml_prediction(
+                    state.ml_predictions,
+                    determine.MlPredictionDraft("signature", c.unit["signature"], c.score.prob, "junk", "held"),
+                )
+    keep_preds, suppressed = determine.apply_ml_keep(state.opts.series_key, scored, chapter_id=state.opts.chapter_id)
+    for p in keep_preds:
+        _note_ml_prediction(state.ml_predictions, p)
+    for uid in suppressed:
+        state.final_proposals.pop(uid, None)
+    _flush_held_keeps(state)
+    return False
+
+
 def _run_round(state: _LoopState) -> bool:
     """Execute 1 propose -> determine -> outcome -> resegment round; return True if another round is needed."""
     opts = state.opts
@@ -894,14 +1275,17 @@ def _run_round(state: _LoopState) -> bool:
     )
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     state.margined_leaves.update(p_res.lookup.margined_leaves)
+    state.last_members_of = dict(p_res.lookup.members_of)
     det = determine.apply_rules(
         state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
     )
+    _apply_acted_ml_sigs(state, det, p_res.lookup.members_of)
     _check_d18_offers(state, det)
     state.evidence_cache.update(p_res.evidence)
     _accumulate_unique(state.last_sightings, state.seen_sightings, p_res.sightings)
     _accumulate_unique(state.last_repeating, state.seen_repeating, det.repeating.repeating_keys)
     state.known_repeating = list(dict.fromkeys([*state.known_repeating, *state.last_repeating]))
+    state.last_watermark_ids = det.repeating.watermark_unit_ids
     if det.repeating.credit_start is not None:
         state.credit_start = (
             det.repeating.credit_start
@@ -999,6 +1383,8 @@ def _d18_result(state: _LoopState, rounds_run: int) -> RunResult:
         reason=reason,
         questions=questions,
         refused_offers=tuple(state.refused_offers.values()),
+        ml_decisions=tuple(state.ml_decisions),
+        ml_predictions=tuple(state.ml_predictions.values()),
     )
 
 
@@ -1019,6 +1405,8 @@ def _waiting_result(state: _LoopState, rounds_run: int) -> RunResult:
         sightings=tuple(state.last_sightings),
         repeating_keys=tuple(state.last_repeating),
         questions=questions,
+        ml_decisions=tuple(state.ml_decisions),
+        ml_predictions=tuple(state.ml_predictions.values()),
     )
 
 
@@ -1055,6 +1443,8 @@ def _run_to_result(state: _LoopState, rounds_run: int) -> RunResult:
         sightings=tuple(state.last_sightings),
         repeating_keys=tuple(state.last_repeating),
         audit_files=audit_files,
+        ml_decisions=tuple(state.ml_decisions),
+        ml_predictions=tuple(state.ml_predictions.values()),
     )
 
 
@@ -1104,7 +1494,7 @@ def run_chapter(
             again = _run_round(state)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
             return RunResult(status="needs_human", rounds=rounds_run, reason=str(exc))
-        if not again:
+        if not again and not _maybe_run_ml(state):
             break
     else:
         return RunResult(

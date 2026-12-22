@@ -135,6 +135,7 @@ class RunOptions:
     decided_dir: Path | None = None
     db_name: str | None = None
     enforce_network_guard: bool = True
+    max_process_rounds: int = MAX_PROCESS_ROUNDS
 
 
 @dataclass(frozen=True)
@@ -150,7 +151,7 @@ class _Fakes:
 
 
 @dataclass
-class _OracleState:
+class OracleState:
     """Mutable state carried across process rounds when resolving candidates from oracle.json."""
 
     oracle_data: Mapping[str, Any]
@@ -168,7 +169,7 @@ class CandidateSpy:
 
 
 @dataclass
-class _StageTimings:
+class StageTimings:
     """Wall-clock seconds spent in each stage of an E2E run."""
 
     seed: float = 0.0
@@ -180,6 +181,7 @@ class _StageTimings:
     process_rounds: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
+        """Return stage timings as a JSON-serializable report dict."""
         return {
             "seed_seconds": round(self.seed, 2),
             "intake_seconds": round(self.intake, 2),
@@ -795,7 +797,7 @@ def match_oracle_question(
     return None
 
 
-def _resolve_candidates_oracle(conn: db.Connection, _cfg: config.Config, ostate: _OracleState) -> None:
+def _resolve_candidates_oracle(conn: db.Connection, _cfg: config.Config, ostate: OracleState) -> None:
     """Resolve open questions from `oracle.json` atomically, or fail fast naming unmatched questions."""
     open_rows = question_store.open_rows(conn)
     if not open_rows:
@@ -1015,7 +1017,7 @@ def check_semantic_only_safety(conn: db.Connection, captured: set[tuple[str, str
         raise E2EAssertionError(msg)
 
     pred_rows = conn.execute(
-        "SELECT series_key, key_kind, key_value, outcome FROM ml_prediction WHERE outcome <> 'held'"
+        "SELECT series_key, key_kind, key_value, outcome FROM ml_prediction WHERE nature = 'junk' AND outcome <> 'held'"
     ).fetchall()
     bad_pred = [
         (str(r["series_key"]), str(r["key_kind"]), str(r["key_value"]), str(r["outcome"]))
@@ -1808,7 +1810,7 @@ def _run_intake_phase(
     cfg: config.Config,
     fakes: _Fakes,
     selected: Sequence[Mapping[str, Any]],
-    timings: _StageTimings,
+    timings: StageTimings,
 ) -> tuple[dict[str, int], dict[int, int]]:
     """Run `intake`, assert all series admitted + overrides pre-staged + chapters at junk/ready."""
     t_stage = time.monotonic()
@@ -1882,28 +1884,29 @@ def _verify_layouts(
 
 
 @dataclass(frozen=True)
-class _ProcessCtx:
-    """Bundled inputs for `_run_process_phase`."""
+class ProcessCtx:
+    """Bundled inputs for `run_process_phase`."""
 
     cfg: config.Config
     cfg_path: Path
     fakes: _Fakes
     selected: Sequence[Mapping[str, Any]]
     prod_to_scratch_sid: Mapping[int, int]
-    ostate: _OracleState
+    ostate: OracleState
     opts: RunOptions
-    timings: _StageTimings
+    timings: StageTimings
 
 
-def _run_process_phase(pctx: _ProcessCtx) -> tuple[int, bool]:
+def run_process_phase(pctx: ProcessCtx) -> tuple[int, bool]:
     """Run `process` + question resolution (oracle, `--claude`, or `--stop-for-human`).
 
     Returns `(rounds_run, paused)`.
     """
     t_stage = time.monotonic()
     layout_checked = False
+    prev_reviewable_sig: tuple[tuple[int, int], ...] | None = None
     try:
-        for round_num in range(1, MAX_PROCESS_ROUNDS + 1):
+        for round_num in range(1, pctx.opts.max_process_rounds + 1):
             r_t0 = time.monotonic()
             _run_part(pctx.cfg, process, pctx.fakes)
             with closing(db.connect(pctx.cfg)) as conn:
@@ -1919,8 +1922,16 @@ def _run_process_phase(pctx: _ProcessCtx) -> tuple[int, bool]:
                     "SELECT count(*) FROM chapter WHERE stage IN ('junk', 'convert') AND status <> 'done'"
                 ).fetchone()
                 remaining_proc = int(still_proc[0]) if still_proc else 0
+                review_limit = int(pctx.cfg["junk"]["review_limit"])
+                reviewable = [q for q in open_cands if not q.unsure and q.reviews < review_limit]
+                reviewable_sig = tuple((q.id, q.reviews) for q in reviewable)
+                should_pause = (
+                    pctx.opts.stop_for_human
+                    and (open_cands or stuck)
+                    and (not pctx.opts.use_claude or not reviewable or reviewable_sig == prev_reviewable_sig)
+                )
 
-                if pctx.opts.stop_for_human and (open_cands or stuck):
+                if should_pause:
                     r_elapsed = round(time.monotonic() - r_t0, 2)
                     pctx.timings.process_rounds.append(
                         {
@@ -1936,7 +1947,7 @@ def _run_process_phase(pctx: _ProcessCtx) -> tuple[int, bool]:
                     )
                     return round_num, True
 
-                if stuck:
+                if stuck and not (pctx.opts.stop_for_human and pctx.opts.use_claude and reviewable):
                     sample = [dict(r) for r in stuck[:5]]
                     msg = f"chapter(s) failed/needs_human in process round {round_num}: {sample}"
                     raise E2EAssertionError(msg)
@@ -1958,6 +1969,7 @@ def _run_process_phase(pctx: _ProcessCtx) -> tuple[int, bool]:
 
                 if pctx.opts.use_claude:
                     assert pctx.opts.claude_token is not None
+                    prev_reviewable_sig = reviewable_sig
                     _run_claude_review(pctx.cfg, pctx.cfg_path, pctx.opts.claude_token)
                 else:
                     _resolve_candidates_oracle(conn, pctx.cfg, pctx.ostate)
@@ -1974,14 +1986,14 @@ def _run_process_phase(pctx: _ProcessCtx) -> tuple[int, bool]:
                     f"Process round {round_num} ({r_elapsed:.1f}s): "
                     f"open_candidates={len(open_cands)}, remaining_in_process={remaining_proc}"
                 )
-        msg = f"process did not settle within {MAX_PROCESS_ROUNDS} rounds"
+        msg = f"process did not settle within {pctx.opts.max_process_rounds} rounds"
         raise E2EAssertionError(msg)
     finally:
         pctx.timings.process = time.monotonic() - t_stage
         _log(f"Stage process ended in {pctx.timings.process:.1f}s ({len(pctx.timings.process_rounds)} round(s))")
 
 
-def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: _StageTimings) -> None:
+def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: StageTimings) -> None:
     """Run `export` + `FakeKavita.run_scans()` + `export` confirm until all chapters reach confirm/done."""
     t_stage = time.monotonic()
     n_all = 0
@@ -2156,7 +2168,7 @@ class _ReportInputs:
     clip_sha256: str
     ml_auto_junk: bool
     opts: RunOptions
-    timings: _StageTimings
+    timings: StageTimings
     process_rounds: int
     spy: CandidateSpy
     manifest_sha256: str = ""
@@ -2318,7 +2330,7 @@ class _RunMeta:
     selection: str
     prep: _PreparedRun
     opts: RunOptions
-    timings: _StageTimings
+    timings: StageTimings
     spy: CandidateSpy
     t0: float
 
@@ -2445,7 +2457,7 @@ def run_e2e(
     )
 
     cfg: config.Config | None = None
-    timings, spy = _StageTimings(), CandidateSpy()
+    timings, spy = StageTimings(), CandidateSpy()
     meta = _RunMeta(started_at, selection, prep, opts, timings, spy, t0)
     id_maps = _IdMaps({}, {}, {})
     process_rounds, clip_sha = 0, ""
@@ -2460,9 +2472,9 @@ def run_e2e(
                 s2p, p2s = _run_intake_phase(cfg, fakes, prep.selected, timings)
                 id_maps = _IdMaps(s2p, p2s, fakes.suw_ch_to_pf)
                 _save_resume_state(scratch_dir, regression_dir, prep, fakes, id_maps)
-            ostate = _OracleState(prep.oracle_data, id_maps.scratch_to_prod, set(), opts.record_oracle_path)
-            process_rounds, paused = _run_process_phase(
-                _ProcessCtx(cfg, cfg_path, fakes, prep.selected, id_maps.prod_to_scratch_sid, ostate, opts, timings)
+            ostate = OracleState(prep.oracle_data, id_maps.scratch_to_prod, set(), opts.record_oracle_path)
+            process_rounds, paused = run_process_phase(
+                ProcessCtx(cfg, cfg_path, fakes, prep.selected, id_maps.prod_to_scratch_sid, ostate, opts, timings)
             )
             if paused:
                 timings.total = time.monotonic() - t0
@@ -2529,8 +2541,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="write Markdown + JSON report to PATH (default: state/e2e-reports/e2e-<timestamp>-<label>.md/.json)",
     )
+    parser.add_argument(
+        "--max-process-rounds",
+        type=int,
+        default=MAX_PROCESS_ROUNDS,
+        help=f"maximum process rounds before failing (default: {MAX_PROCESS_ROUNDS})",
+    )
     parser.add_argument("--no-report", action="store_true", help="do not write Markdown/JSON report files")
     args = parser.parse_args(argv)
+    if args.max_process_rounds < 1:
+        parser.error("--max-process-rounds must be >= 1")
 
     machine_cfg = real_load(args.config, env={})
     token = machine_cfg["junk"]["claude_token"] or os.environ.get(args.claude_token_env)
@@ -2549,6 +2569,7 @@ def main(argv: list[str] | None = None) -> int:
         journal_path=args.journal,
         export_journal_path=args.export_journal,
         decided_dir=args.decided_dir,
+        max_process_rounds=args.max_process_rounds,
     )
     label = _selection_label(opts)
     try:
@@ -2570,7 +2591,7 @@ def main(argv: list[str] | None = None) -> int:
                     clip_sha256="",
                     ml_auto_junk=False,
                     opts=opts,
-                    timings=_StageTimings(),
+                    timings=StageTimings(),
                     process_rounds=0,
                     spy=CandidateSpy(),
                 ),

@@ -35,10 +35,18 @@ HELD = """SELECT c.id, c.identity, c.stage, c.published_file_id, c.staged_path, 
         ARRAY(SELECT jsonb_array_elements_text(coalesce(sn.questions, '[]')::jsonb)::bigint) AS listed
     FROM chapter c JOIN series s ON s.id = c.series_id LEFT JOIN scan sn ON sn.chapter_id = c.id
     WHERE c.stage = 'junk' AND c.status = 'needs_human' ORDER BY c.id"""
+ML = """SELECT q.id, p.prob, p.nature, p.outcome
+    FROM question q
+    JOIN ml_prediction p ON p.series_key = q.series_key
+        AND p.key_kind = q.key_kind
+        AND md5(p.key_value) = md5(q.key_value)
+        AND p.key_value = q.key_value
+        AND p.model_id = %s
+    WHERE q.id = ANY(%s)"""
 
 
 class Ml(TypedDict):
-    """A question's stored prediction (empty while `junk.ml_model` is disabled until Phase 6)."""
+    """A question's stored prediction for `junk.ml_model` (`ml_prediction`)."""
 
     prob: float
     verdict: str
@@ -116,6 +124,13 @@ def listing(cfg: config.Config, conn: db.Connection) -> Listing:
         if ids
         else {}
     )
+    model = cfg["junk"]["ml_model"].strip()
+    ml: dict[int, Ml] = {}
+    if model and ids:
+        ml = {
+            int(r["id"]): {"prob": float(r["prob"]), "verdict": str(r["nature"]), "outcome": str(r["outcome"])}
+            for r in conn.execute(ML, (model, ids))
+        }
     states: dict[int, State] = {r.id: state_of(r, limit) for r in rows}
     items = [
         Card(
@@ -129,7 +144,7 @@ def listing(cfg: config.Config, conn: db.Connection) -> Listing:
             state=states[r.id],
             chapters=waiting.get(r.id, []),
             bundle=[],
-            ml=None,
+            ml=ml.get(r.id),
             seams=f"junk cut --seams {r.id}",
             created_at=created.get(r.id, ""),
         )

@@ -224,6 +224,8 @@ class Waiting:
     on: str
     data: dict[str, Json] = field(default_factory=dict)
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
+    # Side effects that must run only after the outcome's transaction commits (e.g. moving ML decided/ PNGs).
+    after_commit: Callable[[], object] | None = None  # its result is ignored
 
 
 @dataclass(frozen=True)
@@ -264,6 +266,8 @@ class NeedsHuman:
 
     reason: str
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
+    # Side effects that must run only after the outcome's transaction commits (e.g. moving ML decided/ PNGs).
+    after_commit: Callable[[], object] | None = None  # its result is ignored
 
 
 OUTCOMES = Done | Waiting | Failed | Dropped | NeedsHuman | Ready
@@ -1592,13 +1596,14 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
             ctx.conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter["id"],))
         if isinstance(outcome, RECORDED) and outcome.record:
             outcome.record(ctx.conn)
-    if isinstance(outcome, Done) and outcome.after_commit is not None:
+    if isinstance(outcome, (Done, Waiting, NeedsHuman)) and outcome.after_commit is not None:
         try:
             outcome.after_commit()
         except Exception:
             log.exception(
-                "chapter %s: after_commit hook failed after Done committed",
+                "chapter %s: after_commit hook failed after %s committed",
                 chapter["id"],
+                type(outcome).__name__,
             )
     return True
 

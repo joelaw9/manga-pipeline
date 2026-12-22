@@ -15,7 +15,7 @@ from PIL import Image
 
 from manga_pipeline import config, db, fleet
 from manga_pipeline.junk import decision_store, ocr, question_store, redecide
-from scripts.human_review import batch_apply, marks, reviewed, score, server, translate
+from scripts.human_review import batch_apply, marks, recover, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
 from tests.timing import budget
@@ -160,7 +160,7 @@ def test_dataset_and_refresh_fill_counts_text_and_metadata(site):
     assert item["p"] is True
     assert "tc" not in item
     assert item["img"] == "own"
-    assert item["ml"]["status"] == "not_scorable"
+    assert item["ml"]["status"] == "pending"
     assert data["ml_meta"]["off"] is True
     assert data["subjects"] == list(decision_store.SUBJECTS)
     assert data["origins"] == list(decision_store.ORIGINS)
@@ -636,3 +636,31 @@ def test_apply_corrupt_marks_json_returns_200_with_new_id(site):
     assert "marks.json write failed" in got["marks"]["error"]
     assert got["marks"]["results"][0]["ok"] is False
     assert got["marks"]["results"][0]["new_id"] == new_id
+
+
+@budget(load="db", seconds=10)
+def test_recover_calls_rescore_and_reports_rescore_error(site, monkeypatch):
+    _, _, app, _ = site
+    _, data = api(app, "/api/dataset")
+    uid = data["items"][0]["u"]
+    called: list[object] = []
+    meta = score.Meta(model_id="clip_a", trained_at=AT, keep_threshold=0.1, junk_threshold=0.9)
+    entry: score.Entry = {"source": "recovered", "prob": 0.99, "lin": 0.9, "gate": True}
+    monkeypatch.setattr(app.recoverer, "recover", lambda *_a, **_kw: recover.Outcome(ok=True, note="ok"))
+    monkeypatch.setattr(app.scorer, "state", lambda: score.State(meta, off=False, done=True, error=""))
+    monkeypatch.setattr(app.scorer, "rescore", lambda unit: (called.append(unit), entry)[1])
+
+    reply, status = app.recover(uid, use_suwayomi=False, force=False)
+    assert status == 200
+    assert len(called) == 1
+    assert reply["ml"]["status"] == "agrees"
+    assert reply["ml"]["ml_verdict"] == "junk"
+
+    def fail_rescore(_unit):
+        msg = "onnx boom"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(app.scorer, "rescore", fail_rescore)
+    reply2, status2 = app.recover(uid, use_suwayomi=False, force=False)
+    assert status2 == 200
+    assert "onnx boom" in str(reply2["ml_error"])

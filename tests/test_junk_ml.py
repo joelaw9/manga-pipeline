@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 
-from manga_pipeline import chapter_checks, config, db, errors, incidents, process, status, workflow
+from manga_pipeline import chapter_checks, config, db, errors, images, incidents, process, status, workflow
 from manga_pipeline.junk import (
     candidates,
     decision_store,
@@ -24,7 +24,6 @@ from manga_pipeline.junk import (
     ml_features,
     ml_scorer,
     ocr,
-    page_units,
     question_store,
     scan_store,
     segment,
@@ -530,21 +529,21 @@ def test_scorable_is_the_gates_rule(unit_kind, norm_height, want):
     assert ml_features.ml_unit_kind("leaf", None) == "leaf"
 
 
-@pytest.mark.skip(reason="ported in Phase 6")
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("mode", ["auto-keep", "shadow-junk", "auto-junk", "audit-keep", "audit-junk"])
 def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     calls = 0
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: mode.startswith("audit"))
-    decides = 0
-    _ = decides
 
-    def ocr_last(_im: Any, _device: str) -> str:
+    def ocr_last(ims: Any, _device: str, _workers: int) -> list[str]:
         nonlocal calls
-        calls += 1
-        return KEYWORD_TEXT if calls == 1 else ""
+        out: list[str] = []
+        for _ in ims:
+            calls += 1
+            out.append(KEYWORD_TEXT if calls == 1 else "")
+        return out
 
-    monkeypatch.setattr(ocr, "text", ocr_last)
+    monkeypatch.setattr(ocr, "texts", ocr_last)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
     monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)  # the site's bank is empty; its size is not under test here
@@ -559,67 +558,74 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
-    caplog.set_level("INFO", logger=junk_stage.__name__)
+    caplog.set_level("INFO", logger="manga_pipeline.junk.determine")
     site.parts()
-    preds = site.rows("SELECT DISTINCT verdict, outcome, model_id FROM junk_ml_prediction")
+    preds = site.rows("SELECT DISTINCT nature, outcome, model_id FROM ml_prediction")
     want = {
-        "auto-keep": ("keep", "acted"),
+        "auto-keep": ("content", "acted"),
         "shadow-junk": ("junk", "shadow"),
         "auto-junk": ("junk", "acted"),
-        "audit-keep": ("keep", "audit"),
+        "audit-keep": ("content", "audit"),
         "audit-junk": ("junk", "audit"),
     }[mode]
     assert preds == [(*want, "clip_test")], "every scored unit is stored with the outcome of what ML did with it"
 
     if mode in ("audit-keep", "audit-junk"):
-        assert site.chapters() == [("junk", "waiting", "junk_decision")], "an audited unit stays a candidate"
-        assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
+        assert site.chapters() == [("junk", "waiting", "junk_decision")], "an audited unit stays a question"
+        assert site.rows("SELECT id FROM decision WHERE determiner = 'ml'") == []
         assert any(f"junk ml:{mode}" in r.message for r in caplog.records)
-        assert decides == 1, "no re-decide when the gate wrote no decision"
     elif mode == "auto-keep":
         assert site.chapters() == [("comicinfo", "ready", None)], "Auto-KEEP clears junk and convert without Claude"
-        assert site.rows("SELECT id FROM junk_candidate") == []
-        assert site.rows("SELECT id FROM junk_decision") == []
+        assert site.rows("SELECT id FROM question WHERE closed_at IS NULL") == []
+        assert site.rows("SELECT id FROM decision") == []
         assert any("junk ml:auto-keep" in r.message for r in caplog.records)
     elif mode == "shadow-junk":
-        assert site.chapters() == [("junk", "waiting", "junk_decision")], "shadow mode leaves candidates for Claude"
-        assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
+        assert site.chapters() == [("junk", "waiting", "junk_decision")], "shadow mode leaves questions for Claude"
+        assert site.rows("SELECT id FROM decision WHERE determiner = 'ml'") == []
         assert any("junk ml:shadow-junk" in r.message for r in caplog.records)
     else:
         assert site.chapters() == [("comicinfo", "ready", None)], "Active Auto-JUNK removes junk and clears process"
         ml_rows = site.rows(
-            "SELECT d.decider, d.verdict, d.written_by, d.images, d.source, a.command"
-            " FROM junk_decision d JOIN junk_act a ON a.id = d.written_by WHERE d.decider = 'ml'"
+            "SELECT d.id, d.determiner, d.nature, d.written_by, d.images, d.command, a.command"
+            " FROM decision d JOIN act a ON a.id = d.written_by WHERE d.determiner = 'ml'"
         )
         assert ml_rows, "ml decisions recorded"
         assert all(
-            r[0] == "ml"
-            and r[1] == "junk"
-            and r[2] is not None
-            and r[3]
-            and r[4] == "clip_test"
-            and "clip_test" in r[5]
+            r[1] == "ml"
+            and r[2] == "junk"
+            and r[3] is not None
+            and r[4]
+            and r[5] == "clip_test"
+            and "clip_test" in r[6]
             for r in ml_rows
-        ), "ML Auto-JUNK records model_id in junk_decision.source and junk_act.command"
+        ), "ML Auto-JUNK records model_id in decision.command and act.command"
+        decided_root = Path(site.cfg["paths"]["candidates"]) / question_store.DECIDED
+        assert all((decided_root / r[4] / "unit.png").is_file() for r in ml_rows)
+        # D6.6: ML Auto-JUNK writes signature key(s) only (no wording key).
+        for did, *_ in ml_rows:
+            kinds = {k for (k,) in site.rows("SELECT key_kind FROM decision_key WHERE decision_id = %s", did)}
+            assert kinds == {"signature"}, "D6.6: ML Auto-JUNK writes signature keys only"
+        # Dossier persists real positive decision ids (never negative placeholders).
+        neg = site.rows("SELECT count(*) FROM judged_unit WHERE decision_id < 0")
+        assert neg == [(0,)]
         assert any("junk ml:auto-junk" in r.message for r in caplog.records)
 
 
-@pytest.mark.skip(reason="ported in Phase 6")
 @budget(load="pool", seconds=30)
 def test_the_gates_inputs_are_what_training_reads_back_from_info_json(tmp_path, monkeypatch):
     """Train/serve parity: the gate's inputs are those the trainer builds from the unit's folder.
 
-    Each scored unit's tabular, context and text inputs, against its written candidate folder (unit.png and
+    Each scored unit's tabular, context and text inputs, against its written question folder (unit.png and
     info.json, read by prep_row into the cache).
     """
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     texts = iter([KEYWORD_TEXT])
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: next(texts, ""))
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: [next(texts, "") for _ in ims])
     site = Site(tmp_path, monkeypatch)
     bundle = _make_bundle(Path(site.cfg["paths"]["ml_models"]))
     monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)
     site.cfg["junk"]["ml_model"] = "clip_test"
-    site.cfg["junk"]["ml_auto_junk"] = False  # shadow: the scored units stay candidates with their folders
+    site.cfg["junk"]["ml_auto_junk"] = False  # shadow: the scored units stay questions with their folders
     head = _FakeHeadSession(0.995)
     monkeypatch.setattr(
         ml_scorer, "_cpu_session", lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else head
@@ -632,16 +638,16 @@ def test_the_gates_inputs_are_what_training_reads_back_from_info_json(tmp_path, 
     assert served, "the gate scored units"
 
     root = Path(site.cfg["paths"]["candidates"])
-    cands = site.rows("SELECT folder, kind, key, series_key FROM junk_candidate ORDER BY id")
-    rows = [db.row(id=i, images=folder) for i, (folder, *_) in enumerate(cands, 1)]
+    qs = site.rows("SELECT folder, meta::jsonb->>'unit_kind', key_value, series_key FROM question ORDER BY id")
+    rows = [db.row(id=i, images=folder) for i, (folder, *_) in enumerate(qs, 1)]
     c = tr.build_cache(rows, root, _FakeClipSession())
-    assert len(c.ids) == len(cands) == len(served), "every scored unit has its folder, read back"
+    assert len(c.ids) == len(qs) == len(served), "every scored unit has its folder, read back"
     n = len(c.ids)
     cp = tr.Corpus(
         c,
-        np.array([r[1] for r in cands], dtype=object),
-        np.array([r[2] for r in cands], dtype=object),
-        np.array([r[3] for r in cands], dtype=object),
+        np.array([r[1] for r in qs], dtype=object),
+        np.array([r[2] for r in qs], dtype=object),
+        np.array([r[3] for r in qs], dtype=object),
         np.zeros(n, dtype=np.int8),
         np.ones(n, dtype=bool),
         np.ones(n, dtype=bool),
@@ -1151,60 +1157,55 @@ def test_status_ml_audit_counts(tmp_path):
     before, after = "2026-12-11T10:00:00+00:00", "2026-12-11T11:00:00+00:00"
     keys = [f"{0x0123456789ABCDE0 + i:016x}|1.0" for i in range(1, 11)]
 
-    def decision(key: str, verdict: str, decider: str = "claude") -> store.Decision:
-        return {
-            "series_key": "S",
-            "kind": "block",
-            "key": key,
-            "verdict": verdict,
-            "decider": decider,
-            "decided_at": after,
-            "source": None,
-        }
+    def write(
+        key: str, nature: str, determiner: str = "claude", decided_at: str = after
+    ) -> decision_store.DecisionWrite:
+        return decision_store.DecisionWrite(
+            series_key="S",
+            nature=nature,
+            determiner=determiner,
+            decided_at=decided_at,
+            keys=(decision_store.KeySpec("signature", key),),
+        )
 
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        store.upsert(
-            conn,
-            [
-                decision(keys[0], "keep"),  # agrees
-                decision(keys[1], "keep"),  # agrees
-                decision(keys[2], "junk"),  # disagrees
-                decision(keys[4], "junk", store.ML),  # an ml decision is no reviewer's verdict
-                decision(keys[5], "junk"),  # agrees with the audit junk
-                decision(keys[7], "junk"),  # would disagree with the acted keep, were acted rows judged
-                decision(keys[8], "keep"),  # disagrees with the shadow junk
-                {**decision(keys[9], "junk"), "decided_at": "2026-12-11T09:00:00+00:00"},
-            ],
-        )
-        store.upsert(conn, [decision(keys[6], "keep")])
-        act = store.new_act(conn, "undo", after)
-        conn.execute("UPDATE junk_decision SET retired_by = %s WHERE key = %s", (act, keys[6]))
+        for w in (
+            write(keys[0], "content"),  # agrees
+            write(keys[1], "content"),  # agrees
+            write(keys[2], "junk"),  # disagrees
+            write(keys[4], "junk", decision_store.ML),  # an ml decision is no reviewer's verdict
+            write(keys[5], "junk"),  # agrees with the audit junk
+            write(keys[7], "junk"),  # would disagree with the acted content, were acted rows judged
+            write(keys[8], "content"),  # disagrees with the shadow junk
+            write(keys[9], "junk", decided_at="2026-12-11T09:00:00+00:00"),  # decided before prediction: undecided
+        ):
+            decision_store.upsert(conn, w)
+        ret = decision_store.upsert(conn, write(keys[6], "content"))
+        assert ret.decision_id is not None
+        act = decision_store.new_act(conn, "undo", after)
+        decision_store.retire(conn, [ret.decision_id], act)
         rows = [
-            (keys[0], "keep", "audit", "clip_a"),
-            (keys[1], "keep", "audit", "clip_a"),
-            (keys[2], "keep", "audit", "clip_a"),
-            (keys[3], "keep", "audit", "clip_a"),  # undecided
-            (keys[4], "keep", "audit", "clip_a"),  # only an ml decision: undecided
-            (keys[6], "keep", "audit", "clip_a"),  # retired decision: undecided
-            (keys[0], "keep", "audit", "clip_b"),  # another model: not counted
-            (keys[8], "junk", "shadow", "clip_a"),  # shadow: its own line
-            (keys[9], "junk", "shadow", "clip_a"),  # decided before the prediction: undecided
-            (keys[5], "junk", "audit", "clip_a"),
-            (keys[7], "keep", "acted", "clip_a"),  # acted (its key decided junk): not judged
+            ml_scorer.PredictionRow("S", "signature", keys[0], "clip_a", 0.5, "content", "audit", 1, before),
+            ml_scorer.PredictionRow("S", "signature", keys[1], "clip_a", 0.5, "content", "audit", 1, before),
+            ml_scorer.PredictionRow("S", "signature", keys[2], "clip_a", 0.5, "content", "audit", 1, before),
+            ml_scorer.PredictionRow(
+                "S", "signature", keys[3], "clip_a", 0.5, "content", "audit", 1, before
+            ),  # undecided
+            ml_scorer.PredictionRow("S", "signature", keys[4], "clip_a", 0.5, "content", "audit", 1, before),  # ml only
+            ml_scorer.PredictionRow("S", "signature", keys[6], "clip_a", 0.5, "content", "audit", 1, before),  # retired
+            ml_scorer.PredictionRow("S", "signature", keys[0], "clip_b", 0.5, "content", "audit", 1, before),  # other
+            ml_scorer.PredictionRow("S", "signature", keys[8], "clip_a", 0.5, "junk", "shadow", 1, before),
+            ml_scorer.PredictionRow("S", "signature", keys[9], "clip_a", 0.5, "junk", "shadow", 1, before),  # older
+            ml_scorer.PredictionRow("S", "signature", keys[5], "clip_a", 0.5, "junk", "audit", 1, before),
+            ml_scorer.PredictionRow("S", "signature", keys[7], "clip_a", 0.5, "content", "acted", 1, before),  # acted
         ]
-        db.executemany(
-            conn,
-            """INSERT INTO junk_ml_prediction
-            (series_key, kind, key, model_id, prob, verdict, outcome, chapter, predicted_at)
-            VALUES ('S', 'block', %s, %s, 0.5, %s, %s, 1, %s) ON CONFLICT DO NOTHING""",
-            [(k, m, v, o, before) for k, v, o, m in rows],
-        )
+        ml_scorer.record_predictions(conn, rows)
     lines = status.run(cfg)
     section = lines[lines.index("ML junk model:") + 2 : lines.index("ML junk model:") + 5]
     assert section == [
-        "  audit keep: 2/3 agreed (block 2/3), 3 undecided, precision 0.33-0.67, 95% lower bound 0.21",
-        "  audit junk: 1/1 agreed (block 1/1), 0 undecided, precision 1.00-1.00, 95% lower bound 0.21",
-        "  shadow junk: 0/1 agreed (block 0/1), 1 undecided, precision 0.00-0.00, 95% lower bound 0.00",
+        "  audit content: 2/3 agreed (signature 2/3), 3 undecided, precision 0.33-0.67, 95% lower bound 0.21",
+        "  audit junk: 1/1 agreed (signature 1/1), 0 undecided, precision 1.00-1.00, 95% lower bound 0.21",
+        "  shadow junk: 0/1 agreed (signature 0/1), 1 undecided, precision 0.00-0.00, 95% lower bound 0.00",
     ], "the audit counts reviewer verdicts made after its own model's unacted predictions only"
 
 
@@ -1600,34 +1601,38 @@ def test_make_semantic_lookup_is_manifest_only_and_lazy_until_first_call(tmp_pat
 def _seed_bank_row(
     site: Site,
     series_key: str,
-    verdict: str,
+    nature: str,
     vec: np.ndarray,
     *,
     images_folder: str = "seed-folder-1",
 ) -> int:
-    """Insert 1 active non-ML junk_decision and its CLIP embedding row; return decision id."""
+    """Insert 1 active non-ML `decision` + `decision_key` + `embedding` row; return decision id."""
     at = "2026-01-01T00:00:00+00:00"
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        cur = conn.execute(
-            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source, images)
-            VALUES (%s, 'block', 'aaaaaaaaaaaaaaaa|1.0', %s, 'claude', %s, 'seed', %s) RETURNING id""",
-            (series_key, verdict, at, images_folder),
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=series_key,
+                nature=nature,
+                determiner="claude",
+                decided_at=at,
+                keys=(decision_store.KeySpec("signature", "aaaaaaaaaaaaaaaa|1.0"),),
+                command="seed",
+                images=images_folder,
+            ),
         )
-        row = cur.fetchone()
-        assert row is not None
-        did = int(row[0])
+        assert res.decision_id is not None
         conn.execute(
-            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s)",
+            "INSERT INTO embedding (images, model_sha, embedding) VALUES (%s, %s, %s)",
             (images_folder, CLIP_SHA, vec.astype(np.float16).tobytes()),
         )
-        return did
+        return res.decision_id
 
 
-@pytest.mark.skip(reason="ported in Phase 6")
 @budget(load="pool", seconds=30)
 def test_semantic_clip_strip_candidate_never_auto_junks_and_records_cited(tmp_path, monkeypatch):
     """Semantic-only strip candidate cites bank decision in info.json and is held (never Auto-JUNK'd)."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # 0 OCR keywords
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])  # 0 OCR keywords
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
     monkeypatch.setattr(ml_scorer, "MIN_BANK", 1)
@@ -1639,32 +1644,31 @@ def test_semantic_clip_strip_candidate_never_auto_junks_and_records_cited(tmp_pa
         lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.995),
     )
     # _FakeClipSession emits unit vector (0.6, 0.8, 0, 0)
-    did = _seed_bank_row(site, series_key="OtherSeries", verdict="junk", vec=_unit_vec(0.6, 0.8))
+    did = _seed_bank_row(site, series_key="OtherSeries", nature="junk", vec=_unit_vec(0.6, 0.8))
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
     site.parts()
 
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "semantic-only pick is NEVER Auto-JUNK'd"
-    assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
-    cands = site.rows("SELECT folder, reason FROM junk_candidate")
-    assert cands, "semantic CLIP opened candidate(s)"
-    assert all(f"CLIP similarity to decision {did} (OtherSeries)" in r[1] for r in cands)
-    info_path = Path(site.cfg["paths"]["candidates"]) / cands[0][0] / "info.json"
+    assert site.rows("SELECT id FROM decision WHERE determiner = 'ml'") == []
+    qs = site.rows("SELECT folder, reasons FROM question WHERE closed_at IS NULL")
+    assert qs, "semantic CLIP opened question(s)"
+    info_path = Path(site.cfg["paths"]["candidates"]) / qs[0][0] / "info.json"
     info = json.loads(info_path.read_text(encoding="utf-8"))
+    assert any(f"CLIP similarity to decision {did} (OtherSeries)" in r for r in info["reasons"])
     assert did in info["cited"]
-    preds = site.rows("SELECT DISTINCT verdict, outcome, model_id FROM junk_ml_prediction")
+    preds = site.rows("SELECT DISTINCT nature, outcome, model_id FROM ml_prediction")
     assert preds == [("junk", "held", "clip_test")], "semantic-only junk prediction is logged as held for calibration"
 
 
-@pytest.mark.skip(reason="ported in Phase 6")
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("own_series", [True, False], ids=["own-protected", "other-auto-keep"])
 def test_semantic_clip_own_series_protected_from_auto_keep_while_other_series_fp_auto_keeps(
     tmp_path, monkeypatch, own_series
 ):
     """own_semantic hits are held from Auto-KEEP (other-series head); other-series semantic-only FPs still Auto-KEEP."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
@@ -1678,32 +1682,29 @@ def test_semantic_clip_own_series_protected_from_auto_keep_while_other_series_fp
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
-    # Seed own-series vs other-series matching junk vector in bank (rules_key of 'Long' is 'Long')
     _seed_bank_row(
         site,
         series_key="Long" if own_series else "OtherSeries",
-        verdict="junk",
+        nature="junk",
         vec=_unit_vec(0.6, 0.8),
         images_folder=f"seed-{'own' if own_series else 'other'}",
     )
     site.parts()
-    preds = site.rows("SELECT DISTINCT verdict, outcome FROM junk_ml_prediction")
+    preds = site.rows("SELECT DISTINCT nature, outcome FROM ml_prediction")
     if own_series:
         assert site.chapters() == [("junk", "waiting", "junk_decision")], "own_semantic is protected from Auto-KEEP"
-        assert preds == [("keep", "held")]
+        assert preds == [("content", "held")]
     else:
         assert site.chapters() == [("comicinfo", "ready", None)], "other-series semantic-only FP is Auto-KEEP'd"
-        assert preds == [("keep", "acted")]
+        assert preds == [("content", "acted")]
 
 
-@pytest.mark.skip(reason="ported in Phase 6")
 @budget(load="pool", seconds=30)
 def test_semantic_clip_page_linear_probe_triggers_and_clean_chapters_skip_small_bank(tmp_path, monkeypatch):
     """Page linear probe triggers on unframed uncropped edge pages (never Auto-JUNK'd) and clean scans skip MIN_BANK."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])
     site = Site(tmp_path, monkeypatch)
     folder = _make_bundle(Path(site.cfg["paths"]["ml_models"]), model_id="clip_page")
-    # Make linear probe fire >= 0.95 on _FakeClipSession's (0.6, 0.8, 0, 0) vector: dot = 5*0.6 + 5*0.8 = 7.0
     mpath = folder / ml_scorer.MANIFEST_NAME
     m = json.loads(mpath.read_text(encoding="utf-8"))
     m["linear_weights"] = [5.0, 5.0, 0.0, 0.0]
@@ -1719,7 +1720,6 @@ def test_semantic_clip_page_linear_probe_triggers_and_clean_chapters_skip_small_
     )
     site.world.kavita_series("Book", layout="pages")
     site.mangas["Book"] = site.world.manga("Book")
-    # Build 6 same-size white-bordered unframed pages so size/text/frame/OCR triggers do NOT fire
     pages_data: list[tuple[str, bytes]] = []
     for i in range(6):
         im = Image.new("RGB", (600, 840), (255, 255, 255))
@@ -1737,39 +1737,50 @@ def test_semantic_clip_page_linear_probe_triggers_and_clean_chapters_skip_small_
     site.download("Book", 2, cbz_buf.getvalue())
     site.parts()
 
-    assert site.chapters() == [("junk", "waiting", "junk_decision")], "linear probe opens candidate, never Auto-JUNKs"
-    cands = site.rows("SELECT kind, reason FROM junk_candidate")
-    assert cands
-    assert all(k == "page" and "CLIP linear score" in r and "(clip_page)" in r for k, r in cands)
-    assert site.rows("SELECT id FROM junk_decision WHERE decider = 'ml'") == []
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "linear probe opens question, never Auto-JUNKs"
+    qs = site.rows("SELECT folder, meta::jsonb->>'unit_kind' FROM question WHERE closed_at IS NULL")
+    assert qs
+    for q_folder, ukind in qs:
+        assert ukind == "leaf"
+        info = json.loads((Path(site.cfg["paths"]["candidates"]) / q_folder / "info.json").read_text(encoding="utf-8"))
+        assert any("CLIP linear score" in r and "(clip_page)" in r for r in info["reasons"])
+    assert site.rows("SELECT id FROM decision WHERE determiner = 'ml'") == []
 
-    # Decide all open page candidates keep, restore MIN_BANK=1000 with empty bank: already-decided chapter still clears!
+    # Decide all open questions content, restore MIN_BANK=1000 with empty bank: already-decided chapter still clears!
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        for (cid,) in conn.execute("SELECT id FROM junk_candidate").fetchall():
-            row = conn.execute("SELECT series_key, kind, key FROM junk_candidate WHERE id = %s", (cid,)).fetchone()
-            assert row is not None
-            conn.execute(
-                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
-                VALUES (%s, %s, %s, 'keep', 'human', '2026-01-01T00:00:00+00:00', 't')""",
-                (row[0], row[1], row[2]),
+        for series_key, key_kind, key_value in conn.execute(
+            "SELECT series_key, key_kind, key_value FROM question WHERE closed_at IS NULL"
+        ).fetchall():
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=str(series_key),
+                    nature="content",
+                    determiner="human",
+                    decided_at="2026-01-01T00:00:00+00:00",
+                    keys=(decision_store.KeySpec(str(key_kind), str(key_value)),),
+                    command="t",
+                ),
             )
     monkeypatch.setattr(ml_scorer, "MIN_BANK", 1000)
     site.parts()
     assert site.chapters() == [("comicinfo", "ready", None)], "already-decided chapter never touches small bank"
 
 
-@pytest.mark.skip(reason="ported in Phase 6")
 @budget(load="pool", seconds=30)
 def test_hybrid_ocr_plus_semantic_candidate_is_not_semantic_only_and_can_auto_junk(tmp_path, monkeypatch):
     """A hybrid OCR+semantic block has semantic_only=False and Auto-JUNKs, while pure semantic siblings stay held."""
     calls = 0
 
-    def ocr_first(_im: Any, _device: str) -> str:
+    def ocr_first(ims: Any, _device: str, _workers: int) -> list[str]:
         nonlocal calls
-        calls += 1
-        return KEYWORD_TEXT if calls == 1 else ""
+        out: list[str] = []
+        for _ in ims:
+            calls += 1
+            out.append(KEYWORD_TEXT if calls == 1 else "")
+        return out
 
-    monkeypatch.setattr(ocr, "text", ocr_first)
+    monkeypatch.setattr(ocr, "texts", ocr_first)
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
@@ -1781,17 +1792,21 @@ def test_hybrid_ocr_plus_semantic_candidate_is_not_semantic_only_and_can_auto_ju
         "_cpu_session",
         lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.995),
     )
-    _seed_bank_row(site, series_key="OtherSeries", verdict="junk", vec=_unit_vec(0.6, 0.8), images_folder="seed-hyb")
+    _seed_bank_row(site, series_key="OtherSeries", nature="junk", vec=_unit_vec(0.6, 0.8), images_folder="seed-hyb")
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
     site.parts()
-    assert site.rows("SELECT decider, source FROM junk_decision WHERE decider = 'ml'") == [("ml", "clip_test")], (
+    assert site.rows("SELECT determiner, command FROM decision WHERE determiner = 'ml'") == [("ml", "clip_test")], (
         "only the 1 hybrid OCR+semantic block Auto-JUNKs; semantic-only siblings remain held"
     )
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "remaining semantic-only blocks wait for Claude"
-    outcomes = {o for (o,) in site.rows("SELECT outcome FROM junk_ml_prediction")}
+    outcomes = {o for (o,) in site.rows("SELECT outcome FROM ml_prediction")}
     assert outcomes == {"acted", "held"}
+    ((img_folder,),) = site.rows("SELECT images FROM decision WHERE determiner = 'ml'")
+    assert img_folder
+    decided_unit = Path(site.cfg["paths"]["candidates"]) / question_store.DECIDED / img_folder / "unit.png"
+    assert decided_unit.is_file(), "Waiting.after_commit moved staged ML decided/ images"
 
 
 @budget(load="db")
@@ -1881,11 +1896,10 @@ def _plain_page(seed: int, height: int = 852) -> Image.Image:
     return im
 
 
-@pytest.mark.skip(reason="ported in Phase 6")
 @budget(load="pool", seconds=60)
 @pytest.mark.parametrize("auto_junk", [True, False])
 def test_ml_never_auto_junks_a_page_that_holds_a_band(tmp_path, monkeypatch, auto_junk):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: [KEYWORD_TEXT for _ in ims])
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
@@ -1900,26 +1914,57 @@ def test_ml_never_auto_junks_a_page_that_holds_a_band(tmp_path, monkeypatch, aut
     site.world.kavita_series("Book", layout="pages")
     site.mangas["Book"] = site.world.manga("Book")
     banded = fx.stack(fx.warning_banner(), (40, 600), _plain_page(0, 840))
-    band = present(page_units.find_band(banded, 852 / 600, "top"))
+    page_paths: list[Path] = []
+    page_names: list[str] = []
+    page_sizes: list[tuple[int, int]] = []
+    page_dir = tmp_path / "band_probe"
+    page_dir.mkdir()
+    for n in range(8):
+        im = banded if n == 0 else _plain_page(n)
+        p = page_dir / f"{n + 1:03}.png"
+        p.write_bytes(fx.png(im))
+        page_paths.append(p)
+        page_names.append(p.name)
+        page_sizes.append(im.size)
+    probe_seg = segment.segment_chapter(page_paths, page_names, page_sizes, layout="pages")
+    band_units = [u for u in probe_seg.units if u["kind"] == "block" and u["page_end"] is not None]
+    assert len(band_units) == 1, "expected 1 page_end band block on page 0"
+    band_sig = band_units[0]["signature"]
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute(  # the card is known junk for the series, as ThunderScans' card was for series 916
-            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
-            VALUES ('Book', 'band', %s, 'junk', 'human', '2026-01-01T00:00:00+00:00', 't')""",
-            (band["sig"],),
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Book",
+                nature="junk",
+                determiner="human",
+                decided_at="2026-01-01T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", band_sig),),
+                command="t",
+            ),
         )
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as z:
-        for n in range(8):
-            z.writestr(f"{n + 1:03}.png", fx.png(banded if n == 0 else _plain_page(n)))
+        for p in page_paths:
+            z.writestr(p.name, p.read_bytes())
     site.download("Book", 2, data.getvalue())
     site.parts()
-    held = site.rows("SELECT key FROM junk_ml_prediction WHERE kind = 'page' AND outcome = 'held'")
+    held = site.rows("SELECT key_value FROM ml_prediction WHERE outcome = 'held'")
     outcome = "acted" if auto_junk else "shadow"
-    acted = site.rows("SELECT key FROM junk_ml_prediction WHERE kind = 'page' AND outcome = %s", outcome)
-    ml_pages = {k for (k,) in site.rows("SELECT key FROM junk_decision WHERE decider = 'ml' AND kind = 'page'")}
+    acted = site.rows("SELECT key_value FROM ml_prediction WHERE outcome = %s", outcome)
+    ml_keys = {
+        k
+        for (k,) in site.rows(
+            "SELECT dk.key_value FROM decision d JOIN decision_key dk ON dk.decision_id = d.id AND dk.active"
+            " WHERE d.determiner = 'ml' AND d.active"
+        )
+    }
     assert len(held) == 1, "the page holding a band is scored junk but held: its band may sit beside story"
-    assert held[0][0] not in ml_pages, "no ml decision drops the banded page whole"
-    assert held[0] in site.rows("SELECT key FROM junk_candidate WHERE kind = 'page'"), "Claude gets the banded page"
+    assert held[0][0] not in ml_keys, "no ml decision drops the banded page whole"
+    assert held[0] in site.rows("SELECT key_value FROM question WHERE closed_at IS NULL")
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter waits for Claude, page 0 undropped"
-    assert acted, "a page with no band is still Auto-JUNKed, or logged shadow while Auto-JUNK is off"
-    assert {k for (k,) in acted} <= ml_pages if auto_junk else not ml_pages, "each acted page has its ml decision"
+    assert acted, "unbanded pages are still Auto-JUNKed, or logged shadow while Auto-JUNK is off"
+    if auto_junk:
+        parsed_ml = [images.sig_from_str(mk) for mk in ml_keys]
+        assert all(any(images.matches(pm, images.sig_from_str(ak)) for pm in parsed_ml) for (ak,) in acted)
+    else:
+        assert not ml_keys, "shadow mode writes no ml decisions"

@@ -228,3 +228,32 @@ def test_queue_recognizes_and_readies_d18_offer_conflict_holds(site):
     assert status == 200
     assert out["queue"]["ready"] == [ch]
     assert conn.execute("SELECT status FROM chapter WHERE id = %s", (ch,)).fetchone()[0] == "ready"
+
+
+@budget(load="db", seconds=10)
+def test_queue_list_joins_stored_ml_prediction_for_configured_model(site):
+    cfg, conn, app, sid = site
+    q1 = _question(conn, "S", 0x1234567890ABCDEF)
+    q2 = _question(conn, "S", 0x1234567890ABCDE0)
+    _chapter(conn, sid, [q1, q2])
+    sig1 = f"{0x1234567890ABCDEF:016x}|0.7"
+    with db.transaction(conn):
+        conn.execute(
+            """INSERT INTO ml_prediction
+                (series_key, key_kind, key_value, model_id, prob, nature, outcome, chapter, predicted_at)
+            VALUES ('S', 'signature', %s, 'clip_q', 0.992, 'junk', 'shadow', 1, %s),
+                   ('S', 'signature', %s, 'other_model', 0.01, 'content', 'audit', 1, %s)""",
+            (sig1, AT, f"{0x1234567890ABCDE0:016x}|0.7", AT),
+        )
+    # Disabled ml_model -> ml is None.
+    status, data = _get(app, "/api/queue")
+    assert status == 200
+    assert all(c["ml"] is None for c in data["items"])
+
+    # Configured ml_model -> joins matching model only.
+    cfg["junk"]["ml_model"] = "clip_q"
+    status, data = _get(app, "/api/queue")
+    assert status == 200
+    by_id = {c["id"]: c["ml"] for c in data["items"]}
+    assert by_id[q1] == {"prob": 0.992, "verdict": "junk", "outcome": "shadow"}
+    assert by_id[q2] is None
