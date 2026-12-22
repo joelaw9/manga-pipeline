@@ -339,14 +339,15 @@ def test_e2e_process_phase_claude_stop_for_human_runs_reviewable_then_pauses(tmp
             )
         ]
 
-    def fake_claude(_cfg, _cfg_path, _token):
+    def fake_claude(_cfg, _cfg_path, _token, *, allow_unsure=False):
         nonlocal claude_calls
+        assert allow_unsure is True
         claude_calls += 1
 
     monkeypatch.setattr(e2e_regression, "_run_part", fake_run_part)
     monkeypatch.setattr(e2e_regression, "_verify_layouts", lambda *_: None)
     monkeypatch.setattr(e2e_regression.question_store, "open_rows", fake_open_rows)
-    monkeypatch.setattr(e2e_regression, "_run_claude_review", fake_claude)
+    monkeypatch.setattr(e2e_regression, "run_claude_review", fake_claude)
 
     fake_tok = str(tmp_path / "tok")
     pctx = e2e_regression.ProcessCtx(

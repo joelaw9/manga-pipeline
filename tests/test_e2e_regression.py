@@ -1482,3 +1482,146 @@ def test_spy_candidates_reads_spot_and_placement_from_lookup_extras(monkeypatch)
         "semantic_only": False,
     }
     assert spy.semantic_only == {unit_ident}
+
+
+@budget(30.0, load="pool")
+def test_e2e_keep_series_decisions_aligns_prod_rules_key_and_override(tmp_path, monkeypatch):
+    """keep_series_decisions=True aligns admitted rules_key + override to prod_rules_key so kept decisions match."""
+    reg_dir, _ = _archive_synthetic_credit_pack(
+        tmp_path / "pack", with_credit=True, must_catch_page=3, clear_oracle=True
+    )
+    captured: dict[str, object] = {}
+    orig_align = e2e_regression.align_prod_rules_keys
+
+    def spy_align(cfg, selected, s2p, p2s):
+        out = orig_align(cfg, selected, s2p, p2s)
+        captured["s2p"] = dict(out)
+        captured["override_exists"] = (Path(cfg["paths"]["naming_overrides"]) / "Old Rules Key.yaml").is_file()
+        with closing(db.connect(cfg)) as conn:
+            captured["rules_key"] = str(db.one_row(conn, "SELECT rules_key FROM series")["rules_key"])
+        return out
+
+    monkeypatch.setattr(e2e_regression, "align_prod_rules_keys", spy_align)
+    rep = e2e_regression.run_e2e(
+        reg_dir,
+        base_cfg(),
+        e2e_regression.RunOptions(
+            pack="diverse",
+            ml_model="",
+            fast_convert=True,
+            keep_series_decisions=True,
+            db_name=f"mp_test_e2e_kpd_{os.getpid()}",
+            enforce_network_guard=False,
+        ),
+    )
+    assert rep["passed"] is True
+    assert rep.get("paused") is not True
+    assert rep["series"][0]["junk"] == 1
+    assert rep["stage_times"]["process_rounds"][0]["open_candidates"] == 0
+    s2p = captured["s2p"]
+    assert isinstance(s2p, dict)
+    assert "Old Rules Key" in s2p
+    assert "The Brand New Thing" not in s2p
+    assert captured["override_exists"] is True
+    assert captured["rules_key"] == "Old Rules Key"
+
+
+@budget(load="db")
+def test_run_claude_review_allow_unsure_behavior(tmp_path, monkeypatch):
+    """run_claude_review returns cleanly on unsure questions when allow_unsure=True, else raises."""
+    cfg = builders.site_cfg(tmp_path / "site")
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            """INSERT INTO question (
+                series_key, key_kind, key_value, reasons, folder, unsure, reviews, created_at, meta
+            ) VALUES ('Series A', 'signature', '0f0f0f0f0f0f0f0f|0.7', '["keyword"]', 'f1', TRUE, 1,
+                      '2026-01-01T00:00:00Z', '{}'::jsonb)"""
+        )
+
+    class _OkProc:
+        returncode = 0
+
+    monkeypatch.setattr(e2e_regression.subprocess, "run", lambda *_a, **_kw: _OkProc())
+    e2e_regression.run_claude_review(cfg, tmp_path / "config.yaml", "tok", allow_unsure=True)
+    with pytest.raises(e2e_regression.E2EAssertionError, match="unsure/stuck"):
+        e2e_regression.run_claude_review(cfg, tmp_path / "config.yaml", "tok", allow_unsure=False)
+
+
+@budget(load="db")
+def test_align_prod_rules_keys_handles_swaps_collisions_and_resume_skip(tmp_path):
+    """align_prod_rules_keys handles swaps/stale overrides safely, rejects collisions, and resume skips re-staging."""
+    cfg = builders.site_cfg(tmp_path / "site")
+    overrides_dir = Path(cfg["paths"]["naming_overrides"])
+    overrides_dir.mkdir(parents=True, exist_ok=True)
+    (overrides_dir / "Alpha.yaml").write_text("source_titles: false\n", encoding="utf-8")
+    (overrides_dir / "Beta.yaml").write_text("source_titles: true\n", encoding="utf-8")
+
+    with closing(db.connect(cfg)) as conn:
+        s_a = builders.add_series(conn, "Alpha", origin="new", kavita_library_id=4)
+        s_b = builders.add_series(conn, "Beta", origin="new", kavita_library_id=4)
+        s_c = builders.add_series(conn, "Delta", origin="new", kavita_library_id=4)
+        s_other = builders.add_series(conn, "Gamma", origin="new", kavita_library_id=4)
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'Alpha' WHERE id = %s", (s_a,))
+            conn.execute("UPDATE series SET rules_key = 'Beta' WHERE id = %s", (s_b,))
+            conn.execute("UPDATE series SET rules_key = 'Delta' WHERE id = %s", (s_c,))
+            conn.execute("UPDATE series SET rules_key = 'Taken' WHERE id = %s", (s_other,))
+
+    # 3-way cycle Alpha (ov=a) -> Beta (ov=b) -> Delta (ov=none) -> Alpha: no overwrite corruption, no stale Alpha.yaml.
+    selected = [
+        {"prod_series_id": 10, "prod_rules_key": "Beta", "has_override": True},
+        {"prod_series_id": 20, "prod_rules_key": "Delta", "has_override": True},
+        {"prod_series_id": 30, "prod_rules_key": "Alpha", "has_override": False},
+    ]
+    aligned = e2e_regression.align_prod_rules_keys(
+        cfg,
+        selected,
+        {"Alpha": 10, "Beta": 20, "Delta": 30},
+        {10: s_a, 20: s_b, 30: s_c},
+    )
+    assert aligned == {"Beta": 10, "Delta": 20, "Alpha": 30}
+    assert (overrides_dir / "Beta.yaml").read_text(encoding="utf-8") == "source_titles: false\n"
+    assert (overrides_dir / "Delta.yaml").read_text(encoding="utf-8") == "source_titles: true\n"
+    assert not (overrides_dir / "Alpha.yaml").exists()
+    with closing(db.connect(cfg)) as conn:
+        rks = dict(conn.execute("SELECT id, rules_key FROM series").fetchall())
+    assert rks[s_a] == "Beta"
+    assert rks[s_b] == "Delta"
+    assert rks[s_c] == "Alpha"
+
+    # Duplicate prod_rules_key among selected raises E2EAssertionError.
+    with pytest.raises(e2e_regression.E2EAssertionError, match="collision"):
+        e2e_regression.align_prod_rules_keys(
+            cfg,
+            [
+                {"prod_series_id": 10, "prod_rules_key": "Same", "has_override": False},
+                {"prod_series_id": 20, "prod_rules_key": "Same", "has_override": False},
+            ],
+            {"Beta": 10, "Alpha": 20},
+            {10: s_a, 20: s_b},
+        )
+
+    # Collision with an unselected DB series raises E2EAssertionError.
+    with pytest.raises(e2e_regression.E2EAssertionError, match="unselected"):
+        e2e_regression.align_prod_rules_keys(
+            cfg,
+            [{"prod_series_id": 10, "prod_rules_key": "Taken", "has_override": False}],
+            {"Beta": 10},
+            {10: s_a},
+        )
+
+    # populate_fakes(stage_overrides=False) must not re-stage an override under _admitted_rules_key on resume.
+    reg_dir = tmp_path / "reg"
+    (reg_dir / "overrides").mkdir(parents=True, exist_ok=True)
+    (reg_dir / "overrides" / "s10.yaml").write_text("source_titles: true\n", encoding="utf-8")
+    entry = {
+        "prod_series_id": 10,
+        "name": "Alpha",
+        "comicinfo_series": "Alpha",
+        "has_override": True,
+        "source_ids": [],
+        "fetched": [],
+        "chapters": [],
+    }
+    e2e_regression.populate_fakes(cfg, [entry], reg_dir, stage_overrides=False)
+    assert not (overrides_dir / "Alpha.yaml").exists()
