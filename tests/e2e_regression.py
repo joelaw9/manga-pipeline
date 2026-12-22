@@ -161,7 +161,7 @@ class _OracleState:
 
 @dataclass
 class CandidateSpy:
-    """Captured `candidates.select` picks across a run (both `semantic_only` and trigger stats)."""
+    """Captured `propose.run` picks across a run (both `semantic_only` and trigger stats)."""
 
     semantic_only: set[tuple[str, str, str]] = field(default_factory=set)
     picked: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
@@ -645,10 +645,12 @@ def spy_candidates(spy: CandidateSpy) -> Generator[None]:
                 ukind = str(u["kind"])
             elif prop.unit_id in spots_by_id:
                 sp = spots_by_id[prop.unit_id]
-                key_pair = ("template", str(sp["template"]))
+                reps = sp["reps"] or (sp["template"],)
+                key_pair = ("template", str(reps[0]))
                 ukind = "spot"
             elif prop.unit_id in place_by_id:
                 pl = place_by_id[prop.unit_id]
+                # decision_key.key_value (sightings key placements by template_id)
                 key_pair = ("template", str(pl["key_value"]))
                 ukind = "placement"
             if key_pair is None:

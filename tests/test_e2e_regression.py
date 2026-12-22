@@ -25,6 +25,7 @@ from manga_pipeline.junk import (
     propose,
     propose_lookup,
     question_store,
+    segment,
     store,
 )
 from scripts import archive_regression_packs as archiver
@@ -1369,7 +1370,22 @@ def test_keys_match_uses_same_variant_for_spot_templates():
 
 @budget(load="pure")
 def test_spy_candidates_reads_spot_and_placement_from_lookup_extras(monkeypatch):
-    """spy_candidates reads Spot.template and Placement.key_value from lookup.extras (precomputed_extras=None)."""
+    """spy_candidates uses lookup.extras, spot reps[0], placement key_value, and unit semantic_only."""
+    unit: segment.Unit = {
+        "id": 5,
+        "kind": "block",
+        "rows": (0, 20),
+        "box": (0, 0, 1000, 20),
+        "pages": [],
+        "zone": "last",
+        "ground": "own",
+        "signature": "sig-block-key",
+        "parent": None,
+        "members": [],
+        "page_index": 0,
+        "page_end": None,
+        "seams": [],
+    }
     spot: propose_lookup.Spot = {
         "id": 10,
         "kind": "spot",
@@ -1419,8 +1435,9 @@ def test_spy_candidates_reads_spot_and_placement_from_lookup_extras(monkeypatch)
     fake_res = propose.ProposeResult(
         lookup=lookup,
         proposals={
+            5: propose.Proposal(unit_id=5, reasons=(propose.REASON_SEMANTIC,)),
             10: propose.Proposal(unit_id=10, reasons=(propose.REASON_SPOT,)),
-            20: propose.Proposal(unit_id=20, reasons=(propose.REASON_SEMANTIC,)),
+            20: propose.Proposal(unit_id=20, reasons=(propose.REASON_KEYWORD,)),
         },
         suppressed_parents=frozenset(),
         evidence={},
@@ -1441,10 +1458,16 @@ def test_spy_candidates_reads_spot_and_placement_from_lookup_extras(monkeypatch)
     )
     spy = e2e_regression.CandidateSpy()
     with e2e_regression.spy_candidates(spy):
-        propose.run(cv, (), decisions, opts)
+        propose.run(cv, (unit,), decisions, opts)
 
-    spot_ident = ("Series A", "template", "spot-tpl-key")
+    unit_ident = ("Series A", "signature", "sig-block-key")
+    spot_ident = ("Series A", "template", "rep-a")
     place_ident = ("Series A", "template", "place-tpl-key")
+    assert spy.picked[unit_ident] == {
+        "kind": "block",
+        "reasons": {propose.REASON_SEMANTIC},
+        "semantic_only": True,
+    }
     assert spy.picked[spot_ident] == {
         "kind": "spot",
         "reasons": {propose.REASON_SPOT},
@@ -1452,7 +1475,7 @@ def test_spy_candidates_reads_spot_and_placement_from_lookup_extras(monkeypatch)
     }
     assert spy.picked[place_ident] == {
         "kind": "placement",
-        "reasons": {propose.REASON_SEMANTIC},
-        "semantic_only": True,
+        "reasons": {propose.REASON_KEYWORD},
+        "semantic_only": False,
     }
-    assert spy.semantic_only == {place_ident}
+    assert spy.semantic_only == {unit_ident}
