@@ -15,7 +15,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, names
-from manga_pipeline.junk import decision_store, dossier_store, marks, ml_scorer, ocr, store
+from manga_pipeline.junk import decision_store, dossier_store, marks, ml_scorer, ocr, question_store, store
 from scripts import archive_regression_packs as archiver
 
 from tests import base_cfg, builders, e2e_regression
@@ -140,7 +140,7 @@ def _archive_synthetic_credit_pack(
     )
     spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), mc)
     reg_dir = tmp_path / "regression"
-    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,))
+    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,), copy_decided=True)
     if clear_oracle:
         oracle_path = reg_dir / "knowledge" / archiver.ORACLE_FILE
         oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
@@ -212,7 +212,8 @@ def test_archive_packs_writes_manifest_originals_override_and_restorable_knowled
     assert restored["junk_decision"] == 3
     assert (out_dir / "knowledge" / archiver.EMBEDDING_COLUMNS_FILE).is_file()
     assert (out_dir / "knowledge" / archiver.EMBEDDING_COPY_FILE).is_file()
-    assert (out_dir / "knowledge" / archiver.DECIDED_DIR).is_dir()
+    assert manifest.get("decided_archived") is False
+    assert not (out_dir / "knowledge" / archiver.DECIDED_DIR).exists()
 
     oracle = json.loads((out_dir / "knowledge" / archiver.ORACLE_FILE).read_text(encoding="utf-8"))
     ser_oracle = oracle["series"][str(sid)]
@@ -244,8 +245,9 @@ def test_archive_packs_exports_decided_dir_and_loads_chapters_file(tmp_path):
     )
     specs = archiver.load_chapter_specs(chapters_file)
     out_dir = tmp_path / "regression"
-    manifest = archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=specs)
+    manifest = archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=specs, copy_decided=True)
     assert manifest["packs"] == {"custom": [sid]}
+    assert manifest.get("decided_archived") is True
     assert (out_dir / "knowledge" / archiver.DECIDED_DIR / "d1" / "unit.png").read_bytes() == b"png"
     assert archiver.verify(out_dir) == []
 
@@ -545,7 +547,7 @@ def test_e2e_runs_strip_series_with_block_oracle_and_row_span_must_catch(tmp_pat
     )
     spec = archiver.SeriesSpec(sid, ("diverse",), "strip", (pf_id,), mc)
     reg_dir = tmp_path / "regression"
-    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,))
+    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,), copy_decided=True)
 
     opts = e2e_regression.RunOptions(
         pack="diverse",
@@ -1238,24 +1240,49 @@ def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
                 (new_id,),
             )
     out_dir = tmp_path / "regression"
-    archiver.archive_packs(
+    stale_dir = out_dir / "knowledge" / archiver.DECIDED_DIR / "stale"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "old.png").write_bytes(b"stale")
+    manifest = archiver.archive_packs(
         src_cfg,
         out_dir,
         ml_model="",
         specs=(archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ()),),
     )
+    assert manifest.get("decided_archived") is False
+    assert not (out_dir / "knowledge" / archiver.DECIDED_DIR).exists()
+    assert archiver.verify(out_dir) == []
     dst_cfg = builders.site_cfg(tmp_path / "dst")
-    dst_decided = tmp_path / "dst_decided"
-    dst_decided.mkdir()
+    src_decided = Path(src_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR
     with closing(db.connect(dst_cfg)) as dst_conn:
-        e2e_regression.restore_and_convert(dst_conn, out_dir / "knowledge", dst_decided, ["Old Rules Key"])
+        e2e_regression.restore_and_convert(dst_conn, out_dir / "knowledge", src_decided, ["Old Rules Key"])
         left = dst_conn.execute("SELECT count(*) FROM decision WHERE series_key = 'Old Rules Key'").fetchone()
         assert left is not None
         assert int(left[0]) == 0
     oracle = json.loads((out_dir / "knowledge" / archiver.ORACLE_FILE).read_text(encoding="utf-8"))
     band_entries = [d for d in oracle["series"][str(sid)]["series_decisions"] if d["kind"] == "band"]
     assert len(band_entries) == 1
-    assert band_entries[0]["key"] == expected_sig
+    assert band_entries[0]["key"] == "1234567890abcdef|0.5"
+    assert band_entries[0]["resigned_key"] == expected_sig
+
+    qrow = question_store.QuestionRow(
+        id=1,
+        series_key="Old Rules Key",
+        key_kind="signature",
+        key_value=expected_sig,
+        unsure=False,
+        offered=False,
+        reasons=("band_rule",),
+        folder="q1",
+        closed_at=None,
+        reviews=0,
+        review_id=None,
+        review_open=0,
+        meta=question_store.QuestionMeta(unit_kind="band"),
+    )
+    matched = e2e_regression.match_oracle_question(qrow, oracle["series"][str(sid)])
+    assert matched is not None
+    assert matched["resigned_key"] == expected_sig
 
     with pytest.raises(ValueError, match="Claude token"):
         e2e_regression.run_e2e(
@@ -1269,6 +1296,46 @@ def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
             base_cfg(),
             e2e_regression.RunOptions(resume_dir=tmp_path, journal_path=tmp_path / "j.json"),
         )
+    with pytest.raises(ValueError, match="--resume cannot be combined"):
+        e2e_regression.run_e2e(
+            out_dir,
+            base_cfg(),
+            e2e_regression.RunOptions(resume_dir=tmp_path, decided_dir=src_decided),
+        )
+
+
+@budget(load="db")
+def test_legacy_read_only_snapshot_schema_checks(tmp_path, monkeypatch):
+    """_legacy_read_only_snapshot allows missing _REDESIGN_STEPS only, and refuses unbuilt/unknown/pre-0200 gaps."""
+    unbuilt_cfg = builders.site_cfg(tmp_path / "unbuilt", built=False)
+    with pytest.raises(db.SchemaError, match="no schema record"), archiver.legacy_read_only_snapshot(unbuilt_cfg):
+        pass
+
+    cfg = builders.site_cfg(tmp_path / "built")
+    real_stems = sorted(p.stem for p in db.SCHEMA.glob("*.sql"))
+    schema_dir = tmp_path / "fake_schema"
+    schema_dir.mkdir()
+    for stem in real_stems:
+        (schema_dir / f"{stem}.sql").write_text("", encoding="utf-8")
+    monkeypatch.setattr(db, "SCHEMA", schema_dir)
+
+    # Missing redesign step is allowed.
+    (schema_dir / "0999_future_redesign.sql").write_text("", encoding="utf-8")
+    monkeypatch.setattr(archiver, "REDESIGN_STEPS", frozenset({"0999_future_redesign"}))
+    with archiver.legacy_read_only_snapshot(cfg) as conn:
+        assert db.one_row(conn, "SELECT 1")[0] == 1
+
+    # Missing non-redesign step raises SchemaError.
+    (schema_dir / "0998_missing_pre.sql").write_text("", encoding="utf-8")
+    with pytest.raises(db.SchemaError, match="0998_missing_pre"), archiver.legacy_read_only_snapshot(cfg):
+        pass
+    (schema_dir / "0998_missing_pre.sql").unlink()
+    (schema_dir / "0999_future_redesign.sql").unlink()
+
+    # Unknown applied step raises SchemaError.
+    (schema_dir / f"{real_stems[-1]}.sql").unlink()
+    with pytest.raises(db.SchemaError, match=real_stems[-1]), archiver.legacy_read_only_snapshot(cfg):
+        pass
 
 
 @budget(load="pure")
