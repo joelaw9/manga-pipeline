@@ -15,7 +15,19 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, names
-from manga_pipeline.junk import decision_store, dossier_store, marks, ml_scorer, ocr, question_store, store
+from manga_pipeline.junk import (
+    canvas,
+    decision_store,
+    dossier_store,
+    marks,
+    ml_scorer,
+    ocr,
+    propose,
+    propose_lookup,
+    question_store,
+    segment,
+    store,
+)
 from scripts import archive_regression_packs as archiver
 
 from tests import base_cfg, builders, e2e_regression
@@ -1354,3 +1366,116 @@ def test_keys_match_uses_same_variant_for_spot_templates():
     key_a, key_b = tpl_a.key_text(), tpl_b.key_text()
     assert key_a != key_b
     assert e2e_regression.keys_match("template", key_a, key_b) is True
+
+
+@budget(load="pure")
+def test_spy_candidates_reads_spot_and_placement_from_lookup_extras(monkeypatch):
+    """spy_candidates uses lookup.extras, spot reps[0], placement key_value, and unit semantic_only."""
+    unit: segment.Unit = {
+        "id": 5,
+        "kind": "block",
+        "rows": (0, 20),
+        "box": (0, 0, 1000, 20),
+        "pages": [],
+        "zone": "last",
+        "ground": "own",
+        "signature": "sig-block-key",
+        "parent": None,
+        "members": [],
+        "page_index": 0,
+        "page_end": None,
+        "seams": [],
+    }
+    spot: propose_lookup.Spot = {
+        "id": 10,
+        "kind": "spot",
+        "variant": 0,
+        "reps": ("rep-a",),
+        "page": 0,
+        "tight": (0, 0, 10, 10),
+        "box": (0, 0, 10, 10),
+        "rows": (0, 10),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "template": "spot-tpl-key",
+        "ground": "plain",
+        "parent": None,
+    }
+    placement: propose_lookup.Placement = {
+        "id": 20,
+        "kind": "placement",
+        "template_id": "0" * 32,
+        "decision_id": 1,
+        "key_value": "place-tpl-key",
+        "page": 0,
+        "tight": (0, 0, 10, 10),
+        "box": (0, 0, 10, 10),
+        "rows": (0, 10),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "plain",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": "",
+        "flat": False,
+        "infill": False,
+        "parent": None,
+    }
+    extras = propose_lookup.PageScanExtras(placements=(placement,), spots=(spot,), spot_groups=(), text_features={})
+    lookup = propose_lookup.LookupResult(
+        judgements={},
+        margined_leaves={},
+        parent_of={},
+        members_of={},
+        extras=extras,
+        repeating=propose_lookup.RepeatingResult(repeating_keys=(), credit_start=None, watermark_unit_ids=frozenset()),
+    )
+    fake_res = propose.ProposeResult(
+        lookup=lookup,
+        proposals={
+            5: propose.Proposal(unit_id=5, reasons=(propose.REASON_SEMANTIC,)),
+            10: propose.Proposal(unit_id=10, reasons=(propose.REASON_SPOT,)),
+            20: propose.Proposal(unit_id=20, reasons=(propose.REASON_KEYWORD,)),
+        },
+        suppressed_parents=frozenset(),
+        evidence={},
+        sightings=(),
+        skipped_ocr_ids=frozenset(),
+    )
+    monkeypatch.setattr(propose, "run", lambda _cv, _units, _decisions, _opts: fake_res)
+    decisions = decision_store.Decisions.of_index(decision_store.Index((), ()), "Series A")
+    opts = propose.ProposeOptions(words={"keywords": [], "weak": [], "paired": [], "suppress": []})
+    cv = canvas.Canvas(
+        width=1000,
+        height=100,
+        pages=(),
+        end_zones=canvas.EndZones(0, 0, (), ()),
+        split=None,
+        layout="pages",
+        page_shape=None,
+    )
+    spy = e2e_regression.CandidateSpy()
+    with e2e_regression.spy_candidates(spy):
+        propose.run(cv, (unit,), decisions, opts)
+
+    unit_ident = ("Series A", "signature", "sig-block-key")
+    spot_ident = ("Series A", "template", "rep-a")
+    place_ident = ("Series A", "template", "place-tpl-key")
+    assert spy.picked[unit_ident] == {
+        "kind": "block",
+        "reasons": {propose.REASON_SEMANTIC},
+        "semantic_only": True,
+    }
+    assert spy.picked[spot_ident] == {
+        "kind": "spot",
+        "reasons": {propose.REASON_SPOT},
+        "semantic_only": False,
+    }
+    assert spy.picked[place_ident] == {
+        "kind": "placement",
+        "reasons": {propose.REASON_KEYWORD},
+        "semantic_only": False,
+    }
+    assert spy.semantic_only == {unit_ident}
