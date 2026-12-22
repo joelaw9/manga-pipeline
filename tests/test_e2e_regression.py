@@ -1492,6 +1492,7 @@ def test_e2e_keep_series_decisions_aligns_prod_rules_key_and_override(tmp_path, 
     )
     captured: dict[str, object] = {}
     orig_align = e2e_regression.align_prod_rules_keys
+    orig_seed = e2e_regression.seed_series_conversion
 
     def spy_align(cfg, selected, s2p, p2s):
         out = orig_align(cfg, selected, s2p, p2s)
@@ -1501,7 +1502,17 @@ def test_e2e_keep_series_decisions_aligns_prod_rules_key_and_override(tmp_path, 
             captured["rules_key"] = str(db.one_row(conn, "SELECT rules_key FROM series")["rules_key"])
         return out
 
+    def spy_seed(cfg, selected, p2s):
+        count = orig_seed(cfg, selected, p2s)
+        captured["seeded"] = count
+        with closing(db.connect(cfg)) as conn:
+            row = db.one_row(conn, "SELECT layout, origin FROM series_conversion")
+            captured["sc_layout"] = str(row["layout"])
+            captured["sc_origin"] = str(row["origin"])
+        return count
+
     monkeypatch.setattr(e2e_regression, "align_prod_rules_keys", spy_align)
+    monkeypatch.setattr(e2e_regression, "seed_series_conversion", spy_seed)
     rep = e2e_regression.run_e2e(
         reg_dir,
         base_cfg(),
@@ -1524,6 +1535,9 @@ def test_e2e_keep_series_decisions_aligns_prod_rules_key_and_override(tmp_path, 
     assert "The Brand New Thing" not in s2p
     assert captured["override_exists"] is True
     assert captured["rules_key"] == "Old Rules Key"
+    assert captured["seeded"] == 1
+    assert captured["sc_layout"] == "pages"
+    assert captured["sc_origin"] == "record"
 
 
 @budget(load="db")
@@ -1625,3 +1639,159 @@ def test_align_prod_rules_keys_handles_swaps_collisions_and_resume_skip(tmp_path
     }
     e2e_regression.populate_fakes(cfg, [entry], reg_dir, stage_overrides=False)
     assert not (overrides_dir / "Alpha.yaml").exists()
+
+
+@budget(load="db")
+def test_replay_human_source_ids_unblocks_conflicting_series(tmp_path, monkeypatch):
+    """replay_human_source_ids applies human IDs (incl. none), unholds needs_human, skips admitted."""
+    cfg = builders.site_cfg(tmp_path / "site")
+    with closing(db.connect(cfg)) as conn:
+        s_held = builders.add_series(conn, "Held", origin="new", kavita_library_id=4)
+        s_ok = builders.add_series(conn, "Pending", origin="new", kavita_library_id=4)
+        s_done = builders.add_series(conn, "Admitted", origin="new", kavita_library_id=4)
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET admitted_at = NULL, status = 'needs_human' WHERE id = %s", (s_held,))
+            conn.execute("UPDATE series SET admitted_at = NULL, status = 'ok' WHERE id = %s", (s_ok,))
+            conn.execute(
+                "UPDATE series SET admitted_at = '2026-01-01T00:00:00Z', status = 'ok' WHERE id = %s", (s_done,)
+            )
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, series_id, title, source_id) VALUES "
+                "(101, %s, 'Held', '1'), (102, %s, 'Pending', '1'), (103, %s, 'Admitted', '1')",
+                (s_held, s_ok, s_done),
+            )
+
+    selected = [
+        {
+            "prod_series_id": 10,
+            "source_ids": [
+                {"source": "anilist", "origin": "human", "source_id": "206858"},
+                {"source": "mangadex", "origin": "mangadex", "source_id": "ignore-me"},
+            ],
+        },
+        {
+            "prod_series_id": 20,
+            "source_ids": [{"source": "mangabaka", "origin": "human", "source_id": "none"}],
+        },
+        {
+            "prod_series_id": 30,
+            "source_ids": [{"source": "anilist", "origin": "human", "source_id": "999999"}],
+        },
+    ]
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    orig_set_id = e2e_regression.metadata_human.set_id
+    orig_new = e2e_regression.metadata_human.new_series
+
+    def spy_set_id(conn, sid, src, val):
+        calls.append(("set_id", (sid, src, val)))
+        return orig_set_id(conn, sid, src, val)
+
+    def spy_new(conn, sid, name=None):
+        calls.append(("new_series", (sid, name)))
+        return orig_new(conn, sid, name)
+
+    monkeypatch.setattr(e2e_regression.metadata_human, "set_id", spy_set_id)
+    monkeypatch.setattr(e2e_regression.metadata_human, "new_series", spy_new)
+
+    replayed = e2e_regression.replay_human_source_ids(cfg, selected, {101: 10, 102: 20, 103: 30})
+    assert replayed == 2
+    assert calls == [
+        ("set_id", (s_held, "anilist", "206858")),
+        ("new_series", (s_held, None)),
+        ("set_id", (s_ok, "mangabaka", None)),
+    ]
+    with closing(db.connect(cfg)) as conn:
+        st_held = db.one_row(conn, "SELECT status FROM series WHERE id = %s", (s_held,))["status"]
+        done_ids = conn.execute("SELECT 1 FROM series_source_id WHERE series_id = %s", (s_done,)).fetchall()
+    assert st_held == "ok"
+    assert done_ids == []
+
+
+@budget(load="db")
+def test_seed_series_conversion_preserves_layout_and_page_aspect(tmp_path):
+    """seed_series_conversion writes origin='record', guards page_aspect, and leaves existing rows alone."""
+    cfg = builders.site_cfg(tmp_path / "site")
+    with closing(db.connect(cfg)) as conn:
+        s_pages = builders.add_series(conn, "PagesWithAspect", origin="new", kavita_library_id=4)
+        s_empty = builders.add_series(conn, "PagesEmpty", origin="new", kavita_library_id=4)
+        s_null = builders.add_series(conn, "PagesNull", origin="new", kavita_library_id=4)
+        s_strip = builders.add_series(conn, "Strip", origin="new", kavita_library_id=4)
+        s_exist = builders.add_series(conn, "Existing", origin="new", kavita_library_id=4)
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, page_aspect, aspect_origin, origin) "
+                "VALUES (%s, 'pages', '[1.5]', 'computed', 'override')",
+                (s_exist,),
+            )
+
+    selected = [
+        {"prod_series_id": 1, "layout": "pages", "page_aspect": "[1.422, 1.667]"},
+        {"prod_series_id": 2, "layout": "pages", "page_aspect": "[]"},
+        {"prod_series_id": 3, "layout": "pages", "page_aspect": None},
+        {"prod_series_id": 4, "layout": "strip", "page_aspect": "[1.422]"},
+        {"prod_series_id": 5, "layout": "strip", "page_aspect": None},
+    ]
+    p2s = {1: s_pages, 2: s_empty, 3: s_null, 4: s_strip, 5: s_exist}
+    seeded = e2e_regression.seed_series_conversion(cfg, selected, p2s)
+    assert seeded == 4
+
+    with closing(db.connect(cfg)) as conn:
+        rows = {
+            int(r["series_id"]): (r["layout"], r["page_aspect"], r["aspect_origin"], r["origin"])
+            for r in conn.execute(
+                "SELECT series_id, layout, page_aspect, aspect_origin, origin FROM series_conversion"
+            ).fetchall()
+        }
+    assert rows[s_pages] == ("pages", "[1.422, 1.667]", "record", "record")
+    assert rows[s_empty] == ("pages", None, None, "record")
+    assert rows[s_null] == ("pages", None, None, "record")
+    assert rows[s_strip] == ("strip", None, None, "record")
+    assert rows[s_exist] == ("pages", "[1.5]", "computed", "override")
+
+    with pytest.raises(e2e_regression.E2EAssertionError, match="page_aspect"):
+        e2e_regression.seed_series_conversion(
+            cfg,
+            [{"prod_series_id": 1, "layout": "pages", "page_aspect": '["bad"]'}],
+            p2s,
+        )
+
+
+@budget(load="db")
+def test_run_intake_phase_runs_third_pass_when_human_ids_replayed(tmp_path, monkeypatch):
+    """run_intake_phase runs pass 1 -> replay -> pass 2, adding pass 3 only when replay returns > 0."""
+    cfg = builders.site_cfg(tmp_path / "site")
+    with closing(db.connect(cfg)) as conn:
+        sid = builders.add_series(conn, "Replayed", origin="new", kavita_library_id=4)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE series SET admitted_at = '2026-01-01T00:00:00Z', rules_key = 'Replayed' WHERE id = %s",
+                (sid,),
+            )
+            conn.execute(
+                "INSERT INTO suwayomi_manga (manga_id, series_id, title, source_id) VALUES (201, %s, 'Replayed', '1')",
+                (sid,),
+            )
+
+    events: list[str] = []
+    monkeypatch.setattr(e2e_regression, "_run_part", lambda _cfg, _part, _fakes: events.append("intake"))
+
+    def spy_replay_one(*_a):
+        events.append("replay")
+        return 1
+
+    def spy_replay_zero(*_a):
+        events.append("replay")
+        return 0
+
+    monkeypatch.setattr(e2e_regression, "replay_human_source_ids", spy_replay_one)
+    fakes = e2e_regression.populate_fakes(cfg, [], tmp_path)
+    fakes.manga_to_prod[201] = 42
+    selected = [{"prod_series_id": 42, "prod_rules_key": "Replayed", "layout": "pages", "has_override": False}]
+    timings = e2e_regression.StageTimings()
+    e2e_regression.run_intake_phase(cfg, fakes, selected, timings, keep_series_decisions=False)
+    assert events == ["intake", "replay", "intake", "intake"]
+
+    events.clear()
+    monkeypatch.setattr(e2e_regression, "replay_human_source_ids", spy_replay_zero)
+    e2e_regression.run_intake_phase(cfg, fakes, selected, timings, keep_series_decisions=False)
+    assert events == ["intake", "replay", "intake"]

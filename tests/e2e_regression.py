@@ -65,6 +65,7 @@ from manga_pipeline.junk import (
     question_store,
     review,
 )
+from manga_pipeline.metadata import human as metadata_human
 from manga_pipeline.metadata import ids as metadata_ids
 from scripts import archive_regression_packs as archiver
 from scripts import junk_journal
@@ -1817,7 +1818,98 @@ def write_report_files(
 # --- Pipeline phase drivers
 
 
-def _run_intake_phase(
+def replay_human_source_ids(
+    cfg: config.Config,
+    selected: Sequence[Mapping[str, Any]],
+    manga_to_prod: Mapping[int, int],
+) -> int:
+    """Replay archived `origin='human'` `series_source_id` rows onto unadmitted scratch series."""
+    human_by_prod: dict[int, list[tuple[str, str]]] = {}
+    for entry in selected:
+        pairs = [
+            (str(row["source"]), str(row["source_id"]))
+            for row in entry.get("source_ids", [])
+            if row.get("origin") == "human"
+        ]
+        if pairs:
+            human_by_prod[int(entry["prod_series_id"])] = pairs
+    if not human_by_prod:
+        return 0
+
+    replayed = 0
+    with closing(db.connect(cfg)) as conn:
+        rows = conn.execute(
+            """SELECT s.id, s.admitted_at, s.status, sm.manga_id
+            FROM series s
+            JOIN suwayomi_manga sm ON sm.series_id = s.id
+            ORDER BY s.id"""
+        ).fetchall()
+        for r in rows:
+            mid = int(r["manga_id"])
+            if mid not in manga_to_prod:
+                continue
+            prod_sid = manga_to_prod[mid]
+            if prod_sid not in human_by_prod or r["admitted_at"] is not None:
+                continue
+            sc_sid = int(r["id"])
+            for src, sid_val in human_by_prod[prod_sid]:
+                metadata_human.set_id(conn, sc_sid, src, None if sid_val == metadata_ids.NONE else sid_val)
+            if str(r["status"]) == "needs_human":
+                metadata_human.new_series(conn, sc_sid)
+            replayed += 1
+    if replayed > 0:
+        _log(f"Replayed origin='human' source_ids for {replayed} series")
+    return replayed
+
+
+def seed_series_conversion(
+    cfg: config.Config,
+    selected: Sequence[Mapping[str, Any]],
+    prod_to_scratch_sid: Mapping[int, int],
+) -> int:
+    """Seed archived `layout` and `page_aspect` (`origin='record'`) into `series_conversion`."""
+    seeded = 0
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        for entry in selected:
+            sc_sid = prod_to_scratch_sid[int(entry["prod_series_id"])]
+            layout = str(entry["layout"])
+            raw_pa = entry.get("page_aspect")
+            pa: str | None = None
+            if layout == "pages" and isinstance(raw_pa, str) and raw_pa.strip():
+                parsed = json.loads(raw_pa)
+                if isinstance(parsed, list) and parsed:
+                    if not all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in parsed):
+                        msg = f"s{entry['prod_series_id']} page_aspect must be a list of numbers, got {raw_pa!r}"
+                        raise E2EAssertionError(msg)
+                    pa = raw_pa
+            aspect_origin = "record" if pa is not None else None
+            cur = conn.execute(
+                """INSERT INTO series_conversion (series_id, layout, page_aspect, aspect_origin, origin)
+                VALUES (%s, %s, %s, %s, 'record')
+                ON CONFLICT (series_id) DO NOTHING""",
+                (sc_sid, layout, pa, aspect_origin),
+            )
+            seeded += cur.rowcount
+    _log(f"Seeded series_conversion for {seeded}/{len(selected)} series")
+    return seeded
+
+
+def _run_intake_passes(
+    cfg: config.Config,
+    fakes: _Fakes,
+    selected: Sequence[Mapping[str, Any]],
+) -> None:
+    """Run intake pass 1, replay human source_ids, run pass 2, and run pass 3 if any were replayed."""
+    # Pass 1 discovers downloads and checks new series; replay human source_ids before pass 2 admits them;
+    # pass 3 validates chapters of series unblocked by the replay.
+    _run_part(cfg, intake, fakes)
+    replayed = replay_human_source_ids(cfg, selected, fakes.manga_to_prod)
+    _run_part(cfg, intake, fakes)
+    if replayed > 0:
+        _run_part(cfg, intake, fakes)
+
+
+def run_intake_phase(
     cfg: config.Config,
     fakes: _Fakes,
     selected: Sequence[Mapping[str, Any]],
@@ -1828,9 +1920,7 @@ def _run_intake_phase(
     """Run `intake`, assert all series admitted + overrides pre-staged + chapters at junk/ready."""
     t_stage = time.monotonic()
     try:
-        # Pass 1 discovers downloads and admits new series; pass 2 validates chapters of newly admitted series.
-        _run_part(cfg, intake, fakes)
-        _run_part(cfg, intake, fakes)
+        _run_intake_passes(cfg, fakes, selected)
     finally:
         timings.intake = time.monotonic() - t_stage
     _log(f"Stage intake complete in {timings.intake:.1f}s")
@@ -1879,12 +1969,11 @@ def _run_intake_phase(
             msg = f"chapters did not reach junk/ready after intake: {[dict(r) for r in bad_intake[:5]]}"
             raise E2EAssertionError(msg)
 
-    return (
-        align_prod_rules_keys(cfg, selected, scratch_to_prod, prod_to_scratch_sid)
-        if keep_series_decisions
-        else scratch_to_prod,
-        prod_to_scratch_sid,
-    )
+    if keep_series_decisions:
+        aligned = align_prod_rules_keys(cfg, selected, scratch_to_prod, prod_to_scratch_sid)
+        seed_series_conversion(cfg, selected, prod_to_scratch_sid)
+        return aligned, prod_to_scratch_sid
+    return scratch_to_prod, prod_to_scratch_sid
 
 
 def _rules_key_targets(
@@ -2573,7 +2662,7 @@ def run_e2e(
         conv_ctx = _fast_convert_patch() if opts.fast_convert else nullcontext()
         with net_ctx, conv_ctx, spy_candidates(spy), _workflow_progress_logging():
             if saved is None:
-                s2p, p2s = _run_intake_phase(
+                s2p, p2s = run_intake_phase(
                     cfg, fakes, prep.selected, timings, keep_series_decisions=opts.keep_series_decisions
                 )
                 id_maps = _IdMaps(s2p, p2s, fakes.suw_ch_to_pf)
