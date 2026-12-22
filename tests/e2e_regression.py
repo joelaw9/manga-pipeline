@@ -132,6 +132,7 @@ class RunOptions:
     resume_dir: Path | None = None
     journal_path: Path | None = None
     export_journal_path: Path | None = None
+    decided_dir: Path | None = None
     db_name: str | None = None
     enforce_network_guard: bool = True
 
@@ -358,12 +359,12 @@ def restore_legacy(conn: db.Connection, folder: Path) -> dict[str, int]:
 def restore_and_convert(
     conn: db.Connection,
     knowledge_dir: Path,
-    decided_dst: Path,
+    decided_read_root: Path,
     strip_rules_keys: Sequence[str],
     *,
     keep_series_decisions: bool = False,
 ) -> dict[str, int]:
-    """Restore legacy tables + embeddings, copy `decided/`, run `convert_decisions.convert`, and strip targets."""
+    """Restore legacy tables + embeddings, run `convert_decisions.convert` reading `decided_read_root`, and strip."""
     counts = restore_legacy(conn, knowledge_dir)
 
     emb_col_path = knowledge_dir / archiver.EMBEDDING_COLUMNS_FILE
@@ -383,12 +384,7 @@ def restore_and_convert(
             while chunk := src.read(1 << 20):
                 copy.write(chunk)
 
-    decided_dst.mkdir(parents=True, exist_ok=True)
-    decided_src = knowledge_dir / archiver.DECIDED_DIR
-    if decided_src.is_dir():
-        shutil.copytree(decided_src, decided_dst, dirs_exist_ok=True)
-
-    conv_report = convert_decisions.convert(conn, decided_dst)
+    conv_report = convert_decisions.convert(conn, decided_read_root)
 
     keys = list(strip_rules_keys)
     with db.transaction(conn):
@@ -782,7 +778,7 @@ def _dossier_ops(document: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [op for op in ops if isinstance(op, dict)]
 
 
-def _match_oracle_question(
+def match_oracle_question(
     row: question_store.QuestionRow,
     ser_oracle: Mapping[str, Any],
 ) -> dict[str, Any] | None:
@@ -791,7 +787,7 @@ def _match_oracle_question(
     for bucket in ("expected_new", "series_decisions", "series_ml_decisions"):
         for dec in ser_oracle.get(bucket, []):
             d_kk = _oracle_key_kind(dec)
-            d_kv = str(dec.get("key", ""))
+            d_kv = str(dec.get("resigned_key") or dec.get("key", ""))
             if any(kk == d_kk and keys_match(kk, d_kv, kv) for kk, kv in qkeys):
                 return dict(dec)
     return None
@@ -811,7 +807,7 @@ def _resolve_candidates_oracle(conn: db.Connection, _cfg: config.Config, ostate:
         sk = row.series_key
         prod_sid = ostate.scratch_to_prod.get(sk)
         ser_oracle = ostate.oracle_data.get("series", {}).get(str(prod_sid), {}) if prod_sid is not None else {}
-        hit = _match_oracle_question(row, ser_oracle)
+        hit = match_oracle_question(row, ser_oracle)
         if hit is None:
             unmatched.append(
                 {
@@ -2008,24 +2004,43 @@ def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: _StageTimings)
     _log(f"Stage export complete in {timings.export:.1f}s")
 
 
+def _resolve_decided_read_root(
+    regression_dir: Path,
+    manifest: Mapping[str, Any],
+    machine_cfg: config.Config,
+    opts: RunOptions,
+) -> Path:
+    if opts.decided_dir is not None:
+        root = opts.decided_dir
+    elif manifest.get("decided_archived") is True:
+        root = regression_dir / "knowledge" / archiver.DECIDED_DIR
+    else:
+        root = config.abs_path(machine_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR
+    if not root.is_dir():
+        msg = f"decided folder missing: {root}"
+        raise FileNotFoundError(msg)
+    return root
+
+
 def _init_scratch_db(
     cfg: config.Config,
     knowledge_dir: Path,
-    selected: Sequence[Mapping[str, Any]],
-    opts: RunOptions,
-    t0: float,
+    decided_read_root: Path,
+    meta: _RunMeta,
 ) -> None:
+    opts = meta.opts
     decided_dst = config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED
+    decided_dst.mkdir(parents=True, exist_ok=True)
     drop_database(cfg)
     with closing(db.connect(cfg)) as conn:
         state.adopt(cfg, conn)
         with db.transaction(conn):
             fleet.store(conn, cfg)  # before any fast-convert patch so real FLEET_VERSION is stored
-        strip_keys = [str(s["prod_rules_key"]) for s in selected]
+        strip_keys = [str(s["prod_rules_key"]) for s in meta.prep.selected]
         restored = restore_and_convert(
             conn,
             knowledge_dir,
-            decided_dst,
+            decided_read_root,
             strip_keys,
             keep_series_decisions=opts.keep_series_decisions,
         )
@@ -2052,7 +2067,7 @@ def _init_scratch_db(
             for imp in jrep.unmatched_imports[:20]:
                 _log(f"  unmatched import: {imp}")
     _log(
-        f"Seeded scratch DB in {time.monotonic() - t0:.1f}s: "
+        f"Seeded scratch DB in {time.monotonic() - meta.t0:.1f}s: "
         f"decisions={restored.get('decision', 0)}, "
         f"converted={restored.get('converted_decisions', 0)}, "
         f"embeddings={restored.get('embedding', 0)} "
@@ -2340,9 +2355,10 @@ def _setup_e2e_env(
         s2p = {str(k): int(v) for k, v in saved["scratch_to_prod"].items()}
         p2s = {int(k): int(v) for k, v in saved["prod_to_scratch_sid"].items()}
         return cfg, cfg_path, clip_sha, fakes, s2p, p2s
+    decided_read_root = _resolve_decided_read_root(regression_dir, prep.manifest, machine_cfg, meta.opts)
     cfg, cfg_path = e2e_scratch_config(machine_cfg, scratch_dir, db_name=prep.eff_db_name, ml_model=prep.eff_ml_model)
     clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
-    _init_scratch_db(cfg, regression_dir / "knowledge", prep.selected, meta.opts, meta.t0)
+    _init_scratch_db(cfg, regression_dir / "knowledge", decided_read_root, meta)
     fakes = _populate_fakes(cfg, prep.selected, regression_dir)
     return cfg, cfg_path, clip_sha, fakes, {}, {}
 
@@ -2392,8 +2408,10 @@ def _validate_run_opts(opts: RunOptions) -> None:
     if opts.use_claude and not opts.claude_token:
         msg = "--claude requires a Claude token (config junk.claude_token or --claude-token-env)"
         raise ValueError(msg)
-    if opts.resume_dir is not None and (opts.journal_path is not None or opts.keep_series_decisions):
-        msg = "--resume cannot be combined with --journal or --keep-series-decisions"
+    if opts.resume_dir is not None and (
+        opts.journal_path is not None or opts.keep_series_decisions or opts.decided_dir is not None
+    ):
+        msg = "--resume cannot be combined with --journal, --keep-series-decisions, or --decided-dir"
         raise ValueError(msg)
 
 
@@ -2498,6 +2516,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--journal", type=Path, default=None, help="replay a junk_journal JSON after restore")
     parser.add_argument("--export-journal", type=Path, default=None, help="export target-series decisions journal")
     parser.add_argument(
+        "--decided-dir",
+        type=Path,
+        default=None,
+        help="read-only decided/ folder for legacy conversion (overrides manifest/config)",
+    )
+    parser.add_argument(
         "--report",
         type=Path,
         default=None,
@@ -2522,6 +2546,7 @@ def main(argv: list[str] | None = None) -> int:
         resume_dir=args.resume,
         journal_path=args.journal,
         export_journal_path=args.export_journal,
+        decided_dir=args.decided_dir,
     )
     label = _selection_label(opts)
     try:

@@ -88,7 +88,10 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install --group dev
-      - run: python -m pip_audit --strict
+      # CVE-2026-92786 (lightgbm 4.7.0, fix_versions: [], https://nvd.nist.gov/vuln/detail/CVE-2026-92786):
+      # out-of-bounds write parsing untrusted text models during SHAP prediction. lightgbm is train-only
+      # (scripts/train_junk_ml.py), never loads text models or runs SHAP. Remove once lightgbm > 4.7.0 ships.
+      - run: python -m pip_audit --strict --ignore-vuln CVE-2026-92786
   # The same suite on Linux (the program also runs on the LXC), in shards. The database server is a throwaway container
   # (from ECR Public's mirror of Docker Hub's official image: Docker Hub's anonymous pull limit refused runs), so
   # durability is off; the timeout ends a hung run.

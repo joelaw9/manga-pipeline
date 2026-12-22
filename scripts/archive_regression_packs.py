@@ -1,13 +1,14 @@
 """Archive immutable pre-conversion originals, frozen metadata, and frozen junk knowledge for E2E regression packs.
 
-Reads everything from 1 `db.read_only_snapshot(cfg)` so `manifest.json`, `knowledge/oracle.json`,
-`knowledge/<table>.copy` (`LEGACY_TABLES` in `columns.txt`), and `knowledge/junk_decision_embedding.copy`
-(`embedding_columns.txt`) come from the exact same database snapshot. Copies each pre-conversion CBZ via
-`archive.stream_copy` and verifies size, SHA-256, and `archive.pages_digest`. Never modifies production
-`paths.retention`, `paths.library`, or the database.
+Reads everything from 1 pre-cutover read-only snapshot (`legacy_read_only_snapshot`) so `manifest.json`,
+`knowledge/oracle.json`, `knowledge/<table>.copy` (`LEGACY_TABLES` in `columns.txt`), and
+`knowledge/junk_decision_embedding.copy` (`embedding_columns.txt`) come from the exact same database
+snapshot. Copies each pre-conversion CBZ via `archive.stream_copy` and verifies size, SHA-256, and
+`archive.pages_digest`. Never modifies production `paths.retention`, `paths.library`, or the database.
 
 Usage, from the project root:
-    python -m scripts.archive_regression_packs --out PATH [--config PATH] [--ml-model ID] [--verify-only]
+    python -m scripts.archive_regression_packs --out PATH [--config PATH] [--ml-model ID] [--chapters FILE]
+        [--copy-decided] [--verify-only]
 """
 
 import argparse
@@ -16,7 +17,8 @@ import json
 import re
 import shutil
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 
@@ -125,6 +127,7 @@ class Manifest(TypedDict):
     archived_at: str
     ml_model_id: str
     clip_sha256: str
+    decided_archived: NotRequired[bool]
     packs: dict[str, list[int]]
     series: list[SeriesEntry]
 
@@ -134,6 +137,7 @@ class OracleDecision(TypedDict):
 
     kind: str
     key: str
+    resigned_key: NotRequired[str]
     verdict: str
     key_kind: NotRequired[str]
     nature: NotRequired[str]
@@ -428,12 +432,51 @@ def _export_decided_folders(cfg: config.Config, knowledge_dir: Path, folders: Se
     return copied, missing
 
 
+# Temporary pre-cutover allowance so the archiver can snapshot production before Phase 8a deploys 0200.
+# Remove `REDESIGN_STEPS` and `legacy_read_only_snapshot` (returning to `db.read_only_snapshot`) once prod holds 0200.
+REDESIGN_STEPS = frozenset({"0200_junk_redesign", "0201_question_meta"})
+
+
+def _check_legacy_steps(conn: db.Connection) -> None:
+    reg = db.one_row(conn, "SELECT to_regclass('schema_step')")[0]
+    if reg is None:
+        msg = f"database {conn.info.dbname}: holds no schema record (empty, or not built by this program)"
+        raise db.SchemaError(msg)
+    applied = {str(r[0]) for r in conn.execute("SELECT name FROM schema_step")}
+    steps = {p.stem for p in db.SCHEMA.glob("*.sql")}
+    unknown = sorted(applied - steps)
+    missing = sorted((steps - applied) - REDESIGN_STEPS)
+    if unknown or missing:
+        msg = (
+            f"database {conn.info.dbname}: schema steps incompatible with archiver "
+            f"(unknown: {', '.join(unknown) or 'none'}; "
+            f"missing pre-redesign: {', '.join(missing) or 'none'})"
+        )
+        raise db.SchemaError(msg)
+
+
+@contextmanager
+def legacy_read_only_snapshot(cfg: config.Config) -> Generator[db.Connection]:
+    """Yield a read-only REPEATABLE READ snapshot allowing unapplied `REDESIGN_STEPS` only."""
+    conn = db.open_connection(cfg)
+    try:
+        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        _check_legacy_steps(conn)
+    except BaseException:
+        conn.close()
+        raise
+    with closing(conn), conn.transaction():
+        yield conn
+
+
 def _resign_oracle_bands(
-    knowledge_dir: Path,
+    decided_root: Path,
     band_images: Sequence[tuple[OracleDecision, str]],
-) -> int:
-    """Re-sign `kind='band'` oracle entries from copied `unit.png` via `convert_decisions.read_band_sig`."""
-    decided_root = knowledge_dir / DECIDED_DIR
+) -> tuple[int, int]:
+    """Re-sign `kind='band'` oracle entries into `resigned_key` (keeping legacy `key` for `origin/main`)."""
+    if any(folder for _, folder in band_images) and not decided_root.is_dir():
+        msg = f"decided source folder missing: {decided_root}"
+        raise FileNotFoundError(msg)
     resigned = 0
     unresigned: list[str] = []
     for entry, folder in band_images:
@@ -442,16 +485,18 @@ def _resign_oracle_bands(
             continue
         sig, drop, _ = convert_decisions.read_band_sig(decided_root / folder / "unit.png")
         if drop is None and sig is not None:
-            entry["key"] = sig
+            entry["resigned_key"] = sig
             resigned += 1
         else:
             unresigned.append(f"{entry['key']} ({drop or 'unsignable'}, {folder})")
     if unresigned:
         sys.stderr.write(f"Warning: {len(unresigned)} band oracle entry(s) could not be re-signed: {unresigned[:10]}\n")
-    return resigned
+    return resigned, len(unresigned)
 
 
-def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str) -> list[str]:
+def _export_knowledge(
+    conn: db.Connection, knowledge_dir: Path, clip_sha256: str, *, need_decided_folders: bool
+) -> list[str]:
     """Export LEGACY_TABLES (`columns.txt`) and filtered `junk_decision_embedding`; return `images` folder names."""
     knowledge_dir.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
@@ -470,6 +515,8 @@ def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str
     emb_part.write_bytes(f"{EMBEDDING_TABLE}: {', '.join(emb_cols)}\n".encode())
     emb_part.replace(knowledge_dir / EMBEDDING_COLUMNS_FILE)
 
+    if not need_decided_folders:
+        return []
     rows = conn.execute("SELECT DISTINCT images FROM junk_decision WHERE images IS NOT NULL ORDER BY images").fetchall()
     return [str(r[0]) for r in rows]
 
@@ -506,6 +553,8 @@ def _parse_expected_new_item(item: object, oracle_path: Path, key: str, idx: int
         entry["nature"] = str(item["nature"])
     else:
         entry["nature"] = _legacy_nature(raw_verdict, None)
+    if isinstance(item.get("resigned_key"), str):
+        entry["resigned_key"] = str(item["resigned_key"])
     if isinstance(item.get("note"), str):
         entry["note"] = str(item["note"])
     return entry
@@ -780,6 +829,7 @@ def archive_packs(
     *,
     ml_model: str | None = None,
     specs: Sequence[SeriesSpec] = SERIES_SPECS,
+    copy_decided: bool = False,
 ) -> Manifest:
     """Archive originals, frozen metadata, frozen knowledge, and oracle.json into `out_dir` from 1 DB snapshot."""
     model_id, clip_sha = _resolve_clip_sha(cfg, ml_model)
@@ -787,16 +837,25 @@ def archive_packs(
     knowledge_dir = out_dir / "knowledge"
     preserved_new = _existing_expected_new(knowledge_dir / ORACLE_FILE)
 
-    with db.read_only_snapshot(cfg) as conn:
+    with legacy_read_only_snapshot(cfg) as conn:
         archived_at = db.now(conn)
         series_rows, source_ids, fetched, files_by_series, decisions, band_images = _load_series_rows(conn, specs)
-        decided_folders = _export_knowledge(conn, knowledge_dir, clip_sha)
-    _, missing_folders = _export_decided_folders(cfg, knowledge_dir, decided_folders)
-    if missing_folders:
-        sys.stderr.write(
-            f"Warning: {len(missing_folders)} referenced decided/ folder(s) missing: {missing_folders[:10]}\n"
-        )
-    _resign_oracle_bands(knowledge_dir, band_images)
+        decided_folders = _export_knowledge(conn, knowledge_dir, clip_sha, need_decided_folders=copy_decided)
+    dst_decided = knowledge_dir / DECIDED_DIR
+    if dst_decided.exists():
+        shutil.rmtree(dst_decided)
+    if copy_decided:
+        _, missing_folders = _export_decided_folders(cfg, knowledge_dir, decided_folders)
+        if missing_folders:
+            sys.stderr.write(
+                f"Warning: {len(missing_folders)} referenced decided/ folder(s) missing: {missing_folders[:10]}\n"
+            )
+        decided_root = dst_decided
+    else:
+        decided_root = config.abs_path(cfg["paths"]["candidates"]) / DECIDED_DIR
+    resigned, unresigned = _resign_oracle_bands(decided_root, band_images)
+    if band_images:
+        sys.stdout.write(f"Band oracle entries: {resigned} re-signed, {unresigned} un-re-signed\n")
 
     series_entries: list[SeriesEntry] = []
     packs_map: dict[str, list[int]] = {}
@@ -833,6 +892,7 @@ def archive_packs(
         "archived_at": archived_at,
         "ml_model_id": model_id,
         "clip_sha256": clip_sha,
+        "decided_archived": copy_decided,
         "packs": packs_map,
         "series": series_entries,
     }
@@ -851,7 +911,7 @@ def _check_copy_file(path: Path) -> str | None:
     return None
 
 
-def _verify_knowledge(knowledge_dir: Path) -> list[str]:
+def _verify_knowledge(knowledge_dir: Path, *, decided_archived: bool) -> list[str]:
     """Verify `columns.txt` (strictly `LEGACY_TABLES`), `embedding_columns.txt`, `.copy` headers, and `oracle.json`."""
     problems: list[str] = []
     col_path = knowledge_dir / COLUMNS_FILE
@@ -878,7 +938,7 @@ def _verify_knowledge(knowledge_dir: Path) -> list[str]:
         problems.append(err)
 
     decided_dir = knowledge_dir / DECIDED_DIR
-    if not decided_dir.is_dir():
+    if decided_archived and not decided_dir.is_dir():
         problems.append(f"missing {decided_dir}")
 
     oracle_path = knowledge_dir / ORACLE_FILE
@@ -935,7 +995,11 @@ def verify(out_dir: Path) -> list[str]:
     raw: object = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not _is_dict(raw) or raw.get("schema_version") != SCHEMA_VERSION:
         return [f"invalid manifest schema in {manifest_path}"]
-    problems = _verify_knowledge(out_dir / "knowledge")
+    raw_da = raw.get("decided_archived")
+    problems: list[str] = []
+    if "decided_archived" in raw and type(raw_da) is not bool:
+        problems.append(f"{manifest_path}: decided_archived must be a boolean")
+    problems.extend(_verify_knowledge(out_dir / "knowledge", decided_archived=raw_da is True))
     series = raw.get("series")
     if not _is_list(series) or not series:
         return [*problems, f"{manifest_path}: empty or invalid series list"]
@@ -1027,6 +1091,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="regression archive directory")
     parser.add_argument("--ml-model", default=None, help="override junk.ml_model for embedding export")
     parser.add_argument("--chapters", type=Path, default=None, help="JSON/YAML file of custom SeriesSpec entries")
+    parser.add_argument(
+        "--copy-decided",
+        action="store_true",
+        help="also copy all referenced candidates/decided/<folder> directories into knowledge/decided/",
+    )
     parser.add_argument("--verify-only", action="store_true", help="only verify an existing archive")
     args = parser.parse_args(argv)
 
@@ -1040,7 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = config.load(args.config)
     specs = SERIES_SPECS if args.chapters is None else load_chapter_specs(args.chapters)
-    manifest = archive_packs(cfg, args.out, ml_model=args.ml_model, specs=specs)
+    manifest = archive_packs(cfg, args.out, ml_model=args.ml_model, specs=specs, copy_decided=args.copy_decided)
     n_series = len(manifest["series"])
     n_chapters = sum(len(s["chapters"]) for s in manifest["series"])
     total_mb = sum(c["size_bytes"] for s in manifest["series"] for c in s["chapters"]) / 1e6
