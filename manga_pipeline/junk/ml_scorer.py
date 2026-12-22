@@ -155,9 +155,53 @@ _batch_clip: dict[tuple[Path, int], tuple[ort.InferenceSession, str, str]] = {}
 _failed: dict[Path, str] = {}
 
 
-def audited(series_key: str, kind: str, key: str, verdict: Literal["junk", "keep"]) -> bool:
+type MlOutcome = Literal["acted", "audit", "shadow", "held"]  # ml_prediction.outcome
+
+
+class PredictionRow(NamedTuple):
+    """1 row to insert into `ml_prediction` (first prediction per series/key/model kept)."""
+
+    series_key: str
+    key_kind: str
+    key_value: str
+    model_id: str
+    prob: float
+    nature: Literal["content", "junk"]
+    outcome: MlOutcome
+    chapter: int | None
+    predicted_at: str
+
+
+def record_predictions(conn: db.Connection, rows: Sequence[PredictionRow]) -> None:
+    """Insert ML prediction rows into `ml_prediction` in the caller's transaction (`ON CONFLICT DO NOTHING`)."""
+    db.require_transaction(conn, "record_predictions")
+    if not rows:
+        return
+    db.executemany(
+        conn,
+        """INSERT INTO ml_prediction
+        (series_key, key_kind, key_value, model_id, prob, nature, outcome, chapter, predicted_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+        [
+            (
+                r.series_key,
+                r.key_kind,
+                r.key_value,
+                r.model_id,
+                r.prob,
+                r.nature,
+                r.outcome,
+                r.chapter,
+                r.predicted_at,
+            )
+            for r in rows
+        ],
+    )
+
+
+def audited(series_key: str, kind: str, key: str, verdict: Literal["junk", "keep", "content"]) -> bool:
     """Whether a unit is in the audit sample for verdict: the same answer on every machine and every run."""
-    every = AUDIT_KEEP_EVERY if verdict == "keep" else AUDIT_JUNK_EVERY
+    every = AUDIT_JUNK_EVERY if verdict == "junk" else AUDIT_KEEP_EVERY
     digest = hashlib.sha256(f"{series_key}|{kind}|{key}".encode()).digest()
     return int.from_bytes(digest) % every == 0
 
@@ -729,7 +773,10 @@ def score(
         raise errors.Unreachable(SERVICE, msg)
     if inp.emb is not None:
         if inp.emb.ndim != 1 or inp.emb.shape != b.lin_w.shape or not np.all(np.isfinite(inp.emb)):
-            msg = f"invalid precomputed CLIP embedding shape {inp.emb.shape} for linear weights {b.lin_w.shape}"
+            msg = (
+                f"invalid precomputed CLIP embedding "
+                f"(expected 1D finite shape {b.lin_w.shape}, got shape {inp.emb.shape})"
+            )
             raise ValueError(msg)
         emb = inp.emb.astype(np.float32, copy=False)
     else:

@@ -213,6 +213,11 @@ ignore_names = [
     "intra_op_num_threads",  # onnxruntime.SessionOptions attributes the session reads (junk/ocr.py, junk/ml_scorer.py)
     "inter_op_num_threads",
     "ready_junk",  # called by scripts/human_review/junk_queue.py (D5.8)
+    "superseded_ids",  # called by scripts/junk_journal.py (D6.7)
+    "subject_disagrees",  # called by scripts/human_review/server.py (D6.7)
+    "set_tags",  # called by scripts/human_review/batch_apply.py, scripts/junk_journal.py (D6.7)
+    "set_reviewed",  # called by scripts/human_review/reviewed.py (D6.7)
+    "set_subject_origin",  # called by scripts/human_review/batch_apply.py, scripts/junk_journal.py (D6.7)
 ]
 # TypedDict fields are read by key, which vulture cannot see: scripts/vulture_check.py drops the findings on them.
 

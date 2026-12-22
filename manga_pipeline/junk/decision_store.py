@@ -156,7 +156,6 @@ class UpsertResult(NamedTuple):
     """Outcome of a single `upsert` call (Option A per-key free/supersede/kept split)."""
 
     decision_id: int | None
-    written_keys: tuple[KeySpec, ...]
     superseded_ids: tuple[int, ...]
     kept_keys: tuple[KeySpec, ...]
     kept_decision_ids: tuple[int, ...]
@@ -167,7 +166,6 @@ class NearHit(NamedTuple):
 
     row: DecisionRow
     distance: int
-    aspect_diff: float
 
 
 class SearchTemplate(NamedTuple):
@@ -657,15 +655,6 @@ class Decisions:
         ratio = max(rt for r, rt in rows if r.id == best.id)
         return DecisionMatch(best, "wording", "own", ratio=ratio)
 
-    def wording_size_mismatch(self, wording: str, unit_height: int) -> list[tuple[DecisionRow, float]]:
-        """Return own-series wording matches outside the height gate in either direction (`within_height=False`)."""
-        hits = self._index.own_wording_index(self.series_key).lookup(wording, unit_height)
-        return [
-            (self._index.by_id[m.decision_id], m.ratio)
-            for m in hits
-            if not m.within_height and m.decision_id in self._index.by_id
-        ]
-
     def own_spot(self, tpl: marks.Template) -> DecisionMatch | None:
         """Return the winning own-series `spot` template match (Decision 3.2(a): no cross-series spot agreement)."""
         hits = [row for row, stored in self._index.own_spots(self.series_key) if marks.same_variant(stored, tpl)]
@@ -830,7 +819,7 @@ class Decisions:
             rank = (dist, diff, entry.row.decided_at, entry.row.id)
             if dist <= cap and (best_rank is None or rank < best_rank):
                 best_rank = rank
-                best_hit = NearHit(entry.row, dist, diff)
+                best_hit = NearHit(entry.row, dist)
         return best_hit
 
 
@@ -1090,7 +1079,7 @@ def upsert(
     _validate_write(w)
     free_or_sup, kept_keys, kept_ids, sup_rows = _partition_unit_keys(conn, w, supersede=supersede)
     if not free_or_sup:
-        return UpsertResult(None, (), (), tuple(kept_keys), tuple(sorted(kept_ids)))
+        return UpsertResult(None, (), tuple(kept_keys), tuple(sorted(kept_ids)))
     if sup_rows and act_id is None:
         msg = "upsert superseding existing decision(s) requires act_id"
         raise ValueError(msg)
@@ -1111,7 +1100,7 @@ def upsert(
     if act_id is not None:
         _log_act_row(conn, act_id, new_id, "wrote")
 
-    return UpsertResult(new_id, tuple(write_keys), tuple(sup_ids), tuple(kept_keys), tuple(sorted(kept_ids)))
+    return UpsertResult(new_id, tuple(sup_ids), tuple(kept_keys), tuple(sorted(kept_ids)))
 
 
 def get(conn: db.Connection, decision_id: int) -> DecisionRow | None:

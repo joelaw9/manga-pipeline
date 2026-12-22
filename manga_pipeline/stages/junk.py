@@ -53,7 +53,6 @@ from manga_pipeline.junk import (
     anchored,
     auto_rules,
     candidates,
-    canvas,
     chapter_scan,
     decision_store,
     dossier_store,
@@ -494,7 +493,12 @@ def _run_options(
 
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
+    ml_score_fn: Callable[[ml_scorer.ScoreInput], ml_scorer.Score] | None = None
+    ml_retired_fn: Callable[[images.Signature], bool] | None = None
+    has_open_question_fn: Callable[[str], bool] | None = None
+    words = ocr.word_lists(junk_cfg)
     if rcfg.emb_ver is not None:
+        emb_ver = rcfg.emb_ver
 
         def embed_fn_impl(im: Image.Image) -> NDArray[np.float32]:
             raw = ml_scorer.embed_rgbs(ctx.cfg, [fit_unit_rgb(im)])[0]
@@ -503,13 +507,31 @@ def _run_options(
         embed_fn = embed_fn_impl
         if with_semantic:
             semantic_fn = _semantic_fn(ctx.cfg, ctx.conn, key)
+            ml_state: list[tuple[decision_store.EmbeddingBank, decision_store.Index]] = []
+
+            def ml_score_impl(inp: ml_scorer.ScoreInput) -> ml_scorer.Score:
+                if not ml_state:
+                    bank = decision_store.embeddings(ctx.conn, emb_ver)
+                    idx = decision_store.index(ctx.conn)
+                    ml_state.append((bank, idx))
+                return ml_scorer.score(ctx.cfg, ml_state[0][0], ml_state[0][1], words, inp)
+
+            def ml_retired_impl(sig: images.Signature) -> bool:
+                return decision_store.ml_retired_matching(ctx.conn, key, sig)
+
+            def has_open_question_impl(sig: str) -> bool:
+                return question_store.find_open(ctx.conn, key, "signature", sig) is not None
+
+            ml_score_fn = ml_score_impl
+            ml_retired_fn = ml_retired_impl
+            has_open_question_fn = has_open_question_impl
 
     return runner.RunOptions(
         series_key=key,
         chapter_id=chapter["id"],
         content_digest=chapter["content_digest"],
         decided_at=db.now(ctx.conn),
-        words=ocr.word_lists(junk_cfg),
+        words=words,
         sightings=scan_store.SightingIndex.from_db(ctx.conn, key),
         current_identity=chapter["identity"],
         known_repeating=scan_store.load_repeating_keys(ctx.conn, key),
@@ -523,6 +545,10 @@ def _run_options(
         if rcfg.audit_scratch_dir is not None
         else None,
         offers=offer.chapter_offers(ctx.conn, chapter["id"], chapter["content_digest"]),
+        ml_score_fn=ml_score_fn,
+        ml_auto_junk=bool(junk_cfg["ml_auto_junk"]) if ml_score_fn is not None else False,
+        ml_retired_fn=ml_retired_fn,
+        has_open_question_fn=has_open_question_fn,
     )
 
 
@@ -609,26 +635,202 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     return workflow.Ready(record=record)
 
 
-def _move_audit_files(
+class MlDecisionsChanged(errors.RecordRetryError):
+    """Raised when an ML Auto-JUNK key gained a decision or retired ML row before commit."""
+
+    reason = "its ML decisions changed"
+
+
+def _move_dir_under(src: Path, dst: Path, cand_root: Path, label: str) -> None:
+    resolved = dst.resolve()
+    if not resolved.is_relative_to(cand_root) or resolved == cand_root:
+        log.warning("junk: refusing to move %s path outside candidates root: %r", label, str(dst))
+        return
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    if resolved.exists():
+        shutil.rmtree(resolved)
+    shutil.move(str(src), str(resolved))
+
+
+def _move_claim_outputs(
     cfg: config.Config,
     audit_files: Sequence[tuple[Path, str]],
+    ml_folders: Sequence[str],
     claim_dir: Path,
 ) -> None:
-    """Move rendered `infill-audit/` PNG folders from scratch to `<paths.candidates>/...` after commit."""
+    """Move rendered `infill-audit/` and staged `decided/` ML folders into `<paths.candidates>/` after commit."""
     cand_root = config.abs_path(cfg["paths"]["candidates"]).resolve()
+    decided_src_root = claim_dir / question_store.DECIDED
+    decided_dst_root = cand_root / question_store.DECIDED
     try:
         with workflow.share_errors():
             for src, rel in audit_files:
-                dst = (cand_root / rel).resolve()
-                if not dst.is_relative_to(cand_root) or dst == cand_root:
-                    log.warning("junk: refusing to move infill-audit path outside candidates root: %r", rel)
-                    continue
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists():
-                    shutil.rmtree(dst)
-                shutil.move(str(src), str(dst))
+                _move_dir_under(src, cand_root / rel, cand_root, "infill-audit")
+            for folder in ml_folders:
+                src = decided_src_root / folder
+                if src.is_dir():
+                    _move_dir_under(src, decided_dst_root / folder, cand_root, "ml decided")
     finally:
         shutil.rmtree(claim_dir, ignore_errors=True)
+
+
+def _stage_ml_decision_images(
+    claim_dir: Path,
+    chapter: db.Row,
+    seg: segment.SegmentResult,
+    key: str,
+    drafts: Sequence[runner.MlDecisionDraft],
+) -> dict[int, str]:
+    """Render ML Auto-JUNK `unit.png`/`context.png`/`info.json` into `claim_dir/decided/` (moved after commit)."""
+    if not drafts:
+        return {}
+    dest_root = claim_dir / question_store.DECIDED
+    folders: dict[int, str] = {}
+    chapter_id = int(chapter["id"])
+    claim_count = int(chapter["claim_count"])
+    for d in drafts:
+        folder = f"ml-{chapter_id}-{claim_count}-{d.unit_id}"
+        unit_im, context_im = runner.render_unit_and_context(
+            chapter_id,
+            seg.cv,
+            runner.UnitRenderTarget(d.unit_kind, d.page, d.rows, None, d.removed_ranges),
+        )
+        info: question_store.QuestionInfo = {
+            "series": key,
+            "unit_kind": d.unit_kind,
+            "ground": d.ground,
+            "zone": d.zone,
+            "reasons": list(dict.fromkeys((*d.reasons, *d.semantic_reasons))),
+            "text": d.ocr_text,
+            "wording": d.wording,
+            "unit_height": d.unit_height,
+            "chapters": d.chapters,
+            "position": {
+                "chapter": chapter_id,
+                "page": d.page,
+                "rows": list(d.rows),
+                "box": None,
+                "height": seg.cv.height,
+            },
+            "removed": list(d.removed_ranges),
+            "cited": list(d.cited),
+            "page_end": d.page_end,
+            "semantic_own_series": d.semantic_own_series,
+        }
+        question_store.write_decided_images(dest_root, folder, unit_im, context_im, info)
+        folders[d.placeholder_id] = folder
+    return folders
+
+
+class MlCommitSpec(NamedTuple):
+    """Metadata for committing ML Auto-JUNK decisions and predictions in 1 transaction."""
+
+    key: str
+    chapter_id: int
+    model_id: str
+    at: str
+    folders: Mapping[int, str]
+
+
+def commit_ml_decisions(
+    conn: db.Connection,
+    spec: MlCommitSpec,
+    drafts: Sequence[runner.MlDecisionDraft],
+) -> dict[int, int]:
+    """Commit ML Auto-JUNK drafts under 1 act in the caller's transaction (raises `MlDecisionsChanged`)."""
+    if not drafts:
+        return {}
+    for d in drafts:
+        for k in d.keys:
+            if decision_store.active_on(conn, spec.key, k.key_kind, k.key_value) is not None:
+                raise MlDecisionsChanged
+            if decision_store.ml_retired_matching(conn, spec.key, images.sig_from_str(k.key_value)):
+                raise MlDecisionsChanged
+    act_id = decision_store.new_act(conn, f"ml auto-junk {spec.model_id} chapter {spec.chapter_id}", spec.at)
+    id_map: dict[int, int] = {}
+    for d in drafts:
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=spec.key,
+                nature="junk",
+                determiner=decision_store.ML,
+                decided_at=spec.at,
+                keys=d.keys,
+                command=spec.model_id,
+                images=spec.folders[d.placeholder_id],
+            ),
+            act_id=act_id,
+        )
+        if res.decision_id is None:
+            raise MlDecisionsChanged
+        id_map[d.placeholder_id] = res.decision_id
+    return id_map
+
+
+def _map_ml_id(dec_id: int, id_map: Mapping[int, int]) -> int:
+    if dec_id >= 0:
+        return dec_id
+    if dec_id not in id_map:
+        msg = f"unmapped ML placeholder decision id {dec_id}"
+        raise ValueError(msg)
+    return id_map[dec_id]
+
+
+def patch_dossier_ml_ids(dossier: dossier_store.DossierDraft, id_map: Mapping[int, int]) -> dossier_store.DossierDraft:
+    """Replace negative ML placeholder decision ids in a dossier draft with committed `decision.id` values."""
+    judged = tuple(
+        u._replace(decision_id=_map_ml_id(u.decision_id, id_map))
+        if (u.decision_id is not None and u.decision_id < 0)
+        else u
+        for u in dossier.judged_units
+    )
+    audits = tuple(
+        a._replace(decision_id=_map_ml_id(a.decision_id, id_map)) if a.decision_id < 0 else a
+        for a in dossier.infill_audits
+    )
+    doc = dict(dossier.document)
+    raw_edit = doc.get("edit")
+    if isinstance(raw_edit, dict):
+        raw_ops = raw_edit.get("ops")
+        if isinstance(raw_ops, list):
+            new_ops: list[Json] = []
+            for raw_op in raw_ops:
+                if isinstance(raw_op, dict):
+                    raw_cause = raw_op.get("cause")
+                    if isinstance(raw_cause, dict):
+                        dec = raw_cause.get("decision")
+                        if type(dec) is int and dec < 0:
+                            new_cause = {**raw_cause, "decision": _map_ml_id(dec, id_map)}
+                            new_ops.append({**raw_op, "cause": new_cause})
+                            continue
+                new_ops.append(raw_op)
+            doc["edit"] = {**raw_edit, "ops": new_ops}
+    return dossier._replace(document=doc, judged_units=judged, infill_audits=audits)
+
+
+def _write_ml_predictions(
+    conn: db.Connection,
+    spec: MlCommitSpec,
+    preds: Sequence[runner.determine.MlPredictionDraft],
+) -> None:
+    if not preds or not spec.model_id:
+        return
+    rows = [
+        ml_scorer.PredictionRow(
+            series_key=spec.key,
+            key_kind=p.key_kind,
+            key_value=p.key_value,
+            model_id=spec.model_id,
+            prob=p.prob,
+            nature=p.nature,
+            outcome=p.outcome,
+            chapter=spec.chapter_id,
+            predicted_at=spec.at,
+        )
+        for p in preds
+    ]
+    ml_scorer.record_predictions(conn, rows)
 
 
 class _DecideTarget(NamedTuple):
@@ -647,37 +849,11 @@ def _render_question_images(
 ) -> None:
     """Render and write `unit.png`, `context.png`, and `info.json` on the edited-so-far canvas."""
     q, q_folder = target
-    cv = seg.cv
-    if q.box is not None:
-        lp = next((p for p in cv.pages if p["page"] == q.page), None)
-        if lp is None:
-            msg = f"chapter {chapter_id}: page {q.page} not in canvas"
-            raise ValueError(msg)
-        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
-        x0, y0, x1, y1 = q.box
-        unit_im = page_im.crop((x0, y0, x1, y1))
-        context_im = question_store.render_page_context(cv, q.page, q.box, page_im=page_im, removed=q.removed_ranges)
-    elif cv.layout == "pages" and q.unit_kind == "leaf":
-        lp = next((p for p in cv.pages if p["page"] == q.page), None)
-        if lp is None:
-            msg = f"chapter {chapter_id}: page {q.page} not in canvas"
-            raise ValueError(msg)
-        page_im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
-        unit_im = question_store.wash_canvas_ranges(page_im, lp, q.removed_ranges)
-        context_im = question_store.render_page_context(cv, q.page, page_im=page_im, removed=q.removed_ranges)
-    else:
-        r0, r1 = q.rows
-        lo = max(0, r0 - question_store.CONTEXT_PX)
-        hi = min(cv.height, r1 + question_store.CONTEXT_PX)
-        if hi <= lo:
-            unit_im = Image.new("RGB", (max(1, cv.width), 1), "white")
-            context_im = unit_im
-        else:
-            ctx_strip = _render_canvas_rows(cv, lo, hi)
-            u_top = max(0, r0 - lo)
-            u_bot = max(u_top + 1, min(ctx_strip.height, r1 - lo))
-            unit_im = ctx_strip.crop((0, u_top, ctx_strip.width, u_bot))
-            context_im = question_store.render_strip_context(ctx_strip, (lo, hi), (r0, r1), q.removed_ranges)
+    unit_im, context_im = runner.render_unit_and_context(
+        chapter_id,
+        seg.cv,
+        runner.UnitRenderTarget(q.unit_kind, q.page, q.rows, q.box, q.removed_ranges),
+    )
     info: question_store.QuestionInfo = {
         "series": key,
         "unit_kind": q.unit_kind,
@@ -693,7 +869,7 @@ def _render_question_images(
             "page": q.page,
             "rows": list(q.rows),
             "box": list(q.box) if q.box is not None else None,
-            "height": cv.height,
+            "height": seg.cv.height,
         },
         "removed": list(q.removed_ranges),
         "cited": list(q.cited),
@@ -703,22 +879,17 @@ def _render_question_images(
     question_store.write_images(cfg, q_folder, unit_im, context_im, info)
 
 
-def _render_canvas_rows(cv: canvas.Canvas, lo: int, hi: int) -> Image.Image:
-    """Render canvas rows `[lo, hi)` at `cv.width` onto a white RGB image."""
-    out = Image.new("RGB", (max(1, cv.width), max(1, hi - lo)), "white")
-    for lp in cv.pages:
-        ptop = lp["top"]
-        pbot = ptop + lp["th"]
-        if pbot <= lo or ptop >= hi or lp["th"] <= 0:
-            continue
-        im = images.open_flat(Path(lp["path"]))[0].convert("RGB")
-        if im.width != cv.width or im.height != lp["th"]:
-            im = im.resize((cv.width, lp["th"]))
-        y0 = max(lo, ptop) - ptop
-        y1 = min(hi, pbot) - ptop
-        if y1 > y0:
-            out.paste(im.crop((0, y0, cv.width, y1)), (0, max(lo, ptop) - lo))
-    return out
+def _check_unchanged_questions(
+    conn: db.Connection,
+    q_drafts: Sequence[question_store.QuestionDraft],
+    rendered: set[str],
+) -> None:
+    for qd in q_drafts:
+        if (
+            qd.folder not in rendered
+            and question_store.find_open(conn, qd.series_key, qd.key_kind, qd.key_value) is None
+        ):
+            raise question_store.QuestionsChanged
 
 
 def _question_outcome(
@@ -727,14 +898,17 @@ def _question_outcome(
     target: _DecideTarget,
     res: runner.RunResult,
 ) -> workflow.OUTCOMES:
-    key, scan_row, _, seg = target
+    key, scan_row, claim_dir, seg = target
+    chapter_id = int(chapter["id"])
+    model_id = ctx.cfg["junk"]["ml_model"].strip()
+    ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     q_drafts = [
         question_store.QuestionDraft(
             series_key=key,
             key_kind=q.key_kind,
             key_value=q.key_value,
             reasons=q.reasons,
-            folder=question_store.folder_name(int(chapter["id"]), int(chapter["claim_count"]), q.unit_id),
+            folder=question_store.folder_name(chapter_id, int(chapter["claim_count"]), q.unit_id),
             meta=question_store.QuestionMeta(
                 unit_kind=q.unit_kind,
                 found_by=q.found_by,
@@ -752,7 +926,7 @@ def _question_outcome(
     for q, qd in zip(res.questions, q_drafts, strict=True):
         existing = question_store.find_open(ctx.conn, qd.series_key, qd.key_kind, qd.key_value)
         if existing is None:
-            _render_question_images(ctx.cfg, int(chapter["id"]), seg, key, (q, qd.folder))
+            _render_question_images(ctx.cfg, chapter_id, seg, key, (q, qd.folder))
             rendered.add(qd.folder)
         elif not qd.unsure and (existing.unsure or existing.reviews >= limit):
             held_reasons.append(f"junk question {existing.id} held for human review")
@@ -763,21 +937,30 @@ def _question_outcome(
     }
 
     def record_questions(conn: db.Connection) -> None:
-        for qd in q_drafts:
-            if (
-                qd.folder not in rendered
-                and question_store.find_open(conn, qd.series_key, qd.key_kind, qd.key_value) is None
-            ):
-                raise question_store.QuestionsChanged
-        q_ids = tuple(dict.fromkeys(question_store.open_or_join(conn, qd, db.now(conn))[0].id for qd in q_drafts))
-        scan_store.save_scan(conn, scan_row._replace(questions=q_ids, document=doc))
-        scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
-        scan_store.write_repeating_keys(conn, key, res.repeating_keys)
-        _refill(conn, chapter, key, res.proposal_count)
+        try:
+            _check_unchanged_questions(conn, q_drafts, rendered)
+            at = db.now(conn)
+            spec = MlCommitSpec(key, chapter_id, model_id, at, ml_folders)
+            commit_ml_decisions(conn, spec, res.ml_decisions)
+            _write_ml_predictions(conn, spec, res.ml_predictions)
+            q_ids = tuple(dict.fromkeys(question_store.open_or_join(conn, qd, at)[0].id for qd in q_drafts))
+            scan_store.save_scan(conn, scan_row._replace(questions=q_ids, document=doc))
+            scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
+            scan_store.write_repeating_keys(conn, key, res.repeating_keys)
+            _refill(conn, chapter, key, res.proposal_count)
+        except BaseException:
+            shutil.rmtree(claim_dir, ignore_errors=True)
+            raise
 
+    def after_commit() -> None:
+        _move_claim_outputs(ctx.cfg, (), list(ml_folders.values()), claim_dir)
+
+    after_cb = after_commit if ml_folders else None
     if held_reasons:
-        return workflow.NeedsHuman(held_reasons[0], record=record_questions)
-    return workflow.Waiting("junk_decision", {"proposals": res.proposal_count}, record=record_questions)
+        return workflow.NeedsHuman(held_reasons[0], record=record_questions, after_commit=after_cb)
+    return workflow.Waiting(
+        "junk_decision", {"proposals": res.proposal_count}, record=record_questions, after_commit=after_cb
+    )
 
 
 def _decide_outcome(
@@ -786,7 +969,7 @@ def _decide_outcome(
     target: _DecideTarget,
     res: runner.RunResult,
 ) -> workflow.OUTCOMES | Finished:
-    key, _, claim_dir, _ = target
+    key, _, claim_dir, seg = target
     if res.status == "needs_human" and not res.questions:
         reason = res.reason or "junk stage failed"
 
@@ -804,18 +987,30 @@ def _decide_outcome(
     if res.edit is None or res.dossier is None:
         msg = f"chapter {chapter['id']}: runner returned done without edit or dossier"
         raise RuntimeError(msg)
+    chapter_id = int(chapter["id"])
+    model_id = ctx.cfg["junk"]["ml_model"].strip()
+    ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     dossier, kept_notes, audit_files = res.dossier, res.kept_notes, res.audit_files
 
     def done_record(conn: db.Connection) -> None:
-        dossier_store.save_dossier(conn, dossier)
-        scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
-        scan_store.write_repeating_keys(conn, key, res.repeating_keys)
-        _delete_open_scans(conn, chapter["id"])
-        workflow.replace_notes(conn, chapter["id"], "junk:", kept_notes)
-        _refill(conn, chapter, key, 0)
+        try:
+            at = db.now(conn)
+            spec = MlCommitSpec(key, chapter_id, model_id, at, ml_folders)
+            id_map = commit_ml_decisions(conn, spec, res.ml_decisions)
+            patched = patch_dossier_ml_ids(dossier, id_map) if id_map else dossier
+            dossier_store.save_dossier(conn, patched)
+            _write_ml_predictions(conn, spec, res.ml_predictions)
+            scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
+            scan_store.write_repeating_keys(conn, key, res.repeating_keys)
+            _delete_open_scans(conn, chapter["id"])
+            workflow.replace_notes(conn, chapter["id"], "junk:", kept_notes)
+            _refill(conn, chapter, key, 0)
+        except BaseException:
+            shutil.rmtree(claim_dir, ignore_errors=True)
+            raise
 
     def after_commit() -> None:
-        _move_audit_files(ctx.cfg, audit_files, claim_dir)
+        _move_claim_outputs(ctx.cfg, audit_files, list(ml_folders.values()), claim_dir)
 
     def closed(conn: db.Connection) -> None:
         scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
@@ -823,8 +1018,9 @@ def _decide_outcome(
         _refill(conn, chapter, key, 0)
         _delete_open_scans(conn, chapter["id"])
 
-    done = workflow.Done(record=done_record, after_commit=after_commit if audit_files else None)
-    return Finished(res.edit, done, closed, claim_dir=claim_dir if audit_files else None)
+    need_after = bool(audit_files or ml_folders)
+    done = workflow.Done(record=done_record, after_commit=after_commit if need_after else None)
+    return Finished(res.edit, done, closed, claim_dir=claim_dir if need_after else None)
 
 
 class _DecideInput(NamedTuple):
@@ -889,8 +1085,12 @@ def _decide_pass(
             skipped_ocr_ids=frozenset(),
         )
         res = runner.run_chapter(seg, decisions, opts, scan=scan_obj)
-        keep_claim_dir = res.status == "done" and bool(res.audit_files)
-        return _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent, seg), res)
+        outcome = _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent, seg), res)
+        keep_claim_dir = (isinstance(outcome, Finished) and outcome.claim_dir is not None) or (
+            isinstance(outcome, (workflow.Done, workflow.Waiting, workflow.NeedsHuman))
+            and outcome.after_commit is not None
+        )
+        return outcome
     finally:
         shutil.rmtree(pages_dir, ignore_errors=True)
         if not keep_claim_dir:

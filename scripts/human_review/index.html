@@ -764,7 +764,7 @@ function currentBand() {
 function disagreeStrength(item) {
   const m = itemMl(item);
   if (m.prob === null || m.prob === undefined) return -1;
-  return item.verdict === "keep" ? m.prob : (1 - m.prob);
+  return item.verdict === "content" ? m.prob : (1 - m.prob);
 }
 
 function esc(s) {
@@ -823,11 +823,11 @@ function mlStatusForDecision(dec) {
   const m = dec?.ml || { status: "no_image", prob: null };
   if (m.prob === null || m.prob === undefined) return m.status || "no_image";
   const b = currentBand();
-  if (dec.verdict === "keep" && m.prob >= b.keepHi) return "disagrees";
+  if (dec.verdict === "content" && m.prob >= b.keepHi) return "disagrees";
   if (dec.verdict === "junk" && m.prob <= b.junkLo) return "disagrees";
   const kt = DATA?.ml_meta?.keep_threshold ?? 0.1105;
   const jt = DATA?.ml_meta?.junk_threshold ?? 0.9887;
-  if (dec.verdict === "keep" && m.prob <= kt) return "agrees";
+  if (dec.verdict === "content" && m.prob <= kt) return "agrees";
   if (dec.verdict === "junk" && m.prob >= jt) return "agrees";
   return "undecided";
 }
@@ -855,7 +855,7 @@ function mlBadgeHtml(item) {
   const pStr = m.prob !== null && m.prob !== undefined ? `p=${m.prob.toFixed(3)}` : "";
   const gateNote = m.scorable_gate === false && m.prob !== null ? " · non-gate" : "";
   if (eff === "disagrees") {
-    const opp = item.verdict === "keep" ? "JUNK" : "KEEP";
+    const opp = item.verdict === "content" ? "JUNK" : "CONTENT";
     const label = repSt === "disagrees"
       ? `⚑ ML DISAGREES → ${opp} (${pStr}${gateNote})`
       : `⚑ ML MEMBER DISAGREES (rep ${pStr})`;

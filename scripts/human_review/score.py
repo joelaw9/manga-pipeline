@@ -1,32 +1,63 @@
-"""The review tool's ML scores (Phase 5 / D5.7).
+"""The review tool's ML scores v3 (SPEC "Junk decisions").
 
-Ported to the redesigned `decision`, `decision_key`, and `embedding` tables. While `junk.ml_model` is disabled on
-`feat/junk-redesign` (until Phase 6 retrains), `Scorer` returns empty scores cleanly without running ONNX or writing
-legacy `junk_decision` queries.
+`<paths.review>/ml_scores.json` holds 1 model's scores by unit id:
+`{model_id, trained_at, keep_threshold, junk_threshold, scores: {unit id: Entry}}`.
+`Scorer` is its 1 writer: each pass scores every active `signature`-keyed decision whose image (`image_of`) has no score
+from that image yet; a file of another model is dropped whole at start. A recovery scores its unit at once (`rescore`).
+
+Reads `decision`, `decision_key`, and `embedding` directly (zero legacy `store` / `candidates` imports) and builds v3
+features identically to `scripts/train_junk_ml.py` (`ml_features.FEATURE_VERSION == 3`).
 """
 
 import json
 import logging
 import os
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple, NotRequired, TypedDict, TypeIs
 
+import numpy as np
+from numpy.typing import NDArray
+from PIL import Image
+
 from manga_pipeline import config, db
-from manga_pipeline.junk import decision_store, question_store
+from manga_pipeline.junk import decision_store, ml_features, ml_scorer, ocr, propose, question_store
 from scripts.human_review import refresh
 
 log = logging.getLogger("manga_pipeline.human_review.score")
 
 FILE = "ml_scores.json"
+PASS_MIN = 15
+BATCH = 64
+WRITE_S = 60
+PLACES = 5
+REWRITE_SOURCES = ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip")
 RECOVERED = "recovered"
 ROWS = db.sql.SQL(
-    "SELECT d.id, d.series_key, d.nature, d.images, dk.key_kind, dk.key_value "
-    "FROM decision d JOIN decision_key dk ON dk.decision_id = d.id AND dk.active "
-    "WHERE d.{} AND d.found_by IS DISTINCT FROM 'search' ORDER BY d.id"
+    "SELECT DISTINCT ON (d.id) d.id, d.series_key, d.nature, d.command, d.images,"
+    " dk.key_kind, dk.key_value, md5(dk.key_value) AS digest"
+    " FROM decision d JOIN decision_key dk ON dk.decision_id = d.id AND dk.series_key = d.series_key AND dk.active"
+    " WHERE d.{} AND dk.key_kind = 'signature' ORDER BY d.id, dk.key_value"
 ).format(decision_store.ACTIVE)
-EMBEDDINGS = "SELECT images, model_sha, embedding FROM embedding WHERE model_sha = %s"
+UNIT_ROW = db.sql.SQL(
+    "SELECT DISTINCT ON (d.id) d.id, d.series_key, d.nature, d.command, d.images,"
+    " dk.key_kind, dk.key_value, md5(dk.key_value) AS digest"
+    " FROM decision d JOIN decision_key dk ON dk.decision_id = d.id AND dk.series_key = d.series_key AND dk.active"
+    " WHERE d.series_key = %s AND dk.key_kind = %s AND md5(dk.key_value) = %s AND d.{} ORDER BY d.id, dk.key_value"
+).format(decision_store.ACTIVE)
+
+# LEGACY: isolated mapping for pre-redesign `info.json` (`kind` / `position.where`).
+_LEGACY_KIND_MAP: dict[str, str] = {"block": "block", "probe": "block", "band": "page_end", "page": "leaf"}
+_LEGACY_WHERE_MAP: dict[str, tuple[str, str | None]] = {
+    "first": ("first", None),
+    "last": ("last", None),
+    "top": ("body", "top"),
+    "bottom": ("body", "bottom"),
+    "body": ("body", None),
+}
+_ROWS_PAIR_LEN = 2
 
 
 class Entry(TypedDict):
@@ -59,6 +90,39 @@ class Found(NamedTuple):
     folder: Path
 
 
+class Job(NamedTuple):
+    """1 unit to score: its id, active decision row, and image."""
+
+    uid: str
+    row: db.Row
+    image: Found
+
+
+class Model(NamedTuple):
+    """What a pass scores with: bundle, embedding bank, decision index, and word lists."""
+
+    bundle: ml_scorer.Bundle
+    bank: decision_store.EmbeddingBank
+    decisions: decision_store.Index
+    words: ocr.WordLists
+
+
+class Inputs(NamedTuple):
+    """v3 inputs read from a unit folder (`unit.png` and optional `info.json`)."""
+
+    rgb: NDArray[np.uint8]
+    unit_kind: str
+    zone: str
+    page_end: str | None
+    text: str
+    rows: tuple[int, int] | None
+    height: int | None
+    unit_height: int
+    removed: tuple[tuple[int, int], ...]
+    chapters: int | None
+    has_info: bool
+
+
 def kept(root: Path, name: str) -> Path | None:
     """Return a decision's kept images folder (`decided/<name>` or `<name>`), or None."""
     for base in (root / question_store.DECIDED, root):
@@ -85,6 +149,189 @@ def stale(held: Entry | None, source: str) -> bool:
 
 def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
     return isinstance(value, dict)
+
+
+def _is_obj_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
+def _int_or_none(val: object) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float, str)):
+        return int(val)
+    return None
+
+
+def _parse_removed(raw_val: object, path: Path) -> tuple[tuple[int, int], ...]:
+    if not raw_val:
+        return ()
+    if not _is_obj_list(raw_val):
+        msg = f"{path}: removed must be a list"
+        raise ValueError(msg)
+    out: list[tuple[int, int]] = []
+    for entry in raw_val:
+        if not _is_obj_dict(entry):
+            msg = f"{path}: removed entry must be an object"
+            raise ValueError(msg)
+        s = _int_or_none(entry.get("start"))
+        e = _int_or_none(entry.get("end"))
+        if s is None or e is None:
+            msg = f"{path}: removed entry missing start/end"
+            raise ValueError(msg)
+        out.append((s, e))
+    return tuple(out)
+
+
+def _block_rows_height(
+    unit_kind: str,
+    pos: Mapping[object, object] | None,
+) -> tuple[tuple[int, int] | None, int | None]:
+    """D6.2: store canvas `rows` and `height` ONLY on `block` units."""
+    if unit_kind != "block" or pos is None:
+        return None, None
+    rows: tuple[int, int] | None = None
+    stored = pos.get("rows")
+    if _is_obj_list(stored) and len(stored) >= _ROWS_PAIR_LEN:
+        r0 = _int_or_none(stored[0])
+        r1 = _int_or_none(stored[1])
+        if r0 is not None and r1 is not None:
+            rows = (r0, r1)
+    h = _int_or_none(pos.get("height"))
+    return rows, h if (h is not None and h > 0) else None
+
+
+# LEGACY: isolated parser for pre-redesign `info.json` (`kind` / `position.where`).
+def _parse_legacy_info(raw: Mapping[object, object], path: Path, rgb: NDArray[np.uint8]) -> Inputs:
+    raw_kind = str(raw.get("kind") or "")
+    unit_kind = _LEGACY_KIND_MAP.get(raw_kind, raw_kind)
+    pos_raw = raw.get("position")
+    pos = pos_raw if _is_obj_dict(pos_raw) else None
+    where = str(pos.get("where") or "").lower() if pos is not None else ""
+    zone, page_end = _LEGACY_WHERE_MAP.get(where, ("body", None))
+    rows, height = _block_rows_height(unit_kind, pos)
+    chapters = _int_or_none(raw.get("chapters"))
+    return Inputs(
+        rgb=rgb,
+        unit_kind=unit_kind,
+        zone=zone,
+        page_end=page_end,
+        text=str(raw.get("text") or ""),
+        rows=rows,
+        height=height,
+        unit_height=-1,
+        removed=_parse_removed(raw.get("removed"), path),
+        chapters=chapters if (chapters is not None and chapters >= 0) else None,
+        has_info=True,
+    )
+
+
+def _parse_redesigned_info(raw: Mapping[object, object], path: Path, rgb: NDArray[np.uint8]) -> Inputs:
+    unit_kind = str(raw.get("unit_kind") or "block")
+    zone = str(raw.get("zone") or "body")
+    pe_raw = raw.get("page_end")
+    page_end = str(pe_raw) if isinstance(pe_raw, str) and pe_raw else None
+    pos_raw = raw.get("position")
+    pos = pos_raw if _is_obj_dict(pos_raw) else None
+    rows, height = _block_rows_height(unit_kind, pos)
+    uh = _int_or_none(raw.get("unit_height"))
+    chapters = _int_or_none(raw.get("chapters"))
+    return Inputs(
+        rgb=rgb,
+        unit_kind=unit_kind,
+        zone=zone,
+        page_end=page_end,
+        text=str(raw.get("text") or ""),
+        rows=rows,
+        height=height,
+        unit_height=uh if uh is not None else -1,
+        removed=_parse_removed(raw.get("removed"), path),
+        chapters=chapters if (chapters is not None and chapters >= 0) else None,
+        has_info=True,
+    )
+
+
+def read_inputs(folder: Path) -> Inputs:
+    """Return a unit folder's v3 inputs (`unit.png` and optional `info.json`); OSError/ValueError on bad image."""
+    with Image.open(folder / "unit.png") as im:
+        rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    info_path = folder / "info.json"
+    if not info_path.is_file():
+        return Inputs(rgb, "block", "body", None, "", None, None, -1, (), None, has_info=False)
+    try:
+        raw: object = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return Inputs(rgb, "block", "body", None, "", None, None, -1, (), None, has_info=False)
+    if not _is_obj_dict(raw):
+        return Inputs(rgb, "block", "body", None, "", None, None, -1, (), None, has_info=False)
+    if "unit_kind" in raw:
+        return _parse_redesigned_info(raw, info_path, rgb)
+    return _parse_legacy_info(raw, info_path, rgb)
+
+
+def _banked(job: Job, bank_row: dict[int, int]) -> bool:
+    return job.image.source.startswith("own:") and int(job.row["id"]) in bank_row
+
+
+def _row(model: Model, job: Job, inp: Inputs, lin: float, knn: NDArray[np.float32]) -> NDArray[np.float32]:
+    row = job.row
+    phash = ml_features.phash_features(str(row["key_value"]), str(row["series_key"]), model.decisions)
+    tab = ml_features.tabular_vector(
+        ml_features.TabularInput(
+            unit_kind=inp.unit_kind,
+            pix=ml_features.pixels(inp.rgb),
+            zone=inp.zone,
+            page_end=inp.page_end,
+            text=inp.text,
+            phash=phash,
+            has_info=inp.has_info,
+        ),
+        model.words,
+    )
+    ctx = (
+        np.full(ml_features.CONTEXT_DIM, -1.0, dtype=np.float32)
+        if row["command"] in REWRITE_SOURCES
+        else ml_features.context_vector(inp.rows, inp.height, inp.removed, inp.chapters, inp.text)
+    )
+    return ml_scorer.head_row(tab, lin, knn, ctx, ml_features.text_score(inp.text, model.bundle.text))
+
+
+def score_jobs(model: Model, jobs: Sequence[Job]) -> dict[str, Entry]:
+    """Score `jobs` using v3 features, reusing bank embeddings when available (1 image per CLIP run otherwise)."""
+    out: dict[str, Entry] = {}
+    ready: list[tuple[Job, Inputs]] = []
+    for job in jobs:
+        try:
+            ready.append((job, read_inputs(job.image.folder)))
+        except (OSError, ValueError) as e:
+            out[job.uid] = Entry(source=job.image.source, error=f"{type(e).__name__}: {e}")
+    if not ready:
+        return out
+    bundle, bank = model.bundle, model.bank
+    bank_row = {int(i): n for n, i in enumerate(bank.ids.tolist())}
+    embs = np.zeros((len(ready), bundle.lin_w.shape[0]), dtype=np.float32)
+    fresh = [n for n, (job, _) in enumerate(ready) if not _banked(job, bank_row)]
+    for n, (job, _) in enumerate(ready):
+        if n not in fresh:
+            embs[n] = bank.matrix[bank_row[int(job.row["id"])]]
+    if fresh:
+        embs[fresh] = np.stack([ml_scorer.embed(bundle, ready[n][1].rgb) for n in fresh])
+    codes = np.array([bank.code_of.get(str(job.row["series_key"]), -1) for job, _ in ready], dtype=np.int64)
+    knn = ml_features.knn_matrix(embs, codes, bank.matrix, bank.y, bank.codes)
+    lins = [ml_scorer.lin_prob(embs[n], bundle.lin_w, bundle.lin_b) for n in range(len(ready))]
+    rows = np.stack([_row(model, job, inp, lins[n], knn[n]) for n, (job, inp) in enumerate(ready)])
+    probs = ml_scorer.head_probs(bundle, rows)
+    for n, (job, inp) in enumerate(ready):
+        norm_h: int | None = None
+        if inp.unit_kind == "block":
+            norm_h = inp.unit_height if inp.unit_height > 0 else propose.norm_height(inp.rgb.shape[0], inp.rgb.shape[1])
+        out[job.uid] = Entry(
+            source=job.image.source,
+            prob=float(probs[n]),
+            lin=round(lins[n], PLACES),
+            gate=ml_features.scorable(inp.unit_kind, norm_h),
+        )
+    return out
 
 
 SCORE_FIELDS: frozenset[str] = frozenset(("source", "prob", "lin", "gate"))
@@ -133,6 +380,17 @@ def write(path: Path, meta: Meta, scores: dict[str, Entry]) -> None:
     part.replace(path)
 
 
+def meta_of(bundle: ml_scorer.Bundle) -> Meta:
+    """Return the scores file header for `bundle`."""
+    m = bundle.manifest
+    return Meta(
+        model_id=m["model_id"],
+        trained_at=m.get("trained_at", ""),
+        keep_threshold=m["keep_threshold"],
+        junk_threshold=m["junk_threshold"],
+    )
+
+
 class State(NamedTuple):
     """Scorer status displayed by the review UI."""
 
@@ -143,10 +401,10 @@ class State(NamedTuple):
 
 
 class Scorer:
-    """Empty-score stub while `junk.ml_model` is disabled prior to Phase 6 ML retrain (D5.7)."""
+    """The scoring thread and the 1 writer of `<paths.review>/ml_scores.json`."""
 
     def __init__(self, cfg: config.Config, review: Path, twins: Callable[[], dict[int, str]]) -> None:
-        """Initialize scorer state; disables live scoring until Phase 6 wires the retrained model."""
+        """Initialize scorer state; validates existing scores file when `junk.ml_model` is set."""
         self.cfg = cfg
         self.path = review / FILE
         self._recovered = review / RECOVERED
@@ -154,28 +412,107 @@ class Scorer:
         self._twins = twins
         self._lock = threading.Lock()
         self._scores: dict[str, Entry] = {}
-        self._off = True
-        self._done = True
+        self._model: Model | None = None
+        self._meta: Meta | None = None
+        self._off = ml_scorer.bundle_dir(cfg) is None
+        self._done = False
         self._error = ""
+        if not self._off:
+            read(self.path, cfg["junk"]["ml_model"].strip())
 
     def scores(self) -> dict[str, Entry]:
-        """Return a copy of stored scores (empty while ML scoring is disabled in Phase 5)."""
+        """Return a copy of stored scores."""
         with self._lock:
             return dict(self._scores)
 
     def state(self) -> State:
-        """Return scorer state (`off=True` until Phase 6 retrain)."""
-        return State(None, self._off, self._done, self._error)
+        """Return the scorer's current state."""
+        return State(self._meta, self._off, self._done, self._error)
+
+    def _load(self) -> tuple[Model, Meta]:
+        if self._model is None or self._meta is None:
+            folder = ml_scorer.bundle_dir(self.cfg)
+            if folder is None:
+                msg = "junk.ml_model is empty"
+                raise RuntimeError(msg)
+            bundle = ml_scorer.open_bundle(folder, self.cfg["junk"]["ml_model"].strip())
+            meta = meta_of(bundle)
+            self._scores = read(self.path, meta["model_id"])
+        else:
+            bundle, meta = self._model.bundle, self._meta
+        with db.read_only_snapshot(self.cfg) as conn:
+            idx = decision_store.index(conn)
+            bank = decision_store.embeddings(conn, bundle.manifest["clip_sha256"])
+        self._model, self._meta = Model(bundle, bank, idx, ocr.word_lists(self.cfg["junk"])), meta
+        return self._model, meta
+
+    def _jobs(self, rows: Sequence[db.Row], *, redo: bool) -> list[Job]:
+        twins = self._twins()
+        jobs: list[Job] = []
+        for r in rows:
+            did = int(r["id"])
+            unit = refresh.unit_key(str(r["series_key"]), r["key_kind"], str(r["digest"]), did)
+            uid = refresh.unit_id(unit)
+            found = image_of(self._root, self._recovered, r["images"], twins.get(did), uid)
+            if found is None:
+                continue
+            if redo or stale(self._scores.get(uid), found.source):
+                jobs.append(Job(uid, r, found))
+        return jobs
 
     def once(self) -> int:
-        """No-op returning 0 while `junk.ml_model` is disabled in Phase 5."""
-        return 0
+        """Score every active `signature` decision lacking a fresh score; return count scored."""
+        if self._off:
+            return 0
+        with self._lock:
+            model, meta = self._load()
+        with db.read_only_snapshot(self.cfg) as conn:
+            rows = conn.execute(ROWS).fetchall()
+        with self._lock:
+            jobs = self._jobs(rows, redo=False)
+        written = time.monotonic()
+        for start in range(0, len(jobs), BATCH):
+            done = score_jobs(model, jobs[start : start + BATCH])
+            with self._lock:
+                self._scores.update(done)
+                if time.monotonic() - written >= WRITE_S:
+                    write(self.path, meta, self._scores)
+                    written = time.monotonic()
+        with self._lock:
+            write(self.path, meta, self._scores)
+        return len(jobs)
 
     def rescore(self, unit: refresh.Unit) -> Entry | None:
-        """No-op returning None while `junk.ml_model` is disabled in Phase 5."""
-        _ = unit
-        return None
+        """Score 1 unit immediately (after recovery); None when off, inactive, or imageless."""
+        if self._off:
+            return None
+        with db.read_only_snapshot(self.cfg) as conn:
+            rows = conn.execute(UNIT_ROW, unit).fetchall()
+        with self._lock:
+            model, meta = self._load() if self._model is None else (self._model, self._meta)
+            if meta is None:
+                return None
+            jobs = self._jobs(rows, redo=True)
+            if not jobs:
+                return None
+            done = score_jobs(model, jobs)
+            self._scores.update(done)
+            write(self.path, meta, self._scores)
+            return done[jobs[0].uid]
 
     def run(self) -> None:
-        """No-op daemon target while `junk.ml_model` is disabled in Phase 5."""
-        return
+        """Score immediately, then every `PASS_MIN` minutes; failures keep prior scores."""
+        if self._off:
+            return
+        while True:
+            started = time.monotonic()
+            try:
+                n = self.once()
+            except Exception as e:
+                log.exception("scoring pass failed; the scores are kept")
+                self._error = f"{type(e).__name__}: {e}"
+            else:
+                self._done, self._error = True, ""
+                if n:
+                    log.info("scoring pass: %d units in %.0fs", n, time.monotonic() - started)
+            time.sleep(PASS_MIN * 60)

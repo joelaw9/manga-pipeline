@@ -15,6 +15,7 @@ from manga_pipeline.junk import (
     badges,
     candidates,
     chains,
+    decision_store,
     frames,
     marks,
     ml_embeddings,
@@ -1490,40 +1491,48 @@ def test_decisions_of_rows_include_ml_false_excludes_own_ml_and_exposes_shadowed
     assert agreed["verdict"] == "keep", "agreement verdict is keep"
 
 
-@pytest.mark.skip(reason="ported in Phase 6 (redecide on legacy junk_decision)")
 @budget(load="db")
 def test_an_image_a_no_train_mark_names_leaves_the_bank_the_missing_count_and_the_retrain_count(conn):
-    """Per image: a marked decision takes its image out for every active decision that names it (plan human-review)."""
+    """Per image: a marked decision takes its image out for every active decision that names it."""
     vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes()
-    put(
-        conn,
-        {**decision("S1", "block", sig(), "junk", decider="claude"), "images": "shared"},
-        {**decision("S2", "block", sig(), "keep", decider="claude"), "images": "shared"},
-        {**decision("S3", "block", sig(), "junk", decider="claude"), "images": "other"},
-        {**decision("S4", "block", sig(), "junk", decider="claude"), "images": "unembedded"},
-    )
+    at = "2026-11-01T00:00:00+00:00"
+    sig_str = sig()
     with db.transaction(conn):
+        for sk, nature, img in (
+            ("S1", "junk", "shared"),
+            ("S2", "content", "shared"),
+            ("S3", "junk", "other"),
+            ("S4", "junk", "unembedded"),
+        ):
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=sk,
+                    nature=nature,
+                    determiner="claude",
+                    decided_at=at,
+                    keys=(decision_store.KeySpec("signature", sig_str),),
+                    command="t",
+                    images=img,
+                ),
+            )
         conn.execute(
-            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, 'm9', %s)",
+            "INSERT INTO embedding (images, model_sha, embedding) VALUES (%s, 'm9', %s)",
             ("shared", vec),
         )
-    assert len(store.embeddings(conn, "m9").ids) == 2, "both decisions naming the image are in the bank"
+    assert len(decision_store.embeddings(conn, "m9").ids) == 2, "both decisions naming the image are in the bank"
     assert ml_embeddings.count_missing(conn, "m9") == 2, "'other' and 'unembedded' lack their embeddings"
-    assert ml_embeddings.decisions_since(conn, "2026-01-01") == 4, "every decision counts toward a retrain"
-    redecide.no_train(
-        conn, [one(conn, "SELECT id FROM junk_decision WHERE series_key = 'S4'")], "2026-12-01T00:00:00+00:00"
-    )
+    assert ml_embeddings.decisions_since(conn, "2026-01-01T00:00:00+00:00") == 4
+    redecide.no_train(conn, [one(conn, "SELECT id FROM decision WHERE series_key = 'S4'")], "2026-12-01T00:00:00+00:00")
     assert ml_embeddings.missing_images(conn, "m9") == ["other"], "a marked image is never embedded"
-    first = one(conn, "SELECT id FROM junk_decision WHERE series_key = 'S1'")
+    first = one(conn, "SELECT id FROM decision WHERE series_key = 'S1'")
     redecide.no_train(conn, [first], "2026-12-01T00:00:00+00:00")
-    assert len(store.embeddings(conn, "m9").ids) == 0, "the mark takes the image out for the unmarked S2 keep too"
+    assert len(decision_store.embeddings(conn, "m9").ids) == 0, "the mark takes the image out for unmarked S2 too"
     assert ml_embeddings.count_missing(conn, "m9") == 1, "an unmarked image still waits for its embedding"
-    assert ml_embeddings.decisions_since(conn, "2026-01-01") == 1, "a marked image counts toward no retrain"
-    marked = one(conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL")
+    assert ml_embeddings.decisions_since(conn, "2026-01-01T00:00:00+00:00") == 1
+    marked = one(conn, "SELECT id FROM decision WHERE 'no-train' = ANY(tags) AND active AND series_key = 'S1'")
     redecide.no_train(conn, [marked], "2026-12-02T00:00:00+00:00", clear=True)
-    marked = one(
-        conn, "SELECT id FROM junk_decision WHERE 'no-train' = ANY(tags) AND retired_by IS NULL AND series_key = 'S1'"
-    )
+    assert len(decision_store.embeddings(conn, "m9").ids) == 2, "clearing no-train restores both decisions"
 
 
 # ---------------------------------------------------------------- badges

@@ -343,7 +343,7 @@ def _ml_model(
     return ["ML junk model:", head, *_ml_audit(conn, model_id)]
 
 
-ML_AUDIT_LINES = (("audit", "keep"), ("audit", "junk"), ("shadow", "junk"))  # the unacted predictions status judges
+ML_AUDIT_LINES = (("audit", "content"), ("audit", "junk"), ("shadow", "junk"))  # the unacted predictions status judges
 WILSON_Z = 1.96  # the 95% two-sided normal quantile of the audit's lower bound
 
 
@@ -355,23 +355,34 @@ def _ml_audit(conn: db.Connection, model_id: str) -> list[str]:
     over decided. A shadow line shows only when there are shadow predictions.
     """
     rows = conn.execute(
-        """SELECT p.outcome, p.verdict, p.kind, d.verdict
-        FROM junk_ml_prediction p
-        LEFT JOIN junk_decision d ON d.series_key = p.series_key AND d.kind = p.kind AND md5(d.key) = md5(p.key)
-            AND d.key = p.key AND d.superseded_by IS NULL AND d.retired_by IS NULL AND d.decider <> 'ml'
-            AND d.decided_at > p.predicted_at
+        """SELECT p.outcome, p.nature, p.key_kind, dec.nature
+        FROM ml_prediction p
+        LEFT JOIN LATERAL (
+            SELECT d.nature
+            FROM decision d
+            JOIN decision_key dk ON dk.decision_id = d.id AND dk.series_key = d.series_key AND dk.active
+            WHERE d.series_key = p.series_key
+              AND d.active
+              AND d.determiner <> 'ml'
+              AND d.decided_at > p.predicted_at
+              AND dk.key_kind = p.key_kind
+              AND md5(dk.key_value) = md5(p.key_value)
+              AND dk.key_value = p.key_value
+            ORDER BY d.decided_at DESC, d.id DESC
+            LIMIT 1
+        ) dec ON TRUE
         WHERE p.model_id = %s AND p.outcome IN ('audit', 'shadow')""",
         (model_id,),
     ).fetchall()
     lines: list[str] = []
-    for outcome, verdict in ML_AUDIT_LINES:
-        group = [(kind, got) for o, v, kind, got in rows if (o, v) == (outcome, verdict)]
+    for outcome, nature in ML_AUDIT_LINES:
+        group = [(kind, got) for o, v, kind, got in rows if (o, v) == (outcome, nature)]
         if outcome == "shadow" and not group:
             continue
-        decided = [(kind, got == verdict) for kind, got in group if got is not None]
+        decided = [(kind, got == nature) for kind, got in group if got is not None]
         undecided = len(group) - len(decided)
         agreed = sum(ok for _, ok in decided)
-        line = f"  {outcome} {verdict}: {agreed}/{len(decided)} agreed"
+        line = f"  {outcome} {nature}: {agreed}/{len(decided)} agreed"
         if decided:
             kinds = sorted({kind for kind, _ in decided})
             per_kind = ", ".join(

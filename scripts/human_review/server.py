@@ -53,7 +53,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
-from manga_pipeline.junk import decision_store, question_store, redecide
+from manga_pipeline.junk import decision_store, ml_scorer, question_store, redecide
 from scripts.human_review import (
     batch_apply,
     dashboard,
@@ -308,10 +308,34 @@ def _is_obj_list(value: object) -> TypeIs[list[object]]:
     return isinstance(value, list)
 
 
-def ml_of(entry: score.Entry | None, image: str, meta: score.Meta | None) -> dict[str, Json]:
-    """Return an item's ML state (disabled until Phase 6 ML retrain, D5.7)."""
-    _ = (entry, image, meta)
-    return {"status": "not_scorable", "ml_verdict": None, "prob": None, "lin_prob": None}
+def ml_of(
+    entry: score.Entry | None, key_kind: str, nature: str, image: str, meta: score.Meta | None
+) -> dict[str, Json]:
+    """Return an item's ML state against its live `nature`: status, `ml_verdict`, `prob`, `lin_prob`, `scorable_gate`.
+
+    `status`: `not_scorable` (non-`signature` key), `no_image`, `pending`, `error`, else `undecided`, `agrees`, or
+    `disagrees` (`contains junk` is always `undecided`).
+    """
+    out: dict[str, Json] = {"status": "pending", "ml_verdict": None, "prob": None, "lin_prob": None}
+    if key_kind != "signature":
+        return out | {"status": "not_scorable"}
+    if entry is None or meta is None:
+        return out | {"status": "no_image"} if image == "none" else out
+    if "error" in entry:
+        return out | {"status": "error", "error": entry["error"]}
+    prob = entry.get("prob", 0.0)
+    raw_v = ml_scorer.verdict(prob, meta["junk_threshold"], meta["keep_threshold"])
+    ml_v = "content" if raw_v == "keep" else raw_v
+    status = (
+        "undecided" if (ml_v is None or nature == "contains junk") else ("agrees" if ml_v == nature else "disagrees")
+    )
+    return {
+        "status": status,
+        "ml_verdict": ml_v or "undecided",
+        "prob": prob,
+        "lin_prob": entry.get("lin"),
+        "scorable_gate": entry.get("gate"),
+    }
 
 
 def units_of(cfg: config.Config, body: dict[object, object]) -> dict[str, Json]:
@@ -436,7 +460,7 @@ class App:
                 "img": image,
                 "t": result.texts.get(str(r["images"] or twin or ""), "")[:TEXT_SHOWN],
                 "p": not result.done or did > result.baseline,
-                "ml": ml_of(scores.get(uid), image, scoring.meta),
+                "ml": ml_of(scores.get(uid), str(r["key_kind"] or "search"), nature, image, scoring.meta),
             }
             eligible += image == "recovered" and str(r["determiner"]) != decision_store.ML
             if s is not None:
@@ -553,7 +577,14 @@ class App:
         if not outcome.ok:
             return {"ok": False, "error": outcome.note}, 422
         out: dict[str, Json] = {"ok": True, "note": outcome.note}
-        out["ml"] = ml_of(None, "recovered", self.scorer.state().meta)
+        try:
+            entry = self.scorer.rescore(unit)
+        except Exception as e:  # recovered: a scoring failure is shown, not lost
+            log.exception("scoring unit %s after its recovery failed", uid)
+            out["ml_error"] = f"{type(e).__name__}: {e}"
+        else:
+            meta = self.scorer.state().meta
+            out["ml"] = ml_of(entry, active.key_kind, active.nature, "recovered", meta)
         return out, 200
 
     def start_precache(self, units: list[str]) -> dict[str, Json]:

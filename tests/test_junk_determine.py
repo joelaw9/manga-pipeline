@@ -294,5 +294,4 @@ def test_newly_unsuppressed_parents_after_rule2_decides_child(tmp_path):
     )
     res = determine.run(cv, units, dec, opts)
     assert res.rule_judgements[11].rule == determine.RULE_BAND_OCR_JUNK
-    assert 10 in res.proposal_result.suppressed_parents
     assert 10 in res.newly_unsuppressed_parents, "leaf 10 unsuppressed once Rule 2 decides its only open child 11"

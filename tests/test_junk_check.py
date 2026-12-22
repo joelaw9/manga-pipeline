@@ -1,17 +1,20 @@
 """`junk check` (SPEC "Junk decisions", decision commands): each verdict against what the stage then does."""
 
+import json
 import os
 import zipfile
 from contextlib import closing
 
+import numpy as np
 import pytest
 
 from manga_pipeline import config, db, edit, errors, process, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import check, ocr, review, runner
+from manga_pipeline.junk import check, decision_store, ml_scorer, ocr, review, runner
 from manga_pipeline.stages import junk as junk_stage
 
 from tests.builders import run_part
+from tests.test_junk_ml import _FakeClipSession, _FakeHeadSession, _make_bundle
 from tests.test_junk_stage import KEYWORD_TEXT, Site, open_questions, strip_cbz
 from tests.timing import budget
 from tests.world import cbz, decide_junk
@@ -229,7 +232,59 @@ def test_a_stored_scan_the_decide_cannot_read_fails_naming_its_chapter(site, mon
         lines(site, chapter_id)
 
 
-@pytest.mark.skip(reason="ported in Phase 6 (ML determiner)")
 @budget(load="db", seconds=20)
-def test_junk_check_predicts_semantic_clip_wait_without_loading_onnx():
-    """ML semantic CLIP trigger prediction is ported in Phase 6."""
+def test_junk_check_predicts_semantic_clip_wait_without_loading_onnx(tmp_path, monkeypatch):
+    """`junk check` evaluates semantic CLIP triggers via manifest + bank without loading ONNX."""
+    site = Site(tmp_path, monkeypatch)
+    models_dir = tmp_path / "ml-models"
+    _make_bundle(models_dir, model_id="clip_chk")
+    manifest_path = models_dir / "clip_chk" / ml_scorer.MANIFEST_NAME
+    clip_sha = json.loads(manifest_path.read_text(encoding="utf-8"))["clip_sha256"]
+    site.cfg["paths"]["ml_models"] = str(models_dir)
+    site.cfg["junk"]["ml_model"] = "clip_chk"
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 1)
+
+    vec = np.array([0.6, 0.8, 0.0, 0.0], dtype=np.float32)
+    monkeypatch.setattr(
+        ml_scorer,
+        "_cpu_session",
+        lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
+    )
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="OtherSeries",
+                nature="junk",
+                determiner="claude",
+                decided_at="2026-01-01T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", "aaaaaaaaaaaaaaaa|1.0"),),
+                command="seed",
+                images="seed-chk",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO embedding (images, model_sha, embedding) VALUES ('seed-chk', %s, %s)",
+            (clip_sha, vec.astype(np.float16).tobytes()),
+        )
+
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, strip_cbz("k-sem"))
+    site.parts()
+    chapter_id = only_chapter(site)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")]
+    ((doc_raw,),) = site.rows("SELECT document::text FROM scan WHERE chapter_id = %s", chapter_id)
+    assert "clip_b64" in doc_raw
+
+    # Now forbid ONNX loading completely during `junk check`.
+    def boom(*_args, **_kwargs):
+        msg = "junk check must not load ONNX sessions"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(ml_scorer, "_cpu_session", boom)
+    monkeypatch.setattr(ml_scorer, "_loaded", [])
+    (line, *_) = lines(site, chapter_id)
+    assert "stays waiting" in line, line
