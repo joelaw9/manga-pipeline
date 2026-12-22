@@ -45,7 +45,8 @@ UNIT_ROW = db.sql.SQL(
     "SELECT DISTINCT ON (d.id) d.id, d.series_key, d.nature, d.command, d.images,"
     " dk.key_kind, dk.key_value, md5(dk.key_value) AS digest"
     " FROM decision d JOIN decision_key dk ON dk.decision_id = d.id AND dk.series_key = d.series_key AND dk.active"
-    " WHERE d.series_key = %s AND dk.key_kind = %s AND md5(dk.key_value) = %s AND d.{} ORDER BY d.id, dk.key_value"
+    " WHERE d.series_key = %s AND dk.key_kind = %s AND md5(dk.key_value) = %s"
+    " AND dk.key_kind = 'signature' AND d.{} ORDER BY d.id, dk.key_value"
 ).format(decision_store.ACTIVE)
 
 # LEGACY: isolated mapping for pre-redesign `info.json` (`kind` / `position.where`).
@@ -418,7 +419,7 @@ class Scorer:
         self._done = False
         self._error = ""
         if not self._off:
-            read(self.path, cfg["junk"]["ml_model"].strip())
+            self._scores = read(self.path, cfg["junk"]["ml_model"].strip())
 
     def scores(self) -> dict[str, Entry]:
         """Return a copy of stored scores."""
@@ -437,7 +438,6 @@ class Scorer:
                 raise RuntimeError(msg)
             bundle = ml_scorer.open_bundle(folder, self.cfg["junk"]["ml_model"].strip())
             meta = meta_of(bundle)
-            self._scores = read(self.path, meta["model_id"])
         else:
             bundle, meta = self._model.bundle, self._meta
         with db.read_only_snapshot(self.cfg) as conn:
@@ -483,8 +483,8 @@ class Scorer:
         return len(jobs)
 
     def rescore(self, unit: refresh.Unit) -> Entry | None:
-        """Score 1 unit immediately (after recovery); None when off, inactive, or imageless."""
-        if self._off:
+        """Score 1 unit immediately (after recovery); None when off, non-signature, inactive, or imageless."""
+        if self._off or unit[1] != "signature":
             return None
         with db.read_only_snapshot(self.cfg) as conn:
             rows = conn.execute(UNIT_ROW, unit).fetchall()

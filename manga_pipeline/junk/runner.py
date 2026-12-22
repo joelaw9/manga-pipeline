@@ -495,10 +495,6 @@ def _attach_offers(
     return units, offered_by_id, invalid
 
 
-def _cause_label(cause: edit_mod.Cause | edit_mod.MergeCause | edit_mod.DivideCause) -> str:
-    return cause_label(cause)
-
-
 def cause_label(cause: edit_mod.Cause | edit_mod.MergeCause | edit_mod.DivideCause) -> str:
     """Return the `removed ... <label>` text for an edit op cause (`"ml"` for negative placeholders)."""
     if cause["kind"] != "unit" or cause["decision"] is None:
@@ -515,13 +511,13 @@ def _removed_ranges_for_context(state: _LoopState) -> tuple[question_store.Quest
                 continue
             r0 = lp["top"] + round(op["rows"][0] * lp["th"] / lp["h"])
             r1 = lp["top"] + round(op["rows"][1] * lp["th"] / lp["h"])
-            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {_cause_label(op['cause'])}"})
+            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {cause_label(op['cause'])}"})
         elif op["op"] == "remove_page":
             lp = next((p for p in state.seg.cv.pages if p["page"] == op["page"]), None)
             if lp is None:
                 continue
             r0, r1 = lp["top"], lp["top"] + lp["th"]
-            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {_cause_label(op['cause'])}"})
+            out.append({"start": r0, "end": r1, "label": f"removed {r0}:{r1} {cause_label(op['cause'])}"})
     return tuple(out)
 
 
@@ -992,7 +988,7 @@ def _sole_block_sig(state: _LoopState, u: segment.Unit) -> str | None:
     block_id = state.margined_leaves.get(u["id"])
     if block_id is None:
         return None
-    blk = next((x for x in state.active_units if x["id"] == block_id), None) or state.all_units_by_id.get(block_id)
+    blk = state.all_units_by_id.get(block_id)
     return blk["signature"] if blk is not None else None
 
 

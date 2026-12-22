@@ -73,7 +73,7 @@ def test_ml_of_reports_v3_statuses_for_signature_and_non_signature():
 def test_scorer_is_disabled_noop_when_ml_model_empty(tmp_path):
     cfg = config.load()
     scorer = score.Scorer(cfg, tmp_path / "review", dict)
-    assert scorer.state() == score.State(None, off=True, done=True, error="") or scorer.state().off is True
+    assert scorer.state() == score.State(None, off=True, done=False, error="")
     assert scorer.scores() == {}
     assert scorer.once() == 0
     assert scorer.rescore(("S", "signature", "0" * 32)) is None
@@ -188,3 +188,29 @@ def test_scorer_once_and_rescore_with_empty_bank_and_rewrite_context(tmp_path, m
     entry = scorer.rescore(unit)
     assert entry is not None
     assert entry.get("prob") == pytest.approx(0.95)
+
+    # Non-signature keys are excluded by UNIT_ROW and skipped by rescore() without scoring.
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            r3 = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="human",
+                    decided_at=AT,
+                    keys=(
+                        decision_store.KeySpec("signature", "0000ffff0000ffff|1.0"),
+                        decision_store.KeySpec("wording", "translator credit page", unit_height=200),
+                    ),
+                    images="d1",
+                ),
+            )
+        assert r3.decision_id is not None
+        wording_unit = refresh.unit_key(
+            "S", "wording", hashlib.md5(b"translator credit page", usedforsecurity=False).hexdigest(), r3.decision_id
+        )
+        assert conn.execute(score.UNIT_ROW, wording_unit).fetchall() == []
+    before_calls = len(head.inputs)
+    assert scorer.rescore(wording_unit) is None
+    assert len(head.inputs) == before_calls
