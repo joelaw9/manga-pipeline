@@ -74,6 +74,7 @@ class Found(NamedTuple):
     position: question_store.QuestionPosition
     unit_kind: str
     note: str
+    page_end: str | None = None
 
 
 class Meta(TypedDict):
@@ -206,8 +207,14 @@ def _match_unit_in_seg(
                 unit_im = page_im.crop((0, y0, page_im.width, y1))
                 context = question_store.render_page_context(seg.cv, page, (0, y0, page_im.width, y1), page_im=page_im)
         unit_kind = "page_end" if u["page_end"] is not None else u["kind"]
-        pos: question_store.QuestionPosition = {"chapter": 0, "page": page, "rows": [r0, r1], "box": None}
-        return Found(unit_im, context, pos, unit_kind, f"{layout} page {page} rows {r0}:{r1}")
+        pos: question_store.QuestionPosition = {
+            "chapter": 0,
+            "page": page,
+            "rows": [r0, r1],
+            "box": None,
+            "height": seg.cv.height,
+        }
+        return Found(unit_im, context, pos, unit_kind, f"{layout} page {page} rows {r0}:{r1}", u["page_end"])
     return None
 
 
@@ -332,6 +339,8 @@ class Recoverer:
             "position": found.position,
             "removed": [],
             "cited": [],
+            "page_end": found.page_end,
+            "semantic_own_series": False,
         }
         meta = Meta(
             source_type=source.kind,

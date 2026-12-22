@@ -29,14 +29,13 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
+from numpy.typing import NDArray
 
 from manga_pipeline import db, images
 from manga_pipeline.db import sql
-from manga_pipeline.junk import badges, keys, marks, store
+from manga_pipeline.junk import badges, keys, marks
 
 if TYPE_CHECKING:
-    from numpy.typing import NDArray
-
     from manga_pipeline.replies import Json
 
 log = logging.getLogger(__name__)
@@ -1352,6 +1351,24 @@ def search_templates(conn: db.Connection, series_key: str) -> dict[str, SearchTe
     return index(conn).search_templates(series_key)
 
 
+class EmbeddingBank(NamedTuple):
+    """Active non-ML signature decision embeddings of 1 CLIP model (its file's sha256), cached per process."""
+
+    matrix: NDArray[np.float32]  # shape (N, D), L2-normalized float32
+    y: NDArray[np.int8]  # 1 junk, 0 content
+    series: NDArray[np.object_]  # each row's series key
+    codes: NDArray[np.int64]  # each row's series as an integer (code_of)
+    code_of: dict[str, int]  # series key -> its code
+    ids: NDArray[np.int64]  # each row's decision.id (for semantic trigger citations)
+
+
+def series_codes(series: NDArray[np.object_]) -> tuple[NDArray[np.int64], dict[str, int]]:
+    """Return each series key as an integer, equal for equal keys, and the key -> code map."""
+    code_of: dict[str, int] = {}
+    codes = np.array([code_of.setdefault(str(s), len(code_of)) for s in series.tolist()], dtype=np.int64)
+    return codes, code_of
+
+
 type EmbeddingVersion = tuple[str, str, int, str, int | None, int | None]
 
 _EMB_VERSION_SQL = sql.SQL("""SELECT
@@ -1361,7 +1378,7 @@ _EMB_VERSION_SQL = sql.SQL("""SELECT
     (SELECT max(id) FROM decision WHERE determiner <> %s),
     (SELECT r.act FROM act_row r JOIN decision d ON d.id = r.decision
         WHERE d.determiner <> %s ORDER BY r.act DESC LIMIT 1)""")
-_emb_cached: list[tuple[EmbeddingVersion, store.EmbeddingBank]] = []
+_emb_cached: list[tuple[EmbeddingVersion, EmbeddingBank]] = []
 
 
 def _emb_version(conn: db.Connection, model_sha: str) -> EmbeddingVersion:
@@ -1376,7 +1393,7 @@ def _emb_version(conn: db.Connection, model_sha: str) -> EmbeddingVersion:
     )
 
 
-def _read_embeddings(conn: db.Connection, model_sha: str, *, keep: bool) -> store.EmbeddingBank:
+def _read_embeddings(conn: db.Connection, model_sha: str, *, keep: bool) -> EmbeddingBank:
     now = _emb_version(conn, model_sha)
     if _emb_cached and _emb_cached[0][0] == now:
         return _emb_cached[0][1]
@@ -1411,16 +1428,15 @@ def _read_embeddings(conn: db.Connection, model_sha: str, *, keep: bool) -> stor
         y = np.zeros(0, dtype=np.int8)
         series = np.zeros(0, dtype=object)
         ids = np.zeros(0, dtype=np.int64)
-    built = store.EmbeddingBank(matrix, y, series, *store.series_codes(series), ids)
+    built = EmbeddingBank(matrix, y, series, *series_codes(series), ids)
     if keep:
         _emb_cached[:] = [(now, built)]
     return built
 
 
-def embeddings(conn: db.Connection, model_sha: str) -> store.EmbeddingBank:
+def embeddings(conn: db.Connection, model_sha: str) -> EmbeddingBank:
     """Return active non-ML signature-keyed decision embeddings (`content`/`junk` only, never `contains junk`).
 
-    Reuses `store.EmbeddingBank` so `ml_scorer.semantic_match` works without duplicating bank types.
     The `EXISTS` clause excludes template-only decisions from the signature embedding bank.
     """
     if db.in_transaction(conn):

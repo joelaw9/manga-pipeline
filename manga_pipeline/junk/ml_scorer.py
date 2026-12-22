@@ -26,7 +26,7 @@ from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
 from manga_pipeline import config, db, errors
-from manga_pipeline.junk import ml_features, ocr, store
+from manga_pipeline.junk import decision_store, ml_features, ocr, store
 
 log = logging.getLogger(__name__)
 
@@ -420,17 +420,17 @@ def make_semantic_lookup(
 ) -> tuple[str, SemanticLookup] | None:
     """Return `(clip_sha, lookup)` for decide-time semantic CLIP candidate triggering, or None when ML is disabled.
 
-    Reads only `manifest.json` upfront (zero ONNX session load) and loads `store.embeddings` lazily on the first
-    undecided unit that carries a scan-time CLIP vector, enforcing `MIN_BANK` there.
+    Reads only `manifest.json` upfront (zero ONNX session load) and loads `decision_store.embeddings` lazily on the
+    first undecided unit that carries a scan-time CLIP vector, enforcing `MIN_BANK` there.
     """
     spec = read_semantic_spec(cfg)
     if spec is None:
         return None
-    cached_bank: list[store.EmbeddingBank] = []
+    cached_bank: list[decision_store.EmbeddingBank] = []
 
     def lookup(clip_b64: str, kind: str) -> SemanticHit | None:
         if not cached_bank:
-            bank = store.embeddings(conn, spec.clip_sha)
+            bank = decision_store.embeddings(conn, spec.clip_sha)
             if bank.matrix.shape[0] < MIN_BANK:
                 msg = f"embedding bank has {bank.matrix.shape[0]} row(s) (< {MIN_BANK}) for CLIP {spec.clip_sha[:12]}"
                 raise errors.Unreachable(SERVICE, msg)

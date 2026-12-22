@@ -105,6 +105,7 @@ class QuestionPosition(TypedDict):
     page: int
     rows: list[int]
     box: list[int] | None
+    height: int | None
 
 
 class QuestionRemovedRange(TypedDict):
@@ -130,6 +131,8 @@ class QuestionInfo(TypedDict):
     position: QuestionPosition
     removed: list[QuestionRemovedRange]
     cited: list[int]
+    page_end: str | None
+    semantic_own_series: bool
 
 
 class DecidedInfo(TypedDict):
@@ -267,14 +270,15 @@ def decided_folder_name(series_key: str, kind: str, key_value: str, tag: str) ->
 
 
 def write_decided_images(
-    cfg: config.Config,
+    target: config.Config | Path,
     name: str,
     unit_im: Image.Image,
     context_im: Image.Image,
-    info: DecidedInfo,
+    info: QuestionInfo | DecidedInfo,
 ) -> Path:
-    """Write `unit.png`, `context.png`, and `info.json` under `<paths.candidates>/decided/<name>/`."""
-    dest = config.abs_path(cfg["paths"]["candidates"]) / DECIDED / name
+    """Write `unit.png`, `context.png`, and `info.json` under `target/<name>/` (or `<candidates>/decided/<name>/`)."""
+    base = target if isinstance(target, Path) else config.abs_path(target["paths"]["candidates"]) / DECIDED
+    dest = base / name
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -803,12 +807,17 @@ def _parse_question_info(raw: dict[str, Json], path: Path) -> QuestionInfo:
     if not isinstance(pos_raw, dict):
         msg = f"{path}: 'position' must be a JSON object"
         raise ValueError(msg)
+    height_raw = pos_raw.get("height")
+    if height_raw is not None and (not isinstance(height_raw, int) or isinstance(height_raw, bool)):
+        msg = f"{path}: position.height must be an int or null"
+        raise ValueError(msg)
     box_raw = pos_raw.get("box")
     pos: QuestionPosition = {
         "chapter": _require_int(pos_raw, "chapter", path),
         "page": _require_int(pos_raw, "page", path),
         "rows": _require_int_list(pos_raw.get("rows"), "position.rows", path),
         "box": None if box_raw is None else _require_int_list(box_raw, "position.box", path),
+        "height": height_raw if isinstance(height_raw, int) and not isinstance(height_raw, bool) else None,
     }
     wording_raw = raw.get("wording")
     wording = wording_raw if isinstance(wording_raw, str) else None
@@ -836,6 +845,14 @@ def _parse_question_info(raw: dict[str, Json], path: Path) -> QuestionInfo:
     ground = ground_raw if isinstance(ground_raw, str) else "own"
     zone_raw = raw.get("zone")
     zone = zone_raw if isinstance(zone_raw, str) else "body"
+    page_end_raw = raw.get("page_end")
+    if page_end_raw is not None and not isinstance(page_end_raw, str):
+        msg = f"{path}: page_end must be a string or null"
+        raise ValueError(msg)
+    own_sem_raw = raw.get("semantic_own_series", False)
+    if not isinstance(own_sem_raw, bool):
+        msg = f"{path}: semantic_own_series must be a bool"
+        raise ValueError(msg)
     return {
         "series": series,
         "unit_kind": unit_kind,
@@ -849,6 +866,8 @@ def _parse_question_info(raw: dict[str, Json], path: Path) -> QuestionInfo:
         "position": pos,
         "removed": removed,
         "cited": cited,
+        "page_end": page_end_raw if isinstance(page_end_raw, str) else None,
+        "semantic_own_series": own_sem_raw,
     }
 
 

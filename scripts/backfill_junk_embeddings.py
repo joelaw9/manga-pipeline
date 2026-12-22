@@ -1,4 +1,4 @@
-"""Backfill `junk_decision_embedding` for all active non-ML `decided/` unit images (SPEC "Junk decisions").
+"""Backfill `embedding` for all active non-ML `decided/` unit images (SPEC "Junk decisions").
 
 Fill-only and idempotent (`ON CONFLICT DO NOTHING`): safe to run alongside workers or resume after interruption.
 """

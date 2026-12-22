@@ -39,7 +39,10 @@ from numpy.typing import NDArray
 
 from manga_pipeline import db, images
 from manga_pipeline.db import sql
-from manga_pipeline.junk import badges, chains, frames, marks
+from manga_pipeline.junk import badges, chains, decision_store, frames, marks
+
+EmbeddingBank = decision_store.EmbeddingBank
+series_codes = decision_store.series_codes
 
 log = logging.getLogger(__name__)
 
@@ -522,17 +525,6 @@ def _read(conn: db.Connection, *, keep: bool) -> Index:
 type EmbeddingVersion = tuple[str, str, int, str, int | None, int | None]
 
 
-class EmbeddingBank(NamedTuple):
-    """Active non-ML decision embeddings of 1 CLIP model (its file's sha256), cached per process."""
-
-    matrix: NDArray[np.float32]  # shape (N, D), L2-normalized float32
-    y: NDArray[np.int8]  # 1 junk, 0 keep
-    series: NDArray[np.object_]  # each row's series key
-    codes: NDArray[np.int64]  # each row's series as an integer (code_of)
-    code_of: dict[str, int]  # series key -> its code
-    ids: NDArray[np.int64]  # each row's junk_decision.id (for semantic trigger citations)
-
-
 _EMB_VERSION = sql.SQL("""SELECT (SELECT value FROM meta WHERE key = 'database_id'),
     (SELECT count(*) FROM junk_decision_embedding WHERE clip_sha256 = %s),
     (SELECT coalesce(max(images), '') FROM junk_decision_embedding WHERE clip_sha256 = %s),
@@ -581,13 +573,6 @@ def _read_embeddings(conn: db.Connection, clip_sha256: str, *, keep: bool) -> Em
         clip_sha256[:12],
     )
     return built
-
-
-def series_codes(series: NDArray[np.object_]) -> tuple[NDArray[np.int64], dict[str, int]]:
-    """Return each series key as an integer, equal for equal keys, and the key -> code map."""
-    code_of: dict[str, int] = {}
-    codes = np.array([code_of.setdefault(str(s), len(code_of)) for s in series.tolist()], dtype=np.int64)
-    return codes, code_of
 
 
 def embeddings(conn: db.Connection, clip_sha256: str) -> EmbeddingBank:

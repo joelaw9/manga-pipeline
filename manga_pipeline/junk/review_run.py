@@ -27,7 +27,7 @@ from typing import IO, Literal, NamedTuple, TypedDict
 import yaml
 
 from manga_pipeline import config, db, errors, workflow
-from manga_pipeline.junk import groups, question_store, review, show
+from manga_pipeline.junk import groups, ml_embeddings, question_store, review, show
 
 log = logging.getLogger(__name__)
 transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript file's logger (SPEC "Logging")
@@ -301,6 +301,18 @@ def _run_cleanup(cfg: config.Config, conn: db.Connection) -> bool:
     return True
 
 
+def _sync_embeddings(cfg: config.Config, conn: db.Connection) -> None:
+    """Best-effort H5 embedding sync for active non-ML `decided/` images (matches `ML_MODEL_SOFT`)."""
+    if not cfg["junk"]["ml_model"].strip():
+        return
+    try:
+        added = ml_embeddings.sync_missing(cfg, conn)
+        if added:
+            log.info("junk review: embedded %d missing decision image(s)", added)
+    except (errors.Unreachable, OSError, ValueError) as e:
+        log.warning("junk review: embedding sync skipped: %s", e)
+
+
 def run(cfg: config.Config, conn: db.Connection) -> None:
     """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
     start = db.now(conn)
@@ -309,6 +321,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         conn.execute("UPDATE question SET review_open = 0 WHERE review_open = 1")  # left by a killed review
     if not _run_cleanup(cfg, conn):
         return
+    _sync_embeddings(cfg, conn)
     folder = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     shutil.rmtree(folder, ignore_errors=True)
     groups.remove_all(cfg)
@@ -340,6 +353,8 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
                 clear_first_start=ok,
             )
             log.info("junk review %s: %s; %d question(s) reviewed, %d unsure", review_id, result, counted, unsure)
+    if ran:
+        _sync_embeddings(cfg, conn)
     if not unreachable and not ok:
         raise ReviewError(result)
 

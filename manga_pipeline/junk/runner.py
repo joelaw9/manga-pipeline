@@ -103,6 +103,10 @@ class WaitingQuestion(NamedTuple):
     box: tuple[int, int, int, int] | None
     cited: tuple[int, ...]
     removed_ranges: tuple[question_store.QuestionRemovedRange, ...]
+    page_end: str | None = None
+    chapters: int = 1
+    semantic_own_series: bool = False
+    semantic_reasons: tuple[str, ...] = ()
 
 
 class RefusedOffer(NamedTuple):
@@ -511,6 +515,47 @@ def _check_d18_offers(state: _LoopState, det: determine.DetermineResult) -> None
         state.refused_offers[uid] = RefusedOffer(uid, off.id, dec_id, page_idx, u["rows"])
 
 
+def _sighting_chapters(
+    opts: RunOptions,
+    key_kind: str,
+    key_value: str,
+    *,
+    spot_reps: tuple[str, ...] = (),
+    wording: str | None = None,
+) -> int:
+    """Count distinct chapter identities showing this unit (always >= 1)."""
+    if opts.sightings is None:
+        return 1
+    found: set[str] = set()
+    if spot_reps:
+        for rep in spot_reps:
+            found.update(opts.sightings.identities("template", rep))
+    else:
+        found.update(opts.sightings.identities(key_kind, key_value))
+    if wording is not None:
+        found.update(opts.sightings.identities("wording", wording))
+    if opts.current_identity:
+        found.add(opts.current_identity)
+    return max(1, len(found))
+
+
+def _question_semantic_ev(
+    state: _LoopState,
+    uid: int,
+    u: segment.Unit,
+    reasons: tuple[str, ...],
+    ev: propose.UnitEvidence | None,
+) -> propose.UnitEvidence | None:
+    if (
+        ev is None
+        and propose.REASON_SEMANTIC in reasons
+        and u["kind"] == "leaf"
+        and (block_id := state.margined_leaves.get(uid)) is not None
+    ):
+        return state.evidence_cache.get(block_id)
+    return ev
+
+
 def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
     by_id = {u["id"]: u for u in state.active_units}
     s_by_id = {s["id"]: s for s in state.extras.spots}
@@ -538,7 +583,10 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
             if wording is not None and unit_height is not None:
                 extra.append(decision_store.KeySpec("wording", wording, unit_height))
             page_idx = u["page_index"] if u["page_index"] is not None else (u["pages"][0]["page"] if u["pages"] else 0)
-            cited = (d18_id,) if d18_id is not None else ()
+            sem_ev = _question_semantic_ev(state, uid, u, reasons, ev)
+            sem_cited = sem_ev.semantic_cited if sem_ev is not None else ()
+            cited = tuple(dict.fromkeys((*((d18_id,) if d18_id is not None else ()), *sem_cited)))
+            chapters = _sighting_chapters(state.opts, "signature", u["signature"], wording=wording)
             out.append(
                 WaitingQuestion(
                     unit_id=uid,
@@ -561,6 +609,10 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
                     box=None,
                     cited=cited,
                     removed_ranges=removed,
+                    page_end=u["page_end"],
+                    chapters=chapters,
+                    semantic_own_series=sem_ev.semantic_own_series if sem_ev is not None else False,
+                    semantic_reasons=sem_ev.semantic_reasons if sem_ev is not None else (),
                 )
             )
         elif (s := s_by_id.get(uid)) is not None:
@@ -568,6 +620,7 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
             if reps in seen_spot_clusters:
                 continue
             seen_spot_clusters.add(reps)
+            chapters = _sighting_chapters(state.opts, "template", reps[0], spot_reps=reps, wording=wording)
             out.append(
                 WaitingQuestion(
                     unit_id=uid,
@@ -590,6 +643,7 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
                     box=s["box"],
                     cited=(),
                     removed_ranges=removed,
+                    chapters=chapters,
                 )
             )
         else:

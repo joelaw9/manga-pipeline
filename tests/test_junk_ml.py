@@ -17,7 +17,19 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 
 from manga_pipeline import chapter_checks, config, db, errors, incidents, process, status, strip, workflow
-from manga_pipeline.junk import candidates, ml_embeddings, ml_features, ml_scorer, ocr, page_units, store
+from manga_pipeline.junk import (
+    candidates,
+    decision_store,
+    ml_embeddings,
+    ml_features,
+    ml_scorer,
+    ocr,
+    page_units,
+    question_store,
+    scan_store,
+    segment,
+    store,
+)
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
 from scripts import train_junk_ml as tr
@@ -329,43 +341,68 @@ def test_ml_embeddings_sync_missing_embeds_active_non_ml_only(tmp_path, monkeypa
         "_cpu_session",
         lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
     )
-    decided_dir = Path(cfg["paths"]["candidates"]) / candidates.DECIDED
-    for name in ("img-1", "img-ml"):
+    decided_dir = Path(cfg["paths"]["candidates"]) / question_store.DECIDED
+    for name in ("img-1", "img-dual", "img-ml", "img-notrain", "img-contains"):
         (decided_dir / name).mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (32, 32), "white").save(decided_dir / name / "unit.png")
 
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
-            store.upsert(
-                conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "c1d84387cf25a7a5|1.0",
-                        "verdict": "junk",
-                        "decider": "claude",
-                        "decided_at": "2026-12-10T00:00:00+00:00",
-                        "source": None,
-                        "images": "img-1",
-                    },
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "a1b2c3d4e5f60718|1.0",
-                        "verdict": "junk",
-                        "decider": "ml",
-                        "decided_at": "2026-12-10T00:00:00+00:00",
-                        "source": None,
-                        "images": "img-ml",
-                    },
-                ],
-            )
-        assert ml_embeddings.sync_missing(cfg, conn) == 1, "embeds active non-ml row only"
+            for w in (
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at="2026-12-10T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", "c1d84387cf25a7a5|1.0"),),
+                    images="img-1",
+                ),
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="content",
+                    determiner="claude",
+                    decided_at="2026-12-10T00:00:00+00:00",
+                    keys=(
+                        decision_store.KeySpec("signature", "1122334455667788|1.0"),
+                        decision_store.KeySpec("wording", "dual key sample wording", 120),
+                    ),
+                    images="img-dual",
+                ),
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner=decision_store.ML,
+                    decided_at="2026-12-10T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", "a1b2c3d4e5f60718|1.0"),),
+                    images="img-ml",
+                ),
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at="2026-12-10T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", "2233445566778899|1.0"),),
+                    tags=(decision_store.NO_TRAIN,),
+                    images="img-notrain",
+                ),
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="contains junk",
+                    determiner="claude",
+                    decided_at="2026-12-10T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", "33445566778899aa|1.0"),),
+                    images="img-contains",
+                ),
+            ):
+                decision_store.upsert(conn, w)
+        assert ml_embeddings.missing_images(conn, CLIP_SHA) == ["img-1", "img-dual"]
+        assert ml_embeddings.count_missing(conn, CLIP_SHA) == 2
+        assert ml_embeddings.decisions_since(conn, "2026-12-09T00:00:00+00:00") == 2
+        assert ml_embeddings.sync_missing(cfg, conn) == 2, "embeds active non-ML content/junk signatures only"
         assert ml_embeddings.sync_missing(cfg, conn) == 0, "idempotent on second run"
-        bank = store.embeddings(conn, CLIP_SHA)
-        assert bank.matrix.shape == (1, 4)
-        assert bank.y.tolist() == [1], "the junk row's label"
+        bank = decision_store.embeddings(conn, CLIP_SHA)
+        assert bank.matrix.shape == (2, 4)
+        assert sorted(bank.y.tolist()) == [0, 1], "1 content (0) and 1 junk (1) row; dual-key counted once"
 
 
 @pytest.mark.parametrize(
@@ -667,29 +704,25 @@ def test_bank_survives_head_retrain(tmp_path, monkeypatch):
         {**base, "paths": {**base["paths"], "ml_models": str(models)}, "junk": {**base["junk"], "ml_model": m}}
         for m in ("clip_v1", "clip_v2")
     ]
-    decided = Path(base["paths"]["candidates"]) / candidates.DECIDED / "img-1"
+    decided = Path(base["paths"]["candidates"]) / question_store.DECIDED / "img-1"
     decided.mkdir(parents=True)
     Image.new("RGB", (32, 32), "white").save(decided / "unit.png")
     with closing(db.connect(base)) as conn:
         with db.transaction(conn):
-            store.upsert(
+            decision_store.upsert(
                 conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "c1d84387cf25a7a5|1.0",
-                        "verdict": "junk",
-                        "decider": "claude",
-                        "decided_at": "2026-12-10T00:00:00+00:00",
-                        "source": None,
-                        "images": "img-1",
-                    }
-                ],
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at="2026-12-10T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", "c1d84387cf25a7a5|1.0"),),
+                    images="img-1",
+                ),
             )
         assert ml_embeddings.sync_missing(cfgs[0], conn) == 1
         assert ml_embeddings.sync_missing(cfgs[1], conn) == 0, "the retrained head reads the bank v1 embedded"
-        assert store.embeddings(conn, ml_scorer.clip_sha256(cfgs[1])).matrix.shape == (1, 4)
+        assert decision_store.embeddings(conn, ml_scorer.clip_sha256(cfgs[1])).matrix.shape == (1, 4)
 
 
 @budget(load="pure")
@@ -869,7 +902,7 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
         return _FakeHeadSession(0.5)
 
     monkeypatch.setattr(ml_scorer, "_cpu_session", _fake_session)
-    decided_dir = Path(cfg["paths"]["candidates"]) / candidates.DECIDED
+    decided_dir = Path(cfg["paths"]["candidates"]) / question_store.DECIDED
     for name in ("b-1", "b-2", "b-3"):
         (decided_dir / name).mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (32, 32), "white").save(decided_dir / name / "unit.png")
@@ -888,22 +921,18 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
                 ml_embeddings.sync_missing(cfg, conn, bad)
 
         with db.transaction(conn):
-            store.upsert(
-                conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": f"c1d84387cf25a7a{i}|1.0",
-                        "verdict": "junk",
-                        "decider": "claude",
-                        "decided_at": "2026-12-10T00:00:00+00:00",
-                        "source": None,
-                        "images": f"b-{i}",
-                    }
-                    for i in (1, 2, 3)
-                ],
-            )
+            for i in (1, 2, 3):
+                decision_store.upsert(
+                    conn,
+                    decision_store.DecisionWrite(
+                        series_key="S",
+                        nature="junk",
+                        determiner="claude",
+                        decided_at="2026-12-10T00:00:00+00:00",
+                        keys=(decision_store.KeySpec("signature", f"c1d84387cf25a7a{i}|1.0"),),
+                        images=f"b-{i}",
+                    ),
+                )
         seen: list[tuple[int, int, int]] = []
         inserted = ml_embeddings.sync_missing(
             cfg,
@@ -918,7 +947,7 @@ def test_ml_embeddings_batched_sync_with_io_workers_and_progress(tmp_path, monke
         assert inserted == 3
         assert seen == [(2, 3, 2), (3, 3, 3)]
         assert seen_threads == [1, 0], "1-thread bundle session + 1 cached 0-thread batch session across both chunks"
-        assert store.embeddings(conn, CLIP_SHA).matrix.shape == (3, 4)
+        assert decision_store.embeddings(conn, CLIP_SHA).matrix.shape == (3, 4)
 
 
 @budget(load="db")
@@ -926,41 +955,33 @@ def test_status_reports_ml_model_freshness_and_missing_embeddings(tmp_path):
     base = site_cfg(tmp_path)
     cfg_off: config.Config = {**base, "junk": {**base["junk"], "ml_model": ""}}
     with closing(db.connect(cfg_off)) as conn, db.transaction(conn):
-        store.upsert(
-            conn,
-            [
-                {
-                    "series_key": "S",
-                    "kind": "block",
-                    "key": "c1d84387cf25a7a5|1.0",
-                    "verdict": "junk",
-                    "decider": "claude",
-                    "decided_at": "2026-12-09T00:00:00+00:00",
-                    "source": None,
-                    "images": "old-1",
-                },
-                {
-                    "series_key": "S",
-                    "kind": "block",
-                    "key": "a1b2c3d4e5f60718|1.0",
-                    "verdict": "keep",
-                    "decider": "claude",
-                    "decided_at": "2026-12-11T12:00:00+00:00",
-                    "source": None,
-                    "images": "new-1",
-                },
-                {
-                    "series_key": "S",
-                    "kind": "block",
-                    "key": "1122334455667788|1.0",
-                    "verdict": "junk",
-                    "decider": store.ML,
-                    "decided_at": "2026-12-11T13:00:00+00:00",
-                    "source": None,
-                    "images": "ml-1",
-                },
-            ],
-        )
+        for w in (
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner="claude",
+                decided_at="2026-12-09T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", "c1d84387cf25a7a5|1.0"),),
+                images="old-1",
+            ),
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="content",
+                determiner="claude",
+                decided_at="2026-12-11T12:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", "a1b2c3d4e5f60718|1.0"),),
+                images="new-1",
+            ),
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner=decision_store.ML,
+                decided_at="2026-12-11T13:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", "1122334455667788|1.0"),),
+                images="ml-1",
+            ),
+        ):
+            decision_store.upsert(conn, w)
     assert "ML junk model:" not in status.run(cfg_off)
 
     models_dir = tmp_path / "ml-models"
@@ -978,7 +999,7 @@ def test_status_reports_ml_model_freshness_and_missing_embeddings(tmp_path):
     # Embed old-1 so count_missing exercises the LEFT JOIN (1 embedded, 1 still missing).
     with closing(db.connect(cfg_off)) as conn, db.transaction(conn):
         conn.execute(
-            "INSERT INTO junk_decision_embedding (images, clip_sha256, embedding) VALUES (%s, %s, %s)",
+            "INSERT INTO embedding (images, model_sha, embedding) VALUES (%s, %s, %s)",
             ("old-1", CLIP_SHA, b"\x00" * 8),
         )
     lines = status.run(cfg_on)
@@ -1100,37 +1121,29 @@ def test_incidents_queue_ml_retrain_deduplicates(tmp_path, monkeypatch):
     monkeypatch.setattr(incidents, "ML_RETRAIN_DECISIONS", 2)
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
-            store.upsert(
+            decision_store.upsert(
                 conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "c1d84387cf25a7a5|1.0",
-                        "verdict": "junk",
-                        "decider": "claude",
-                        "decided_at": "2026-12-11T00:00:00+00:00",
-                        "source": None,
-                        "images": "w-1",
-                    }
-                ],
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at="2026-12-11T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", "c1d84387cf25a7a5|1.0"),),
+                    images="w-1",
+                ),
             )
         assert incidents.queue_ml_retrain(cfg, conn) == [], "below threshold"
         with db.transaction(conn):
-            store.upsert(
+            decision_store.upsert(
                 conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "a1b2c3d4e5f60718|1.0",
-                        "verdict": "keep",
-                        "decider": "claude",
-                        "decided_at": "2026-12-11T01:00:00+00:00",
-                        "source": None,
-                        "images": "w-2",
-                    }
-                ],
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="content",
+                    determiner="claude",
+                    decided_at="2026-12-11T01:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", "a1b2c3d4e5f60718|1.0"),),
+                    images="w-2",
+                ),
             )
         incidents.watch(cfg, conn)
         incidents.watch(cfg, conn)
@@ -1733,16 +1746,20 @@ def test_junk_decision_over_wakes_waiting_chapter_missing_clip_sha(tmp_path):
             conn.execute(
                 "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (sid,)
             )
-            conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
-                VALUES (%s, %s, 'd1', %s, '2026-01-01T00:00:00+00:00', '[]')""",
-                (
-                    cid,
-                    sid,
-                    (
-                        '{"marks": [], "badge_keys": [], "badges": [], "layout": "pages", "split": false, "halves": [],'
-                        ' "edge_ocr": {}}'
-                    ),
+            scan_store.save_scan(
+                conn,
+                scan_store.ScanRow(
+                    chapter_id=cid,
+                    series_id=sid,
+                    series_key="S",
+                    layout="pages",
+                    content_digest="d1",
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=None,
+                    scanned_at="2026-01-01T00:00:00+00:00",
+                    questions=(),
+                    document={},
                 ),
             )
         ctx = workflow.context(cfg, conn, "process")

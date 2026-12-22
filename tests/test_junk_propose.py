@@ -800,3 +800,113 @@ def test_retired_page_end_junk_in_prior_units_still_excludes_page_from_mid(tmp_p
         ),
     )
     assert not any("shape_outlier" in p.reasons for p in with_prior.proposals.values()), with_prior.proposals
+
+
+@budget(load="fs")
+def test_semantic_lookup_skips_decided_units_and_lifts_margined_leaf_metadata(tmp_path):
+    """Post-convergence `semantic_fn` skips decided units and lifts cited/own_series/reasons onto margined leaves."""
+    p = _blank_page(tmp_path, "sem_lift.png", 1000, 1200)
+    cv = _canvas_from(p, 1000, 1200, layout="pages")
+    sig_decided = _sig(0x1111_2222_3333_4444)
+    sig_leaf = _sig(0x5555_6666_7777_8888)
+    sig_block = _sig(0x9999_AAAA_BBBB_CCCC)
+
+    units = [
+        _unit(0, "block", (0, 200), sig_decided, zone="last", page=0),
+        _unit(1, "leaf", (200, 700), sig_leaf, zone="last", page=0, members=[2]),
+        _unit(2, "block", (220, 680), sig_block, zone="last", page=0, parent=1),
+    ]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_drow(10, "s1", "content")], [(10, "signature", sig_decided, None)]),
+        "s1",
+    )
+    sem_seen: list[str] = []
+
+    def _embed(_im: Image.Image) -> np.ndarray:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def _sem(_emb: np.ndarray, kind: str) -> ml_scorer.SemanticHit | None:
+        sem_seen.append(kind)
+        if kind == "block":
+            return ml_scorer.SemanticHit(["CLIP similarity to decision 77 (s1)"], [77], own_series=True)
+        return None
+
+    res = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(words=WORDS, embed_fn=_embed, semantic_fn=_sem),
+    )
+    # 1 decided block skipped; only undecided leaf (1) and undecided sole child block (2) reach semantic_fn.
+    assert sorted(sem_seen) == ["block", "leaf"]
+    assert 0 not in res.proposals
+    assert 1 in res.proposals
+    assert 2 not in res.proposals
+    assert propose.REASON_SEMANTIC in res.proposals[1].reasons
+    leaf_ev = res.evidence[1]
+    assert leaf_ev.semantic_hit is True
+    assert leaf_ev.semantic_own_series is True
+    assert leaf_ev.semantic_cited == (77,)
+    assert leaf_ev.semantic_reasons == ("CLIP similarity to decision 77 (s1)",)
+
+
+@budget(load="fs")
+def test_semantic_lookup_resets_stale_fields_and_does_not_copy_block_evidence_to_leaf(tmp_path):
+    """`propose.run` clears stale semantic flags on `sh is None` and never copies `blk_ev` onto missing `leaf_ev`."""
+    arr = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    arr[220:680, 100:900] = 40
+    path = tmp_path / "no_poison.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 1000, 1200, layout="pages")
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s1")
+
+    leaf = _unit(1, "leaf", (0, 1200), _sig(0x5555_6666_7777_8888), zone="body", page=0, members=[2])
+    block = _unit(2, "block", (220, 680), _sig(0x9999_AAAA_BBBB_CCCC), zone="body", page=0, parent=1)
+    emb_b64 = ml_scorer.encode_embedding(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32).astype(np.float16).tobytes())
+    stale_ev = propose.UnitEvidence(
+        ocr_text="",
+        wording=None,
+        unit_height=460,
+        text_hits=(),
+        domain_hit=False,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=emb_b64,
+        semantic_hit=True,
+        semantic_reasons=("old hit",),
+        band_metrics=None,
+        semantic_cited=(99,),
+        semantic_own_series=True,
+    )
+    # 1. Stale semantic fields on cached evidence are cleared when semantic_fn returns None.
+    res_clear = propose.run(
+        cv,
+        [leaf],
+        dec,
+        propose.ProposeOptions(words=WORDS, evidence_cache={1: stale_ev}, semantic_fn=lambda _emb, _kind: None),
+    )
+    assert res_clear.evidence[1].semantic_hit is False
+    assert res_clear.evidence[1].semantic_reasons == ()
+    assert res_clear.evidence[1].semantic_cited == ()
+    assert res_clear.evidence[1].semantic_own_series is False
+
+    # 2. Lifting REASON_SEMANTIC when body leaf has no evidence must not copy block evidence onto leaf_id.
+    res_lift = propose.run(
+        cv,
+        [leaf, block],
+        dec,
+        propose.ProposeOptions(
+            words=WORDS,
+            series_aspects=[1.2],
+            evidence_cache={2: stale_ev},
+            semantic_fn=lambda _emb, kind: (
+                ml_scorer.SemanticHit(["CLIP similarity to decision 99 (s1)"], [99], own_series=True)
+                if kind == "block"
+                else None
+            ),
+        ),
+    )
+    assert 1 in res_lift.proposals
+    assert propose.REASON_SEMANTIC in res_lift.proposals[1].reasons
+    assert 1 not in res_lift.evidence
+    assert res_lift.evidence[2].semantic_own_series is True
