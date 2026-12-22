@@ -160,7 +160,7 @@ class _OracleState:
 
 
 @dataclass
-class _CandidateSpy:
+class CandidateSpy:
     """Captured `candidates.select` picks across a run (both `semantic_only` and trigger stats)."""
 
     semantic_only: set[tuple[str, str, str]] = field(default_factory=set)
@@ -627,15 +627,15 @@ def _fast_convert_patch() -> Generator[None]:
 
 
 @contextmanager
-def _spy_candidates(spy: _CandidateSpy) -> Generator[None]:
+def spy_candidates(spy: CandidateSpy) -> Generator[None]:
     """Wrap `propose.run` to capture every proposal's `(key_kind, key_value)`, reasons, and `semantic_only` flag."""
     real_run = propose.run
 
     def _wrapped(cv, units, decisions, opts):
         res = real_run(cv, units, decisions, opts)
         by_id = {u["id"]: u for u in units}
-        spots_by_id = {s["id"]: s for s in opts.precomputed_extras.spots} if opts.precomputed_extras else {}
-        place_by_id = {p["id"]: p for p in opts.precomputed_extras.placements} if opts.precomputed_extras else {}
+        spots_by_id = {s["id"]: s for s in res.lookup.extras.spots}
+        place_by_id = {p["id"]: p for p in res.lookup.extras.placements}
         for prop in res.proposals.values():
             key_pair: tuple[str, str] | None = None
             ukind = "unknown"
@@ -645,11 +645,11 @@ def _spy_candidates(spy: _CandidateSpy) -> Generator[None]:
                 ukind = str(u["kind"])
             elif prop.unit_id in spots_by_id:
                 sp = spots_by_id[prop.unit_id]
-                key_pair = ("template", str(sp["key"]))
+                key_pair = ("template", str(sp["template"]))
                 ukind = "spot"
             elif prop.unit_id in place_by_id:
                 pl = place_by_id[prop.unit_id]
-                key_pair = ("template", str(pl["template_id"]))
+                key_pair = ("template", str(pl["key_value"]))
                 ukind = "placement"
             if key_pair is None:
                 continue
@@ -1459,7 +1459,7 @@ def tally_dossier(
                 tally.bands_cropped += 1
 
 
-def _empty_junk_stats(spy: _CandidateSpy) -> dict[str, Any]:
+def _empty_junk_stats(spy: CandidateSpy) -> dict[str, Any]:
     cand_by_kind: Counter[str] = Counter()
     cand_by_trigger: Counter[str] = Counter()
     for rec in spy.picked.values():
@@ -1493,7 +1493,7 @@ def _collect_junk_stats(
     _cfg: config.Config,
     target_keys: set[str],
     review_mode: str,
-    spy: _CandidateSpy,
+    spy: CandidateSpy,
 ) -> dict[str, Any]:
     """Collect junk detection & decision-method breakdown from `dossier`, `judged_unit`, `ml_prediction`, `decision`."""
     if not target_keys:
@@ -2156,7 +2156,7 @@ class _ReportInputs:
     opts: RunOptions
     timings: _StageTimings
     process_rounds: int
-    spy: _CandidateSpy
+    spy: CandidateSpy
     manifest_sha256: str = ""
     oracle_sha256: str = ""
 
@@ -2317,7 +2317,7 @@ class _RunMeta:
     prep: _PreparedRun
     opts: RunOptions
     timings: _StageTimings
-    spy: _CandidateSpy
+    spy: CandidateSpy
     t0: float
 
 
@@ -2443,7 +2443,7 @@ def run_e2e(
     )
 
     cfg: config.Config | None = None
-    timings, spy = _StageTimings(), _CandidateSpy()
+    timings, spy = _StageTimings(), CandidateSpy()
     meta = _RunMeta(started_at, selection, prep, opts, timings, spy, t0)
     id_maps = _IdMaps({}, {}, {})
     process_rounds, clip_sha = 0, ""
@@ -2453,7 +2453,7 @@ def run_e2e(
         timings.seed = time.monotonic() - t0
         net_ctx = _network_guard() if opts.enforce_network_guard else nullcontext()
         conv_ctx = _fast_convert_patch() if opts.fast_convert else nullcontext()
-        with net_ctx, conv_ctx, _spy_candidates(spy), _workflow_progress_logging():
+        with net_ctx, conv_ctx, spy_candidates(spy), _workflow_progress_logging():
             if saved is None:
                 s2p, p2s = _run_intake_phase(cfg, fakes, prep.selected, timings)
                 id_maps = _IdMaps(s2p, p2s, fakes.suw_ch_to_pf)
@@ -2570,9 +2570,9 @@ def main(argv: list[str] | None = None) -> int:
                     opts=opts,
                     timings=_StageTimings(),
                     process_rounds=0,
-                    spy=_CandidateSpy(),
+                    spy=CandidateSpy(),
                 ),
-                _ReportData([], _empty_junk_stats(_CandidateSpy())),
+                _ReportData([], _empty_junk_stats(CandidateSpy())),
                 passed=False,
                 error=str(exc),
             )
