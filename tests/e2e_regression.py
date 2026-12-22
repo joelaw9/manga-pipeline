@@ -548,10 +548,12 @@ def _wire_series_sources(
     wire_platforms(sources, fetched_map)
 
 
-def _populate_fakes(
+def populate_fakes(
     cfg: config.Config,
     selected_series: Sequence[Mapping[str, Any]],
     regression_dir: Path,
+    *,
+    stage_overrides: bool = True,
 ) -> _Fakes:
     """Build and populate all 4 offline fakes from archived manifest + originals (verifying SHA-256 on copy)."""
     mangas_root = config.abs_path(cfg["paths"]["downloads"]) / suwayomi_client.MANGAS_FOLDER
@@ -580,7 +582,7 @@ def _populate_fakes(
 
         _wire_series_sources(srcs, entry, sids, cover_bytes)
 
-        if entry.get("has_override"):
+        if stage_overrides and entry.get("has_override"):
             src_ov = regression_dir / "overrides" / f"s{prod_sid}.yaml"
             shutil.copy2(src_ov, overrides_dir / f"{_admitted_rules_key(entry)}.yaml")
 
@@ -1912,6 +1914,24 @@ def _rules_key_targets(
     return targets
 
 
+def _realign_override_files(
+    overrides_dir: Path,
+    to_change: Sequence[tuple[int, int, str, str, bool]],
+) -> None:
+    """Snapshot, unlink old names, and write aligned override YAMLs so swaps/chains cannot clobber each other."""
+    staged: list[tuple[str, bytes]] = []
+    to_unlink: list[Path] = []
+    for _ps, _ss, srk, prk, has_ov in to_change:
+        src_ov = overrides_dir / f"{srk}.yaml"
+        if has_ov and src_ov.is_file():
+            staged.append((prk, src_ov.read_bytes()))
+            to_unlink.append(src_ov)
+    for old_path in to_unlink:
+        old_path.unlink()
+    for prk, data in staged:
+        (overrides_dir / f"{prk}.yaml").write_bytes(data)
+
+
 def align_prod_rules_keys(
     cfg: config.Config,
     selected: Sequence[Mapping[str, Any]],
@@ -1938,11 +1958,7 @@ def align_prod_rules_keys(
                 for _ps, ss, _srk, prk, _ov in to_change:
                     conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (prk, ss))
 
-        overrides_dir = config.abs_path(cfg["paths"]["naming_overrides"])
-        for _ps, _ss, srk, prk, has_ov in to_change:
-            src_ov = overrides_dir / f"{srk}.yaml"
-            if has_ov and src_ov.is_file():
-                shutil.copy2(src_ov, overrides_dir / f"{prk}.yaml")
+        _realign_override_files(config.abs_path(cfg["paths"]["naming_overrides"]), to_change)
 
     removed_rks = {srk for _ps, _ss, srk, _prk, _ov in to_change}
     aligned_s2p = {rk: ps for rk, ps in scratch_to_prod.items() if rk not in removed_rks} | {
@@ -2453,7 +2469,7 @@ def _setup_e2e_env(
         cfg_path = scratch_dir / "config.yaml"
         cfg = real_load(cfg_path, env={})
         clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
-        fakes = _populate_fakes(cfg, prep.selected, regression_dir)
+        fakes = populate_fakes(cfg, prep.selected, regression_dir, stage_overrides=False)
         s2p = {str(k): int(v) for k, v in saved["scratch_to_prod"].items()}
         p2s = {int(k): int(v) for k, v in saved["prod_to_scratch_sid"].items()}
         return cfg, cfg_path, clip_sha, fakes, s2p, p2s
@@ -2461,7 +2477,7 @@ def _setup_e2e_env(
     cfg, cfg_path = e2e_scratch_config(machine_cfg, scratch_dir, db_name=prep.eff_db_name, ml_model=prep.eff_ml_model)
     clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
     _init_scratch_db(cfg, regression_dir / "knowledge", decided_read_root, meta)
-    fakes = _populate_fakes(cfg, prep.selected, regression_dir)
+    fakes = populate_fakes(cfg, prep.selected, regression_dir)
     return cfg, cfg_path, clip_sha, fakes, {}, {}
 
 
