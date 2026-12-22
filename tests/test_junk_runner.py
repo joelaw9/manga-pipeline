@@ -14,10 +14,12 @@ from manga_pipeline.junk import (
     decision_store,
     determine,
     marks,
+    ml_scorer,
     ocr,
     propose,
     propose_lookup,
     runner,
+    scan_store,
     segment,
 )
 
@@ -685,3 +687,107 @@ def test_waiting_units_dedupes_cluster_spot_reps_and_keeps_proposal_count(tmp_pa
         runner.WaitingUnit(unit_kind="spot", spot_template=rep_b),
     )
     assert res.waiting_keys == (("template", rep_a), ("template", rep_b))
+
+
+@budget(load="fs")
+def test_waiting_question_carries_d58_chapters_page_end_and_semantic_fields(tmp_path: Path):
+    """`WaitingQuestion` populates D58 `chapters` (from sightings), `page_end`, deduped `cited`, and semantic flags."""
+    p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(300, 200, seed=71))
+    p2, n2, s2 = _save_page(tmp_path, "002.png", _make_art(300, 200, seed=72))
+    seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages")
+    leaf0 = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    sightings = scan_store.SightingIndex(
+        [
+            ("ch-1", "signature", leaf0["signature"]),
+            ("ch-2", "signature", leaf0["signature"]),
+        ]
+    )
+
+    def _embed(_im: Image.Image) -> np.ndarray:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    def _sem(_emb: np.ndarray, kind: str) -> ml_scorer.SemanticHit | None:
+        if kind == "leaf":
+            return ml_scorer.SemanticHit(["CLIP similarity to decision 55 (s)"], [55, 55], own_series=True)
+        return None
+
+    opts = _opts()._replace(
+        write_nothing=False,
+        embed_fn=_embed,
+        semantic_fn=_sem,
+        sightings=sightings,
+        current_identity="ch-3",
+    )
+    res = runner.run_chapter(seg, dec, opts)
+    assert res.status == "waiting"
+    q = next(wq for wq in res.questions if wq.key_value == leaf0["signature"])
+    assert q.chapters == 3
+    assert q.page_end == leaf0["page_end"]
+    assert q.cited == (55,)
+    assert q.semantic_own_series is True
+    assert q.semantic_reasons == ("CLIP similarity to decision 55 (s)",)
+
+
+@budget(load="fs")
+def test_waiting_question_inherits_semantic_fields_from_margined_leaf_block_when_leaf_ev_missing(tmp_path: Path):
+    """When a body margined leaf has no own `UnitEvidence`, its lifted semantic question pulls block semantic fields."""
+    arr = np.full((1200, 1000, 3), 255, dtype=np.uint8)
+    arr[220:680, 100:900] = _make_art(460, 800, seed=88)
+    p, n, s = _save_page(tmp_path, "001.png", arr)
+    seg = segment.segment_chapter([p], [n], [s], layout="pages")
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    blk: segment.Unit = {
+        "id": 9001,
+        "kind": "block",
+        "rows": (220, 680),
+        "box": (100, 220, 900, 680),
+        "pages": [{"page": 0, "y0": 220, "y1": 680}],
+        "zone": "body",
+        "ground": "own",
+        "signature": images.sig_to_str(((0x1234_5678_9ABC_DEF0,), 1.7)),
+        "parent": leaf["id"],
+        "members": [],
+        "page_index": None,
+        "page_end": None,
+        "seams": [],
+    }
+    leaf_body: segment.Unit = {**leaf, "zone": "body", "members": [blk["id"]]}
+    seg_body = segment.SegmentResult(seg.version, seg.cv, seg.canvas_seams, (leaf_body, blk), seg.extra_splits)
+    emb_b64 = ml_scorer.encode_embedding(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32).astype(np.float16).tobytes())
+    blk_ev = propose.UnitEvidence(
+        ocr_text="",
+        wording=None,
+        unit_height=460,
+        text_hits=(),
+        domain_hit=False,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=emb_b64,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+    )
+    scan = runner.ScanChapterResult(
+        seg=seg_body,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={blk["id"]: blk_ev},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    opts = _opts()._replace(
+        write_nothing=False,
+        semantic_fn=lambda _emb, kind: (
+            ml_scorer.SemanticHit(["CLIP similarity to decision 88 (s)"], [88], own_series=True)
+            if kind == "block"
+            else None
+        ),
+    )
+    res = runner.run_chapter(seg_body, dec, opts, scan=scan)
+    assert res.status == "waiting"
+    q = next(wq for wq in res.questions if wq.key_value == leaf_body["signature"])
+    assert q.cited == (88,)
+    assert q.semantic_own_series is True
+    assert q.semantic_reasons == ("CLIP similarity to decision 88 (s)",)

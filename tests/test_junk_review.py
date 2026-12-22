@@ -18,10 +18,10 @@ from typing import Any
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db, fleet, intake, logs, preflight, process
+from manga_pipeline import cli, config, db, errors, fleet, intake, logs, preflight, process
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
-from manga_pipeline.junk import groups, review, review_run
+from manga_pipeline.junk import groups, ml_embeddings, review, review_run
 from manga_pipeline.metadata import sources
 
 from tests import base_cfg
@@ -923,3 +923,57 @@ def test_launch_runs_a_session_in_its_folders_and_returns_claudes_final_text(tmp
     assert argv[argv.index("--add-dir") + 1 :] == [str(work), str(tmp_path / "more")]
     assert (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes() == b"run p now\n\nM\n"
     assert (out / "s1.jsonl").is_file()
+
+
+@budget(load="db")
+def test_review_run_syncs_embeddings_on_held_and_ran_and_swallows_errors(tmp_path, monkeypatch):
+    """`review_run.run` syncs embeddings after cleanup (even when held) and again after Claude ran; errors warn."""
+    site = Site(tmp_path, monkeypatch)
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    sync_calls: list[int] = []
+    mode = "ok"
+
+    def fake_sync(_cfg: config.Config, _conn: db.Connection) -> int:
+        sync_calls.append(1)
+        if mode == "unreachable":
+            svc = "ml_model"
+            raise errors.Unreachable(svc, "down")
+        if mode == "oserror":
+            msg = "share vanished"
+            raise OSError(msg)
+        if mode == "valueerror":
+            msg = "bad manifest"
+            raise ValueError(msg)
+        return 1
+
+    monkeypatch.setattr(ml_embeddings, "sync_missing", fake_sync)
+    monkeypatch.setattr(review_run, "_run_cleanup", lambda _cfg, _conn: True)
+
+    # 1. Held early return still runs sync once.
+    monkeypatch.setattr(review_run, "_held", lambda _cfg, _conn: "nothing waiting")
+    with closing(db.connect(site.cfg)) as conn:
+        review_run.run(site.cfg, conn)
+    assert len(sync_calls) == 1
+
+    # 2. Claude-ran path syncs both before and after the session.
+    sync_calls.clear()
+    monkeypatch.setattr(review_run, "_held", lambda _cfg, _conn: None)
+    monkeypatch.setattr(review_run, "_run_session", lambda _cfg, _conn, _folder, _rid: ("ok: 1 turn(s)", True, False))
+    with closing(db.connect(site.cfg)) as conn:
+        review_run.run(site.cfg, conn)
+    assert len(sync_calls) == 2
+
+    # 3. Sync errors (Unreachable, OSError, ValueError) are swallowed with a warning.
+    monkeypatch.setattr(review_run, "_held", lambda _cfg, _conn: "nothing waiting")
+    for err in ("unreachable", "oserror", "valueerror"):
+        mode = err
+        with closing(db.connect(site.cfg)) as conn:
+            review_run.run(site.cfg, conn)
+
+    # 4. Empty ml_model skips sync_missing completely.
+    sync_calls.clear()
+    site.cfg["junk"]["ml_model"] = ""
+    mode = "ok"
+    with closing(db.connect(site.cfg)) as conn:
+        review_run.run(site.cfg, conn)
+    assert sync_calls == []

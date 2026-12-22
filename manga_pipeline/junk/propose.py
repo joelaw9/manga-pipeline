@@ -91,6 +91,8 @@ class UnitEvidence(NamedTuple):
     semantic_reasons: tuple[str, ...]
     band_metrics: auto_rules.BandMetrics | None
     masked_ids: frozenset[int] = frozenset()
+    semantic_cited: tuple[int, ...] = ()
+    semantic_own_series: bool = False
 
 
 class Proposal(NamedTuple):
@@ -626,17 +628,10 @@ def _extract_unit_evidence(ctx: _EvidenceContext, u: segment.Unit, mask_ids: fro
     qr_hit = bool(qr_list) and not suppressed and auto_rules.qr_is_junk(qr_list, opts.domains)
 
     clip_b64: str | None = None
-    sem_hit = False
-    sem_reasons: tuple[str, ...] = ()
     clip_eligible = u["kind"] == "leaf" or (u["kind"] == "block" and nh <= SEMANTIC_BLOCK_MAX_PX)
     if clip_eligible and opts.embed_fn is not None:
         emb = opts.embed_fn(masked)
         clip_b64 = ml_scorer.encode_embedding(emb.astype(np.float16).tobytes())
-        if opts.semantic_fn is not None:
-            sh = opts.semantic_fn(emb, u["kind"])
-            if sh is not None:
-                sem_hit = True
-                sem_reasons = tuple(sh.reasons)
 
     b_metrics = _untrimmed_band_metrics(ctx.cv, u, ctx.native_cache)
     return UnitEvidence(
@@ -648,8 +643,8 @@ def _extract_unit_evidence(ctx: _EvidenceContext, u: segment.Unit, mask_ids: fro
         qr_urls=qr_list,
         qr_junk=qr_hit,
         clip_b64=clip_b64,
-        semantic_hit=sem_hit,
-        semantic_reasons=sem_reasons,
+        semantic_hit=False,
+        semantic_reasons=(),
         band_metrics=b_metrics,
         masked_ids=mask_ids,
     )
@@ -734,6 +729,37 @@ def _unit_evidence_reasons(
     return found
 
 
+def _apply_semantic_lookup(
+    undecided: Sequence[segment.Unit],
+    evidence: dict[int, UnitEvidence],
+    semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None,
+) -> None:
+    """Evaluate `semantic_fn` post-convergence on undecided units carrying a cached CLIP embedding."""
+    if semantic_fn is None:
+        return
+    for u in undecided:
+        uid = u["id"]
+        ev = evidence.get(uid)
+        if ev is None or ev.clip_b64 is None:
+            continue
+        emb = ml_scorer.decode_embedding(ev.clip_b64)
+        sh = semantic_fn(emb, u["kind"])
+        if sh is not None:
+            evidence[uid] = ev._replace(
+                semantic_hit=True,
+                semantic_reasons=tuple(sh.reasons),
+                semantic_cited=tuple(sh.cited),
+                semantic_own_series=sh.own_series,
+            )
+        elif ev.semantic_hit or ev.semantic_reasons or ev.semantic_cited or ev.semantic_own_series:
+            evidence[uid] = ev._replace(
+                semantic_hit=False,
+                semantic_reasons=(),
+                semantic_cited=(),
+                semantic_own_series=False,
+            )
+
+
 def _apply_evidence_reasons(
     units: Sequence[segment.Unit],
     evidence: Mapping[int, UnitEvidence],
@@ -784,13 +810,28 @@ def _lift_margined_leaf_reasons(
     margined_leaves: Mapping[int, int],
     judgements: Mapping[int, propose_lookup.Judgement],
     reasons: dict[int, list[str]],
+    evidence: dict[int, UnitEvidence],
 ) -> None:
-    """Option A: lift an undecided sole block's reasons onto its undecided margined leaf so 1 unit is proposed."""
+    """Option A: lift an undecided sole block's reasons and semantic metadata onto its undecided margined leaf."""
     for leaf_id, block_id in margined_leaves.items():
         if leaf_id in judgements or block_id in judgements or block_id not in reasons:
             continue
-        for reason in reasons.pop(block_id):
+        lifted = reasons.pop(block_id)
+        for reason in lifted:
             _add_reason(reasons, leaf_id, reason)
+        if (
+            REASON_SEMANTIC in lifted
+            and (blk_ev := evidence.get(block_id)) is not None
+            and (leaf_ev := evidence.get(leaf_id)) is not None
+        ):
+            merged_reasons = tuple(dict.fromkeys((*leaf_ev.semantic_reasons, *blk_ev.semantic_reasons)))
+            merged_cited = tuple(dict.fromkeys((*leaf_ev.semantic_cited, *blk_ev.semantic_cited)))
+            evidence[leaf_id] = leaf_ev._replace(
+                semantic_hit=leaf_ev.semantic_hit or blk_ev.semantic_hit,
+                semantic_reasons=merged_reasons,
+                semantic_cited=merged_cited,
+                semantic_own_series=leaf_ev.semantic_own_series or blk_ev.semantic_own_series,
+            )
 
 
 def _suppress_parents(
@@ -997,10 +1038,11 @@ def run(
 
     reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
     undecided = [u for u in units if u["id"] not in lookup.judgements]
+    _apply_semantic_lookup(undecided, evidence, opts.semantic_fn)
     _apply_evidence_reasons(undecided, evidence, decisions, opts, reasons)
     _apply_spot_evidence_reasons(lookup.extras.spots, evidence, lookup.judgements, reasons)
     _filter_art_page_end(cv, units, evidence, lookup.judgements, reasons)
-    _lift_margined_leaf_reasons(lookup.margined_leaves, lookup.judgements, reasons)
+    _lift_margined_leaf_reasons(lookup.margined_leaves, lookup.judgements, reasons, evidence)
     proposals, suppressed = _suppress_parents(units, reasons, lookup.judgements, lookup.members_of)
     for s in lookup.extras.spots:
         sid = s["id"]

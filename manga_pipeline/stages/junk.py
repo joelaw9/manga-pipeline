@@ -458,7 +458,31 @@ class _RunConfig(NamedTuple):
     audit_scratch_dir: Path | None
 
 
-def _run_options(ctx: workflow.Context, chapter: db.Row, key: str, rcfg: _RunConfig) -> runner.RunOptions:
+def _semantic_fn(
+    cfg: config.Config,
+    conn: db.Connection,
+    series_key: str,
+) -> Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None:
+    """Wrap `ml_scorer.make_semantic_lookup` as a `runner.RunOptions.semantic_fn` callback."""
+    sem = ml_scorer.make_semantic_lookup(cfg, conn, series_key)
+    if sem is None:
+        return None
+    sem_lookup = sem[1]
+
+    def _lookup(emb: NDArray[np.float32], kind: str) -> ml_scorer.SemanticHit | None:
+        return sem_lookup(ml_scorer.encode_embedding(emb.astype(np.float16).tobytes()), kind)
+
+    return _lookup
+
+
+def _run_options(
+    ctx: workflow.Context,
+    chapter: db.Row,
+    key: str,
+    rcfg: _RunConfig,
+    *,
+    with_semantic: bool,
+) -> runner.RunOptions:
     junk_cfg = ctx.cfg["junk"]
 
     def ocr_fn(im: Image.Image) -> str:
@@ -477,14 +501,8 @@ def _run_options(ctx: workflow.Context, chapter: db.Row, key: str, rcfg: _RunCon
             return np.frombuffer(raw, dtype=np.float16).astype(np.float32)
 
         embed_fn = embed_fn_impl
-        sem = ml_scorer.make_semantic_lookup(ctx.cfg, ctx.conn, key)
-        if sem is not None:
-            sem_lookup = sem[1]
-
-            def semantic_fn_impl(emb: NDArray[np.float32], kind: str) -> ml_scorer.SemanticHit | None:
-                return sem_lookup(ml_scorer.encode_embedding(emb.astype(np.float16).tobytes()), kind)
-
-            semantic_fn = semantic_fn_impl
+        if with_semantic:
+            semantic_fn = _semantic_fn(ctx.cfg, ctx.conn, key)
 
     return runner.RunOptions(
         series_key=key,
@@ -536,7 +554,13 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
             aspects=aspects,
         )
         decisions = decision_store.Decisions(ctx.conn, key)
-        opts = _run_options(ctx, chapter, key, _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=None))
+        opts = _run_options(
+            ctx,
+            chapter,
+            key,
+            _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=None),
+            with_semantic=False,
+        )
         try:
             scan_res = runner.scan_chapter(seg, decisions, opts)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
@@ -659,19 +683,22 @@ def _render_question_images(
         "unit_kind": q.unit_kind,
         "ground": q.ground,
         "zone": q.zone,
-        "reasons": list(q.reasons),
+        "reasons": list(dict.fromkeys((*q.reasons, *q.semantic_reasons))),
         "text": q.ocr_text,
         "wording": q.wording,
         "unit_height": q.unit_height,
-        "chapters": 1,
+        "chapters": q.chapters,
         "position": {
             "chapter": chapter_id,
             "page": q.page,
             "rows": list(q.rows),
             "box": list(q.box) if q.box is not None else None,
+            "height": cv.height,
         },
         "removed": list(q.removed_ranges),
         "cited": list(q.cited),
+        "page_end": q.page_end,
+        "semantic_own_series": q.semantic_own_series,
     }
     question_store.write_images(cfg, q_folder, unit_im, context_im, info)
 
@@ -834,7 +861,11 @@ def _decide_pass(
         )
         decisions = decision_store.Decisions(ctx.conn, key)
         opts = _run_options(
-            ctx, chapter, key, _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=audit_scratch_dir)
+            ctx,
+            chapter,
+            key,
+            _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=audit_scratch_dir),
+            with_semantic=True,
         )
         extras = propose_lookup.scan_page_extras(
             seg.cv,
@@ -974,12 +1005,14 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
             aspects=aspects,
         )
         decisions = decision_store.Decisions(conn, key)
+        semantic_fn = _semantic_fn(cfg, conn, key) if scan_row.embedding_version else None
         opts = runner.RunOptions(
             series_key=key,
             chapter_id=int(chapter["id"]),
             content_digest=chapter["content_digest"],
             decided_at=db.now(conn),
             words=ocr.word_lists(cfg["junk"]),
+            semantic_fn=semantic_fn,
             sightings=scan_store.SightingIndex.from_db(conn, key),
             current_identity=chapter["identity"],
             known_repeating=scan_store.load_repeating_keys(conn, key),

@@ -388,9 +388,11 @@ def test_write_images_and_context_renderers_produce_expected_files(site, tmp_pat
         "wording": "join our discord",
         "unit_height": 140,
         "chapters": 1,
-        "position": {"chapter": 1, "page": 0, "rows": [120, 260], "box": None},
+        "position": {"chapter": 1, "page": 0, "rows": [120, 260], "box": None, "height": 600},
         "removed": removed,
         "cited": [],
+        "page_end": None,
+        "semantic_own_series": False,
     }
     dest = question_store.write_images(cfg, "q-render-1", wide_im, strip_ctx, info)
     with Image.open(dest / "unit.png") as u_im:
@@ -398,6 +400,41 @@ def test_write_images_and_context_renderers_produce_expected_files(site, tmp_pat
     assert (dest / "context.png").is_file()
     assert page_ctx.width <= question_store.UNIT_WIDTH
     assert json.loads((dest / "info.json").read_text(encoding="utf-8")) == info
+
+
+@budget(load="fs")
+def test_read_info_defaults_and_write_decided_images_dest_root(tmp_path):
+    """`read_info` defaults missing D58 fields on older JSON; `write_decided_images` accepts a custom `Path` root."""
+    folder = tmp_path / "legacy-q"
+    folder.mkdir()
+    raw = {
+        "series": "S",
+        "unit_kind": "block",
+        "ground": "white",
+        "zone": "head",
+        "reasons": ["ocr"],
+        "text": "",
+        "wording": None,
+        "unit_height": 120,
+        "chapters": 1,
+        "position": {"chapter": 1, "page": 0, "rows": [0, 120], "box": None},
+        "removed": [],
+        "cited": [],
+    }
+    (folder / "info.json").write_text(json.dumps(raw), encoding="utf-8")
+    parsed = question_store.read_info(folder)
+    assert "position" in parsed
+    assert parsed["position"]["height"] is None
+    assert parsed["page_end"] is None
+    assert parsed["semantic_own_series"] is False
+
+    custom_root = tmp_path / "extra-decided"
+    im = Image.new("RGB", (64, 64), (255, 255, 255))
+    dest = question_store.write_decided_images(custom_root, "dec-1", im, im, parsed)
+    assert dest == custom_root / "dec-1"
+    assert (dest / "unit.png").is_file()
+    assert (dest / "context.png").is_file()
+    assert json.loads((dest / "info.json").read_text(encoding="utf-8")) == parsed
 
 
 @budget(load="db")

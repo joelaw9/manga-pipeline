@@ -43,6 +43,7 @@ from manga_pipeline.junk import (
     decision_store,
     groups,
     logo_units,
+    ml_scorer,
     ocr,
     outcome,
     question_store,
@@ -581,12 +582,14 @@ def test_show_labels_removed_ranges_as_the_context_does():
         "wording": None,
         "unit_height": None,
         "chapters": 1,
-        "position": {"chapter": 1, "page": 0, "rows": [0, 10], "box": None},
+        "position": {"chapter": 1, "page": 0, "rows": [0, 10], "box": None, "height": 20},
         "removed": [
             {"start": 0, "end": 9, "label": "decision 4"},
             {"start": 9, "end": 20, "label": "join"},
         ],
         "cited": [],
+        "page_end": None,
+        "semantic_own_series": False,
     }
     assert show_module.removed_lines(info) == ["removed 0:9 decision 4", "removed 9:20 join"]
 
@@ -2002,3 +2005,46 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
     assert site.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = %s", cid) == [(0,)], (
         f"junk stage {path_kind} drop leaves no junk_scan row"
     )
+
+
+@budget(load="pool", seconds=30)
+def test_pass1_skips_semantic_lookup_and_pass2_writes_d58_info_json(site, monkeypatch):
+    """Pass 1 never calls `make_semantic_lookup`; Pass 2 opens a semantic question with D58 `info.json` fields."""
+    site.cfg["junk"]["ml_model"] = "clip_test"
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    spec = ml_scorer.SemanticSpec("clip_test", "a" * 64, np.zeros(4, dtype=np.float32), 0.0)
+    monkeypatch.setattr(ml_scorer, "read_semantic_spec", lambda _cfg: spec)
+    monkeypatch.setattr(
+        ml_scorer,
+        "embed_rgbs",
+        lambda _cfg, rgbs, **_kw: [np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float16).tobytes() for _ in rgbs],
+    )
+    calls_with_scan: list[bool] = []
+
+    def fake_lookup(_cfg: config.Config, conn: db.Connection, key: str):
+        ch_id = int(one(conn, "SELECT id FROM chapter LIMIT 1"))
+        calls_with_scan.append(scan_store.load_scan(conn, ch_id) is not None)
+        return (
+            spec.clip_sha,
+            lambda _b64, _kind: ml_scorer.SemanticHit(
+                [f"CLIP similarity to decision 42 ({key})"], [42], own_series=True
+            ),
+        )
+
+    monkeypatch.setattr(ml_scorer, "make_semantic_lookup", fake_lookup)
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    site.parts()
+
+    assert calls_with_scan, "Pass 2 calls make_semantic_lookup"
+    assert all(calls_with_scan), "Pass 1 (before scan row exists) never calls make_semantic_lookup"
+    ((folder_name,),) = site.rows("SELECT folder FROM question LIMIT 1")
+    info = json.loads((question_store.folder(site.cfg, str(folder_name)) / "info.json").read_text(encoding="utf-8"))
+    assert info["chapters"] == 1
+    assert isinstance(info["position"]["height"], int)
+    assert info["position"]["height"] > 0
+    assert "page_end" in info
+    assert info["semantic_own_series"] is True
+    assert 42 in info["cited"]
+    assert "CLIP similarity to decision 42 (Long)" in info["reasons"]

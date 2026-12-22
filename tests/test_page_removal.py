@@ -29,8 +29,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.errors import Unreachable
-from manga_pipeline.junk import candidates, frames, ml_embeddings, ml_scorer, ocr, page_units, redecide, store
-from scripts import train_junk_ml
+from manga_pipeline.junk import candidates, frames, ocr, page_units, redecide, store
 
 from tests.builders import config_file
 from tests.test_better_copies import library, through
@@ -1151,36 +1150,10 @@ def test_write_decided_images_cleans_up_partial_folder_on_error(world, monkeypat
     assert decided_folders(world) == [], "partial folder must be cleaned up on mid-folder write failure"
 
 
-@budget(load="db", seconds=60)
-def test_decide_on_adjacent_pages_writes_both_folders_readable_by_trainer_and_embeddings(
-    world, textured_file, monkeypatch
-):
-    """Naming adjacent pages (0 1) writes both decided folders and feeds train_junk_ml.prep_row and sync_missing."""
-    remove(world, textured_file["id"], 0, 1, decide=True)
-    rows = world.rows("SELECT id, images FROM junk_decision ORDER BY id")
-    assert len(rows) == 2
-    decided_root = config.abs_path(world.cfg["paths"]["candidates"]) / candidates.DECIDED
-    assert decided_folders(world) == sorted(r[1] for r in rows)
-    for row_id, folder_name in rows:
-        prepped = train_junk_ml.prep_row(db.row(id=row_id, images=folder_name), decided_root)
-        assert prepped is not None, f"train_junk_ml.prep_row must read decided folder {folder_name}"
-        assert prepped.unit.has_info is True
-        assert prepped.unit.where == ""
-        assert prepped.unit.text == ""
-        assert prepped.unit.pix.width <= candidates.UNIT_WIDTH
-    world.cfg["junk"]["ml_model"] = "clip_test"
-    clip_sha = "a" * 64
-    monkeypatch.setattr(
-        ml_scorer, "read_meta", lambda _cfg: ml_scorer.Meta("2026-12-11T00:00:00+00:00", clip_sha, None)
-    )
-    monkeypatch.setattr(
-        ml_scorer,
-        "embed_rgbs",
-        lambda _cfg, rgbs, **_kw: [np.zeros(512, dtype=np.float16).tobytes() for _ in rgbs],
-    )
-    with closing(db.connect(world.cfg)) as conn:
-        inserted = ml_embeddings.sync_missing(world.cfg, conn)
-    assert inserted == 2, "both rewrite --decide page images must be embedded by sync_missing"
+@pytest.mark.skip(reason="deleted in Phase 7 with page_removal.py (D33)")
+@budget(load="pure")
+def test_decide_on_adjacent_pages_writes_both_folders_readable_by_trainer_and_embeddings():
+    pass
 
 
 @budget(load="db", seconds=60)

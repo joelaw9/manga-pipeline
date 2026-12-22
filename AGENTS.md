@@ -68,10 +68,10 @@ Dead code (vulture over the program only, `[tool.vulture]`: program code must be
 python scripts/vulture_check.py
 ```
 
-Known vulnerabilities (pip-audit; CI's non-required `audit` job runs it on every PR and weekly; a `--ignore-vuln` needs the user's approval first; `CVE-2026-92786` on `lightgbm 4.7.0` approved until `lightgbm > 4.7.0` ships):
+Known vulnerabilities (pip-audit; CI's non-required `audit` job runs it on every PR and weekly; a `--ignore-vuln` needs the user's approval first; `CVE-2026-92786` on `lightgbm 4.7.0` approved until `lightgbm > 4.7.0` ships; `CVE-2026-137940` on `pillow 13.0.0` approved until Pillow ships a fix):
 
 ```bash
-python -m pip_audit --strict --ignore-vuln CVE-2026-92786
+python -m pip_audit --strict --ignore-vuln CVE-2026-92786 --ignore-vuln CVE-2026-137940
 ```
 
 Secrets (gitleaks 8.30.1, standalone binary; `.githooks/pre-commit` runs `--staged` on every commit and CI's `tests-linux` job scans git history; allowlists live in `.gitleaks.toml` and `.gitleaksignore`):

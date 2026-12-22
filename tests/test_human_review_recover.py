@@ -68,7 +68,7 @@ def test_a_recovered_folder_is_replaced_whole(tmp_path, monkeypatch):
     recoverer = recover.Recoverer(site_cfg(tmp_path, built=False), tmp_path / "review")
     unit = recover.Unit(1, "S", "signature", KEY, "content", "claude")
     source = recover.Source("S", "c1", "original", tmp_path / "c1.cbz", "strip", None)
-    pos: question_store.QuestionPosition = {"chapter": 0, "page": 0, "rows": [0, 20], "box": None}
+    pos: question_store.QuestionPosition = {"chapter": 0, "page": 0, "rows": [0, 20], "box": None, "height": 20}
     found = recover.Found(
         Image.new("RGB", (40, 20), "black"),
         Image.new("RGB", (40, 60), "white"),
