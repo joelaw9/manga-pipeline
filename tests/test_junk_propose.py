@@ -910,3 +910,107 @@ def test_semantic_lookup_resets_stale_fields_and_does_not_copy_block_evidence_to
     assert propose.REASON_SEMANTIC in res_lift.proposals[1].reasons
     assert 1 not in res_lift.evidence
     assert res_lift.evidence[2].semantic_own_series is True
+
+
+@budget(load="fs")
+def test_wording_convergence_multi_step_mask_swap_converges(tmp_path):
+    """Reproduce ch=112's 3-round leaf/child mask swap and confirm it exits on round 3 with no wasted pass."""
+    arr = np.full((600, 1000, 3), 255, dtype=np.uint8)
+    arr[100:250, :] = (0, 0, 255)  # child 1 (blue): matches own-series wording in round 1
+    arr[350:500, :] = (255, 0, 0)  # child 2 (red, page_end bottom): starts as agreement junk
+    path = tmp_path / "swap.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 1000, 600)
+
+    sig_leaf = _sig(0x1111_2222_3333_4444)
+    sig_b = _sig(0x2222_3333_4444_5555)
+    sig_a = _sig(0x3333_4444_5555_6666)
+    leaf_wording = "enjoy exclusive translations on scanlator"
+    child_b_wording = "visit scanlator site for more"
+
+    units = [
+        _unit(0, "leaf", (0, 500), sig_leaf, zone="first", members=[1, 2]),
+        _unit(1, "block", (100, 250), sig_b, zone="first", parent=0, y0=100, y1=250),
+        _unit(2, "block", (350, 500), sig_a, zone="first", parent=0, page_end="bottom", y0=350, y1=500),
+    ]
+    d_rows = [
+        _drow(1, "s2", "junk"),
+        _drow(2, "s3", "junk"),
+        _drow(3, "s2", "junk"),
+        _drow(10, "s1", "junk"),
+        _drow(11, "s1", "junk"),
+    ]
+    k_rows = [
+        (1, "signature", sig_leaf, None),
+        (2, "signature", sig_leaf, None),
+        (3, "signature", sig_a, None),
+        (10, "wording", leaf_wording, 500),
+        (11, "wording", child_b_wording, 150),
+    ]
+    dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
+
+    leaf_states: list[tuple[bool, bool]] = []
+
+    def _ocr(im: Image.Image) -> str:
+        a = np.asarray(im)
+        if im.height == 500:
+            has_blue = float(((a[..., 2] > 200) & (a[..., 0] < 50)).mean()) > 0.05
+            has_red = float(((a[..., 0] > 200) & (a[..., 2] < 50)).mean()) > 0.05
+            leaf_states.append((has_blue, has_red))
+            # Only matches leaf_wording when child 1 (blue) is visible and child 2 (red) is masked.
+            if has_blue and not has_red:
+                return leaf_wording
+            return "unmatched text"
+        if im.height == 150 and float(((a[..., 2] > 200) & (a[..., 0] < 50)).mean()) > 0.5:
+            return child_b_wording
+        return "other"
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
+    assert leaf_states == [(True, False), (False, True), (False, False)]
+    assert res.evidence[0].masked_ids == frozenset({1, 2})
+    assert res.lookup.judgements[0].matched_by == "agreement"
+    assert res.lookup.judgements[1].decision_id == 11
+    assert res.lookup.judgements[2].from_parent is None
+
+
+@budget(load="fs")
+def test_wording_convergence_oscillation_raises_non_convergence(tmp_path):
+    """Genuine 2-state masking/wording oscillation stops with NonConvergenceError at MAX_CONVERGE_ROUNDS."""
+    arr = np.full((500, 1000, 3), 255, dtype=np.uint8)
+    arr[350:500, :] = (255, 0, 0)  # child 1 (red, page_end bottom): starts as agreement junk
+    path = tmp_path / "osc.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 1000, 500)
+
+    sig_leaf = _sig(0x4444_5555_6666_7777)
+    sig_child = _sig(0x5555_6666_7777_8888)
+    leaf_wording = "scanlator promo banner text"
+
+    units = [
+        _unit(0, "leaf", (0, 500), sig_leaf, zone="first", members=[1]),
+        _unit(1, "block", (350, 500), sig_child, zone="first", parent=0, page_end="bottom", y0=350, y1=500),
+    ]
+    d_rows = [
+        _drow(1, "s2", "junk"),
+        _drow(2, "s3", "junk"),
+        _drow(3, "s2", "junk"),
+        _drow(10, "s1", "junk"),
+    ]
+    k_rows = [
+        (1, "signature", sig_leaf, None),
+        (2, "signature", sig_leaf, None),
+        (3, "signature", sig_child, None),
+        (10, "wording", leaf_wording, 500),
+    ]
+    dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
+
+    def _ocr(im: Image.Image) -> str:
+        a = np.asarray(im)
+        if im.height == 500:
+            has_red = float(((a[..., 0] > 200) & (a[..., 2] < 50)).mean()) > 0.05
+            # Clean (child masked) matches own wording -> child inherits from_parent=0 -> unmasked -> loops.
+            return "unmatched" if has_red else leaf_wording
+        return "other"
+
+    with pytest.raises(propose.NonConvergenceError, match=str(propose.MAX_CONVERGE_ROUNDS)):
+        propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
