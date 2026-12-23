@@ -1146,7 +1146,8 @@ def infill_enabled(row: DecisionRow) -> bool:
 def set_infill(conn: db.Connection, decision_id: int, *, on: bool, act_id: int) -> int:
     """Toggle `geometry.infill` on a search paint template decision through an act (retire + rewrite).
 
-    Carries all `decision_key` rows and metadata; refuses inactive, `ml`, non-`search`, and `cut` decisions.
+    Carries all `decision_key` rows and metadata (preserving `determiner='import'` on converted rows, matching
+    `set_no_train`; the act records the change). Refuses inactive, `ml`, non-`search`, and `cut` decisions.
     """
     db.require_transaction(conn, "set_infill")
     old = get(conn, decision_id)

@@ -663,7 +663,7 @@ def save_proposal_cache(
         "matched_pub_ids": sorted({int(i) for i in matched_pub_ids}),
     }
     target = folder / f"{digest}.json"
-    part = folder / f"{digest}.json.part"
+    part = folder / f"{digest}-{uuid.uuid4().hex[:8]}.json.part"
     part.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     part.replace(target)
 
@@ -724,17 +724,17 @@ class CheckSummary(NamedTuple):
     skipped: list[str]
 
 
-def summary_lines(summary: CheckSummary) -> list[str]:
+def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank skipped") -> list[str]:
     """Format open-chapter and published-file pre-store check summary lines."""
     pub_list = f" [{', '.join(map(str, summary.matched_pub_ids))}]" if summary.matched_pub_ids else ""
     lines = [
         (
             f"open chapters: checked {summary.open_checked}, {summary.open_hits} clean hit(s),"
-            f" {summary.open_rejected} non-blank skipped"
+            f" {summary.open_rejected} {rejected_label}"
         ),
         (
             f"published files: checked {summary.pub_checked}, {summary.pub_hits} clean hit(s){pub_list},"
-            f" {summary.pub_rejected} non-blank skipped"
+            f" {summary.pub_rejected} {rejected_label}"
         ),
     ]
     lines.extend(f"stage 2 refused: {fail}" for fail in summary.stage2_failures)
@@ -1105,7 +1105,7 @@ def _write_cut(
                 act_id=act,
             )
             decision_id = require_written(args.chapter, res)
-            reach.record_for_files(conn, matched_pub_ids, decision_id)
+            reached = reach.record_for_files(conn, matched_pub_ids, decision_id)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.series["id"],))
     except BaseException:
         shutil.rmtree(written, ignore_errors=True)
@@ -1114,7 +1114,10 @@ def _write_cut(
         *_summary_lines(plan, args),
         f"chapter {args.chapter} page {plan.page}: cut decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
-        f"the series' chapters at junk are scanned again; published files: junk reach --series {inp.series['id']}",
+        (
+            f"the series' chapters at junk are scanned again; published files: "
+            f"{reached} added to reach (junk reach --series {inp.series['id']})"
+        ),
     ]
 
 

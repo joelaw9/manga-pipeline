@@ -15,6 +15,9 @@ from typing import NamedTuple
 from manga_pipeline import config, db, errors, images, names, workflow
 from manga_pipeline.junk import decision_store, dossier_store, keys, marks
 
+_MD5_HEX = 32
+_HEX_CHARS = frozenset("0123456789abcdef")
+
 
 class ReachEntry(NamedTuple):
     """1 confirmed published file currently waiting on `reach`, grouped across its reaching decision ids."""
@@ -87,41 +90,87 @@ def _matching_file_ids(files: _SeriesFiles, identity: str) -> list[int]:
     return out
 
 
-def _sig_matches(a_str: str, b_str: str) -> bool:
+class _ParsedKey(NamedTuple):
+    kind: str
+    wording: str | None = None
+    sig: images.Signature | None = None
+    spot: marks.Template | None = None
+    search_md5: str | None = None
+
+
+def _parse_sig_key(raw: str) -> _ParsedKey | None:
     try:
-        a, b = images.sig_from_str(a_str), images.sig_from_str(b_str)
+        sig = images.sig_from_str(raw)
     except ValueError:
-        return False
-    return not images.unsignable(a) and not images.unsignable(b) and bool(images.matches(a, b))
+        return None
+    return None if images.unsignable(sig) else _ParsedKey("signature", sig=sig)
 
 
-def _spot_matches(a_str: str, b_str: str) -> bool:
-    if "|" in b_str:
-        return False
+def _parse_spot_key(raw: str) -> _ParsedKey | None:
     try:
-        ta, tb = marks.Template.from_key(a_str), marks.Template.from_key(b_str)
+        return _ParsedKey("template", spot=marks.Template.from_key(raw))
     except (ValueError, OSError):
-        return False
-    return bool(marks.same_variant(ta, tb))
+        return None
 
 
-def _key_matches_sighting(
-    found_by: str | None,
-    dk: decision_store.KeySpec,
-    s_kind: str,
-    s_value: str,
-) -> bool:
-    if dk.key_kind != s_kind:
-        return False
-    if s_kind == "signature":
-        return _sig_matches(dk.key_value, s_value)
-    if s_kind == "wording":
-        return bool(keys.wording_matches(dk.key_value, s_value))
-    if s_kind == "template":
+def _parse_decision_key(found_by: str | None, dk: decision_store.KeySpec) -> _ParsedKey | None:
+    if dk.key_kind == "signature":
+        return _parse_sig_key(dk.key_value)
+    if dk.key_kind == "wording":
+        return _ParsedKey("wording", wording=dk.key_value)
+    if dk.key_kind == "template":
         if found_by == "search":
-            return s_value == decision_store.search_template_id(dk.key_value)
-        return _spot_matches(dk.key_value, s_value)
+            return _ParsedKey("template", search_md5=decision_store.search_template_id(dk.key_value))
+        return _parse_spot_key(dk.key_value)
+    return None
+
+
+def _parse_sighting(s_kind: str, s_value: str) -> _ParsedKey | None:
+    if s_kind == "signature":
+        return _parse_sig_key(s_value)
+    if s_kind == "wording":
+        return _ParsedKey("wording", wording=s_value)
+    if s_kind == "template" and "|" not in s_value:
+        if len(s_value) == _MD5_HEX and all(c in _HEX_CHARS for c in s_value):
+            return _ParsedKey("template", search_md5=s_value)
+        return _parse_spot_key(s_value)
+    return None
+
+
+def _parsed_matches(dk: _ParsedKey, sv: _ParsedKey) -> bool:
+    if dk.kind != sv.kind:
+        return False
+    if dk.kind == "signature" and dk.sig is not None and sv.sig is not None:
+        return bool(images.matches(dk.sig, sv.sig))
+    if dk.kind == "wording" and dk.wording is not None and sv.wording is not None:
+        return bool(keys.wording_matches(dk.wording, sv.wording))
+    if dk.kind == "template":
+        if dk.search_md5 is not None:
+            return dk.search_md5 == sv.search_md5
+        if dk.spot is not None and sv.spot is not None:
+            return bool(marks.same_variant(dk.spot, sv.spot))
     return False
+
+
+def _collect_matched_pairs(
+    files: _SeriesFiles,
+    parsed_items: Sequence[tuple[int, tuple[_ParsedKey, ...]]],
+    idents_by_key: Mapping[tuple[str, str], Sequence[str]],
+    exclude_files: Collection[int],
+) -> list[tuple[int, int]]:
+    pairs: set[tuple[int, int]] = set()
+    for (s_kind, s_val), idents in idents_by_key.items():
+        sv = _parse_sighting(s_kind, s_val)
+        if sv is None:
+            continue
+        matched_ids = [did for did, pks in parsed_items if any(_parsed_matches(pk, sv) for pk in pks)]
+        if not matched_ids:
+            continue
+        for ident in idents:
+            for pf_id in _matching_file_ids(files, ident):
+                if pf_id not in exclude_files:
+                    pairs.update((pf_id, did) for did in matched_ids)
+    return sorted(pairs)
 
 
 def _match_series_pairs(
@@ -140,41 +189,32 @@ def _match_series_pairs(
     ).fetchall()
     if not sightings:
         return [], files
-    pairs: set[tuple[int, int]] = set()
+    parsed_items = [
+        (row.id, pks)
+        for row, ks in items
+        if (pks := tuple(pk for k in ks if (pk := _parse_decision_key(row.found_by, k)) is not None))
+    ]
+    idents_by_key: dict[tuple[str, str], list[str]] = {}
     for ident_raw, s_kind_raw, s_val_raw in sightings:
-        ident, s_kind, s_val = str(ident_raw), str(s_kind_raw), str(s_val_raw)
-        matched_ids = [
-            did
-            for row, ks in items
-            for did in (row.id,)
-            if any(_key_matches_sighting(row.found_by, k, s_kind, s_val) for k in ks)
-        ]
-        if not matched_ids:
-            continue
-        for pf_id in _matching_file_ids(files, ident):
-            if pf_id in exclude_files:
-                continue
-            for did in matched_ids:
-                pairs.add((pf_id, did))
-    return sorted(pairs), files
+        idents_by_key.setdefault((str(s_kind_raw), str(s_val_raw)), []).append(str(ident_raw))
+    return _collect_matched_pairs(files, parsed_items, idents_by_key, exclude_files), files
 
 
 def _insert_pairs(conn: db.Connection, pairs: Sequence[tuple[int, int]], at: str) -> int:
     if not pairs:
         return 0
-    rows = [(pf_id, did, at) for pf_id, did in sorted(set(pairs))]
-    inserted = 0
-    for pf_id, did, listed_at in rows:
-        hit = conn.execute(
-            """INSERT INTO reach (published_file_id, decision_id, listed_at)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (published_file_id, decision_id) DO NOTHING
-            RETURNING 1""",
-            (pf_id, did, listed_at),
-        ).fetchone()
-        if hit is not None:
-            inserted += 1
-    return inserted
+    unique = sorted(set(pairs))
+    pf_ids = [pf_id for pf_id, _ in unique]
+    dec_ids = [did for _, did in unique]
+    rows = conn.execute(
+        """INSERT INTO reach (published_file_id, decision_id, listed_at)
+        SELECT t.pf_id, t.dec_id, %s
+        FROM unnest(%s::bigint[], %s::bigint[]) AS t(pf_id, dec_id)
+        ON CONFLICT (published_file_id, decision_id) DO NOTHING
+        RETURNING 1""",
+        (at, pf_ids, dec_ids),
+    ).fetchall()
+    return len(rows)
 
 
 def _collect_decision_keys(
@@ -271,13 +311,15 @@ def list_open(conn: db.Connection, *, series_id: int | None = None) -> list[Reac
               JOIN series s ON s.id = pf.series_id"""
     if series_id is not None:
         rows = conn.execute(
-            base + " WHERE pf.series_id = %s GROUP BY pf.id, pf.series_id, s.rules_key, pf.library_path, pf.original"
+            base + " WHERE pf.state = 'confirmed' AND pf.series_id = %s"
+            " GROUP BY pf.id, pf.series_id, s.rules_key, pf.library_path, pf.original"
             " ORDER BY min(r.listed_at), pf.id",
             (series_id,),
         ).fetchall()
     else:
         rows = conn.execute(
-            base + " GROUP BY pf.id, pf.series_id, s.rules_key, pf.library_path, pf.original"
+            base + " WHERE pf.state = 'confirmed'"
+            " GROUP BY pf.id, pf.series_id, s.rules_key, pf.library_path, pf.original"
             " ORDER BY min(r.listed_at), pf.id"
         ).fetchall()
     return [

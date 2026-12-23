@@ -435,3 +435,75 @@ def test_answer_infill_audit_ok_bad_purged_and_second_bad_plus_cli(tmp_path, cap
 
         assert cli.main(["--config", cfg_path, "junk", "reach", "--series", str(sid)]) == 0
         assert f"{pf_kept}\t{sid}\tAlpha\toriginal" in capsys.readouterr().out
+
+
+@budget(load="db")
+def test_undo_mixed_batch_and_agreement_override(tmp_path, monkeypatch):
+    cfg = adopted(tmp_path)
+    sig_new_junk = _sig(0x1357_2468_ACE0_BDF1)
+    sig_ml = _sig(0xFDB9_7531_ECA8_6420)
+    sig_agree = _sig(0x6996_9669_3CC3_C33C)
+
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        _series(conn, "Beta")
+        _series(conn, "Gamma")
+        with db.transaction(conn):
+            pf_j = _pub_file(conn, cfg, sid, _ident("1"))
+            pf_m = _pub_file(conn, cfg, sid, _ident("2"))
+            pf_a = _pub_file(conn, cfg, sid, _ident("3"))
+            _sighting(conn, "Alpha", _ident("1"), "signature", sig_new_junk)
+            _sighting(conn, "Alpha", _ident("2"), "signature", sig_ml)
+            _sighting(conn, "Alpha", _ident("3"), "signature", sig_agree)
+            at = db.now(conn)
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite("Alpha", "junk", "ml", at, (decision_store.KeySpec("signature", sig_ml),)),
+            )
+            for other in ("Beta", "Gamma"):
+                decision_store.upsert(
+                    conn,
+                    decision_store.DecisionWrite(
+                        other, "junk", "human", at, (decision_store.KeySpec("signature", sig_agree),)
+                    ),
+                )
+            qj = _question(conn, "Alpha", "signature", sig_new_junk)
+            qm = _question(conn, "Alpha", "signature", sig_ml)
+            qa = _question(conn, "Alpha", "signature", sig_agree)
+        for q in (qj, qm, qa):
+            ch = add_chapter(
+                conn,
+                sid,
+                _ident(str(200 + q)),
+                stage="junk",
+                status="waiting",
+                waiting_on="junk_decision",
+                wait_data=str(q),
+                content_digest=f"d-{q}",
+            )
+            with db.transaction(conn):
+                _link_scan_question(conn, ch, sid, "Alpha", q)
+
+        monkeypatch.setattr(question_store, "is_open", lambda *_a, **_kw: True)
+        # Mixed batch: qj is brand-new junk, qm is content superseding ML (1 act).
+        review.decide_batch(
+            conn,
+            [review.BatchItem(qj, "junk"), review.BatchItem(qm, "content")],
+            None,
+            db.now(conn),
+        )
+        batch_act = int(db.one_row(conn, "SELECT max(id) FROM act")[0])
+        assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_j, pf_m}
+        # Simulate export draining reach, then undo -> BOTH pf_j (unreplaced junk) and pf_m (restored ML) re-enter!
+        conn.execute("DELETE FROM reach")
+        redecide.undo(conn, batch_act, db.now(conn))
+        assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_j, pf_m}
+
+        # Agreement override: content decision overriding Beta+Gamma junk agreement, drained, then undone -> pf_a!
+        conn.execute("DELETE FROM reach")
+        review.decide(conn, [qa], "content", None, db.now(conn))
+        agree_act = int(db.one_row(conn, "SELECT max(id) FROM act")[0])
+        assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_a}
+        conn.execute("DELETE FROM reach")
+        redecide.undo(conn, agree_act, db.now(conn))
+        assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_a}

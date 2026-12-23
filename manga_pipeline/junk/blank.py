@@ -544,7 +544,7 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
         f"on page {plan.page}: {fills}",
     ]
     if plan.summary is not None:
-        lines.extend(cut.summary_lines(plan.summary))
+        lines.extend(cut.summary_lines(plan.summary, rejected_label="skipped on art"))
     return lines
 
 
@@ -651,7 +651,7 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
                 act_id=act,
             )
             decision_id = cut.require_written(args.chapter, res)
-            reach.record_for_files(conn, matched, decision_id)
+            reached = reach.record_for_files(conn, matched, decision_id)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.chapter["series_id"],))
     except BaseException:
         shutil.rmtree(written, ignore_errors=True)
@@ -661,6 +661,6 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
         f"junk act {act}: undo it with junk undo {act}",
         (
             f"the series' chapters at junk are scanned again; published files: "
-            f"junk reach --series {inp.chapter['series_id']}"
+            f"{reached} added to reach (junk reach --series {inp.chapter['series_id']})"
         ),
     ]
