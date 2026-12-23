@@ -467,9 +467,16 @@ def test_corpus_marks_d61_eligible_norm_height_rest_and_no_context():
     )
     cp = tr.corpus(c, rows)
     assert cp.eligible.tolist() == [True, False, True, False, True, True, False]
+    assert cp.junk_eligible.tolist() == [True, False, False, False, True, True, False], (
+        "800-1600 px block (row 2, 1125 px) is eligible for Auto-KEEP but excluded from junk_eligible"
+    )
+    assert cp.acted_like[2]
     # Explicit stored unit_height overrides pixel size.
     cp_ov = tr.corpus(c._replace(unit_height=np.array([1700, 1200, -1, -1, -1, -1, -1], dtype=np.int32)), rows)
     assert cp_ov.eligible[:2].tolist() == [False, True]
+    assert cp_ov.junk_eligible[:2].tolist() == [False, False]
+    cp_edge = tr.corpus(c._replace(unit_height=np.array([800, 801, -1, -1, -1, -1, -1], dtype=np.int32)), rows)
+    assert cp_edge.junk_eligible[:2].tolist() == [True, False]
     assert cp.no_context.tolist() == [False, True, True, True, False, False, False]
     ctx = tr.context(cp)
     assert (ctx[1:4] == -1).all()
@@ -808,7 +815,13 @@ def test_knn_matrix_edge_banks(bank_ser, bank_y):
 def test_keep_lines_judge_every_threshold_on_the_acted_like_test_rows():
     oof = np.r_[np.linspace(0.0, 1.0, 30), np.linspace(0.0, 0.9, 30)]
     y = np.r_[(np.linspace(0.0, 1.0, 30) > 0.5), np.zeros(30)].astype(np.int8)
-    split = tr.KeepSplit(oof, y, np.ones(60, dtype=bool), np.r_[np.ones(30, dtype=bool), np.zeros(30, dtype=bool)])
+    split = tr.KeepSplit(
+        oof,
+        y,
+        np.ones(60, dtype=bool),
+        np.r_[np.ones(30, dtype=bool), np.zeros(30, dtype=bool)],
+        np.ones(60, dtype=bool),
+    )
     probs = np.array([0.1, 0.3, 0.6, 0.8, 0.1, 0.1])
     y_te = np.array([0, 0, 1, 1, 1, 1], dtype=np.int8)
     al_te = np.array([True, True, True, True, False, False])
@@ -855,6 +868,73 @@ def test_evaluate_3class_runs_and_skips_cleanly(trained, capsys, monkeypatch):
     monkeypatch.setattr(tr, "load_rows", lambda _cfg, **_kw: loaded_bad)
     assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--evaluate-3class"]) == 0
     assert "0 readable 'contains junk' images" in capsys.readouterr().out
+
+
+@budget()
+def test_report_uses_junk_eligible_for_auto_junk_and_eligible_for_auc_and_today(capsys):
+    n = 60
+    # Rows 0..39: block <=800 (junk_eligible=True); rows 40..59: block 800-1600 (eligible=True, junk_eligible=False).
+    y_tr = np.r_[np.zeros(20), np.ones(20), np.zeros(20)].astype(np.int8)
+    oof_tr = np.r_[np.linspace(0.0, 0.4, 20), np.linspace(0.6, 0.95, 20), np.full(20, 0.99)]
+    el_tr = np.ones(n, dtype=bool)
+    je_tr = np.r_[np.ones(40, dtype=bool), np.zeros(20, dtype=bool)]
+    split = tr.KeepSplit(oof_tr, y_tr, el_tr, el_tr, je_tr)
+
+    c = _cached(np.arange(1, n + 1), np.zeros((n, DIM)))
+    cp = tr.Corpus(
+        c,
+        np.array(["block"] * n, dtype=object),
+        np.array([KEY] * n, dtype=object),
+        np.array(["s1"] * n, dtype=object),
+        y_tr,
+        el_tr,
+        el_tr,
+        el_tr,
+        np.zeros(n, dtype=bool),
+        je_tr,
+    )
+    tr.report("48 inputs", cp, split, oof_tr, (0.995, 0.95))
+    text = capsys.readouterr().out
+    assert "eligible=60, junk_eligible=40" in text
+    assert "--- Auto-JUNK on JUNK-ELIGIBLE unseen-series items ---" in text
+    # With 20 misranked 800-1600 false positives (p=0.99) excluded from junk_eligible, all 20 junk <=800 pass at 100%.
+    assert "OOF>= 99.5% (t=0.6000) |   20/  20 (100.00%" in text
+    assert "today 95.0%" in text
+    # AUC sees eligible (including the 20 misranked 800-1600 rows), so Eligible AUC < 1.0.
+    auc_line = next(line for line in text.splitlines() if "Test ROC-AUC" in line)
+    assert "Eligible: 1.00000" not in auc_line
+
+
+@budget(seconds=30.0, load="pool")
+def test_write_bundle_passes_junk_eligible_to_thresholds(trained, monkeypatch):
+    tmp_path, cache, _, cfg_path = trained
+    seen_masks: list[tuple[np.ndarray, np.ndarray]] = []
+    real_thresholds = tr.thresholds
+
+    def spy_thresholds(oof, y, junk_eligible, acted_like, targets):
+        seen_masks.append((junk_eligible.copy(), acted_like.copy()))
+        return real_thresholds(oof, y, junk_eligible, acted_like, targets)
+
+    real_corpus = tr.corpus
+    flipped: list[np.ndarray] = []
+
+    def wrap_corpus(c, train_rows):
+        cp = real_corpus(c, train_rows)
+        je = cp.junk_eligible.copy()
+        assert cp.eligible[0]
+        assert cp.acted_like[0]
+        assert je[0]
+        je[0] = False
+        flipped.append(je)
+        return cp._replace(junk_eligible=je)
+
+    monkeypatch.setattr(tr, "corpus", wrap_corpus)
+    monkeypatch.setattr(tr, "thresholds", spy_thresholds)
+    out = tmp_path / "clip_b32_je"
+    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]) == 0
+    assert seen_masks, "thresholds called during evaluate and write_bundle"
+    assert np.array_equal(seen_masks[-1][0], flipped[0]), "write_bundle passed cp.junk_eligible"
+    assert seen_masks[-1][1][0], "write_bundle kept cp.acted_like[0] True"
 
 
 @budget(load="db")

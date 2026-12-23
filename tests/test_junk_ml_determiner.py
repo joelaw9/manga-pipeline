@@ -5,15 +5,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import numpy as np
 import pytest
+from PIL import Image
 
-from manga_pipeline import chapter_checks, db, edit, errors, images, library_copy, workflow
+from manga_pipeline import chapter_checks, config, db, edit, errors, images, library_copy, workflow
 from manga_pipeline.junk import (
     canvas,
     decision_store,
     determine,
     dossier_store,
+    ml_features,
     ml_scorer,
+    ocr,
     propose,
     question_store,
     runner,
@@ -109,12 +113,109 @@ def test_is_unsafe_junk_flags_semantic_only_and_banded_or_retired_child_leaves()
     all_units = {u["id"]: u for u in (leaf_clean, leaf_banded, retired_band, leaf_margined, sole_blk)}
 
     uctx = determine.UnsafeJunkContext(all_units, {13: [14]}, {13: 14}, frozenset())
-    assert determine.is_unsafe_junk(leaf_clean, propose.Proposal(10, (propose.REASON_SEMANTIC,)), uctx) is True
-    assert determine.is_unsafe_junk(leaf_clean, propose.Proposal(10, (propose.REASON_KEYWORD,)), uctx) is False
-    assert determine.is_unsafe_junk(leaf_banded, propose.Proposal(11, (propose.REASON_KEYWORD,)), uctx) is True
-    assert determine.is_unsafe_junk(leaf_margined, propose.Proposal(13, (propose.REASON_KEYWORD,)), uctx) is False
+    assert (
+        determine.is_unsafe_junk(leaf_clean, propose.Proposal(10, (propose.REASON_SEMANTIC,)), uctx, norm_height=1400)
+        is True
+    )
+    assert (
+        determine.is_unsafe_junk(leaf_clean, propose.Proposal(10, (propose.REASON_KEYWORD,)), uctx, norm_height=1400)
+        is False
+    )
+    assert (
+        determine.is_unsafe_junk(leaf_banded, propose.Proposal(11, (propose.REASON_KEYWORD,)), uctx, norm_height=1400)
+        is True
+    )
+    assert (
+        determine.is_unsafe_junk(leaf_margined, propose.Proposal(13, (propose.REASON_KEYWORD,)), uctx, norm_height=1400)
+        is False
+    )
     uctx_prop = determine.UnsafeJunkContext(all_units, {13: [14]}, {13: 14}, frozenset({14}))
-    assert determine.is_unsafe_junk(leaf_margined, propose.Proposal(13, (propose.REASON_KEYWORD,)), uctx_prop) is True
+    assert (
+        determine.is_unsafe_junk(
+            leaf_margined, propose.Proposal(13, (propose.REASON_KEYWORD,)), uctx_prop, norm_height=1400
+        )
+        is True
+    )
+
+
+@budget(load="pure")
+def test_is_unsafe_junk_enforces_d61_block_auto_junk_height_cap():
+    blk = _unit(1, "block", (0, 200), SIG_A)
+    pe = _unit(2, "block", (0, 1200), SIG_B, extra=(None, 0, "top", "first"))
+    leaf = _unit(3, "leaf", (0, 1800), SIG_C, extra=(None, 1, None, "last"))
+    uctx = determine.UnsafeJunkContext({1: blk, 2: pe, 3: leaf}, {}, {}, frozenset())
+    kw = propose.Proposal(1, (propose.REASON_KEYWORD,))
+    assert determine.is_unsafe_junk(blk, kw, uctx, norm_height=ml_features.MAX_BLOCK_AUTO_JUNK_PX) is False
+    assert determine.is_unsafe_junk(blk, kw, uctx, norm_height=ml_features.MAX_BLOCK_AUTO_JUNK_PX + 1) is True
+    assert determine.is_unsafe_junk(blk, kw, uctx, norm_height=1250) is True
+    assert determine.is_unsafe_junk(blk, kw, uctx, norm_height=None) is True
+    assert determine.is_unsafe_junk(pe, propose.Proposal(2, (propose.REASON_KEYWORD,)), uctx, norm_height=1200) is False
+    assert (
+        determine.is_unsafe_junk(leaf, propose.Proposal(3, (propose.REASON_KEYWORD,)), uctx, norm_height=1800) is False
+    )
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("junk", True, "waiting", "held"),
+        ("junk", False, "waiting", "held"),
+        ("keep", True, "done", "acted"),
+    ],
+    ids=["junk-active-held", "junk-shadow-held", "keep-acted"],
+)
+def test_runner_d61_normalizes_strip_block_height_before_auto_junk_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[Literal["junk", "keep"], bool, str, str],
+):
+    """On a 720 px wide strip, a 750 px raw block normalizes to 1042 px (>800): held for junk, acted for keep."""
+    verdict, auto_junk, want_status, want_outcome = case
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    rng = np.random.default_rng(17)
+    arr = rng.integers(30, 220, size=(750, 720, 3), dtype=np.uint8)
+    page_path = tmp_path / "001.png"
+    Image.fromarray(arr, "RGB").save(page_path, "PNG")
+    seg = segment.segment_chapter([str(page_path)], ["001.png"], [(720, 750)], layout="strip")
+    assert seg.cv.width == 720
+    blk = next(u for u in seg.units if u["kind"] == "block")
+    raw_h = blk["rows"][1] - blk["rows"][0]
+    assert raw_h <= ml_features.MAX_BLOCK_AUTO_JUNK_PX
+    assert propose.norm_height(raw_h, seg.cv.width) > ml_features.MAX_BLOCK_AUTO_JUNK_PX
+
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    score = ml_scorer.Score(0.99 if verdict == "junk" else 0.01, verdict)
+    opts = runner.RunOptions(
+        series_key="S",
+        chapter_id=1,
+        content_digest="dig",
+        decided_at=AT,
+        words=words,
+        ocr_fn=lambda _im: "join our discord",
+        ml_score_fn=lambda _inp: score,
+        ml_auto_junk=auto_junk,
+        write_nothing=True,
+    )
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "S")
+    res = runner.run_chapter(seg, dec, opts)
+    assert res.status == want_status
+    assert len(res.ml_decisions) == 0
+    by_key = {p.key_value: p.outcome for p in res.ml_predictions}
+    assert by_key[blk["signature"]] == want_outcome
+
+
+@budget(load="fs")
+def test_e2e_scratch_config_respects_ml_auto_junk_flag(tmp_path: Path):
+    base = config.load()
+    default_cfg, _ = e2e_regression.e2e_scratch_config(
+        base, tmp_path / "active", db_name="mp_test_cfg_a", ml_model="m1"
+    )
+    shadow_cfg, _ = e2e_regression.e2e_scratch_config(
+        base, tmp_path / "shadow", db_name="mp_test_cfg_s", ml_model="m1", ml_auto_junk=False
+    )
+    assert default_cfg["junk"]["ml_auto_junk"] is True
+    assert shadow_cfg["junk"]["ml_auto_junk"] is False
 
 
 @budget(load="pure")

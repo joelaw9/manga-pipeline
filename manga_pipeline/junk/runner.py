@@ -39,7 +39,7 @@ from manga_pipeline.junk import (
 )
 from manga_pipeline.replies import Json
 
-MAX_ROUNDS = 10  # D21: tuned in Phase 6 test batch.
+MAX_ROUNDS = 10  # D21: settled in Phase 6 test batch (max observed 3 across 428 chapters).
 _OVERLAY_ID_GAP = 1_000_000  # keeps resegment_range unit IDs strictly disjoint from overlay IDs.
 
 
@@ -1122,7 +1122,12 @@ def _score_proposals_for_ml(
                 chapters=chapters,
                 semantic_own_series=sem_ev.semantic_own_series if sem_ev is not None else False,
                 sole_block_sig=_sole_block_sig(state, u),
-                unsafe_junk=determine.is_unsafe_junk(u, prop, uctx),
+                unsafe_junk=determine.is_unsafe_junk(
+                    u,
+                    prop,
+                    uctx,
+                    norm_height=determine.unit_norm_height(state.seg.cv, u, ev),
+                ),
             )
         )
     return out

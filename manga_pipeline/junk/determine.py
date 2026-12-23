@@ -298,6 +298,15 @@ def _ml_log(tag: str, chapter_id: int | None, cand: MlScoreCandidate) -> None:
     log.info("junk ml:%s: %s %s %s (p=%.4f)", tag, ch, cand.v3_kind, cand.unit["signature"], cand.score.prob)
 
 
+def unit_norm_height(cv: canvas.Canvas, u: segment.Unit, ev: propose.UnitEvidence | None) -> int:
+    """Return `u`'s normalized height at `ocr.WIDTH` (1000 px), preferring cached evidence height."""
+    return (
+        ev.unit_height
+        if (ev is not None and ev.unit_height > 0)
+        else propose.norm_height(u["rows"][1] - u["rows"][0], cv.width)
+    )
+
+
 def ml_eligible(
     cv: canvas.Canvas,
     u: segment.Unit,
@@ -312,11 +321,7 @@ def ml_eligible(
     if has_open_question is not None and has_open_question(u["signature"]):
         return None
     v3_kind = ml_features.ml_unit_kind(u["kind"], u["page_end"])
-    norm_h = (
-        ev.unit_height
-        if (ev is not None and ev.unit_height > 0)
-        else propose.norm_height(u["rows"][1] - u["rows"][0], cv.width)
-    )
+    norm_h = unit_norm_height(cv, u, ev)
     return v3_kind if ml_features.scorable(v3_kind, norm_h) else None
 
 
@@ -324,9 +329,12 @@ def is_unsafe_junk(
     u: segment.Unit,
     prop: propose.Proposal,
     uctx: UnsafeJunkContext,
+    *,
+    norm_height: int | None,
 ) -> bool:
-    """Return True if Auto-JUNK must never act on `u` (semantic-only or banded-leaf/proposed-member)."""
-    if set(prop.reasons) == {propose.REASON_SEMANTIC}:
+    """Return True if Auto-JUNK must never act on `u` (semantic-only, D6.1 height cap, or unsafe leaf)."""
+    v3_kind = ml_features.ml_unit_kind(u["kind"], u["page_end"])
+    if set(prop.reasons) == {propose.REASON_SEMANTIC} or not ml_features.auto_junk_eligible(v3_kind, norm_height):
         return True
     if u["kind"] != "leaf":
         return False

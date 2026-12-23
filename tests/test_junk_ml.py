@@ -35,7 +35,7 @@ from scripts import train_junk_ml as tr
 
 from tests import pages as fx
 from tests.builders import add_chapter, add_series, chapter, present, site_cfg
-from tests.test_junk_stage import KEYWORD_TEXT, Site, panels_cbz
+from tests.test_junk_stage import KEYWORD_TEXT, Site, noise, panels_cbz
 from tests.test_train_junk_ml import quant_clip, ranged_images
 from tests.timing import budget
 
@@ -529,6 +529,41 @@ def test_scorable_is_the_gates_rule(unit_kind, norm_height, want):
     assert ml_features.ml_unit_kind("leaf", None) == "leaf"
 
 
+@pytest.mark.parametrize(
+    ("unit_kind", "norm_height", "want"),
+    [
+        ("block", 0, False),
+        ("block", 1, True),
+        ("block", ml_features.MAX_BLOCK_AUTO_JUNK_PX, True),
+        ("block", ml_features.MAX_BLOCK_AUTO_JUNK_PX + 1, False),
+        ("block", ml_features.MAX_BLOCK_PX, False),
+        ("block", None, False),
+        ("leaf", 2000, True),
+        ("leaf", None, True),
+        ("page_end", 1200, True),
+        ("page_end", None, True),
+        ("probe", 200, False),
+    ],
+)
+@budget(load="pure")
+def test_auto_junk_eligible_caps_blocks_at_800px(unit_kind, norm_height, want):
+    assert ml_features.auto_junk_eligible(unit_kind, norm_height) is want, "D6.1 Option 1a Auto-JUNK eligibility"
+
+
+def _short_panels_cbz(panels: list[str]) -> bytes:
+    """Return 3 strip pages (600x1200) whose 400 px panels normalize to 667 px (<= 800 px)."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        for n in range(3):
+            im = Image.new("RGB", (600, 1200), "white")
+            for k, top in enumerate((100, 700)):
+                im.paste(Image.open(io.BytesIO(noise(panels[2 * n + k], (520, 400)))), (40, top))
+            out = io.BytesIO()
+            im.save(out, "PNG")
+            z.writestr(f"{n + 1:03}.png", out.getvalue())
+    return data.getvalue()
+
+
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("mode", ["auto-keep", "shadow-junk", "auto-junk", "audit-keep", "audit-junk"])
 def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
@@ -557,7 +592,7 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     )
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
-    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    site.download("Long", 2, _short_panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
     caplog.set_level("INFO", logger="manga_pipeline.junk.determine")
     site.parts()
     preds = site.rows("SELECT DISTINCT nature, outcome, model_id FROM ml_prediction")
@@ -653,6 +688,7 @@ def test_the_gates_inputs_are_what_training_reads_back_from_info_json(tmp_path, 
         np.ones(n, dtype=bool),
         np.zeros(n, dtype=bool),
         np.zeros(n, dtype=bool),
+        np.ones(n, dtype=bool),
     )
     text_model = ml_scorer.read_text_model(bundle / "text.npz")
     tab = tr.tabular(cp, decision_store.index_of([], []), ocr.word_lists(site.cfg["junk"]))  # empty index
@@ -1795,7 +1831,7 @@ def test_hybrid_ocr_plus_semantic_candidate_is_not_semantic_only_and_can_auto_ju
     _seed_bank_row(site, series_key="OtherSeries", nature="junk", vec=_unit_vec(0.6, 0.8), images_folder="seed-hyb")
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
-    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    site.download("Long", 2, _short_panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
     site.parts()
     assert site.rows("SELECT determiner, command FROM decision WHERE determiner = 'ml'") == [("ml", "clip_test")], (
         "only the 1 hybrid OCR+semantic block Auto-JUNKs; semantic-only siblings remain held"

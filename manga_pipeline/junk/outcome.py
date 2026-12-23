@@ -34,7 +34,7 @@ from manga_pipeline.junk import (
 
 INFILL_PLAIN_MIN = 0.70
 INFILL_CROSSINGS_MAX = 2
-INFILL_AUDIT_RATE = 1.0  # Decision 4.3: audit 100% of infilled units initially (tuned in Phase 6).
+INFILL_AUDIT_RATE = 1.0  # Decision 4.3: settled Phase 6 default (0 infill hits in batch; revisit in Phase 7+).
 CUT_BLANK_TOL = badges.MASK_TOL  # JPEG ringing tolerance outside remembered-cut search mask
 BLANK_STD = 3
 BLANK_INK = 40
