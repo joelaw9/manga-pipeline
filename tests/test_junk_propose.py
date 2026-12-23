@@ -913,7 +913,7 @@ def test_semantic_lookup_resets_stale_fields_and_does_not_copy_block_evidence_to
 
 
 @budget(load="fs")
-def test_wording_convergence_multi_step_mask_swap_converges(tmp_path):
+def test_wording_convergence_multi_step_mask_swap_converges(tmp_path, monkeypatch):
     """Reproduce ch=112's 3-round leaf/child mask swap and confirm it exits on round 3 with no wasted pass."""
     arr = np.full((600, 1000, 3), 255, dtype=np.uint8)
     arr[100:250, :] = (0, 0, 255)  # child 1 (blue): matches own-series wording in round 1
@@ -965,8 +965,19 @@ def test_wording_convergence_multi_step_mask_swap_converges(tmp_path):
             return child_b_wording
         return "other"
 
+    real_lookup = propose_lookup.lookup_units
+    lookup_calls = 0
+
+    def _counting_lookup(*args, **kwargs):
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return real_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(propose_lookup, "lookup_units", _counting_lookup)
     res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
     assert leaf_states == [(True, False), (False, True), (False, False)]
+    # 1 initial lookup before the loop + 3 loop rounds (no wasted 4th confirmation pass).
+    assert lookup_calls == 4
     assert res.evidence[0].masked_ids == frozenset({1, 2})
     assert res.lookup.judgements[0].matched_by == "agreement"
     assert res.lookup.judgements[1].decision_id == 11
