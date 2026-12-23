@@ -9,7 +9,7 @@ from collections.abc import Sequence
 
 from manga_pipeline import db, images
 from manga_pipeline.errors import Refused
-from manga_pipeline.junk import decision_store, marks
+from manga_pipeline.junk import decision_store, marks, reach
 
 NATURES = decision_store.NATURES
 NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train tags (junk show)
@@ -181,18 +181,25 @@ def redecide(conn: db.Connection, ids: Sequence[int], nature: str, at: str) -> i
     command = " ".join(["junk redecide", *map(str, ids), norm.replace(" ", "-")])
     with db.transaction(conn):
         rows = _checked(conn, ids, norm)
+        old_keys = {r.id: decision_store.keys_of(conn, r.id) for r in rows}
         act = decision_store.new_act(conn, command, at)
         written: list[decision_store.DecisionWrite] = []
+        new_ids: list[int] = []
+        extra_keys: dict[int, tuple[decision_store.KeySpec, ...]] = {}
         decision_store.retire(conn, [r.id for r in rows], act)
         for row in rows:
             w = _written(conn, row, norm, at)
             try:
-                decision_store.upsert(conn, w, act_id=act)
+                res = decision_store.upsert(conn, w, act_id=act)
             except ValueError as e:
                 msg = f"junk decision {row.id} cannot be re-decided as {norm!r}: {e}"
                 raise Refused(msg) from e
             written.append(w)
+            if res.decision_id is not None:
+                new_ids.append(res.decision_id)
+                extra_keys[res.decision_id] = tuple(old_keys[row.id])
         _check_result(conn, written)
+        reach.record_for_decision(conn, new_ids, extra_keys=extra_keys)
     return act
 
 
@@ -209,7 +216,9 @@ def retire(conn: db.Connection, ids: Sequence[int], at: str) -> int:
                 )
                 raise Refused(msg)
         act = decision_store.new_act(conn, " ".join(["junk redecide", *map(str, ids), "--retire"]), at)
-        decision_store.retire(conn, [r.id for r in rows], act)
+        retire_ids = [r.id for r in rows]
+        decision_store.retire(conn, retire_ids, act)
+        reach.record_for_decision(conn, retire_ids)
     return act
 
 
@@ -258,7 +267,7 @@ def _validate_undo_rows(
 def undo(conn: db.Connection, act: int, at: str) -> int:
     """Reverse `act` in 1 new act: retire what it wrote, restore what it retired or superseded."""
     with db.transaction(conn):
-        row = conn.execute("SELECT id, undoes FROM act WHERE id = %s", (act,)).fetchone()
+        row = conn.execute("SELECT id, undoes, command FROM act WHERE id = %s", (act,)).fetchone()
         if row is None:
             msg = f"no junk act {act}"
             raise Refused(msg)
@@ -280,7 +289,21 @@ def undo(conn: db.Connection, act: int, at: str) -> int:
             else []
         )
         _validate_undo_rows(conn, act, wrote, retired, superseded)
+        restored = sorted({*retired, *superseded})
         new_id = decision_store.new_act(conn, f"junk undo {act}", at, undoes=act)
         decision_store.retire(conn, wrote, new_id)
-        decision_store.restore(conn, sorted({*retired, *superseded}), new_id)
+        decision_store.restore(conn, restored, new_id)
+        if not str(row[2]).startswith(NO_TRAIN_COMMAND):
+            act_reach_ids = wrote or retired
+            still_pending = reach.delete_for_decisions(conn, act_reach_ids)
+            if restored:
+                reach.record_for_decision(conn, restored, exclude_files=still_pending)
+            elif wrote:
+                non_content = [
+                    wid
+                    for wid in wrote
+                    if (wrow := decision_store.get(conn, wid)) is not None and wrow.nature != "content"
+                ]
+                if non_content:
+                    reach.record_for_decision(conn, non_content, exclude_files=still_pending)
     return new_id

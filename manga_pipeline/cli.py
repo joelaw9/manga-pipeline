@@ -66,9 +66,11 @@ from manga_pipeline.junk import (
     check,
     cut,
     decision_store,
+    dossier_store,
     inspect_pages,
     offer,
     question_store,
+    reach,
     redecide,
     review,
     review_run,
@@ -705,6 +707,59 @@ def junk_sweep(cfg: config.Config, args: argparse.Namespace) -> None:
         _lines(sweep.run(cfg, conn, args.series_id, args.file or None))
 
 
+def junk_reach(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Print published files waiting on `reach` (`junk reach`, read only)."""
+    with _read_only(cfg, "read reach in") as conn:
+        entries = reach.list_open(conn, series_id=args.series)
+    if not entries:
+        print("reach is empty")
+        return
+    for e in entries:
+        orig = "original" if e.has_original else "no original"
+        decs = ",".join(map(str, e.decision_ids))
+        print(
+            f"{e.published_file_id}\t{e.series_id}\t{e.series_key}\t{orig}"
+            f"\tdecisions:{decs}\t{e.earliest_listed_at}\t{e.library_path}"
+        )
+
+
+def _audit_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    return (preflight.SHARE_FOLDERS_PRESENT,) if args.answer is not None else ()
+
+
+def junk_audit(cfg: config.Config, args: argparse.Namespace) -> None:
+    """List open `infill_audit` rows, or record an answer (`junk audit --answer DOSSIER UNIT ok|bad`)."""
+    if args.answer is None:
+        cand_root = config.abs_path(cfg["paths"]["candidates"])
+        with _read_only(cfg, "read infill audits in") as conn:
+            items = dossier_store.open_infill_audits(conn)
+        if not items:
+            print("no open infill audits")
+            return
+        for pf_id, row in items:
+            folder = cand_root / row.images
+            print(
+                f"{row.dossier_id}\t{row.unit_no}\tfile {pf_id}\tdecision {row.decision_id}"
+                f"\t{folder / 'before.png'}\t{folder / 'after.png'}"
+            )
+        return
+    dossier_s, unit_s, answer = args.answer
+    if not dossier_s.isdecimal() or not unit_s.isdecimal():
+        msg = f"junk audit --answer takes DOSSIER UNIT ok|bad, got {args.answer!r}"
+        raise workflow.Refused(msg)
+    if answer not in dossier_store.AUDIT_ANSWERS:
+        msg = f"junk audit answer must be ok or bad, got {answer!r}"
+        raise workflow.Refused(msg)
+    with _junk_db(cfg) as conn:
+        outcome = reach.answer_infill_audit(cfg, conn, int(dossier_s), int(unit_s), answer)
+    print(f"dossier {outcome.audit.dossier_id} unit {outcome.audit.unit_no}: {outcome.audit.answer}")
+    if outcome.act_id is not None:
+        print(
+            f"junk act {outcome.act_id}: infill disabled on decision {outcome.new_decision_id}"
+            f" ({outcome.reached_files} file(s) reached); undo it with junk undo {outcome.act_id}"
+        )
+
+
 def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
     """Draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (`junk inspect`, read only)."""
     if not db.built(cfg):
@@ -1115,6 +1170,8 @@ COMMANDS = {
     "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
     "junk sweep": Command((), None, None, SHARE_READ_CHECKS, _unlocked(junk_sweep)),
+    "junk reach": Command((), None, None, (), _unlocked(junk_reach)),
+    "junk audit": Command((), None, None, (), _unlocked(junk_audit), extra_checks=_audit_extra_checks),
     "junk restore": Command(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
     ),
@@ -1468,6 +1525,17 @@ def _junk_read_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> N
         help="only these confirmed published file ids of the series",
     )
     sweep_.set_defaults(command="junk sweep")
+    reach_ = add_parser("reach", help="published files waiting on reach for rebuild or rework (read only)")
+    reach_.add_argument("--series", type=int, metavar="SERIES_ID", help="only this series id")
+    reach_.set_defaults(command="junk reach")
+    audit_ = add_parser("audit", help="open infill audits on current dossiers, or answer one")
+    audit_.add_argument(
+        "--answer",
+        nargs=3,
+        metavar=("DOSSIER", "UNIT", "ANSWER"),
+        help="answer DOSSIER UNIT as ok or bad (bad disables infill via an undoable act)",
+    )
+    audit_.set_defaults(command="junk audit")
 
 
 def _junk_list_command(list_: argparse.ArgumentParser) -> None:

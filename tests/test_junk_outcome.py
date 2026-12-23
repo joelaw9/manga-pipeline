@@ -371,3 +371,91 @@ def test_paint_mask_coverage_skipped_for_plain_enforced_for_art(tmp_path: Path):
     assert res_plain.resolutions[200].resolution == "blanked"
     assert res_art.resolutions[201].resolution == "kept"
     assert res_art.resolutions[201].note == "paint mask does not cover search mask"
+
+
+@budget(load="fs")
+def test_decision_4_10_mask_source_gates_stored_plain_masks(tmp_path: Path):
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    arr[40:52, 80:100] = 20
+    path, name, sz = _save_page(tmp_path, "001.png", arr)
+    cv = canvas.build_canvas([path], [name], [sz], layout="pages")
+    badge = _make_badge((20, 12), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+
+    partial_box = (78, 38, 102, 54)
+    partial_arr = np.ones((16, 24), dtype=bool)
+    partial_arr[5:9, 5:10] = False
+    partial_mask = images.mask_text(partial_arr)
+    full_mask = images.mask_text(np.ones((16, 24), dtype=bool))
+
+    plain_row = _search_row(32, geometry={"fill": None, "shape": False, "infill": False})
+    dec_plain = _decisions_with([(plain_row, raw_kv)])
+    tpl_plain = next(iter(dec_plain.search_templates().values()))
+
+    base_p: propose_lookup.Placement = {
+        "id": 300,
+        "kind": "placement",
+        "template_id": tpl_plain.template_id,
+        "decision_id": 32,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 40, 100, 52),
+        "box": partial_box,
+        "rows": (40, 52),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "plain",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": partial_mask,
+        "flat": True,
+        "infill": False,
+        "parent": None,
+    }
+    j = propose_lookup.Judgement("junk", "human", 32, "template", "own")
+
+    # Omitted mask_source defaults to "adaptive" (exempt).
+    r_omitted = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((base_p,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_omitted.resolutions[300].resolution == "blanked"
+
+    # Explicit "adaptive" stays exempt.
+    p_adaptive: propose_lookup.Placement = {**base_p, "mask_source": "adaptive"}
+    r_adaptive = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_adaptive,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_adaptive.resolutions[300].resolution == "blanked"
+
+    # Explicit "stored" with non-covering mask is kept.
+    p_stored_bad: propose_lookup.Placement = {**base_p, "mask_source": "stored"}
+    r_bad = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_stored_bad,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_bad.resolutions[300].resolution == "kept"
+    assert r_bad.resolutions[300].note == "paint mask does not cover search mask"
+
+    # Explicit "stored" with covering mask is blanked.
+    p_stored_ok: propose_lookup.Placement = {**base_p, "mask": full_mask, "mask_source": "stored"}
+    r_ok = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_stored_ok,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_ok.resolutions[300].resolution == "blanked"

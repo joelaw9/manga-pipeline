@@ -15,7 +15,7 @@ Combines:
 
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
 
@@ -56,6 +56,7 @@ class Placement(TypedDict):
     flat: bool
     infill: bool
     parent: int | None
+    mask_source: NotRequired[Literal["adaptive", "stored"]]
 
 
 class Spot(TypedDict):
@@ -183,6 +184,7 @@ def _make_placement(
         "flat": m.flat,
         "infill": tpl.infill,
         "parent": None,
+        "mask_source": "adaptive",
     }
 
 

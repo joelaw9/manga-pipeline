@@ -1,0 +1,437 @@
+"""Tests for `manga_pipeline/junk/reach.py`, `review`/`redecide` wiring, `answer_infill_audit`, and CLI."""
+
+import json
+import uuid
+from contextlib import closing
+
+import numpy as np
+
+from manga_pipeline import cli, config, db, edit, images, names
+from manga_pipeline.junk import (
+    badges,
+    decision_store,
+    dossier_store,
+    keys,
+    marks,
+    question_store,
+    reach,
+    redecide,
+    review,
+)
+
+from tests.builders import add_chapter, add_series, adopted, config_file
+from tests.timing import budget
+
+
+def _sig(bits: int, *, aspect: float = 0.7) -> str:
+    return images.sig_to_str(((bits,), aspect))
+
+
+def _flip_bits(bits: int, count: int) -> int:
+    return bits ^ ((1 << count) - 1)
+
+
+def _spot_key(seed: int) -> str:
+    rgb = np.zeros((10, 10, 3), dtype=np.uint8)
+    rgb[2:8, 2:8, 0] = (seed * 30) % 255
+    rgb[2:8, 2:8, 2] = 200
+    mask = np.zeros((10, 10), dtype=bool)
+    mask[1:9, 2:8] = True
+    return marks.Template(rgb, mask).key_text()
+
+
+def _series(conn: db.Connection, name: str) -> int:
+    sid = add_series(conn, name)
+    with db.transaction(conn):
+        conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (name, sid))
+    return sid
+
+
+def _badge_key(seed: int) -> str:
+    arr = np.full((60, 60, 3), 255, dtype=np.uint8)
+    arr[10:50, 10:50] = (seed * 17) % 120
+    return badges.search_key(badges.make(arr, (0, 0, 60, 60), 800, None))
+
+
+def _ident(num: str, *, season: str | None = None, side: str = "") -> str:
+    return json.dumps(["grp", season, side, num, "title"])
+
+
+def _pub_file(conn: db.Connection, cfg: config.Config, sid: int, ident: str, **opts: object) -> int:
+    original = opts.get("original")
+    joined_parts = opts.get("joined_parts")
+    state = opts.get("state", "confirmed")
+    lib = config.abs_path(cfg["paths"]["library"]) / f"s{sid}"
+    lib.mkdir(parents=True, exist_ok=True)
+    num = names.read_identity(ident)[3]
+    lib_path = lib / f"ch{num}-{uuid.uuid4().hex[:8]}.cbz"
+    lib_path.write_bytes(b"cbz")
+    orig_stored = None
+    if isinstance(original, str):
+        orig_path = config.abs_path(cfg["paths"]["retention"]) / original
+        orig_path.parent.mkdir(parents=True, exist_ok=True)
+        orig_path.write_bytes(b"orig")
+        orig_stored = config.to_stored(cfg, orig_path)
+    return int(
+        db.one_row(
+            conn,
+            """INSERT INTO published_file
+                (series_id, library_path, identity, state, origin, original, joined_parts)
+            VALUES (%s, %s, %s, %s, 'pipeline', %s, %s) RETURNING id""",
+            (sid, config.to_stored(cfg, lib_path), ident, state, orig_stored, joined_parts),
+        )[0]
+    )
+
+
+def _sighting(conn: db.Connection, series_key: str, ident: str, key_kind: str, key_value: str) -> None:
+    conn.execute(
+        """INSERT INTO sighting (series_key, identity, key_kind, key_value)
+        VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+        (series_key, ident, key_kind, key_value),
+    )
+
+
+def _question(conn: db.Connection, series_key: str, key_kind: str, key_value: str) -> int:
+    return int(
+        db.one_row(
+            conn,
+            """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at, meta)
+            VALUES (%s, %s, %s, '["keyword"]', 'q-test', %s, '{"unit_kind":"block"}') RETURNING id""",
+            (series_key, key_kind, key_value, db.now(conn)),
+        )[0]
+    )
+
+
+def _link_scan_question(conn: db.Connection, ch_id: int, sid: int, series_key: str, qid: int) -> None:
+    conn.execute(
+        """INSERT INTO scan
+            (chapter_id, series_id, series_key, layout, content_digest, segment_version, scanned_at,
+             questions, document)
+        VALUES (%s, %s, %s, 'pages', %s, 1, %s, %s, '{}')""",
+        (ch_id, sid, series_key, f"d-{qid}", db.now(conn), json.dumps([qid])),
+    )
+
+
+def _seed_infill_dossier(
+    conn: db.Connection,
+    cand_root,
+    dec_id: int,
+    search_md5: str,
+    idx: int,
+) -> int:
+    rel = f"infill-audit/d-{idx}-0"
+    folder = cand_root / rel
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "before.png").write_bytes(b"b")
+    (folder / "after.png").write_bytes(b"a")
+    return dossier_store.save_dossier(
+        conn,
+        dossier_store.DossierDraft(
+            series_key="Alpha",
+            chapter_id=None,
+            content_digest=f"dig-{idx}",
+            decided_at=db.now(conn),
+            rounds=1,
+            units=1,
+            proposals=1,
+            natures={"junk": 1},
+            resolutions={"infilled": 1},
+            segment_version=1,
+            ocr_version=None,
+            document={"edit": {"version": edit.EDIT_VERSION, "ops": []}},
+            judged_units=(
+                dossier_store.JudgedUnitDraft(
+                    0, "template", search_md5, "junk", "human", dec_id, resolution="infilled"
+                ),
+            ),
+            infill_audits=(dossier_store.InfillAuditDraft(0, dec_id, rel),),
+        ),
+    )
+
+
+@budget(load="db")
+def test_record_for_decision_all_key_kinds_joined_files_inactive_and_idempotent(tmp_path):
+    cfg = adopted(tmp_path)
+    base = 0x1234_5678_9ABC_DEF0
+    sig_d = _sig(base)
+    sig_near = _sig(_flip_bits(base, 4))
+    word = keys.normalize_wording("follow our scanlation discord server today")
+    spot = _spot_key(2)
+    search_kv = _badge_key(3)
+    search_md5 = decision_store.search_template_id(search_kv)
+
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            pf_sig = _pub_file(conn, cfg, sid, _ident("1"))
+            pf_word = _pub_file(conn, cfg, sid, _ident("2"))
+            pf_spot = _pub_file(conn, cfg, sid, _ident("3"))
+            pf_search = _pub_file(conn, cfg, sid, _ident("4"))
+            pf_joined = _pub_file(conn, cfg, sid, _ident("12"), joined_parts=2)
+            _pub_file(conn, cfg, sid, _ident("13"), state="unconfirmed")
+            pf_other_season = _pub_file(conn, cfg, sid, _ident("12", season="2"), joined_parts=2)
+            pf_other_side = _pub_file(conn, cfg, sid, _ident("12", side="extra"), joined_parts=2)
+
+            _sighting(conn, "Alpha", _ident("1"), "signature", sig_near)
+            _sighting(conn, "Alpha", _ident("2"), "wording", word)
+            _sighting(conn, "Alpha", _ident("3"), "template", spot)
+            _sighting(conn, "Alpha", _ident("4"), "template", search_md5)
+            _sighting(conn, "Alpha", _ident("12.2"), "signature", sig_d)
+            _sighting(conn, "Alpha", _ident("12.3"), "signature", sig_d)
+            _sighting(conn, "Alpha", _ident("13"), "signature", sig_d)
+
+            at = db.now(conn)
+            act = decision_store.new_act(conn, "seed", at)
+            d_sig = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    "Alpha", "junk", "human", at, (decision_store.KeySpec("signature", sig_d),)
+                ),
+                act_id=act,
+            ).decision_id
+            d_word = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    "Alpha",
+                    "junk",
+                    "human",
+                    at,
+                    (
+                        decision_store.KeySpec("signature", _sig(0xF0A5_3C69_55AA_1234)),
+                        decision_store.KeySpec("wording", word, 300),
+                    ),
+                ),
+                act_id=act,
+            ).decision_id
+            d_spot = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    "Alpha", "junk", "human", at, (decision_store.KeySpec("template", spot),), found_by="spot"
+                ),
+                act_id=act,
+            ).decision_id
+            d_search = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    "Alpha",
+                    "junk",
+                    "human",
+                    at,
+                    (decision_store.KeySpec("template", search_kv),),
+                    found_by="search",
+                    geometry='{"kind":"paint","fill":null,"shape":false,"infill":false}',
+                ),
+                act_id=act,
+            ).decision_id
+            assert d_sig is not None
+            assert d_word is not None
+            assert d_spot is not None
+            assert d_search is not None
+
+            # Retire d_sig so decision_key.active is FALSE; reach must still read its keys.
+            decision_store.retire(conn, [d_sig], act)
+            assert reach.record_for_decision(conn, [d_sig, d_word, d_spot, d_search]) == 5
+            assert reach.record_for_decision(conn, [d_sig, d_word, d_spot, d_search]) == 0
+            pairs = {(int(r[0]), int(r[1])) for r in conn.execute("SELECT published_file_id, decision_id FROM reach")}
+            assert pairs == {
+                (pf_sig, d_sig),
+                (pf_joined, d_sig),
+                (pf_word, d_word),
+                (pf_spot, d_spot),
+                (pf_search, d_search),
+            }
+            assert all(pf not in {p for p, _ in pairs} for pf in (pf_other_season, pf_other_side))
+            assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 5
+
+        entries = reach.list_open(conn, series_id=sid)
+        assert [e.published_file_id for e in entries] == sorted([pf_sig, pf_word, pf_spot, pf_search, pf_joined])
+
+
+@budget(load="db")
+def test_review_decide_triggers_reach_rules(tmp_path, monkeypatch):
+    cfg = adopted(tmp_path)
+    sig_junk = _sig(0x1234_5678_9ABC_DEF0)
+    sig_content = _sig(0xFEDC_BA98_7654_3210)
+    sig_ml = _sig(0x0F0F_3333_5555_AAAA)
+    sig_agree = _sig(0xA55A_C33C_9669_6996)
+
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        _series(conn, "Beta")
+        _series(conn, "Gamma")
+        with db.transaction(conn):
+            pf_j = _pub_file(conn, cfg, sid, _ident("1"))
+            pf_c = _pub_file(conn, cfg, sid, _ident("2"))
+            pf_m = _pub_file(conn, cfg, sid, _ident("3"))
+            pf_a = _pub_file(conn, cfg, sid, _ident("4"))
+            _sighting(conn, "Alpha", _ident("1"), "signature", sig_junk)
+            _sighting(conn, "Alpha", _ident("2"), "signature", sig_content)
+            _sighting(conn, "Alpha", _ident("3"), "signature", sig_ml)
+            _sighting(conn, "Alpha", _ident("4"), "signature", sig_agree)
+            at = db.now(conn)
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite("Alpha", "junk", "ml", at, (decision_store.KeySpec("signature", sig_ml),)),
+            )
+            for other in ("Beta", "Gamma"):
+                decision_store.upsert(
+                    conn,
+                    decision_store.DecisionWrite(
+                        other, "junk", "human", at, (decision_store.KeySpec("signature", sig_agree),)
+                    ),
+                )
+            qj = _question(conn, "Alpha", "signature", sig_junk)
+            qc = _question(conn, "Alpha", "signature", sig_content)
+            qm = _question(conn, "Alpha", "signature", sig_ml)
+            qa = _question(conn, "Alpha", "signature", sig_agree)
+        for q in (qj, qc, qm, qa):
+            ch = add_chapter(
+                conn,
+                sid,
+                _ident(str(100 + q)),
+                stage="junk",
+                status="waiting",
+                waiting_on="junk_decision",
+                wait_data=str(q),
+                content_digest=f"d-{q}",
+            )
+            with db.transaction(conn):
+                _link_scan_question(conn, ch, sid, "Alpha", q)
+
+        review.decide(conn, [qj], "junk", None, db.now(conn))
+        review.decide(conn, [qc], "content", None, db.now(conn))
+        # Simulate questions that opened before an ML decision / cross-series agreement existed.
+        monkeypatch.setattr(question_store, "is_open", lambda *_a, **_kw: True)
+        review.decide(conn, [qm], "content", None, db.now(conn))
+        review.decide(conn, [qa], "content", None, db.now(conn))
+
+        reached = {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")}
+        assert reached == {pf_j, pf_m, pf_a}
+        assert pf_c not in reached, "brand-new content superseding nothing must not enter reach"
+
+
+@budget(load="db")
+def test_redecide_wording_strip_retire_no_train_and_undo(tmp_path):
+    cfg = adopted(tmp_path)
+    sig = _sig(0x5555_0000_0000_0001)
+    word = keys.normalize_wording("scanlator credits join our discord server")
+
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            pf_sig = _pub_file(conn, cfg, sid, _ident("1"))
+            pf_word = _pub_file(conn, cfg, sid, _ident("2"))
+            _sighting(conn, "Alpha", _ident("1"), "signature", sig)
+            _sighting(conn, "Alpha", _ident("2"), "wording", word)
+            at = db.now(conn)
+            act0 = decision_store.new_act(conn, "seed", at)
+            d_id = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    "Alpha",
+                    "junk",
+                    "human",
+                    at,
+                    (decision_store.KeySpec("signature", sig), decision_store.KeySpec("wording", word, 300)),
+                ),
+                act_id=act0,
+            ).decision_id
+            assert d_id is not None
+
+        # no-train and undo of no-train must not touch reach.
+        nt_act = redecide.no_train(conn, [d_id], db.now(conn))
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
+        redecide.undo(conn, nt_act, db.now(conn))
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
+
+        # Redecide to contains junk strips wording key, but extra_keys must still reach pf_word.
+        rd_act = redecide.redecide(conn, [d_id], "contains junk", db.now(conn))
+        assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_sig, pf_word}
+
+        # Undo while undrained clears stale reach rows (0 left).
+        redecide.undo(conn, rd_act, db.now(conn))
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
+
+        # Redecide again, simulate export draining reach, then undo -> reverted reach rows inserted.
+        rd_act2 = redecide.redecide(conn, [d_id], "content", db.now(conn))
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 2
+        conn.execute("DELETE FROM reach")
+        redecide.undo(conn, rd_act2, db.now(conn))
+        assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_sig, pf_word}
+
+        # Retire also populates reach.
+        conn.execute("DELETE FROM reach")
+        redecide.retire(conn, [d_id], db.now(conn))
+        assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_sig, pf_word}
+
+
+@budget(load="db")
+def test_answer_infill_audit_ok_bad_purged_and_second_bad_plus_cli(tmp_path, capsys):
+    cfg = adopted(tmp_path)
+    search_kv = _badge_key(9)
+    search_md5 = decision_store.search_template_id(search_kv)
+    cand_root = config.abs_path(cfg["paths"]["candidates"])
+
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            at = db.now(conn)
+            act0 = decision_store.new_act(conn, "seed", at)
+            dec_id = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    "Alpha",
+                    "junk",
+                    "human",
+                    at,
+                    (decision_store.KeySpec("template", search_kv),),
+                    found_by="search",
+                    geometry='{"kind":"paint","fill":null,"shape":false,"infill":true}',
+                ),
+                act_id=act0,
+            ).decision_id
+            assert dec_id is not None
+
+            pf_kept = _pub_file(conn, cfg, sid, _ident("1"), original="Alpha/ch1.cbz")
+            pf_purged = _pub_file(conn, cfg, sid, _ident("2"), original="Alpha/ch2.cbz")
+            pf_no_orig = _pub_file(conn, cfg, sid, _ident("3"))
+            (config.abs_path(cfg["paths"]["retention"]) / "Alpha/ch2.cbz").unlink()
+            d_ids = []
+            for idx, (num, pf_id) in enumerate((("1", pf_kept), ("2", pf_purged), ("3", pf_no_orig))):
+                _sighting(conn, "Alpha", _ident(num), "template", search_md5)
+                did = _seed_infill_dossier(conn, cand_root, dec_id, search_md5, idx)
+                conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, pf_id))
+                d_ids.append(did)
+
+        cfg_path = str(config_file(tmp_path, cfg))
+        assert cli.main(["--config", cfg_path, "junk", "audit"]) == 0
+        out_list = capsys.readouterr().out
+        assert all(str(d) in out_list for d in d_ids)
+
+        assert cli.main(["--config", cfg_path, "junk", "audit", "--answer", str(d_ids[2]), "0", "ok"]) == 0
+        capsys.readouterr()
+        assert not (cand_root / "infill-audit/d-2-0").exists()
+        dec_row = decision_store.get(conn, dec_id)
+        assert dec_row is not None
+        assert decision_store.infill_enabled(dec_row)
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
+
+        out1 = reach.answer_infill_audit(cfg, conn, d_ids[0], 0, "bad")
+        assert out1.act_id is not None
+        assert out1.new_decision_id is not None
+        assert out1.reached_files == 1
+        assert not (cand_root / "infill-audit/d-0-0").exists()
+        new_dec = decision_store.get(conn, out1.new_decision_id)
+        assert new_dec is not None
+        assert not decision_store.infill_enabled(new_dec)
+        assert [int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")] == [pf_kept]
+
+        out2 = reach.answer_infill_audit(cfg, conn, d_ids[1], 0, "bad")
+        assert out2.act_id is None
+        assert out2.new_decision_id is None
+        assert out2.reached_files == 0
+        assert out2.audit.answer == "bad"
+        assert not (cand_root / "infill-audit/d-1-0").exists()
+
+        assert cli.main(["--config", cfg_path, "junk", "reach", "--series", str(sid)]) == 0
+        assert f"{pf_kept}\t{sid}\tAlpha\toriginal" in capsys.readouterr().out

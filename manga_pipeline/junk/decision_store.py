@@ -1135,6 +1135,78 @@ def active_on(conn: db.Connection, series_key: str, key_kind: str, key_value: st
     return _active_row_for_unit_key(conn, series_key, key_kind, key_value)
 
 
+def infill_enabled(row: DecisionRow) -> bool:
+    """Return True iff `row` is a `found_by='search'` paint template decision with `geometry.infill=True`."""
+    if row.found_by != "search":
+        return False
+    geom = _parse_search_geometry(row.geometry)
+    return geom.kind == "paint" and geom.infill
+
+
+def set_infill(conn: db.Connection, decision_id: int, *, on: bool, act_id: int) -> int:
+    """Toggle `geometry.infill` on a search paint template decision through an act (retire + rewrite).
+
+    Carries all `decision_key` rows and metadata; refuses inactive, `ml`, non-`search`, and `cut` decisions.
+    """
+    db.require_transaction(conn, "set_infill")
+    old = get(conn, decision_id)
+    if old is None or not old.active:
+        msg = f"decision {decision_id} is not active"
+        raise ValueError(msg)
+    if old.determiner == ML:
+        msg = f"ml decision {decision_id} cannot toggle infill"
+        raise ValueError(msg)
+    if old.found_by != "search":
+        msg = f"decision {decision_id} is not a search template decision"
+        raise ValueError(msg)
+    geom = _parse_search_geometry(old.geometry)
+    if geom.kind != "paint":
+        msg = f"decision {decision_id} is a cut template decision, not paint"
+        raise ValueError(msg)
+    if geom.infill == on:
+        return old.id
+    new_geometry = json.dumps(
+        {
+            "kind": "paint",
+            "fill": None if geom.fill is None else list(geom.fill),
+            "shape": geom.shape,
+            "infill": on,
+        },
+        separators=(",", ":"),
+    )
+    old_keys = keys_of(conn, old.id)
+    conn.execute("UPDATE decision SET retired_by = %s, active = FALSE WHERE id = %s", (act_id, old.id))
+    _log_act_row(conn, act_id, old.id, "retired")
+    new_id = int(
+        db.one_row(
+            conn,
+            """INSERT INTO decision
+                (series_key, nature, determiner, subject, origin, tags, command, found_by,
+                 resolves, images, decided_at, written_by, geometry)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id""",
+            (
+                old.series_key,
+                old.nature,
+                old.determiner,
+                old.subject,
+                old.origin,
+                list(old.tags),
+                old.command,
+                old.found_by,
+                old.resolves,
+                old.images,
+                old.decided_at,
+                act_id,
+                new_geometry,
+            ),
+        )[0]
+    )
+    _insert_key_rows(conn, new_id, old.series_key, old_keys)
+    _log_act_row(conn, act_id, new_id, "wrote")
+    return new_id
+
+
 def set_no_train(conn: db.Connection, decision_id: int, *, on: bool, act_id: int) -> int:
     """Toggle `no-train` through an act (retire + rewrite carrying all `decision_key` rows).
 

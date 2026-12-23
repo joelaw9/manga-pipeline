@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, intake, process, workflow
-from manga_pipeline.junk import badges, blank, decision_store, ocr, outcome, question_store
+from manga_pipeline.junk import badges, blank, cut, decision_store, ocr, outcome, question_store
 
 from tests.builders import run_part
 from tests.pages import manga_page
@@ -310,3 +310,61 @@ def test_exact_template_key_collision_with_cut_refuses_cleanly(site):
         assert db.one_row(conn, "SELECT count(*) FROM act")[0] == 1, "no orphan act committed"
     after_dirs = set(decided_root.iterdir()) if decided_root.exists() else set()
     assert after_dirs == before_dirs, "refused write must clean up its decided/ folder"
+
+
+@budget(load="db", seconds=20)
+def test_blank_checks_all_published_files_caches_scan_and_populates_reach(site, monkeypatch):
+    ch_id = chapter_id(site)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid = db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'Alpha'")[0]
+        stored = db.one_row(conn, "SELECT download_path FROM chapter WHERE id = %s", (ch_id,))[0]
+        lib_dir = config.abs_path(site.cfg["paths"]["library"]) / "Alpha"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        pub_path = lib_dir / "ch001.cbz"
+        pub_path.write_bytes(config.to_local(site.cfg, stored).read_bytes())
+        pub_id = int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, state, origin)
+                VALUES (%s, %s, %s, 'confirmed', 'pipeline') RETURNING id""",
+                (sid, config.to_stored(site.cfg, pub_path), json.dumps(["", None, None, "1", ""])),
+            )[0]
+        )
+
+    pub_scans = []
+    real_scan = cut.read_cbz
+
+    def spy_scan(cbz):
+        pub_scans.append(Path(cbz).name)
+        return real_scan(cbz)
+
+    monkeypatch.setattr(cut, "read_cbz", spy_scan)
+
+    args = blank.parse(f"{ch_id}:1", BOX, None, "0,0,0")
+    lines = blank.propose(site.cfg, args)
+    assert any(f"published files: checked 2, 2 clean hit(s) [{pub_id}]" in x for x in lines), lines
+    after_propose = len(pub_scans)
+    assert after_propose == 3, f"open chapter + 2 published files scanned once each: {pub_scans}"
+
+    digest = digest_of(lines)
+    with closing(db.connect(site.cfg)) as conn:
+        _, out = blank.record(site.cfg, conn, args, digest)
+        assert any("junk reach --series" in x for x in out), out
+        rows = conn.execute("SELECT published_file_id, decision_id FROM reach").fetchall()
+    assert len(pub_scans) == after_propose, f"record must reuse proposal cache: {pub_scans}"
+    assert [int(r[0]) for r in rows] == [pub_id]
+
+    # Cache-miss fallback: delete proposal cache and verify record re-scans.
+    cache_file = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR / f"{digest}.json"
+    cache_file.unlink()
+    with closing(db.connect(site.cfg)) as conn:
+        # Delete existing decision/act so we can re-record cleanly.
+        conn.execute("DELETE FROM reach")
+        conn.execute("DELETE FROM decision_key")
+        conn.execute("DELETE FROM act_row")
+        conn.execute("DELETE FROM decision")
+        conn.execute("DELETE FROM act")
+        blank.record(site.cfg, conn, args, digest)
+        rows2 = conn.execute("SELECT published_file_id FROM reach").fetchall()
+    assert len(pub_scans) == 2 * after_propose, f"cache miss must re-scan open + published: {pub_scans}"
+    assert [int(r[0]) for r in rows2] == [pub_id]

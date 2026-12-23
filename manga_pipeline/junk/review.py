@@ -9,7 +9,7 @@ from typing import Literal, NamedTuple
 
 from manga_pipeline import config, db, images
 from manga_pipeline.errors import Refused
-from manga_pipeline.junk import decision_store, groups, marks, question_store
+from manga_pipeline.junk import decision_store, groups, marks, question_store, reach
 
 REVIEW_ID_VARIABLE = "MANGA_JUNK_REVIEW_ID"  # set by junk review in Claude's environment
 NATURES = decision_store.NATURES
@@ -397,11 +397,21 @@ def _record_one(
         found_by=row.meta.found_by,
         images=row.folder,
     )
+    overrode_agreement = False
+    if nature == "content":
+        hit = _match_question(decision_store.Decisions(conn, row.series_key), row)
+        overrode_agreement = hit is not None and hit.matched_by == "agreement"
     try:
         res = decision_store.upsert(conn, write, act_id=act_id, supersede=supersede)
     except ValueError as e:
         msg = f"junk question {row.id}: {e}"
         raise Refused(msg) from e
+    if res.decision_id is not None and (
+        nature in ("junk", "contains junk") or res.superseded_ids or overrode_agreement
+    ):
+        sup_keys = [k for sid in res.superseded_ids for k in decision_store.keys_of(conn, sid)]
+        extra = {res.decision_id: sup_keys} if sup_keys else None
+        reach.record_for_decision(conn, [res.decision_id], extra_keys=extra)
     conn.execute("UPDATE question SET closed_at = %s, unsure = FALSE WHERE id = %s", (opts.at, row.id))
     return res.decision_id, act_id
 

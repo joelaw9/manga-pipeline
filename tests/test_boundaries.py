@@ -67,6 +67,7 @@ READERS = {
     ("junk/candidates.py", "read_info"),
     ("junk/chains.py", "parse"),
     ("junk/convert_decisions.py", "_read_info_text"),
+    ("junk/cut.py", "load_proposal_cache"),
     ("junk/decision_store.py", "_parse_search_geometry"),
     ("junk/dossier_store.py", "_parse_json_object"),
     ("junk/ml_scorer.py", "read_manifest"),
