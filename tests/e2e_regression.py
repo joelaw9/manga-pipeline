@@ -123,6 +123,7 @@ class RunOptions:
     pack: str | None = None
     series_tokens: tuple[str, ...] = ()
     ml_model: str | None = None
+    ml_auto_junk: bool = True
     fast_convert: bool = False
     use_claude: bool = False
     claude_token: str | None = None
@@ -265,6 +266,7 @@ def e2e_scratch_config(
     *,
     db_name: str,
     ml_model: str,
+    ml_auto_junk: bool = True,
 ) -> tuple[config.Config, Path]:
     """Write a complete isolated scratch config.yaml under `scratch_dir`; return `(cfg, cfg_path)`."""
     share = scratch_dir / "share"
@@ -297,7 +299,7 @@ def e2e_scratch_config(
     raw["preflight"]["min_share_free_mb"] = 0
     raw["convert"]["min_scratch_free_mb"] = 0
     raw["junk"]["ml_model"] = ml_model
-    raw["junk"]["ml_auto_junk"] = True
+    raw["junk"]["ml_auto_junk"] = ml_auto_junk
     raw["junk"]["ocr_device"] = machine_cfg["junk"]["ocr_device"]
     raw["junk"]["ocr_workers"] = machine_cfg["junk"]["ocr_workers"]
     raw["junk"]["claude_path"] = machine_cfg["junk"]["claude_path"]
@@ -2563,7 +2565,13 @@ def _setup_e2e_env(
         p2s = {int(k): int(v) for k, v in saved["prod_to_scratch_sid"].items()}
         return cfg, cfg_path, clip_sha, fakes, s2p, p2s
     decided_read_root = _resolve_decided_read_root(regression_dir, prep.manifest, machine_cfg, meta.opts)
-    cfg, cfg_path = e2e_scratch_config(machine_cfg, scratch_dir, db_name=prep.eff_db_name, ml_model=prep.eff_ml_model)
+    cfg, cfg_path = e2e_scratch_config(
+        machine_cfg,
+        scratch_dir,
+        db_name=prep.eff_db_name,
+        ml_model=prep.eff_ml_model,
+        ml_auto_junk=meta.opts.ml_auto_junk,
+    )
     clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
     _init_scratch_db(cfg, regression_dir / "knowledge", decided_read_root, meta)
     fakes = populate_fakes(cfg, prep.selected, regression_dir)
@@ -2702,6 +2710,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--regression-dir", type=Path, default=archiver.DEFAULT_OUT, help="regression archive folder")
     parser.add_argument("--config", type=Path, default=config.ROOT / "config.yaml", help="machine config.yaml")
     parser.add_argument("--ml-model", default=None, help="override junk.ml_model (empty string disables ML)")
+    parser.add_argument(
+        "--no-ml-auto-junk",
+        dest="ml_auto_junk",
+        action="store_false",
+        default=True,
+        help="run ML Auto-JUNK in shadow mode (junk.ml_auto_junk=false)",
+    )
     parser.add_argument("--fast-convert", action="store_true", help="use fake image tools instead of real binaries")
     parser.add_argument("--claude", action="store_true", help="run real `junk review` instead of oracle.json")
     parser.add_argument(
@@ -2753,6 +2768,7 @@ def main(argv: list[str] | None = None) -> int:
         pack=None if args.series else args.pack,
         series_tokens=tuple(args.series),
         ml_model=args.ml_model,
+        ml_auto_junk=args.ml_auto_junk,
         fast_convert=args.fast_convert,
         use_claude=args.claude,
         claude_token=token,

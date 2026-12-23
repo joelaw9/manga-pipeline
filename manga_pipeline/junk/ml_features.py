@@ -23,6 +23,7 @@ HEAD_DIM = TABULAR_DIM + 1 + KNN_DIM + CONTEXT_DIM + 1  # tabular, CLIP linear p
 UNIT_KINDS = ("block", "leaf", "page_end")
 KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(UNIT_KINDS)}
 MAX_BLOCK_PX = 1600  # D6.1: matches propose.SEMANTIC_BLOCK_MAX_PX without importing propose (import-linter C7)
+MAX_BLOCK_AUTO_JUNK_PX = 800  # D6.1 (Option 1a): 800-1600 px blocks remain scorable for Auto-KEEP only
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _HIST_BINS = 32
@@ -59,6 +60,18 @@ def scorable(unit_kind: str, norm_height: int | None) -> bool:
     if unit_kind != "block":
         return False
     return norm_height is not None and 0 < norm_height <= MAX_BLOCK_PX
+
+
+def auto_junk_eligible(unit_kind: str, norm_height: int | None) -> bool:
+    """Whether a unit of this v3 kind may be Auto-JUNKed by ML (D6.1 Option 1a).
+
+    `leaf` and `page_end`: always. `block`: normalized height in `(0, MAX_BLOCK_AUTO_JUNK_PX]`. Anything else: never.
+    """
+    if unit_kind in ("leaf", "page_end"):
+        return True
+    if unit_kind != "block":
+        return False
+    return norm_height is not None and 0 < norm_height <= MAX_BLOCK_AUTO_JUNK_PX
 
 
 class Pixels(NamedTuple):

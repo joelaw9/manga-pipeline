@@ -65,7 +65,6 @@ PARITY_MAX = 1e-5
 MIN_HITS = 20
 JUNK_TARGETS = (0.998, 0.995, 0.99, 0.985)
 KEEP_TARGETS = (0.98, 0.97, 0.96, 0.95)
-BLOCK_SPLIT_PX = 800  # D6.1 verification breakdown: <= 800 px vs 800-1600 px
 TODAY_KEEP = 0.95
 REPORT_KINDS = ("block", "leaf", "page_end")
 REWRITE_SOURCES = ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip")
@@ -267,6 +266,7 @@ class Corpus(NamedTuple):
     acted_like: Mask
     is_test: Mask
     no_context: Mask
+    junk_eligible: Mask
 
 
 class IndexData(NamedTuple):
@@ -749,6 +749,13 @@ def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
         ],
         dtype=np.bool_,
     )
+    junk_eligible = np.array(
+        [
+            ml_features.auto_junk_eligible(str(k), int(h)) and not bool(rest)
+            for k, h, rest in zip(kinds.tolist(), nh.tolist(), c.rest.tolist(), strict=True)
+        ],
+        dtype=np.bool_,
+    )
     acted_like = eligible & (c.chapters >= 0) & (c.chapters < propose.RECURRING_MIN) & (c.keep_skipped == 0)
     return Corpus(
         c,
@@ -760,6 +767,7 @@ def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
         acted_like,
         np.array([str(r["series_key"]) not in train_series for r in rows], dtype=np.bool_),
         np.array([r["command"] in REWRITE_SOURCES for r in rows], dtype=np.bool_),
+        junk_eligible,
     )
 
 
@@ -931,10 +939,12 @@ def oof_head(x: F32, y: I8, groups: Obj) -> F64:
     return oof
 
 
-def thresholds(oof: F64, y: I8, eligible: Mask, acted_like: Mask, targets: tuple[float, float]) -> tuple[float, float]:
+def thresholds(
+    oof: F64, y: I8, junk_eligible: Mask, acted_like: Mask, targets: tuple[float, float]
+) -> tuple[float, float]:
     """Return `(junk_t, keep_t)` at the `(junk, keep)` precision targets."""
     return (
-        pick_threshold_high(oof[eligible], y[eligible], targets[0]),
+        pick_threshold_high(oof[junk_eligible], y[junk_eligible], targets[0]),
         pick_threshold_low(oof[acted_like], y[acted_like], targets[1]),
     )
 
@@ -994,10 +1004,10 @@ def _report_block_heights(
     y_te, k_te, el_te, al_te = cp.y[te], cp.kinds[te], cp.eligible[te], cp.acted_like[te]
     nh_te = _block_norm_heights(cp.cached)[te]
     is_blk = k_te == "block"
-    out("\n--- D6.1 block height breakdown (<= 800 px vs 800-1600 px) ---")
+    out("\n--- D6.1 block height breakdown (<= 800 px vs 800-1600 px; 800-1600 Auto-JUNK held at runtime) ---")
     for label, mask in (
-        ("<=800", is_blk & (nh_te <= BLOCK_SPLIT_PX)),
-        ("800-1600", is_blk & (nh_te > BLOCK_SPLIT_PX) & (nh_te <= ml_features.MAX_BLOCK_PX)),
+        ("<=800", is_blk & (nh_te <= ml_features.MAX_BLOCK_AUTO_JUNK_PX)),
+        ("800-1600", is_blk & (nh_te > ml_features.MAX_BLOCK_AUTO_JUNK_PX) & (nh_te <= ml_features.MAX_BLOCK_PX)),
     ):
         j_hit = mask & el_te & (probs_te >= junk_t)
         k_hit = mask & al_te & (probs_te <= keep_t)
@@ -1016,10 +1026,13 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
     e = c.emb
     y_tr, g_tr, e_tr = cp.y[tr], cp.series[tr], e[tr]
     y_te, e_te = cp.y[te], e[te]
-    el_tr, al_tr = cp.eligible[tr], cp.acted_like[tr]
+    el_tr, al_tr, je_tr = cp.eligible[tr], cp.acted_like[tr], cp.junk_eligible[tr]
     out(f"Split counts: train={len(y_tr)} (junk={(y_tr == 1).sum()}), test={len(y_te)} (junk={(y_te == 1).sum()})")
     n_al_te = cp.acted_like[te].sum()
-    out(f"Acted-like (keep threshold rows): train={al_tr.sum()} of {el_tr.sum()} eligible, test={n_al_te}")
+    out(
+        f"Acted-like (keep threshold rows): train={al_tr.sum()} of {el_tr.sum()} eligible "
+        f"({je_tr.sum()} junk-eligible), test={n_al_te}"
+    )
 
     oof_lin = oof_linear(e_tr, y_tr, g_tr)
     prob_lin_te = linear().fit(e_tr, y_tr).predict_proba(e_te)[:, 1].astype(np.float32)
@@ -1039,14 +1052,14 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
         probs_te = clf.predict_proba(x_te)[:, 1]
         if x_tr.shape[1] == ml_features.HEAD_DIM:
             check_parity(head_onnx(clf, x_tr.shape[1]), x_te, probs_te)
-        report(label, cp, KeepSplit(oof, y_tr, el_tr, al_tr), probs_te, targets)
+        report(label, cp, KeepSplit(oof, y_tr, el_tr, al_tr, je_tr), probs_te, targets)
         heads.append((oof, probs_te))
     (oof_full, probs_full), (oof_base, probs_base) = heads
-    junk_t_full, keep_t_full = thresholds(oof_full, y_tr, el_tr, al_tr, targets)
+    junk_t_full, keep_t_full = thresholds(oof_full, y_tr, je_tr, al_tr, targets)
     _report_leaf_probe(prob_lin_te, y_te, cp.kinds[te])
     _report_block_heights(cp, probs_full, junk_t_full, keep_t_full)
-    junk_t, keep_t = thresholds(oof_base, y_tr, el_tr, al_tr, targets)
-    out("\n" + compare(Compared(probs_full, probs_base, y_te, cp.eligible[te], cp.acted_like[te]), junk_t, keep_t))
+    junk_t, keep_t = thresholds(oof_base, y_tr, je_tr, al_tr, targets)
+    out("\n" + compare(Compared(probs_full, probs_base, y_te, cp.junk_eligible[te], cp.acted_like[te]), junk_t, keep_t))
 
 
 class EvalContext(NamedTuple):
@@ -1122,17 +1135,20 @@ def evaluate_3class(
 def report(label: str, cp: Corpus, tr: "KeepSplit", probs_te: F64, targets: tuple[float, float]) -> None:
     """Print 1 head's held-out lines: ROC-AUC, Auto-JUNK sweep, and Auto-KEEP lines."""
     te = cp.is_test
-    y_te, k_te, el_te, al_te = cp.y[te], cp.kinds[te], cp.eligible[te], cp.acted_like[te]
-    out(f"\n================ HELD-OUT TEST RESULTS, {label} (n={len(y_te)}, eligible={el_te.sum()}) ================")
+    y_te, k_te, el_te, al_te, je_te = cp.y[te], cp.kinds[te], cp.eligible[te], cp.acted_like[te], cp.junk_eligible[te]
+    out(
+        f"\n================ HELD-OUT TEST RESULTS, {label} "
+        f"(n={len(y_te)}, eligible={el_te.sum()}, junk_eligible={je_te.sum()}) ================"
+    )
     auc_all, auc_elig = roc_auc_score(y_te, probs_te), roc_auc_score(y_te[el_te], probs_te[el_te])
     out(f"Test ROC-AUC (all): {auc_all:.5f}  |  Eligible: {auc_elig:.5f}")
-    oof_el, y_el = tr.oof[tr.eligible], tr.y[tr.eligible]
+    oof_je, y_je = tr.oof[tr.junk_eligible], tr.y[tr.junk_eligible]
 
-    out("\n--- Auto-JUNK on ELIGIBLE unseen-series items ---")
+    out("\n--- Auto-JUNK on JUNK-ELIGIBLE unseen-series items ---")
     for target in sorted({*JUNK_TARGETS, targets[0]}, reverse=True):
-        t = pick_threshold_high(oof_el, y_el, target)
-        m = (probs_te >= t) & el_te
-        n_hit, ok, tot = int(m.sum()), int((y_te[m] == 1).sum()), int((y_te[el_te] == 1).sum())
+        t = pick_threshold_high(oof_je, y_je, target)
+        m = (probs_te >= t) & je_te
+        n_hit, ok, tot = int(m.sum()), int((y_te[m] == 1).sum()), int((y_te[je_te] == 1).sum())
         prec = 100.0 * ok / n_hit if n_hit else 0.0
         mark = "  <- run target" if target == targets[0] else ""
         out(
@@ -1154,19 +1170,19 @@ def report(label: str, cp: Corpus, tr: "KeepSplit", probs_te: F64, targets: tupl
 
 
 class Compared(NamedTuple):
-    """2 heads' held-out probabilities on the same test rows, their labels, and eligible/acted-like masks."""
+    """2 heads' held-out probabilities on the same test rows, their labels, and junk-eligible/acted-like masks."""
 
     new: F64
     base: F64
     y: I8
-    eligible: Mask
+    junk_eligible: Mask
     acted_like: Mask
 
 
 def compare(c: Compared, junk_t: float, keep_t: float) -> str:
     """Return the equal-count comparison line against the 40-input head."""
     n_keep = int(((c.base <= keep_t) & c.acted_like).sum())
-    n_junk = int(((c.base >= junk_t) & c.eligible).sum())
+    n_junk = int(((c.base >= junk_t) & c.junk_eligible).sum())
 
     def wrong(p: F64, mask: Mask, n: int, label: int, *, low: bool) -> int:
         yy, pp = c.y[mask], p[mask]
@@ -1174,7 +1190,7 @@ def compare(c: Compared, junk_t: float, keep_t: float) -> str:
         return int((yy[order] == label).sum())
 
     keep_new, keep_base = (wrong(p, c.acted_like, n_keep, 1, low=True) for p in (c.new, c.base))
-    junk_new, junk_base = (wrong(p, c.eligible, n_junk, 0, low=False) for p in (c.new, c.base))
+    junk_new, junk_base = (wrong(p, c.junk_eligible, n_junk, 0, low=False) for p in (c.new, c.base))
     return (
         f"Equal-count vs the 40-input head: keep errors at {n_keep} auto-keeps {keep_new} (40-input {keep_base}); "
         f"junk errors at {n_junk} auto-junks {junk_new} (40-input {junk_base})"
@@ -1182,12 +1198,13 @@ def compare(c: Compared, junk_t: float, keep_t: float) -> str:
 
 
 class KeepSplit(NamedTuple):
-    """Train rows' OOF probabilities, labels, and eligible/acted-like masks."""
+    """Train rows' OOF probabilities, labels, and eligible/acted-like/junk-eligible masks."""
 
     oof: F64
     y: I8
     eligible: Mask
     acted_like: Mask
+    junk_eligible: Mask
 
 
 class KeepLine(NamedTuple):
@@ -1243,7 +1260,7 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     clf_final = classifier().fit(x_all_f, y)
     head_bytes = head_onnx(clf_final, x_all_f.shape[1])
     check_parity(head_bytes, x_all_f, clf_final.predict_proba(x_all_f)[:, 1])
-    junk_t, keep_t = thresholds(oof_all, y, cp.eligible, cp.acted_like, targets)
+    junk_t, keep_t = thresholds(oof_all, y, cp.junk_eligible, cp.acted_like, targets)
 
     part = dest.with_name(f"{dest.name}.part")
     part.mkdir(parents=True)
