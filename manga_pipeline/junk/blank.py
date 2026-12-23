@@ -24,7 +24,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
-from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store
+from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store, reach
 from manga_pipeline.replies import Json
 
 FORM_PARTS = 2  # CHAPTER:PAGE
@@ -284,6 +284,7 @@ class _Plan(NamedTuple):
     found: list[badges.Finds]
     tiles: list[tuple[str, Image.Image]]
     digest: str
+    summary: cut.CheckSummary | None = None
 
 
 def _pick_own_match(
@@ -337,9 +338,60 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, width: 
             raise workflow.Refused(msg)
 
 
-def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
+def _scan_one_paint_cbz(
+    cbz: Path,
+    badge: badges.Badge,
+    *,
+    infill: bool,
+) -> tuple[int, int, str | None] | None:
+    pages = cut.read_cbz(cbz)
+    if pages is None:
+        return None
+    hits = 0
+    rejected = 0
+    for raw in pages.raws:
+        try:
+            rgb = np.asarray(images.open_flat(raw)[0].convert("RGB"))
+        except images.DECODE_ERRORS as e:
+            if errors.is_share_error(e):
+                raise
+            return None
+        finds = badges.find(rgb, [badge], pages.width)
+        hits += len(finds.matches)
+        if infill:
+            for m in finds.skipped:
+                if (
+                    outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight)
+                    and (outcome.infill_safety(rgb, m.box, m.mask)[0])
+                ):
+                    hits += 1
+                else:
+                    rejected += 1
+        else:
+            rejected += len(finds.skipped)
+    return hits, rejected, None
+
+
+def _run_paint_check(
+    cfg: config.Config,
+    open_rows: Sequence[db.Row],
+    pub_rows: Sequence[db.Row],
+    badge: badges.Badge,
+    *,
+    infill: bool,
+) -> cut.CheckSummary:
+    return cut.scan_series_cbzs(
+        cfg,
+        open_rows,
+        pub_rows,
+        lambda _label, cbz: _scan_one_paint_cbz(cbz, badge, infill=infill),
+    )
+
+
+def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tuple[_Plan, _Pages]:
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
+        open_rows, pub_rows = cut.load_series_chapters(conn, inp.chapter["series_id"]) if run_check else ([], [])
     pages = _pages(cfg, inp.chapter)
     n, box, points = _on_page(args, pages)
     rgb = _decode(inp.chapter, pages.raws[n])
@@ -368,6 +420,7 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
                 [badges.as_found("", own_page, m) for m in found[-1].skipped],
             )
         )
+    summary = _run_paint_check(cfg, open_rows, pub_rows, badge, infill=args.infill) if run_check else None
     form: Json = ["blank", args.chapter, pages.indexes[n], list(box), badges.search_key(badge)]
     if points:
         form.append([[x, y] for x, y in points])
@@ -377,7 +430,7 @@ def _plan(cfg: config.Config, args: BlankArgs) -> tuple[_Plan, _Pages]:
         form.append(["resolves", args.resolves])
     value: Json = [form, inp.state, [args.chapter, inp.chapter["content_digest"]]]
     digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: cut.DIGEST_HEX]
-    return _Plan(inp, badge, rgb, pages.indexes[n], box, points, found, tiles, digest), pages
+    return _Plan(inp, badge, rgb, pages.indexes[n], box, points, found, tiles, digest, summary), pages
 
 
 def _outline(draw: ImageDraw.ImageDraw, m: badges.Match, colour: tuple[int, int, int]) -> None:
@@ -484,17 +537,22 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     fill = "the ring around each match" if args.fill is None else ",".join(map(str, args.fill))
     extra = " (infill enabled)" if args.infill else ""
     named = f"chapter {args.chapter} page {plan.page}: {kind} {tw}x{th} px at chapter width {plan.badge.width}"
-    return [
+    lines = [
         f"{named}, fill {fill}{extra}",
         f"found {total} times in the chapter: {on}",
         *([f"skipped on art {skipped} times: {off}"] if skipped else []),
         f"on page {plan.page}: {fills}",
     ]
+    if plan.summary is not None:
+        lines.extend(cut.summary_lines(plan.summary, rejected_label="skipped on art"))
+    return lines
 
 
 def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     """Propose a paint template, writing only its sheets; return the lines to print with its digest."""
     plan, pages = _plan(cfg, args)
+    if plan.summary is not None:
+        cut.save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, plan.summary.matched_pub_ids)
     n = pages.indexes.index(plan.page)
     with cut.workspace(cfg) as work:
         path = work / f"blank-{args.chapter}-{plan.page}.png"
@@ -538,11 +596,17 @@ def _geometry_json(args: BlankArgs) -> str:
 
 def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str) -> tuple[int, list[str]]:
     """Record a paint proposal in 1 act when its digest is still `given`; return `(act_id, lines)`."""
-    plan, pages = _plan(cfg, args)
+    plan, pages = _plan(cfg, args, run_check=False)
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
         raise workflow.Refused(msg)
     inp = plan.inputs
+    matched = cut.load_proposal_cache(cfg, plan.digest, inp.key, inp.state)
+    if matched is None:
+        with db.read_only_snapshot(cfg) as ro:
+            open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
+        summary = _run_paint_check(cfg, open_rows, pub_rows, plan.badge, infill=args.infill)
+        matched = summary.matched_pub_ids
     key = badges.search_key(plan.badge)
     n = pages.indexes.index(plan.page)
     pool = [*plan.found[n].matches, *plan.found[n].skipped] if args.infill else plan.found[n].matches
@@ -587,6 +651,7 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
                 act_id=act,
             )
             decision_id = cut.require_written(args.chapter, res)
+            reached = reach.record_for_files(conn, matched, decision_id)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.chapter["series_id"],))
     except BaseException:
         shutil.rmtree(written, ignore_errors=True)
@@ -594,5 +659,8 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
     return act, [
         f"chapter {args.chapter} page {plan.page}: paint decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
-        f"the series' chapters at junk are scanned again; published files: rewrite sweep {inp.chapter['series_id']}",
+        (
+            f"the series' chapters at junk are scanned again; published files: "
+            f"{reached} added to reach (junk reach --series {inp.chapter['series_id']})"
+        ),
     ]

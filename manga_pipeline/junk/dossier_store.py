@@ -8,7 +8,7 @@ is intentionally left NULL in Phase 4 so replace/join/restore never leave a stal
 import json
 from typing import TYPE_CHECKING, NamedTuple
 
-from manga_pipeline import db, edit
+from manga_pipeline import db, edit, errors
 from manga_pipeline.db import sql
 
 if TYPE_CHECKING:
@@ -18,6 +18,7 @@ KEY_KINDS = ("signature", "wording", "template")
 NATURES = ("content", "junk", "contains junk")
 DETERMINERS = ("rule", "ml", "claude", "human", "import", "agreement")
 RESOLUTIONS = ("removed", "blanked", "infilled", "subtracted", "kept")
+AUDIT_ANSWERS = ("ok", "bad")
 
 _DOSSIER_COLS = sql.SQL(
     "id, series_key, chapter_id, published_file_id, content_digest, decided_at, rounds, units,"
@@ -387,6 +388,57 @@ def load_infill_audits(conn: db.Connection, dossier_id: int) -> list[InfillAudit
         )
         for r in rows
     ]
+
+
+def open_infill_audits(conn: db.Connection) -> list[tuple[int, InfillAuditRow]]:
+    """Return `(published_file_id, audit)` for unanswered `infill_audit` rows on confirmed files' current dossiers."""
+    files = conn.execute(
+        """SELECT pf.id, pf.junk_dossier FROM published_file pf
+        WHERE pf.state = 'confirmed' AND pf.junk_dossier IS NOT NULL
+          AND EXISTS (SELECT 1 FROM infill_audit a WHERE a.dossier_id = pf.junk_dossier AND a.answer IS NULL)
+        ORDER BY pf.id"""
+    ).fetchall()
+    out: list[tuple[int, InfillAuditRow]] = []
+    for pf_id, dossier_id in files:
+        out.extend((int(pf_id), row) for row in load_infill_audits(conn, int(dossier_id)) if row.answer is None)
+    return out
+
+
+def answer_infill_audit(
+    conn: db.Connection,
+    dossier_id: int,
+    unit_no: int,
+    answer: str,
+    at: str,
+) -> InfillAuditRow:
+    """Record `answer` (`'ok'` or `'bad'`) and `at` on an unanswered `infill_audit` row in caller's transaction."""
+    db.require_transaction(conn, "answer_infill_audit")
+    if answer not in AUDIT_ANSWERS:
+        msg = f"infill audit answer must be one of {AUDIT_ANSWERS}, got {answer!r}"
+        raise ValueError(msg)
+    row = conn.execute(
+        """SELECT dossier_id, unit_no, decision_id, images, answer, audited_at
+        FROM infill_audit WHERE dossier_id = %s AND unit_no = %s""",
+        (dossier_id, unit_no),
+    ).fetchone()
+    if row is None:
+        msg = f"no infill audit for dossier {dossier_id} unit {unit_no}"
+        raise errors.Refused(msg)
+    if row[4] is not None:
+        msg = f"infill audit for dossier {dossier_id} unit {unit_no} is already answered ({row[4]})"
+        raise errors.Refused(msg)
+    conn.execute(
+        "UPDATE infill_audit SET answer = %s, audited_at = %s WHERE dossier_id = %s AND unit_no = %s",
+        (answer, at, dossier_id, unit_no),
+    )
+    return InfillAuditRow(
+        dossier_id=int(row[0]),
+        unit_no=int(row[1]),
+        decision_id=int(row[2]),
+        images=str(row[3]),
+        answer=answer,
+        audited_at=at,
+    )
 
 
 def delete_unnamed(conn: db.Connection) -> list[str]:

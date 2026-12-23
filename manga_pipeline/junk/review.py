@@ -9,7 +9,7 @@ from typing import Literal, NamedTuple
 
 from manga_pipeline import config, db, images
 from manga_pipeline.errors import Refused
-from manga_pipeline.junk import decision_store, groups, marks, question_store
+from manga_pipeline.junk import decision_store, groups, marks, question_store, reach
 
 REVIEW_ID_VARIABLE = "MANGA_JUNK_REVIEW_ID"  # set by junk review in Claude's environment
 NATURES = decision_store.NATURES
@@ -34,6 +34,7 @@ class _RecordOpts(NamedTuple):
     at: str
     labels: DecideLabels = NO_LABELS
     act_id: int | None = None
+    reach_queue: list[tuple[int, tuple[decision_store.KeySpec, ...]]] | None = None
 
 
 class BatchItem(NamedTuple):
@@ -397,13 +398,35 @@ def _record_one(
         found_by=row.meta.found_by,
         images=row.folder,
     )
+    overrode_agreement = False
+    if nature == "content":
+        hit = _match_question(decision_store.Decisions(conn, row.series_key), row)
+        overrode_agreement = hit is not None and hit.matched_by == "agreement"
     try:
         res = decision_store.upsert(conn, write, act_id=act_id, supersede=supersede)
     except ValueError as e:
         msg = f"junk question {row.id}: {e}"
         raise Refused(msg) from e
+    if (
+        opts.reach_queue is not None
+        and res.decision_id is not None
+        and (nature in ("junk", "contains junk") or res.superseded_ids or overrode_agreement)
+    ):
+        sup_keys = tuple(k for sid in res.superseded_ids for k in decision_store.keys_of(conn, sid))
+        opts.reach_queue.append((res.decision_id, sup_keys))
     conn.execute("UPDATE question SET closed_at = %s, unsure = FALSE WHERE id = %s", (opts.at, row.id))
     return res.decision_id, act_id
+
+
+def _flush_reach(
+    conn: db.Connection,
+    reach_queue: Sequence[tuple[int, tuple[decision_store.KeySpec, ...]]],
+) -> None:
+    if not reach_queue:
+        return
+    ids = [did for did, _ in reach_queue]
+    extra = {did: ks for did, ks in reach_queue if ks}
+    reach.record_for_decision(conn, ids, extra_keys=extra or None)
 
 
 def _record(
@@ -419,14 +442,16 @@ def _record(
             conn.execute("UPDATE question SET unsure = TRUE WHERE id = ANY(%s)", ([r.id for r in rows],))
         return []
     written: list[int] = []
+    reach_queue: list[tuple[int, tuple[decision_store.KeySpec, ...]]] = []
     act_id = opts.act_id
     if review_id is None and act_id is None and rows:
         cmd = f"junk decide {' '.join(str(r.id) for r in rows)} {verdict.replace(' ', '-')}"
         act_id = decision_store.new_act(conn, cmd, opts.at)
     for r in rows:
-        did, act_id = _record_one(conn, r, verdict, review_id, _RecordOpts(opts.at, opts.labels, act_id))
+        did, act_id = _record_one(conn, r, verdict, review_id, _RecordOpts(opts.at, opts.labels, act_id, reach_queue))
         if did is not None:
             written.append(did)
+    _flush_reach(conn, reach_queue)
     return written
 
 
@@ -519,6 +544,7 @@ def decide_batch(
             spec = " ".join(f"{it.question_id}:{it.verdict.replace(' ', '-')}" for it in normalized)
             act_id = decision_store.new_act(conn, f"junk decide --batch {spec}", at)
         unsure_ids: list[int] = []
+        reach_queue: list[tuple[int, tuple[decision_store.KeySpec, ...]]] = []
         for row, item in zip(rows, normalized, strict=True):
             if item.verdict == "unsure":
                 unsure_ids.append(row.id)
@@ -528,13 +554,19 @@ def decide_batch(
                 row,
                 item.verdict,
                 review_id,
-                _RecordOpts(at, DecideLabels(subject=item.subject, origin=item.origin, tags=item.tags), act_id),
+                _RecordOpts(
+                    at,
+                    DecideLabels(subject=item.subject, origin=item.origin, tags=item.tags),
+                    act_id,
+                    reach_queue,
+                ),
             )
             if did is not None:
                 written.append(did)
         if unsure_ids:
             conn.execute("UPDATE question SET unsure = TRUE WHERE id = ANY(%s)", (unsure_ids,))
         _check_batch_conflicts(conn, rows, normalized)
+        _flush_reach(conn, reach_queue)
     return written
 
 

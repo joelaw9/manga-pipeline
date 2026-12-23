@@ -9,7 +9,7 @@ from collections.abc import Sequence
 
 from manga_pipeline import db, images
 from manga_pipeline.errors import Refused
-from manga_pipeline.junk import decision_store, marks
+from manga_pipeline.junk import decision_store, marks, reach
 
 NATURES = decision_store.NATURES
 NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train tags (junk show)
@@ -181,18 +181,25 @@ def redecide(conn: db.Connection, ids: Sequence[int], nature: str, at: str) -> i
     command = " ".join(["junk redecide", *map(str, ids), norm.replace(" ", "-")])
     with db.transaction(conn):
         rows = _checked(conn, ids, norm)
+        old_keys = {r.id: decision_store.keys_of(conn, r.id) for r in rows}
         act = decision_store.new_act(conn, command, at)
         written: list[decision_store.DecisionWrite] = []
+        new_ids: list[int] = []
+        extra_keys: dict[int, tuple[decision_store.KeySpec, ...]] = {}
         decision_store.retire(conn, [r.id for r in rows], act)
         for row in rows:
             w = _written(conn, row, norm, at)
             try:
-                decision_store.upsert(conn, w, act_id=act)
+                res = decision_store.upsert(conn, w, act_id=act)
             except ValueError as e:
                 msg = f"junk decision {row.id} cannot be re-decided as {norm!r}: {e}"
                 raise Refused(msg) from e
             written.append(w)
+            if res.decision_id is not None:
+                new_ids.append(res.decision_id)
+                extra_keys[res.decision_id] = tuple(old_keys[row.id])
         _check_result(conn, written)
+        reach.record_for_decision(conn, new_ids, extra_keys=extra_keys)
     return act
 
 
@@ -209,7 +216,9 @@ def retire(conn: db.Connection, ids: Sequence[int], at: str) -> int:
                 )
                 raise Refused(msg)
         act = decision_store.new_act(conn, " ".join(["junk redecide", *map(str, ids), "--retire"]), at)
-        decision_store.retire(conn, [r.id for r in rows], act)
+        retire_ids = [r.id for r in rows]
+        decision_store.retire(conn, retire_ids, act)
+        reach.record_for_decision(conn, retire_ids)
     return act
 
 
@@ -255,10 +264,50 @@ def _validate_undo_rows(
         _check_restored_keys(conn, i, d, wrote_set)
 
 
+def _agreement_applies_now(conn: db.Connection, row: decision_store.DecisionRow) -> bool:
+    """Return True if retiring `row` exposes an active cross-series agreement on any of its keys."""
+    dec = decision_store.Decisions(conn, row.series_key)
+    for k in decision_store.keys_of(conn, row.id):
+        if k.key_kind == "signature":
+            try:
+                sig = images.sig_from_str(k.key_value)
+            except ValueError:
+                continue
+            for uk in ("block", "leaf", "page_end"):
+                hit = dec.decide_unit(uk, sig=sig)
+                if hit is not None and hit.matched_by == "agreement":
+                    return True
+        elif k.key_kind == "wording" and k.unit_height is not None:
+            hit = dec.decide_unit("block", wording=k.key_value, unit_height=k.unit_height)
+            if hit is not None and hit.matched_by == "agreement":
+                return True
+    return False
+
+
+def _undo_reach_targets(
+    conn: db.Connection,
+    wrote: Sequence[int],
+    retired: Sequence[int],
+    superseded_by_ids: set[int],
+    restored: Sequence[int],
+) -> list[int]:
+    targets = list(restored)
+    if not retired:
+        for wid in wrote:
+            if wid in superseded_by_ids:
+                continue
+            wrow = decision_store.get(conn, wid)
+            if wrow is None:
+                continue
+            if wrow.nature != "content" or _agreement_applies_now(conn, wrow):
+                targets.append(wid)
+    return targets
+
+
 def undo(conn: db.Connection, act: int, at: str) -> int:
     """Reverse `act` in 1 new act: retire what it wrote, restore what it retired or superseded."""
     with db.transaction(conn):
-        row = conn.execute("SELECT id, undoes FROM act WHERE id = %s", (act,)).fetchone()
+        row = conn.execute("SELECT id, undoes, command FROM act WHERE id = %s", (act,)).fetchone()
         if row is None:
             msg = f"no junk act {act}"
             raise Refused(msg)
@@ -271,16 +320,25 @@ def undo(conn: db.Connection, act: int, at: str) -> int:
             raise Refused(msg)
         wrote = decision_store.act_rows(conn, act, "wrote")
         retired = decision_store.act_rows(conn, act, "retired")
-        superseded = (
-            [
-                int(r[0])
-                for r in conn.execute("SELECT id FROM decision WHERE superseded_by = ANY(%s) ORDER BY id", (wrote,))
-            ]
+        sup_rows = (
+            conn.execute(
+                "SELECT id, superseded_by FROM decision WHERE superseded_by = ANY(%s) ORDER BY id",
+                (wrote,),
+            ).fetchall()
             if wrote
             else []
         )
+        superseded = [int(r[0]) for r in sup_rows]
+        superseded_by_ids = {int(r[1]) for r in sup_rows if r[1] is not None}
         _validate_undo_rows(conn, act, wrote, retired, superseded)
+        restored = sorted({*retired, *superseded})
         new_id = decision_store.new_act(conn, f"junk undo {act}", at, undoes=act)
         decision_store.retire(conn, wrote, new_id)
-        decision_store.restore(conn, sorted({*retired, *superseded}), new_id)
+        decision_store.restore(conn, restored, new_id)
+        if not str(row[2]).startswith(NO_TRAIN_COMMAND):
+            act_reach_ids = wrote or retired
+            still_pending = reach.delete_for_decisions(conn, act_reach_ids)
+            targets = _undo_reach_targets(conn, wrote, retired, superseded_by_ids, restored)
+            if targets:
+                reach.record_for_decision(conn, targets, exclude_files=still_pending)
     return new_id

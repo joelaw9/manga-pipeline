@@ -16,9 +16,10 @@ import contextlib
 import hashlib
 import json
 import shutil
+import time
 import uuid
 import zipfile
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -35,6 +36,7 @@ from manga_pipeline.junk import (
     outcome,
     propose_lookup,
     question_store,
+    reach,
     seams,
     segment,
     sheet_draw,
@@ -44,6 +46,8 @@ from manga_pipeline.replies import Json
 
 DIGEST_HEX = 16  # hex digits of a digest
 SCRATCH = "junk-cut"  # <paths.scratch>/junk-cut/<pid>/: a call's sheets (outside a review) and its pages (x/)
+PROPOSALS_DIR = "proposals"  # <paths.scratch>/junk-cut/proposals/<digest>.json: cached matched published_file_ids
+PROPOSAL_TTL_S = 86400  # prune proposal cache files older than 24h when writing a new entry
 CONTEXT = 300  # rows shown above and below a strip window or proposal sheet
 SHEET_W = 400  # sheet width (px)
 SEAM_WINDOW = 1200  # default head/tail window height (canvas rows)
@@ -633,7 +637,82 @@ def _check_cut_overlap(
             raise workflow.Refused(msg)
 
 
-class _CheckSummary(NamedTuple):
+def _proposal_cache_dir(cfg: config.Config) -> Path:
+    return config.abs_path(cfg["paths"]["scratch"]) / SCRATCH / PROPOSALS_DIR
+
+
+def save_proposal_cache(
+    cfg: config.Config,
+    digest: str,
+    series_key: str,
+    db_state: Json,
+    matched_pub_ids: Sequence[int],
+) -> None:
+    """Persist matched published file ids for `digest` under scratch, pruning entries older than `PROPOSAL_TTL_S`."""
+    folder = _proposal_cache_dir(cfg)
+    folder.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - PROPOSAL_TTL_S
+    for entry in folder.glob("*.json"):
+        with contextlib.suppress(OSError):
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+    payload: Json = {
+        "digest": digest,
+        "series_key": series_key,
+        "state": db_state,
+        "matched_pub_ids": sorted({int(i) for i in matched_pub_ids}),
+    }
+    target = folder / f"{digest}.json"
+    part = folder / f"{digest}-{uuid.uuid4().hex[:8]}.json.part"
+    part.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    part.replace(target)
+
+
+def load_proposal_cache(
+    cfg: config.Config,
+    digest: str,
+    series_key: str,
+    db_state: Json,
+) -> list[int] | None:
+    """Return cached matched published file ids for `digest` when valid and matching state, else None."""
+    target = _proposal_cache_dir(cfg) / f"{digest}.json"
+    try:
+        raw: Json = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("digest") != digest or raw.get("series_key") != series_key or raw.get("state") != db_state:
+        return None
+    ids = raw.get("matched_pub_ids")
+    if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
+        return None
+    return [i for i in ids if type(i) is int]
+
+
+def read_cbz(cbz: Path) -> _CbzPages | None:
+    """Read a CBZ's content page bytes and sizes; return None for unreadable archives (share errors still raise)."""
+    return _read_cbz(cbz)
+
+
+def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.Row], list[db.Row]]:
+    """Return `(open_chapters, confirmed_published_files)` for `series_id`, ordered by id."""
+    open_rows = conn.execute(
+        """SELECT id, content_digest, download_path FROM chapter
+        WHERE series_id = %s AND status <> 'done' ORDER BY id""",
+        (series_id,),
+    ).fetchall()
+    pub_rows = conn.execute(
+        "SELECT id, original, library_path FROM published_file WHERE series_id = %s AND state = 'confirmed'"
+        " ORDER BY id",
+        (series_id,),
+    ).fetchall()
+    return open_rows, pub_rows
+
+
+class CheckSummary(NamedTuple):
+    """Counts and matched published file ids from a pre-store series geometry check."""
+
     open_checked: int
     open_hits: int
     open_rejected: int
@@ -643,6 +722,84 @@ class _CheckSummary(NamedTuple):
     matched_pub_ids: list[int]
     stage2_failures: list[str]
     skipped: list[str]
+
+
+def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank skipped") -> list[str]:
+    """Format open-chapter and published-file pre-store check summary lines."""
+    pub_list = f" [{', '.join(map(str, summary.matched_pub_ids))}]" if summary.matched_pub_ids else ""
+    lines = [
+        (
+            f"open chapters: checked {summary.open_checked}, {summary.open_hits} clean hit(s),"
+            f" {summary.open_rejected} {rejected_label}"
+        ),
+        (
+            f"published files: checked {summary.pub_checked}, {summary.pub_hits} clean hit(s){pub_list},"
+            f" {summary.pub_rejected} {rejected_label}"
+        ),
+    ]
+    lines.extend(f"stage 2 refused: {fail}" for fail in summary.stage2_failures)
+    lines.extend(f"skipped: {skip}" for skip in summary.skipped)
+    return lines
+
+
+def scan_series_cbzs(
+    cfg: config.Config,
+    open_rows: Sequence[db.Row],
+    pub_rows: Sequence[db.Row],
+    scan_one: Callable[[str, Path], tuple[int, int, str | None] | None],
+) -> CheckSummary:
+    """Scan all open chapters and confirmed published files of a series via `scan_one`."""
+    open_checked = open_hits = open_rejected = 0
+    pub_checked = pub_hits = pub_rejected = 0
+    matched_pub_ids: list[int] = []
+    stage2_failures: list[str] = []
+    skipped: list[str] = []
+
+    for row in open_rows:
+        cbz = _chapter_cbz(cfg, row)
+        if cbz is None:
+            skipped.append(f"chapter {row['id']} (unavailable)")
+            continue
+        res = scan_one(f"chapter {row['id']}", cbz)
+        if res is None:
+            skipped.append(f"chapter {row['id']} (unreadable)")
+            continue
+        hits, rej, violation = res
+        open_checked += 1
+        open_hits += hits
+        open_rejected += rej
+        if violation is not None:
+            stage2_failures.append(violation)
+
+    for row in pub_rows:
+        cbz = _published_cbz(cfg, row)
+        if cbz is None:
+            skipped.append(f"published file {row['id']} (unavailable)")
+            continue
+        res = scan_one(f"published file {row['id']}", cbz)
+        if res is None:
+            skipped.append(f"published file {row['id']} (unreadable)")
+            continue
+        hits, rej, violation = res
+        pub_checked += 1
+        pub_hits += hits
+        pub_rejected += rej
+        if hits > 0:
+            matched_pub_ids.append(int(row["id"]))
+        if violation is not None:
+            stage2_failures.append(violation)
+
+    return CheckSummary(
+        open_checked,
+        open_hits,
+        open_rejected,
+        pub_checked,
+        pub_hits,
+        pub_rejected,
+        matched_pub_ids,
+        stage2_failures,
+        skipped,
+    )
 
 
 def _kept_violation(
@@ -731,58 +888,13 @@ def _run_two_stage_check(
     pub_rows: Sequence[db.Row],
     layout: canvas.Layout,
     tpl: tuple[badges.Badge, tuple[int, int]],
-) -> _CheckSummary:
+) -> CheckSummary:
     badge, pads = tpl
-    open_checked = open_hits = open_rejected = 0
-    pub_checked = pub_hits = pub_rejected = 0
-    matched_pub_ids: list[int] = []
-    stage2_failures: list[str] = []
-    skipped: list[str] = []
-
-    for row in open_rows:
-        cbz = _chapter_cbz(cfg, row)
-        if cbz is None:
-            skipped.append(f"chapter {row['id']} (unavailable)")
-            continue
-        res = _scan_one_cbz(f"chapter {row['id']}", cbz, layout, badge, pads)
-        if res is None:
-            skipped.append(f"chapter {row['id']} (unreadable)")
-            continue
-        hits, rej, violation = res
-        open_checked += 1
-        open_hits += hits
-        open_rejected += rej
-        if violation is not None:
-            stage2_failures.append(violation)
-
-    for row in pub_rows:
-        cbz = _published_cbz(cfg, row)
-        if cbz is None:
-            skipped.append(f"published file {row['id']} (unavailable)")
-            continue
-        res = _scan_one_cbz(f"published file {row['id']}", cbz, layout, badge, pads)
-        if res is None:
-            skipped.append(f"published file {row['id']} (unreadable)")
-            continue
-        hits, rej, violation = res
-        pub_checked += 1
-        pub_hits += hits
-        pub_rejected += rej
-        if hits > 0:
-            matched_pub_ids.append(int(row["id"]))
-        if violation is not None:
-            stage2_failures.append(violation)
-
-    return _CheckSummary(
-        open_checked,
-        open_hits,
-        open_rejected,
-        pub_checked,
-        pub_hits,
-        pub_rejected,
-        matched_pub_ids,
-        stage2_failures,
-        skipped,
+    return scan_series_cbzs(
+        cfg,
+        open_rows,
+        pub_rows,
+        lambda label, cbz: _scan_one_cbz(label, cbz, layout, badge, pads),
     )
 
 
@@ -819,7 +931,7 @@ class _Plan(NamedTuple):
     own: badges.Match
     unit_im: Image.Image
     context_im: Image.Image
-    summary: _CheckSummary | None
+    summary: CheckSummary | None
     credits: list[staff_credits.CreditRun]
     digest: str
 
@@ -831,19 +943,7 @@ class _Plan(NamedTuple):
 def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan:
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
-        open_rows: list[db.Row] = []
-        pub_rows: list[db.Row] = []
-        if run_check:
-            open_rows = conn.execute(
-                """SELECT id, content_digest, download_path FROM chapter
-                WHERE series_id = %s AND status <> 'done' ORDER BY id""",
-                (inp.series["id"],),
-            ).fetchall()
-            pub_rows = conn.execute(
-                "SELECT id, original, library_path FROM published_file WHERE series_id = %s AND state = 'confirmed'"
-                " ORDER BY id",
-                (inp.series["id"],),
-            ).fetchall()
+        open_rows, pub_rows = load_series_chapters(conn, inp.series["id"]) if run_check else ([], [])
     cbz = _chapter_cbz(cfg, inp.chapter)
     if cbz is None:
         msg = f"chapter {args.chapter}: no usable download or retention original on this machine"
@@ -914,22 +1014,7 @@ def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
         ),
     ]
     if plan.summary is not None:
-        s = plan.summary
-        pub_list = f" [{', '.join(map(str, s.matched_pub_ids))}]" if s.matched_pub_ids else ""
-        lines.extend(
-            [
-                (
-                    f"open chapters: checked {s.open_checked}, {s.open_hits} clean hit(s),"
-                    f" {s.open_rejected} non-blank skipped"
-                ),
-                (
-                    f"published files: checked {s.pub_checked}, {s.pub_hits} clean hit(s){pub_list},"
-                    f" {s.pub_rejected} non-blank skipped"
-                ),
-            ]
-        )
-        lines.extend(f"stage 2 refused: {fail}" for fail in s.stage2_failures)
-        lines.extend(f"skipped: {skip}" for skip in s.skipped)
+        lines.extend(summary_lines(plan.summary))
     lines.extend(
         f"warning: official staff credit at canvas rows {cr.start}:{cr.end} ({', '.join(cr.roles)})"
         for cr in plan.credits
@@ -948,6 +1033,8 @@ def _save_preview(cfg: config.Config, args: CutArgs, plan: _Plan) -> Path:
 def propose(cfg: config.Config, args: CutArgs) -> list[str]:
     """Propose a remembered cut decision, writing only its preview sheet; return lines with its digest."""
     plan = _plan(cfg, args)
+    if plan.summary is not None:
+        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, plan.summary.matched_pub_ids)
     out = _save_preview(cfg, args, plan)
     return [
         *_summary_lines(plan, args),
@@ -976,6 +1063,7 @@ def _write_cut(
     conn: db.Connection,
     args: CutArgs,
     plan: _Plan,
+    matched_pub_ids: Sequence[int],
 ) -> tuple[int, list[str]]:
     inp = plan.inputs
     key = badges.search_key(plan.badge)
@@ -1017,6 +1105,7 @@ def _write_cut(
                 act_id=act,
             )
             decision_id = require_written(args.chapter, res)
+            reached = reach.record_for_files(conn, matched_pub_ids, decision_id)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.series["id"],))
     except BaseException:
         shutil.rmtree(written, ignore_errors=True)
@@ -1025,7 +1114,10 @@ def _write_cut(
         *_summary_lines(plan, args),
         f"chapter {args.chapter} page {plan.page}: cut decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
-        f"the series' chapters at junk are scanned again; published files: rewrite sweep {inp.series['id']}",
+        (
+            f"the series' chapters at junk are scanned again; published files: "
+            f"{reached} added to reach (junk reach --series {inp.series['id']})"
+        ),
     ]
 
 
@@ -1040,7 +1132,15 @@ def record(
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
         raise workflow.Refused(msg)
-    return _write_cut(cfg, conn, args, plan)
+    matched = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+    if matched is None:
+        with db.read_only_snapshot(cfg) as ro:
+            open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
+        summary = _run_two_stage_check(
+            cfg, open_rows, pub_rows, plan.inputs.layout, (plan.badge, (plan.pad_top, plan.pad_bottom))
+        )
+        matched = summary.matched_pub_ids
+    return _write_cut(cfg, conn, args, plan, matched)
 
 
 def apply_if_clean(
@@ -1050,7 +1150,9 @@ def apply_if_clean(
 ) -> tuple[int | None, list[str]]:
     """Check and record immediately when clean (0 stage-2 failures, 0 staff-credit warnings); else print proposal."""
     plan = _plan(cfg, args)
+    matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if not plan.clean:
+        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, matched)
         out = _save_preview(cfg, args, plan)
         return None, [
             *_summary_lines(plan, args),
@@ -1058,4 +1160,4 @@ def apply_if_clean(
             "--apply-if-clean did not record: resolve warnings/failures or record manually with --record DIGEST",
             f"digest: {plan.digest}",
         ]
-    return _write_cut(cfg, conn, args, plan)
+    return _write_cut(cfg, conn, args, plan, matched)

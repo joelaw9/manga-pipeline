@@ -6,8 +6,8 @@ from contextlib import closing
 import numpy as np
 import pytest
 
-from manga_pipeline import db, images
-from manga_pipeline.junk import badges, decision_store, keys, marks, ml_scorer
+from manga_pipeline import db, edit, images
+from manga_pipeline.junk import badges, decision_store, dossier_store, keys, marks, ml_scorer, redecide
 from manga_pipeline.junk.decision_store import (
     DecisionWrite,
     KeySpec,
@@ -702,3 +702,158 @@ def test_agreement_boundaries_and_short_content_dissenter(tmp_path):
         with db.transaction(conn):
             decision_store.set_reviewed(conn, own_id, on=True)
         assert "reviewed" in decision_store.index(conn).by_id[own_id].tags
+
+
+@budget(load="db")
+def test_set_infill_toggles_via_undoable_act_and_refuses_invalid(tmp_path):
+    cfg = site_cfg(tmp_path)
+    arr = np.full((60, 60, 3), 255, np.uint8)
+    arr[10:50, 10:50] = 20
+    tpl = badges.make(arr, (0, 0, 60, 60), 800, None)
+    tpl_key = badges.search_key(tpl)
+    paint_geom = '{"kind":"paint","fill":null,"shape":false,"infill":true}'
+    cut_geom = '{"kind":"cut","pad_top":0,"pad_bottom":0}'
+
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            at = db.now(conn)
+            act0 = decision_store.new_act(conn, "junk blank", at)
+            paint_id = decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "junk",
+                    "human",
+                    at,
+                    (KeySpec("template", tpl_key),),
+                    found_by="search",
+                    geometry=paint_geom,
+                ),
+                act_id=act0,
+            ).decision_id
+            cut_arr = np.full((60, 60, 3), 255, np.uint8)
+            cut_arr[15:45, 15:45] = 40
+            cut_tpl = badges.make(cut_arr, (0, 0, 60, 60), 800, None)
+            cut_id = decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "junk",
+                    "human",
+                    at,
+                    (KeySpec("template", badges.search_key(cut_tpl)),),
+                    found_by="search",
+                    geometry=cut_geom,
+                ),
+                act_id=act0,
+            ).decision_id
+            ml_id = decision_store.upsert(
+                conn,
+                DecisionWrite("s1", "junk", "ml", at, (KeySpec("signature", _sig(0x1111_2222_3333_4444, aspect=0.7)),)),
+            ).decision_id
+            spot_id = decision_store.upsert(
+                conn,
+                DecisionWrite("s1", "junk", "human", at, (KeySpec("template", _spot_key(5)),), found_by="spot"),
+            ).decision_id
+        assert paint_id is not None
+        assert cut_id is not None
+        assert ml_id is not None
+        assert spot_id is not None
+
+        with db.transaction(conn):
+            act1 = decision_store.new_act(conn, "disable infill", db.now(conn))
+            assert decision_store.set_infill(conn, paint_id, on=True, act_id=act1) == paint_id
+            new_id = decision_store.set_infill(conn, paint_id, on=False, act_id=act1)
+        assert new_id != paint_id
+        old_row = decision_store.get(conn, paint_id)
+        new_row = decision_store.get(conn, new_id)
+        assert old_row is not None
+        assert not old_row.active
+        assert old_row.retired_by == act1
+        assert new_row is not None
+        assert new_row.active
+        assert not decision_store.infill_enabled(new_row)
+        assert decision_store.keys_of(conn, new_id) == [KeySpec("template", tpl_key)]
+        assert (
+            not decision_store.Decisions(conn, "s1")
+            .search_templates()[decision_store.search_template_id(tpl_key)]
+            .infill
+        )
+
+        # Refusals on inactive, cut, ml, spot.
+        with db.transaction(conn):
+            act_bad = decision_store.new_act(conn, "bad", db.now(conn))
+            for bad_id, match in (
+                (paint_id, "not active"),
+                (cut_id, "cut template"),
+                (ml_id, "ml decision"),
+                (spot_id, "not a search"),
+            ):
+                with pytest.raises(ValueError, match=match):
+                    decision_store.set_infill(conn, bad_id, on=False, act_id=act_bad)
+
+        # Undo restores infill=True cleanly.
+        undo_act = redecide.undo(conn, act1, db.now(conn))
+        assert undo_act != act1
+        restored = decision_store.get(conn, paint_id)
+        assert restored is not None
+        assert restored.active
+        assert decision_store.infill_enabled(restored)
+
+
+@budget(load="db")
+def test_infilled_judged_unit_writes_infill_audit_row(tmp_path):
+    cfg = site_cfg(tmp_path)
+    arr = np.full((60, 60, 3), 255, np.uint8)
+    arr[10:50, 10:50] = 20
+    tpl_key = badges.search_key(badges.make(arr, (0, 0, 60, 60), 800, None))
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            at = db.now(conn)
+            act0 = decision_store.new_act(conn, "junk blank", at)
+            paint_id = decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "junk",
+                    "human",
+                    at,
+                    (KeySpec("template", tpl_key),),
+                    found_by="search",
+                    geometry='{"kind":"paint","fill":null,"shape":false,"infill":true}',
+                ),
+                act_id=act0,
+            ).decision_id
+            assert paint_id is not None
+            did = dossier_store.save_dossier(
+                conn,
+                dossier_store.DossierDraft(
+                    series_key="s1",
+                    chapter_id=None,
+                    content_digest="abc",
+                    decided_at=db.now(conn),
+                    rounds=1,
+                    units=1,
+                    proposals=1,
+                    natures={"junk": 1},
+                    resolutions={"infilled": 1},
+                    segment_version=1,
+                    ocr_version=None,
+                    document={"edit": {"version": edit.EDIT_VERSION, "ops": []}},
+                    judged_units=(
+                        dossier_store.JudgedUnitDraft(
+                            unit_no=0,
+                            key_kind="template",
+                            key_value=decision_store.search_template_id(tpl_key),
+                            nature="junk",
+                            determiner="human",
+                            decision_id=paint_id,
+                            resolution="infilled",
+                        ),
+                    ),
+                    infill_audits=(dossier_store.InfillAuditDraft(0, paint_id, "infill-audit/d1-0"),),
+                ),
+            )
+        audits = dossier_store.load_infill_audits(conn, did)
+        assert len(audits) == 1
+        assert (audits[0].decision_id, audits[0].images, audits[0].answer) == (paint_id, "infill-audit/d1-0", None)

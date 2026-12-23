@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import cli, config, db, workflow
-from manga_pipeline.junk import badges, cut, decision_store, ocr, question_store, staff_credits
+from manga_pipeline.junk import badges, cut, decision_store, ocr, question_store, reach, staff_credits
 
 from tests.builders import config_file
 from tests.test_junk_stage import Site
@@ -409,3 +409,67 @@ def test_exact_template_key_collision_with_paint_refuses_cleanly(site, run):
     assert after_dirs == before_dirs, "refused write must clean up its decided/ folder"
     with closing(db.connect(site.cfg)) as conn:
         assert db.one_row(conn, "SELECT count(*) FROM act")[0] == 1, "no orphan act committed"
+
+
+@budget(load="db", seconds=30)
+def test_cut_caches_published_scan_populates_reach_and_rescans_on_miss(site, run, monkeypatch):
+    p0 = _banner_page(height=1800, y=100, banner_h=80, seed=81)
+    ch = _download_chapter(site, _cbz([p0]), series="Long", layout="strip", number=2)
+    pub_id = _publish_cbz(site, "Long", _cbz([p0]), name="ch001.cbz")
+
+    pub_scans = []
+    real_scan = cut.scan_series_cbzs
+
+    def spy_scan(cfg, open_rows, pub_rows, scan_one):
+        def wrapped(label, cbz):
+            if label.startswith("published file"):
+                pub_scans.append(label)
+            return scan_one(label, cbz)
+
+        return real_scan(cfg, open_rows, pub_rows, wrapped)
+
+    monkeypatch.setattr(cut, "scan_series_cbzs", spy_scan)
+
+    code, out, err = run("junk", "cut", str(ch), "100:180")
+    assert code == 0, err
+    digest = _digest(out)
+    assert len(pub_scans) == 2, f"propose scans both published files once: {pub_scans}"
+
+    code, out, err = run("junk", "cut", str(ch), "100:180", "--record", digest)
+    assert code == 0, err
+    assert "junk reach --series" in out
+    assert len(pub_scans) == 2, f"record must reuse proposal cache (0 extra published scans): {pub_scans}"
+
+    with closing(db.connect(site.cfg)) as conn:
+        reach_rows = conn.execute(
+            "SELECT published_file_id, decision_id FROM reach ORDER BY published_file_id"
+        ).fetchall()
+        assert [int(r[0]) for r in reach_rows] == [pub_id]
+        did = int(reach_rows[0][1])
+        with db.transaction(conn):
+            assert reach.record_for_files(conn, [int(r[0]) for r in reach_rows], did) == 0
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 1
+
+    # Cache-miss fallback: delete cache file and verify record re-scans cleanly.
+    p1 = _banner_page(height=1800, y=100, banner_h=80, seed=82)
+    ch2 = _download_chapter(site, _cbz([p1]), series="Miss", layout="strip", number=2)
+    _publish_cbz(site, "Miss", _cbz([p1]), name="ch001.cbz")
+    pub_scans.clear()
+    code, out, err = run("junk", "cut", str(ch2), "100:180")
+    assert code == 0, err
+    digest2 = _digest(out)
+    assert len(pub_scans) == 2
+    cache_file = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR / f"{digest2}.json"
+    assert cache_file.is_file()
+    cache_file.unlink()
+
+    code, out, err = run("junk", "cut", str(ch2), "100:180", "--record", digest2)
+    assert code == 0, err
+    assert len(pub_scans) == 4, f"cache miss must re-scan published files: {pub_scans}"
+    with closing(db.connect(site.cfg)) as conn:
+        miss_sid = db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'Miss'")[0]
+        sql_cnt = (
+            "SELECT count(*) FROM reach r JOIN published_file pf ON pf.id = r.published_file_id WHERE pf.series_id = %s"
+        )
+        cnt = db.one_row(conn, sql_cnt, (miss_sid,))[0]
+    assert cnt == 1
