@@ -47,7 +47,7 @@ RECURRING_MIN = 3
 BESIDE_HEIGHT_MAX = 200  # px at ocr.WIDTH (1000)
 BESIDE_GAP_MAX = 80  # px at ocr.WIDTH (1000)
 SEMANTIC_BLOCK_MAX_PX = ml_scorer.SEMANTIC_BLOCK_MAX_PX
-MAX_CONVERGE_ROUNDS = 3
+MAX_CONVERGE_ROUNDS = 6
 
 REASON_NEAR = "near"
 REASON_RECURRING = "recurring"
@@ -901,9 +901,8 @@ def _collect_needed_evidence(
     reasons: Mapping[int, list[str]],
     evidence: dict[int, UnitEvidence],
     skipped_ocr: set[int],
-) -> bool:
+) -> None:
     """Extract/re-extract evidence for needing units whose mask set changed, plus undecided spots."""
-    changed = False
     for u in units:
         uid = u["id"]
         if not (u["zone"] != "body" or u["page_end"] is not None or uid in reasons):
@@ -917,14 +916,11 @@ def _collect_needed_evidence(
         if cached is not None and cached.masked_ids == mask_ids:
             continue
         evidence[uid] = _extract_unit_evidence(ctx, u, mask_ids)
-        changed = True
     for s in ctx.lookup.extras.spots:
         sid = s["id"]
         if sid in ctx.lookup.judgements or sid in evidence:
             continue
         evidence[sid] = _extract_spot_evidence(ctx, s)
-        changed = True
-    return changed
 
 
 def _merge_prior(
@@ -1014,7 +1010,7 @@ def run(
         skipped_ocr = set()
         reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
         ctx = _EvidenceContext(cv, by_id, lookup, opts, render_cache, native_cache)
-        ev_changed = _collect_needed_evidence(ctx, units, reasons, evidence, skipped_ocr)
+        _collect_needed_evidence(ctx, units, reasons, evidence, skipped_ocr)
         wordings = {uid: (ev.wording, ev.unit_height) for uid, ev in evidence.items() if ev.wording is not None}
         new_judgements = _merge_prior(
             propose_lookup.lookup_units(units, lookup.extras, decisions, wordings=wordings),
@@ -1028,7 +1024,8 @@ def run(
         lookup = propose_lookup.LookupResult(
             new_judgements, lookup.margined_leaves, lookup.parent_of, lookup.members_of, lookup.extras, new_repeating
         )
-        if not ev_changed and not j_changed:
+        # Unchanged lookup guarantees identical _cheap_reasons and _masked_junk_ids, so another round is a no-op.
+        if not j_changed:
             converged = True
             break
 
