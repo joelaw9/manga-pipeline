@@ -448,3 +448,107 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
             resolve_run.run(fail_cfg, conn)
         assert (workflow.get_meta(conn, "junk-resolve.last_result") or "").startswith("error:")
         assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE status = 'needs_human'")[0] == 0
+
+
+@budget(load="db")
+def test_worklist_prefers_active_decision_and_refuses_unadmitted_scope(site, tmp_path, monkeypatch):
+    base_sig = images.signature(Image.fromarray(_banner_page()))
+    sig_a = images.sig_to_str(base_sig)
+    sig_b = _sig_with_flip(base_sig, bits=1)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid, pf_old, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
+        _, pf_new, _ = _seed_series_and_file(conn, site.cfg, series_key="Beta")
+        conn.execute("UPDATE published_file SET series_id = %s WHERE id = %s", (sid, pf_new))
+        ident2 = json.dumps(["", None, None, "2", ""])
+        conn.execute("UPDATE published_file SET identity = %s WHERE id = %s", (ident2, pf_new))
+
+        dec_retired = _seed_decision(conn, "Alpha", sig_a, nature="contains junk", determiner="claude")
+        ret_act = decision_store.new_act(conn, "retire", db.now(conn))
+        conn.execute("UPDATE decision SET retired_by = %s, active = FALSE WHERE id = %s", (ret_act, dec_retired))
+        dec_active = _seed_decision(conn, "Alpha", sig_b, nature="contains junk", determiner="claude")
+        _seed_dossier_with_kept(conn, "Alpha", pf_old, "signature", sig_a, decision_id=dec_retired)
+        _seed_dossier_with_kept(conn, "Alpha", pf_new, "signature", sig_b, decision_id=dec_active)
+        items = resolver_store.worklist(conn)
+        assert len(items) == 1
+        assert items[0].decision_id == dec_active
+        assert items[0].sample_file_id == pf_new
+
+        conn.execute(
+            "INSERT INTO series (name, rules_key, folder, origin, status) VALUES ('Unadm', NULL, 'u', 'new', 'ok')"
+        )
+        unadm_sid = int(db.one_row(conn, "SELECT id FROM series WHERE name = 'Unadm'")[0])
+        now = db.now(conn)
+        ch_id = int(
+            db.one_row(
+                conn,
+                "INSERT INTO chapter (series_id, kind, identity, stage, status, attempts, discovered_at, updated_at)"
+                " VALUES (%s, 'download', '[]', 'discover', 'ready', 0, %s, %s) RETURNING id",
+                (unadm_sid, now, now),
+            )[0]
+        )
+
+    resolve_dir = tmp_path / "resolve-r1"
+    resolver_store.write_scope(resolve_dir, "r1", ["Alpha"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+    with pytest.raises(workflow.Refused, match="outside resolver session"):
+        inspect_pages.inspect_chapter(site.cfg, ch_id, None)
+
+
+@budget(load="db")
+def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, monkeypatch):
+    base_sig = images.signature(Image.fromarray(_banner_page()))
+    sig_a = images.sig_to_str(base_sig)
+    cand_root = config.abs_path(site.cfg["paths"]["candidates"])
+    outside = cand_root / "q-outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "unit.png").write_bytes(b"png")
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, pf_a, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
+        dec_a = _seed_decision(conn, "Alpha", sig_a, nature="contains junk", determiner="claude")
+        conn.execute("UPDATE decision SET images = 'q-outside' WHERE id = %s", (dec_a,))
+        _seed_dossier_with_kept(conn, "Alpha", pf_a, "signature", sig_a, decision_id=dec_a)
+        _, pf_g1, _ = _seed_series_and_file(conn, site.cfg, series_key="Gamma")
+        tiles, aspect = base_sig
+        distinct_sigs = [images.sig_to_str(((tiles[0] ^ (0xFF << (8 * k)), *tiles[1:]), aspect)) for k in range(1, 4)]
+        _seed_dossier_with_kept(conn, "Gamma", pf_g1, "signature", distinct_sigs[0])
+        for k, esig in enumerate(distinct_sigs[1:], 2):
+            pf_cur = db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+                   VALUES ((SELECT id FROM series WHERE rules_key = 'Gamma'), %s, %s, 'confirmed', 'pipeline')
+                   RETURNING id""",
+                (json.dumps(["", None, None, str(k), ""]), f"library/Gamma/ch{k}.cbz"),
+            )[0]
+            _seed_dossier_with_kept(conn, "Gamma", int(pf_cur), "signature", esig)
+
+    seen_calls: list[review_run.Call] = []
+    monkeypatch.setattr(
+        review_run,
+        "launch",
+        lambda call: (seen_calls.append(call), review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok"))[1],
+    )
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    run_cfg["junk"]["review_batch"] = 3
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        assert len(seen_calls) == 1
+        assert seen_calls[0].timeout_s == resolve_run.RESOLVE_TIMEOUT_S
+        assert resolve_run.RESOLVE_TIMEOUT_S > review_run.TIMEOUT_S
+        assert "q-outside" not in seen_calls[0].manifest
+        assert seen_calls[0].manifest.count("series=Alpha") == 1
+        assert seen_calls[0].manifest.count("series=Gamma") == 2
+
+    with closing(db.connect(run_cfg)) as conn, db.transaction(conn):
+        conn.execute("DELETE FROM resolver_attempt")
+
+    def _boom(_cfg, _name):
+        svc = "share"
+        raise workflow.Unreachable(svc, "down")
+
+    monkeypatch.setattr(question_store, "kept_images", _boom)
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)  # must NOT raise ReviewError
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"

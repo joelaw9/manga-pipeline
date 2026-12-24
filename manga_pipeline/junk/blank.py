@@ -212,14 +212,14 @@ class _Pages(NamedTuple):
     laid: list[strip.LaidPage]
 
 
-def _decode(chapter: db.Row, raw: bytes) -> np.ndarray:
+def _decode(label: str, raw: bytes) -> np.ndarray:
     """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
     try:
         return np.asarray(images.open_flat(raw)[0].convert("RGB"))
     except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
-        msg = f"chapter {chapter['id']}: cannot decode a page ({e})"
+        msg = f"{label}: cannot decode a page ({e})"
         raise workflow.Refused(msg) from None
 
 
@@ -247,14 +247,15 @@ def _pages(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, i
 
 def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
     """Return content page index in `pages`, box, and shape points in that page's pixels."""
+    label = cut.target_label(args.chapter, is_file=args.is_file)
     x0, y0, x1, y1 = args.box
     if args.page is not None:
         if args.page not in pages.indexes:
-            msg = f"chapter {args.chapter}: page {args.page} is no content page (0..{max(pages.indexes)}, covers aside)"
+            msg = f"{label}: page {args.page} is no content page (0..{max(pages.indexes)}, covers aside)"
             raise workflow.Refused(msg)
         return pages.indexes.index(args.page), args.box, args.points
     if x1 > pages.width:
-        msg = f"chapter {args.chapter}: columns {x0}:{x1} pass the strip's width {pages.width}"
+        msg = f"{label}: columns {x0}:{x1} pass the strip's width {pages.width}"
         raise workflow.Refused(msg)
     for n, lp in enumerate(pages.laid):
         if lp["top"] <= y0 and y1 <= lp["top"] + lp["th"]:
@@ -275,7 +276,8 @@ def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
                 ),
                 (),
             )
-    msg = f"chapter {args.chapter}: rows {y0}:{y1} do not lie inside 1 page of the strip: name CHAPTER:PAGE"
+    noun = "FILE" if args.is_file else "CHAPTER"
+    msg = f"{label}: rows {y0}:{y1} do not lie inside 1 page of the strip: name {noun}:PAGE"
     raise workflow.Refused(msg)
 
 
@@ -411,9 +413,10 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
             if drow is not None and drow[0]:
                 db_digest = str(drow[0])
     cbz_path, pages = _pages(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
-    content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz_path) or "")
+    with workflow.share_errors():
+        content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz_path) or "")
     n, box, points = _on_page(args, pages)
-    rgb = _decode(inp.chapter, pages.raws[n])
+    rgb = _decode(label, pages.raws[n])
     try:
         badge = (
             badges.make_shape(rgb, points, pages.width, args.fill)
@@ -428,7 +431,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     found: list[badges.Finds] = []
     tiles: list[tuple[str, Image.Image]] = []
     for i, r in enumerate(pages.raws):
-        page_rgb = rgb if i == n else _decode(inp.chapter, r)
+        page_rgb = rgb if i == n else _decode(label, r)
         found.append(badges.find(page_rgb, [badge], pages.width))
         own_page = pages.indexes[i]
         tiles.extend(
@@ -697,7 +700,7 @@ def _write_blank(
                 ),
                 act_id=act,
             )
-            decision_id = cut.require_written(args.chapter, res)
+            decision_id = cut.require_written(args.chapter, res, is_file=args.is_file)
             reached = reach.record_for_files(conn, matched, decision_id)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.chapter["series_id"],))
     except BaseException:

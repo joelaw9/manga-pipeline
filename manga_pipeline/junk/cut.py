@@ -242,11 +242,11 @@ def _read_cbz(cbz: Path) -> _CbzPages | None:
     return _CbzPages(content, names, raws, sizes, width)
 
 
-def require_written(chapter_id: int, res: decision_store.UpsertResult) -> int:
+def require_written(target_id: int, res: decision_store.UpsertResult, *, is_file: bool = False) -> int:
     """Return the written decision id, or raise `workflow.Refused` if an existing owner kept the exact template key."""
     if res.decision_id is None:
         kept = ", ".join(map(str, res.kept_decision_ids))
-        msg = f"chapter {chapter_id}: decision {kept} already owns this exact template key"
+        msg = f"{target_label(target_id, is_file=is_file)}: decision {kept} already owns this exact template key"
         raise workflow.Refused(msg)
     return res.decision_id
 
@@ -292,7 +292,8 @@ def _build_extracted_canvas(
     return cv, paths, names, sizes
 
 
-def _published_file_for_chapter(conn: db.Connection, chapter: db.Row) -> db.Row | None:
+def published_file_for_chapter(conn: db.Connection, chapter: db.Row) -> db.Row | None:
+    """Return the confirmed `published_file` for `chapter` (prefer `published_file_id`, else newest dossier link)."""
     pf_id = chapter["published_file_id"]
     if pf_id is not None:
         row = conn.execute(
@@ -345,7 +346,7 @@ def load_target(
             "SELECT s.*, sc.layout FROM series s LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s",
             (chapter["series_id"],),
         )
-        pub_fallback = _published_file_for_chapter(conn, chapter)
+        pub_fallback = published_file_for_chapter(conn, chapter)
         target = chapter
     if not series["rules_key"]:
         msg = f"{label}: series {series['id']} has no folder yet: {verb} once it is admitted"
@@ -1137,7 +1138,8 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
     if pages is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
-    content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz) or "")
+    with workflow.share_errors():
+        content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz) or "")
     with workspace(cfg) as work:
         cv, _, _, _ = _build_extracted_canvas(work, target_tag(args.chapter, is_file=args.is_file), pages, inp.layout)
         lp, y0, y1, nbox = _map_cut(cv, args)
@@ -1294,7 +1296,7 @@ def _write_cut(
                 ),
                 act_id=act,
             )
-            decision_id = require_written(args.chapter, res)
+            decision_id = require_written(args.chapter, res, is_file=args.is_file)
             reached = reach.record_for_files(conn, matched_pub_ids, decision_id)
             conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.series["id"],))
     except BaseException:

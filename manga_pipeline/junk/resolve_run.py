@@ -24,7 +24,7 @@ from typing import NamedTuple
 
 import yaml
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, workflow
 from manga_pipeline.junk import question_store, resolver_store, review_run
 
 log = logging.getLogger(__name__)
@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 PROMPT = Path(__file__).with_name("resolve_prompt.md")
 SCRATCH = "junk-resolve"
 OWNER = "junk-resolve"
+RESOLVE_TIMEOUT_S = 3 * 3600  # under systemd TimeoutStartSec=4h; covers large-series pre-store checks (OP26)
 
 
 def child_env(
@@ -104,29 +105,40 @@ def _select_batch(conn: db.Connection, cfg: config.Config) -> list[resolver_stor
             break
         if len(rows) <= room:
             out.extend(rows)
-        elif len(rows) > batch:
+        else:
             out.extend(rows[:room])
             break
     return out
 
 
+def _decided_image_dir(cfg: config.Config, name: str | None) -> Path | None:
+    if not name:
+        return None
+    kept = question_store.kept_images(cfg, name)
+    if kept == "none":
+        return None
+    dec_dir = Path(kept).resolve()
+    allowed_root = (config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED).resolve()
+    return dec_dir if dec_dir.is_relative_to(allowed_root) else None
+
+
 def _build_manifest(cfg: config.Config, items: Sequence[resolver_store.WorklistItem]) -> str:
     lines = ["## Worklist items to resolve", ""]
-    for idx, it in enumerate(items, 1):
-        dec_s = str(it.decision_id) if it.decision_id is not None else "none"
-        ch_s = str(it.sample_chapter_id) if it.sample_chapter_id is not None else "none"
-        files_s = ",".join(map(str, it.file_ids[:10]))
-        lines.append(
-            f"item {idx}\tseries={it.series_key} ({it.series_name})\tfile={it.sample_file_id}\tchapter={ch_s}"
-            f"\tkey_kind={it.key_kind}\tnature={it.nature}\tdeterminer={it.determiner}"
-            f"\tdecision_id={dec_s}\tunits={it.unit_count}\tfiles={files_s}"
-        )
-        if it.note:
-            lines.append(f"  note: {it.note}")
-        if it.decision_images and (kept := question_store.kept_images(cfg, it.decision_images)) != "none":
-            dec_dir = Path(kept)
-            lines.append(f"  decided_unit: {dec_dir / 'unit.png'}")
-            lines.append(f"  decided_context: {dec_dir / 'context.png'}")
+    with workflow.share_errors():
+        for idx, it in enumerate(items, 1):
+            dec_s = str(it.decision_id) if it.decision_id is not None else "none"
+            ch_s = str(it.sample_chapter_id) if it.sample_chapter_id is not None else "none"
+            files_s = ",".join(map(str, it.file_ids[:10]))
+            lines.append(
+                f"item {idx}\tseries={it.series_key} ({it.series_name})\tfile={it.sample_file_id}\tchapter={ch_s}"
+                f"\tkey_kind={it.key_kind}\tnature={it.nature}\tdeterminer={it.determiner}"
+                f"\tdecision_id={dec_s}\tunits={it.unit_count}\tfiles={files_s}"
+            )
+            if it.note:
+                lines.append(f"  note: {it.note}")
+            if (dec_dir := _decided_image_dir(cfg, it.decision_images)) is not None:
+                lines.append(f"  decided_unit: {dec_dir / 'unit.png'}")
+                lines.append(f"  decided_context: {dec_dir / 'context.png'}")
     return "\n".join(lines)
 
 
@@ -158,7 +170,7 @@ class _SessionCtx(NamedTuple):
     scope_items: Sequence[resolver_store.ScopeItem]
 
 
-def _run_session(cfg: config.Config, session: _SessionCtx) -> tuple[str, bool]:
+def _run_session(cfg: config.Config, session: _SessionCtx) -> tuple[str, bool, bool]:
     items, folder, resolve_id, resolve_dir, scope_items = session
     folder.mkdir(parents=True, exist_ok=True)
     resolve_dir.mkdir(parents=True, exist_ok=True)
@@ -171,10 +183,17 @@ def _run_session(cfg: config.Config, session: _SessionCtx) -> tuple[str, bool]:
         cmd = command(cfg, prefix, resolve_dir)
         env = child_env(cfg["junk"]["claude_token"], resolve_id, resolve_dir)
     except review_run.ReviewError as e:
-        return f"error: {e}", False
-    manifest = _build_manifest(cfg, items)
-    outcome = review_run.launch(review_run.Call(cmd, env, PROMPT, prefix, resolve_id, manifest, folder, resolve_dir))
-    return outcome.status, outcome.ran
+        return f"error: {e}", False, False
+    try:
+        manifest = _build_manifest(cfg, items)
+    except workflow.Unreachable as e:
+        log.warning("junk resolve: unreachable (%s), session ended", e)
+        return f"unreachable: {e.service}", False, True
+    call = review_run.Call(
+        cmd, env, PROMPT, prefix, resolve_id, manifest, folder, resolve_dir, timeout_s=RESOLVE_TIMEOUT_S
+    )
+    outcome = review_run.launch(call)
+    return outcome.status, outcome.ran, False
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:
@@ -199,14 +218,13 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         resolver_store.ScopeItem(idx, it.series_key, it.key_kind, it.key_value, it.decision_id)
         for idx, it in enumerate(items, 1)
     ]
-    result, terminated, ok = "error: not run", False, False
+    result, unreachable, terminated, ok = "error: not run", False, False, False
     try:
-        result, _ran = _run_session(cfg, _SessionCtx(items, folder, resolve_id, resolve_dir, scope_items))
+        result, _ran, unreachable = _run_session(cfg, _SessionCtx(items, folder, resolve_id, resolve_dir, scope_items))
     except SystemExit:
         terminated = True
         raise
     finally:
-        shutil.rmtree(resolve_dir, ignore_errors=True)
         shutil.rmtree(folder, ignore_errors=True)
         if not terminated:
             ok = result.startswith("ok")
@@ -218,6 +236,6 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
                 [("last_end", end), ("last_result", result)] + ([("last_success", end)] if ok else []),
                 clear_first_start=ok,
             )
-            log.info("junk resolve %s: %s; %d item(s)", resolve_id, result, len(items))
-    if not ok:
+        log.info("junk resolve %s: %s; %d item(s)", resolve_id, "terminated" if terminated else result, len(items))
+    if not unreachable and not ok:
         raise review_run.ReviewError(result)

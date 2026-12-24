@@ -20,7 +20,7 @@ from typing import NamedTuple
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
-from manga_pipeline.junk import decision_store, groups, question_store, resolver_store, review, scan_store
+from manga_pipeline.junk import cut, decision_store, groups, question_store, resolver_store, review, scan_store
 from manga_pipeline.stages import junk as junk_stage
 
 SCRATCH = "junk-inspect"
@@ -58,25 +58,6 @@ def _usable_local(cfg: config.Config, stored: str | None) -> Path | None:
         return None
     local = config.to_local(cfg, stored)
     return local if errors.exists(local) else None
-
-
-def _published_file_for_chapter(conn: db.Connection, chapter: db.Row) -> db.Row | None:
-    pf_id = chapter["published_file_id"]
-    if pf_id is not None:
-        row = conn.execute(
-            "SELECT id, original, library_path FROM published_file WHERE id = %s AND state = 'confirmed'",
-            (pf_id,),
-        ).fetchone()
-        if row is not None:
-            return row
-    return conn.execute(
-        """SELECT pf.id, pf.original, pf.library_path
-           FROM published_file pf
-           JOIN dossier d ON d.id = pf.junk_dossier
-           WHERE pf.state = 'confirmed' AND d.chapter_id = %s
-           ORDER BY pf.id DESC LIMIT 1""",
-        (chapter["id"],),
-    ).fetchone()
 
 
 def _find_cbz(cfg: config.Config, row: db.Row, pub_fallback: db.Row | None = None) -> Path | None:
@@ -229,10 +210,9 @@ def inspect_chapter(cfg: config.Config, chapter_id: int, page: int | None, revie
             raise workflow.Refused(msg)
         series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
         review.check_series_in_scope(conn, series, f"chapter {chapter_id}", review_id)
-        if series["rules_key"]:
-            resolver_store.check_series_in_scope(decision_store.series_key(series))
+        resolver_store.check_series_in_scope(series["rules_key"])
         by_page = _open_questions_by_page(cfg, conn, series, chapter)
-        pub_fallback = _published_file_for_chapter(conn, chapter)
+        pub_fallback = cut.published_file_for_chapter(conn, chapter)
     cbz = _find_cbz(cfg, chapter, pub_fallback)
     if cbz is None:
         msg = f"chapter {chapter_id}: no usable download, retention original, or published file found"
@@ -254,8 +234,7 @@ def inspect_file(cfg: config.Config, file_id: int, page: int | None, review_id: 
             raise workflow.Refused(msg)
         series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (pub["series_id"],))
         review.check_series_in_scope(conn, series, f"file {file_id}", review_id)
-        if series["rules_key"]:
-            resolver_store.check_series_in_scope(decision_store.series_key(series))
+        resolver_store.check_series_in_scope(series["rules_key"])
     cbz = _usable_local(cfg, pub["original"]) or _usable_local(cfg, pub["library_path"])
     if cbz is None:
         msg = f"file {file_id}: no usable original or library file found"

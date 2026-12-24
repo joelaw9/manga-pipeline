@@ -182,7 +182,7 @@ def read_scope(resolve_dir: Path) -> Scope:
     return Scope(resolve_id, parsed_keys, parsed_items)
 
 
-def check_series_in_scope(series_key: str, environ: Mapping[str, str] | None = None) -> tuple[str, Path] | None:
+def check_series_in_scope(series_key: str | None, environ: Mapping[str, str] | None = None) -> tuple[str, Path] | None:
     """When inside `junk resolve`, verify `series_key` belongs to the active session's scope.json."""
     active = active_resolve(environ)
     if active is None:
@@ -192,7 +192,7 @@ def check_series_in_scope(series_key: str, environ: Mapping[str, str] | None = N
     if scope.resolve_id != resolve_id:
         msg = f"resolver scope id mismatch ({scope.resolve_id!r} != {resolve_id!r})"
         raise workflow.Refused(msg)
-    if series_key not in scope.series_keys:
+    if not series_key or series_key not in scope.series_keys:
         msg = f"series {series_key!r} is outside resolver session {resolve_id} scope"
         raise workflow.Refused(msg)
     return resolve_id, resolve_dir
@@ -244,21 +244,39 @@ class _RawUnit(NamedTuple):
 
 
 def _cluster_units(units: Sequence[_RawUnit]) -> list[list[_RawUnit]]:
-    """Single-link near-key clustering preserving deterministic first-appearance order."""
+    """Single-link near-key clustering deduplicating exact keys first and preserving first-appearance order."""
     clusters: list[list[_RawUnit]] = []
+    cluster_keys: list[set[str]] = []
+    exact_to_idx: dict[str, int] = {}
     for u in units:
+        if u.key_value in exact_to_idx:
+            clusters[exact_to_idx[u.key_value]].append(u)
+            continue
         hit_indices = [
             idx
-            for idx, group in enumerate(clusters)
-            if any(_keys_match(u.key_kind, m.key_value, u.key_value) for m in group)
+            for idx, keys_set in enumerate(cluster_keys)
+            if any(_keys_match(u.key_kind, k, u.key_value) for k in keys_set)
         ]
         if not hit_indices:
+            idx = len(clusters)
             clusters.append([u])
+            cluster_keys.append({u.key_value})
+            exact_to_idx[u.key_value] = idx
             continue
         first = hit_indices[0]
         clusters[first].append(u)
+        cluster_keys[first].add(u.key_value)
+        exact_to_idx[u.key_value] = first
         for idx in reversed(hit_indices[1:]):
-            clusters[first].extend(clusters.pop(idx))
+            merged_units = clusters.pop(idx)
+            merged_keys = cluster_keys.pop(idx)
+            clusters[first].extend(merged_units)
+            cluster_keys[first].update(merged_keys)
+            for mk in merged_keys:
+                exact_to_idx[mk] = first
+        for rem_idx in range(first + 1, len(cluster_keys)):
+            for mk in cluster_keys[rem_idx]:
+                exact_to_idx[mk] = rem_idx
     return clusters
 
 
@@ -271,14 +289,15 @@ def _load_kept_units(conn: db.Connection, series_key: str | None) -> list[_RawUn
     query = sql.SQL(
         """SELECT s.id, ju.series_key, s.name, pf.id, d.chapter_id, d.id, ju.unit_no,
                   ju.key_kind, ju.key_value, ju.nature, ju.determiner,
-                  ju.decision_id, ju.rule, ju.note, dec.images
+                  dec.id, ju.rule, ju.note, dec.images
            FROM published_file pf
            JOIN series s ON s.id = pf.series_id
            JOIN dossier d ON d.id = pf.junk_dossier
            JOIN judged_unit ju ON ju.dossier_id = d.id
-           LEFT JOIN decision dec ON dec.id = ju.decision_id
+           LEFT JOIN decision dec
+             ON dec.id = ju.decision_id AND dec.superseded_by IS NULL AND dec.retired_by IS NULL
            WHERE {where}
-           ORDER BY ju.series_key, ju.key_kind, pf.id, ju.unit_no"""
+           ORDER BY ju.series_key, ju.key_kind, (dec.id IS NULL), pf.id DESC, ju.unit_no"""
     ).format(where=where)
     return [
         _RawUnit(
