@@ -78,7 +78,6 @@ def _drow(did: int, series_key: str, nature: str) -> DecisionRow:
         resolves=None,
         images=None,
         decided_at="2026-12-20T00:00:00Z",
-        written_by=None,
         retired_by=None,
         superseded_by=None,
         active=True,

@@ -1,6 +1,6 @@
 """Archive immutable pre-conversion originals, frozen metadata, and frozen junk knowledge for E2E regression packs.
 
-Reads everything from 1 pre-cutover read-only snapshot (`legacy_read_only_snapshot`) so `manifest.json`,
+Reads everything from 1 read-only snapshot (`db.read_only_snapshot`) so `manifest.json`,
 `knowledge/oracle.json`, `knowledge/<table>.copy` (`LEGACY_TABLES` in `columns.txt`), and
 `knowledge/junk_decision_embedding.copy` (`embedding_columns.txt`) come from the exact same database
 snapshot. Copies each pre-conversion CBZ via `archive.stream_copy` and verifies size, SHA-256, and
@@ -17,8 +17,7 @@ import json
 import re
 import shutil
 import sys
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 
@@ -27,7 +26,8 @@ import yaml
 from manga_pipeline import archive, config, db, names
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.junk import convert_decisions, ml_scorer
+from manga_pipeline.junk import ml_scorer
+from scripts import convert_decisions
 
 SCHEMA_VERSION = 1
 MANIFEST_FILE = "manifest.json"
@@ -432,43 +432,6 @@ def _export_decided_folders(cfg: config.Config, knowledge_dir: Path, folders: Se
     return copied, missing
 
 
-# Temporary pre-cutover allowance so the archiver can snapshot production before Phase 8a deploys 0200.
-# Remove `REDESIGN_STEPS` and `legacy_read_only_snapshot` (returning to `db.read_only_snapshot`) once prod holds 0200.
-REDESIGN_STEPS = frozenset({"0200_junk_redesign", "0201_question_meta"})
-
-
-def _check_legacy_steps(conn: db.Connection) -> None:
-    reg = db.one_row(conn, "SELECT to_regclass('schema_step')")[0]
-    if reg is None:
-        msg = f"database {conn.info.dbname}: holds no schema record (empty, or not built by this program)"
-        raise db.SchemaError(msg)
-    applied = {str(r[0]) for r in conn.execute("SELECT name FROM schema_step")}
-    steps = {p.stem for p in db.SCHEMA.glob("*.sql")}
-    unknown = sorted(applied - steps)
-    missing = sorted((steps - applied) - REDESIGN_STEPS)
-    if unknown or missing:
-        msg = (
-            f"database {conn.info.dbname}: schema steps incompatible with archiver "
-            f"(unknown: {', '.join(unknown) or 'none'}; "
-            f"missing pre-redesign: {', '.join(missing) or 'none'})"
-        )
-        raise db.SchemaError(msg)
-
-
-@contextmanager
-def legacy_read_only_snapshot(cfg: config.Config) -> Generator[db.Connection]:
-    """Yield a read-only REPEATABLE READ snapshot allowing unapplied `REDESIGN_STEPS` only."""
-    conn = db.open_connection(cfg)
-    try:
-        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        _check_legacy_steps(conn)
-    except BaseException:
-        conn.close()
-        raise
-    with closing(conn), conn.transaction():
-        yield conn
-
-
 def _resign_oracle_bands(
     decided_root: Path,
     band_images: Sequence[tuple[OracleDecision, str]],
@@ -837,7 +800,7 @@ def archive_packs(
     knowledge_dir = out_dir / "knowledge"
     preserved_new = _existing_expected_new(knowledge_dir / ORACLE_FILE)
 
-    with legacy_read_only_snapshot(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         archived_at = db.now(conn)
         series_rows, source_ids, fetched, files_by_series, decisions, band_images = _load_series_rows(conn, specs)
         decided_folders = _export_knowledge(conn, knowledge_dir, clip_sha, need_decided_folders=copy_decided)

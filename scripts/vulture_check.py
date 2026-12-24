@@ -20,8 +20,6 @@ ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = "manga_pipeline"
 VULTURE_FOUND_CODE = 3  # vulture's exit status when it reports unused code
 TYPEDDICT_ORIGINS = frozenset({("typing", "TypedDict"), ("typing_extensions", "TypedDict")})
-# Branch-only allowlist of unwired junk-redesign modules during staged cutover (removed before merge to main).
-REDESIGN_IN_PROGRESS: tuple[str, ...] = ("manga_pipeline/junk/convert_decisions.py",)
 
 type Location = tuple[Path, int]  # a file (resolved) and a line number
 type QualName = tuple[str, str]  # (dotted module name, class/symbol name)
@@ -148,17 +146,12 @@ def main() -> int:
         for path in sorted((ROOT / PROGRAM).rglob("*.py"))
     }
     fields = typeddict_fields(trees)
-    wip = {(ROOT / rel).resolve() for rel in REDESIGN_IN_PROGRESS}
     command = [sys.executable, "-m", "vulture", PROGRAM]
     done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
     if done.returncode not in (0, VULTURE_FOUND_CODE):
         sys.stderr.write(done.stdout + done.stderr)
         return done.returncode
-    left = [
-        line
-        for line in done.stdout.splitlines()
-        if line and (loc := location(line, ROOT)) not in fields and loc[0] not in wip
-    ]
+    left = [line for line in done.stdout.splitlines() if line and location(line, ROOT) not in fields]
     sys.stdout.write("".join(f"{line}\n" for line in left))
     return 1 if left else 0
 

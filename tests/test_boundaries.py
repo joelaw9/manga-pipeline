@@ -62,7 +62,6 @@ READERS = {
     ("convert/record_reader.py", "load"),
     ("fleet.py", "_read_digest"),
     ("hand_edits.py", "load"),
-    ("junk/convert_decisions.py", "_read_info_text"),
     ("junk/cut.py", "load_proposal_cache"),
     ("junk/decision_store.py", "_parse_search_geometry"),
     ("junk/dossier_store.py", "_parse_json_object"),

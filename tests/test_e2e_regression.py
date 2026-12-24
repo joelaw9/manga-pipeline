@@ -1288,37 +1288,34 @@ def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
 
 
 @budget(load="db")
-def test_legacy_read_only_snapshot_schema_checks(tmp_path, monkeypatch):
-    """_legacy_read_only_snapshot allows missing _REDESIGN_STEPS only, and refuses unbuilt/unknown/pre-0200 gaps."""
-    unbuilt_cfg = builders.site_cfg(tmp_path / "unbuilt", built=False)
-    with pytest.raises(db.SchemaError, match="no schema record"), archiver.legacy_read_only_snapshot(unbuilt_cfg):
-        pass
+def test_resolve_decided_read_root_precedence(tmp_path):
+    """resolve_decided_read_root picks --decided-dir, else knowledge/decided if archived, else machine candidates."""
+    reg_dir = tmp_path / "reg"
+    archived = reg_dir / "knowledge" / archiver.DECIDED_DIR
+    archived.mkdir(parents=True)
+    explicit = tmp_path / "explicit"
+    explicit.mkdir()
+    machine_cfg = builders.site_cfg(tmp_path / "machine")
+    machine_decided = config.abs_path(machine_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR
+    machine_decided.mkdir(parents=True, exist_ok=True)
 
-    cfg = builders.site_cfg(tmp_path / "built")
-    real_stems = sorted(p.stem for p in db.SCHEMA.glob("*.sql"))
-    schema_dir = tmp_path / "fake_schema"
-    schema_dir.mkdir()
-    for stem in real_stems:
-        (schema_dir / f"{stem}.sql").write_text("", encoding="utf-8")
-    monkeypatch.setattr(db, "SCHEMA", schema_dir)
-
-    # Missing redesign step is allowed.
-    (schema_dir / "0999_future_redesign.sql").write_text("", encoding="utf-8")
-    monkeypatch.setattr(archiver, "REDESIGN_STEPS", frozenset({"0999_future_redesign"}))
-    with archiver.legacy_read_only_snapshot(cfg) as conn:
-        assert db.one_row(conn, "SELECT 1")[0] == 1
-
-    # Missing non-redesign step raises SchemaError.
-    (schema_dir / "0998_missing_pre.sql").write_text("", encoding="utf-8")
-    with pytest.raises(db.SchemaError, match="0998_missing_pre"), archiver.legacy_read_only_snapshot(cfg):
-        pass
-    (schema_dir / "0998_missing_pre.sql").unlink()
-    (schema_dir / "0999_future_redesign.sql").unlink()
-
-    # Unknown applied step raises SchemaError.
-    (schema_dir / f"{real_stems[-1]}.sql").unlink()
-    with pytest.raises(db.SchemaError, match=real_stems[-1]), archiver.legacy_read_only_snapshot(cfg):
-        pass
+    got_explicit = e2e_regression.resolve_decided_read_root(
+        reg_dir, {"decided_archived": True}, machine_cfg, e2e_regression.RunOptions(decided_dir=explicit)
+    )
+    assert got_explicit == explicit
+    got_archived = e2e_regression.resolve_decided_read_root(
+        reg_dir, {"decided_archived": True}, machine_cfg, e2e_regression.RunOptions()
+    )
+    assert got_archived == archived
+    got_machine = e2e_regression.resolve_decided_read_root(
+        reg_dir, {"decided_archived": False}, machine_cfg, e2e_regression.RunOptions()
+    )
+    assert got_machine == machine_decided
+    missing = tmp_path / "missing"
+    with pytest.raises(FileNotFoundError, match="decided folder missing"):
+        e2e_regression.resolve_decided_read_root(
+            reg_dir, {}, machine_cfg, e2e_regression.RunOptions(decided_dir=missing)
+        )
 
 
 @budget(load="pure")

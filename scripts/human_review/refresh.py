@@ -31,7 +31,7 @@ KEYS_OF = (
 )
 UNSURE = "SELECT id, series_key, key_kind, key_value FROM question WHERE unsure AND closed_at IS NULL"
 ACTIVE_ROWS = """SELECT d.id, d.series_key, d.nature, d.determiner, d.subject, d.origin, d.tags, d.command,
-        d.found_by, d.resolves, d.images, d.decided_at, d.written_by, d.retired_by, d.superseded_by,
+        d.found_by, d.resolves, d.images, d.decided_at, d.retired_by, d.superseded_by,
         d.active, d.geometry
     FROM decision d WHERE d.active ORDER BY d.id"""
 ACTIVE_KEYS = """SELECT decision_id, series_key, key_kind, key_value, unit_height
@@ -103,11 +103,10 @@ def _row_from_db(r: db.Row) -> decision_store.DecisionRow:
         resolves=None if r[9] is None else int(r[9]),
         images=None if r[10] is None else str(r[10]),
         decided_at=str(r[11]),
-        written_by=None if r[12] is None else int(r[12]),
-        retired_by=None if r[13] is None else int(r[13]),
-        superseded_by=None if r[14] is None else int(r[14]),
-        active=bool(r[15]),
-        geometry=None if r[16] is None else str(r[16]),
+        retired_by=None if r[12] is None else int(r[12]),
+        superseded_by=None if r[13] is None else int(r[13]),
+        active=bool(r[14]),
+        geometry=None if r[15] is None else str(r[15]),
     )
 
 

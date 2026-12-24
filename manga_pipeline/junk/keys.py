@@ -17,7 +17,6 @@ from manga_pipeline.junk import ocr
 WORDING_MIN_CHARS = 12
 _RATIO_NUM, _RATIO_DEN = 4, 5  # single source of truth for WORDING_RATIO = 0.8
 WORDING_HEIGHT_SHARE = 0.15  # Step 0 (phase1/wordings.json): keeps 115/123 same-card, blocks 14/16 glued mixed
-NORMALIZED_WIDTH = ocr.WIDTH
 
 
 class WordingEntry(NamedTuple):
@@ -85,13 +84,6 @@ def wording_key(text: str) -> str | None:
     """Return normalized wording key when at least `WORDING_MIN_CHARS` characters long, else None."""
     norm = normalize_wording(text)
     return norm if len(norm) >= WORDING_MIN_CHARS else None
-
-
-def normalize_height(rows: int, canvas_width: int) -> int:
-    """Scale a unit's row height to `NORMALIZED_WIDTH` px width (minimum 1, banker's rounding via `round`)."""
-    _check_positive("rows", rows)
-    _check_positive("canvas_width", canvas_width)
-    return max(1, round(rows * NORMALIZED_WIDTH / canvas_width))
 
 
 def _height_within_factor(a: int, b: int, factor: Decimal) -> bool:

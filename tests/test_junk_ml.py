@@ -199,7 +199,6 @@ def test_phash_features_skips_contains_junk():
         resolves=None,
         images=None,
         decided_at="2026-12-10T00:00:00Z",
-        written_by=None,
         retired_by=None,
         superseded_by=None,
         active=True,

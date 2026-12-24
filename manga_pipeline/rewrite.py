@@ -1132,7 +1132,7 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
     """
     with db.transaction(conn):
         undone = _version(conn, row["id"])
-        # a version recorded before junk_chapter (schema 0084) or junk_dossier (schema 0200) lacks it: NULL
+        # a version recorded before junk_chapter (schema 0084) or junk_dossier (schema 0113) lacks it: NULL
         values = {"junk_chapter": None, "junk_dossier": None} | row["pending_copy"]["values"]
         kept = [c for c in VERSION if c not in ("library_path", "size", "cover_state", "unedited")]
         updated = db.one_row(

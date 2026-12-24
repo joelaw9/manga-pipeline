@@ -56,7 +56,6 @@ from manga_pipeline.convert import tools as convert_tools
 from manga_pipeline.convert import vship as convert_vship
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
-    convert_decisions,
     decision_store,
     dossier_store,
     marks,
@@ -68,7 +67,7 @@ from manga_pipeline.junk import (
 from manga_pipeline.metadata import human as metadata_human
 from manga_pipeline.metadata import ids as metadata_ids
 from scripts import archive_regression_packs as archiver
-from scripts import junk_journal
+from scripts import convert_decisions, junk_journal
 
 from tests import real_load
 from tests.builders import settle as settle_mtime
@@ -2284,12 +2283,13 @@ def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: StageTimings) 
     _log(f"Stage export complete in {timings.export:.1f}s")
 
 
-def _resolve_decided_read_root(
+def resolve_decided_read_root(
     regression_dir: Path,
     manifest: Mapping[str, Any],
     machine_cfg: config.Config,
     opts: RunOptions,
 ) -> Path:
+    """Resolve the `decided/` directory to read from (explicit option, archived pack, or machine config)."""
     if opts.decided_dir is not None:
         root = opts.decided_dir
     elif manifest.get("decided_archived") is True:
@@ -2635,7 +2635,7 @@ def _setup_e2e_env(
         s2p = {str(k): int(v) for k, v in saved["scratch_to_prod"].items()}
         p2s = {int(k): int(v) for k, v in saved["prod_to_scratch_sid"].items()}
         return cfg, cfg_path, clip_sha, fakes, s2p, p2s
-    decided_read_root = _resolve_decided_read_root(regression_dir, prep.manifest, machine_cfg, meta.opts)
+    decided_read_root = resolve_decided_read_root(regression_dir, prep.manifest, machine_cfg, meta.opts)
     cfg, cfg_path = e2e_scratch_config(
         machine_cfg,
         scratch_dir,

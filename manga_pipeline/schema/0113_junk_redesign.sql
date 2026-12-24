@@ -1,5 +1,5 @@
--- Schema step 0200 (junk redesign Phase 2; numbered 0200 so main adding 0113+ never collides; collapsed in Phase 8a):
--- The 16 junk-redesign tables and published_file.junk_dossier.
+-- Schema step 0113 (junk redesign Phase 8a, additive and frozen on main):
+-- The 16 junk-redesign tables (with question.meta inline) and published_file.junk_dossier.
 -- Legacy junk_* tables and chapter_edit remain intact through cutover (dropped in Phase 9).
 
 -- Workflow state: an open chapter's working scan (Segment's units, seams, keys, wordings, evidence, embeddings).
@@ -207,7 +207,8 @@ CREATE TABLE question (
     closed_at TEXT,
     reviews BIGINT NOT NULL DEFAULT 0 CHECK (reviews >= 0),
     review_id TEXT,
-    review_open BIGINT NOT NULL DEFAULT 0 CHECK (review_open IN (0, 1))
+    review_open BIGINT NOT NULL DEFAULT 0 CHECK (review_open IN (0, 1)),
+    meta TEXT NOT NULL DEFAULT '{}' CHECK (meta IS JSON OBJECT)
 );
 
 CREATE UNIQUE INDEX question_open_unit ON question (series_key, key_kind, md5(key_value)) WHERE closed_at IS NULL;
