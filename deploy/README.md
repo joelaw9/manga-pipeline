@@ -1,6 +1,6 @@
 # Deploy (LXC and Windows)
 
-Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"; `official-copies`: `scripts/queue_official_copies.py` weekly, SPEC "Source review"), and the LXC's 1 long-running service, `manga-pipeline-review.service` (the human review tool, below). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
+Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,junk-resolve,watch,official-copies}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"; `official-copies`: `scripts/queue_official_copies.py` weekly, SPEC "Source review"), and the LXC's 1 long-running service, `manga-pipeline-review.service` (the human review tool, below). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
 
 ## Install
 
@@ -23,7 +23,7 @@ python -m pip install --group dev
 Link the units (1 command per line in the LXC shell):
 
 ```bash
-systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}
+systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-{intake,process,export,junk-review,junk-resolve,watch,official-copies}.{service,timer}
 ```
 
 ```bash
@@ -35,7 +35,7 @@ The human review tool's service is linked and started apart: see "Human review t
 Start the timers (only at the plan's start step):
 
 ```bash
-systemctl enable --now manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.timer
+systemctl enable --now manga-pipeline-{intake,process,export,junk-review,junk-resolve,watch,official-copies}.timer
 ```
 
 Every unit starts its command with `--scheduled`: while the automation is paused (`state pause`) the run ends at once, doing nothing (SPEC "Parts"). A command run by hand never passes it, so it works during a pause.

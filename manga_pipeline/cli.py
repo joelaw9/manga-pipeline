@@ -73,6 +73,8 @@ from manga_pipeline.junk import (
     question_store,
     reach,
     redecide,
+    resolve_run,
+    resolver_store,
     review,
     review_run,
     show,
@@ -124,6 +126,16 @@ REVIEW_CHECKS = (
     preflight.FLEET_VERSION,
     preflight.CLAUDE_SETTINGS,
     preflight.ML_MODEL_SOFT,
+)
+# junk resolve runs Claude's geometry resolver under its own lock, timer, and scratch folder.
+RESOLVE_CHECKS = (
+    *LOCKED_CHECKS,
+    preflight.WORKFLOW_SETTINGS,
+    preflight.SHARE_OWNERSHIP,
+    preflight.FLEET_VERSION,
+    preflight.CLAUDE_SETTINGS,
+    preflight.SCRATCH_SPACE,
+    preflight.OCR_DEVICE,
 )
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR); it writes decisions, so it checks the fleet's version.
@@ -762,10 +774,13 @@ def junk_audit(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (`junk inspect`, read only)."""
+    """Draw a chapter's or published file's edge pages, or 1 page among its neighbours (`junk inspect`, read only)."""
     if not db.built(cfg):
         raise _no_database(cfg, "inspect")
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
+    if args.file:
+        _lines(inspect_pages.inspect_file(cfg, args.chapter, args.page, review_id))
+        return
     _lines(inspect_pages.inspect_chapter(cfg, args.chapter, args.page, review_id))
 
 
@@ -1019,7 +1034,7 @@ def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
 
 
 def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Draw seam sheets (`--seams`), or propose/record a remembered cut (`junk cut`, human-only)."""
+    """Draw seam sheets (`--seams`), or propose/record a remembered cut (`junk cut`)."""
     if args.seams:
         if (
             args.where
@@ -1031,15 +1046,15 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
         ):
             msg = "--seams draws sheets only: no position, range, --box, --resolves, --record, or --apply-if-clean"
             raise workflow.Refused(msg)
-        _lines(cut.seams_sheet(cfg, args.seams))
+        _lines(cut.seams_sheet(cfg, args.seams, is_file=args.file))
         return
     if not args.where or not args.range:
-        msg = "junk cut takes --seams ... or CHAPTER[:PAGE] START:END"
+        msg = "junk cut takes --seams ... or [--file] ID[:PAGE] START:END"
         raise workflow.Refused(msg)
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
-    request = cut.parse(args.where, args.range, args.box, args.resolves)
+    request = cut.parse(args.where, args.range, args.box, args.resolves, is_file=args.file)
     if args.apply_if_clean:
         act, lines = cut.apply_if_clean(cfg, locked_connection(conn), request)
         _lines(lines)
@@ -1056,14 +1071,97 @@ def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection |
 
 def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Propose a paint template from a named box or shape, or record one (`junk blank`)."""
-    opts = blank.BlankOptions(infill=args.infill, resolves=args.resolves)
+    if args.record is not None and args.apply_if_clean:
+        msg = "--record and --apply-if-clean go apart"
+        raise workflow.Refused(msg)
+    opts = blank.BlankOptions(infill=args.infill, resolves=args.resolves, is_file=args.file)
     request = blank.parse(args.where, args.box, args.shape, args.fill, opts)
+    if args.apply_if_clean:
+        act, lines = blank.apply_if_clean(cfg, locked_connection(conn), request)
+        _lines(lines)
+        if act is not None:
+            log.info("junk act %s: %s", act, blank.command_text(request))
+        return
     if args.record is None:
         _lines(blank.propose(cfg, request))
         return
     act, lines = blank.record(cfg, locked_connection(conn), request, args.record)
     _lines(lines)
     log.info("junk act %s: %s", act, blank.command_text(request))
+
+
+def junk_resolve(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Run Claude's geometry resolver, or clear attempts for a series/key with `--retry`."""
+    locked = locked_connection(conn)
+    if args.retry is not None:
+        if args.scheduled:
+            msg = "--retry is for a person, not --scheduled"
+            raise workflow.Refused(msg)
+        max_retry_args = 2
+        if not (1 <= len(args.retry) <= max_retry_args) or not args.retry[0].isdecimal():
+            msg = "junk resolve --retry takes SERIES_ID [KEY]"
+            raise workflow.Refused(msg)
+        series_id = int(args.retry[0])
+        key_val = args.retry[1] if len(args.retry) == max_retry_args else None
+        series = locked.execute("SELECT id, rules_key FROM series WHERE id = %s", (series_id,)).fetchone()
+        if series is None or not series["rules_key"]:
+            msg = f"series {series_id} not found or has no rules_key"
+            raise workflow.Refused(msg)
+        cleared = resolver_store.clear_attempt(locked, str(series["rules_key"]), key_value=key_val)
+        print(f"cleared {cleared} resolver attempt(s) for series {series_id} ({series['rules_key']})")
+        return
+    resolve_run.run(cfg, locked)
+
+
+def junk_resolve_record(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Record a resolver session's outcome for 1 assigned worklist item (`junk resolve-record`)."""
+    active = resolver_store.active_resolve()
+    if active is None:
+        msg = "junk resolve-record runs only inside junk resolve"
+        raise workflow.Refused(msg)
+    resolve_id, resolve_dir = active
+    scope = resolver_store.read_scope(resolve_dir)
+    if scope.resolve_id != resolve_id:
+        msg = f"resolver scope id mismatch ({scope.resolve_id!r} != {resolve_id!r})"
+        raise workflow.Refused(msg)
+    item = next((it for it in scope.items if it.id == args.item), None)
+    if item is None:
+        msg = f"item {args.item} is not assigned to resolver session {resolve_id}"
+        raise workflow.Refused(msg)
+    if args.result not in resolver_store.ATTEMPT_RESULTS:
+        msg = f"result must be one of {resolver_store.ATTEMPT_RESULTS}, got {args.result!r}"
+        raise workflow.Refused(msg)
+    with _junk_db(cfg) as conn:
+        resolver_store.record_attempt(conn, item.series_key, item.key_kind, item.key_value, args.result)
+    print(f"item {item.id}: recorded {args.result}")
+
+
+def junk_worklist(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Print `kept` judged units waiting on the resolver (`junk worklist`, read only)."""
+    with _read_only(cfg, "read worklist in") as conn:
+        skey: str | None = None
+        if args.series is not None:
+            row = conn.execute("SELECT id, rules_key FROM series WHERE id = %s", (args.series,)).fetchone()
+            if row is None or not row["rules_key"]:
+                msg = f"series {args.series} not found or has no rules_key"
+                raise workflow.Refused(msg)
+            skey = str(row["rules_key"])
+        items = resolver_store.worklist(conn, series_key=skey, include_attempted=args.all)
+    if not items:
+        print("worklist is empty")
+        return
+    for it in items:
+        dec = str(it.decision_id) if it.decision_id is not None else "-"
+        att = (
+            f"{it.last_attempt.result}@v{it.last_attempt.method_version}({it.last_attempt.tried_at})"
+            if it.last_attempt is not None
+            else "-"
+        )
+        print(
+            f"{it.series_id}\t{it.series_key}\tfile:{it.sample_file_id}"
+            f"\tunit:{it.sample_dossier_id}:{it.sample_unit_no}\t{it.key_kind}\t{it.nature}"
+            f"\t{it.determiner}\tdec:{dec}\tunits:{it.unit_count}\tattempt:{att}\t{it.note or '-'}"
+        )
 
 
 def locked_connection(conn: db.Connection | None) -> db.Connection:
@@ -1200,6 +1298,16 @@ COMMANDS = {
         lambda cfg, _args, conn: review_run.run(cfg, locked_connection(conn)),
         automated=True,
     ),
+    "junk resolve": Command(
+        ("junk-resolve",),
+        S,
+        "junk-resolve",
+        RESOLVE_CHECKS,
+        junk_resolve,
+        automated=True,
+    ),
+    "junk resolve-record": Command((), None, None, (), _unlocked(junk_resolve_record)),
+    "junk worklist": Command((), None, None, (), _unlocked(junk_worklist)),
     "source survey": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_survey)),
     "source measure": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_measure)),
     "source search": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_search)),
@@ -1437,6 +1545,26 @@ def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> 
     preview.set_defaults(command="junk mixed-preview")
 
 
+def _junk_resolve_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
+    """Add `junk resolve`, `junk resolve-record`, and `junk worklist` subparsers."""
+    resolve_ = add_parser("resolve", help="let Claude resolve kept worklist geometry (claude -p)")
+    resolve_.add_argument(
+        "--retry",
+        nargs="+",
+        metavar="ARG",
+        help="SERIES_ID [KEY]: clear resolver_attempt rows at the current METHOD_VERSION",
+    )
+    resolve_.set_defaults(command="junk resolve")
+    res_rec = add_parser("resolve-record", help="record a resolver outcome (inside junk resolve only)")
+    res_rec.add_argument("item", type=int, metavar="ITEM_ID", help="1-based item id from the resolver manifest")
+    res_rec.add_argument("result", choices=resolver_store.ATTEMPT_RESULTS, help="attempt outcome")
+    res_rec.set_defaults(command="junk resolve-record")
+    worklist_ = add_parser("worklist", help="kept judged units waiting on the resolver (read only)")
+    worklist_.add_argument("--series", type=int, metavar="SERIES_ID", help="only this series id")
+    worklist_.add_argument("--all", action="store_true", help="include items already attempted at METHOD_VERSION")
+    worklist_.set_defaults(command="junk worklist")
+
+
 def _junk_commands(command: argparse.ArgumentParser) -> None:
     """Add the junk command's actions to its parser."""
     junk = command.add_subparsers(dest="junk_command", required=True, metavar="ACTION")
@@ -1500,16 +1628,19 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     restore.set_defaults(command="junk restore")
     _junk_cut_commands(junk.add_parser)
     inspect_ = junk.add_parser(
-        "inspect", help="draw a chapter's edge and open-candidate pages, or 1 page among its neighbours (read only)"
+        "inspect",
+        help="draw a chapter's or published file's edge pages, or 1 page among its neighbours (read only)",
     )
-    inspect_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
+    inspect_.add_argument("chapter", type=int, metavar="ID", help="chapter id, or published file id with --file")
     inspect_.add_argument("page", nargs="?", type=int, metavar="PAGE", help="0-indexed page in archive order")
+    inspect_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
     inspect_.set_defaults(command="junk inspect")
     _junk_offer_command(junk.add_parser)
     _junk_read_commands(junk.add_parser)
     junk.add_parser("review", help="let Claude decide the open candidates (claude -p)").set_defaults(
         command="junk review"
     )
+    _junk_resolve_commands(junk.add_parser)
 
 
 def _junk_offer_command(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
@@ -1589,22 +1720,25 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
     blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
     blank_.add_argument("--infill", action="store_true", help="allow infill on art ground (gated by infill_safety)")
     blank_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this paint resolves")
+    blank_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
     blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
+    blank_.add_argument("--apply-if-clean", action="store_true", help="check and record immediately when clean")
     blank_.set_defaults(command="junk blank")
 
 
 def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
     """Add the `junk cut` arguments to its subparser."""
-    cut_.add_argument("where", nargs="?", metavar="CHAPTER[:PAGE]", help="chapter id, and optional archive page index")
+    cut_.add_argument("where", nargs="?", metavar="ID[:PAGE]", help="chapter/file id, and optional archive page index")
     cut_.add_argument("range", nargs="?", metavar="START:END", help="rows to cut (native with :PAGE, canvas otherwise)")
     cut_.add_argument(
         "--seams",
         nargs="+",
         metavar="ARG",
-        help="QUESTION_ID, CHAPTER, or CHAPTER PAGE|START:END|head|tail: seam sheets",
+        help="QUESTION_ID, ID, or ID PAGE|START:END|head|tail: seam sheets",
     )
     cut_.add_argument("--box", metavar="X0,Y0,X1,Y1", help="explicit anchor box inside the cut rows")
     cut_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this cut resolves")
+    cut_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
     cut_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
     cut_.add_argument("--apply-if-clean", action="store_true", help="check and record immediately when clean")
     cut_.set_defaults(command="junk cut")

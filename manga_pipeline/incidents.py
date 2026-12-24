@@ -30,6 +30,7 @@ FIRST_START = ".first_start"  # meta: <owner>.first_start, set on first start an
 STALL_FIX = "status (Runs), then the part's log on its machine"
 DOWNLOADS_FIX = "status (Downloads not taken: each file's reason)"
 REVIEW_FIX = "check junk-review.log on the LXC"
+RESOLVE_FIX = "check junk-resolve.log on the LXC"
 PAUSE_FIX = "state resume"
 KEY_REFUSED = "Kavita refuses the API key"
 STUCK_REWRITE = "rewrite stuck for file "  # its text's start; the file id follows
@@ -189,20 +190,19 @@ def queue_failed_covers(conn: db.Connection, limit: int) -> list[str]:
 
 
 def queue_review_errors(conn: db.Connection) -> list[str]:
-    """Queue 1 incident when junk-review's last_result is an error, keyed by its last_success (1 alert per outage)."""
+    """Queue 1 incident per failing review/resolver part (`last_result` error), keyed by its `last_success`."""
+    parts = (("junk-review", REVIEW_FIX), ("junk-resolve", RESOLVE_FIX))
+    keys = [f"{part}.{field}" for part, _ in parts for field in ("last_result", "last_success")]
     found: list[str] = []
     with db.transaction(conn):
-        meta = dict(
-            conn.execute(
-                "SELECT key, value FROM meta WHERE key IN ('junk-review.last_result', 'junk-review.last_success')"
-            ).fetchall()
-        )
-        result = meta.get("junk-review.last_result", "")
-        if result.startswith("error:"):
-            since = meta.get("junk-review.last_success") or "never"
-            text = f"junk-review failing (last success: {since})"
-            notify.queue(conn, "incident", 0, text, REVIEW_FIX)
-            found.append(text)
+        meta = dict(conn.execute("SELECT key, value FROM meta WHERE key = ANY(%s)", (keys,)).fetchall())
+        for part, fix in parts:
+            result = meta.get(f"{part}.last_result", "")
+            if result.startswith("error:"):
+                since = meta.get(f"{part}.last_success") or "never"
+                text = f"{part} failing (last success: {since})"
+                notify.queue(conn, "incident", 0, text, fix)
+                found.append(text)
     return found
 
 

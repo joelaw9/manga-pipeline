@@ -75,6 +75,7 @@ READERS = {
     ("junk/question_store.py", "_parse_meta"),
     ("junk/question_store.py", "_parse_reasons"),
     ("junk/question_store.py", "read_info"),
+    ("junk/resolver_store.py", "read_scope"),
     ("junk/review_run.py", "_reply"),
     ("junk/scan_store.py", "_parse_document"),
     ("junk/scan_store.py", "_parse_questions"),

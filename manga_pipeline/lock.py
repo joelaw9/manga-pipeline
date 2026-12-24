@@ -18,7 +18,12 @@ NAMESPACE = 0x6D70  # "mp"
 IDLE = "nothing-else-running"
 AUTOMATION = "automation"  # held shared by every run the timers and tasks start (--scheduled); state pause polls it
 SOURCE = "source"  # held exclusive by manual source commands (some also hold "intake")
-PART_LOCKS = ("intake", "export", "junk-review")  # fixed part/automated run lock names; process uses process@<host>
+PART_LOCKS = (
+    "intake",
+    "export",
+    "junk-review",
+    "junk-resolve",
+)  # fixed part/automated run lock names; process uses process@<host>
 SHARED, EXCLUSIVE = "shared", "exclusive"
 
 

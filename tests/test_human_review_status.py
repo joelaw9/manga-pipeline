@@ -305,7 +305,7 @@ def test_workers_show_a_running_part_and_its_claims(tmp_path):
         ids = _seed(conn)
         with running(cfg, "intake"):
             got = {w["owner"]: w for w in dashboard.snapshot(cfg)["workers"]}
-    assert set(got) == {"intake", "export", "junk-review", "process@celestia"}, "1 row per part owner"
+    assert set(got) == {"intake", "export", "junk-review", "junk-resolve", "process@celestia"}, "1 row per part owner"
     assert got["intake"]["running"], "intake holds its run lock"
     assert (got["intake"]["colour"], got["intake"]["label"]) == ("amber", "long run"), "running since 2026-12-01"
     assert (got["process@celestia"]["claims"], got["process@celestia"]["oldest_claim_min"]) == (1, 5)

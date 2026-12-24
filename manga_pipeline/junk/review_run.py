@@ -217,6 +217,11 @@ class Call(NamedTuple):
     manifest: str
     out: Path
     cwd: Path
+    timeout_s: int | None = None
+
+
+def _call_timeout(call: Call) -> int:
+    return TIMEOUT_S if call.timeout_s is None else call.timeout_s
 
 
 class Outcome(NamedTuple):
@@ -404,7 +409,7 @@ def _run_claude(
         start_new_session=sys.platform != "win32",
     ) as proc:
         try:
-            proc.communicate(input=prompt_bytes, timeout=TIMEOUT_S)
+            proc.communicate(input=prompt_bytes, timeout=_call_timeout(call))
         except subprocess.TimeoutExpired:
             _kill_group(proc)
             proc.communicate()
@@ -442,7 +447,10 @@ def launch(call: Call) -> Outcome:
     tail = _stderr_tail(err, token)
     suffix = f"; stderr: {tail}" if tail else ""
     if done is None:
-        why = f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}"
+        why = (
+            f"error: claude was killed after {_call_timeout(call)} s;"
+            f" {contexts(lines)}, {acts(lines, call.prefix)}{suffix}"
+        )
         return Outcome(why, ran=False, text=None)
     seen = acts(lines, call.prefix)
     results = [line for line in lines if line.get("type") == "result"]

@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Container, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 
 from PIL import Image, ImageDraw
 
@@ -141,7 +141,8 @@ class DecidedInfo(TypedDict):
     series: str
     kind: str
     command: str
-    chapter: int
+    chapter: int | None
+    file: NotRequired[int]
     page: int
     box: list[int]
     rows: list[int] | None
@@ -784,15 +785,22 @@ def _parse_decided_info(raw: dict[str, Json], path: Path) -> DecidedInfo:
         raise ValueError(msg)
     rows_raw = raw.get("rows")
     rows = None if rows_raw is None else _require_int_list(rows_raw, "rows", path)
-    return {
+    ch_raw = raw.get("chapter")
+    if ch_raw is not None and type(ch_raw) is not int:
+        msg = f"{path}: 'chapter' must be an int or null"
+        raise ValueError(msg)
+    out: DecidedInfo = {
         "series": _require_str(raw, "series", path),
         "kind": kind,
         "command": _require_str(raw, "command", path),
-        "chapter": _require_int(raw, "chapter", path),
+        "chapter": ch_raw if type(ch_raw) is int else None,
         "page": _require_int(raw, "page", path),
         "box": _require_int_list(raw.get("box"), "box", path),
         "rows": rows,
     }
+    if "file" in raw and raw["file"] is not None:
+        out["file"] = _require_int(raw, "file", path)
+    return out
 
 
 def _parse_question_info(raw: dict[str, Json], path: Path) -> QuestionInfo:

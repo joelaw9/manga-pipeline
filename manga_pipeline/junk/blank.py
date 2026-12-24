@@ -23,8 +23,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
-from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store, reach
+from manga_pipeline import archive, config, db, errors, images, strip, workflow
+from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store, reach, resolver_store
 from manga_pipeline.replies import Json
 
 FORM_PARTS = 2  # CHAPTER:PAGE
@@ -43,7 +43,7 @@ type Points = tuple[tuple[int, int], ...]
 
 
 class BlankArgs(NamedTuple):
-    """`junk blank`'s arguments: chapter, optional page, box, polygon points, fill override, infill, resolves."""
+    """`junk blank`'s arguments: target id, page, box, polygon points, fill override, infill, resolves, file flag."""
 
     chapter: int
     page: int | None
@@ -52,6 +52,7 @@ class BlankArgs(NamedTuple):
     fill: tuple[int, int, int] | None
     infill: bool = False
     resolves: int | None = None
+    is_file: bool = False
 
 
 def _bounds(points: Points) -> images.Box:
@@ -96,6 +97,7 @@ class BlankOptions(NamedTuple):
 
     infill: bool = False
     resolves: int | None = None
+    is_file: bool = False
 
 
 def parse(
@@ -109,7 +111,8 @@ def parse(
     opt = BlankOptions() if options is None else options
     parts = where.split(":")
     if len(parts) > FORM_PARTS or not all(p.isdecimal() for p in parts):
-        msg = f"junk blank takes CHAPTER:PAGE or CHAPTER, got {where}"
+        noun = "FILE" if opt.is_file else "CHAPTER"
+        msg = f"junk blank takes {noun}:PAGE or {noun}, got {where}"
         raise workflow.Refused(msg)
     named, points = _parse_mark(box, shape)
     try:
@@ -120,28 +123,39 @@ def parse(
         msg = f"--resolves must be a positive decision id, got {opt.resolves}"
         raise workflow.Refused(msg)
     page = int(parts[1]) if len(parts) == FORM_PARTS else None
-    return BlankArgs(int(parts[0]), page, named, points, colour, infill=opt.infill, resolves=opt.resolves)
+    return BlankArgs(
+        int(parts[0]),
+        page,
+        named,
+        points,
+        colour,
+        infill=opt.infill,
+        resolves=opt.resolves,
+        is_file=opt.is_file,
+    )
 
 
 def command_text(args: BlankArgs) -> str:
     """Return the command an act records."""
+    flag = "--file " if args.is_file else ""
     where = f"{args.chapter}" if args.page is None else f"{args.chapter}:{args.page}"
     fill = "" if args.fill is None else " --fill " + ",".join(map(str, args.fill))
     inf = " --infill" if args.infill else ""
     res = "" if args.resolves is None else f" --resolves {args.resolves}"
     if args.points:
-        return f"junk blank {where} --shape {' '.join(f'{x},{y}' for x, y in args.points)}{fill}{inf}{res}"
-    return f"junk blank {where} {','.join(map(str, args.box))}{fill}{inf}{res}"
+        return f"junk blank {flag}{where} --shape {' '.join(f'{x},{y}' for x, y in args.points)}{fill}{inf}{res}"
+    return f"junk blank {flag}{where} {','.join(map(str, args.box))}{fill}{inf}{res}"
 
 
 class _Inputs(NamedTuple):
-    """What a call reads from the database: chapter, series key, layout, active paint templates, state."""
+    """What a call reads from the database: target, series key, layout, active paint templates, state, pub_fallback."""
 
     chapter: db.Row
     key: str
     layout: str
     paints: dict[str, decision_store.SearchTemplate]
     state: Json
+    pub_fallback: db.Row | None = None
 
 
 def state(conn: db.Connection, key: str) -> Json:
@@ -150,51 +164,43 @@ def state(conn: db.Connection, key: str) -> Json:
     return sorted(t.decision.id for t in tpls.values() if t.kind == "paint")
 
 
+def _check_resolver_infill(conn: db.Connection, args: BlankArgs) -> None:
+    """Refuse `--infill` inside `junk resolve` when resolving an `ml`-determined decision (SPEC L209)."""
+    if not args.infill or resolver_store.active_resolve() is None:
+        return
+    if cut.resolve_determiner(conn, args.resolves) == decision_store.ML:
+        msg = "infill is refused for ML-determined decisions"
+        raise workflow.Refused(msg)
+
+
 def _inputs(conn: db.Connection, args: BlankArgs) -> _Inputs:
-    chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (args.chapter,)).fetchone()
-    if chapter is None:
-        msg = f"no chapter {args.chapter}"
-        raise workflow.Refused(msg)
-    series = db.one_row(
-        conn,
-        "SELECT s.*, sc.layout FROM series s LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s",
-        (chapter["series_id"],),
-    )
-    if not series["rules_key"]:
-        msg = f"chapter {args.chapter}: series {series['id']} has no folder yet: blank once it is admitted"
-        raise workflow.Refused(msg)
-    if series["layout"] not in ("pages", "strip"):
-        msg = f"chapter {args.chapter}: its series' layout is not decided yet"
-        raise workflow.Refused(msg)
-    if args.page is None and series["layout"] != "strip":
-        msg = f"chapter {args.chapter}: a box in strip rows names a strip series' chapter: name CHAPTER:PAGE"
+    target, series, layout, pub_fallback = cut.load_target(conn, args.chapter, is_file=args.is_file, verb="blank")
+    label = cut.target_label(args.chapter, is_file=args.is_file)
+    if args.page is None and layout != "strip":
+        noun = "FILE" if args.is_file else "CHAPTER"
+        msg = f"{label}: a box in strip rows names a strip series' target: name {noun}:PAGE"
         raise workflow.Refused(msg)
     key = decision_store.series_key(series)
     if args.resolves is not None:
-        target = decision_store.get(conn, args.resolves)
-        if target is None or not target.active or target.series_key != key:
-            msg = f"chapter {args.chapter}: --resolves {args.resolves} is not an active decision of series {key}"
+        resolved = decision_store.get(conn, args.resolves)
+        if resolved is None or not resolved.active or resolved.series_key != key:
+            msg = f"{label}: --resolves {args.resolves} is not an active decision of series {key}"
             raise workflow.Refused(msg)
+    _check_resolver_infill(conn, args)
     all_tpls = decision_store.Decisions(conn, key).search_templates()
     paints = {tid: t for tid, t in all_tpls.items() if t.kind == "paint"}
-    return _Inputs(chapter, key, series["layout"], paints, state(conn, key))
+    return _Inputs(target, key, layout, paints, state(conn, key), pub_fallback)
 
 
-def _download(cfg: config.Config, chapter: db.Row) -> Path:
-    """Return the chapter's download here, else its kept copy; Refused when neither is."""
-    stored = chapter["download_path"]
-    if not stored or workflow.unusable_here(stored) or not chapter["content_digest"]:
-        msg = f"chapter {chapter['id']}: it has no download usable on this machine"
-        raise workflow.Refused(msg)
-    path = config.to_local(cfg, stored)
+def _download(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool) -> Path:
+    """Return the target's CBZ here (download, retention, or published file); Refused when none is usable."""
     with workflow.share_errors():
-        if errors.exists(path):
-            return path
-        kept = retention.find(cfg, path, chapter["content_digest"])
-    if kept is None:
-        msg = f"chapter {chapter['id']}: its download is gone and no kept copy is found ({stored})"
+        path = cut.resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
+    if path is None:
+        label = cut.target_label(int(target["id"]), is_file=is_file)
+        msg = f"{label}: no usable download, retention original, or published file found"
         raise workflow.Refused(msg)
-    return kept
+    return path
 
 
 class _Pages(NamedTuple):
@@ -206,20 +212,21 @@ class _Pages(NamedTuple):
     laid: list[strip.LaidPage]
 
 
-def _decode(chapter: db.Row, raw: bytes) -> np.ndarray:
+def _decode(label: str, raw: bytes) -> np.ndarray:
     """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
     try:
         return np.asarray(images.open_flat(raw)[0].convert("RGB"))
     except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
-        msg = f"chapter {chapter['id']}: cannot decode a page ({e})"
+        msg = f"{label}: cannot decode a page ({e})"
         raise workflow.Refused(msg) from None
 
 
-def _pages(cfg: config.Config, chapter: db.Row) -> _Pages:
-    """Return the chapter's content pages, encoded, with the strip lay of their sizes; Refused when unreadable."""
-    path = _download(cfg, chapter)
+def _pages(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool) -> tuple[Path, _Pages]:
+    """Return `(cbz_path, _Pages)` for the target's content pages; Refused when unreadable."""
+    label = cut.target_label(int(target["id"]), is_file=is_file)
+    path = _download(cfg, target, pub_fallback, is_file=is_file)
     try:
         with zipfile.ZipFile(path) as z:
             names = archive.archive_pages(z.namelist())
@@ -229,25 +236,26 @@ def _pages(cfg: config.Config, chapter: db.Row) -> _Pages:
     except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
-        msg = f"chapter {chapter['id']}: cannot read its archive ({e})"
+        msg = f"{label}: cannot read its archive ({e})"
         raise workflow.Refused(msg) from None
     if not content:
-        msg = f"chapter {chapter['id']}: it has no content page"
+        msg = f"{label}: it has no content page"
         raise workflow.Refused(msg)
     width, laid, _ = strip.strip_layout(sizes)
-    return _Pages(content, raws, width, laid)
+    return path, _Pages(content, raws, width, laid)
 
 
 def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
     """Return content page index in `pages`, box, and shape points in that page's pixels."""
+    label = cut.target_label(args.chapter, is_file=args.is_file)
     x0, y0, x1, y1 = args.box
     if args.page is not None:
         if args.page not in pages.indexes:
-            msg = f"chapter {args.chapter}: page {args.page} is no content page (0..{max(pages.indexes)}, covers aside)"
+            msg = f"{label}: page {args.page} is no content page (0..{max(pages.indexes)}, covers aside)"
             raise workflow.Refused(msg)
         return pages.indexes.index(args.page), args.box, args.points
     if x1 > pages.width:
-        msg = f"chapter {args.chapter}: columns {x0}:{x1} pass the strip's width {pages.width}"
+        msg = f"{label}: columns {x0}:{x1} pass the strip's width {pages.width}"
         raise workflow.Refused(msg)
     for n, lp in enumerate(pages.laid):
         if lp["top"] <= y0 and y1 <= lp["top"] + lp["th"]:
@@ -268,7 +276,8 @@ def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
                 ),
                 (),
             )
-    msg = f"chapter {args.chapter}: rows {y0}:{y1} do not lie inside 1 page of the strip: name CHAPTER:PAGE"
+    noun = "FILE" if args.is_file else "CHAPTER"
+    msg = f"{label}: rows {y0}:{y1} do not lie inside 1 page of the strip: name {noun}:PAGE"
     raise workflow.Refused(msg)
 
 
@@ -389,12 +398,25 @@ def _run_paint_check(
 
 
 def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tuple[_Plan, _Pages]:
+    label = cut.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
         open_rows, pub_rows = cut.load_series_chapters(conn, inp.chapter["series_id"]) if run_check else ([], [])
-    pages = _pages(cfg, inp.chapter)
+        db_digest: str | None = (
+            str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
+        )
+        if args.is_file and inp.chapter["junk_dossier"] is not None:
+            drow = conn.execute(
+                "SELECT content_digest FROM dossier WHERE id = %s",
+                (inp.chapter["junk_dossier"],),
+            ).fetchone()
+            if drow is not None and drow[0]:
+                db_digest = str(drow[0])
+    cbz_path, pages = _pages(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
+    with workflow.share_errors():
+        content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz_path) or "")
     n, box, points = _on_page(args, pages)
-    rgb = _decode(inp.chapter, pages.raws[n])
+    rgb = _decode(label, pages.raws[n])
     try:
         badge = (
             badges.make_shape(rgb, points, pages.width, args.fill)
@@ -402,14 +424,14 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
             else badges.make(rgb, box, pages.width, args.fill)
         )
     except ValueError as e:
-        msg = f"chapter {args.chapter}: {e}"
+        msg = f"{label}: {e}"
         raise workflow.Refused(msg) from None
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
     _check_paint_overlap(args, inp, rgb, pages.width, own)
     found: list[badges.Finds] = []
     tiles: list[tuple[str, Image.Image]] = []
     for i, r in enumerate(pages.raws):
-        page_rgb = rgb if i == n else _decode(inp.chapter, r)
+        page_rgb = rgb if i == n else _decode(label, r)
         found.append(badges.find(page_rgb, [badge], pages.width))
         own_page = pages.indexes[i]
         tiles.extend(
@@ -421,14 +443,21 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
             )
         )
     summary = _run_paint_check(cfg, open_rows, pub_rows, badge, infill=args.infill) if run_check else None
-    form: Json = ["blank", args.chapter, pages.indexes[n], list(box), badges.search_key(badge)]
+    form: Json = [
+        "blank",
+        "file" if args.is_file else "chapter",
+        args.chapter,
+        pages.indexes[n],
+        list(box),
+        badges.search_key(badge),
+    ]
     if points:
         form.append([[x, y] for x, y in points])
     if args.infill:
         form.append("infill")
     if args.resolves is not None:
         form.append(["resolves", args.resolves])
-    value: Json = [form, inp.state, [args.chapter, inp.chapter["content_digest"]]]
+    value: Json = [form, inp.state, [args.chapter, content_digest]]
     digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: cut.DIGEST_HEX]
     return _Plan(inp, badge, rgb, pages.indexes[n], box, points, found, tiles, digest, summary), pages
 
@@ -536,7 +565,10 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     kind = "shape" if plan.points else "badge"
     fill = "the ring around each match" if args.fill is None else ",".join(map(str, args.fill))
     extra = " (infill enabled)" if args.infill else ""
-    named = f"chapter {args.chapter} page {plan.page}: {kind} {tw}x{th} px at chapter width {plan.badge.width}"
+    named = (
+        f"{cut.target_label(args.chapter, is_file=args.is_file)} page {plan.page}:"
+        f" {kind} {tw}x{th} px at chapter width {plan.badge.width}"
+    )
     lines = [
         f"{named}, fill {fill}{extra}",
         f"found {total} times in the chapter: {on}",
@@ -548,17 +580,24 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     return lines
 
 
+def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> tuple[Path, Path]:
+    n = pages.indexes.index(plan.page)
+    tag = cut.target_tag(args.chapter, is_file=args.is_file)
+    with cut.workspace(cfg) as work:
+        dest = cut.sheet_folder(work)
+        path = dest / f"blank-{tag}-{plan.page}.png"
+        _sheet(plan.rgb, plan.box, plan.points, plan.found[n]).save(path)
+        tiles = dest / f"blank-{tag}-{plan.page}-matches.png"
+        matches_sheet(plan.tiles).save(tiles)
+    return path, tiles
+
+
 def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     """Propose a paint template, writing only its sheets; return the lines to print with its digest."""
     plan, pages = _plan(cfg, args)
     if plan.summary is not None:
         cut.save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, plan.summary.matched_pub_ids)
-    n = pages.indexes.index(plan.page)
-    with cut.workspace(cfg) as work:
-        path = work / f"blank-{args.chapter}-{plan.page}.png"
-        _sheet(plan.rgb, plan.box, plan.points, plan.found[n]).save(path)
-        tiles = work / f"blank-{args.chapter}-{plan.page}-matches.png"
-        matches_sheet(plan.tiles).save(tiles)
+    path, tiles = _save_sheets(cfg, args, plan, pages)
     return [
         *_lines(args, plan, pages),
         f"sheet: {path}",
@@ -571,10 +610,7 @@ def _check_state(conn: db.Connection, inp: _Inputs, args: BlankArgs, given: str)
     if state(conn, inp.key) != inp.state:
         msg = f"stale: the inputs of digest {given} changed (a paint decision of the series changed since)"
         raise workflow.Refused(msg)
-    ch = conn.execute("SELECT content_digest FROM chapter WHERE id = %s", (args.chapter,)).fetchone()
-    if ch is None or ch["content_digest"] != inp.chapter["content_digest"]:
-        msg = f"stale: chapter {args.chapter} changed since digest {given} was proposed"
-        raise workflow.Refused(msg)
+    cut.check_target_state(conn, args.chapter, inp.chapter, given, is_file=args.is_file)
     if args.resolves is not None:
         target = decision_store.get(conn, args.resolves)
         if target is None or not target.active or target.series_key != inp.key:
@@ -594,8 +630,98 @@ def _geometry_json(args: BlankArgs) -> str:
     )
 
 
+def _check_write_determiner(conn: db.Connection, args: BlankArgs) -> str:
+    determiner = cut.resolve_determiner(conn, args.resolves)
+    if args.infill and resolver_store.active_resolve() is not None and determiner == decision_store.ML:
+        msg = "infill is refused for ML-determined decisions"
+        raise workflow.Refused(msg)
+    return determiner
+
+
+class _WriteCtx(NamedTuple):
+    plan: _Plan
+    pages: _Pages
+    matched: Sequence[int]
+
+
+def _write_blank(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: BlankArgs,
+    ctx: _WriteCtx,
+) -> tuple[int, list[str]]:
+    plan, pages, matched = ctx.plan, ctx.pages, ctx.matched
+    inp = plan.inputs
+    key = badges.search_key(plan.badge)
+    n = pages.indexes.index(plan.page)
+    pool = [*plan.found[n].matches, *plan.found[n].skipped] if args.infill else plan.found[n].matches
+    mine = next(m for m in pool if badges.overlaps(m.tight, plan.box))
+    ch_field, file_field = cut.target_info_fields(args.chapter, is_file=args.is_file)
+    info: question_store.DecidedInfo = {
+        "series": inp.key,
+        "kind": "paint",
+        "command": command_text(args),
+        "chapter": ch_field,
+        "page": plan.page,
+        "box": list(mine.box),
+        "rows": None,
+    }
+    if file_field is not None:
+        info["file"] = file_field
+    prefix = "f" if args.is_file else "c"
+    name = question_store.decided_folder_name(inp.key, "paint", key, f"{prefix}{args.chapter}-{uuid.uuid4().hex[:8]}")
+    with workflow.share_errors():
+        written = question_store.write_decided_images(
+            cfg,
+            name,
+            unit_pair(plan.rgb, badges.as_found("", plan.page, mine)),
+            _sheet(plan.rgb, plan.box, plan.points, plan.found[n]),
+            info,
+        )
+    try:
+        with db.transaction(conn):
+            _check_state(conn, inp, args, plan.digest)
+            determiner = _check_write_determiner(conn, args)
+            at = db.now(conn)
+            act = decision_store.new_act(conn, command_text(args), at)
+            res = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=inp.key,
+                    nature="junk",
+                    determiner=determiner,
+                    decided_at=at,
+                    keys=(decision_store.KeySpec("template", key),),
+                    command=command_text(args),
+                    found_by="search",
+                    resolves=args.resolves,
+                    images=name,
+                    geometry=_geometry_json(args),
+                ),
+                act_id=act,
+            )
+            decision_id = cut.require_written(args.chapter, res, is_file=args.is_file)
+            reached = reach.record_for_files(conn, matched, decision_id)
+            conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.chapter["series_id"],))
+    except BaseException:
+        shutil.rmtree(written, ignore_errors=True)
+        raise
+    label = cut.target_label(args.chapter, is_file=args.is_file)
+    return act, [
+        f"{label} page {plan.page}: paint decision {decision_id} recorded",
+        f"junk act {act}: undo it with junk undo {act}",
+        (
+            f"the series' chapters at junk are scanned again; published files: "
+            f"{reached} added to reach (junk reach --series {inp.chapter['series_id']})"
+        ),
+    ]
+
+
 def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str) -> tuple[int, list[str]]:
     """Record a paint proposal in 1 act when its digest is still `given`; return `(act_id, lines)`."""
+    if resolver_store.active_resolve() is not None:
+        msg = "manual --record override is refused inside junk resolve: use --apply-if-clean"
+        raise workflow.Refused(msg)
     plan, pages = _plan(cfg, args, run_check=False)
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
@@ -607,60 +733,21 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
             open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
         summary = _run_paint_check(cfg, open_rows, pub_rows, plan.badge, infill=args.infill)
         matched = summary.matched_pub_ids
-    key = badges.search_key(plan.badge)
-    n = pages.indexes.index(plan.page)
-    pool = [*plan.found[n].matches, *plan.found[n].skipped] if args.infill else plan.found[n].matches
-    mine = next(m for m in pool if badges.overlaps(m.tight, plan.box))
-    info: question_store.DecidedInfo = {
-        "series": inp.key,
-        "kind": "paint",
-        "command": command_text(args),
-        "chapter": args.chapter,
-        "page": plan.page,
-        "box": list(mine.box),
-        "rows": None,
-    }
-    name = question_store.decided_folder_name(inp.key, "paint", key, f"c{args.chapter}-{uuid.uuid4().hex[:8]}")
-    with workflow.share_errors():
-        written = question_store.write_decided_images(
-            cfg,
-            name,
-            unit_pair(plan.rgb, badges.as_found("", plan.page, mine)),
-            _sheet(plan.rgb, plan.box, plan.points, plan.found[n]),
-            info,
-        )
-    try:
-        with db.transaction(conn):
-            _check_state(conn, inp, args, given)
-            at = db.now(conn)
-            act = decision_store.new_act(conn, command_text(args), at)
-            res = decision_store.upsert(
-                conn,
-                decision_store.DecisionWrite(
-                    series_key=inp.key,
-                    nature="junk",
-                    determiner="human",
-                    decided_at=at,
-                    keys=(decision_store.KeySpec("template", key),),
-                    command=command_text(args),
-                    found_by="search",
-                    resolves=args.resolves,
-                    images=name,
-                    geometry=_geometry_json(args),
-                ),
-                act_id=act,
-            )
-            decision_id = cut.require_written(args.chapter, res)
-            reached = reach.record_for_files(conn, matched, decision_id)
-            conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.chapter["series_id"],))
-    except BaseException:
-        shutil.rmtree(written, ignore_errors=True)
-        raise
-    return act, [
-        f"chapter {args.chapter} page {plan.page}: paint decision {decision_id} recorded",
-        f"junk act {act}: undo it with junk undo {act}",
-        (
-            f"the series' chapters at junk are scanned again; published files: "
-            f"{reached} added to reach (junk reach --series {inp.chapter['series_id']})"
-        ),
-    ]
+    return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
+
+
+def apply_if_clean(cfg: config.Config, conn: db.Connection, args: BlankArgs) -> tuple[int | None, list[str]]:
+    """Check and record immediately when clean (0 stage-2 failures); else write sheets and print proposal."""
+    plan, pages = _plan(cfg, args, run_check=True)
+    matched = plan.summary.matched_pub_ids if plan.summary is not None else []
+    if plan.summary is None or plan.summary.stage2_failures:
+        cut.save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, matched)
+        path, tiles = _save_sheets(cfg, args, plan, pages)
+        return None, [
+            *_lines(args, plan, pages),
+            f"sheet: {path}",
+            f"matches: {tiles}",
+            "--apply-if-clean did not record: resolve failures or record manually with --record DIGEST",
+            f"digest: {plan.digest}",
+        ]
+    return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
