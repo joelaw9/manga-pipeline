@@ -15,7 +15,7 @@ import shutil
 import time
 from pathlib import Path
 
-from manga_pipeline import chapter_checks, config, db, errors, rewrite_covers, workflow
+from manga_pipeline import chapter_checks, config, db, errors, rework, rewrite_covers, workflow
 from manga_pipeline.stages import convert, junk
 
 log = logging.getLogger(__name__)
@@ -23,10 +23,12 @@ log = logging.getLogger(__name__)
 
 def _junk(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     """Run non-junk checks around the junk stage (SPEC "Chapter stages", "Library copies")."""
-    if early := chapter_checks.before_junk(ctx, chapter):
+    if not rework.is_rework(chapter) and (early := chapter_checks.before_junk(ctx, chapter)):
         return early
     result = junk.run(ctx, chapter)
     if isinstance(result, junk.Finished):
+        if rework.is_rework(chapter):
+            return result.done
         return chapter_checks.after_junk(
             ctx, chapter, result.edit, chapter_checks.JunkHooks(result.done, result.closed, result.claim_dir)
         )
@@ -34,7 +36,9 @@ def _junk(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 
 
 def _convert(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
-    """Run the chapter's convert: a rewrite chapter's convert changes its file's cover (SPEC "Retroactive updates")."""
+    """Run the chapter's convert: rework edits, cover rewrites, or full convert (SPEC "Retroactive updates")."""
+    if rework.is_rework(chapter):
+        return rework.convert_run(ctx, chapter)
     return (rewrite_covers.convert_run if chapter["kind"] == "rewrite" else convert.run)(ctx, chapter)
 
 

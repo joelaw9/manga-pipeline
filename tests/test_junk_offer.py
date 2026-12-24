@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, db, intake, process
+from manga_pipeline import cli, config, db, intake, process
 from manga_pipeline.junk import decision_store, ocr, propose, question_store, scan_store
 from manga_pipeline.junk import offer as offer_mod
 
-from tests.builders import config_file, one, run_part
+from tests.builders import add_series, config_file, one, run_part
 from tests.test_junk_stage import Site
 from tests.timing import budget
 from tests.world import credit_page
@@ -441,3 +441,102 @@ def test_pre_validate_out_of_height_row_offer_holds_needs_human(site, tmp_path, 
     assert status == "needs_human"
     assert f"rows {rng_str} exceed height" in error
     assert "--withdraw" in error
+
+
+def _seed_offer_files(site):
+    lib_dir = config.abs_path(site.cfg["paths"]["library"]) / "Alpha"
+    ret_dir = config.abs_path(site.cfg["paths"]["retention"]) / "src" / "Alpha"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    ret_dir.mkdir(parents=True, exist_ok=True)
+    raw = pages_cbz(7)
+    f_orig_path, ret_path, f_no_orig_path, f_lib_path = (
+        lib_dir / "Ch.1.cbz",
+        ret_dir / "Ch.1.cbz",
+        lib_dir / "Ch.2.cbz",
+        lib_dir / "Ch.3.cbz",
+    )
+    for path in (f_orig_path, ret_path, f_no_orig_path, f_lib_path):
+        path.write_bytes(raw)
+    with closing(db.connect(site.cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE series SET folder = 'library/Alpha', rules_key = 'alpha', comicinfo_series = 'Alpha'"
+                " WHERE id = %s",
+                (sid,),
+            )
+            pf_orig = int(
+                one(
+                    conn,
+                    "INSERT INTO published_file (series_id, library_path, identity, state, origin, original,"
+                    " source_name) VALUES (%s, %s, %s, 'confirmed', 'pipeline', %s, 'Ch.1') RETURNING id",
+                    (
+                        sid,
+                        config.to_stored(site.cfg, f_orig_path),
+                        json.dumps(["", None, "", "1", ""]),
+                        config.to_stored(site.cfg, ret_path),
+                    ),
+                )
+            )
+            pf_no_orig = int(
+                one(
+                    conn,
+                    "INSERT INTO published_file (series_id, library_path, identity, state, origin)"
+                    " VALUES (%s, %s, %s, 'confirmed', 'pipeline') RETURNING id",
+                    (sid, config.to_stored(site.cfg, f_no_orig_path), json.dumps(["", None, "", "2", ""])),
+                )
+            )
+            pf_lib = int(
+                one(
+                    conn,
+                    "INSERT INTO published_file (series_id, library_path, identity, state, origin)"
+                    " VALUES (%s, %s, %s, 'confirmed', 'library') RETURNING id",
+                    (sid, config.to_stored(site.cfg, f_lib_path), json.dumps(["", None, "", "3", ""])),
+                )
+            )
+    return pf_orig, pf_no_orig, pf_lib
+
+
+@budget(load="pool", seconds=30)
+def test_offer_file_refuses_original_queues_rework_attaches_and_withdraws(site, tmp_path, capsys):
+    """`junk offer --file` refuses files with originals, queues 1-tx rework+offer otherwise, and attaches."""
+    pf_orig, pf_no_orig, pf_lib = _seed_offer_files(site)
+    # Retained original -> refused with rebuild --offer hint
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_orig, 3)
+    assert code == 2
+    assert f"rewrite rebuild {pf_orig} --offer 3" in out
+    # No original -> queues rework chapter + offer in 1 transaction
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 3, "--dry-run")
+    assert code == 0
+    assert "dry run" in out
+    assert site.rows("SELECT count(*) FROM chapter")[0][0] == 0
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 3)
+    assert code == 0
+    assert "rework chapter" in out
+    ((ch_id,),) = site.rows("SELECT id FROM chapter WHERE published_file_id = %s", pf_no_orig)
+    assert site.rows("SELECT chapter_id, published_file_id, page FROM offer") == [(ch_id, None, 3)]
+    # Attach another page to the open rework chapter
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 4)
+    assert code == 0
+    assert f"chapter {ch_id}: page 4" in out
+    # Withdraw page 4 via --file
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 4, "--withdraw")
+    assert code == 0
+    assert "withdrawn" in out
+    assert site.rows("SELECT page FROM offer WHERE chapter_id = %s", ch_id) == [(3,)]
+    # Row-range offer can be withdrawn with bare `--file ID PAGE --withdraw` (Neon #2)
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 5, "10:40")
+    assert code == 0
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 5, "--withdraw")
+    assert code == 0
+    assert "withdrawn" in out
+    # Pipeline file with on-disk original but source_name IS NULL is NOT refused as retained original (Neon #4)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE published_file SET source_name = NULL WHERE id = %s", (pf_orig,))
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_orig, 2)
+    assert code == 0
+    assert "rework chapter" in out
+    # Origin='library' file refused on non-withdraw (Neon #7)
+    code, out = run_offer(site, tmp_path, capsys, "--file", pf_lib, 2)
+    assert code == 2
+    assert "adopted" in out

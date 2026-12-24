@@ -19,9 +19,9 @@ import os
 import shutil
 import stat
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from manga_pipeline import archive, comicinfo, config, db, errors, names, rewrite, strip, workflow
 from manga_pipeline.db import sql
@@ -232,14 +232,28 @@ REBUILDABLE = sql.SQL("((f.original IS NOT NULL AND {takes}) OR ({adopted}))").f
 )
 
 
+type RebuildStatus = Literal["queued", "cap", "skip", "unrebuildable"]
+
+
+class _RebuildOpts(NamedTuple):
+    cap: int | None = None
+    after_insert: Callable[[db.Connection, int], object] | None = None
+
+
 def rebuild(
-    cfg: config.Config, conn: db.Connection, file_ids: Sequence[int], offers: Sequence[int] = ()
+    cfg: config.Config,
+    conn: db.Connection,
+    file_ids: Sequence[int],
+    offers: Sequence[int] = (),
+    *,
+    after_insert: Callable[[db.Connection, int], object] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Give each named file a rebuild; return ([queued file: its chapter], [listed file: why]).
 
     Each file's share reads come first, outside any transaction; then 1 transaction re-checks it and inserts its
     chapter. offers: pages of the original (archive order, from 0) recorded as `junk offer`s of each rebuild chapter in
-    that transaction (SPEC "Junk decisions", Decision commands). A dropped share raises Unreachable("share");
+    that transaction (SPEC "Junk decisions", Decision commands). after_insert: optional hook run inside that same
+    transaction right after the chapter and offers are inserted. A dropped share raises Unreachable("share");
     ValueError for a negative or repeated page.
     """
     if any(p < 0 for p in offers) or len(set(offers)) != len(offers):
@@ -247,12 +261,13 @@ def rebuild(
         raise ValueError(msg)
     queued, listed, seen = list[str](), list[str](), set[int]()
     chapters_cache: dict[int, dict[str, list[db.Row]]] = {}
+    opts = _RebuildOpts(after_insert=after_insert)
     for file_id in file_ids:
         if file_id in seen:
             listed.append(f"file {file_id}: named twice")
             continue
         seen.add(file_id)
-        chapter_id, why = _rebuild_one(cfg, conn, file_id, sorted(offers), chapters_cache)
+        chapter_id, _status, why = _rebuild_one(cfg, conn, file_id, (sorted(offers), chapters_cache), opts)
         if chapter_id is not None:
             pages = f", offered pages {', '.join(map(str, sorted(offers)))}" if offers else ""
             queued.append(f"file {file_id}: rebuild chapter {chapter_id}{pages}")
@@ -263,24 +278,35 @@ def rebuild(
     return queued, listed
 
 
-def _rebuild_one(
+class ReachRebuildOpts(NamedTuple):
+    """Options for `rebuild_for_reach`: cap, atomic `after_insert` hook, and optional shared chapter cache."""
+
+    cap: int
+    after_insert: Callable[[db.Connection, int], object]
+    chapters_cache: dict[int, dict[str, list[db.Row]]] | None = None
+
+
+def rebuild_for_reach(
     cfg: config.Config,
     conn: db.Connection,
     file_id: int,
-    offers: Sequence[int],
-    chapters_cache: dict[int, dict[str, list[db.Row]]],
-) -> tuple[int | None, str]:
-    """Queue 1 file's rebuild with its offers; return (its chapter, "") when queued, else (None, why not)."""
-    file = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
-    why = None if file is None else _lasting(file)
-    if file is None or why is not None:
-        return None, why or "no such published file"
-    adopted = file["origin"] == "library"
-    source = config.to_local(cfg, file["library_path"] if adopted else file["original"])
-    digest, why = _read_adopted(source, file, offers) if adopted else _read_original(source, file, offers)
-    if why is not None:
-        return None, why
-    new = _rebuild_chapter(cfg, conn, file, chapters_cache)
+    opts: ReachRebuildOpts,
+) -> tuple[RebuildStatus, str]:
+    """Queue 1 `reach`-driven rebuild under `cap` (OPEN) with `after_insert` in the same tx; classify any refusal."""
+    cache = {} if opts.chapters_cache is None else opts.chapters_cache
+    _chapter_id, status, why = _rebuild_one(cfg, conn, file_id, ((), cache), _RebuildOpts(opts.cap, opts.after_insert))
+    return status, why
+
+
+def _insert_rebuild_tx(
+    cfg: config.Config,
+    conn: db.Connection,
+    file: db.Row,
+    insert_ctx: tuple[Sequence[int], str, workflow.NewChapter],
+    opts: _RebuildOpts,
+) -> tuple[int | None, RebuildStatus, str]:
+    offers, digest, new = insert_ctx
+    file_id = int(file["id"])
     params: dict[str, object] = {
         **workflow.scope_params(cfg),
         "file": file_id,
@@ -289,6 +315,11 @@ def _rebuild_one(
         "library_path": file["library_path"],
     }
     with db.transaction(conn):
+        if (
+            opts.cap is not None
+            and db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN))[0] >= opts.cap
+        ):
+            return None, "cap", "rebuild cap reached"
         ok = conn.execute(
             sql.SQL("""SELECT 1 FROM published_file f JOIN series s ON s.id = f.series_id
             WHERE f.id = %(file)s AND f.origin = %(origin)s
@@ -298,15 +329,47 @@ def _rebuild_one(
             params,
         ).fetchone()
         if ok is None:
-            return None, _passing(cfg, conn, file_id, offers)
+            return None, "skip", _passing(cfg, conn, file_id, offers)
         chapter_id = workflow.add_chapter(conn, new)
         if chapter_id is None:
-            return None, "queued"
+            return None, "skip", "queued"
         for page in offers:  # a new chapter: no open scan to delete
             offer.write_page_offer(conn, chapter_id, digest, page, offer.OfferRegion("page"))
-    if not adopted:
+        if opts.after_insert is not None:
+            opts.after_insert(conn, file_id)
+    return chapter_id, "queued", ""
+
+
+def _rebuild_one(
+    cfg: config.Config,
+    conn: db.Connection,
+    file_id: int,
+    read_ctx: tuple[Sequence[int], dict[int, dict[str, list[db.Row]]]],
+    opts: _RebuildOpts,
+) -> tuple[int | None, RebuildStatus, str]:
+    """Queue 1 file's rebuild with its offers; return (chapter_id or None, structured status, reason)."""
+    offers, chapters_cache = read_ctx
+    if (
+        opts.cap is not None
+        and db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(OPEN))[0] >= opts.cap
+    ):
+        return None, "cap", "rebuild cap reached"
+    file = conn.execute("SELECT * FROM published_file WHERE id = %s", (file_id,)).fetchone()
+    if file is None:
+        return None, "skip", "no such published file"
+    why, lasting_status = _lasting_status(file)
+    if why is not None:
+        return None, lasting_status, why
+    adopted = file["origin"] == "library"
+    source = config.to_local(cfg, file["library_path"] if adopted else file["original"])
+    digest, why = _read_adopted(source, file, offers) if adopted else _read_original(source, file, offers)
+    if why is not None:
+        return None, "unrebuildable", why
+    new = _rebuild_chapter(cfg, conn, file, chapters_cache)
+    chapter_id, status, why = _insert_rebuild_tx(cfg, conn, file, (offers, digest, new), opts)
+    if chapter_id is not None and not adopted:
         _touch_original(source)
-    return chapter_id, ""
+    return chapter_id, status, why
 
 
 def _rebuild_chapter(
@@ -402,20 +465,25 @@ def _offered_pages(source: Path, offers: Sequence[int], what: str = "its origina
         return digest, None
 
 
-def _lasting(file: db.Row) -> str | None:
-    """Return why a file can never be rebuilt as it is, else None."""
+def _lasting_status(file: db.Row) -> tuple[str | None, RebuildStatus]:
+    """Return (reason, status) for why a file can never be rebuilt (or temporarily skipped); (None, 'queued') if ok."""
     if file["origin"] not in ("pipeline", "library"):
-        return f"origin {file['origin']}: only a pipeline or dropped adopted file is rebuilt"
+        return f"origin {file['origin']}: only a pipeline or dropped adopted file is rebuilt", "unrebuildable"
     if file["state"] != "confirmed":
-        return "not confirmed yet"
+        return "not confirmed yet", "skip"
     if file["joined_parts"] is not None:
-        return "a joined file: no single original"
+        return "a joined file: no single original", "unrebuildable"
     if file["origin"] == "pipeline":
         if file["original"] is None:
-            return "no original recorded"
+            return "no original recorded", "unrebuildable"
         if file["source_name"] is None:
-            return "no source name recorded: its download's name is unknown"
-    return None
+            return "no source name recorded: its download's name is unknown", "unrebuildable"
+    return None, "queued"
+
+
+def _lasting(file: db.Row) -> str | None:
+    """Return why a file can never be rebuilt as it is, else None."""
+    return _lasting_status(file)[0]
 
 
 def _passing(cfg: config.Config, conn: db.Connection, file_id: int, offers: Sequence[int]) -> str:

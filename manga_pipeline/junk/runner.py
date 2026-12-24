@@ -82,6 +82,7 @@ class RunOptions(NamedTuple):
     ml_auto_junk: bool = False
     ml_retired_fn: Callable[[images.Signature], bool] | None = None
     has_open_question_fn: Callable[[str], bool] | None = None
+    rework: bool = False
 
 
 class MlDecisionDraft(NamedTuple):
@@ -819,6 +820,7 @@ def _clean_state(state: _LoopState) -> cleanup.CleanupResult:
             protected_ranges=_protected_ranges(state),
             render_cache=state.render_cache,
             native_cache=state.native_cache,
+            rework=state.opts.rework,
         ),
     )
 

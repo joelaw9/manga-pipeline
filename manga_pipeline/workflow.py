@@ -215,6 +215,8 @@ class Done:
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
     # Side effects that must run only after the outcome's transaction commits (e.g. moving infill-audit PNGs).
     after_commit: Callable[[], object] | None = None  # its result is ignored
+    # End the chapter at its current stage (status='done', last_error=NULL, preserving notes).
+    finish: bool = False
 
 
 @dataclass(frozen=True)
@@ -1110,12 +1112,21 @@ def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None
     conn.execute("UPDATE chapter SET series_id = %s WHERE series_id = %s", (to_series, from_series))
 
 
+# A rework chapter: kind='rewrite', no join_parts, non-null content_digest (0 schema changes).
+REWORK = sql.SQL("({c}.kind = 'rewrite' AND {c}.join_parts IS NULL AND {c}.content_digest IS NOT NULL)")
+
+
+def is_rework(row: db.Row) -> bool:
+    """Return whether a chapter row is a junk rework chapter (kind='rewrite', no join_parts, non-null digest)."""
+    return bool(row["kind"] == "rewrite" and row["join_parts"] is None and row["content_digest"] is not None)
+
+
 def layout_changed(conn: db.Connection, series_id: int) -> None:
-    """Rescan a series' open downloads under its changed layout (SPEC "State"; inside the caller's transaction).
+    """Rescan a series' open downloads and reworks under its changed layout (SPEC "State"; inside caller's tx).
 
     Those at convert go back to junk, ready, attempts 0; those waiting at junk become ready. Their scans are stale
     (SCANNED compares the layout) and are kept, so the candidates a needs_human junk chapter waits on stay open. A
-    chapter past convert is published as converted.
+    chapter past convert is published as converted. Cover rewrites and joins are untouched.
     """
     db.require_transaction(conn, "layout_changed")
     conn.execute(
@@ -1130,12 +1141,17 @@ def layout_changed(conn: db.Connection, series_id: int) -> None:
         WHERE series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done' AND took_file""",
         (series_id,),
     )
+    rescan = sql.SQL("series_id = %s AND (kind = 'download' OR {rework})").format(
+        rework=REWORK.format(c=sql.Identifier("chapter"))
+    )
     _back_to_junk(
-        conn, sql.SQL("series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done'"), (series_id,)
+        conn,
+        sql.SQL("{rescan} AND stage = 'convert' AND status <> 'done'").format(rescan=rescan),
+        (series_id,),
     )
     conn.execute(
-        """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
-        WHERE series_id = %s AND kind = 'download' AND stage = 'junk' AND status = 'waiting'""",
+        sql.SQL("""UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
+        WHERE {rescan} AND stage = 'junk' AND status = 'waiting'""").format(rescan=rescan),
         (db.now(conn), series_id),
     )
 
@@ -1626,11 +1642,19 @@ def _outcome_columns(
     values: tuple[object, ...]
     if isinstance(outcome, Done):
         # a rewrite or a better copy ends at publish: its file's row carries the rest (SPEC "Retroactive updates")
-        last = chapter["stage"] == STAGES[-1] or (
-            chapter["published_file_id"] is not None and chapter["stage"] == "publish"
+        last = (
+            outcome.finish
+            or chapter["stage"] == STAGES[-1]
+            or (chapter["published_file_id"] is not None and chapter["stage"] == "publish")
         )
         stage = chapter["stage"] if last else STAGES[STAGES.index(chapter["stage"]) + 1]
-        set_, values = sql.SQL("stage = %s, status = %s, attempts = 0"), (stage, "done" if last else "ready")
+        if outcome.finish:
+            set_, values = (
+                sql.SQL("stage = %s, status = %s, attempts = 0, last_error = NULL"),
+                (stage, "done"),
+            )
+        else:
+            set_, values = sql.SQL("stage = %s, status = %s, attempts = 0"), (stage, "done" if last else "ready")
     elif isinstance(outcome, Waiting):
         set_, values = (
             sql.SQL("status = 'waiting', waiting_on = %s, wait_data = %s"),
