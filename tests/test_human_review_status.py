@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from manga_pipeline import db, status
-from manga_pipeline.junk import redecide, store
+from manga_pipeline.junk import decision_store, dossier_store, redecide, resolver_store
 from scripts.human_review import dashboard
 
 from tests import base_cfg
@@ -42,6 +42,8 @@ Needs human:
   series {held} (Beta): source ids disagree -> retry --series {held}
   chapter {stuck} (Alpha / c1, at convert): bad page 3 -> retry {stuck}, chapter drop {stuck}
 Junk refill (last 7 days):
+  none
+Junk dossiers:
   none
 Series titles changed at the sources (last 30 days):
   none
@@ -107,16 +109,36 @@ AGES_H = (2, 30, 24 * 20, 24 * 60, 24 * 200)  # hours back of each seeded row: 1
 SPAN_H = {"24h": 24, "7d": 24 * 7, "30d": 24 * 30, "90d": 24 * 90, "all": None}
 
 
-def _block(series_key, i, decider, at, verdict="junk") -> store.Decision:
-    return {
-        "series_key": series_key,
-        "kind": "block",
-        "key": f"{TILES[i]}|0.7",
-        "verdict": verdict,
-        "decider": decider,
-        "decided_at": at,
-        "source": None,
-    }
+def _insert_decision(conn, key_value, determiner, at, *, extra_keys=()):
+    """Insert 1 junk decision in series 'S' + its key rows directly (allows `determiner='import'`)."""
+    did = one(
+        conn,
+        """INSERT INTO decision (series_key, nature, determiner, decided_at)
+        VALUES ('S', 'junk', %s, %s) RETURNING id""",
+        (determiner, at),
+    )
+    conn.execute(
+        """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value)
+        VALUES (%s, 'S', 'signature', %s)""",
+        (did, key_value),
+    )
+    for k_kind, k_val, height in extra_keys:
+        conn.execute(
+            """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)
+            VALUES (%s, 'S', %s, %s, %s)""",
+            (did, k_kind, k_val, height),
+        )
+    return did
+
+
+def _block(series_key, i, determiner, at, nature="junk") -> decision_store.DecisionWrite:
+    return decision_store.DecisionWrite(
+        series_key=series_key,
+        nature=nature,
+        determiner=determiner,
+        decided_at=at,
+        keys=(decision_store.KeySpec("signature", f"{TILES[i]}|0.7"),),
+    )
 
 
 def _seed_history(conn):
@@ -127,6 +149,8 @@ def _seed_history(conn):
     facts = []
     outcomes = ("published", "duplicate", "dropped", "rejected", "published")
     deciders = ("claude", "import", "human", "claude", "import")
+    claude_row = None
+    human_row = None
     for i, (h, t) in enumerate(zip(AGES_H, at, strict=True)):
         add_chapter(conn, series, f"c{i + 1}", "junk", discovered_at=t, junk_decided_at=t, number=i + 1)
         with db.transaction(conn):
@@ -145,18 +169,24 @@ def _seed_history(conn):
                 (i, t),
             )
             conn.execute(
-                """INSERT INTO junk_ml_prediction (series_key, kind, key, model_id, prob, verdict, outcome, chapter,
-                predicted_at) VALUES ('S', 'block', %s, 'm1', 0.9, 'junk', 'audit', 1, %s)""",
+                """INSERT INTO ml_prediction (series_key, key_kind, key_value, model_id, prob, nature, outcome, chapter,
+                predicted_at) VALUES ('S', 'signature', %s, 'm1', 0.9, 'junk', 'audit', 1, %s)""",
                 (f"k{i}", t),
             )
-            store.upsert(conn, [_block("S", i, deciders[i], t)])
+            # Attach an extra wording key to row 0 (Option A multi-key) to prove stage_writes counts 1 per decision.
+            extra = (("wording", "multi-key wording sample", 120),) if i == 0 else ()
+            did = _insert_decision(conn, f"{TILES[i]}|0.7", deciders[i], t, extra_keys=extra)
+            if i == 0:
+                claude_row = did
+            if i == 2:
+                human_row = did
         facts += [
             ("downloads", h, "download"),
             ("first_decide", h),
             ("handled", h, outcomes[i]),
             ("notifications", h, "queued", "chapter"),
             ("predictions", h, "m1", "audit"),
-            ("stage_writes", h, deciders[i], "junk", "block"),
+            ("stage_writes", h, deciders[i], "junk", "signature"),
         ]
         if i % 2:
             facts.append(("notifications", h, "sent", "chapter"))
@@ -166,14 +196,14 @@ def _seed_history(conn):
     # acts: ML auto-junk at 2 h, Claude's cut at 30 h, a person's no-train over Claude's row 0 (a copy keeping its
     # decider and old time) at 20 days, a person's re-decide at 60 days, an undo of the no-train at 200 days
     with db.transaction(conn):
-        act = store.new_act(conn, "ml auto-junk m1 chapter 1", at[0])
-        store.write(conn, [_block("S", 5, "ml", at[0])], act)
-        act = store.new_act(conn, "junk cut 7 --rows 1:2 --apply-if-clean", at[1])
-        store.write(conn, [_block("S", 6, "claude", at[1])], act)
-    claude_row = one(conn, "SELECT id FROM junk_decision WHERE key = %s", (f"{TILES[0]}|0.7",))
+        act = decision_store.new_act(conn, "ml auto-junk m1 chapter 1", at[0])
+        decision_store.upsert(conn, _block("S", 5, "ml", at[0]), act_id=act)
+        act = decision_store.new_act(conn, "junk cut 7 --rows 1:2 --apply-if-clean", at[1])
+        decision_store.upsert(conn, _block("S", 6, "claude", at[1]), act_id=act)
+    assert claude_row is not None
+    assert human_row is not None
     no_train = redecide.no_train(conn, [claude_row], at[2])
-    human_row = one(conn, "SELECT id FROM junk_decision WHERE key = %s", (f"{TILES[2]}|0.7",))
-    redecide.redecide(conn, [human_row], "keep", at[3])
+    redecide.redecide(conn, [human_row], "content", at[3])
     redecide.undo(conn, no_train, at[4])
     facts += [
         ("acts", AGES_H[0], "ml", "ml auto-junk", "wrote"),
@@ -188,7 +218,6 @@ def _seed_history(conn):
     return facts
 
 
-@pytest.mark.skip(reason="ported in Phase 7 (dashboard/status over redesigned tables)")
 @budget(load="db")
 @pytest.mark.parametrize("range_name", list(dashboard.RANGES))
 def test_each_chart_counts_its_rows_once_in_the_range(tmp_path, range_name):
@@ -211,7 +240,6 @@ def test_each_chart_counts_its_rows_once_in_the_range(tmp_path, range_name):
         assert all(row[0] in got["buckets"] for row in rows), f"{name}'s buckets are on the axis"
 
 
-@pytest.mark.skip(reason="ported in Phase 7 (dashboard/status over redesigned tables)")
 @budget(load="db")
 def test_a_row_falls_in_its_local_bucket(tmp_path):
     cfg = site_cfg(tmp_path)
@@ -329,3 +357,98 @@ def test_now_panel_and_stages_follow_status(tmp_path):
     assert all(s["stage"] != "publish" for s in got["stages"]), "done chapters are not open"
     convert = next(s for s in got["stages"] if s["stage"] == "convert")
     assert convert["tried"] == 1, "chapters with attempts > 0"
+
+
+@budget(load="db")
+def test_status_junk_dossiers_aggregates_current_confirmed_files_only(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET folder = '/lib/Alpha' WHERE id = %s", (sid,))
+            dec = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="Alpha",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at="2026-12-01T00:00:00+00:00",
+                    keys=(decision_store.KeySpec("signature", f"{TILES[0]}|0.7"),),
+                ),
+            )
+            assert dec.decision_id is not None
+            current_id = dossier_store.save_dossier(
+                conn,
+                dossier_store.DossierDraft(
+                    series_key="Alpha",
+                    chapter_id=None,
+                    content_digest="cur",
+                    decided_at="2026-12-01T00:00:00+00:00",
+                    rounds=2,
+                    units=3,
+                    proposals=2,
+                    natures={"junk": 2, "content": 1},
+                    resolutions={"infilled": 1, "kept": 1},
+                    segment_version=1,
+                    ocr_version=None,
+                    document={"edit": {"version": 1, "ops": []}},
+                    judged_units=(
+                        dossier_store.JudgedUnitDraft(
+                            0, "signature", f"{TILES[0]}|0.7", "junk", "claude", dec.decision_id, None, "infilled"
+                        ),
+                        dossier_store.JudgedUnitDraft(
+                            1, "wording", "keep wording sample", "junk", "ml", None, None, "kept", "no_safe_seam"
+                        ),
+                        dossier_store.JudgedUnitDraft(
+                            2, "wording", "story wording sample", "content", "rule", None, "rule:body", None
+                        ),
+                    ),
+                    infill_audits=(dossier_store.InfillAuditDraft(0, dec.decision_id, "infill-audit/cur-0"),),
+                ),
+            )
+            # Orphaned dossier must NOT be counted anywhere.
+            dossier_store.save_dossier(
+                conn,
+                dossier_store.DossierDraft(
+                    series_key="Alpha",
+                    chapter_id=None,
+                    content_digest="orphan",
+                    decided_at="2026-12-01T00:00:00+00:00",
+                    rounds=99,
+                    units=99,
+                    proposals=99,
+                    natures={"junk": 99},
+                    resolutions={"removed": 99},
+                    segment_version=1,
+                    ocr_version=None,
+                    document={"edit": {"version": 1, "ops": []}},
+                    judged_units=(
+                        dossier_store.JudgedUnitDraft(
+                            0, "wording", "orphan kept unit", "junk", "human", None, None, "kept", "orphan_note"
+                        ),
+                    ),
+                ),
+            )
+            pf_id = one(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, origin, state, junk_dossier)
+                VALUES (%s, 'library/Alpha/c1.cbz', '["",null,null,"1",""]', 'pipeline', 'confirmed', %s)
+                RETURNING id""",
+                (sid, current_id),
+            )
+            conn.execute(
+                "INSERT INTO reach (published_file_id, decision_id, listed_at) VALUES (%s, %s, %s)",
+                (pf_id, dec.decision_id, "2026-12-01T00:00:00+00:00"),
+            )
+        resolver_store.record_attempt(conn, "Alpha", "wording", "keep wording sample", "no_safe_geometry")
+        lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
+    start = lines.index("Junk dossiers:")
+    block = lines[start : start + 6]
+    assert block == [
+        "Junk dossiers:",
+        "  dossiers: 1, units: 3, proposals: 2, rounds: 2",
+        "  natures by determiner: content/rule=1, junk/claude=1, junk/ml=1",
+        "  resolutions: infilled=1, kept=1",
+        "  kept notes: no_safe_seam=1",
+        "  worklist: 0 unattempted (1 total), reach: 1, open infill audits: 1",
+    ]

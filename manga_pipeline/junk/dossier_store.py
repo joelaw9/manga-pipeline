@@ -131,6 +131,18 @@ class InfillAuditRow(NamedTuple):
     audited_at: str | None
 
 
+class DossierSummary(NamedTuple):
+    """Aggregated counts across current dossiers (`published_file.junk_dossier`) of confirmed published files."""
+
+    dossiers: int
+    units: int
+    proposals: int
+    rounds: int
+    by_nature_determiner: tuple[tuple[str, str, int], ...]
+    by_resolution: tuple[tuple[str, int], ...]
+    kept_notes: tuple[tuple[str, int], ...]
+
+
 def _parse_json_object(raw_text: str, label: str) -> dict[str, "Json"]:
     raw: Json = json.loads(raw_text)
     if not isinstance(raw, dict):
@@ -438,6 +450,73 @@ def answer_infill_audit(
         images=str(row[3]),
         answer=answer,
         audited_at=at,
+    )
+
+
+def phase_summary(conn: db.Connection) -> DossierSummary:
+    """Return aggregated dossier and `judged_unit` counts over confirmed files' distinct current dossiers.
+
+    Aggregates `(nature, determiner)` from `judged_unit` joined through `published_file.junk_dossier`
+    (not `dossier.natures`, which omits determiner).
+    """
+    totals = db.one_row(
+        conn,
+        """WITH cur AS MATERIALIZED (
+            SELECT DISTINCT pf.junk_dossier AS id FROM published_file pf
+            WHERE pf.state = 'confirmed' AND pf.junk_dossier IS NOT NULL
+        )
+        SELECT count(*), coalesce(sum(d.units), 0), coalesce(sum(d.proposals), 0), coalesce(sum(d.rounds), 0)
+        FROM cur JOIN dossier d ON d.id = cur.id""",
+    )
+    natures = tuple(
+        (str(n), str(det), int(c))
+        for n, det, c in conn.execute(
+            """WITH cur AS MATERIALIZED (
+                SELECT DISTINCT pf.junk_dossier AS id FROM published_file pf
+                WHERE pf.state = 'confirmed' AND pf.junk_dossier IS NOT NULL
+            )
+            SELECT ju.nature, ju.determiner, count(*)
+            FROM cur JOIN judged_unit ju ON ju.dossier_id = cur.id
+            GROUP BY ju.nature, ju.determiner
+            ORDER BY ju.nature, ju.determiner"""
+        ).fetchall()
+    )
+    resolutions = tuple(
+        (str(res), int(c))
+        for res, c in conn.execute(
+            """WITH cur AS MATERIALIZED (
+                SELECT DISTINCT pf.junk_dossier AS id FROM published_file pf
+                WHERE pf.state = 'confirmed' AND pf.junk_dossier IS NOT NULL
+            )
+            SELECT ju.resolution, count(*)
+            FROM cur JOIN judged_unit ju ON ju.dossier_id = cur.id
+            WHERE ju.resolution IS NOT NULL
+            GROUP BY ju.resolution
+            ORDER BY ju.resolution"""
+        ).fetchall()
+    )
+    kept_notes = tuple(
+        (str(note), int(c))
+        for note, c in conn.execute(
+            """WITH cur AS MATERIALIZED (
+                SELECT DISTINCT pf.junk_dossier AS id FROM published_file pf
+                WHERE pf.state = 'confirmed' AND pf.junk_dossier IS NOT NULL
+            )
+            SELECT ju.note, count(*)
+            FROM cur JOIN judged_unit ju ON ju.dossier_id = cur.id
+            WHERE ju.resolution = 'kept' AND ju.note IS NOT NULL
+            GROUP BY ju.note
+            ORDER BY count(*) DESC, ju.note"""
+        ).fetchall()
+    )
+    return DossierSummary(
+        dossiers=int(totals[0]),
+        units=int(totals[1]),
+        proposals=int(totals[2]),
+        rounds=int(totals[3]),
+        by_nature_determiner=natures,
+        by_resolution=resolutions,
+        kept_notes=kept_notes,
     )
 
 

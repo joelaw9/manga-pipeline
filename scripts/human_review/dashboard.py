@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal, LiteralString, NotRequired, TypedDict
 
 from manga_pipeline import config, conversions, db, errors, lock, pause, process, status, workflow
-from manga_pipeline.junk import store
+from manga_pipeline.junk import decision_store, reach
 from scripts.human_review import commands
 
 log = logging.getLogger("manga_pipeline.human_review")
@@ -116,6 +116,29 @@ class Charts(TypedDict):
     buckets: list[str]
     charts: dict[str, Chart]
     active: list[Active]
+
+
+class ReachItem(TypedDict):
+    """1 confirmed published file waiting on `reach`."""
+
+    published_file_id: int
+    series_id: int
+    series_key: str
+    series_name: str
+    library_path: str
+    has_original: bool
+    decision_ids: list[int]
+    earliest_listed_at: str
+
+
+class ReachSummary(TypedDict):
+    """Open `reach` list summary for the Status tab (H13)."""
+
+    count: int
+    with_original: int
+    without_original: int
+    rebuild_max: int
+    items: list[ReachItem]
 
 
 RANGES: dict[str, tuple[timedelta | None, Bucket]] = {
@@ -248,25 +271,35 @@ HANDLED = """SELECT substr(handled_at, 1, 13), outcome, count(*) FROM handled_ch
     WHERE handled_at >= %(start)s GROUP BY 1, 2"""
 FIRST_DECIDE = """SELECT substr(junk_decided_at, 1, 13), count(*) FROM chapter
     WHERE junk_decided_at >= %(start)s GROUP BY 1"""
-STAGE_WRITES = """SELECT substr(decided_at, 1, 13), decider, verdict, kind, count(*) FROM junk_decision
-    WHERE written_by IS NULL AND decided_at >= %(start)s GROUP BY 1, 2, 3, 4"""
+# Omit `dk.active` intentionally: decision_key.active mirrors decision.active via ON UPDATE CASCADE, so historical
+# superseded/retired decisions have active=FALSE on every key and would otherwise report '-'.
+STAGE_WRITES = """SELECT substr(d.decided_at, 1, 13), d.determiner, d.nature, coalesce(pk.key_kind, '-'), count(*)
+    FROM decision d
+    LEFT JOIN LATERAL (
+        SELECT dk.key_kind FROM decision_key dk
+        WHERE dk.decision_id = d.id
+        ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
+        LIMIT 1
+    ) pk ON TRUE
+    WHERE d.written_by IS NULL AND d.decided_at >= %(start)s
+    GROUP BY 1, 2, 3, 4"""
 ACTS = """SELECT substr(a.at, 1, 13) AS h, a.command, a.undoes IS NOT NULL AS undo,
-        coalesce(bool_or(d.decider = 'claude' AND d.decided_at = a.at), false) AS claude,
+        coalesce(bool_or(d.determiner = 'claude' AND d.decided_at = a.at), false) AS claude,
         count(*) FILTER (WHERE r.change = 'wrote') AS wrote,
         count(*) FILTER (WHERE r.change = 'retired') AS retired,
         count(*) FILTER (WHERE r.change = 'restored') AS restored
-    FROM junk_act a JOIN junk_act_row r ON r.act = a.id
-    LEFT JOIN junk_decision d ON d.id = r.decision AND r.change = 'wrote'
+    FROM act a JOIN act_row r ON r.act = a.id
+    LEFT JOIN decision d ON d.id = r.decision AND r.change = 'wrote'
     WHERE a.at >= %(start)s GROUP BY a.id"""
-PREDICTIONS = """SELECT substr(predicted_at, 1, 13), model_id, outcome, count(*) FROM junk_ml_prediction
+PREDICTIONS = """SELECT substr(predicted_at, 1, 13), model_id, outcome, count(*) FROM ml_prediction
     WHERE predicted_at >= %(start)s GROUP BY 1, 2, 3"""
 NOTIFICATIONS = """SELECT substr(queued_at, 1, 13), 'queued', kind, count(*) FROM notification
         WHERE kind <> 'incident' AND queued_at >= %(start)s GROUP BY 1, 3
     UNION ALL SELECT substr(sent_at, 1, 13), 'sent', kind, count(*) FROM notification
         WHERE kind <> 'incident' AND sent_at >= %(start)s GROUP BY 1, 3"""
-ACTIVE = db.sql.SQL("""SELECT decider, verdict, count(*) AS n,
+ACTIVE = db.sql.SQL("""SELECT determiner, nature, count(*) AS n,
         count(*) FILTER (WHERE %s = ANY(tags)) AS no_train, count(*) FILTER (WHERE %s = ANY(tags)) AS reviewed
-    FROM junk_decision WHERE {} GROUP BY 1, 2 ORDER BY 1, 2""").format(store.ACTIVE)
+    FROM decision WHERE {} GROUP BY 1, 2 ORDER BY 1, 2""").format(decision_store.ACTIVE)
 
 
 def act_group(command: str, *, undo: bool, claude: bool) -> str:
@@ -408,13 +441,13 @@ def charts(cfg: config.Config, range_name: str) -> Charts:
         out = {name: chart(conn, name, start, size) for name in CHARTS}
         active: list[Active] = [
             {
-                "decider": r["decider"],
-                "verdict": r["verdict"],
+                "decider": r["determiner"],
+                "verdict": r["nature"],
                 "n": r["n"],
                 "no_train": r["no_train"],
                 "reviewed": r["reviewed"],
             }
-            for r in conn.execute(ACTIVE, (store.NO_TRAIN, store.REVIEWED))
+            for r in conn.execute(ACTIVE, (decision_store.NO_TRAIN, decision_store.REVIEWED))
         ]
     firsts = [f for c in out.values() if (f := c.get("first"))]
     first = start[:13] if span is not None else min(firsts, default=now.strftime("%Y-%m-%dT%H"))
@@ -424,6 +457,34 @@ def charts(cfg: config.Config, range_name: str) -> Charts:
         "buckets": buckets(first, now, size),
         "charts": out,
         "active": active,
+    }
+
+
+def reach_listing(cfg: config.Config) -> ReachSummary:
+    """Return open `reach` entries and rebuild/rework counts in 1 read-only snapshot (H13)."""
+    with db.read_only_snapshot(cfg) as conn:
+        entries = reach.list_open(conn)
+        names = {int(r[0]): str(r[1]) for r in conn.execute("SELECT id, name FROM series").fetchall()}
+    items: list[ReachItem] = [
+        {
+            "published_file_id": e.published_file_id,
+            "series_id": e.series_id,
+            "series_key": e.series_key,
+            "series_name": names.get(e.series_id, e.series_key),
+            "library_path": e.library_path,
+            "has_original": e.has_original,
+            "decision_ids": list(e.decision_ids),
+            "earliest_listed_at": e.earliest_listed_at,
+        }
+        for e in entries
+    ]
+    with_original = sum(1 for it in items if it["has_original"])
+    return {
+        "count": len(items),
+        "with_original": with_original,
+        "without_original": len(items) - with_original,
+        "rebuild_max": REBUILD_MAX,
+        "items": items,
     }
 
 

@@ -7,7 +7,7 @@ sightings, changed decisions, or changed open `unsure` questions.
 
 import hashlib
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -42,6 +42,12 @@ CHANGED_IDS = (
 )
 MAX_IDS = """SELECT (SELECT max(id) FROM decision), (SELECT max(id) FROM act),
     (SELECT count(*) FROM judged_unit)"""
+RESOLUTIONS = """SELECT ju.decision_id, ju.resolution, count(*)
+    FROM published_file pf
+    JOIN judged_unit ju ON ju.dossier_id = pf.junk_dossier
+    WHERE pf.state = 'confirmed' AND ju.decision_id IS NOT NULL AND ju.resolution IS NOT NULL
+    GROUP BY ju.decision_id, ju.resolution
+    ORDER BY ju.decision_id, ju.resolution"""
 
 
 class Answer(NamedTuple):
@@ -65,6 +71,7 @@ class Read(NamedTuple):
     keys: dict[Unit, str]
     changed_ids: frozenset[int]
     decision_index: decision_store.Index
+    resolutions: dict[int, dict[str, int]]
 
 
 @dataclass
@@ -133,6 +140,9 @@ def read(conn: db.Connection, state: State | None) -> Read:
         keys_map[int(did)].append(decision_store.KeySpec(str(kind), str(val), None if height is None else int(height)))
     unsure = [(int(i), str(sk), str(k), str(v)) for i, sk, k, v in conn.execute(UNSURE)]
     idx = decision_store.index(conn)
+    resolutions: dict[int, dict[str, int]] = defaultdict(dict)
+    for did, res, count in conn.execute(RESOLUTIONS):
+        resolutions[int(did)][str(res)] = int(count)
     return Read(
         database_id=db_id,
         max_decision=max_decision,
@@ -145,6 +155,7 @@ def read(conn: db.Connection, state: State | None) -> Read:
         keys=raw_keys,
         changed_ids=changed,
         decision_index=idx,
+        resolutions=dict(resolutions),
     )
 
 
@@ -300,6 +311,7 @@ class Stats(NamedTuple):
     cluster: int
     cluster_chapters: int
     cluster_series: int
+    resolutions: tuple[tuple[str, int], ...] = ()
 
 
 def unit_of(row: decision_store.DecisionRow, primary_key: decision_store.KeySpec | None = None) -> Unit:
@@ -333,6 +345,7 @@ def stats(
     state: State,
     active: Iterable[decision_store.DecisionRow],
     keys_by_decision: dict[int, tuple[decision_store.KeySpec, ...]] | None = None,
+    resolutions_by_decision: Mapping[int, Mapping[str, int]] | None = None,
 ) -> dict[int, Stats]:
     """Return `{decision_id: Stats}` for each active decision acting in at least 1 chapter."""
     rows = list(active)
@@ -350,6 +363,7 @@ def stats(
         chapters = found.chapters()
         cluster = clusters.get(row.id, row.id)
         per_series = Counter(sk for sk, _ in chapters)
+        res = resolutions_by_decision.get(row.id) if resolutions_by_decision else None
         out[row.id] = Stats(
             direct=len(found.direct),
             agreed=len(found.agreed),
@@ -360,6 +374,7 @@ def stats(
             cluster=cluster,
             cluster_chapters=len(by_cluster[cluster]),
             cluster_series=len({sk for sk, _ in by_cluster[cluster]}),
+            resolutions=tuple(sorted(res.items())) if res else (),
         )
     return out
 
