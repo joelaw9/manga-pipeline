@@ -601,6 +601,24 @@ def test_e2e_main_writes_markdown_and_json_reports_on_pass_and_fail(tmp_path, mo
     assert "target page 0 passed clean" in fail_data["error"]
 
 
+@budget(load="pure")
+def test_main_parses_no_ml_auto_junk_flag(tmp_path, monkeypatch):
+    """`e2e_regression.main` parses `--no-ml-auto-junk` into `RunOptions.ml_auto_junk = False` (default True)."""
+    cfg_path = tmp_path / "machine.yaml"
+    cfg_path.write_text((config.ROOT / "tests" / "test_config.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    seen: list[bool] = []
+
+    def fake_run(_reg_dir, _machine_cfg, opts):
+        seen.append(opts.ml_auto_junk)
+        return {}
+
+    monkeypatch.setattr(e2e_regression, "run_e2e", fake_run)
+    base = ["--config", str(cfg_path), "--regression-dir", str(tmp_path), "--no-report"]
+    assert e2e_regression.main(base) == 0
+    assert e2e_regression.main([*base, "--no-ml-auto-junk"]) == 0
+    assert seen == [True, False]
+
+
 @budget(load="db")
 def test_check_semantic_only_safety_rejects_non_held_ml_prediction(tmp_path):
     """Only `nature='junk'` semantic_only keys with a non-held outcome fail the safety check."""
