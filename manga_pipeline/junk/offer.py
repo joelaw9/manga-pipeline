@@ -2,7 +2,7 @@
 
 Stores offers in the redesigned `offer` table (`region` JSON: `{"kind": "page"}` or `{"kind": "rows", "start": s,
 "end": e}` in native page pixels). Supports both `pages` and `strip` chapters. Offering or withdrawing deletes the
-chapter's open scans (`junk_scan` and `scan`) so the next process run evaluates the updated offers.
+chapter's open scan (`scan`) so the next process run evaluates the updated offers.
 """
 
 import json
@@ -243,7 +243,6 @@ def write_page_offer(
 
 def rescan(conn: db.Connection, chapter_id: int) -> None:
     """Delete the chapter's open scans so it is scanned again with the updated offers."""
-    conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
     conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter_id,))
 
 

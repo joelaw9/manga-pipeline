@@ -104,22 +104,6 @@ class DossierRow(NamedTuple):
     document: dict[str, "Json"]
 
 
-class JudgedUnitRow(NamedTuple):
-    """1 decoded row from `judged_unit`."""
-
-    dossier_id: int
-    unit_no: int
-    series_key: str
-    key_kind: str
-    key_value: str
-    nature: str
-    determiner: str
-    decision_id: int | None
-    rule: str | None
-    resolution: str | None
-    note: str | None
-
-
 class InfillAuditRow(NamedTuple):
     """1 decoded row from `infill_audit`."""
 
@@ -128,7 +112,6 @@ class InfillAuditRow(NamedTuple):
     decision_id: int
     images: str
     answer: str | None
-    audited_at: str | None
 
 
 class DossierSummary(NamedTuple):
@@ -329,13 +312,6 @@ def save_dossier(conn: db.Connection, draft: DossierDraft) -> int:
     return dossier_id
 
 
-def load_dossier(conn: db.Connection, dossier_id: int) -> DossierRow | None:
-    """Return the decoded `DossierRow` for `dossier_id`, or None."""
-    query = sql.SQL("SELECT {cols} FROM dossier WHERE id = %s").format(cols=_DOSSIER_COLS)
-    row = conn.execute(query, (dossier_id,)).fetchone()
-    return None if row is None else _row_to_dossier(row)
-
-
 def latest_for_chapter(conn: db.Connection, chapter_id: int) -> DossierRow | None:
     """Return the newest `DossierRow` naming `chapter_id`, or None."""
     query = sql.SQL("SELECT {cols} FROM dossier WHERE chapter_id = %s ORDER BY id DESC LIMIT 1").format(
@@ -356,36 +332,10 @@ def edit_for_chapter(conn: db.Connection, chapter_id: int) -> edit.Edit | None:
     return edit.validate_edit(row.document["edit"])
 
 
-def load_judged_units(conn: db.Connection, dossier_id: int) -> list[JudgedUnitRow]:
-    """Return all `judged_unit` rows for `dossier_id`, ordered by `unit_no`."""
-    rows = conn.execute(
-        """SELECT dossier_id, unit_no, series_key, key_kind, key_value, nature, determiner,
-                  decision_id, rule, resolution, note
-        FROM judged_unit WHERE dossier_id = %s ORDER BY unit_no""",
-        (dossier_id,),
-    ).fetchall()
-    return [
-        JudgedUnitRow(
-            dossier_id=int(r[0]),
-            unit_no=int(r[1]),
-            series_key=str(r[2]),
-            key_kind=str(r[3]),
-            key_value=str(r[4]),
-            nature=str(r[5]),
-            determiner=str(r[6]),
-            decision_id=None if r[7] is None else int(r[7]),
-            rule=None if r[8] is None else str(r[8]),
-            resolution=None if r[9] is None else str(r[9]),
-            note=None if r[10] is None else str(r[10]),
-        )
-        for r in rows
-    ]
-
-
 def load_infill_audits(conn: db.Connection, dossier_id: int) -> list[InfillAuditRow]:
     """Return all `infill_audit` rows for `dossier_id`, ordered by `unit_no`."""
     rows = conn.execute(
-        """SELECT dossier_id, unit_no, decision_id, images, answer, audited_at
+        """SELECT dossier_id, unit_no, decision_id, images, answer
         FROM infill_audit WHERE dossier_id = %s ORDER BY unit_no""",
         (dossier_id,),
     ).fetchall()
@@ -396,7 +346,6 @@ def load_infill_audits(conn: db.Connection, dossier_id: int) -> list[InfillAudit
             decision_id=int(r[2]),
             images=str(r[3]),
             answer=None if r[4] is None else str(r[4]),
-            audited_at=None if r[5] is None else str(r[5]),
         )
         for r in rows
     ]
@@ -449,7 +398,6 @@ def answer_infill_audit(
         decision_id=int(row[2]),
         images=str(row[3]),
         answer=answer,
-        audited_at=at,
     )
 
 

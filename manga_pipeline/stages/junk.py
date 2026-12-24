@@ -25,7 +25,6 @@ modules (`junk/band_cut.py`, `junk/check.py`, `junk/cut.py`, `junk/inspect_pages
 import dataclasses
 import json
 import logging
-import math
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -33,7 +32,7 @@ from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from manga_pipeline import (
     archive,
@@ -50,13 +49,9 @@ from manga_pipeline import (
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
-    anchored,
     auto_rules,
-    candidates,
-    chapter_scan,
     decision_store,
     dossier_store,
-    groups,
     marks,
     ml_scorer,
     ocr,
@@ -67,7 +62,6 @@ from manga_pipeline.junk import (
     runner,
     scan_store,
     segment,
-    sheet_draw,
 )
 from manga_pipeline.metadata import merge
 from manga_pipeline.replies import Json
@@ -276,9 +270,17 @@ def _sample(ctx: workflow.Context, chapter: db.Row, series: db.Row) -> list[list
     return out
 
 
+def page_aspects(conn: db.Connection, series_id: int, sizes: Sequence[strip.Size]) -> tuple[list[float], bool]:
+    """Return the series' page aspect candidates and whether they are stored; writes nothing."""
+    row = db.one_row(conn, "SELECT page_aspect FROM series_conversion WHERE series_id = %s", (series_id,))
+    if row["page_aspect"] is not None:
+        return plan.read_page_aspect(series_id, row["page_aspect"]), True
+    return strip.page_aspect([sizes]) or [], False
+
+
 def _aspects(ctx: workflow.Context, series: db.Row, sizes: Sequence[strip.Size]) -> list[float]:
     """Return the series' page aspect candidates, computed again from every live chapter (SPEC "State", Layout)."""
-    aspects, stored = chapter_scan.page_aspects(ctx.conn, series["id"], sizes)
+    aspects, stored = page_aspects(ctx.conn, series["id"], sizes)
     row = db.one_row(ctx.conn, "SELECT aspect_origin FROM series_conversion WHERE series_id = %s", (series["id"],))
     whole = None
     if not (stored and row["aspect_origin"] == "record"):
@@ -452,7 +454,6 @@ def _waiting_units_from_doc(raw: Json | None) -> tuple[runner.WaitingUnit, ...]:
 
 
 def _delete_open_scans(conn: db.Connection, chapter_id: int) -> None:
-    conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
     scan_store.delete_scan(conn, chapter_id)
 
 
@@ -1284,74 +1285,3 @@ def wait_over_with_scan(
     if scan_row is None:
         return True
     return _scan_wait_state(conn, cfg, int(series["id"]), scan_row)
-
-
-# ================================================================ LEGACY (drop in Phase 7)
-# Only the context-rendering helpers still called by Phase 7 (`strip_cut.py`, `page_removal.py`) live below this line.
-
-
-BAR_W, BAR_LANE = 6, 14  # px: the red bar beside a strip unit's rows in its context image, and its lane
-BOX_W = 4  # px: the red box round a page unit (its page, or a band) in its context image
-PAGE_CONTEXT_H, PAGE_GAP = 800, 8  # px: a page unit's context pages' height (at most) and the gap between them
-
-
-def removed_label(r: candidates.Removed) -> str:
-    """Return a removed range's label on a candidate's context: its rows and its decision, or its rule."""
-    return f"removed {r['start']}:{r['end']} " + (f"decision {r['decision']}" if "decision" in r else r["why"])
-
-
-def strip_context(
-    im: Image.Image, window: strip.Rows, unit: strip.Rows, removed: Sequence[candidates.Removed]
-) -> Image.Image:
-    """Return a strip unit's context image: rows `window` (im), the unit marked by a red bar on the left."""
-    labelled = [((r["start"], r["end"]), removed_label(r)) for r in removed]
-    right = sheet_draw.lane_width([t for _, t in labelled]) if labelled else 0
-    w, h = im.size
-    lanes = BAR_LANE + right
-    by_area = (math.sqrt((lanes * h) ** 2 + 4 * w * h * groups.SHEET_PIXELS) - lanes * h) / (2 * w * h)
-    scale = min(1.0, (candidates.UNIT_WIDTH - lanes) / w, groups.SHEET_LONG_EDGE / h, by_area)
-    pg = sheet_draw.SheetPage(window[0], window[1], scale, _px(h * scale))
-    strip_im = im.convert("RGB").resize((_px(w * scale), pg.height))
-    strip_im = sheet_draw.washed(strip_im, pg, anchored.merged(r for r, _ in labelled))
-    out = Image.new("RGB", (BAR_LANE + strip_im.width + right, pg.height), "white")
-    out.paste(strip_im, (BAR_LANE, 0))
-    draw = ImageDraw.Draw(out)
-    x0 = (BAR_LANE - BAR_W) // 2
-    draw.rectangle((x0, pg.y(unit[0]), x0 + BAR_W - 1, max(pg.y(unit[0]), pg.bottom(unit[1]))), fill=sheet_draw.RED)
-    sheet_draw.removed_labels(draw, pg, labelled, BAR_LANE + strip_im.width)
-    return out
-
-
-def _px(size: float) -> int:
-    """Return a scaled size in whole pixels, rounded down (so a bound it was scaled to holds), at least 1."""
-    return max(1, int(size + 1e-6))
-
-
-def page_context(
-    sources: Sequence[Path | bytes],
-    index: int,
-    box: Sequence[int] | None = None,
-    *,
-    page: Image.Image | None = None,
-) -> Image.Image:
-    """Return page `index` among its neighbours (`index - 1`, `index`, `index + 1`), boxed red."""
-    decoded = images.open_flat(sources[index])[0].convert("RGB") if page is None else page
-    near = [
-        (j, decoded if j == index else images.open_flat(sources[j])[0].convert("RGB"))
-        for j in (index - 1, index, index + 1)
-        if 0 <= j < len(sources)
-    ]
-    gaps = PAGE_GAP * (len(near) - 1)
-    h = _px(min(PAGE_CONTEXT_H, (candidates.UNIT_WIDTH - gaps) / sum(im.width / im.height for _, im in near)))
-    near = [(j, im.resize((_px(im.width * h / im.height), h))) for j, im in near]
-    context = Image.new("RGB", (sum(im.width for _, im in near) + gaps, h), "white")
-    draw = ImageDraw.Draw(context)
-    x = 0
-    for j, im in near:
-        context.paste(im, (x, 0))
-        if j == index:
-            scale = h / decoded.height
-            x0, y0, x1, y1 = [round(v * scale) for v in box] if box is not None else [0, 0, im.width, h]
-            draw.rectangle((x + x0, y0, x + max(x0, x1 - 1), max(y0, y1 - 1)), outline=sheet_draw.RED, width=BOX_W)
-        x += im.width + PAGE_GAP
-    return context

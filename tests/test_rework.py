@@ -301,7 +301,9 @@ def test_rework_byte_for_byte_format_preserving_and_settle_restore(tmp_path: Pat
             conn, site, monkeypatch, (ctx, pf_id, ch_id, lib_path, pages)
         )
         export.clean_dossiers(ctx)
-        assert dossier_store.load_dossier(conn, new_dossier) is not None
+        latest = dossier_store.latest_for_chapter(conn, ch_id)
+        assert latest is not None
+        assert latest.id == new_dossier
         pf_row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (pf_id,))
         assert pf_row["carry_cover"] is True
         exp_ctx = _test_ctx(site.cfg, conn, "export")

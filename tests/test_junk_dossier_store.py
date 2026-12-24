@@ -120,27 +120,13 @@ def test_save_load_latest_and_edit_for_chapter(tmp_path: Path):
             id1 = dossier_store.save_dossier(conn, _draft(cid, doc_edit=ed1, judged=judged, audits=audits))
             id2 = dossier_store.save_dossier(conn, _draft(cid, doc_edit=edit.empty_edit()))
 
-        row = dossier_store.load_dossier(conn, id1)
-        assert row is not None
-        assert row.published_file_id is None
-        assert row.natures == {"junk": 1, "content": 1}
-        assert row.resolutions == {"removed": 1}
-        assert row.rounds == 2
-
         latest = dossier_store.latest_for_chapter(conn, cid)
         assert latest is not None
         assert latest.id == id2
         assert dossier_store.edit_for_chapter(conn, cid) == edit.empty_edit()
 
-        loaded_units = dossier_store.load_judged_units(conn, id1)
-        assert len(loaded_units) == 5
-        assert loaded_units[1].resolution == "infilled"
-        assert loaded_units[2].resolution == "kept"
-        assert loaded_units[3].resolution is None
-        assert loaded_units[4].rule == "rule:domain-junk"
-
         loaded_audits = dossier_store.load_infill_audits(conn, id1)
-        assert loaded_audits == [dossier_store.InfillAuditRow(id1, 1, 11, "infill-audit/1-1-1", None, None)]
+        assert loaded_audits == [dossier_store.InfillAuditRow(id1, 1, 11, "infill-audit/1-1-1", None)]
 
 
 @budget(load="db")

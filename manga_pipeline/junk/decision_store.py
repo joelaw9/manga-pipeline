@@ -122,7 +122,6 @@ class DecisionRow(NamedTuple):
     active: bool
     geometry: str | None
     agreeing: tuple[int, ...] = ()
-    agreed_in: str | None = None
 
 
 class DecisionMatch(NamedTuple):
@@ -580,10 +579,10 @@ def by_series(conn: db.Connection) -> Callable[[str], "Decisions"]:
     return lambda key: Decisions.of_index(idx, key)
 
 
-def _stand_in(series_key: str, hits: Sequence[DecisionRow]) -> DecisionRow:
+def _stand_in(hits: Sequence[DecisionRow]) -> DecisionRow:
     newest = max(hits, key=lambda r: (r.decided_at, r.id))
     ids = tuple(sorted({r.id for r in hits}))
-    return newest._replace(determiner=AGREEMENT, agreeing=ids, agreed_in=series_key)
+    return newest._replace(determiner=AGREEMENT, agreeing=ids)
 
 
 def _qualify_sig_agreement(
@@ -666,7 +665,7 @@ class Decisions:
         qualified = _qualify_sig_agreement(unit_kind, sig, others, self._index)
         if not qualified:
             return None
-        return DecisionMatch(_stand_in(self.series_key, qualified), "signature", "agreement")
+        return DecisionMatch(_stand_in(qualified), "signature", "agreement")
 
     def _agreed_wording(self, wording: str, unit_height: int, *, ignore_height: bool = False) -> DecisionMatch | None:
         """Decision 3.1(a): `junk` only, >= 2 other non-ML series, `within_height=True`, len >= 16, unanimous."""
@@ -689,7 +688,7 @@ class Decisions:
             return None
         supporter_ids = {r.id for r in supporters}
         ratio = max(rt for r, rt in others if r.id in supporter_ids)
-        return DecisionMatch(_stand_in(self.series_key, supporters), "wording", "agreement", ratio=ratio)
+        return DecisionMatch(_stand_in(supporters), "wording", "agreement", ratio=ratio)
 
     def _own_hits(
         self,

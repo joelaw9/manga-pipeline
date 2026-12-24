@@ -125,13 +125,6 @@ class SemanticSpec(NamedTuple):
     lin_b: float
 
 
-class ClipEmbed(NamedTuple):
-    """Scan-time CLIP embedder bundle: the model's `clip_sha256` and its image->base64-float16 encoder (1 per run)."""
-
-    clip_sha: str
-    embed: Callable[[Sequence[Image.Image]], list[str]]
-
-
 type SemanticLookup = Callable[[str, str], SemanticHit | None]  # (clip_b64, kind) -> SemanticHit | None
 
 

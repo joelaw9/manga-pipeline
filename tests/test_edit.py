@@ -32,7 +32,7 @@ def _doc_json(*ops: object) -> str:
 @budget(load="pure")
 def test_empty_and_all_valid_ops_round_trip():
     empty = edit.empty_edit()
-    assert edit.check_edit(json.dumps(empty)) == empty
+    assert edit.validate_edit(json.loads(json.dumps(empty))) == empty
 
     doc: edit.Edit = {
         "version": 1,
@@ -53,20 +53,19 @@ def test_empty_and_all_valid_ops_round_trip():
             {"op": "merge", "page": 2, "sliver": 3, "cause": SLICE_CAUSE},
         ],
     }
-    assert edit.check_edit(json.dumps(doc)) == doc
+    assert edit.validate_edit(json.loads(json.dumps(doc))) == doc
 
     stitched: edit.Edit = {"version": 1, "ops": [{"op": "divide", "pages": None, "cause": STITCH_CAUSE}]}
-    assert edit.check_edit(json.dumps(stitched)) == stitched
+    assert edit.validate_edit(json.loads(json.dumps(stitched))) == stitched
 
     resliced: edit.Edit = {"version": 1, "ops": [{"op": "divide", "pages": 5, "cause": RESLICE_CAUSE}]}
-    assert edit.check_edit(json.dumps(resliced)) == resliced
+    assert edit.validate_edit(json.loads(json.dumps(resliced))) == resliced
 
 
 @budget(load="pure")
 @pytest.mark.parametrize(
     "payload",
     [
-        "not json",
         "[]",
         '{"version": 2, "ops": []}',
         '{"version": true, "ops": []}',
@@ -93,20 +92,20 @@ def test_empty_and_all_valid_ops_round_trip():
         _doc_json({"op": "divide", "pages": None, "cause": RESLICE_CAUSE}),
     ],
 )
-def test_check_edit_rejects_malformed_inputs(payload):
+def test_validate_edit_rejects_malformed_inputs(payload):
     with pytest.raises(edit.EditError):
-        edit.check_edit(payload)
+        edit.validate_edit(json.loads(payload))
 
 
 @budget(load="pure")
-def test_check_edit_rejects_cross_op_violations():
+def test_validate_edit_rejects_cross_op_violations():
     dup_page = {"version": 1, "ops": [{"op": "remove_page", "page": 0, "cause": END_CAUSE}] * 2}
     with pytest.raises(edit.EditError, match="twice"):
-        edit.check_edit(json.dumps(dup_page))
+        edit.validate_edit(dup_page)
 
     dup_divide = {"version": 1, "ops": [{"op": "divide", "pages": None, "cause": STITCH_CAUSE}] * 2}
     with pytest.raises(edit.EditError, match="more than 1 divide"):
-        edit.check_edit(json.dumps(dup_divide))
+        edit.validate_edit(dup_divide)
 
     overlap = {
         "version": 1,
@@ -116,7 +115,7 @@ def test_check_edit_rejects_cross_op_violations():
         ],
     }
     with pytest.raises(edit.EditError, match="overlap"):
-        edit.check_edit(json.dumps(overlap))
+        edit.validate_edit(overlap)
 
     on_removed = {
         "version": 1,
@@ -126,7 +125,7 @@ def test_check_edit_rejects_cross_op_violations():
         ],
     }
     with pytest.raises(edit.EditError, match="removed page"):
-        edit.check_edit(json.dumps(on_removed))
+        edit.validate_edit(on_removed)
 
     overlay_on_removed = {
         "version": 1,
@@ -136,7 +135,7 @@ def test_check_edit_rejects_cross_op_violations():
         ],
     }
     with pytest.raises(edit.EditError, match="removed page"):
-        edit.check_edit(json.dumps(overlay_on_removed))
+        edit.validate_edit(overlay_on_removed)
 
     cycle = {
         "version": 1,
@@ -146,7 +145,7 @@ def test_check_edit_rejects_cross_op_violations():
         ],
     }
     with pytest.raises(edit.EditError, match="cycle"):
-        edit.check_edit(json.dumps(cycle))
+        edit.validate_edit(cycle)
 
     div_and_merge = {
         "version": 1,
@@ -156,7 +155,7 @@ def test_check_edit_rejects_cross_op_violations():
         ],
     }
     with pytest.raises(edit.EditError, match="both divide and merge"):
-        edit.check_edit(json.dumps(div_and_merge))
+        edit.validate_edit(div_and_merge)
 
 
 @budget(load="pure")
@@ -177,7 +176,7 @@ def test_normalize_ops_dedups_clips_promotes_and_drops_covered_overlays():
         {"op": "merge", "page": 1, "sliver": 3, "cause": SLICE_CAUSE},
     ]
     out = edit.normalize_ops(ops, {0: 1000, 1: 1000, 2: 1000, 3: 100}, layout="pages")
-    assert edit.check_edit(json.dumps(out)) == out
+    assert edit.validate_edit(json.loads(json.dumps(out))) == out
     assert [op for op in out["ops"] if op["op"] == "remove_page"] == [
         {"op": "remove_page", "page": 0, "cause": UNIT_CAUSE},
         {"op": "remove_page", "page": 2, "cause": UNIT_CAUSE},

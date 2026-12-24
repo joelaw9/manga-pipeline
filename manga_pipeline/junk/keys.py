@@ -16,7 +16,6 @@ from manga_pipeline.junk import ocr
 
 WORDING_MIN_CHARS = 12
 _RATIO_NUM, _RATIO_DEN = 4, 5  # single source of truth for WORDING_RATIO = 0.8
-WORDING_RATIO = _RATIO_NUM / _RATIO_DEN
 WORDING_HEIGHT_SHARE = 0.15  # Step 0 (phase1/wordings.json): keeps 115/123 same-card, blocks 14/16 glued mixed
 NORMALIZED_WIDTH = ocr.WIDTH
 
@@ -93,11 +92,6 @@ def normalize_height(rows: int, canvas_width: int) -> int:
     _check_positive("rows", rows)
     _check_positive("canvas_width", canvas_width)
     return max(1, round(rows * NORMALIZED_WIDTH / canvas_width))
-
-
-def wording_ratio(a: str, b: str) -> float:
-    """Exact LCS Indel similarity ratio in `[0.0, 1.0]` for pre-normalized strings."""
-    return float(Indel.normalized_similarity(a, b))
 
 
 def _height_within_factor(a: int, b: int, factor: Decimal) -> bool:

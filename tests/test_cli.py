@@ -58,10 +58,6 @@ ARGV = {
     "rewrite retry": ["rewrite", "retry", "1"],
     "rewrite rebuild": ["rewrite", "rebuild", "1"],
     "rewrite restore": ["rewrite", "restore", "1"],
-    "rewrite remove-pages": ["rewrite", "remove-pages", "1", "0"],
-    "rewrite cut-strip": ["rewrite", "cut-strip", "1", "head:500"],
-    "rewrite crop-page": ["rewrite", "crop-page", "1", "0:bottom:500"],
-    "rewrite sweep": ["rewrite", "sweep", "1"],
     "junk list": ["junk", "list"],
     "junk show": ["junk", "show", "1"],
     "junk decide": ["junk", "decide", "1", "content"],
@@ -69,7 +65,6 @@ ARGV = {
     "junk row": ["junk", "row", "1"],
     "junk redecide": ["junk", "redecide", "1", "content"],
     "junk no-train": ["junk", "no-train", "1"],
-    "junk mixed-preview": ["junk", "mixed-preview", "1", "cut-strip", "head:10"],
     "junk undo": ["junk", "undo", "1"],
     "junk backup": ["junk", "backup", "bak"],
     "junk cut": ["junk", "cut", "--seams", "1"],
@@ -156,54 +151,6 @@ SPEC = {
     "rewrite retry": (set(), None, []),
     "rewrite rebuild": (set(), None, ["workflow settings", "share folders", "share free space"]),
     "rewrite restore": (set(), None, ["workflow settings", "share folders", "share free space", "service settings"]),
-    "rewrite remove-pages": (
-        {"idle"},
-        None,
-        [*LOCKED, "workflow settings", "share ownership", "share free space", "service settings", "scratch space"],
-    ),
-    "rewrite cut-strip": (
-        {"idle"},
-        None,
-        [
-            *LOCKED,
-            "workflow settings",
-            "share ownership",
-            "share free space",
-            "service settings",
-            "scratch space",
-            "image tools",
-            "scorer",
-        ],
-    ),
-    "rewrite crop-page": (
-        {"idle"},
-        None,
-        [
-            *LOCKED,
-            "workflow settings",
-            "share ownership",
-            "share free space",
-            "service settings",
-            "scratch space",
-            "image tools",
-            "scorer",
-        ],
-    ),
-    "rewrite sweep": (
-        {"idle"},
-        None,
-        [
-            *LOCKED,
-            "workflow settings",
-            "share ownership",
-            "share free space",
-            "service settings",
-            "scratch space",
-            "naming overrides",
-            "image tools",
-            "scorer",
-        ],
-    ),
     "junk list": (set(), None, []),
     "junk show": (set(), None, []),
     "junk decide": (set(), None, []),
@@ -211,7 +158,6 @@ SPEC = {
     "junk row": (set(), None, []),
     "junk redecide": (set(), None, []),
     "junk no-train": (set(), None, []),
-    "junk mixed-preview": (set(), None, ["share folders", "scratch space"]),
     "junk undo": (set(), None, []),
     "junk backup": (set(), None, []),
     "junk cut": ({"idle"}, None, [*LOCKED, "fleet version", "scratch space", "OCR device"]),
@@ -1065,54 +1011,6 @@ def test_junk_cut_with_stale_fleet_digest_exits_4(tmp_path, monkeypatch, capsys)
         "junk cut must stop with exit 4 when the fleet digest is stale"
     )
     assert "fleet version" in capsys.readouterr().err
-
-
-@budget(load="fs")
-def test_rewrite_remove_pages_adds_fleet_version_only_with_decide(site, monkeypatch):
-    """`rewrite remove-pages` runs fleet version with --decide and OCR device on live --decide (not --dry-run)."""
-    seen: list[list[str]] = []
-    monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
-    monkeypatch.setitem(
-        cli.COMMANDS,
-        "rewrite remove-pages",
-        dataclasses.replace(cli.COMMANDS["rewrite remove-pages"], handler=lambda *_a: None),
-    )
-    prefix = [a for item in site for a in ("--set", item)]
-    argv = ARGV["rewrite remove-pages"]
-    assert run(site, "rewrite remove-pages") == 0
-    assert cli.main([*prefix, *argv, "--decide"]) == 0
-    assert cli.main([*prefix, *argv, "--dry-run", "--decide"]) == 0
-    base = SPEC["rewrite remove-pages"][2]
-    assert seen == [base, [*base, "fleet version", "OCR device"], [*base, "fleet version"]], (
-        "extra_checks adds fleet version on --decide and OCR device on live --decide"
-    )
-
-
-@budget(load="fs")
-@pytest.mark.parametrize("cmd", ["rewrite cut-strip", "rewrite crop-page"], ids=["cut-strip", "crop-page"])
-def test_rewrite_cut_strip_and_crop_page_extra_checks_gate_tools_and_fleet(site, monkeypatch, cmd):
-    """`rewrite cut-strip` and `crop-page` gate tools/scorer on not --dry-run, fleet on --decide, OCR on live decide."""
-    seen: list[list[str]] = []
-    monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
-    monkeypatch.setitem(
-        cli.COMMANDS,
-        cmd,
-        dataclasses.replace(cli.COMMANDS[cmd], handler=lambda *_a: None),
-    )
-    prefix = [a for item in site for a in ("--set", item)]
-    argv = ARGV[cmd]
-    assert cli.main([*prefix, *argv]) == 0
-    assert cli.main([*prefix, *argv, "--dry-run"]) == 0
-    assert cli.main([*prefix, *argv, "--decide"]) == 0
-    assert cli.main([*prefix, *argv, "--dry-run", "--decide"]) == 0
-    base = SPEC["rewrite remove-pages"][2]
-    decide_live = [*base, "image tools", "scorer", "fleet version", "OCR device"]
-    assert seen == [
-        [*base, "image tools", "scorer"],
-        base,
-        decide_live,
-        [*base, "fleet version"],
-    ], "extra_checks gates tools/scorer on not --dry-run, fleet on --decide, and OCR device on live --decide"
 
 
 @budget(load="fs")

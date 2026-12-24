@@ -18,7 +18,6 @@ from sklearn.linear_model import LogisticRegression
 
 from manga_pipeline import chapter_checks, config, db, errors, images, incidents, process, status, workflow
 from manga_pipeline.junk import (
-    candidates,
     decision_store,
     ml_embeddings,
     ml_features,
@@ -27,7 +26,6 @@ from manga_pipeline.junk import (
     question_store,
     scan_store,
     segment,
-    store,
 )
 from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
@@ -890,134 +888,12 @@ def test_fit_unit_rgb_equals_stored_png(tmp_path):
     rng = np.random.default_rng(7)
     unit = Image.fromarray(rng.integers(0, 256, (20, 1100, 3), dtype=np.uint8))
     info: Any = {}
-    dest = candidates.write_images(cfg, "c1", unit, unit, info)
+    dest = question_store.write_images(cfg, "c1", unit, unit, info)
     with Image.open(dest / "unit.png") as stored:
         want = np.asarray(stored.convert("RGB"), dtype=np.uint8)
     got = junk_stage.fit_unit_rgb(unit)
     assert got.shape == want.shape
     assert np.array_equal(got, want), "the scorer sees the unit exactly as the stored unit.png the model trained on"
-
-
-@budget(load="db")
-def test_store_ml_rules_and_retirement_precedence(tmp_path):
-    cfg = site_cfg(tmp_path)
-    with closing(db.connect(cfg)) as conn:
-        with pytest.raises(ValueError, match="ml"), db.transaction(conn):
-            store.upsert(
-                conn,
-                [
-                    {
-                        "series_key": store.GLOBAL,
-                        "kind": "block",
-                        "key": "c1d84387cf25a7a5|1.0",
-                        "verdict": "junk",
-                        "decider": store.ML,
-                        "decided_at": "2026-12-10T00:00:00+00:00",
-                        "source": None,
-                        "images": "img-g",
-                    }
-                ],
-            )
-        with pytest.raises(ValueError, match="ml"), db.transaction(conn):
-            store.upsert(
-                conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "c1d84387cf25a7a5|1.0",
-                        "verdict": "keep",
-                        "decider": store.ML,
-                        "decided_at": "2026-12-10T00:00:00+00:00",
-                        "source": None,
-                        "images": "img-k",
-                    }
-                ],
-            )
-
-        # Retired ml row must not be superseded by import; active ml row is superseded by claude/import.
-        at = "2026-12-10T00:00:00+00:00"
-        with db.transaction(conn):
-            act = store.new_act(conn, "ml auto-junk", at)
-            ids = store.write(
-                conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "c1d84387cf25a7a5|1.0",
-                        "verdict": "junk",
-                        "decider": store.ML,
-                        "decided_at": at,
-                        "source": None,
-                        "images": "img-1",
-                    }
-                ],
-                act,
-            )
-            undo_act = store.new_act(conn, "junk undo", at, undoes=act)
-            store.retire(conn, ids, undo_act)
-            store.upsert(
-                conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "c1d84387cf25a7a5|1.0",
-                        "verdict": "junk",
-                        "decider": "import",
-                        "decided_at": at,
-                        "source": None,
-                        "images": None,
-                    }
-                ],
-            )
-        rows = conn.execute("SELECT decider, retired_by FROM junk_decision ORDER BY id").fetchall()
-        assert [(r["decider"], r["retired_by"] is not None) for r in rows] == [("ml", True)], (
-            "import must not supersede or overwrite a retired ml row"
-        )
-
-        # Active ml row on a second key IS superseded by import.
-        with db.transaction(conn):
-            act2 = store.new_act(conn, "ml auto-junk", at)
-            store.write(
-                conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "a1b2c3d4e5f60718|1.0",
-                        "verdict": "junk",
-                        "decider": store.ML,
-                        "decided_at": at,
-                        "source": None,
-                        "images": "img-2",
-                    }
-                ],
-                act2,
-            )
-            store.upsert(
-                conn,
-                [
-                    {
-                        "series_key": "S",
-                        "kind": "block",
-                        "key": "a1b2c3d4e5f60718|1.0",
-                        "verdict": "keep",
-                        "decider": "import",
-                        "decided_at": at,
-                        "source": None,
-                        "images": None,
-                    }
-                ],
-            )
-        rows2 = conn.execute(
-            "SELECT decider, superseded_by FROM junk_decision WHERE key = %s ORDER BY id", ("a1b2c3d4e5f60718|1.0",)
-        ).fetchall()
-        assert [(r["decider"], r["superseded_by"] is not None) for r in rows2] == [
-            ("ml", True),
-            ("import", False),
-        ]
 
 
 @budget(load="pure")
@@ -1496,21 +1372,21 @@ def _unit_vec(x: float, y: float) -> np.ndarray:
     return (v / np.linalg.norm(v)).astype(np.float32)
 
 
-def _make_semantic_bank(rows: list[tuple[int, str, int, np.ndarray]]) -> store.EmbeddingBank:
+def _make_semantic_bank(rows: list[tuple[int, str, int, np.ndarray]]) -> decision_store.EmbeddingBank:
     if not rows:
         series = np.zeros(0, dtype=object)
-        return store.EmbeddingBank(
+        return decision_store.EmbeddingBank(
             np.zeros((0, 0), dtype=np.float32),
             np.zeros(0, dtype=np.int8),
             series,
-            *store.series_codes(series),
+            *decision_store.series_codes(series),
             np.zeros(0, dtype=np.int64),
         )
     matrix = np.vstack([r[3] for r in rows]).astype(np.float32)
     y = np.array([r[2] for r in rows], dtype=np.int8)
     series = np.array([r[1] for r in rows], dtype=object)
     ids = np.array([r[0] for r in rows], dtype=np.int64)
-    return store.EmbeddingBank(matrix, y, series, *store.series_codes(series), ids)
+    return decision_store.EmbeddingBank(matrix, y, series, *decision_store.series_codes(series), ids)
 
 
 @budget(load="pure")

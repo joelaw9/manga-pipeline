@@ -7,7 +7,7 @@ or agreement) covers: a series keep always beats any rule.
 
 import re
 from collections.abc import Sequence
-from typing import Literal, TypedDict
+from typing import TypedDict
 
 import cv2
 import numpy as np
@@ -38,13 +38,6 @@ class BandMetrics(TypedDict):
     plain_frac: float
     seam_ink: float
     max_seam_ink: float
-
-
-class BandMeta(BandMetrics):
-    """Band pixel features plus optional OCR text and decoded QR URLs (stored on Band["meta"])."""
-
-    ocr_text: str
-    qr_urls: list[str]
 
 
 def band_metrics(rgb: NDArray[np.uint8]) -> BandMetrics:
@@ -135,25 +128,4 @@ def domain_or_qr_junk(
         return RULE_QR_JUNK
     if _matches_junk_domain(text, dom_set):
         return RULE_DOMAIN_JUNK
-    return None
-
-
-def band_verdict(
-    meta: BandMeta,
-    height: int,
-    words: ocr.WordLists,
-    domains: Sequence[str] = junk_domains.PURE_JUNK_DOMAINS,
-) -> Literal["junk", "keep"] | None:
-    """Return 'junk' (`band-ocr-junk` / `domain-junk` / `qr-junk`), 'keep' (`band-art-keep`), or None."""
-    text = meta["ocr_text"]
-    if domain_or_qr_junk(text, meta["qr_urls"], words, domains) is not None:
-        return "junk"
-    hits = ocr.text_hits(text, height, words) if text else []
-    if (
-        any(h not in words["weak"] and h not in words["paired"] for h in hits)
-        and meta["plain_frac"] >= BAND_JUNK_PLAIN_MIN
-    ):
-        return "junk"
-    if not hits and meta["seam_ink"] > BAND_KEEP_SEAM_MIN:
-        return "keep"
     return None

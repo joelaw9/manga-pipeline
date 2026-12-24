@@ -38,8 +38,6 @@ from manga_pipeline import (
     library_copy,
     lock,
     logs,
-    page_crop,
-    page_removal,
     pause,
     preflight,
     process,
@@ -49,13 +47,11 @@ from manga_pipeline import (
     retention,
     rework,
     rewrite,
-    rewrite_sweep,
     smoke,
     source_review,
     source_sample,
     state,
     status,
-    strip_cut,
     volumes,
     workflow,
 )
@@ -172,11 +168,6 @@ SOURCE_MEASURE_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT)
 REBUILD_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SHARE_SPACE)
 # rewrite restore reads previous versions in retention and Kavita's progress, and queues work that keeps the files.
 RESTORE_CHECKS = (*REBUILD_CHECKS, preflight.SERVICE_SETTINGS)
-# rewrite remove-pages writes the copy into staging (as file remove writes on the share), reads Kavita, and its
-# --dry-run writes PNGs into the scratch folder.
-REMOVE_PAGES_CHECKS = (*REMOVE_CHECKS, preflight.SHARE_SPACE, preflight.SERVICE_SETTINGS, preflight.SCRATCH_SPACE)
-# rewrite sweep runs junk sweep's scan (naming overrides, scratch) and queues re-encoded cuts/crops (tools, scorer).
-SWEEP_CHECKS = (*REMOVE_PAGES_CHECKS, preflight.NAMING_OVERRIDES, preflight.IMAGE_TOOLS, preflight.SCORER)
 # source sample reads library files and runs the junk stage's scan and OCR in the scratch folder.
 SAMPLE_CHECKS = (
     *LOCKED_CHECKS,
@@ -559,75 +550,6 @@ def rewrite_restore(cfg: config.Config, args: argparse.Namespace) -> None:
         raise errors.CommandError(msg)
 
 
-def rewrite_remove_pages(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Queue the removal of named pages from a published file (`rewrite remove-pages`); print what was queued.
-
-    --dry-run writes the pages and their neighbours as PNG and queues nothing; with --decide it also prints each named
-    page's decision judgement without writing. --decide records series-scoped page junk decisions for later downloads
-    in the queuing transaction. errors.CommandError (exit 1) when it is not queued.
-    """
-    locked = locked_connection(conn)
-    if args.dry_run:
-        _lines(page_removal.preview(cfg, locked, args.file_id, args.pages, decide=args.decide))
-        return
-    _lines(page_removal.run(workflow.context(cfg, locked, "export"), args.file_id, args.pages, decide=args.decide))
-
-
-def _decide_checks(args: argparse.Namespace) -> list[preflight.Check]:
-    """Return preflight checks required by `--decide` on `rewrite` commands (1 owner)."""
-    if not args.decide:
-        return []
-    return [preflight.FLEET_VERSION] if args.dry_run else [preflight.FLEET_VERSION, preflight.OCR_DEVICE]
-
-
-def _remove_pages_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
-    """Return flag-conditional preflight checks for `rewrite remove-pages`."""
-    return tuple(_decide_checks(args))
-
-
-def _reencode_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
-    """Return flag-conditional preflight checks shared by `rewrite crop-page` and `rewrite cut-strip`."""
-    checks: list[preflight.Check] = [] if args.dry_run else [preflight.IMAGE_TOOLS, preflight.SCORER]
-    checks.extend(_decide_checks(args))
-    return tuple(checks)
-
-
-def rewrite_cut_strip(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Queue cutting row ranges out of a published strip file (`rewrite cut-strip`); print what was queued.
-
-    --dry-run writes 1 ruled PNG per merged range and queues nothing; with --decide it also prints per-block verdicts
-    without writing. --decide records series-scoped block junk decisions for later downloads in the queuing
-    transaction. errors.CommandError (exit 1) when it is not queued; workflow.Refused (exit 2) for bad ranges or
-    export.retention_days 0.
-    """
-    locked = locked_connection(conn)
-    if args.dry_run:
-        _lines(strip_cut.preview(cfg, locked, args.file_id, args.ranges, decide=args.decide))
-        return
-    _lines(strip_cut.run(workflow.context(cfg, locked, "export"), args.file_id, args.ranges, decide=args.decide))
-
-
-def rewrite_crop_page(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Queue cropping credit bands off named pages of a published page file (`rewrite crop-page`).
-
-    --dry-run writes 1 ruled PNG per named page with cut lines and cut points and queues nothing; with --decide it also
-    prints per-band verdicts without writing. --decide records series-scoped band junk decisions for later downloads in
-    the queuing transaction. errors.CommandError (exit 1) when it is not queued; workflow.Refused (exit 2) for bad
-    specs or export.retention_days 0.
-    """
-    locked = locked_connection(conn)
-    if args.dry_run:
-        _lines(page_crop.preview(cfg, locked, args.file_id, args.specs, decide=args.decide))
-        return
-    _lines(page_crop.run(workflow.context(cfg, locked, "export"), args.file_id, args.specs, decide=args.decide))
-
-
-def rewrite_sweep_cmd(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Sweep a series' published files and queue junk removals, crops or cuts (`rewrite sweep`)."""
-    locked = locked_connection(conn)
-    _lines(rewrite_sweep.run(workflow.context(cfg, locked, "export"), args.series_id, args.file or None))
-
-
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
     """Have the next export try a failed rewrite again from its next step (`rewrite retry`)."""
     with _database(cfg, "retry a rewrite in") as conn:
@@ -1001,16 +923,6 @@ def junk_no_train(cfg: config.Config, args: argparse.Namespace) -> None:
     log.info("junk act %s: decision(s) %s no-train %s", act, args.ids, "cleared" if args.clear else "set")
 
 
-def junk_mixed_preview(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Write the ruled preview PNGs of a cut of a published file and print them (`junk mixed-preview`, read only).
-
-    The rewrite commands' previews without their service checks: it runs on a config with no Kavita key.
-    """
-    preview = strip_cut.preview if args.how == "cut-strip" else page_crop.preview
-    with _read_only(cfg, "preview") as conn:
-        _lines(preview(cfg, conn, args.file_id, args.specs))
-
-
 def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
     """Reverse a junk act exactly, in a new act (`junk undo`)."""
     with _junk_db(cfg) as conn:
@@ -1242,31 +1154,6 @@ COMMANDS = {
     "rewrite retry": Command((), None, None, (), _unlocked(rewrite_retry)),
     "rewrite rebuild": Command((), None, None, REBUILD_CHECKS, _unlocked(rewrite_rebuild)),
     "rewrite restore": Command((), None, None, RESTORE_CHECKS, _unlocked(rewrite_restore)),
-    "rewrite remove-pages": Command(
-        (),
-        S,
-        None,
-        REMOVE_PAGES_CHECKS,
-        rewrite_remove_pages,
-        extra_checks=_remove_pages_extra_checks,
-    ),
-    "rewrite cut-strip": Command(
-        (),
-        S,
-        None,
-        REMOVE_PAGES_CHECKS,
-        rewrite_cut_strip,
-        extra_checks=_reencode_extra_checks,
-    ),
-    "rewrite crop-page": Command(
-        (),
-        S,
-        None,
-        REMOVE_PAGES_CHECKS,
-        rewrite_crop_page,
-        extra_checks=_reencode_extra_checks,
-    ),
-    "rewrite sweep": Command((), S, None, SWEEP_CHECKS, rewrite_sweep_cmd),
     "junk list": Command((), None, None, (), _unlocked(junk_list)),
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
@@ -1274,9 +1161,6 @@ COMMANDS = {
     "junk row": Command((), None, None, (), _unlocked(junk_row)),
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
-    "junk mixed-preview": Command(
-        (), None, None, (preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE), _unlocked(junk_mixed_preview)
-    ),
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
@@ -1461,68 +1345,6 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     restore_ = rewrites.add_parser("restore", help="put files' previous versions back from retention")
     restore_.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")
     restore_.set_defaults(command="rewrite restore")
-    remove_pages = rewrites.add_parser("remove-pages", help="take named pages out of a published file")
-    remove_pages.add_argument("file_id", type=int, metavar="FILE_ID", help="published file id")
-    remove_pages.add_argument(
-        "pages", type=int, nargs="+", metavar="PAGE", help="pages to remove (from 0, the library file's archive order)"
-    )
-    remove_pages.add_argument(
-        "--dry-run", action="store_true", help="write the pages and their neighbours as PNG; queue nothing"
-    )
-    remove_pages.add_argument(
-        "--decide",
-        action="store_true",
-        help="also record series-scoped page junk decisions for later downloads (with --dry-run: judgements only)",
-    )
-    remove_pages.set_defaults(command="rewrite remove-pages")
-    cut_strip = rewrites.add_parser("cut-strip", help="cut row ranges out of a published strip file")
-    cut_strip.add_argument("file_id", type=int, metavar="FILE_ID", help="published file id")
-    cut_strip.add_argument(
-        "ranges",
-        nargs="+",
-        metavar="RANGE",
-        help="strip rows to cut: head:N, tail:N or A:B (0-indexed, end exclusive)",
-    )
-    cut_strip.add_argument(
-        "--dry-run", action="store_true", help="write 1 ruled PNG per merged range with cut lines; queue nothing"
-    )
-    cut_strip.add_argument(
-        "--decide",
-        action="store_true",
-        help="also record series-scoped block junk decisions for later downloads (with --dry-run: judgements only)",
-    )
-    cut_strip.set_defaults(command="rewrite cut-strip")
-    crop_page = rewrites.add_parser("crop-page", help="crop credit bands off named pages of a published page file")
-    crop_page.add_argument("file_id", type=int, metavar="FILE_ID", help="published file id")
-    crop_page.add_argument(
-        "specs",
-        nargs="+",
-        metavar="SPEC",
-        help="band to crop: PAGE:top|bottom:ROW (PAGE from 0 in archive order, ROW > 0)",
-    )
-    crop_page.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="write 1 ruled PNG per named page with cut lines and cut points; queue nothing",
-    )
-    crop_page.add_argument(
-        "--decide",
-        action="store_true",
-        help="also record series-scoped band junk decisions for later downloads (with --dry-run: judgements only)",
-    )
-    crop_page.set_defaults(command="rewrite crop-page")
-    sweep_ = rewrites.add_parser("sweep", help="sweep a series' published files and queue junk removals, crops or cuts")
-    sweep_.add_argument("series_id", type=int, metavar="SERIES_ID", help="series id (as status shows it)")
-    sweep_.add_argument(
-        "--file",
-        action="extend",
-        nargs="+",
-        type=int,
-        default=[],
-        metavar="ID",
-        help="only these confirmed published file ids of the series",
-    )
-    sweep_.set_defaults(command="rewrite sweep")
 
 
 def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
@@ -1530,19 +1352,6 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
     no_train.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids, marked together or not")
     no_train.add_argument("--clear", action="store_true", help="clear the mark instead")
     no_train.set_defaults(command="junk no-train")
-
-
-def _junk_mixed_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add `junk mixed-preview` (kept until Phase 7)."""
-    preview = add_parser(
-        "mixed-preview", help="preview a cut of a published file as ruled PNGs (read only, no service key)"
-    )
-    preview.add_argument("file_id", type=int, metavar="FILE", help="published file id")
-    preview.add_argument("how", choices=("cut-strip", "crop-page"), help="the rewrite command the cut is for")
-    preview.add_argument(
-        "specs", nargs="+", metavar="SPEC", help="cut-strip: head:N, tail:N or A:B; crop-page: PAGE:top|bottom:ROW"
-    )
-    preview.set_defaults(command="junk mixed-preview")
 
 
 def _junk_resolve_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
@@ -1616,7 +1425,6 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
             "no-train", help="mark decisions so their images never train the ML model, in 1 act junk undo reverses"
         )
     )
-    _junk_mixed_commands(junk.add_parser)
     undo = junk.add_parser("undo", help="reverse a junk act exactly")
     undo.add_argument("act", type=int, help="the act's id, as junk redecide printed it")
     undo.set_defaults(command="junk undo")

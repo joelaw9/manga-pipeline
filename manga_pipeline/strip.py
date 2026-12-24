@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Literal, NamedTuple, ReadOnly, TypedDict
 
 import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import NDArray
 from PIL import Image
 
@@ -511,30 +510,6 @@ def spans(strip: Strip) -> list[Rows]:
     return out
 
 
-def edge_region(start: int, end: int, height: int, edge_px: int) -> str | None:
-    """Return 'head' for a unit wholly in the first edge_px rows of a strip of `height`, 'tail' wholly in the last.
-
-    None otherwise; one in both (a strip shorter than 2 x edge_px) takes the half its middle lies in, a tie 'head'.
-    """
-    head, tail = end <= edge_px, start >= height - edge_px
-    if head and tail:
-        return "head" if start + end <= height else "tail"
-    return "head" if head else "tail" if tail else None
-
-
-def content_blocks(strip: Strip, gaps: Iterable[Rows]) -> list[Rows]:
-    """Content between gaps, [(start, end)] in target px."""
-    blocks: list[Rows]
-    blocks, pos = [], 0
-    for s, e in gaps:
-        if s > pos:
-            blocks.append((pos, s))
-        pos = e
-    if pos < strip.height:
-        blocks.append((pos, strip.height))
-    return blocks
-
-
 def render_rows(
     pages: Sequence[RowSource], width: int, start: int, end: int, cache: dict[str, Image.Image] | None = None
 ) -> Image.Image:
@@ -671,40 +646,6 @@ def cut_strip(height: int, gaps: Iterable[Rows], removed: Iterable[RowRange], cf
     length = sum(e - s for s, e in kept)
     cuts, forced = plan_cuts(length, gap_pts, cfg)
     return {"kept": kept, "cuts": cuts, "forced": forced, "length": length}
-
-
-def hard_joins(im: Image.Image, max_seam: float) -> list[int]:
-    """Return the rows of an image's hard joins, in order.
-
-    A hard join has seam_score (SEAM_ROWS rows each side) at least max_seam and the highest within SEAM_ROWS rows (one
-    row per seam), at least MIN_EDGE_BLOCK_PX from either end. Scanned at the image's own rows, not an analysis width:
-    that resize smears a 1-row seam over 2 analysis rows (Bring The Love ch87: the banner join scores 3.04 there, 10.26
-    at strip width).
-    """
-    a = np.asarray(im.convert("L"), np.float32)
-    lo, hi = MIN_EDGE_BLOCK_PX, len(a) - MIN_EDGE_BLOCK_PX
-    if hi < lo:
-        return []
-    # seam_score for every row at once (it was 72% of a strip chapter's analysis row by row): d[i] = row i -> i+1
-    d = np.abs(np.diff(a, axis=0)).mean(axis=1)
-    k = np.arange(lo, hi + 1)
-    win = sliding_window_view(d, SEAM_ROWS - 1)
-    inside = (win[k - SEAM_ROWS].sum(axis=1) + win[k].sum(axis=1)) / (2 * (SEAM_ROWS - 1))
-    s = d[k - 1] / np.maximum(inside, 1.0)
-    peak = sliding_window_view(np.pad(s, SEAM_ROWS), 2 * SEAM_ROWS + 1).max(axis=1)
-    return [int(j) for j in k[(s >= max_seam) & (s >= peak)]]
-
-
-def edge_pieces(im: Image.Image, where: str, max_seam: float) -> list[tuple[int, Image.Image]]:
-    """Return [(row, piece)] of an edge block's chapter-edge pieces, one per hard join (hard_joins).
-
-    Walked from the chapter edge inward: rows [0, row) of a head block, [row, end) of a tail block.
-    """
-    joins = hard_joins(im, max_seam)
-    return [
-        (k, im.crop((0, 0, im.width, k) if where == "head" else (0, k, im.width, im.height)))
-        for k in (joins if where == "head" else joins[::-1])
-    ]
 
 
 def _kept_mapper(kept: Sequence[Rows]) -> Callable[[int], int | None]:
@@ -1100,18 +1041,6 @@ def junk_width(sizes: Sequence[Size], names: Sequence[str | Path]) -> int:
 def junk_of(ch_edit: edit.Edit, layout: str, pages: Sequence[images.MeasuredPage]) -> float:
     """Return `edit.junk_measure` for a chapter's measured pages."""
     return edit.junk_measure(ch_edit, layout, pages)
-
-
-def band_pages(
-    pages: Sequence[str | Path], sizes: Sequence[Size], shape: float, cfg: SliceRepair = SLICE_REPAIR
-) -> list[int]:
-    """Return indexes of the pages a credit band can sit on, the pages the band scan decodes.
-
-    Non-cover pages taller than the series shape (h > w * shape * (1 + band_tolerance)), anywhere in the chapter
-    (Akuyaku Kizoku ch12/13: a Reset Scans ad on page 2). Sizes only; a page becomes a band page only when the scan
-    finds a band on it.
-    """
-    return [i for i in content_indexes(pages) if sizes[i][1] > sizes[i][0] * shape * (1 + cfg["band_tolerance"])]
 
 
 HALF_DIFF_PX = 2  # a halved pair: its 2 heights differ by at most this ...
