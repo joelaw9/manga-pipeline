@@ -21,7 +21,9 @@ Follows `agent-workspace/junk-redesign/phase3/plan.md` PR 3.4 and `junk-redesign
   overlays (`template_id` 32-hex MD5 for placements, base64 PNG for spots), excluding uniform/unsignable and `reserve`.
 """
 
+from collections import Counter
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
+from types import MappingProxyType
 from typing import NamedTuple
 
 import numpy as np
@@ -37,11 +39,106 @@ from manga_pipeline.junk import (
     keys,
     ml_scorer,
     ocr,
-    page_units,
     propose_lookup,
     scan_store,
     segment,
 )
+
+PAGE_REVIEW_WIDTH_TOLERANCE = 0.05
+PAGE_REVIEW_ASPECT_MARGIN = 0.03
+SPREAD_WIDTH = (1.8, 2.2)
+WIDE_SHORT = (1.3, 0.85)
+CREDIT_MIN_PAGES = 2
+END_PAGES = MappingProxyType(
+    {
+        "same_size": 0.05,
+        "text_plain": 0.60,
+        "text_mid": 0.11,
+        "text_chroma": 0.005,
+        "gray_chroma": 0.003,
+        "spread_tolerance": 0.10,
+    }
+)
+
+
+class SizeScope(NamedTuple):
+    """Optional overrides for `page_candidates`: edge indexes, middle exclusions, dropped, and crop sizes."""
+
+    edge: Sequence[int] | None = None
+    mid_exclude: Container[int] | None = None
+    dropped: Container[int] = ()
+    cropped: Mapping[int, strip.Size] = MappingProxyType({})
+
+
+def page_candidates(
+    sizes: Sequence[strip.Size],
+    aspects: Sequence[float] | None,
+    banded: Container[int],
+    joined: Container[int],
+    scope: SizeScope | None = None,
+) -> list[tuple[int, str]]:
+    """Return edge pages whose size no middle page matches: `[(content_index, why)]`."""
+    if not sizes:
+        return []
+    sc = scope or SizeScope()
+    edge = strip.edge_indexes(len(sizes)) if sc.edge is None else sc.edge
+    mid_exclude = banded if sc.mid_exclude is None else sc.mid_exclude
+    kept_sizes = [sizes[i] for i in range(len(sizes)) if i not in sc.dropped] or list(sizes)
+    shape = strip.chapter_shape(kept_sizes) or strip.series_shape(aspects)
+    width = Counter(w for w, _ in kept_sizes).most_common(1)[0][0]
+    wtol, margin = PAGE_REVIEW_WIDTH_TOLERANCE, PAGE_REVIEW_ASPECT_MARGIN
+    spread_tolerance = END_PAGES["spread_tolerance"]
+    edge_set = set(edge)
+    mid = [
+        i
+        for i in range(len(sizes))
+        if i not in edge_set
+        and i not in mid_exclude
+        and i not in joined
+        and i not in sc.dropped
+        and abs(sizes[i][0] / width - 1) <= wtol
+    ]
+    mid_a = [sizes[i][1] / sizes[i][0] for i in mid] or [shape]
+    lo, hi = min(mid_a) * (1 - margin), max(mid_a) * (1 + margin)
+    out: list[tuple[int, str]] = []
+    for i in edge:
+        if i in banded or i in joined or i in sc.dropped:
+            continue
+        w, h = sc.cropped.get(i, sizes[i])
+        a, wr = h / w, w / width
+        spread = SPREAD_WIDTH[0] <= wr <= SPREAD_WIDTH[1] or (wr > WIDE_SHORT[0] and a < WIDE_SHORT[1] * lo)
+        if spread and min(mid_a) * (1 - spread_tolerance) <= 2 * a <= max(mid_a) * (1 + spread_tolerance):
+            continue
+        if abs(wr - 1) > wtol:
+            out.append((i, "width"))
+        elif not lo <= a <= hi:
+            out.append((i, "tall" if a > hi else "short"))
+    return out
+
+
+def end_text_page(
+    sizes: Sequence[strip.Size],
+    texts: Mapping[int, propose_lookup.TextFeatures],
+    cfg: Mapping[str, float] = END_PAGES,
+) -> int | None:
+    """Return the content index of the last page when it is a plain-colour credit page, else None."""
+    n = len(sizes)
+    if n < CREDIT_MIN_PAGES:
+        return None
+    last = n - 1
+    (mw, mh), (w, h) = Counter(sizes).most_common(1)[0][0], sizes[last]
+    f, others = texts[last], [texts[i] for i in range(max(0, n - strip.END_TAIL), last)]
+    same = abs(w / mw - 1) <= cfg["same_size"] and abs((h / w) / (mh / mw) - 1) <= cfg["same_size"]
+    if (
+        same
+        and f["plain"] >= cfg["text_plain"]
+        and f["mid"] <= cfg["text_mid"]
+        and f["chroma"] >= cfg["text_chroma"]
+        and all(o["chroma"] < cfg["gray_chroma"] for o in others)
+    ):
+        return last
+    return None
+
 
 RECURRING_MIN = 3
 BESIDE_HEIGHT_MAX = 200  # px at ocr.WIDTH (1000)
@@ -209,7 +306,7 @@ def _page_end_scope(
     units: Sequence[segment.Unit],
     judgements: Mapping[int, propose_lookup.Judgement],
     opts: ProposeOptions,
-) -> tuple[list[strip.Size], page_units.SizeScope]:
+) -> tuple[list[strip.Size], SizeScope]:
     page_pos = {lp["page"]: i for i, lp in enumerate(cv.pages)}
     sizes = [(lp["w"], lp["h"]) for lp in cv.pages]
     banded_pos: set[int] = set()
@@ -239,7 +336,7 @@ def _page_end_scope(
         for pos in set(top_cuts) | set(bot_cuts)
     }
     edge_pos = sorted({*cv.end_zones.first_pages, *cv.end_zones.last_pages})
-    return sizes, page_units.SizeScope(edge=edge_pos, mid_exclude=banded_pos, cropped=cropped)
+    return sizes, SizeScope(edge=edge_pos, mid_exclude=banded_pos, cropped=cropped)
 
 
 def _shape_outlier_reasons(
@@ -249,7 +346,7 @@ def _shape_outlier_reasons(
     opts: ProposeOptions,
     reasons: dict[int, list[str]],
 ) -> None:
-    """Call `page_units.page_candidates` with `cv.end_zones`, `mid_exclude` bands, and untrimmed junk subtraction."""
+    """Call `page_candidates` with `cv.end_zones`, `mid_exclude` bands, and untrimmed junk subtraction."""
     if cv.layout != "pages" or not cv.pages:
         return
     leaves_by_page: dict[int, segment.Unit] = {
@@ -258,7 +355,7 @@ def _shape_outlier_reasons(
     sizes, scope = _page_end_scope(cv, units, judgements, opts)
     aspects = opts.series_aspects if opts.series_aspects is not None else ([cv.page_shape] if cv.page_shape else None)
     lone_pages = _lone_junction_pages(cv, units, opts.lone_junction_pages)
-    for pos, why in page_units.page_candidates(sizes, aspects, (), (), scope=scope):
+    for pos, why in page_candidates(sizes, aspects, (), (), scope=scope):
         page_idx = cv.pages[pos]["page"]
         leaf = leaves_by_page.get(page_idx)
         if leaf is None or leaf["id"] in judgements:
@@ -284,7 +381,7 @@ def _last_page_plain_colour_reason(
         i: extras.text_features[lp["page"]] for i, lp in enumerate(cv.pages) if lp["page"] in extras.text_features
     }
     sizes = [(lp["w"], lp["h"]) for lp in cv.pages]
-    hit_pos = page_units.end_text_page(sizes, pos_features)
+    hit_pos = end_text_page(sizes, pos_features)
     if hit_pos is None:
         return
     page_idx = cv.pages[hit_pos]["page"]

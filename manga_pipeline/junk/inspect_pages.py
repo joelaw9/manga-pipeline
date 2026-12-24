@@ -17,11 +17,57 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
-from manga_pipeline.junk import cut, decision_store, groups, question_store, resolver_store, review, scan_store
-from manga_pipeline.stages import junk as junk_stage
+from manga_pipeline.junk import (
+    cut,
+    decision_store,
+    groups,
+    question_store,
+    resolver_store,
+    review,
+    scan_store,
+    sheet_draw,
+)
+
+BOX_W = 4
+PAGE_CONTEXT_H, PAGE_GAP = 800, 8
+
+
+def _px(size: float) -> int:
+    return max(1, int(size + 1e-6))
+
+
+def _page_context(
+    sources: Sequence[Path | bytes],
+    index: int,
+    box: Sequence[int] | None = None,
+    *,
+    page: Image.Image | None = None,
+) -> Image.Image:
+    """Return page `index` among its neighbours (`index - 1`, `index`, `index + 1`), boxed red."""
+    decoded = images.open_flat(sources[index])[0].convert("RGB") if page is None else page
+    near = [
+        (j, decoded if j == index else images.open_flat(sources[j])[0].convert("RGB"))
+        for j in (index - 1, index, index + 1)
+        if 0 <= j < len(sources)
+    ]
+    gaps = PAGE_GAP * (len(near) - 1)
+    h = _px(min(PAGE_CONTEXT_H, (question_store.UNIT_WIDTH - gaps) / sum(im.width / im.height for _, im in near)))
+    near = [(j, im.resize((_px(im.width * h / im.height), h))) for j, im in near]
+    context = Image.new("RGB", (sum(im.width for _, im in near) + gaps, h), "white")
+    draw = ImageDraw.Draw(context)
+    x = 0
+    for j, im in near:
+        context.paste(im, (x, 0))
+        if j == index:
+            scale = h / decoded.height
+            x0, y0, x1, y1 = [round(v * scale) for v in box] if box is not None else [0, 0, im.width, h]
+            draw.rectangle((x + x0, y0, x + max(x0, x1 - 1), max(y0, y1 - 1)), outline=sheet_draw.RED, width=BOX_W)
+        x += im.width + PAGE_GAP
+    return context
+
 
 SCRATCH = "junk-inspect"
 
@@ -158,7 +204,7 @@ def _read_single_page(cbz: Path, label: str, page: int) -> tuple[int, tuple[int,
         try:
             raw = [z.read(names[j]) for j in range(lo, hi)]
             target = images.open_flat(raw[page - lo])[0].convert("RGB")
-            context = junk_stage.page_context(raw, page - lo, page=target)
+            context = _page_context(raw, page - lo, page=target)
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise

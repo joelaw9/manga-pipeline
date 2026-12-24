@@ -35,8 +35,7 @@ def test_break_scores_local_window_matches_full_canvas_hard_joins_exactly():
     full_rgb = np.concatenate(parts, axis=0)
     full_im = Image.fromarray(full_rgb)
     full_gray = np.asarray(full_im.convert("L"), np.float32)
-    expected = strip.hard_joins(full_im, seams.MAX_SEAM)
-    assert expected == [40, 80, 120]
+    expected = [40, 80, 120]
 
     # Verify exact match using 31-row slices centered on each break with global bounds [40, 121).
     found: list[int] = []
@@ -180,7 +179,15 @@ def test_find_seams_streaming_matches_full_canvas_hard_joins_and_reports_has_bla
         th = round(s[1] * 200 / s[0])
         scaled_parts.append(np.asarray(im if s[0] == 200 else im.resize((200, th), Image.Resampling.LANCZOS)))
     full_im = Image.fromarray(np.concatenate(scaled_parts, axis=0))
-    expected_joins = strip.hard_joins(full_im, seams.MAX_SEAM)
+    full_gray = np.asarray(full_im.convert("L"), np.float32)
+    bounds = seams.BreakBounds(
+        lo=strip.MIN_EDGE_BLOCK_PX,
+        hi=full_gray.shape[0] - strip.MIN_EDGE_BLOCK_PX + 1,
+        offset=0,
+        global_lo=strip.MIN_EDGE_BLOCK_PX,
+        global_hi=full_gray.shape[0] - strip.MIN_EDGE_BLOCK_PX + 1,
+    )
+    expected_joins = [r for r, _ in seams.break_scores(full_gray, bounds, seams.MAX_SEAM)]
 
     cv = canvas.build_canvas(paths, names, sizes, layout="strip")
     cs = seams.find_seams(cv)

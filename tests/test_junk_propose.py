@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import images
+from manga_pipeline import images, strip
 from manga_pipeline.junk import (
     auto_rules,
     canvas,
     decision_store,
-    logo_units,
+    marks,
     ml_scorer,
     ocr,
     propose,
@@ -21,6 +21,7 @@ from manga_pipeline.junk import (
 )
 from manga_pipeline.junk.decision_store import DecisionRow
 
+from tests import pages as fx
 from tests.timing import budget
 
 WORDS: ocr.WordLists = {
@@ -230,8 +231,8 @@ def test_recursive_masking_and_untrimmed_band_metrics(tmp_path):
     Image.fromarray(arr, "RGB").save(path)
     cv = _canvas_from(str(path), 1200, 1800)
 
-    logo = logo_units.measure(0, Image.fromarray(arr, "RGB"))
-    assert logo is not None, "patterned red badge must be detected by logo_units.measure"
+    logo = marks.measure_logo(0, Image.fromarray(arr, "RGB"))
+    assert logo is not None, "patterned red badge must be detected by marks.measure_logo"
     png_b64 = logo["template"].split("|", 1)[0]
     tpl_geom = json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": False, "infill": False})
 
@@ -524,7 +525,7 @@ def test_decided_junk_spot_is_masked_before_ocr(tmp_path):
     Image.fromarray(arr, "RGB").save(path)
     cv = _canvas_from(str(path), 1200, 1800, layout="pages")
 
-    logo = logo_units.measure(0, Image.fromarray(arr, "RGB"))
+    logo = marks.measure_logo(0, Image.fromarray(arr, "RGB"))
     assert logo is not None
     d_rows = [_drow(1, "s1", "junk", found_by="spot")]
     k_rows = [(1, "template", logo["template"], None)]
@@ -1025,3 +1026,139 @@ def test_wording_convergence_oscillation_raises_non_convergence(tmp_path):
 
     with pytest.raises(propose.NonConvergenceError, match=str(propose.MAX_CONVERGE_ROUNDS)):
         propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
+
+
+# ---------------------------------------------------------------- end-page size & text rules
+
+
+_AKUYAKU = [round(1723 / 1200, 3)]
+_STORY = (1200, 1723)
+_AK_CH8 = [_STORY] * 29 + [(1200, 1726), (2133, 1277)]
+_AK_CH12 = [_STORY, (1200, 3418)] + [_STORY] * 29 + [(1200, 3181)]
+_AK_CH16 = [(1080, 1503)] * 2 + [_STORY] * 23 + [(1080, 1551), (1080, 1536)]
+_AK_CH17 = [(1200, 1855), (1200, 1706)] + [_STORY] * 36 + [(1200, 1855)]
+_AK_CH22 = [(512, 728)] + [_STORY] * 32 + [(1200, 1855)]
+_GG_CH13 = [
+    (800, h)
+    for h in (
+        1161,
+        1172,
+        1199,
+        1124,
+        1144,
+        1136,
+        1169,
+        1177,
+        1202,
+        1166,
+        1205,
+        1192,
+        1186,
+        1134,
+        1173,
+        1136,
+        1182,
+        1147,
+        1193,
+        1121,
+        1147,
+        1129,
+        1187,
+        1159,
+        1177,
+        1121,
+        1154,
+        1130,
+        1184,
+        1222,
+        1191,
+        1130,
+    )
+]
+_TEXT_SIZE = (300, 426)
+
+
+def _cands(sizes, aspects=_AKUYAKU, pages=None, banded=(), joined=()):
+    page_names = pages or [f"{i:03d}.jpg" for i in range(1, len(sizes) + 1)]
+    content = strip.content_indexes(page_names)
+    position = {i: k for k, i in enumerate(content)}
+    found = propose.page_candidates(
+        [sizes[i] for i in content], aspects, {position[i] for i in banded}, {position[i] for i in joined}
+    )
+    return [(content[k] + 1, why) for k, why in found]
+
+
+@budget(load="pure")
+def test_page_candidates_size_rules_and_exclusions():
+    """propose.page_candidates flags width/tall/short edge outliers while skipping spreads, banded, joined, covers."""
+    assert _cands(_AK_CH16) == [(1, "width"), (2, "width"), (26, "width"), (27, "width")]
+    assert _cands(_AK_CH17) == [(1, "tall"), (39, "tall")]
+    assert _cands(_AK_CH22) == [(1, "width"), (34, "tall")]
+    assert _cands(_AK_CH12, banded={1, 31}) == []
+    assert _cands(_AK_CH12) == [(2, "tall"), (32, "tall")]
+    assert _cands(_AK_CH8) == [(31, "width")]
+    assert _cands([(728, 1032)] * 35 + [(1073, 598)], [round(1032 / 728, 3)]) == [(36, "width")]
+    assert _cands([_STORY] * 29 + [(2400, 1723)]) == []
+    assert _cands(_GG_CH13, aspects=[1.45]) == []
+
+    base = [(800, 1000)] * 7
+    assert _cands([*base, (800, 1025)], aspects=[1.25]) == []
+    assert _cands([*base, (800, 975)], aspects=[1.25]) == []
+    assert _cands([*base, (800, 1040)], aspects=[1.25]) == [(8, "tall")]
+    assert _cands([*base, (800, 960)], aspects=[1.25]) == [(8, "short")]
+
+    names_8 = [f"{i:03d}.jpg" for i in range(1, 9)]
+    sizes_cov = [(700, 1000)] + [(1125, 1600)] * 6 + [(1125, 1500), (1125, 100)]
+    assert _cands(sizes_cov, [1600 / 1125], ["000_cover.jpg", *names_8], joined={7, 8}) == []
+    sizes_mid = [(1125, 1600)] * 4 + [(1125, 1500), (1125, 100)] + [(1125, 1600)] * 4 + [(1125, 900)]
+    assert _cands(sizes_mid, [1600 / 1125], joined={4, 5}) == [(11, "short")]
+    sizes_sliv = [(1350, 1920)] * 31 + [(1350, 877)]
+    assert strip.slice_pairs(sizes_sliv) == [31]
+    assert _cands(sizes_sliv, [round(1920 / 1350, 3)]) == [(32, "short")]
+    assert _cands([(650, 924)] * 4, aspects=[1.332]) == []
+    assert _cands([(900, 1350)], aspects=[1.332]) == [(1, "tall")]
+    assert _cands([(700, 1000)], pages=["cover.jpg"]) == []
+
+
+def _text_credits_page(size=_TEXT_SIZE):
+    w, h = size
+    a = np.full((h, w, 3), 255, np.uint8)
+    for k, y in enumerate(range(h // 6, h - h // 6, h // 14)):
+        a[y : y + h // 40, w // 8 + (k % 3) * w // 20 : w - w // 8] = 0
+    a[h // 20 : h // 20 + w // 7, w // 2 - w // 14 : w // 2 + w // 14] = (220, 40, 160)
+    return Image.fromarray(a)
+
+
+def _gray_story_page(seed, size=_TEXT_SIZE):
+    a = np.full((size[1], size[0]), 245, np.uint8)
+    rng = np.random.default_rng(seed)
+    for _ in range(4):
+        x, y = int(rng.integers(0, size[0] - 120)), int(rng.integers(0, size[1] - 150))
+        a[y : y + 150, x : x + 120] = int(rng.integers(90, 180))
+    return Image.fromarray(a).convert("RGB")
+
+
+@budget(load="pure")
+def test_end_text_page_and_text_features():
+    """propose.end_text_page matches plain colour credit pages closing gray chapters; text_features shares pixels."""
+    tf = propose_lookup.text_features
+    gray_tail = {7: tf(_gray_story_page(1)), 8: tf(_gray_story_page(2)), 9: tf(_text_credits_page())}
+    assert propose.end_text_page([_TEXT_SIZE] * 10, gray_tail) == 9
+    colour_tail = {7: tf(fx.blob(1, _TEXT_SIZE)), 8: tf(fx.blob(2, _TEXT_SIZE)), 9: tf(_text_credits_page())}
+    assert propose.end_text_page([_TEXT_SIZE] * 10, colour_tail) is None
+    assert propose.end_text_page([_TEXT_SIZE] * 9 + [(300, 520)], gray_tail) is None
+
+    stamped = np.asarray(_gray_story_page(3).convert("RGB")).copy()
+    stamped[20:40, 20:60] = (210, 30, 30)
+    assert propose.end_text_page([_TEXT_SIZE] * 10, {**gray_tail, 9: tf(Image.fromarray(stamped))}) is None
+    mono = _text_credits_page().convert("L").convert("RGB")
+    assert propose.end_text_page([_TEXT_SIZE] * 10, {**gray_tail, 9: tf(mono)}) is None
+    assert propose.end_text_page([_TEXT_SIZE], {0: tf(_text_credits_page())}) is None
+
+    for fill, want in (
+        ((128, 128, 128), {"plain": 0.875, "mid": 0.125, "chroma": 0.0}),
+        ((255, 0, 0), {"plain": 0.875, "mid": 0.0, "chroma": 0.125}),
+    ):
+        a = np.full((400, 400, 3), 255, np.uint8)
+        a[100:300, 150:250] = fill
+        assert tf(Image.fromarray(a)) == pytest.approx(want)

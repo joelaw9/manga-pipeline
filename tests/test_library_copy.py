@@ -1284,20 +1284,18 @@ def test_library_copy_after_junk_uses_strip_junk_width_not_median_width(tmp_path
             )
             page_store.save(conn, cid, _measured_strip_pages())
         chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
-        ch_edit = edit.check_edit(
-            json.dumps(
-                {
-                    "version": 1,
-                    "ops": [
-                        {
-                            "op": "remove_rows",
-                            "page": 3,
-                            "rows": [0, 1000],
-                            "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None},
-                        }
-                    ],
-                }
-            )
+        ch_edit = edit.validate_edit(
+            {
+                "version": 1,
+                "ops": [
+                    {
+                        "op": "remove_rows",
+                        "page": 3,
+                        "rows": [0, 1000],
+                        "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None},
+                    }
+                ],
+            }
         )
         verdict = library_copy.after_junk(workflow.context(cfg, conn, "process"), chapter, ch_edit)
     assert isinstance(verdict, library_copy.Take), (

@@ -6,7 +6,6 @@ the fakes (tests/fakes/convert.py): avifenc writes a real AVIF with Pillow, jpeg
 
 import dataclasses
 import io
-import json
 import subprocess
 from pathlib import Path
 
@@ -1292,7 +1291,7 @@ def test_gray_jpeg_lossless_page_is_reencoded_grayscale_smaller_with_grayed_true
 def test_reshaped_counts_the_pages_convert_renders_less_than_its_images(tmp_path, ops, pages_out):
     """The better-copy rule's page count is the pages convert renders: images less reshaped (SPEC "Library copies")."""
     ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour((100, 280), seed=i))) for i in range(4)])
-    full = edit.check_edit(json.dumps(_ed(*ops)))
+    full = edit.validate_edit(_ed(*ops))
     assert len(ch.plan(full, page_aspect=[1.4]).render) == pages_out, "set up: what convert renders"
     dropped = sum(1 for op in full["ops"] if op["op"] == "remove_page")
     assert len(ch.measured) - plan.reshaped(ch.measured, full, [1.4]) - dropped == pages_out, (

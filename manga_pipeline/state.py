@@ -10,7 +10,7 @@ import shutil
 
 from manga_pipeline import config, db, fleet, lock, preflight, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, question_store
+from manga_pipeline.junk import question_store
 
 log = logging.getLogger(__name__)
 OWNER_KEYS = ("last_start", "last_end", "last_result", "last_success", "first_start")
@@ -28,8 +28,7 @@ def reset(cfg: config.Config, conn: db.Connection) -> None:
         for r in conn.execute("SELECT pending_staged FROM published_file WHERE pending_path IS NOT NULL")
     }
     owner = preflight.owner_file(cfg)
-    candidates.keep_decided(cfg, conn)  # decisions are knowledge: their images stay, in decided/
-    question_store.keep_decided(cfg, conn)
+    question_store.keep_decided(cfg, conn)  # decisions are knowledge: their images stay, in decided/
     cand_root = config.abs_path(cfg["paths"]["candidates"])
     reserved = {cand_root / name for name in question_store.RESERVED_DIRS}
     for key in ("staging", "scratch", "candidates"):

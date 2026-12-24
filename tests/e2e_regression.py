@@ -29,7 +29,7 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import yaml
 from PIL import Image
@@ -970,7 +970,7 @@ def _check_one_must_catch(
             )
         return None
 
-    judged = dossier_store.load_judged_units(conn, dossier.id)
+    judged = _load_judged_units(conn, dossier.id)
     sig_val = mc.get("sig")
     matched = False
     if isinstance(sig_val, str) and sig_val:
@@ -1427,9 +1427,80 @@ class EditTally:
     strip_px_total: int = 0
 
 
+class JudgedUnitRow(NamedTuple):
+    """1 decoded row from `judged_unit` joined with its dossier's `series_key`."""
+
+    dossier_id: int
+    unit_no: int
+    series_key: str
+    key_kind: str
+    key_value: str
+    nature: str
+    determiner: str
+    decision_id: int | None
+    rule: str | None
+    resolution: str | None
+    note: str | None
+
+
+def _load_dossier(conn: db.Connection, dossier_id: int) -> dossier_store.DossierRow | None:
+    row = conn.execute(
+        """SELECT id, series_key, chapter_id, published_file_id, content_digest, decided_at, rounds, units,
+            proposals, natures, resolutions, segment_version, ocr_version, document
+        FROM dossier WHERE id = %s""",
+        (dossier_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return dossier_store.DossierRow(
+        int(row["id"]),
+        str(row["series_key"]),
+        None if row["chapter_id"] is None else int(row["chapter_id"]),
+        None if row["published_file_id"] is None else int(row["published_file_id"]),
+        str(row["content_digest"]),
+        str(row["decided_at"]),
+        int(row["rounds"]),
+        int(row["units"]),
+        int(row["proposals"]),
+        json.loads(str(row["natures"])),
+        json.loads(str(row["resolutions"])),
+        int(row["segment_version"]),
+        None if row["ocr_version"] is None else str(row["ocr_version"]),
+        json.loads(str(row["document"])),
+    )
+
+
+def _load_judged_units(conn: db.Connection, dossier_id: int) -> list[JudgedUnitRow]:
+    rows = conn.execute(
+        """SELECT j.dossier_id, j.unit_no, d.series_key, j.key_kind, j.key_value, j.nature,
+            j.determiner, j.decision_id, j.rule, j.resolution, j.note
+        FROM judged_unit j
+        JOIN dossier d ON d.id = j.dossier_id
+        WHERE j.dossier_id = %s
+        ORDER BY j.unit_no""",
+        (dossier_id,),
+    ).fetchall()
+    return [
+        JudgedUnitRow(
+            int(r["dossier_id"]),
+            int(r["unit_no"]),
+            str(r["series_key"]),
+            str(r["key_kind"]),
+            str(r["key_value"]),
+            str(r["nature"]),
+            str(r["determiner"]),
+            None if r["decision_id"] is None else int(r["decision_id"]),
+            None if r["rule"] is None else str(r["rule"]),
+            None if r["resolution"] is None else str(r["resolution"]),
+            None if r["note"] is None else str(r["note"]),
+        )
+        for r in rows
+    ]
+
+
 def tally_dossier(
     dossier: dossier_store.DossierRow,
-    judged: Sequence[dossier_store.JudgedUnitRow],
+    judged: Sequence[JudgedUnitRow],
     layout: str,
     tally: EditTally,
 ) -> None:
@@ -1535,10 +1606,10 @@ def _collect_junk_stats(
     ).fetchall()
     for dr in d_rows:
         did = int(dr["id"])
-        dossier = dossier_store.load_dossier(conn, did)
+        dossier = _load_dossier(conn, did)
         if dossier is None:
             continue
-        judged = dossier_store.load_judged_units(conn, did)
+        judged = _load_judged_units(conn, did)
         tally_dossier(dossier, judged, str(dr["layout"]), tally)
 
     base = _empty_junk_stats(spy)

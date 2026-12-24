@@ -327,4 +327,4 @@ def test_every_delete_from_junk_scan_is_paired_with_scan():
                 f"{path.relative_to(root)}:{i + 1} missing paired scan removal"
             )
             paired += 1
-    assert paired == 7
+    assert paired == 5

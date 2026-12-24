@@ -34,7 +34,7 @@ def test_exact_length_and_interior_edit_boundaries():
     w12 = "abcdefghijkl"
     w18 = "abcdefghijkl123456"
     w19 = "abcdefghijkl1234567"
-    assert keys.wording_ratio(w12, w18) == pytest.approx(0.8), "(12, 18) with full LCS is exactly 0.80"
+    assert Indel.normalized_similarity(w12, w18) == pytest.approx(0.8), "(12, 18) with full LCS is exactly 0.80"
     assert keys.wording_matches(w12, w18) is True, "(12, 18) must match at exact 0.80 boundary"
     assert keys.wording_matches(w12, w19) is False, "(12, 19) cannot reach 0.80"
     assert keys.wording_matches(w12, "short") is False, "strings shorter than 12 chars never match"

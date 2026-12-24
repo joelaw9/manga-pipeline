@@ -505,7 +505,7 @@ def _badge_fixture(tmp_path):
     plain_path = tmp_path / "plain.png"
     Image.fromarray(plain_arr, "RGB").save(plain_path)
 
-    logo_plain = propose_lookup.logo_units.measure(0, Image.fromarray(plain_arr, "RGB"))
+    logo_plain = propose_lookup.marks.measure_logo(0, Image.fromarray(plain_arr, "RGB"))
     assert logo_plain is not None
     png_b64 = logo_plain["template"].split("|", 1)[0]
     geom = json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": False, "infill": False})

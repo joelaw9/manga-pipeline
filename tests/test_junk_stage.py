@@ -36,13 +36,9 @@ from manga_pipeline import (
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import (
-    anchored,
     badges,
-    candidates,
-    chains,
     decision_store,
-    groups,
-    logo_units,
+    marks,
     ml_scorer,
     ocr,
     outcome,
@@ -51,8 +47,6 @@ from manga_pipeline.junk import (
     runner,
     scan_store,
     segment,
-    sheet_draw,
-    store,
 )
 from manga_pipeline.junk import show as show_module
 from manga_pipeline.metadata import sources
@@ -60,7 +54,7 @@ from manga_pipeline.stages import convert as convert_stage
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import pages as fx
-from tests.builders import config_file, one, present, run_part
+from tests.builders import add_series, config_file, one, present, run_part, site_cfg
 from tests.convert_pages import gray, jpeg
 from tests.fakes.suwayomi import page as fake_page
 from tests.test_reslice import PAGES_28, recut
@@ -295,9 +289,9 @@ def test_state_reset_empties_candidates_and_their_folder(site):
         conn.execute("INSERT INTO junk_watermark (series_key, key) VALUES ('Alpha', 'k')")
     with closing(db.connect(site.cfg)) as conn:
         state.reset(site.cfg, conn)
-    assert site.rows("SELECT count(*) FROM junk_candidate") == [(0,)], "candidates are workflow state"
+    assert site.rows("SELECT count(*) FROM question") == [(0,)], "questions are workflow state"
     assert site.rows("SELECT count(*) FROM junk_watermark") == [(1,)], "a series' watermarks are knowledge: kept"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "scans go with their chapters"
+    assert site.rows("SELECT count(*) FROM scan") == [(0,)], "scans go with their chapters"
     assert list(config.abs_path(site.cfg["paths"]["candidates"]).iterdir()) == [], "the folder is emptied"
 
 
@@ -388,7 +382,7 @@ def test_a_chapter_without_a_content_digest_fails_instead_of_scanning_for_ever(s
     got = site.rows("SELECT stage, status, attempts, last_error FROM chapter")
     assert got[0][:3] == ("junk", "ready", 1), "no digest: 1 failed attempt"
     assert "content digest" in got[0][3], "no digest: 1 failed attempt"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "no scan is written"
+    assert site.rows("SELECT count(*) FROM scan") == [(0,)], "no scan is written"
 
 
 @budget(load="db", seconds=10)
@@ -401,7 +395,7 @@ def test_a_malformed_stored_page_aspect_fails_the_scan_naming_its_series(site):
     ((stage, status, attempts, error),) = site.rows("SELECT stage, status, attempts, last_error FROM chapter")
     assert (stage, status, attempts) == ("junk", "ready", 1), "the scan reads the series' page aspects checked"
     assert "page_aspect must be a non-empty list of numbers" in error, "the failure names what is wrong"
-    assert site.rows("SELECT count(*) FROM junk_scan") == [(0,)], "no scan is written"
+    assert site.rows("SELECT count(*) FROM scan") == [(0,)], "no scan is written"
 
 
 @budget(load="db", seconds=5)
@@ -468,35 +462,6 @@ def test_a_strip_questions_context_shows_700_rows_each_side_with_a_red_bar_on_it
         assert context.height > 0
         assert context.width <= question_store.UNIT_WIDTH
     assert min(windows) < 3600, "the context is a window of the strip, not the whole strip"
-
-
-@budget()
-def test_a_strip_context_washes_and_labels_each_removed_range_and_fits_the_reader():
-    colour = (50, 150, 250)
-    removed: list[candidates.Removed] = [
-        {"start": 1100, "end": 1200, "why": "match", "decision": 42},
-        {"start": 2000, "end": 2050, "why": "blank"},
-    ]
-    labels = [junk_stage.removed_label(r) for r in removed]
-    assert labels == ["removed 1100:1200 decision 42", "removed 2000:2050 blank"], "a decision's id, else its rule"
-    out = junk_stage.strip_context(Image.new("RGB", (300, 1400), colour), (1000, 2400), (1700, 1800), removed)
-    lane = junk_stage.BAR_LANE
-    assert out.size == (lane + 300 + sheet_draw.lane_width(labels), 1400), "bar lane, strip 1:1, label lane"
-    washed = tuple(round((c + g) / 2) for c, g in zip(colour, sheet_draw.GREY, strict=True))
-    for row, want in ((1150, washed), (2020, washed), (1300, colour), (1650, colour)):
-        got = np.asarray(out)[row - 1000, lane + 150].tolist()
-        assert all(abs(a - b) <= 1 for a, b in zip(got, want, strict=True)), (row, got, want)
-    label_text = out.crop((lane + 300 + sheet_draw.LABEL_X, 100, out.width, 200))  # past the range's grey bar
-    assert len(present(label_text.getcolors(10000))) > 1, "the decision range's label is drawn"
-    tall = junk_stage.strip_context(Image.new("RGB", (900, 4400), colour), (0, 4400), (700, 3700), [])
-    assert tall.width <= candidates.UNIT_WIDTH, tall.size
-    assert tall.height <= groups.SHEET_LONG_EDGE, tall.size
-    assert tall.width * tall.height <= groups.SHEET_PIXELS, "drawn at the size the reader is sent: not scaled again"
-    reds = [x for x in range(lane) if tall.getpixel((x, tall.height // 2)) == sheet_draw.RED]
-    assert len(reds) >= 4, "the bar is at least 4 px wide where the reader sees it"
-    labelled = junk_stage.strip_context(Image.new("RGB", (980, 1500), colour), (0, 1500), (100, 400), removed[:1])
-    assert labelled.width <= candidates.UNIT_WIDTH, labelled.size
-    assert labelled.width * labelled.height <= groups.SHEET_PIXELS, "the label lane counts in the pixels, unscaled"
 
 
 @budget(load="pool", seconds=60)
@@ -806,30 +771,6 @@ def inked_cbz(seed, marked, *, plain=False):
     )
 
 
-def record_badge(site, page, fill=None):
-    """Record a person's badge decision for series Alpha: the INK mark named on `page` (an RGB array, 900 wide).
-
-    fill: the badge's fill override, or None.
-
-    Returns its key text.
-    """
-    x, y = INK_AT
-    box = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
-    key = badges.make(page, box, 900, fill).key_text()
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        decision: store.Decision = {
-            "series_key": "Alpha",
-            "kind": "badge",
-            "key": key,
-            "verdict": "junk",
-            "decider": "human",
-            "decided_at": str(db.now(conn)),
-            "source": None,
-        }
-        store.upsert(conn, [decision])
-    return key
-
-
 def inked(seed, *, plain=False):
     """Return manga page `seed` with the INK crop pasted at INK_AT (on a black ground 20 px wider if `plain`)."""
     a = np.asarray(fx.manga_page(seed=seed)).copy()
@@ -950,7 +891,7 @@ def test_a_spot_is_painted_over_in_the_published_chapter_only_when_junk(site, na
     result = json.loads(result)
     assert result["outcome"] == "avif", result
     assert result["blanked"] == (["003.jpg"] if nature == "junk" else []), result
-    logo = present(logo_units.measure(2, Image.open(io.BytesIO(logo_page(at=(100, 400)))).convert("RGB")))
+    logo = present(marks.measure_logo(2, Image.open(io.BytesIO(logo_page(at=(100, 400)))).convert("RGB")))
     x0, y0, x1, y1 = logo["box"]
     with zipfile.ZipFile(config.to_local(site.cfg, path)) as z:
         name = sorted(n for n in z.namelist() if n != "ComicInfo.xml")[2]
@@ -1372,22 +1313,20 @@ def test_a_series_whose_only_decision_is_retired_counts_as_new_in_the_refill(sit
     site.download("Alpha", 2, cbz(credit=True))
     run_part(site.cfg, intake)
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        store.upsert(
+        at = db.now(conn)
+        res = decision_store.upsert(
             conn,
-            [
-                {
-                    "series_key": "Alpha",
-                    "kind": "page",
-                    "key": "123456789abcdef0|0.7",
-                    "verdict": "keep",
-                    "decider": "human",
-                    "decided_at": "2026-01-01T00:00:00+00:00",
-                    "source": None,
-                }
-            ],
+            decision_store.DecisionWrite(
+                series_key="Alpha",
+                nature="content",
+                determiner="human",
+                decided_at=at,
+                keys=(decision_store.KeySpec("signature", "123456789abcdef0|0.7"),),
+                command="test",
+            ),
         )
-        act = store.new_act(conn, "test", "2026-01-02T00:00:00+00:00")
-        store.retire(conn, [one(conn, "SELECT id FROM junk_decision")], act)
+        act = decision_store.new_act(conn, "test", "2026-01-02T00:00:00+00:00")
+        decision_store.retire(conn, [present(res.decision_id)], act)
     run_part(site.cfg, process)
     assert refill(site) == [(1, True)], "a retired decision is history: the series has none of its own in force"
 
@@ -1396,35 +1335,6 @@ def test_a_series_whose_only_decision_is_retired_counts_as_new_in_the_refill(sit
 
 CHAIN_PANELS = ["a", "b", "c", "d", "e", "f"]
 FIX_JUNK = Path(__file__).parent / "fixtures_pages" / "junk"
-
-
-def strip_rows(data):
-    """Return a panels CBZ's strip (its pages stacked: 1 width, no resize) as an RGB array."""
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        return np.vstack([np.asarray(Image.open(io.BytesIO(z.read(n))).convert("RGB")) for n in sorted(z.namelist())])
-
-
-def span_segment(pixels, rows):
-    """Return a cut segment of strip rows (start, end): their height in strip widths and their tiles."""
-    s, e = rows
-    tiles = present(anchored.signable(Image.fromarray(pixels[s:e]))).split("|")[0]
-    return {"kind": "cut", "h": round((e - s) / pixels.shape[1], 4), "tiles": tiles}
-
-
-def chain_text(side, *segs, src):
-    return chains.text({side: [{"segments": list(segs), "ref": [["S", "c.cbz", 0]], "src": src}]})
-
-
-def chained_strip(site, monkeypatch):
-    """Scan 1 strip chapter of 6 panels; return (its CBZ bytes, its stored scan)."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
-    site.world.kavita_series("Long", layout="strip")
-    site.mangas["Long"] = site.world.manga("Long")
-    data = panels_cbz(CHAIN_PANELS)
-    site.download("Long", 2, data)
-    site.parts()
-    ((scan,),) = site.rows("SELECT scan FROM junk_scan")
-    return data, json.loads(scan)
 
 
 def counted_extracts(monkeypatch):
@@ -1965,8 +1875,8 @@ def test_a_stitched_chapter_dropping_every_content_image_holds_needs_human_at_ju
 
 @budget(load="db", seconds=10)
 @pytest.mark.parametrize("path_kind", ["put_aside", "notice"], ids=["put-aside", "notice"])
-def test_junk_stage_drops_delete_junk_scan(site, path_kind):
-    """A junk-stage drop (put_aside or numbered notice) deletes any existing junk_scan row."""
+def test_junk_stage_drops_delete_scan(site, path_kind):
+    """A junk-stage drop (put_aside or numbered notice) deletes any existing scan row."""
     if path_kind == "put_aside":
         site.download("Alpha", 2, cbz(credit=True))
     else:
@@ -1980,9 +1890,10 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
         ch_row = db.one_row(conn, "SELECT series_id, content_digest FROM chapter WHERE id = %s", (cid,))
         sid, digest = ch_row["series_id"], ch_row["content_digest"]
         conn.execute(
-            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
-            " VALUES (%s, %s, %s, %s, %s)",
-            (cid, sid, digest, '{"layout": "strip", "marks": [], "short": []}', db.now(conn)),
+            "INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest, segment_version,"
+            " scanned_at, questions, document)"
+            " VALUES (%s, %s, 'Alpha', 'strip', %s, %s, %s, '[]', '{}')",
+            (cid, sid, digest, segment.SEGMENT_VERSION, db.now(conn)),
         )
         if path_kind == "put_aside":
             conn.execute(
@@ -2002,8 +1913,8 @@ def test_junk_stage_drops_delete_junk_scan(site, path_kind):
     status_row = site.rows("SELECT status, last_error FROM chapter WHERE id = %s", cid)[0]
     assert status_row[0] == "done", f"{path_kind} drop finishes the chapter"
     assert workflow.is_dropped(status_row[1]), f"{path_kind} sets a dropped last_error: {status_row[1]}"
-    assert site.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = %s", cid) == [(0,)], (
-        f"junk stage {path_kind} drop leaves no junk_scan row"
+    assert site.rows("SELECT count(*) FROM scan WHERE chapter_id = %s", cid) == [(0,)], (
+        f"junk stage {path_kind} drop leaves no scan row"
     )
 
 
@@ -2049,3 +1960,23 @@ def test_pass1_skips_semantic_lookup_and_pass2_writes_d58_info_json(site, monkey
     assert info["semantic_own_series"] is True
     assert 42 in info["cited"]
     assert "CLIP similarity to decision 42 (Long)" in info["reasons"]
+
+
+@budget(load="db", seconds=3)
+def test_page_aspects_are_the_stored_ones_else_computed_from_the_chapter_and_never_written(tmp_path):
+    """junk_stage.page_aspects prefers stored page_aspect and computes without writing when absent."""
+    cfg = site_cfg(tmp_path)
+    sizes = [(1000, 1500)] * 8
+    with closing(db.connect(cfg)) as conn:
+        series_id = add_series(conn, "Series")
+        with db.transaction(conn):
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')",
+                (series_id,),
+            )
+        assert junk_stage.page_aspects(conn, series_id, sizes) == ([1.5], False), "computed from the chapter's pages"
+        row = db.one_row(conn, "SELECT page_aspect FROM series_conversion WHERE series_id = %s", (series_id,))
+        assert row["page_aspect"] is None, "the reader writes nothing: the stage stores what it computed"
+        with db.transaction(conn):
+            conn.execute("UPDATE series_conversion SET page_aspect = '[1.4]' WHERE series_id = %s", (series_id,))
+        assert junk_stage.page_aspects(conn, series_id, sizes) == ([1.4], True), "stored ones win"

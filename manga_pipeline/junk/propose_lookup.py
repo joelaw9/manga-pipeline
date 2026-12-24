@@ -1,9 +1,9 @@
 """Propose Phase 3.3: single-pass overlay scan, nesting, initial lookup, and repeating/credit_start.
 
 Combines:
-- Single per-page decode pass: `badges.find` (`ground='plain'` vs `'art'`), `logo_units.measure` (guarded by
-  `cv.split is None`), and `page_units.text_features` (last-zone `pages` pages).
-- Unbadged spot filtering against `ground='plain'` placements only (`chapter_scan.unbadged`), variant clustering
+- Single per-page decode pass: `badges.find` (`ground='plain'` vs `'art'`), `marks.measure_logo` (guarded by
+  `cv.split is None`), and `text_features` (last-zone `pages` pages).
+- Unbadged spot filtering against `ground='plain'` placements only (`unbadged`), variant clustering
   (`marks.cluster` / `marks.representatives`), and innermost-parent nesting (`placement -> block -> leaf`).
 - Open point 20 Option A 1-block margined leaf mapping (`page_end is None`).
 - Initial lookup + D19/D34/D63 propagation (overlays judged by own key only; own `content`/`junk` leaf propagates over
@@ -18,19 +18,68 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
+from PIL import Image
 
 from manga_pipeline import images, strip
 from manga_pipeline.junk import (
     badges,
     canvas,
-    chapter_scan,
     decision_store,
-    logo_units,
     marks,
-    page_units,
     scan_store,
     segment,
 )
+
+TEXT_WIDTH = 400  # text features: the page is measured at this width (box filter) ...
+TEXT_BORDER = 4  # ... its background is the median luma of this many px around its edge
+TEXT_PLAIN = 12  # ... plain: luma at most this far from the background
+TEXT_MID = 20  # ... mid-tone: luma more than this far from it, within TEXT_MID_LUMA, not chroma
+TEXT_MID_LUMA = (40, 215)
+TEXT_CHROMA = 40  # ... chroma: channel spread (max - min) above this
+
+
+class TextFeatures(TypedDict):
+    """A page's share of plain, mid-tone and coloured pixels (`text_features`)."""
+
+    plain: float
+    mid: float
+    chroma: float
+
+
+def text_features(im: Image.Image) -> TextFeatures:
+    """Return a page's share of plain, mid-tone and coloured pixels at TEXT_WIDTH: {"plain", "mid", "chroma"}."""
+    im = im.convert("RGB")
+    im = im.resize((TEXT_WIDTH, max(1, round(im.height * TEXT_WIDTH / im.width))), Image.Resampling.BOX)
+    a = np.asarray(im, np.int16)
+    lum = a.mean(axis=2)
+    b = TEXT_BORDER
+    bg = np.median(np.concatenate([lum[:b].ravel(), lum[-b:].ravel(), lum[:, :b].ravel(), lum[:, -b:].ravel()]))
+    d = np.abs(lum - bg)
+    chroma = (a.max(axis=2) - a.min(axis=2)) > TEXT_CHROMA
+    mid = (d > TEXT_MID) & (lum >= TEXT_MID_LUMA[0]) & (lum <= TEXT_MID_LUMA[1]) & ~chroma
+    return {"plain": float((d <= TEXT_PLAIN).mean()), "mid": float(mid.mean()), "chroma": float(chroma.mean())}
+
+
+def unbadged[L: marks.Placed](logos: Sequence[L], hits: Sequence[badges.Found]) -> list[L]:
+    """Return the logos no badge match covers: a logo whose tight box lies inside a match's blank box on its page.
+
+    A shape match covers a logo only when every pixel of the logo's tight box is under its paint: its box may hold a
+    logo beside the mark that it leaves.
+    """
+
+    def under(logo: L, h: badges.Found) -> bool:
+        x0, y0, x1, y1 = logo["tight"]
+        bx0, by0, bx1, by1 = h["box"]
+        if h["page"] != logo["page"] or not (bx0 <= x0 and by0 <= y0 and x1 <= bx1 and y1 <= by1):
+            return False
+        if not h["shape"]:
+            return True
+        return bool(images.mask_of(h["mask"], h["box"])[y0 - by0 : y1 - by0, x0 - bx0 : x1 - bx0].all())
+
+    def covered(logo: L) -> bool:
+        return any(under(logo, h) for h in hits)
+
+    return [g for g in logos if not covered(g)]
 
 
 class Placement(TypedDict):
@@ -97,7 +146,7 @@ class PageScanExtras(NamedTuple):
     placements: tuple[Placement, ...]
     spots: tuple[Spot, ...]
     spot_groups: tuple[tuple[int, ...], ...]
-    text_features: dict[int, page_units.TextFeatures]
+    text_features: dict[int, TextFeatures]
 
 
 class RepeatingResult(NamedTuple):
@@ -208,12 +257,12 @@ def innermost_parent(page: int, rows: tuple[int, int], units: Sequence[segment.U
 
 def _build_spots(
     cv: canvas.Canvas,
-    logos: Sequence[logo_units.Logo],
+    logos: Sequence[marks.Logo],
     plain_found: Sequence[badges.Found],
     next_id: int,
     units: Sequence[segment.Unit],
 ) -> tuple[list[Spot], list[tuple[int, ...]]]:
-    remaining = chapter_scan.unbadged(logos, plain_found)
+    remaining = unbadged(logos, plain_found)
     if not remaining:
         return [], []
     templates = [marks.Template.from_key(g["template"]) for g in remaining]
@@ -311,9 +360,9 @@ def scan_page_extras(
     last_zone_set = set(cv.end_zones.last_pages)
 
     placements: list[Placement] = []
-    logos: list[logo_units.Logo] = []
+    logos: list[marks.Logo] = []
     plain_found: list[badges.Found] = []
-    text_features: dict[int, page_units.TextFeatures] = {}
+    text_feats: dict[int, TextFeatures] = {}
 
     for pos, lp in enumerate(cv.pages):
         if lp["th"] <= 0:
@@ -324,14 +373,14 @@ def scan_page_extras(
             placements.extend(found_p)
             plain_found.extend(found_plain)
         if cv.split is None:
-            logo = logo_units.measure(lp["page"], im)
+            logo = marks.measure_logo(lp["page"], im)
             if logo is not None and marks.blankable(logo["ring_frac"]):
                 logos.append(logo)
             if cv.layout == "pages" and (pos in last_zone_set or pos >= len(cv.pages) - strip.END_TAIL):
-                text_features[lp["page"]] = page_units.text_features(im)
+                text_feats[lp["page"]] = text_features(im)
 
     spots, spot_groups = _build_spots(cv, logos, plain_found, cur_id, units)
-    return PageScanExtras(tuple(placements), tuple(spots), tuple(spot_groups), text_features)
+    return PageScanExtras(tuple(placements), tuple(spots), tuple(spot_groups), text_feats)
 
 
 def _child_blocks_by_leaf(units: Sequence[segment.Unit]) -> dict[int, list[segment.Unit]]:

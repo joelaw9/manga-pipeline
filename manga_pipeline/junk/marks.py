@@ -47,12 +47,6 @@ class Placed(TypedDict):
     tight: list[int]
 
 
-class StripPlaced(Placed):
-    """A mark of a strip chapter, with its tight box's rows [start, end) in the strip."""
-
-    rows: list[int]
-
-
 class Template:
     """Tight-box RGB plus the mask of coloured pixels. Stored as an RGBA PNG (alpha = mask)."""
 
@@ -210,6 +204,34 @@ def measure(rgb: NDArray[np.uint8], bbox: Sequence[int]) -> Mark | None:
     fill, frac = ring_stats(a, box)
     template = Template(a[ty0:ty1, tx0:tx1], strong[ty0 - y0 : ty1 - y0, tx0 - x0 : tx1 - x0])
     return Mark(tight, box, fill, frac, template)
+
+
+class Logo(Placed):
+    """A gray-mark page's logo: padded box, ring fill RGB, ring share, and template key text."""
+
+    box: list[int]
+    fill: list[int]
+    ring_frac: float
+    template: str
+
+
+def measure_logo(index: int, rgb: Image.Image) -> Logo | None:
+    """Return the logo of download page `index` (RGB image), or None when not gray-mark or faint."""
+    a = np.asarray(rgb)
+    cls, box = images.classify(a, images.COLOUR_BLOCK, images.TINT_P99, images.MARK_LIMITS)
+    if cls != images.GRAY_MARK or box is None:
+        return None
+    m = measure(a, box)
+    if m is None:
+        return None
+    return {
+        "page": index,
+        "tight": [int(v) for v in m.tight],
+        "box": [int(v) for v in m.box],
+        "fill": [int(v) for v in m.fill],
+        "ring_frac": m.ring_frac,
+        "template": m.template.key_text(),
+    }
 
 
 # ---------------------------------------------------------------- a variant's decision
