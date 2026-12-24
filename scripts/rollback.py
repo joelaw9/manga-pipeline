@@ -174,8 +174,9 @@ def _run_rollback(cfg: config.Config, conn: db.Connection, args: argparse.Namesp
     win_decisions = _window_decisions(conn, cutover_at)
     win_files = _window_files(conn, cutover_at)
     to_drop = _drop_candidates(conn, cutover_at)
-    # Preconditions 6 & 7 validate remaining open download chapters before dropping or rewinding anything.
-    inflight_preview = cutover.apply_inflight_rule(cfg, conn, direction="rollback", dry_run=True)
+    # Preconditions 6 & 7 validate remaining open download chapters (excluding to_drop) before mutating anything.
+    drop_ids = {int(r["id"]) for r in to_drop}
+    inflight_preview = cutover.apply_inflight_rule(cfg, conn, direction="rollback", dry_run=True, exclude_ids=drop_ids)
 
     if dry_run:
         return _RollbackReport(
@@ -271,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 with lock.held(conn, cfg, (), idle=lock.EXCLUSIVE):
                     report = _run_rollback(cfg, conn, args)
-    except (lock.LockHeld, cutover.CutoverRefusedError, workflow.Refused, RuntimeError, ValueError) as e:
+    except (lock.LockHeld, cutover.CutoverRefusedError) as e:
         sys.stderr.write(f"rollback refused: {e}\n")
         return 2
 

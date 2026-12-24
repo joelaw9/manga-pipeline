@@ -124,7 +124,6 @@ class _ReplayState:
     at: str
     overwrite_human: bool = False
     baseline_at: str | None = None
-    require_images: bool = False
     act_id: int | None = None
     applied: int = 0
     updated: int = 0
@@ -612,7 +611,11 @@ def _check_pre_replay_guards(
     entry: _DecideEntry,
     resolves_id: int | None,
 ) -> bool:
-    """Record `changed_since` / `human_protected`; return True when the entry must be skipped."""
+    """Record `changed_since` / `human_protected`; return True when the entry must be skipped.
+
+    Crash-recovery invariant: identical pre-replay rows fall through to `_try_in_place_update`, which re-adds
+    `entry.images` to `state.copied_images` so a rerun after DB commit finishes copying missing folders.
+    """
     matched = _active_unit_matches(conn, entry)
     if state.baseline_at is not None:
         for row, k in matched:
@@ -693,6 +696,9 @@ def replay_journal(
     src_root = eff.decided_src if eff.decided_src is not None else decided_src
     dst_root = eff.decided_dst if eff.decided_dst is not None else decided_dst
     decides, retires = _parse_journal(journal)
+    if eff.require_images and src_root is None and any(e.images is not None for e in decides):
+        msg = "require_images=True requires decided_src when journal decide entries carry images"
+        raise ValueError(msg)
     if src_root is not None:
         verify_image_folders(
             src_root,
@@ -741,7 +747,11 @@ def filter_delta(
     since_decided_at: str,
     baseline_at: str,
 ) -> dict[str, Json]:
-    """Return a version-1 delta journal containing only `decide` entries with `decided_at >= since_decided_at`."""
+    """Return a version-1 delta journal containing only `decide` entries with `decided_at >= since_decided_at`.
+
+    `retire` and metadata-only `import` entries are excluded because they carry no `decided_at` cutoff; the CLI reports
+    how many non-`decide` entries were excluded so operators know to re-apply any post-baseline retirements manually.
+    """
     if journal.get("version") != JOURNAL_VERSION:
         msg = f"unsupported journal version: {journal.get('version')!r} (expected {JOURNAL_VERSION})"
         raise ValueError(msg)
@@ -819,8 +829,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "delta":
+        source_journal = read_journal(args.in_path)
+        src_entries = source_journal.get("entries")
+        non_decide = (
+            sum(1 for item in src_entries if isinstance(item, dict) and item.get("op") != "decide")
+            if isinstance(src_entries, list)
+            else 0
+        )
         delta_data = filter_delta(
-            read_journal(args.in_path),
+            source_journal,
             since_decided_at=args.since_decided_at,
             baseline_at=args.baseline_at,
         )
@@ -828,6 +845,8 @@ def main(argv: list[str] | None = None) -> int:
         entries = delta_data["entries"]
         count = len(entries) if isinstance(entries, list) else 0
         sys.stdout.write(f"Wrote {count} delta journal entries -> {args.out}\n")
+        if non_decide:
+            sys.stderr.write(f"Note: excluded {non_decide} non-decide journal entry/entries from delta\n")
         return 0
 
     cfg = config.load(args.config)

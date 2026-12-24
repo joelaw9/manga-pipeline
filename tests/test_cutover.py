@@ -630,3 +630,61 @@ def test_sample_published_deterministic(tmp_path: Path, capsys: pytest.CaptureFi
         == 0
     )
     assert capsys.readouterr().out == out1
+
+    # --until without --since must exclude timestamp-less confirmed files (NULL dossier and NULL indexed_since).
+    with closing(db.connect(cfg)) as conn:
+        sid = one(conn, "SELECT id FROM series WHERE name = 'Sample Series'")
+        _insert_pf(conn, cfg, sid, "Sample Series/pre-cutover.cbz", _PfSpec(indexed_since=None))
+    assert (
+        sample_published.main(
+            ["--config", str(cfg_path), "--until", "2026-12-26T00:00:00Z", "--count", "10", "--seed", "7"]
+        )
+        == 0
+    )
+    until_out = capsys.readouterr().out
+    assert "pre-cutover.cbz" not in until_out
+    assert "Sampled 3 of 3" in until_out
+
+
+@budget(load="db")
+def test_rollback_excludes_window_rebuild_at_publish_with_missing_staged(tmp_path: Path) -> None:
+    cfg = adopted(tmp_path)
+    cfg_path = _write_cfg_yaml(tmp_path, cfg)
+    with closing(db.connect(cfg)) as conn:
+        sid = _add_series_with_folder(conn, cfg)
+        pause.set_pause(conn)
+        pf_id = _insert_pf(conn, cfg, sid, "Cutover Series/rb.cbz")
+        cutover_at = db.now(conn)
+        with db.transaction(conn):
+            workflow.set_meta(conn, cutover.CUTOVER_META, cutover_at)
+        link_dir = config.abs_path(cfg["paths"]["staging"]) / workflow.LINK_FOLDER / str(pf_id)
+        link_dir.mkdir(parents=True, exist_ok=True)
+        link_file = link_dir / "rb.cbz"
+        link_file.write_bytes(b"link")
+        rb_id = _insert_chapter(
+            conn,
+            cfg,
+            sid,
+            "20",
+            _ChapterSpec(
+                kind="download",
+                stage="publish",
+                status="ready",
+                published_file_id=pf_id,
+                download_path=config.to_stored(cfg, link_file),
+                staged_path="staging/missing-rebuild.cbz",
+                staged_size=99,
+                library_path="library/Cutover Series/rb.cbz",
+                discovered_at=db.now(conn),
+            ),
+        )
+        report_path = tmp_path / "rb-dry.json"
+        assert rollback.main(["--config", str(cfg_path), "--dry-run", "--report-out", str(report_path)]) == 0
+        dry = json.loads(report_path.read_text(encoding="utf-8"))
+        assert dry["dropped_ids"] == [rb_id]
+        assert dry["inflight_before"] == {}
+        assert dry["rewound_ids"] == []
+        assert rollback.main(["--config", str(cfg_path), "--report-out", str(report_path)]) == 0
+        live = json.loads(report_path.read_text(encoding="utf-8"))
+        assert live["dropped_ids"] == [rb_id]
+        assert one(conn, "SELECT status FROM chapter WHERE id = %s", (rb_id,)) == "done"

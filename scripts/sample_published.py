@@ -55,8 +55,8 @@ def _fetch_candidates(
         JOIN series s ON s.id = pf.series_id
         LEFT JOIN dossier ds ON ds.id = pf.junk_dossier
         WHERE pf.state = 'confirmed'
-          AND (%s::text IS NULL OR coalesce(ds.decided_at, pf.indexed_since, '') >= %s::text)
-          AND (%s::text IS NULL OR coalesce(ds.decided_at, pf.indexed_since, '') <= %s::text)
+          AND (%s::text IS NULL OR coalesce(ds.decided_at, pf.indexed_since) >= %s::text)
+          AND (%s::text IS NULL OR coalesce(ds.decided_at, pf.indexed_since) <= %s::text)
         ORDER BY pf.id""",
         (since, since, until, until),
     ).fetchall()

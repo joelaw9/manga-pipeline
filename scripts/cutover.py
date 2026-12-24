@@ -13,6 +13,7 @@ import argparse
 import json
 import sys
 from collections import Counter
+from collections.abc import Collection
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, TypeIs
@@ -198,17 +199,25 @@ def _staged_exists(cfg: config.Config, row: db.Row) -> bool:
     return config.to_local(cfg, str(staged_path)).is_file()
 
 
-def classify_publish_chapters(cfg: config.Config, conn: db.Connection) -> tuple[list[db.Row], list[db.Row]]:
+def classify_publish_chapters(
+    cfg: config.Config,
+    conn: db.Connection,
+    *,
+    exclude_ids: Collection[int] = (),
+) -> tuple[list[db.Row], list[db.Row]]:
     """Partition open `download` chapters at `stage='publish'` into `(rewind_rows, keep_moved_rows)`.
 
     Refuses (`CutoverRefusedError`) if any chapter's staged file is missing and not already moved to the library.
     """
+    excluded = list(exclude_ids)
     rows = conn.execute(
         """SELECT c.*, s.folder AS series_folder
         FROM chapter c
         JOIN series s ON s.id = c.series_id
         WHERE c.kind = 'download' AND c.status <> 'done' AND c.stage = 'publish'
-        ORDER BY c.id"""
+          AND NOT (c.id = ANY(%s::bigint[]))
+        ORDER BY c.id""",
+        (excluded,),
     ).fetchall()
     rewind_rows: list[db.Row] = []
     keep_moved_rows: list[db.Row] = []
@@ -284,8 +293,10 @@ def _classify_inflight_rows(
     cfg: config.Config,
     conn: db.Connection,
     open_rows: list[db.Row],
+    *,
+    exclude_ids: Collection[int] = (),
 ) -> tuple[list[db.Row], list[db.Row], set[int]]:
-    pub_rewind, pub_keep = classify_publish_chapters(cfg, conn)
+    pub_rewind, pub_keep = classify_publish_chapters(cfg, conn, exclude_ids=exclude_ids)
     pub_rewind_ids = {int(r["id"]) for r in pub_rewind}
     pub_keep_ids = {int(r["id"]) for r in pub_keep}
     rewound: list[db.Row] = []
@@ -304,17 +315,21 @@ def apply_inflight_rule(
     *,
     direction: Literal["cutover", "rollback"],
     dry_run: bool = False,
+    exclude_ids: Collection[int] = (),
 ) -> InflightReport:
     """Apply the shared in-flight download chapter rule for cutover or rollback.
 
-    Validates all `publish` and `junk/needs_human` chapters before opening the write transaction. Never writes legacy
-    `junk_*` or `chapter_edit`.
+    Validates all `publish` and `junk/needs_human` chapters (excluding `exclude_ids`) before opening the write
+    transaction. Never writes legacy `junk_*` or `chapter_edit`.
     """
+    excluded = list(exclude_ids)
     open_rows = conn.execute(
-        "SELECT * FROM chapter WHERE kind = 'download' AND status <> 'done' ORDER BY id"
+        "SELECT * FROM chapter WHERE kind = 'download' AND status <> 'done' "
+        "AND NOT (id = ANY(%s::bigint[])) ORDER BY id",
+        (excluded,),
     ).fetchall()
     before = _count_by_stage_status(open_rows)
-    rewound, untouched, keep_moved_ids = _classify_inflight_rows(cfg, conn, open_rows)
+    rewound, untouched, keep_moved_ids = _classify_inflight_rows(cfg, conn, open_rows, exclude_ids=excluded)
     rewound_ids = tuple(int(r["id"]) for r in rewound)
     untouched_ids = tuple(int(r["id"]) for r in untouched)
     took_ids = tuple(int(r["id"]) for r in rewound if r["took_file"])
@@ -462,7 +477,7 @@ def _backfill_previous_values(conn: db.Connection, *, dry_run: bool) -> int:
 
 
 def _format_report(report: _RunReport) -> str:
-    mode = "DRY RUN" if report.dry_run else "DONE"
+    mode = "DRY RUN (advisory: read without exclusive lock; state may drift)" if report.dry_run else "DONE"
     lines = [f"Cutover {mode}:"]
     if report.converted is not None:
         c = report.converted
@@ -511,8 +526,11 @@ def _format_report(report: _RunReport) -> str:
 
 
 def _run_cutover(cfg: config.Config, conn: db.Connection, args: argparse.Namespace) -> _RunReport:
-    snapshot = _load_snapshot(args.snapshot)
-    journal = junk_journal.read_journal(args.journal)
+    try:
+        snapshot = _load_snapshot(args.snapshot)
+        journal = junk_journal.read_journal(args.journal)
+    except (OSError, ValueError) as e:
+        raise CutoverRefusedError(str(e)) from e
     baseline_arg: str | None = args.baseline_at
     raw_base = journal.get("baseline_at")
     baseline_at = baseline_arg if baseline_arg is not None else (raw_base if isinstance(raw_base, str) else None)
@@ -526,7 +544,10 @@ def _run_cutover(cfg: config.Config, conn: db.Connection, args: argparse.Namespa
     # All 9 preconditions checked before any write.
     _check_common_preconditions(conn)
     _check_snapshot(conn, snapshot)
-    junk_journal.verify_image_folders(decided_src, decided_dst, _journal_image_folders(journal))
+    try:
+        junk_journal.verify_image_folders(decided_src, decided_dst, _journal_image_folders(journal))
+    except (RuntimeError, ValueError) as e:
+        raise CutoverRefusedError(str(e)) from e
     _check_ml_model(cfg, skip_embeddings=skip_embeddings)
     # Preconditions 6 & 7 validate publish and junk/needs_human chapters before mutating anything.
     inflight_preview = apply_inflight_rule(cfg, conn, direction="cutover", dry_run=True)
@@ -628,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 with lock.held(conn, cfg, (), idle=lock.EXCLUSIVE):
                     report = _run_cutover(cfg, conn, args)
-    except (lock.LockHeld, CutoverRefusedError, RuntimeError, ValueError) as e:
+    except (lock.LockHeld, CutoverRefusedError) as e:
         sys.stderr.write(f"cutover refused: {e}\n")
         return 2
     sys.stdout.write(_format_report(report))

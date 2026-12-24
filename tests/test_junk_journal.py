@@ -546,6 +546,10 @@ def test_journal_multi_key_human_protection_changed_since_and_atomic_images(tmp_
         with pytest.raises(RuntimeError, match="differs byte-for-byte"):
             junk_journal.replay_journal(dst, j_ok, decided_src=src_dec, decided_dst=dst_dec)
 
+        # require_images=True without decided_src refuses when decide entries carry images.
+        with pytest.raises(ValueError, match="require_images=True requires decided_src"):
+            junk_journal.replay_journal(dst, j_ok, options=junk_journal.ReplayOptions(require_images=True))
+
 
 @budget(load="pure")
 def test_filter_delta_keeps_only_decide_entries_since_cutoff() -> None:
