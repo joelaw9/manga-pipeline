@@ -1094,3 +1094,19 @@ def test_rewrite_cut_strip_and_crop_page_extra_checks_gate_tools_and_fleet(site,
         decide_live,
         [*base, "fleet version"],
     ], "extra_checks gates tools/scorer on not --dry-run, fleet on --decide, and OCR device on live --decide"
+
+
+@budget(load="fs")
+def test_junk_offer_adds_share_folders_check_only_with_file(site, monkeypatch):
+    """`junk offer` adds `share folders` preflight check only when `--file` is passed."""
+    seen: list[list[str]] = []
+    monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
+    monkeypatch.setitem(
+        cli.COMMANDS,
+        "junk offer",
+        dataclasses.replace(cli.COMMANDS["junk offer"], handler=lambda *_a: None),
+    )
+    prefix = [a for item in site for a in ("--set", item)]
+    assert cli.main([*prefix, "junk", "offer", "1", "3"]) == 0
+    assert cli.main([*prefix, "junk", "offer", "--file", "1", "3"]) == 0
+    assert seen == [[], ["share folders"]]

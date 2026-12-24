@@ -245,3 +245,22 @@ def test_kept_problem_skipped_when_no_rows_or_pages_removed(tmp_path: Path):
     res_removed = cleanup.clean(cv, cs, [rm_rows], [(0, 100)])
     assert res_removed.kept_problem is not None
     assert "0 rows" in res_removed.kept_problem
+
+
+@budget(load="fs")
+def test_cleanup_rework_skips_merge_and_divide(tmp_path: Path, monkeypatch):
+    p0 = _art_band(300, 400)
+    p1 = _art_band(300, 400)
+    cv0, cs0 = _canvas_and_seams(tmp_path, [p0, p1], layout="pages")
+    cv = canvas.Canvas(
+        width=cv0.width,
+        height=cv0.height,
+        pages=cv0.pages,
+        end_zones=cv0.end_zones,
+        split=canvas.Split(pages=2),
+        layout="pages",
+        page_shape=1.5,
+    )
+    monkeypatch.setattr(strip, "halved_pairs", lambda _s, _sh: [strip.HalvedPair(0, 1, ("bottom",))])
+    res = cleanup.clean(cv, cs0, [], [], opts=cleanup.CleanupOptions(rework=True))
+    assert not any(op["op"] in ("merge", "divide") for op in res.edit["ops"])

@@ -123,6 +123,16 @@ def _page_offers(conn: db.Connection, chapter_id: int, page: int) -> list[OfferR
     return [_row_from_db(r) for r in rows]
 
 
+def file_page_offers(conn: db.Connection, file_id: int, page: int) -> list[OfferRow]:
+    """Return pending `offer` rows attached directly to `(published_file_id, page)`."""
+    rows = conn.execute(
+        """SELECT id, chapter_id, published_file_id, content_digest, page, region, offered_at
+        FROM offer WHERE published_file_id = %s AND page = %s ORDER BY id""",
+        (file_id, page),
+    ).fetchall()
+    return [_row_from_db(r) for r in rows]
+
+
 class OfferOptions(NamedTuple):
     """Options for `offer`: optional region (`WHOLE_PAGE` default) and `dry_run`."""
 

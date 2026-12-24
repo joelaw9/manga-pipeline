@@ -107,6 +107,11 @@ def is_restore(row: db.Row) -> bool:
     return bool(row["pending_copy"] and row["pending_copy"].get("restore"))
 
 
+def is_rework_copy(row: db.Row) -> bool:
+    """Return whether a row's queued replace is a junk rework (never imports `rework`)."""
+    return bool(row["pending_copy"] and row["pending_copy"].get("rework"))
+
+
 # --- the comparison
 
 
@@ -1003,8 +1008,8 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
             return record_step(conn, row["id"], STEP_RENAMED)
         _link_previous(cfg, row["pending_copy"]["previous"], staged)
         return step
-    # a removal keeps its name and may hold no ComicInfo Volume the row names: told apart by inode as a restore is
-    renamed = _restore_renamed if row["pending_removed"] is not None else _renamed
+    # a removal or rework keeps its name and may hold no ComicInfo Volume the row names: told apart by inode
+    renamed = _restore_renamed if (row["pending_removed"] is not None or is_rework_copy(row)) else _renamed
     if step >= STEP_RETAINED and renamed(cfg, row, target, old):
         return record_step(conn, row["id"], STEP_RENAMED)
     if row["pending_copy"] is not None:
@@ -1088,7 +1093,11 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
             _joined(conn, row)
         extra_sets: sql.Composable = sql.SQL("")
         extra_params: list[object] = []
-        if row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
+        if is_rework_copy(row):  # rework: only junk_dossier, junk, pages_out, and junk_chapter = NULL
+            values = row["pending_copy"]["values"]
+            extra_sets = sql.SQL(", junk_dossier = %s, junk = %s, pages_out = %s, junk_chapter = NULL")
+            extra_params = [values["junk_dossier"], values["junk"], values["pages_out"]]
+        elif row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
             skip = ("size", "cover_state", "comicinfo_volume", "volume_source", "comicinfo_title")
             values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}
             # Its original always: a copy queued before originals were recorded carries none, not the earlier one.
@@ -1204,6 +1213,7 @@ def _joined(conn: db.Connection, row: db.Row) -> None:
             "first": row["id"],
         },
     )
+    conn.execute("DELETE FROM offer WHERE published_file_id = %s", (row["id"],))
     conn.execute(
         "UPDATE chapter SET published_file_id = %s WHERE published_file_id = ANY(%s)", (row["id"], row["pending_parts"])
     )
@@ -1241,7 +1251,7 @@ def _give_up_copy(conn: db.Connection, row: db.Row) -> None:
     The copy's handled record says dropped, not published; its download stays in retention. Inside the caller's
     transaction. A restore made no handled record: nothing to give up.
     """
-    if row["pending_copy"] is None or is_restore(row):
+    if row["pending_copy"] is None or is_restore(row) or is_rework_copy(row):
         return
     values = row["pending_copy"]["values"]
     conn.execute(

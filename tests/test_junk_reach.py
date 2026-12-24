@@ -1,12 +1,16 @@
 """Tests for `manga_pipeline/junk/reach.py`, `review`/`redecide` wiring, `answer_infill_audit`, and CLI."""
 
+import io
 import json
 import uuid
+import zipfile
 from contextlib import closing
 
 import numpy as np
+import pytest
+from PIL import Image
 
-from manga_pipeline import cli, config, db, edit, images, names
+from manga_pipeline import archive, cli, config, conversions, db, edit, export, images, names, workflow
 from manga_pipeline.junk import (
     badges,
     decision_store,
@@ -20,6 +24,7 @@ from manga_pipeline.junk import (
 )
 
 from tests.builders import add_chapter, add_series, adopted, config_file
+from tests.test_junk_stage import Site
 from tests.timing import budget
 
 
@@ -507,3 +512,107 @@ def test_undo_mixed_batch_and_agreement_override(tmp_path, monkeypatch):
         conn.execute("DELETE FROM reach")
         redecide.undo(conn, agree_act, db.now(conn))
         assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_a}
+
+
+def _valid_cbz(path, number: str = "1") -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img_buf = io.BytesIO()
+    Image.new("RGB", (60, 80), (120, 130, 140)).save(img_buf, "JPEG")
+    ci = (
+        f'<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+        f"<Series>Alpha</Series><Number>{number}</Number></ComicInfo>"
+    ).encode()
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("001.jpg", img_buf.getvalue())
+        z.writestr(archive.COMICINFO, ci)
+    return archive.pages_digest(path) or ""
+
+
+def _seed_drain_reach_files(conn: db.Connection, cfg: config.Config, sid: int) -> tuple[int, int, int, int, int]:
+    lib_dir = config.abs_path(cfg["paths"]["library"]) / "Alpha"
+    ret_dir = config.abs_path(cfg["paths"]["retention"]) / "src" / "Alpha"
+
+    def add_pf(num: str, origin: str, orig_name: str | None, source_name: str | None, *, exists: bool = True) -> int:
+        lp = lib_dir / f"Ch.{num}.cbz"
+        _valid_cbz(lp, num)
+        orig_stored = None
+        if orig_name is not None:
+            op = ret_dir / orig_name
+            if exists:
+                _valid_cbz(op, num)
+            orig_stored = config.to_stored(cfg, op)
+        ident = names.identity(names.parse(f"Ch.{num}", num))
+        return int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (
+                    series_id, library_path, identity, state, origin, original, source_name,
+                    comicinfo_series, comicinfo_number, source
+                ) VALUES (%s, %s, %s, 'confirmed', %s, %s, %s, 'Alpha', %s, 'src') RETURNING id""",
+                (sid, config.to_stored(cfg, lp), ident, origin, orig_stored, source_name, num),
+            )[0]
+        )
+
+    pfs = (
+        add_pf("1", "pipeline", "Ch.1.cbz", "Ch.1", exists=True),
+        add_pf("2", "pipeline", "Ch.2.cbz", "Ch.2", exists=False),
+        add_pf("3", "pipeline", "Ch.3.cbz", "WrongName", exists=True),
+        add_pf("4", "library", None, None),
+        add_pf("5", "pipeline", None, None),
+    )
+    for idx, pf in enumerate(pfs, start=1):
+        conn.execute(
+            "INSERT INTO reach (published_file_id, decision_id, listed_at) VALUES (%s, %s, %s)",
+            (pf, idx, f"2026-01-0{idx}T00:00:00"),
+        )
+    return pfs
+
+
+@budget(load="db", seconds=10)
+def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, monkeypatch):
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    cfg["export"]["rewrites_open"] = 2
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET comicinfo_series = 'Alpha' WHERE id = %s", (sid,))
+            pf_rebuild, pf_purged, pf_unrebuild, pf_lib, pf_cap = _seed_drain_reach_files(conn, cfg, sid)
+            assert reach.clear_files(conn, []) == 0
+
+        def boom(_c, _fid):
+            msg = "abort tx"
+            raise RuntimeError(msg)
+
+        with pytest.raises(RuntimeError, match="abort tx"):
+            conversions.rebuild_for_reach(cfg, conn, pf_rebuild, conversions.ReachRebuildOpts(2, boom))
+        ch_count = conn.execute("SELECT count(*) FROM chapter WHERE published_file_id = %s", (pf_rebuild,)).fetchone()
+        assert ch_count is not None
+        assert ch_count[0] == 0
+        assert pf_rebuild in {e.published_file_id for e in reach.list_open(conn)}
+
+        ctx = workflow.context(cfg, conn, "export")
+        export.drain_reach(ctx)
+        ch_r = conn.execute("SELECT kind, stage FROM chapter WHERE published_file_id = %s", (pf_rebuild,)).fetchone()
+        assert ch_r is not None
+        assert tuple(ch_r) == ("download", "discover")
+        for fid in (pf_purged, pf_unrebuild):
+            row = conn.execute(
+                "SELECT kind, stage, content_digest FROM chapter WHERE published_file_id = %s", (fid,)
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "rewrite"
+            assert row[1] == "junk"
+            assert row[2] is not None
+        remaining = {e.published_file_id for e in reach.list_open(conn)}
+        assert remaining == {pf_lib, pf_cap}
+
+        # Neon #3: once both caps are full, drain_reach stops before touching originals on disk
+        cfg["export"]["rewrites_open"] = 1
+        called: list[int] = []
+        orig_exists = export.rework.has_on_disk_original
+        monkeypatch.setattr(
+            export.rework, "has_on_disk_original", lambda c, r: (called.append(r["id"]), orig_exists(c, r))[1]
+        )
+        export.drain_reach(ctx)
+        assert called == []

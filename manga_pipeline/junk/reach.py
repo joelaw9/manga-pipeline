@@ -300,6 +300,18 @@ def delete_for_decisions(conn: db.Connection, decision_ids: Sequence[int]) -> se
     return {int(r[0]) for r in rows}
 
 
+def clear_files(conn: db.Connection, file_ids: Sequence[int]) -> int:
+    """Delete `reach` rows belonging to `file_ids` inside the caller's transaction; return deleted count."""
+    db.require_transaction(conn, "clear_files")
+    unique_ids = sorted(set(file_ids))
+    if not unique_ids:
+        return 0
+    return conn.execute(
+        "DELETE FROM reach WHERE published_file_id = ANY(%s)",
+        (unique_ids,),
+    ).rowcount
+
+
 def list_open(conn: db.Connection, *, series_id: int | None = None) -> list[ReachEntry]:
     """Return open `reach` entries grouped by confirmed published file, oldest `listed_at` first."""
     base = """SELECT pf.id, pf.series_id, coalesce(s.rules_key, ''), pf.library_path,

@@ -47,6 +47,7 @@ from manga_pipeline import (
     report,
     restore,
     retention,
+    rework,
     rewrite,
     rewrite_sweep,
     smoke,
@@ -768,18 +769,34 @@ def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
     _lines(inspect_pages.inspect_chapter(cfg, args.chapter, args.page, review_id))
 
 
-def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Offer a page or row range of a chapter as a question, or withdraw the offer (`junk offer`).
+def _offer_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    """Require share folders when `junk offer --file` reads a published file CBZ."""
+    return (preflight.SHARE_FOLDERS_PRESENT,) if args.file else ()
 
-    --dry-run checks and prints on a read-only connection: it writes nothing and applies no schema step.
-    """
+
+def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Offer a page or row range of a chapter (or published file with --file) as a question, or withdraw it."""
     region = offer.parse_range(args.range) if args.range is not None else None
     with (_read_only if args.dry_run else _database)(cfg, "offer") as conn:
+        if args.file:
+            _lines(
+                rework.offer_file(
+                    cfg,
+                    conn,
+                    rework.FileOfferTarget(args.chapter, args.page, region),
+                    opts=rework.FileOfferOptions(
+                        review_limit=cfg["junk"]["review_limit"],
+                        dry_run=args.dry_run,
+                        withdraw=args.withdraw,
+                    ),
+                )
+            )
+            return
         if args.withdraw:
             _lines(offer.withdraw(conn, args.chapter, args.page, region=region, dry_run=args.dry_run))
         else:
             limit = cfg["junk"]["review_limit"]
-            target = region if region is not None else offer.OfferRegion("page")
+            target = region if region is not None else offer.WHOLE_PAGE
             _lines(offer.offer(conn, args.chapter, args.page, limit, offer.OfferOptions(target, dry_run=args.dry_run)))
 
 
@@ -1167,7 +1184,7 @@ COMMANDS = {
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
     "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
-    "junk offer": Command((), None, None, (), _unlocked(junk_offer)),
+    "junk offer": Command((), None, None, (), _unlocked(junk_offer), extra_checks=_offer_extra_checks),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
     "junk sweep": Command((), None, None, SHARE_READ_CHECKS, _unlocked(junk_sweep)),
     "junk reach": Command((), None, None, (), _unlocked(junk_reach)),
@@ -1496,11 +1513,14 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
 
 
 def _junk_offer_command(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add `junk offer` (both `pages` and `strip` layouts, whole page or native `START:END`)."""
-    offer_ = add_parser("offer", help="offer a page or row range of a chapter as a question a person decides")
-    offer_.add_argument("chapter", type=int, metavar="CHAPTER", help="chapter id")
+    """Add `junk offer` (both `pages` and `strip` layouts, whole page or native `START:END`, or `--file`)."""
+    offer_ = add_parser(
+        "offer", help="offer a page or row range of a chapter (or published file with --file) as a question"
+    )
+    offer_.add_argument("chapter", type=int, metavar="ID", help="chapter id, or published file id with --file")
     offer_.add_argument("page", type=int, metavar="PAGE", help="0-indexed page in archive order")
     offer_.add_argument("range", nargs="?", metavar="START:END", help="optional native pixel row range [START, END)")
+    offer_.add_argument("--file", action="store_true", help="target ID is a published file id")
     offer_.add_argument("--withdraw", action="store_true", help="withdraw the offer instead")
     offer_.add_argument("--dry-run", action="store_true", help="check and print, write nothing")
     offer_.set_defaults(command="junk offer")

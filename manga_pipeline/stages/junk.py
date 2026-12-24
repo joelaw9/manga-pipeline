@@ -131,6 +131,21 @@ def fit_unit_rgb(im: Image.Image) -> NDArray[np.uint8]:
 # ---------------------------------------------------------------- pages on local disk
 
 
+def _chapter_source(
+    cfg: config.Config,
+    conn: db.Connection,
+    chapter: db.Row,
+    known: Mapping[int, images.KnownPage] | None = None,
+) -> tuple[Path, Mapping[int, images.KnownPage]]:
+    """Return `(cbz_path, known_pages)` for a download/rebuild or a rework chapter's live library file."""
+    if workflow.is_rework(chapter):
+        pf = db.one_row(conn, "SELECT library_path FROM published_file WHERE id = %s", (chapter["published_file_id"],))
+        return config.to_local(cfg, pf["library_path"]), {}
+    return config.to_local(cfg, chapter["download_path"]), page_store.load(
+        conn, chapter["id"]
+    ) if known is None else known
+
+
 def _scratch(ctx: workflow.Context, chapter: db.Row) -> Path:
     return config.abs_path(ctx.cfg["paths"]["scratch"]) / workflow.claim_name(chapter) / "junk"
 
@@ -549,6 +564,7 @@ def _run_options(
         ml_auto_junk=bool(junk_cfg["ml_auto_junk"]) if ml_score_fn is not None else False,
         ml_retired_fn=ml_retired_fn,
         has_open_question_fn=has_open_question_fn,
+        rework=workflow.is_rework(chapter),
     )
 
 
@@ -564,8 +580,8 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     work = _scratch(ctx, chapter)
     pages_dir = work / "pages"
     try:
-        cbz = config.to_local(ctx.cfg, chapter["download_path"])
-        paths, names, sizes, _ = extract(cbz, page_store.load(ctx.conn, chapter["id"]), pages_dir)
+        cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
+        paths, names, sizes, _ = extract(cbz, known, pages_dir)
         content = strip.content_indexes(names)
         try:
             layout = _layout(ctx, chapter, series, [paths[i] for i in content], override_layout=override_layout)
@@ -991,6 +1007,7 @@ def _decide_outcome(
     model_id = ctx.cfg["junk"]["ml_model"].strip()
     ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     dossier, kept_notes, audit_files = res.dossier, res.kept_notes, res.audit_files
+    empty_rework = workflow.is_rework(chapter) and not res.edit["ops"]
 
     def done_record(conn: db.Connection) -> None:
         try:
@@ -998,7 +1015,12 @@ def _decide_outcome(
             spec = MlCommitSpec(key, chapter_id, model_id, at, ml_folders)
             id_map = commit_ml_decisions(conn, spec, res.ml_decisions)
             patched = patch_dossier_ml_ids(dossier, id_map) if id_map else dossier
-            dossier_store.save_dossier(conn, patched)
+            dossier_id = dossier_store.save_dossier(conn, patched)
+            if empty_rework:
+                conn.execute(
+                    "UPDATE published_file SET junk_dossier = %s, junk_chapter = NULL WHERE id = %s",
+                    (dossier_id, chapter["published_file_id"]),
+                )
             _write_ml_predictions(conn, spec, res.ml_predictions)
             scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
             scan_store.write_repeating_keys(conn, key, res.repeating_keys)
@@ -1019,7 +1041,7 @@ def _decide_outcome(
         _delete_open_scans(conn, chapter["id"])
 
     need_after = bool(audit_files or ml_folders)
-    done = workflow.Done(record=done_record, after_commit=after_commit if need_after else None)
+    done = workflow.Done(record=done_record, after_commit=after_commit if need_after else None, finish=empty_rework)
     return Finished(res.edit, done, closed, claim_dir=claim_dir if need_after else None)
 
 
@@ -1046,8 +1068,8 @@ def _decide_pass(
     audit_scratch_dir = work / "audit"
     keep_claim_dir = False
     try:
-        cbz = config.to_local(ctx.cfg, chapter["download_path"])
-        paths, names, sizes, _ = extract(cbz, page_store.load(ctx.conn, chapter["id"]), pages_dir)
+        cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
+        paths, names, sizes, _ = extract(cbz, known, pages_dir)
         seg = segment.segment_chapter(
             paths,
             names,
@@ -1195,8 +1217,8 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
     key = scan_row.series_key
     pages_dir = work / "pages"
     try:
-        cbz = config.to_local(cfg, chapter["download_path"])
-        paths, names, sizes, _ = extract(cbz, known, pages_dir)
+        cbz, use_known = _chapter_source(cfg, conn, chapter, known)
+        paths, names, sizes, _ = extract(cbz, use_known, pages_dir)
         seg = segment.segment_chapter(
             paths,
             names,
@@ -1221,6 +1243,7 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
             ocr_version=ocr.OCR_VERSION,
             write_nothing=True,
             offers=offer.chapter_offers(conn, int(chapter["id"]), chapter["content_digest"]),
+            rework=workflow.is_rework(chapter),
         )
         extras = propose_lookup.scan_page_extras(
             seg.cv,

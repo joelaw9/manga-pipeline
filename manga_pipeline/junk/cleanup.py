@@ -28,11 +28,12 @@ _MIN_TAKEN_FOR_GAP = 2
 
 
 class CleanupOptions(NamedTuple):
-    """Optional protected ranges and image caches for `cleanup.clean`."""
+    """Optional protected ranges, image caches, and rework flag for `cleanup.clean`."""
 
     protected_ranges: Sequence[tuple[int, int]] = ()
     render_cache: dict[str, Image.Image] | None = None
     native_cache: dict[str, Image.Image] | None = None
+    rework: bool = False
 
 
 class CleanupResult(NamedTuple):
@@ -443,8 +444,8 @@ def clean(
     ed = edit.normalize_ops(ops, page_heights, layout=cv.layout)
     ed = _promote_blank_surviving_pages(cv, ed, blank, page_heights)
 
-    merge_ops = _step_merge_ops(cv, ed, n_cache)
-    divide_ops = _step_divide_op(cv)
+    merge_ops = [] if opt.rework else _step_merge_ops(cv, ed, n_cache)
+    divide_ops = [] if opt.rework else _step_divide_op(cv)
     if merge_ops or divide_ops:
         ed = edit.normalize_ops([*ed["ops"], *merge_ops, *divide_ops], page_heights, layout=cv.layout)
 
