@@ -552,3 +552,18 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)  # must NOT raise ReviewError
         assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"
+
+
+@budget(load="subprocess", seconds=10)
+def test_review_run_call_timeout_reads_patched_default_dynamically(tmp_path, monkeypatch):
+    script = tmp_path / "sleep.py"
+    script.write_text("import time; time.sleep(10)\n", encoding="utf-8")
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("hi", encoding="utf-8")
+    monkeypatch.setattr(review_run, "TIMEOUT_S", 1)
+    call = review_run.Call(
+        [sys.executable, str(script)], {}, prompt, "junk", "s1", "", tmp_path / "out", tmp_path / "cwd"
+    )
+    assert call.timeout_s is None
+    outcome = review_run.launch(call)
+    assert "killed after 1 s" in outcome.status
