@@ -59,7 +59,7 @@ def test_status_reports_candidates_per_chapter_for_new_and_known_series(site):
     assert got[1] == "  series with decisions: 2 chapter(s), 4 candidate(s), 2.00 per chapter", (
         "known series apart; a chapter decided 8 days ago is out"
     )
-    assert got[2] == "  open candidates: 0", "the open candidates"
+    assert got[2] == "  open questions: 0", "the open questions"
     assert got[3] == "  decisions Claude made per day: none", "no Claude decision"
 
 
@@ -71,9 +71,9 @@ def test_status_reports_claude_decisions_per_day_and_junk_needs_human(site):
     with db.transaction(conn):
         conn.execute("UPDATE chapter SET status = 'needs_human', last_error = 'unsure' WHERE id = %s", (held,))
         conn.execute(
-            """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
-            SELECT 'A', 'block', lpad(to_hex(81985529216486895 + n), 16, '0') || '|1.0', 'junk', 'claude',
-                to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'), 'candidate'
+            """INSERT INTO decision (series_key, nature, determiner, decided_at, command)
+            SELECT 'A', 'junk', 'claude', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'),
+                'question'
             FROM generate_series(1, 3) n"""
         )
     got = section(status.report(conn, base_cfg()["workflow"]["attempt_limit"]))

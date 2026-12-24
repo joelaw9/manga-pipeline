@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 
 from manga_pipeline import cli, db, report, workflow
+from manga_pipeline.junk import decision_store, dossier_store
 
-from tests.builders import add_chapter, add_series, config_file, site_cfg
+from tests.builders import TILES, add_chapter, add_series, config_file, site_cfg
 from tests.timing import budget
 
 
@@ -285,6 +286,7 @@ def test_report_empty_database_prints_none(tmp_path):
     out = "\n".join(report.run(cfg))
     assert "Published files (database):\n  none" in out
     assert "Conversions (done chapters):\n  none" in out
+    assert "Junk dossiers (current published files):\n  none" in out
     assert "needs_human: none" in out
     assert "waiting:     none" in out
     assert "notes: none" in out
@@ -377,6 +379,70 @@ def _seed_report_db(conn: db.Connection) -> None:
             "UPDATE chapter SET notes = %s WHERE id = %s",
             (json.dumps(["convert: reshaped"]), c_human),
         )
+        dec = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Sample Series",
+                nature="junk",
+                determiner="claude",
+                decided_at="2026-12-01T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", f"{TILES[0]}|0.7"),),
+            ),
+        )
+        assert dec.decision_id is not None
+        d_cur = dossier_store.save_dossier(
+            conn,
+            dossier_store.DossierDraft(
+                series_key="Sample Series",
+                chapter_id=None,
+                content_digest="rep-cur",
+                decided_at="2026-12-01T00:00:00+00:00",
+                rounds=1,
+                units=2,
+                proposals=2,
+                natures={"junk": 2},
+                resolutions={"removed": 1, "kept": 1},
+                segment_version=1,
+                ocr_version=None,
+                document={"edit": {"version": 1, "ops": []}},
+                judged_units=(
+                    dossier_store.JudgedUnitDraft(
+                        0, "signature", f"{TILES[0]}|0.7", "junk", "claude", dec.decision_id, None, "removed"
+                    ),
+                    dossier_store.JudgedUnitDraft(
+                        1, "wording", "kept sample text", "junk", "ml", None, None, "kept", "no_safe_cut"
+                    ),
+                ),
+            ),
+        )
+        # Orphaned dossier must be excluded from report counts.
+        dossier_store.save_dossier(
+            conn,
+            dossier_store.DossierDraft(
+                series_key="Sample Series",
+                chapter_id=None,
+                content_digest="rep-orphan",
+                decided_at="2026-12-01T00:00:00+00:00",
+                rounds=10,
+                units=10,
+                proposals=10,
+                natures={"junk": 10},
+                resolutions={"removed": 10},
+                segment_version=1,
+                ocr_version=None,
+                document={"edit": {"version": 1, "ops": []}},
+            ),
+        )
+        pf_id = db.one_row(
+            conn,
+            "UPDATE published_file SET junk_dossier = %s WHERE series_id = %s AND library_path = 'library/s/c1.cbz'"
+            " RETURNING id",
+            (d_cur, sid),
+        )[0]
+        conn.execute(
+            "INSERT INTO reach (published_file_id, decision_id, listed_at) VALUES (%s, %s, %s)",
+            (pf_id, dec.decision_id, "2026-12-01T00:00:00+00:00"),
+        )
 
 
 @budget(load="db")
@@ -408,6 +474,12 @@ def test_report_db_and_cli_end_to_end(tmp_path, capsys):
     assert "size unrecorded" in out
     assert "(2 unsized)" in out
     assert "Conversions (done chapters):" in out
+    assert "Junk dossiers (current published files):" in out
+    assert "dossiers: 1, units: 2, proposals: 2, rounds: 1" in out
+    assert "natures by determiner: junk/claude=1, junk/ml=1" in out
+    assert "resolutions: kept=1, removed=1" in out
+    assert "kept notes: no_safe_cut=1" in out
+    assert "worklist: 1 unattempted (1 total), reach: 1, open infill audits: 0" in out
     assert "chapters: 2" in out
     assert "5,000,000 B" in out
     assert "2,800,000 B" in out

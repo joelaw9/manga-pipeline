@@ -53,7 +53,15 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 
 from manga_pipeline import config, db, errors, fleet, logs
 from manga_pipeline.clients import http, kavita
-from manga_pipeline.junk import decision_store, ml_scorer, question_store, redecide
+from manga_pipeline.junk import (
+    decision_store,
+    dossier_store,
+    ml_scorer,
+    question_store,
+    reach,
+    redecide,
+    resolver_store,
+)
 from scripts.human_review import (
     batch_apply,
     dashboard,
@@ -119,7 +127,10 @@ CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.lib
 WATCH = """SELECT (SELECT count(*) FROM sighting),
     (SELECT value FROM meta WHERE key = %s),
     (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step),
-    (SELECT max(id) FROM decision), (SELECT max(id) FROM act)"""
+    (SELECT max(id) FROM decision), (SELECT max(id) FROM act),
+    (SELECT count(*) FROM published_file WHERE state = 'confirmed' AND junk_dossier IS NOT NULL),
+    (SELECT coalesce(sum(junk_dossier), 0) FROM published_file WHERE state = 'confirmed'),
+    (SELECT coalesce(max(junk_dossier), 0) FROM published_file WHERE state = 'confirmed')"""
 CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
 UNITS_MAX = 20000
 
@@ -178,6 +189,7 @@ class Result:
     """The last refresh's output: per-decision stats, OCR texts by folder, twins, and timestamps."""
 
     stats: dict[int, refresh.Stats] = field(default_factory=dict[int, refresh.Stats])
+    resolutions: dict[int, dict[str, int]] = field(default_factory=dict[int, dict[str, int]])
     texts: dict[str, str] = field(default_factory=dict[str, str])
     twins: dict[int, str] = field(default_factory=dict[int, str])
     baseline: int = 0
@@ -212,7 +224,7 @@ class Refresher:
             problem = fleet.problem(conn, cfg)
             if problem:
                 raise RefusedError(problem)
-            _, self.fleet, _, _, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            _, self.fleet, _, _, _, _, _, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
         self.result = Result()
         self._state: refresh.State | None = None
         self._watch: tuple[object, ...] = ()
@@ -234,10 +246,12 @@ class Refresher:
     def once(self) -> None:
         """Refresh: a full pass with no map or a stale one, else a tick; skipped when nothing moved since."""
         with db.read_only_snapshot(self.cfg) as conn:
-            seen, fleet_version, steps, max_dec, max_act = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            seen, fleet_version, steps, max_dec, max_act, pf_cnt, pf_sum, pf_max = db.one_row(
+                conn, WATCH, (fleet.META_KEY,)
+            )
             if self._guard(fleet_version, steps):
                 return
-            watch = (max_dec, max_act, seen)
+            watch = (max_dec, max_act, seen, pf_cnt, pf_sum, pf_max)
             if self._state is not None and watch == self._watch:
                 return
             read = refresh.read(conn, self._state)
@@ -270,7 +284,8 @@ class Refresher:
                 texts[folder] = _read_text(self._root, folder)
         self._twins = twins
         self.result = Result(
-            stats=refresh.stats(state, read.active, read.keys_by_decision),
+            stats=refresh.stats(state, read.active, read.keys_by_decision, read.resolutions),
+            resolutions=read.resolutions,
             texts=texts,
             twins=twins,
             baseline=state.max_decision,
@@ -289,6 +304,7 @@ class Refresher:
                 log.exception("refresh failed; the last result is kept")
                 self.result = Result(
                     self.result.stats,
+                    self.result.resolutions,
                     self.result.texts,
                     self.result.twins,
                     self.result.baseline,
@@ -461,6 +477,7 @@ class App:
                 "t": result.texts.get(str(r["images"] or twin or ""), "")[:TEXT_SHOWN],
                 "p": not result.done or did > result.baseline,
                 "ml": ml_of(scores.get(uid), str(r["key_kind"] or "search"), nature, image, scoring.meta),
+                "res": cast("Json", dict(result.resolutions.get(did, {}))),
             }
             eligible += image == "recovered" and str(r["determiner"]) != decision_store.ML
             if s is not None:
@@ -525,6 +542,7 @@ class App:
             "info": info,
             "top": [] if s is None else [[names.get(sk, sk), n] for sk, n in s.top],
             "samples": [] if s is None else [list(c) for c in s.samples],
+            "resolutions": cast("Json", dict(self.refresher.result.resolutions.get(did, {}))),
             "translation": cast("Json", self.translations.get(uid)),
         }
 
@@ -700,6 +718,146 @@ class App:
         log.info("review tool: chapter %d ready again", chapter)
         return {"ready": cast("Json", done)}
 
+    def worklist(self) -> dict[str, Json]:
+        """Return the standing worklist (`kept` units with resolver attempt state), read live in 1 snapshot."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            items = resolver_store.worklist(conn, include_attempted=True)
+        out: list[Json] = [
+            {
+                "series_id": it.series_id,
+                "series_key": it.series_key,
+                "series_name": it.series_name,
+                "key_kind": it.key_kind,
+                "key_value": it.key_value,
+                "member_keys": list(it.member_keys),
+                "nature": it.nature,
+                "determiner": it.determiner,
+                "decision_id": it.decision_id,
+                "rule": it.rule,
+                "note": it.note,
+                "file_ids": list(it.file_ids),
+                "sample_file_id": it.sample_file_id,
+                "sample_chapter_id": it.sample_chapter_id,
+                "unit_count": it.unit_count,
+                "attempted_current": it.attempted_current,
+                "last_attempt": None
+                if it.last_attempt is None
+                else {
+                    "method_version": it.last_attempt.method_version,
+                    "result": it.last_attempt.result,
+                    "tried_at": it.last_attempt.tried_at,
+                },
+            }
+            for it in items
+        ]
+        return {"method_version": resolver_store.METHOD_VERSION, "items": out}
+
+    def worklist_retry(self, body: dict[object, object]) -> dict[str, Json]:
+        """Clear `resolver_attempt` at the current method version for every key in a worklist cluster."""
+        series_key = body.get("series_key")
+        key_kind = body.get("key_kind")
+        key_values = body.get("key_values")
+        if not isinstance(series_key, str) or not series_key:
+            msg = "series_key: a non-empty string"
+            raise TypeError(msg)
+        if not isinstance(key_kind, str) or key_kind not in dossier_store.KEY_KINDS:
+            msg = f"key_kind: one of {dossier_store.KEY_KINDS}"
+            raise ValueError(msg)
+        if not _is_obj_list(key_values) or not key_values or not all(isinstance(k, str) and k for k in key_values):
+            msg = "key_values: a non-empty list of non-empty strings"
+            raise TypeError(msg)
+        values = list(dict.fromkeys(str(k) for k in key_values))
+        with closing(self._writer()) as conn, db.transaction(conn):
+            cleared = sum(
+                resolver_store.clear_attempt(conn, series_key, key_kind=key_kind, key_value=val) for val in values
+            )
+        log.info("review tool: cleared %d resolver attempt(s) for %s %s", cleared, series_key, key_kind)
+        return {"cleared": cleared}
+
+    def audits(self) -> dict[str, Json]:
+        """Return open `infill_audit` rows on confirmed files' current dossiers."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            open_rows = dossier_store.open_infill_audits(conn)
+            pf_ids = sorted({pf_id for pf_id, _ in open_rows})
+            meta: dict[int, tuple[int, str, str, str]] = {}
+            if pf_ids:
+                for r in conn.execute(
+                    """SELECT pf.id, pf.series_id, coalesce(s.rules_key, ''), s.name, pf.library_path
+                    FROM published_file pf JOIN series s ON s.id = pf.series_id
+                    WHERE pf.id = ANY(%s)""",
+                    (pf_ids,),
+                ).fetchall():
+                    meta[int(r[0])] = (int(r[1]), str(r[2]), str(r[3]), str(r[4]))
+        items: list[Json] = []
+        for pf_id, row in open_rows:
+            series_id, series_key, series_name, library_path = meta.get(pf_id, (0, "", "", ""))
+            items.append(
+                {
+                    "published_file_id": pf_id,
+                    "series_id": series_id,
+                    "series_key": series_key,
+                    "series_name": series_name,
+                    "library_path": library_path,
+                    "dossier_id": row.dossier_id,
+                    "unit_no": row.unit_no,
+                    "decision_id": row.decision_id,
+                }
+            )
+        return {"items": items}
+
+    def audit_image(self, dossier_id: int, unit_no: int, which: str) -> Path | None:
+        """Return an open `infill_audit` row's `before.png` or `after.png` path under `paths.candidates`."""
+        with db.read_only_snapshot(self.cfg) as conn:
+            row = conn.execute(
+                "SELECT images FROM infill_audit WHERE dossier_id = %s AND unit_no = %s AND answer IS NULL",
+                (dossier_id, unit_no),
+            ).fetchone()
+        if row is None:
+            return None
+        cand_root = self._root.resolve()
+        target = (cand_root / str(row["images"]) / f"{which}.png").resolve()
+        if not target.is_relative_to(cand_root) or not target.is_file():
+            return None
+        return target
+
+    def audit_answer(self, body: dict[object, object]) -> dict[str, Json]:
+        """Answer an open `infill_audit` row (`ok` or `bad`) via `reach.answer_infill_audit`."""
+        dossier_id = body.get("dossier_id")
+        unit_no = body.get("unit_no")
+        answer = body.get("answer")
+        if type(dossier_id) is not int or dossier_id <= 0:
+            msg = "dossier_id: a positive integer"
+            raise TypeError(msg)
+        if type(unit_no) is not int or unit_no < 0:
+            msg = "unit_no: a non-negative integer"
+            raise TypeError(msg)
+        if not isinstance(answer, str) or answer not in dossier_store.AUDIT_ANSWERS:
+            msg = f"answer: one of {dossier_store.AUDIT_ANSWERS}"
+            raise ValueError(msg)
+        with closing(self._writer()) as conn:
+            outcome = reach.answer_infill_audit(self.cfg, conn, dossier_id, unit_no, answer)
+        log.info(
+            "review tool: infill audit dossier %d unit %d answered %s (act %s, reached %d)",
+            dossier_id,
+            unit_no,
+            answer,
+            outcome.act_id,
+            outcome.reached_files,
+        )
+        return {
+            "ok": True,
+            "dossier_id": dossier_id,
+            "unit_no": unit_no,
+            "answer": answer,
+            "act_id": outcome.act_id,
+            "new_decision_id": outcome.new_decision_id,
+            "reached_files": outcome.reached_files,
+        }
+
+    def reach_list(self) -> dashboard.ReachSummary:
+        """Return open `reach` entries for the Status tab (H13)."""
+        return dashboard.reach_listing(self.cfg)
+
 
 class StaleCodeError(Exception):
     """The database holds newer code than the server runs: an act is refused and the server stops (503)."""
@@ -806,22 +964,48 @@ class Handler(BaseHTTPRequestHandler):
         match parts:
             case [""] | ["index.html"]:
                 self._file(INDEX, "text/html; charset=utf-8")
-            case ["api", "dataset"]:
+            case ["api", *api_rest]:
+                self._get_api(api_rest)
+            case _:
+                self._json({"error": "not found"}, 404)
+
+    def _get_api(self, parts: list[str]) -> None:
+        match parts:
+            case ["dataset"]:
                 self._json(self.app.dataset())
-            case ["api", "item", uid]:
+            case ["item", uid]:
                 found = self.app.item(uid)
                 self._json(found if found is not None else {"error": "unknown unit: reload"}, 200 if found else 404)
-            case ["api", "kavita", uid]:
+            case ["kavita", uid]:
                 links = self.app.kavita(uid)
                 self._json(links if links is not None else {"error": "unknown unit: reload"}, 200 if links else 404)
-            case ["api", "status", *rest]:
+            case ["status", *rest]:
                 self._status(rest)
-            case ["api", "queue", *rest]:
+            case ["queue", *rest]:
                 self._get_queue(rest)
-            case ["api", "precache", "status"]:
-                self._json(self.app.precache.status)
-            case ["api", "image", uid, ("unit" | "context") as which]:
+            case ["worklist"] | ["reach"] | ["precache", "status"]:
+                self._get_simple(parts[0])
+            case ["audit", *rest]:
+                self._get_audit(rest)
+            case ["image", uid, ("unit" | "context") as which]:
                 self._png(self.app.image(uid, which))
+            case _:
+                self._json({"error": "not found"}, 404)
+
+    def _get_simple(self, name: str) -> None:
+        if name == "worklist":
+            self._json(self.app.worklist())
+        elif name == "reach":
+            self._json(cast("Json", self.app.reach_list()))
+        else:
+            self._json(self.app.precache.status)
+
+    def _get_audit(self, rest: list[str]) -> None:
+        match rest:
+            case []:
+                self._json(self.app.audits())
+            case ["image", did, uno, ("before" | "after") as which] if did.isdecimal() and uno.isdecimal():
+                self._png(self.app.audit_image(int(did), int(uno), which))
             case _:
                 self._json({"error": "not found"}, 404)
 
@@ -900,6 +1084,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(units_of(self.app.cfg, body))
             case ["api", "queue", "ready"]:
                 self._json(self.app.queue_ready(body))
+            case ["api", "worklist", "retry"] | ["api", "audit", "answer"]:
+                self._post_review_action(parts[1], body)
             case ["api", "recover", uid]:
                 reply, status = self.app.recover(
                     uid, use_suwayomi=body.get("suwayomi") is True, force=body.get("force") is True
@@ -913,6 +1099,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._translate(body)
             case _:
                 self._json({"error": "not found"}, 404)
+
+    def _post_review_action(self, target: str, body: dict[object, object]) -> None:
+        if target == "worklist":
+            self._json(self.app.worklist_retry(body))
+        else:
+            self._json(self.app.audit_answer(body))
 
     def _precache(self, body: dict[object, object]) -> None:
         """Start a background recovery of {units: [unit id, ...]}; TypeError for a bad body."""

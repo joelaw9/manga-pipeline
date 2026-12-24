@@ -26,7 +26,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, ml_embeddings, ml_scorer
+from manga_pipeline.junk import dossier_store, ml_embeddings, ml_scorer, question_store, reach, resolver_store
 from manga_pipeline.metadata import merge, naming, tags
 
 TITLES_SHOWN_DAYS = 30  # status lists the series titles changed at the sources this many days back
@@ -88,6 +88,7 @@ def _report(conn: db.Connection, attempt_limit: int) -> list[str]:
         *_conversions(conn),
         *_needs_human(conn),
         *_junk_refill(conn),
+        *junk_dossier_lines(conn),
         *_titles(conn),
         *_discord(conn),
         *_redownloads(conn),
@@ -410,7 +411,7 @@ def wilson_low(k: int, n: int) -> float:
 
 
 def _junk_refill(conn: db.Connection) -> list[str]:
-    """Return the junk refill (SPEC "Junk decisions", review): candidates per chapter first decided in the window."""
+    """Return the junk refill (SPEC "Junk decisions", review): questions per chapter first decided in the window."""
     since = (datetime.fromisoformat(db.now(conn)) - timedelta(days=REFILL_DAYS)).isoformat()
     lines = [f"Junk refill (last {REFILL_DAYS} days):"]
     groups = conn.execute(
@@ -421,29 +422,63 @@ def _junk_refill(conn: db.Connection) -> list[str]:
     for new, chapters, waited in groups:
         which = "series with no decision of their own" if new else "series with decisions"
         lines.append(f"  {which}: {chapters} chapter(s), {waited} candidate(s), {waited / chapters:.2f} per chapter")
-    open_now = len(candidates.open_rows(conn))
+    open_now = len(question_store.open_rows(conn))
     days = conn.execute(
-        """SELECT substr(decided_at, 1, 10), count(*) FROM junk_decision WHERE decider = 'claude' AND decided_at >= %s
+        """SELECT substr(decided_at, 1, 10), count(*) FROM decision WHERE determiner = 'claude' AND decided_at >= %s
         GROUP BY 1 ORDER BY 1""",
         (since,),
     ).fetchall()
     held = db.one_row(conn, "SELECT count(*) FROM chapter WHERE stage = 'junk' AND status = 'needs_human'", ())[0]
-    mixed = db.one_row(
-        conn,
-        "SELECT count(*) FROM junk_decision WHERE mixed_note IS NOT NULL AND superseded_by IS NULL"
-        " AND retired_by IS NULL",
-        (),
-    )[0]
-    if not (groups or open_now or days or held or mixed):
+    if not (groups or open_now or days or held):
         return [*lines, "  none"]
     per_day = ", ".join(f"{day} {n}" for day, n in days) or "none"
     return [
         *lines,
-        f"  open candidates: {open_now}",
+        f"  open questions: {open_now}",
         f"  decisions Claude made per day: {per_day}",
         f"  junk chapters that need a human: {held}",
-        f"  open mixed marks: {mixed}",
     ]
+
+
+def junk_dossier_lines(
+    conn: db.Connection,
+    header: str = "Junk dossiers:",
+    *,
+    thousands: bool = False,
+) -> list[str]:
+    """Return per-phase dossier counts, `(nature, determiner)`, worklist, `reach`, and open `infill_audit` counts."""
+    summary = dossier_store.phase_summary(conn)
+    all_worklist = resolver_store.worklist(conn, include_attempted=True)
+    worklist_total = len(all_worklist)
+    worklist_open = sum(1 for it in all_worklist if not it.attempted_current)
+    reach_open = len(reach.list_open(conn))
+    audits_open = len(dossier_store.open_infill_audits(conn))
+    lines = [header]
+    if summary.dossiers == 0 and worklist_total == 0 and reach_open == 0 and audits_open == 0:
+        return [*lines, "  none"]
+
+    def fmt(n: int) -> str:
+        return f"{n:,}" if thousands else str(n)
+
+    natures = ", ".join(f"{n}/{det}={fmt(c)}" for n, det, c in summary.by_nature_determiner) or "none"
+    resolutions = ", ".join(f"{res}={fmt(c)}" for res, c in summary.by_resolution) or "none"
+    lines.extend(
+        [
+            (
+                f"  dossiers: {fmt(summary.dossiers)}, units: {fmt(summary.units)},"
+                f" proposals: {fmt(summary.proposals)}, rounds: {fmt(summary.rounds)}"
+            ),
+            f"  natures by determiner: {natures}",
+            f"  resolutions: {resolutions}",
+        ]
+    )
+    if summary.kept_notes:
+        lines.append("  kept notes: " + ", ".join(f"{note}={fmt(c)}" for note, c in summary.kept_notes))
+    lines.append(
+        f"  worklist: {fmt(worklist_open)} unattempted ({fmt(worklist_total)} total),"
+        f" reach: {fmt(reach_open)}, open infill audits: {fmt(audits_open)}"
+    )
+    return lines
 
 
 def _human(line: tuple[str, str]) -> str:

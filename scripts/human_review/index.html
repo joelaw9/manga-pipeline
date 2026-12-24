@@ -501,7 +501,16 @@
 
   #queueBar { display: none; }
   body.queue-view #queueBar { display: flex; }
-  body.queue-view .toolbar:not(#queueBar) > :not(#viewSeg) { display: none; }
+  body.queue-view .toolbar:not(#queueBar) > :not(#viewSeg),
+  body.tab-other .toolbar:not(#queueBar) > :not(#viewSeg) { display: none; }
+  .wl-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .wl-table th, .wl-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .wl-table th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+  .wl-key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+  .audit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 14px; }
+  .audit-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 10px 12px; background: #0c0e12; }
+  .audit-pair img { max-width: 100%; max-height: 360px; object-fit: contain; cursor: zoom-in; border: 1px solid var(--border); border-radius: 4px; }
+  .res-chips { font-size: 11px; color: var(--muted); }
   .badge.q-held { background: var(--warn-bg); color: var(--warn); border: 1px solid rgba(245,158,11,0.4); text-transform: none; }
   .badge.q-offered { background: rgba(167,139,250,0.16); color: #c4b5fd; text-transform: none; }
   .badge.q-review { background: var(--accent-bg); color: var(--accent); text-transform: none; }
@@ -594,7 +603,9 @@
     <button data-vw="focus" class="active">Focus <span class="kbd">G</span></button>
     <button data-vw="gallery">Gallery</button>
     <button data-vw="queue" title="The open junk questions and the needs_human junk chapters: decide them as junk decide does">Queue</button>
-    <button data-vw="status" title="The pipeline now: workers, stages, charts over time (read only)">Status</button>
+    <button data-vw="worklist" title="Kept units from current dossiers with resolver attempt status">Worklist</button>
+    <button data-vw="audit" title="Open infill audit samples from current dossiers">Audit</button>
+    <button data-vw="status" title="The pipeline now: workers, stages, reach, charts over time">Status</button>
   </div>
   <select id="sortSel" title="Sort order">
     <option value="total_chapters">Sort: Chapters Hit ↓</option>
@@ -615,7 +626,7 @@
     <option value="pending">ML: Not scored yet</option>
     <option value="error">ML: Scoring failed</option>
     <option value="no_image">ML: Unscored (no image)</option>
-    <option value="not_scorable">ML: Not scorable (frame/cut)</option>
+    <option value="not_scorable">ML: Not scorable (template/wording)</option>
   </select>
   <select id="bandSel" title="Disagreement band thresholds (keep p>=X or junk p<=Y)">
     <option value="strong">Band: Strong (≥0.80 / ≤0.20)</option>
@@ -631,20 +642,12 @@
     <option value="ml">ml</option>
     <option value="human">human</option>
   </select>
-  <select id="scopeSel" title="Filter by scope">
-    <option value="all">Scope: All</option>
-    <option value="global">Global</option>
-    <option value="series">Series</option>
-  </select>
-  <select id="kindSel" title="Filter by unit kind">
+  <select id="kindSel" title="Filter by key kind">
     <option value="all">Kind: All</option>
-    <option value="block">block</option>
-    <option value="probe">probe</option>
-    <option value="piece">piece</option>
-    <option value="page">page</option>
-    <option value="frame">frame</option>
-    <option value="band">band</option>
-    <option value="cut">cut</option>
+    <option value="signature">signature</option>
+    <option value="wording">wording</option>
+    <option value="template">template</option>
+    <option value="search">search</option>
   </select>
   <select id="statusSel" title="Filter by review status">
     <option value="unreviewed">Status: Unreviewed</option>
@@ -681,12 +684,10 @@
   <select id="qSeriesSel" title="Filter by series"><option value="all">Series: All</option></select>
   <select id="qKindSel" title="Filter by unit kind">
     <option value="all">Kind: All</option>
+    <option value="leaf">leaf</option>
     <option value="block">block</option>
-    <option value="probe">probe</option>
-    <option value="piece">piece</option>
-    <option value="page">page</option>
-    <option value="frame">frame</option>
-    <option value="band">band</option>
+    <option value="page_end">page_end</option>
+    <option value="spot">spot</option>
   </select>
   <button class="btn" onclick="loadQueue()">Reload</button>
 </div>
@@ -723,7 +724,6 @@ const UI = {
   ml: "all",
   band: "strong",
   decider: "all",
-  scope: "all",
   kind: "all",
   status: "unreviewed",
   img: "all",
@@ -929,10 +929,6 @@ function applyFilters(keepCurrentId = false) {
       if (UI.mode === "clusters") { if (!item.deciders.includes(UI.decider)) return false; }
       else { if (item.decider !== UI.decider) return false; }
     }
-    if (UI.scope !== "all") {
-      if (UI.mode === "clusters") { if (!item.scopes.includes(UI.scope)) return false; }
-      else { if (item.scope !== UI.scope) return false; }
-    }
     if (UI.kind !== "all") {
       if (UI.mode === "clusters") { if (!item.kinds.includes(UI.kind)) return false; }
       else { if (item.kind !== UI.kind) return false; }
@@ -1020,6 +1016,16 @@ function updateHeaderStats() {
   document.getElementById("notice").textContent = r.done || r.error ? ""
     : "The first full refresh is running (about 16 minutes). Until it ends there are no chapter or series counts: "
       + "the list is in decision-id order, not sorted by the chapter or series sorts (the ML sorts work on the scores made so far). This page reloads itself each minute until it ends.";
+}
+
+function resSummaryText(res) {
+  const entries = Object.entries(res || {}).filter(([, n]) => n > 0).sort((a, b) => a[0].localeCompare(b[0]));
+  return entries.map(([k, n]) => `${k} ${n}`).join(" · ");
+}
+
+function resSummaryHtml(res) {
+  const text = resSummaryText(res);
+  return text ? `<span class="res-chips" title="How this decision's units were resolved in confirmed files' current dossiers">${esc(text)}</span>` : "";
 }
 
 function imgBadgeHtml(rep) {
@@ -1581,8 +1587,9 @@ function renderItemDetails(unit) {
     <div class="series-list">${d.top.map(s => `<span class="series-tag">${esc(s[0])}<b>${s[1]}</b></span>`).join("") || '<span style="color:var(--muted)">none</span>'}</div>
     ${d.info.reason ? `<div style="margin-top:8px; font-size:11px; color:var(--muted);">Reason: ${esc(d.info.reason)}</div>` : ""}
     <div style="margin-top:8px; font-size:11px; color:var(--muted);">Sample chapters: ${d.samples.map(ch).join(" · ") || "none"}</div>
-    <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Verdict</th><th>Decider</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
-      ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.verdict)}</td><td>${esc(r.decider)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
+    ${resSummaryText(d.resolutions) ? `<div style="margin-top:6px; font-size:11px; color:var(--muted);">Resolutions: ${esc(resSummaryText(d.resolutions))}</div>` : ""}
+    <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Nature</th><th>Determiner</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
+      ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.nature)}</td><td>${esc(r.determiner)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
         <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}${r.tags.includes("blanked") ? " · blanked" : ""}</td></tr>`).join("")}
     </tbody></table>`;
 }
@@ -1604,7 +1611,7 @@ function renderFocus() {
     ? `<div class="detail-box" style="grid-column: 1 / -1;">
         <h3>Cluster Members (${ids.length} agreeing decisions — acting above applies to all ${ids.length})</h3>
         <table class="members-table">
-          <thead><tr><th>ID</th><th>Decider</th><th>Kind</th><th>Scope / Series</th><th>Chapters</th><th>Series</th><th>ML</th><th>Image</th><th>Status</th><th>Individual Override</th></tr></thead>
+          <thead><tr><th>ID</th><th>Determiner</th><th>Kind</th><th>Series</th><th>Chapters</th><th>Series</th><th>ML</th><th>Image</th><th>Status</th><th>Individual Override</th></tr></thead>
           <tbody>
             ${ids.map(mid => {
               const md = DATA.decisions[String(mid)];
@@ -1617,7 +1624,7 @@ function renderFocus() {
                 <td><b>#${mid}</b></td>
                 <td>${esc(md.decider)}</td>
                 <td>${esc(md.kind)}</td>
-                <td>${md.scope === "global" ? '<span class="badge global">global</span>' : esc(md.series_key)}</td>
+                <td>${esc(md.series_key)}</td>
                 <td>${md.total_chapters} <span style="color:var(--muted)">(d:${md.direct_chapters} a:${md.agreed_chapters})</span></td>
                 <td>${md.total_series}</td>
                 <td>${mlCell}</td>
@@ -1679,7 +1686,7 @@ function renderFocus() {
             ${isCluster ? `<span class="badge cluster">Cluster of ${ids.length} (#${rep.id} + ${ids.length - 1} more)</span>` : `<span class="badge meta">#${rep.id}</span>`}
             <span class="badge meta">${esc(UI.mode === "clusters" ? item.kinds.join(", ") : item.kind)}</span>
             <span class="badge meta">${esc(UI.mode === "clusters" ? item.deciders.join(", ") : item.decider)}</span>
-            ${rep.scope === "global" ? `<span class="badge global">GLOBAL</span>` : `<span class="badge meta">${esc(item.series_key)}</span>`}
+            <span class="badge meta">${esc(item.series_key)}</span>
             ${rep.has_chain ? `<span class="badge meta">chained</span>` : ""}
             ${rep.credit ? `<span class="badge meta">credit</span>` : ""}
             ${imgBadgeHtml(rep)}
@@ -1700,6 +1707,7 @@ function renderFocus() {
           <div><span class="big">${item.total_chapters.toLocaleString()}</span> <span class="sub">chapters</span></div>
           <div><span class="big">${item.total_series.toLocaleString()}</span> <span class="sub">series</span></div>
           <div class="sub">dir ${item.direct_chapters} · agr ${item.agreed_chapters}</div>
+          ${resSummaryHtml(item.resolutions)}
         </div>
       </div>
 
@@ -1823,6 +1831,7 @@ function renderGallery() {
             </div>
             <div class="g-title" title="${esc(item.series_key)}">${esc(item.series_key)}</div>
             <div style="color:var(--muted); font-size:11px;"><b>${item.total_chapters}</b> ch · <b>${item.total_series}</b> ser · ${esc(rep.decider)}</div>
+            ${resSummaryHtml(item.resolutions)}
           </div>
           <div class="g-actions" onclick="event.stopPropagation()">
             <button class="btn ok${STAGED.marks[rep.unit]?.mark === "ok" ? " staged-active" : ""}" onclick="stageMark(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
@@ -1940,7 +1949,7 @@ function selOk() {
 const STATUS_RANGES = ["24h", "7d", "30d", "90d", "all"];
 const ST_COLOURS = ["#60a5fa", "#22c55e", "#f59e0b", "#ef4444", "#a78bfa", "#2dd4bf", "#f472b6", "#a3e635", "#fb923c", "#94a3b8"];
 const ST_SPLIT = {};  // chart name -> the dimension it is stacked by
-let STATUS = null;  // {snap, charts} of the last draw
+let STATUS = null;  // {snap, charts, reach} of the last draw
 let LAST_VIEW = null;  // the view the last render drew
 
 async function stFetch(url) {
@@ -1953,15 +1962,19 @@ async function stFetch(url) {
 async function renderStatus() {
   const app = document.getElementById("app");
   if (!STATUS) app.innerHTML = "Loading the status...";
-  let snap, charts;
+  let snap, charts, reach;
   try {
-    [snap, charts] = await Promise.all([stFetch("/api/status"), stFetch(`/api/status/charts/${UI.range}`)]);
+    [snap, charts, reach] = await Promise.all([
+      stFetch("/api/status"),
+      stFetch(`/api/status/charts/${UI.range}`),
+      stFetch("/api/reach"),
+    ]);
   } catch (e) {
     if (UI.view === "status") app.textContent = "Could not load the status: " + e.message;
     return;
   }
   if (UI.view !== "status") return;  // the person moved on meanwhile
-  STATUS = { snap, charts };
+  STATUS = { snap, charts, reach };
   drawStatus();
 }
 
@@ -1974,7 +1987,7 @@ function stTable(head, rows) {
 const stv = v => v === null || v === undefined ? "-" : esc(String(v));
 
 function drawStatus() {
-  const { snap, charts } = STATUS;
+  const { snap, charts, reach } = STATUS;
   const now = snap.now;
   const ranges = STATUS_RANGES.map(r => `<button data-r="${r}" class="${r === UI.range ? "active" : ""}">${r}</button>`).join("");
   const workers = stTable(
@@ -2013,12 +2026,49 @@ function drawStatus() {
         Object.entries(now.runs).map(([who, r]) => [esc(who), stv(r.last_start), stv(r.last_end), stv(r.last_result)]))}</div>
     </div>
     <div class="st-card"><h3>Needs human (${now.needs_human.length})</h3>${items(now.needs_human.map(([t, f]) => `<li>${esc(t)}${f ? ` <span class="st-note">-> ${esc(f)}</span>` : ""}</li>`))}</div>
+    ${stReach(reach)}
     <div class="st-grid">${Object.entries(charts.charts).map(([name, c]) => stChart(name, c, charts.buckets)).join("")}
       <div class="st-card"><h3>Active junk decisions now</h3><p class="st-note">current counts only: tags carry no time</p>${active}</div>
     </div>
   </div>`;
   document.querySelectorAll("#rangeSeg button").forEach(b => b.onclick = () => { UI.range = b.dataset.r; PUSH = true; render(); });
   document.querySelectorAll("select[data-chart]").forEach(el => el.onchange = () => { ST_SPLIT[el.dataset.chart] = el.value; drawStatus(); });
+}
+
+function stReach(reach) {
+  const r = reach || { count: 0, with_original: 0, without_original: 0, rebuild_max: 400, items: [] };
+  const batch = Math.min(r.with_original, r.rebuild_max || 400);
+  const btn = r.with_original > 0
+    ? `<button class="btn primary" ${ST_REBUILD ? "disabled" : ""} onclick="stRebuildReach()">${ST_REBUILD ? "Rebuilding..." : `Rebuild reached (${batch})`} <code>rewrite rebuild</code></button>`
+    : "";
+  const rows = r.items.map(it => [
+    String(it.published_file_id),
+    esc(it.series_name || it.series_key),
+    esc(it.library_path),
+    it.has_original ? `<span class="st-pill st-green">rebuild</span>` : `<span class="st-pill st-amber">rework</span>`,
+    esc((it.decision_ids || []).join(", ")),
+    stv(it.earliest_listed_at),
+  ]);
+  return `<div class="st-card"><h3>Reach (${r.count})</h3>
+    <div class="st-ctl"><span class="st-note" style="margin:0">${r.with_original} with retained original (rebuild) · ${r.without_original} without original (reworked by export)</span>${btn}</div>
+    ${stTable(["File ID", "Series", "Path", "Mode", "Decisions", "Listed"], rows)}</div>`;
+}
+
+async function stRebuildReach() {
+  const r = STATUS?.reach;
+  const ids = (r?.items || []).filter(it => it.has_original).slice(0, r?.rebuild_max || 400).map(it => it.published_file_id);
+  if (!ids.length) return;
+  if (!confirm(`Queue rewrite rebuild for ${ids.length} reached file(s) with retained originals?`)) return;
+  ST_REBUILD = true;
+  drawStatus();
+  let out = null, err = null;
+  try { out = await stPost("rebuild", { ids }); } catch (e) { err = e; }
+  ST_REBUILD = false;
+  await renderStatus();
+  if (err) { stSay("No reply from the server: " + esc(err)); return; }
+  if (!out.res.ok) stSay((out.res.status === 409 ? "Refused: " : "Failed: ") + esc(out.json.error || out.res.status));
+  else stSay(`rewrite rebuild (reach) exit ${out.json.exit === null ? "timed out" : out.json.exit}: ${out.json.rebuilt.length} file(s) queued; open ${out.json.opened.open} of ${out.json.opened.cap}`
+    + (out.json.output ? `<pre class="st-line">${esc(out.json.output.trimEnd())}</pre>` : ""));
 }
 
 // The Status tab's controls (plan status-controls, E2): each button names its CLI line and asks first. Pause, Stop runs
@@ -2271,8 +2321,11 @@ function render() {
   drawBatchBar();
   updatePageTone();
   document.body.classList.toggle("queue-view", UI.view === "queue");
+  document.body.classList.toggle("tab-other", ["worklist", "audit", "status"].includes(UI.view));
   if (UI.view === "focus") renderFocus();
   else if (UI.view === "queue") renderQueue();
+  else if (UI.view === "worklist") renderWorklist();
+  else if (UI.view === "audit") renderAudit();
   else if (UI.view === "status") {
     // fetched on entering the tab, a range change and Refresh only (plan E1: on demand); a dataset reload redraws
     if (STATUS && LAST_VIEW === "status" && STATUS.charts.range === UI.range) drawStatus();
@@ -2494,13 +2547,14 @@ function adapt(raw) {
   for (const it of raw.items) {
     const d = {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
-      scope: it.s === "" ? "global" : "series", series_key: it.s, decided_at: it.at, source: it.src,
+      series_key: it.s, decided_at: it.at, source: it.src,
       has_chain: false, credit: false, bundle: false, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
       img_source: it.img, ocr_text: it.t, pending: it.p && it.tc === undefined,
       ml: it.ml, subject: it.sb || null, origin: it.or || null, subject_disagrees: !!it.sd, found_by: it.fb || null,
+      resolutions: it.res || {},
     };
     decisions[String(d.id)] = d;
     (groups[d.cluster_id] ||= []).push(d);
@@ -2508,14 +2562,16 @@ function adapt(raw) {
   const rank = { own: 0, twin: 1, recovered: 2, none: 3 };
   const clusters = Object.entries(groups).map(([cid, ms]) => {
     const rep = ms.reduce((a, b) => ((rank[a.img_source] - rank[b.img_source]) || (b.total_chapters - a.total_chapters) || (a.id - b.id)) > 0 ? b : a);
+    const mergedRes = {};
+    for (const m of ms) for (const [rk, rv] of Object.entries(m.resolutions || {})) mergedRes[rk] = (mergedRes[rk] || 0) + rv;
     return {
       cluster_id: Number(cid), rep_id: rep.id, member_ids: ms.map(m => m.id).sort((a, b) => a - b),
       verdict: rep.verdict, kinds: [...new Set(ms.map(m => m.kind))].sort(), deciders: [...new Set(ms.map(m => m.decider))].sort(),
-      scopes: [...new Set(ms.map(m => m.scope))].sort(), series_key: rep.series_key,
+      series_key: rep.series_key,
       total_chapters: rep.cluster_chapters, total_series: rep.cluster_series,
       direct_chapters: ms.reduce((n, m) => n + m.direct_chapters, 0), agreed_chapters: ms.reduce((n, m) => n + m.agreed_chapters, 0),
       top_series: rep.top_series,
-      img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml,
+      img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml, resolutions: mergedRes,
     };
   });
   const data = { database_id: raw.database_id || "", decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
@@ -2770,6 +2826,157 @@ async function qReady(chapter) {
   await loadQueue();
 }
 
+// The Worklist tab (replaces Mixed): kept units from confirmed files' current dossiers with resolver attempt state.
+let WDATA = null;
+let WL_FILTER = "all";
+
+async function loadWorklist() {
+  let raw;
+  try {
+    raw = await stFetch("/api/worklist");
+  } catch (e) {
+    if (UI.view === "worklist") document.getElementById("app").textContent = "Could not load the worklist: " + e.message;
+    return;
+  }
+  WDATA = raw;
+  if (UI.view === "worklist") renderWorklist();
+}
+
+function renderWorklist() {
+  const app = document.getElementById("app");
+  if (!WDATA) { app.textContent = "Loading the worklist..."; loadWorklist(); return; }
+  const shown = WDATA.items.filter(it =>
+    WL_FILTER === "all" || (WL_FILTER === "unattempted" ? !it.attempted_current : it.attempted_current)
+  );
+  const unatt = WDATA.items.filter(it => !it.attempted_current).length;
+  const rows = shown.map((it, i) => {
+    const att = it.last_attempt
+      ? `${esc(it.last_attempt.result)} (v${it.last_attempt.method_version}, ${esc(it.last_attempt.tried_at)})`
+      : `<span style="color:var(--muted)">none</span>`;
+    const who = it.decision_id != null ? `#${it.decision_id} (${esc(it.determiner)})` : esc(it.rule || it.determiner);
+    const cmds = `<code>junk cut --file ${it.sample_file_id}</code> · <code>junk blank --file ${it.sample_file_id}</code>`;
+    const retry = it.attempted_current
+      ? `<button class="btn primary" style="padding:2px 8px;font-size:11px;" onclick="wlRetry(${i})">Retry with resolver</button>`
+      : "";
+    return `<tr>
+      <td>${esc(it.series_name)}<br><span style="color:var(--muted);font-size:11px;">${esc(it.series_key)}</span></td>
+      <td>${esc(it.key_kind)}<br><span class="wl-key" title="${esc(it.key_value)}">${esc(it.key_value)}</span></td>
+      <td><span class="badge ${it.nature === "content" ? "keep" : "junk"}">${esc(it.nature)}</span><br><span style="color:var(--muted);font-size:11px;">${who}</span></td>
+      <td>${esc(it.note || "-")}</td>
+      <td>${it.unit_count} unit(s) / ${it.file_ids.length} file(s)<br><span style="color:var(--muted);font-size:11px;">sample file #${it.sample_file_id}</span></td>
+      <td style="font-size:11px;">${cmds}</td>
+      <td>${att}</td>
+      <td>${retry}</td>
+    </tr>`;
+  }).join("");
+  window._WL_SHOWN = shown;
+  app.innerHTML = `<div class="st-wrap">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <div class="seg">
+        <button class="${WL_FILTER === "all" ? "active" : ""}" onclick="WL_FILTER='all'; renderWorklist()">All (${WDATA.items.length})</button>
+        <button class="${WL_FILTER === "unattempted" ? "active" : ""}" onclick="WL_FILTER='unattempted'; renderWorklist()">Unattempted (${unatt})</button>
+        <button class="${WL_FILTER === "attempted" ? "active" : ""}" onclick="WL_FILTER='attempted'; renderWorklist()">Attempted v${WDATA.method_version} (${WDATA.items.length - unatt})</button>
+      </div>
+      <button class="btn" onclick="loadWorklist()">Reload</button>
+      <span class="st-note" style="margin:0">method version ${WDATA.method_version}</span>
+    </div>
+    <div class="st-card">${shown.length
+      ? `<table class="wl-table"><thead><tr><th>Series</th><th>Key</th><th>Nature / Source</th><th>Note</th><th>Count</th><th>Geometry commands</th><th>Last attempt</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<p class="st-note">No kept units match.</p>`}</div>
+  </div>`;
+}
+
+async function wlRetry(i) {
+  const it = window._WL_SHOWN?.[i];
+  if (!it) return;
+  const bar = document.getElementById("actBar");
+  let res, out;
+  try {
+    res = await fetch("/api/worklist/retry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        series_key: it.series_key,
+        key_kind: it.key_kind,
+        key_values: it.member_keys?.length ? it.member_keys : [it.key_value],
+      }),
+    });
+    out = await res.json();
+  } catch (e) {
+    bar.textContent = "No reply from the server: reload to see whether the attempt was cleared. " + e;
+    return;
+  }
+  bar.textContent = res.ok ? `Cleared ${out.cleared} resolver attempt(s) for ${it.series_key}.` : "Refused: " + (out.error || res.status);
+  await loadWorklist();
+}
+
+// The Audit tab: open infill_audit samples from confirmed files' current dossiers.
+let ADATA = null;
+
+async function loadAudit() {
+  let raw;
+  try {
+    raw = await stFetch("/api/audit");
+  } catch (e) {
+    if (UI.view === "audit") document.getElementById("app").textContent = "Could not load infill audits: " + e.message;
+    return;
+  }
+  ADATA = raw;
+  if (UI.view === "audit") renderAudit();
+}
+
+function renderAudit() {
+  const app = document.getElementById("app");
+  if (!ADATA) { app.textContent = "Loading infill audits..."; loadAudit(); return; }
+  const cards = ADATA.items.map(it => {
+    const base = `/api/audit/image/${it.dossier_id}/${it.unit_no}`;
+    return `<div class="focus-card">
+      <div class="card-head">
+        <div>
+          <b>${esc(it.series_name || it.series_key)}</b> <span style="color:var(--muted);font-size:12px;">file #${it.published_file_id} · dossier #${it.dossier_id} · unit ${it.unit_no} · decision #${it.decision_id}</span>
+          <div style="color:var(--muted);font-size:11px;">${esc(it.library_path)}</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn ok" onclick="auditAnswer(${it.dossier_id}, ${it.unit_no}, 'ok')">OK</button>
+          <button class="btn flip" onclick="auditAnswer(${it.dossier_id}, ${it.unit_no}, 'bad')">Bad (disable infill)</button>
+        </div>
+      </div>
+      <div class="audit-pair">
+        <div><div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Before</div><img loading="lazy" src="${base}/before" alt="before" onclick="openLightbox(this.src)" /></div>
+        <div><div style="font-size:11px;color:var(--muted);margin-bottom:4px;">After</div><img loading="lazy" src="${base}/after" alt="after" onclick="openLightbox(this.src)" /></div>
+      </div>
+    </div>`;
+  }).join("");
+  app.innerHTML = `<div class="st-wrap">
+    <div style="display:flex;gap:10px;align-items:center;">
+      <span class="st-note" style="margin:0"><b>${ADATA.items.length}</b> open infill audit(s)</span>
+      <button class="btn" onclick="loadAudit()">Reload</button>
+    </div>
+    ${cards ? `<div class="audit-grid">${cards}</div>` : `<div class="focus-card" style="padding:40px;text-align:center;color:var(--muted);">No open infill audits.</div>`}
+  </div>`;
+}
+
+async function auditAnswer(dossierId, unitNo, answer) {
+  if (answer === "bad" && !confirm(`Mark dossier #${dossierId} unit ${unitNo} infill BAD? This disables infill on its decision and queues retained-original files on reach.`)) return;
+  const bar = document.getElementById("actBar");
+  let res, out;
+  try {
+    res = await fetch("/api/audit/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dossier_id: dossierId, unit_no: unitNo, answer }),
+    });
+    out = await res.json();
+  } catch (e) {
+    bar.textContent = "No reply from the server: reload to see whether the audit was answered. " + e;
+    return;
+  }
+  bar.textContent = res.ok
+    ? `Audit dossier #${dossierId} unit ${unitNo} marked ${answer}` + (out.reached_files ? ` (${out.reached_files} file(s) added to reach)` : "")
+    : "Refused: " + (out.error || res.status);
+  await loadAudit();
+}
+
 // Wire controls
 document.querySelectorAll("#verdictSeg button").forEach(b => b.onclick = () => {
   UI.verdict = b.dataset.v;
@@ -2787,7 +2994,7 @@ document.querySelectorAll("#viewSeg button").forEach(b => b.onclick = () => {
   PUSH = true; render();
 });
 const SELECTS = [
-  ["sortSel", "sort"], ["mlSel", "ml"], ["bandSel", "band"], ["deciderSel", "decider"], ["scopeSel", "scope"],
+  ["sortSel", "sort"], ["mlSel", "ml"], ["bandSel", "band"], ["deciderSel", "decider"],
   ["kindSel", "kind"], ["statusSel", "status"], ["imgSel", "img"],
 ];
 const QSELECTS = [["qStateSel", "qstate"], ["qKindSel", "qkind"]];  // the Queue's: no Focus or gallery reset
