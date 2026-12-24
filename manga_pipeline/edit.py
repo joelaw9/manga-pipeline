@@ -8,7 +8,6 @@ All coordinates are in native page pixels `[0, w] x [0, h]`, naming pages by dow
 """
 
 import itertools
-import json
 from collections.abc import Mapping, Sequence
 from typing import Literal, NotRequired, ReadOnly, TypedDict
 
@@ -160,16 +159,6 @@ class PageMeasure(TypedDict):
 def empty_edit() -> Edit:
     """Return an empty valid edit document."""
     return {"version": 1, "ops": []}
-
-
-def check_edit(text: str) -> Edit:
-    """Parse JSON text and return a strictly validated `Edit`; sole JSON loader for the edit format."""
-    try:
-        raw: Json = json.loads(text)
-    except (TypeError, ValueError) as e:
-        msg = f"edit is not JSON: {e}"
-        raise EditError(msg) from e
-    return validate_edit(raw)
 
 
 def _require_nonneg_int(value: Json, label: str) -> int:

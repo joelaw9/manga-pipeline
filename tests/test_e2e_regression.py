@@ -26,7 +26,6 @@ from manga_pipeline.junk import (
     propose_lookup,
     question_store,
     segment,
-    store,
 )
 from scripts import archive_regression_packs as archiver
 
@@ -94,38 +93,16 @@ def _seed_source_series(
         override.write_text("source_titles: false\n", encoding="utf-8")
 
     with db.transaction(conn):
-        store.upsert(
-            conn,
-            [
-                {
-                    "series_key": rules_key,
-                    "kind": oracle[0],
-                    "key": oracle[1],
-                    "verdict": "junk",
-                    "decider": "claude",
-                    "decided_at": "2026-01-01T00:00:00Z",
-                    "source": "review",
-                },
-                {
-                    "series_key": rules_key,
-                    "kind": "page",
-                    "key": "f0f0f0f0f0f0f0f0|0.7",
-                    "verdict": "junk",
-                    "decider": "ml",
-                    "decided_at": "2026-01-01T00:00:00Z",
-                    "source": "ml:clip_b32_v2",
-                },
-                {
-                    "series_key": "Unrelated Series",
-                    "kind": "page",
-                    "key": "aaaa5555aaaa5555|0.7",
-                    "verdict": "keep",
-                    "decider": "claude",
-                    "decided_at": "2026-01-01T00:00:00Z",
-                    "source": "review",
-                },
-            ],
-        )
+        for series_key, kind, key, verdict, decider, source, images_dir in (
+            (rules_key, oracle[0], oracle[1], "junk", "claude", "review", None),
+            (rules_key, "page", "f0f0f0f0f0f0f0f0|0.7", "junk", "ml", "ml:clip_b32_v2", None),
+            ("Unrelated Series", "page", "aaaa5555aaaa5555|0.7", "keep", "claude", "review", None),
+        ):
+            conn.execute(
+                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source, images)
+                VALUES (%s, %s, %s, %s, %s, '2026-01-01T00:00:00Z', %s, %s)""",
+                (series_key, kind, key, verdict, decider, source, images_dir),
+            )
     return sid, pf_id, ret_file
 
 
@@ -513,29 +490,12 @@ def _seed_strip_series(
     assert pf_row is not None
     pf_id = int(pf_row["id"])
     with db.transaction(conn):
-        store.upsert(
-            conn,
-            [
-                {
-                    "series_key": rules_key,
-                    "kind": "block",
-                    "key": banner_sig,
-                    "verdict": "junk",
-                    "decider": "claude",
-                    "decided_at": "2026-01-01T00:00:00Z",
-                    "source": "review",
-                },
-                {
-                    "series_key": "Other Strip Series",
-                    "kind": "block",
-                    "key": banner_sig,
-                    "verdict": "junk",
-                    "decider": "claude",
-                    "decided_at": "2026-01-01T00:00:00Z",
-                    "source": "review",
-                },
-            ],
-        )
+        for series_key in (rules_key, "Other Strip Series"):
+            conn.execute(
+                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
+                VALUES (%s, 'block', %s, 'junk', 'claude', '2026-01-01T00:00:00Z', 'review')""",
+                (series_key, banner_sig),
+            )
     return sid, pf_id
 
 
@@ -847,11 +807,11 @@ def test_tally_dossier_counts_removed_blanked_and_row_crops():
         },
     )
     judged = [
-        dossier_store.JudgedUnitRow(1, 0, "S", "signature", page_sig, "junk", "human", 1, None, "removed", None),
-        dossier_store.JudgedUnitRow(
+        e2e_regression.JudgedUnitRow(1, 0, "S", "signature", page_sig, "junk", "human", 1, None, "removed", None),
+        e2e_regression.JudgedUnitRow(
             1, 1, "S", "signature", band_sig, "junk", "rule", None, "band_ocr", "removed", None
         ),
-        dossier_store.JudgedUnitRow(1, 2, "S", "template", "tpl", "junk", "ml", 2, None, "blanked", None),
+        e2e_regression.JudgedUnitRow(1, 2, "S", "template", "tpl", "junk", "ml", 2, None, "blanked", None),
     ]
     tally = e2e_regression.EditTally(review_mode="oracle")
     e2e_regression.tally_dossier(dossier, judged, "pages", tally)
@@ -1222,20 +1182,10 @@ def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
     with closing(db.connect(src_cfg)) as conn:
         sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
         with db.transaction(conn):
-            store.upsert(
-                conn,
-                [
-                    {
-                        "series_key": "Old Rules Key",
-                        "kind": "band",
-                        "key": "1234567890abcdef|0.5",
-                        "verdict": "junk",
-                        "decider": "human",
-                        "decided_at": "2026-01-01T00:00:00Z",
-                        "source": "review",
-                        "images": "b1",
-                    }
-                ],
+            conn.execute(
+                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source, images)
+                VALUES ('Old Rules Key', 'band', '1234567890abcdef|0.5', 'junk', 'human',
+                        '2026-01-01T00:00:00Z', 'review', 'b1')"""
             )
             # Also seed a superseded legacy decision on the target series (guards restore_and_convert CHECK).
             new_id = int(

@@ -1399,13 +1399,18 @@ def _waiting_result(state: _LoopState, rounds_run: int) -> RunResult:
     wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
     questions = _build_questions(state)
     partial_edit: edit_mod.Edit | None = None
+    reason: str | None = None
     if state.opts.write_nothing:
         partial_clean = _clean_state(state)
-        partial_edit = partial_clean.edit if partial_clean.kept_problem is None else None
+        if partial_clean.kept_problem is not None:
+            reason = partial_clean.kept_problem
+        else:
+            partial_edit = partial_clean.edit
     return RunResult(
         status="waiting",
         rounds=rounds_run,
         edit=partial_edit,
+        reason=reason,
         waiting_keys=wait_keys,
         waiting_units=wait_units,
         proposal_count=len(state.final_proposals),

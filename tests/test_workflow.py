@@ -14,7 +14,7 @@ import pytest
 
 from manga_pipeline import config, db, errors, status, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates, ocr, scan_store, segment
+from manga_pipeline.junk import ocr, scan_store, segment
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.workflow import Done, Dropped, Failed, NeedsHuman, Waiting
 
@@ -1264,14 +1264,13 @@ def test_record_integrity_error_is_still_a_failed_attempt(ctx):
 
 
 @budget(load="db")
-def test_record_candidates_gone_leaves_chapter_ready_with_no_attempt_and_logs_reason(ctx, caplog):
-    """candidates.Gone subclasses errors.RecordRetryError and makes the chapter ready again at no attempt."""
-    assert issubclass(candidates.Gone, errors.RecordRetryError), "candidates.Gone subclasses errors.RecordRetryError"
+def test_record_retry_error_leaves_chapter_ready_with_no_attempt_and_logs_reason(ctx, caplog):
+    """errors.RecordRetryError makes the chapter ready again at no attempt."""
     row = claimed(ctx)
 
     def gone_record(_conn):
-        msg = "junk candidate for page 1234 was cleaned up meanwhile"
-        raise candidates.Gone(msg)
+        msg = "junk question for page 1234 was cleaned up meanwhile"
+        raise errors.RecordRetryError(msg)
 
     with caplog.at_level("INFO", logger="manga_pipeline.workflow"):
         outcome = workflow.work(ctx, row, returns(Waiting("junk_decision", record=gone_record)))
@@ -1283,8 +1282,8 @@ def test_record_candidates_gone_leaves_chapter_ready_with_no_attempt_and_logs_re
         0,
         None,
         None,
-    ), "candidates.Gone leaves the chapter ready with no attempt charged"
-    assert "its candidates changed, ready again" in caplog.text, "logs the candidate-change retry reason"
+    ), "RecordRetryError leaves the chapter ready with no attempt charged"
+    assert "its state changed, ready again" in caplog.text, "logs the state-change retry reason"
     assert ctx.counts["ready"] == 1, "RecordRetryError is counted as ready"
     assert row["id"] not in ctx.failed, "RecordRetryError is not added to the run's failed set"
 
@@ -1296,8 +1295,8 @@ def test_drain_defers_repeating_record_retry_until_next_run(ctx):
     calls = 0
 
     def gone_record(_conn):
-        msg = "junk candidate was cleaned up meanwhile"
-        raise candidates.Gone(msg)
+        msg = "junk question was cleaned up meanwhile"
+        raise errors.RecordRetryError(msg)
 
     def stage(_ctx, _ch):
         nonlocal calls

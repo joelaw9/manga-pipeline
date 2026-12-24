@@ -5,20 +5,15 @@ A person's box made a template, its key, and the matcher on pages. Fixtures are 
   badge_mangastic9.png     "MangaStic9.com" in white with a gray outline on a light page (Serena ch 32)
 """
 
-from typing import TYPE_CHECKING
-
 import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import images
-from manga_pipeline.junk import badges, chapter_scan, logo_units, marks
+from manga_pipeline.junk import badges, marks, propose_lookup
 
 from tests import pages as fx
 from tests.timing import budget
-
-if TYPE_CHECKING:
-    from manga_pipeline.junk import legacy_types
 
 INK_BOX = (55, 0, 298, 50)  # the mark in badge_likemanga_ink.png
 STIC_BOX = (18, 30, 244, 68)  # the upper mark in badge_mangastic9.png
@@ -293,30 +288,7 @@ def test_a_logo_inside_a_badge_match_is_no_unit_of_its_own():
         {"page": 3, "tight": [12, 12, 30, 20]},
     ]
     hits = [found(2, [10, 10, 40, 30])]
-    assert chapter_scan.unbadged(logos, hits) == logos[1:], "only a logo whose tight box the match's box covers goes"
-
-
-@budget(load="pure")
-def test_a_badge_match_on_a_dropped_or_cropped_away_area_gives_no_blank():
-    edit: legacy_types.PageLayoutEdit = {
-        "split": False,
-        "split_pages": None,
-        "drop_pages": [1],
-        "bands": [{"page": 2, "box": [0, 100, 600, 800]}],
-        "join": [],
-    }
-    survives = logo_units.page_survives(edit)
-    hits = [found(1, [0, 0, 10, 10]), found(2, [0, 0, 10, 10]), found(2, [0, 200, 10, 210])]
-    kept = [h for h in hits if survives(h)]
-    want: list[legacy_types.Blank] = [
-        {"page": 2, "box": [0, 200, 10, 210], "fill": [0, 0, 0], "mask": hits[2]["mask"], "flat": True}
-    ]
-    assert chapter_scan.badge_blanks(kept) == want, (
-        "a match on a dropped page, or outside its page's kept crop, is no blank; a kept one's mask goes in flat"
-    )
-    assert chapter_scan.badge_notes(kept, []) == ["junk: badge blank page 2 box 0,200,10,210 fill 0,0,0 ring 100%"], (
-        "1 note per blank"
-    )
+    assert propose_lookup.unbadged(logos, hits) == logos[1:], "only a logo whose tight box the match's box covers goes"
 
 
 R = 60  # a disc mascot's radius: a shape badge's fixture
@@ -427,19 +399,14 @@ def test_a_box_badge_is_searched_first_and_a_shape_never_paints_over_its_match()
 
 
 @budget(load="pure")
-def test_a_logo_beside_a_shape_paint_stays_a_unit_and_skipped_shapes_get_notes():
+def test_a_logo_beside_a_shape_paint_stays_a_unit():
     mask = np.zeros((10, 20), bool)
     mask[:, :10] = True
     hit = found(2, [0, 0, 20, 10], mask=images.mask_text(mask), shape=True)
     logos: list[marks.Placed] = [{"page": 2, "tight": [1, 1, 8, 8]}, {"page": 2, "tight": [12, 1, 18, 8]}]
-    assert chapter_scan.unbadged(logos, [hit]) == logos[1:], "only a logo under the shape's paint goes"
+    assert propose_lookup.unbadged(logos, [hit]) == logos[1:], "only a logo under the shape's paint goes"
     box_hit = found(2, [0, 0, 20, 10], mask=images.mask_text(mask))
-    assert chapter_scan.unbadged(logos, [box_hit]) == [], "a box match's blank box takes every logo inside it"
-    assert chapter_scan.badge_blanks([hit])[0].get("flat") is True, "a shape's blank is flat"
-    notes = chapter_scan.badge_notes([hit], [found(3, [0, 0, 5, 5], shape=True), found(4, [0, 0, 5, 5])])
-    assert notes[0].endswith("shape fill 0,0,0 ring 100%"), notes
-    assert notes[1] == "junk: badge blank page 3 shape skipped on art ring 100%", notes
-    assert notes[2] == "junk: badge blank page 4 box skipped on art ring 100%", notes
+    assert propose_lookup.unbadged(logos, [box_hit]) == [], "a box match's blank box takes every logo inside it"
 
 
 def with_logo(page, at):

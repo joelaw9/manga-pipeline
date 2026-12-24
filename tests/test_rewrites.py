@@ -1731,3 +1731,27 @@ def test_export_compare_turns_share_error_into_unreachable(world, monkeypatch):
         with pytest.raises(workflow.Unreachable, match="stale share handle") as exc:
             export.work(ctx)
     assert exc.value.service == workflow.SHARE, "share errors during rewrite.compare raise Unreachable('share')"
+
+
+@budget(load="fs")
+def test_copy_replacing_without_replace_is_byte_identical_and_rejects_conflicts(tmp_path):
+    """copy_replacing without replace matches archive.write byte-for-byte and rejects bad omit/replace specs."""
+    src = tmp_path / "src.cbz"
+    ref, d1, d2 = tmp_path / "ref.cbz", tmp_path / "d1.cbz", tmp_path / "d2.cbz"
+    data = cbz(pages=2, seed="copy-replacing")
+    src.write_bytes(data)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        pages = [(n, z.read(n)) for n in archive.archive_pages(z.namelist())]
+    xml = comicinfo_xml.build({"Series": SERIES, "Number": "1", "PageCount": 2})
+    archive.write(ref, [*pages, (archive.COMICINFO, xml)])
+    rewrite.copy_replacing(src, d1, xml)
+    rewrite.copy_replacing(src, d2, xml, replace=None)
+    assert d1.read_bytes() == ref.read_bytes(), "copy_replacing without replace matches archive.write byte-for-byte"
+    assert d2.read_bytes() == ref.read_bytes(), "replace=None matches archive.write byte-for-byte"
+    first = pages[0][0]
+    with pytest.raises(ValueError, match="both omitted and replaced"):
+        rewrite.copy_replacing(src, tmp_path / "bad1.cbz", xml, omit={first}, replace={first: b"x"})
+    with pytest.raises(ValueError, match="must not name"):
+        rewrite.copy_replacing(src, tmp_path / "bad2.cbz", xml, replace={archive.COMICINFO: b"x"})
+    with pytest.raises(ValueError, match="not found"):
+        rewrite.copy_replacing(src, tmp_path / "bad3.cbz", xml, replace={"999.png": b"x"})

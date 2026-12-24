@@ -21,21 +21,7 @@ PROGRAM = "manga_pipeline"
 VULTURE_FOUND_CODE = 3  # vulture's exit status when it reports unused code
 TYPEDDICT_ORIGINS = frozenset({("typing", "TypedDict"), ("typing_extensions", "TypedDict")})
 # Branch-only allowlist of unwired junk-redesign modules during staged cutover (removed before merge to main).
-REDESIGN_IN_PROGRESS: tuple[str, ...] = (
-    "manga_pipeline/edit.py",
-    "manga_pipeline/junk/anchored.py",
-    "manga_pipeline/junk/candidates.py",
-    "manga_pipeline/junk/chains.py",
-    "manga_pipeline/junk/chapter_scan.py",
-    "manga_pipeline/junk/convert_decisions.py",
-    "manga_pipeline/junk/dossier_store.py",
-    "manga_pipeline/junk/keys.py",
-    "manga_pipeline/junk/legacy_types.py",
-    "manga_pipeline/junk/logo_units.py",
-    "manga_pipeline/junk/page_units.py",
-    "manga_pipeline/junk/store.py",
-    "manga_pipeline/junk/strip_units.py",
-)
+REDESIGN_IN_PROGRESS: tuple[str, ...] = ("manga_pipeline/junk/convert_decisions.py",)
 
 type Location = tuple[Path, int]  # a file (resolved) and a line number
 type QualName = tuple[str, str]  # (dotted module name, class/symbol name)

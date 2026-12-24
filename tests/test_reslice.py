@@ -6,14 +6,12 @@ Fixture pages are 120 x 168 (shape 1.4), each with its own base colour and a smo
 boundary is a seam no slice makes and a cut through a page is continuous.
 """
 
-import json
-
 import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import edit, strip
-from manga_pipeline.junk import canvas, page_units
+from manga_pipeline.junk import canvas
 
 from tests.timing import budget
 
@@ -203,27 +201,6 @@ def test_of_2_fitting_candidates_the_one_the_most_boundaries_fall_on_gives_the_c
 # ---------------------------------------------------------------- junk records it, convert executes it
 
 
-@budget(load="fs")
-def test_junk_records_the_page_count_in_its_scan_and_edit(tmp_path):
-    ims = recut(PAGES_28, [224] * 21)
-    paths = []
-    for k, im in enumerate(ims):
-        paths.append(tmp_path / f"{k + 1:03d}.png")
-        Image.fromarray(im).save(paths[-1])
-    sc = page_units.scan(paths, [p.name for p in paths], sizes(ims), [False] * 21, ASPECTS)
-    assert sc == {
-        "layout": "pages",
-        "split": True,
-        "pages": 28,
-        "marks": [],
-        "badge_keys": [],
-        "badges": [],
-        "badge_skipped": [],
-    }, "no page units, no logos"
-    out = page_units.decide(sc, lambda _kind, _key: None)
-    assert out["edit"] == {"split": True, "split_pages": 28, "drop_pages": [], "bands": [], "join": []}
-
-
 @pytest.mark.parametrize(
     ("pages_n", "ok"),
     [
@@ -235,30 +212,28 @@ def test_junk_records_the_page_count_in_its_scan_and_edit(tmp_path):
 )
 @budget(load="pure")
 def test_the_edit_holds_split_pages_only_as_a_page_count_of_a_split_chapter(pages_n, ok):
-    text = json.dumps(
-        {
-            "version": 1,
-            "ops": [
-                {
-                    "op": "divide",
-                    "pages": pages_n,
-                    "cause": {"kind": "cleanup", "reason": "resliced" if pages_n is not None else "stitched"},
-                }
-            ],
-        }
-    )
+    doc = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "divide",
+                "pages": pages_n,
+                "cause": {"kind": "cleanup", "reason": "resliced" if pages_n is not None else "stitched"},
+            }
+        ],
+    }
     if ok:
-        got = edit.check_edit(text)
+        got = edit.validate_edit(doc)
         op = got["ops"][0]
         assert op["op"] == "divide"
         assert op["pages"] == pages_n
     else:
         with pytest.raises(edit.EditError):
-            edit.check_edit(text)
+            edit.validate_edit(doc)
 
 
 @budget(load="pure")
 def test_an_edit_without_split_pages_is_malformed():
-    text = json.dumps({"version": 1, "ops": [{"op": "divide", "cause": {"kind": "cleanup", "reason": "stitched"}}]})
+    doc = {"version": 1, "ops": [{"op": "divide", "cause": {"kind": "cleanup", "reason": "stitched"}}]}
     with pytest.raises(edit.EditError, match="pages"):
-        edit.check_edit(text)
+        edit.validate_edit(doc)
