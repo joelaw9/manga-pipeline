@@ -18,7 +18,7 @@ import argparse
 import json
 import shutil
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +52,18 @@ class ExportOptions:
     decided_dst: Path | None = None
 
 
+@dataclass(frozen=True)
+class ReplayOptions:
+    """Replay timestamp, image-copy roots, human-protection, and baseline options for `replay_journal`."""
+
+    at: str | None = None
+    decided_src: Path | None = None
+    decided_dst: Path | None = None
+    overwrite_human: bool = False
+    baseline_at: str | None = None
+    require_images: bool = False
+
+
 class SupersededEntry(NamedTuple):
     """1 existing active decision replaced by a replayed journal entry."""
 
@@ -73,6 +85,8 @@ class ReplayReport(NamedTuple):
     superseded: tuple[SupersededEntry, ...]
     unresolved_resolves: tuple[str, ...]
     unmatched_imports: tuple[str, ...] = ()
+    human_protected: tuple[SupersededEntry, ...] = ()
+    changed_since: tuple[SupersededEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,6 +122,9 @@ class _RetireEntry:
 @dataclass
 class _ReplayState:
     at: str
+    overwrite_human: bool = False
+    baseline_at: str | None = None
+    require_images: bool = False
     act_id: int | None = None
     applied: int = 0
     updated: int = 0
@@ -116,6 +133,8 @@ class _ReplayState:
     superseded: list[SupersededEntry] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
     unmatched_imports: list[str] = field(default_factory=list)
+    human_protected: list[SupersededEntry] = field(default_factory=list)
+    changed_since: list[SupersededEntry] = field(default_factory=list)
     copied_images: set[str] = field(default_factory=set)
 
     def ensure_act(self, conn: db.Connection) -> int:
@@ -149,15 +168,71 @@ def _check_images_folder(folder: str, label: str) -> str:
     return folder
 
 
+def _verify_folder_bytes(src: Path, dst: Path, folder: str) -> None:
+    src_files = sorted(p for p in src.rglob("*") if p.is_file())
+    for sf in src_files:
+        rel = sf.relative_to(src)
+        df = dst / rel
+        if not df.is_file():
+            msg = f"existing decided folder {folder!r} is missing file {rel.as_posix()} at {dst}"
+            raise RuntimeError(msg)
+        if sf.read_bytes() != df.read_bytes():
+            msg = (
+                f"existing decided folder {folder!r} differs byte-for-byte on {rel.as_posix()} between {src} and {dst}"
+            )
+            raise RuntimeError(msg)
+
+
+def verify_image_folders(
+    decided_src: Path,
+    decided_dst: Path | None,
+    folders: Iterable[str],
+    *,
+    require_src: bool = True,
+) -> None:
+    """Validate that image folders exist under `decided_src` and match bytes if already at `decided_dst`."""
+    for folder in sorted(set(folders)):
+        _check_images_folder(folder, "images")
+        src = decided_src / folder
+        if not src.is_dir():
+            if require_src:
+                msg = f"missing decided image folder {folder!r} under {decided_src}"
+                raise RuntimeError(msg)
+            continue
+        if decided_dst is not None:
+            dst = decided_dst / folder
+            if dst.exists():
+                if not dst.is_dir():
+                    msg = f"existing decided path {dst} is not a directory"
+                    raise RuntimeError(msg)
+                _verify_folder_bytes(src, dst, folder)
+
+
 def _copy_image_folder(src_root: Path | None, dst_root: Path | None, folder: str | None) -> None:
     if src_root is None or dst_root is None or not folder:
         return
     _check_images_folder(folder, "images")
     src = src_root / folder
     dst = dst_root / folder
-    if src.is_dir() and not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src, dst)
+    if not src.is_dir():
+        return
+    if dst.exists():
+        if not dst.is_dir():
+            msg = f"existing decided path {dst} is not a directory"
+            raise RuntimeError(msg)
+        _verify_folder_bytes(src, dst, folder)
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.parent / f"{dst.name}.part"
+    if part.exists():
+        shutil.rmtree(part)
+    try:
+        shutil.copytree(src, part)
+        part.replace(dst)
+    except BaseException:
+        if part.exists():
+            shutil.rmtree(part, ignore_errors=True)
+        raise
 
 
 def _key_to_json(k: decision_store.KeySpec) -> dict[str, Json]:
@@ -451,6 +526,41 @@ def _record_superseded(
         state.superseded.append(SupersededEntry(old.series_key, kk, kv, old.id, old.nature, new_nature))
 
 
+def _matches_entry_identically(
+    conn: db.Connection,
+    existing: decision_store.DecisionRow,
+    entry: _DecideEntry,
+    resolves_id: int | None,
+) -> bool:
+    existing_keys = decision_store.keys_of(conn, existing.id)
+    return (
+        existing.nature == entry.nature
+        and existing.determiner == entry.determiner
+        and existing.found_by == entry.found_by
+        and _norm_geom(existing.geometry) == _norm_geom(entry.geometry)
+        and _keys_signature(existing_keys) == _keys_signature(entry.keys)
+        and existing.resolves == resolves_id
+        and (existing.subject, existing.origin, existing.tags) == (entry.subject, entry.origin, entry.tags)
+        and existing.images == entry.images
+        and (entry.decided_at is None or existing.decided_at == entry.decided_at)
+    )
+
+
+def _active_unit_matches(
+    conn: db.Connection, entry: _DecideEntry
+) -> list[tuple[decision_store.DecisionRow, decision_store.KeySpec]]:
+    seen: set[int] = set()
+    matches: list[tuple[decision_store.DecisionRow, decision_store.KeySpec]] = []
+    for k in entry.keys:
+        if k.key_kind not in ("signature", "template"):
+            continue
+        hit = decision_store.active_on(conn, entry.series_key, k.key_kind, k.key_value)
+        if hit is not None and hit.id not in seen:
+            seen.add(hit.id)
+            matches.append((hit, k))
+    return matches
+
+
 def _try_in_place_update(
     conn: db.Connection,
     state: _ReplayState,
@@ -471,6 +581,8 @@ def _try_in_place_update(
         return False
     if (existing.subject, existing.origin, existing.tags) == (entry.subject, entry.origin, entry.tags):
         state.skipped += 1
+        if entry.images and existing.images == entry.images:
+            state.copied_images.add(entry.images)
         return True
     can_toggle_nt = (decision_store.NO_TRAIN in existing.tags) == (decision_store.NO_TRAIN in entry.tags) or (
         existing.determiner != decision_store.ML and existing.found_by != "search"
@@ -478,6 +590,45 @@ def _try_in_place_update(
     if can_toggle_nt:
         _update_in_place(conn, state, existing, entry)
         return True
+    return False
+
+
+def _resolve_target_id(
+    conn: db.Connection, state: _ReplayState, entry: _DecideEntry, pk: decision_store.KeySpec
+) -> int | None:
+    if entry.resolves_key is None:
+        return None
+    rk = entry.resolves_key
+    hit = decision_store.active_on(conn, rk.series_key, rk.key_kind, rk.key_value)
+    if hit is None:
+        state.unresolved.append(f"{entry.series_key}/{pk.key_kind} -> {rk.series_key}/{rk.key_kind}:{rk.key_value}")
+        return None
+    return hit.id
+
+
+def _check_pre_replay_guards(
+    conn: db.Connection,
+    state: _ReplayState,
+    entry: _DecideEntry,
+    resolves_id: int | None,
+) -> bool:
+    """Record `changed_since` / `human_protected`; return True when the entry must be skipped."""
+    matched = _active_unit_matches(conn, entry)
+    if state.baseline_at is not None:
+        for row, k in matched:
+            if row.decided_at >= state.baseline_at and not _matches_entry_identically(conn, row, entry, resolves_id):
+                state.changed_since.append(
+                    SupersededEntry(row.series_key, k.key_kind, k.key_value, row.id, row.nature, entry.nature)
+                )
+    if not state.overwrite_human and entry.determiner != "human":
+        humans = [(row, k) for row, k in matched if row.determiner == "human"]
+        if humans:
+            state.human_protected.extend(
+                SupersededEntry(row.series_key, k.key_kind, k.key_value, row.id, row.nature, entry.nature)
+                for row, k in humans
+            )
+            state.skipped += 1
+            return True
     return False
 
 
@@ -490,15 +641,9 @@ def _apply_one_decide(
     if pk is None:
         msg = f"journal decide entry in {entry.series_key!r} has no signature or template key"
         raise ValueError(msg)
-    resolves_id: int | None = None
-    if entry.resolves_key is not None:
-        rk = entry.resolves_key
-        hit = decision_store.active_on(conn, rk.series_key, rk.key_kind, rk.key_value)
-        if hit is None:
-            state.unresolved.append(f"{entry.series_key}/{pk.key_kind} -> {rk.series_key}/{rk.key_kind}:{rk.key_value}")
-        else:
-            resolves_id = hit.id
-
+    resolves_id = _resolve_target_id(conn, state, entry, pk)
+    if _check_pre_replay_guards(conn, state, entry, resolves_id):
+        return
     existing = decision_store.active_on(conn, entry.series_key, pk.key_kind, pk.key_value)
     if existing is not None and _try_in_place_update(conn, state, existing, entry, resolves_id):
         return
@@ -539,17 +684,27 @@ def replay_journal(
     conn: db.Connection,
     journal: object,
     *,
-    at: str | None = None,
     decided_src: Path | None = None,
     decided_dst: Path | None = None,
+    options: ReplayOptions | None = None,
 ) -> ReplayReport:
     """Replay a validated journal in 3 passes inside 1 transaction: non-geometry, geometry, retirements."""
+    eff = options or ReplayOptions()
+    src_root = eff.decided_src if eff.decided_src is not None else decided_src
+    dst_root = eff.decided_dst if eff.decided_dst is not None else decided_dst
     decides, retires = _parse_journal(journal)
+    if src_root is not None:
+        verify_image_folders(
+            src_root,
+            dst_root,
+            [e.images for e in decides if e.images is not None],
+            require_src=eff.require_images,
+        )
     non_geom = [e for e in decides if e.geometry is None]
     geom = [e for e in decides if e.geometry is not None]
     with db.transaction(conn):
-        eff_at = at if at is not None else db.now(conn)
-        state = _ReplayState(at=eff_at)
+        eff_at = eff.at if eff.at is not None else db.now(conn)
+        state = _ReplayState(at=eff_at, overwrite_human=eff.overwrite_human, baseline_at=eff.baseline_at)
         for entry in non_geom:
             _apply_one_decide(conn, state, entry)
         for entry in geom:
@@ -566,7 +721,7 @@ def replay_journal(
             decision_store.retire(conn, [active.id], act_id)
             state.retired += 1
     for folder in sorted(state.copied_images):
-        _copy_image_folder(decided_src, decided_dst, folder)
+        _copy_image_folder(src_root, dst_root, folder)
     return ReplayReport(
         applied=state.applied,
         updated=state.updated,
@@ -575,7 +730,40 @@ def replay_journal(
         superseded=tuple(state.superseded),
         unresolved_resolves=tuple(state.unresolved),
         unmatched_imports=tuple(state.unmatched_imports),
+        human_protected=tuple(state.human_protected),
+        changed_since=tuple(state.changed_since),
     )
+
+
+def filter_delta(
+    journal: Mapping[str, Json],
+    *,
+    since_decided_at: str,
+    baseline_at: str,
+) -> dict[str, Json]:
+    """Return a version-1 delta journal containing only `decide` entries with `decided_at >= since_decided_at`."""
+    if journal.get("version") != JOURNAL_VERSION:
+        msg = f"unsupported journal version: {journal.get('version')!r} (expected {JOURNAL_VERSION})"
+        raise ValueError(msg)
+    raw_entries = journal.get("entries")
+    if not isinstance(raw_entries, list):
+        msg = "journal.entries must be a list"
+        raise ValueError(msg)
+    kept: list[Json] = [
+        item
+        for item in raw_entries
+        if isinstance(item, dict)
+        and item.get("op") == "decide"
+        and isinstance(dec_at := item.get("decided_at"), str)
+        and dec_at >= since_decided_at
+    ]
+    return {
+        "version": JOURNAL_VERSION,
+        "exported_at": journal.get("exported_at"),
+        "baseline_at": baseline_at,
+        "since_decided_at": since_decided_at,
+        "entries": kept,
+    }
 
 
 def write_journal(path: Path, data: Mapping[str, Json]) -> None:
@@ -622,7 +810,25 @@ def main(argv: list[str] | None = None) -> int:
     rep.add_argument("--journal", type=Path, required=True, help="input journal JSON path")
     rep.add_argument("--decided-src", type=Path, default=None)
     rep.add_argument("--decided-dst", type=Path, default=None)
+
+    dlt = sub.add_parser("delta", help="filter a full journal to decide entries since a timestamp")
+    dlt.add_argument("--in", dest="in_path", type=Path, required=True, help="input journal JSON path")
+    dlt.add_argument("--out", type=Path, required=True, help="output delta journal JSON path")
+    dlt.add_argument("--since-decided-at", required=True, help="keep decide entries with decided_at >= ISO")
+    dlt.add_argument("--baseline-at", required=True, help="baseline timestamp embedded for cutover changed_since")
     args = parser.parse_args(argv)
+
+    if args.cmd == "delta":
+        delta_data = filter_delta(
+            read_journal(args.in_path),
+            since_decided_at=args.since_decided_at,
+            baseline_at=args.baseline_at,
+        )
+        write_journal(args.out, delta_data)
+        entries = delta_data["entries"]
+        count = len(entries) if isinstance(entries, list) else 0
+        sys.stdout.write(f"Wrote {count} delta journal entries -> {args.out}\n")
+        return 0
 
     cfg = config.load(args.config)
     if args.cmd == "export":

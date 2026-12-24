@@ -42,7 +42,6 @@ def _search_row(
         resolves=resolves,
         images=None,
         decided_at="2026-01-01T00:00:00Z",
-        written_by=None,
         retired_by=None,
         superseded_by=None,
         active=True,

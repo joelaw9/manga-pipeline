@@ -1,6 +1,6 @@
 """Redesigned question store (Phase 5.1; junk-redesign-spec "Determiners", "What is stored", "Review surfaces").
 
-Owns the `question` workflow table, its `meta` JSON column (schema step `0201_question_meta.sql`, D5.1), question
+Owns the `question` workflow table, its `meta` JSON column (schema step `0113_junk_redesign.sql`, D5.1), question
 image folders under `paths.candidates`, `decided/` preservation (`keep_decided`), and cleanup (`CLOSED_KEEP` 1 h for
 closed rows, `ORPHAN_KEEP_S` 24 h for orphan folders while always sparing `RESERVED_DIRS`: `decided/` and
 `infill-audit/`).

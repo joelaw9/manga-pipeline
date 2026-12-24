@@ -104,7 +104,7 @@ Versioned ML bundles live under `<paths.ml_models>/<model_id>/` on the share (`m
 python -m scripts.train_junk_ml --out <paths.ml_models>/<model_id>
 ```
 
-Before switching the fleet to a new `junk.ml_model` (or after `junk restore`), populate `junk_decision_embedding` for active non-ML `decided/` images. The backfill script is fill-only and idempotent (`ON CONFLICT DO NOTHING`), safe to run alongside workers or resume after interruption:
+Before switching the fleet to a new `junk.ml_model` (or after `junk restore`), populate `embedding` for active non-ML `decided/` images. The backfill script is fill-only and idempotent (`ON CONFLICT DO NOTHING`), safe to run alongside workers or resume after interruption:
 
 ```bash
 python -m scripts.backfill_junk_embeddings --set junk.ml_model=<model_id>
@@ -128,13 +128,13 @@ Takes no lock. Refuses with exit 2 if the owner has no run records, currently ho
 
 Proxmox backs up the database's LXC daily. Restoring the LXC rolls back the database without rolling back the share, so after an LXC restore pause automation (`state pause`), run `state doctor`, and expect drift for files published after the backup. `junk backup` remains separate for portable junk knowledge.
 
-`junk backup DIR` (no lock, any time) writes the decisions with their history, the acts, the sightings and the watermarks into a new `junk-<time>` folder in DIR; `junk_decision_embedding` is excluded. A new database regains them with `junk restore DIR/junk-<time>`, run first, before any part (a part's baseline fills the decisions, and restore needs every junk table empty), by the program that wrote the backup or a later one (each table must have the backup's columns; a later program's steps that rewrite junk rows do not reach the restored rows):
+`junk backup DIR` (no lock, any time) writes the decisions with their history, the acts, the sightings and the watermarks into a new `junk-<time>` folder in DIR; `embedding` is excluded. A new database regains them with `junk restore DIR/junk-<time>`, run first, before any part (a part's baseline fills the decisions, and restore needs every junk table empty), by the program that wrote the backup or a later one (each table must have the backup's columns; a later program's steps that rewrite junk rows do not reach the restored rows):
 
 ```bash
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m manga_pipeline.cli junk restore /backups/junk-20261125-120000 )
 ```
 
-If `junk.ml_model` is set, run `scripts/backfill_junk_embeddings.py` right after `junk restore` (before resuming `process`): with fewer than 1,000 rows in `junk_decision_embedding`, `process` treats the ML model as `Unreachable` and skips the `junk` stage (for chapters with an ML-eligible pick to score) until backfill (recommended first) or the next `junk review` fills `junk_decision_embedding`:
+If `junk.ml_model` is set, run `scripts/backfill_junk_embeddings.py` right after `junk restore` (before resuming `process`): with fewer than 1,000 rows in `embedding`, `process` treats the ML model as `Unreachable` and skips the `junk` stage (for chapters with an ML-eligible pick to score) until backfill (recommended first) or the next `junk review` fills `embedding`:
 
 ```bash
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m scripts.backfill_junk_embeddings )

@@ -1287,7 +1287,7 @@ def test_transaction_logs_warning_with_caller_only_when_held_over_10s(tmp_path, 
     assert "12.5s" in warnings[0], f"warning must report the held duration: {warnings[0]}"
 
 
-# ---------------------------------------------------------------- junk redesign schema (step 0200)
+# ---------------------------------------------------------------- junk redesign schema (step 0113)
 
 REDESIGN_TABLES = {
     "scan",

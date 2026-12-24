@@ -132,7 +132,7 @@ WHERE m.images IS NOT NULL AND m.active AND 'no-train' = ANY(m.tags)
 
 _INDEX_DECISIONS_SQL = """
 SELECT id, series_key, nature, determiner, subject, origin, tags, command, found_by,
-       resolves, images, decided_at, written_by, retired_by, superseded_by, active, geometry
+       resolves, images, decided_at, retired_by, superseded_by, active, geometry
 FROM decision
 WHERE active AND determiner <> 'ml' AND nature IN ('content', 'junk', 'contains junk')
 ORDER BY id
@@ -666,7 +666,6 @@ def _to_decision_row(r: db.Row) -> decision_store.DecisionRow:
         resolves=int(r["resolves"]) if r["resolves"] is not None else None,
         images=str(r["images"]) if r["images"] is not None else None,
         decided_at=str(r["decided_at"]),
-        written_by=int(r["written_by"]) if r["written_by"] is not None else None,
         retired_by=int(r["retired_by"]) if r["retired_by"] is not None else None,
         superseded_by=int(r["superseded_by"]) if r["superseded_by"] is not None else None,
         active=bool(r["active"]),

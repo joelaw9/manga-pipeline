@@ -433,3 +433,135 @@ def test_journal_path_guard_ml_blocked_secondary_supersede_and_tag_clear(tmp_pat
         assert row_c is not None
         assert row_c.tags == ()
         assert row_c.decided_at == orig_ts
+
+
+@budget(load="db")
+def test_journal_multi_key_human_protection_changed_since_and_atomic_images(tmp_path: Path) -> None:
+    dst_cfg = adopted(tmp_path / "dst")
+    src_dec = tmp_path / "src_dec"
+    dst_dec = tmp_path / "dst_dec"
+    (src_dec / "f1").mkdir(parents=True)
+    (src_dec / "f1" / "unit.png").write_bytes(b"png-1")
+    (src_dec / "f1" / "info.json").write_text('{"text": "hi"}', encoding="utf-8")
+
+    # Pre-seed a stale .part dir to verify atomic recovery.
+    stale_part = dst_dec / "f1.part"
+    stale_part.mkdir(parents=True)
+    (stale_part / "junk.tmp").write_bytes(b"stale")
+
+    with closing(db.connect(dst_cfg)) as dst:
+        # Secondary key (SIG_B) is owned by human after baseline_at.
+        _upsert(
+            dst,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="content",
+                determiner="human",
+                decided_at="2026-12-22T00:00:00Z",
+                keys=(decision_store.KeySpec("signature", SIG_B),),
+            ),
+        )
+        # Non-human journal entry shares SIG_B as secondary key -> must be protected, not superseded.
+        j_protect = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "junk",
+                    "determiner": "claude",
+                    "decided_at": "2026-12-21T12:00:00Z",
+                    "images": "f1",
+                    "keys": [
+                        {"key_kind": "signature", "key_value": SIG_A, "unit_height": None},
+                        {"key_kind": "signature", "key_value": SIG_B, "unit_height": None},
+                    ],
+                }
+            ],
+        }
+        rep_p = junk_journal.replay_journal(
+            dst,
+            j_protect,
+            options=junk_journal.ReplayOptions(
+                decided_src=src_dec,
+                decided_dst=dst_dec,
+                overwrite_human=False,
+                baseline_at="2026-12-20T00:00:00Z",
+            ),
+        )
+        assert rep_p.applied == 0
+        assert rep_p.skipped == 1
+        assert len(rep_p.human_protected) == 1
+        assert rep_p.human_protected[0].key_value == SIG_B
+        assert len(rep_p.changed_since) == 1
+        assert decision_store.active_on(dst, "S", "signature", SIG_A) is None
+        human_b = decision_store.active_on(dst, "S", "signature", SIG_B)
+        assert human_b is not None
+        assert human_b.determiner == "human"
+
+        # Replay fresh entry with image copy, then delete dst image to simulate crash-after-DB-commit rerun.
+        j_ok = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "junk",
+                    "determiner": "claude",
+                    "decided_at": "2026-12-21T12:00:00Z",
+                    "images": "f1",
+                    "keys": [{"key_kind": "signature", "key_value": SIG_C, "unit_height": None}],
+                }
+            ],
+        }
+        rep1 = junk_journal.replay_journal(
+            dst,
+            j_ok,
+            options=junk_journal.ReplayOptions(
+                decided_src=src_dec, decided_dst=dst_dec, baseline_at="2026-12-20T00:00:00Z"
+            ),
+        )
+        assert rep1.applied == 1
+        assert not stale_part.exists()
+        assert (dst_dec / "f1" / "unit.png").read_bytes() == b"png-1"
+
+        # Delete copied folder to simulate crash after DB commit before image copy; Run 2 recovers folder.
+        (dst_dec / "f1" / "unit.png").unlink()
+        (dst_dec / "f1" / "info.json").unlink()
+        (dst_dec / "f1").rmdir()
+        rep2 = junk_journal.replay_journal(
+            dst,
+            j_ok,
+            options=junk_journal.ReplayOptions(
+                decided_src=src_dec, decided_dst=dst_dec, baseline_at="2026-12-20T00:00:00Z"
+            ),
+        )
+        assert rep2.applied == 0
+        assert rep2.skipped == 1
+        assert rep2.changed_since == ()
+        assert (dst_dec / "f1" / "unit.png").read_bytes() == b"png-1"
+
+        # Differing existing bytes refuse before any DB write.
+        (dst_dec / "f1" / "unit.png").write_bytes(b"CORRUPT")
+        with pytest.raises(RuntimeError, match="differs byte-for-byte"):
+            junk_journal.replay_journal(dst, j_ok, decided_src=src_dec, decided_dst=dst_dec)
+
+
+@budget(load="pure")
+def test_filter_delta_keeps_only_decide_entries_since_cutoff() -> None:
+    full = {
+        "version": junk_journal.JOURNAL_VERSION,
+        "exported_at": "2026-12-23T00:00:00Z",
+        "entries": [
+            {"op": "decide", "decided_at": "2026-12-20T23:59:59Z", "series_key": "S"},
+            {"op": "decide", "decided_at": "2026-12-21T00:00:00Z", "series_key": "S"},
+            {"op": "retire", "series_key": "S", "keys": []},
+        ],
+    }
+    delta = junk_journal.filter_delta(full, since_decided_at="2026-12-21", baseline_at="2026-12-20T00:00:00Z")
+    assert delta["baseline_at"] == "2026-12-20T00:00:00Z"
+    assert delta["since_decided_at"] == "2026-12-21"
+    entries = delta["entries"]
+    assert isinstance(entries, list)
+    assert len(entries) == 1
+    assert entries[0] == {"op": "decide", "decided_at": "2026-12-21T00:00:00Z", "series_key": "S"}

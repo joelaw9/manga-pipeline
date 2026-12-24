@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.junk.convert_decisions` (Phase 2.3)."""
+"""Tests for `scripts.convert_decisions` (Phase 2.3)."""
 
 import json
 from contextlib import closing
@@ -8,7 +8,8 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import db, images
-from manga_pipeline.junk import badges, convert_decisions, keys, marks
+from manga_pipeline.junk import badges, marks
+from scripts import convert_decisions
 
 from tests.builders import WinFileNotFoundError, one, site_cfg
 from tests.timing import budget
@@ -257,7 +258,7 @@ def test_convert_handles_all_kinds_drops_tags_wordings_and_rerun_idempotency(tmp
         wh = one(
             conn, "SELECT unit_height FROM decision_key WHERE decision_id = %s AND key_kind = 'wording'", (d_block,)
         )
-        assert wh == keys.normalize_height(200, 500)
+        assert wh == convert_decisions.normalize_height(200, 500)
         assert isinstance(wh, int)
         # Re-signed band matches images.signature(band_img)
         assert one(
@@ -479,11 +480,72 @@ def test_convert_fail_fast_and_info_unreadable_and_shared_band_wording(tmp_path)
 
         with db.transaction(conn):
             d_ml = _insert_legacy(conn, kind="block", key=SIG_D, decider="ml", mixed_note="oops")
-        with pytest.raises(ValueError, match="mixed_note"):
+        with pytest.raises(ValueError, match="ml decisions must be 'junk'"):
             convert_decisions.convert(conn, decided, io_workers=1)
         with db.transaction(conn):
             conn.execute("DELETE FROM junk_decision WHERE id = %s", (d_ml,))
             conn.execute("ALTER TABLE junk_decision DROP CONSTRAINT junk_decision_kind_check")
             _insert_legacy(conn, kind="mystery", key=SIG_E)
         with pytest.raises(ValueError, match="unknown legacy"):
+            convert_decisions.convert(conn, decided, io_workers=1)
+
+
+@budget(load="pure")
+def test_normalize_height_scales_and_validates():
+    assert convert_decisions.normalize_height(300, 1000) == 300, "1000 px canvas width is identity"
+    assert convert_decisions.normalize_height(150, 500) == 300, "500 px canvas scales up 2x to 1000 px width"
+    assert convert_decisions.normalize_height(1, 5000) == 1, "positive height clamps at minimum 1 row"
+    with pytest.raises(ValueError, match="rows"):
+        convert_decisions.normalize_height(0, 1000)
+    bool_rows = True
+    with pytest.raises(ValueError, match="rows"):
+        convert_decisions.normalize_height(bool_rows, 1000)
+    with pytest.raises(ValueError, match="canvas_width"):
+        convert_decisions.normalize_height(100, 0)
+
+
+@budget(load="db")
+def test_convert_folders_missing_ml_guard_wording_conflict_and_on_commit(tmp_path):
+    cfg = site_cfg(tmp_path)
+    decided = tmp_path / "decided"
+    _write_decided(decided, "f-present", _textured_image(500, 200, seed=51), text="First Valid Wording Text")
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            d_present = _insert_legacy(conn, kind="block", key=SIG_A, images_folder="f-present")
+            _insert_legacy(conn, kind="block", key=SIG_B, images_folder="f-missing")
+
+        # on_commit exception rolls back the entire conversion transaction atomically.
+        def _boom(_c):
+            msg = "simulated on_commit crash"
+            raise RuntimeError(msg)
+
+        with pytest.raises(RuntimeError, match="simulated on_commit crash"):
+            convert_decisions.convert(conn, decided, io_workers=1, on_commit=_boom)
+        assert one(conn, "SELECT count(*) FROM decision") == 0
+
+        # Clean rerun commits and invokes on_commit inside the tx; tracks missing folder count.
+        seen = []
+        rep = convert_decisions.convert(
+            conn, decided, io_workers=1, on_commit=lambda c: seen.append(one(c, "SELECT count(*) FROM decision"))
+        )
+        assert rep.folders_missing == 1
+        assert seen == [2]
+
+        # Pre-insert wording conflict raises RuntimeError instead of UniqueViolation.
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE decision_key SET key_value = 'completely different wording text' "
+                "WHERE decision_id = %s AND key_kind = 'wording'",
+                (d_present,),
+            )
+        with pytest.raises(RuntimeError, match="wording key conflict"):
+            convert_decisions.convert(conn, decided, io_workers=1)
+
+        # ML content decision guard refuses non-junk ML rows.
+        with db.transaction(conn):
+            conn.execute("DELETE FROM junk_decision")
+            conn.execute("DELETE FROM decision_key")
+            conn.execute("DELETE FROM decision")
+            _insert_legacy(conn, kind="block", key=SIG_C, decider="ml", verdict="keep")
+        with pytest.raises(ValueError, match="ml decisions must be 'junk'"):
             convert_decisions.convert(conn, decided, io_workers=1)

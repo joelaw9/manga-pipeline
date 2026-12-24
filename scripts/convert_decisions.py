@@ -1,5 +1,8 @@
 """Rerunnable read-only-source converter from legacy junk_* tables to the redesign knowledge tables (Phase 2.3).
 
+Precondition: target tables (`act_row`, `decision_key`, `decision`, `act`, `sighting`, `repeating_key`, `embedding`)
+must be empty before first conversion (rerun on an already-converted database is idempotent when the source matches).
+
 Implements Decisions 2.1-2.7 of `agent-workspace/junk-redesign/phase2/plan.md`:
 - Drops global rows (D36/D60), `frame`, `cut`, `probe` (D35/D37), `band` without usable `unit.png`, and unsignable
   `block`/`piece`/`page` rows.
@@ -19,7 +22,7 @@ import json
 import logging
 import stat
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +32,7 @@ from PIL import Image, UnidentifiedImageError
 
 from manga_pipeline import db, errors, images
 from manga_pipeline.db import sql
-from manga_pipeline.junk import badges, keys, marks
+from manga_pipeline.junk import badges, keys, marks, ocr
 
 if TYPE_CHECKING:
     from manga_pipeline.replies import Json
@@ -43,7 +46,21 @@ KEPT_TAGS = ("no-train", "reviewed")
 NO_TRAIN = "no-train"
 REVIEWED = "reviewed"
 DEFAULT_IO_WORKERS = 16
+NORMALIZED_WIDTH = ocr.WIDTH
 _DROP_BY_KIND: dict[str, str] = {"frame": "frame", "cut": "legacy_cut", "probe": "probe"}
+
+
+def _check_positive(name: str, value: int) -> None:
+    if isinstance(value, bool) or value <= 0:
+        msg = f"{name} must be a positive integer, got {value!r}"
+        raise ValueError(msg)
+
+
+def normalize_height(rows: int, canvas_width: int) -> int:
+    """Scale a unit's row height to `NORMALIZED_WIDTH` px width (minimum 1, banker's rounding via `round`)."""
+    _check_positive("rows", rows)
+    _check_positive("canvas_width", canvas_width)
+    return max(1, round(rows * NORMALIZED_WIDTH / canvas_width))
 
 
 class ConflictRecord(NamedTuple):
@@ -71,6 +88,7 @@ class ConversionReport(NamedTuple):
     wordings_added: int
     wordings_nul_skipped: int
     info_unreadable: int
+    folders_missing: int
     collisions: int
     conflicts: tuple[ConflictRecord, ...]
     watermarks_dropped: int
@@ -116,6 +134,7 @@ class _FolderData(NamedTuple):
     unit_height: int | None
     wording_nul: bool
     info_unreadable: bool
+    folder_missing: bool
 
 
 @dataclass
@@ -208,14 +227,45 @@ def _read_wording(folder_path: Path, known_size: tuple[int, int] | None) -> tupl
         return None, None, False, unreadable
     size = _read_unit_size(folder_path / "unit.png") if known_size is None else known_size
     if size is not None and size[0] > 0 and size[1] > 0:
-        return cand, keys.normalize_height(size[1], size[0]), False, unreadable
+        return cand, normalize_height(size[1], size[0]), False, unreadable
     return None, None, False, unreadable
 
 
 def _load_folder(decided_root: Path, folder: str, need: _FolderNeed) -> _FolderData:
     folder_path = decided_root / folder
+    try:
+        folder_path.stat()
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        band_drop = "band_missing_image" if need.need_band_sig else None
+        return _FolderData(
+            band_sig=None,
+            band_drop=band_drop,
+            band_size=None,
+            wording=None,
+            unit_height=None,
+            wording_nul=False,
+            info_unreadable=False,
+            folder_missing=True,
+        )
+    except OSError as e:
+        if errors.is_share_error(e):
+            raise
+        log.warning("convert_decisions: unreadable folder %s: %s", folder_path, e)
+        band_drop = "band_missing_image" if need.need_band_sig else None
+        return _FolderData(
+            band_sig=None,
+            band_drop=band_drop,
+            band_size=None,
+            wording=None,
+            unit_height=None,
+            wording_nul=False,
+            info_unreadable=True,
+            folder_missing=False,
+        )
     band_sig: str | None = None
-    band_drop: str | None = None
+    band_drop = None
     band_size: tuple[int, int] | None = None
     if need.need_band_sig:
         band_sig, band_drop, band_size = read_band_sig(folder_path / "unit.png")
@@ -225,7 +275,16 @@ def _load_folder(decided_root: Path, folder: str, need: _FolderNeed) -> _FolderD
     info_unreadable = False
     if need.need_wording and not (need.need_band_sig and band_drop == "band_missing_image"):
         wording, unit_height, wording_nul, info_unreadable = _read_wording(folder_path, band_size)
-    return _FolderData(band_sig, band_drop, band_size, wording, unit_height, wording_nul, info_unreadable)
+    return _FolderData(
+        band_sig=band_sig,
+        band_drop=band_drop,
+        band_size=band_size,
+        wording=wording,
+        unit_height=unit_height,
+        wording_nul=wording_nul,
+        info_unreadable=info_unreadable,
+        folder_missing=False,
+    )
 
 
 def _initial_drop_reason(row: _LegacyDecision) -> str | None:
@@ -348,14 +407,14 @@ def _fetch_folders(decided_root: Path, needs: dict[str, _FolderNeed], io_workers
 
 def _nature_and_tags(row: _LegacyDecision) -> tuple[str, list[str]]:
     if row.mixed_note is not None:
-        if row.decider == "ml":
-            msg = f"legacy ml decision {row.id} has mixed_note; cannot convert to contains junk"
-            raise ValueError(msg)
         nature = "contains junk"
     elif row.verdict == "junk":
         nature = "junk"
     else:
         nature = "content"
+    if row.decider == "ml" and nature != "junk":
+        msg = f"legacy ml decision {row.id} has nature {nature!r}; ml decisions must be 'junk'"
+        raise ValueError(msg)
     tags = [t for t in KEPT_TAGS if t in row.tags and not (t == NO_TRAIN and row.decider == "ml")]
     return nature, tags
 
@@ -655,7 +714,11 @@ def _verify_matches(conn: db.Connection) -> None:
         if diffs:
             problems.append(f"{table} value drift ({diffs} row(s))")
     if problems:
-        msg = "conversion target tables do not match legacy source: " + "; ".join(problems)
+        msg = (
+            "conversion target tables do not match legacy source "
+            "(ensure act_row, decision_key, decision, act, sighting, repeating_key, embedding are empty "
+            "before first conversion): " + "; ".join(problems)
+        )
         raise RuntimeError(msg)
 
 
@@ -675,7 +738,27 @@ def _advance_sequences(conn: db.Connection) -> None:
         conn.execute("SELECT setval(%s, %s, true)", (seq_name, target))
 
 
-def _write_all(conn: db.Connection, prepared: _PreparedWrite) -> dict[str, int]:
+def _check_wording_conflicts(conn: db.Connection) -> None:
+    rows = conn.execute(
+        """SELECT c.decision_id, t.key_value, c.key_value
+        FROM _conv_key c
+        JOIN decision_key t ON t.decision_id = c.decision_id AND t.key_kind = 'wording'
+        WHERE c.key_kind = 'wording' AND md5(t.key_value) <> md5(c.key_value)
+        ORDER BY c.decision_id
+        LIMIT 10"""
+    ).fetchall()
+    if rows:
+        sample = "; ".join(f"decision {int(r[0])}: existing={r[1]!r} vs incoming={r[2]!r}" for r in rows)
+        msg = f"wording key conflict with existing decision_key row(s): {sample}"
+        raise RuntimeError(msg)
+
+
+def _write_all(
+    conn: db.Connection,
+    prepared: _PreparedWrite,
+    *,
+    on_commit: Callable[[db.Connection], None] | None = None,
+) -> dict[str, int]:
     kept_acts, drafts, kept_act_rows, kept_watermarks = prepared
     inserted: dict[str, int] = {}
     with db.transaction(conn):
@@ -777,6 +860,7 @@ def _write_all(conn: db.Connection, prepared: _PreparedWrite) -> dict[str, int]:
             FROM _conv_decision ORDER BY id
             ON CONFLICT (id) DO NOTHING"""
         ).rowcount
+        _check_wording_conflicts(conn)
         # Targeted strictly at decision_key_per_decision so any unexpected active-unit clash fails loudly.
         inserted["decision_key"] = conn.execute(
             """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value, unit_height)
@@ -822,11 +906,24 @@ def _write_all(conn: db.Connection, prepared: _PreparedWrite) -> dict[str, int]:
         if keyless:
             msg = f"conversion produced {keyless} keyless decision(s)"
             raise RuntimeError(msg)
+        if on_commit is not None:
+            on_commit(conn)
     return inserted
 
 
-def convert(conn: db.Connection, decided_root: Path, *, io_workers: int = DEFAULT_IO_WORKERS) -> ConversionReport:
-    """Convert legacy `junk_*` knowledge into the redesign knowledge tables without writing legacy tables."""
+def convert(
+    conn: db.Connection,
+    decided_root: Path,
+    *,
+    io_workers: int = DEFAULT_IO_WORKERS,
+    on_commit: Callable[[db.Connection], None] | None = None,
+) -> ConversionReport:
+    """Convert legacy `junk_*` knowledge into the redesign knowledge tables without writing legacy tables.
+
+    Target tables (`act_row`, `decision_key`, `decision`, `act`, `sighting`, `repeating_key`, `embedding`) should be
+    empty before first conversion; rerunning against the same legacy source is idempotent. If `on_commit` is given, it
+    runs inside the single write transaction immediately before `COMMIT`.
+    """
     if io_workers <= 0:
         msg = f"io_workers must be positive, got {io_workers}"
         raise ValueError(msg)
@@ -860,11 +957,12 @@ def convert(conn: db.Connection, decided_root: Path, *, io_workers: int = DEFAUL
     band_resigned = sum(1 for d in drafts.values() if d.was_band_resigned)
     wordings_added = sum(1 for d in drafts.values() if d.wording is not None)
     info_unreadable = sum(1 for fd in folder_data.values() if fd.info_unreadable)
+    folders_missing = sum(1 for fd in folder_data.values() if fd.folder_missing)
     kept_acts, kept_act_rows = _close_acts(acts, act_rows, drafts)
     kept_watermarks, watermarks_dropped = _filter_watermarks(watermarks)
 
     t_db0 = time.monotonic()
-    inserted = _write_all(conn, _PreparedWrite(kept_acts, drafts, kept_act_rows, kept_watermarks))
+    inserted = _write_all(conn, _PreparedWrite(kept_acts, drafts, kept_act_rows, kept_watermarks), on_commit=on_commit)
     db_s = time.monotonic() - t_db0
     total_s = time.monotonic() - t0
     return ConversionReport(
@@ -876,6 +974,7 @@ def convert(conn: db.Connection, decided_root: Path, *, io_workers: int = DEFAUL
         wordings_added=wordings_added,
         wordings_nul_skipped=wordings_nul_skipped,
         info_unreadable=info_unreadable,
+        folders_missing=folders_missing,
         collisions=collisions,
         conflicts=tuple(conflicts),
         watermarks_dropped=watermarks_dropped,

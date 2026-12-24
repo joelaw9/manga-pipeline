@@ -1,4 +1,4 @@
-"""Redesigned question store (Phase 5.1; `manga_pipeline/junk/question_store.py`, schema step `0201_question_meta.sql`).
+"""Redesigned question store (Phase 5.1; `manga_pipeline/junk/question_store.py`, schema step `0113_junk_redesign.sql`).
 
 Covers `open_or_join` (exact, near signature/template, monotonic `meta` merge, `question_open_unit` safety), `is_open`
 (including D18 guard and Option A `extra_keys`/`spot_reps`), `waited_on`, JSON validators, image rendering, `cleanup`

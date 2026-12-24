@@ -392,7 +392,6 @@ def _drow(i, series, nature, *, images=None):
         resolves=None,
         images=images,
         decided_at="2026-01-01",
-        written_by=None,
         retired_by=None,
         superseded_by=None,
         active=True,

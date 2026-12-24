@@ -116,7 +116,6 @@ class DecisionRow(NamedTuple):
     resolves: int | None
     images: str | None
     decided_at: str
-    written_by: int | None
     retired_by: int | None
     superseded_by: int | None
     active: bool
@@ -357,17 +356,16 @@ def _row_from_db(raw: db.Row) -> DecisionRow:
         resolves=None if raw[9] is None else int(raw[9]),
         images=None if raw[10] is None else str(raw[10]),
         decided_at=str(raw[11]),
-        written_by=None if raw[12] is None else int(raw[12]),
-        retired_by=None if raw[13] is None else int(raw[13]),
-        superseded_by=None if raw[14] is None else int(raw[14]),
-        active=bool(raw[15]),
-        geometry=None if raw[16] is None else str(raw[16]),
+        retired_by=None if raw[12] is None else int(raw[12]),
+        superseded_by=None if raw[13] is None else int(raw[13]),
+        active=bool(raw[14]),
+        geometry=None if raw[15] is None else str(raw[15]),
     )
 
 
 _DECISION_COLS = (
     "id, series_key, nature, determiner, subject, origin, tags, command, found_by,"
-    " resolves, images, decided_at, written_by, retired_by, superseded_by, active, geometry"
+    " resolves, images, decided_at, retired_by, superseded_by, active, geometry"
 )
 
 

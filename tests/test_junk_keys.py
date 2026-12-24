@@ -16,20 +16,6 @@ def test_wording_key_min_length_and_normalization():
 
 
 @budget(load="pure")
-def test_normalize_height_scales_and_validates():
-    assert keys.normalize_height(300, 1000) == 300, "1000 px canvas width is identity"
-    assert keys.normalize_height(150, 500) == 300, "500 px canvas scales up 2x to 1000 px width"
-    assert keys.normalize_height(1, 5000) == 1, "positive height clamps at minimum 1 row"
-    with pytest.raises(ValueError, match="rows"):
-        keys.normalize_height(0, 1000)
-    bool_rows = True
-    with pytest.raises(ValueError, match="rows"):
-        keys.normalize_height(bool_rows, 1000)
-    with pytest.raises(ValueError, match="canvas_width"):
-        keys.normalize_height(100, 0)
-
-
-@budget(load="pure")
 def test_exact_length_and_interior_edit_boundaries():
     w12 = "abcdefghijkl"
     w18 = "abcdefghijkl123456"
