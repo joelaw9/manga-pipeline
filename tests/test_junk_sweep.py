@@ -314,7 +314,8 @@ def test_sweep_strip_cut_template_reports_removed_rows_without_paint_sheet(world
 
 
 @budget(load="db", seconds=10)
-def test_sweep_unusable_missing_unreadable_empty_and_cli(world, tmp_path, capsys):
+def test_sweep_unusable_missing_unreadable_empty_and_cli(world, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(workflow, "_is_windows", lambda: True)
     sid = _create_series(world, PAGE_SERIES, page_aspect=[1.4])
     fid_unusable = _add_file(world, sid, PAGE_SERIES, None, number="1", library_path="library/SweepPages/Ch:1.cbz")
     fid_missing = _add_file(world, sid, PAGE_SERIES, None, number="2")
