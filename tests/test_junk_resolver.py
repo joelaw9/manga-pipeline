@@ -1,0 +1,450 @@
+"""PR 7.3 tests: `resolver_store`, `resolve_run`, `--file` geometry fallback, and resolver guards."""
+
+import copy
+import io
+import json
+import os
+import sys
+import zipfile
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from manga_pipeline import cli, config, db, edit, images, workflow
+from manga_pipeline.junk import (
+    blank,
+    cut,
+    decision_store,
+    dossier_store,
+    inspect_pages,
+    marks,
+    ocr,
+    question_store,
+    resolve_run,
+    resolver_store,
+    review_run,
+)
+
+from tests.builders import config_file
+from tests.test_junk_stage import Site
+from tests.timing import budget
+
+
+def _cbz_bytes(arrays):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for i, arr in enumerate(arrays):
+            img = io.BytesIO()
+            Image.fromarray(arr).save(img, format="PNG")
+            z.writestr(f"{i:03d}.png", img.getvalue())
+    return buf.getvalue()
+
+
+def _banner_page(height=1200, width=400, *, y=100, banner_h=80):
+    page = np.full((height, width, 3), 255, np.uint8)
+    by0, by1 = y + 10, y + banner_h - 10
+    page[by0 : by0 + 14, 100:300] = 15
+    page[by1 - 14 : by1, 120:280] = 50
+    page[by0:by1, 100:114] = 15
+    page[by0:by1, 286:300] = 30
+    page[by0:by1, 175:195] = 65
+    return page
+
+
+def _badge_page(height=600, width=400, *, box=(20, 20, 60, 60)):
+    page = np.full((height, width, 3), 255, np.uint8)
+    x0, y0, x1, y1 = box
+    page[y0:y1, x0:x1] = (200, 30, 30)
+    page[y0 + 8 : y1 - 8, x0 + 8 : x1 - 8] = (240, 220, 40)
+    page[y0 + 15 : y1 - 15, x0 + 15 : x1 - 15] = (30, 30, 180)
+    return page
+
+
+def _sig_with_flip(base_sig, bits=1):
+    tiles, aspect = base_sig
+    flipped = tiles[0] ^ ((1 << bits) - 1)
+    return images.sig_to_str(((flipped, *tiles[1:]), aspect))
+
+
+def _spot_template(rgb_val, *, size=(20, 20)):
+    h, w = size
+    rgb = np.full((h, w, 3), rgb_val, np.uint8)
+    mask = np.ones((h, w), dtype=bool)
+    return marks.Template(rgb, mask)
+
+
+def _seed_series_and_file(conn, cfg, series_key="Alpha", *, cbz_data=None, joined_parts=None):
+    conn.execute(
+        "INSERT INTO series (name, rules_key, folder, origin, status) VALUES (%s, %s, %s, 'kavita', 'ok')",
+        (series_key, series_key, series_key),
+    )
+    sid = int(db.one_row(conn, "SELECT id FROM series WHERE rules_key = %s", (series_key,))[0])
+    conn.execute("INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (sid,))
+    lib_root = config.abs_path(cfg["paths"]["library"]) / series_key
+    lib_root.mkdir(parents=True, exist_ok=True)
+    lib_path = lib_root / "ch001.cbz"
+    if cbz_data is not None:
+        lib_path.write_bytes(cbz_data)
+    stored = config.to_stored(cfg, lib_path)
+    identity = json.dumps(["", None, None, "1", ""])
+    row = db.one_row(
+        conn,
+        """INSERT INTO published_file (series_id, identity, library_path, state, origin, original, joined_parts)
+           VALUES (%s, %s, %s, 'confirmed', 'pipeline', NULL, %s) RETURNING id""",
+        (sid, identity, stored, joined_parts),
+    )
+    return sid, int(row[0]), lib_path
+
+
+def _seed_dossier_with_kept(conn, series_key, pf_id, key_kind, key_value, **opts: Any):
+    nature = str(opts.get("nature", "contains junk"))
+    draft = dossier_store.DossierDraft(
+        series_key=series_key,
+        chapter_id=opts.get("chapter_id"),
+        content_digest="abc123",
+        decided_at=db.now(conn),
+        rounds=1,
+        units=1,
+        proposals=1,
+        natures={nature: 1},
+        resolutions={"kept": 1},
+        segment_version=3,
+        ocr_version="v1",
+        document={"edit": {"version": edit.EDIT_VERSION, "ops": []}},
+        judged_units=(
+            dossier_store.JudgedUnitDraft(
+                unit_no=0,
+                key_kind=key_kind,
+                key_value=key_value,
+                nature=nature,
+                determiner=str(opts.get("determiner", "claude")),
+                decision_id=opts.get("decision_id"),
+                resolution="kept",
+                note=str(opts.get("note", "kept for resolver")),
+            ),
+        ),
+    )
+    did = dossier_store.save_dossier(conn, draft)
+    conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, pf_id))
+    return did
+
+
+def _seed_decision(conn, series_key, key_value, *, nature="contains junk", determiner="claude"):
+    at = db.now(conn)
+    act = decision_store.new_act(conn, "seed", at)
+    res = decision_store.upsert(
+        conn,
+        decision_store.DecisionWrite(
+            series_key=series_key,
+            nature=nature,
+            determiner=determiner,
+            decided_at=at,
+            keys=(decision_store.KeySpec("signature", key_value),),
+            command="seed",
+        ),
+        act_id=act,
+    )
+    assert res.decision_id is not None
+    return res.decision_id
+
+
+def _write_exe(folder: Path, name: str, script: Path) -> Path:
+    if os.name == "nt":
+        exe = folder / f"{name}.cmd"
+        exe.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        return exe
+    exe = folder / name
+    exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+    exe.chmod(0o755)
+    return exe
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "lines", lambda _im, _device: [])
+    return Site(tmp_path, monkeypatch)
+
+
+@budget(load="db")
+def test_worklist_near_key_grouping_and_python_attempt_matching(site, monkeypatch):
+    base_sig = images.signature(Image.fromarray(_banner_page()))
+    sig_a = images.sig_to_str(base_sig)
+    sig_b = _sig_with_flip(base_sig, bits=2)  # Hamming distance 2 <= PHASH_THRESHOLD
+    w_a = "subscribe to our discord server for updates"
+    w_b = "subscribe to our discord server for updatess"  # ratio >= 0.8
+    tpl_a = _spot_template((200, 30, 30)).key_text()
+    tpl_b = _spot_template((205, 32, 28)).key_text()
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid, pf1, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
+        _, pf2, _ = _seed_series_and_file(conn, site.cfg, series_key="Beta")
+        conn.execute("UPDATE published_file SET series_id = %s WHERE id = %s", (sid, pf2))
+        ident2 = json.dumps(["", None, None, "2", ""])
+        conn.execute("UPDATE published_file SET identity = %s WHERE id = %s", (ident2, pf2))
+        _seed_series_and_file(conn, site.cfg, series_key="Joined", joined_parts=2)  # junk_dossier NULL: excluded
+
+        _seed_dossier_with_kept(conn, "Alpha", pf1, "signature", sig_a)
+        _seed_dossier_with_kept(conn, "Alpha", pf2, "signature", sig_b)
+        assert len(resolver_store.worklist(conn)) == 1, "near signatures cluster into 1 item"
+
+        # Recording an attempt on sig_b must hide sig_a too (Python near-match, NOT md5 SQL join).
+        resolver_store.record_attempt(conn, "Alpha", "signature", sig_b, "no_safe_geometry")
+        assert resolver_store.worklist(conn) == []
+        all_items = resolver_store.worklist(conn, include_attempted=True)
+        assert len(all_items) == 1
+        assert all_items[0].attempted_current
+        assert all_items[0].last_attempt is not None
+        assert all_items[0].last_attempt.result == "no_safe_geometry"
+
+        # METHOD_VERSION bump re-exposes previously attempted key.
+        monkeypatch.setattr(resolver_store, "METHOD_VERSION", 2)
+        reopened = resolver_store.worklist(conn)
+        assert len(reopened) == 1
+        assert not reopened[0].attempted_current
+        monkeypatch.setattr(resolver_store, "METHOD_VERSION", 1)
+
+        # Wording and spot template near-key matching.
+        conn.execute("DELETE FROM resolver_attempt")
+        _seed_dossier_with_kept(conn, "Alpha", pf1, "wording", w_a)
+        _seed_dossier_with_kept(conn, "Alpha", pf2, "wording", w_b)
+        w_items = resolver_store.worklist(conn)
+        assert len(w_items) == 1
+        assert w_items[0].key_kind == "wording"
+        resolver_store.record_attempt(conn, "Alpha", "wording", w_b, "failed")
+        assert resolver_store.worklist(conn) == []
+
+        conn.execute("DELETE FROM resolver_attempt")
+        _seed_dossier_with_kept(conn, "Alpha", pf1, "template", tpl_a)
+        _seed_dossier_with_kept(conn, "Alpha", pf2, "template", tpl_b)
+        t_items = resolver_store.worklist(conn)
+        assert len(t_items) == 1
+        assert t_items[0].key_kind == "template"
+        resolver_store.record_attempt(conn, "Alpha", "template", tpl_b, "resolved")
+        assert resolver_store.worklist(conn) == []
+
+        # clear_attempt matches near keys too.
+        assert resolver_store.clear_attempt(conn, "Alpha", key_value=tpl_a) == 1
+        assert len(resolver_store.worklist(conn)) == 1
+
+
+@budget(load="db")
+def test_file_fallback_resolver_sheets_guards_and_determiner(site, tmp_path, monkeypatch):
+    banner = _banner_page()
+    badge = _badge_page()
+    data = _cbz_bytes([banner, badge])
+    base_sig = images.signature(Image.fromarray(banner))
+    sig_str = images.sig_to_str(base_sig)
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha", cbz_data=data)
+        dec_ml = _seed_decision(conn, "Alpha", sig_str, nature="junk", determiner="ml")
+        dec_claude = _seed_decision(conn, "Alpha", _sig_with_flip(base_sig, 4), nature="contains junk")
+        _seed_dossier_with_kept(conn, "Alpha", pf_id, "signature", sig_str, chapter_id=None, decision_id=dec_claude)
+
+    resolve_dir = tmp_path / "resolve-session"
+    resolve_id = "res-123"
+    resolver_store.write_scope(
+        resolve_dir,
+        resolve_id,
+        ["Alpha"],
+        [resolver_store.ScopeItem(1, "Alpha", "signature", sig_str, dec_claude)],
+    )
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, resolve_id)
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+
+    # inspect --file writes sheet directly inside MANGA_JUNK_RESOLVE_DIR.
+    ins_lines = inspect_pages.inspect_file(site.cfg, pf_id, 0)
+    ins_sheet = next(line.split("sheet: ", 1)[1] for line in ins_lines if line.startswith("sheet: "))
+    assert Path(ins_sheet).parent == resolve_dir
+
+    # cut --file --seams renders both-sides candidates and writes into MANGA_JUNK_RESOLVE_DIR.
+    seam_lines = cut.seams_sheet(site.cfg, [str(pf_id), "0"], is_file=True)
+    seam_sheet = next(line.split("sheet: ", 1)[1] for line in seam_lines if line.startswith("sheet: "))
+    assert Path(seam_sheet).parent == resolve_dir
+    assert any("candidate top 0:" in line and "| bottom " in line for line in seam_lines)
+
+    # Scope refusal for out-of-scope series.
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, other_pf, _ = _seed_series_and_file(conn, site.cfg, series_key="Other", cbz_data=data)
+    with pytest.raises(workflow.Refused, match="outside resolver session"):
+        inspect_pages.inspect_file(site.cfg, other_pf, None)
+
+    with closing(db.connect(site.cfg)) as conn:
+        # Manual --record refused inside junk resolve for both cut and blank.
+        with pytest.raises(workflow.Refused, match="--record override is refused"):
+            cut.record(site.cfg, conn, cut.parse(f"{pf_id}:0", "90:190", is_file=True), "deadbeefdeadbeef")
+        with pytest.raises(workflow.Refused, match="--record override is refused"):
+            blank.record(
+                site.cfg,
+                conn,
+                blank.parse(f"{pf_id}:1", "20,20,60,60", None, None, blank.BlankOptions(is_file=True)),
+                "deadbeefdeadbeef",
+            )
+
+        # --infill refused for ML decision inside junk resolve.
+        with pytest.raises(workflow.Refused, match="infill is refused for ML"):
+            blank.apply_if_clean(
+                site.cfg,
+                conn,
+                blank.parse(
+                    f"{pf_id}:1",
+                    "20,20,60,60",
+                    None,
+                    None,
+                    blank.BlankOptions(infill=True, resolves=dec_ml, is_file=True),
+                ),
+            )
+
+        # cut --file --apply-if-clean inherits determiner='claude' and records DecidedInfo(chapter=None, file=pf_id).
+        act_id, out_lines = cut.apply_if_clean(
+            site.cfg,
+            conn,
+            cut.parse(f"{pf_id}:0", "90:190", resolves=dec_claude, is_file=True),
+        )
+        assert act_id is not None
+        assert any("cut decision" in line for line in out_lines)
+        dec_row = db.one_row(
+            conn, "SELECT determiner, resolves, images FROM decision WHERE resolves = %s", (dec_claude,)
+        )
+        assert dec_row["determiner"] == "claude"
+        info = question_store.read_info(
+            config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED / dec_row["images"]
+        )
+        assert "chapter" in info
+        assert info["chapter"] is None
+        assert info.get("file") == pf_id
+
+        # blank --file --apply-if-clean works too (defaulting determiner='claude' without --resolves).
+        b_act, _ = blank.apply_if_clean(
+            site.cfg,
+            conn,
+            blank.parse(f"{pf_id}:1", "20,20,60,60", None, None, blank.BlankOptions(is_file=True)),
+        )
+        assert b_act is not None
+
+
+@budget(load="db")
+def test_resolve_run_idle_writes_last_success(site):
+    with closing(db.connect(site.cfg)) as conn:
+        resolve_run.run(site.cfg, conn)
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: nothing to resolve"
+        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+
+
+@budget(load="pure")
+def test_resolve_command_allows_only_resolver_tools(tmp_path):
+    cfg_data: Any = {
+        "junk": {"claude_path": sys.executable, "claude_model": ""},
+        "paths": {"candidates": str(tmp_path / "candidates")},
+    }
+    resolve_dir = tmp_path / "resolve"
+    cmd = resolve_run.command(cfg_data, "junk", resolve_dir)
+    joined = " ".join(cmd)
+    assert "Bash(junk cut *)" in joined
+    assert "Bash(junk blank *)" in joined
+    assert "Bash(junk inspect *)" in joined
+    assert "Bash(junk resolve-record *)" in joined
+    assert "Bash(junk decide" not in joined
+    assert "Bash(junk show" not in joined
+    assert "Bash(junk list" not in joined
+    assert f"Read({review_run.rule_path(resolve_dir)}/**)" in joined
+    assert f"Read({review_run.rule_path(tmp_path / 'candidates' / 'decided')}/**)" in joined
+
+
+@budget(load="subprocess", seconds=20)
+def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_path, caplog):
+    banner = _banner_page()
+    data = _cbz_bytes([banner])
+    sig_str = images.sig_to_str(images.signature(Image.fromarray(banner)))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha", cbz_data=data)
+        dec_id = _seed_decision(conn, "Alpha", sig_str, nature="contains junk", determiner="claude")
+        _seed_dossier_with_kept(conn, "Alpha", pf_id, "signature", sig_str, decision_id=dec_id)
+
+    token = "secret-resolve-token-xyz"  # noqa: S105
+    script = tmp_path / "mock_claude.py"
+    mock_body = "\n".join(
+        [
+            "import json, os, shlex, subprocess, sys",
+            "args = sys.argv[1:]",
+            "allowed = args[args.index('--allowedTools') + 1 : args.index('--add-dir')]",
+            "cut_rule = next(a for a in allowed if a.startswith('Bash(') and ' cut *)' in a)",
+            "prefix = cut_rule[len('Bash(') : -len(' cut *)')]",
+            "env = dict(os.environ)",
+            "assert env.get('MANGA_JUNK_RESOLVE_ID') and env.get('MANGA_JUNK_RESOLVE_DIR')",
+            "assert 'MANGA_JUNK_REVIEW_ID' not in env",
+            "base = shlex.split(prefix)",
+            "boot = (",
+            "    'import runpy, sys; from tests.fakes import convert; '",
+            "    'convert.install(setattr); sys.argv[0]=\"manga_pipeline.cli\"; '",
+            '    \'runpy.run_module("manga_pipeline.cli", run_name="__main__")\'',
+            ")",
+            "cli_base = [base[0], '-c', boot, *base[3:]]",
+            f"cut_cmd = [*cli_base, 'cut', '--file', '{pf_id}:0', '90:190',",
+            f"           '--resolves', '{dec_id}', '--apply-if-clean']",
+            "c1 = subprocess.run(cut_cmd, env=env, capture_output=True, text=True)",
+            "assert c1.returncode == 0, c1.stderr + c1.stdout",
+            "rec_cmd = [*cli_base, 'resolve-record', '1', 'resolved']",
+            "c2 = subprocess.run(rec_cmd, env=env, capture_output=True, text=True)",
+            "assert c2.returncode == 0, c2.stderr + c2.stdout",
+            "reply = {'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 2,",
+            "         'duration_ms': 100, 'usage': {'input_tokens': 1, 'output_tokens': 1},",
+            f"         'result': 'done {token}'}}",
+            "print(json.dumps(reply))",
+        ]
+    )
+    script.write_text(mock_body + "\n", encoding="utf-8")
+    exe = _write_exe(tmp_path, "claude", script)
+
+    cfg = copy.deepcopy(site.cfg)
+    cfg["junk"]["claude_path"] = str(exe)
+    cfg["junk"]["claude_token"] = token
+    cfg_path = config_file(tmp_path, cfg)
+    with caplog.at_level("INFO", logger="manga_pipeline.transcript"), closing(db.connect(cfg)) as conn:
+        resolve_run.run(cfg, conn)
+        assert not (config.abs_path(cfg["paths"]["scratch"]) / resolve_run.SCRATCH).exists()
+        assert db.one_row(conn, "SELECT count(*) FROM decision WHERE resolves = %s", (dec_id,))[0] == 1
+        assert db.one_row(conn, "SELECT result FROM resolver_attempt WHERE series_key = 'Alpha'")[0] == "resolved"
+        assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE status = 'needs_human'")[0] == 0
+    transcript_text = "\n".join(r.getMessage() for r in caplog.records if r.name == "manga_pipeline.transcript")
+    assert "[REDACTED]" in transcript_text
+    assert token not in transcript_text
+
+    # Verify --retry clears the attempt via CLI.
+    assert cli.main(["--config", str(cfg_path), "junk", "resolve", "--retry", str(sid)]) == 0
+    with closing(db.connect(cfg)) as conn:
+        assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0
+
+    # Clean exit without resolve-record automatically records 'failed' without setting needs_human.
+    noop_script = tmp_path / "noop_claude.py"
+    noop_body = (
+        "import json\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'num_turns': 1,"
+        " 'duration_ms': 10, 'usage': {'input_tokens': 1, 'output_tokens': 1}, 'result': 'ok'}))\n"
+    )
+    noop_script.write_text(noop_body, encoding="utf-8")
+    noop_exe = _write_exe(tmp_path, "claude-noop", noop_script)
+    noop_cfg = copy.deepcopy(cfg)
+    noop_cfg["junk"]["claude_path"] = str(noop_exe)
+    with closing(db.connect(noop_cfg)) as conn:
+        resolve_run.run(noop_cfg, conn)
+        assert db.one_row(conn, "SELECT result FROM resolver_attempt WHERE series_key = 'Alpha'")[0] == "failed"
+        assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE status = 'needs_human'")[0] == 0
+
+    # Non-zero exit records error meta, raises ReviewError, and never sets needs_human.
+    assert cli.main(["--config", str(cfg_path), "junk", "resolve", "--retry", str(sid)]) == 0
+    fail_script = tmp_path / "fail_claude.py"
+    fail_script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+    fail_exe = _write_exe(tmp_path, "claude-fail", fail_script)
+    fail_cfg = copy.deepcopy(cfg)
+    fail_cfg["junk"]["claude_path"] = str(fail_exe)
+    with closing(db.connect(fail_cfg)) as conn:
+        with pytest.raises(review_run.ReviewError):
+            resolve_run.run(fail_cfg, conn)
+        assert (workflow.get_meta(conn, "junk-resolve.last_result") or "").startswith("error:")
+        assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE status = 'needs_human'")[0] == 0

@@ -83,6 +83,9 @@ ARGV = {
     "junk audit": ["junk", "audit"],
     "junk restore": ["junk", "restore", "bak"],
     "junk review": ["junk", "review"],
+    "junk resolve": ["junk", "resolve"],
+    "junk resolve-record": ["junk", "resolve-record", "1", "resolved"],
+    "junk worklist": ["junk", "worklist"],
     "source survey": ["source", "survey"],
     "source measure": ["source", "measure", "1"],
     "source search": ["source", "search", "1"],
@@ -101,7 +104,7 @@ ARGV = {
     "state retire-owner": ["state", "retire-owner", "process@old", "--yes"],
     "state doctor": ["state", "doctor"],
 }
-PARTS = ("intake", "process", "export", "junk-review", "source")
+PARTS = ("intake", "process", "export", "junk-review", "junk-resolve", "source")
 LOCKED = ["runtime version", "free disk space", "folder layout", "share folders"]
 PART_CHECKS = [*LOCKED, "share free space", "workflow settings", "share ownership", "fleet version"]
 SOURCE_WRITE_CHECKS = [*PART_CHECKS, "service settings", "naming overrides"]
@@ -230,6 +233,21 @@ SPEC = {
         "junk-review.log",
         [*LOCKED, "workflow settings", "share ownership", "fleet version", "Claude settings", "ML model (review)"],
     ),
+    "junk resolve": (
+        {"junk-resolve", "idle"},
+        "junk-resolve.log",
+        [
+            *LOCKED,
+            "workflow settings",
+            "share ownership",
+            "fleet version",
+            "Claude settings",
+            "scratch space",
+            "OCR device",
+        ],
+    ),
+    "junk resolve-record": (set(), None, []),
+    "junk worklist": (set(), None, []),
     "source survey": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source measure": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source search": (set(), None, ["workflow settings", "service settings"]),
@@ -395,6 +413,7 @@ def test_module_run_writes_the_log(site, tmp_path):
         (["intake"], "intake"),
         (["export"], "export"),
         (["junk", "review"], "junk-review"),
+        (["junk", "resolve"], "junk-resolve"),
         (ARGV["state reset"], "intake"),
         (ARGV["state adopt"], "intake"),
     ],

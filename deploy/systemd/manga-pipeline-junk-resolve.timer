@@ -1,0 +1,10 @@
+[Unit]
+Description=manga-pipeline junk resolve every 10 minutes
+
+[Timer]
+OnCalendar=*:04/10
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

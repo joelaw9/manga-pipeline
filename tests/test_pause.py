@@ -18,7 +18,7 @@ from tests.test_cli import adopt, log_files, make_site, site_cfg
 from tests.timing import budget
 
 UNITS = Path(__file__).parent.parent / "deploy" / "systemd"
-AUTOMATED = {"intake", "process", "export", "junk review", "watch"}
+AUTOMATED = {"intake", "process", "export", "junk review", "junk resolve", "watch"}
 ARGV = {"intake": ["intake"], "process": ["process"], "watch": ["watch"]}
 
 
@@ -251,7 +251,7 @@ def test_status_shows_the_pause(paused):
 
 
 @budget(load="fs")
-@pytest.mark.parametrize("command", [*sorted(AUTOMATED - {"junk review"}), "junk-review"])
+@pytest.mark.parametrize("command", sorted(c.replace(" ", "-") for c in AUTOMATED))
 def test_every_unit_runs_its_command_scheduled(command):
     unit = configparser.ConfigParser(interpolation=None)
     unit.read(UNITS / f"manga-pipeline-{command}.service", encoding="utf-8")
@@ -299,6 +299,24 @@ def test_state_pause_stop_runs_ends_held_part_locks_and_records_stopped(site, ca
     finally:
         intake_conn.close()
         proc_conn.close()
+
+
+@budget(load="db", seconds=2)
+def test_state_pause_stop_runs_stops_junk_resolve(site):
+    """--stop-runs terminates a session holding the junk-resolve run lock and records it as stopped."""
+    adopt(site)
+    cfg = site_cfg(site)
+    with closing(db.connect(cfg)) as setup, db.transaction(setup):
+        workflow.set_meta(setup, "junk-resolve.last_start", "2026-01-01T00:00:00+00:00")
+    res_conn = db.open_database(cfg, builds=False)
+    try:
+        with lock.held(res_conn, cfg, ("junk-resolve",), lock.SHARED, automation=True):
+            assert main(site, "state", "pause", "--stop-runs") == 0
+            with closing(db.connect(cfg)) as check:
+                assert not one(check, db.sql.SQL("SELECT {}").format(lock.held_sql(db.sql.Literal("junk-resolve"))))
+                assert workflow.get_meta(check, "junk-resolve.last_result") == "stopped"
+    finally:
+        res_conn.close()
 
 
 @budget(load="db")

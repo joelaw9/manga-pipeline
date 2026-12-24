@@ -157,6 +157,20 @@ def test_junk_review_s_stall_is_reported(cfg, discord):
 
 
 @budget(load="db")
+def test_junk_resolve_stall_and_error_are_reported(cfg, discord):
+    stamp = succeeded(cfg, "junk-resolve", 48)
+    watch(cfg)
+    assert discord.posts == [stall("junk-resolve", stamp)]
+    discord.posts.clear()
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        workflow.set_meta(conn, "junk-resolve.last_success", ago(conn, 1))
+        workflow.set_meta(conn, "junk-resolve.last_result", "error: claude exited 1")
+    watch(cfg)
+    last_ok = rows(cfg, "SELECT value FROM meta WHERE key = 'junk-resolve.last_success'")[0][0]
+    assert discord.posts == [f"junk-resolve failing (last success: {last_ok}) -> {incidents.RESOLVE_FIX}"]
+
+
+@budget(load="db")
 def test_a_part_that_never_succeeded_is_reported_once_first_start_is_over_24h_old(cfg, discord):
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         first = ago(conn, 50)

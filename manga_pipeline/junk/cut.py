@@ -37,6 +37,7 @@ from manga_pipeline.junk import (
     propose_lookup,
     question_store,
     reach,
+    resolver_store,
     seams,
     segment,
     sheet_draw,
@@ -70,7 +71,7 @@ WHITE = (255, 255, 255)
 
 
 class CutArgs(NamedTuple):
-    """A cut proposal's arguments: chapter, optional native page, row span, optional anchor box, optional resolves."""
+    """A cut proposal's arguments: target id, optional native page, row span, anchor box, resolves, is_file."""
 
     chapter: int
     page: int | None
@@ -78,12 +79,29 @@ class CutArgs(NamedTuple):
     end: int
     box: images.Box | None = None
     resolves: int | None = None
+    is_file: bool = False
 
 
-def _parse_where(where: str) -> tuple[int, int | None]:
+def target_label(target_id: int, *, is_file: bool) -> str:
+    """Return `'file ID'` or `'chapter ID'` for logs and errors."""
+    return f"file {target_id}" if is_file else f"chapter {target_id}"
+
+
+def target_tag(target_id: int, *, is_file: bool) -> str:
+    """Return `'fID'` or `'ID'` for sheet filenames."""
+    return f"f{target_id}" if is_file else str(target_id)
+
+
+def target_info_fields(target_id: int, *, is_file: bool) -> tuple[int | None, int | None]:
+    """Return `(chapter, file)` fields for `DecidedInfo`."""
+    return (None, target_id) if is_file else (target_id, None)
+
+
+def _parse_where(where: str, *, is_file: bool = False) -> tuple[int, int | None]:
     parts = where.split(":")
     if len(parts) > FORM_PARTS or not all(p.isdecimal() for p in parts):
-        msg = f"junk cut takes CHAPTER or CHAPTER:PAGE, got {where!r}"
+        noun = "FILE" if is_file else "CHAPTER"
+        msg = f"junk cut takes {noun} or {noun}:PAGE, got {where!r}"
         raise workflow.Refused(msg)
     return int(parts[0]), int(parts[1]) if len(parts) == FORM_PARTS else None
 
@@ -119,23 +137,26 @@ def parse(
     row_range: str,
     box: str | None = None,
     resolves: int | None = None,
+    *,
+    is_file: bool = False,
 ) -> CutArgs:
-    """Parse `junk cut CHAPTER[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves ID]`; `Refused` otherwise."""
-    chapter, page = _parse_where(where)
+    """Parse `junk cut [--file] ID[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves ID]`; `Refused` otherwise."""
+    chapter, page = _parse_where(where, is_file=is_file)
     start, end = _parse_range_pair(row_range)
     parsed_box = _parse_box(box)
     if resolves is not None and resolves <= 0:
         msg = f"--resolves must be a positive decision id, got {resolves}"
         raise workflow.Refused(msg)
-    return CutArgs(chapter, page, start, end, parsed_box, resolves)
+    return CutArgs(chapter, page, start, end, parsed_box, resolves, is_file=is_file)
 
 
 def command_text(args: CutArgs) -> str:
     """Return the canonical command string recorded on an act."""
+    flag = "--file " if args.is_file else ""
     where = f"{args.chapter}" if args.page is None else f"{args.chapter}:{args.page}"
     box = "" if args.box is None else f" --box {','.join(map(str, args.box))}"
     res = "" if args.resolves is None else f" --resolves {args.resolves}"
-    return f"junk cut {where} {args.start}:{args.end}{box}{res}"
+    return f"junk cut {flag}{where} {args.start}:{args.end}{box}{res}"
 
 
 @contextlib.contextmanager
@@ -149,7 +170,11 @@ def workspace(cfg: config.Config) -> Generator[Path]:
 
 
 def sheet_folder(work: Path) -> Path:
-    """Return where sheets go: the command's scratch `work` folder."""
+    """Return where sheets go: `MANGA_JUNK_RESOLVE_DIR` inside `junk resolve`, else `work`."""
+    if (active := resolver_store.active_resolve()) is not None:
+        dest = active[1]
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest
     work.mkdir(parents=True, exist_ok=True)
     return work
 
@@ -267,24 +292,132 @@ def _build_extracted_canvas(
     return cv, paths, names, sizes
 
 
-def _load_chapter_series(conn: db.Connection, chapter_id: int) -> tuple[db.Row, db.Row, canvas.Layout]:
-    chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
-    if chapter is None:
-        msg = f"no chapter {chapter_id}"
-        raise workflow.Refused(msg)
-    series = db.one_row(
-        conn,
-        "SELECT s.*, sc.layout FROM series s LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s",
-        (chapter["series_id"],),
-    )
+def _published_file_for_chapter(conn: db.Connection, chapter: db.Row) -> db.Row | None:
+    pf_id = chapter["published_file_id"]
+    if pf_id is not None:
+        row = conn.execute(
+            "SELECT id, original, library_path, junk_dossier FROM published_file WHERE id = %s AND state = 'confirmed'",
+            (pf_id,),
+        ).fetchone()
+        if row is not None:
+            return row
+    return conn.execute(
+        """SELECT pf.id, pf.original, pf.library_path, pf.junk_dossier
+           FROM published_file pf
+           JOIN dossier d ON d.id = pf.junk_dossier
+           WHERE pf.state = 'confirmed' AND d.chapter_id = %s
+           ORDER BY pf.id DESC LIMIT 1""",
+        (chapter["id"],),
+    ).fetchone()
+
+
+def load_target(
+    conn: db.Connection,
+    target_id: int,
+    *,
+    is_file: bool,
+    verb: str = "cut",
+) -> tuple[db.Row, db.Row, canvas.Layout, db.Row | None]:
+    """Load `(target_row, series_row, layout, pub_fallback)` for a chapter or confirmed published file."""
+    label = target_label(target_id, is_file=is_file)
+    if is_file:
+        pub = conn.execute(
+            "SELECT * FROM published_file WHERE id = %s AND state = 'confirmed'",
+            (target_id,),
+        ).fetchone()
+        if pub is None:
+            msg = f"no confirmed published file {target_id}"
+            raise workflow.Refused(msg)
+        series = db.one_row(
+            conn,
+            "SELECT s.*, sc.layout FROM series s LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s",
+            (pub["series_id"],),
+        )
+        pub_fallback: db.Row | None = pub
+        target = pub
+    else:
+        chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (target_id,)).fetchone()
+        if chapter is None:
+            msg = f"no chapter {target_id}"
+            raise workflow.Refused(msg)
+        series = db.one_row(
+            conn,
+            "SELECT s.*, sc.layout FROM series s LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s",
+            (chapter["series_id"],),
+        )
+        pub_fallback = _published_file_for_chapter(conn, chapter)
+        target = chapter
     if not series["rules_key"]:
-        msg = f"chapter {chapter_id}: series {series['id']} has no folder yet: cut once it is admitted"
+        msg = f"{label}: series {series['id']} has no folder yet: {verb} once it is admitted"
         raise workflow.Refused(msg)
     if series["layout"] not in ("pages", "strip"):
-        msg = f"chapter {chapter_id}: its series' layout is not decided yet"
+        msg = f"{label}: its series' layout is not decided yet"
         raise workflow.Refused(msg)
+    resolver_store.check_series_in_scope(decision_store.series_key(series))
     layout: canvas.Layout = "strip" if series["layout"] == "strip" else "pages"
-    return chapter, series, layout
+    return target, series, layout, pub_fallback
+
+
+def resolve_target_cbz(
+    cfg: config.Config,
+    target: db.Row,
+    pub_fallback: db.Row | None,
+    *,
+    is_file: bool,
+) -> Path | None:
+    """Resolve local CBZ path for a chapter (download/retention, else pub fallback) or published file."""
+    if is_file:
+        return _published_cbz(cfg, target)
+    cbz = _chapter_cbz(cfg, target)
+    if cbz is not None:
+        return cbz
+    return None if pub_fallback is None else _published_cbz(cfg, pub_fallback)
+
+
+def check_target_state(
+    conn: db.Connection,
+    target_id: int,
+    expected: db.Row,
+    given: str,
+    *,
+    is_file: bool,
+) -> None:
+    """Verify the target row has not changed between proposal and commit."""
+    if is_file:
+        pf = conn.execute(
+            "SELECT library_path, junk_dossier, state FROM published_file WHERE id = %s",
+            (target_id,),
+        ).fetchone()
+        if (
+            pf is None
+            or pf["state"] != "confirmed"
+            or pf["library_path"] != expected["library_path"]
+            or pf["junk_dossier"] != expected["junk_dossier"]
+        ):
+            msg = f"stale: file {target_id} changed since digest {given} was proposed"
+            raise workflow.Refused(msg)
+        return
+    ch = conn.execute("SELECT content_digest FROM chapter WHERE id = %s", (target_id,)).fetchone()
+    if ch is None or ch["content_digest"] != expected["content_digest"]:
+        msg = f"stale: chapter {target_id} changed since digest {given} was proposed"
+        raise workflow.Refused(msg)
+
+
+def resolve_determiner(conn: db.Connection, resolves: int | None) -> str:
+    """Return `'human'` outside `junk resolve`; inside it inherit `--resolves`'s determiner (else `'claude'`)."""
+    if resolver_store.active_resolve() is None:
+        return "human"
+    if resolves is None:
+        return "claude"
+    target = decision_store.get(conn, resolves)
+    if target is None or not target.active:
+        msg = f"stale: --resolves {resolves} is no longer an active decision"
+        raise workflow.Refused(msg)
+    return target.determiner
+
+
+def _load_chapter_series(conn: db.Connection, chapter_id: int) -> tuple[db.Row, db.Row, canvas.Layout, db.Row | None]:
+    return load_target(conn, chapter_id, is_file=False, verb="cut")
 
 
 # ---------------------------------------------------------------- --seams
@@ -293,7 +426,9 @@ def _load_chapter_series(conn: db.Connection, chapter_id: int) -> tuple[db.Row, 
 def _resolve_seams_target(
     conn: db.Connection,
     args: Sequence[str],
-) -> tuple[db.Row, db.Row, canvas.Layout, str | None]:
+    *,
+    is_file: bool = False,
+) -> tuple[db.Row, db.Row, canvas.Layout, db.Row | None, str | None]:
     if not args or len(args) > SEAM_ARGS_MAX:
         msg = "--seams takes QUESTION_ID, CHAPTER, or CHAPTER PAGE|START:END|head|tail"
         raise workflow.Refused(msg)
@@ -302,6 +437,9 @@ def _resolve_seams_target(
         msg = f"--seams takes a numeric id, got {first!r}"
         raise workflow.Refused(msg)
     ident = int(first)
+    if is_file:
+        pub, ser, layout, fb = load_target(conn, ident, is_file=True, verb="cut")
+        return pub, ser, layout, fb, args[1] if len(args) == SEAM_ARGS_MAX else None
     if len(args) == 1:
         q_rows = question_store.open_by_ids(conn, [ident])
         if q_rows:
@@ -319,10 +457,10 @@ def _resolve_seams_target(
             if waiting is None:
                 msg = f"question {ident} has no waiting chapter"
                 raise workflow.Refused(msg)
-            ch, ser, layout = _load_chapter_series(conn, int(waiting["id"]))
-            return ch, ser, layout, None
-    ch, ser, layout = _load_chapter_series(conn, ident)
-    return ch, ser, layout, args[1] if len(args) == SEAM_ARGS_MAX else None
+            ch, ser, layout, fb = _load_chapter_series(conn, int(waiting["id"]))
+            return ch, ser, layout, fb, None
+    ch, ser, layout, fb = _load_chapter_series(conn, ident)
+    return ch, ser, layout, fb, args[1] if len(args) == SEAM_ARGS_MAX else None
 
 
 def _draw_ruler(draw: ImageDraw.ImageDraw, pg: sheet_draw.SheetPage, y_offset: int = 0) -> None:
@@ -336,46 +474,68 @@ def _draw_ruler(draw: ImageDraw.ImageDraw, pg: sheet_draw.SheetPage, y_offset: i
         draw.text((2, max(0, min(pg.last_text(), y - 6))), str(row + y_offset), fill=BLACK, font=font)
 
 
+class _PagesSheetCtx(NamedTuple):
+    dest: Path
+    target_id: int
+    is_file: bool = False
+
+
 def _draw_pages_seam_sheet(
-    dest: Path,
-    chapter_id: int,
+    ctx: _PagesSheetCtx,
     lp: canvas.CanvasPage,
     cs: seams.CanvasSeams,
     cv: canvas.Canvas,
 ) -> tuple[Path, list[str]]:
+    dest, target_id, is_file = ctx.dest, ctx.target_id, ctx.is_file
     im = Image.fromarray(np.asarray(strip.open_page(lp["path"])))
     scale = min(1.0, SHEET_W / im.width)
     sh = max(1, round(im.height * scale))
     sw = max(1, round(im.width * scale))
     scaled = im.resize((sw, sh))
     pg = sheet_draw.SheetPage(0, lp["h"], scale, sh)
-    sheet = Image.new("RGB", (RULER_W + sw + 220, sh), WHITE)
+    sheet = Image.new("RGB", (RULER_W + sw + 260, sh), WHITE)
     sheet.paste(scaled, (RULER_W, 0))
     draw = ImageDraw.Draw(sheet)
     _draw_ruler(draw, pg)
 
-    lines = [f"chapter {chapter_id} page {lp['page']} ({lp['w']}x{lp['h']} px, native rows):"]
+    label = target_label(target_id, is_file=is_file)
+    tag = target_tag(target_id, is_file=is_file)
+    lines = [f"{label} page {lp['page']} ({lp['w']}x{lp['h']} px, native rows):"]
     top, th, h = lp["top"], lp["th"], lp["h"]
-    clipped_voids = [
-        (max(0, round((max(top, v0) - top) * h / th)), min(h, round((min(top + th, v1) - top) * h / th)))
-        for v0, v1 in cs.voids
-        if th > 0 and v1 > top and v0 < top + th and (min(top + th, v1) - max(top, v0)) < th
-    ]
-    for ny0, ny1 in clipped_voids:
-        if ny1 <= ny0:
-            continue
-        draw.rectangle((RULER_W, pg.y(ny0), RULER_W + sw - 1, pg.bottom(ny1)), outline=BLUE, width=2)
-        lines.append(f"  void {ny0}:{ny1} ({ny1 - ny0} px)")
     if th > 0:
-        found_seams = seams.interior_seams(cv, top, top + th, canvas_seams=cs)
-        for sm in found_seams:
+        clipped_voids = [
+            (max(0, round((max(top, v0) - top) * h / th)), min(h, round((min(top + th, v1) - top) * h / th)))
+            for v0, v1 in cs.voids
+            if v1 > top and v0 < top + th and (min(top + th, v1) - max(top, v0)) < th
+        ]
+        for ny0, ny1 in clipped_voids:
+            if ny1 <= ny0:
+                continue
+            draw.rectangle((RULER_W, pg.y(ny0), RULER_W + sw - 1, pg.bottom(ny1)), outline=BLUE, width=2)
+            lines.append(f"  void {ny0}:{ny1} ({ny1 - ny0} px)")
+            lines.append(f"    candidate top 0:{ny0} ({ny0} px) | bottom {ny1}:{h} ({h - ny1} px)")
+        clipped_gutters = [
+            (max(0, round((max(top, g0) - top) * h / th)), min(h, round((min(top + th, g1) - top) * h / th)))
+            for g0, g1 in cs.gutters
+            if g1 > top and g0 < top + th and (min(top + th, g1) - max(top, g0)) < th
+        ]
+        for ny0, ny1 in clipped_gutters:
+            if ny1 > ny0:
+                draw.rectangle((RULER_W, pg.y(ny0), RULER_W + sw - 1, pg.bottom(ny1)), outline=BLUE, width=1)
+        for sm in seams.interior_seams(cv, top, top + th, canvas_seams=cs):
             ny = max(0, min(h - 1, round((sm["row"] - top) * h / th)))
             y = pg.y(ny)
             draw.line((RULER_W, y, RULER_W + sw - 1, y), fill=ORANGE, width=2)
             kinds = "+".join(sm["kinds"])
             lines.append(f"  seam {kinds} at row {ny} (score {sm['score']:.2f})")
-            draw.text((RULER_W + sw + 4, min(pg.last_text(), y)), f"{kinds} {ny}", fill=ORANGE, font=sheet_draw.font())
-    out = dest / f"seams-{chapter_id}-p{lp['page']}.png"
+            lines.append(f"    candidate top 0:{ny} ({ny} px) | bottom {ny}:{h} ({h - ny} px)")
+            draw.text(
+                (RULER_W + sw + 4, min(pg.last_text(), y)),
+                f"{kinds} {ny} | t 0:{ny} b {ny}:{h}",
+                fill=ORANGE,
+                font=sheet_draw.font(),
+            )
+    out = dest / f"seams-{tag}-p{lp['page']}.png"
     sheet.save(out)
     lines.append(f"sheet: {out}")
     return out, lines
@@ -384,8 +544,9 @@ def _draw_pages_seam_sheet(
 class _StripSheetCtx(NamedTuple):
     cfg: config.Config
     dest: Path
-    chapter_id: int
+    target_id: int
     page_indexes: Sequence[int]
+    is_file: bool = False
 
 
 def _draw_strip_markers(
@@ -403,6 +564,10 @@ def _draw_strip_markers(
         if v1 > a and v0 < b:
             draw.rectangle((RULER_W, pg.y(max(a, v0)), RULER_W + sw - 1, pg.bottom(v1)), outline=BLUE, width=2)
             lines.append(f"  void {v0}:{v1} ({v1 - v0} px)")
+            lines.append(
+                f"    candidate top {a}:{max(a, v0)} ({max(0, v0 - a)} px)"
+                f" | bottom {min(b, v1)}:{b} ({max(0, b - v1)} px)"
+            )
     for g0, g1 in cs.gutters:
         if g1 > a and g0 < b:
             draw.rectangle((RULER_W, pg.y(max(a, g0)), RULER_W + sw - 1, pg.bottom(g1)), outline=BLUE, width=1)
@@ -421,6 +586,9 @@ def _draw_strip_markers(
         kinds = "+".join(sm["kinds"])
         draw.line((RULER_W, y, RULER_W + sw - 1, y), fill=ORANGE, width=1)
         lines.append(f"  seam {kinds} at {sm['row']} (score {sm['score']:.2f})")
+        lines.append(
+            f"    candidate top {a}:{sm['row']} ({sm['row'] - a} px) | bottom {sm['row']}:{b} ({b - sm['row']} px)"
+        )
     return lines
 
 
@@ -432,8 +600,9 @@ def _draw_strip_seam_sheet(
 ) -> tuple[Path, list[str]]:
     cv = seg.cv
     a, b = max(0, window[0]), min(cv.height, window[1])
+    t_label = target_label(ctx.target_id, is_file=ctx.is_file)
     if a >= b:
-        msg = f"chapter {ctx.chapter_id}: empty seam window {a}:{b}"
+        msg = f"{t_label}: empty seam window {a}:{b}"
         raise workflow.Refused(msg)
     scale = min(1.0, SHEET_W / cv.width)
     sh = max(1, round((b - a) * scale))
@@ -445,7 +614,7 @@ def _draw_strip_seam_sheet(
     draw = ImageDraw.Draw(sheet)
     _draw_ruler(draw, pg)
 
-    lines = [f"chapter {ctx.chapter_id} strip rows {a}:{b} (canvas width {cv.width}):"]
+    lines = [f"{t_label} strip rows {a}:{b} (canvas width {cv.width}):"]
     lines.extend(_draw_strip_markers(draw, pg, sw, seg, ctx.page_indexes))
     lines.extend(
         f"  unit {u['id']} ({u['kind']}) {u['rows'][0]}:{u['rows'][1]}"
@@ -459,19 +628,19 @@ def _draw_strip_seam_sheet(
         ctx.cfg["junk"]["ocr_device"],
     )
     lines.extend(f"  credit {cr.start}:{cr.end} roles={','.join(cr.roles)}" for cr in credit_runs)
-    out = ctx.dest / f"seams-{ctx.chapter_id}-{label}.png"
+    out = ctx.dest / f"seams-{target_tag(ctx.target_id, is_file=ctx.is_file)}-{label}.png"
     sheet.save(out)
     lines.append(f"sheet: {out}")
     return out, lines
 
 
 def _seams_pages(
-    dest: Path,
-    chapter_id: int,
+    ctx: _PagesSheetCtx,
     spec: str | None,
     cv: canvas.Canvas,
     cs: seams.CanvasSeams,
 ) -> list[str]:
+    target_id, is_file = ctx.target_id, ctx.is_file
     if spec is None:
         end_pages = [cv.pages[0]] if len(cv.pages) == 1 else [cv.pages[0], cv.pages[-1]]
     elif spec == "head":
@@ -482,7 +651,7 @@ def _seams_pages(
         page_idx = int(spec)
         found = next((p for p in cv.pages if p["page"] == page_idx), None)
         if found is None:
-            msg = f"chapter {chapter_id}: page {page_idx} is no content page"
+            msg = f"{target_label(target_id, is_file=is_file)}: page {page_idx} is no content page"
             raise workflow.Refused(msg)
         end_pages = [found]
     else:
@@ -490,7 +659,7 @@ def _seams_pages(
         raise workflow.Refused(msg)
     out: list[str] = []
     for lp in end_pages:
-        _, lines = _draw_pages_seam_sheet(dest, chapter_id, lp, cs, cv)
+        _, lines = _draw_pages_seam_sheet(ctx, lp, cs, cv)
         out.extend(lines)
     return out
 
@@ -522,27 +691,30 @@ def _seams_strip(
     return out
 
 
-def seams_sheet(cfg: config.Config, args: Sequence[str]) -> list[str]:
-    """Draw seam sheets for a question, chapter, page, or strip window (`junk cut --seams`)."""
+def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = False) -> list[str]:
+    """Draw seam sheets for a question, chapter, published file, page, or strip window (`junk cut --seams`)."""
     with db.read_only_snapshot(cfg) as conn:
-        chapter, _, layout, spec = _resolve_seams_target(conn, args)
-    cbz = _chapter_cbz(cfg, chapter)
+        target, _, layout, pub_fallback, spec = _resolve_seams_target(conn, args, is_file=is_file)
+    label = target_label(int(target["id"]), is_file=is_file)
+    cbz = resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
     if cbz is None:
-        msg = f"chapter {chapter['id']}: no readable download or retention original on this machine"
+        msg = f"{label}: no readable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
     pages = _read_cbz(cbz)
     if pages is None:
-        msg = f"chapter {chapter['id']}: its archive cannot be read ({cbz.name})"
+        msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
     with workspace(cfg) as work:
         dest = sheet_folder(work)
-        cv, paths, names, sizes = _build_extracted_canvas(work, str(chapter["id"]), pages, layout)
+        cv, paths, names, sizes = _build_extracted_canvas(
+            work, target_tag(int(target["id"]), is_file=is_file), pages, layout
+        )
         if layout == "pages":
             cs = seams.find_seams(cv)
-            return _seams_pages(dest, int(chapter["id"]), spec, cv, cs)
+            return _seams_pages(_PagesSheetCtx(dest, int(target["id"]), is_file=is_file), spec, cv, cs)
         seg = segment.segment_chapter(paths, names, sizes, layout=layout)
         seg = segment.SegmentResult(seg.version, cv, seg.canvas_seams, seg.units, seg.extra_splits)
-        ctx = _StripSheetCtx(cfg, dest, int(chapter["id"]), pages.indexes)
+        ctx = _StripSheetCtx(cfg, dest, int(target["id"]), pages.indexes, is_file=is_file)
         return _seams_strip(ctx, spec, seg)
 
 
@@ -556,19 +728,21 @@ class _Inputs(NamedTuple):
     layout: canvas.Layout
     cuts: list[decision_store.SearchTemplate]
     state: Json
+    pub_fallback: db.Row | None = None
 
 
 def _inputs(conn: db.Connection, args: CutArgs) -> _Inputs:
-    chapter, series, layout = _load_chapter_series(conn, args.chapter)
+    target, series, layout, pub_fallback = load_target(conn, args.chapter, is_file=args.is_file, verb="cut")
     key = decision_store.series_key(series)
+    label = target_label(args.chapter, is_file=args.is_file)
     if args.resolves is not None:
-        target = decision_store.get(conn, args.resolves)
-        if target is None or not target.active or target.series_key != key:
-            msg = f"chapter {args.chapter}: --resolves {args.resolves} is not an active decision of series {key}"
+        resolved = decision_store.get(conn, args.resolves)
+        if resolved is None or not resolved.active or resolved.series_key != key:
+            msg = f"{label}: --resolves {args.resolves} is not an active decision of series {key}"
             raise workflow.Refused(msg)
     all_tpls = decision_store.Decisions(conn, key).search_templates()
     cuts = [t for t in all_tpls.values() if t.kind == "cut"]
-    return _Inputs(chapter, series, key, layout, cuts, state(conn, key))
+    return _Inputs(target, series, key, layout, cuts, state(conn, key), pub_fallback)
 
 
 def _map_cut(cv: canvas.Canvas, args: CutArgs) -> tuple[canvas.CanvasPage, int, int, images.Box | None]:
@@ -941,36 +1115,48 @@ class _Plan(NamedTuple):
 
 
 def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan:
+    label = target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
         open_rows, pub_rows = load_series_chapters(conn, inp.series["id"]) if run_check else ([], [])
-    cbz = _chapter_cbz(cfg, inp.chapter)
+        db_digest: str | None = (
+            str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
+        )
+        if args.is_file and inp.chapter["junk_dossier"] is not None:
+            drow = conn.execute(
+                "SELECT content_digest FROM dossier WHERE id = %s",
+                (inp.chapter["junk_dossier"],),
+            ).fetchone()
+            if drow is not None and drow[0]:
+                db_digest = str(drow[0])
+    cbz = resolve_target_cbz(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
     if cbz is None:
-        msg = f"chapter {args.chapter}: no usable download or retention original on this machine"
+        msg = f"{label}: no usable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
     pages = _read_cbz(cbz)
     if pages is None:
-        msg = f"chapter {args.chapter}: its archive cannot be read ({cbz.name})"
+        msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
+    content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz) or "")
     with workspace(cfg) as work:
-        cv, _, _, _ = _build_extracted_canvas(work, str(args.chapter), pages, inp.layout)
+        cv, _, _, _ = _build_extracted_canvas(work, target_tag(args.chapter, is_file=args.is_file), pages, inp.layout)
         lp, y0, y1, nbox = _map_cut(cv, args)
         rgb = np.asarray(strip.open_page(lp["path"]))
         try:
             badge, pad_top, pad_bottom = badges.make_cut_template(rgb, y0, y1, pages.width, box=nbox)
         except ValueError as e:
-            msg = f"chapter {args.chapter}: {e}"
+            msg = f"{label}: {e}"
             raise workflow.Refused(msg) from None
         finds = badges.find(rgb, [badge], pages.width, cut_indices={0})
         anchor_box: images.Box = nbox if nbox is not None else (0, y0 + pad_top, rgb.shape[1], y1 - pad_bottom)
         own_hits = [m for m in finds.matches if badges.overlaps(m.tight, anchor_box)]
         if not own_hits:
-            msg = f"chapter {args.chapter}: cut anchor is not found again inside rows {y0}:{y1}"
+            msg = f"{label}: cut anchor is not found again inside rows {y0}:{y1}"
             raise workflow.Refused(msg)
         own = own_hits[0]
         ok, why = outcome.cut_rows_blank_outside_mask(rgb, y0, y1, own.tight, badge.mask)
         if not ok:
-            msg = f"chapter {args.chapter}: cut refused ({why})"
+            msg = f"{label}: cut refused ({why})"
             raise workflow.Refused(msg)
         _check_cut_overlap(args, inp, rgb, pages.width, own)
         summary = (
@@ -988,6 +1174,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
         unit_im, context_im = _sheet_images(rgb, y0, y1, own.tight)
     form: list[Json] = [
         "cut",
+        "file" if args.is_file else "chapter",
         args.chapter,
         lp["page"],
         y0,
@@ -1000,16 +1187,17 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
         form.append(list(args.box))
     if args.resolves is not None:
         form.append(["resolves", args.resolves])
-    digest = _digest(form, inp.state, [(args.chapter, str(inp.chapter["content_digest"]))])
+    digest = _digest(form, inp.state, [(args.chapter, content_digest)])
     return _Plan(
         inp, badge, pad_top, pad_bottom, lp["page"], y0, y1, own, unit_im, context_im, summary, credit_runs, digest
     )
 
 
 def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
+    label = target_label(args.chapter, is_file=args.is_file)
     lines = [
         (
-            f"chapter {args.chapter} page {plan.page}: cut rows {plan.y0}:{plan.y1}"
+            f"{label} page {plan.page}: cut rows {plan.y0}:{plan.y1}"
             f" (pad top {plan.pad_top}, bottom {plan.pad_bottom}, anchor {plan.own.tight})"
         ),
     ]
@@ -1025,7 +1213,7 @@ def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
 def _save_preview(cfg: config.Config, args: CutArgs, plan: _Plan) -> Path:
     with workspace(cfg) as work:
         dest = sheet_folder(work)
-        out = dest / f"cut-{args.chapter}-p{plan.page}-{plan.y0}-{plan.y1}.png"
+        out = dest / f"cut-{target_tag(args.chapter, is_file=args.is_file)}-p{plan.page}-{plan.y0}-{plan.y1}.png"
         plan.context_im.save(out)
         return out
 
@@ -1047,10 +1235,7 @@ def _check_state(conn: db.Connection, inp: _Inputs, args: CutArgs, given: str) -
     if state(conn, inp.key) != inp.state:
         msg = f"stale: the inputs of digest {given} changed (a search decision of the series changed since)"
         raise workflow.Refused(msg)
-    ch = conn.execute("SELECT content_digest FROM chapter WHERE id = %s", (args.chapter,)).fetchone()
-    if ch is None or ch["content_digest"] != inp.chapter["content_digest"]:
-        msg = f"stale: chapter {args.chapter} changed since digest {given} was proposed"
-        raise workflow.Refused(msg)
+    check_target_state(conn, args.chapter, inp.chapter, given, is_file=args.is_file)
     if args.resolves is not None:
         target = decision_store.get(conn, args.resolves)
         if target is None or not target.active or target.series_key != inp.key:
@@ -1071,21 +1256,26 @@ def _write_cut(
         {"kind": "cut", "pad_top": plan.pad_top, "pad_bottom": plan.pad_bottom},
         separators=(",", ":"),
     )
+    ch_field, file_field = target_info_fields(args.chapter, is_file=args.is_file)
     info: question_store.DecidedInfo = {
         "series": inp.key,
         "kind": "cut",
         "command": command_text(args),
-        "chapter": args.chapter,
+        "chapter": ch_field,
         "page": plan.page,
         "box": list(plan.own.tight),
         "rows": [plan.y0, plan.y1],
     }
-    name = question_store.decided_folder_name(inp.key, "cut", key, f"c{args.chapter}-{uuid.uuid4().hex[:8]}")
+    if file_field is not None:
+        info["file"] = file_field
+    prefix = "f" if args.is_file else "c"
+    name = question_store.decided_folder_name(inp.key, "cut", key, f"{prefix}{args.chapter}-{uuid.uuid4().hex[:8]}")
     with workflow.share_errors():
         written = question_store.write_decided_images(cfg, name, plan.unit_im, plan.context_im, info)
     try:
         with db.transaction(conn):
             _check_state(conn, inp, args, plan.digest)
+            determiner = resolve_determiner(conn, args.resolves)
             at = db.now(conn)
             act = decision_store.new_act(conn, command_text(args), at)
             res = decision_store.upsert(
@@ -1093,7 +1283,7 @@ def _write_cut(
                 decision_store.DecisionWrite(
                     series_key=inp.key,
                     nature="junk",
-                    determiner="human",
+                    determiner=determiner,
                     decided_at=at,
                     keys=(decision_store.KeySpec("template", key),),
                     command=command_text(args),
@@ -1112,7 +1302,7 @@ def _write_cut(
         raise
     return act, [
         *_summary_lines(plan, args),
-        f"chapter {args.chapter} page {plan.page}: cut decision {decision_id} recorded",
+        f"{target_label(args.chapter, is_file=args.is_file)} page {plan.page}: cut decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
         (
             f"the series' chapters at junk are scanned again; published files: "
@@ -1128,6 +1318,9 @@ def record(
     given: str,
 ) -> tuple[int, list[str]]:
     """Record a remembered cut proposal in 1 act when its digest is still `given`; return `(act_id, lines)`."""
+    if resolver_store.active_resolve() is not None:
+        msg = "manual --record override is refused inside junk resolve: use --apply-if-clean"
+        raise workflow.Refused(msg)
     plan = _plan(cfg, args, run_check=False)
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"

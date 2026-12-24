@@ -26,7 +26,7 @@ from tests.world import World, cbz
 if sys.platform == "win32":
     import _winapi
 
-PARTS = ("intake", "process", "export", "junk-review")
+PARTS = ("intake", "process", "export", "junk-review", "junk-resolve")
 
 
 def main(tmp_path, cfg, *argv):
