@@ -455,9 +455,9 @@ def test_junk_decision_over_and_decide_pass_handle_aspect_drift(tmp_path, monkey
         seen_scan = []
         real_scan = runner.scan_chapter
 
-        def spy_scan(seg, decisions, opts):
+        def spy_scan(seg, decisions, opts, *, extras=None):
             seen_scan.append(opts.series_aspects)
-            return real_scan(seg, decisions, opts)
+            return real_scan(seg, decisions, opts, extras=extras)
 
         monkeypatch.setattr(runner, "scan_chapter", spy_scan)
         world.run(process)
@@ -713,10 +713,10 @@ def test_pages_chapter_with_null_page_aspect_does_not_rescan_loop(tmp_path, monk
     scan_calls = 0
     real_scan = runner.scan_chapter
 
-    def spy_scan(seg, decisions, opts):
+    def spy_scan(seg, decisions, opts, *, extras=None):
         nonlocal scan_calls
         scan_calls += 1
-        return real_scan(seg, decisions, opts)
+        return real_scan(seg, decisions, opts, extras=extras)
 
     monkeypatch.setattr(runner, "scan_chapter", spy_scan)
     world.run(process)

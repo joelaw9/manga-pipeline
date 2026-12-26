@@ -1,6 +1,7 @@
 """Tests for `manga_pipeline.junk.propose` (Phase 3.4)."""
 
 import json
+from collections.abc import Sequence
 
 import numpy as np
 import pytest
@@ -205,10 +206,10 @@ def test_decision_3_4_a_ocr_skip_and_non_skip(tmp_path):
     dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
     calls = 0
 
-    def _ocr(_im: Image.Image) -> str:
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
         nonlocal calls
-        calls += 1
-        return "clean dialogue text"
+        calls += len(ims)
+        return ["clean dialogue text" for _ in ims]
 
     res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
     assert res.skipped_ocr_ids == frozenset({0})
@@ -249,10 +250,11 @@ def test_recursive_masking_and_untrimmed_band_metrics(tmp_path):
 
     seen_dark: list[float] = []
 
-    def _ocr(im: Image.Image) -> str:
-        a = np.asarray(im)
-        seen_dark.append(float((a[:100].mean(axis=2) < 80).mean()))
-        return "some credit line"
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        for im in ims:
+            a = np.asarray(im)
+            seen_dark.append(float((a[:100].mean(axis=2) < 80).mean()))
+        return ["some credit line" for _ in ims]
 
     res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
     assert seen_dark[0] < 0.01, "junk child rows [0, 100) must be masked to border fill (white)"
@@ -276,7 +278,12 @@ def test_rapidocr_nul_raises_needs_human_and_clip_height_cap(tmp_path):
     units_nul = [_unit(42, "block", (0, 200), _sig(0x1111_2222_3333_4444), zone="last")]
     dec_empty = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
     with pytest.raises(propose.NeedsHumanError, match="42"):
-        propose.run(cv, units_nul, dec_empty, propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: "bad\x00text"))
+        propose.run(
+            cv,
+            units_nul,
+            dec_empty,
+            propose.ProposeOptions(words=WORDS, ocr_fn=lambda ims: ["bad\x00text" for _ in ims]),
+        )
 
     # CLIP eligibility boundary: block norm_h=1600 -> embedded; block norm_h=1601 -> skipped.
     units_clip = [
@@ -329,7 +336,7 @@ def test_wording_relookup_size_mismatch_and_sightings_exclusion(tmp_path):
         dec,
         propose.ProposeOptions(
             words=WORDS,
-            ocr_fn=lambda _im: wording,
+            ocr_fn=lambda ims: [wording for _ in ims],
             unit_is_reserve=lambda u: u["id"] == 1,
         ),
     )
@@ -359,7 +366,9 @@ def test_tall_content_wording_does_not_override_short_junk_banner(tmp_path):
     k_rows = [(85072, "wording", banner_text, 3091), (16838, "signature", sig_banner, None)]
     dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
 
-    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: banner_text))
+    res = propose.run(
+        cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=lambda ims: [banner_text for _ in ims])
+    )
     assert res.lookup.judgements[0].nature == "junk", "3091 px content wording must not override 68 px junk banner"
     assert res.lookup.judgements[0].decision_id == 16838
     assert 1 in res.proposals
@@ -373,8 +382,8 @@ def test_wording_size_mismatch_respects_agreement_and_unsure_rules(tmp_path):
     text_long = "support our translation group today"
     text_short = "to support team"  # 15 chars < WORDING_AGREE_MIN_LEN (16)
     u = _unit(0, "block", (0, 200), _sig(0x3333_CCCC_DDDD_EEEE), zone="last")
-    opts_long = propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: text_long)
-    opts_short = propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: text_short)
+    opts_long = propose.ProposeOptions(words=WORDS, ocr_fn=lambda ims: [text_long for _ in ims])
+    opts_short = propose.ProposeOptions(words=WORDS, ocr_fn=lambda ims: [text_short for _ in ims])
 
     # 1 other-series content at exact same height -> must NOT fire wording_size_mismatch
     dec_one_content = decision_store.Decisions.of_index(
@@ -533,10 +542,13 @@ def test_decided_junk_spot_is_masked_before_ocr(tmp_path):
 
     red_seen: list[float] = []
 
-    def _ocr(im: Image.Image) -> str:
-        a = np.asarray(im)
-        red_seen.append(float((a[..., 0] > 200).mean() - (a[..., 1] > 200).mean()))
-        return "clean"
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        out: list[str] = []
+        for im in ims:
+            a = np.asarray(im)
+            red_seen.append(float((a[..., 0] > 200).mean() - (a[..., 1] > 200).mean()))
+            out.append("clean")
+        return out
 
     propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
     assert red_seen, "leaf 0 must be OCR'd"
@@ -564,9 +576,9 @@ def test_clean_gutter_band_and_mismatched_width_caches(tmp_path):
     )
     ocr_widths: list[int] = []
 
-    def _ocr(im: Image.Image) -> str:
-        ocr_widths.append(im.width)
-        return "banner"
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        ocr_widths.extend(im.width for im in ims)
+        return ["banner" for _ in ims]
 
     res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
     assert ocr_widths == [1000], "OCR image must stay at canvas width 1000"
@@ -604,17 +616,21 @@ def test_wording_convergence_remasks_parent_and_clears_stale_credit_start(tmp_pa
 
     leaf_red_reads: list[float] = []
 
-    def _ocr(im: Image.Image) -> str:
-        a = np.asarray(im)
-        if im.height == 500:
-            red = float((a[..., 0] > 200).mean() - (a[..., 1] > 200).mean())
-            leaf_red_reads.append(red)
-            return "discord" if red > 0.05 else "clean story"
-        if im.height == 100 and float(((a[..., 0] > 200) & (a[..., 1] < 50)).mean()) > 0.5:
-            return junk_wording
-        if im.height == 100:
-            return keep_wording
-        return "normal dialogue"
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        out: list[str] = []
+        for im in ims:
+            a = np.asarray(im)
+            if im.height == 500:
+                red = float((a[..., 0] > 200).mean() - (a[..., 1] > 200).mean())
+                leaf_red_reads.append(red)
+                out.append("discord" if red > 0.05 else "clean story")
+            elif im.height == 100 and float(((a[..., 0] > 200) & (a[..., 1] < 50)).mean()) > 0.5:
+                out.append(junk_wording)
+            elif im.height == 100:
+                out.append(keep_wording)
+            else:
+                out.append("normal dialogue")
+        return out
 
     res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
     assert len(leaf_red_reads) >= 2, "leaf 0 must be re-OCR'd after child 1 becomes junk via wording"
@@ -684,7 +700,9 @@ def test_undecided_spot_receives_ocr_evidence(tmp_path):
     units = [_unit(0, "leaf", (0, 1800), _sig(0x1234_ABCD_5678_EF01), zone="last", page=0)]
     dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
 
-    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=lambda _im: "discord badge"))
+    res = propose.run(
+        cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=lambda ims: ["discord badge" for _ in ims])
+    )
     assert len(res.lookup.extras.spots) == 1
     sid = res.lookup.extras.spots[0]["id"]
     assert sid in res.evidence, "undecided spot must receive OCR/QR evidence"
@@ -724,15 +742,19 @@ def test_leaf_wording_agreement_does_not_mask_inherited_children(tmp_path):
     seen_red: list[float] = []
     seen_green: list[float] = []
 
-    def _ocr(im: Image.Image) -> str:
-        if im.height == 1000:
-            a = np.asarray(im)
-            red = float(((a[..., 0] > 200) & (a[..., 1] < 50)).mean())
-            green = float(((a[..., 1] > 200) & (a[..., 0] < 50)).mean())
-            seen_red.append(red)
-            seen_green.append(green)
-            return leaf_wording if red > 0.05 else "blank"
-        return "child text"
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        out: list[str] = []
+        for im in ims:
+            if im.height == 1000:
+                a = np.asarray(im)
+                red = float(((a[..., 0] > 200) & (a[..., 1] < 50)).mean())
+                green = float(((a[..., 1] > 200) & (a[..., 0] < 50)).mean())
+                seen_red.append(red)
+                seen_green.append(green)
+                out.append(leaf_wording if red > 0.05 else "blank")
+            else:
+                out.append("child text")
+        return out
 
     res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
     assert res.lookup.judgements[0].nature == "junk"
@@ -951,19 +973,21 @@ def test_wording_convergence_multi_step_mask_swap_converges(tmp_path, monkeypatc
 
     leaf_states: list[tuple[bool, bool]] = []
 
-    def _ocr(im: Image.Image) -> str:
-        a = np.asarray(im)
-        if im.height == 500:
-            has_blue = float(((a[..., 2] > 200) & (a[..., 0] < 50)).mean()) > 0.05
-            has_red = float(((a[..., 0] > 200) & (a[..., 2] < 50)).mean()) > 0.05
-            leaf_states.append((has_blue, has_red))
-            # Only matches leaf_wording when child 1 (blue) is visible and child 2 (red) is masked.
-            if has_blue and not has_red:
-                return leaf_wording
-            return "unmatched text"
-        if im.height == 150 and float(((a[..., 2] > 200) & (a[..., 0] < 50)).mean()) > 0.5:
-            return child_b_wording
-        return "other"
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        out: list[str] = []
+        for im in ims:
+            a = np.asarray(im)
+            if im.height == 500:
+                has_blue = float(((a[..., 2] > 200) & (a[..., 0] < 50)).mean()) > 0.05
+                has_red = float(((a[..., 0] > 200) & (a[..., 2] < 50)).mean()) > 0.05
+                leaf_states.append((has_blue, has_red))
+                # Only matches leaf_wording when child 1 (blue) is visible and child 2 (red) is masked.
+                out.append(leaf_wording if has_blue and not has_red else "unmatched text")
+            elif im.height == 150 and float(((a[..., 2] > 200) & (a[..., 0] < 50)).mean()) > 0.5:
+                out.append(child_b_wording)
+            else:
+                out.append("other")
+        return out
 
     real_lookup = propose_lookup.lookup_units
     lookup_calls = 0
@@ -1015,13 +1039,17 @@ def test_wording_convergence_oscillation_raises_non_convergence(tmp_path):
     ]
     dec = decision_store.Decisions.of_index(decision_store.index_of(d_rows, k_rows), "s1")
 
-    def _ocr(im: Image.Image) -> str:
-        a = np.asarray(im)
-        if im.height == 500:
-            has_red = float(((a[..., 0] > 200) & (a[..., 2] < 50)).mean()) > 0.05
-            # Clean (child masked) matches own wording -> child inherits from_parent=0 -> unmasked -> loops.
-            return "unmatched" if has_red else leaf_wording
-        return "other"
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        out: list[str] = []
+        for im in ims:
+            a = np.asarray(im)
+            if im.height == 500:
+                has_red = float(((a[..., 0] > 200) & (a[..., 2] < 50)).mean()) > 0.05
+                # Clean (child masked) matches own wording -> child inherits from_parent=0 -> unmasked -> loops.
+                out.append("unmatched" if has_red else leaf_wording)
+            else:
+                out.append("other")
+        return out
 
     with pytest.raises(propose.NonConvergenceError, match=str(propose.MAX_CONVERGE_ROUNDS)):
         propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_ocr))
@@ -1161,3 +1189,73 @@ def test_end_text_page_and_text_features():
         a = np.full((400, 400, 3), 255, np.uint8)
         a[100:300, 150:250] = fill
         assert tf(Image.fromarray(a)) == pytest.approx(want)
+
+
+@budget(load="fs")
+def test_batched_ocr_single_call_spot_guard_and_errors(tmp_path):
+    """ocr_fn runs once per round over needing units + spots, skips lp=None spots, and validates length/NUL."""
+    arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
+    arr[1600:1640, 900:1100] = (240, 20, 20)
+    arr[1608:1632, 920:960] = (30, 30, 200)
+    arr[1608:1632, 980:1040] = (20, 180, 20)
+    arr[1614:1626, 1050:1090] = (20, 20, 20)
+    path = tmp_path / "batch_ocr.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 1200, 1800, layout="pages")
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+    units = [
+        _unit(0, "leaf", (0, 1800), _sig(0x1111_2222_3333_4444), zone="last", page=0),
+        _unit(1, "block", (0, 200), _sig(0x2222_3333_4444_5555), zone="last", page=0),
+    ]
+    batch_sizes: list[int] = []
+
+    def _batch_ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        batch_sizes.append(len(ims))
+        return ["clean" for _ in ims]
+
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, ocr_fn=_batch_ocr))
+    assert len(res.lookup.extras.spots) == 1
+    spot_id = res.lookup.extras.spots[0]["id"]
+    assert batch_sizes == [3], "2 needing units + 1 undecided spot must execute in 1 OCR batch"
+    assert res.evidence[spot_id].ocr_text == "clean"
+
+    # Spot with missing page (lp is None) gets empty UnitEvidence without entering the OCR batch.
+    ghost_spot: propose_lookup.Spot = {
+        **res.lookup.extras.spots[0],
+        "id": 999_001,
+        "page": 77,
+    }
+    ghost_extras = propose_lookup.PageScanExtras((), (ghost_spot,), ((999_001,),), {})
+    ghost_batches: list[int] = []
+
+    def _ghost_ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        ghost_batches.append(len(ims))
+        return ["clean" for _ in ims]
+
+    res_ghost = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(words=WORDS, ocr_fn=_ghost_ocr, precomputed_extras=ghost_extras),
+    )
+    assert ghost_batches == [2]
+    assert res_ghost.evidence[999_001].ocr_text == ""
+    assert res_ghost.evidence[999_001].unit_height == 1
+
+    # Mismatched return length fails fast with ValueError.
+    with pytest.raises(ValueError, match="ocr_fn returned"):
+        propose.run(
+            cv,
+            units,
+            dec,
+            propose.ProposeOptions(words=WORDS, ocr_fn=lambda _ims: ["too few"]),
+        )
+
+    # NUL byte on a spot raises NeedsHumanError naming the exact spot id.
+    with pytest.raises(propose.NeedsHumanError, match=f"spot {spot_id}"):
+        propose.run(
+            cv,
+            units,
+            dec,
+            propose.ProposeOptions(words=WORDS, ocr_fn=lambda ims: ["ok", "ok", "bad\x00spot"][: len(ims)]),
+        )

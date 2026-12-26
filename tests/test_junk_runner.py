@@ -75,7 +75,9 @@ def test_runner_waiting_when_unit_proposed_and_undecided(tmp_path: Path):
     seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages")
     dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
     words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
-    opts = _opts()._replace(words=words, ocr_fn=lambda _im: "join our discord server", write_nothing=False)
+    opts = _opts()._replace(
+        words=words, ocr_fn=lambda ims: ["join our discord server" for _ in ims], write_nothing=False
+    )
     res = runner.run_chapter(seg, dec, opts)
     assert res.status == "waiting"
     assert res.rounds == 1
@@ -607,7 +609,7 @@ def test_propose_precomputed_extras_prior_judgements_spot_reasons_and_rule2_guar
         dec,
         propose.ProposeOptions(
             words=words,
-            ocr_fn=lambda _im: "discord credit",
+            ocr_fn=lambda ims: ["discord credit" for _ in ims],
             precomputed_extras=extras,
         ),
     )

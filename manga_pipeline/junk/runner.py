@@ -68,7 +68,7 @@ class RunOptions(NamedTuple):
     known_repeating: Iterable[scan_store.Sighting] = ()
     modal_width: int | None = None
     series_aspects: Sequence[float] | None = None
-    ocr_fn: Callable[[Image.Image], str] | None = None
+    ocr_fn: Callable[[Sequence[Image.Image]], Sequence[str]] | None = None
     qr_fn: Callable[[NDArray[np.uint8]], list[str]] = auto_rules.qr_urls
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
@@ -1327,19 +1327,21 @@ def scan_chapter(
     seg: segment.SegmentResult,
     decisions: decision_store.Decisions,
     opts: RunOptions,
+    *,
+    extras: propose_lookup.PageScanExtras | None = None,
 ) -> ScanChapterResult:
     """Pass 1 (scan-only): scan overlays, extract initial Propose evidence/OCR, emit sightings, decide nothing.
 
     Raises `propose.NonConvergenceError` or `propose.NeedsHumanError` for the caller (PR 4.5b) to report `needs_human`.
     """
-    search_tpls = list(decisions.search_templates().values())
-    extras = propose_lookup.scan_page_extras(
-        seg.cv,
-        seg.units,
-        search_tpls,
-        next_id=overlay_start_id(seg),
-        modal_width=opts.modal_width,
-    )
+    if extras is None:
+        search_tpls = list(decisions.search_templates().values())
+        extras = propose_lookup.scan_page_extras(
+            seg.cv,
+            seg.units,
+            search_tpls,
+            propose_lookup.ScanExtrasOptions(next_id=overlay_start_id(seg), modal_width=opts.modal_width),
+        )
     p_opts = propose.ProposeOptions(
         words=opts.words,
         domains=opts.domains,
@@ -1473,8 +1475,7 @@ def run_chapter(
             seg.cv,
             seg.units,
             list(decisions.search_templates().values()),
-            next_id=overlay_start_id(seg),
-            modal_width=opts.modal_width,
+            propose_lookup.ScanExtrasOptions(next_id=overlay_start_id(seg), modal_width=opts.modal_width),
         )
         ev_cache: dict[int, propose.UnitEvidence] = {}
         known_rep = list(opts.known_repeating)

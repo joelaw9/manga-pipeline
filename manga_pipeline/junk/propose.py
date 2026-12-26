@@ -212,7 +212,7 @@ class ProposeOptions(NamedTuple):
     series_aspects: Sequence[float] | None = None
     lone_junction_pages: Container[int] = ()
     blank_rows: NDArray[np.bool_] | None = None
-    ocr_fn: Callable[[Image.Image], str] | None = None
+    ocr_fn: Callable[[Sequence[Image.Image]], Sequence[str]] | None = None
     qr_fn: Callable[[NDArray[np.uint8]], list[str]] = auto_rules.qr_urls
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
@@ -703,53 +703,26 @@ def _render_masked_full(ctx: _EvidenceContext, u: segment.Unit) -> Image.Image:
     return Image.fromarray(arr, "RGB")
 
 
-def _extract_unit_evidence(ctx: _EvidenceContext, u: segment.Unit, mask_ids: frozenset[int]) -> UnitEvidence:
-    opts = ctx.opts
-    uid = u["id"]
-    rows_h = u["rows"][1] - u["rows"][0]
-    nh = norm_height(rows_h, ctx.cv.width)
+class _PendingUnit(NamedTuple):
+    unit: segment.Unit
+    mask_ids: frozenset[int]
+    nh: int
+    masked: Image.Image
+
+
+class _PendingSpot(NamedTuple):
+    spot: propose_lookup.Spot
+    nh: int
+    crop: Image.Image
+
+
+def _prepare_unit(ctx: _EvidenceContext, u: segment.Unit, mask_ids: frozenset[int]) -> _PendingUnit:
+    nh = norm_height(u["rows"][1] - u["rows"][0], ctx.cv.width)
     masked = _render_masked_full(ctx, u)
-    masked_arr = np.asarray(masked)
-
-    raw_text = opts.ocr_fn(masked) if opts.ocr_fn is not None else ""
-    if "\x00" in raw_text:
-        msg = f"RapidOCR returned NUL byte on unit {uid}"
-        raise NeedsHumanError(msg)
-
-    wording = keys.wording_key(raw_text)
-    hits = tuple(ocr.text_hits(raw_text, nh, opts.words)) if raw_text else ()
-    suppressed = bool(raw_text) and ocr.is_suppressed(raw_text, opts.words)
-    domain_hit = bool(raw_text) and not suppressed and auto_rules.matches_junk_domain(raw_text, opts.domains)
-
-    qr_list = tuple(opts.qr_fn(masked_arr))
-    qr_hit = bool(qr_list) and not suppressed and auto_rules.qr_is_junk(qr_list, opts.domains)
-
-    clip_b64: str | None = None
-    clip_eligible = u["kind"] == "leaf" or (u["kind"] == "block" and nh <= SEMANTIC_BLOCK_MAX_PX)
-    if clip_eligible and opts.embed_fn is not None:
-        emb = opts.embed_fn(masked)
-        clip_b64 = ml_scorer.encode_embedding(emb.astype(np.float16).tobytes())
-
-    b_metrics = _untrimmed_band_metrics(ctx.cv, u, ctx.native_cache)
-    return UnitEvidence(
-        ocr_text=raw_text,
-        wording=wording,
-        unit_height=nh,
-        text_hits=hits,
-        domain_hit=domain_hit,
-        qr_urls=qr_list,
-        qr_junk=qr_hit,
-        clip_b64=clip_b64,
-        semantic_hit=False,
-        semantic_reasons=(),
-        band_metrics=b_metrics,
-        masked_ids=mask_ids,
-    )
+    return _PendingUnit(u, mask_ids, nh, masked)
 
 
-def _extract_spot_evidence(ctx: _EvidenceContext, spot: propose_lookup.Spot) -> UnitEvidence:
-    """Extract OCR/QR evidence from an undecided spot's native cropped box (no CLIP)."""
-    opts = ctx.opts
+def _prepare_spot(ctx: _EvidenceContext, spot: propose_lookup.Spot) -> _PendingSpot | UnitEvidence:
     lp = next((p for p in ctx.cv.pages if p["page"] == spot["page"]), None)
     if lp is None:
         return UnitEvidence(
@@ -772,20 +745,64 @@ def _extract_spot_evidence(ctx: _EvidenceContext, spot: propose_lookup.Spot) -> 
     bx0, by0, bx1, by1 = spot["box"]
     crop = im.crop((max(0, bx0), max(0, by0), min(im.width, bx1), min(im.height, by1)))
     nh = norm_height(max(1, crop.height), lp["w"])
-    raw_text = opts.ocr_fn(crop) if opts.ocr_fn is not None else ""
+    return _PendingSpot(spot, nh, crop)
+
+
+def _finish_unit(ctx: _EvidenceContext, item: _PendingUnit, raw_text: str) -> UnitEvidence:
+    opts = ctx.opts
+    u = item.unit
+    uid = u["id"]
+    if "\x00" in raw_text:
+        msg = f"RapidOCR returned NUL byte on unit {uid}"
+        raise NeedsHumanError(msg)
+
+    wording = keys.wording_key(raw_text)
+    hits = tuple(ocr.text_hits(raw_text, item.nh, opts.words)) if raw_text else ()
+    suppressed = bool(raw_text) and ocr.is_suppressed(raw_text, opts.words)
+    domain_hit = bool(raw_text) and not suppressed and auto_rules.matches_junk_domain(raw_text, opts.domains)
+
+    qr_list = tuple(opts.qr_fn(np.asarray(item.masked)))
+    qr_hit = bool(qr_list) and not suppressed and auto_rules.qr_is_junk(qr_list, opts.domains)
+
+    clip_b64: str | None = None
+    clip_eligible = u["kind"] == "leaf" or (u["kind"] == "block" and item.nh <= SEMANTIC_BLOCK_MAX_PX)
+    if clip_eligible and opts.embed_fn is not None:
+        emb = opts.embed_fn(item.masked)
+        clip_b64 = ml_scorer.encode_embedding(emb.astype(np.float16).tobytes())
+
+    b_metrics = _untrimmed_band_metrics(ctx.cv, u, ctx.native_cache)
+    return UnitEvidence(
+        ocr_text=raw_text,
+        wording=wording,
+        unit_height=item.nh,
+        text_hits=hits,
+        domain_hit=domain_hit,
+        qr_urls=qr_list,
+        qr_junk=qr_hit,
+        clip_b64=clip_b64,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=b_metrics,
+        masked_ids=item.mask_ids,
+    )
+
+
+def _finish_spot(ctx: _EvidenceContext, item: _PendingSpot, raw_text: str) -> UnitEvidence:
+    opts = ctx.opts
+    spot = item.spot
     if "\x00" in raw_text:
         msg = f"RapidOCR returned NUL byte on spot {spot['id']}"
         raise NeedsHumanError(msg)
     wording = keys.wording_key(raw_text)
-    hits = tuple(ocr.text_hits(raw_text, nh, opts.words)) if raw_text else ()
+    hits = tuple(ocr.text_hits(raw_text, item.nh, opts.words)) if raw_text else ()
     suppressed = bool(raw_text) and ocr.is_suppressed(raw_text, opts.words)
     domain_hit = bool(raw_text) and not suppressed and auto_rules.matches_junk_domain(raw_text, opts.domains)
-    qr_list = tuple(opts.qr_fn(np.asarray(crop)))
+    qr_list = tuple(opts.qr_fn(np.asarray(item.crop)))
     qr_hit = bool(qr_list) and not suppressed and auto_rules.qr_is_junk(qr_list, opts.domains)
     return UnitEvidence(
         ocr_text=raw_text,
         wording=wording,
-        unit_height=nh,
+        unit_height=item.nh,
         text_hits=hits,
         domain_hit=domain_hit,
         qr_urls=qr_list,
@@ -992,14 +1009,28 @@ def _collect_sightings(
     return tuple(out)
 
 
-def _collect_needed_evidence(
+def _run_ocr_batch(
+    ocr_fn: Callable[[Sequence[Image.Image]], Sequence[str]] | None,
+    ocr_images: Sequence[Image.Image],
+) -> list[str]:
+    if not ocr_images or ocr_fn is None:
+        return [""] * len(ocr_images)
+    raw_texts = list(ocr_fn(ocr_images))
+    if len(raw_texts) != len(ocr_images):
+        msg = f"ocr_fn returned {len(raw_texts)} text(s) for {len(ocr_images)} image(s)"
+        raise ValueError(msg)
+    return raw_texts
+
+
+def _gather_pending_evidence(
     ctx: _EvidenceContext,
     units: Sequence[segment.Unit],
     reasons: Mapping[int, list[str]],
     evidence: dict[int, UnitEvidence],
     skipped_ocr: set[int],
-) -> None:
-    """Extract/re-extract evidence for needing units whose mask set changed, plus undecided spots."""
+) -> tuple[list[_PendingUnit], list[_PendingSpot]]:
+    pending_units: list[_PendingUnit] = []
+    pending_spots: list[_PendingSpot] = []
     for u in units:
         uid = u["id"]
         if not (u["zone"] != "body" or u["page_end"] is not None or uid in reasons):
@@ -1012,12 +1043,35 @@ def _collect_needed_evidence(
         cached = evidence.get(uid)
         if cached is not None and cached.masked_ids == mask_ids:
             continue
-        evidence[uid] = _extract_unit_evidence(ctx, u, mask_ids)
+        pending_units.append(_prepare_unit(ctx, u, mask_ids))
     for s in ctx.lookup.extras.spots:
         sid = s["id"]
         if sid in ctx.lookup.judgements or sid in evidence:
             continue
-        evidence[sid] = _extract_spot_evidence(ctx, s)
+        prepared = _prepare_spot(ctx, s)
+        if isinstance(prepared, UnitEvidence):
+            evidence[sid] = prepared
+        else:
+            pending_spots.append(prepared)
+    return pending_units, pending_spots
+
+
+def _collect_needed_evidence(
+    ctx: _EvidenceContext,
+    units: Sequence[segment.Unit],
+    reasons: Mapping[int, list[str]],
+    evidence: dict[int, UnitEvidence],
+    skipped_ocr: set[int],
+) -> None:
+    """Extract/re-extract evidence for needing units whose mask set changed, plus undecided spots (1 OCR batch)."""
+    pending_units, pending_spots = _gather_pending_evidence(ctx, units, reasons, evidence, skipped_ocr)
+    ocr_images = [*(item.masked for item in pending_units), *(item.crop for item in pending_spots)]
+    raw_texts = _run_ocr_batch(ctx.opts.ocr_fn, ocr_images)
+    unit_count = len(pending_units)
+    for item, raw_text in zip(pending_units, raw_texts[:unit_count], strict=True):
+        evidence[item.unit["id"]] = _finish_unit(ctx, item, raw_text)
+    for item, raw_text in zip(pending_spots, raw_texts[unit_count:], strict=True):
+        evidence[item.spot["id"]] = _finish_spot(ctx, item, raw_text)
 
 
 def _merge_prior(

@@ -1,5 +1,7 @@
 """Tests for `manga_pipeline.junk.determine` (Phase 3.5)."""
 
+from collections.abc import Sequence
+
 import numpy as np
 from PIL import Image
 
@@ -150,8 +152,8 @@ def test_rule1_all_guards_pixel_break_qr_suppress_members_and_body(tmp_path):
         (15, 0, 90): "visit discord.gg/abc123",  # hard-joined pixel break -> interior_seams must block Rule 1
     }
 
-    def _ocr(im: Image.Image) -> str:
-        return ocr_map.get(_tag_color(im), "")
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        return [ocr_map.get(_tag_color(im), "") for im in ims]
 
     def _qr(rgb: np.ndarray) -> list[str]:
         return ["https://discord.gg/fromqr"] if tuple(int(v) for v in rgb[0, 0]) == (255, 0, 20) else []
@@ -201,11 +203,10 @@ def test_rule1_never_decides_leaves_and_decides_standalone_strip_block(tmp_path)
         "s1",
     )
 
-    def _ocr(im: Image.Image) -> str:
-        c = _tag_color(im)
-        if c in ((10, 200, 30), (10, 200, 40), (10, 200, 50)):
-            return "discord.gg/abc123"
-        return ""
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        return [
+            "discord.gg/abc123" if _tag_color(im) in ((10, 200, 30), (10, 200, 40), (10, 200, 50)) else "" for im in ims
+        ]
 
     opts = propose.ProposeOptions(words=WORDS, domains=("discord.gg/abc123",), ocr_fn=_ocr)
     res_pages = determine.run(cv_pages, units_pages, dec_pages, opts)
@@ -250,9 +251,8 @@ def test_rule1_pages_page_end_and_rule2_guards(tmp_path):
         (240, 240, 50): "discord.gg/abc123",
     }
 
-    def _ocr(im: Image.Image) -> str:
-        c = _tag_color(im)
-        return ocr_map.get(c, "join our group")
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        return [ocr_map.get(_tag_color(im), "join our group") for im in ims]
 
     dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
     opts = propose.ProposeOptions(words=WORDS, domains=("discord.gg/abc123",), ocr_fn=_ocr)
@@ -289,7 +289,7 @@ def test_newly_unsuppressed_parents_after_rule2_decides_child(tmp_path):
     )
     opts = propose.ProposeOptions(
         words=WORDS,
-        ocr_fn=lambda _im: "join our group",
+        ocr_fn=lambda ims: ["join our group" for _ in ims],
     )
     res = determine.run(cv, units, dec, opts)
     assert res.rule_judgements[11].rule == determine.RULE_BAND_OCR_JUNK

@@ -50,6 +50,7 @@ from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     auto_rules,
+    canvas,
     decision_store,
     dossier_store,
     marks,
@@ -69,7 +70,8 @@ from manga_pipeline.replies import Json
 log = logging.getLogger(__name__)
 _KEY_PAIR_LEN = 2
 _WAITING_UNIT_LEN = 5
-_ROW_PAIR_LEN = 2
+_BOX_LEN = 4
+_RGB_LEN = 3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -347,25 +349,93 @@ def _as_band_metrics(raw: Json | None) -> auto_rules.BandMetrics | None:
     return None
 
 
-def _unit_rows_from_doc(raw: Json | None) -> dict[int, tuple[str, list[int]]]:
+def _logos_to_doc(logos: Sequence[marks.Logo]) -> list[Json]:
+    return [
+        {
+            "page": g["page"],
+            "tight": list(g["tight"]),
+            "box": list(g["box"]),
+            "fill": list(g["fill"]),
+            "ring_frac": g["ring_frac"],
+            "template": g["template"],
+        }
+        for g in logos
+    ]
+
+
+def _req_int_list(raw: Json, expected_len: int, label: str) -> list[int]:
+    if not isinstance(raw, list) or len(raw) != expected_len or any(type(v) is not int for v in raw):
+        msg = f"scan.{label} must be {expected_len} ints, got {raw!r}"
+        raise ValueError(msg)
+    return [v for v in raw if type(v) is int]
+
+
+def _req_float(val: Json, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        msg = f"scan.{label} must be number, got {val!r}"
+        raise ValueError(msg)
+    return float(val)
+
+
+def _logos_from_doc(raw: Json | None) -> list[marks.Logo]:
+    if not isinstance(raw, list):
+        msg = f"scan.logos must be list, got {raw!r}"
+        raise ValueError(msg)
+    out: list[marks.Logo] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            msg = f"scan.logos item must be dict, got {item!r}"
+            raise ValueError(msg)
+        for k in ("page", "tight", "box", "fill", "ring_frac", "template"):
+            if k not in item:
+                msg = f"scan.logos item missing {k!r}"
+                raise ValueError(msg)
+        page = item["page"]
+        template = item["template"]
+        if type(page) is not int:
+            msg = f"scan.logos.page must be int, got {page!r}"
+            raise ValueError(msg)
+        ring_frac = _req_float(item["ring_frac"], "logos.ring_frac")
+        if not isinstance(template, str):
+            msg = f"scan.logos.template must be str, got {template!r}"
+            raise ValueError(msg)
+        out.append(
+            {
+                "page": page,
+                "tight": _req_int_list(item["tight"], _BOX_LEN, "logos.tight"),
+                "box": _req_int_list(item["box"], _BOX_LEN, "logos.box"),
+                "fill": _req_int_list(item["fill"], _RGB_LEN, "logos.fill"),
+                "ring_frac": ring_frac,
+                "template": template,
+            }
+        )
+    return out
+
+
+def _text_features_to_doc(feats: Mapping[int, propose_lookup.TextFeatures]) -> dict[str, Json]:
+    return {str(page): [f["plain"], f["mid"], f["chroma"]] for page, f in feats.items()}
+
+
+def _text_features_from_doc(raw: Json | None) -> dict[int, propose_lookup.TextFeatures]:
     if not isinstance(raw, dict):
-        return {}
-    out: dict[int, tuple[str, list[int]]] = {}
+        msg = f"scan.text_features must be dict, got {raw!r}"
+        raise ValueError(msg)
+    out: dict[int, propose_lookup.TextFeatures] = {}
     for k, v in raw.items():
-        if (
-            not isinstance(v, list)
-            or len(v) != _ROW_PAIR_LEN
-            or not isinstance(v[0], str)
-            or not isinstance(v[1], list)
-        ):
-            continue
-        if len(v[1]) != _ROW_PAIR_LEN or type(v[1][0]) is not int or type(v[1][1]) is not int:
-            continue
         try:
-            uid = int(k)
-        except ValueError:
-            continue
-        out[uid] = (v[0], [v[1][0], v[1][1]])
+            page = int(k)
+        except ValueError as exc:
+            msg = f"scan.text_features key must be int string, got {k!r}"
+            raise ValueError(msg) from exc
+        if not isinstance(v, list) or len(v) != _RGB_LEN:
+            msg = f"scan.text_features[{k!r}] must be 3 numbers, got {v!r}"
+            raise ValueError(msg)
+        p_val, m_val, c_val = v
+        out[page] = {
+            "plain": _req_float(p_val, f"text_features[{k!r}][0]"),
+            "mid": _req_float(m_val, f"text_features[{k!r}][1]"),
+            "chroma": _req_float(c_val, f"text_features[{k!r}][2]"),
+        }
     return out
 
 
@@ -373,12 +443,10 @@ def _evidence_from_json(
     raw: Json | None,
     *,
     units: Sequence[segment.Unit],
-    stored_unit_rows: Json | None,
 ) -> dict[int, propose.UnitEvidence]:
     if not isinstance(raw, dict):
         return {}
-    expected = _unit_rows_from_doc(stored_unit_rows)
-    current = {u["id"]: (u["kind"], [u["rows"][0], u["rows"][1]]) for u in units}
+    valid_ids = {u["id"] for u in units}
     out: dict[int, propose.UnitEvidence] = {}
     for k, v in raw.items():
         if not isinstance(v, dict):
@@ -387,8 +455,7 @@ def _evidence_from_json(
             uid = int(k)
         except ValueError:
             continue
-        # Only reuse cached evidence when unit kind and canvas row span match the re-segmented unit.
-        if expected.get(uid) != current.get(uid) or uid not in current:
+        if uid not in valid_ids:
             continue
         ocr_raw = v.get("ocr_text")
         wording_raw = v.get("wording")
@@ -490,6 +557,25 @@ def _semantic_fn(
     return _lookup
 
 
+def _make_ocr_fn(junk_cfg: Mapping[str, object]) -> Callable[[Sequence[Image.Image]], Sequence[str]]:
+    device = str(junk_cfg["ocr_device"])
+    workers = junk_cfg["ocr_workers"]
+    if type(workers) is not int:
+        msg = f"junk.ocr_workers must be int, got {workers!r}"
+        raise TypeError(msg)
+
+    def ocr_fn(ims: Sequence[Image.Image]) -> Sequence[str]:
+        if not ims:
+            return []
+        try:
+            return ocr.texts(ims, device, workers)
+        except ocr.OcrError as e:
+            msg = f"OCR failed: {type(e.cause).__name__}: {e.cause}"
+            raise RuntimeError(msg) from e
+
+    return ocr_fn
+
+
 def _run_options(
     ctx: workflow.Context,
     chapter: db.Row,
@@ -499,13 +585,7 @@ def _run_options(
     with_semantic: bool,
 ) -> runner.RunOptions:
     junk_cfg = ctx.cfg["junk"]
-
-    def ocr_fn(im: Image.Image) -> str:
-        try:
-            return ocr.texts([im], junk_cfg["ocr_device"], junk_cfg["ocr_workers"])[0]
-        except ocr.OcrError as e:
-            msg = f"OCR failed: {type(e.cause).__name__}: {e.cause}"
-            raise RuntimeError(msg) from e
+    ocr_fn = _make_ocr_fn(junk_cfg)
 
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
@@ -582,20 +662,13 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     pages_dir = work / "pages"
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
-        paths, names, sizes, _ = extract(cbz, known, pages_dir)
+        paths, names, sizes, measured = extract(cbz, known, pages_dir)
         content = strip.content_indexes(names)
         try:
             layout = _layout(ctx, chapter, series, [paths[i] for i in content], override_layout=override_layout)
         except volumes.VolumeError as e:
             return workflow.NeedsHuman(str(e), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
         aspects = (_aspects(ctx, series, sizes) or None) if layout == "pages" else None
-        seg = segment.segment_chapter(
-            paths,
-            names,
-            sizes,
-            layout="strip" if layout == "strip" else "pages",
-            aspects=aspects,
-        )
         decisions = decision_store.Decisions(ctx.conn, key)
         opts = _run_options(
             ctx,
@@ -604,8 +677,23 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
             _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=None),
             with_semantic=False,
         )
+        gray_mark_pages = frozenset(i for i, m in enumerate(measured) if m["colour_class"] == images.GRAY_MARK)
+        collector = propose_lookup.PageExtrasCollector(
+            list(decisions.search_templates().values()),
+            modal_width=opts.modal_width,
+            gray_mark_pages=gray_mark_pages,
+        )
+        cv = canvas.build_canvas(
+            paths,
+            names,
+            sizes,
+            layout="strip" if layout == "strip" else "pages",
+            aspects=aspects,
+        )
+        seg = segment.segment_canvas(cv, on_page=collector.on_page)
+        extras = collector.finish(seg.cv, seg.units, next_id=runner.overlay_start_id(seg))
         try:
-            scan_res = runner.scan_chapter(seg, decisions, opts)
+            scan_res = runner.scan_chapter(seg, decisions, opts, extras=extras)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
             return workflow.NeedsHuman(str(exc), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
     finally:
@@ -615,11 +703,12 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     ev_doc: dict[str, Json] = {
         str(uid): _evidence_to_json(ev) for uid, ev in scan_res.evidence.items() if uid in base_ids
     }
-    unit_rows_doc: dict[str, Json] = {str(u["id"]): [u["kind"], list(u["rows"])] for u in seg.units}
     aspects_doc: Json = list(aspects) if aspects else None
     doc: dict[str, Json] = {
         "aspects": aspects_doc,
-        "unit_rows": unit_rows_doc,
+        "segment": segment.serialize_segment(seg),
+        "logos": _logos_to_doc(collector.logos),
+        "text_features": _text_features_to_doc(collector.text_features),
         "waiting_keys": [],
         "waiting_units": [],
         "evidence": ev_doc,
@@ -1053,10 +1142,55 @@ class _DecideInput(NamedTuple):
     override_layout: str | None
 
 
+class _CachedScanInput(NamedTuple):
+    scan_row: scan_store.ScanRow
+    paths: Sequence[Path]
+    names: Sequence[str]
+    sizes: Sequence[strip.Size]
+    aspects: Sequence[float] | None
+    decisions: decision_store.Decisions
+    modal_width: int | None = None
+
+
+def _load_cached_scan(inp: _CachedScanInput) -> tuple[segment.SegmentResult, runner.ScanChapterResult]:
+    """Deserialize cached segment/logos/text_features and run fresh template search if any exist."""
+    layout: canvas.Layout = "strip" if inp.scan_row.layout == "strip" else "pages"
+    doc = inp.scan_row.document
+    seg = segment.deserialize_segment(
+        doc.get("segment"),
+        inp.paths,
+        inp.names,
+        inp.sizes,
+        canvas.CanvasSpec(layout=layout, aspects=inp.aspects),
+    )
+    cached_logos = _logos_from_doc(doc.get("logos"))
+    cached_text = _text_features_from_doc(doc.get("text_features"))
+    extras = propose_lookup.scan_page_extras(
+        seg.cv,
+        seg.units,
+        list(inp.decisions.search_templates().values()),
+        propose_lookup.ScanExtrasOptions(
+            next_id=runner.overlay_start_id(seg),
+            modal_width=inp.modal_width,
+            cached_logos=cached_logos,
+            cached_text_features=cached_text,
+        ),
+    )
+    scan_obj = runner.ScanChapterResult(
+        seg=seg,
+        extras=extras,
+        evidence=_evidence_from_json(doc.get("evidence"), units=seg.units),
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult(_key_pairs_from_doc(doc.get("repeating_keys")), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    return seg, scan_obj
+
+
 def _decide_pass(
     ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _DecideInput
 ) -> workflow.OUTCOMES | Finished:
-    """Pass 2: re-segment, search active templates fresh, run `runner.run_chapter` from cached base-unit evidence."""
+    """Pass 2: deserialize cached segment, search active templates fresh, run `runner.run_chapter`."""
     key, scan_row, emb_ver, override_layout = inp
     layout = scan_row.layout
     aspects = (plan.series_layout(ctx.conn, series["id"]).page_aspect or None) if layout == "pages" else None
@@ -1071,13 +1205,6 @@ def _decide_pass(
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
         paths, names, sizes, _ = extract(cbz, known, pages_dir)
-        seg = segment.segment_chapter(
-            paths,
-            names,
-            sizes,
-            layout="strip" if layout == "strip" else "pages",
-            aspects=aspects,
-        )
         decisions = decision_store.Decisions(ctx.conn, key)
         opts = _run_options(
             ctx,
@@ -1086,26 +1213,8 @@ def _decide_pass(
             _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=audit_scratch_dir),
             with_semantic=True,
         )
-        extras = propose_lookup.scan_page_extras(
-            seg.cv,
-            seg.units,
-            list(decisions.search_templates().values()),
-            next_id=runner.overlay_start_id(seg),
-            modal_width=opts.modal_width,
-        )
-        scan_obj = runner.ScanChapterResult(
-            seg=seg,
-            extras=extras,
-            evidence=_evidence_from_json(
-                scan_row.document.get("evidence"),
-                units=seg.units,
-                stored_unit_rows=scan_row.document.get("unit_rows"),
-            ),
-            sightings=(),
-            repeating=propose_lookup.RepeatingResult(
-                _key_pairs_from_doc(scan_row.document.get("repeating_keys")), None, frozenset()
-            ),
-            skipped_ocr_ids=frozenset(),
+        seg, scan_obj = _load_cached_scan(
+            _CachedScanInput(scan_row, paths, names, sizes, aspects, decisions, modal_width=opts.modal_width)
         )
         res = runner.run_chapter(seg, decisions, opts, scan=scan_obj)
         outcome = _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent, seg), res)
@@ -1138,15 +1247,20 @@ def _unit_decided(decisions: decision_store.Decisions, wu: runner.WaitingUnit) -
         return True
 
 
+def scan_aspects_current(conn: db.Connection, series_id: int, scan_row: scan_store.ScanRow) -> bool:
+    """Return False when a `pages` scan row's stored `aspects` differ from the series' current `page_aspect`."""
+    if scan_row.layout != "pages":
+        return True
+    return (plan.series_layout(conn, series_id).page_aspect or None) == (scan_row.document.get("aspects") or None)
+
+
 def _scan_wait_state(
     conn: db.Connection,
     cfg: config.Config,
     series_id: int,
     scan_row: scan_store.ScanRow,
 ) -> bool | workflow.NeedsHuman:
-    if scan_row.layout == "pages" and (
-        (plan.series_layout(conn, series_id).page_aspect or None) != (scan_row.document.get("aspects") or None)
-    ):
+    if not scan_aspects_current(conn, series_id, scan_row):
         return True
     waiting = _waiting_units_from_doc(scan_row.document.get("waiting_units"))
     if not waiting and not scan_row.questions:
@@ -1215,19 +1329,16 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
     chapter, series, scan_row, known, work = target
     layout = scan_row.layout
     aspects = (plan.series_layout(conn, series["id"]).page_aspect or None) if layout == "pages" else None
+    if layout == "pages" and aspects != (scan_row.document.get("aspects") or None):
+        msg = f"chapter {chapter['id']}: series page_aspect changed since scan"
+        raise ValueError(msg)
     key = scan_row.series_key
     pages_dir = work / "pages"
     try:
         cbz, use_known = _chapter_source(cfg, conn, chapter, known)
         paths, names, sizes, _ = extract(cbz, use_known, pages_dir)
-        seg = segment.segment_chapter(
-            paths,
-            names,
-            sizes,
-            layout="strip" if layout == "strip" else "pages",
-            aspects=aspects,
-        )
         decisions = decision_store.Decisions(conn, key)
+        seg, scan_obj = _load_cached_scan(_CachedScanInput(scan_row, paths, names, sizes, aspects, decisions))
         semantic_fn = _semantic_fn(cfg, conn, key) if scan_row.embedding_version else None
         opts = runner.RunOptions(
             series_key=key,
@@ -1245,27 +1356,6 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
             write_nothing=True,
             offers=offer.chapter_offers(conn, int(chapter["id"]), chapter["content_digest"]),
             rework=workflow.is_rework(chapter),
-        )
-        extras = propose_lookup.scan_page_extras(
-            seg.cv,
-            seg.units,
-            list(decisions.search_templates().values()),
-            next_id=runner.overlay_start_id(seg),
-            modal_width=opts.modal_width,
-        )
-        scan_obj = runner.ScanChapterResult(
-            seg=seg,
-            extras=extras,
-            evidence=_evidence_from_json(
-                scan_row.document.get("evidence"),
-                units=seg.units,
-                stored_unit_rows=scan_row.document.get("unit_rows"),
-            ),
-            sightings=(),
-            repeating=propose_lookup.RepeatingResult(
-                _key_pairs_from_doc(scan_row.document.get("repeating_keys")), None, frozenset()
-            ),
-            skipped_ocr_ids=frozenset(),
         )
         return runner.run_chapter(seg, decisions, opts, scan=scan_obj)
     finally:

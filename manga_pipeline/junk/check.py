@@ -126,8 +126,9 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Pat
                 embedding_version=emb_ver,
             )
             scan_row = scan_store.load_scan(conn, chapter_id) if current else None
-            if scan_row is None:
-                return [f"{head}: rescans: no current scan, the decide is not predicted"]
+            if scan_row is None or not junk_stage.scan_aspects_current(conn, int(row["series_id"]), scan_row):
+                why = "no current scan" if scan_row is None else "series page_aspect changed"
+                return [f"{head}: rescans: {why}, the decide is not predicted"]
             if row["status"] == "waiting":
                 over = junk_stage.wait_over_with_scan(conn, cfg, row, emb_ver=emb_ver)
                 if isinstance(over, workflow.NeedsHuman):

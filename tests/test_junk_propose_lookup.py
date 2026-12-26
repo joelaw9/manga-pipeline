@@ -5,8 +5,8 @@ import json
 import numpy as np
 from PIL import Image
 
-from manga_pipeline import images
-from manga_pipeline.junk import badges, canvas, decision_store, propose_lookup, scan_store, segment
+from manga_pipeline import images, strip
+from manga_pipeline.junk import badges, canvas, decision_store, marks, propose_lookup, scan_store, segment
 from manga_pipeline.junk.decision_store import DecisionRow
 
 from tests.timing import budget
@@ -567,3 +567,73 @@ def test_run_end_to_end(tmp_path):
     assert res.judgements[pid].decision_id == 77
     assert res.parent_of[pid] == 1
     assert pid in res.members_of[1]
+
+
+@budget(load="fs")
+def test_collector_streaming_parity_single_decode_and_gray_mark_filter(tmp_path, monkeypatch):
+    """Streaming PageExtrasCollector matches scan_page_extras, decodes each page once, and skips non-gray-mark."""
+    cv_plain, _units_plain, tpl, _geom, _key_val = _badge_fixture(tmp_path)
+    plain_p0 = tmp_path / "plain_001.png"
+    Image.fromarray(np.full((1800, 1200, 3), 240, dtype=np.uint8), "RGB").save(plain_p0)
+    paths = [str(plain_p0), cv_plain.pages[0]["path"]]
+    names = ["000.png", "001.png"]
+    sizes = [(1200, 1800), (1200, 1800)]
+
+    for layout in ("pages", "strip"):
+        open_calls = 0
+        real_open = strip.open_page
+
+        def count_open(p, _real=real_open):
+            nonlocal open_calls
+            open_calls += 1
+            return _real(p)
+
+        logo_pages: list[int] = []
+        real_measure = marks.measure_logo
+
+        def count_logo(page_idx, im, _pages=logo_pages, _real=real_measure):
+            _pages.append(page_idx)
+            return _real(page_idx, im)
+
+        monkeypatch.setattr(strip, "open_page", count_open)
+        monkeypatch.setattr(marks, "measure_logo", count_logo)
+
+        collector = propose_lookup.PageExtrasCollector([tpl], gray_mark_pages=frozenset({1}))
+        aspects = [1.5] if layout == "pages" else None
+        cv = canvas.build_canvas(paths, names, sizes, layout=layout, aspects=aspects)
+        open_calls = 0
+        seg = segment.segment_canvas(cv, on_page=collector.on_page)
+        streamed = collector.finish(seg.cv, seg.units, next_id=1_000_000)
+
+        assert open_calls == 2, f"{layout}: expected 1 open_page per page, got {open_calls}"
+        assert logo_pages == [1], f"{layout}: measure_logo must skip non-gray-mark page 0, got {logo_pages}"
+
+        monkeypatch.setattr(strip, "open_page", real_open)
+        monkeypatch.setattr(marks, "measure_logo", real_measure)
+        standalone = propose_lookup.scan_page_extras(
+            seg.cv, seg.units, [tpl], propose_lookup.ScanExtrasOptions(next_id=1_000_000)
+        )
+        assert streamed == standalone
+
+        # Cached logos + text_features with no templates skips decode completely.
+        decode_calls = 0
+
+        def fail_open(p, _real=real_open):
+            nonlocal decode_calls
+            decode_calls += 1
+            return _real(p)
+
+        monkeypatch.setattr(strip, "open_page", fail_open)
+        cached_extras = propose_lookup.scan_page_extras(
+            seg.cv,
+            seg.units,
+            [],
+            propose_lookup.ScanExtrasOptions(
+                next_id=1_000_000,
+                cached_logos=collector.logos,
+                cached_text_features=collector.text_features,
+            ),
+        )
+        assert decode_calls == 0
+        assert cached_extras.text_features == standalone.text_features
+        monkeypatch.setattr(strip, "open_page", real_open)

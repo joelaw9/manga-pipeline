@@ -287,7 +287,12 @@ def _sweep_file(
         aspects = series.aspects if layout == "pages" else None
         seg = segment.segment_chapter(paths, names, sizes, layout=layout, aspects=aspects)
         search_tpls = list(decisions.search_templates().values())
-        extras = propose_lookup.scan_page_extras(seg.cv, seg.units, search_tpls, next_id=runner.overlay_start_id(seg))
+        extras = propose_lookup.scan_page_extras(
+            seg.cv,
+            seg.units,
+            search_tpls,
+            propose_lookup.ScanExtrasOptions(next_id=runner.overlay_start_id(seg)),
+        )
         scan_stub = runner.ScanChapterResult(
             seg=seg,
             extras=extras,

@@ -14,7 +14,7 @@ Combines:
 """
 
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
@@ -303,84 +303,138 @@ def _build_spots(
 
 class _BadgeScan(NamedTuple):
     cv: canvas.Canvas
-    ordered_tpls: Sequence[decision_store.SearchTemplate]
     width: int
-    units: Sequence[segment.Unit]
 
 
-def _match_page_badges(
-    scan: _BadgeScan,
-    lp: canvas.CanvasPage,
-    rgb: np.ndarray,
-    cur_id: int,
-) -> tuple[list[Placement], list[badges.Found], int]:
-    """Match search templates on 1 page RGB array and return `(placements, plain_found, next_id)`."""
-    cut_indices = {i for i, t in enumerate(scan.ordered_tpls) if t.kind == "cut"}
-    badge_list = [t.badge for t in scan.ordered_tpls]
-    finds = (
-        badges.find(rgb, badge_list, scan.width, cut_indices=cut_indices)
-        if cut_indices
-        else badges.find(rgb, badge_list, scan.width)
-    )
-    placements: list[Placement] = []
-    plain_found: list[badges.Found] = []
-    groups: tuple[tuple[Literal["plain", "art"], Sequence[badges.Match]], ...] = (
-        ("plain", finds.matches),
-        ("art", finds.skipped),
-    )
-    for ground, matches in groups:
-        for m in matches:
-            tpl = scan.ordered_tpls[m.badge]
-            p = _make_placement(cur_id, scan, lp, m, tpl)
-            if tpl.kind != "cut":
-                p["ground"] = ground
-            p["parent"] = innermost_parent(lp["page"], p["rows"], scan.units)
+class _RawBadgeHit(NamedTuple):
+    lp: canvas.CanvasPage
+    ground: Literal["plain", "art"]
+    match: badges.Match
+    tpl: decision_store.SearchTemplate
+
+
+class PageExtrasCollector:
+    """Collects badge hits, blankable logos, and tail text features from streamed page images."""
+
+    def __init__(
+        self,
+        search_templates: Sequence[decision_store.SearchTemplate],
+        *,
+        modal_width: int | None = None,
+        gray_mark_pages: Container[int] | None = None,
+        collect_logos: bool = True,
+        collect_text_features: bool = True,
+    ) -> None:
+        """Configure template matching, optional `gray_mark_pages` filter, and logo/text collection flags."""
+        self._ordered_tpls = sorted(search_templates, key=lambda t: t.template_id)
+        self._cut_indices = {i for i, t in enumerate(self._ordered_tpls) if t.kind == "cut"}
+        self._badge_list = [t.badge for t in self._ordered_tpls]
+        self._modal_width = modal_width
+        self._gray_mark_pages = gray_mark_pages
+        self._collect_logos = collect_logos
+        self._collect_text_features = collect_text_features
+        self._raw_hits: list[_RawBadgeHit] = []
+        self.logos: list[marks.Logo] = []
+        self.text_features: dict[int, TextFeatures] = {}
+
+    def on_page(self, cv: canvas.Canvas, pos: int, lp: canvas.CanvasPage, im: Image.Image) -> None:
+        """Process 1 decoded native page image during segmentation or standalone scanning."""
+        if lp["th"] <= 0:
+            return
+        if self._ordered_tpls:
+            width = cv.width if self._modal_width is None else self._modal_width
+            rgb = np.asarray(im)
+            finds = (
+                badges.find(rgb, self._badge_list, width, cut_indices=self._cut_indices)
+                if self._cut_indices
+                else badges.find(rgb, self._badge_list, width)
+            )
+            groups: tuple[tuple[Literal["plain", "art"], Sequence[badges.Match]], ...] = (
+                ("plain", finds.matches),
+                ("art", finds.skipped),
+            )
+            for ground, matches in groups:
+                for m in matches:
+                    self._raw_hits.append(_RawBadgeHit(lp, ground, m, self._ordered_tpls[m.badge]))
+        if cv.split is None:
+            if self._collect_logos and (self._gray_mark_pages is None or lp["page"] in self._gray_mark_pages):
+                logo = marks.measure_logo(lp["page"], im)
+                if logo is not None and marks.blankable(logo["ring_frac"]):
+                    self.logos.append(logo)
+            if (
+                self._collect_text_features
+                and cv.layout == "pages"
+                and (pos in cv.end_zones.last_pages or pos >= len(cv.pages) - strip.END_TAIL)
+            ):
+                self.text_features[lp["page"]] = text_features(im)
+
+    def finish(
+        self,
+        cv: canvas.Canvas,
+        units: Sequence[segment.Unit],
+        *,
+        next_id: int | None = None,
+        cached_logos: Sequence[marks.Logo] | None = None,
+        cached_text_features: Mapping[int, TextFeatures] | None = None,
+    ) -> PageScanExtras:
+        """Project accumulated badge hits and logos onto `units`, assigning overlay IDs from `next_id`."""
+        cur_id = (max((u["id"] for u in units), default=-1) + 1) if next_id is None else next_id
+        width = cv.width if self._modal_width is None else self._modal_width
+        badge_scan = _BadgeScan(cv, width)
+        placements: list[Placement] = []
+        plain_found: list[badges.Found] = []
+        for hit in self._raw_hits:
+            p = _make_placement(cur_id, badge_scan, hit.lp, hit.match, hit.tpl)
+            if hit.tpl.kind != "cut":
+                p["ground"] = hit.ground
+            p["parent"] = innermost_parent(hit.lp["page"], p["rows"], units)
             placements.append(p)
-            if ground == "plain" or tpl.kind == "cut":
-                plain_found.append(badges.as_found(tpl.template_id, lp["page"], m))
+            if hit.ground == "plain" or hit.tpl.kind == "cut":
+                plain_found.append(badges.as_found(hit.tpl.template_id, hit.lp["page"], hit.match))
             cur_id += 1
-    return placements, plain_found, cur_id
+        use_logos: Sequence[marks.Logo] = self.logos if cached_logos is None else cached_logos
+        use_text = self.text_features if cached_text_features is None else dict(cached_text_features)
+        spots, spot_groups = _build_spots(cv, use_logos, plain_found, cur_id, units)
+        return PageScanExtras(tuple(placements), tuple(spots), tuple(spot_groups), use_text)
+
+
+class ScanExtrasOptions(NamedTuple):
+    """Optional overrides and cached scan outputs for `scan_page_extras`."""
+
+    next_id: int | None = None
+    modal_width: int | None = None
+    cached_logos: Sequence[marks.Logo] | None = None
+    cached_text_features: Mapping[int, TextFeatures] | None = None
 
 
 def scan_page_extras(
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
     search_templates: Sequence[decision_store.SearchTemplate],
-    *,
-    next_id: int | None = None,
-    modal_width: int | None = None,
+    options: ScanExtrasOptions | None = None,
 ) -> PageScanExtras:
     """Decode each page once to find placements, unbadged spots (when unsplit), and last-zone text features."""
-    cur_id = (max((u["id"] for u in units), default=-1) + 1) if next_id is None else next_id
-    ordered_tpls = sorted(search_templates, key=lambda t: t.template_id)
-    if not ordered_tpls and cv.split is not None:
-        return PageScanExtras((), (), (), {})
-    width = cv.width if modal_width is None else modal_width
-    badge_scan = _BadgeScan(cv, ordered_tpls, width, units)
-    last_zone_set = set(cv.end_zones.last_pages)
-
-    placements: list[Placement] = []
-    logos: list[marks.Logo] = []
-    plain_found: list[badges.Found] = []
-    text_feats: dict[int, TextFeatures] = {}
-
-    for pos, lp in enumerate(cv.pages):
-        if lp["th"] <= 0:
-            continue
-        im = strip.open_page(lp["path"])
-        if ordered_tpls:
-            found_p, found_plain, cur_id = _match_page_badges(badge_scan, lp, np.asarray(im), cur_id)
-            placements.extend(found_p)
-            plain_found.extend(found_plain)
-        if cv.split is None:
-            logo = marks.measure_logo(lp["page"], im)
-            if logo is not None and marks.blankable(logo["ring_frac"]):
-                logos.append(logo)
-            if cv.layout == "pages" and (pos in last_zone_set or pos >= len(cv.pages) - strip.END_TAIL):
-                text_feats[lp["page"]] = text_features(im)
-
-    spots, spot_groups = _build_spots(cv, logos, plain_found, cur_id, units)
-    return PageScanExtras(tuple(placements), tuple(spots), tuple(spot_groups), text_feats)
+    opts = options or ScanExtrasOptions()
+    collector = PageExtrasCollector(
+        search_templates,
+        modal_width=opts.modal_width,
+        collect_logos=opts.cached_logos is None,
+        collect_text_features=opts.cached_text_features is None,
+    )
+    use_cached = opts.cached_logos is not None and opts.cached_text_features is not None
+    need_decode = bool(search_templates) or (cv.split is None and not use_cached)
+    if need_decode:
+        for pos, lp in enumerate(cv.pages):
+            if lp["th"] <= 0:
+                continue
+            collector.on_page(cv, pos, lp, strip.open_page(lp["path"]))
+    return collector.finish(
+        cv,
+        units,
+        next_id=opts.next_id,
+        cached_logos=opts.cached_logos,
+        cached_text_features=opts.cached_text_features,
+    )
 
 
 def _child_blocks_by_leaf(units: Sequence[segment.Unit]) -> dict[int, list[segment.Unit]]:
@@ -651,7 +705,7 @@ def run(
     """Execute the full PR 3.3 lookup pass (overlay scan, Option A leaves, D19/D34/D63, repeating/credit_start)."""
     known_repeating, wordings, modal_width = opts or RunOptions()
     search_tpls = list(decisions.search_templates().values())
-    extras = scan_page_extras(cv, units, search_tpls, modal_width=modal_width)
+    extras = scan_page_extras(cv, units, search_tpls, ScanExtrasOptions(modal_width=modal_width))
     judgements = lookup_units(units, extras, decisions, wordings=wordings)
     margined = find_margined_leaves(units)
     parent_of, members_of = build_hierarchy(units, extras)
