@@ -192,7 +192,7 @@ def test_runner_d61_normalizes_strip_block_height_before_auto_junk_cap(
         content_digest="dig",
         decided_at=AT,
         words=words,
-        ocr_fn=lambda _im: "join our discord",
+        ocr_fn=lambda ims: ["join our discord" for _ in ims],
         ml_score_fn=lambda _inp: score,
         ml_auto_junk=auto_junk,
         write_nothing=True,

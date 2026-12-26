@@ -8,6 +8,7 @@ stored decisions, writing nothing, and judged by the better-copy rule. Returns t
 import logging
 import shutil
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -199,8 +200,10 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> S
         aspects=aspects,
     )
 
-    def _ocr(im: Image.Image) -> str:
-        return ocr.texts([im], junk_cfg["ocr_device"], junk_cfg["ocr_workers"])[0]
+    def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
+        if not ims:
+            return []
+        return ocr.texts(ims, junk_cfg["ocr_device"], junk_cfg["ocr_workers"])
 
     res = runner.run_chapter(
         seg,

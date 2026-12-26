@@ -8,7 +8,7 @@ from scaled page crops without re-decoding pages (flushing at every settled agre
 of `page_end` blocks belongs in Propose/Determination, not Segment.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -528,21 +528,27 @@ def _build_leaves(
     return leaves, leaf_by_pos
 
 
-def segment_chapter(
-    paths: Sequence[str | Path],
-    names: Sequence[str],
-    sizes: Sequence[strip.Size],
+def segment_canvas(
+    cv: canvas.Canvas,
     *,
-    layout: canvas.Layout,
-    aspects: Sequence[float] | None = None,
+    on_page: Callable[[canvas.Canvas, int, canvas.CanvasPage, Image.Image], None] | None = None,
 ) -> SegmentResult:
-    """Segment a chapter into non-noise `block` and `leaf` units in 1 streaming pass over `seams.find_seams`."""
-    cv = canvas.build_canvas(paths, names, sizes, layout=layout, aspects=aspects)
+    """Segment a pre-built `Canvas` into non-noise `block` and `leaf` units in 1 streaming pass."""
     ez_pages = tuple(dict.fromkeys((*cv.end_zones.first_pages, *cv.end_zones.last_pages)))
     ez_set = set(ez_pages)
     min_void = seams.void_min(cv.width)
     signer = _BlockSigner(cv, min_void, ez_set)
-    cs = seams.find_seams(cv, on_page=signer.on_page, on_settled=signer.on_settled)
+    if on_page is None:
+        page_hook: seams.PageHook = signer.on_page
+    else:
+
+        def _wrapped_hook(k: int, native_im: Image.Image, scaled: Image.Image, blank_slice: NDArray[np.bool_]) -> None:
+            signer.on_page(k, native_im, scaled, blank_slice)
+            on_page(cv, k, cv.pages[k], native_im)
+
+        page_hook = _wrapped_hook
+
+    cs = seams.find_seams(cv, on_page=page_hook, on_settled=signer.on_settled)
     signer.flush()
 
     leaves, leaf_by_pos = _build_leaves(cv, cs, ez_pages, signer.leaf_sigs)
@@ -577,6 +583,19 @@ def segment_chapter(
         units=(*leaves, *blocks),
         extra_splits=extra_splits,
     )
+
+
+def segment_chapter(
+    paths: Sequence[str | Path],
+    names: Sequence[str],
+    sizes: Sequence[strip.Size],
+    *,
+    layout: canvas.Layout,
+    aspects: Sequence[float] | None = None,
+) -> SegmentResult:
+    """Segment a chapter into non-noise `block` and `leaf` units in 1 streaming pass over `seams.find_seams`."""
+    cv = canvas.build_canvas(paths, names, sizes, layout=layout, aspects=aspects)
+    return segment_canvas(cv)
 
 
 def resegment_range(

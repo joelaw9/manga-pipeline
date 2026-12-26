@@ -50,6 +50,7 @@ from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
     auto_rules,
+    canvas,
     decision_store,
     dossier_store,
     marks,
@@ -490,6 +491,25 @@ def _semantic_fn(
     return _lookup
 
 
+def _make_ocr_fn(junk_cfg: Mapping[str, object]) -> Callable[[Sequence[Image.Image]], Sequence[str]]:
+    device = str(junk_cfg["ocr_device"])
+    workers = junk_cfg["ocr_workers"]
+    if type(workers) is not int:
+        msg = f"junk.ocr_workers must be int, got {workers!r}"
+        raise TypeError(msg)
+
+    def ocr_fn(ims: Sequence[Image.Image]) -> Sequence[str]:
+        if not ims:
+            return []
+        try:
+            return ocr.texts(ims, device, workers)
+        except ocr.OcrError as e:
+            msg = f"OCR failed: {type(e.cause).__name__}: {e.cause}"
+            raise RuntimeError(msg) from e
+
+    return ocr_fn
+
+
 def _run_options(
     ctx: workflow.Context,
     chapter: db.Row,
@@ -499,13 +519,7 @@ def _run_options(
     with_semantic: bool,
 ) -> runner.RunOptions:
     junk_cfg = ctx.cfg["junk"]
-
-    def ocr_fn(im: Image.Image) -> str:
-        try:
-            return ocr.texts([im], junk_cfg["ocr_device"], junk_cfg["ocr_workers"])[0]
-        except ocr.OcrError as e:
-            msg = f"OCR failed: {type(e.cause).__name__}: {e.cause}"
-            raise RuntimeError(msg) from e
+    ocr_fn = _make_ocr_fn(junk_cfg)
 
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
@@ -582,20 +596,13 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     pages_dir = work / "pages"
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
-        paths, names, sizes, _ = extract(cbz, known, pages_dir)
+        paths, names, sizes, measured = extract(cbz, known, pages_dir)
         content = strip.content_indexes(names)
         try:
             layout = _layout(ctx, chapter, series, [paths[i] for i in content], override_layout=override_layout)
         except volumes.VolumeError as e:
             return workflow.NeedsHuman(str(e), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
         aspects = (_aspects(ctx, series, sizes) or None) if layout == "pages" else None
-        seg = segment.segment_chapter(
-            paths,
-            names,
-            sizes,
-            layout="strip" if layout == "strip" else "pages",
-            aspects=aspects,
-        )
         decisions = decision_store.Decisions(ctx.conn, key)
         opts = _run_options(
             ctx,
@@ -604,8 +611,23 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
             _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=None),
             with_semantic=False,
         )
+        gray_mark_pages = frozenset(i for i, m in enumerate(measured) if m["colour_class"] == images.GRAY_MARK)
+        collector = propose_lookup.PageExtrasCollector(
+            list(decisions.search_templates().values()),
+            modal_width=opts.modal_width,
+            gray_mark_pages=gray_mark_pages,
+        )
+        cv = canvas.build_canvas(
+            paths,
+            names,
+            sizes,
+            layout="strip" if layout == "strip" else "pages",
+            aspects=aspects,
+        )
+        seg = segment.segment_canvas(cv, on_page=collector.on_page)
+        extras = collector.finish(seg.cv, seg.units, next_id=runner.overlay_start_id(seg))
         try:
-            scan_res = runner.scan_chapter(seg, decisions, opts)
+            scan_res = runner.scan_chapter(seg, decisions, opts, extras=extras)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
             return workflow.NeedsHuman(str(exc), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
     finally:
@@ -1090,8 +1112,7 @@ def _decide_pass(
             seg.cv,
             seg.units,
             list(decisions.search_templates().values()),
-            next_id=runner.overlay_start_id(seg),
-            modal_width=opts.modal_width,
+            propose_lookup.ScanExtrasOptions(next_id=runner.overlay_start_id(seg), modal_width=opts.modal_width),
         )
         scan_obj = runner.ScanChapterResult(
             seg=seg,
@@ -1250,8 +1271,7 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
             seg.cv,
             seg.units,
             list(decisions.search_templates().values()),
-            next_id=runner.overlay_start_id(seg),
-            modal_width=opts.modal_width,
+            propose_lookup.ScanExtrasOptions(next_id=runner.overlay_start_id(seg), modal_width=opts.modal_width),
         )
         scan_obj = runner.ScanChapterResult(
             seg=seg,
