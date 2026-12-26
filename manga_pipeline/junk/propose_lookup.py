@@ -403,7 +403,6 @@ class ScanExtrasOptions(NamedTuple):
 
     next_id: int | None = None
     modal_width: int | None = None
-    gray_mark_pages: Container[int] | None = None
     cached_logos: Sequence[marks.Logo] | None = None
     cached_text_features: Mapping[int, TextFeatures] | None = None
 
@@ -419,7 +418,6 @@ def scan_page_extras(
     collector = PageExtrasCollector(
         search_templates,
         modal_width=opts.modal_width,
-        gray_mark_pages=opts.gray_mark_pages,
         collect_logos=opts.cached_logos is None,
         collect_text_features=opts.cached_text_features is None,
     )

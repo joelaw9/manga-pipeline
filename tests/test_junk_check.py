@@ -10,7 +10,7 @@ import pytest
 
 from manga_pipeline import config, db, edit, errors, process, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import check, decision_store, ml_scorer, ocr, review, runner
+from manga_pipeline.junk import check, decision_store, ml_scorer, ocr, review, runner, scan_store
 from manga_pipeline.stages import junk as junk_stage
 
 from tests.builders import run_part
@@ -288,3 +288,22 @@ def test_junk_check_predicts_semantic_clip_wait_without_loading_onnx(tmp_path, m
     monkeypatch.setattr(ml_scorer, "_loaded", [])
     (line, *_) = lines(site, chapter_id)
     assert "stays waiting" in line, line
+
+
+@budget(load="db", seconds=20)
+def test_junk_check_and_predict_scan_guard_against_page_aspect_drift(site, tmp_path, monkeypatch):
+    """On `pages` aspect drift, `junk check` reports rescans and `predict_scan` raises ValueError."""
+    chapter_id = strip_waiting(site, monkeypatch)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE scan SET layout = 'pages' WHERE chapter_id = %s", (chapter_id,))
+        conn.execute("UPDATE series_conversion SET layout = 'pages', page_aspect = '[2.0]'")
+    (line, *_) = lines(site, chapter_id)
+    assert "rescans: series page_aspect changed" in line, line
+
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (chapter_id,))
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (ch["series_id"],))
+        sr = scan_store.load_scan(conn, chapter_id)
+        assert sr is not None
+        with pytest.raises(ValueError, match="page_aspect changed"):
+            junk_stage.predict_scan(site.cfg, conn, junk_stage.PredictTarget(ch, series, sr, {}, tmp_path / "drift"))

@@ -370,6 +370,13 @@ def _req_int_list(raw: Json, expected_len: int, label: str) -> list[int]:
     return [v for v in raw if type(v) is int]
 
 
+def _req_float(val: Json, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        msg = f"scan.{label} must be number, got {val!r}"
+        raise ValueError(msg)
+    return float(val)
+
+
 def _logos_from_doc(raw: Json | None) -> list[marks.Logo]:
     if not isinstance(raw, list):
         msg = f"scan.logos must be list, got {raw!r}"
@@ -384,14 +391,11 @@ def _logos_from_doc(raw: Json | None) -> list[marks.Logo]:
                 msg = f"scan.logos item missing {k!r}"
                 raise ValueError(msg)
         page = item["page"]
-        ring_frac = item["ring_frac"]
         template = item["template"]
         if type(page) is not int:
             msg = f"scan.logos.page must be int, got {page!r}"
             raise ValueError(msg)
-        if isinstance(ring_frac, bool) or not isinstance(ring_frac, (int, float)):
-            msg = f"scan.logos.ring_frac must be number, got {ring_frac!r}"
-            raise ValueError(msg)
+        ring_frac = _req_float(item["ring_frac"], "logos.ring_frac")
         if not isinstance(template, str):
             msg = f"scan.logos.template must be str, got {template!r}"
             raise ValueError(msg)
@@ -401,18 +405,11 @@ def _logos_from_doc(raw: Json | None) -> list[marks.Logo]:
                 "tight": _req_int_list(item["tight"], _BOX_LEN, "logos.tight"),
                 "box": _req_int_list(item["box"], _BOX_LEN, "logos.box"),
                 "fill": _req_int_list(item["fill"], _RGB_LEN, "logos.fill"),
-                "ring_frac": float(ring_frac),
+                "ring_frac": ring_frac,
                 "template": template,
             }
         )
     return out
-
-
-def _req_float(val: Json, label: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        msg = f"scan.{label} must be number, got {val!r}"
-        raise ValueError(msg)
-    return float(val)
 
 
 def _text_features_to_doc(feats: Mapping[int, propose_lookup.TextFeatures]) -> dict[str, Json]:
@@ -1250,15 +1247,20 @@ def _unit_decided(decisions: decision_store.Decisions, wu: runner.WaitingUnit) -
         return True
 
 
+def scan_aspects_current(conn: db.Connection, series_id: int, scan_row: scan_store.ScanRow) -> bool:
+    """Return False when a `pages` scan row's stored `aspects` differ from the series' current `page_aspect`."""
+    if scan_row.layout != "pages":
+        return True
+    return (plan.series_layout(conn, series_id).page_aspect or None) == (scan_row.document.get("aspects") or None)
+
+
 def _scan_wait_state(
     conn: db.Connection,
     cfg: config.Config,
     series_id: int,
     scan_row: scan_store.ScanRow,
 ) -> bool | workflow.NeedsHuman:
-    if scan_row.layout == "pages" and (
-        (plan.series_layout(conn, series_id).page_aspect or None) != (scan_row.document.get("aspects") or None)
-    ):
+    if not scan_aspects_current(conn, series_id, scan_row):
         return True
     waiting = _waiting_units_from_doc(scan_row.document.get("waiting_units"))
     if not waiting and not scan_row.questions:
@@ -1327,6 +1329,9 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
     chapter, series, scan_row, known, work = target
     layout = scan_row.layout
     aspects = (plan.series_layout(conn, series["id"]).page_aspect or None) if layout == "pages" else None
+    if layout == "pages" and aspects != (scan_row.document.get("aspects") or None):
+        msg = f"chapter {chapter['id']}: series page_aspect changed since scan"
+        raise ValueError(msg)
     key = scan_row.series_key
     pages_dir = work / "pages"
     try:
