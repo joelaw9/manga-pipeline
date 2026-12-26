@@ -30,7 +30,9 @@ Run exactly these commands, nothing else, written out in full, 1 command per Bas
   {prefix} resolve-record ITEM_ID resolved|no_safe_geometry|failed
 
 Order:
+
 This is a non-interactive headless run: never ask whether to continue, and process EVERY item in the manifest before stopping (do not stop after 1 series or 1-2 items).
+
 1. For each item in the manifest, inspect its pages/seams/decided images and attempt safe geometry with
    `--apply-if-clean` (passing `--resolves DECISION_ID` when present).
 2. For EVERY item, call `{prefix} resolve-record ITEM_ID resolved|no_safe_geometry|failed`.

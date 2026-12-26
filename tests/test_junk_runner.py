@@ -225,6 +225,7 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
     # Verify images.paint_blank output was actually saved (after differs from before inside the mask).
     before_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "before.png").convert("RGB"))
     after_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "after.png").convert("RGB"))
+    assert before_arr.shape == p1_arr.shape == after_arr.shape, "audit crops include clamped surrounding context"
     assert not np.array_equal(before_arr, after_arr), "infill audit after.png must reflect painted pixels"
 
     # Removing page 0 suppresses the infill audit completely.
@@ -261,8 +262,8 @@ def test_render_infill_audit_pair_pads_clamps_and_matches_full_page_inpaint():
     for box, want_size in cases:
         x0, y0, x1, y1 = box
         bw, bh = x1 - x0, y1 - y0
-        m = np.zeros((bh, bw), dtype=bool)
-        m[4 : bh - 4, 4 : bw - 4] = True
+        # Edge-touching mask so OpenCV Telea actually samples INPAINT_CONTEXT pixels outside `box`.
+        m = np.ones((bh, bw), dtype=bool)
         mask = images.mask_text(m)
         before, after = runner.render_infill_audit_pair(page, box, mask)
         assert before.size == want_size
