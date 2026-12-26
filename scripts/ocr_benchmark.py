@@ -207,6 +207,7 @@ def stratify(
             if _bucket_match(b, item, bad_ids):
                 out[b].append(item)
                 per_series[b][sk] = per_series[b].get(sk, 0) + 1
+                break
     return out
 
 
@@ -222,6 +223,11 @@ def _run_samples(
     baseline_fn: Callable[[Image.Image], str],
     candidate_fn: Callable[[Image.Image], str] | None,
 ) -> list[Record]:
+    if samples:
+        warmup = Image.new("RGB", (64, 64), "white")
+        baseline_fn(warmup)
+        if candidate_fn is not None:
+            candidate_fn(warmup)
     records: list[Record] = []
     for sample in samples:
         scaled_h = ocr.scale(sample.image, ocr.WIDTH).height

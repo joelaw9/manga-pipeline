@@ -29,7 +29,7 @@ def _make_item(tmp_path: Path, meta: ocr_benchmark.DecisionMeta, text: str, uh: 
 def test_stratify_applies_buckets_and_per_series_caps(tmp_path):
     dm = ocr_benchmark.DecisionMeta
     items = [
-        _make_item(tmp_path, dm(1, "S1", "content", "i1"), "abc", 100),
+        _make_item(tmp_path, dm(1, "S1", "junk", "i1"), "", 24),
         *[_make_item(tmp_path, dm(10 + i, "S1", "junk", f"i{10 + i}"), "", 24) for i in range(8)],
         _make_item(tmp_path, dm(30, "S2", "contains junk", "i30"), "", 120),
         _make_item(tmp_path, dm(40, "S2", "junk", "i40"), "short", 30),
@@ -38,6 +38,7 @@ def test_stratify_applies_buckets_and_per_series_caps(tmp_path):
     ]
     buckets = ocr_benchmark.stratify(items, {1}, limit=10, limit_bad_text=5)
     assert [x.meta.id for x in buckets["bad_text"]] == [1]
+    assert 1 not in [x.meta.id for x in buckets["thin_empty"]], "bad_text items are not duplicated into other buckets"
     assert len(buckets["thin_empty"]) == 6, "thin_empty capped at 6 per series"
     assert [x.meta.id for x in buckets["tall_empty"]] == [30]
     assert [x.meta.id for x in buckets["short_text"]] == [40], "short_text excludes >= WORDING_MIN_CHARS"

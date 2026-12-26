@@ -1,8 +1,9 @@
 """OCR text of a strip unit and its keyword test (SPEC "Junk decisions", candidates).
 
 Copied from the bulk converter's optimizer/ocr.py and junk.text_hits; its process pool is a thread pool here, over 1
-chapter's units (every edge block and non-uniform hard-join piece is read). RapidOCR with its bundled PP-OCR models
-on onnxruntime, on device `junk.ocr_device`:
+chapter's units (every edge block and non-uniform hard-join piece is read). Primary OCR runs RapidOCR `PP-OCRv6`
+medium weights loaded from `<paths.ml_models>/ocr/` on onnxruntime (device `junk.ocr_device`), with Korean fallback
+and `lines` using bundled `PP-OCRv6_det_small.onnx` plus vendored `models/korean_PP-OCRv5_rec_mobile.onnx`:
 
 - cpu: onnxruntime (CI, any machine);
 - dml: onnxruntime-directml (Windows GPU); DirectML crashes when 2 threads run sessions at once: 1 engine only
@@ -19,6 +20,7 @@ asked for in the process, and kept for the process (loading one costs ~1 s).
 import functools
 import importlib.resources
 import logging
+import os
 import queue
 import re
 import threading
@@ -366,9 +368,10 @@ def text(im: Image.Image, device: str, model_dir: Path) -> str:
     for thin strips under MIN_DET_PX tall at WIDTH; taller strips reuse WIDTH tiles) and adopted iff it returns at
     least KOREAN_MIN_HANGUL Hangul syllables.
     """
-    key = (device, model_dir.resolve())
 
     def read_primary(chunks: Sequence[NDArray[np.uint8]]) -> list[str]:
+        # Lexical normalization avoids an SMB GetFinalPathNameByHandleW round-trip per image.
+        key = (device, Path(os.path.normpath(model_dir.absolute())))
         read = _take(_engines, key, lambda: _new_reader(device, model_dir))
         try:
             lines_: list[str] = []
@@ -418,7 +421,7 @@ def texts(images: Sequence[Image.Image], device: str, workers: int, model_dir: P
     if workers < 1 or (device == "dml" and workers > 1):
         msg = f"ocr workers must be at least 1, and 1 on dml; got {workers} on {device}"
         raise ValueError(msg)
-    key = (device, model_dir.resolve())
+    key = (device, Path(os.path.normpath(model_dir.absolute())))
     with _making:
         engines = _engines.setdefault(key, _Engines())
         engines.cap = max(engines.cap, workers)

@@ -68,7 +68,10 @@ def _sha256(path: Path) -> str:
 def _check_file(path: Path, expected: str, label: str) -> str | None:
     if not path.is_file():
         return f"missing {label}: {path}"
-    actual = _sha256(path)
+    try:
+        actual = _sha256(path)
+    except OSError as e:
+        return f"unreadable {label} ({path}): {e}"
     if actual != expected:
         return f"SHA256 mismatch for {label} ({path}): expected {expected}, got {actual}"
     return None
@@ -148,6 +151,30 @@ def _target_dir(args: argparse.Namespace) -> Path:
     return ocr.models_dir(config.load(cfg_arg))
 
 
+def _sync_medium(
+    spec: ModelSpec,
+    target_dir: Path,
+    from_dir: Path | None,
+    http: urllib3.PoolManager | None,
+) -> str | None:
+    dest = target_dir / spec.filename
+    if _check_file(dest, spec.sha256, spec.filename) is None:
+        sys.stdout.write(f"ok: {dest} already verified\n")
+        return None
+    if from_dir is not None:
+        sys.stdout.write(f"copying {spec.filename} from {from_dir} -> {dest}\n")
+        err = _install_from_dir(spec, from_dir, dest)
+    else:
+        if http is None:
+            msg = "HTTP pool missing without --from"
+            raise RuntimeError(msg)
+        sys.stdout.write(f"downloading {spec.filename} -> {dest}\n")
+        err = _download(spec, dest, http)
+    if err is None:
+        sys.stdout.write(f"ok: {dest} verified\n")
+    return err
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run CLI and return exit code (0 ok, 1 error, 2 usage)."""
     args = _parse_args(argv)
@@ -166,7 +193,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"{ko_err}\n")
         return 1
 
-    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        sys.stderr.write(f"cannot create target dir {target_dir}: {e}\n")
+        return 1
     from_dir: Path | None = args.from_dir
     http = (
         None
@@ -177,23 +208,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     )
     for spec in MEDIUM_MODELS:
-        dest = target_dir / spec.filename
-        if _check_file(dest, spec.sha256, spec.filename) is None:
-            sys.stdout.write(f"ok: {dest} already verified\n")
-            continue
-        if from_dir is not None:
-            sys.stdout.write(f"copying {spec.filename} from {from_dir} -> {dest}\n")
-            err = _install_from_dir(spec, from_dir, dest)
-        else:
-            if http is None:
-                msg = "HTTP pool missing without --from"
-                raise RuntimeError(msg)
-            sys.stdout.write(f"downloading {spec.filename} -> {dest}\n")
-            err = _download(spec, dest, http)
+        err = _sync_medium(spec, target_dir, from_dir, http)
         if err is not None:
             sys.stderr.write(f"{err}\n")
             return 1
-        sys.stdout.write(f"ok: {dest} verified\n")
     return 0
 
 
