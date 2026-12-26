@@ -1,6 +1,6 @@
 # Deploy (LXC and Windows)
 
-Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"; `official-copies`: `scripts/queue_official_copies.py` weekly, SPEC "Source review"), and the LXC's 1 long-running service, `manga-pipeline-review.service` (the human review tool, below). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
+Units: `deploy/systemd/manga-pipeline-{intake,process,export,junk-review,junk-resolve,watch,official-copies}.{service,timer}` (SPEC "Parts"; `watch`: SPEC "Needs human"; `official-copies`: `scripts/queue_official_copies.py` weekly, SPEC "Source review"), and the LXC's 1 long-running service, `manga-pipeline-review.service` (the human review tool, below). They run `/opt/manga-pipeline/.venv/bin/python` and read `/etc/manga-pipeline/pipeline.env` (mode 600, root: the secret keys, never in a session or log; never `ANTHROPIC_API_KEY`). Single-quote a value that holds `$`, a space or `#`, so systemd and the shell read it the same.
 
 ## Install
 
@@ -23,7 +23,7 @@ python -m pip install --group dev
 Link the units (1 command per line in the LXC shell):
 
 ```bash
-systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.{service,timer}
+systemctl link /opt/manga-pipeline/deploy/systemd/manga-pipeline-{intake,process,export,junk-review,junk-resolve,watch,official-copies}.{service,timer}
 ```
 
 ```bash
@@ -35,7 +35,7 @@ The human review tool's service is linked and started apart: see "Human review t
 Start the timers (only at the plan's start step):
 
 ```bash
-systemctl enable --now manga-pipeline-{intake,process,export,junk-review,watch,official-copies}.timer
+systemctl enable --now manga-pipeline-{intake,process,export,junk-review,junk-resolve,watch,official-copies}.timer
 ```
 
 Every unit starts its command with `--scheduled`: while the automation is paused (`state pause`) the run ends at once, doing nothing (SPEC "Parts"). A command run by hand never passes it, so it works during a pause.
@@ -62,7 +62,7 @@ A machine-local setting (SPEC "Config") changes on its own machine with `scripts
 
 ## Human review tool
 
-`manga-pipeline-review.service` runs `scripts/human_review/server.py` on the LXC, bound to `0.0.0.0:8765` for the LAN (`Type=simple`, `Restart=on-failure`, `Nice=10`). It takes no lock and is not paused by `state pause`: its writes are `junk` acts and the `reviewed` tag, which take none. Its Status tab can pause, stop and resume the automation (as `state pause`, `state pause --stop-runs` and `state resume`, without waiting) and queue rebuilds of the files `junk late` lists (`rewrite rebuild` as a command, which takes its own checks); it still takes no lock. OCR and scoring run on the cpu, never the GPU `process` uses. When the database's fleet version or schema steps change under it (a deploy that skipped step 1), its next act or refresh exits 1 and systemd starts the code on disk 30 s later. It refuses to start (exit 2, retried every 30 s) bound beyond loopback with no `review.token` or one under 32 characters or with other than URL-safe characters, with an empty `--allow-host`, or while the database's fleet version is not its code's (`state version` not yet run).
+`manga-pipeline-review.service` runs `scripts/human_review/server.py` on the LXC, bound to `0.0.0.0:8765` for the LAN (`Type=simple`, `Restart=on-failure`, `Nice=10`). It takes no lock and is not paused by `state pause`: its writes are `junk` acts and the `reviewed` tag, which take none. Its Status tab can pause, stop and resume the automation (as `state pause`, `state pause --stop-runs` and `state resume`, without waiting) and queue rebuilds by file id (`rewrite rebuild` as a command, which takes its own checks); it still takes no lock. OCR and scoring run on the cpu, never the GPU `process` uses. When the database's fleet version or schema steps change under it (a deploy that skipped step 1), its next act or refresh exits 1 and systemd starts the code on disk 30 s later. It refuses to start (exit 2, retried every 30 s) bound beyond loopback with no `review.token` or one under 32 characters or with other than URL-safe characters, with an empty `--allow-host`, or while the database's fleet version is not its code's (`state version` not yet run).
 
 `pipeline.env` holds 2 lines for it: `MANGA_PIPELINE_REVIEW_TOKEN=<token>` (a secret: make it with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`, never in a session or log) and `REVIEW_ALLOW_HOST=<LXC IP>:8765` (the address a browser uses; the unit also serves `<hostname>:8765`, systemd's `%H`). A browser's Host must be one of those 2, case-blind (or `127.0.0.1:8765` / `localhost:8765`): a name with a DNS suffix (`<hostname>.lan`) is refused unless it is the one `REVIEW_ALLOW_HOST` names.
 
@@ -104,7 +104,7 @@ Versioned ML bundles live under `<paths.ml_models>/<model_id>/` on the share (`m
 python -m scripts.train_junk_ml --out <paths.ml_models>/<model_id>
 ```
 
-Before switching the fleet to a new `junk.ml_model` (or after `junk restore`), populate `junk_decision_embedding` for active non-ML `decided/` images. The backfill script is fill-only and idempotent (`ON CONFLICT DO NOTHING`), safe to run alongside workers or resume after interruption:
+Before switching the fleet to a new `junk.ml_model` (or after `junk restore`), populate `embedding` for active non-ML `decided/` images. The backfill script is fill-only and idempotent (`ON CONFLICT DO NOTHING`), safe to run alongside workers or resume after interruption:
 
 ```bash
 python -m scripts.backfill_junk_embeddings --set junk.ml_model=<model_id>
@@ -128,13 +128,13 @@ Takes no lock. Refuses with exit 2 if the owner has no run records, currently ho
 
 Proxmox backs up the database's LXC daily. Restoring the LXC rolls back the database without rolling back the share, so after an LXC restore pause automation (`state pause`), run `state doctor`, and expect drift for files published after the backup. `junk backup` remains separate for portable junk knowledge.
 
-`junk backup DIR` (no lock, any time) writes the decisions with their history, the acts, the sightings and the watermarks into a new `junk-<time>` folder in DIR; `junk_decision_embedding` is excluded. A new database regains them with `junk restore DIR/junk-<time>`, run first, before any part (a part's baseline fills the decisions, and restore needs every junk table empty), by the program that wrote the backup or a later one (each table must have the backup's columns; a later program's steps that rewrite junk rows do not reach the restored rows):
+`junk backup DIR` (no lock, any time) writes the decisions with their history, the acts, the sightings and the watermarks into a new `junk-<time>` folder in DIR; `embedding` is excluded. A new database regains them with `junk restore DIR/junk-<time>`, run first, before any part (a part's baseline fills the decisions, and restore needs every junk table empty), by the program that wrote the backup or a later one (each table must have the backup's columns; a later program's steps that rewrite junk rows do not reach the restored rows):
 
 ```bash
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m manga_pipeline.cli junk restore /backups/junk-20261125-120000 )
 ```
 
-If `junk.ml_model` is set, run `scripts/backfill_junk_embeddings.py` right after `junk restore` (before resuming `process`): with fewer than 1,000 rows in `junk_decision_embedding`, `process` treats the ML model as `Unreachable` and skips the `junk` stage (for chapters with an ML-eligible pick to score) until backfill (recommended first) or the next `junk review` fills `junk_decision_embedding`:
+If `junk.ml_model` is set, run `scripts/backfill_junk_embeddings.py` right after `junk restore` (before resuming `process`): with fewer than 1,000 rows in `embedding`, `process` treats the ML model as `Unreachable` and skips the `junk` stage (for chapters with an ML-eligible pick to score) until backfill (recommended first) or the next `junk review` fills `embedding`:
 
 ```bash
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m scripts.backfill_junk_embeddings )

@@ -25,7 +25,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.db import sql
-from manga_pipeline.junk import late, redecide, review
+from manga_pipeline.junk import redecide, review
 
 from tests import base_cfg
 from tests.builders import config_file
@@ -143,7 +143,9 @@ def test_a_decision_changed_after_publish_reaches_the_file_by_its_rebuild(world)
     ((file_id, pages_in),) = world.rows("SELECT id, pages_in FROM published_file WHERE origin = 'pipeline'")
     assert pages_in == 5, "set up: published with its credit page"
     with closing(db.connect(world.cfg)) as conn:
-        ((keep,),) = conn.execute("SELECT id FROM junk_decision WHERE verdict = 'keep' AND decider = 'human'")
+        ((keep,),) = conn.execute(
+            "SELECT id FROM decision WHERE nature = 'content' AND determiner = 'human' AND retired_by IS NULL"
+        )
         redecide.redecide(conn, [keep], "junk", db.now(conn))
     rebuild(world, file_id)
     run_rebuild(world)
@@ -416,7 +418,7 @@ def test_rebuild_touches_original_and_export_purge_protects_it_while_open(world)
 
 
 def offers_of(world):
-    return world.rows("SELECT chapter_id, page, content_digest FROM junk_offer ORDER BY page")
+    return world.rows("SELECT chapter_id, page, content_digest FROM offer ORDER BY page")
 
 
 @budget(load="db", seconds=60)
@@ -436,8 +438,8 @@ def test_a_rebuild_offers_pages_of_its_original_and_its_junk_holds_the_page_for_
     assert (stage, status, waits) == ("junk", "waiting", "junk_decision"), "the rebuild waits on its offered pages"
     with closing(db.connect(world.cfg)) as conn:
         rows = review.listing(conn, world.cfg, everything=True)
-    assert sorted((c["kind"], c["offered"]) for c in rows) == [("page", True), ("page", True)], (
-        "each offered page is an offered page candidate"
+    assert sorted((q.meta.unit_kind, q.offered) for q in rows) == [("leaf", True), ("leaf", True)], (
+        "each offered page is an offered leaf question"
     )
 
 
@@ -457,15 +459,16 @@ def test_a_page_the_original_cannot_offer_lists_the_file_and_queues_nothing(worl
 
 
 @budget(load="db", seconds=30)
-def test_an_offer_on_a_strip_series_lists_the_file(world):
+def test_an_offer_on_a_strip_series_queues_a_whole_page_offer(world):
     row = published(world, data=pages_cbz(1))
     world.rows("UPDATE series_conversion SET layout = 'strip' RETURNING 1")
     queued, listed = rebuild_offering(world, [row["id"]], [0])
-    assert (queued, listed) == (
-        [],
-        [f"file {row['id']}: its series is a strip: junk cut cuts strips (no page is offered)"],
-    )
-    assert offers_of(world) == [], "nothing is offered"
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"])
+    assert (queued, listed) == ([f"file {row['id']}: rebuild chapter {chapter_id}, offered pages 0"], [])
+    digest = archive.pages_digest(config.to_local(world.cfg, row["original"]))
+    assert world.rows("SELECT chapter_id, page, content_digest, region FROM offer ORDER BY page") == [
+        (chapter_id, 0, digest, '{"kind": "page"}')
+    ], "rebuild writes whole-page offer rows for strip series too"
 
 
 @budget(load="db", seconds=30)
@@ -687,31 +690,44 @@ def test_an_offer_on_a_dropped_adopted_file_uses_the_library_files_digest(world)
     assert (stage, status_, waits) == ("junk", "waiting", "junk_decision"), "waits on its offered pages"
     with closing(db.connect(world.cfg)) as conn:
         rows = review.listing(conn, world.cfg, everything=True)
-    assert sorted((c["kind"], c["offered"]) for c in rows) == [("page", True), ("page", True)], (
-        "each offered page becomes an offered page candidate"
+    assert sorted((q.meta.unit_kind, q.offered) for q in rows) == [("leaf", True), ("leaf", True)], (
+        "each offered page becomes an offered leaf question"
     )
 
 
 @budget(load="db", seconds=20)
 @pytest.mark.parametrize(
-    ("page", "cover", "strip_", "why"),
+    ("page", "cover", "why"),
     [
-        (8, False, False, "offered page 8 is out of range (0..7)"),
-        (0, True, False, "offered page 0 is a cover page"),
-        (0, False, True, "its series is a strip: junk cut cuts strips (no page is offered)"),
+        (8, False, "offered page 8 is out of range (0..7)"),
+        (0, True, "offered page 0 is a cover page"),
     ],
-    ids=["out-of-range", "cover", "strip"],
+    ids=["out-of-range", "cover"],
 )
-def test_an_invalid_offer_or_strip_series_on_a_dropped_adopted_file_is_refused(world, page, cover, strip_, why):
+def test_an_invalid_offer_on_a_dropped_adopted_file_is_refused(world, page, cover, why):
     before = dropped_adopted(world, data=pages_cbz(1, cover=cover))
-    if strip_:
-        world.rows("UPDATE series_conversion SET layout = 'strip' RETURNING 1")
     queued, listed = rebuild_offering(world, [before["id"]], [page])
     assert queued == []
     assert len(listed) == 1
     assert why in listed[0], listed
     assert world.rows("SELECT 1 FROM chapter WHERE status <> 'done'") == [], "nothing is queued"
     assert offers_of(world) == [], "nothing is offered"
+
+
+@budget(load="db", seconds=20)
+@pytest.mark.parametrize("layout", ["pages", "strip"])
+def test_rebuild_with_offers_writes_redesigned_offer_rows_for_both_layouts(world, layout):
+    """`conversions.rebuild(..., offers=...)` writes `offer` rows with `page` region on both `pages` and `strip`."""
+    row = published(world, data=pages_cbz(1))
+    world.rows("UPDATE series_conversion SET layout = %s RETURNING 1", layout)
+    queued, listed = rebuild_offering(world, [row["id"]], [2, 0])
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s AND status <> 'done'", row["id"])
+    assert (queued, listed) == ([f"file {row['id']}: rebuild chapter {chapter_id}, offered pages 0, 2"], [])
+    digest = archive.pages_digest(config.to_local(world.cfg, row["original"]))
+    assert world.rows("SELECT chapter_id, page, content_digest, region FROM offer ORDER BY page") == [
+        (chapter_id, 0, digest, '{"kind": "page"}'),
+        (chapter_id, 2, digest, '{"kind": "page"}'),
+    ]
 
 
 @budget(load="db", seconds=20)
@@ -727,24 +743,6 @@ def test_rebuild_does_not_touch_a_dropped_adopted_files_mtime(world, monkeypatch
     monkeypatch.setattr(conversions.os, "utime", no_utime)
     assert rebuild(world, before["id"]) == (1, [])
     assert abs(library_file.stat().st_mtime - old) < 2, "library file mtime is unchanged"
-
-
-@budget(load="db", seconds=20)
-def test_junk_late_ignores_a_dropped_adopted_file(world):
-    before = dropped_adopted(world, data=pages_cbz(1))
-    ((chapter_id,),) = world.rows("SELECT id FROM chapter WHERE published_file_id = %s", before["id"])
-    world.rows(
-        """INSERT INTO chapter_edit (chapter_id, edit, scan, scan_at)
-        VALUES (%s, '{}', '{"layout": "pages"}', '2026-01-01T00:00:00+00:00')
-        RETURNING chapter_id""",
-        chapter_id,
-    )
-    world.rows("UPDATE published_file SET junk_chapter = %s WHERE id = %s RETURNING 1", chapter_id, before["id"])
-    with closing(db.read_only(world.cfg)) as conn:
-        lines = late.run(world.cfg, conn)
-    assert lines == ["files with a kept scan 0, listed 0 (rewrite rebuild takes their ids)"], (
-        "REBUILD_TAKES still excludes adopted files"
-    )
 
 
 @budget(load="db", seconds=20)

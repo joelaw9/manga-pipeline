@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypedDict, cast
 
-from manga_pipeline import config, db, workflow
+from manga_pipeline import config, db, status, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
 
@@ -397,7 +397,8 @@ def _worklist_lines(conn: db.Connection) -> list[str]:
 def db_lines(conn: db.Connection) -> list[str]:
     """Return report lines read from 1 repeatable-read PostgreSQL snapshot."""
     with conn.transaction():
-        return [*_published_lines(conn), *_convert_lines(conn), *_worklist_lines(conn)]
+        junk_lines = status.junk_dossier_lines(conn, "Junk dossiers (current published files):", thousands=True)
+        return [*_published_lines(conn), *_convert_lines(conn), *junk_lines, *_worklist_lines(conn)]
 
 
 def run(cfg: config.Config, *, before: Path | None = None, after: Path | None = None) -> list[str]:

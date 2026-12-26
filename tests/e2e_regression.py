@@ -24,11 +24,12 @@ import tempfile
 import time
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import yaml
 from PIL import Image
@@ -41,6 +42,7 @@ from manga_pipeline import (
     errors,
     export,
     fleet,
+    images,
     intake,
     lock,
     names,
@@ -50,13 +52,22 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.convert import image as convert_image
-from manga_pipeline.convert import plan as convert_plan
 from manga_pipeline.convert import tools as convert_tools
 from manga_pipeline.convert import vship as convert_vship
 from manga_pipeline.db import sql
-from manga_pipeline.junk import auto_rules, backup, candidates, marks, ml_scorer, ocr, page_units, review, settle, store
+from manga_pipeline.junk import (
+    decision_store,
+    dossier_store,
+    marks,
+    ml_scorer,
+    propose,
+    question_store,
+    review,
+)
+from manga_pipeline.metadata import human as metadata_human
 from manga_pipeline.metadata import ids as metadata_ids
 from scripts import archive_regression_packs as archiver
+from scripts import convert_decisions, junk_journal
 
 from tests import real_load
 from tests.builders import settle as settle_mtime
@@ -68,7 +79,7 @@ from tests.fakes.sources import FakeSources, fake_sources
 from tests.fakes.suwayomi import FakeSuwayomi
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Generator, Sequence
 
 LIBRARY_ID = 4
 LOGIN = {"host": "localhost", "port": 5432, "user": "mp_test", "password": "mp_test"}
@@ -77,8 +88,18 @@ TOKEN_ENV = f"{config.ENV_PREFIX}_JUNK_CLAUDE_TOKEN"
 MAX_PROCESS_ROUNDS = 8
 MAX_EXPORT_ROUNDS = 3
 MIN_STRIP_HEIGHT_PX = 1500
-STRIP_KINDS = frozenset({"block", "probe", "piece"})
 DEFAULT_REPORT_DIR = config.ROOT / "state" / "e2e-reports"
+STATE_FILE = "e2e_state.json"
+
+_LEGACY_KEY_KIND: dict[str, str] = {
+    "page": "signature",
+    "block": "signature",
+    "band": "signature",
+    "piece": "signature",
+    "probe": "signature",
+    "logo": "template",
+    "badge": "template",
+}
 
 
 class E2EAssertionError(AssertionError):
@@ -101,13 +122,21 @@ class RunOptions:
     pack: str | None = None
     series_tokens: tuple[str, ...] = ()
     ml_model: str | None = None
+    ml_auto_junk: bool = True
     fast_convert: bool = False
     use_claude: bool = False
     claude_token: str | None = None
     record_oracle_path: Path | None = None
     keep_scratch: bool = False
+    keep_series_decisions: bool = False
+    stop_for_human: bool = False
+    resume_dir: Path | None = None
+    journal_path: Path | None = None
+    export_journal_path: Path | None = None
+    decided_dir: Path | None = None
     db_name: str | None = None
     enforce_network_guard: bool = True
+    max_process_rounds: int = MAX_PROCESS_ROUNDS
 
 
 @dataclass(frozen=True)
@@ -123,7 +152,7 @@ class _Fakes:
 
 
 @dataclass
-class _OracleState:
+class OracleState:
     """Mutable state carried across process rounds when resolving candidates from oracle.json."""
 
     oracle_data: Mapping[str, Any]
@@ -133,15 +162,15 @@ class _OracleState:
 
 
 @dataclass
-class _CandidateSpy:
-    """Captured `candidates.select` picks across a run (both `semantic_only` and trigger stats)."""
+class CandidateSpy:
+    """Captured `propose.run` picks across a run (both `semantic_only` and trigger stats)."""
 
     semantic_only: set[tuple[str, str, str]] = field(default_factory=set)
     picked: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
-class _StageTimings:
+class StageTimings:
     """Wall-clock seconds spent in each stage of an E2E run."""
 
     seed: float = 0.0
@@ -153,6 +182,7 @@ class _StageTimings:
     process_rounds: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
+        """Return stage timings as a JSON-serializable report dict."""
         return {
             "seed_seconds": round(self.seed, 2),
             "intake_seconds": round(self.intake, 2),
@@ -235,6 +265,7 @@ def e2e_scratch_config(
     *,
     db_name: str,
     ml_model: str,
+    ml_auto_junk: bool = True,
 ) -> tuple[config.Config, Path]:
     """Write a complete isolated scratch config.yaml under `scratch_dir`; return `(cfg, cfg_path)`."""
     share = scratch_dir / "share"
@@ -250,6 +281,7 @@ def e2e_scratch_config(
     }
     for folder in paths_map.values():
         folder.mkdir(parents=True, exist_ok=True)
+    (paths_map["candidates"] / question_store.DECIDED).mkdir(parents=True, exist_ok=True)
     (paths_map["downloads"] / suwayomi_client.MANGAS_FOLDER).mkdir(parents=True, exist_ok=True)
     (scratch_dir / "logs").mkdir(parents=True, exist_ok=True)
 
@@ -266,7 +298,7 @@ def e2e_scratch_config(
     raw["preflight"]["min_share_free_mb"] = 0
     raw["convert"]["min_scratch_free_mb"] = 0
     raw["junk"]["ml_model"] = ml_model
-    raw["junk"]["ml_auto_junk"] = True
+    raw["junk"]["ml_auto_junk"] = ml_auto_junk
     raw["junk"]["ocr_device"] = machine_cfg["junk"]["ocr_device"]
     raw["junk"]["ocr_workers"] = machine_cfg["junk"]["ocr_workers"]
     raw["junk"]["claude_path"] = machine_cfg["junk"]["claude_path"]
@@ -290,13 +322,54 @@ def drop_database(cfg: config.Config) -> None:
         conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
 
 
-def _restore_knowledge(
+def restore_legacy(conn: db.Connection, folder: Path) -> dict[str, int]:
+    """Temporary B1 legacy-pack restore over junk_* tables (removed in Phase 5)."""
+    tables = archiver.LEGACY_TABLES
+    col_path = folder / archiver.COLUMNS_FILE
+    if not col_path.is_file():
+        msg = f"{folder} is no legacy junk backup: it holds no {archiver.COLUMNS_FILE}"
+        raise errors.Refused(msg)
+    wanted: dict[str, list[str]] = {}
+    for line in col_path.read_text(encoding="utf-8").splitlines():
+        table, _, names = line.partition(": ")
+        wanted[table] = names.split(", ")
+    if sorted(wanted) != sorted(tables) or any(not (folder / f"{t}.copy").is_file() for t in tables):
+        msg = f"{folder} is no legacy junk backup of {', '.join(tables)}"
+        raise errors.Refused(msg)
+    with db.transaction(conn):
+        for table in tables:
+            if conn.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(sql.Identifier(table))).fetchone():
+                msg = f"{table} holds rows: legacy backup restores only into empty tables"
+                raise errors.Refused(msg)
+        counts: dict[str, int] = {}
+        for table in tables:
+            query = sql.SQL("COPY {} ({}) FROM STDIN (FORMAT binary)").format(
+                sql.Identifier(table), sql.SQL(", ").join(map(sql.Identifier, wanted[table]))
+            )
+            with (folder / f"{table}.copy").open("rb") as src, conn.cursor().copy(query) as copy:
+                while data := src.read(1 << 20):
+                    copy.write(data)
+            counts[table] = db.one_row(conn, sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)), ())[0]
+        for table in ("junk_act", "junk_decision"):
+            conn.execute(
+                sql.SQL("SELECT setval(pg_get_serial_sequence(%s, 'id'), max(id)) FROM {} HAVING count(*) > 0").format(
+                    sql.Identifier(table)
+                ),
+                (table,),
+            )
+    return counts
+
+
+def restore_and_convert(
     conn: db.Connection,
     knowledge_dir: Path,
+    decided_read_root: Path,
     strip_rules_keys: Sequence[str],
+    *,
+    keep_series_decisions: bool = False,
 ) -> dict[str, int]:
-    """Restore frozen junk tables + embeddings, then strip target series rows (and orphaned embeddings)."""
-    counts = backup.restore(conn, knowledge_dir)
+    """Restore legacy tables + embeddings, run `convert_decisions.convert` reading `decided_read_root`, and strip."""
+    counts = restore_legacy(conn, knowledge_dir)
 
     emb_col_path = knowledge_dir / archiver.EMBEDDING_COLUMNS_FILE
     emb_copy_path = knowledge_dir / archiver.EMBEDDING_COPY_FILE
@@ -315,34 +388,36 @@ def _restore_knowledge(
             while chunk := src.read(1 << 20):
                 copy.write(chunk)
 
-        keys = list(strip_rules_keys)
-        if keys:
+    conv_report = convert_decisions.convert(conn, decided_read_root)
+
+    keys = list(strip_rules_keys)
+    with db.transaction(conn):
+        if keys and not keep_series_decisions:
+            conn.execute("SET CONSTRAINTS ALL DEFERRED")
             conn.execute(
-                """DELETE FROM junk_decision_embedding
-                WHERE images IN (SELECT images FROM junk_decision WHERE series_key = ANY(%s) AND images IS NOT NULL)
+                """UPDATE decision SET resolves = NULL
+                WHERE resolves IN (SELECT id FROM decision WHERE series_key = ANY(%s))""",
+                (keys,),
+            )
+            conn.execute(
+                """DELETE FROM embedding
+                WHERE images IN (SELECT images FROM decision WHERE series_key = ANY(%s) AND images IS NOT NULL)
                   AND images NOT IN (
-                      SELECT images FROM junk_decision WHERE NOT (series_key = ANY(%s)) AND images IS NOT NULL
+                      SELECT images FROM decision WHERE NOT (series_key = ANY(%s)) AND images IS NOT NULL
                   )""",
                 (keys, keys),
             )
             conn.execute(
-                "DELETE FROM junk_act_row WHERE decision IN (SELECT id FROM junk_decision WHERE series_key = ANY(%s))",
+                "DELETE FROM act_row WHERE decision IN (SELECT id FROM decision WHERE series_key = ANY(%s))",
                 (keys,),
             )
-            conn.execute(
-                """UPDATE junk_decision SET superseded_by = NULL
-                WHERE series_key = ANY(%s)
-                   OR superseded_by IN (SELECT id FROM junk_decision WHERE series_key = ANY(%s))""",
-                (keys, keys),
-            )
-            conn.execute("DELETE FROM junk_decision WHERE series_key = ANY(%s)", (keys,))
-            conn.execute("DELETE FROM junk_seen WHERE series_key = ANY(%s)", (keys,))
-            conn.execute("DELETE FROM junk_watermark WHERE series_key = ANY(%s)", (keys,))
+            conn.execute("DELETE FROM decision WHERE series_key = ANY(%s)", (keys,))
+            conn.execute("DELETE FROM sighting WHERE series_key = ANY(%s)", (keys,))
+            conn.execute("DELETE FROM repeating_key WHERE series_key = ANY(%s)", (keys,))
 
-        counts[archiver.EMBEDDING_TABLE] = int(
-            db.one_row(conn, sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(archiver.EMBEDDING_TABLE)), ())[0]
-        )
-        counts["junk_decision"] = int(db.one_row(conn, "SELECT count(*) FROM junk_decision", ())[0])
+        counts["converted_decisions"] = conv_report.converted_decisions
+        counts["embedding"] = int(db.one_row(conn, "SELECT count(*) FROM embedding", ())[0])
+        counts["decision"] = int(db.one_row(conn, "SELECT count(*) FROM decision", ())[0])
     return counts
 
 
@@ -475,10 +550,12 @@ def _wire_series_sources(
     wire_platforms(sources, fetched_map)
 
 
-def _populate_fakes(
+def populate_fakes(
     cfg: config.Config,
     selected_series: Sequence[Mapping[str, Any]],
     regression_dir: Path,
+    *,
+    stage_overrides: bool = True,
 ) -> _Fakes:
     """Build and populate all 4 offline fakes from archived manifest + originals (verifying SHA-256 on copy)."""
     mangas_root = config.abs_path(cfg["paths"]["downloads"]) / suwayomi_client.MANGAS_FOLDER
@@ -507,7 +584,7 @@ def _populate_fakes(
 
         _wire_series_sources(srcs, entry, sids, cover_bytes)
 
-        if entry.get("has_override"):
+        if stage_overrides and entry.get("has_override"):
             src_ov = regression_dir / "overrides" / f"s{prod_sid}.yaml"
             shutil.copy2(src_ov, overrides_dir / f"{_admitted_rules_key(entry)}.yaml")
 
@@ -556,31 +633,53 @@ def _fast_convert_patch() -> Generator[None]:
 
 
 @contextmanager
-def _spy_candidates(spy: _CandidateSpy) -> Generator[None]:
-    """Wrap `candidates.select` to capture every pick's `kind`, `reason`, and `semantic_only` flag."""
-    real_select = candidates.select
+def spy_candidates(spy: CandidateSpy) -> Generator[None]:
+    """Wrap `propose.run` to capture every proposal's `(key_kind, key_value)`, reasons, and `semantic_only` flag."""
+    real_run = propose.run
 
-    def _wrapped(conn, series_key, undecided, words, *, semantic=None):
-        picks = real_select(conn, series_key, undecided, words, semantic=semantic)
-        for pick in picks:
-            ident = (str(series_key), str(pick["kind"]), str(pick["key"]))
-            if pick.get("semantic_only"):
+    def _wrapped(cv, units, decisions, opts):
+        res = real_run(cv, units, decisions, opts)
+        by_id = {u["id"]: u for u in units}
+        spots_by_id = {s["id"]: s for s in res.lookup.extras.spots}
+        place_by_id = {p["id"]: p for p in res.lookup.extras.placements}
+        for prop in res.proposals.values():
+            key_pair: tuple[str, str] | None = None
+            ukind = "unknown"
+            u = by_id.get(prop.unit_id)
+            if u is not None and u.get("signature"):
+                key_pair = ("signature", str(u["signature"]))
+                ukind = str(u["kind"])
+            elif prop.unit_id in spots_by_id:
+                sp = spots_by_id[prop.unit_id]
+                reps = sp["reps"] or (sp["template"],)
+                key_pair = ("template", str(reps[0]))
+                ukind = "spot"
+            elif prop.unit_id in place_by_id:
+                pl = place_by_id[prop.unit_id]
+                # decision_key.key_value (sightings key placements by template_id)
+                key_pair = ("template", str(pl["key_value"]))
+                ukind = "placement"
+            if key_pair is None:
+                continue
+            ident = (decisions.series_key, key_pair[0], key_pair[1])
+            reason_set = set(prop.reasons)
+            is_sem_only = reason_set == {propose.REASON_SEMANTIC}
+            if is_sem_only:
                 spy.semantic_only.add(ident)
             rec = spy.picked.setdefault(
                 ident,
-                {"kind": str(pick["kind"]), "reasons": set(), "semantic_only": False},
+                {"kind": ukind, "reasons": set(), "semantic_only": False},
             )
-            if pick.get("reason"):
-                rec["reasons"].add(str(pick["reason"]))
-            if pick.get("semantic_only"):
+            rec["reasons"].update(reason_set)
+            if is_sem_only:
                 rec["semantic_only"] = True
-        return picks
+        return res
 
-    candidates.select = _wrapped
+    propose.run = _wrapped
     try:
         yield
     finally:
-        candidates.select = real_select
+        propose.run = real_run
 
 
 @contextmanager
@@ -637,157 +736,126 @@ def _run_part(cfg: config.Config, part_module: Any, fakes: _Fakes) -> None:
         workflow.run_part(ctx, part_module.work)
 
 
-def _match_oracle_entry(
-    kind: str,
-    key: str,
+def _oracle_key_kind(dec: Mapping[str, Any]) -> str:
+    if isinstance(dec.get("key_kind"), str):
+        return str(dec["key_kind"])
+    raw = str(dec.get("kind", ""))
+    return _LEGACY_KEY_KIND.get(raw, raw)
+
+
+def _oracle_nature(dec: Mapping[str, Any]) -> str:
+    if isinstance(dec.get("nature"), str):
+        return str(dec["nature"])
+    raw = str(dec.get("verdict", ""))
+    if raw == "keep":
+        return "content"
+    return raw
+
+
+def keys_match(key_kind: str, a: str, b: str) -> bool:
+    """Return True if oracle key `a` matches open question / dossier key `b` under `key_kind`."""
+    try:
+        if key_kind == "signature":
+            return images.matches(images.sig_from_str(a), images.sig_from_str(b))
+        if key_kind == "template":
+            if a == b:
+                return True
+            if "|" not in a and "|" not in b:
+                return bool(marks.same_variant(marks.Template.from_key(a), marks.Template.from_key(b)))
+            return False
+    except (ValueError, OSError):
+        return False
+    return a == b
+
+
+def _question_keys(row: question_store.QuestionRow) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = [(row.key_kind, row.key_value)]
+    out.extend((ek.key_kind, ek.key_value) for ek in row.meta.extra_keys if ek.key_kind != "wording")
+    if row.key_kind == "template" and row.meta.found_by == "spot":
+        out.extend(("template", rep) for rep in row.meta.spot_reps)
+    return out
+
+
+def _dossier_ops(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+    edit = document.get("edit")
+    if not isinstance(edit, Mapping):
+        return []
+    ops = edit.get("ops")
+    if not isinstance(ops, list):
+        return []
+    return [op for op in ops if isinstance(op, dict)]
+
+
+def match_oracle_question(
+    row: question_store.QuestionRow,
     ser_oracle: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     """Find the first matching oracle verdict in `expected_new` -> `series_decisions` -> `series_ml_decisions`."""
-    unit = store.parse_key(kind, key)
-    deciding = store.DECIDING.get(kind, (kind,))
+    qkeys = _question_keys(row)
     for bucket in ("expected_new", "series_decisions", "series_ml_decisions"):
         for dec in ser_oracle.get(bucket, []):
-            if dec["kind"] not in deciding:
-                continue
-            try:
-                parsed = store.parse_key(dec["kind"], dec["key"])
-            except ValueError:
-                continue
-            if store.matches(parsed, unit):
+            d_kk = _oracle_key_kind(dec)
+            d_kv = str(dec.get("resigned_key") or dec.get("key", ""))
+            if any(kk == d_kk and keys_match(kk, d_kv, kv) for kk, kv in qkeys):
                 return dict(dec)
     return None
 
 
-def _apply_matched_candidate(
-    conn: db.Connection,
-    row: db.Row,
-    hit: Mapping[str, Any],
-    *,
-    at: str,
-    bundled: set[int],
-) -> bool:
-    """Apply 1 matched oracle verdict; return True if a chained decision needs `settle.run`."""
-    if hit.get("chain"):
-        dec_row: store.Decision = {
-            "series_key": str(row["series_key"]),
-            "kind": str(row["kind"]),
-            "key": str(row["key"]),
-            "verdict": str(hit["verdict"]),
-            "decider": "human",
-            "decided_at": at,
-            "source": "e2e-oracle",
-            "images": str(row["folder"]),
-            "chain": str(hit["chain"]),
-            "bundle": bool(hit.get("bundle", False) or int(row["id"]) in bundled),
-        }
-        with db.transaction(conn):
-            store.upsert(conn, [dec_row])
-        return True
-    review.decide(conn, [int(row["id"])], str(hit["verdict"]), None, at)
-    return False
-
-
-def _apply_series_cuts(
-    conn: db.Connection,
-    unmatched: Sequence[Mapping[str, Any]],
-    ostate: _OracleState,
-    at: str,
-) -> set[str]:
-    """Record each unmatched strip series' oracle `cut` decisions at most once; return newly settled series keys."""
-    settled: set[str] = set()
-    for item in unmatched:
-        sk = str(item["scratch_rules_key"])
-        prod_sid = item["prod_series_id"]
-        if item["kind"] not in STRIP_KINDS or sk in ostate.applied_cuts or prod_sid is None:
-            continue
-        ser_oracle = ostate.oracle_data.get("series", {}).get(str(prod_sid), {})
-        cuts = [d for d in ser_oracle.get("series_decisions", []) if d["kind"] == "cut"]
-        if not cuts:
-            continue
-        cut_rows: list[store.Decision] = [
-            {
-                "series_key": sk,
-                "kind": "cut",
-                "key": str(c["key"]),
-                "verdict": str(c["verdict"]),
-                "decider": "human",
-                "decided_at": at,
-                "source": "e2e-oracle",
-                "chain": None if c.get("chain") is None else str(c["chain"]),
-                "credit": bool(c.get("credit", False)),
-            }
-            for c in cuts
-        ]
-        with db.transaction(conn):
-            store.upsert(conn, cut_rows)
-        ostate.applied_cuts.add(sk)
-        settled.add(sk)
-    return settled
-
-
-def _resolve_candidates_oracle(conn: db.Connection, cfg: config.Config, ostate: _OracleState) -> None:
-    """Resolve open candidates from `oracle.json`, or fail fast naming unmatched candidates."""
-    open_rows = review.listing(conn, cfg, everything=True)
+def _resolve_candidates_oracle(conn: db.Connection, _cfg: config.Config, ostate: OracleState) -> None:
+    """Resolve open questions from `oracle.json` atomically, or fail fast naming unmatched questions."""
+    open_rows = question_store.open_rows(conn)
     if not open_rows:
         return
 
     at = db.now(conn)
-    bundled = {cid for group in candidates.bundles(conn) for cid in group}
-    acted = False
-    settled_series: set[str] = set()
+    batch_items: list[review.BatchItem] = []
     unmatched: list[dict[str, Any]] = []
 
     for row in open_rows:
-        sk = str(row["series_key"])
+        sk = row.series_key
         prod_sid = ostate.scratch_to_prod.get(sk)
         ser_oracle = ostate.oracle_data.get("series", {}).get(str(prod_sid), {}) if prod_sid is not None else {}
-        hit = _match_oracle_entry(str(row["kind"]), str(row["key"]), ser_oracle)
+        hit = match_oracle_question(row, ser_oracle)
         if hit is None:
             unmatched.append(
                 {
                     "prod_series_id": prod_sid,
                     "scratch_rules_key": sk,
-                    "candidate_id": int(row["id"]),
-                    "kind": str(row["kind"]),
-                    "key": str(row["key"]),
-                    "reason": str(row["reason"]),
-                    "folder": str(row["folder"]),
+                    "question_id": row.id,
+                    "key_kind": row.key_kind,
+                    "key_value": row.key_value,
+                    "unit_kind": row.meta.unit_kind,
+                    "reasons": list(row.reasons),
+                    "folder": row.folder,
                 }
             )
             continue
-        if _apply_matched_candidate(conn, row, hit, at=at, bundled=bundled):
-            settled_series.add(sk)
-        acted = True
+        batch_items.append(review.BatchItem(row.id, _oracle_nature(hit)))
 
-    cut_settled = _apply_series_cuts(conn, unmatched, ostate, at)
-    settled_series |= cut_settled
-    if cut_settled:
-        acted = True
-
-    if settled_series:
-        strip_open = [
-            int(r["id"])
-            for r in review.listing(conn, cfg, everything=True)
-            if str(r["series_key"]) in settled_series and str(r["kind"]) in STRIP_KINDS
-        ]
-        if strip_open:
-            settle.run(conn, strip_open, None)
+    if batch_items:
+        review.decide_batch(conn, batch_items, None, at)
         return
 
-    if unmatched and not acted:
+    if unmatched:
         if ostate.record_oracle_path is not None:
             archiver.write_json_atomic(ostate.record_oracle_path, {"unmatched": unmatched})
-            _log(f"Wrote {len(unmatched)} unmatched candidate(s) to {ostate.record_oracle_path}")
+            _log(f"Wrote {len(unmatched)} unmatched question(s) to {ostate.record_oracle_path}")
         first = unmatched[0]
         msg = (
-            f"{len(unmatched)} unmatched candidate(s); first: series s{first['prod_series_id']} "
-            f"({first['scratch_rules_key']!r}) cid={first['candidate_id']} kind={first['kind']} "
-            f"reason={first['reason']!r} folder={first['folder']}"
+            f"{len(unmatched)} unmatched question(s); first: series s{first['prod_series_id']} "
+            f"({first['scratch_rules_key']!r}) qid={first['question_id']} key_kind={first['key_kind']} "
+            f"unit_kind={first['unit_kind']} reasons={first['reasons']!r} folder={first['folder']}"
         )
         raise UnmatchedCandidateError(msg)
 
 
-def _run_claude_review(cfg: config.Config, cfg_path: Path, token: str) -> None:
+def run_claude_review(
+    cfg: config.Config,
+    cfg_path: Path,
+    token: str,
+    *,
+    allow_unsure: bool = False,
+) -> None:
     """Invoke `python -m manga_pipeline.cli --config <cfg_path> junk review` and check for unsure/stuck outcomes."""
     prefix = f"{config.ENV_PREFIX}_"
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(prefix)} | {TOKEN_ENV: token}
@@ -803,14 +871,17 @@ def _run_claude_review(cfg: config.Config, cfg_path: Path, token: str) -> None:
     limit = int(cfg["junk"]["review_limit"])
     with closing(db.connect(cfg)) as conn:
         stuck = conn.execute(
-            """SELECT id, series_key, kind, verdict, reviews
-            FROM junk_candidate
-            WHERE verdict = 'unsure' OR reviews >= %s""",
+            """SELECT id, series_key, key_kind, unsure, reviews
+            FROM question
+            WHERE closed_at IS NULL AND (unsure OR reviews >= %s)""",
             (limit,),
         ).fetchall()
     if stuck:
+        if allow_unsure:
+            _log(f"junk review left {len(stuck)} unsure/stuck question(s) for human review")
+            return
         sample = [dict(r) for r in stuck[:5]]
-        msg = f"junk review left {len(stuck)} unsure/stuck candidate(s): {sample}"
+        msg = f"junk review left {len(stuck)} unsure/stuck question(s): {sample}"
         raise E2EAssertionError(msg)
 
 
@@ -842,6 +913,39 @@ def strip_span_covered(
     return covered / total >= min_fraction
 
 
+def _removed_canvas_spans(conn: db.Connection, ch_id: int, ops: Sequence[Mapping[str, Any]]) -> list[dict[str, int]]:
+    pages = conn.execute(
+        "SELECT page_index, width, height FROM page WHERE chapter_id = %s ORDER BY page_index",
+        (ch_id,),
+    ).fetchall()
+    if not pages:
+        return []
+    widths = Counter(int(r["width"]) for r in pages)
+    modal_w = widths.most_common(1)[0][0]
+    offsets: dict[int, tuple[int, int, int]] = {}
+    y = 0
+    for r in pages:
+        pidx = int(r["page_index"])
+        w = int(r["width"])
+        h = int(r["height"])
+        scaled_h = round(h * modal_w / w) if w > 0 else h
+        offsets[pidx] = (y, h, scaled_h)
+        y += scaled_h
+    spans: list[dict[str, int]] = []
+    for op in ops:
+        kind = op.get("op")
+        if kind == "remove_page" and int(op["page"]) in offsets:
+            top, _, sh = offsets[int(op["page"])]
+            spans.append({"start": top, "end": top + sh})
+        elif kind == "remove_rows" and int(op["page"]) in offsets:
+            top, h, sh = offsets[int(op["page"])]
+            r0, r1 = int(op["rows"][0]), int(op["rows"][1])
+            s0 = top + (round(r0 * sh / h) if h > 0 else r0)
+            s1 = top + (round(r1 * sh / h) if h > 0 else r1)
+            spans.append({"start": s0, "end": s1})
+    return spans
+
+
 def _check_one_must_catch(
     conn: db.Connection,
     sid: int,
@@ -852,34 +956,37 @@ def _check_one_must_catch(
     ch_id = pf_to_chapter.get(orig_pf_id)
     if ch_id is None:
         return f"s{sid} pf={orig_pf_id}: no scratch chapter found"
-    row = conn.execute("SELECT edit FROM chapter_edit WHERE chapter_id = %s", (ch_id,)).fetchone()
-    if row is None:
-        return f"s{sid} pf={orig_pf_id} (ch={ch_id}): no chapter_edit row"
-    edit = convert_plan.check_edit(str(row["edit"]))
+    dossier = dossier_store.latest_for_chapter(conn, ch_id)
+    if dossier is None:
+        return f"s{sid} pf={orig_pf_id} (ch={ch_id}): no dossier row"
+    ops = _dossier_ops(dossier.document)
     if mc["kind"] == "page":
         page_idx = int(mc["page"])
-        if page_idx not in edit["drop_pages"]:
+        dropped = {int(op["page"]) for op in ops if op.get("op") == "remove_page"}
+        if page_idx not in dropped:
             return (
-                f"s{sid} pf={orig_pf_id} (ch={ch_id}): target page {page_idx} passed clean "
-                f"(drop_pages={edit['drop_pages']}, bands={edit['bands']})"
+                f"s{sid} pf={orig_pf_id} (ch={ch_id}): target page {page_idx} passed clean (dropped={sorted(dropped)})"
             )
         return None
 
-    removed = edit["strip_removed"]
+    judged = _load_judged_units(conn, dossier.id)
     sig_val = mc.get("sig")
     matched = False
     if isinstance(sig_val, str) and sig_val:
-        target_key = store.parse_key("block", sig_val)
         matched = any(
-            isinstance((h := rng.get("hash")), str) and store.matches(target_key, store.parse_key("block", h))
-            for rng in removed
+            ju.nature == "junk"
+            and ju.resolution == "removed"
+            and ju.key_kind == "signature"
+            and keys_match("signature", sig_val, ju.key_value)
+            for ju in judged
         )
+    removed_spans = _removed_canvas_spans(conn, ch_id, ops)
     if not matched and isinstance(mc.get("row_span"), list) and len(mc["row_span"]) == 2:
-        matched = strip_span_covered(removed, mc["row_span"])
+        matched = strip_span_covered(removed_spans, mc["row_span"])
     if not matched:
         return (
             f"s{sid} pf={orig_pf_id} (ch={ch_id}): target strip block {sig_val} "
-            f"({mc.get('where')}, {mc.get('note')}) not removed (strip_removed={len(removed)})"
+            f"({mc.get('where')}, {mc.get('note')}) not removed (removed_spans={len(removed_spans)})"
         )
     return None
 
@@ -889,7 +996,7 @@ def _check_must_catch(
     selected_series: Sequence[Mapping[str, Any]],
     suw_ch_to_pf: Mapping[int, int],
 ) -> None:
-    """Verify every `must_catch` unit in selected series was removed in `chapter_edit`."""
+    """Verify every `must_catch` unit in selected series was removed in `dossier`/`judged_unit`."""
     pf_to_chapter: dict[int, int] = {}
     for r in conn.execute("SELECT id, suwayomi_chapter_id FROM chapter WHERE suwayomi_chapter_id IS NOT NULL"):
         scid = int(r["suwayomi_chapter_id"])
@@ -907,33 +1014,46 @@ def _check_must_catch(
 
 
 def check_semantic_only_safety(conn: db.Connection, captured: set[tuple[str, str, str]]) -> None:
-    """Assert 0 `semantic_only` units entered `junk_decision (decider='ml')` and all ML-scored ones are `held`."""
+    """Assert 0 `semantic_only` units entered `decision (determiner='ml')` and all ML predictions are `held`."""
     if not captured:
         return
     ml_rows = conn.execute(
-        "SELECT series_key, kind, key FROM junk_decision WHERE decider = 'ml' AND retired_by IS NULL"
+        """SELECT d.series_key, dk.key_kind, dk.key_value
+        FROM decision d
+        JOIN decision_key dk ON dk.decision_id = d.id AND dk.active
+        WHERE d.active AND d.determiner = 'ml'"""
     ).fetchall()
-    ml_set = {(str(r["series_key"]), str(r["kind"]), str(r["key"])) for r in ml_rows}
+    ml_set = {(str(r["series_key"]), str(r["key_kind"]), str(r["key_value"])) for r in ml_rows}
     bad_ml = sorted(captured & ml_set)
     if bad_ml:
         msg = f"semantic_only unit(s) Auto-JUNKed by ML: {bad_ml}"
         raise E2EAssertionError(msg)
 
     pred_rows = conn.execute(
-        "SELECT series_key, kind, key, outcome FROM junk_ml_prediction WHERE outcome <> 'held'"
+        "SELECT series_key, key_kind, key_value, outcome FROM ml_prediction WHERE nature = 'junk' AND outcome <> 'held'"
     ).fetchall()
     bad_pred = [
-        (str(r["series_key"]), str(r["kind"]), str(r["key"]), str(r["outcome"]))
+        (str(r["series_key"]), str(r["key_kind"]), str(r["key_value"]), str(r["outcome"]))
         for r in pred_rows
-        if (str(r["series_key"]), str(r["kind"]), str(r["key"])) in captured
+        if (str(r["series_key"]), str(r["key_kind"]), str(r["key_value"])) in captured
     ]
     if bad_pred:
         msg = f"semantic_only unit(s) had non-held ML prediction outcome: {bad_pred}"
         raise E2EAssertionError(msg)
 
 
-def _verify_one_cbz(cfg: config.Config, row: db.Row) -> int:
-    """Verify 1 confirmed published CBZ (exists, CRCs, >=1 page, strip height >=1500px, valid ComicInfo.xml)."""
+def _cbz_digests(cbz_path: Path, row_id: object) -> tuple[str, str]:
+    """Return `(file_sha256, pages_digest)` for a verified CBZ archive."""
+    file_sha256 = archiver.sha256_file(cbz_path)
+    pages_digest = archive.pages_digest(cbz_path)
+    if pages_digest is None:
+        msg = f"published_file {row_id} returned no pages_digest: {cbz_path}"
+        raise E2EAssertionError(msg)
+    return file_sha256, pages_digest
+
+
+def _verify_one_cbz(cfg: config.Config, row: db.Row) -> tuple[int, str, str]:
+    """Verify 1 confirmed published CBZ and return `(pages_out, file_sha256, pages_digest)`."""
     if str(row["state"]) != "confirmed":
         msg = f"published_file {row['id']} state is {row['state']!r}, expected 'confirmed'"
         raise E2EAssertionError(msg)
@@ -967,16 +1087,60 @@ def _verify_one_cbz(cfg: config.Config, row: db.Row) -> int:
     if ci_errors:
         msg = f"published_file {row['id']} invalid ComicInfo.xml: {ci_errors}"
         raise E2EAssertionError(msg)
-    return len(page_members)
+    file_sha256, pages_digest = _cbz_digests(cbz_path, row["id"])
+    return len(page_members), file_sha256, pages_digest
 
 
-def _verify_published_outputs(
+def _collect_chapter_outcomes(
+    conn: db.Connection,
+    scratch_to_prod_sid: Mapping[int, int],
+    suw_ch_to_pf: Mapping[int, int],
+) -> list[dict[str, Any]]:
+    """Return every chapter's stage outcome, sorted deterministically with `None` IDs guarded."""
+    rows = conn.execute(
+        """SELECT series_id, suwayomi_chapter_id, kind, identity, stage, status, notes, last_error
+        FROM chapter
+        ORDER BY series_id, id"""
+    ).fetchall()
+    outcomes: list[dict[str, Any]] = []
+    for r in rows:
+        prod_sid = scratch_to_prod_sid.get(int(r["series_id"]))
+        scid = r["suwayomi_chapter_id"]
+        orig_pf_id = None if scid is None else suw_ch_to_pf.get(int(scid))
+        outcomes.append(
+            {
+                "prod_series_id": prod_sid,
+                "orig_pf_id": orig_pf_id,
+                "kind": str(r["kind"]),
+                "identity": str(r["identity"]),
+                "stage": str(r["stage"]),
+                "status": str(r["status"]),
+                "notes": sorted(workflow.read_notes(r["notes"] or "[]")),
+                "last_error": None if r["last_error"] is None else str(r["last_error"]),
+            }
+        )
+    outcomes.sort(
+        key=lambda d: (
+            -1 if d["prod_series_id"] is None else int(d["prod_series_id"]),
+            -1 if d["orig_pf_id"] is None else int(d["orig_pf_id"]),
+            str(d["identity"]),
+            str(d["kind"]),
+            str(d["stage"]),
+            str(d["status"]),
+            str(d["last_error"] or ""),
+        )
+    )
+    return outcomes
+
+
+def verify_published_outputs(
     cfg: config.Config,
     conn: db.Connection,
     expected_chapters: int,
     scratch_to_prod_sid: Mapping[int, int],
-) -> list[dict[str, Any]]:
-    """Verify 100% chapters done, 100% published files confirmed, readable CRCs, valid ComicInfo.xml, pages >= 1."""
+    suw_ch_to_pf: Mapping[int, int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify all chapters done and published CBZs valid; return `(per_series, published_files, chapter_outcomes)`."""
     not_done = conn.execute(
         "SELECT id, series_id, stage, status, last_error FROM chapter WHERE stage <> 'confirm' OR status <> 'done'"
     ).fetchall()
@@ -985,10 +1149,13 @@ def _verify_published_outputs(
         raise E2EAssertionError(msg)
 
     pf_rows = conn.execute(
-        """SELECT f.id, f.series_id, s.name, sc.layout, f.library_path, f.state, f.pages_in, f.pages_out, f.junk
+        """SELECT f.id, f.series_id, s.name, sc.layout, f.identity, f.library_path, f.state,
+            f.pages_in, f.pages_out, f.junk, c.suwayomi_chapter_id
         FROM published_file f
         JOIN series s ON s.id = f.series_id
         JOIN series_conversion sc ON sc.series_id = f.series_id
+        LEFT JOIN dossier d ON d.id = f.junk_dossier
+        LEFT JOIN chapter c ON c.id = d.chapter_id
         ORDER BY f.series_id, f.id"""
     ).fetchall()
     if len(pf_rows) < expected_chapters:
@@ -996,13 +1163,29 @@ def _verify_published_outputs(
         raise E2EAssertionError(msg)
 
     per_series: dict[int, dict[str, Any]] = {}
+    published_files: list[dict[str, Any]] = []
     for row in pf_rows:
-        pages_out = _verify_one_cbz(cfg, row)
+        pages_out, file_sha256, pages_digest = _verify_one_cbz(cfg, row)
         sid = int(row["series_id"])
+        prod_sid = scratch_to_prod_sid.get(sid)
+        scid = row["suwayomi_chapter_id"]
+        orig_pf_id = None if scid is None else suw_ch_to_pf.get(int(scid))
+        published_files.append(
+            {
+                "prod_series_id": prod_sid,
+                "orig_pf_id": orig_pf_id,
+                "identity": str(row["identity"]),
+                "library_path": str(row["library_path"]),
+                "pages_out": pages_out,
+                "junk": None if row["junk"] is None else round(float(row["junk"]), 3),
+                "sha256": file_sha256,
+                "pages_digest": pages_digest,
+            }
+        )
         summary = per_series.setdefault(
             sid,
             {
-                "prod_series_id": scratch_to_prod_sid.get(sid),
+                "prod_series_id": prod_sid,
                 "scratch_series_id": sid,
                 "name": str(row["name"]),
                 "layout": str(row["layout"]),
@@ -1016,7 +1199,137 @@ def _verify_published_outputs(
         summary["pages_in"] += int(row["pages_in"] or 0)
         summary["pages_out"] += pages_out
         summary["junk"] = round(float(summary["junk"]) + float(row["junk"] or 0.0), 3)
-    return list(per_series.values())
+    published_files.sort(
+        key=lambda d: (
+            -1 if d["prod_series_id"] is None else int(d["prod_series_id"]),
+            -1 if d["orig_pf_id"] is None else int(d["orig_pf_id"]),
+            str(d["library_path"]),
+        )
+    )
+    chapter_outcomes = _collect_chapter_outcomes(conn, scratch_to_prod_sid, suw_ch_to_pf)
+    return list(per_series.values()), published_files, chapter_outcomes
+
+
+_COMPARED_SETTINGS = (
+    "selection",
+    "fast_convert",
+    "mode",
+    "ml_model",
+    "ml_auto_junk",
+    "clip_sha256",
+    "manifest_sha256",
+    "oracle_sha256",
+)
+_REQUIRED_STR_SETTINGS = ("manifest_sha256", "oracle_sha256")
+
+
+@dataclass(frozen=True)
+class _SectionSpec:
+    """Comparison rules for 1 list section of an E2E report."""
+
+    label: str
+    key_fields: tuple[str, ...]
+    fields: tuple[str, ...]
+    required_str_fields: tuple[str, ...] = ()
+
+
+_FILE_SECTION = _SectionSpec(
+    label="published_files",
+    key_fields=("prod_series_id", "orig_pf_id", "identity"),
+    fields=("library_path", "sha256", "pages_digest", "pages_out", "junk"),
+    required_str_fields=("library_path", "sha256", "pages_digest"),
+)
+_OUTCOME_SECTION = _SectionSpec(
+    label="chapter_outcomes",
+    key_fields=("prod_series_id", "orig_pf_id", "identity", "kind"),
+    fields=("stage", "status", "notes"),
+)
+
+
+def _index_entries(
+    items: Sequence[Mapping[str, Any]],
+    side: str,
+    spec: _SectionSpec,
+    diffs: list[str],
+) -> dict[tuple[Any, ...], Mapping[str, Any]]:
+    indexed: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    for item in items:
+        key = tuple(item.get(k) for k in spec.key_fields)
+        if key in indexed:
+            diffs.append(f"{side} {spec.label} has duplicate key {key}")
+            continue
+        indexed[key] = item
+    return indexed
+
+
+def _check_required_str_fields(
+    indexed: Mapping[tuple[Any, ...], Mapping[str, Any]],
+    side: str,
+    spec: _SectionSpec,
+    diffs: list[str],
+) -> None:
+    diffs.extend(
+        f"{side} {spec.label} {key} missing or empty {field_name}: {item.get(field_name)!r}"
+        for key, item in sorted(indexed.items(), key=lambda pair: repr(pair[0]))
+        for field_name in spec.required_str_fields
+        if not isinstance(item.get(field_name), str) or not item[field_name]
+    )
+
+
+def _compare_section(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    spec: _SectionSpec,
+    diffs: list[str],
+) -> None:
+    label = spec.label
+    b_raw = before.get(label)
+    a_raw = after.get(label)
+    if not isinstance(b_raw, list) or not b_raw:
+        diffs.append(f"before {label} missing, not a list, or empty")
+    if not isinstance(a_raw, list) or not a_raw:
+        diffs.append(f"after {label} missing, not a list, or empty")
+    if not isinstance(b_raw, list) or not isinstance(a_raw, list) or not b_raw or not a_raw:
+        return
+    b_map = _index_entries(b_raw, "before", spec, diffs)
+    a_map = _index_entries(a_raw, "after", spec, diffs)
+    if spec.required_str_fields:
+        _check_required_str_fields(b_map, "before", spec, diffs)
+        _check_required_str_fields(a_map, "after", spec, diffs)
+    diffs.extend(f"{label} missing in after: {key}" for key in sorted(b_map.keys() - a_map.keys(), key=repr))
+    diffs.extend(f"{label} extra in after: {key}" for key in sorted(a_map.keys() - b_map.keys(), key=repr))
+    diffs.extend(
+        f"{label} {key} {field_name}: {b_map[key].get(field_name)!r} != {a_map[key].get(field_name)!r}"
+        for key in sorted(b_map.keys() & a_map.keys(), key=repr)
+        for field_name in spec.fields
+        if b_map[key].get(field_name) != a_map[key].get(field_name)
+    )
+
+
+def _compare_settings(before: Mapping[str, Any], after: Mapping[str, Any], diffs: list[str]) -> None:
+    for setting in _COMPARED_SETTINGS:
+        if setting not in before or setting not in after:
+            diffs.append(f"setting {setting} missing from {'before' if setting not in before else 'after'}")
+            continue
+        if setting in _REQUIRED_STR_SETTINGS:
+            for side, report in (("before", before), ("after", after)):
+                if not isinstance(report[setting], str) or not report[setting]:
+                    diffs.append(f"{side} setting {setting} missing or empty: {report[setting]!r}")
+        if before[setting] != after[setting]:
+            diffs.append(f"setting {setting}: {before[setting]!r} != {after[setting]!r}")
+
+
+def compare_reports(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
+    """Compare two passing E2E JSON reports; return human-readable diff lines (`[]` means equal)."""
+    diffs: list[str] = []
+    if before.get("passed") is not True:
+        diffs.append(f"before report did not pass (passed={before.get('passed')!r})")
+    if after.get("passed") is not True:
+        diffs.append(f"after report did not pass (passed={after.get('passed')!r})")
+    _compare_settings(before, after, diffs)
+    _compare_section(before, after, _FILE_SECTION, diffs)
+    _compare_section(before, after, _OUTCOME_SECTION, diffs)
+    return diffs
 
 
 # --- Report statistics & formatting
@@ -1028,7 +1341,21 @@ _TRIGGER_EXACT: dict[str, str] = {
     "short": "page_size",
     "text": "page_text",
     "offered": "offered",
-    candidates.REST_REASON.lower(): "rest_of_block",
+    propose.REASON_NEAR: "near_decision",
+    propose.REASON_RECURRING: "recurrence",
+    propose.REASON_AFTER_CREDIT: "tail_piece",
+    propose.REASON_BESIDE_TAKEN: "beside_junk",
+    propose.REASON_MEMBER_OF_PROPOSED: "rest_of_block",
+    propose.REASON_SHAPE_OUTLIER: "page_size",
+    propose.REASON_LAST_PLAIN_COLOUR: "page_text",
+    propose.REASON_SPOT: "logo_rule",
+    propose.REASON_KEYWORD: "ocr_keyword",
+    propose.REASON_DOMAIN: "ocr_keyword",
+    propose.REASON_QR: "ocr_keyword",
+    propose.REASON_SEMANTIC: "clip_similarity",
+    propose.REASON_WORDING_SIZE: "other",
+    propose.REASON_PAGE_END_TEXT: "page_text",
+    propose.REASON_OFFERED: "offered",
 }
 _TRIGGER_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("clip similarity", "clip cosine"), "clip_similarity"),
@@ -1048,7 +1375,7 @@ _TRIGGER_PREFIXES: tuple[tuple[str, str], ...] = (
 
 
 def classify_trigger(clause: str) -> str:
-    """Categorize 1 `; `-delimited clause from `junk_candidate.reason`."""
+    """Categorize 1 `; `-delimited reason from `propose` or `question.reasons`."""
     low = clause.strip().lower()
     if low in _TRIGGER_EXACT:
         return _TRIGGER_EXACT[low]
@@ -1065,27 +1392,30 @@ def method_from_row(row: db.Row | Mapping[str, Any] | None, chapter_series_key: 
     """Label which decision mechanism produced `row` for a unit in `chapter_series_key`."""
     if row is None:
         return "unknown"
-    decider = str(row["decider"])
+    if isinstance(row, Mapping):
+        determiner = str(row["determiner"]) if "determiner" in row else str(row.get("decider", ""))
+    else:
+        cols = set(row.keys())
+        determiner = str(row["determiner"]) if "determiner" in cols else str(row["decider"])
     sk = str(row["series_key"])
-    if decider == store.AGREEMENT or sk not in {store.GLOBAL, chapter_series_key}:
+    if determiner == "rule":
+        return "heuristic_rule"
+    if determiner == decision_store.AGREEMENT or sk not in ("", chapter_series_key):
         return "cross_series_agreement"
-    if sk == store.GLOBAL:
-        return "global_rule"
     mapped = {
-        store.ML: "ml_auto_junk",
+        decision_store.ML: "ml_auto_junk",
         "claude": "claude",
+        "import": "import",
         "human": "oracle" if review_mode == "oracle" else "human",
     }
-    return mapped.get(decider, decider)
+    return mapped.get(determiner, determiner)
 
 
 @dataclass
 class EditTally:
-    """Running counters accumulated while scanning `chapter_edit` rows for a report."""
+    """Running counters accumulated while scanning `dossier` / `judged_unit` rows for a report."""
 
     review_mode: str
-    decisions_by_id: Mapping[int, Mapping[str, Any]]
-    words: ocr.WordLists
     removed_counts: Counter[tuple[str, str]] = field(default_factory=Counter)
     removed_px: Counter[tuple[str, str]] = field(default_factory=Counter)
     strip_by_why: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -1096,135 +1426,128 @@ class EditTally:
     strip_px_total: int = 0
 
 
-def _drop_page_kind_method(
-    page_idx: int,
-    edges_by_page: Mapping[int, Mapping[str, Any]],
-    decisions: store.Decisions,
-    tally: EditTally,
-) -> tuple[str, str]:
-    edge = edges_by_page.get(page_idx)
-    hits: list[db.Row] = []
-    if edge is not None:
-        sig = edge.get("sig")
-        if isinstance(sig, str) and sig and not store.unsignable("page", sig):
-            hit = decisions.decide("page", store.parse_key("page", sig))
-            if hit is not None:
-                hits.append(hit)
-        frame_key = edge.get("frame")
-        if isinstance(frame_key, str) and frame_key:
-            hit = decisions.decide("frame", store.parse_key("frame", frame_key))
-            if hit is not None:
-                hits.append(hit)
-    winner = store.in_lookup_order(hits)[0] if hits else None
-    kind = str(winner["kind"]) if winner is not None else "page"
-    return kind, method_from_row(winner, decisions.series_key, tally.review_mode)
+class JudgedUnitRow(NamedTuple):
+    """1 decoded row from `judged_unit` joined with its dossier's `series_key`."""
+
+    dossier_id: int
+    unit_no: int
+    series_key: str
+    key_kind: str
+    key_value: str
+    nature: str
+    determiner: str
+    decision_id: int | None
+    rule: str | None
+    resolution: str | None
+    note: str | None
 
 
-def _tally_blanks(
-    edit: Mapping[str, Any],
-    sc: Mapping[str, Any],
-    decisions: store.Decisions,
-    tally: EditTally,
-) -> None:
-    """Tally blanked logos for either a page or strip chapter using `marks.cluster` + `marks.resolve`."""
-    blanks = edit.get("blank", [])
-    if not blanks:
-        return
-    live = [g for g in sc.get("marks", []) if marks.blankable(float(g["ring_frac"]))]
-    templates = [marks.Template.from_key(str(g["template"])) for g in live]
-    row_by_box: dict[tuple[int, tuple[int, ...]], db.Row | None] = {}
-    for group in marks.cluster(templates):
-        reps = [t.key_text() for t in marks.representatives([templates[i] for i in group])]
-        row = marks.resolve([decisions.decide("logo", store.parse_key("logo", k)) for k in reps])
-        for i in group:
-            g = live[i]
-            row_by_box[(int(g["page"]), tuple(int(v) for v in g["box"]))] = row
-    for bl in blanks:
-        hit = row_by_box.get((int(bl["page"]), tuple(int(v) for v in bl["box"])))
-        tally.removed_counts[("logo", method_from_row(hit, decisions.series_key, tally.review_mode))] += 1
-    tally.logos_blanked += len(blanks)
+def _load_dossier(conn: db.Connection, dossier_id: int) -> dossier_store.DossierRow | None:
+    row = conn.execute(
+        """SELECT id, series_key, chapter_id, published_file_id, content_digest, decided_at, rounds, units,
+            proposals, natures, resolutions, segment_version, ocr_version, document
+        FROM dossier WHERE id = %s""",
+        (dossier_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return dossier_store.DossierRow(
+        int(row["id"]),
+        str(row["series_key"]),
+        None if row["chapter_id"] is None else int(row["chapter_id"]),
+        None if row["published_file_id"] is None else int(row["published_file_id"]),
+        str(row["content_digest"]),
+        str(row["decided_at"]),
+        int(row["rounds"]),
+        int(row["units"]),
+        int(row["proposals"]),
+        json.loads(str(row["natures"])),
+        json.loads(str(row["resolutions"])),
+        int(row["segment_version"]),
+        None if row["ocr_version"] is None else str(row["ocr_version"]),
+        json.loads(str(row["document"])),
+    )
 
 
-def _band_crop_methods(
-    page_bands: Sequence[Mapping[str, Any]],
-    decisions: store.Decisions,
-    tally: EditTally,
-) -> list[str]:
-    """Return the deciding method for each junk band cropped on 1 page (decision store or deterministic rule)."""
-    methods: list[str] = []
-    for band in page_bands:
-        sig = band.get("sig")
-        hit = (
-            decisions.decide("band", store.parse_key("band", sig))
-            if isinstance(sig, str) and not store.unsignable("band", sig)
-            else None
+def _load_judged_units(conn: db.Connection, dossier_id: int) -> list[JudgedUnitRow]:
+    rows = conn.execute(
+        """SELECT j.dossier_id, j.unit_no, d.series_key, j.key_kind, j.key_value, j.nature,
+            j.determiner, j.decision_id, j.rule, j.resolution, j.note
+        FROM judged_unit j
+        JOIN dossier d ON d.id = j.dossier_id
+        WHERE j.dossier_id = %s
+        ORDER BY j.unit_no""",
+        (dossier_id,),
+    ).fetchall()
+    return [
+        JudgedUnitRow(
+            int(r["dossier_id"]),
+            int(r["unit_no"]),
+            str(r["series_key"]),
+            str(r["key_kind"]),
+            str(r["key_value"]),
+            str(r["nature"]),
+            str(r["determiner"]),
+            None if r["decision_id"] is None else int(r["decision_id"]),
+            None if r["rule"] is None else str(r["rule"]),
+            None if r["resolution"] is None else str(r["resolution"]),
+            None if r["note"] is None else str(r["note"]),
         )
-        if hit is not None:
-            if hit["verdict"] == "junk":
-                methods.append(method_from_row(hit, decisions.series_key, tally.review_mode))
-            continue
-        meta = band.get("meta")
-        if meta is not None and auto_rules.band_verdict(meta, int(band["height"]), tally.words) == "junk":
-            methods.append("heuristic_rule")
-    return methods or ["unknown"]
+        for r in rows
+    ]
 
 
-def tally_page_edit(
-    edit: Mapping[str, Any],
-    sc: Any,
-    decisions: store.Decisions,
+def tally_dossier(
+    dossier: dossier_store.DossierRow,
+    judged: Sequence[JudgedUnitRow],
+    layout: str,
     tally: EditTally,
 ) -> None:
-    """Tally page-layout edits (`drop_pages`, `bands`, `blank`) into `tally`, handling both PageScan and SplitScan."""
-    white = set(sc.get("white", []))
-    raw_edges = page_units.scan_edges(sc) if "split" in sc else sc.get("edges", [])
-    edges_by_page = {int(u["page"]): u for u in raw_edges}
-    for page_idx in edit["drop_pages"]:
-        if page_idx in white:
-            tally.removed_counts[("white_page", "white_edge_rule")] += 1
-        else:
-            tally.removed_counts[_drop_page_kind_method(int(page_idx), edges_by_page, decisions, tally)] += 1
+    """Tally 1 chapter's `dossier` edit ops and `judged_unit` rows into `tally`."""
+    chapter_sk = dossier.series_key
+    by_unit = {ju.unit_no: ju for ju in judged}
+    ops = _dossier_ops(dossier.document)
+    for ju in judged:
+        method = method_from_row(
+            {"determiner": ju.determiner, "series_key": ju.series_key},
+            chapter_sk,
+            tally.review_mode,
+        )
+        if ju.resolution in ("removed", "blanked", "infilled"):
+            prefix = "strip:" if layout == "strip" else ""
+            tally.removed_counts[(f"{prefix}{ju.key_kind}", method)] += 1
+        if ju.resolution in {"blanked", "infilled"}:
+            tally.logos_blanked += 1
 
-    bands_map = page_units.scan_bands(sc) if "split" in sc else sc.get("bands", {})
-    for band_crop in edit["bands"]:
-        methods = _band_crop_methods(bands_map.get(str(band_crop["page"]), []), decisions, tally)
-        for method in methods:
-            tally.removed_counts[("band", method)] += 1
-        tally.bands_cropped += len(methods)
-
-    _tally_blanks(edit, sc, decisions, tally)
-    tally.pages_dropped += len(edit["drop_pages"])
-
-
-def _tally_strip_edit(
-    edit: Mapping[str, Any],
-    sc: Mapping[str, Any],
-    decisions: store.Decisions,
-    tally: EditTally,
-) -> None:
-    """Tally `strip_removed` ranges and any strip-chapter `blank` logos into `tally`."""
-    chapter_sk = decisions.series_key
-    for rng in edit["strip_removed"]:
-        px = max(0, int(rng["end"]) - int(rng["start"]))
-        tally.strip_px_total += px
-        why = str(rng.get("why", "unknown"))
-        why_rec = tally.strip_by_why.setdefault(why, {"count": 0, "strip_px": 0})
-        why_rec["count"] += 1
-        why_rec["strip_px"] += px
-
-        dec_id = rng.get("decision")
-        if isinstance(dec_id, int) and dec_id in tally.decisions_by_id:
-            drow = tally.decisions_by_id[dec_id]
-            pair = (f"strip:{drow['kind']}", method_from_row(drow, chapter_sk, tally.review_mode))
-        else:
-            pair = (f"strip_rule:{why}", "heuristic_rule")
-        tally.removed_counts[pair] += 1
-        tally.removed_px[pair] += px
-    tally.strip_ranges += len(edit["strip_removed"])
-    _tally_blanks(edit, sc, decisions, tally)
+    for op in ops:
+        kind = op.get("op")
+        if kind == "remove_page":
+            tally.pages_dropped += 1
+        elif kind == "remove_rows":
+            r0, r1 = int(op["rows"][0]), int(op["rows"][1])
+            px = max(0, r1 - r0)
+            if layout == "strip":
+                tally.strip_ranges += 1
+                tally.strip_px_total += px
+                cause = op.get("cause", {})
+                why = str(cause.get("reason") or cause.get("rule") or cause.get("kind") or "unknown")
+                rec = tally.strip_by_why.setdefault(why, {"count": 0, "strip_px": 0})
+                rec["count"] += 1
+                rec["strip_px"] += px
+                uid = cause.get("unit")
+                ju = by_unit.get(int(uid)) if isinstance(uid, int) else None
+                if ju is not None:
+                    method = method_from_row(
+                        {"determiner": ju.determiner, "series_key": ju.series_key},
+                        chapter_sk,
+                        tally.review_mode,
+                    )
+                    tally.removed_px[(f"strip:{ju.key_kind}", method)] += px
+            else:
+                tally.bands_cropped += 1
 
 
-def _empty_junk_stats(spy: _CandidateSpy) -> dict[str, Any]:
+def _empty_junk_stats(spy: CandidateSpy) -> dict[str, Any]:
     cand_by_kind: Counter[str] = Counter()
     cand_by_trigger: Counter[str] = Counter()
     for rec in spy.picked.values():
@@ -1255,71 +1578,71 @@ def _empty_junk_stats(spy: _CandidateSpy) -> dict[str, Any]:
 
 def _collect_junk_stats(
     conn: db.Connection,
-    cfg: config.Config,
+    _cfg: config.Config,
     target_keys: set[str],
     review_mode: str,
-    spy: _CandidateSpy,
+    spy: CandidateSpy,
 ) -> dict[str, Any]:
-    """Collect full junk detection & decision-method breakdown from the scratch DB and candidate spy."""
+    """Collect junk detection & decision-method breakdown from `dossier`, `judged_unit`, `ml_prediction`, `decision`."""
     if not target_keys:
         target_keys = {
             str(r["rules_key"])
             for r in conn.execute("SELECT rules_key FROM series WHERE rules_key IS NOT NULL AND rules_key <> ''")
         }
-    decisions_by_id: dict[int, Mapping[str, Any]] = {
-        int(r["id"]): dict(r)
-        for r in conn.execute("SELECT id, series_key, kind, verdict, decider, source FROM junk_decision")
-    }
-    tally = EditTally(
-        review_mode=review_mode,
-        decisions_by_id=decisions_by_id,
-        words=ocr.word_lists(cfg["junk"]),
-    )
+    tally = EditTally(review_mode=review_mode)
 
-    dec_cache: dict[str, store.Decisions] = {}
-    edit_rows = conn.execute(
-        """SELECT ce.edit, ce.scan, s.rules_key
-        FROM chapter_edit ce
-        JOIN chapter c ON c.id = ce.chapter_id
-        JOIN series s ON s.id = c.series_id"""
+    d_rows = conn.execute(
+        """SELECT d.id, COALESCE(sc.layout, 'pages') AS layout
+        FROM dossier d
+        LEFT JOIN chapter c ON c.id = d.chapter_id
+        LEFT JOIN series_conversion sc ON sc.series_id = c.series_id
+        WHERE d.id IN (
+            SELECT junk_dossier FROM published_file WHERE junk_dossier IS NOT NULL
+        ) OR d.chapter_id IN (
+            SELECT id FROM chapter WHERE status <> 'done'
+        )
+        ORDER BY d.id"""
     ).fetchall()
-    for erow in edit_rows:
-        sk = str(erow["rules_key"])
-        edit = convert_plan.check_edit(str(erow["edit"]))
-        sc = json.loads(str(erow["scan"])) if erow["scan"] else {}
-        if sk not in dec_cache:
-            dec_cache[sk] = store.Decisions(conn, sk)
-        if sc.get("layout") == "strip":
-            _tally_strip_edit(edit, sc, dec_cache[sk], tally)
-        else:
-            tally_page_edit(edit, sc, dec_cache[sk], tally)
+    for dr in d_rows:
+        did = int(dr["id"])
+        dossier = _load_dossier(conn, did)
+        if dossier is None:
+            continue
+        judged = _load_judged_units(conn, did)
+        tally_dossier(dossier, judged, str(dr["layout"]), tally)
 
     base = _empty_junk_stats(spy)
     ml_preds = [
         {
-            "kind": str(r["kind"]),
-            "verdict": str(r["verdict"]),
+            "kind": str(r["key_kind"]),
+            "verdict": str(r["nature"]),
             "outcome": str(r["outcome"]),
             "count": int(r["n"]),
         }
         for r in conn.execute(
-            """SELECT kind, verdict, outcome, count(*) AS n
-            FROM junk_ml_prediction
-            GROUP BY kind, verdict, outcome
-            ORDER BY kind, verdict, outcome"""
+            """SELECT key_kind, nature, outcome, count(*) AS n
+            FROM ml_prediction
+            GROUP BY key_kind, nature, outcome
+            ORDER BY key_kind, nature, outcome"""
         )
     ]
 
     target_dec_counts: Counter[tuple[str, str, str]] = Counter()
     if target_keys:
         for r in conn.execute(
-            """SELECT series_key, kind, verdict, decider
-            FROM junk_decision
-            WHERE series_key = ANY(%s) AND superseded_by IS NULL AND retired_by IS NULL""",
+            """SELECT d.series_key, COALESCE(pk.key_kind, 'decision') AS key_kind, d.nature, d.determiner
+            FROM decision d
+            LEFT JOIN LATERAL (
+                SELECT dk.key_kind FROM decision_key dk
+                WHERE dk.decision_id = d.id AND dk.active
+                ORDER BY CASE dk.key_kind WHEN 'signature' THEN 0 WHEN 'template' THEN 1 ELSE 2 END, dk.key_value
+                LIMIT 1
+            ) pk ON TRUE
+            WHERE d.active AND d.series_key = ANY(%s)""",
             (sorted(target_keys),),
         ):
             method = method_from_row(r, str(r["series_key"]), review_mode)
-            target_dec_counts[(str(r["kind"]), method, str(r["verdict"]))] += 1
+            target_dec_counts[(str(r["key_kind"]), method, str(r["nature"]))] += 1
 
     return {
         **base,
@@ -1483,7 +1806,7 @@ def format_report_markdown(report: Mapping[str, Any]) -> str:
         lines.extend(
             [
                 "",
-                "### Local ML Scorer Predictions (`junk_ml_prediction`)",
+                "### Local ML Scorer Predictions (`ml_prediction`)",
                 "",
                 "| Unit Kind | Verdict | Outcome | Count |",
                 "|---|---|---|---:|",
@@ -1496,7 +1819,7 @@ def format_report_markdown(report: Mapping[str, Any]) -> str:
         lines.extend(
             [
                 "",
-                "### New Target-Series Decisions Written (`junk_decision`)",
+                "### New Target-Series Decisions Written (`decision`)",
                 "",
                 "| Unit Kind | Method | Verdict | Count |",
                 "|---|---|---|---:|",
@@ -1567,18 +1890,109 @@ def write_report_files(
 # --- Pipeline phase drivers
 
 
-def _run_intake_phase(
+def replay_human_source_ids(
+    cfg: config.Config,
+    selected: Sequence[Mapping[str, Any]],
+    manga_to_prod: Mapping[int, int],
+) -> int:
+    """Replay archived `origin='human'` `series_source_id` rows onto unadmitted scratch series."""
+    human_by_prod: dict[int, list[tuple[str, str]]] = {}
+    for entry in selected:
+        pairs = [
+            (str(row["source"]), str(row["source_id"]))
+            for row in entry.get("source_ids", [])
+            if row.get("origin") == "human"
+        ]
+        if pairs:
+            human_by_prod[int(entry["prod_series_id"])] = pairs
+    if not human_by_prod:
+        return 0
+
+    replayed = 0
+    with closing(db.connect(cfg)) as conn:
+        rows = conn.execute(
+            """SELECT s.id, s.admitted_at, s.status, sm.manga_id
+            FROM series s
+            JOIN suwayomi_manga sm ON sm.series_id = s.id
+            ORDER BY s.id"""
+        ).fetchall()
+        for r in rows:
+            mid = int(r["manga_id"])
+            if mid not in manga_to_prod:
+                continue
+            prod_sid = manga_to_prod[mid]
+            if prod_sid not in human_by_prod or r["admitted_at"] is not None:
+                continue
+            sc_sid = int(r["id"])
+            for src, sid_val in human_by_prod[prod_sid]:
+                metadata_human.set_id(conn, sc_sid, src, None if sid_val == metadata_ids.NONE else sid_val)
+            if str(r["status"]) == "needs_human":
+                metadata_human.new_series(conn, sc_sid)
+            replayed += 1
+    if replayed > 0:
+        _log(f"Replayed origin='human' source_ids for {replayed} series")
+    return replayed
+
+
+def seed_series_conversion(
+    cfg: config.Config,
+    selected: Sequence[Mapping[str, Any]],
+    prod_to_scratch_sid: Mapping[int, int],
+) -> int:
+    """Seed archived `layout` and `page_aspect` (`origin='record'`) into `series_conversion`."""
+    seeded = 0
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        for entry in selected:
+            sc_sid = prod_to_scratch_sid[int(entry["prod_series_id"])]
+            layout = str(entry["layout"])
+            raw_pa = entry.get("page_aspect")
+            pa: str | None = None
+            if layout == "pages" and isinstance(raw_pa, str) and raw_pa.strip():
+                parsed = json.loads(raw_pa)
+                if isinstance(parsed, list) and parsed:
+                    if not all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in parsed):
+                        msg = f"s{entry['prod_series_id']} page_aspect must be a list of numbers, got {raw_pa!r}"
+                        raise E2EAssertionError(msg)
+                    pa = raw_pa
+            aspect_origin = "record" if pa is not None else None
+            cur = conn.execute(
+                """INSERT INTO series_conversion (series_id, layout, page_aspect, aspect_origin, origin)
+                VALUES (%s, %s, %s, %s, 'record')
+                ON CONFLICT (series_id) DO NOTHING""",
+                (sc_sid, layout, pa, aspect_origin),
+            )
+            seeded += cur.rowcount
+    _log(f"Seeded series_conversion for {seeded}/{len(selected)} series")
+    return seeded
+
+
+def _run_intake_passes(
     cfg: config.Config,
     fakes: _Fakes,
     selected: Sequence[Mapping[str, Any]],
-    timings: _StageTimings,
+) -> None:
+    """Run intake pass 1, replay human source_ids, run pass 2, and run pass 3 if any were replayed."""
+    # Pass 1 discovers downloads and checks new series; replay human source_ids before pass 2 admits them;
+    # pass 3 validates chapters of series unblocked by the replay.
+    _run_part(cfg, intake, fakes)
+    replayed = replay_human_source_ids(cfg, selected, fakes.manga_to_prod)
+    _run_part(cfg, intake, fakes)
+    if replayed > 0:
+        _run_part(cfg, intake, fakes)
+
+
+def run_intake_phase(
+    cfg: config.Config,
+    fakes: _Fakes,
+    selected: Sequence[Mapping[str, Any]],
+    timings: StageTimings,
+    *,
+    keep_series_decisions: bool = False,
 ) -> tuple[dict[str, int], dict[int, int]]:
     """Run `intake`, assert all series admitted + overrides pre-staged + chapters at junk/ready."""
     t_stage = time.monotonic()
     try:
-        # Pass 1 discovers downloads and admits new series; pass 2 validates chapters of newly admitted series.
-        _run_part(cfg, intake, fakes)
-        _run_part(cfg, intake, fakes)
+        _run_intake_passes(cfg, fakes, selected)
     finally:
         timings.intake = time.monotonic() - t_stage
     _log(f"Stage intake complete in {timings.intake:.1f}s")
@@ -1627,7 +2041,92 @@ def _run_intake_phase(
             msg = f"chapters did not reach junk/ready after intake: {[dict(r) for r in bad_intake[:5]]}"
             raise E2EAssertionError(msg)
 
+    if keep_series_decisions:
+        aligned = align_prod_rules_keys(cfg, selected, scratch_to_prod, prod_to_scratch_sid)
+        seed_series_conversion(cfg, selected, prod_to_scratch_sid)
+        return aligned, prod_to_scratch_sid
     return scratch_to_prod, prod_to_scratch_sid
+
+
+def _rules_key_targets(
+    selected: Sequence[Mapping[str, Any]],
+    scratch_to_prod: Mapping[str, int],
+    prod_to_scratch_sid: Mapping[int, int],
+) -> list[tuple[int, int, str, str, bool]]:
+    prod_to_scratch_rk = {prod_sid: rk for rk, prod_sid in scratch_to_prod.items()}
+    targets: list[tuple[int, int, str, str, bool]] = []
+    seen_prod_rks: dict[str, int] = {}
+    for entry in selected:
+        prod_sid = int(entry["prod_series_id"])
+        prod_rk = str(entry["prod_rules_key"])
+        if prod_rk in seen_prod_rks:
+            msg = f"prod_rules_key collision between s{seen_prod_rks[prod_rk]} and s{prod_sid}: {prod_rk!r}"
+            raise E2EAssertionError(msg)
+        seen_prod_rks[prod_rk] = prod_sid
+        targets.append(
+            (
+                prod_sid,
+                prod_to_scratch_sid[prod_sid],
+                prod_to_scratch_rk[prod_sid],
+                prod_rk,
+                bool(entry.get("has_override")),
+            )
+        )
+    return targets
+
+
+def _realign_override_files(
+    overrides_dir: Path,
+    to_change: Sequence[tuple[int, int, str, str, bool]],
+) -> None:
+    """Snapshot, unlink old names, and write aligned override YAMLs so swaps/chains cannot clobber each other."""
+    staged: list[tuple[str, bytes]] = []
+    to_unlink: list[Path] = []
+    for _ps, _ss, srk, prk, has_ov in to_change:
+        src_ov = overrides_dir / f"{srk}.yaml"
+        if has_ov and src_ov.is_file():
+            staged.append((prk, src_ov.read_bytes()))
+            to_unlink.append(src_ov)
+    for old_path in to_unlink:
+        old_path.unlink()
+    for prk, data in staged:
+        (overrides_dir / f"{prk}.yaml").write_bytes(data)
+
+
+def align_prod_rules_keys(
+    cfg: config.Config,
+    selected: Sequence[Mapping[str, Any]],
+    scratch_to_prod: Mapping[str, int],
+    prod_to_scratch_sid: Mapping[int, int],
+) -> dict[str, int]:
+    """Align admitted `series.rules_key` values to archived `prod_rules_key` so kept decisions match."""
+    targets = _rules_key_targets(selected, scratch_to_prod, prod_to_scratch_sid)
+    to_change = [(ps, ss, srk, prk, ov) for ps, ss, srk, prk, ov in targets if srk != prk]
+    if to_change:
+        all_prod_rks = [prk for _ps, _ss, _srk, prk, _ov in targets]
+        selected_sids = [ss for _ps, ss, _srk, _prk, _ov in targets]
+        with closing(db.connect(cfg)) as conn:
+            clash = conn.execute(
+                "SELECT id, rules_key FROM series WHERE rules_key = ANY(%s) AND NOT (id = ANY(%s))",
+                (all_prod_rks, selected_sids),
+            ).fetchall()
+            if clash:
+                msg = f"prod_rules_key collides with unselected series: {[dict(r) for r in clash]}"
+                raise E2EAssertionError(msg)
+            with db.transaction(conn):
+                for _ps, ss, _srk, _prk, _ov in to_change:
+                    conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (f"__e2e_align_{ss}", ss))
+                for _ps, ss, _srk, prk, _ov in to_change:
+                    conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (prk, ss))
+
+        _realign_override_files(config.abs_path(cfg["paths"]["naming_overrides"]), to_change)
+
+    removed_rks = {srk for _ps, _ss, srk, _prk, _ov in to_change}
+    aligned_s2p = {rk: ps for rk, ps in scratch_to_prod.items() if rk not in removed_rks} | {
+        prk: ps for ps, _ss, _srk, prk, _ov in targets
+    }
+    _log(f"Aligned rules_key for {len(to_change)}/{len(targets)} series to prod_rules_key")
+    return aligned_s2p
 
 
 def _verify_layouts(
@@ -1645,25 +2144,29 @@ def _verify_layouts(
 
 
 @dataclass(frozen=True)
-class _ProcessCtx:
-    """Bundled inputs for `_run_process_phase`."""
+class ProcessCtx:
+    """Bundled inputs for `run_process_phase`."""
 
     cfg: config.Config
     cfg_path: Path
     fakes: _Fakes
     selected: Sequence[Mapping[str, Any]]
     prod_to_scratch_sid: Mapping[int, int]
-    ostate: _OracleState
+    ostate: OracleState
     opts: RunOptions
-    timings: _StageTimings
+    timings: StageTimings
 
 
-def _run_process_phase(pctx: _ProcessCtx) -> int:
-    """Run `process` + candidate resolution (oracle or `--claude`) until no chapters remain in junk/convert."""
+def run_process_phase(pctx: ProcessCtx) -> tuple[int, bool]:
+    """Run `process` + question resolution (oracle, `--claude`, or `--stop-for-human`).
+
+    Returns `(rounds_run, paused)`.
+    """
     t_stage = time.monotonic()
     layout_checked = False
+    prev_reviewable_sig: tuple[tuple[int, int], ...] | None = None
     try:
-        for round_num in range(1, MAX_PROCESS_ROUNDS + 1):
+        for round_num in range(1, pctx.opts.max_process_rounds + 1):
             r_t0 = time.monotonic()
             _run_part(pctx.cfg, process, pctx.fakes)
             with closing(db.connect(pctx.cfg)) as conn:
@@ -1674,16 +2177,41 @@ def _run_process_phase(pctx: _ProcessCtx) -> int:
                 stuck = conn.execute(
                     "SELECT id, stage, status, last_error FROM chapter WHERE status = 'needs_human'"
                 ).fetchall()
-                if stuck:
-                    sample = [dict(r) for r in stuck[:5]]
-                    msg = f"chapter(s) failed/needs_human in process round {round_num}: {sample}"
-                    raise E2EAssertionError(msg)
-
-                open_cands = review.listing(conn, pctx.cfg, everything=True)
+                open_cands = question_store.open_rows(conn)
                 still_proc = conn.execute(
                     "SELECT count(*) FROM chapter WHERE stage IN ('junk', 'convert') AND status <> 'done'"
                 ).fetchone()
                 remaining_proc = int(still_proc[0]) if still_proc else 0
+                review_limit = int(pctx.cfg["junk"]["review_limit"])
+                reviewable = [q for q in open_cands if not q.unsure and q.reviews < review_limit]
+                reviewable_sig = tuple((q.id, q.reviews) for q in reviewable)
+                should_pause = (
+                    pctx.opts.stop_for_human
+                    and (open_cands or stuck)
+                    and (not pctx.opts.use_claude or not reviewable or reviewable_sig == prev_reviewable_sig)
+                )
+
+                if should_pause:
+                    r_elapsed = round(time.monotonic() - r_t0, 2)
+                    pctx.timings.process_rounds.append(
+                        {
+                            "round": round_num,
+                            "elapsed_seconds": r_elapsed,
+                            "open_candidates": len(open_cands),
+                            "remaining_in_process": remaining_proc,
+                        }
+                    )
+                    _log(
+                        f"Paused for human review after round {round_num}: "
+                        f"open_questions={len(open_cands)}, needs_human={len(stuck)}"
+                    )
+                    return round_num, True
+
+                if stuck and not (pctx.opts.stop_for_human and pctx.opts.use_claude and reviewable):
+                    sample = [dict(r) for r in stuck[:5]]
+                    msg = f"chapter(s) failed/needs_human in process round {round_num}: {sample}"
+                    raise E2EAssertionError(msg)
+
                 if not open_cands:
                     r_elapsed = round(time.monotonic() - r_t0, 2)
                     pctx.timings.process_rounds.append(
@@ -1696,12 +2224,18 @@ def _run_process_phase(pctx: _ProcessCtx) -> int:
                     )
                     _log(f"Process round {round_num} ({r_elapsed:.1f}s): open_candidates=0, remaining={remaining_proc}")
                     if remaining_proc == 0:
-                        return round_num
+                        return round_num, False
                     continue
 
                 if pctx.opts.use_claude:
                     assert pctx.opts.claude_token is not None
-                    _run_claude_review(pctx.cfg, pctx.cfg_path, pctx.opts.claude_token)
+                    prev_reviewable_sig = reviewable_sig
+                    run_claude_review(
+                        pctx.cfg,
+                        pctx.cfg_path,
+                        pctx.opts.claude_token,
+                        allow_unsure=pctx.opts.stop_for_human,
+                    )
                 else:
                     _resolve_candidates_oracle(conn, pctx.cfg, pctx.ostate)
                 r_elapsed = round(time.monotonic() - r_t0, 2)
@@ -1717,14 +2251,14 @@ def _run_process_phase(pctx: _ProcessCtx) -> int:
                     f"Process round {round_num} ({r_elapsed:.1f}s): "
                     f"open_candidates={len(open_cands)}, remaining_in_process={remaining_proc}"
                 )
-        msg = f"process did not settle within {MAX_PROCESS_ROUNDS} rounds"
+        msg = f"process did not settle within {pctx.opts.max_process_rounds} rounds"
         raise E2EAssertionError(msg)
     finally:
         pctx.timings.process = time.monotonic() - t_stage
         _log(f"Stage process ended in {pctx.timings.process:.1f}s ({len(pctx.timings.process_rounds)} round(s))")
 
 
-def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: _StageTimings) -> None:
+def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: StageTimings) -> None:
     """Run `export` + `FakeKavita.run_scans()` + `export` confirm until all chapters reach confirm/done."""
     t_stage = time.monotonic()
     n_all = 0
@@ -1749,25 +2283,115 @@ def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: _StageTimings)
     _log(f"Stage export complete in {timings.export:.1f}s")
 
 
+def resolve_decided_read_root(
+    regression_dir: Path,
+    manifest: Mapping[str, Any],
+    machine_cfg: config.Config,
+    opts: RunOptions,
+) -> Path:
+    """Resolve the `decided/` directory to read from (explicit option, archived pack, or machine config)."""
+    if opts.decided_dir is not None:
+        root = opts.decided_dir
+    elif manifest.get("decided_archived") is True:
+        root = regression_dir / "knowledge" / archiver.DECIDED_DIR
+    else:
+        root = config.abs_path(machine_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR
+    if not root.is_dir():
+        msg = f"decided folder missing: {root}"
+        raise FileNotFoundError(msg)
+    return root
+
+
 def _init_scratch_db(
     cfg: config.Config,
     knowledge_dir: Path,
-    selected: Sequence[Mapping[str, Any]],
-    t0: float,
+    decided_read_root: Path,
+    meta: _RunMeta,
 ) -> None:
+    opts = meta.opts
+    decided_dst = config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED
+    decided_dst.mkdir(parents=True, exist_ok=True)
     drop_database(cfg)
     with closing(db.connect(cfg)) as conn:
         state.adopt(cfg, conn)
         with db.transaction(conn):
             fleet.store(conn, cfg)  # before any fast-convert patch so real FLEET_VERSION is stored
-        strip_keys = [str(s["prod_rules_key"]) for s in selected]
-        restored = _restore_knowledge(conn, knowledge_dir, strip_keys)
+        strip_keys = [str(s["prod_rules_key"]) for s in meta.prep.selected]
+        restored = restore_and_convert(
+            conn,
+            knowledge_dir,
+            decided_read_root,
+            strip_keys,
+            keep_series_decisions=opts.keep_series_decisions,
+        )
+        if opts.journal_path is not None:
+            jdata = junk_journal.read_journal(opts.journal_path)
+            jrep = junk_journal.replay_journal(
+                conn,
+                jdata,
+                decided_src=opts.journal_path.parent / archiver.DECIDED_DIR,
+                decided_dst=decided_dst,
+            )
+            _log(
+                f"Replayed journal {opts.journal_path}: applied={jrep.applied} updated={jrep.updated} "
+                f"retired={jrep.retired} skipped={jrep.skipped} superseded={len(jrep.superseded)} "
+                f"unresolved_resolves={len(jrep.unresolved_resolves)} "
+                f"unmatched_imports={len(jrep.unmatched_imports)}"
+            )
+            for sup in jrep.superseded[:20]:
+                _log(
+                    f"  superseded {sup.series_key} {sup.key_kind}={sup.key_value}: {sup.old_nature}->{sup.new_nature}"
+                )
+            for unres in jrep.unresolved_resolves[:20]:
+                _log(f"  unresolved resolves_key: {unres}")
+            for imp in jrep.unmatched_imports[:20]:
+                _log(f"  unmatched import: {imp}")
     _log(
-        f"Seeded scratch DB in {time.monotonic() - t0:.1f}s: "
-        f"decisions={restored.get('junk_decision', 0)}, "
-        f"embeddings={restored.get(archiver.EMBEDDING_TABLE, 0)} "
-        f"(stripped {len(strip_keys)} target series)"
+        f"Seeded scratch DB in {time.monotonic() - meta.t0:.1f}s: "
+        f"decisions={restored.get('decision', 0)}, "
+        f"converted={restored.get('converted_decisions', 0)}, "
+        f"embeddings={restored.get('embedding', 0)} "
+        f"(stripped {0 if opts.keep_series_decisions else len(strip_keys)} target series)"
     )
+
+
+def _save_resume_state(
+    scratch_dir: Path,
+    regression_dir: Path,
+    prep: _PreparedRun,
+    fakes: _Fakes,
+    id_maps: _IdMaps,
+) -> None:
+    payload = {
+        "regression_dir": str(regression_dir),
+        "db_name": prep.eff_db_name,
+        "ml_model": prep.eff_ml_model,
+        "manifest_sha256": prep.manifest_sha256,
+        "oracle_sha256": prep.oracle_sha256,
+        "selected": prep.selected,
+        "manga_to_prod": {str(k): v for k, v in fakes.manga_to_prod.items()},
+        "suw_ch_to_pf": {str(k): v for k, v in fakes.suw_ch_to_pf.items()},
+        "scratch_to_prod": dict(id_maps.scratch_to_prod),
+        "prod_to_scratch_sid": {str(k): v for k, v in id_maps.prod_to_scratch_sid.items()},
+    }
+    archiver.write_json_atomic(scratch_dir / STATE_FILE, payload)
+
+
+def _export_run_journal(cfg: config.Config, export_path: Path, series_keys: Sequence[str]) -> None:
+    decided_src = config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED
+    with db.read_only_snapshot(cfg) as conn:
+        jdata = junk_journal.export_journal(
+            conn,
+            junk_journal.ExportOptions(
+                series_keys=list(series_keys),
+                decided_src=decided_src,
+                decided_dst=export_path.parent / archiver.DECIDED_DIR,
+            ),
+        )
+    junk_journal.write_journal(export_path, jdata)
+    entries = jdata["entries"]
+    count = len(entries) if isinstance(entries, list) else 0
+    _log(f"Exported journal ({count} entries) -> {export_path}")
 
 
 def verify_clip_sha(cfg: config.Config, manifest: Mapping[str, Any], eff_ml_model: str) -> str:
@@ -1810,17 +2434,37 @@ class _ReportInputs:
     clip_sha256: str
     ml_auto_junk: bool
     opts: RunOptions
-    timings: _StageTimings
+    timings: StageTimings
     process_rounds: int
-    spy: _CandidateSpy
+    spy: CandidateSpy
+    manifest_sha256: str = ""
+    oracle_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class _ReportData:
+    """Computed tables and digests bundled for `_build_report`."""
+
+    series: list[dict[str, Any]]
+    junk_stats: dict[str, Any]
+    published_files: Sequence[dict[str, Any]] = ()
+    chapter_outcomes: Sequence[dict[str, Any]] = ()
+
+
+@dataclass(frozen=True)
+class _IdMaps:
+    """Scratch-to-production ID mappings passed to `_attach_failure_report`."""
+
+    scratch_to_prod: Mapping[str, int]
+    prod_to_scratch_sid: Mapping[int, int]
+    suw_ch_to_pf: Mapping[int, int]
 
 
 def _build_report(
     rinputs: _ReportInputs,
+    data: _ReportData,
     *,
     passed: bool,
-    series: list[dict[str, Any]],
-    junk_stats: dict[str, Any],
     error: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
@@ -1831,14 +2475,18 @@ def _build_report(
         "db_name": rinputs.db_name,
         "ml_model": rinputs.ml_model,
         "clip_sha256": rinputs.clip_sha256,
+        "manifest_sha256": rinputs.manifest_sha256,
+        "oracle_sha256": rinputs.oracle_sha256,
         "ml_auto_junk": rinputs.ml_auto_junk,
         "fast_convert": rinputs.opts.fast_convert,
         "mode": "claude" if rinputs.opts.use_claude else "oracle",
         "process_rounds": rinputs.process_rounds,
         "semantic_only_captured": len(rinputs.spy.semantic_only),
         "stage_times": rinputs.timings.as_dict(),
-        "junk_stats": junk_stats,
-        "series": series,
+        "junk_stats": data.junk_stats,
+        "series": data.series,
+        "published_files": list(data.published_files),
+        "chapter_outcomes": list(data.chapter_outcomes),
     }
     if error is not None:
         out["error"] = error
@@ -1849,33 +2497,31 @@ def _attach_failure_report(
     exc: E2EAssertionError,
     cfg: config.Config | None,
     rinputs: _ReportInputs,
-    scratch_to_prod: Mapping[str, int],
-    prod_to_scratch_sid: Mapping[int, int],
+    id_maps: _IdMaps,
 ) -> None:
     """Attach a partial failure report to `exc` (falling back to a minimal report if DB is unavailable)."""
     if exc.report is not None:
         return
     review_mode = "claude" if rinputs.opts.use_claude else "oracle"
-    scratch_to_prod_sid = {v: k for k, v in prod_to_scratch_sid.items()}
+    scratch_to_prod_sid = {v: k for k, v in id_maps.prod_to_scratch_sid.items()}
     if cfg is not None:
         try:
             with closing(db.connect(cfg)) as conn:
-                junk_stats = _collect_junk_stats(conn, cfg, set(scratch_to_prod), review_mode, rinputs.spy)
+                junk_stats = _collect_junk_stats(conn, cfg, set(id_maps.scratch_to_prod), review_mode, rinputs.spy)
                 partial_series = _collect_partial_series(conn, scratch_to_prod_sid)
+                chapter_outcomes = _collect_chapter_outcomes(conn, scratch_to_prod_sid, id_maps.suw_ch_to_pf)
         except (db.Error, OSError, ValueError, RuntimeError, KeyError, TypeError) as rep_exc:
             _log(f"Warning: could not collect DB failure stats; writing minimal report: {rep_exc}")
         else:
-            exc.report = _build_report(
-                rinputs, passed=False, series=partial_series, junk_stats=junk_stats, error=str(exc)
-            )
+            data = _ReportData(partial_series, junk_stats, chapter_outcomes=chapter_outcomes)
+            exc.report = _build_report(rinputs, data, passed=False, error=str(exc))
             return
-    exc.report = _build_report(
-        rinputs, passed=False, series=[], junk_stats=_empty_junk_stats(rinputs.spy), error=str(exc)
-    )
+    data = _ReportData([], _empty_junk_stats(rinputs.spy))
+    exc.report = _build_report(rinputs, data, passed=False, error=str(exc))
 
 
 def _cleanup_scratch(cfg: config.Config | None, scratch_dir: Path, opts: RunOptions, eff_db_name: str) -> None:
-    if opts.keep_scratch:
+    if opts.keep_scratch or opts.stop_for_human or opts.resume_dir is not None:
         _log(f"Preserved scratch dir={scratch_dir} and DB={eff_db_name}")
         return
     if cfg is not None:
@@ -1886,22 +2532,173 @@ def _cleanup_scratch(cfg: config.Config | None, scratch_dir: Path, opts: RunOpti
     shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-def _prepare_run(
-    regression_dir: Path,
-    opts: RunOptions,
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], str, str]:
-    manifest = _load_json(regression_dir / archiver.MANIFEST_FILE)
-    oracle_data = _load_json(regression_dir / "knowledge" / archiver.ORACLE_FILE)
+@dataclass(frozen=True)
+class _PreparedRun:
+    """Loaded pack inputs and SHA-256 digests for 1 E2E run."""
+
+    manifest: dict[str, Any]
+    oracle_data: dict[str, Any]
+    selected: list[dict[str, Any]]
+    eff_ml_model: str
+    eff_db_name: str
+    manifest_sha256: str
+    oracle_sha256: str
+
+
+def _prepare_run(regression_dir: Path, opts: RunOptions) -> _PreparedRun:
+    manifest_path = regression_dir / archiver.MANIFEST_FILE
+    oracle_path = regression_dir / "knowledge" / archiver.ORACLE_FILE
+    manifest = _load_json(manifest_path)
+    oracle_data = _load_json(oracle_path)
     selected = select_series(manifest, pack=opts.pack, series_tokens=opts.series_tokens)
     if not selected:
         msg = "0 series selected"
         raise ValueError(msg)
     eff_ml_model = str(manifest.get("ml_model_id", "")) if opts.ml_model is None else opts.ml_model
     eff_db_name = opts.db_name or f"mp_test_e2e_{os.getpid()}"
+    return _PreparedRun(
+        manifest=manifest,
+        oracle_data=oracle_data,
+        selected=selected,
+        eff_ml_model=eff_ml_model,
+        eff_db_name=eff_db_name,
+        manifest_sha256=archiver.sha256_file(manifest_path),
+        oracle_sha256=archiver.sha256_file(oracle_path),
+    )
+
+
+def _load_resume_prep(scratch_dir: Path) -> tuple[Path, _PreparedRun, dict[str, Any]]:
+    saved = _load_json(scratch_dir / STATE_FILE)
+    regression_dir = Path(str(saved["regression_dir"]))
+    oracle_path = regression_dir / "knowledge" / archiver.ORACLE_FILE
+    live_oracle_sha = archiver.sha256_file(oracle_path)
+    saved_oracle_sha = str(saved["oracle_sha256"])
+    if live_oracle_sha != saved_oracle_sha:
+        msg = f"oracle.json changed since --stop-for-human (saved={saved_oracle_sha}, live={live_oracle_sha})"
+        raise ValueError(msg)
+    oracle_data = _load_json(oracle_path)
+    manifest = _load_json(regression_dir / archiver.MANIFEST_FILE)
+    prep = _PreparedRun(
+        manifest=manifest,
+        oracle_data=oracle_data,
+        selected=list(saved["selected"]),
+        eff_ml_model=str(saved["ml_model"]),
+        eff_db_name=str(saved["db_name"]),
+        manifest_sha256=str(saved["manifest_sha256"]),
+        oracle_sha256=live_oracle_sha,
+    )
+    return regression_dir, prep, saved
+
+
+@dataclass(frozen=True)
+class _RunMeta:
+    started_at: str
+    selection: str
+    prep: _PreparedRun
+    opts: RunOptions
+    timings: StageTimings
+    spy: CandidateSpy
+    t0: float
+
+
+def _make_rinputs(meta: _RunMeta, cfg: config.Config | None, clip_sha: str, process_rounds: int) -> _ReportInputs:
+    ml_auto = bool(cfg["junk"]["ml_auto_junk"]) if cfg is not None else False
+    return _ReportInputs(
+        meta.started_at,
+        meta.selection,
+        meta.prep.eff_db_name,
+        meta.prep.eff_ml_model,
+        clip_sha,
+        ml_auto,
+        meta.opts,
+        meta.timings,
+        process_rounds,
+        meta.spy,
+        manifest_sha256=meta.prep.manifest_sha256,
+        oracle_sha256=meta.prep.oracle_sha256,
+    )
+
+
+def _setup_e2e_env(
+    meta: _RunMeta,
+    machine_cfg: config.Config,
+    scratch_dir: Path,
+    regression_dir: Path,
+    saved: dict[str, Any] | None,
+) -> tuple[config.Config, Path, str, _Fakes, dict[str, int], dict[int, int]]:
+    prep = meta.prep
+    if saved is not None:
+        cfg_path = scratch_dir / "config.yaml"
+        cfg = real_load(cfg_path, env={})
+        clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
+        fakes = populate_fakes(cfg, prep.selected, regression_dir, stage_overrides=False)
+        s2p = {str(k): int(v) for k, v in saved["scratch_to_prod"].items()}
+        p2s = {int(k): int(v) for k, v in saved["prod_to_scratch_sid"].items()}
+        return cfg, cfg_path, clip_sha, fakes, s2p, p2s
+    decided_read_root = resolve_decided_read_root(regression_dir, prep.manifest, machine_cfg, meta.opts)
+    cfg, cfg_path = e2e_scratch_config(
+        machine_cfg,
+        scratch_dir,
+        db_name=prep.eff_db_name,
+        ml_model=prep.eff_ml_model,
+        ml_auto_junk=meta.opts.ml_auto_junk,
+    )
+    clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
+    _init_scratch_db(cfg, regression_dir / "knowledge", decided_read_root, meta)
+    fakes = populate_fakes(cfg, prep.selected, regression_dir)
+    return cfg, cfg_path, clip_sha, fakes, {}, {}
+
+
+def _verify_run(
+    meta: _RunMeta,
+    cfg: config.Config,
+    total_chapters: int,
+    id_maps: _IdMaps,
+    review_mode: str,
+) -> _ReportData:
+    t_ver = time.monotonic()
+    with closing(db.connect(cfg)) as conn:
+        s2p_sid = {v: k for k, v in id_maps.prod_to_scratch_sid.items()}
+        per_series, published_files, chapter_outcomes = verify_published_outputs(
+            cfg, conn, total_chapters, s2p_sid, id_maps.suw_ch_to_pf
+        )
+        _check_must_catch(conn, meta.prep.selected, id_maps.suw_ch_to_pf)
+        check_semantic_only_safety(conn, meta.spy.semantic_only)
+        junk_stats = _collect_junk_stats(conn, cfg, set(id_maps.scratch_to_prod), review_mode, meta.spy)
+    if meta.opts.export_journal_path is not None:
+        _export_run_journal(cfg, meta.opts.export_journal_path, sorted(id_maps.scratch_to_prod))
+    meta.timings.verify = time.monotonic() - t_ver
+    meta.timings.total = time.monotonic() - meta.t0
+    return _ReportData(per_series, junk_stats, published_files, chapter_outcomes)
+
+
+def _paused_report(
+    rinputs: _ReportInputs,
+    cfg: config.Config,
+    scratch_dir: Path,
+    scratch_to_prod: Mapping[str, int],
+) -> dict[str, Any]:
+    if rinputs.opts.export_journal_path is not None:
+        _export_run_journal(cfg, rinputs.opts.export_journal_path, sorted(scratch_to_prod))
+    _log(
+        f"Human review scratch ready: config={scratch_dir / 'config.yaml'} db={rinputs.db_name} "
+        f"(resume with --resume {scratch_dir})"
+    )
+    rep = _build_report(rinputs, _ReportData([], _empty_junk_stats(rinputs.spy)), passed=True)
+    rep["paused"] = True
+    rep["scratch_dir"] = str(scratch_dir)
+    return rep
+
+
+def _validate_run_opts(opts: RunOptions) -> None:
     if opts.use_claude and not opts.claude_token:
         msg = "--claude requires a Claude token (config junk.claude_token or --claude-token-env)"
         raise ValueError(msg)
-    return manifest, oracle_data, selected, eff_ml_model, eff_db_name
+    if opts.resume_dir is not None and (
+        opts.journal_path is not None or opts.keep_series_decisions or opts.decided_dir is not None
+    ):
+        msg = "--resume cannot be combined with --journal, --keep-series-decisions, or --decided-dir"
+        raise ValueError(msg)
 
 
 def run_e2e(
@@ -1909,90 +2706,70 @@ def run_e2e(
     machine_cfg: config.Config,
     opts: RunOptions | None = None,
 ) -> dict[str, Any]:
-    """Run the full isolated E2E pipeline on selected series; return structured report."""
+    """Run the full isolated E2E pipeline (or `--resume` a paused scratch dir); return structured report."""
     opts = opts or RunOptions()
+    _validate_run_opts(opts)
     t0 = time.monotonic()
     started_at = datetime.now(UTC).isoformat(timespec="seconds")
     selection = _selection_label(opts)
-    manifest, oracle_data, selected, eff_ml_model, eff_db_name = _prepare_run(regression_dir, opts)
-    total_chapters = sum(len(s["chapters"]) for s in selected)
+    saved: dict[str, Any] | None = None
+    if opts.resume_dir is not None:
+        scratch_dir = opts.resume_dir
+        regression_dir, prep, saved = _load_resume_prep(scratch_dir)
+    else:
+        prep = _prepare_run(regression_dir, opts)
+        scratch_dir = Path(tempfile.mkdtemp(prefix="mp-e2e-"))
+
+    total_chapters = sum(len(s["chapters"]) for s in prep.selected)
     review_mode = "claude" if opts.use_claude else "oracle"
     _log(
-        f"Starting E2E: {len(selected)} series, {total_chapters} chapters, "
-        f"db={eff_db_name}, ml_model={eff_ml_model or 'off'}, "
+        f"Starting E2E ({'resume' if saved is not None else 'fresh'}): {len(prep.selected)} series, "
+        f"{total_chapters} chapters, db={prep.eff_db_name}, ml_model={prep.eff_ml_model or 'off'}, "
         f"convert={'fast-fake' if opts.fast_convert else 'real'}, mode={review_mode}"
     )
 
-    scratch_dir = Path(tempfile.mkdtemp(prefix="mp-e2e-"))
     cfg: config.Config | None = None
-    timings, spy = _StageTimings(), _CandidateSpy()
-    scratch_to_prod: dict[str, int] = {}
-    prod_to_scratch_sid: dict[int, int] = {}
+    timings, spy = StageTimings(), CandidateSpy()
+    meta = _RunMeta(started_at, selection, prep, opts, timings, spy, t0)
+    id_maps = _IdMaps({}, {}, {})
     process_rounds, clip_sha = 0, ""
     try:
-        cfg, cfg_path = e2e_scratch_config(machine_cfg, scratch_dir, db_name=eff_db_name, ml_model=eff_ml_model)
-        clip_sha = verify_clip_sha(cfg, manifest, eff_ml_model)
-        _init_scratch_db(cfg, regression_dir / "knowledge", selected, t0)
-        fakes = _populate_fakes(cfg, selected, regression_dir)
+        cfg, cfg_path, clip_sha, fakes, s2p, p2s = _setup_e2e_env(meta, machine_cfg, scratch_dir, regression_dir, saved)
+        id_maps = _IdMaps(s2p, p2s, fakes.suw_ch_to_pf)
         timings.seed = time.monotonic() - t0
-
         net_ctx = _network_guard() if opts.enforce_network_guard else nullcontext()
         conv_ctx = _fast_convert_patch() if opts.fast_convert else nullcontext()
-        with net_ctx, conv_ctx, _spy_candidates(spy), _workflow_progress_logging():
-            scratch_to_prod, prod_to_scratch_sid = _run_intake_phase(cfg, fakes, selected, timings)
-            ostate = _OracleState(oracle_data, scratch_to_prod, set(), opts.record_oracle_path)
-            process_rounds = _run_process_phase(
-                _ProcessCtx(cfg, cfg_path, fakes, selected, prod_to_scratch_sid, ostate, opts, timings)
+        with net_ctx, conv_ctx, spy_candidates(spy), _workflow_progress_logging():
+            if saved is None:
+                s2p, p2s = run_intake_phase(
+                    cfg, fakes, prep.selected, timings, keep_series_decisions=opts.keep_series_decisions
+                )
+                id_maps = _IdMaps(s2p, p2s, fakes.suw_ch_to_pf)
+                _save_resume_state(scratch_dir, regression_dir, prep, fakes, id_maps)
+            ostate = OracleState(prep.oracle_data, id_maps.scratch_to_prod, set(), opts.record_oracle_path)
+            process_rounds, paused = run_process_phase(
+                ProcessCtx(cfg, cfg_path, fakes, prep.selected, id_maps.prod_to_scratch_sid, ostate, opts, timings)
             )
+            if paused:
+                timings.total = time.monotonic() - t0
+                rinputs = _make_rinputs(meta, cfg, clip_sha, process_rounds)
+                return _paused_report(rinputs, cfg, scratch_dir, id_maps.scratch_to_prod)
             _run_export_phase(cfg, fakes, timings)
-
-        t_ver = time.monotonic()
-        scratch_to_prod_sid = {v: k for k, v in prod_to_scratch_sid.items()}
-        with closing(db.connect(cfg)) as conn:
-            per_series = _verify_published_outputs(cfg, conn, total_chapters, scratch_to_prod_sid)
-            _check_must_catch(conn, selected, fakes.suw_ch_to_pf)
-            check_semantic_only_safety(conn, spy.semantic_only)
-            junk_stats = _collect_junk_stats(conn, cfg, set(scratch_to_prod), review_mode, spy)
-        timings.verify = time.monotonic() - t_ver
-        timings.total = time.monotonic() - t0
+        data = _verify_run(meta, cfg, total_chapters, id_maps, review_mode)
     except E2EAssertionError as exc:
         timings.total = time.monotonic() - t0
-        rinputs = _ReportInputs(
-            started_at,
-            selection,
-            eff_db_name,
-            eff_ml_model,
-            clip_sha,
-            bool(cfg["junk"]["ml_auto_junk"]) if cfg is not None else False,
-            opts,
-            timings,
-            process_rounds,
-            spy,
-        )
-        _attach_failure_report(exc, cfg, rinputs, scratch_to_prod, prod_to_scratch_sid)
+        _attach_failure_report(exc, cfg, _make_rinputs(meta, cfg, clip_sha, process_rounds), id_maps)
         raise
     else:
-        rinputs = _ReportInputs(
-            started_at,
-            selection,
-            eff_db_name,
-            eff_ml_model,
-            clip_sha,
-            bool(cfg["junk"]["ml_auto_junk"]),
-            opts,
-            timings,
-            process_rounds,
-            spy,
-        )
-        report = _build_report(rinputs, passed=True, series=per_series, junk_stats=junk_stats)
+        rinputs = _make_rinputs(meta, cfg, clip_sha, process_rounds)
         _log(
-            f"PASSED in {timings.total:.1f}s: {len(per_series)} series, "
-            f"{sum(s['chapters'] for s in per_series)} confirmed chapters, "
-            f"ml_model={eff_ml_model or 'off'}, semantic_only_captured={len(spy.semantic_only)}"
+            f"PASSED in {timings.total:.1f}s: {len(data.series)} series, "
+            f"{sum(s['chapters'] for s in data.series)} confirmed chapters, "
+            f"ml_model={prep.eff_ml_model or 'off'}, semantic_only_captured={len(spy.semantic_only)}"
         )
-        return report
+        return _build_report(rinputs, data, passed=True)
     finally:
-        _cleanup_scratch(cfg, scratch_dir, opts, eff_db_name)
+        _cleanup_scratch(cfg, scratch_dir, opts, prep.eff_db_name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2004,6 +2781,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--regression-dir", type=Path, default=archiver.DEFAULT_OUT, help="regression archive folder")
     parser.add_argument("--config", type=Path, default=config.ROOT / "config.yaml", help="machine config.yaml")
     parser.add_argument("--ml-model", default=None, help="override junk.ml_model (empty string disables ML)")
+    parser.add_argument(
+        "--no-ml-auto-junk",
+        dest="ml_auto_junk",
+        action="store_false",
+        default=True,
+        help="run ML Auto-JUNK in shadow mode (junk.ml_auto_junk=false)",
+    )
     parser.add_argument("--fast-convert", action="store_true", help="use fake image tools instead of real binaries")
     parser.add_argument("--claude", action="store_true", help="run real `junk review` instead of oracle.json")
     parser.add_argument(
@@ -2011,16 +2795,43 @@ def main(argv: list[str] | None = None) -> int:
         default="CLAUDE_REVIEW_OAUTH_TOKEN",
         help="env var fallback for Claude token when --claude is set",
     )
-    parser.add_argument("--record-oracle", type=Path, default=None, help="write unmatched candidates JSON on failure")
+    parser.add_argument("--record-oracle", type=Path, default=None, help="write unmatched questions JSON on failure")
     parser.add_argument("--keep-scratch", action="store_true", help="keep scratch folder and PostgreSQL DB after run")
+    parser.add_argument(
+        "--keep-series-decisions",
+        action="store_true",
+        help="do not strip target series' converted decisions after restore_and_convert",
+    )
+    parser.add_argument(
+        "--stop-for-human",
+        action="store_true",
+        help="pause with scratch DB preserved when open questions or needs_human chapters appear",
+    )
+    parser.add_argument("--resume", type=Path, default=None, help="resume a paused scratch directory")
+    parser.add_argument("--journal", type=Path, default=None, help="replay a junk_journal JSON after restore")
+    parser.add_argument("--export-journal", type=Path, default=None, help="export target-series decisions journal")
+    parser.add_argument(
+        "--decided-dir",
+        type=Path,
+        default=None,
+        help="read-only decided/ folder for legacy conversion (overrides manifest/config)",
+    )
     parser.add_argument(
         "--report",
         type=Path,
         default=None,
         help="write Markdown + JSON report to PATH (default: state/e2e-reports/e2e-<timestamp>-<label>.md/.json)",
     )
+    parser.add_argument(
+        "--max-process-rounds",
+        type=int,
+        default=MAX_PROCESS_ROUNDS,
+        help=f"maximum process rounds before failing (default: {MAX_PROCESS_ROUNDS})",
+    )
     parser.add_argument("--no-report", action="store_true", help="do not write Markdown/JSON report files")
     args = parser.parse_args(argv)
+    if args.max_process_rounds < 1:
+        parser.error("--max-process-rounds must be >= 1")
 
     machine_cfg = real_load(args.config, env={})
     token = machine_cfg["junk"]["claude_token"] or os.environ.get(args.claude_token_env)
@@ -2028,11 +2839,19 @@ def main(argv: list[str] | None = None) -> int:
         pack=None if args.series else args.pack,
         series_tokens=tuple(args.series),
         ml_model=args.ml_model,
+        ml_auto_junk=args.ml_auto_junk,
         fast_convert=args.fast_convert,
         use_claude=args.claude,
         claude_token=token,
         record_oracle_path=args.record_oracle,
-        keep_scratch=args.keep_scratch,
+        keep_scratch=args.keep_scratch or args.stop_for_human,
+        keep_series_decisions=args.keep_series_decisions,
+        stop_for_human=args.stop_for_human,
+        resume_dir=args.resume,
+        journal_path=args.journal,
+        export_journal_path=args.export_journal,
+        decided_dir=args.decided_dir,
+        max_process_rounds=args.max_process_rounds,
     )
     label = _selection_label(opts)
     try:
@@ -2054,13 +2873,12 @@ def main(argv: list[str] | None = None) -> int:
                     clip_sha256="",
                     ml_auto_junk=False,
                     opts=opts,
-                    timings=_StageTimings(),
+                    timings=StageTimings(),
                     process_rounds=0,
-                    spy=_CandidateSpy(),
+                    spy=CandidateSpy(),
                 ),
+                _ReportData([], _empty_junk_stats(CandidateSpy())),
                 passed=False,
-                series=[],
-                junk_stats=_empty_junk_stats(_CandidateSpy()),
                 error=str(exc),
             )
             md_path, json_path = write_report_files(minimal, args.report, label)

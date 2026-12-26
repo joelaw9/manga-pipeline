@@ -12,14 +12,12 @@ from manga_pipeline import (
     db,
     handled,
     identify,
-    images,
-    page_store,
     redownload,
     rewrite,
     source_review,
     workflow,
 )
-from manga_pipeline.junk import candidates, review, store
+from manga_pipeline.junk import question_store
 from manga_pipeline.metadata import admit, check, covers, library
 from manga_pipeline.stages import confirm
 
@@ -43,54 +41,19 @@ def test_review_waiting_counts_count_only_waiting_junk_scans(tmp_path):
             now = db.now(conn)
             cid = db.one_row(
                 conn,
-                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                VALUES ('Alpha', 'page', 'k1', 'r', 'f1', %s) RETURNING id""",
+                """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at)
+                VALUES ('Alpha', 'signature', 'k1', '["r"]', 'f1', %s) RETURNING id""",
                 (now,),
             )[0]
             for ch in (c_waiting, c_convert, c_done, c_human):
                 conn.execute(
-                    """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
-                    VALUES (%s, %s, 'd', '{}', %s, %s)""",
-                    (ch, sid, now, json.dumps([cid])),
+                    """INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest,
+                        segment_version, document, questions, scanned_at)
+                    VALUES (%s, %s, 'Alpha', 'strip', 'd', 1, '{}', %s, %s)""",
+                    (ch, sid, json.dumps([cid]), now),
                 )
-        got = review.waiting_counts(conn, [cid, cid + 1])
+        got = question_store.waiting_counts(conn, [cid, cid + 1])
         assert got == {cid: 2}, "only not-done junk-stage chapters are counted, needs_human ones included"
-
-
-@budget(load="db")
-def test_store_restore_refuses_active_and_superseded_decisions(tmp_path):
-    cfg = site_cfg(tmp_path)
-    with closing(db.connect(cfg)) as conn:
-        with db.transaction(conn):
-            now = db.now(conn)
-            act = store.new_act(conn, "redecide", now)
-            (active_id,) = store.write(
-                conn,
-                [
-                    {
-                        "series_key": "Alpha",
-                        "kind": "page",
-                        "key": "1111111111111111|1.0",
-                        "verdict": "junk",
-                        "decider": "human",
-                        "decided_at": now,
-                        "source": "test",
-                    }
-                ],
-                act,
-            )
-            with pytest.raises(ValueError, match="not retired"):
-                store.restore(conn, [active_id], act)
-            superseded_id = db.one_row(
-                conn,
-                """INSERT INTO junk_decision
-                    (series_key, kind, key, verdict, decider, decided_at, source, superseded_by)
-                VALUES ('Alpha', 'page', '2222222222222222|1.0', 'junk', 'import', %s, 'old', %s) RETURNING id""",
-                (now, active_id),
-            )[0]
-            with pytest.raises(ValueError, match="not retired"):
-                store.restore(conn, [superseded_id], act)
-        assert conn.execute("SELECT 1 FROM junk_act_row WHERE change = 'restored'").fetchone() is None
 
 
 @budget(load="db")
@@ -351,13 +314,6 @@ def test_calibration_spread_files_query_orders_files_and_open_chapters_by_number
             },
             1,
         ),
-        lambda conn, _cfg: store.upsert(conn, []),
-        lambda conn, _cfg: store.new_act(conn, "redecide", "2026-01-01T00:00:00+00:00"),
-        lambda conn, _cfg: store.retire(conn, [1], 1),
-        lambda conn, _cfg: store.write(conn, [], 1),
-        lambda conn, _cfg: store.restore(conn, [1], 1),
-        lambda conn, _cfg: candidates.write_seen(conn, []),
-        lambda conn, _cfg: candidates.join(conn, "Alpha", [], "2026-01-01T00:00:00+00:00"),
         lambda conn, _cfg: check.make_urgent(conn, 1),
         lambda conn, _cfg: covers.store(conn, 1, covers.Cover("https://x", "covers/a.jpg", "abc")),
     ],
@@ -488,40 +444,6 @@ def test_db_row_lookup_is_case_insensitive_first_column_wins_and_raises_index_er
 
 
 @budget(load="db")
-def test_page_store_load_many_matches_load_for_multiple_chapters(tmp_path):
-    cfg = site_cfg(tmp_path)
-    with closing(db.connect(cfg)) as conn:
-        sid = add_series(conn, name="Alpha")
-        c1 = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
-        c2 = add_chapter(conn, sid, identity='["",null,null,2,""]', stage="junk", status="ready")
-        c3 = add_chapter(conn, sid, identity='["",null,null,3,""]', stage="junk", status="ready")
-        sample: images.MeasuredPage = {
-            "index": 0,
-            "name": "001.png",
-            "bytes": 100,
-            "sha1": "a" * 40,
-            "width": 800,
-            "height": 1200,
-            "format": "png",
-            "blank": False,
-            "phash": "0" * 16,
-            "junk_signature": None,
-            "colour_class": "colour",
-            "chroma": "444",
-        }
-        p0: images.MeasuredPage = {**sample, "index": 0, "blank": True}
-        p1: images.MeasuredPage = {**sample, "index": 1, "name": "002.png"}
-        with db.transaction(conn):
-            page_store.save(conn, c1, [sample])
-            page_store.save(conn, c2, [p0, p1])
-        loaded = page_store.load_many(conn, [c1, c2, c3])
-        assert loaded[c1] == page_store.load(conn, c1)
-        assert loaded[c2] == page_store.load(conn, c2)
-        assert loaded[c3] == {}
-        assert page_store.load_many(conn, []) == {}
-
-
-@budget(load="db")
 def test_admit_id_clash_respects_candidate_human_override(tmp_path):
     world = World(tmp_path)
     kseries_id = world.kavita_series("Existing")
@@ -555,111 +477,3 @@ def test_admit_id_clash_respects_candidate_human_override(tmp_path):
         after = db.one_row(conn, "SELECT admitted_at, status FROM series WHERE id = %s", (new_sid,))
         assert after["admitted_at"] is not None, "overridden search id 100 on existing series must not false-clash"
         assert after["status"] == "ok"
-
-
-@budget(load="db")
-def test_candidates_open_rows_cte_ordering_dedup_and_adopted_priority(tmp_path):
-    cfg = site_cfg(tmp_path)
-    with closing(db.connect(cfg)) as conn:
-        sid = add_series(conn, name="Alpha")
-        with db.transaction(conn):
-            fid = db.one_row(
-                conn,
-                """INSERT INTO published_file (library_path, series_id, identity, state, origin)
-                VALUES ('library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'library') RETURNING id""",
-                (sid,),
-            )[0]
-        c_adopted = add_chapter(
-            conn,
-            sid,
-            identity='["",null,null,1,""]',
-            stage="junk",
-            status="waiting",
-            waiting_on="junk_decision",
-            published_file_id=fid,
-        )
-        c_plain = add_chapter(
-            conn, sid, identity='["",null,null,2,""]', stage="junk", status="waiting", waiting_on="junk_decision"
-        )
-        c_done = add_chapter(conn, sid, identity='["",null,null,3,""]', stage="junk", status="done")
-        with db.transaction(conn):
-            now = db.now(conn)
-            k_adopted_only = db.one_row(
-                conn,
-                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                VALUES ('Alpha', 'page', '1111111111111111|1.0', 'r', 'f1', %s) RETURNING id""",
-                (now,),
-            )[0]
-            k_both = db.one_row(
-                conn,
-                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                VALUES ('Alpha', 'page', '2222222222222222|1.0', 'r', 'f2', %s) RETURNING id""",
-                (now,),
-            )[0]
-            k_done_only = db.one_row(
-                conn,
-                """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                VALUES ('Alpha', 'page', '3333333333333333|1.0', 'r', 'f3', %s) RETURNING id""",
-                (now,),
-            )[0]
-            conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
-                VALUES (%s, %s, 'd1', '{}', %s, %s), (%s, %s, 'd2', '{}', %s, %s), (%s, %s, 'd3', '{}', %s, %s)""",
-                (
-                    c_adopted,
-                    sid,
-                    now,
-                    json.dumps([k_adopted_only, k_both, k_both]),
-                    c_plain,
-                    sid,
-                    now,
-                    json.dumps([k_both]),
-                    c_done,
-                    sid,
-                    now,
-                    json.dumps([k_done_only]),
-                ),
-            )
-        ids = [r["id"] for r in candidates.open_rows(conn)]
-        assert ids == [k_both, k_adopted_only], (
-            "non-adopted candidate sorts before adopted-only, duplicates collapse, done chapter excluded"
-        )
-
-
-@budget(load="db")
-def test_store_retire_and_restore_batch_reject_duplicates_and_report_missing_first(tmp_path):
-    cfg = site_cfg(tmp_path)
-    with closing(db.connect(cfg)) as conn:
-        with db.transaction(conn):
-            now = db.now(conn)
-            act = store.new_act(conn, "redecide", now)
-            (d1,) = store.write(
-                conn,
-                [
-                    {
-                        "series_key": "Alpha",
-                        "kind": "page",
-                        "key": "1111111111111111|1.0",
-                        "verdict": "junk",
-                        "decider": "human",
-                        "decided_at": now,
-                        "source": "test",
-                    }
-                ],
-                act,
-            )
-        with pytest.raises(ValueError, match="decision 999 is not active: it cannot be retired"), db.transaction(conn):
-            store.retire(conn, [999, d1, d1], act)
-        with (
-            pytest.raises(ValueError, match=f"decision {d1} is not active: it cannot be retired"),
-            db.transaction(conn),
-        ):
-            store.retire(conn, [d1, d1], act)
-        with db.transaction(conn):
-            store.retire(conn, [d1], act)
-            act2 = store.new_act(conn, "undo", now, undoes=act)
-        with (
-            pytest.raises(ValueError, match=f"decision {d1} is not retired: it cannot be restored"),
-            db.transaction(conn),
-        ):
-            store.restore(conn, [d1, d1], act2)

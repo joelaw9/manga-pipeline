@@ -54,6 +54,7 @@ INT_GRAY_MODES = ("I;16", "I;16L", "I;16B", "I;16N", "I")  # Pillow multi-byte i
 GRAY_MODES = ("1", "L", "LA", *INT_GRAY_MODES)  # Pillow grayscale modes with no colour channels
 
 type Box = tuple[int, int, int, int]  # (x0, y0, x1, y1) in px, end-exclusive
+DECODE_ERRORS = (*archive.UNREADABLE, SyntaxError, OSError, Image.DecompressionBombError, ImageCms.PyCMSError)
 
 
 def _webp_kind(data: bytes) -> str:
@@ -402,9 +403,8 @@ ASPECT_TOLERANCE = 0.03  # live rule: aspect difference relative to the larger a
 NEAR_THRESHOLD = 8
 NEAR_ASPECT_TOLERANCE = 0.10
 # Near caps (the bulk converter's per-scope caps, ported: plan phase-10-6 D7): NEAR_THRESHOLD for a decision of the
-# unit's series or a global one, NEAR_OTHER_SERIES for another series', NEAR_PROBE for a probe unit whatever the scope.
+# unit's series or a global one, NEAR_OTHER_SERIES for another series'.
 NEAR_OTHER_SERIES = 6
-NEAR_PROBE = 4
 UNIFORM_TOLERANCE = 10  # a page whose every channel's range is at most this is uniform: no signature
 
 type Signature = tuple[tuple[int, ...], float]  # (tile pHashes from top to bottom, aspect h / w)

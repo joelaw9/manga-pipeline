@@ -19,7 +19,6 @@ from manga_pipeline import (
     db,
     errors,
     images,
-    measures,
     names,
     rewrite_covers,
     strip,
@@ -27,7 +26,6 @@ from manga_pipeline import (
 )
 from manga_pipeline.clients import http
 from manga_pipeline.convert import calibrate, record_reader
-from manga_pipeline.junk import importing, store
 
 log = logging.getLogger(__name__)
 # A source's fate in the record -> its handled_chapter outcome.
@@ -83,10 +81,6 @@ def record_problem(cfg: config.Config, series: db.Row) -> str | None:
     layout = record["series"]["layout"].get("layout")
     if layout not in LAYOUTS:
         return f"record series.layout.layout {layout!r} is not one of {LAYOUTS}"
-    try:
-        importing.record_rows(record)
-    except record_reader.RecordError as e:
-        return str(e)
     return None
 
 
@@ -251,19 +245,20 @@ def record_covers(record: record_reader.Record) -> dict[str, str]:
 
 
 def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str) -> float | None:
-    """Return measures.junk for a bulk record chapter, or None when unknown or its strip CBZ cannot be read.
+    """Return junk removed for a bulk record chapter, or None when unknown or its strip CBZ cannot be read.
 
-    Pages and zero-removal strip chapters compute junk from the record alone; strip chapters with non-join removed rows
-    read strip.junk_width from the library CBZ headers (content pages only). Share errors re-raise.
+    Historical bulk-record calculation (Decision 4.7): pages and zero-removal strip chapters compute junk from the
+    record alone; strip chapters with non-join removed rows read strip.junk_width from the library CBZ headers
+    (content pages only). Share errors re-raise.
     """
     edits = chapter.get("edits")
     if not isinstance(edits, dict):
         return None
-    removed = (edits.get("reshape") or {}).get("removed") or []
-    edit: measures.JunkEdit = {"drop_pages": edits.get("drops") or [], "strip_removed": removed}
     if layout == "pages":
-        return measures.junk(edit, layout, 0)
-    if measures.removed_rows(edit["strip_removed"]) == 0:
+        return float(len(edits.get("drops") or []))
+    removed = (edits.get("reshape") or {}).get("removed") or []
+    rows = sum(r["end"] - r["start"] for r in removed if r["why"] != "join")
+    if rows == 0:
         return 0.0
     path = folder / chapter["output"]
     try:
@@ -281,7 +276,7 @@ def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str
         log.warning("bulk junk width not read for %s: page sizes cannot be read", path)
         return None
     width = strip.junk_width(known, content_names)
-    return measures.junk(edit, layout, width) if width else None
+    return rows * 1000 / width if width else None
 
 
 class _RecordBaseline(NamedTuple):
@@ -349,10 +344,6 @@ def _write(conn: db.Connection, series: db.Row, record: record_reader.Record, pr
         "INSERT INTO series_calibration (series_id, grp, q, fixed, origin, why) VALUES (%s, %s, %s, 1, 'record', %s)",
         [(series["id"], group, q, why) for group, (q, why) in calibrate.from_record(record).items()],
     )
-    rows, unsignable = importing.signable(importing.winners(importing.record_rows(record)))
-    if unsignable:
-        log.info("series %s: %s record decision(s) on an unsignable key not imported", series["id"], unsignable)
-    store.upsert(conn, rows)  # the junk decisions it carries
     conn.execute(
         "UPDATE series SET baseline_at = %s, comicinfo_series = %s, naming_basis = %s WHERE id = %s",
         (stamp, prepared.name, record["series"]["naming"].get("basis"), series["id"]),

@@ -2,7 +2,7 @@
 
 Measuring in the gray-mark box, the ring test, variant matching, variants and a variant's decision, the blank. Ported
 from the bulk converter's tests/test_marks.py; its Library tests (decisions, supersession, scopes, persistence) are
-covered by the store and import tests instead (tests/test_junk_store.py).
+covered by the redesigned decision store tests.
 
 Fixtures are tiny PNG crops of the real marks in "Akuyaku Kizoku to shite Hitsuyou na Sore" (pilot originals):
   marks_scans_plain / _plain_b  RESET-SCANS.CO on a plain white margin (ch6 p2, p17; blankable)
@@ -15,6 +15,7 @@ Each crop is pasted on a white 1200 x 1723 canvas (the pilot's page size), so th
 Synthetic pages (a solid badge on a 200 x 200 white page) pin the documented thresholds by hand calculation.
 """
 
+import io
 import re
 
 import numpy as np
@@ -25,8 +26,9 @@ from manga_pipeline import db, images
 from manga_pipeline.junk import marks
 
 from tests import pages as fx
-from tests.builders import db_row
+from tests.builders import db_row, present
 from tests.timing import budget
+from tests.world import logo_page
 
 MARK_AT = (100, 100)
 
@@ -460,3 +462,31 @@ def test_a_templates_key_text_round_trips_and_still_matches(templates):
     back = marks.Template.from_key(t.key_text())
     assert back.size == t.size, "the key gives the template back"
     assert marks.same_variant(back, t), "the key gives the template back"
+
+
+@budget(0.5, load="pure")
+def test_measure_logo_plain_margin_colour_and_busy_ring():
+    """marks.measure_logo finds a plain-margin badge, skips colour pages, and keeps busy-ring metadata."""
+
+    def page_rgb(badge="marks_scans_plain.png"):
+        return Image.open(io.BytesIO(logo_page(badge))).convert("RGB")
+
+    got = present(marks.measure_logo(3, page_rgb()))
+    assert got["page"] == 3, "the plain-margin badge is a blankable logo"
+    assert got["ring_frac"] >= marks.RING_FRAC, "the plain-margin badge is a blankable logo"
+    (x0, y0, x1, y1), (tx0, ty0, tx1, ty1) = got["box"], got["tight"]
+    assert 100 <= tx0 < tx1 <= 337, "the tight box lies in the pasted crop (237 x 97)"
+    assert 100 <= ty0 < ty1 <= 197, "the tight box lies in the pasted crop (237 x 97)"
+    assert x0 < tx0, "the padded box surrounds it on the left"
+    assert y0 < ty0, "the padded box surrounds it on the top"
+    assert tx1 < x1, "the padded box surrounds it on the right"
+    assert ty1 < y1, "the padded box surrounds it on the bottom"
+    assert marks.Template.from_key(got["template"]).size == tuple(np.subtract(got["tight"][2:], got["tight"][:2])), (
+        "the template is the tight box"
+    )
+    colour = Image.fromarray(np.random.default_rng(1).integers(0, 256, (240, 160, 3), dtype=np.uint8))
+    assert marks.measure_logo(0, colour) is None, "a colour page has no logo"
+
+    busy = marks.measure_logo(3, page_rgb("marks_scans_busy.png"))
+    assert busy is not None, "the badge next to art is still measured"
+    assert busy["ring_frac"] < marks.RING_FRAC, "the badge next to art is not blankable"

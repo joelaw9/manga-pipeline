@@ -24,6 +24,7 @@ from manga_pipeline import (
     db,
     export,
     intake,
+    notices,
     preflight,
     process,
     rewrite,
@@ -32,7 +33,6 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.errors import Unreachable
-from manga_pipeline.junk import candidates
 from manga_pipeline.metadata import episodes, platforms
 from manga_pipeline.stages import comicinfo, discover, publish, validate
 
@@ -470,7 +470,7 @@ def test_a_conversion_is_never_put_aside_as_handled_nor_judged_as_a_notice(world
     def no_notice(*_args):
         pytest.fail("a conversion's file is published: never judged as a notice")
 
-    monkeypatch.setattr(process.junk.notices, "judge", no_notice)
+    monkeypatch.setattr(notices, "judge", no_notice)
     set_cap(world, 1)
     world.run(intake)
     assert converting(world) == [("Ch.1.cbz", "junk", "ready")], "not put aside at discover"
@@ -671,38 +671,6 @@ def test_a_download_at_convert_is_claimed_while_its_series_has_ready_junk_conver
         claimed_row = workflow.claim(ctx, ("convert",))
     assert claimed_row is not None
     assert claimed_row["id"] == download, "a download at convert ignores its series' ready junk conversions"
-
-
-@budget(load="db", seconds=6)
-def test_candidates_a_download_waits_on_are_listed_before_conversion_candidates(world):
-    adopt(world)
-    set_cap(world, 1)
-    queue(world)
-    world.rows("UPDATE chapter SET stage = 'junk', number = 1 RETURNING id")
-    with closing(db.connect(world.cfg)) as conn:
-        sid = one(conn, "SELECT id FROM series")
-        download = add_chapter(conn, sid, '["", null, "", "5", ""]', "junk")
-        conversion = chapter_of(world, "Ch.1.cbz")
-        made = []
-        for chapter_id in (conversion, download):  # the conversion's candidate is the older
-            with db.transaction(conn):
-                cid = one(
-                    conn,
-                    """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-                    VALUES ('S', 'page', %s, 'r', %s, '2026-01-01T00:00:00+00:00') RETURNING id""",
-                    (f"{0x0123456789ABCDE0 + chapter_id:016x}|0.7", f"c-{chapter_id}"),
-                )
-                conn.execute(
-                    """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates)
-                    VALUES (%s, %s, 'd', '{}', '2026-01-01T00:00:00+00:00', %s)""",
-                    (chapter_id, sid, f"[{cid}]"),
-                )
-                conn.execute(
-                    "UPDATE chapter SET status = 'waiting', waiting_on = 'junk_decision' WHERE id = %s", (chapter_id,)
-                )
-            made.append(cid)
-        listed = [r["id"] for r in candidates.open_rows(conn)]
-    assert listed == [made[1], made[0]], "the download's candidate first, though newer"
 
 
 @budget(load="db", seconds=10)

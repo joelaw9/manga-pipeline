@@ -5,22 +5,18 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
 from PIL import Image
 
-from manga_pipeline import config, intake, process, source_sample, validation
-from manga_pipeline.junk import chapter_scan, ocr
+from manga_pipeline import config, edit, intake, process, source_sample, validation
+from manga_pipeline.junk import ocr
 
 from tests import pages as fx
 from tests.builders import settle
 from tests.source_world import FILES, SOURCE, candidate, link, main, make_world, pages, zipped
 from tests.timing import budget
 from tests.world import credit_page, decide_junk
-
-if TYPE_CHECKING:
-    from manga_pipeline.convert import plan
 
 
 @pytest.fixture
@@ -107,9 +103,10 @@ def test_the_units_junk_would_offer_are_listed_and_the_junk_called_a_lower_bound
     manga, _ = offered(world, lambda n: [*pages(16, n=2, seed=str(n)), credit_page()])
     ran = sample(world, capsys, manga, "--chapters", "1")
     assert ran.code == 0, ran
-    assert "  for review: frame (width)" in ran.lines, "the wider page's frame, as the junk stage would offer it"
+    assert any(line.startswith("  for review: signature (") for line in ran.lines), ran.lines
     assert "a lower bound" in ran.lines[-1]
-    assert world.rows("SELECT count(*) FROM junk_candidate") == [(0,)], "nothing offered is stored"
+    assert world.rows("SELECT count(*) FROM scan") == [(0,)], "nothing offered is stored"
+    assert world.rows("SELECT count(*) FROM decision") == [(0,)], "nothing offered is stored"
 
 
 @budget(load="db", seconds=4)
@@ -330,20 +327,22 @@ def test_strip_sample_uses_strip_junk_width_not_median_width(world, monkeypatch,
         return out
 
     manga, _ = offered(world, mixed_pages)
-    edit: plan.ChapterEdit = {
-        "drop_pages": [],
-        "bands": [],
-        "join": [],
-        "split": False,
-        "split_pages": None,
-        "strip_removed": [{"start": 0, "end": 100, "why": "credit"}],
-        "blank": [],
+    ch_edit: edit.Edit = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "remove_rows",
+                "page": 3,
+                "rows": [0, 100],
+                "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None},
+            }
+        ],
     }
-    monkeypatch.setattr(source_sample, "_junk", lambda _s, _p, _m: chapter_scan.Applied(edit, [], [], None, []))
+    monkeypatch.setattr(source_sample, "_junk", lambda _s, _p, _m: source_sample.SampleJunk(ch_edit, None, ()))
     ran = sample(world, capsys, manga, "--chapters", "1")
     assert ran.code == 0, ran
     cand_line = next(line for line in ran.lines if line.startswith("  candidate: "))
     assert "width 900," in cand_line, "candidate width stays median_page_width (900)"
     assert "junk 100," in cand_line, (
-        "sampled strip junk uses strip.junk_width (mode 1000 -> 100), not median width (900 -> 111.1)"
+        "sampled strip junk scales removed rows by page width (1000 -> 100), not median width (900 -> 111.1)"
     )

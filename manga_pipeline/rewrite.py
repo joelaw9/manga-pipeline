@@ -4,9 +4,8 @@
 convert, for a cover, is rewrite_covers'), `finish` (the file acts, recorded step by step on the row), and the progress
 restore once Kavita has re-read the file.
 
-A rewrite never re-encodes pages (except `rewrite cut-strip`, `rewrite crop-page` and `rewrite sweep`, which re-encode
-only cropped boundary slices or pages in their own format), and the library never lacks the chapter's file. Only
-`export` (1 at a time fleet-wide: its run lock) acts on a queued row.
+A rewrite never re-encodes pages (except junk rework, which re-encodes only modified pages in their own format), and the
+library never lacks the chapter's file. Only `export` (1 at a time fleet-wide: its run lock) acts on a queued row.
 """
 
 import hashlib
@@ -77,9 +76,10 @@ RENAME_BUSY = sql.SQL("""(EXISTS (SELECT 1 FROM published_file f WHERE f.series_
 # finish's file acts, each recorded in published_file.pending_step once done
 STEP_DATED, STEP_RETAINED, STEP_RENAMED, STEP_OLD_REMOVED, STEP_PARTS_REMOVED = 1, 2, 3, 4, 5
 # The columns of a file version (previous_values' "before"): what a restore writes back.
+# Keep legacy junk_chapter explicitly in VERSION until Phase 9 drops it so pre-cutover snapshots restore cleanly.
 VERSION = tuple(
-    dict.fromkeys((*publish.ROW_VALUES, "library_path", "size", "comicinfo_volume", "volume_source", "comicinfo_title",
-                   "cover_state", "unedited", "original", "joined_parts"))
+    dict.fromkeys((*publish.ROW_VALUES, "junk_chapter", "library_path", "size", "comicinfo_volume", "volume_source",
+                   "comicinfo_title", "cover_state", "unedited", "original", "joined_parts"))
 )  # fmt: skip
 # What a replace by a download chapter leaves that a rewrite, a join or a series rename changes (previous_values'
 # "after"): a restore is refused once one differs. cover_volume: rewrite_covers.cover_volume of cover_state.
@@ -106,11 +106,12 @@ def is_restore(row: db.Row) -> bool:
     return bool(row["pending_copy"] and row["pending_copy"].get("restore"))
 
 
+def is_rework_copy(row: db.Row) -> bool:
+    """Return whether a row's queued replace is a junk rework (never imports `rework`)."""
+    return bool(row["pending_copy"] and row["pending_copy"].get("rework"))
+
+
 # --- the comparison
-
-
-class CapReachedError(Exception):
-    """Raised inside a queuing transaction when `in_flight_count` has reached `export.rewrites_open`."""
 
 
 def open_count(conn: db.Connection) -> int:
@@ -127,12 +128,6 @@ def in_flight_count(conn: db.Connection) -> int:
             " + (SELECT count(*) FROM published_file WHERE pending_path IS NOT NULL)"
         ).format(OPEN_REWRITES),
     )[0]
-
-
-def check_cap(conn: db.Connection, cap: int) -> None:
-    """Raise `CapReachedError` when `in_flight_count(conn)` has reached `cap`."""
-    if in_flight_count(conn) >= cap:
-        raise CapReachedError
 
 
 def _overrides_stat(cfg: config.Config) -> str:
@@ -1002,8 +997,8 @@ def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
             return record_step(conn, row["id"], STEP_RENAMED)
         _link_previous(cfg, row["pending_copy"]["previous"], staged)
         return step
-    # a removal keeps its name and may hold no ComicInfo Volume the row names: told apart by inode as a restore is
-    renamed = _restore_renamed if row["pending_removed"] is not None else _renamed
+    # a removal or rework keeps its name and may hold no ComicInfo Volume the row names: told apart by inode
+    renamed = _restore_renamed if (row["pending_removed"] is not None or is_rework_copy(row)) else _renamed
     if step >= STEP_RETAINED and renamed(cfg, row, target, old):
         return record_step(conn, row["id"], STEP_RENAMED)
     if row["pending_copy"] is not None:
@@ -1087,11 +1082,18 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
             _joined(conn, row)
         extra_sets: sql.Composable = sql.SQL("")
         extra_params: list[object] = []
-        if row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
+        if is_rework_copy(row):  # rework: only junk_dossier, junk, pages_out, and junk_chapter = NULL
+            values = row["pending_copy"]["values"]
+            extra_sets = sql.SQL(", junk_dossier = %s, junk = %s, pages_out = %s, junk_chapter = NULL")
+            extra_params = [values["junk_dossier"], values["junk"], values["pages_out"]]
+        elif row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
             skip = ("size", "cover_state", "comicinfo_volume", "volume_source", "comicinfo_title")
             values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}
             # Its original always: a copy queued before originals were recorded carries none, not the earlier one.
             values["original"] = row["pending_copy"].get("original")
+            # Pre-cutover pending_copy rows may carry junk_chapter and lack junk_dossier; set both in the 1 dict.
+            values["junk_chapter"] = None
+            values.setdefault("junk_dossier", None)
             extra_sets = sql.SQL(", joined_parts = NULL, ") + sql.SQL(", ").join(
                 sql.SQL("{} = %s").format(sql.Identifier(c)) for c in values
             )
@@ -1130,8 +1132,8 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
     """
     with db.transaction(conn):
         undone = _version(conn, row["id"])
-        # a version recorded before junk_chapter was (schema 0084) lacks it: NULL
-        values = {"junk_chapter": None} | row["pending_copy"]["values"]
+        # a version recorded before junk_chapter (schema 0084) or junk_dossier (schema 0113) lacks it: NULL
+        values = {"junk_chapter": None, "junk_dossier": None} | row["pending_copy"]["values"]
         kept = [c for c in VERSION if c not in ("library_path", "size", "cover_state", "unedited")]
         updated = db.one_row(
             conn,
@@ -1175,7 +1177,8 @@ def _joined(conn: db.Connection, row: db.Row) -> None:
         """UPDATE published_file f SET identity = %(identity)s, comicinfo_number = %(whole)s, joined_parts = %(top)s,
             pages_in = s.pages_in, reshaped = s.reshaped, junk = s.junk, strip_length = s.strip_length,
             median_page_width = s.width,
-            page_phashes = s.phashes, bpp = s.bpp, pages_out = NULL, original = NULL, junk_chapter = NULL
+            page_phashes = s.phashes, bpp = s.bpp, pages_out = NULL, original = NULL,
+            junk_dossier = NULL, junk_chapter = NULL
         FROM (SELECT
                 CASE WHEN bool_and(pages_in IS NOT NULL) THEN sum(pages_in) END AS pages_in,
                 CASE WHEN bool_and(reshaped IS NOT NULL) THEN sum(reshaped) END AS reshaped,
@@ -1199,6 +1202,7 @@ def _joined(conn: db.Connection, row: db.Row) -> None:
             "first": row["id"],
         },
     )
+    conn.execute("DELETE FROM offer WHERE published_file_id = %s", (row["id"],))
     conn.execute(
         "UPDATE chapter SET published_file_id = %s WHERE published_file_id = ANY(%s)", (row["id"], row["pending_parts"])
     )
@@ -1236,7 +1240,7 @@ def _give_up_copy(conn: db.Connection, row: db.Row) -> None:
     The copy's handled record says dropped, not published; its download stays in retention. Inside the caller's
     transaction. A restore made no handled record: nothing to give up.
     """
-    if row["pending_copy"] is None or is_restore(row):
+    if row["pending_copy"] is None or is_restore(row) or is_rework_copy(row):
         return
     values = row["pending_copy"]["values"]
     conn.execute(

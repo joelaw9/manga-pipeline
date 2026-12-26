@@ -6,15 +6,12 @@ Fixture pages are 120 x 168 (shape 1.4), each with its own base colour and a smo
 boundary is a seam no slice makes and a cut through a page is continuous.
 """
 
-import json
-
 import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import strip
-from manga_pipeline.convert import plan
-from manga_pipeline.junk import page_units
+from manga_pipeline import edit, strip
+from manga_pipeline.junk import canvas
 
 from tests.timing import budget
 
@@ -49,8 +46,8 @@ def opener(ims: list[np.ndarray]):
     return lambda k: Image.fromarray(ims[k])
 
 
-def split(ims: list[np.ndarray], aspects=ASPECTS) -> page_units.Split | None:
-    return page_units.split_of(opener(ims), sizes(ims), aspects)
+def split(ims: list[np.ndarray], aspects=ASPECTS) -> canvas.Split | None:
+    return canvas.split_of(opener(ims), sizes(ims), aspects)
 
 
 PAGES_28 = np.concatenate([page(i) for i in range(28)])  # 28 pages of 168 = 21 images of 224 (1 1/3 pages)
@@ -62,7 +59,7 @@ PAGES_28 = np.concatenate([page(i) for i in range(28)])  # 28 pages of 168 = 21 
 @budget(load="fs")
 def test_a_stack_recut_at_1_1_3_pages_is_cut_back_into_its_pages_pixel_for_pixel(tmp_path):
     ims = recut(PAGES_28, [224] * 21)
-    assert split(ims) == page_units.Split(28), "re-sliced into its 28 pages"
+    assert split(ims) == canvas.Split(28), "re-sliced into its 28 pages"
     for k, im in enumerate(ims):
         Image.fromarray(im).save(tmp_path / f"{k + 1:03d}.png")
     names = [f"{k + 1:03d}.png" for k in range(21)]
@@ -86,13 +83,13 @@ def test_a_stack_recut_at_1_1_3_pages_is_cut_back_into_its_pages_pixel_for_pixel
 @budget(load="pure")
 def test_a_stack_ending_in_whole_pages_is_recut_as_chapter_16_was():
     stack = np.concatenate([page(i) for i in range(26)])
-    assert split(recut(stack, [224] * 18 + [H, H])) == page_units.Split(26), "18 x 1 1/3 pages, then 2 whole pages"
+    assert split(recut(stack, [224] * 18 + [H, H])) == canvas.Split(26), "18 x 1 1/3 pages, then 2 whole pages"
 
 
 @budget(load="pure")
 def test_pages_cut_in_2_are_rejoined_by_their_continuous_joins():
     ims = recut(np.concatenate([page(i) for i in range(20)]), [99, 69] * 20)
-    assert split(ims) == page_units.Split(20), "every cut on an image boundary; every in-page join continuous"
+    assert split(ims) == canvas.Split(20), "every cut on an image boundary; every in-page join continuous"
 
 
 @budget(load="pure")
@@ -103,7 +100,7 @@ def test_a_cut_through_blank_margins_is_a_page_boundary():
         return p
 
     ims = recut(np.concatenate([margined(i) for i in range(28)]), [224] * 21)
-    assert split(ims) == page_units.Split(28), "blank on both sides: 2 pages meet, though the seam score is 0"
+    assert split(ims) == canvas.Split(28), "blank on both sides: 2 pages meet, though the seam score is 0"
 
 
 @budget(load="pure")
@@ -114,7 +111,7 @@ def test_a_cut_a_few_rows_from_an_image_edge_is_not_an_inside_cut():
     parts = [wide[0][:990], wide[0][990:1677], np.concatenate([wide[0][1677:], wide[1][:990]]), wide[1][990:]]
     parts += [wide[2][:990], wide[2][990:], wide[3][:990], wide[3][990:]]
     assert strip.reslice_pages(sizes(parts), ASPECTS) == 4
-    assert split(parts) == page_units.Split(4), "the cut 3 px above an image's bottom is no inside cut"
+    assert split(parts) == canvas.Split(4), "the cut 3 px above an image's bottom is no inside cut"
 
 
 @budget(load="pure")
@@ -169,7 +166,7 @@ def test_the_size_rule_leaves_these_alone(ims_sizes, aspects, why):
 @budget(load="pure")
 def test_a_stitched_chapter_is_split_per_image_as_today():
     stitched = [(120, 504)] * 5  # 3 pages per image
-    assert page_units.split_of(lambda _k: Image.new("RGB", (1, 1)), stitched, ASPECTS) == page_units.Split(None)
+    assert canvas.split_of(lambda _k: Image.new("RGB", (1, 1)), stitched, ASPECTS) == canvas.Split(None)
     assert strip.plan_pages([f"{k}" for k in range(5)], stitched, ASPECTS)["cuts"] == list(range(0, 2521, 168))
 
 
@@ -204,51 +201,39 @@ def test_of_2_fitting_candidates_the_one_the_most_boundaries_fall_on_gives_the_c
 # ---------------------------------------------------------------- junk records it, convert executes it
 
 
-@budget(load="fs")
-def test_junk_records_the_page_count_in_its_scan_and_edit(tmp_path):
-    ims = recut(PAGES_28, [224] * 21)
-    paths = []
-    for k, im in enumerate(ims):
-        paths.append(tmp_path / f"{k + 1:03d}.png")
-        Image.fromarray(im).save(paths[-1])
-    sc = page_units.scan(paths, [p.name for p in paths], sizes(ims), [False] * 21, ASPECTS)
-    assert sc == {
-        "layout": "pages",
-        "split": True,
-        "pages": 28,
-        "marks": [],
-        "badge_keys": [],
-        "badges": [],
-        "badge_skipped": [],
-    }, "no page units, no logos"
-    out = page_units.decide(sc, lambda _kind, _key: None)
-    assert out["edit"] == {"split": True, "split_pages": 28, "drop_pages": [], "bands": [], "join": []}
-
-
 @pytest.mark.parametrize(
-    ("split_value", "pages_n", "ok"),
+    ("pages_n", "ok"),
     [
-        (True, 28, True),
-        (True, None, True),
-        (False, None, True),
-        (True, 1, False),
-        (False, 28, False),
-        (True, "28", False),
+        (28, True),
+        (None, True),
+        (1, False),
+        ("28", False),
     ],
 )
 @budget(load="pure")
-def test_the_edit_holds_split_pages_only_as_a_page_count_of_a_split_chapter(split_value, pages_n, ok):
-    edit = {"drop_pages": [], "strip_removed": [], "bands": [], "join": [], "blank": []}
-    text = json.dumps({**edit, "split": split_value, "split_pages": pages_n})
+def test_the_edit_holds_split_pages_only_as_a_page_count_of_a_split_chapter(pages_n, ok):
+    doc = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "divide",
+                "pages": pages_n,
+                "cause": {"kind": "cleanup", "reason": "resliced" if pages_n is not None else "stitched"},
+            }
+        ],
+    }
     if ok:
-        assert plan.check_edit(text)["split_pages"] == pages_n
+        got = edit.validate_edit(doc)
+        op = got["ops"][0]
+        assert op["op"] == "divide"
+        assert op["pages"] == pages_n
     else:
-        with pytest.raises(plan.EditError, match="split_pages"):
-            plan.check_edit(text)
+        with pytest.raises(edit.EditError):
+            edit.validate_edit(doc)
 
 
 @budget(load="pure")
 def test_an_edit_without_split_pages_is_malformed():
-    text = json.dumps({"drop_pages": [], "strip_removed": [], "bands": [], "join": [], "split": False, "blank": []})
-    with pytest.raises(plan.EditError, match="keys"):
-        plan.check_edit(text)
+    doc = {"version": 1, "ops": [{"op": "divide", "cause": {"kind": "cleanup", "reason": "stitched"}}]}
+    with pytest.raises(edit.EditError, match="pages"):
+        edit.validate_edit(doc)

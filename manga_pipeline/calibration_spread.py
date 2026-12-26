@@ -19,22 +19,14 @@ from concurrent.futures import Executor, Future, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from manga_pipeline import archive, config, db, images, strip, workflow
+from manga_pipeline import archive, config, db, edit, images, strip, workflow
 from manga_pipeline.convert import calibrate, image, pages, plan, tools
-from manga_pipeline.junk import page_units
+from manga_pipeline.junk import canvas
 
 PICKED = 3  # files picked per series (the bulk converter's calibration_max_chapters)
 PAGES = 40  # sample pages per group, shared among them (its calibration_pages)
 WHY = "spread: "  # the why of every group a spread fixes
-NO_EDIT: plan.ChapterEdit = {
-    "split": False,
-    "split_pages": None,
-    "drop_pages": [],
-    "bands": [],
-    "join": [],
-    "strip_removed": [],
-    "blank": [],
-}
+NO_EDIT: edit.Edit = edit.empty_edit()
 # A file that cannot be read, decoded, planned or rendered: archive.UNREADABLE (plan.NeedsHuman and plan.EditError are
 # ValueErrors), or an OSError with no errno (Pillow's for a broken image). An OSError with an errno is the machine's or
 # the share's, never the file's (_file_fault): workflow.share_errors makes a share's Unreachable, any other raises.
@@ -165,12 +157,12 @@ def _content_sizes(measured: Sequence[images.MeasuredPage]) -> list[strip.Size]:
     return [(measured[i]["width"], measured[i]["height"]) for i in content]
 
 
-def _split(read: _Read, layout: plan.SeriesLayout) -> page_units.Split | None:
-    """Return how junk would split a page file (page_units.split_of over its content pages), None for a strip file."""
+def _split(read: _Read, layout: plan.SeriesLayout) -> canvas.Split | None:
+    """Return how junk would split a page file (canvas.split_of over its content pages), None for a strip file."""
     if layout.kind != "pages":
         return None
     content = strip.content_indexes([p["name"] for p in read.measured])
-    return page_units.split_of(
+    return canvas.split_of(
         lambda k: images.open_flat(read.files[content[k]])[0], _content_sizes(read.measured), layout.page_aspect
     )
 
@@ -178,17 +170,26 @@ def _split(read: _Read, layout: plan.SeriesLayout) -> page_units.Split | None:
 def _units(cbz: Path, read: _Read, x_dir: Path, layout: plan.SeriesLayout) -> Units | Bad:
     """Return the file's units by group (rendered when its plan renders), or why it has none to give.
 
-    Planned as convert plans it with no junk edit; a page file split as junk would split it (page_units.split_of).
+    Planned as convert plans it with no junk edit; a page file split as junk would split it (canvas.split_of).
     """
     try:
         with workflow.share_errors():
             split = _split(read, layout)
-            edit: plan.ChapterEdit = {
-                **NO_EDIT,
-                "split": split is not None,
-                "split_pages": None if split is None else split.pages,
-            }
-            routed = plan.routes(plan.build(cbz.name, read.measured, read.files, edit, layout))
+            ch_edit: edit.Edit = (
+                NO_EDIT
+                if split is None
+                else {
+                    "version": 1,
+                    "ops": [
+                        {
+                            "op": "divide",
+                            "pages": split.pages,
+                            "cause": {"kind": "cleanup", "reason": "stitched" if split.pages is None else "resliced"},
+                        }
+                    ],
+                }
+            )
+            routed = plan.routes(plan.build(cbz.name, read.measured, read.files, ch_edit, layout))
             rendered = image.render(routed, x_dir, _render_dir(x_dir)) if routed.render else []
             got = calibrate.units(routed, x_dir, rendered)
     except UNREADABLE as e:

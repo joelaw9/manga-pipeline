@@ -1,32 +1,158 @@
-"""`junk offer` (SPEC "Junk decisions", Units and Decision commands): a person offers any page of a page chapter.
+"""`junk offer` (Phase 5.1; junk-redesign-spec "Units", "What is stored", D18): person-named regions in both layouts.
 
-The offer is a junk_offer row (chapter, page, the chapter's content digest), read by the junk scan (stages/junk.offers):
-the page becomes a unit decided by page decisions only, while undecided a `page` candidate that no review lists, which
-the person decides with `junk decide`. Offering or withdrawing deletes the chapter's junk scan, so it is scanned again.
-The row of a band `junk cut --band` cut off the page (junk/band_cut.py) also holds the band's edge and row: a page holds
-1 offer, so a page offer replaces it and a withdrawal removes it. chapter_for_offer, write_offer and rescan are the
-offer rules band_cut shares.
-Database only: the checks read the page's measures (`page` rows, after validate); what they cannot see yet, the scan
-checks (chapter_scan.offer_problems).
+Stores offers in the redesigned `offer` table (`region` JSON: `{"kind": "page"}` or `{"kind": "rows", "start": s,
+"end": e}` in native page pixels). Supports both `pages` and `strip` chapters. Offering or withdrawing deletes the
+chapter's open scan (`scan`) so the next process run evaluates the updated offers.
 """
 
-from manga_pipeline import db, strip, workflow
-from manga_pipeline.junk import candidates, page_units, store
+import json
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
-STAGES = ("discover", "validate", "junk")  # a chapter is offered on before its junk is done
+from manga_pipeline import db, images, strip, workflow
+from manga_pipeline.junk import decision_store, question_store
 
+if TYPE_CHECKING:
+    from manga_pipeline.replies import Json
 
+STAGES = ("discover", "validate", "junk")
 DRY_RUN = "dry run: nothing written"
+_RANGE_SEP = ":"
 
 
-def offer(conn: db.Connection, chapter_id: int, page: int, review_limit: int, *, dry_run: bool) -> list[str]:
-    """Record a person's offer of page `page` of a chapter, in 1 transaction; its lines.
+class OfferRegion(NamedTuple):
+    """1 offered region on a chapter page (`page` whole, or native pixel rows `[start, end)`)."""
 
-    workflow.Refused, writing nothing, when it does not apply (SPEC "Junk decisions", Decision commands).
-    review_limit: junk.review_limit (a candidate past it holds its chapter). dry_run: every check, the same lines,
-    nothing written; conn is then a read-only connection (db.read_only), read in 1 snapshot.
-    """
+    kind: Literal["page", "rows"]
+    start: int | None = None
+    end: int | None = None
+
+
+WHOLE_PAGE = OfferRegion("page")
+
+
+class OfferRow(NamedTuple):
+    """1 row of the redesigned `offer` table with `region` decoded."""
+
+    id: int
+    chapter_id: int | None
+    published_file_id: int | None
+    content_digest: str
+    page: int
+    region: OfferRegion
+    offered_at: str
+
+
+def parse_range(token: str) -> OfferRegion:
+    """Parse a `START:END` native-pixel row range into an `OfferRegion`; `workflow.Refused` on bad input."""
+    start_s, sep, end_s = token.partition(_RANGE_SEP)
+    if not sep or not start_s.isdecimal() or not end_s.isdecimal():
+        msg = f"offer range must be START:END (non-negative whole numbers), got {token!r}"
+        raise workflow.Refused(msg)
+    start, end = int(start_s), int(end_s)
+    if start >= end:
+        msg = f"offer range must have START < END, got {start}:{end}"
+        raise workflow.Refused(msg)
+    return OfferRegion("rows", start, end)
+
+
+def _parse_region(raw_text: str) -> OfferRegion:
+    raw: Json = json.loads(raw_text)
+    if not isinstance(raw, dict):
+        msg = f"offer.region must be a JSON object, got {type(raw).__name__}"
+        raise ValueError(msg)
+    kind = raw.get("kind")
+    if kind == "page":
+        return OfferRegion("page")
+    if kind == "rows":
+        start, end = raw.get("start"), raw.get("end")
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, int)
+            or isinstance(end, bool)
+            or not isinstance(end, int)
+            or not (0 <= start < end)
+        ):
+            msg = f"offer.region rows must have 0 <= start < end ints, got {raw!r}"
+            raise ValueError(msg)
+        return OfferRegion("rows", start, end)
+    msg = f"offer.region.kind must be 'page' or 'rows', got {kind!r}"
+    raise ValueError(msg)
+
+
+def _region_json(region: OfferRegion) -> str:
+    if region.kind == "page":
+        return json.dumps({"kind": "page"})
+    if region.start is None or region.end is None or not (0 <= region.start < region.end):
+        msg = f"invalid rows offer region: {region!r}"
+        raise ValueError(msg)
+    return json.dumps({"kind": "rows", "start": region.start, "end": region.end})
+
+
+def _region_label(region: OfferRegion) -> str:
+    return "whole page" if region.kind == "page" else f"rows {region.start}:{region.end}"
+
+
+def _row_from_db(raw: db.Row) -> OfferRow:
+    return OfferRow(
+        id=int(raw[0]),
+        chapter_id=None if raw[1] is None else int(raw[1]),
+        published_file_id=None if raw[2] is None else int(raw[2]),
+        content_digest=str(raw[3]),
+        page=int(raw[4]),
+        region=_parse_region(str(raw[5])),
+        offered_at=str(raw[6]),
+    )
+
+
+def chapter_offers(conn: db.Connection, chapter_id: int, content_digest: str) -> list[OfferRow]:
+    """Return active `offer` rows for `chapter_id` matching `content_digest`, ordered by id."""
+    rows = conn.execute(
+        """SELECT id, chapter_id, published_file_id, content_digest, page, region, offered_at
+        FROM offer WHERE chapter_id = %s AND content_digest = %s ORDER BY id""",
+        (chapter_id, content_digest),
+    ).fetchall()
+    return [_row_from_db(r) for r in rows]
+
+
+def _page_offers(conn: db.Connection, chapter_id: int, page: int) -> list[OfferRow]:
+    rows = conn.execute(
+        """SELECT id, chapter_id, published_file_id, content_digest, page, region, offered_at
+        FROM offer WHERE chapter_id = %s AND page = %s ORDER BY id""",
+        (chapter_id, page),
+    ).fetchall()
+    return [_row_from_db(r) for r in rows]
+
+
+def file_page_offers(conn: db.Connection, file_id: int, page: int) -> list[OfferRow]:
+    """Return pending `offer` rows attached directly to `(published_file_id, page)`."""
+    rows = conn.execute(
+        """SELECT id, chapter_id, published_file_id, content_digest, page, region, offered_at
+        FROM offer WHERE published_file_id = %s AND page = %s ORDER BY id""",
+        (file_id, page),
+    ).fetchall()
+    return [_row_from_db(r) for r in rows]
+
+
+class OfferOptions(NamedTuple):
+    """Options for `offer`: optional region (`WHOLE_PAGE` default) and `dry_run`."""
+
+    region: OfferRegion = WHOLE_PAGE
+    dry_run: bool = False
+
+
+def offer(
+    conn: db.Connection,
+    chapter_id: int,
+    page: int,
+    review_limit: int,
+    opts: OfferOptions | None = None,
+) -> list[str]:
+    """Record a person's offer of `region` on `page` of a chapter (both layouts), in 1 transaction."""
+    region, dry_run = opts if opts is not None else OfferOptions()
     _check_page(chapter_id, page)
+    if region.kind == "rows" and (region.start is None or region.end is None or not (0 <= region.start < region.end)):
+        msg = f"chapter {chapter_id}: invalid row range {region!r}"
+        raise workflow.Refused(msg)
     with conn.transaction() if dry_run else db.transaction(conn):
         chapter = chapter_for_offer(conn, chapter_id)
         series = db.one_row(
@@ -35,41 +161,57 @@ def offer(conn: db.Connection, chapter_id: int, page: int, review_limit: int, *,
             LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s""",
             (chapter["series_id"],),
         )
-        held = held_offer(conn, chapter_id, page)
-        same = held if held is not None and held["content_digest"] == chapter["content_digest"] else None
-        if same is not None and same["band_where"] is None:
-            msg = f"chapter {chapter_id}: page {page} is offered already"
-            raise workflow.Refused(msg)
-        if series["layout"] == "strip":
-            msg = f"chapter {chapter_id}: its series is a strip: junk cut cuts strips"
-            raise workflow.Refused(msg)
-        lines = [f"chapter {chapter_id}: page {page} offered"]
-        if same is not None:
-            lines.append(f"it replaces the band junk cut --band cut off the page ({_band_text(same)})")
-        elif held is not None:  # made for another download: the scan ignores it
-            lines.append("it replaces an offer of the page made for another download")
-        lines += [*_page_lines(conn, chapter, series, page, review_limit), _next_step(conn, chapter)]
+        existing = _page_offers(conn, chapter_id, page)
+        same_digest = [o for o in existing if o.content_digest == chapter["content_digest"]]
+        stale = [o for o in existing if o.content_digest != chapter["content_digest"]]
+        for o in same_digest:
+            if o.region == region:
+                msg = f"chapter {chapter_id}: page {page} ({_region_label(region)}) is offered already"
+                raise workflow.Refused(msg)
+            if region.kind == "rows" and o.region.kind == "page":
+                msg = f"chapter {chapter_id}: page {page} is already offered whole"
+                raise workflow.Refused(msg)
+        lines = [f"chapter {chapter_id}: page {page} ({_region_label(region)}) offered"]
+        replaced_rows = [o for o in same_digest if region.kind == "page" and o.region.kind == "rows"]
+        if replaced_rows:
+            lines.append(f"it replaces {len(replaced_rows)} row offer(s) on the page")
+        if stale:
+            lines.append(f"it replaces {len(stale)} offer(s) made for another download")
+        lines += [*_page_lines(conn, chapter, series, (page, region, review_limit)), _next_step(conn, chapter)]
         if dry_run:
             return [*lines, DRY_RUN]
-        write_offer(conn, chapter, page, None)
+        if stale:
+            conn.execute("DELETE FROM offer WHERE id = ANY(%s)", ([o.id for o in stale],))
+        if replaced_rows:
+            conn.execute("DELETE FROM offer WHERE id = ANY(%s)", ([o.id for o in replaced_rows],))
+        write_page_offer(conn, chapter_id, chapter["content_digest"], page, region)
         rescan(conn, chapter_id)
     return lines
 
 
-def withdraw(conn: db.Connection, chapter_id: int, page: int, *, dry_run: bool) -> list[str]:
-    """Delete a person's offer of page `page` of a chapter, in 1 transaction; its lines (dry_run: as for offer)."""
+def withdraw(
+    conn: db.Connection,
+    chapter_id: int,
+    page: int,
+    *,
+    region: OfferRegion | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Delete matching offer row(s) on `page` of a chapter (or all offers on `page` when `region` is None)."""
     _check_page(chapter_id, page)
     with conn.transaction() if dry_run else db.transaction(conn):
         chapter = chapter_for_offer(conn, chapter_id, withdraw=True)
-        held = held_offer(conn, chapter_id, page)
-        if held is None:
-            msg = f"chapter {chapter_id}: page {page} is not offered"
+        existing = _page_offers(conn, chapter_id, page)
+        targets = existing if region is None else [o for o in existing if o.region == region]
+        if not targets:
+            detail = "" if region is None else f" ({_region_label(region)})"
+            msg = f"chapter {chapter_id}: page {page}{detail} is not offered"
             raise workflow.Refused(msg)
-        what = "withdrawn" if held["band_where"] is None else f"withdrawn: its band ({_band_text(held)})"
+        what = f"withdrawn ({len(targets)} offer(s))" if region is None else f"withdrawn ({_region_label(region)})"
         lines = [f"chapter {chapter_id}: page {page} {what}", _next_step(conn, chapter)]
         if dry_run:
             return [*lines, DRY_RUN]
-        conn.execute("DELETE FROM junk_offer WHERE chapter_id = %s AND page = %s", (chapter_id, page))
+        conn.execute("DELETE FROM offer WHERE id = ANY(%s)", ([o.id for o in targets],))
         rescan(conn, chapter_id)
     return lines
 
@@ -80,48 +222,32 @@ def _check_page(chapter_id: int, page: int) -> None:
         raise workflow.Refused(msg)
 
 
-def held_offer(conn: db.Connection, chapter_id: int, page: int) -> db.Row | None:
-    """Return a page's offer row (content_digest, band_where, band_at: None for a page offer), or None."""
-    return conn.execute(
-        "SELECT content_digest, band_where, band_at FROM junk_offer WHERE chapter_id = %s AND page = %s",
-        (chapter_id, page),
-    ).fetchone()
-
-
-def _band_text(held: db.Row) -> str:
-    return f"{held['band_where']} at row {held['band_at']}"
-
-
-def write_offer(conn: db.Connection, chapter: db.Row, page: int, band: page_units.BandOffer | None) -> None:
-    """Upsert the page's 1 offer for the chapter's download: a page offer (band None) or a band's edge and row."""
-    write_page_offer(conn, chapter["id"], chapter["content_digest"], page, band)
-
-
 def write_page_offer(
-    conn: db.Connection, chapter_id: int, digest: str, page: int, band: page_units.BandOffer | None
-) -> None:
-    """Upsert the page's 1 offer for content digest `digest` (`rewrite rebuild --offer`: before discover set it)."""
-    where, at = (None, None) if band is None else (band.where, band.at)
-    conn.execute(
-        """INSERT INTO junk_offer (chapter_id, page, content_digest, offered_at, band_where, band_at)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        ON CONFLICT (chapter_id, page) DO UPDATE
-        SET content_digest = excluded.content_digest, offered_at = excluded.offered_at,
-            band_where = excluded.band_where, band_at = excluded.band_at""",
-        (chapter_id, page, digest, db.now(conn), where, at),
+    conn: db.Connection,
+    chapter_id: int,
+    digest: str,
+    page: int,
+    region: OfferRegion = WHOLE_PAGE,
+) -> int:
+    """Insert 1 row into `offer` for `(chapter_id, page, digest, region)` and return its id."""
+    db.require_transaction(conn, "write_page_offer")
+    return int(
+        db.one_row(
+            conn,
+            """INSERT INTO offer (chapter_id, content_digest, page, region, offered_at)
+            VALUES (%s, %s, %s, %s, %s) RETURNING id""",
+            (chapter_id, digest, page, _region_json(region), db.now(conn)),
+        )[0]
     )
 
 
 def rescan(conn: db.Connection, chapter_id: int) -> None:
-    """Delete the chapter's junk scan: it is scanned again with the offers."""
-    conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
+    """Delete the chapter's open scans so it is scanned again with the updated offers."""
+    conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter_id,))
 
 
 def chapter_for_offer(conn: db.Connection, chapter_id: int, *, withdraw: bool = False) -> db.Row:
-    """Return the chapter an offer may name: before its junk is done, with a content digest, not deciding junk.
-
-    withdraw: an offer is withdrawn: the chapter needs no content digest (a rebuild's offer is made before discover).
-    """
+    """Return the chapter an offer may name: before its junk is done, with a content digest, not claimed at junk."""
     chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
     if chapter is None:
         msg = f"no chapter {chapter_id}"
@@ -138,13 +264,16 @@ def chapter_for_offer(conn: db.Connection, chapter_id: int, *, withdraw: bool = 
     return chapter
 
 
-def _page_lines(conn: db.Connection, chapter: db.Row, series: db.Row, page: int, review_limit: int) -> list[str]:
-    """Return what the page's measures say of the offer; Refused for a page that can be no unit, or a kept one.
-
-    Before validate the chapter has no measures: the scan checks the page.
-    """
+def _page_lines(
+    conn: db.Connection,
+    chapter: db.Row,
+    series: db.Row,
+    target: tuple[int, OfferRegion, int],
+) -> list[str]:
+    """Return what stored page measures and decisions say of the offer (D18 accepts stored `content`)."""
+    page, region, review_limit = target
     rows = conn.execute(
-        "SELECT page_index, name, junk_signature FROM page WHERE chapter_id = %s ORDER BY page_index",
+        "SELECT page_index, name, height, junk_signature FROM page WHERE chapter_id = %s ORDER BY page_index",
         (chapter["id"],),
     ).fetchall()
     if not rows:
@@ -156,39 +285,56 @@ def _page_lines(conn: db.Connection, chapter: db.Row, series: db.Row, page: int,
     if page not in strip.content_indexes(names):
         msg = f"chapter {chapter['id']}: page {page} is a cover page, never junk-checked"
         raise workflow.Refused(msg)
-    sig = rows[page]["junk_signature"]
-    if sig is None or store.unsignable("page", sig):
-        msg = f"chapter {chapter['id']}: page {page} is uniform or unsignable: no decision can be written on it"
+    if region.kind == "rows":
+        page_h = rows[page]["height"]
+        if page_h is not None and region.end is not None and region.end > int(page_h):
+            msg = f"chapter {chapter['id']}: page {page} rows {region.start}:{region.end} exceed height {page_h}"
+            raise workflow.Refused(msg)
+        return ["its junk scan evaluates the offered rows as a block"]
+    return _whole_page_lines(conn, series, rows[page]["junk_signature"], (chapter["id"], page, review_limit))
+
+
+def _whole_page_lines(
+    conn: db.Connection,
+    series: db.Row,
+    sig_text: object,
+    target: tuple[int, int, int],
+) -> list[str]:
+    chapter_id, page, review_limit = target
+    if sig_text is None:
+        msg = f"chapter {chapter_id}: page {page} is uniform or unsignable: no decision can be written on it"
+        raise workflow.Refused(msg)
+    sig = images.sig_from_str(str(sig_text))
+    if images.unsignable(sig):
+        msg = f"chapter {chapter_id}: page {page} is uniform or unsignable: no decision can be written on it"
         raise workflow.Refused(msg)
     if not series["rules_key"]:
-        msg = f"chapter {chapter['id']}: series {series['id']} has no folder yet: offer once it is admitted"
+        msg = f"chapter {chapter_id}: series {series['id']} has no folder yet: offer once it is admitted"
         raise workflow.Refused(msg)
-    decisions = store.Decisions(conn, store.series_key(series))
-    parsed = store.parse_key("page", sig)
-    deciding = decisions.decide("page", parsed)
-    if deciding is not None and deciding["verdict"] == "keep":
-        msg = f"chapter {chapter['id']}: page {page} is kept: {store.covered_text(deciding, series['rules_key'])}"
-        raise workflow.Refused(msg)
-    if deciding is not None:
-        return [f"decision {deciding['id']} (junk) drops it: no candidate needed"]
-    found = candidates.find(conn, decisions, "page", sig)
+    unit_kind = "block" if series["layout"] == "strip" else "leaf"
+    decisions = decision_store.Decisions(conn, decision_store.series_key(series))
+    deciding = decisions.decide_unit(unit_kind, sig=sig)
+    if deciding is not None and deciding.row.nature == "content":
+        return [
+            (
+                f"decision {deciding.row.id} (content) currently covers it: "
+                "its junk scan opens an unsure offered question (needs_human, D18)"
+            )
+        ]
+    if deciding is not None and deciding.row.nature == "junk":
+        return [f"decision {deciding.row.id} (junk) removes it: no question needed"]
+    found = question_store.find_open(conn, decision_store.series_key(series), "signature", str(sig_text))
     if found is None:
-        return ["its scan offers it as a page candidate (decide it with junk decide ID junk|keep)"]
-    holds = found["verdict"] == "unsure" or candidates.stuck(found, review_limit)
+        return ["its junk scan opens it as a question"]
+    holds = found.unsure or found.reviews >= review_limit
     held = " (it holds the chapter: decide it first)" if holds else ""
-    return [f"it joins page candidate {found['id']}{held}"]
+    return [f"it joins question {found.id}{held}"]
 
 
 def _next_step(conn: db.Connection, chapter: db.Row) -> str:
     """Return what happens to the chapter next."""
     if chapter["status"] == "needs_human":
-        return "next: the chapter is needs_human: retry it (a candidate holding it is decided first)"
-    if conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (chapter["id"],)).fetchone() is None:
+        return "next: the chapter is needs_human: retry it (a question holding it is decided first)"
+    if conn.execute("SELECT 1 FROM scan WHERE chapter_id = %s", (chapter["id"],)).fetchone() is None:
         return "next: process scans it with the offers"
-    return "next: its junk scan is deleted; process scans it again with the offers"
-
-
-def series_layout(conn: db.Connection, series_id: int) -> str | None:
-    """Return the series' stored layout (series_conversion), None when none is stored."""
-    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
-    return None if row is None else row["layout"]
+    return "next: its scan is deleted; process scans it again with the offers"

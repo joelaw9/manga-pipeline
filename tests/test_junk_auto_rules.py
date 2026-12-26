@@ -30,57 +30,6 @@ def test_band_metrics_distinguishes_plain_credit_band_from_art_slice():
 
 
 @budget()
-def test_band_verdict_auto_junks_credit_band_and_auto_keeps_art_slice():
-    credit_meta: auto_rules.BandMeta = {
-        "plain_frac": 0.85,
-        "seam_ink": 0.0,
-        "max_seam_ink": 0.0,
-        "ocr_text": "Join our Discord!",
-        "qr_urls": [],
-    }
-    assert auto_rules.band_verdict(credit_meta, 100, WORDS) == "junk"
-
-    art_meta: auto_rules.BandMeta = {
-        "plain_frac": 0.40,
-        "seam_ink": 0.35,
-        "max_seam_ink": 0.50,
-        "ocr_text": "hello there",
-        "qr_urls": [],
-    }
-    assert auto_rules.band_verdict(art_meta, 100, WORDS) == "keep"
-
-    suppressed_meta: auto_rules.BandMeta = {
-        "plain_frac": 0.90,
-        "seam_ink": 0.0,
-        "max_seam_ink": 0.0,
-        "ocr_text": "All Rights Reserved Yen Press asura.gg",
-        "qr_urls": ["https://discord.gg/abc123"],
-    }
-    assert auto_rules.band_verdict(suppressed_meta, 100, WORDS) is None, "junk.suppress cancels auto-junk"
-
-    for weak_text in ("Trust.me", "Trust.me, I will clean it", "on.top", "Visit example.com"):
-        weak_meta: auto_rules.BandMeta = {
-            "plain_frac": 0.90,
-            "seam_ink": 0.0,
-            "max_seam_ink": 0.0,
-            "ocr_text": weak_text,
-            "qr_urls": [],
-        }
-        assert auto_rules.band_verdict(weak_meta, 100, WORDS) is None, (
-            f"weak-only hit {weak_text!r} must not auto-crop without review"
-        )
-
-    preview_meta: auto_rules.BandMeta = {
-        "plain_frac": 0.85,
-        "seam_ink": 0.0,
-        "max_seam_ink": 0.0,
-        "ocr_text": "NEXT CHAPTER PREVIEW",
-        "qr_urls": [],
-    }
-    assert auto_rules.band_verdict(preview_meta, 100, WORDS) == "junk"
-
-
-@budget()
 def test_domain_or_qr_junk_matches_pure_domains_and_discord_qr_only():
     assert auto_rules.domain_or_qr_junk("Read on asura.gg now", [], WORDS) == auto_rules.RULE_DOMAIN_JUNK
     assert auto_rules.domain_or_qr_junk("normal dialogue", [], WORDS) is None

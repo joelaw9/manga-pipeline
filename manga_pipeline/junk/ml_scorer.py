@@ -26,7 +26,7 @@ from onnxruntime.capi import onnxruntime_pybind11_state as ort_errors
 from PIL import Image
 
 from manga_pipeline import config, db, errors
-from manga_pipeline.junk import ml_features, ocr, store
+from manga_pipeline.junk import decision_store, ml_features, ocr
 
 log = logging.getLogger(__name__)
 
@@ -85,19 +85,20 @@ class Manifest(TypedDict):
 
 
 class ScoreInput(NamedTuple):
-    """Inputs needed to score 1 undecided candidate unit."""
+    """Inputs needed to score 1 undecided candidate unit (v3, D6.2; optional precomputed `emb`)."""
 
-    kind: str
+    unit_kind: str
     key: str
     series_key: str
     rgb: NDArray[np.uint8]
-    where: str
-    is_joined: bool
+    zone: str
+    page_end: str | None
     text: str
-    rows: tuple[int, int] | None  # a strip unit's [start, end); None: a page unit
+    rows: tuple[int, int] | None  # a strip block's [start, end); None: a leaf or page_end unit
     height: int | None  # the chapter strip's rows; None: not known
     removed: Sequence[tuple[int, int]]  # the removed ranges its context shows
     chapters: int | None  # the chapters showing it (None: not known)
+    emb: NDArray[np.float32] | None = None
 
 
 class Score(NamedTuple):
@@ -124,13 +125,6 @@ class SemanticSpec(NamedTuple):
     lin_b: float
 
 
-class ClipEmbed(NamedTuple):
-    """Scan-time CLIP embedder bundle: the model's `clip_sha256` and its image->base64-float16 encoder (1 per run)."""
-
-    clip_sha: str
-    embed: Callable[[Sequence[Image.Image]], list[str]]
-
-
 type SemanticLookup = Callable[[str, str], SemanticHit | None]  # (clip_b64, kind) -> SemanticHit | None
 
 
@@ -154,9 +148,53 @@ _batch_clip: dict[tuple[Path, int], tuple[ort.InferenceSession, str, str]] = {}
 _failed: dict[Path, str] = {}
 
 
-def audited(series_key: str, kind: str, key: str, verdict: Literal["junk", "keep"]) -> bool:
+type MlOutcome = Literal["acted", "audit", "shadow", "held"]  # ml_prediction.outcome
+
+
+class PredictionRow(NamedTuple):
+    """1 row to insert into `ml_prediction` (first prediction per series/key/model kept)."""
+
+    series_key: str
+    key_kind: str
+    key_value: str
+    model_id: str
+    prob: float
+    nature: Literal["content", "junk"]
+    outcome: MlOutcome
+    chapter: int | None
+    predicted_at: str
+
+
+def record_predictions(conn: db.Connection, rows: Sequence[PredictionRow]) -> None:
+    """Insert ML prediction rows into `ml_prediction` in the caller's transaction (`ON CONFLICT DO NOTHING`)."""
+    db.require_transaction(conn, "record_predictions")
+    if not rows:
+        return
+    db.executemany(
+        conn,
+        """INSERT INTO ml_prediction
+        (series_key, key_kind, key_value, model_id, prob, nature, outcome, chapter, predicted_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+        [
+            (
+                r.series_key,
+                r.key_kind,
+                r.key_value,
+                r.model_id,
+                r.prob,
+                r.nature,
+                r.outcome,
+                r.chapter,
+                r.predicted_at,
+            )
+            for r in rows
+        ],
+    )
+
+
+def audited(series_key: str, kind: str, key: str, verdict: Literal["junk", "keep", "content"]) -> bool:
     """Whether a unit is in the audit sample for verdict: the same answer on every machine and every run."""
-    every = AUDIT_KEEP_EVERY if verdict == "keep" else AUDIT_JUNK_EVERY
+    every = AUDIT_JUNK_EVERY if verdict == "junk" else AUDIT_KEEP_EVERY
     digest = hashlib.sha256(f"{series_key}|{kind}|{key}".encode()).digest()
     return int.from_bytes(digest) % every == 0
 
@@ -341,7 +379,7 @@ def lin_prob(emb: NDArray[np.float32], lin_w: NDArray[np.float32], lin_b: float)
 def _semantic_knn_hits(
     emb: NDArray[np.float32],
     series_key: str,
-    bank: store.EmbeddingBank,
+    bank: decision_store.EmbeddingBank,
 ) -> tuple[list[str], list[int], bool]:
     """Evaluate other-series and own-series CLIP kNN candidate triggers against `bank`."""
     reasons: list[str] = []
@@ -391,7 +429,7 @@ def semantic_match(
     emb: NDArray[np.float32],
     series_key: str,
     kind: str,
-    bank: store.EmbeddingBank,
+    bank: decision_store.EmbeddingBank,
     spec: SemanticSpec,
 ) -> SemanticHit | None:
     """Evaluate semantic CLIP candidate triggers on 1 undecided unit; pure over embedding, bank, and linear probe."""
@@ -406,7 +444,7 @@ def semantic_match(
             msg = f"CLIP embedding dim {emb.shape[0]} != bank dim {bank.matrix.shape[1]}"
             raise ValueError(msg)
         reasons, cited, own_series = _semantic_knn_hits(emb, series_key, bank)
-    if kind == "page":
+    if kind == "leaf":
         prob = lin_prob(emb, spec.lin_w, spec.lin_b)
         if prob >= SEMANTIC_PAGE_LIN_MIN:
             reasons.append(f"CLIP linear score {prob:.3f} ({spec.model_id})")
@@ -420,17 +458,17 @@ def make_semantic_lookup(
 ) -> tuple[str, SemanticLookup] | None:
     """Return `(clip_sha, lookup)` for decide-time semantic CLIP candidate triggering, or None when ML is disabled.
 
-    Reads only `manifest.json` upfront (zero ONNX session load) and loads `store.embeddings` lazily on the first
-    undecided unit that carries a scan-time CLIP vector, enforcing `MIN_BANK` there.
+    Reads only `manifest.json` upfront (zero ONNX session load) and loads `decision_store.embeddings` lazily on the
+    first undecided unit that carries a scan-time CLIP vector, enforcing `MIN_BANK` there.
     """
     spec = read_semantic_spec(cfg)
     if spec is None:
         return None
-    cached_bank: list[store.EmbeddingBank] = []
+    cached_bank: list[decision_store.EmbeddingBank] = []
 
     def lookup(clip_b64: str, kind: str) -> SemanticHit | None:
         if not cached_bank:
-            bank = store.embeddings(conn, spec.clip_sha)
+            bank = decision_store.embeddings(conn, spec.clip_sha)
             if bank.matrix.shape[0] < MIN_BANK:
                 msg = f"embedding bank has {bank.matrix.shape[0]} row(s) (< {MIN_BANK}) for CLIP {spec.clip_sha[:12]}"
                 raise errors.Unreachable(SERVICE, msg)
@@ -714,8 +752,8 @@ def head_row(
 
 def score(
     cfg: config.Config,
-    bank: store.EmbeddingBank,
-    index: store.Index,
+    bank: decision_store.EmbeddingBank,
+    index: decision_store.Index,
     words: ocr.WordLists,
     inp: ScoreInput,
 ) -> Score:
@@ -726,13 +764,22 @@ def score(
             f"embedding bank has {bank.matrix.shape[0]} row(s) (< {MIN_BANK}) for CLIP {b.manifest['clip_sha256'][:12]}"
         )
         raise errors.Unreachable(SERVICE, msg)
-    try:
-        emb = embed(b, inp.rgb)
-    except _ORT_ERRORS as e:
-        raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
-    phash = ml_features.phash_features(inp.kind, inp.key, inp.series_key, index)
+    if inp.emb is not None:
+        if inp.emb.ndim != 1 or inp.emb.shape != b.lin_w.shape or not np.all(np.isfinite(inp.emb)):
+            msg = (
+                f"invalid precomputed CLIP embedding "
+                f"(expected 1D finite shape {b.lin_w.shape}, got shape {inp.emb.shape})"
+            )
+            raise ValueError(msg)
+        emb = inp.emb.astype(np.float32, copy=False)
+    else:
+        try:
+            emb = embed(b, inp.rgb)
+        except _ORT_ERRORS as e:
+            raise errors.Unreachable(SERVICE, f"ML CLIP run: {type(e).__name__}: {e}") from e
+    phash = ml_features.phash_features(inp.key, inp.series_key, index)
     tab = ml_features.tabular_vector(
-        ml_features.TabularInput(inp.kind, ml_features.pixels(inp.rgb), inp.where, inp.is_joined, inp.text, phash),
+        ml_features.TabularInput(inp.unit_kind, ml_features.pixels(inp.rgb), inp.zone, inp.page_end, inp.text, phash),
         words,
     )
     full = head_row(

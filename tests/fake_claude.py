@@ -2,11 +2,10 @@
 
 Dumps its arguments, environment, prompt and the child config it was given, runs the canned junk commands of its plan,
 and prints canned stream-json lines: 1 assistant message per call, then the result. Its plan is plan.json beside it:
-{"dump": folder, "scratch": the run's paths.scratch, "actions": ["list" | "decide:<verdict>" | "spans:<candidate id>"
-| "cut:<ranges, space-separated>" (propose, then record with the digest it prints) | "crash" | "call:<the call's
-context>" | "read:<path>[,<path>...]" (1 message of Read tool uses, 1 line per content block, as stream-json prints
-them) | "show" (`junk show` of each listed id, each a Bash tool use in its own message)], "exit": code, "reply": result
-dict or null}.
+{"dump": folder, "scratch": the run's paths.scratch, "actions": ["list" | "decide:<verdict>" | "decide_batch:<items>"
+| "crash" | "call:<the call's context>" | "read:<path>[,<path>...]" (1 message of Read tool uses, 1 line per content
+block, as stream-json prints them) | "show" (`junk show` of each listed id, each a Bash tool use in its own message)],
+"exit": code, "reply": result dict or null}.
 
 As Claude Code does, a junk call whose text no `Bash(...)` rule of its --allowedTools allows is not run: it is
 reported in the result's permission_denials. A rule allows the call text it equals, and, when it ends in ` *`, every
@@ -64,16 +63,6 @@ class Junk:
             check=False,
         )
         return done.returncode, done.stdout
-
-
-def cut(junk, ranges):
-    """Propose a cut of `ranges` and record it with the digest it prints; return the log entries."""
-    code, out = junk("cut", *ranges)
-    log = [["cut", code, out]]
-    digest = next((ln.split()[1] for ln in out.splitlines() if ln.startswith("digest: ")), None)
-    if digest is not None:
-        log.append(["record", *junk("cut", *ranges, "--record", digest)])
-    return log
 
 
 def tool_uses(message_id, uses, context):
@@ -152,16 +141,6 @@ class Run:
             tool_uses(f"m{self.calls}", [(f"t{self.calls}", "Bash", {"command": cmd_text})], self.context)
             self.calls += 1
             self.log.append(["decide_batch", *junk("decide", "--batch", *pairs)])
-        elif action.startswith("spans:"):
-            self.log.append(["spans", *junk("cut", "--spans", action.split(":")[1])])
-        elif action.startswith("cut:"):
-            self.log.extend(cut(junk, action.split(":", 1)[1].split()))
-        elif action.startswith("cut_clean:"):
-            self.log.append(["cut_clean", *junk("cut", *action.split(":", 1)[1].split(), "--apply-if-clean")])
-        elif action.startswith("edge_clean:"):
-            self.log.append(
-                ["edge_clean", *junk("cut", "--edge", *action.split(":", 1)[1].split(), "--apply-if-clean")]
-            )
         else:
             msg = f"fake_claude: unknown action {action!r}"
             raise ValueError(msg)

@@ -15,18 +15,34 @@ import shutil
 import time
 from pathlib import Path
 
-from manga_pipeline import config, db, errors, rewrite_covers, workflow
+from manga_pipeline import chapter_checks, config, db, errors, rework, rewrite_covers, workflow
 from manga_pipeline.stages import convert, junk
 
 log = logging.getLogger(__name__)
 
 
+def _junk(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
+    """Run non-junk checks around the junk stage (SPEC "Chapter stages", "Library copies")."""
+    if not rework.is_rework(chapter) and (early := chapter_checks.before_junk(ctx, chapter)):
+        return early
+    result = junk.run(ctx, chapter)
+    if isinstance(result, junk.Finished):
+        if rework.is_rework(chapter):
+            return result.done
+        return chapter_checks.after_junk(
+            ctx, chapter, result.edit, chapter_checks.JunkHooks(result.done, result.closed, result.claim_dir)
+        )
+    return result
+
+
 def _convert(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
-    """Run the chapter's convert: a rewrite chapter's convert changes its file's cover (SPEC "Retroactive updates")."""
+    """Run the chapter's convert: rework edits, cover rewrites, or full convert (SPEC "Retroactive updates")."""
+    if rework.is_rework(chapter):
+        return rework.convert_run(ctx, chapter)
     return (rewrite_covers.convert_run if chapter["kind"] == "rewrite" else convert.run)(ctx, chapter)
 
 
-STAGES = {"junk": junk.run, "convert": _convert}
+STAGES = {"junk": _junk, "convert": _convert}
 STAGED_KEEP_S = 24 * 3600  # a staged file no chapter names is deleted once this old
 WAIT_CHECK_S = 300  # a drain's wait passes are this far apart: a decision frees its chapters within about 5 minutes
 RUN_BUDGET_S = 3 * 3600  # a run stops claiming after this long: it ends before the machines' 4-hour kill
@@ -74,7 +90,7 @@ def wait_pass(ctx: workflow.Context) -> None:
     start = _clock()
     try:
         decided = 0 if "junk" in ctx.unreachable else workflow.end_waits(ctx, "junk_decision", junk.junk_decision_over)
-        copies = workflow.end_waits(ctx, "open_copy", junk.open_copy_over)
+        copies = workflow.end_waits(ctx, "open_copy", chapter_checks.open_copy_over)
     except errors.Unreachable as e:
         log.warning("process: wait pass skipped: %s", e)
         return

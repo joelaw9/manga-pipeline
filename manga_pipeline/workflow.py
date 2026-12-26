@@ -27,6 +27,7 @@ from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.db import sql
 from manga_pipeline.errors import Refused, Unreachable, is_share_error
+from manga_pipeline.junk import ocr, scan_store, segment
 from manga_pipeline.metadata import sources as metadata_sources
 from manga_pipeline.replies import Json
 from manga_pipeline.replies import kavita as kavita_replies
@@ -48,45 +49,6 @@ SCOPE = sql.SQL("""(s.kavita_library_id IS NULL OR s.kavita_library_id = %(scope
 # A series s whose chapters may be worked: not a new series waiting to be admitted (SPEC "Series identification": a
 # held one's chapters are recorded and wait for its name and folder).
 ADMITTED = sql.SQL("NOT (s.origin = 'new' AND s.admitted_at IS NULL)")
-# A junk-stage chapter {c} holds a current junk scan (SPEC "Junk decisions"): same series, same content digest, made
-# with logo detection (a scan without "marks" is not current), for an unsplit page scan with halved pairs, edge OCR
-# and edges chosen by real page (one without "halves", "edge_ocr" or "real_pages" is not current), for a stitched
-# page scan with offered pages with its content-page list (one without offers.content is not current), for a strip
-# scan with short blocks (one without "short" is not current), under the series' layout (SPEC "State": an
-# override file may change it), and searched for exactly the series' active badge decisions (the scan's badge_keys:
-# store.badge_id of each, sorted; a badge decision made, undone or retired makes the scan stale), each badge match
-# blanked or skipped, with its badge kind (one without "shape" predates mark-only paint). The one test of a current
-# scan. Fill {c} with sql.Identifier(alias): a plain str becomes a quoted literal.
-_SCANNED_HEAD = """EXISTS (SELECT 1 FROM junk_scan js CROSS JOIN LATERAL (SELECT js.scan::jsonb AS doc) j
-    JOIN series_conversion sc ON sc.series_id = js.series_id
-    WHERE js.chapter_id = {c}.id AND js.series_id = {c}.series_id AND js.content_digest = {c}.content_digest
-    AND jsonb_typeof(j.doc -> 'marks') = 'array' AND j.doc ->> 'layout' = sc.layout
-    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' = 'true'
-        OR (jsonb_typeof(j.doc -> 'halves') = 'array' AND jsonb_typeof(j.doc -> 'edge_ocr') = 'object'
-            AND j.doc -> 'real_pages' = 'true'::jsonb))
-    AND (j.doc ->> 'layout' <> 'pages' OR j.doc ->> 'split' <> 'true'
-        OR coalesce(jsonb_array_length(j.doc -> 'offers' -> 'edges'), 0) = 0
-        OR jsonb_typeof(j.doc -> 'offers' -> 'content') = 'array')
-    AND (j.doc ->> 'layout' <> 'strip' OR jsonb_typeof(j.doc -> 'short') = 'array')
-    AND j.doc -> 'badge_keys' = (SELECT coalesce(jsonb_agg(md5(d.key) ORDER BY md5(d.key) COLLATE "C"), '[]')
-        FROM junk_decision d JOIN series bs ON bs.id = js.series_id
-        WHERE d.kind = 'badge' AND d.series_key = bs.rules_key AND d.superseded_by IS NULL AND d.retired_by IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(coalesce(j.doc -> 'badges', '[]')
-        || coalesce(j.doc -> 'badge_skipped', '[]')) b WHERE NOT b ? 'shape')"""
-SCANNED = sql.SQL(_SCANNED_HEAD + ")")
-_SCANNED_CLIP = sql.SQL(
-    _SCANNED_HEAD
-    + " AND ((j.doc ->> 'layout' = 'pages' AND j.doc ->> 'split' = 'true') OR j.doc ->> 'clip_sha' = {clip_sha}))"
-)
-
-
-def scanned_sql(c: sql.Identifier, clip_sha: str = "") -> sql.Composable:
-    """Return the SQL predicate for chapter `c` holding a current junk scan (plus `clip_sha` when non-empty)."""
-    if not clip_sha:
-        return SCANNED.format(c=c)
-    return _SCANNED_CLIP.format(c=c, clip_sha=sql.Literal(clip_sha))
-
-
 # Below paths.staging: the folders of the links that are conversions' and rebuilds' downloads (SPEC "State").
 LINK_FOLDER = config.LINK_FOLDER
 # A chapter {c} whose download is such a link (stored paths are fixed text: "staging/<folder>/..."); a chapter with no
@@ -251,6 +213,10 @@ class Done:
 
     # Writes that belong with the outcome (e.g. the published_file row of a rename): run in the outcome's transaction.
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
+    # Side effects that must run only after the outcome's transaction commits (e.g. moving infill-audit PNGs).
+    after_commit: Callable[[], object] | None = None  # its result is ignored
+    # End the chapter at its current stage (status='done', last_error=NULL, preserving notes).
+    finish: bool = False
 
 
 @dataclass(frozen=True)
@@ -260,6 +226,8 @@ class Waiting:
     on: str
     data: dict[str, Json] = field(default_factory=dict)
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
+    # Side effects that must run only after the outcome's transaction commits (e.g. moving ML decided/ PNGs).
+    after_commit: Callable[[], object] | None = None  # its result is ignored
 
 
 @dataclass(frozen=True)
@@ -300,6 +268,8 @@ class NeedsHuman:
 
     reason: str
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
+    # Side effects that must run only after the outcome's transaction commits (e.g. moving ML decided/ PNGs).
+    after_commit: Callable[[], object] | None = None  # its result is ignored
 
 
 OUTCOMES = Done | Waiting | Failed | Dropped | NeedsHuman | Ready
@@ -484,8 +454,18 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
                 j_not_paused=NOT_PAUSED.format(c=sql.Identifier("j")),
                 d_at_discover=AT_DISCOVER.format(c=sql.Identifier("d")),
                 u_not_paused=NOT_PAUSED.format(c=sql.Identifier("u")),
-                c_scanned=scanned_sql(sql.Identifier("c"), clip_sha),
-                u_scanned=scanned_sql(sql.Identifier("u"), clip_sha),
+                c_scanned=scan_store.scanned_sql(
+                    sql.Identifier("c"),
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=clip_sha or None,
+                ),
+                u_scanned=scan_store.scanned_sql(
+                    sql.Identifier("u"),
+                    segment_version=segment.SEGMENT_VERSION,
+                    ocr_version=ocr.OCR_VERSION,
+                    embedding_version=clip_sha or None,
+                ),
             ),
             params,
         ).fetchone()
@@ -955,7 +935,9 @@ def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
     """Return why a lost-staged chapter at publish was already published or queued (by its file row), else None."""
     if row["published_file_id"] is not None:
         pf = conn.execute(
-            "SELECT pending_path, pending_staged, junk_chapter FROM published_file WHERE id = %s",
+            """SELECT p.pending_path, p.pending_staged, d.chapter_id AS dossier_chapter
+            FROM published_file p LEFT JOIN dossier d ON d.id = p.junk_dossier
+            WHERE p.id = %s""",
             (row["published_file_id"],),
         ).fetchone()
         if pf is not None:
@@ -964,13 +946,17 @@ def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
                     f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
                     " already has it queued"
                 )
-            if pf["junk_chapter"] == row["id"]:
+            if pf["dossier_chapter"] == row["id"]:
                 return (
                     f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
                     " was already replaced"
                 )
         return None
-    pf = conn.execute("SELECT id FROM published_file WHERE junk_chapter = %s LIMIT 1", (row["id"],)).fetchone()
+    pf = conn.execute(
+        """SELECT p.id FROM published_file p JOIN dossier d ON d.id = p.junk_dossier
+        WHERE d.chapter_id = %s LIMIT 1""",
+        (row["id"],),
+    ).fetchone()
     if pf is not None:
         return f"chapter {row['id']}: staged file is gone, but published file {pf['id']} was already published"
     return None
@@ -1126,12 +1112,21 @@ def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None
     conn.execute("UPDATE chapter SET series_id = %s WHERE series_id = %s", (to_series, from_series))
 
 
+# A rework chapter: kind='rewrite', no join_parts, non-null content_digest (0 schema changes).
+REWORK = sql.SQL("({c}.kind = 'rewrite' AND {c}.join_parts IS NULL AND {c}.content_digest IS NOT NULL)")
+
+
+def is_rework(row: db.Row) -> bool:
+    """Return whether a chapter row is a junk rework chapter (kind='rewrite', no join_parts, non-null digest)."""
+    return bool(row["kind"] == "rewrite" and row["join_parts"] is None and row["content_digest"] is not None)
+
+
 def layout_changed(conn: db.Connection, series_id: int) -> None:
-    """Rescan a series' open downloads under its changed layout (SPEC "State"; inside the caller's transaction).
+    """Rescan a series' open downloads and reworks under its changed layout (SPEC "State"; inside caller's tx).
 
     Those at convert go back to junk, ready, attempts 0; those waiting at junk become ready. Their scans are stale
     (SCANNED compares the layout) and are kept, so the candidates a needs_human junk chapter waits on stay open. A
-    chapter past convert is published as converted.
+    chapter past convert is published as converted. Cover rewrites and joins are untouched.
     """
     db.require_transaction(conn, "layout_changed")
     conn.execute(
@@ -1146,12 +1141,17 @@ def layout_changed(conn: db.Connection, series_id: int) -> None:
         WHERE series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done' AND took_file""",
         (series_id,),
     )
+    rescan = sql.SQL("series_id = %s AND (kind = 'download' OR {rework})").format(
+        rework=REWORK.format(c=sql.Identifier("chapter"))
+    )
     _back_to_junk(
-        conn, sql.SQL("series_id = %s AND kind = 'download' AND stage = 'convert' AND status <> 'done'"), (series_id,)
+        conn,
+        sql.SQL("{rescan} AND stage = 'convert' AND status <> 'done'").format(rescan=rescan),
+        (series_id,),
     )
     conn.execute(
-        """UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
-        WHERE series_id = %s AND kind = 'download' AND stage = 'junk' AND status = 'waiting'""",
+        sql.SQL("""UPDATE chapter SET status = 'ready', waiting_on = NULL, wait_data = NULL, updated_at = %s
+        WHERE {rescan} AND stage = 'junk' AND status = 'waiting'""").format(rescan=rescan),
         (db.now(conn), series_id),
     )
 
@@ -1486,6 +1486,7 @@ def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Conn
             (DROPPED_BY_PERSON, db.now(conn), chapter_id),
         )
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
+        conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter_id,))
 
 
 def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
@@ -1504,6 +1505,7 @@ def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
     ).fetchall()
     if rows:
         conn.execute("DELETE FROM junk_scan WHERE chapter_id = ANY(%s)", ([r["id"] for r in rows],))
+        conn.execute("DELETE FROM scan WHERE chapter_id = ANY(%s)", ([r["id"] for r in rows],))
     return [r["staged_path"] for r in rows if r["staged_path"]]
 
 
@@ -1607,8 +1609,18 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
             needs_human(ctx.conn, "chapter", chapter["id"], limit_reason)
         if isinstance(outcome, Dropped):
             ctx.conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
+            ctx.conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter["id"],))
         if isinstance(outcome, RECORDED) and outcome.record:
             outcome.record(ctx.conn)
+    if isinstance(outcome, (Done, Waiting, NeedsHuman)) and outcome.after_commit is not None:
+        try:
+            outcome.after_commit()
+        except Exception:
+            log.exception(
+                "chapter %s: after_commit hook failed after %s committed",
+                chapter["id"],
+                type(outcome).__name__,
+            )
     return True
 
 
@@ -1630,11 +1642,19 @@ def _outcome_columns(
     values: tuple[object, ...]
     if isinstance(outcome, Done):
         # a rewrite or a better copy ends at publish: its file's row carries the rest (SPEC "Retroactive updates")
-        last = chapter["stage"] == STAGES[-1] or (
-            chapter["published_file_id"] is not None and chapter["stage"] == "publish"
+        last = (
+            outcome.finish
+            or chapter["stage"] == STAGES[-1]
+            or (chapter["published_file_id"] is not None and chapter["stage"] == "publish")
         )
         stage = chapter["stage"] if last else STAGES[STAGES.index(chapter["stage"]) + 1]
-        set_, values = sql.SQL("stage = %s, status = %s, attempts = 0"), (stage, "done" if last else "ready")
+        if outcome.finish:
+            set_, values = (
+                sql.SQL("stage = %s, status = %s, attempts = 0, last_error = NULL"),
+                (stage, "done"),
+            )
+        else:
+            set_, values = sql.SQL("stage = %s, status = %s, attempts = 0"), (stage, "done" if last else "ready")
     elif isinstance(outcome, Waiting):
         set_, values = (
             sql.SQL("status = 'waiting', waiting_on = %s, wait_data = %s"),

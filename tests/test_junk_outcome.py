@@ -1,0 +1,460 @@
+"""Unit tests for Phase 4.2 `outcome.py` and remembered-cut geometry in `decision_store` / `propose_lookup`."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from manga_pipeline import images
+from manga_pipeline.junk import badges, canvas, decision_store, outcome, propose_lookup, segment
+
+from tests.timing import budget
+
+
+def _make_badge(size: tuple[int, int] = (20, 12), width: int = 200) -> badges.Badge:
+    w, h = size
+    luma = np.full((h, w), 255, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=bool)
+    luma[2 : h - 2, 2 : w - 2] = 20
+    mask[2 : h - 2, 2 : w - 2] = True
+    return badges.Badge(luma=luma, mask=mask, width=width, fill=None, shape=False)
+
+
+def _search_row(
+    dec_id: int,
+    *,
+    determiner: str = "human",
+    geometry: dict[str, object] | None = None,
+    resolves: int | None = None,
+) -> decision_store.DecisionRow:
+    return decision_store.DecisionRow(
+        id=dec_id,
+        series_key="s",
+        nature="junk",
+        determiner=determiner,
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by="search",
+        resolves=resolves,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None if geometry is None else json.dumps(geometry),
+    )
+
+
+def _save_page(tmp_path: Path, name: str, arr: np.ndarray) -> tuple[str, str, tuple[int, int]]:
+    p = tmp_path / name
+    Image.fromarray(arr, "RGB").save(p, "PNG")
+    return str(p), name, (arr.shape[1], arr.shape[0])
+
+
+def _dummy_leaf(uid: int, page: int, rows: tuple[int, int]) -> segment.Unit:
+    return {
+        "id": uid,
+        "kind": "leaf",
+        "rows": rows,
+        "box": (0, rows[0], 200, rows[1]),
+        "pages": [{"page": page, "y0": rows[0], "y1": rows[1]}],
+        "zone": "last",
+        "ground": "own",
+        "signature": f"sig-{uid}",
+        "parent": None,
+        "members": [],
+        "page_index": page,
+        "page_end": None,
+        "seams": [],
+    }
+
+
+def _decisions_with(tpls: list[tuple[decision_store.DecisionRow, str]]) -> decision_store.Decisions:
+    idx = decision_store.Index(
+        [r for r, _ in tpls],
+        [(r.id, "template", kv, None) for r, kv in tpls],
+    )
+    return decision_store.Decisions.of_index(idx, "s")
+
+
+@budget(load="pure")
+def test_parse_search_template_cut_and_validation():
+    badge = _make_badge()
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+    row = _search_row(1, geometry={"kind": "cut", "pad_top": 6, "pad_bottom": 10})
+    tpl = decision_store.parse_search_template(row, raw_kv)
+    assert tpl.kind == "cut"
+    assert tpl.pad_top == 6
+    assert tpl.pad_bottom == 10
+    assert not tpl.infill
+
+    bad_row = _search_row(2, geometry={"kind": "cut", "pad_top": -1, "pad_bottom": 0})
+    with pytest.raises(ValueError, match="pad_top"):
+        decision_store.parse_search_template(bad_row, raw_kv)
+
+    bad_kind = _search_row(3, geometry={"kind": "bogus"})
+    with pytest.raises(ValueError, match="paint"):
+        decision_store.parse_search_template(bad_kind, raw_kv)
+
+    bad_shape_cut = _search_row(4, geometry={"kind": "cut", "shape": True, "pad_top": 2, "pad_bottom": 2})
+    with pytest.raises(ValueError, match="shape"):
+        decision_store.parse_search_template(bad_shape_cut, raw_kv)
+
+
+@budget(load="pure")
+def test_badges_find_bypasses_mark_paint_for_cut_indices():
+    badge = _make_badge(size=(20, 12), width=200)
+    page = np.full((100, 200, 3), 255, dtype=np.uint8)
+    page[42:50, 82:98] = 20
+    finds = badges.find(page, [badge], 200, cut_indices={0})
+    assert len(finds.matches) == 1, "expected cut badge match"
+    # Template has a 2-px white border, so the matched dark rectangle lies strictly inside tight box.
+    tx0, ty0, tx1, ty1 = finds.matches[0].tight
+    assert tx0 <= 80
+    assert ty0 <= 40
+    assert tx1 >= 96
+    assert ty1 >= 48
+
+
+@budget(load="pure")
+def test_paint_mask_covers_search_and_infill_safety():
+    badge = _make_badge((10, 10), 200)
+    full_box = (40, 40, 54, 54)
+    full_mask = images.mask_text(np.ones((14, 14), dtype=bool))
+    assert outcome.paint_mask_covers_search(full_mask, full_box, badge.mask, (42, 42, 52, 52))
+
+    small_mask = images.mask_text(np.zeros((14, 14), dtype=bool))
+    assert not outcome.paint_mask_covers_search(small_mask, full_box, badge.mask, (42, 42, 52, 52))
+
+    plain_rgb = np.full((100, 100, 3), 240, dtype=np.uint8)
+    ok, why, frac, crossings = outcome.infill_safety(plain_rgb, full_box, full_mask)
+    assert ok
+    assert why is None
+    assert frac == 1.0
+    assert crossings == 0
+
+    busy_rgb = plain_rgb.copy()
+    for x in (41, 44, 47, 50):
+        busy_rgb[30:70, x] = 0
+    ok_busy, why_busy, _, crossings_busy = outcome.infill_safety(busy_rgb, full_box, full_mask)
+    assert not ok_busy
+    assert why_busy is not None
+    assert crossings_busy > outcome.INFILL_CROSSINGS_MAX
+
+
+@budget(load="fs")
+def test_outcome_cut_blank_check_and_ml_infill_gate(tmp_path: Path):
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    arr[40:52, 80:100] = 20
+    path, name, sz = _save_page(tmp_path, "001.png", arr)
+    cv = canvas.build_canvas([path], [name], [sz], layout="pages")
+    badge = _make_badge((20, 12), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+
+    cut_row = _search_row(10, geometry={"kind": "cut", "pad_top": 4, "pad_bottom": 4})
+    decisions = _decisions_with([(cut_row, raw_kv)])
+    tpl = next(iter(decisions.search_templates().values()))
+    p_cut: propose_lookup.Placement = {
+        "id": 100,
+        "kind": "placement",
+        "template_id": tpl.template_id,
+        "decision_id": 10,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 40, 100, 52),
+        "box": (80, 40, 100, 52),
+        "rows": (36, 56),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "own",
+        "tpl_kind": "cut",
+        "pad_top": 4,
+        "pad_bottom": 4,
+        "shape": False,
+        "mask": "",
+        "flat": True,
+        "infill": False,
+        "parent": None,
+    }
+    extras = propose_lookup.PageScanExtras((p_cut,), (), (), {})
+    j = propose_lookup.Judgement("junk", "human", 10, "template", "own")
+    res = outcome.resolve(cv, [], extras, {100: j}, outcome.ResolveOptions(decisions=decisions))
+    assert res.resolutions[100].resolution == "removed"
+    assert res.non_repeating_taken == [(36, 56)]
+
+    arr_dirty = arr.copy()
+    arr_dirty[37:55, 10:40] = 0
+    path2, name2, sz2 = _save_page(tmp_path, "002.png", arr_dirty)
+    cv_dirty = canvas.build_canvas([path2], [name2], [sz2], layout="pages")
+    res_dirty = outcome.resolve(cv_dirty, [], extras, {100: j}, outcome.ResolveOptions(decisions=decisions))
+    assert res_dirty.resolutions[100].resolution == "kept"
+    assert res_dirty.kept_notes
+
+    ml_row = _search_row(11, determiner="ml", geometry={"fill": None, "shape": False, "infill": True})
+    ml_dec = _decisions_with([(ml_row, raw_kv)])
+    ml_tpl = next(iter(ml_dec.search_templates().values()))
+    p_box = (78, 38, 102, 54)
+    p_mask = images.mask_text(np.ones((16, 24), dtype=bool))
+    p_infill: propose_lookup.Placement = {
+        **p_cut,
+        "id": 101,
+        "decision_id": 11,
+        "template_id": ml_tpl.template_id,
+        "box": p_box,
+        "ground": "art",
+        "tpl_kind": "paint",
+        "mask": p_mask,
+        "infill": True,
+    }
+    j_ml = propose_lookup.Judgement("junk", "ml", 11, "template", "own")
+    res_ml = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_infill,), (), (), {}),
+        {101: j_ml},
+        outcome.ResolveOptions(decisions=ml_dec),
+    )
+    assert res_ml.resolutions[101].resolution == "kept"
+    assert "ML" in (res_ml.resolutions[101].note or "")
+
+
+@budget(load="fs")
+def test_outcome_contains_junk_cleared_only_by_matching_resolves(tmp_path: Path):
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    arr[40:52, 80:100] = 20
+    path, name, sz = _save_page(tmp_path, "001.png", arr)
+    cv = canvas.build_canvas([path], [name], [sz], layout="pages")
+    badge = _make_badge((20, 12), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+
+    u = _dummy_leaf(1, 0, (20, 80))
+    j_u = propose_lookup.Judgement("contains junk", "human", 50, "signature", "own")
+
+    other_row = _search_row(20, geometry={"kind": "cut", "pad_top": 2, "pad_bottom": 2}, resolves=99)
+    dec_other = _decisions_with([(other_row, raw_kv)])
+    tpl_other = next(iter(dec_other.search_templates().values()))
+    p: propose_lookup.Placement = {
+        "id": 100,
+        "kind": "placement",
+        "template_id": tpl_other.template_id,
+        "decision_id": 20,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 40, 100, 52),
+        "box": (80, 40, 100, 52),
+        "rows": (38, 54),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "own",
+        "tpl_kind": "cut",
+        "pad_top": 2,
+        "pad_bottom": 2,
+        "shape": False,
+        "mask": "",
+        "flat": True,
+        "infill": False,
+        "parent": 1,
+    }
+    j_p = propose_lookup.Judgement("junk", "human", 20, "template", "own")
+    res_other = outcome.resolve(
+        cv,
+        [u],
+        propose_lookup.PageScanExtras((p,), (), (), {}),
+        {1: j_u, 100: j_p},
+        outcome.ResolveOptions(decisions=dec_other),
+    )
+    assert res_other.resolutions[1].resolution == "kept"
+
+    match_row = _search_row(21, geometry={"kind": "cut", "pad_top": 2, "pad_bottom": 2}, resolves=50)
+    dec_match = _decisions_with([(match_row, raw_kv)])
+    tpl_match = next(iter(dec_match.search_templates().values()))
+    p_match: propose_lookup.Placement = {**p, "decision_id": 21, "template_id": tpl_match.template_id}
+    j_pm = propose_lookup.Judgement("junk", "human", 21, "template", "own")
+    res_match = outcome.resolve(
+        cv,
+        [u],
+        propose_lookup.PageScanExtras((p_match,), (), (), {}),
+        {1: j_u, 100: j_pm},
+        outcome.ResolveOptions(decisions=dec_match),
+    )
+    assert res_match.resolutions[1].resolution is None
+    assert res_match.kept_notes == []
+
+    # A straddling placement (rows start before u's rows[0]=20) must NOT clear contains junk.
+    p_straddle: propose_lookup.Placement = {**p_match, "rows": (10, 54)}
+    res_straddle = outcome.resolve(
+        cv,
+        [u],
+        propose_lookup.PageScanExtras((p_straddle,), (), (), {}),
+        {1: j_u, 100: j_pm},
+        outcome.ResolveOptions(decisions=dec_match),
+    )
+    assert res_straddle.resolutions[1].resolution == "kept"
+
+
+@budget(load="fs")
+def test_paint_mask_coverage_skipped_for_plain_enforced_for_art(tmp_path: Path):
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    arr[40:52, 80:100] = 20
+    path, name, sz = _save_page(tmp_path, "001.png", arr)
+    cv = canvas.build_canvas([path], [name], [sz], layout="pages")
+    badge = _make_badge((20, 12), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+
+    # Partial paint mask missing interior badge.mask pixels.
+    partial_box = (78, 38, 102, 54)
+    partial_arr = np.ones((16, 24), dtype=bool)
+    partial_arr[5:9, 5:10] = False
+    partial_mask = images.mask_text(partial_arr)
+    assert not outcome.paint_mask_covers_search(partial_mask, partial_box, badge.mask, (80, 40, 100, 52))
+
+    plain_row = _search_row(30, geometry={"fill": None, "shape": False, "infill": False})
+    art_row = _search_row(31, geometry={"fill": None, "shape": False, "infill": True})
+    dec_plain = _decisions_with([(plain_row, raw_kv)])
+    dec_art = _decisions_with([(art_row, raw_kv)])
+    tpl_plain = next(iter(dec_plain.search_templates().values()))
+    tpl_art = next(iter(dec_art.search_templates().values()))
+
+    p_plain: propose_lookup.Placement = {
+        "id": 200,
+        "kind": "placement",
+        "template_id": tpl_plain.template_id,
+        "decision_id": 30,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 40, 100, 52),
+        "box": partial_box,
+        "rows": (40, 52),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "plain",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": partial_mask,
+        "flat": True,
+        "infill": False,
+        "parent": None,
+    }
+    p_art: propose_lookup.Placement = {
+        **p_plain,
+        "id": 201,
+        "template_id": tpl_art.template_id,
+        "decision_id": 31,
+        "ring_frac": 0.5,
+        "ground": "art",
+        "infill": True,
+    }
+    j_plain = propose_lookup.Judgement("junk", "human", 30, "template", "own")
+    j_art = propose_lookup.Judgement("junk", "human", 31, "template", "own")
+
+    res_plain = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_plain,), (), (), {}),
+        {200: j_plain},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    res_art = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_art,), (), (), {}),
+        {201: j_art},
+        outcome.ResolveOptions(decisions=dec_art),
+    )
+    assert res_plain.resolutions[200].resolution == "blanked"
+    assert res_art.resolutions[201].resolution == "kept"
+    assert res_art.resolutions[201].note == "paint mask does not cover search mask"
+
+
+@budget(load="fs")
+def test_decision_4_10_mask_source_gates_stored_plain_masks(tmp_path: Path):
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    arr[40:52, 80:100] = 20
+    path, name, sz = _save_page(tmp_path, "001.png", arr)
+    cv = canvas.build_canvas([path], [name], [sz], layout="pages")
+    badge = _make_badge((20, 12), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+
+    partial_box = (78, 38, 102, 54)
+    partial_arr = np.ones((16, 24), dtype=bool)
+    partial_arr[5:9, 5:10] = False
+    partial_mask = images.mask_text(partial_arr)
+    full_mask = images.mask_text(np.ones((16, 24), dtype=bool))
+
+    plain_row = _search_row(32, geometry={"fill": None, "shape": False, "infill": False})
+    dec_plain = _decisions_with([(plain_row, raw_kv)])
+    tpl_plain = next(iter(dec_plain.search_templates().values()))
+
+    base_p: propose_lookup.Placement = {
+        "id": 300,
+        "kind": "placement",
+        "template_id": tpl_plain.template_id,
+        "decision_id": 32,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 40, 100, 52),
+        "box": partial_box,
+        "rows": (40, 52),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "plain",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": partial_mask,
+        "flat": True,
+        "infill": False,
+        "parent": None,
+    }
+    j = propose_lookup.Judgement("junk", "human", 32, "template", "own")
+
+    # Omitted mask_source defaults to "adaptive" (exempt).
+    r_omitted = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((base_p,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_omitted.resolutions[300].resolution == "blanked"
+
+    # Explicit "adaptive" stays exempt.
+    p_adaptive: propose_lookup.Placement = {**base_p, "mask_source": "adaptive"}
+    r_adaptive = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_adaptive,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_adaptive.resolutions[300].resolution == "blanked"
+
+    # Explicit "stored" with non-covering mask is kept.
+    p_stored_bad: propose_lookup.Placement = {**base_p, "mask_source": "stored"}
+    r_bad = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_stored_bad,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_bad.resolutions[300].resolution == "kept"
+    assert r_bad.resolutions[300].note == "paint mask does not cover search mask"
+
+    # Explicit "stored" with covering mask is blanked.
+    p_stored_ok: propose_lookup.Placement = {**base_p, "mask": full_mask, "mask_source": "stored"}
+    r_ok = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_stored_ok,), (), (), {}),
+        {300: j},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert r_ok.resolutions[300].resolution == "blanked"

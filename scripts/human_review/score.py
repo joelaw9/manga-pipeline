@@ -1,15 +1,12 @@
-"""The review tool's ML scores (plan human-review, Plan B, Design "Scoring"; step 1b).
+"""The review tool's ML scores v3 (SPEC "Junk decisions").
 
-<paths.review>/ml_scores.json holds 1 model's scores by unit id: {model_id, trained_at, keep_threshold, junk_threshold,
-scores: {unit id: Entry}}. The Scorer is its 1 writer: each pass scores every active decision's unit of a kind the
-model scores (ml_features.KINDS) whose image (image_of) has no score from that image yet; a file of another model is
-dropped whole at start. A recovery scores its unit at once (rescore).
+`<paths.review>/ml_scores.json` holds 1 model's scores by unit id:
+`{model_id, trained_at, keep_threshold, junk_threshold, scores: {unit id: Entry}}`.
+`Scorer` is its 1 writer: each pass scores every active `signature`-keyed decision whose image (`image_of`) has no score
+from that image yet; a file of another model is dropped whole at start. A recovery scores its unit at once (`rescore`).
 
-A unit is scored as serving's head scores (ml_scorer.head_row, head_probs) over the inputs training reads from a unit
-folder (train_junk_ml.prep_row): unit.png as it is and info.json's position, text, removed ranges, chapters and reason.
-Its embedding is the bank's row when the decision has one (float16, as training's), else its own CLIP run (float32,
-1 image per run, as serving's: ml_scorer.embed). A rewrite --decide row's 7 context features are unknown (-1), as
-training holds them. The bundle's sessions are ml_scorer.open_bundle's: 1 onnxruntime thread each.
+Reads `decision`, `decision_key`, and `embedding` directly (zero legacy `store` / `candidates` imports) and builds v3
+features identically to `scripts/train_junk_ml.py` (`ml_features.FEATURE_VERSION == 3`).
 """
 
 import json
@@ -17,7 +14,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple, NotRequired, TypedDict, TypeIs
 
@@ -25,42 +22,57 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import config, db, page_crop, page_removal, strip_cut
-from manga_pipeline.junk import candidates, ml_features, ml_scorer, ocr, store
+from manga_pipeline import config, db
+from manga_pipeline.junk import decision_store, ml_features, ml_scorer, ocr, propose, question_store
 from scripts.human_review import refresh
 
 log = logging.getLogger("manga_pipeline.human_review.score")
 
 FILE = "ml_scores.json"
-PASS_MIN = 15  # minutes between passes
-BATCH = 64  # units per CLIP and head run
-WRITE_S = 60  # a pass writes the file at most this often, and at its end
-PLACES = 5  # a stored linear probe's decimals (the head's probability is stored whole: verdicts are made on it)
-# junk_decision.source of a rewrite's --decide: training holds its 7 context features unknown (train_junk_ml)
-REWRITE_SOURCES = (page_crop.SOURCE, page_removal.SOURCE, strip_cut.SOURCE)
-RECOVERED = "recovered"  # the image source of a unit recovered into <paths.review>/recovered/<unit id>/
+PASS_MIN = 15
+BATCH = 64
+WRITE_S = 60
+PLACES = 5
+REWRITE_SOURCES = ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip")
+RECOVERED = "recovered"
 ROWS = db.sql.SQL(
-    "SELECT id, series_key, kind, key, md5(key) AS digest, source, images FROM junk_decision"
-    " WHERE kind = ANY(%s) AND {} ORDER BY id"
-).format(store.ACTIVE)  # the kinds the model scores: a frame's long key is never read
+    "SELECT DISTINCT ON (d.id) d.id, d.series_key, d.nature, d.command, d.images,"
+    " dk.key_kind, dk.key_value, md5(dk.key_value) AS digest"
+    " FROM decision d JOIN decision_key dk ON dk.decision_id = d.id AND dk.series_key = d.series_key AND dk.active"
+    " WHERE d.{} AND dk.key_kind = 'signature' ORDER BY d.id, dk.key_value"
+).format(decision_store.ACTIVE)
 UNIT_ROW = db.sql.SQL(
-    "SELECT id, series_key, kind, key, md5(key) AS digest, source, images FROM junk_decision"
-    " WHERE series_key = %s AND kind = %s AND md5(key) = %s AND {}"
-).format(store.ACTIVE)
+    "SELECT DISTINCT ON (d.id) d.id, d.series_key, d.nature, d.command, d.images,"
+    " dk.key_kind, dk.key_value, md5(dk.key_value) AS digest"
+    " FROM decision d JOIN decision_key dk ON dk.decision_id = d.id AND dk.series_key = d.series_key AND dk.active"
+    " WHERE d.series_key = %s AND dk.key_kind = %s AND md5(dk.key_value) = %s"
+    " AND dk.key_kind = 'signature' AND d.{} ORDER BY d.id, dk.key_value"
+).format(decision_store.ACTIVE)
+
+# LEGACY: isolated mapping for pre-redesign `info.json` (`kind` / `position.where`).
+_LEGACY_KIND_MAP: dict[str, str] = {"block": "block", "probe": "block", "band": "page_end", "page": "leaf"}
+_LEGACY_WHERE_MAP: dict[str, tuple[str, str | None]] = {
+    "first": ("first", None),
+    "last": ("last", None),
+    "top": ("body", "top"),
+    "bottom": ("body", "bottom"),
+    "body": ("body", None),
+}
+_ROWS_PAIR_LEN = 2
 
 
 class Entry(TypedDict):
-    """1 unit's score: the image it was made from, and its probabilities and gate, or why it could not be scored."""
+    """1 unit's score: the image source and its probabilities/gate, or error."""
 
-    source: str  # "own:<images>", "twin:<images>" or "recovered"
-    prob: NotRequired[float]  # the head's junk probability
-    lin: NotRequired[float]  # the CLIP linear probe's
-    gate: NotRequired[bool]  # whether serving's gate would score it (ml_features.scorable)
+    source: str
+    prob: NotRequired[float]
+    lin: NotRequired[float]
+    gate: NotRequired[bool]
     error: NotRequired[str]
 
 
 class Meta(TypedDict):
-    """The model the scores are of."""
+    """The model metadata header of `ml_scores.json`."""
 
     model_id: str
     trained_at: str
@@ -69,18 +81,18 @@ class Meta(TypedDict):
 
 
 class ScoresError(ValueError):
-    """The scores file is not a scores file."""
+    """The scores file is not a valid scores file."""
 
 
 class Found(NamedTuple):
-    """A unit's image: where it comes from (Entry.source) and its folder (unit.png, info.json)."""
+    """A unit's image: source label and folder path."""
 
     source: str
     folder: Path
 
 
 class Job(NamedTuple):
-    """1 unit to score: its id, active decision row and image."""
+    """1 unit to score: its id, active decision row, and image."""
 
     uid: str
     row: db.Row
@@ -88,81 +100,205 @@ class Job(NamedTuple):
 
 
 class Model(NamedTuple):
-    """What a pass scores with: the bundle, the embedding bank of its CLIP, the store index and the word lists."""
+    """What a pass scores with: bundle, embedding bank, decision index, and word lists."""
 
     bundle: ml_scorer.Bundle
-    bank: store.EmbeddingBank
-    decisions: store.Index  # the store index (phash features)
+    bank: decision_store.EmbeddingBank
+    decisions: decision_store.Index
     words: ocr.WordLists
 
 
 class Inputs(NamedTuple):
-    """What training reads of a unit folder (train_junk_ml.prep_row)."""
+    """v3 inputs read from a unit folder (`unit.png` and optional `info.json`)."""
 
     rgb: NDArray[np.uint8]
-    where: str
+    unit_kind: str
+    zone: str
+    page_end: str | None
     text: str
     rows: tuple[int, int] | None
     height: int | None
+    unit_height: int
     removed: tuple[tuple[int, int], ...]
     chapters: int | None
-    rest: bool
-    has_info: bool  # info.json was read
+    has_info: bool
 
 
 def kept(root: Path, name: str) -> Path | None:
-    """Return a decision's kept images folder (decided/<name>, else the candidate folder <name>), None when neither."""
-    for base in (root / candidates.DECIDED, root):
-        folder = (base / name).resolve()
-        if folder.is_relative_to(base.resolve()) and (folder / "unit.png").is_file():
-            return folder
+    """Return a decision's kept images folder (`decided/<name>` or `<name>`), or None."""
+    for base in (root / question_store.DECIDED, root):
+        dest = (base / name).resolve()
+        if dest.is_relative_to(base.resolve()) and (dest / "unit.png").is_file():
+            return dest
     return None
 
 
 def image_of(root: Path, recovered: Path, row_images: str | None, twin: str | None, uid: str) -> Found | None:
-    """Return the image a unit shows: its decision's kept images, else its twin's, else a recovered one; None: none."""
+    """Return the image a unit shows: its own kept images, else its twin's, else a recovered one."""
     for label, name in (("own", row_images), ("twin", twin)):
-        folder = kept(root, name) if name else None
-        if folder is not None:
-            return Found(f"{label}:{name}", folder)
-    folder = recovered / uid
-    return Found(RECOVERED, folder) if (folder / "unit.png").is_file() else None
+        dest = kept(root, name) if name else None
+        if dest is not None:
+            return Found(f"{label}:{name}", dest)
+    dest = recovered / uid
+    return Found(RECOVERED, dest) if (dest / "unit.png").is_file() else None
 
 
-def read_inputs(folder: Path) -> Inputs:
-    """Return a unit folder's inputs as training reads them; OSError or ValueError for an unreadable one."""
-    with Image.open(folder / "unit.png") as im:
-        rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-    try:  # as training: an info.json that does not parse is none
-        info = candidates.read_info(folder) if (folder / "info.json").is_file() else None
-    except (OSError, ValueError):
-        info = None
-    if info is None:
-        return Inputs(rgb, "", "", None, None, (), None, rest=False, has_info=False)
-    pos = info.get("position")
-    stored = pos.get("rows") if pos is not None else None
-    try:
-        removed = tuple((int(e["start"]), int(e["end"])) for e in info.get("removed") or ())
-        chapters = int(info.get("chapters", -1))
-        height = int(pos.get("height", -1)) if pos is not None else -1
-    except (KeyError, TypeError, ValueError) as e:
-        msg = f"{folder / 'info.json'}: malformed field ({e!r})"
-        raise ValueError(msg) from e
+def stale(held: Entry | None, source: str) -> bool:
+    """Whether a unit showing `source` needs scoring."""
+    return held is None or "error" in held or held["source"] != source
+
+
+def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
+    return isinstance(value, dict)
+
+
+def _is_obj_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
+def _int_or_none(val: object) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float, str)):
+        return int(val)
+    return None
+
+
+def _parse_removed(raw_val: object, path: Path) -> tuple[tuple[int, int], ...]:
+    if not raw_val:
+        return ()
+    if not _is_obj_list(raw_val):
+        msg = f"{path}: removed must be a list"
+        raise ValueError(msg)
+    out: list[tuple[int, int]] = []
+    for entry in raw_val:
+        if not _is_obj_dict(entry):
+            msg = f"{path}: removed entry must be an object"
+            raise ValueError(msg)
+        s = _int_or_none(entry.get("start"))
+        e = _int_or_none(entry.get("end"))
+        if s is None or e is None:
+            msg = f"{path}: removed entry missing start/end"
+            raise ValueError(msg)
+        out.append((s, e))
+    return tuple(out)
+
+
+def _block_rows_height(
+    unit_kind: str,
+    pos: Mapping[object, object] | None,
+) -> tuple[tuple[int, int] | None, int | None]:
+    """D6.2: store canvas `rows` and `height` ONLY on `block` units."""
+    if unit_kind != "block" or pos is None:
+        return None, None
+    rows: tuple[int, int] | None = None
+    stored = pos.get("rows")
+    if _is_obj_list(stored) and len(stored) >= _ROWS_PAIR_LEN:
+        r0 = _int_or_none(stored[0])
+        r1 = _int_or_none(stored[1])
+        if r0 is not None and r1 is not None:
+            rows = (r0, r1)
+    h = _int_or_none(pos.get("height"))
+    return rows, h if (h is not None and h > 0) else None
+
+
+# LEGACY: isolated parser for pre-redesign `info.json` (`kind` / `position.where`).
+def _parse_legacy_info(raw: Mapping[object, object], path: Path, rgb: NDArray[np.uint8]) -> Inputs:
+    raw_kind = str(raw.get("kind") or "")
+    unit_kind = _LEGACY_KIND_MAP.get(raw_kind, raw_kind)
+    pos_raw = raw.get("position")
+    pos = pos_raw if _is_obj_dict(pos_raw) else None
+    where = str(pos.get("where") or "").lower() if pos is not None else ""
+    zone, page_end = _LEGACY_WHERE_MAP.get(where, ("body", None))
+    rows, height = _block_rows_height(unit_kind, pos)
+    chapters = _int_or_none(raw.get("chapters"))
     return Inputs(
-        rgb,
-        str(pos.get("where", "")) if pos is not None else "",
-        str(info.get("text") or ""),
-        (int(stored[0]), int(stored[1])) if stored else None,
-        height if height > 0 else None,
-        removed,
-        chapters if chapters >= 0 else None,
-        rest=candidates.REST_REASON in str(info.get("reason") or ""),
+        rgb=rgb,
+        unit_kind=unit_kind,
+        zone=zone,
+        page_end=page_end,
+        text=str(raw.get("text") or ""),
+        rows=rows,
+        height=height,
+        unit_height=-1,
+        removed=_parse_removed(raw.get("removed"), path),
+        chapters=chapters if (chapters is not None and chapters >= 0) else None,
         has_info=True,
     )
 
 
+def _parse_redesigned_info(raw: Mapping[object, object], path: Path, rgb: NDArray[np.uint8]) -> Inputs:
+    unit_kind = str(raw.get("unit_kind") or "block")
+    zone = str(raw.get("zone") or "body")
+    pe_raw = raw.get("page_end")
+    page_end = str(pe_raw) if isinstance(pe_raw, str) and pe_raw else None
+    pos_raw = raw.get("position")
+    pos = pos_raw if _is_obj_dict(pos_raw) else None
+    rows, height = _block_rows_height(unit_kind, pos)
+    uh = _int_or_none(raw.get("unit_height"))
+    chapters = _int_or_none(raw.get("chapters"))
+    return Inputs(
+        rgb=rgb,
+        unit_kind=unit_kind,
+        zone=zone,
+        page_end=page_end,
+        text=str(raw.get("text") or ""),
+        rows=rows,
+        height=height,
+        unit_height=uh if uh is not None else -1,
+        removed=_parse_removed(raw.get("removed"), path),
+        chapters=chapters if (chapters is not None and chapters >= 0) else None,
+        has_info=True,
+    )
+
+
+def read_inputs(folder: Path) -> Inputs:
+    """Return a unit folder's v3 inputs (`unit.png` and optional `info.json`); OSError/ValueError on bad image."""
+    with Image.open(folder / "unit.png") as im:
+        rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+    info_path = folder / "info.json"
+    if not info_path.is_file():
+        return Inputs(rgb, "block", "body", None, "", None, None, -1, (), None, has_info=False)
+    try:
+        raw: object = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return Inputs(rgb, "block", "body", None, "", None, None, -1, (), None, has_info=False)
+    if not _is_obj_dict(raw):
+        return Inputs(rgb, "block", "body", None, "", None, None, -1, (), None, has_info=False)
+    if "unit_kind" in raw:
+        return _parse_redesigned_info(raw, info_path, rgb)
+    return _parse_legacy_info(raw, info_path, rgb)
+
+
+def _banked(job: Job, bank_row: dict[int, int]) -> bool:
+    return job.image.source.startswith("own:") and int(job.row["id"]) in bank_row
+
+
+def _row(model: Model, job: Job, inp: Inputs, lin: float, knn: NDArray[np.float32]) -> NDArray[np.float32]:
+    row = job.row
+    phash = ml_features.phash_features(str(row["key_value"]), str(row["series_key"]), model.decisions)
+    tab = ml_features.tabular_vector(
+        ml_features.TabularInput(
+            unit_kind=inp.unit_kind,
+            pix=ml_features.pixels(inp.rgb),
+            zone=inp.zone,
+            page_end=inp.page_end,
+            text=inp.text,
+            phash=phash,
+            has_info=inp.has_info,
+        ),
+        model.words,
+    )
+    ctx = (
+        np.full(ml_features.CONTEXT_DIM, -1.0, dtype=np.float32)
+        if row["command"] in REWRITE_SOURCES
+        else ml_features.context_vector(inp.rows, inp.height, inp.removed, inp.chapters, inp.text)
+    )
+    return ml_scorer.head_row(tab, lin, knn, ctx, ml_features.text_score(inp.text, model.bundle.text))
+
+
 def score_jobs(model: Model, jobs: Sequence[Job]) -> dict[str, Entry]:
-    """Return each job's score (an unreadable image: its error)."""
+    """Score `jobs` using v3 features, reusing bank embeddings when available (1 image per CLIP run otherwise)."""
     out: dict[str, Entry] = {}
     ready: list[tuple[Job, Inputs]] = []
     for job in jobs:
@@ -174,65 +310,29 @@ def score_jobs(model: Model, jobs: Sequence[Job]) -> dict[str, Entry]:
         return out
     bundle, bank = model.bundle, model.bank
     bank_row = {int(i): n for n, i in enumerate(bank.ids.tolist())}
-    embs = np.zeros((len(ready), bank.matrix.shape[1]), dtype=np.float32)
+    embs = np.zeros((len(ready), bundle.lin_w.shape[0]), dtype=np.float32)
     fresh = [n for n, (job, _) in enumerate(ready) if not _banked(job, bank_row)]
     for n, (job, _) in enumerate(ready):
         if n not in fresh:
-            embs[n] = bank.matrix[bank_row[job.row["id"]]]
+            embs[n] = bank.matrix[bank_row[int(job.row["id"])]]
     if fresh:
-        embs[fresh] = np.stack([ml_scorer.embed(bundle, ready[n][1].rgb) for n in fresh])  # 1 per run
-    codes = np.array([bank.code_of.get(job.row["series_key"], -1) for job, _ in ready], dtype=np.int64)
+        embs[fresh] = np.stack([ml_scorer.embed(bundle, ready[n][1].rgb) for n in fresh])
+    codes = np.array([bank.code_of.get(str(job.row["series_key"]), -1) for job, _ in ready], dtype=np.int64)
     knn = ml_features.knn_matrix(embs, codes, bank.matrix, bank.y, bank.codes)
     lins = [ml_scorer.lin_prob(embs[n], bundle.lin_w, bundle.lin_b) for n in range(len(ready))]
     rows = np.stack([_row(model, job, inp, lins[n], knn[n]) for n, (job, inp) in enumerate(ready)])
     probs = ml_scorer.head_probs(bundle, rows)
     for n, (job, inp) in enumerate(ready):
-        span = inp.rows[1] - inp.rows[0] if inp.rows is not None else None
+        norm_h: int | None = None
+        if inp.unit_kind == "block":
+            norm_h = inp.unit_height if inp.unit_height > 0 else propose.norm_height(inp.rgb.shape[0], inp.rgb.shape[1])
         out[job.uid] = Entry(
             source=job.image.source,
             prob=float(probs[n]),
             lin=round(lins[n], PLACES),
-            gate=ml_features.scorable(job.row["kind"], span, rest=inp.rest),
+            gate=ml_features.scorable(inp.unit_kind, norm_h),
         )
     return out
-
-
-def stale(held: Entry | None, source: str) -> bool:
-    """Whether a unit showing the image source needs scoring: no score, a failed one, or one of another image."""
-    return held is None or "error" in held or held["source"] != source
-
-
-def _banked(job: Job, bank_row: dict[int, int]) -> bool:
-    """Whether the job's image is its own decision's kept images and the bank holds their embedding."""
-    return job.image.source.startswith("own:") and job.row["id"] in bank_row
-
-
-def _row(model: Model, job: Job, inp: Inputs, lin: float, knn: NDArray[np.float32]) -> NDArray[np.float32]:
-    """Return 1 job's head input."""
-    row = job.row
-    phash = ml_features.phash_features(row["kind"], row["key"], row["series_key"], model.decisions)
-    tab = ml_features.tabular_vector(
-        ml_features.TabularInput(
-            kind=row["kind"],
-            pix=ml_features.pixels(inp.rgb),
-            where=inp.where,
-            is_joined=False,  # as training: no decided info.json holds a join
-            text=inp.text,
-            phash=phash,
-            has_info=inp.has_info,
-        ),
-        model.words,
-    )
-    ctx = (
-        np.full(ml_features.CONTEXT_DIM, -1.0, dtype=np.float32)
-        if row["source"] in REWRITE_SOURCES
-        else ml_features.context_vector(inp.rows, inp.height, inp.removed, inp.chapters, inp.text)
-    )
-    return ml_scorer.head_row(tab, lin, knn, ctx, ml_features.text_score(inp.text, model.bundle.text))
-
-
-def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
-    return isinstance(value, dict)
 
 
 SCORE_FIELDS: frozenset[str] = frozenset(("source", "prob", "lin", "gate"))
@@ -240,7 +340,6 @@ ERROR_FIELDS: frozenset[str] = frozenset(("source", "error"))
 
 
 def _entry(uid: str, raw: object) -> Entry:
-    """Return 1 stored score checked; ScoresError naming the unit otherwise."""
     fields = {str(k): v for k, v in raw.items()} if _is_obj_dict(raw) else {}
     source, prob, lin, gate, error = (fields.get(k) for k in ("source", "prob", "lin", "gate", "error"))
     if fields.keys() == ERROR_FIELDS and isinstance(source, str) and isinstance(error, str):
@@ -258,10 +357,7 @@ def _entry(uid: str, raw: object) -> Entry:
 
 
 def read(path: Path, model_id: str) -> dict[str, Entry]:
-    """Return the scores of model_id in a scores file: {} when it does not exist or holds another model's.
-
-    ScoresError for a file that is not a scores file.
-    """
+    """Return scores for `model_id` from `path` ({} when missing or another model)."""
     try:
         raw: object = json.loads(path.read_bytes())
     except FileNotFoundError:
@@ -274,19 +370,19 @@ def read(path: Path, model_id: str) -> dict[str, Entry]:
         raise ScoresError(msg)
     scores = raw["scores"]
     if raw["model_id"] != model_id or not _is_obj_dict(scores):
-        return {}  # another model's scores: dropped whole
+        return {}
     return {str(u): _entry(str(u), e) for u, e in scores.items()}
 
 
 def write(path: Path, meta: Meta, scores: dict[str, Entry]) -> None:
-    """Replace the scores file with meta and scores, through a .part in the same folder."""
+    """Replace `path` with `meta` and `scores` atomically via `.part`."""
     part = path.with_name(f"{path.name}.{os.getpid()}.part")
     part.write_text(json.dumps({**meta, "scores": scores}, ensure_ascii=False), encoding="utf-8")
     part.replace(path)
 
 
 def meta_of(bundle: ml_scorer.Bundle) -> Meta:
-    """Return the scores file's header of a bundle."""
+    """Return the scores file header for `bundle`."""
     m = bundle.manifest
     return Meta(
         model_id=m["model_id"],
@@ -297,45 +393,44 @@ def meta_of(bundle: ml_scorer.Bundle) -> Meta:
 
 
 class State(NamedTuple):
-    """What the page shows of the scorer: its model, whether a whole pass ended, and the last error."""
+    """Scorer status displayed by the review UI."""
 
-    meta: Meta | None  # None: the bundle is not loaded yet, or junk.ml_model is empty (off)
+    meta: Meta | None
     off: bool
     done: bool
     error: str
 
 
 class Scorer:
-    """The scoring thread and the 1 writer of <paths.review>/ml_scores.json."""
+    """The scoring thread and the 1 writer of `<paths.review>/ml_scores.json`."""
 
-    def __init__(self, cfg: config.Config, review: Path, twins: Callable[[], dict[refresh.Unit, str]]) -> None:
-        """Score cfg's units into review; twins: the last refresh's twin images by unit."""
+    def __init__(self, cfg: config.Config, review: Path, twins: Callable[[], dict[int, str]]) -> None:
+        """Initialize scorer state; validates existing scores file when `junk.ml_model` is set."""
         self.cfg = cfg
         self.path = review / FILE
         self._recovered = review / RECOVERED
         self._root = config.abs_path(cfg["paths"]["candidates"])
         self._twins = twins
-        self._lock = threading.Lock()  # 1 scoring at a time; guards _scores, _model and the file
+        self._lock = threading.Lock()
         self._scores: dict[str, Entry] = {}
         self._model: Model | None = None
         self._meta: Meta | None = None
         self._off = ml_scorer.bundle_dir(cfg) is None
         self._done = False
         self._error = ""
-        if not self._off:  # checked at start: a broken file refuses the server (ScoresError)
-            read(self.path, cfg["junk"]["ml_model"].strip())
+        if not self._off:
+            self._scores = read(self.path, cfg["junk"]["ml_model"].strip())
 
     def scores(self) -> dict[str, Entry]:
-        """Return a copy of every score."""
+        """Return a copy of stored scores."""
         with self._lock:
             return dict(self._scores)
 
     def state(self) -> State:
-        """Return the scorer's state."""
+        """Return the scorer's current state."""
         return State(self._meta, self._off, self._done, self._error)
 
     def _load(self) -> tuple[Model, Meta]:
-        """Return the pass's model and its meta: the bundle (loaded once), and the bank and index read now."""
         if self._model is None or self._meta is None:
             folder = ml_scorer.bundle_dir(self.cfg)
             if folder is None:
@@ -343,25 +438,22 @@ class Scorer:
                 raise RuntimeError(msg)
             bundle = ml_scorer.open_bundle(folder, self.cfg["junk"]["ml_model"].strip())
             meta = meta_of(bundle)
-            self._scores = read(self.path, meta["model_id"])
         else:
             bundle, meta = self._model.bundle, self._meta
         with db.read_only_snapshot(self.cfg) as conn:
-            index = store.index(conn)
-            bank = store.embeddings(conn, bundle.manifest["clip_sha256"])
-        self._model, self._meta = Model(bundle, bank, index, ocr.word_lists(self.cfg["junk"])), meta
+            idx = decision_store.index(conn)
+            bank = decision_store.embeddings(conn, bundle.manifest["clip_sha256"])
+        self._model, self._meta = Model(bundle, bank, idx, ocr.word_lists(self.cfg["junk"])), meta
         return self._model, meta
 
     def _jobs(self, rows: Sequence[db.Row], *, redo: bool) -> list[Job]:
-        """Return the jobs of rows whose unit shows an image needing a score (stale); every one: redo."""
         twins = self._twins()
         jobs: list[Job] = []
         for r in rows:
-            if r["kind"] not in ml_features.KINDS:
-                continue
-            unit: refresh.Unit = (r["series_key"], r["kind"], r["digest"])
+            did = int(r["id"])
+            unit = refresh.unit_key(str(r["series_key"]), r["key_kind"], str(r["digest"]), did)
             uid = refresh.unit_id(unit)
-            found = image_of(self._root, self._recovered, r["images"], twins.get(unit), uid)
+            found = image_of(self._root, self._recovered, r["images"], twins.get(did), uid)
             if found is None:
                 continue
             if redo or stale(self._scores.get(uid), found.source):
@@ -369,11 +461,13 @@ class Scorer:
         return jobs
 
     def once(self) -> int:
-        """Score every unit with no score from the image it shows; return how many were scored."""
+        """Score every active `signature` decision lacking a fresh score; return count scored."""
+        if self._off:
+            return 0
         with self._lock:
             model, meta = self._load()
         with db.read_only_snapshot(self.cfg) as conn:
-            rows = conn.execute(ROWS, (list(ml_features.KINDS),)).fetchall()
+            rows = conn.execute(ROWS).fetchall()
         with self._lock:
             jobs = self._jobs(rows, redo=False)
         written = time.monotonic()
@@ -389,12 +483,14 @@ class Scorer:
         return len(jobs)
 
     def rescore(self, unit: refresh.Unit) -> Entry | None:
-        """Score 1 unit again now (after its recovery); None when it has no active decision or shows no image."""
+        """Score 1 unit immediately (after recovery); None when off, non-signature, inactive, or imageless."""
+        if self._off or unit[1] != "signature":
+            return None
         with db.read_only_snapshot(self.cfg) as conn:
             rows = conn.execute(UNIT_ROW, unit).fetchall()
         with self._lock:
             model, meta = self._load() if self._model is None else (self._model, self._meta)
-            if meta is None:  # _load sets both
+            if meta is None:
                 return None
             jobs = self._jobs(rows, redo=True)
             if not jobs:
@@ -405,7 +501,7 @@ class Scorer:
             return done[jobs[0].uid]
 
     def run(self) -> None:
-        """Score at once, then every PASS_MIN; a failed pass is logged and shown, the scores kept."""
+        """Score immediately, then every `PASS_MIN` minutes; failures keep prior scores."""
         if self._off:
             return
         while True:

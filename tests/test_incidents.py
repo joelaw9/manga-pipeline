@@ -157,6 +157,20 @@ def test_junk_review_s_stall_is_reported(cfg, discord):
 
 
 @budget(load="db")
+def test_junk_resolve_stall_and_error_are_reported(cfg, discord):
+    stamp = succeeded(cfg, "junk-resolve", 48)
+    watch(cfg)
+    assert discord.posts == [stall("junk-resolve", stamp)]
+    discord.posts.clear()
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        workflow.set_meta(conn, "junk-resolve.last_success", ago(conn, 1))
+        workflow.set_meta(conn, "junk-resolve.last_result", "error: claude exited 1")
+    watch(cfg)
+    last_ok = rows(cfg, "SELECT value FROM meta WHERE key = 'junk-resolve.last_success'")[0][0]
+    assert discord.posts == [f"junk-resolve failing (last success: {last_ok}) -> {incidents.RESOLVE_FIX}"]
+
+
+@budget(load="db")
 def test_a_part_that_never_succeeded_is_reported_once_first_start_is_over_24h_old(cfg, discord):
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         first = ago(conn, 50)
@@ -451,9 +465,9 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
         with db.transaction(conn):
             workflow.set_meta(conn, "junk-review.last_result", "ok")
             conn.execute(
-                """INSERT INTO junk_candidate (
-                    series_key, kind, key, folder, reason, review_open, created_at
-                ) VALUES ('alpha', 'block', 'k1', 'f1', 'r', 1, '2026-01-01')"""
+                """INSERT INTO question (
+                    series_key, key_kind, key_value, folder, reasons, review_open, created_at
+                ) VALUES ('alpha', 'signature', 'k1', 'f1', '["r"]', 1, '2026-01-01')"""
             )
         with pytest.raises(workflow.Refused, match="open review"):
             state.retire_owner(conn, "junk-review")

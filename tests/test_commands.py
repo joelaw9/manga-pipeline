@@ -26,7 +26,7 @@ from tests.world import World, cbz
 if sys.platform == "win32":
     import _winapi
 
-PARTS = ("intake", "process", "export", "junk-review")
+PARTS = ("intake", "process", "export", "junk-review", "junk-resolve")
 
 
 def main(tmp_path, cfg, *argv):
@@ -313,7 +313,7 @@ def test_junk_review_on_a_missing_database_exits_4_and_creates_none(tmp_path, mi
         ["junk", "decide", "1", "junk"],
         ["junk", "rows"],
         ["junk", "row", "1"],
-        ["junk", "redecide", "1", "keep"],
+        ["junk", "redecide", "1", "content"],
         ["junk", "undo", "1"],
         ["junk", "backup", "backups"],
         ["junk", "offer", "1", "3"],
@@ -647,12 +647,28 @@ def test_retry_at_publish_with_lost_staged_file_refused_when_publish_already_hap
                     (lib_rel, staged_rel, pf_id),
                 )
             elif reason_case == "junk-chapter-replace":
-                conn.execute("UPDATE published_file SET junk_chapter = %s WHERE id = %s", (cid, pf_id))
+                did = one(
+                    conn,
+                    """INSERT INTO dossier (series_key, chapter_id, content_digest, decided_at, rounds, units,
+                        proposals, natures, resolutions, segment_version, ocr_version, document)
+                    VALUES ('S', %s, 'd', '2026-01-01T00:00:00Z', 1, 0, 0, '{}', '{}', 1, 'v', '{"version":1,"ops":[]}')
+                    RETURNING id""",
+                    (cid,),
+                )
+                conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, pf_id))
             elif reason_case == "new-file-published":
+                did = one(
+                    conn,
+                    """INSERT INTO dossier (series_key, chapter_id, content_digest, decided_at, rounds, units,
+                        proposals, natures, resolutions, segment_version, ocr_version, document)
+                    VALUES ('S', %s, 'd', '2026-01-01T00:00:00Z', 1, 0, 0, '{}', '{}', 1, 'v', '{"version":1,"ops":[]}')
+                    RETURNING id""",
+                    (cid,),
+                )
                 conn.execute(
-                    """INSERT INTO published_file (library_path, series_id, identity, state, origin, junk_chapter)
+                    """INSERT INTO published_file (library_path, series_id, identity, state, origin, junk_dossier)
                     VALUES (%s, %s, '["", null, "", "1", ""]', 'unconfirmed', 'pipeline', %s)""",
-                    (lib_rel, sid, cid),
+                    (lib_rel, sid, did),
                 )
     before = rows(cfg, "SELECT stage, status, staged_path FROM chapter WHERE id = %s", cid)
     assert main(tmp_path, cfg, "retry", str(cid)) == 2, f"{reason_case}: must refuse when publish already happened"
@@ -823,10 +839,18 @@ def test_retry_series_refuses_atomically_when_one_chapter_was_already_published(
             number=2,
         )
         with db.transaction(conn):
+            did = one(
+                conn,
+                """INSERT INTO dossier (series_key, chapter_id, content_digest, decided_at, rounds, units,
+                    proposals, natures, resolutions, segment_version, ocr_version, document)
+                VALUES ('S', %s, 'd', '2026-01-01T00:00:00Z', 1, 0, 0, '{}', '{}', 1, 'v', '{"version":1,"ops":[]}')
+                RETURNING id""",
+                (published,),
+            )
             conn.execute(
-                """INSERT INTO published_file (library_path, series_id, identity, state, origin, junk_chapter)
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, junk_dossier)
                 VALUES ('library/Alpha/Ch.2.cbz', %s, '["", null, "", "2", ""]', 'unconfirmed', 'pipeline', %s)""",
-                (sid, published),
+                (sid, did),
             )
     assert main(tmp_path, cfg, "retry", "--series", str(sid)) == 2
     assert "already" in capsys.readouterr().err

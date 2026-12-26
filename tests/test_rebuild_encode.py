@@ -66,16 +66,10 @@ def enc_cfg(tmp_path, monkeypatch):
 
 
 @budget(load="pure")
-def test_format_guard_enforces_strip_and_page_allowlists_and_rejects_animated_webp():
-    """check_format permits allowed formats, refuses disallowed formats, GIF, and animated WebP."""
-    for fmt in (images.AVIF, images.PNG):
-        rebuild_encode.check_format(0, "001.img", fmt, allowed=rebuild_encode.STRIP_FORMATS, unit_label="slice")
+def test_format_guard_enforces_page_allowlist_and_rejects_animated_webp():
+    """check_format permits allowed page formats and refuses disallowed formats, GIF, and animated WebP."""
     for fmt in (images.AVIF, images.PNG, images.JPEG, images.WEBP_LOSSY, images.WEBP_LOSSLESS):
         rebuild_encode.check_format(0, "001.img", fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page")
-
-    for bad in (images.JPEG, images.WEBP_LOSSY, images.WEBP_LOSSLESS, images.GIF):
-        with pytest.raises(errors.CommandError, match=rf"slice 2 \(003\.x\).*{bad}"):
-            rebuild_encode.check_format(2, "003.x", bad, allowed=rebuild_encode.STRIP_FORMATS, unit_label="slice")
 
     for bad in (images.GIF, images.WEBP_ANIMATED, images.BMP, images.UNKNOWN):
         with pytest.raises(errors.CommandError, match=rf"page 1 \(002\.x\).*{bad}"):
@@ -121,7 +115,7 @@ def test_avif_preserves_444_and_clamps_400_to_420_when_cropped_pixels_are_colour
         enc_cfg,
         members,
         {"gray": 78, "colour": 72},
-        rebuild_encode.EncodeOptions(1, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+        rebuild_encode.EncodeOptions(1, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
     )
     avif_calls = [args for name, args in fake_convert.CALLS if name == "avifenc"]
     assert len(avif_calls) == 2
@@ -133,7 +127,7 @@ def test_avif_preserves_444_and_clamps_400_to_420_when_cropped_pixels_are_colour
     assert images.detect(replaced["002.avif"]) == images.AVIF
     assert meta[0] == (len(replaced["001.avif"]), 64, 64)
     assert meta[1] == (len(replaced["002.avif"]), 64, 64)
-    assert _work_dirs(enc_cfg, "crop-page-work-") == [], "scratch work dir cleaned"
+    assert _work_dirs(enc_cfg, "rework-work-") == [], "scratch work dir cleaned"
 
 
 @budget(load="fs", seconds=10)
@@ -151,9 +145,9 @@ def test_avif_score_failure_and_multi_member_filename_match_and_unreadable_av1c(
             enc_cfg,
             [m0],
             {"gray": 75, "colour": 75},
-            rebuild_encode.EncodeOptions(2, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+            rebuild_encode.EncodeOptions(2, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
         )
-    assert _work_dirs(enc_cfg, "crop-page-work-") == []
+    assert _work_dirs(enc_cfg, "rework-work-") == []
 
     # Multi-member partial recs failure matches second member by unique unit_NNN.png filename
     class _SecondFails:
@@ -172,9 +166,9 @@ def test_avif_score_failure_and_multi_member_filename_match_and_unreadable_av1c(
             enc_cfg,
             [m0, m1],
             {"gray": 75, "colour": 75},
-            rebuild_encode.EncodeOptions(3, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+            rebuild_encode.EncodeOptions(3, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
         )
-    assert _work_dirs(enc_cfg, "crop-page-work-") == []
+    assert _work_dirs(enc_cfg, "rework-work-") == []
 
     # Unreadable av1C box
     bad_av1c = rebuild_encode.RebuiltMember(1, "002.avif", im, images.AVIF, b"not-an-avif")
@@ -183,9 +177,9 @@ def test_avif_score_failure_and_multi_member_filename_match_and_unreadable_av1c(
             enc_cfg,
             [bad_av1c],
             {"gray": 75, "colour": 75},
-            rebuild_encode.EncodeOptions(4, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+            rebuild_encode.EncodeOptions(4, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
         )
-    assert _work_dirs(enc_cfg, "crop-page-work-") == []
+    assert _work_dirs(enc_cfg, "rework-work-") == []
 
 
 @budget(load="fs", seconds=10)
@@ -203,7 +197,7 @@ def test_png_lossless_preserves_gray_mark_colour(enc_cfg):
         enc_cfg,
         [rebuild_encode.RebuiltMember(0, "001.png", im, images.PNG, raw)],
         {"gray": 75, "colour": 75},
-        rebuild_encode.EncodeOptions(5, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+        rebuild_encode.EncodeOptions(5, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
     )
     assert any(name == "oxipng" for name, _ in fake_convert.CALLS)
     assert images.detect(replaced["001.png"]) == images.PNG
@@ -232,7 +226,7 @@ def test_jpeg_preserves_grayscale_1_channel_and_colour_rgb_without_starting_enco
         enc_cfg,
         members,
         {"gray": 75, "colour": 75},
-        rebuild_encode.EncodeOptions(6, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+        rebuild_encode.EncodeOptions(6, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
     )
     for name in ("001.jpg", "002.jpg", "003.jpg"):
         assert images.detect(replaced[name]) == images.JPEG
@@ -244,7 +238,7 @@ def test_jpeg_preserves_grayscale_1_channel_and_colour_rgb_without_starting_enco
         assert im2.mode == "RGB", f"colour JPEG must stay RGB, got {im2.mode}"
     assert meta[0][1:] == (80, 60)
     assert meta[2][1:] == (80, 60)
-    assert _work_dirs(enc_cfg, "crop-page-work-") == [], "no scratch work dir created for JPEG-only"
+    assert _work_dirs(enc_cfg, "rework-work-") == [], "no scratch work dir created for JPEG-only"
 
 
 @budget(load="fs", seconds=5)
@@ -270,7 +264,7 @@ def test_webp_lossless_is_pixel_exact_and_lossy_is_lossy_without_starting_encode
         enc_cfg,
         members,
         {"gray": 75, "colour": 75},
-        rebuild_encode.EncodeOptions(7, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+        rebuild_encode.EncodeOptions(7, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
     )
     assert images.detect(replaced["001.webp"]) == images.WEBP_LOSSLESS
     assert images.detect(replaced["002.webp"]) == images.WEBP_LOSSLESS
@@ -299,7 +293,7 @@ def test_encode_rebuilt_refuses_gif_animated_webp_and_cleans_up_on_tool_error(en
             enc_cfg,
             [rebuild_encode.RebuiltMember(0, "001.gif", im, images.GIF, gif_raw)],
             {"gray": 75, "colour": 75},
-            rebuild_encode.EncodeOptions(8, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+            rebuild_encode.EncodeOptions(8, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
         )
 
     anim_raw = _animated_webp_bytes()
@@ -308,14 +302,14 @@ def test_encode_rebuilt_refuses_gif_animated_webp_and_cleans_up_on_tool_error(en
             enc_cfg,
             [rebuild_encode.RebuiltMember(1, "002.webp", im, images.WEBP_LOSSY, anim_raw)],
             {"gray": 75, "colour": 75},
-            rebuild_encode.EncodeOptions(9, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+            rebuild_encode.EncodeOptions(9, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
         )
 
     assert rebuild_encode.encode_rebuilt(
         enc_cfg,
         [],
         {"gray": 75, "colour": 75},
-        rebuild_encode.EncodeOptions(10, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+        rebuild_encode.EncodeOptions(10, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
     ) == ({}, {})
 
     # ToolError wrapped as CommandError with scratch cleaned up
@@ -331,6 +325,6 @@ def test_encode_rebuilt_refuses_gif_animated_webp_and_cleans_up_on_tool_error(en
             enc_cfg,
             [rebuild_encode.RebuiltMember(0, "001.avif", im, images.AVIF, raw_avif)],
             {"gray": 75, "colour": 75},
-            rebuild_encode.EncodeOptions(11, "page", "crop-page-work-", rebuild_encode.PAGE_FORMATS),
+            rebuild_encode.EncodeOptions(11, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
         )
-    assert _work_dirs(enc_cfg, "crop-page-work-") == [], "work dir removed after ToolError"
+    assert _work_dirs(enc_cfg, "rework-work-") == [], "work dir removed after ToolError"

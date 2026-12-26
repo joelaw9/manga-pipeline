@@ -1,16 +1,12 @@
-"""`junk review` (SPEC "Junk decisions", review): starts `claude -p` when some candidate is reviewable.
+"""`junk review` (SPEC "Junk decisions", review): starts `claude -p` when some question is reviewable.
 
 It exits at once when none is, or when fewer than `junk.review_min` are and the oldest has waited less than
 `junk.review_max_wait_minutes`.
 
-Claude's environment is built from nothing: the OS variables a program needs, the Claude token from the config as
-CLAUDE_CODE_OAUTH_TOKEN, and this review's id as review.REVIEW_ID_VARIABLE; no MANGA_PIPELINE_ variable and no API
-key. Claude's `junk` commands read a copy of this run's resolved config with every secret set to null and every path
-absolute, written to <paths.scratch>/junk-review/<id>.yaml for the review's length. Claude may read the candidates
-folder and run the 6 junk commands, nothing else; a run with a refused tool call fails. When Claude has ended cleanly
-(`ok`) or on `permission_denials`, each candidate this review listed counts 1 review (so `junk.review_limit` still
-stops a candidate that keeps leading Claude into a refused call); infrastructure errors clear `review_open` without
-incrementing `reviews`.
+Claude's environment is built from nothing: OS variables, `CLAUDE_CODE_OAUTH_TOKEN`, and `review.REVIEW_ID_VARIABLE`.
+Claude's `junk` commands read a copy of this run's resolved config with every secret set to null and every path
+absolute, written to `<paths.scratch>/junk-review/<id>.yaml`. Claude is a determiner only: it may read the candidates
+folder and run `list`, `show`, `decide`, and `inspect` — nothing else (no `cut`, no `settle`).
 """
 
 import copy
@@ -31,7 +27,7 @@ from typing import IO, Literal, NamedTuple, TypedDict
 import yaml
 
 from manga_pipeline import config, db, errors, workflow
-from manga_pipeline.junk import candidates, groups, ml_embeddings, review, show
+from manga_pipeline.junk import groups, ml_embeddings, question_store, review, show
 
 log = logging.getLogger(__name__)
 transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript file's logger (SPEC "Logging")
@@ -90,10 +86,7 @@ class ModelUsage(TypedDict, total=False):
 
 
 class ClaudeReply(TypedDict, total=False):
-    """The fields junk review reads of the lines `claude -p --output-format stream-json` prints.
-
-    An assistant line (type "assistant") carries its message; the result line (type "result") the rest.
-    """
+    """The fields junk review reads of the lines `claude -p --output-format stream-json` prints."""
 
     type: str
     message: Message
@@ -121,37 +114,26 @@ def child_config(cfg: config.Config) -> config.Config:
 
 
 def child_env(token: str | None, review_id: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return Claude's environment: the OS variables present, the project root as PYTHONPATH, the token, the review id.
-
-    Nothing else.
-    """
+    """Return Claude's environment: the OS variables present, PYTHONPATH, the token, and the review id."""
     if token is None:
         msg = "junk.claude_token is not set: Claude cannot log in"
         raise ReviewError(msg)
     environ = os.environ if environ is None else environ
     names = OS_VARIABLES + (WINDOWS_VARIABLES if os.name == "nt" else ())
     env = {n: environ[n] for n in names if n in environ}
-    env["PYTHONPATH"] = str(config.ROOT)  # the junk commands run as python -m from the candidates folder
+    env["PYTHONPATH"] = str(config.ROOT)
     env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     env[review.REVIEW_ID_VARIABLE] = review_id
     return env
 
 
 def join_command(parts: Iterable[str]) -> str:
-    """Return a command line as Claude's Bash tool reads it.
-
-    A POSIX shell on every platform (Git Bash on Windows, which drops backslashes), so paths go in forward slashes
-    (Claude's Bash rules compare this text).
-    """
+    """Return a command line as Claude's Bash tool reads it (POSIX shell with forward slashes)."""
     return shlex.join(p.replace("\\", "/") for p in parts)
 
 
 def rule_path(path: str | PurePath) -> str:
-    """Return an absolute path as a Claude Code permission rule writes it.
-
-    `//` and its POSIX form, a Windows drive as its lower-case letter (F: -> //f/...), and UNC paths kept as
-    //server/share/.... A single leading `/` would anchor to Claude's working directory.
-    """
+    """Return an absolute path as a Claude Code permission rule writes it."""
     p = path if isinstance(path, PurePath) else Path(path)
     if p.drive.endswith(":"):
         return "//" + p.drive[0].lower() + p.as_posix()[len(p.drive) :]
@@ -160,25 +142,20 @@ def rule_path(path: str | PurePath) -> str:
 
 
 def command(cfg: config.Config, prefix: str) -> list[str]:
-    """Return junk review's claude -p command line; ReviewError when junk.claude_path is no executable."""
+    """Return junk review's claude -p command line (determiner-only: `list`, `show`, `decide`, `inspect`)."""
     candidates_dir = config.abs_path(cfg["paths"]["candidates"])
     allowed = [
         f"Read({rule_path(candidates_dir)}/**)",
         f"Bash({prefix} list)",  # exactly: `list --all` is a person's
         f"Bash({prefix} show *)",
         f"Bash({prefix} decide *)",
-        f"Bash({prefix} cut *)",
-        f"Bash({prefix} settle *)",
         f"Bash({prefix} inspect *)",
     ]
     return claude_command(cfg, allowed, [candidates_dir])
 
 
 def claude_command(cfg: config.Config, allowed: Sequence[str], add_dirs: Sequence[Path]) -> list[str]:
-    """Return a claude -p command line allowing the tool rules `allowed` and reading `add_dirs`.
-
-    ReviewError when junk.claude_path is no executable.
-    """
+    """Return a claude -p command line allowing `allowed` and reading `add_dirs`."""
     claude = shutil.which(cfg["junk"]["claude_path"])
     if claude is None:
         msg = f"junk.claude_path {cfg['junk']['claude_path']!r} is no executable"
@@ -186,13 +163,13 @@ def claude_command(cfg: config.Config, allowed: Sequence[str], add_dirs: Sequenc
     argv = [
         claude,
         "-p",
-        "--no-session-persistence",  # the transcript file is the one copy: Claude's own grows by GBs a day
-        "--strict-mcp-config",  # ignore any host MCP servers not passed on this command line
+        "--no-session-persistence",
+        "--strict-mcp-config",
         "--setting-sources",
-        "",  # ignore user/project/local settings and hooks (OAuth token arrives via env)
+        "",
         "--output-format",
         "stream-json",
-        "--verbose",  # stream-json needs it: every assistant message, with its usage
+        "--verbose",
         "--permission-prompts",
         "none",
         "--tools",
@@ -230,11 +207,7 @@ def _meta(
 
 
 class Call(NamedTuple):
-    """1 `claude -p` session's inputs.
-
-    Its command line (claude_command), environment, prompt file (its `{prefix}` replaced by prefix, the manifest
-    appended), its id, the output folder its stdout and stderr files go to, and its working folder.
-    """
+    """1 `claude -p` session's inputs."""
 
     cmd: Sequence[str]
     env: Mapping[str, str]
@@ -244,47 +217,36 @@ class Call(NamedTuple):
     manifest: str
     out: Path
     cwd: Path
+    timeout_s: int | None = None
+
+
+def _call_timeout(call: Call) -> int:
+    return TIMEOUT_S if call.timeout_s is None else call.timeout_s
 
 
 class Outcome(NamedTuple):
-    """How a session ended.
-
-    Its status (`ok: ...` or `error: ...`), whether it ran (ok or refused tool calls: Claude worked), and Claude's
-    final result text (None when it printed no result).
-    """
+    """How a session ended."""
 
     status: str
     ran: bool
     text: str | None
 
 
-def _build_manifest(cfg: config.Config, conn: db.Connection, rows: Sequence[db.Row], review_id: str) -> str:
-    """Format the pre-injected listing and `show` details for `rows`, writing group and bundle sheets."""
+def _build_manifest(
+    cfg: config.Config,
+    conn: db.Connection,
+    rows: Sequence[question_store.QuestionRow],
+    review_id: str,
+) -> str:
+    """Format the pre-injected listing and `show` details for `rows`, writing near-group sheets."""
     with workflow.share_errors():
         list_lines = review.format_listing(cfg, conn, rows, review_id)
         details = ["\n".join(show.lines(cfg, conn, r)) for r in rows]
-    return "## Candidates to review\n\n" + "\n".join(list_lines) + "\n\n## Candidate details\n\n" + "\n\n".join(details)
-
-
-def _finish_candidates(conn: db.Connection, review_id: str, *, ran: bool) -> tuple[int, int]:
-    """Close `review_open` for `review_id`; increment `reviews` only when `ran` is True (ok or permission denials)."""
-    with db.transaction(conn):
-        if ran:
-            reviewed = conn.execute(
-                """UPDATE junk_candidate SET reviews = reviews + 1, review_open = 0
-                WHERE review_id = %s AND review_open = 1 RETURNING verdict = 'unsure'""",
-                (review_id,),
-            ).fetchall()
-            return len(reviewed), sum(bool(r[0]) for r in reviewed)
-        conn.execute(
-            "UPDATE junk_candidate SET review_open = 0 WHERE review_id = %s AND review_open = 1",
-            (review_id,),
-        )
-        return 0, 0
+    return "## Questions to review\n\n" + "\n".join(list_lines) + "\n\n## Question details\n\n" + "\n\n".join(details)
 
 
 def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_id: str) -> tuple[str, bool, bool]:
-    """Build config, list candidates, build manifest, and invoke Claude; returns `(result, ran, unreachable)`."""
+    """Build config, list questions, build manifest, and invoke Claude; returns `(result, ran, unreachable)`."""
     folder.mkdir(parents=True)
     child = folder / f"{review_id}.yaml"
     child.write_bytes(yaml.safe_dump(child_config(cfg), sort_keys=False).encode("utf-8"))
@@ -292,11 +254,11 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
     try:
         cmd = command(cfg, prefix)
         env = child_env(cfg["junk"]["claude_token"], review_id)
-    except ReviewError as e:  # Claude could not start: recorded as the result, nothing listed
+    except ReviewError as e:
         return f"error: {e}", False, False
     rows = review.listing(conn, cfg, review_id)
     if not rows:
-        log.info("junk review: no candidate to review")
+        log.info("junk review: no question to review")
         return "ok: nothing to review", False, False
     try:
         manifest = _build_manifest(cfg, conn, rows, review_id)
@@ -309,20 +271,51 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
 
 
 def _held(cfg: config.Config, conn: db.Connection) -> str | None:
-    """Return why no review starts, as its ok result, or None (SPEC "Junk decisions", review: the minimum).
-
-    None reviewable, or fewer than junk.review_min while the oldest is younger than junk.review_max_wait_minutes.
-    """
+    """Return why no review starts, as its ok result, or None (SPEC "Junk decisions", review: the minimum)."""
     rows = review.reviewable(conn, cfg)
     if not rows:
         return "ok: nothing to review"
-    least = cfg["junk"]["review_min"]
+    least = int(cfg["junk"]["review_min"])
     if len(rows) >= least:
         return None
-    oldest = min(r["created_at"] for r in rows)  # open_rows orders by reviews first: rows[0] need not be the oldest
-    if workflow.after(oldest, timedelta(minutes=cfg["junk"]["review_max_wait_minutes"])) <= db.now(conn):
+    oldest_row = conn.execute(
+        "SELECT min(created_at) FROM question WHERE id = ANY(%s)",
+        ([r.id for r in rows],),
+    ).fetchone()
+    if (
+        oldest_row is not None
+        and oldest_row[0] is not None
+        and workflow.after(str(oldest_row[0]), timedelta(minutes=cfg["junk"]["review_max_wait_minutes"]))
+        <= db.now(conn)
+    ):
         return None
-    return f"ok: {len(rows)} candidate(s) waiting, under junk.review_min {least}"
+    return f"ok: {len(rows)} question(s) waiting, under junk.review_min {least}"
+
+
+def _run_cleanup(cfg: config.Config, conn: db.Connection) -> bool:
+    """Clean up closed questions; return False when unreachable."""
+    try:
+        with workflow.share_errors():
+            gone_q = question_store.cleanup(cfg, conn)
+    except workflow.Unreachable as e:
+        log.warning("junk review: unreachable (%s), review ended", e)
+        _meta(conn, [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
+        return False
+    if gone_q:
+        log.info("junk review: %d closed question(s) cleaned up", gone_q)
+    return True
+
+
+def _sync_embeddings(cfg: config.Config, conn: db.Connection) -> None:
+    """Best-effort H5 embedding sync for active non-ML `decided/` images (matches `ML_MODEL_SOFT`)."""
+    if not cfg["junk"]["ml_model"].strip():
+        return
+    try:
+        added = ml_embeddings.sync_missing(cfg, conn)
+        if added:
+            log.info("junk review: embedded %d missing decision image(s)", added)
+    except (errors.Unreachable, OSError, ValueError) as e:
+        log.warning("junk review: embedding sync skipped: %s", e)
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:
@@ -330,24 +323,10 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     start = db.now(conn)
     _meta(conn, [("last_start", start)], first_start=start)
     with db.transaction(conn):
-        conn.execute("UPDATE junk_candidate SET review_open = 0 WHERE review_open = 1")  # left by a killed review
-    try:
-        with workflow.share_errors():
-            gone = candidates.cleanup(cfg, conn)
-    except workflow.Unreachable as e:  # as a part: recorded, exit 0, the next timer run tries again
-        log.warning("junk review: unreachable (%s), review ended", e)
-        _meta(conn, [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
+        conn.execute("UPDATE question SET review_open = 0 WHERE review_open = 1")  # left by a killed review
+    if not _run_cleanup(cfg, conn):
         return
-    if gone:
-        log.info("junk review: %d closed candidate(s) cleaned up", gone)
-    try:
-        with workflow.share_errors():
-            embedded = ml_embeddings.sync_missing(cfg, conn)
-    except (workflow.Unreachable, ValueError) as e:
-        log.warning("junk review: ML embedding sync skipped (%s)", e)
-        embedded = 0
-    if embedded:
-        log.info("junk review: %d decision embedding(s) synced", embedded)
+    _sync_embeddings(cfg, conn)
     folder = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     shutil.rmtree(folder, ignore_errors=True)
     groups.remove_all(cfg)
@@ -359,6 +338,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         return
     review_id = uuid.uuid4().hex
     result, ran, unreachable, terminated, ok = "error: not run", False, False, False, False
+    limit = int(cfg["junk"]["review_limit"])
     try:
         result, ran, unreachable = _run_session(cfg, conn, folder, review_id)
     except SystemExit:
@@ -368,7 +348,8 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         shutil.rmtree(folder, ignore_errors=True)
         groups.remove_all(cfg)
         if not terminated:
-            counted, unsure = _finish_candidates(conn, review_id, ran=ran)
+            with db.transaction(conn):
+                counted, unsure = question_store.finish_review(conn, review_id, ran=ran, review_limit=limit)
             end = db.now(conn)
             ok = result.startswith("ok")
             _meta(
@@ -376,7 +357,9 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
                 [("last_end", end), ("last_result", result)] + ([("last_success", end)] if ok else []),
                 clear_first_start=ok,
             )
-            log.info("junk review %s: %s; %d candidate(s) reviewed, %d unsure", review_id, result, counted, unsure)
+            log.info("junk review %s: %s; %d question(s) reviewed, %d unsure", review_id, result, counted, unsure)
+    if ran:
+        _sync_embeddings(cfg, conn)
     if not unreachable and not ok:
         raise ReviewError(result)
 
@@ -426,7 +409,7 @@ def _run_claude(
         start_new_session=sys.platform != "win32",
     ) as proc:
         try:
-            proc.communicate(input=prompt_bytes, timeout=TIMEOUT_S)
+            proc.communicate(input=prompt_bytes, timeout=_call_timeout(call))
         except subprocess.TimeoutExpired:
             _kill_group(proc)
             proc.communicate()
@@ -446,7 +429,6 @@ def launch(call: Call) -> Outcome:
         prompt = f"{prompt}\n\n{call.manifest}\n"
     call.cwd.mkdir(parents=True, exist_ok=True)
     call.out.mkdir(parents=True, exist_ok=True)
-    # stdout to a file in the output folder: stream-json repeats every image read, too much to hold in memory
     out = call.out / f"{call.session_id}.jsonl"
     err = call.out / f"{call.session_id}.stderr"
     done: subprocess.CompletedProcess[bytes] | None = None
@@ -454,19 +436,21 @@ def launch(call: Call) -> Outcome:
         try:
             done = _run_claude(call, prompt.encode("utf-8"), stdout=stdout, stderr=stderr, cwd=call.cwd)
         except subprocess.TimeoutExpired:
-            pass  # judged below, with what Claude printed before it was killed
-        finally:  # the timeout and a SIGTERM's SystemExit keep the transcript too
-            stdout.flush()  # the files are still open: what was written through them is read below
+            pass
+        finally:
+            stdout.flush()
             stderr.flush()
-            # written when Claude ends, as 1 block: a run across midnight stays in 1 day's file
-            _keep(call.session_id, "prompt", _scrub(prompt, token))  # whole: the manifest is what Claude was given
+            _keep(call.session_id, "prompt", _scrub(prompt, token))
             lines = _reply(out, call.session_id, token)
             if said := _scrub(err.read_bytes().decode("utf-8", errors="replace"), token):
                 _keep(call.session_id, "stderr", said)
     tail = _stderr_tail(err, token)
     suffix = f"; stderr: {tail}" if tail else ""
     if done is None:
-        why = f"error: claude was killed after {TIMEOUT_S} s; {contexts(lines)}, {acts(lines, call.prefix)}{suffix}"
+        why = (
+            f"error: claude was killed after {_call_timeout(call)} s;"
+            f" {contexts(lines)}, {acts(lines, call.prefix)}{suffix}"
+        )
         return Outcome(why, ran=False, text=None)
     seen = acts(lines, call.prefix)
     results = [line for line in lines if line.get("type") == "result"]
@@ -488,7 +472,7 @@ def launch(call: Call) -> Outcome:
 
 
 def context(u: Usage) -> int:
-    """Return a call's context: its input, cache creation and cache read tokens (the old reviewer's measure)."""
+    """Return a call's context: its input, cache creation and cache read tokens."""
     return (
         (u.get("input_tokens") or 0)
         + (u.get("cache_creation_input_tokens") or 0)
@@ -497,10 +481,7 @@ def context(u: Usage) -> int:
 
 
 def contexts(lines: list[ClaudeReply]) -> str:
-    """Return a run's first call's context and its largest, from its assistant lines (a run cut short has them too).
-
-    Each assistant message counts once (its content blocks arrive as lines sharing its id and usage).
-    """
+    """Return a run's first call's context and its largest, from its assistant lines."""
     calls: dict[str, int] = {}
     for line in lines:
         message = line.get("message")
@@ -512,13 +493,7 @@ def contexts(lines: list[ClaudeReply]) -> str:
 
 
 def acts(lines: list[ClaudeReply], prefix: str) -> str:
-    """Return the images Claude read and the candidates its `show` calls named, from its assistant lines.
-
-    A run cut short has them too. Each tool use counts once by its id: a message's content blocks arrive as lines
-    sharing the message's id, and 1 message may hold several tool uses. A `show` call is a Bash command starting with
-    the review's own `show`; its candidates are the arguments that are whole numbers, as `junk show` reads them (1 call
-    may name several; a candidate named again counts once; a call whose quoting does not parse names none).
-    """
+    """Return the images Claude read and the questions its `show` calls named."""
     uses: dict[str, ContentBlock] = {}
     for line in lines:
         message = line.get("message")
@@ -532,9 +507,9 @@ def acts(lines: list[ClaudeReply], prefix: str) -> str:
         for u in uses.values()
         if u.get("name") == "Read" and ((u.get("input") or {}).get("file_path") or "").endswith(".png")
     )
-    show = f"{prefix} show "
+    show_cmd = f"{prefix} show "
     commands = ((u.get("input") or {}).get("command") or "" for u in uses.values() if u.get("name") == "Bash")
-    shown = {c for command in commands if command.startswith(show) for c in _ids(command[len(show) :])}
+    shown = {c for command_s in commands if command_s.startswith(show_cmd) for c in _ids(command_s[len(show_cmd) :])}
     return f"reads {reads}, shown {len(shown)}"
 
 
@@ -542,13 +517,13 @@ def _ids(args: str) -> list[int]:
     """Return the whole-number arguments of a show call's argument text; none when its quoting does not parse."""
     try:
         words = shlex.split(args)
-    except ValueError:  # an unclosed quote: no candidate it names can be read
+    except ValueError:
         return []
     return [int(w) for w in words if w.isdecimal()]
 
 
 def usage(lines: list[ClaudeReply], reply: ClaudeReply) -> str:
-    """Return a run's usage as the review result names it: seconds, tokens, its first call's context and the peak."""
+    """Return a run's usage as the review result names it."""
     total = reply.get("usage") or {}
     tokens = context(total) + (total.get("output_tokens") or 0)
     window = max(((m or {}).get("contextWindow") or 0 for m in (reply.get("modelUsage") or {}).values()), default=0)
@@ -556,12 +531,7 @@ def usage(lines: list[ClaudeReply], reply: ClaudeReply) -> str:
 
 
 def _reply(path: Path, review_id: str, token: str) -> list[ClaudeReply]:
-    """Return the assistant and result lines Claude printed to `path` (stream-json), read 1 line at a time.
-
-    Every line also goes to the review's transcript (SPEC "Junk decisions", review), cleaned (`_clean`): parsed, or as
-    its text when it is no JSON. A line that is no JSON object, or another type (a tool result, with its image), is
-    not returned. Unchecked: an object is not checked to be an assistant or a result line beyond its type.
-    """
+    """Return assistant and result lines from stream-json `path`, writing scrubbed records to the transcript."""
     out: list[ClaudeReply] = []
     with path.open("rb") as lines:
         for raw in lines:
@@ -579,7 +549,7 @@ def _reply(path: Path, review_id: str, token: str) -> list[ClaudeReply]:
 
 
 def _clean(value: Json, token: str) -> Json:
-    """Return value with the token replaced in every string and key, and each image's data replaced by its length."""
+    """Return value with the token replaced in every string and key, and image data replaced by its length."""
     if isinstance(value, str):
         return _scrub(value, token)
     if isinstance(value, dict):
@@ -595,12 +565,10 @@ def _clean(value: Json, token: str) -> Json:
 
 
 def _image_data(holder: dict[str, Json], key: str) -> bool:
-    """Whether holder[key] is an image read's base64: a base64 block's `data`, or any `base64` field (`file.base64`)."""
+    """Whether holder[key] is an image read's base64."""
     return (key == "data" and holder.get("type") == "base64") or key == "base64"
 
 
 def _keep(review_id: str, field: str, value: Json) -> None:
-    """Write 1 transcript record, `{"review": review_id, field: value}`, to the transcript file (SPEC "Logging")."""
-    transcript.info(
-        json.dumps({"review": review_id, field: value})
-    )  # ASCII escapes: a lone surrogate Claude prints still writes
+    """Write 1 transcript record to the transcript file."""
+    transcript.info(json.dumps({"review": review_id, field: value}))

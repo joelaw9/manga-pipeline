@@ -16,7 +16,7 @@ from PIL import Image
 
 from manga_pipeline import archive, config, db, lock, workflow
 from manga_pipeline.clients import suwayomi as suwayomi_client
-from manga_pipeline.junk import review
+from manga_pipeline.junk import decision_store, ocr, review, scan_store
 
 from tests.builders import adopted, settle
 from tests.fakes.discord import FakeDiscord
@@ -28,6 +28,7 @@ from tests.pages import PAGE_FIX
 
 LIBRARY_ID = 4  # tests/test_config.yaml kavita.library_id
 SOURCE_FOLDER = "Src (EN)"  # the download folder of World's 1 Suwayomi source ("Src")
+_REAL_OCR_TEXTS = ocr.texts
 
 
 def credit_page(seed=""):
@@ -38,7 +39,7 @@ def credit_page(seed=""):
     """
     rng = np.random.default_rng(zlib.crc32(f"credit {seed}".encode()))
     out = io.BytesIO()
-    Image.fromarray(rng.integers(0, 256, (24, 28, 3), dtype=np.uint8)).save(out, "PNG")
+    Image.fromarray(rng.integers(0, 256, (36, 28, 3), dtype=np.uint8)).save(out, "PNG")
     return out.getvalue()
 
 
@@ -200,8 +201,15 @@ class World:
         Under its run lock and the shared idle lock, with the world's fakes.
         """
         part = part_module.__name__.rsplit(".", 1)[1]
-        with closing(db.connect(self.cfg)) as conn, lock.held(conn, self.cfg, [workflow.owner(part)], lock.SHARED):
-            workflow.run_part(self.context(conn, part), part_module.work)
+        stub_ocr = ocr.texts is _REAL_OCR_TEXTS
+        if stub_ocr:
+            ocr.texts = lambda ims, *_args, **_kwargs: [""] * len(ims)
+        try:
+            with closing(db.connect(self.cfg)) as conn, lock.held(conn, self.cfg, [workflow.owner(part)], lock.SHARED):
+                workflow.run_part(self.context(conn, part), part_module.work)
+        finally:
+            if stub_ocr:
+                ocr.texts = _REAL_OCR_TEXTS
 
     def kavita_series(self, name, folder=None, *, bulk=BULK, basis="none", layout="pages", **names):
         """Add a series Kavita holds in <library>/<folder or name>, with bulk-converted chapters and its record.
@@ -298,12 +306,56 @@ def fakes_from(path):
 
 
 def decide_junk(cfg, verdict="keep"):
-    """Record a person's verdict on every open junk candidate (junk decide).
+    """Record a person's verdict on every open scan waiting key and legacy junk candidate.
 
     The next process run frees their chapters.
     """
+    nature = "content" if verdict == "keep" else "junk"
+    decided = 0
     with closing(db.connect(cfg)) as conn:
+        now = db.now(conn)
         rows = review.listing(conn, cfg, everything=True)
         for r in rows:
-            review.decide(conn, [r["id"]], verdict, None, db.now(conn))
-    return len(rows)
+            fresh = review.question_store.open_by_ids(conn, [r.id])
+            if not fresh or not review.question_store.is_open(
+                fresh[0], decision_store.Decisions(conn, fresh[0].series_key)
+            ):
+                continue
+            review.decide(conn, [r.id], nature, None, now)
+            decided += 1
+        scan_ids = [r[0] for r in conn.execute("SELECT chapter_id FROM scan ORDER BY chapter_id").fetchall()]
+        seen = set()
+        for cid in scan_ids:
+            sr = scan_store.load_scan(conn, cid)
+            if sr is None:
+                continue
+            if sr.questions:
+                continue
+            waiting = sr.document.get("waiting_keys")
+            if not isinstance(waiting, list):
+                continue
+            for item in waiting:
+                if not isinstance(item, list) or len(item) != 2:
+                    continue
+                kind, val = item
+                pair = (sr.series_key, kind, val)
+                if not isinstance(kind, str) or not isinstance(val, str) or kind == "wording" or pair in seen:
+                    continue
+                seen.add(pair)
+                spec = decision_store.KeySpec(kind, val)
+                with db.transaction(conn):
+                    act_id = decision_store.new_act(conn, "test decide_junk", now)
+                    decision_store.upsert(
+                        conn,
+                        decision_store.DecisionWrite(
+                            series_key=sr.series_key,
+                            nature=nature,
+                            determiner="human",
+                            decided_at=now,
+                            keys=(spec,),
+                            found_by="spot" if kind == "template" else None,
+                        ),
+                        act_id=act_id,
+                    )
+                decided += 1
+    return decided

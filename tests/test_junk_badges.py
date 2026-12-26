@@ -5,20 +5,15 @@ A person's box made a template, its key, and the matcher on pages. Fixtures are 
   badge_mangastic9.png     "MangaStic9.com" in white with a gray outline on a light page (Serena ch 32)
 """
 
-from typing import TYPE_CHECKING
-
 import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import images
-from manga_pipeline.junk import badges, chapter_scan, logo_units, marks
+from manga_pipeline.junk import badges, marks, propose_lookup
 
 from tests import pages as fx
 from tests.timing import budget
-
-if TYPE_CHECKING:
-    from manga_pipeline.convert import plan
 
 INK_BOX = (55, 0, 298, 50)  # the mark in badge_likemanga_ink.png
 STIC_BOX = (18, 30, 244, 68)  # the upper mark in badge_mangastic9.png
@@ -293,30 +288,7 @@ def test_a_logo_inside_a_badge_match_is_no_unit_of_its_own():
         {"page": 3, "tight": [12, 12, 30, 20]},
     ]
     hits = [found(2, [10, 10, 40, 30])]
-    assert chapter_scan.unbadged(logos, hits) == logos[1:], "only a logo whose tight box the match's box covers goes"
-
-
-@budget(load="pure")
-def test_a_badge_match_on_a_dropped_or_cropped_away_area_gives_no_blank():
-    edit: plan.PageLayoutEdit = {
-        "split": False,
-        "split_pages": None,
-        "drop_pages": [1],
-        "bands": [{"page": 2, "box": [0, 100, 600, 800]}],
-        "join": [],
-    }
-    survives = logo_units.page_survives(edit)
-    hits = [found(1, [0, 0, 10, 10]), found(2, [0, 0, 10, 10]), found(2, [0, 200, 10, 210])]
-    kept = [h for h in hits if survives(h)]
-    want: list[plan.Blank] = [
-        {"page": 2, "box": [0, 200, 10, 210], "fill": [0, 0, 0], "mask": hits[2]["mask"], "flat": True}
-    ]
-    assert chapter_scan.badge_blanks(kept) == want, (
-        "a match on a dropped page, or outside its page's kept crop, is no blank; a kept one's mask goes in flat"
-    )
-    assert chapter_scan.badge_notes(kept, []) == ["junk: badge blank page 2 box 0,200,10,210 fill 0,0,0 ring 100%"], (
-        "1 note per blank"
-    )
+    assert propose_lookup.unbadged(logos, hits) == logos[1:], "only a logo whose tight box the match's box covers goes"
 
 
 R = 60  # a disc mascot's radius: a shape badge's fixture
@@ -427,19 +399,14 @@ def test_a_box_badge_is_searched_first_and_a_shape_never_paints_over_its_match()
 
 
 @budget(load="pure")
-def test_a_logo_beside_a_shape_paint_stays_a_unit_and_skipped_shapes_get_notes():
+def test_a_logo_beside_a_shape_paint_stays_a_unit():
     mask = np.zeros((10, 20), bool)
     mask[:, :10] = True
     hit = found(2, [0, 0, 20, 10], mask=images.mask_text(mask), shape=True)
     logos: list[marks.Placed] = [{"page": 2, "tight": [1, 1, 8, 8]}, {"page": 2, "tight": [12, 1, 18, 8]}]
-    assert chapter_scan.unbadged(logos, [hit]) == logos[1:], "only a logo under the shape's paint goes"
+    assert propose_lookup.unbadged(logos, [hit]) == logos[1:], "only a logo under the shape's paint goes"
     box_hit = found(2, [0, 0, 20, 10], mask=images.mask_text(mask))
-    assert chapter_scan.unbadged(logos, [box_hit]) == [], "a box match's blank box takes every logo inside it"
-    assert chapter_scan.badge_blanks([hit])[0].get("flat") is True, "a shape's blank is flat"
-    notes = chapter_scan.badge_notes([hit], [found(3, [0, 0, 5, 5], shape=True), found(4, [0, 0, 5, 5])])
-    assert notes[0].endswith("shape fill 0,0,0 ring 100%"), notes
-    assert notes[1] == "junk: badge blank page 3 shape skipped on art ring 100%", notes
-    assert notes[2] == "junk: badge blank page 4 box skipped on art ring 100%", notes
+    assert propose_lookup.unbadged(logos, [box_hit]) == [], "a box match's blank box takes every logo inside it"
 
 
 def with_logo(page, at):
@@ -471,3 +438,63 @@ def test_a_box_badge_on_a_logo_and_a_shape_traced_around_it_both_blank():
     assert not badges.footprint_overlaps(logo_match, mascot_match), (
         "their pixels do not: neither blanks the other's mark"
     )
+
+
+def _banner_page(height=400, width=400, *, y=120, banner_h=60, bg=255):
+    """Create a white/plain RGB page with a high-contrast structured banner block at rows `[y, y + banner_h)`."""
+    page = np.full((height, width, 3), bg, np.uint8)
+    bx0, bx1 = width // 4, 3 * width // 4
+    by0, by1 = y + 10, y + banner_h - 10
+    # Structured horizontal/vertical bars (like real text strokes/logos) so downscaled search finds them reliably.
+    page[by0 : by0 + 12, bx0 + 10 : bx1 - 10] = 20
+    page[by1 - 12 : by1, bx0 + 30 : bx1 - 30] = 55
+    page[by0:by1, bx0 + 10 : bx0 + 22] = 10
+    page[by0:by1, bx1 - 22 : bx1 - 10] = 10
+    mid = (bx0 + bx1) // 2
+    page[by0 + 12 : by1 - 12, mid - 8 : mid + 8] = 80
+    return page
+
+
+@budget(seconds=2.0, load="pure")
+def test_cut_template_search_key_and_find_bypass_paint_guards():
+    src = _banner_page()
+    tpl, pad_top, pad_bottom = badges.make_cut_template(src, 120, 180, 400)
+    assert pad_top >= 0
+    assert pad_bottom >= 0
+    assert tpl.mask.all()
+    key = badges.search_key(tpl)
+    assert len(key.split("|")) == 2, "decision_key search keys are exactly 2 parts"
+    # Full-ones cut template must match via cut_indices even though _stands_out / _mark_paint are bypassed.
+    finds = badges.find(src, [tpl], 400, cut_indices={0})
+    assert len(finds.matches) == 1
+    assert finds.skipped == []
+    m = finds.matches[0]
+    assert m.delta <= badges.CUT_DELTA_MAX
+    assert m.corr >= badges.CUT_CORR_MIN
+    assert m.mask == ""
+    # With an explicit --box.
+    box_tpl, b_top, b_bot = badges.make_cut_template(src, 120, 180, 400, box=(120, 132, 280, 168))
+    assert (b_top, b_bot) == (12, 12)
+    assert box_tpl.luma.shape == (36, 160)
+
+
+@budget(seconds=2.0, load="pure")
+def test_cut_template_rejects_noisy_high_delta_or_simple_false_match():
+    src = _banner_page()
+    tpl, _, _ = badges.make_cut_template(src, 120, 180, 400, box=(100, 130, 300, 170))
+    # Inverted contrast / uncorrelated texture must be rejected under CUT_DELTA_MAX / CUT_CORR_MIN.
+    bad = np.full_like(src, 255)
+    bad[130:170, 100:300] = 255 - src[130:170, 100:300]
+    assert badges.find(bad, [tpl], 400, cut_indices={0}).matches == []
+    # Shift brightness so mean |delta| across the banner exceeds CUT_DELTA_MAX (18) while preserving corr.
+    shifted = src.copy()
+    shifted[130:170, 100:300] = np.clip(shifted[130:170, 100:300].astype(np.int16) - 35, 0, 255).astype(np.uint8)
+    assert badges.find(shifted, [tpl], 400, cut_indices={0}).matches == []
+    # Simple pale horizontal border-like full-ones template must NOT fire on unrelated dark art page.
+    border = np.full((200, 300, 3), 255, np.uint8)
+    border[80:92, 50:250] = 225
+    border[92:100, 50:250] = 240
+    simple_tpl, _, _ = badges.make_cut_template(border, 70, 110, 300, box=(50, 80, 250, 100))
+    unrelated = np.full((300, 300, 3), 20, np.uint8)
+    unrelated[100:120, 50:250] = 80
+    assert badges.find(unrelated, [simple_tpl], 300, cut_indices={0}).matches == []

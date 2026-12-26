@@ -10,7 +10,7 @@ import shutil
 
 from manga_pipeline import config, db, fleet, lock, preflight, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import candidates
+from manga_pipeline.junk import question_store
 
 log = logging.getLogger(__name__)
 OWNER_KEYS = ("last_start", "last_end", "last_result", "last_success", "first_start")
@@ -28,21 +28,22 @@ def reset(cfg: config.Config, conn: db.Connection) -> None:
         for r in conn.execute("SELECT pending_staged FROM published_file WHERE pending_path IS NOT NULL")
     }
     owner = preflight.owner_file(cfg)
-    candidates.keep_decided(cfg, conn)  # decisions are knowledge: their images stay, in decided/
-    kept = config.abs_path(cfg["paths"]["candidates"]) / candidates.DECIDED
+    question_store.keep_decided(cfg, conn)  # decisions are knowledge: their images stay, in decided/
+    cand_root = config.abs_path(cfg["paths"]["candidates"])
+    reserved = {cand_root / name for name in question_store.RESERVED_DIRS}
     for key in ("staging", "scratch", "candidates"):
         folder = config.abs_path(cfg["paths"][key])
         if not folder.exists():
             continue
         for entry in folder.iterdir():
-            if entry in (owner, kept) or entry in queued:
+            if entry == owner or entry in reserved or entry in queued:
                 continue
             # A symlink or junction is removed itself, never followed; rmtree does the same for those inside a folder.
             if entry.is_dir() and not entry.is_symlink() and not entry.is_junction():
                 shutil.rmtree(entry)
             else:
                 entry.unlink()
-    log.info("workflow state reset; staging, scratch and candidates (but decided images) emptied")
+    log.info("workflow state reset; staging, scratch and candidates (but decided and infill-audit images) emptied")
 
 
 def adopt(cfg: config.Config, conn: db.Connection) -> None:
@@ -84,10 +85,7 @@ def retire_owner(conn: db.Connection, owner: str) -> int:
         ).fetchone():
             msg = f"owner {owner!r} still holds active chapter claims"
             raise workflow.Refused(msg)
-        if (
-            owner == "junk-review"
-            and conn.execute("SELECT 1 FROM junk_candidate WHERE review_open = 1 LIMIT 1").fetchone()
-        ):
+        if owner == "junk-review" and conn.execute("SELECT 1 FROM question WHERE review_open = 1 LIMIT 1").fetchone():
             msg = "junk-review has an open review"
             raise workflow.Refused(msg)
         deleted = conn.execute("DELETE FROM meta WHERE key = ANY(%s)", (keys,)).rowcount

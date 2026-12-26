@@ -9,9 +9,8 @@ import onnxruntime
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from manga_pipeline import cli, images, preflight, strip
+from manga_pipeline import cli, preflight
 from manga_pipeline.junk import ocr
-from manga_pipeline.junk import strip_units as su
 
 from tests import base_cfg
 from tests.builders import problem_text
@@ -304,18 +303,6 @@ def fresh_engines(monkeypatch, reader, ko_reader=None):
     return made
 
 
-@budget(load="fs", seconds=30.0)
-@pytest.mark.parametrize("chapter", ["s5_5_bring_the_love_c0095", "s5_2_i_stole_c0006"])
-def test_pooled_reads_of_a_real_strip_equal_serial_reads(chapter):
-    """A guard, not a red test: units read 4 at once get the text 1 engine reads, on the real cpu engine."""
-    path = JUNK_FIX / chapter / "strip.png"
-    st = strip.make_strip([path], [images.page_size(path)], [strip.page_rows(images.open_image(path)[0])])
-    serial = su.scan(st, lambda ims: ocr.texts(ims, "cpu", 1))
-    pooled = su.scan(st, lambda ims: ocr.texts(ims, "cpu", 4))
-    assert sum("text" in u for b in serial["blocks"] for u in [b, *b["joins"]]) > 1, "several units are read"
-    assert pooled == serial, "the pool reads each unit's text as 1 engine does"
-
-
 @budget()
 def test_texts_come_back_in_input_order_when_reads_finish_out_of_order(monkeypatch):
     def slow_first(im, _device):
@@ -430,20 +417,6 @@ def test_a_failed_read_names_its_image_and_cancels_the_reads_not_started(monkeyp
 def test_texts_refuse_workers_below_1_and_above_1_on_dml(device, workers):
     with pytest.raises(ValueError, match="at least 1, and 1 on dml"):
         ocr.texts([], device, workers)
-
-
-@budget(load="fs")
-def test_a_failed_read_fails_the_strip_scan_naming_the_units_rows():
-    path = JUNK_FIX / "s5_2_i_stole_c0006" / "strip.png"
-    st = strip.make_strip([path], [images.page_size(path)], [strip.page_rows(images.open_image(path)[0])])
-    last = su.scan(st)["blocks"][-1]  # a block is read after its joins: the last image read is the last block
-
-    def fail_last(ims):
-        msg = "bad tile"
-        raise ocr.OcrError(len(ims) - 1, RuntimeError(msg))
-
-    with pytest.raises(RuntimeError, match=f"strip rows {last['start']}-{last['end']} failed: RuntimeError: bad tile"):
-        su.scan(st, fail_last)
 
 
 @budget(load="pure")

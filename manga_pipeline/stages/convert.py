@@ -20,8 +20,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
-from manga_pipeline import archive, calibration_spread, config, db, handled, images, page_store, preflight, workflow
+from manga_pipeline import (
+    archive,
+    calibration_spread,
+    config,
+    db,
+    edit,
+    handled,
+    images,
+    page_store,
+    preflight,
+    workflow,
+)
 from manga_pipeline.convert import calibrate, check, covers, image, notes, pages, plan, tools, vship
+from manga_pipeline.junk import dossier_store
 
 log = logging.getLogger(__name__)
 # A chapter's scratch folders: its extracted download and the pages it writes (process_chapter, then the staged file).
@@ -101,16 +113,16 @@ def staged_name(conn: db.Connection, chapter: db.Row) -> str:
     return f"{db.database_id(conn)[:8]}-{workflow.claim_name(chapter)}.cbz"
 
 
-def _edit(conn: db.Connection, chapter_id: int) -> plan.ChapterEdit:
-    """Return the chapter's checked edit.
+def _edit(conn: db.Connection, chapter_id: int) -> edit.Edit:
+    """Return the chapter's validated edit from its newest dossier.
 
-    Raises plan.EditError when the row is missing or malformed (a program error).
+    Raises edit.EditError when no dossier exists or its edit is malformed (a program error).
     """
-    row = conn.execute("SELECT edit FROM chapter_edit WHERE chapter_id = %s", (chapter_id,)).fetchone()
-    if row is None:
-        msg = "no chapter_edit row: the junk stage wrote none (a program error)"
-        raise plan.EditError(msg)
-    return plan.check_edit(row[0])
+    ch_edit = dossier_store.edit_for_chapter(conn, chapter_id)
+    if ch_edit is None:
+        msg = "no dossier for chapter: the junk stage wrote none (a program error)"
+        raise edit.EditError(msg)
+    return ch_edit
 
 
 def _samples_wanted(row: calibrate.Group | None, chapter_id: int) -> bool:
@@ -291,12 +303,12 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 
 
 def _convert(
-    ctx: workflow.Context, chapter: db.Row, edit: plan.ChapterEdit, layout: plan.SeriesLayout, *, scratch: Path
+    ctx: workflow.Context, chapter: db.Row, ch_edit: edit.Edit, layout: plan.SeriesLayout, *, scratch: Path
 ) -> workflow.Done | workflow.NeedsHuman:
     x_dir, out_dir = scratch / EXTRACTED, scratch / OUTPUT
     try:
-        chapter_plan = _plan(ctx, chapter, edit, layout, x_dir)
-    except (plan.NeedsHuman, plan.EditError) as e:
+        chapter_plan = _plan(ctx, chapter, ch_edit, layout, x_dir)
+    except (plan.NeedsHuman, edit.EditError) as e:
         return workflow.NeedsHuman(str(e))
     rec, cover, calibrated = _encode(ctx, chapter, chapter_plan, _volume_cover(ctx, chapter, chapter_plan), scratch)
     staged = config.abs_path(ctx.cfg["paths"]["staging"]) / staged_name(ctx.conn, chapter)
@@ -340,12 +352,12 @@ def _convert(
 
 
 def _plan(
-    ctx: workflow.Context, chapter: db.Row, edit: plan.ChapterEdit, layout: plan.SeriesLayout, x_dir: Path
+    ctx: workflow.Context, chapter: db.Row, ch_edit: edit.Edit, layout: plan.SeriesLayout, x_dir: Path
 ) -> plan.ChapterPlan:
     """Return the chapter's plan: its download extracted into x_dir and measured.
 
     The stored page rows are used where they exist. Raises plan.NeedsHuman (a page that cannot be taken, an edit that
-    drops every page) or plan.EditError.
+    drops every page) or edit.EditError / plan.EditError.
     """
     cbz = config.to_local(ctx.cfg, chapter["download_path"])
     files, members, problems = pages.extract_members(cbz, x_dir)
@@ -353,7 +365,7 @@ def _plan(
         msg = "; ".join(problems)
         raise plan.NeedsHuman(msg)
     measured = images.measure_pages(cbz, known=page_store.load(ctx.conn, chapter["id"]), members=members)
-    chapter_plan = plan.build(f"chapter {chapter['id']}", measured, files, edit, layout)
+    chapter_plan = plan.build(f"chapter {chapter['id']}", measured, files, ch_edit, layout)
     if not chapter_plan.kept():
         raise plan.NeedsHuman(plan.DROPS_EVERY_PAGE)
     return chapter_plan

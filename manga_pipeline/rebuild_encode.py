@@ -1,7 +1,7 @@
 """Generic rebuilt-member re-encoder (SPEC "Retroactive updates"): format guard and per-format re-encoding.
 
-Shared by `rewrite cut-strip` (AVIF, PNG boundary slices) and `rewrite crop-page` (AVIF, PNG, JPEG, lossy/lossless WebP
-pages). Owns the single format guard (`detect_format`, `check_format`) and per-format encoding:
+Shared by `rework.py` (AVIF, PNG, JPEG, lossy/lossless WebP pages). Owns the single format guard (`detect_format`,
+`check_format`) and per-format encoding:
 - AVIF through `stages/convert.encoder` at series calibrated quality, preserving `av1C` chroma (clamping `400` -> `420`
   when cropped pixels classify as colour) and failing fast on SSIMULACRA2 failure after q90 retry;
 - PNG through `enc.lossless_pages` preserving colour on `gray-mark` pages;
@@ -9,11 +9,10 @@ pages). Owns the single format guard (`detect_format`, `check_format`) and per-f
 - Lossless WebP (`VP8L` / `VP8X`+`VP8L`) through Pillow lossless, and lossy WebP (`VP8 `) at `covers.WEBP_QUALITY` (90).
 """
 
-import contextlib
 import io
 import shutil
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -23,10 +22,8 @@ from PIL import Image
 
 from manga_pipeline import config, errors, images
 from manga_pipeline.convert import covers, image, pages, plan, tools, vship
-from manga_pipeline.junk import band_cut
 from manga_pipeline.stages import convert
 
-STRIP_FORMATS: frozenset[str] = frozenset({images.AVIF, images.PNG})
 PAGE_FORMATS: frozenset[str] = frozenset(
     {images.AVIF, images.PNG, images.JPEG, images.WEBP_LOSSY, images.WEBP_LOSSLESS}
 )
@@ -49,13 +46,12 @@ class RebuiltMember:
 
 @dataclass(frozen=True)
 class EncodeOptions:
-    """Caller options for `encode_rebuilt`: file id, unit label, scratch dir prefix, allowed formats, lazy encoder."""
+    """Caller options for `encode_rebuilt`: file id, unit label, scratch dir prefix, allowed formats."""
 
     file_id: int
     unit_label: str
     scratch_prefix: str
     allowed_formats: Collection[str]
-    get_encoder: Callable[[], image.Encoder] | None = None
 
 
 class _ToolTasks(NamedTuple):
@@ -240,9 +236,7 @@ def _encode_tool_members(
     try:
         tasks = _prepare_tool_tasks(members, cal_q, work_dir, opts.unit_label)
         try:
-            with (
-                contextlib.nullcontext(opts.get_encoder()) if opts.get_encoder is not None else convert.encoder(cfg)
-            ) as enc:
+            with convert.encoder(cfg) as enc:
                 if tasks.avif_tasks:
                     recs, failed = enc.avif_pages(tasks.avif_tasks, stop_on_fail=True)
                     if failed is not None or any(not r["ok"] for r in recs):
@@ -267,7 +261,7 @@ def _encode_tool_members(
                         data = out_path.read_bytes()
                         replaced[m.name] = data
                         meta[m.archive_index] = (len(data), cw, ch)
-        except (tools.ToolError, vship.VshipError, RuntimeError, *band_cut.DECODE_ERRORS) as e:
+        except (tools.ToolError, vship.VshipError, RuntimeError, *images.DECODE_ERRORS) as e:
             if errors.is_share_error(e):
                 raise
             msg = f"{opts.unit_label} re-encode failed: {e}"
@@ -299,7 +293,7 @@ def encode_rebuilt(
     for m in pillow_members:
         try:
             data, m_meta = _encode_pillow_member(m)
-        except (RuntimeError, *band_cut.DECODE_ERRORS) as e:
+        except (RuntimeError, *images.DECODE_ERRORS) as e:
             if errors.is_share_error(e):
                 raise
             msg = f"{opts.unit_label} re-encode failed: {e}"

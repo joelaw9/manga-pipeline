@@ -1,192 +1,216 @@
-"""The review tool's ML scores (plan human-review, Plan B, step 1b): serving's score, the file, the image picked."""
+"""The review tool's ML scores v3 over `decision`, `decision_key`, and `embedding`."""
 
+import hashlib
 import json
+from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import config, db
-from manga_pipeline.junk import candidates, ml_features, ml_scorer, store
-from scripts import train_junk_ml as tr
-from scripts.human_review import score, server
+from manga_pipeline.junk import decision_store, ml_features, ml_scorer, question_store
+from scripts.human_review import refresh, score, server
 
-from tests.test_junk_ml import WORDS, _bank, _FakeClipSession, _FakeHeadSession, _make_bundle
+from tests.builders import AT, add_series, adopted
+from tests.test_junk_ml import _FakeClipSession, _FakeHeadSession, _make_bundle
 from tests.timing import budget
 
-KEY = "0000000000000000|1.0"
 META = score.Meta(model_id="clip_a", trained_at="t", keep_threshold=0.1, junk_threshold=0.9)
+SIG = "0f0f0f0f0f0f0f0f|0.7"
 
 
-def unit_folder(folder, info=None):
-    """Write a unit folder: a unit.png with some ink, and info.json when given."""
-    folder.mkdir(parents=True)
-    rgb = np.full((60, 120, 3), 240, dtype=np.uint8)
-    rgb[20:40, 30:90] = 10
-    Image.fromarray(rgb).save(folder / "unit.png")
-    if info is not None:
+def _write_unit(folder: Path, *, unit_kind: str = "block", command: str | None = None, text: str = "discord") -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (100, 120), "white").save(folder / "unit.png")
+    if command is None:
+        info = {
+            "series": "S",
+            "unit_kind": unit_kind,
+            "ground": "own",
+            "zone": "last",
+            "reasons": ["keyword"],
+            "text": text,
+            "wording": None,
+            "unit_height": 120 if unit_kind == "block" else None,
+            "chapters": 2,
+            "position": {"chapter": 1, "page": 0, "rows": [0, 120], "box": None, "height": 1000},
+            "removed": [{"start": 120, "end": 220, "label": "removed 120:220 decision 1"}],
+            "cited": [],
+            "page_end": None,
+            "semantic_own_series": False,
+        }
         (folder / "info.json").write_text(json.dumps(info), encoding="utf-8")
-    return folder
 
 
-INFO = {
-    "position": {"where": "tail", "rows": [500, 560], "height": 900},
-    "text": "Join our Discord!",
-    "reason": "credit",
-    "removed": [{"start": 400, "end": 450}],
-    "chapters": 7,
-}
+@budget(load="pure")
+def test_ml_of_reports_v3_statuses_for_signature_and_non_signature():
+    assert server.ml_of(None, "template", "junk", "own", META)["status"] == "not_scorable"
+    assert server.ml_of(None, "wording", "junk", "own", META)["status"] == "not_scorable"
+    assert server.ml_of(None, "signature", "junk", "none", META)["status"] == "no_image"
+    assert server.ml_of(None, "signature", "junk", "own", META)["status"] == "pending"
+    err: score.Entry = {"source": "own:d1", "error": "boom"}
+    assert server.ml_of(err, "signature", "junk", "own", META)["status"] == "error"
+
+    hi: score.Entry = {"source": "own:d1", "prob": 0.95, "lin": 0.8, "gate": True}
+    assert server.ml_of(hi, "signature", "junk", "own", META)["status"] == "agrees"
+    assert server.ml_of(hi, "signature", "content", "own", META)["status"] == "disagrees"
+    assert server.ml_of(hi, "signature", "content", "own", META)["ml_verdict"] == "junk"
+    assert server.ml_of(hi, "signature", "contains junk", "own", META)["status"] == "undecided"
+
+    lo: score.Entry = {"source": "own:d1", "prob": 0.05, "lin": 0.1, "gate": True}
+    assert server.ml_of(lo, "signature", "content", "own", META)["status"] == "agrees"
+    assert server.ml_of(lo, "signature", "content", "own", META)["ml_verdict"] == "content"
+    assert server.ml_of(lo, "signature", "junk", "own", META)["status"] == "disagrees"
+
+    mid: score.Entry = {"source": "own:d1", "prob": 0.5, "lin": 0.5, "gate": True}
+    assert server.ml_of(mid, "signature", "junk", "own", META)["status"] == "undecided"
+    assert server.ml_of(mid, "signature", "junk", "own", META)["ml_verdict"] == "undecided"
 
 
-def decision_row(source=None, decision_id=1):
-    return db.row(
-        id=decision_id, series_key="S", kind="block", key=KEY, digest="d", source=source, images="d1", verdict="junk"
-    )
+@budget(load="fs")
+def test_scorer_is_disabled_noop_when_ml_model_empty(tmp_path):
+    cfg = config.load()
+    scorer = score.Scorer(cfg, tmp_path / "review", dict)
+    assert scorer.state() == score.State(None, off=True, done=False, error="")
+    assert scorer.scores() == {}
+    assert scorer.once() == 0
+    assert scorer.rescore(("S", "signature", "0" * 32)) is None
 
 
-@pytest.fixture
-def heads(tmp_path, monkeypatch):
-    """Return (cfg, bundle, head) of a test bundle whose head records every input row."""
-    head = _FakeHeadSession(0.5)
+@budget(load="fs")
+def test_score_file_read_write_and_validation(tmp_path):
+    path = tmp_path / score.FILE
+    assert score.read(path, "clip_a") == {}
+    entries: dict[str, score.Entry] = {
+        "u1": {"source": "own:d1", "prob": 0.95, "lin": 0.88, "gate": True},
+        "u2": {"source": "recovered", "error": "ValueError: bad"},
+    }
+    score.write(path, META, entries)
+    assert score.read(path, "clip_a") == entries
+    assert score.read(path, "other_model") == {}
+    path.write_text(json.dumps({"model_id": "clip_a", "scores": {"u1": {"bad": 1}}}), encoding="utf-8")
+    with pytest.raises(score.ScoresError):
+        score.read(path, "clip_a")
+
+
+@budget(load="fs")
+def test_image_of_prefers_own_then_twin_then_recovered(tmp_path):
+    root = tmp_path / "candidates"
+    recovered = tmp_path / "recovered"
+    for dest in (root / "decided" / "own1", root / "twin1", recovered / "u1"):
+        dest.mkdir(parents=True)
+        Image.new("RGB", (10, 10), "white").save(dest / "unit.png")
+    assert score.image_of(root, recovered, "own1", "twin1", "u1") == score.Found("own:own1", root / "decided" / "own1")
+    assert score.image_of(root, recovered, None, "twin1", "u1") == score.Found("twin:twin1", root / "twin1")
+    assert score.image_of(root, recovered, None, None, "u1") == score.Found("recovered", recovered / "u1")
+    assert score.image_of(root, recovered, None, None, "missing") is None
+
+
+@budget(load="db", seconds=15)
+def test_scorer_once_and_rescore_with_empty_bank_and_rewrite_context(tmp_path, monkeypatch):
+    base = adopted(tmp_path)
+    models_dir = tmp_path / "ml-models"
+    _make_bundle(models_dir, model_id="clip_hr")
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": "clip_hr"},
+    }
+
+    class _BatchHead(_FakeHeadSession):
+        def run(self, _outs, feed):
+            arr = feed["input"]
+            self.seen_shape = arr.shape
+            self.inputs.append(arr.copy())
+            n = arr.shape[0]
+            return [np.ones(n, dtype=np.int64), np.tile([1.0 - self.prob, self.prob], (n, 1)).astype(np.float32)]
+
+    head = _BatchHead(0.95)
     monkeypatch.setattr(
         ml_scorer, "_cpu_session", lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else head
     )
-    base = config.load()
-    cfg: config.Config = {
-        **base,
-        "paths": {**base["paths"], "ml_models": str(tmp_path / "models")},
-        "junk": {**base["junk"], "ml_model": "clip_hr_parity"},
-    }
-    folder = _make_bundle(tmp_path / "models", model_id="clip_hr_parity")
-    return cfg, ml_scorer.open_bundle(folder, "clip_hr_parity"), head
+    review_dir = server.check_folder(cfg)
+    review_dir.mkdir(parents=True, exist_ok=True)
+    decided = config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED
+    _write_unit(decided / "d1", unit_kind="block")
+    _write_unit(decided / "d2", unit_kind="leaf", command="rewrite crop-page")
 
+    with closing(db.connect(cfg)) as conn:
+        add_series(conn, "S")
+        with db.transaction(conn):
+            r1 = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at=AT,
+                    keys=(decision_store.KeySpec("signature", SIG),),
+                    images="d1",
+                ),
+            )
+            r2 = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="content",
+                    determiner="human",
+                    decided_at=AT,
+                    keys=(decision_store.KeySpec("signature", "0f0f0f0f0f0f0f00|0.7"),),
+                    command="rewrite crop-page",
+                    images="d2",
+                ),
+            )
+        assert r1.decision_id is not None
+        assert r2.decision_id is not None
 
-@budget(load="fs")
-def test_a_unit_is_scored_as_serving_scores_it(tmp_path, heads):
-    cfg, bundle, head = heads
-    folder = unit_folder(tmp_path / "u", INFO)
-    model = score.Model(bundle, _bank(), store.index_of([]), WORDS)
-    got = score.score_jobs(model, [score.Job("u1", decision_row(), score.Found(score.RECOVERED, folder))])
-    ours = head.inputs[-1]
+    scorer = score.Scorer(cfg, review_dir, dict)
+    assert scorer.once() == 2
+    saved = score.read(review_dir / score.FILE, "clip_hr")
+    assert len(saved) == 2
+    assert all(e.get("prob") == pytest.approx(0.95) for e in saved.values())
+    assert all(e.get("gate") is True for e in saved.values())
 
-    with Image.open(folder / "unit.png") as im:
-        rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-    inp = ml_scorer.ScoreInput(
-        "block", KEY, "S", rgb, "tail", is_joined=False, text=INFO["text"], rows=(500, 560), height=900,
-        removed=((400, 450),), chapters=7,
-    )  # fmt: skip
-    served = ml_scorer.score(cfg, _bank(), store.index_of([]), WORDS, inp)
-    assert np.array_equal(ours, head.inputs[-1]), "the head's input is serving's, feature for feature"
-    assert got["u1"].get("prob") == served.prob, "the stored probability is serving's, unrounded"
-    assert got["u1"]["source"] == score.RECOVERED, "a score names the image it was made from"
+    # Rewrite row's 7 context features must be all -1.0 (unknown).
+    ctx_start = ml_features.TABULAR_DIM + 1 + ml_features.KNN_DIM
+    ctx_end = ctx_start + ml_features.CONTEXT_DIM
+    real_batch = [inp for inp in head.inputs if inp.shape[0] == 2]
+    assert real_batch
+    assert np.all(real_batch[0][1, ctx_start:ctx_end] == -1.0)
 
+    # Incremental once() skips already-scored fresh entries.
+    assert scorer.once() == 0
 
-@budget(load="fs")
-def test_a_rewrite_decision_holds_its_context_unknown_and_a_bad_image_is_an_error(tmp_path, heads):
-    _, bundle, head = heads
-    folder = unit_folder(tmp_path / "u", INFO)
-    model = score.Model(bundle, _bank(), store.index_of([]), WORDS)
-    job = score.Job("u1", decision_row(source=score.REWRITE_SOURCES[0]), score.Found(score.RECOVERED, folder))
-    score.score_jobs(model, [job])
-    ctx = head.inputs[-1][0, -ml_features.CONTEXT_DIM - 1 : -1]
-    assert ctx.tolist() == [-1.0] * ml_features.CONTEXT_DIM, "a rewrite's --decide row: context unknown, as training"
+    # rescore() scores 1 unit immediately.
+    unit = refresh.unit_key("S", "signature", hashlib.md5(SIG.encode(), usedforsecurity=False).hexdigest(), 1)
+    entry = scorer.rescore(unit)
+    assert entry is not None
+    assert entry.get("prob") == pytest.approx(0.95)
 
-    broken = tmp_path / "broken"
-    broken.mkdir()
-    (broken / "unit.png").write_bytes(b"not a png")
-    got = score.score_jobs(model, [score.Job("u2", decision_row(), score.Found(score.RECOVERED, broken))])
-    assert "error" in got["u2"], "an unreadable image is stored as its error, not scored"
-
-
-@budget(load="pure")
-def test_rewrite_sources_are_the_trainers():
-    assert score.REWRITE_SOURCES == tr.REWRITE_SOURCES, "the rows whose context is unknown are training's"
-
-
-@budget(load="fs")
-@pytest.mark.parametrize("info", [INFO, {"text": "x"}, None], ids=["strip", "page", "no-info"])
-def test_a_folder_is_read_as_training_reads_it(tmp_path, info):
-    root = tmp_path / "decided"
-    unit_folder(root / "d1", info)
-    ours = score.read_inputs(root / "d1")
-    prepped = tr.prep_row(db.row(id=1, images="d1"), root)
-    assert prepped is not None, "a readable folder"
-    theirs = prepped.unit
-    assert (ours.where, ours.text, ours.has_info, ours.rest, tuple(ours.removed)) == (
-        theirs.where,
-        theirs.text,
-        theirs.has_info,
-        theirs.rest,
-        tuple(theirs.removed),
-    ), "position, text, info and removed ranges as training reads them"
-    assert (ours.rows or (-1, -1), ours.height or -1, -1 if ours.chapters is None else ours.chapters) == (
-        theirs.rows,
-        theirs.height,
-        theirs.chapters,
-    ), "rows, height and chapters as training reads them (None for its -1)"
-    assert ml_features.pixels(ours.rgb) == theirs.pix, "the same pixels"
-
-
-@budget(load="fs")
-def test_the_file_keeps_1_models_scores(tmp_path):
-    path = tmp_path / score.FILE
-    assert score.read(path, "clip_a") == {}, "no file: no scores"
-    scores = {
-        "u1": score.Entry(source="own:d1", prob=0.5, lin=0.25, gate=True),
-        "u2": score.Entry(source="x", error="e"),
-    }
-    score.write(path, META, scores)
-    assert score.read(path, "clip_a") == scores, "written and read back whole"
-    assert score.read(path, "clip_b") == {}, "another model's scores are dropped whole"
-    assert not list(tmp_path.glob("*.part")), "written through a .part"
-
-    path.write_text(json.dumps({**META, "scores": {"u1": {"source": "own:d1", "prob": 1}}}), encoding="utf-8")
-    with pytest.raises(score.ScoresError, match="u1"):
-        score.read(path, "clip_a")
-    path.write_text("[]", encoding="utf-8")
-    with pytest.raises(score.ScoresError, match="no scores file"):
-        score.read(path, "clip_b")
-
-
-@budget(load="fs")
-def test_a_unit_shows_its_own_images_then_its_twins_then_recovered_ones(tmp_path):
-    root, recovered = tmp_path / "candidates", tmp_path / "recovered"
-    unit_folder(root / candidates.DECIDED / "own")
-    unit_folder(root / "twin")
-    unit_folder(recovered / "u1")
-    assert score.image_of(root, recovered, "own", "twin", "u1") == score.Found(
-        "own:own", (root / candidates.DECIDED / "own").resolve()
-    ), "a decision's own kept images first"
-    assert score.image_of(root, recovered, "gone", "twin", "u1") == score.Found(
-        "twin:twin", (root / "twin").resolve()
-    ), "a missing own folder: its twin's"
-    assert score.image_of(root, recovered, None, None, "u1") == score.Found(score.RECOVERED, recovered / "u1"), (
-        "neither: the recovered images"
-    )
-    assert score.image_of(root, recovered, "../recovered/u1", None, "u2") is None, "a name never leaves its root"
-
-
-@budget(load="pure")
-@pytest.mark.parametrize(
-    ("entry", "kind", "image", "status"),
-    [
-        (None, "cut", "none", "not_scorable"),
-        (None, "block", "none", "no_image"),
-        (None, "block", "own", "pending"),
-        (score.Entry(source="own:d1", error="OSError"), "block", "own", "error"),
-        (score.Entry(source="own:d1", prob=0.95, lin=0.5, gate=True), "block", "own", "agrees"),
-        (score.Entry(source="own:d1", prob=0.05, lin=0.5, gate=True), "block", "own", "disagrees"),
-        (score.Entry(source="own:d1", prob=0.5, lin=0.5, gate=True), "block", "own", "undecided"),
-    ],
-)
-def test_the_page_is_told_each_units_ml_state(entry, kind, image, status):
-    assert server.ml_of(entry, kind, "junk", image, META)["status"] == status, f"a junk decision's state: {status}"
-
-
-@budget(load="pure")
-def test_a_unit_is_scored_again_after_a_failure_or_for_another_image():
-    scored = score.Entry(source="own:d1", prob=0.5, lin=0.5, gate=True)
-    assert score.stale(None, "own:d1"), "no score: scored"
-    assert not score.stale(scored, "own:d1"), "a score of the image shown: kept"
-    assert score.stale(scored, score.RECOVERED), "another image shown: scored again"
-    assert score.stale(score.Entry(source="own:d1", error="OSError"), "own:d1"), "a failed score: tried again"
+    # Non-signature keys are excluded by UNIT_ROW and skipped by rescore() without scoring.
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            r3 = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="human",
+                    decided_at=AT,
+                    keys=(
+                        decision_store.KeySpec("signature", "0000ffff0000ffff|1.0"),
+                        decision_store.KeySpec("wording", "translator credit page", unit_height=200),
+                    ),
+                    images="d1",
+                ),
+            )
+        assert r3.decision_id is not None
+        wording_unit = refresh.unit_key(
+            "S", "wording", hashlib.md5(b"translator credit page", usedforsecurity=False).hexdigest(), r3.decision_id
+        )
+        assert conn.execute(score.UNIT_ROW, wording_unit).fetchall() == []
+    before_calls = len(head.inputs)
+    assert scorer.rescore(wording_unit) is None
+    assert len(head.inputs) == before_calls

@@ -1,17 +1,21 @@
 """Part export (SPEC "Parts", "Publishing").
 
-Empties expired retention files and clears the kept junk scans past retention, adds ComicInfo.xml, publishes series
+Empties expired retention files and unnamed dossiers, adds ComicInfo.xml, publishes series
 by series (each Kavita series only while its files lie in its recorded folder), then does what needs Kavita: ends
 kavita_scan waits, confirms, publishes the new series that are ready, writes series fields when no scan is awaited, and
 requests at most 1 library scan. Last, it sends the queued reports to Discord (SPEC "Needs human").
 """
 
+import contextlib
 import logging
+import shutil
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
 
 from manga_pipeline import (
     config,
+    conversions,
     db,
     errors,
     incidents,
@@ -21,12 +25,14 @@ from manga_pipeline import (
     preflight,
     rename,
     retention,
+    rework,
     rewrite,
     workflow,
 )
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.db import sql
+from manga_pipeline.junk import dossier_store, reach
 from manga_pipeline.metadata import kavita_write
 from manga_pipeline.stages import comicinfo, confirm, publish
 
@@ -62,10 +68,12 @@ def _work(ctx: workflow.Context) -> None:
     workflow.free_dead_claims(ctx.conn, ctx.cfg)
     with workflow.share_errors():
         retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
-    clear_kept_scans(ctx)
+    clean_dossiers(ctx)
     # The comparison (SPEC "Retroactive updates"): rewrite chapters for comicinfo and publish below
     with workflow.share_errors():
         rewrite.compare(ctx)
+    with workflow.share_errors():
+        drain_reach(ctx)
     joins.queue(ctx)  # SPEC "Split chapters": under the same cap
     workflow.drain(ctx, {"comicinfo": _comicinfo})
     for series_id in workflow.series_with_ready(ctx, ("publish",)):
@@ -91,15 +99,21 @@ def _work(ctx: workflow.Context) -> None:
     request_scan(ctx)
 
 
-def clear_kept_scans(ctx: workflow.Context) -> None:
-    """Clear the kept junk scans older than export.retention_days (SPEC "Junk decisions"), in 1 statement."""
-    cutoff = workflow.after(db.now(ctx.conn), -timedelta(days=ctx.cfg["export"]["retention_days"]))
+def clean_dossiers(ctx: workflow.Context) -> None:
+    """Delete unnamed dossiers and remove their returned infill-audit image folders after commit."""
     with db.transaction(ctx.conn):
-        ctx.conn.execute(
-            """UPDATE chapter_edit SET scan = NULL, scan_watermarks = NULL, scan_at = NULL
-            WHERE scan IS NOT NULL AND scan_at <= %s""",
-            (cutoff,),
-        )
+        removed = dossier_store.delete_unnamed(ctx.conn)
+    if not removed:
+        return
+    cand_root = config.abs_path(ctx.cfg["paths"]["candidates"]).resolve()
+    with workflow.share_errors():
+        for rel in removed:
+            target = (cand_root / rel).resolve()
+            if not target.is_relative_to(cand_root) or target == cand_root:
+                log.warning("export: refusing to remove infill-audit path outside candidates root: %r", rel)
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                shutil.rmtree(target)
 
 
 # A stage a new series' chapter is still on its way through (SPEC "Publishing": it lands whole)
@@ -189,14 +203,103 @@ def _hold(ctx: workflow.Context, series: db.Row, reason: str) -> bool:
     return False
 
 
+class _DrainState:
+    def __init__(self, cap: int, conn: db.Connection) -> None:
+        self.cap = cap
+        self.rebuild_full = (
+            db.one_row(conn, sql.SQL("SELECT count(*) FROM chapter WHERE {}").format(conversions.OPEN))[0] >= cap
+        )
+        self.rework_full = rewrite.in_flight_count(conn) >= cap
+        self.chapters_cache: dict[int, dict[str, list[db.Row]]] = {}
+        self.rebuilt = 0
+        self.reworked = 0
+
+
+def _try_rebuild_reach(
+    ctx: workflow.Context,
+    file_id: int,
+    state: _DrainState,
+    clear: Callable[[db.Connection, int], object],
+) -> bool:
+    if state.rebuild_full:
+        return True
+    status, why = conversions.rebuild_for_reach(
+        ctx.cfg, ctx.conn, file_id, conversions.ReachRebuildOpts(state.cap, clear, state.chapters_cache)
+    )
+    if status == "queued":
+        state.rebuilt += 1
+        return True
+    if status == "cap":
+        state.rebuild_full = True
+        return True
+    if status == "skip":
+        log.info("%s: reach file %s skipped for rebuild (%s)", ctx.part, file_id, why)
+        return True
+    log.info("%s: reach file %s unrebuildable (%s); falling back to rework", ctx.part, file_id, why)
+    return False
+
+
+def _drain_one_reach(ctx: workflow.Context, file_id: int, state: _DrainState) -> None:
+    conn, cfg = ctx.conn, ctx.cfg
+    row = conn.execute(
+        sql.SQL("""SELECT p.id, p.state, p.origin, p.original, p.source_name, p.joined_parts, p.library_path,
+            s.status AS series_status, {scope} AS in_scope, {busy} AS busy
+        FROM published_file p JOIN series s ON s.id = p.series_id
+        WHERE p.id = %(file)s""").format(
+            scope=workflow.SCOPE,
+            busy=rewrite.BUSY.format(p=sql.Identifier("p")),
+        ),
+        {**workflow.scope_params(cfg), "file": file_id},
+    ).fetchone()
+    if (
+        row is None
+        or row["state"] != "confirmed"
+        or row["series_status"] != "ok"
+        or not row["in_scope"]
+        or row["busy"]
+        or row["origin"] == "library"
+    ):
+        return
+
+    def _clear(c: db.Connection, fid: int) -> None:
+        reach.clear_files(c, [fid])
+
+    if rework.has_on_disk_original(cfg, row) and _try_rebuild_reach(ctx, file_id, state, _clear):
+        return
+    if state.rework_full:
+        return
+    if rework.queue(cfg, conn, [file_id], rework.QueueOptions(cap=state.cap, after_insert=_clear)):
+        state.reworked += 1
+    elif rewrite.in_flight_count(conn) >= state.cap:
+        state.rework_full = True
+
+
+def drain_reach(ctx: workflow.Context) -> None:
+    """Drain open `reach` entries into rebuilds (with on-disk original) or reworks under dual existing caps."""
+    cap = ctx.cfg["export"]["rewrites_open"]
+    if cap <= 0:
+        return
+    state = _DrainState(cap, ctx.conn)
+    for entry in reach.list_open(ctx.conn):
+        if state.rebuild_full and state.rework_full:
+            break
+        _drain_one_reach(ctx, entry.published_file_id, state)
+    if state.rebuilt or state.reworked:
+        log.info("%s: drained reach: %d rebuild(s), %d rework(s) queued", ctx.part, state.rebuilt, state.reworked)
+
+
 def _comicinfo(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     if chapter["join_parts"] is not None:
         return joins.comicinfo_run(ctx, chapter)
+    if rework.is_rework(chapter):
+        return rework.comicinfo_run(ctx, chapter)
     return (rewrite.comicinfo_run if chapter["kind"] == "rewrite" else comicinfo.run)(ctx, chapter)
 
 
 def _publish(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
-    # a rewrite, or a better copy, queues on its file's row (SPEC "Retroactive updates")
+    # a rework, rewrite, or better copy queues on its file's row (SPEC "Retroactive updates")
+    if rework.is_rework(chapter):
+        return rework.publish_run(ctx, chapter)
     return (rewrite.publish_run if chapter["published_file_id"] is not None else publish.run)(ctx, chapter)
 
 

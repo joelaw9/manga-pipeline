@@ -1,8 +1,7 @@
-"""Pure feature extraction for the local ML junk classifier (SPEC "Junk decisions").
+"""Pure feature extraction for the local ML junk classifier v3 (SPEC "Junk decisions").
 
-Shared 1:1 between runtime scoring (`ml_scorer.py`, `stages/junk.ml_eligible`) and offline training
-(`scripts/train_junk_ml.py`) so train and serve compute identical features and eligibility. Imports no database,
-workflow, or client modules.
+Shared 1:1 between runtime scoring (`ml_scorer.py`) and offline training (`scripts/train_junk_ml.py`) so train and
+serve compute identical features and eligibility. Imports no database, workflow, or client modules.
 """
 
 import math
@@ -13,17 +12,18 @@ from typing import NamedTuple
 import numpy as np
 from numpy.typing import NDArray
 
-from manga_pipeline import images, strip
-from manga_pipeline.junk import auto_rules, junk_domains, ocr, store
+from manga_pipeline import images
+from manga_pipeline.junk import auto_rules, decision_store, junk_domains, ocr
 
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
 TABULAR_DIM = 32
 KNN_DIM = 7
 CONTEXT_DIM = 7
 HEAD_DIM = TABULAR_DIM + 1 + KNN_DIM + CONTEXT_DIM + 1  # tabular, CLIP linear probability, kNN, context, text score
-KINDS = ("block", "probe", "band", "page", "piece")
-KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(KINDS)}
-SCORED_KINDS = ("block", "band", "page", "piece")  # the kinds the ML gate scores: never a probe
+UNIT_KINDS = ("block", "leaf", "page_end")
+KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(UNIT_KINDS)}
+MAX_BLOCK_PX = 1600  # D6.1: matches propose.SEMANTIC_BLOCK_MAX_PX without importing propose (import-linter C7)
+MAX_BLOCK_AUTO_JUNK_PX = 800  # D6.1 (Option 1a): 800-1600 px blocks remain scorable for Auto-KEEP only
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _HIST_BINS = 32
@@ -35,7 +35,7 @@ _PHASH_NEAR = 10
 _KNN_SIM_COUNT = 0.85
 _KNN_TOP_K = 3
 _KNN_CHUNK = 512  # queries per similarity matrix
-_KNN_NONE = (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)  # no other-series row of either verdict
+_KNN_NONE = (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)  # no other-series row of either nature
 _DOMAIN = re.compile(  # the context's domain flag, as measured (plan ml-context-phase2): a frozen model input
     r"(?i)[a-z0-9-]{2,}\s?\.\s?(?:com|net|org|io|me|gg|xyz|co|to|cc|info|site|online|club|top|moe|fun|ru|tv|link|app)"
     r"\b|discord|patreon|ko-?fi|scan"
@@ -45,17 +45,33 @@ TEXT_NGRAMS = (2, 4)  # the text model's character n-gram lengths (scikit-learn 
 NO_TEXT = -1.0  # the text score of a unit with no text
 
 
-def scorable(kind: str, span: int | None, *, rest: bool) -> bool:
-    """Whether a unit of this kind is one the ML gate scores, by its own shape (the rule's 1 owner).
+def ml_unit_kind(kind: str, page_end: str | None) -> str:
+    """Return the ML v3 unit kind: `page_end` for a page-end `block`, else `kind`."""
+    return "page_end" if kind == "block" and page_end is not None else kind
 
-    A block: its strip rows `span` (None: unknown) is at least `strip.MIN_EDGE_BLOCK_PX` (a shorter one is a short
-    block) and at most `ocr.MAX_WEAK_PX`, and it is not the rest of a junk edge piece. Band, page and piece: always.
+
+def scorable(unit_kind: str, norm_height: int | None) -> bool:
+    """Whether a unit of this v3 kind is scored by the ML gate (D6.1).
+
+    `leaf` and `page_end`: always. `block`: normalized height in `(0, MAX_BLOCK_PX]`. Anything else: never.
     """
-    if kind not in SCORED_KINDS:
-        return False
-    if kind != "block":
+    if unit_kind in ("leaf", "page_end"):
         return True
-    return span is not None and not rest and strip.MIN_EDGE_BLOCK_PX <= span <= ocr.MAX_WEAK_PX
+    if unit_kind != "block":
+        return False
+    return norm_height is not None and 0 < norm_height <= MAX_BLOCK_PX
+
+
+def auto_junk_eligible(unit_kind: str, norm_height: int | None) -> bool:
+    """Whether a unit of this v3 kind may be Auto-JUNKed by ML (D6.1 Option 1a).
+
+    `leaf` and `page_end`: always. `block`: normalized height in `(0, MAX_BLOCK_AUTO_JUNK_PX]`. Anything else: never.
+    """
+    if unit_kind in ("leaf", "page_end"):
+        return True
+    if unit_kind != "block":
+        return False
+    return norm_height is not None and 0 < norm_height <= MAX_BLOCK_AUTO_JUNK_PX
 
 
 class Pixels(NamedTuple):
@@ -131,29 +147,26 @@ def text_features(text: str, height: int, words: ocr.WordLists) -> tuple[float, 
     return (text_len, n_words, ascii_ratio, has_korean, has_cjk, has_kw, has_sup, has_dom)
 
 
-def phash_features(kind: str, key: str, series_key: str, index: store.Index) -> tuple[float, float, float, float]:
-    """Return (min_d_junk, min_d_keep, n_junk_d10, n_keep_d10) against other series' active non-ML decisions."""
-    if kind not in store.SIGNATURE_KINDS:
-        return float(_PHASH_MAX), float(_PHASH_MAX), 0.0, 0.0
+def phash_features(key: str, series_key: str, index: decision_store.Index) -> tuple[float, float, float, float]:
+    """Return (min_d_junk, min_d_content, n_junk_d10, n_content_d10) vs other series' non-ML `junk`/`content` rows."""
     sig = images.sig_from_str(key)
     if images.unsignable(sig):
         return float(_PHASH_MAX), float(_PHASH_MAX), 0.0, 0.0
     tiles, aspect = sig
-    agree_kinds = store.AGREE_KINDS[kind]
     min_j, min_k = _PHASH_MAX, _PHASH_MAX
     nj10, nk10 = 0, 0
-    for e in index.binned(agree_kinds, len(tiles), aspect):
-        if e.series_key == series_key or e.row["decider"] == store.ML:
+    for e in index.binned_sigs(len(tiles), aspect):
+        if e.series_key == series_key or e.row.determiner == decision_store.ML:
             continue
         t, a = e.sig
         if abs(a - aspect) > images.ASPECT_TOLERANCE * max(a, aspect):
             continue
         d = max((x ^ y).bit_count() for x, y in zip(t, tiles, strict=True))
-        if e.verdict == "junk":
+        if e.nature == "junk":
             min_j = min(min_j, d)
             if d <= _PHASH_NEAR:
                 nj10 += 1
-        else:
+        elif e.nature == "content":
             min_k = min(min_k, d)
             if d <= _PHASH_NEAR:
                 nk10 += 1
@@ -172,9 +185,9 @@ def knn_matrix(
     `code_q` and `code_b`: each row's series as a non-negative integer, equal for rows of 1 series (a query's series
     the bank lacks: any code no bank row has).
 
-    Per query, over the bank's rows of other series: the max junk and keep similarity, the mean of the top 3 of each
-    (the max with fewer than 3), how many series hold a junk or keep row at `_KNN_SIM_COUNT` or more, and max junk
-    less max keep. -1 for a max with no row.
+    Per query, over the bank's rows of other series: the max junk and content similarity, the mean of the top 3 of each
+    (the max with fewer than 3), how many series hold a junk or content row at `_KNN_SIM_COUNT` or more, and max junk
+    less max content. -1 for a max with no row.
     """
     n = e_q.shape[0]
     feats = np.tile(np.asarray(_KNN_NONE, dtype=np.float32), (n, 1))
@@ -204,40 +217,42 @@ def knn_matrix(
     return feats
 
 
-def knn_features(emb: NDArray[np.float32], series_key: str, bank: store.EmbeddingBank) -> NDArray[np.float32]:
+def knn_features(emb: NDArray[np.float32], series_key: str, bank: decision_store.EmbeddingBank) -> NDArray[np.float32]:
     """Return the 7 kNN features (`knn_matrix`) of 1 embedding of series `series_key` against the bank."""
     code = bank.code_of.get(series_key, -1)  # a series with no bank row: no row to leave out
     return knn_matrix(emb[None, :], np.array([code], dtype=np.int64), bank.matrix, bank.y, bank.codes)[0]
 
 
 class TabularInput(NamedTuple):
-    """Inputs to `tabular_vector`: unit kind, its image's `Pixels`, edge location, join flag, OCR text, pHash stats."""
+    """Inputs to `tabular_vector` v3 (D6.2): unit kind, pixels, zone, `page_end`, OCR text, and pHash stats."""
 
-    kind: str
+    unit_kind: str
     pix: Pixels
-    where: str
-    is_joined: bool
+    zone: str
+    page_end: str | None
     text: str
     phash: tuple[float, float, float, float]
     has_info: bool = True
 
 
 def tabular_vector(inp: TabularInput, words: ocr.WordLists) -> NDArray[np.float32]:
-    """Assemble the 32-element tabular feature vector (float32)."""
+    """Assemble the 32-element v3 tabular feature vector (float32)."""
     w, h = inp.pix.width, inp.pix.height
-    w_low = inp.where.lower()
     txt = text_features(inp.text, h, words)
+    is_first_or_top = 1.0 if (inp.zone == "first" or inp.page_end == "top") else 0.0
+    is_last_or_bottom = 1.0 if (inp.zone == "last" or inp.page_end == "bottom") else 0.0
+    is_body = 1.0 if (inp.zone == "body" and inp.page_end is None) else 0.0
     vec = [
-        float(KIND_TO_ID[inp.kind]),
+        float(KIND_TO_ID.get(inp.unit_kind, -1)),
         float(w),
         float(h),
         float(h / max(w, 1)),
         float(math.log1p(w * h)),
         *inp.pix.stats,
         1.0 if inp.has_info else 0.0,
-        1.0 if w_low in ("head", "top") else 0.0,
-        1.0 if w_low in ("tail", "bottom") else 0.0,
-        1.0 if inp.is_joined else 0.0,
+        is_first_or_top,
+        is_last_or_bottom,
+        is_body,
         *txt,
         *inp.phash,
     ]
@@ -253,9 +268,9 @@ def context_vector(
 ) -> NDArray[np.float32]:
     """Return a unit's 7 context features, from what its `info.json` stores (SPEC "Junk decisions", the ML gate).
 
-    rows: a strip unit's [start, end) (None: a page unit); height: the chapter strip's rows (None: not known);
-    removed: the removed ranges its context shows; chapters: the chapters showing it (None: not known). Gaps above
-    and below to the nearest removed range (log1p; 0 when one overlaps the unit; -1 when none or no rows), the
+    rows: a strip block's [start, end) (None: a leaf or page_end unit); height: the chapter strip's rows (None: not
+    known); removed: the removed ranges its context shows; chapters: the chapters showing it (None: not known). Gaps
+    above and below to the nearest removed range (log1p; 0 when one overlaps the unit; -1 when none or no rows), the
     removed rows (log1p of their sum), rows to the strip's end and from its start (log1p; -1 without rows or height),
     log1p(chapters) (-1 when not known), and whether the text holds a domain or the word scan, discord, patreon or
     ko-fi.

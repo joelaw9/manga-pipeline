@@ -17,10 +17,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import db, images, measures, strip
+from manga_pipeline import db, edit, images, strip
 
 from tests import pages as fx
-from tests.builders import add_series, present, site_cfg
+from tests.builders import add_series, site_cfg
 from tests.timing import budget
 
 RC, SC = strip.RESTITCH, strip.SLICE_REPAIR
@@ -435,21 +435,6 @@ def test_a_gap_at_the_strip_end_is_found():
     )
 
 
-@budget(load="pure")
-@pytest.mark.parametrize(
-    ("gaps", "want"),
-    [
-        ([], [(0, 1000)]),
-        ([(200, 300)], [(0, 200), (300, 1000)]),
-        ([(0, 100), (400, 500), (900, 1000)], [(100, 400), (500, 900)]),
-    ],
-    ids=["no-gap", "one-gap", "gaps-at-both-ends"],
-)
-def test_content_blocks_lie_between_gaps(gaps, want):
-    """Blocks are the content between gaps; a gap at either strip end leaves no empty block."""
-    assert strip.content_blocks(rows_strip([(1000, 1000)], [()], [1000]), gaps) == want, "blocks between gaps"
-
-
 @budget(15.0, load="fs")
 def test_restitched_pages_cut_in_gutters_and_keep_every_row(tmp_path):
     """9-panel strip in 1,000 px WebP slices: cuts in the gutters, every page <= max_page, pixels carried untouched."""
@@ -654,39 +639,6 @@ def test_a_single_uncropped_part_keeps_its_mode(tmp_path):
     Image.new("L", (50, 60), 90).save(tmp_path / "000_cover.png")
     (out,) = strip.render([{"name": "001", "parts": [("000_cover.png", None)]}], tmp_path, tmp_path / "out")
     assert (out.name, Image.open(out).mode, Image.open(out).size) == ("001.png", "L", (50, 60)), "mode kept"
-
-
-# ---------------------------------------------------------------- hard joins
-
-
-@budget(load="pure")
-@pytest.mark.parametrize(("height", "want"), [(80, [40]), (79, [])], ids=["seam-40-from-both-ends", "39-from-the-end"])
-def test_hard_joins_keep_min_edge_block_px_from_either_end(height, want):
-    """A black/white seam at row 40 is a hard join only when 40 rows (MIN_EDGE_BLOCK_PX) remain on both sides."""
-    a = np.full((height, 100), 255, np.uint8)
-    a[:40] = 0
-    assert strip.hard_joins(Image.fromarray(a), MAX_SEAM) == want, "MIN_EDGE_BLOCK_PX from both ends"
-
-
-def three_tones():
-    """200 rows of 0 / 128 / 255 gray, seams at rows 60 and 120."""
-    a = np.full((200, 100), 255, np.uint8)
-    a[:60], a[60:120] = 0, 128
-    return Image.fromarray(a).convert("RGB")
-
-
-@budget(load="pure")
-def test_one_hard_join_per_seam():
-    """Two seams (rows 60 and 120) of a 3-tone block: one row each, in order."""
-    assert strip.hard_joins(three_tones(), MAX_SEAM) == [60, 120], "one row per seam"
-
-
-@budget(load="pure")
-@pytest.mark.parametrize(("where", "rows", "heights"), [("head", [60, 120], [60, 120]), ("tail", [120, 60], [80, 140])])
-def test_edge_pieces_run_from_the_chapter_edge_smallest_first(where, rows, heights):
-    """Each piece holds the ones before it: a kept probe ends only the probes after it (SPEC "Junk decisions")."""
-    pieces = strip.edge_pieces(three_tones(), where, MAX_SEAM)
-    assert [(k, im.height) for k, im in pieces] == list(zip(rows, heights, strict=True)), "from the edge in"
 
 
 # ---------------------------------------------------------------- sliced page repair
@@ -1053,20 +1005,6 @@ def test_series_shape_is_the_most_common_candidate(aspects, want):
     assert strip.series_shape(aspects) == want, "the most common candidate, else the fallback"
 
 
-@budget(load="pure")
-def test_band_pages_are_pages_taller_than_the_shape_by_band_tolerance():
-    """Shape 1.42 at 600 px: 852 x 1.01 = 860.52; 860 px is no band page, 861 px is, anywhere in the chapter."""
-    sizes = [(600, 860), (600, 861), (600, 852), (600, 2000)]
-    assert strip.band_pages(["001.jpg", "002.jpg", "003.jpg", "004.jpg"], sizes, ASPECT) == [1, 3], "band_tolerance"
-
-
-@budget(load="pure")
-@pytest.mark.parametrize(("h", "want"), [(1350, []), (1351, [0])], ids=["at-the-limit", "one-px-over"])
-def test_a_band_page_is_strictly_taller_than_the_limit(h, want):
-    """band_tolerance 0.5 (an exact limit: 600 x 1.5 x 1.5 = 1,350 px): a page of exactly the limit is no band page."""
-    assert strip.band_pages(["001.jpg"], [(600, h)], 1.5, {**SC, "band_tolerance": 0.5}) == want, "strictly taller"
-
-
 HALF = (600, 576)  # shape 1.42 at 600 px: a page is 852 px; 2 halves of 576 are 1 page and a 300 px card
 
 
@@ -1135,24 +1073,6 @@ def test_chapter_shape_is_the_median_of_its_page_like_pages(sizes, want):
     """
     got = strip.chapter_shape(sizes)
     assert got == (None if want is None else pytest.approx(want)), "the median of the page-like pages, else None"
-
-
-@budget(load="pure")
-def test_cover_named_pages_are_no_band_pages():
-    """A tall cover-named page is never band-checked."""
-    assert strip.band_pages(["000_cover.jpg", "001.jpg"], [(600, 2000), (600, 2000)], ASPECT) == [1], "cover skipped"
-
-
-@budget(1.0, load="fs")
-def test_cover_named_page_is_never_band_checked(tmp_path):
-    """A banded 000_cover.png is no band page."""
-    paths = [tmp_path / f"{i:03d}.png" for i in range(1, 5)]
-    for i, p in enumerate(paths, 1):
-        art(seed=i).save(p)
-    fx.stack(fx.warning_banner(), art(seed=9)).save(tmp_path / "000_cover.png")
-    paths.insert(0, tmp_path / "000_cover.png")
-    sizes = [present(images.file_dimensions(p)) for p in paths]
-    assert strip.band_pages(paths, sizes, ASPECT) == [], "a cover-named page is never band-checked"
 
 
 @budget(load="pure")
@@ -1271,27 +1191,6 @@ def test_spans_leave_out_blank_rows_at_their_ends_and_an_all_blank_strip_has_non
     assert strip.spans(one_page_strip([True] * 12)) == [], "an all-blank strip has no span"
 
 
-@budget(load="pure")
-@pytest.mark.parametrize(
-    ("start", "end", "height", "want"),
-    [
-        (3330, 3480, 3570, "tail"),  # the Bato card at the end of a 3,570 px chapter: bottom half
-        (0, 150, 3570, "head"),  # the same card at its head
-        (1700, 1870, 3570, "head"),  # middle exactly at H / 2: head
-        (1701, 1871, 3570, "tail"),
-        (1000, 1200, 20000, "head"),  # a long strip: within the first edge_px
-        (18500, 19000, 20000, "tail"),
-        (5000, 7000, 20000, None),  # reaches past the first edge_px: no edge block
-    ],
-)
-def test_edge_region_of_a_short_strip_takes_the_half_it_lies_in(start, end, height, want):
-    """101 Concubine Walkthrough kind: in a strip shorter than 2 x edge_px a unit lies in both edge regions.
-
-    It takes the half its middle lies in.
-    """
-    assert strip.edge_region(start, end, height, 6000) == want, "edge region by the half the middle lies in"
-
-
 @budget(load="db")
 def test_ensure_series_layout_keeps_a_stored_layout_and_stores_a_computed_one(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path)
@@ -1321,17 +1220,13 @@ def test_strip_layout_and_find_gaps_handle_empty_page_list():
 
 @budget(load="pure")
 def test_junk_width_uses_mode_width_over_non_cover_pages_matching_strip_scan():
-    """Checks strip.junk_width excludes cover-named pages and uses strip_layout's mode width for measures.junk."""
+    """Checks strip.junk_width excludes cover-named pages and strip.junk_of delegates to edit.junk_measure."""
     names = ["000_cover.png", "cover.jpg", "001.jpg", "002.jpg", "003.jpg"]
     sizes = [(600, 900), (500, 800), (800, 1200), (1000, 1500), (1000, 1500)]
     scan_width = strip.strip_layout([sizes[i] for i in strip.content_indexes(names)])[0]
     assert scan_width == 1000, "scan lays content pages out at their mode width (1000), ignoring cover pages"
     got_width = strip.junk_width(sizes, names)
     assert got_width == scan_width, "junk_width matches the strip scan's width over content_indexes"
-    edit: measures.JunkEdit = {"drop_pages": [], "strip_removed": [{"start": 0, "end": 100, "why": "credit"}]}
-    assert measures.junk(edit, "strip", got_width) == 100.0, (
-        "measures.junk of a strip with cover.jpg and another cover equals removed rows * 1000 / scan width"
-    )
     assert strip.junk_width([(800, 1200), (1000, 1500)], ["001.jpg", "002.jpg"]) == 800, (
         "ties pick the first mode width seen, matching strip_layout"
     )
@@ -1356,6 +1251,23 @@ def test_junk_width_uses_mode_width_over_non_cover_pages_matching_strip_scan():
         }
         for i, (name, (w, h)) in enumerate(zip(names, sizes, strict=True))
     ]
-    assert strip.junk_of(edit, "strip", measured) == 100.0, "junk_of divides strip rows by junk_width (1000)"
-    pages_edit: measures.JunkEdit = {"drop_pages": [0, 2], "strip_removed": []}
-    assert strip.junk_of(pages_edit, "pages", measured) == 2, "junk_of counts dropped pages for layout pages"
+    strip_edit: edit.Edit = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "remove_rows",
+                "page": 3,
+                "rows": [0, 100],
+                "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None},
+            }
+        ],
+    }
+    assert strip.junk_of(strip_edit, "strip", measured) == 100.0, "junk_of scales strip rows by page width (1000)"
+    pages_edit: edit.Edit = {
+        "version": 1,
+        "ops": [
+            {"op": "remove_page", "page": 2, "cause": {"kind": "unit", "unit": 1, "decision": 1, "rule": None}},
+            {"op": "remove_page", "page": 3, "cause": {"kind": "unit", "unit": 2, "decision": 1, "rule": None}},
+        ],
+    }
+    assert strip.junk_of(pages_edit, "pages", measured) == 2.0, "junk_of counts remove_page ops for layout pages"

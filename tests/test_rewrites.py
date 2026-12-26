@@ -7,6 +7,7 @@ export, restored once Kavita has re-read it.
 
 import errno
 import io
+import json
 import os
 import sys
 import time
@@ -21,6 +22,7 @@ from manga_pipeline import (
     chapter_names,
     config,
     db,
+    edit,
     export,
     intake,
     names,
@@ -31,6 +33,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline import comicinfo as comicinfo_xml
+from manga_pipeline.junk import dossier_store
 from manga_pipeline.metadata import naming
 from manga_pipeline.stages import publish
 
@@ -1046,6 +1049,25 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
         SERIES,
     )
     with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            series_key = db.one_row(conn, "SELECT rules_key FROM series WHERE id = %s", (sid,))[0] or f"s{sid}"
+            dossier_store.save_dossier(
+                conn,
+                dossier_store.DossierDraft(
+                    series_key=series_key,
+                    chapter_id=cid,
+                    content_digest="digest-fresh3",
+                    decided_at="2026-01-01T00:00:00+00:00",
+                    rounds=1,
+                    units=0,
+                    proposals=0,
+                    natures={},
+                    resolutions={},
+                    segment_version=1,
+                    ocr_version=None,
+                    document=json.loads(json.dumps({"edit": edit.empty_edit()})),
+                ),
+            )
         ctx = world.context(conn, "export")
         chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
         outcome = publish.run(ctx, chapter)
@@ -1078,7 +1100,8 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
     assert row["wait_charges"] == 0, f"wait_charges was not reset: {row['wait_charges']!r}"
     assert row["pending_attempts"] == 0, f"pending_attempts was not reset: {row['pending_attempts']!r}"
     assert row["state"] == "unconfirmed"
-    assert row["junk_chapter"] == cid
+    assert row["junk_chapter"] is None
+    assert row["junk_dossier"] is not None
 
 
 @budget(load="db", seconds=15)
@@ -1708,3 +1731,27 @@ def test_export_compare_turns_share_error_into_unreachable(world, monkeypatch):
         with pytest.raises(workflow.Unreachable, match="stale share handle") as exc:
             export.work(ctx)
     assert exc.value.service == workflow.SHARE, "share errors during rewrite.compare raise Unreachable('share')"
+
+
+@budget(load="fs")
+def test_copy_replacing_without_replace_is_byte_identical_and_rejects_conflicts(tmp_path):
+    """copy_replacing without replace matches archive.write byte-for-byte and rejects bad omit/replace specs."""
+    src = tmp_path / "src.cbz"
+    ref, d1, d2 = tmp_path / "ref.cbz", tmp_path / "d1.cbz", tmp_path / "d2.cbz"
+    data = cbz(pages=2, seed="copy-replacing")
+    src.write_bytes(data)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        pages = [(n, z.read(n)) for n in archive.archive_pages(z.namelist())]
+    xml = comicinfo_xml.build({"Series": SERIES, "Number": "1", "PageCount": 2})
+    archive.write(ref, [*pages, (archive.COMICINFO, xml)])
+    rewrite.copy_replacing(src, d1, xml)
+    rewrite.copy_replacing(src, d2, xml, replace=None)
+    assert d1.read_bytes() == ref.read_bytes(), "copy_replacing without replace matches archive.write byte-for-byte"
+    assert d2.read_bytes() == ref.read_bytes(), "replace=None matches archive.write byte-for-byte"
+    first = pages[0][0]
+    with pytest.raises(ValueError, match="both omitted and replaced"):
+        rewrite.copy_replacing(src, tmp_path / "bad1.cbz", xml, omit={first}, replace={first: b"x"})
+    with pytest.raises(ValueError, match="must not name"):
+        rewrite.copy_replacing(src, tmp_path / "bad2.cbz", xml, replace={archive.COMICINFO: b"x"})
+    with pytest.raises(ValueError, match="not found"):
+        rewrite.copy_replacing(src, tmp_path / "bad3.cbz", xml, replace={"999.png": b"x"})

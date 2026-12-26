@@ -1,52 +1,77 @@
 """scripts/review_smoke.py (plan phase-10-8, D3)."""
 
+import io
 import json
 import os
 import subprocess
+import zipfile
 from contextlib import closing
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from manga_pipeline import config, db
-from manga_pipeline.junk import candidates
+from manga_pipeline.junk import decision_store, ocr, propose, question_store, segment
 from scripts import review_smoke
 
 from tests import pg
-from tests.builders import AT, adopted, candidate, config_file
+from tests.builders import AT, adopted, config_file
 from tests.timing import budget
 
 OK = "ok: 4 turn(s), 10 s, 42000 tokens, start 12000, peak 16000 of 1000000, reads 2, shown 0"  # a real line
 
 
 def unit(cfg, conn, n, text, verdict):
-    """Add a candidate showing text at strip rows 0-50, decided verdict (None: undecided); return its id."""
+    """Add a question showing text at strip rows 0-50, decided verdict (None: undecided); return its id."""
     return placed(cfg, conn, n, (text, (0, 50)), verdict)
 
 
+TILES = (
+    0x0F0F0F0F0F0F0F0F,
+    0xF0F0F0F0F0F0F0F0,
+    0x00FF00FF00FF00FF,
+    0xFF00FF00FF00FF00,
+    0x3333333333333333,
+)
+
+
 def placed(cfg, conn, n, shown, verdict):
-    """Add a candidate showing (text, strip rows), decided verdict (None: undecided); return its id."""
+    """Add a question showing (text, strip rows), decided verdict (None: undecided); return its id."""
     text, rows = shown
-    cid = candidate(conn, review_smoke.SERIES, "block", n)
-    folder = candidates.folder(cfg, f"f{n}")
+    key_val = f"{TILES[n - 1]:016x}|0.7"
+    with db.transaction(conn):
+        qid = db.one_row(
+            conn,
+            """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at, meta)
+            VALUES (%s, 'signature', %s, '["r"]', %s, %s, %s) RETURNING id""",
+            (review_smoke.SERIES, key_val, f"f{n}", AT, json.dumps({"unit_kind": "block"})),
+        )[0]
+    folder = question_store.folder(cfg, f"f{n}")
     folder.mkdir(parents=True)
     info = {
         "series": review_smoke.SERIES,
-        "kind": "block",
-        "reason": "r",
+        "unit_kind": "block",
+        "reasons": ["r"],
         "text": text,
         "chapters": 3,
-        "position": {"where": "head", "rows": list(rows), "height": 6000},
+        "position": {"chapter": 1, "page": 0, "rows": list(rows), "box": None},
     }
     (folder / "info.json").write_bytes(json.dumps(info).encode())
     if verdict is not None:
+        nature = "content" if verdict == "keep" else verdict
         with db.transaction(conn):
-            conn.execute(
-                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at)
-                SELECT series_key, kind, key, %s, 'claude', %s FROM junk_candidate WHERE id = %s""",
-                (verdict, AT, cid),
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=review_smoke.SERIES,
+                    nature=nature,
+                    determiner="claude",
+                    decided_at=AT,
+                    keys=(decision_store.KeySpec("signature", key_val),),
+                ),
             )
-    return cid
+    return qid
 
 
 @pytest.mark.parametrize(
@@ -102,7 +127,7 @@ def test_an_unexpected_candidate_fails_the_smoke(tmp_path):
             conn.execute("INSERT INTO meta (key, value) VALUES ('junk-review.last_result', %s)", (OK,))
     lines, passed, verdict_miss = review_smoke.judge(cfg)
     assert (passed, verdict_miss) == (False, False), "the fixture opens exactly its 3 candidates"
-    assert "other candidates: keep" in lines
+    assert "other questions: content" in lines
 
 
 @budget()
@@ -165,3 +190,60 @@ def test_a_machine_that_cannot_start_claude_is_refused_before_anything_is_built(
         "a blank token: preflight's Claude check"
     )
     assert "junk.claude_token" in capsys.readouterr().err
+
+
+@budget(load="db")
+def test_review_smoke_chapter_through_segment_seams_propose(tmp_path: Path) -> None:
+    cfg = adopted(tmp_path)
+    pages_dir = tmp_path / "pages"
+    pages_dir.mkdir()
+    paths: list[Path] = []
+    names: list[str] = []
+    sizes: list[tuple[int, int]] = []
+    with zipfile.ZipFile(io.BytesIO(review_smoke.chapter_cbz(1))) as zf:
+        for name in sorted(zf.namelist()):
+            data = zf.read(name)
+            p = pages_dir / name
+            p.write_bytes(data)
+            with Image.open(io.BytesIO(data)) as im:
+                sizes.append(im.size)
+            paths.append(p)
+            names.append(name)
+
+    seg = segment.segment_chapter(paths, names, sizes, layout="strip")
+    assert seg.units, "chapter_cbz(1) must produce segmented units"
+    assert seg.canvas_seams.blank.shape[0] == seg.cv.height
+
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            act_id = decision_store.new_act(conn, "review_smoke_test", AT)
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=review_smoke.SERIES,
+                    nature="junk",
+                    determiner="human",
+                    decided_at=AT,
+                    keys=(decision_store.KeySpec("signature", review_smoke.band_key()),),
+                    command="review_smoke",
+                ),
+                act_id=act_id,
+            )
+        decisions = decision_store.Decisions(conn, review_smoke.SERIES)
+
+    empty_words: ocr.WordLists = {"keywords": [], "weak": [], "paired": [], "suppress": []}
+    res = propose.run(
+        seg.cv,
+        seg.units,
+        decisions,
+        propose.ProposeOptions(
+            words=empty_words,
+            blank_rows=seg.canvas_seams.blank,
+            qr_fn=lambda _arr: [],
+        ),
+    )
+    judged_junk = [uid for uid, j in res.lookup.judgements.items() if j.nature == "junk"]
+    assert judged_junk, "smoke band must match its decided junk signature"
+    assert any(propose.REASON_BESIDE_TAKEN in p.reasons for p in res.proposals.values()), (
+        "ornament rule line below the decided band must be proposed as beside_taken"
+    )

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from manga_pipeline import cli
 from manga_pipeline.clients import discord, kavita, suwayomi
+from manga_pipeline.junk import ocr
 from manga_pipeline.metadata import sources as metadata_sources
 
 from tests.conftest import block_network
@@ -26,4 +27,6 @@ if __name__ == "__main__":
     fakes = fake_sources()
     metadata_sources.new_sources = lambda: fakes
     fake_convert.install(setattr)
+    ocr.text = lambda *_args, **_kwargs: ""
+    ocr.texts = lambda ims, *_args, **_kwargs: [""] * len(ims)
     sys.exit(cli.main(sys.argv[2:]))

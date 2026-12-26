@@ -3,6 +3,7 @@
 Indexed and confirmed (SPEC "Publishing", "Chapter stages", "Bad downloads"); PLAN Phase 3 "Done when" on the fakes.
 """
 
+import json
 import os
 import time
 import zipfile
@@ -79,12 +80,14 @@ def test_a_download_lands_in_its_series_indexed_and_its_original_retained(world,
     assert world.rows(
         "SELECT state, origin FROM published_file WHERE library_path = %s", config.to_stored(world.cfg, target)
     ) == [("confirmed", "pipeline")]
-    assert world.rows(
+    ((pages_in, width, strip_len, phashes),) = world.rows(
         "SELECT pages_in, median_page_width, strip_length, page_phashes FROM published_file WHERE library_path = %s",
         config.to_stored(world.cfg, target),
-    ) == [(3, 16, 4500, "[]")], (
-        "the download's own measurements are stored for later copies: 3 pages of 16 x 24, no pHash for a flat page"
     )
+    assert (pages_in, width, strip_len) == (3, 16, 4500), (
+        "the download's own measurements are stored for later copies: 3 pages of 16 x 24"
+    )
+    assert len(json.loads(phashes)) == 3, "patterned fake pages each yield a pHash"
 
 
 @budget(load="db", seconds=2)

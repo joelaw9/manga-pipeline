@@ -58,33 +58,29 @@ ARGV = {
     "rewrite retry": ["rewrite", "retry", "1"],
     "rewrite rebuild": ["rewrite", "rebuild", "1"],
     "rewrite restore": ["rewrite", "restore", "1"],
-    "rewrite remove-pages": ["rewrite", "remove-pages", "1", "0"],
-    "rewrite cut-strip": ["rewrite", "cut-strip", "1", "head:500"],
-    "rewrite crop-page": ["rewrite", "crop-page", "1", "0:bottom:500"],
-    "rewrite sweep": ["rewrite", "sweep", "1"],
     "junk list": ["junk", "list"],
     "junk show": ["junk", "show", "1"],
-    "junk decide": ["junk", "decide", "1", "keep"],
-    "junk settle": ["junk", "settle", "1"],
+    "junk decide": ["junk", "decide", "1", "content"],
     "junk rows": ["junk", "rows"],
     "junk row": ["junk", "row", "1"],
-    "junk redecide": ["junk", "redecide", "1", "keep"],
+    "junk redecide": ["junk", "redecide", "1", "content"],
     "junk no-train": ["junk", "no-train", "1"],
-    "junk mixed": ["junk", "mixed", "1", "--note", "n"],
-    "junk blanked": ["junk", "blanked", "1", "--badge", "2"],
-    "junk mixed-preview": ["junk", "mixed-preview", "1", "cut-strip", "head:10"],
     "junk undo": ["junk", "undo", "1"],
     "junk backup": ["junk", "backup", "bak"],
-    "junk cut": ["junk", "cut", "--spans", "1"],
+    "junk cut": ["junk", "cut", "--seams", "1"],
     "junk blank": ["junk", "blank", "1:0", "0,0,10,10"],
     "file remove": ["file", "remove", "1", "--yes"],
     "junk inspect": ["junk", "inspect", "1"],
     "junk offer": ["junk", "offer", "1", "3"],
-    "junk late": ["junk", "late"],
     "junk check": ["junk", "check", "1"],
     "junk sweep": ["junk", "sweep", "1"],
+    "junk reach": ["junk", "reach"],
+    "junk audit": ["junk", "audit"],
     "junk restore": ["junk", "restore", "bak"],
     "junk review": ["junk", "review"],
+    "junk resolve": ["junk", "resolve"],
+    "junk resolve-record": ["junk", "resolve-record", "1", "resolved"],
+    "junk worklist": ["junk", "worklist"],
     "source survey": ["source", "survey"],
     "source measure": ["source", "measure", "1"],
     "source search": ["source", "search", "1"],
@@ -103,7 +99,7 @@ ARGV = {
     "state retire-owner": ["state", "retire-owner", "process@old", "--yes"],
     "state doctor": ["state", "doctor"],
 }
-PARTS = ("intake", "process", "export", "junk-review", "source")
+PARTS = ("intake", "process", "export", "junk-review", "junk-resolve", "source")
 LOCKED = ["runtime version", "free disk space", "folder layout", "share folders"]
 PART_CHECKS = [*LOCKED, "share free space", "workflow settings", "share ownership", "fleet version"]
 SOURCE_WRITE_CHECKS = [*PART_CHECKS, "service settings", "naming overrides"]
@@ -155,65 +151,13 @@ SPEC = {
     "rewrite retry": (set(), None, []),
     "rewrite rebuild": (set(), None, ["workflow settings", "share folders", "share free space"]),
     "rewrite restore": (set(), None, ["workflow settings", "share folders", "share free space", "service settings"]),
-    "rewrite remove-pages": (
-        {"idle"},
-        None,
-        [*LOCKED, "workflow settings", "share ownership", "share free space", "service settings", "scratch space"],
-    ),
-    "rewrite cut-strip": (
-        {"idle"},
-        None,
-        [
-            *LOCKED,
-            "workflow settings",
-            "share ownership",
-            "share free space",
-            "service settings",
-            "scratch space",
-            "image tools",
-            "scorer",
-        ],
-    ),
-    "rewrite crop-page": (
-        {"idle"},
-        None,
-        [
-            *LOCKED,
-            "workflow settings",
-            "share ownership",
-            "share free space",
-            "service settings",
-            "scratch space",
-            "image tools",
-            "scorer",
-        ],
-    ),
-    "rewrite sweep": (
-        {"idle"},
-        None,
-        [
-            *LOCKED,
-            "workflow settings",
-            "share ownership",
-            "share free space",
-            "service settings",
-            "scratch space",
-            "naming overrides",
-            "image tools",
-            "scorer",
-        ],
-    ),
     "junk list": (set(), None, []),
     "junk show": (set(), None, []),
     "junk decide": (set(), None, []),
-    "junk settle": (set(), None, []),
     "junk rows": (set(), None, []),
     "junk row": (set(), None, []),
     "junk redecide": (set(), None, []),
     "junk no-train": (set(), None, []),
-    "junk mixed": (set(), None, []),
-    "junk blanked": (set(), None, []),
-    "junk mixed-preview": (set(), None, ["share folders", "scratch space"]),
     "junk undo": (set(), None, []),
     "junk backup": (set(), None, []),
     "junk cut": ({"idle"}, None, [*LOCKED, "fleet version", "scratch space", "OCR device"]),
@@ -221,19 +165,35 @@ SPEC = {
     "file remove": ({"idle"}, None, [*LOCKED, "workflow settings", "share ownership"]),
     "junk inspect": (set(), None, [*LOCKED, "scratch space"]),
     "junk offer": (set(), None, []),
-    "junk late": (set(), None, ["workflow settings"]),
     "junk check": (
         set(),
         None,
         ["workflow settings", "share folders", "scratch space", "junk word lists", "naming overrides"],
     ),
     "junk sweep": (set(), None, ["workflow settings", "share folders", "scratch space"]),
+    "junk reach": (set(), None, []),
+    "junk audit": (set(), None, []),
     "junk restore": ({"idle", "idle exclusive"}, None, []),
     "junk review": (
         {"junk-review", "idle"},
         "junk-review.log",
         [*LOCKED, "workflow settings", "share ownership", "fleet version", "Claude settings", "ML model (review)"],
     ),
+    "junk resolve": (
+        {"junk-resolve", "idle"},
+        "junk-resolve.log",
+        [
+            *LOCKED,
+            "workflow settings",
+            "share ownership",
+            "fleet version",
+            "Claude settings",
+            "scratch space",
+            "OCR device",
+        ],
+    ),
+    "junk resolve-record": (set(), None, []),
+    "junk worklist": (set(), None, []),
     "source survey": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source measure": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source search": (set(), None, ["workflow settings", "service settings"]),
@@ -399,6 +359,7 @@ def test_module_run_writes_the_log(site, tmp_path):
         (["intake"], "intake"),
         (["export"], "export"),
         (["junk", "review"], "junk-review"),
+        (["junk", "resolve"], "junk-resolve"),
         (ARGV["state reset"], "intake"),
         (ARGV["state adopt"], "intake"),
     ],
@@ -577,16 +538,20 @@ def test_bad_config_is_a_usage_error(tmp_path, capsys):
 
 @budget(load="db", seconds=10)
 def test_stored_text_prints_on_a_console_of_another_encoding(tmp_path, monkeypatch):
-    """The entry point makes stdout UTF-8: junk show of a reason holding CJK text, stdout a cp1252 stream, prints it."""
+    """The entry point makes stdout UTF-8: status of a needs_human chapter holding CJK text prints it on cp1252."""
     site = Site(tmp_path, monkeypatch)
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
-    ((cid,),) = site.rows("SELECT id FROM junk_candidate")
+    ((cid,),) = site.rows("SELECT id FROM chapter")
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE junk_candidate SET reason = %s WHERE id = %s", ("text '丘': \"丘\"", cid))
+        conn.execute(
+            "UPDATE chapter SET status = 'needs_human', waiting_on = NULL, wait_data = NULL, last_error = %s"
+            " WHERE id = %s",
+            ("text '丘': \"丘\"", cid),
+        )
     out = io.BytesIO()
     monkeypatch.setattr("sys.stdout", io.TextIOWrapper(out, encoding="cp1252"))
-    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "junk", "show", str(cid)]) == 0
+    assert cli.main(["--config", str(config_file(tmp_path, site.cfg)), "status"]) == 0
     sys.stdout.flush()
     assert "丘" in out.getvalue().decode("utf-8"), "the reason is printed whole, as UTF-8"
 
@@ -888,7 +853,6 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
     [
         ["series", "names"],
         ["naming", "diff"],
-        ["junk", "late"],
         ["source", "survey"],
         ["source", "measure", "1"],
         ["source", "search", "1"],
@@ -896,7 +860,7 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
     ],
 )
 def test_unlocked_read_only_commands_exit_2_without_database(tmp_path, monkeypatch, capsys, argv):
-    """M26: all 7 unlocked read-only commands exit 2 (Refused) when no database is built."""
+    """M26: all 6 unlocked read-only commands exit 2 (Refused) when no database is built."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["database"]["name"] = f"{cfg['database']['name']}_missing"
@@ -1043,55 +1007,23 @@ def test_junk_cut_with_stale_fleet_digest_exits_4(tmp_path, monkeypatch, capsys)
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         fleet.store(conn, cfg, built={"program": "stale"})
     cfg_path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", cfg_path, "junk", "cut", "--spans", "1"]) == 4, (
+    assert cli.main(["--config", cfg_path, "junk", "cut", "--seams", "1"]) == 4, (
         "junk cut must stop with exit 4 when the fleet digest is stale"
     )
     assert "fleet version" in capsys.readouterr().err
 
 
 @budget(load="fs")
-def test_rewrite_remove_pages_adds_fleet_version_only_with_decide(site, monkeypatch):
-    """`rewrite remove-pages` runs fleet version with --decide and OCR device on live --decide (not --dry-run)."""
+def test_junk_offer_adds_share_folders_check_only_with_file(site, monkeypatch):
+    """`junk offer` adds `share folders` preflight check only when `--file` is passed."""
     seen: list[list[str]] = []
     monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
     monkeypatch.setitem(
         cli.COMMANDS,
-        "rewrite remove-pages",
-        dataclasses.replace(cli.COMMANDS["rewrite remove-pages"], handler=lambda *_a: None),
+        "junk offer",
+        dataclasses.replace(cli.COMMANDS["junk offer"], handler=lambda *_a: None),
     )
     prefix = [a for item in site for a in ("--set", item)]
-    argv = ARGV["rewrite remove-pages"]
-    assert run(site, "rewrite remove-pages") == 0
-    assert cli.main([*prefix, *argv, "--decide"]) == 0
-    assert cli.main([*prefix, *argv, "--dry-run", "--decide"]) == 0
-    base = SPEC["rewrite remove-pages"][2]
-    assert seen == [base, [*base, "fleet version", "OCR device"], [*base, "fleet version"]], (
-        "extra_checks adds fleet version on --decide and OCR device on live --decide"
-    )
-
-
-@budget(load="fs")
-@pytest.mark.parametrize("cmd", ["rewrite cut-strip", "rewrite crop-page"], ids=["cut-strip", "crop-page"])
-def test_rewrite_cut_strip_and_crop_page_extra_checks_gate_tools_and_fleet(site, monkeypatch, cmd):
-    """`rewrite cut-strip` and `crop-page` gate tools/scorer on not --dry-run, fleet on --decide, OCR on live decide."""
-    seen: list[list[str]] = []
-    monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
-    monkeypatch.setitem(
-        cli.COMMANDS,
-        cmd,
-        dataclasses.replace(cli.COMMANDS[cmd], handler=lambda *_a: None),
-    )
-    prefix = [a for item in site for a in ("--set", item)]
-    argv = ARGV[cmd]
-    assert cli.main([*prefix, *argv]) == 0
-    assert cli.main([*prefix, *argv, "--dry-run"]) == 0
-    assert cli.main([*prefix, *argv, "--decide"]) == 0
-    assert cli.main([*prefix, *argv, "--dry-run", "--decide"]) == 0
-    base = SPEC["rewrite remove-pages"][2]
-    decide_live = [*base, "image tools", "scorer", "fleet version", "OCR device"]
-    assert seen == [
-        [*base, "image tools", "scorer"],
-        base,
-        decide_live,
-        [*base, "fleet version"],
-    ], "extra_checks gates tools/scorer on not --dry-run, fleet on --decide, and OCR device on live --decide"
+    assert cli.main([*prefix, "junk", "offer", "1", "3"]) == 0
+    assert cli.main([*prefix, "junk", "offer", "--file", "1", "3"]) == 0
+    assert seen == [[], ["share folders"]]
