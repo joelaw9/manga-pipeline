@@ -152,16 +152,12 @@ def _check_result(conn: db.Connection, written: Sequence[decision_store.Decision
     if not any(w.nature != "content" for w in written):
         return
     for_series = decision_store.by_series(conn)
-    lookups: dict[str, decision_store.Decisions] = {}
     blocking: dict[int, str] = {}
     keys_count = 0
     for w in written:
         if w.nature == "content":
             continue
-        dec = lookups.get(w.series_key)
-        if dec is None:
-            dec = for_series(w.series_key)
-            lookups[w.series_key] = dec
+        dec = for_series(w.series_key)
         for k in w.keys:
             hit = _own_key_hit(dec, w.found_by, k)
             if hit is not None and hit.row.nature == "content":

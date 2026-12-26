@@ -32,10 +32,11 @@ NO_LABELS = DecideLabels()
 
 class _RecordOpts(NamedTuple):
     at: str
+    # Pre-write snapshot so `overrode_agreement` is order-independent within a batch.
+    pre_index: decision_store.Index
     labels: DecideLabels = NO_LABELS
     act_id: int | None = None
     reach_queue: list[tuple[int, tuple[decision_store.KeySpec, ...]]] | None = None
-    pre_index: decision_store.Index | None = None
 
 
 class BatchItem(NamedTuple):
@@ -404,12 +405,7 @@ def _record_one(
     )
     overrode_agreement = False
     if nature == "content":
-        dec = (
-            decision_store.Decisions.of_index(opts.pre_index, row.series_key)
-            if opts.pre_index is not None
-            else decision_store.Decisions(conn, row.series_key)
-        )
-        hit = _match_question(dec, row)
+        hit = _match_question(decision_store.Decisions.of_index(opts.pre_index, row.series_key), row)
         overrode_agreement = hit is not None and hit.matched_by == "agreement"
     try:
         res = decision_store.upsert(conn, write, act_id=act_id, supersede=supersede)
@@ -458,7 +454,7 @@ def _record(
         act_id = decision_store.new_act(conn, cmd, opts.at)
     for r in rows:
         did, act_id = _record_one(
-            conn, r, verdict, review_id, _RecordOpts(opts.at, opts.labels, act_id, reach_queue, opts.pre_index)
+            conn, r, verdict, review_id, _RecordOpts(opts.at, opts.pre_index, opts.labels, act_id, reach_queue)
         )
         if did is not None:
             written.append(did)
@@ -477,7 +473,7 @@ def decide(
     norm = normalize_verdict(verdict)
     with db.transaction(conn):
         rows, idx = _open_all(conn, question_ids, review_id)
-        return _record(conn, rows, norm, review_id, _RecordOpts(at, pre_index=idx))
+        return _record(conn, rows, norm, review_id, _RecordOpts(at, idx))
 
 
 def parse_batch_item(raw: str) -> BatchItem:
@@ -570,10 +566,10 @@ def decide_batch(
                 review_id,
                 _RecordOpts(
                     at,
+                    idx,
                     DecideLabels(subject=item.subject, origin=item.origin, tags=item.tags),
                     act_id,
                     reach_queue,
-                    idx,
                 ),
             )
             if did is not None:
@@ -609,7 +605,7 @@ def decide_junk_keeping_rest(
             msg = f"--keep-rest takes questions of 1 series, got {sorted(series_keys)}"
             raise Refused(msg)
         series_key = series_keys.pop()
-        written = _record(conn, rows, "junk", review_id, _RecordOpts(at, labels, pre_index=idx))
+        written = _record(conn, rows, "junk", review_id, _RecordOpts(at, idx, labels))
         rest_ids = [
             int(r[0])
             for r in conn.execute(
@@ -628,5 +624,5 @@ def decide_junk_keeping_rest(
             for r in question_store.open_by_ids(conn, rest_ids)
             if r.id in waited and question_store.is_open(r, decisions)
         ]
-        written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at, pre_index=kept_idx)))
+        written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at, kept_idx)))
     return kept, written

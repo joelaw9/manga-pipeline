@@ -843,12 +843,24 @@ def test_human_content_answer_keeps_unrelated_offers_and_decide_batch_normalizes
 
 @budget(load="db")
 def test_decide_decide_batch_and_refusal_read_index_once(site, monkeypatch):
-    """Multi-series decide, non-conflicting decide_batch, and get_open refusal each read decision_store.index once."""
+    """Multi-series decide, decide_batch, get_open refusal, and keep-rest bound decision_store.index reads."""
     cfg, conn = site
     sigs_decide = (0x0000_0000_0000_FFFF, 0x0000_0000_FFFF_0000, 0x0000_FFFF_0000_0000)
     sigs_batch = (0xFFFF_0000_0000_0000, 0x00FF_00FF_00FF_00FF, 0xFF00_FF00_FF00_FF00)
     qids_decide = [Series(cfg, conn, f"A{i}").question(sigs_decide[i]) for i in range(3)]
     qids_batch = [Series(cfg, conn, f"B{i}").question(sigs_batch[i]) for i in range(3)]
+    mixed_series = Series(cfg, conn, "Mix")
+    qids_mixed = [
+        mixed_series.question(0x3333_3333_3333_3333),
+        mixed_series.question(0xCCCC_CCCC_CCCC_CCCC),
+    ]
+    keep_series = Series(cfg, conn, "Keep")
+    keep_junk = keep_series.question(0x5555_5555_5555_5555)
+    keep_rest = [
+        keep_series.question(0xAAAA_AAAA_AAAA_AAAA),
+        keep_series.question(0x6969_6969_6969_6969),
+    ]
+    listed(cfg, conn)
     covered_qid = Series(cfg, conn, "Cov").question(0x0F0F_F0F0_0F0F_F0F0)
     with db.transaction(conn):
         covered_key = one(conn, "SELECT key_value FROM question WHERE id = %s", (covered_qid,))
@@ -888,6 +900,24 @@ def test_decide_decide_batch_and_refusal_read_index_once(site, monkeypatch):
         AT,
     )
     assert calls == 1, f"expected 1 index read for non-conflicting multi-series decide_batch, got {calls}"
+
+    calls = 0
+    mixed_written = review.decide_batch(
+        conn,
+        [review.BatchItem(qids_mixed[0], "junk"), review.BatchItem(qids_mixed[1], "content")],
+        None,
+        AT,
+    )
+    assert calls == 2, f"expected 2 index reads for same-series mixed-verdict decide_batch, got {calls}"
+    mixed_rows = [decision_store.get(conn, did) for did in mixed_written]
+    assert [r.nature if r is not None else None for r in mixed_rows] == ["junk", "content"]
+
+    calls = 0
+    kept, keep_written = review.decide_junk_keeping_rest(conn, [keep_junk], "r1", AT)
+    assert calls == 2, f"expected 2 index reads for keep-rest with 2 kept questions, got {calls}"
+    assert [r.id for r in kept] == keep_rest
+    keep_rows = [decision_store.get(conn, did) for did in keep_written]
+    assert [r.nature if r is not None else None for r in keep_rows] == ["junk", "content", "content"]
 
     calls = 0
     with pytest.raises(errors.Refused, match="not open"):
