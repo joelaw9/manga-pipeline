@@ -400,3 +400,45 @@ def test_undo_of_superseding_upsert_restores_superseded_decision(site):
     assert superseded is not None
     assert superseded.active is False
     assert deciding(conn, "S", FAR[0]) == "content"
+
+
+@budget(load="db")
+def test_redecide_and_undo_read_index_at_most_once(site, monkeypatch):
+    """Multi-series redecide/undo read decision_store.index at most once (0 times for redecide to content)."""
+    _cfg, conn = site
+    ids = [decide(conn, f"S{i}", FAR[i], "junk") for i in range(3)]
+    calls = 0
+    real_index = decision_store.index
+
+    def counting_index(c):
+        nonlocal calls
+        calls += 1
+        return real_index(c)
+
+    monkeypatch.setattr(decision_store, "index", counting_index)
+
+    act_cj = redecide.redecide(conn, ids, "contains junk", AT)
+    assert calls == 1, f"expected 1 index read across 3 series, got {calls}"
+
+    cj_ids = decision_store.act_rows(conn, act_cj, "wrote")
+    calls = 0
+    redecide.redecide(conn, cj_ids, "content", AT)
+    assert calls == 0, f"expected 0 index reads for redecide to content, got {calls}"
+
+    with db.transaction(conn):
+        content_act = decision_store.new_act(conn, "junk decide batch content", AT)
+        for i in range(3):
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key=f"C{i}",
+                    nature="content",
+                    determiner="human",
+                    decided_at=AT,
+                    keys=(decision_store.KeySpec("signature", key(FAR[i])),),
+                ),
+                act_id=content_act,
+            )
+    calls = 0
+    redecide.undo(conn, content_act, AT)
+    assert calls == 1, f"expected 1 index read for multi-series content undo, got {calls}"

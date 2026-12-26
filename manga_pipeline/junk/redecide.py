@@ -5,7 +5,7 @@ An act writes decisions and retires others in 1 transaction; `junk undo` reverse
 retired, what it retired is active again. No lock; a person's command.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from manga_pipeline import db, images
 from manga_pipeline.errors import Refused
@@ -149,16 +149,15 @@ def _own_key_hit(
 
 def _check_result(conn: db.Connection, written: Sequence[decision_store.DecisionWrite]) -> None:
     """Refuse (`Blocked`) when a written `junk`/`contains junk` decision's keys are still decided `content`."""
-    lookups: dict[str, decision_store.Decisions] = {}
+    if not any(w.nature != "content" for w in written):
+        return
+    for_series = decision_store.by_series(conn)
     blocking: dict[int, str] = {}
     keys_count = 0
     for w in written:
         if w.nature == "content":
             continue
-        dec = lookups.get(w.series_key)
-        if dec is None:
-            dec = decision_store.Decisions(conn, w.series_key)
-            lookups[w.series_key] = dec
+        dec = for_series(w.series_key)
         for k in w.keys:
             hit = _own_key_hit(dec, w.found_by, k)
             if hit is not None and hit.row.nature == "content":
@@ -264,9 +263,12 @@ def _validate_undo_rows(
         _check_restored_keys(conn, i, d, wrote_set)
 
 
-def _agreement_applies_now(conn: db.Connection, row: decision_store.DecisionRow) -> bool:
+def _agreement_applies_now(
+    conn: db.Connection,
+    row: decision_store.DecisionRow,
+    dec: decision_store.Decisions,
+) -> bool:
     """Return True if retiring `row` exposes an active cross-series agreement on any of its keys."""
-    dec = decision_store.Decisions(conn, row.series_key)
     for k in decision_store.keys_of(conn, row.id):
         if k.key_kind == "signature":
             try:
@@ -293,13 +295,19 @@ def _undo_reach_targets(
 ) -> list[int]:
     targets = list(restored)
     if not retired:
+        for_series: Callable[[str], decision_store.Decisions] | None = None
         for wid in wrote:
             if wid in superseded_by_ids:
                 continue
             wrow = decision_store.get(conn, wid)
             if wrow is None:
                 continue
-            if wrow.nature != "content" or _agreement_applies_now(conn, wrow):
+            if wrow.nature != "content":
+                targets.append(wid)
+                continue
+            if for_series is None:
+                for_series = decision_store.by_series(conn)
+            if _agreement_applies_now(conn, wrow, for_series(wrow.series_key)):
                 targets.append(wid)
     return targets
 

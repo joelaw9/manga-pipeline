@@ -32,6 +32,8 @@ NO_LABELS = DecideLabels()
 
 class _RecordOpts(NamedTuple):
     at: str
+    # Pre-write snapshot so `overrode_agreement` is order-independent within a batch.
+    pre_index: decision_store.Index
     labels: DecideLabels = NO_LABELS
     act_id: int | None = None
     reach_queue: list[tuple[int, tuple[decision_store.KeySpec, ...]]] | None = None
@@ -221,10 +223,13 @@ def _match_question(
     return None
 
 
-def _covered_reason(conn: db.Connection, row: question_store.QuestionRow) -> str:
+def _covered_reason(
+    conn: db.Connection,
+    row: question_store.QuestionRow,
+    decisions: decision_store.Decisions,
+) -> str:
     if row.closed_at is not None:
         return f"closed at {row.closed_at}"
-    decisions = decision_store.Decisions(conn, row.series_key)
     for k in _lookup_unit_keys(row):
         if (existing := decision_store.active_on(conn, row.series_key, k.key_kind, k.key_value)) is not None:
             return f"decided by decision {existing.id} ({existing.nature})"
@@ -250,7 +255,7 @@ def _get_open(
     offer_state = question_store.active_d18_offers(conn, [row.id]).get(row.id) if row.offered and row.unsure else None
     decisions = decision_store.Decisions.of_index(idx, row.series_key)
     if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
-        msg = f"junk question {question_id} is not open: {_covered_reason(conn, row)}"
+        msg = f"junk question {question_id} is not open: {_covered_reason(conn, row, decisions)}"
         raise Refused(msg)
     if review_id and (row.review_id != review_id or row.review_open != 1):
         msg = f"junk question {question_id} was not listed by this review"
@@ -323,8 +328,8 @@ def split_open(
     conn: db.Connection,
     question_ids: Sequence[int],
     review_id: str | None = None,
-) -> tuple[list[question_store.QuestionRow], dict[int, str]]:
-    """Split `question_ids` into `(open_rows, refused_by_id)` using 1 preload of `waited_on` and `decision_store.index`.
+) -> tuple[list[question_store.QuestionRow], dict[int, str], decision_store.Index]:
+    """Split `question_ids` into `(open_rows, refused_by_id, index)` using 1 preload of `waited_on` and `index`.
 
     Raises `Refused` when `question_ids` names a question twice.
     """
@@ -340,16 +345,16 @@ def split_open(
             opened.append(_get_open(conn, qid, review_id, waited=waited, idx=idx))
         except Refused as e:
             refused[qid] = str(e)
-    return opened, refused
+    return opened, refused, idx
 
 
 def _open_all(
     conn: db.Connection, question_ids: Sequence[int], review_id: str | None
-) -> list[question_store.QuestionRow]:
-    opened, refused = split_open(conn, question_ids, review_id)
+) -> tuple[list[question_store.QuestionRow], decision_store.Index]:
+    opened, refused, idx = split_open(conn, question_ids, review_id)
     if refused:
         raise Refused(next(iter(refused.values())))
-    return opened
+    return opened, idx
 
 
 def _would_supersede(
@@ -400,7 +405,7 @@ def _record_one(
     )
     overrode_agreement = False
     if nature == "content":
-        hit = _match_question(decision_store.Decisions(conn, row.series_key), row)
+        hit = _match_question(decision_store.Decisions.of_index(opts.pre_index, row.series_key), row)
         overrode_agreement = hit is not None and hit.matched_by == "agreement"
     try:
         res = decision_store.upsert(conn, write, act_id=act_id, supersede=supersede)
@@ -448,7 +453,9 @@ def _record(
         cmd = f"junk decide {' '.join(str(r.id) for r in rows)} {verdict.replace(' ', '-')}"
         act_id = decision_store.new_act(conn, cmd, opts.at)
     for r in rows:
-        did, act_id = _record_one(conn, r, verdict, review_id, _RecordOpts(opts.at, opts.labels, act_id, reach_queue))
+        did, act_id = _record_one(
+            conn, r, verdict, review_id, _RecordOpts(opts.at, opts.pre_index, opts.labels, act_id, reach_queue)
+        )
         if did is not None:
             written.append(did)
     _flush_reach(conn, reach_queue)
@@ -465,8 +472,8 @@ def decide(
     """Record `verdict` on open questions in 1 atomic transaction; return written `decision_id`s."""
     norm = normalize_verdict(verdict)
     with db.transaction(conn):
-        rows = _open_all(conn, question_ids, review_id)
-        return _record(conn, rows, norm, review_id, _RecordOpts(at))
+        rows, idx = _open_all(conn, question_ids, review_id)
+        return _record(conn, rows, norm, review_id, _RecordOpts(at, idx))
 
 
 def parse_batch_item(raw: str) -> BatchItem:
@@ -497,10 +504,13 @@ def _check_batch_conflicts(
         if item.verdict == "unsure":
             continue
         by_series.setdefault(row.series_key, []).append((row, item))
+    conflicting_series = {
+        sk: entries for sk, entries in by_series.items() if len({it.verdict for _, it in entries}) > 1
+    }
+    if not conflicting_series:
+        return
     idx = decision_store.index(conn)
-    for series_key, entries in by_series.items():
-        if len({it.verdict for _, it in entries}) <= 1:
-            continue
+    for series_key, entries in conflicting_series.items():
         decisions = decision_store.Decisions.of_index(idx, series_key)
         for row, item in entries:
             for k in _lookup_unit_keys(row):
@@ -537,7 +547,7 @@ def decide_batch(
         ordered_tags = tuple(t for t in decision_store.FEEDBACK_TAGS if t in item.tags)
         normalized.append(item._replace(verdict=verdict, tags=ordered_tags))
     with db.transaction(conn):
-        rows = _open_all(conn, [it.question_id for it in normalized], review_id)
+        rows, idx = _open_all(conn, [it.question_id for it in normalized], review_id)
         written: list[int] = []
         act_id: int | None = None
         if review_id is None and any(it.verdict != "unsure" for it in normalized):
@@ -556,6 +566,7 @@ def decide_batch(
                 review_id,
                 _RecordOpts(
                     at,
+                    idx,
                     DecideLabels(subject=item.subject, origin=item.origin, tags=item.tags),
                     act_id,
                     reach_queue,
@@ -588,13 +599,13 @@ def decide_junk_keeping_rest(
         raise Refused(msg)
     _validate_labels("junk", labels.subject, labels.origin)
     with db.transaction(conn):
-        rows = _open_all(conn, question_ids, review_id)
+        rows, idx = _open_all(conn, question_ids, review_id)
         series_keys = {r.series_key for r in rows}
         if len(series_keys) != 1:
             msg = f"--keep-rest takes questions of 1 series, got {sorted(series_keys)}"
             raise Refused(msg)
         series_key = series_keys.pop()
-        written = _record(conn, rows, "junk", review_id, _RecordOpts(at, labels))
+        written = _record(conn, rows, "junk", review_id, _RecordOpts(at, idx, labels))
         rest_ids = [
             int(r[0])
             for r in conn.execute(
@@ -606,11 +617,12 @@ def decide_junk_keeping_rest(
             )
         ]
         waited = question_store.waited_on(conn)
-        decisions = decision_store.Decisions(conn, series_key)
+        kept_idx = decision_store.index(conn)
+        decisions = decision_store.Decisions.of_index(kept_idx, series_key)
         kept = [
             r
             for r in question_store.open_by_ids(conn, rest_ids)
             if r.id in waited and question_store.is_open(r, decisions)
         ]
-        written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at)))
+        written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at, kept_idx)))
     return kept, written
