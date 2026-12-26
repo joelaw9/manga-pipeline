@@ -236,8 +236,8 @@ def test_twins_indexed_matches_exact_sig_wording_and_newest_tiebreak(site):
         for sk, keys, img in (
             ("S", (ks("signature", key(FAR[0])),), "exact-folder"),
             ("T", (ks("signature", key(FAR[0] ^ 1)),), "newer-fuzzy-folder"),
-            ("S", (ks("signature", key(FAR[1] ^ 1)),), "sig-older"),
-            ("T", (ks("signature", key(FAR[1] ^ 2)),), "sig-newest"),
+            ("S", (ks("signature", f"{FAR[1] ^ 1:016x}|0.69"),), "sig-older"),
+            ("T", (ks("signature", f"{FAR[1] ^ 2:016x}|0.71"),), "sig-newest"),
             ("S", (ks("signature", f"{FAR[0]:016x}:{FAR[1]:016x}|0.7"),), "multi-tile-folder"),
             ("S", (ks("signature", key(0x1111_1111_1111_1111)), ks("wording", word_base, 300)), "word-oldest"),
             ("T", (ks("signature", key(0x2222_2222_2222_2222)), ks("wording", word_base, 300)), "word-middle"),
