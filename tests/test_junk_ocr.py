@@ -1,5 +1,6 @@
 """OCR of strip units and the keyword test (SPEC "Junk decisions", candidates; "Preflight", OCR device)."""
 
+import os
 import queue
 import threading
 import time
@@ -230,6 +231,7 @@ def test_tall_units_are_read_in_overlapping_tiles():
     assert [p.height for p in parts] == [ocr.TILE_PX, ocr.TILE_PX, 4000 - tops[2]], "tiles overlap and end at the end"
 
 
+@pytest.mark.real_ocr
 @budget(load="db", seconds=20.0)
 def test_cpu_ocr_reads_a_rendered_notice():
     im = Image.new("RGB", (1200, 220), "white")
@@ -363,7 +365,7 @@ def test_more_workers_make_more_engines_while_one_is_idle(monkeypatch, tmp_path)
     engines = {}
     monkeypatch.setattr(ocr, "_engines", engines)
     assert ocr.texts(numbered(1), "cpu", 1, tmp_path) == ["x"], "1 engine made and left idle"
-    key = ("cpu", tmp_path.resolve())
+    key = ("cpu", Path(os.path.normpath(tmp_path.absolute())))
     slow = SlowQueue()
     slow.put(engines[key].idle.get())
     engines[key].idle = slow
@@ -587,7 +589,7 @@ def test_text_with_reader_shares_fallback_pipeline(monkeypatch):
 
 @budget(load="pure")
 def test_text_releases_primary_engine_before_korean_fallback(monkeypatch, tmp_path):
-    key = ("cpu", tmp_path.resolve())
+    key = ("cpu", Path(os.path.normpath(tmp_path.absolute())))
     idle_during_ko: list[int] = []
 
     engines = {}
@@ -602,6 +604,7 @@ def test_text_releases_primary_engine_before_korean_fallback(monkeypatch, tmp_pa
     assert idle_during_ko == [1], "primary engine returned before Korean fallback acquires its engine"
 
 
+@pytest.mark.real_ocr
 @budget(load="fs", seconds=30.0)
 def test_cpu_ocr_reads_korean_credit_card():
     """Real CPU OCR falls back to the vendored Korean model on the pure-Korean top block of DC_CARD."""

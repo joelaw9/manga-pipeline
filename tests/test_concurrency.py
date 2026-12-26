@@ -29,6 +29,7 @@ BLOCKING_PROCESS = """
 import sys, threading
 from pathlib import Path
 from manga_pipeline import cli, process
+from manga_pipeline.junk import ocr
 from tests.fakes import convert as fake_convert
 
 def blocking_convert(ctx, chapter):
@@ -37,6 +38,8 @@ def blocking_convert(ctx, chapter):
 
 process.STAGES["convert"] = blocking_convert
 fake_convert.install(setattr)
+ocr.text = lambda *_args, **_kwargs: ""
+ocr.texts = lambda ims, *_args, **_kwargs: [""] * len(ims)
 sys.exit(cli.main(["--config", sys.argv[2], "process"]))
 """
 

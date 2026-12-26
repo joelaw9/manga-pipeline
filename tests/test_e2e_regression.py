@@ -536,7 +536,7 @@ def test_e2e_runs_strip_series_with_block_oracle_and_row_span_must_catch(tmp_pat
     assert by_km.get(("strip:signature", "oracle"), 0) >= 1
 
 
-@budget(45.0, load="pool")
+@budget(15.0, load="pool")
 def test_e2e_main_writes_markdown_and_json_reports_on_pass_and_fail(tmp_path, monkeypatch):
     """CLI main() writes Markdown + JSON reports (stage times, ML model, junk breakdown) on both PASS and FAIL."""
     reg_dir, _ = _archive_synthetic_credit_pack(tmp_path / "pass", with_credit=True, must_catch_page=3)
