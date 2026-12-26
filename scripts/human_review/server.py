@@ -199,6 +199,10 @@ class Result:
     error: str = ""
 
 
+def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
+    return isinstance(value, dict)
+
+
 # LEGACY: isolated reader for pre-redesign `info.json` (`kind` / `reason` / `text`).
 def _read_legacy_info(dest: Path) -> tuple[str, str] | None:
     """Return `(text, reason)` from a pre-redesign `info.json` (`kind` != cut/paint), else None."""
@@ -206,16 +210,15 @@ def _read_legacy_info(dest: Path) -> tuple[str, str] | None:
         raw: object = json.loads((dest / "info.json").read_bytes())
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict):
+    if not _is_obj_dict(raw):
         return None
-    data = cast("dict[object, object]", raw)
-    if "unit_kind" in data or data.get("kind") in (None, "cut", "paint"):
+    if "unit_kind" in raw or raw.get("kind") in (None, "cut", "paint"):
         return None
-    text = data.get("text")
+    text = raw.get("text")
     if not isinstance(text, str):
         return None
-    reason = data.get("reason")
-    return text, reason if isinstance(reason, str) else ""
+    reason = raw.get("reason")
+    return text, (reason if isinstance(reason, str) else "")
 
 
 def _read_info(dest: Path) -> tuple[str, str] | None:
@@ -344,10 +347,6 @@ class Refresher:
                     f"{type(e).__name__}: {e}",
                 )
             time.sleep(REFRESH_MIN * 60)
-
-
-def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
-    return isinstance(value, dict)
 
 
 def _is_obj_list(value: object) -> TypeIs[list[object]]:

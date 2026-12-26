@@ -65,7 +65,7 @@ type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 Korean engine: 
 KOREAN_MODEL = Path(__file__).resolve().parents[2] / "models" / "korean_PP-OCRv5_rec_mobile.onnx"
 LINE_WIDTH = 1500  # px: `lines` scales to this width (Korean credit lines read best there, plan junk-cut-credit-rows)
 KOREAN_MIN_HANGUL = 2  # minimum Hangul syllables required to adopt Korean fallback output
-KOREAN_MAX_KANA = 2  # minimum Kana count to treat primary OCR output as Japanese and skip Korean fallback
+KOREAN_SKIP_KANA = 2  # minimum Kana count to treat primary OCR output as Japanese and skip Korean fallback
 HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{3,}")
@@ -245,8 +245,8 @@ def _pad_for_det(im: Image.Image) -> tuple[Image.Image, int]:
 
 
 def _needs_korean_fallback(text_: str) -> bool:
-    """Return whether primary OCR text has fewer than KOREAN_MAX_KANA Kana and no 3 consecutive ASCII letters."""
-    return len(_KANA_RE.findall(text_)) < KOREAN_MAX_KANA and not _ASCII_WORD_RE.search(text_)
+    """Return whether primary OCR text has fewer than KOREAN_SKIP_KANA Kana and no 3 consecutive ASCII letters."""
+    return len(_KANA_RE.findall(text_)) < KOREAN_SKIP_KANA and not _ASCII_WORD_RE.search(text_)
 
 
 def _read_korean(chunks: Sequence[NDArray[np.uint8]], device: str) -> str:
@@ -265,9 +265,10 @@ def text(im: Image.Image, device: str) -> str:
     Each engine it uses is held by no other read meanwhile. Slivers under MIN_OCR_PX tall after scaling
     cannot hold legible text and return "" without invoking RapidOCR; thin strips under MIN_DET_PX are vertically
     padded so RapidOCR's min-side preprocess and detector upscaling stay bounded. When the primary recognizer's text
-    contains fewer than KOREAN_MAX_KANA Kana and no 3 consecutive ASCII letters, the image is read sequentially with
-    the vendored Korean recognizer (at LINE_WIDTH for thin strips under MIN_DET_PX tall at WIDTH, else reusing WIDTH
-    tiles) and adopted iff it returns at least KOREAN_MIN_HANGUL Hangul syllables.
+    contains fewer than KOREAN_SKIP_KANA Kana and no 3 consecutive ASCII letters, the image is read sequentially with
+    the vendored Korean recognizer (at LINE_WIDTH for thin strips under MIN_DET_PX tall at WIDTH; taller strips reuse
+    WIDTH tiles to avoid 2.25x cost and keep better multi-line recognition) and adopted iff it returns at least
+    KOREAN_MIN_HANGUL Hangul syllables.
     """
     _check_device(device)
     raw = im
