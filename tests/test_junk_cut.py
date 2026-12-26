@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import cli, config, db, workflow
-from manga_pipeline.junk import badges, cut, decision_store, ocr, question_store, reach, staff_credits
+from manga_pipeline.junk import badges, cut, decision_store, ocr, question_store, reach, sheet_draw, staff_credits
 
 from tests.builders import config_file
 from tests.test_junk_stage import Site
@@ -473,3 +473,69 @@ def test_cut_caches_published_scan_populates_reach_and_rescans_on_miss(site, run
         )
         cnt = db.one_row(conn, sql_cnt, (miss_sid,))[0]
     assert cnt == 1
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("pg", "start", "end", "expected"),
+    [
+        pytest.param(sheet_draw.SheetPage(0, 100, 1.0, 100), 0, 100, (0, 99), id="full-unscaled"),
+        pytest.param(sheet_draw.SheetPage(0, 100, 1.0, 100), 10, 20, (10, 19), id="interior-unscaled"),
+        pytest.param(sheet_draw.SheetPage(0, 1000, 0.4, 400), 100, 101, (40, 40), id="thin-downscaled"),
+        pytest.param(sheet_draw.SheetPage(0, 1000, 0.4, 400), 0, 1, (0, 0), id="top-edge-thin-downscaled"),
+        pytest.param(sheet_draw.SheetPage(199, 500, 0.5, 151), 0, 200, (0, 0), id="clipped-before-a"),
+        pytest.param(sheet_draw.SheetPage(0, 500, 0.5, 250), 499, 600, (249, 249), id="clipped-past-b"),
+        pytest.param(sheet_draw.SheetPage(0, 10, 1.0, 5), 0, 10, (0, 4), id="bottom-clamped-to-height"),
+        pytest.param(sheet_draw.SheetPage(0, 100, 0.5, 50), 120, 150, (49, 49), id="start-past-b"),
+    ],
+)
+def test_sheet_page_span_clamps_downscaled_and_clipped_ranges(pg, start, end, expected):
+    """Returns inclusive sheet y bounds with 0 <= top <= bottom <= height - 1 even when downscaled or clipped."""
+    assert pg.span(start, end) == expected
+
+
+@budget(load="pure")
+def test_sheet_page_y_clamps_to_sheet_bounds():
+    """Clamps rows before pg.a to 0 and rows past pg.b to height - 1."""
+    pg = sheet_draw.SheetPage(100, 200, 0.5, 50)
+    assert pg.y(50) == 0
+    assert pg.y(250) == 49
+
+
+@budget(load="db", seconds=30)
+def test_seams_pages_draws_thin_gutter_and_clipped_void_when_downscaled(site):
+    """Downscaled pages seam sheet draws 1-px gutters and a 1-px top-clipped void without inverting y bounds."""
+    stripe = np.where(((np.arange(800) // 40) % 2) == 0, 20, 220).astype(np.uint8)
+    textured = np.broadcast_to(stripe[None, :, None], (400, 800, 3)).copy()
+    page0 = textured.copy()
+    page0[350:400, :] = 255  # 50-px white tail continues into row 0 of page1 (51-px void across seam)
+    page1 = textured.copy()
+    page1[0:1, :] = 255  # clipped void 0:1 on page1 (pre-fix bottom was -1 at scale 0.5)
+    page1[200:201, :] = 255  # 1-px interior gutter on page1 (pre-fix bottom was y0 - 1)
+    ch = _download_chapter(site, _cbz([page0, page1]), series="WideBook", layout="pages")
+
+    lines = cut.seams_sheet(site.cfg, [str(ch), "1"])
+    (sheet,) = sheets_of("\n".join(lines))
+    assert "  void 0:1 (1 px)" in lines
+    assert any("gutter" in line and "at row 200" in line for line in lines), lines
+    with Image.open(sheet) as im:
+        blue_px = sum(1 for px in im.get_flattened_data() if px == cut.BLUE)
+    assert blue_px > 0, "downscaled thin void and gutter must paint blue pixels"
+
+
+@budget(load="db", seconds=30)
+def test_seams_strip_draws_thin_gutter_and_clipped_void_when_downscaled(site):
+    """Downscaled strip seam sheet draws 1-px gutters and a 1-px top-clipped void without raising ValueError."""
+    stripe = np.where(((np.arange(800) // 40) % 2) == 0, 20, 220).astype(np.uint8)
+    page = np.broadcast_to(stripe[None, :, None], (1200, 800, 3)).copy()
+    page[241:301, :] = 255  # 60-px white void; window 600:900 starts at row 300 so only 300:301 shows
+    page[400:401, :] = 255  # 1-px interior gutter (pre-fix bottom was y0 - 1 at scale 0.5)
+    ch = _download_chapter(site, _cbz([page]), series="WideLong", layout="strip")
+
+    lines = cut.seams_sheet(site.cfg, [str(ch), "600:900"])
+    (sheet,) = sheets_of("\n".join(lines))
+    assert "  void 241:301 (60 px)" in lines
+    assert "  gutter 400:401 (1 px)" in lines
+    with Image.open(sheet) as im:
+        blue_px = sum(1 for px in im.get_flattened_data() if px == cut.BLUE)
+    assert blue_px > 0, "downscaled thin gutter and clipped void must paint blue pixels"

@@ -512,7 +512,8 @@ def _draw_pages_seam_sheet(
         for ny0, ny1 in clipped_voids:
             if ny1 <= ny0:
                 continue
-            draw.rectangle((RULER_W, pg.y(ny0), RULER_W + sw - 1, pg.bottom(ny1)), outline=BLUE, width=2)
+            y0, y1 = pg.span(ny0, ny1)
+            draw.rectangle((RULER_W, y0, RULER_W + sw - 1, y1), outline=BLUE, width=2)
             lines.append(f"  void {ny0}:{ny1} ({ny1 - ny0} px)")
             lines.append(f"    candidate top 0:{ny0} ({ny0} px) | bottom {ny1}:{h} ({h - ny1} px)")
         clipped_gutters = [
@@ -522,7 +523,8 @@ def _draw_pages_seam_sheet(
         ]
         for ny0, ny1 in clipped_gutters:
             if ny1 > ny0:
-                draw.rectangle((RULER_W, pg.y(ny0), RULER_W + sw - 1, pg.bottom(ny1)), outline=BLUE, width=1)
+                y0, y1 = pg.span(ny0, ny1)
+                draw.rectangle((RULER_W, y0, RULER_W + sw - 1, y1), outline=BLUE, width=1)
         for sm in seams.interior_seams(cv, top, top + th, canvas_seams=cs):
             ny = max(0, min(h - 1, round((sm["row"] - top) * h / th)))
             y = pg.y(ny)
@@ -563,7 +565,8 @@ def _draw_strip_markers(
     lines: list[str] = []
     for v0, v1 in cs.voids:
         if v1 > a and v0 < b:
-            draw.rectangle((RULER_W, pg.y(max(a, v0)), RULER_W + sw - 1, pg.bottom(v1)), outline=BLUE, width=2)
+            y0, y1 = pg.span(v0, v1)
+            draw.rectangle((RULER_W, y0, RULER_W + sw - 1, y1), outline=BLUE, width=2)
             lines.append(f"  void {v0}:{v1} ({v1 - v0} px)")
             lines.append(
                 f"    candidate top {a}:{max(a, v0)} ({max(0, v0 - a)} px)"
@@ -571,7 +574,8 @@ def _draw_strip_markers(
             )
     for g0, g1 in cs.gutters:
         if g1 > a and g0 < b:
-            draw.rectangle((RULER_W, pg.y(max(a, g0)), RULER_W + sw - 1, pg.bottom(g1)), outline=BLUE, width=1)
+            y0, y1 = pg.span(g0, g1)
+            draw.rectangle((RULER_W, y0, RULER_W + sw - 1, y1), outline=BLUE, width=1)
             lines.append(f"  gutter {g0}:{g1} ({g1 - g0} px)")
     for j in cs.junctions:
         if a <= j["row"] < b:
