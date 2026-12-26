@@ -1014,7 +1014,7 @@ function updateHeaderStats() {
     <span class="stat-chip ml" title="Recovered images of block, probe, page and band decisions not made by ML: ready to backfill into decided/">ML Backfill Ready <b>${DATA.recovered_eligible_count || 0}</b></span>
   `;
   document.getElementById("notice").textContent = r.done || r.error ? ""
-    : "The first full refresh is running (about 16 minutes). Until it ends there are no chapter or series counts: "
+    : "The first full refresh is running. Until it ends there are no chapter or series counts: "
       + "the list is in decision-id order, not sorted by the chapter or series sorts (the ML sorts work on the scores made so far). This page reloads itself each minute until it ends.";
 }
 

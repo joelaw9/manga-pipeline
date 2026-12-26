@@ -767,3 +767,37 @@ def test_bad_info_json_and_recovered_legacy_info(site):
     )
     _, item_rec = api(app, f"/api/item/{twin_item['u']}")
     assert item_rec["info"] == {"text": "복구 텍스트", "reason": "recovered"}
+
+
+@budget(load="fs")
+def test_read_texts_parallel_and_preserves_known_while_pruning_removed(tmp_path):
+    """`read_texts` reads uncached folders in parallel, reuses `known`, prunes removed, and re-reads on `{}`."""
+    cand = tmp_path / question_store.DECIDED
+    expected = {}
+    for i in range(6):
+        name = f"f{i}"
+        folder = cand / name
+        folder.mkdir(parents=True)
+        text = f"text-{i}"
+        (folder / "info.json").write_text(json.dumps(_qinfo() | {"text": text}), encoding="utf-8")
+        expected[name] = text
+    # Missing folder returns "" without failing sibling threads.
+    expected["missing"] = ""
+
+    first, count = server.read_texts(tmp_path, [*expected, "f0"], {})
+    assert first == expected
+    assert count == len(expected)
+
+    # Normal tick: cached folders are not re-read even if disk changes, removed folders are pruned, new folder is read.
+    (cand / "f0" / "info.json").write_text(json.dumps(_qinfo() | {"text": "updated-0"}), encoding="utf-8")
+    new_dir = cand / "f_new"
+    new_dir.mkdir(parents=True)
+    (new_dir / "info.json").write_text(json.dumps(_qinfo() | {"text": "text-new"}), encoding="utf-8")
+    second, count2 = server.read_texts(tmp_path, ["f0", "f1", "f_new"], first)
+    assert second == {"f0": "text-0", "f1": "text-1", "f_new": "text-new"}
+    assert count2 == 1
+
+    # full_pass passes known={} and re-reads updated disk contents cleanly.
+    third, count3 = server.read_texts(tmp_path, ["f0", "f_new"], {})
+    assert third == {"f0": "updated-0", "f_new": "text-new"}
+    assert count3 == 2

@@ -9,10 +9,15 @@ import hashlib
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+import numpy as np
 
 from manga_pipeline import db, images
 from manga_pipeline.junk import decision_store, keys, marks
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
 
 type Unit = tuple[str, str, str]  # (series_key, key_kind, md5(key_value))
 type Unsure = tuple[int, str, str, str]  # (id, series_key, key_kind, key_value)
@@ -386,24 +391,70 @@ def _parse_sig(raw: str) -> images.Signature | None:
     return None if images.unsignable(sig) else sig
 
 
+class TwinInputs(NamedTuple):
+    """Database rows fetched inside a snapshot for CPU-side twin matching."""
+
+    kept_rows: list[tuple[int, str, str, str]]
+    need_keys: dict[int, list[decision_store.KeySpec]]
+
+
+class _TwinSigTable:
+    """Aspect-sorted signature buckets preserving `ORDER BY d.id DESC` first-match tie-breaking."""
+
+    def __init__(self, entries: Sequence[tuple[images.Signature, str]]) -> None:
+        self._imgs: list[str] = [img for _, img in entries]
+        grouped: dict[int, tuple[list[int], list[tuple[int, ...]], list[float]]] = {}
+        for pos, (sig, _img) in enumerate(entries):
+            tiles, aspect = sig
+            at, all_tiles, aspects = grouped.setdefault(len(tiles), ([], [], []))
+            at.append(pos)
+            all_tiles.append(tiles)
+            aspects.append(aspect)
+        self._by_tiles: dict[int, tuple[NDArray[np.intp], NDArray[np.uint64], NDArray[np.float64]]] = {}
+        for n, (at, all_tiles, aspects) in grouped.items():
+            by_aspect = np.array(aspects, dtype=np.float64)
+            order = np.argsort(by_aspect, kind="stable")
+            tile_rows = np.array(all_tiles, dtype=np.uint64).reshape(len(at), n)
+            self._by_tiles[n] = (np.array(at, dtype=np.intp)[order], tile_rows[order], by_aspect[order])
+
+    def newest(self, sig: images.Signature) -> str | None:
+        bucket = self._by_tiles.get(len(sig[0]))
+        if bucket is None:
+            return None
+        at, tiles, aspects = bucket
+        t, a = images.ASPECT_TOLERANCE, sig[1]
+        lo = int(np.searchsorted(aspects, a * (1 - t) / (1 + 1e-9), side="left"))
+        hi = int(np.searchsorted(aspects, a / (1 - t) * (1 + 1e-9), side="right"))
+        mask = images.matches_many(tiles[lo:hi], aspects[lo:hi], sig)
+        if not bool(mask.any()):
+            return None
+        return self._imgs[int(at[lo:hi][mask].min())]
+
+
 class _TwinIndex(NamedTuple):
     exact: dict[tuple[str, str], str]
-    sigs: list[tuple[images.Signature, str]]
-    words: list[tuple[str, str]]
+    sigs: _TwinSigTable
+    wording_idx: keys.WordingIndex
+    word_imgs: dict[int, str]
 
 
-def _build_twin_index(kept_rows: Sequence[db.Row]) -> _TwinIndex:
+def _is_indexable_wording(text: str) -> bool:
+    return len(text) >= keys.WORDING_MIN_CHARS and text == keys.normalize_wording(text)
+
+
+def _build_twin_index(kept_rows: Sequence[tuple[int, str, str, str]]) -> _TwinIndex:
     exact: dict[tuple[str, str], str] = {}
     sigs: list[tuple[images.Signature, str]] = []
-    words: list[tuple[str, str]] = []
-    for _kid, img, kkind, kval in kept_rows:
-        kind, val, img_s = str(kkind), str(kval), str(img)
+    word_entries: list[keys.WordingEntry] = []
+    word_imgs: dict[int, str] = {}
+    for did, img_s, kind, val in kept_rows:
         exact.setdefault((kind, val), img_s)
         if kind == "signature" and (sig := _parse_sig(val)) is not None:
             sigs.append((sig, img_s))
-        elif kind == "wording":
-            words.append((val, img_s))
-    return _TwinIndex(exact, sigs, words)
+        elif kind == "wording" and _is_indexable_wording(val):
+            word_entries.append(keys.WordingEntry(did, val, 1))
+            word_imgs[did] = img_s
+    return _TwinIndex(exact, _TwinSigTable(sigs), keys.WordingIndex(word_entries), word_imgs)
 
 
 def _match_twin(d_keys: Sequence[decision_store.KeySpec], idx: _TwinIndex) -> str | None:
@@ -412,9 +463,10 @@ def _match_twin(d_keys: Sequence[decision_store.KeySpec], idx: _TwinIndex) -> st
             return img_s
     for dk in d_keys:
         if dk.key_kind == "signature" and (sig := _parse_sig(dk.key_value)) is not None:
-            hit = next((img_s for ksig, img_s in idx.sigs if images.matches(sig, ksig)), None)
-        elif dk.key_kind == "wording":
-            hit = next((img_s for kw, img_s in idx.words if keys.wording_matches(dk.key_value, kw)), None)
+            hit = idx.sigs.newest(sig)
+        elif dk.key_kind == "wording" and _is_indexable_wording(dk.key_value):
+            hits = idx.wording_idx.lookup(dk.key_value, 1)
+            hit = idx.word_imgs[max(m.decision_id for m in hits)] if hits else None
         else:
             hit = None
         if hit is not None:
@@ -422,36 +474,58 @@ def _match_twin(d_keys: Sequence[decision_store.KeySpec], idx: _TwinIndex) -> st
     return None
 
 
+def read_twin_inputs(
+    conn: db.Connection,
+    active: Sequence[decision_store.DecisionRow],
+) -> TwinInputs:
+    """Fetch kept-image and imageless decision keys inside `conn`'s snapshot for `match_twins`."""
+    need = [r for r in active if not r.images and r.found_by != "search"]
+    if not need:
+        return TwinInputs([], {})
+    kept_rows = [
+        (int(r[0]), str(r[1]), str(r[2]), str(r[3]))
+        for r in conn.execute(
+            """SELECT d.id, d.images, dk.key_kind, dk.key_value
+            FROM decision d JOIN decision_key dk ON dk.decision_id = d.id
+            WHERE d.images IS NOT NULL AND d.found_by IS DISTINCT FROM 'search'
+            ORDER BY d.id DESC"""
+        ).fetchall()
+    ]
+    if not kept_rows:
+        return TwinInputs([], {})
+    raw_keys: dict[int, list[decision_store.KeySpec]] = defaultdict(list)
+    for did, kkind, kval, height in conn.execute(
+        """SELECT decision_id, key_kind, key_value, unit_height
+        FROM decision_key
+        WHERE decision_id = ANY(%s)
+        ORDER BY decision_id, key_kind, key_value""",
+        ([r.id for r in need],),
+    ):
+        raw_keys[int(did)].append(
+            decision_store.KeySpec(str(kkind), str(kval), None if height is None else int(height))
+        )
+    need_keys = {r.id: ks for r in need if (ks := raw_keys.get(r.id))}
+    return TwinInputs(kept_rows, need_keys)
+
+
+def match_twins(inputs: TwinInputs) -> dict[int, str]:
+    """Match imageless active decisions in `inputs` to the newest matching kept-image folder."""
+    if not inputs.kept_rows or not inputs.need_keys:
+        return {}
+    idx = _build_twin_index(inputs.kept_rows)
+    out: dict[int, str] = {}
+    for did, d_keys in inputs.need_keys.items():
+        if (hit := _match_twin(d_keys, idx)) is not None:
+            out[did] = hit
+    return out
+
+
 def twins(
     conn: db.Connection,
     active: Sequence[decision_store.DecisionRow],
 ) -> dict[int, str]:
     """Return `{decision_id: twin_images}` for active decisions lacking their own images."""
-    need = [r for r in active if not r.images and r.found_by != "search"]
-    if not need:
-        return {}
-    kept_rows = conn.execute(
-        """SELECT d.id, d.images, dk.key_kind, dk.key_value
-        FROM decision d JOIN decision_key dk ON dk.decision_id = d.id
-        WHERE d.images IS NOT NULL AND d.found_by IS DISTINCT FROM 'search'
-        ORDER BY d.id DESC"""
-    ).fetchall()
-    if not kept_rows:
-        return {}
-    idx = _build_twin_index(kept_rows)
-    need_keys: dict[int, list[decision_store.KeySpec]] = defaultdict(list)
-    for did, kkind, kval, height in conn.execute(
-        "SELECT decision_id, key_kind, key_value, unit_height FROM decision_key WHERE decision_id = ANY(%s)",
-        ([r.id for r in need],),
-    ):
-        need_keys[int(did)].append(
-            decision_store.KeySpec(str(kkind), str(kval), None if height is None else int(height))
-        )
-    out: dict[int, str] = {}
-    for row in need:
-        if (hit := _match_twin(need_keys.get(row.id, ()), idx)) is not None:
-            out[row.id] = hit
-    return out
+    return match_twins(read_twin_inputs(conn, active))
 
 
 def md5(text: str) -> str:
