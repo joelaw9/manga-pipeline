@@ -165,7 +165,7 @@ def _write_exe(folder: Path, name: str, script: Path) -> Path:
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     monkeypatch.setattr(ocr, "lines", lambda _im, _device: [])
     return Site(tmp_path, monkeypatch)
 

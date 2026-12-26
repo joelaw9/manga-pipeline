@@ -64,7 +64,7 @@ def test_the_samples_files_are_ordered_with_library_first_for_content(tmp_path):
 
 @budget(load="fs")
 def test_a_recovered_folder_is_replaced_whole(tmp_path, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "scan by x")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "scan by x")
     recoverer = recover.Recoverer(site_cfg(tmp_path, built=False), tmp_path / "review")
     unit = recover.Unit(1, "S", "signature", KEY, "content", "claude")
     source = recover.Source("S", "c1", "original", tmp_path / "c1.cbz", "strip", None)

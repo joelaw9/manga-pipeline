@@ -13,7 +13,7 @@ import os
 import re
 import threading
 from pathlib import Path
-from typing import Literal, TypedDict, TypeIs
+from typing import Literal, NamedTuple, TypedDict, TypeIs
 from urllib.parse import urlencode
 
 from PIL import Image
@@ -129,7 +129,7 @@ def to_english(text: str) -> tuple[str, str]:
     return service.request("GET", f"{URL}?{query}", timeout=TIMEOUT_S, waits=()).parse(parse_reply)
 
 
-def source_text(stored: str, image: Path | None) -> tuple[str, TextSource]:
+def source_text(stored: str, image: Path | None, ocr_dir: Path) -> tuple[str, TextSource]:
     """Return the text to translate and where it came from (module docstring's order)."""
     stored = stored.strip()
     if stored and CJK.search(stored):
@@ -138,7 +138,7 @@ def source_text(stored: str, image: Path | None) -> tuple[str, TextSource]:
         with Image.open(image) as im:
             rgb = im.convert("RGB")
         if not stored:
-            read_ = ocr.text(rgb, DEVICE).strip()
+            read_ = ocr.text(rgb, DEVICE, ocr_dir).strip()
             if read_ and JA_ZH.search(read_):
                 return read_, "cjk_ocr"
             stored = read_
@@ -177,13 +177,21 @@ class Store:
             part.replace(self.path)
 
 
-def translate_unit(store: Store, uid: str, stored: str, image: Path | None, *, force: bool) -> Entry:
+class UnitTarget(NamedTuple):
+    """Text lookup inputs for translating 1 unit: stored OCR text, unit image path, and OCR models folder."""
+
+    stored: str
+    image: Path | None
+    ocr_dir: Path
+
+
+def translate_unit(store: Store, uid: str, target: UnitTarget, *, force: bool) -> Entry:
     """Return a unit's translation: the kept one unless force, else made now and kept."""
     if not force:
         kept = store.get(uid)
         if kept is not None:
             return kept
-    text, source = source_text(stored, image)
+    text, source = source_text(target.stored, target.image, target.ocr_dir)
     english, lang = to_english(text)
     entry = Entry(
         v=VERSION,

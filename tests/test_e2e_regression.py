@@ -29,7 +29,7 @@ from manga_pipeline.junk import (
 )
 from scripts import archive_regression_packs as archiver
 
-from tests import base_cfg, builders, e2e_regression
+from tests import base_cfg, builders, e2e_regression, link_ocr_models
 from tests.fakes import sources as fake_sources_mod
 from tests.fakes import suwayomi as fake_suwayomi
 from tests.timing import budget
@@ -541,7 +541,11 @@ def test_e2e_main_writes_markdown_and_json_reports_on_pass_and_fail(tmp_path, mo
     """CLI main() writes Markdown + JSON reports (stage times, ML model, junk breakdown) on both PASS and FAIL."""
     reg_dir, _ = _archive_synthetic_credit_pack(tmp_path / "pass", with_credit=True, must_catch_page=3)
     cfg_path = tmp_path / "machine.yaml"
-    cfg_path.write_text((config.ROOT / "tests" / "test_config.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    link_ocr_models(tmp_path / "ml-models")
+    raw_cfg = (config.ROOT / "tests" / "test_config.yaml").read_text(encoding="utf-8")
+    cfg_path.write_text(
+        raw_cfg.replace('"$TMP/ml-models"', f'"{(tmp_path / "ml-models").as_posix()}"'), encoding="utf-8"
+    )
     monkeypatch.setattr(e2e_regression, "block_network", lambda _patch: None)
 
     pass_md = tmp_path / "reports" / "pass_run.md"
@@ -605,7 +609,11 @@ def test_e2e_main_writes_markdown_and_json_reports_on_pass_and_fail(tmp_path, mo
 def test_main_parses_no_ml_auto_junk_flag(tmp_path, monkeypatch):
     """`e2e_regression.main` parses `--no-ml-auto-junk` into `RunOptions.ml_auto_junk = False` (default True)."""
     cfg_path = tmp_path / "machine.yaml"
-    cfg_path.write_text((config.ROOT / "tests" / "test_config.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    link_ocr_models(tmp_path / "ml-models")
+    raw_cfg = (config.ROOT / "tests" / "test_config.yaml").read_text(encoding="utf-8")
+    cfg_path.write_text(
+        raw_cfg.replace('"$TMP/ml-models"', f'"{(tmp_path / "ml-models").as_posix()}"'), encoding="utf-8"
+    )
     seen: list[bool] = []
 
     def fake_run(_reg_dir, _machine_cfg, opts):

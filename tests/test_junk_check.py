@@ -46,7 +46,7 @@ def tables(site):
 
 def strip_waiting(site, monkeypatch):
     """Return the id of 1 strip chapter waiting on its keyword edge blocks."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: KEYWORD_TEXT)
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_cbz("k2"))
@@ -250,7 +250,7 @@ def test_junk_check_predicts_semantic_clip_wait_without_loading_onnx(tmp_path, m
         "_cpu_session",
         lambda path, _threads: _FakeClipSession() if path.name == "clip.onnx" else _FakeHeadSession(0.5),
     )
-    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers, _model_dir: ["" for _ in ims])
 
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         decision_store.upsert(

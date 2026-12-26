@@ -711,12 +711,12 @@ def test_legacy_info_json_read_by_dataset_item_and_translate(site, monkeypatch):
 
     seen_stored: list[str] = []
 
-    def fake_translate(_store, _uid, stored, _image, *, force):
-        seen_stored.append(stored)
+    def fake_translate(_store, _uid, target, *, force):
+        seen_stored.append(target.stored)
         assert force is False
         return {
             "v": translate.VERSION,
-            "korean": stored,
+            "korean": target.stored,
             "english": "Author Kim",
             "lang": "ko",
             "text_source": "ocr_notes",

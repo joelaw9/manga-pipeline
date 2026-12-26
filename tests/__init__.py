@@ -11,6 +11,7 @@ import copy
 import functools
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import cast
@@ -23,6 +24,26 @@ LIVE_CONFIG_PART = LIVE_CONFIG.with_name("config.yaml.part")
 TMP = Path(tempfile.mkdtemp(prefix="manga_pipeline-tests-"))
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 real_load = config.load
+
+
+def link_ocr_models(ml_models_dir: Path) -> None:
+    """Idempotently link `<ml_models_dir>/ocr` to `<repo>/models` via NTFS junction (Windows) or symlink (POSIX)."""
+    src = (config.ROOT / "models").resolve()
+    if not src.is_dir():
+        return
+    ml_models_dir.mkdir(parents=True, exist_ok=True)
+    link = ml_models_dir / "ocr"
+    if link.exists() or link.is_symlink():
+        return
+    if sys.platform == "win32":
+        import _winapi  # noqa: PLC0415  # Windows-only stdlib module
+
+        _winapi.CreateJunction(str(src), str(link))
+    else:
+        link.symlink_to(src, target_is_directory=True)
+
+
+link_ocr_models(TMP / "ml-models")
 
 
 class LiveConfigReadError(AssertionError):

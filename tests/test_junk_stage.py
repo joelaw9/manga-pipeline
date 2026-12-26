@@ -103,7 +103,7 @@ class Site:
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     return Site(tmp_path, monkeypatch)
 
 
@@ -401,7 +401,7 @@ def test_a_malformed_stored_page_aspect_fails_the_scan_naming_its_series(site):
 
 @budget(load="db", seconds=5)
 def test_a_strip_chapter_waits_on_its_questions_and_finishes_once_they_are_kept(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: KEYWORD_TEXT)
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     for n in (2, 3, 4):
@@ -419,7 +419,7 @@ def test_a_strip_chapter_waits_on_its_questions_and_finishes_once_they_are_kept(
 
 @budget(load="db", seconds=5)
 def test_a_strip_chapter_whose_junk_would_leave_too_little_needs_a_human(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: KEYWORD_TEXT)
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_cbz("w2"))
@@ -444,7 +444,7 @@ def question_files(site, row: question_store.QuestionRow):
 
 @budget(load="db", seconds=30)
 def test_a_strip_questions_context_shows_700_rows_each_side_with_a_red_bar_on_its_rows(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: KEYWORD_TEXT)
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_cbz("c2"))
@@ -623,7 +623,7 @@ def test_after_junk_cleans_claim_dir_outside_tx_when_library_copy_drops(site, tm
 
 @budget(load="db", seconds=5)
 def test_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "CREDITS\x00")
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_cbz("n2"))
@@ -635,7 +635,7 @@ def test_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monk
 
 @budget(load="db", seconds=5)
 def test_page_band_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "CREDITS\x00")
     site.download("Alpha", 2, band_cbz("n2", on=3))
     site.parts()
     ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
@@ -654,7 +654,7 @@ def _textured_pages_cbz(seed: str, n: int = 6, size: tuple[int, int] = (400, 560
 
 @budget(load="db", seconds=5)
 def test_edge_page_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "CREDITS\x00")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "CREDITS\x00")
     site.download("Alpha", 2, _textured_pages_cbz("edge-nul"))
     site.parts()
     ((status, attempts, reason),) = site.rows("SELECT status, attempts, last_error FROM chapter")
@@ -664,7 +664,7 @@ def test_edge_page_ocr_text_holding_a_nul_makes_its_chapter_needs_human_at_once(
 
 @budget(load="db", seconds=5)
 def test_head_page_ocr_keyword_opens_question_with_info_json_text(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: KEYWORD_TEXT)
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: KEYWORD_TEXT)
     site.download("Alpha", 2, _textured_pages_cbz("head-ocr"))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")]
@@ -677,7 +677,7 @@ def test_head_page_ocr_keyword_opens_question_with_info_json_text(site, monkeypa
 
 @budget(load="db", seconds=5)
 def test_a_failed_ocr_read_fails_the_scan_naming_the_error(site, monkeypatch):
-    def fail(_im, _device):
+    def fail(_im, _device, _model_dir):
         msg = "CUDA out of memory"
         raise RuntimeError(msg)
 
@@ -846,7 +846,7 @@ def strip_logo_cbz(seed):
 
 @budget(load="db", seconds=20)
 def test_a_spot_in_a_strip_chapter_is_offered_and_blanked_on_its_page(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, strip_logo_cbz("s2"))
@@ -907,7 +907,7 @@ def test_a_spot_is_painted_over_in_the_published_chapter_only_when_junk(site, na
 # ---------------------------------------------------------------- bands at 1 chapter (D5.16)
 
 
-def band_ocr(im, _device):
+def band_ocr(im, _device, _model_dir):
     """Return KEYWORD_TEXT only for the landscape yellow warning banner, not B&W or portrait coloured art."""
     return KEYWORD_TEXT if im.height < im.width and im.convert("HSV").getextrema()[1][1] > 100 else ""
 
@@ -1127,7 +1127,8 @@ def decided_from(monkeypatch):
 @budget(load="db", seconds=20)
 def test_a_layout_change_rescans_a_chapter_waiting_on_a_junk_decision_in_the_same_run(site, monkeypatch):
     """A pages series' waiting chapter is scanned again under the override's strip layout in the run of the change."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # the real engine reads noise for seconds per block
+    # the real engine reads noise for seconds per block
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.download("Alpha", 2, cbz(seed="w2", credit=True))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the credit page holds the chapter"
@@ -1143,7 +1144,8 @@ def test_a_layout_change_rescans_a_chapter_waiting_on_a_junk_decision_in_the_sam
 @budget(load="db", seconds=30)
 def test_a_layout_change_sends_a_chapter_at_convert_back_to_junk_and_it_converts(site, monkeypatch):
     """A chapter at convert holding a page edit goes back to junk, then converts under the new layout."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # the real engine reads noise for seconds per block
+    # the real engine reads noise for seconds per block
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.download("Alpha", 2, cbz(seed="v2", credit=True))
     site.parts()
     assert decide_junk(site.cfg, "junk") == 1
@@ -1172,7 +1174,7 @@ def raise_unreachable(_ctx, _chapter):
 @budget(load="db", seconds=20)
 def test_a_layout_change_keeps_a_needs_human_chapters_question_open_until_decided_and_retried(site, monkeypatch):
     """A junk chapter held on an unsure question keeps it open; decided and retried, it is scanned again."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.download("Alpha", 2, cbz(seed="u2", credit=True))
     site.parts()
     (q,) = open_questions(site)
@@ -1198,7 +1200,8 @@ def test_a_layout_change_keeps_a_needs_human_chapters_question_open_until_decide
 @budget(load="db", seconds=20)
 def test_a_layout_change_leaves_a_converted_chapter_as_it_is(site, monkeypatch):
     """A chapter already converted (at comicinfo) keeps its stage and status."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # the real engine reads noise for seconds per block
+    # the real engine reads noise for seconds per block
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.download("Alpha", 2, cbz(seed="p2"))
     site.parts()
     assert site.chapters() == [("comicinfo", "ready", None)], "converted, it waits for export"
@@ -1232,7 +1235,8 @@ def test_an_applied_override_layout_is_checked_without_a_write_transaction(site,
 
 @budget(load="db", seconds=20)
 def test_a_ready_chapter_with_a_current_scan_is_scanned_again_under_a_new_override(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # the real engine reads noise for seconds per block
+    # the real engine reads noise for seconds per block
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.download("Alpha", 2, cbz(seed="r2", credit=True))
     site.parts()
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "scanned under pages, held by its credit"
@@ -1401,7 +1405,7 @@ def _single_png_cbz(arr):
 
 @budget(load="db", seconds=30)
 def test_a_cut_decision_removes_its_range_from_the_download_and_leaves_no_scratch(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     arr = _banner_strip_arr(dirty=False)
     cut_id = _seed_remembered_cut(site.cfg, arr, (100, 180))
     site.world.kavita_series("Long", layout="strip")
@@ -1425,7 +1429,7 @@ def test_a_cut_decision_removes_its_range_from_the_download_and_leaves_no_scratc
 
 @budget(load="db", seconds=30)
 def test_a_remembered_cut_with_non_blank_outside_mask_is_kept(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     clean = _banner_strip_arr(dirty=False, seed=92)
     dirty = _banner_strip_arr(dirty=True, seed=92)
     _seed_remembered_cut(site.cfg, clean, (100, 180), box=(100, 110, 300, 170))
@@ -1440,7 +1444,7 @@ def test_a_remembered_cut_with_non_blank_outside_mask_is_kept(site, monkeypatch)
 
 @budget(load="db", seconds=30)
 def test_a_decide_failing_after_its_extraction_leaves_no_scratch_folder(site, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     arr = _banner_strip_arr(dirty=False, seed=93)
     _seed_remembered_cut(site.cfg, arr, (100, 180))
     site.world.kavita_series("Long", layout="strip")
@@ -1923,7 +1927,7 @@ def test_junk_stage_drops_delete_scan(site, path_kind):
 def test_pass1_skips_semantic_lookup_and_pass2_writes_d58_info_json(site, monkeypatch):
     """Pass 1 never calls `make_semantic_lookup`; Pass 2 opens a semantic question with D58 `info.json` fields."""
     site.cfg["junk"]["ml_model"] = "clip_test"
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     spec = ml_scorer.SemanticSpec("clip_test", "a" * 64, np.zeros(4, dtype=np.float32), 0.0)
     monkeypatch.setattr(ml_scorer, "read_semantic_spec", lambda _cfg: spec)
     monkeypatch.setattr(
@@ -2019,7 +2023,7 @@ def _run_pass1_counting_decodes(site, monkeypatch, cid):
 @budget(load="pool", seconds=30)
 def test_pass1_stores_v4_segment_and_pass2_and_predict_skip_resegment_and_decode(site, tmp_path, monkeypatch):
     """Pass 1 writes v4 segment/logos/text_features (no unit_rows); Pass 2 & predict_scan skip resegment/decode."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.world.kavita_series("Long", layout="strip")
     site.mangas["Long"] = site.world.manga("Long")
     site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
@@ -2062,7 +2066,7 @@ def test_pass1_stores_v4_segment_and_pass2_and_predict_skip_resegment_and_decode
 @budget(load="pool", seconds=30)
 def test_pass2_template_added_after_pass1_filters_cached_logos(site, tmp_path, monkeypatch):
     """A search template added between Pass 1 and Pass 2 runs badges.find fresh and suppresses cached_logos."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     site.download("Alpha", 2, jpeg_logo_cbz("p2"))
     run_part(site.cfg, intake)
     (cid,) = site.rows("SELECT id FROM chapter")[0]

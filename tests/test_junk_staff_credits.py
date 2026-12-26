@@ -62,6 +62,7 @@ def test_the_merge_gap_scales_with_the_strip_width():
     assert len(staff_credits.credit_runs(lines, 720)) == 2, "50 rows is beyond 43 at 720 px"
 
 
+@pytest.mark.real_ocr
 @budget(load="fs", seconds=30.0)
 def test_the_korean_recognizer_reads_a_real_end_cards_credit_rows():
     """The real model on cpu, offline: D&C's end card (720 px wide) names its staff lines at their rows."""
@@ -90,6 +91,7 @@ def test_lines_maps_rows_back_through_the_scale_and_tiles(monkeypatch):
     assert [(a, b) for a, b, _ in got] == [(5, 15), (830, 840)], "rows are halved back and tile offsets added"
 
 
+@pytest.mark.real_ocr
 @budget(load="fs", seconds=30.0)
 def test_a_short_target_is_read_with_its_context_and_finds_its_credit_line():
     """A cut of 1 line (rows 60:84) is read with CONTEXT rows around it: a crop of the line alone reads nothing."""

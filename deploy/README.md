@@ -96,6 +96,18 @@ python -m scripts.review_smoke
 
 Pass `--config PATH` to use another config file. Exit codes: 0 passed, 1 failed (retries once from scratch on a verdict miss), 2 config cannot start Claude.
 
+## Primary OCR models
+
+Primary OCR loads `PP-OCRv6_det_medium.onnx` and `PP-OCRv6_rec_medium.onnx` from `<paths.ml_models>/ocr/` on the shared NAS (1 copy shared by Celestia, Luna, and the LXC). Populate or verify it once from Celestia (and optionally `--check` on Luna and the LXC):
+
+```bash
+python -m scripts.fetch_ocr_models
+```
+
+```bash
+python -m scripts.fetch_ocr_models --check
+```
+
 ## ML bundle and embedding backfill
 
 Versioned ML bundles live under `<paths.ml_models>/<model_id>/` on the share (`manifest.json`, CLIP ONNX, LightGBM head ONNX, and the text model `.npz`; SPEC "Junk decisions"). Retraining runs read-only with `--group train`:

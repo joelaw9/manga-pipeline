@@ -58,6 +58,7 @@ from manga_pipeline.junk import (
     decision_store,
     dossier_store,
     ml_scorer,
+    ocr,
     question_store,
     reach,
     redecide,
@@ -678,7 +679,8 @@ class App:
         found = self._image_of(uid)
         stored = "" if found is None else _read_text(found.folder.parent, found.folder.name)
         image = None if found is None else found.folder / "unit.png"
-        entry = translate.translate_unit(self.translations, uid, stored, image, force=force)
+        target = translate.UnitTarget(stored, image, ocr.models_dir(self.cfg))
+        entry = translate.translate_unit(self.translations, uid, target, force=force)
         return cast("dict[str, Json]", {"ok": True, **entry})
 
     def kavita(self, uid: str) -> dict[str, Json] | None:

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from manga_pipeline import preflight
+from manga_pipeline.junk import ocr
 
 from tests import base_cfg, pg, timing
 from tests.fakes import convert as fake_convert
@@ -105,6 +106,7 @@ def _runs_tests(config):
 def pytest_configure(config):
     """Register the gpu marker; a process that runs tests takes its pool databases (tests/pg.py)."""
     config.addinivalue_line("markers", "gpu: needs the real Vship library and a GPU (run with --vship PATH)")
+    config.addinivalue_line("markers", "real_ocr: runs real RapidOCR ONNX models on CPU instead of the instant fake")
     if _runs_tests(config):
         pg.process = pg.Process()  # takes its pool databases here, outside every test's timing
 
@@ -146,6 +148,21 @@ def fake_image_tools(request, monkeypatch):
             pytest.skip("gpu test: run with --vship PATH")
         return
     fake_convert.install(monkeypatch.setattr)
+
+
+@pytest.fixture(autouse=True)
+def fake_ocr(request, monkeypatch):
+    """Stub RapidOCR engine constructors with instant empty readers, except in real_ocr tests.
+
+    Scaling, padding, tiling, Korean fallback, pooling and provider_problem all stay live while unrelated
+    integration tests avoid loading 138.7 MB PP-OCRv6 medium ONNX sessions on synthetic pages.
+    """
+    if request.node.get_closest_marker("real_ocr"):
+        return
+    monkeypatch.setattr(ocr, "_new_reader", lambda _device, _model_dir: lambda _arr: [])
+    monkeypatch.setattr(ocr, "_new_line_reader", lambda _device: lambda _arr: [])
+    monkeypatch.setattr(ocr, "_engines", {})
+    monkeypatch.setattr(ocr, "_line_engines", {})
 
 
 REAL_LONG_PATHS_VALUE = preflight.long_paths_value

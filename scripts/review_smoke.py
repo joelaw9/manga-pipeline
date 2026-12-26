@@ -116,9 +116,10 @@ def chapter_cbz(n: int) -> bytes:
 
 def scratch_config(machine: config.Config, folder: Path) -> Path:
     """Write the scratch config (config.yaml.example, edited) in folder; return its path."""
-    folders = {name: folder / name for name in machine["paths"] if name != "kavita_path_map"}  # every path key
+    folders = {name: folder / name for name in machine["paths"] if name not in {"kavita_path_map", "ml_models"}}
     values: dict[str, object] = {f"database.{k}": v for k, v in {**LOGIN, "name": DATABASE}.items()}
     values |= {f"paths.{name}": path.as_posix() for name, path in folders.items()}
+    values |= {"paths.ml_models": config.abs_path(machine["paths"]["ml_models"]).as_posix()}
     values |= {
         "logging.dir": (folder / "logs").as_posix(),
         "junk.claude_path": machine["junk"]["claude_path"],

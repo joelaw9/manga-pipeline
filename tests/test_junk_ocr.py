@@ -1,5 +1,6 @@
 """OCR of strip units and the keyword test (SPEC "Junk decisions", candidates; "Preflight", OCR device)."""
 
+import os
 import queue
 import threading
 import time
@@ -108,7 +109,7 @@ def test_boundary_matching_handles_stems_domains_gg_and_cjk(text, height, hits):
 
 
 @budget(load="pure")
-def test_text_skips_ultra_thin_sliver_and_pads_thin_strip_for_det(monkeypatch):
+def test_text_skips_ultra_thin_sliver_and_pads_thin_strip_for_det(monkeypatch, tmp_path):
     """Slivers under MIN_OCR_PX return '' without calling RapidOCR; thin strips pad vertically to MIN_DET_PX."""
     seen: list[tuple[int, int, tuple[int, int, int]]] = []
 
@@ -117,10 +118,12 @@ def test_text_skips_ultra_thin_sliver_and_pads_thin_strip_for_det(monkeypatch):
         return ["READ ME"]
 
     fresh_engines(monkeypatch, record)
-    assert ocr.text(Image.new("RGB", (800, 2), (20, 30, 40)), "cpu") == "", "2 px sliver skipped without OCR"
+    assert ocr.text(Image.new("RGB", (1000, 14), (20, 30, 40)), "cpu", tmp_path) == "", (
+        "14 px sliver skipped without OCR"
+    )
     assert seen == []
 
-    assert ocr.text(Image.new("RGB", (1000, 22), (20, 30, 40)), "cpu") == "READ ME"
+    assert ocr.text(Image.new("RGB", (1000, 15), (20, 30, 40)), "cpu", tmp_path) == "READ ME"
     assert seen == [(ocr.MIN_DET_PX, ocr.WIDTH, (20, 30, 40))], "thin strip padded to MIN_DET_PX with border median"
 
 
@@ -150,10 +153,12 @@ def test_lines_skips_ultra_thin_sliver_and_subtracts_top_pad(monkeypatch):
 
 
 @budget(load="pure")
-def test_text_strips_nul_bytes_from_reader_output(monkeypatch):
+def test_text_strips_nul_bytes_from_reader_output(monkeypatch, tmp_path):
     """RapidOCR NUL bytes are stripped on read so scans never fail PostgreSQL storage."""
     fresh_engines(monkeypatch, lambda _arr: ["CREDITS\x00", "LINE\x002"])
-    assert ocr.text(Image.new("RGB", (10, 10)), "cpu") == "CREDITS\nLINE2", "NUL bytes are removed from OCR text"
+    assert ocr.text(Image.new("RGB", (10, 10)), "cpu", tmp_path) == "CREDITS\nLINE2", (
+        "NUL bytes are removed from OCR text"
+    )
 
 
 @budget(load="pure")
@@ -226,25 +231,33 @@ def test_tall_units_are_read_in_overlapping_tiles():
     assert [p.height for p in parts] == [ocr.TILE_PX, ocr.TILE_PX, 4000 - tops[2]], "tiles overlap and end at the end"
 
 
+@pytest.mark.real_ocr
 @budget(load="db", seconds=20.0)
 def test_cpu_ocr_reads_a_rendered_notice():
     im = Image.new("RGB", (1200, 220), "white")
     ImageDraw.Draw(im).text((40, 60), "JOIN OUR DISCORD", fill="black", font=ImageFont.load_default(size=80))
-    assert "discord" in ocr.normalize(ocr.text(im, "cpu")), "RapidOCR on cpu reads plain printed text"
+    assert "discord" in ocr.normalize(ocr.text(im, "cpu", ocr.MODELS_DIR)), "RapidOCR on cpu reads plain printed text"
 
 
 @budget()
-def test_ocr_device_check_names_an_unknown_device():
-    assert "not one of" in problem_text(ocr.provider_problem("tpu")), "an unknown device is a problem"
+def test_ocr_device_check_names_an_unknown_device(tmp_path):
+    assert "not one of" in problem_text(ocr.provider_problem("tpu", tmp_path)), "an unknown device is a problem"
 
 
 @budget(seconds=5.0)
 def test_ocr_device_check_passes_on_cpu():
-    assert ocr.provider_problem("cpu") is None, "the CPU provider always loads"
+    assert ocr.provider_problem("cpu", ocr.MODELS_DIR) is None, "the CPU provider always loads"
+
+
+def _stub_medium_models(model_dir: Path) -> Path:
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / ocr.DET_MEDIUM_NAME).write_bytes(b"det")
+    (model_dir / ocr.REC_MEDIUM_NAME).write_bytes(b"rec")
+    return model_dir
 
 
 @budget(seconds=5.0)
-def test_ocr_device_check_fails_when_the_session_falls_back(monkeypatch):
+def test_ocr_device_check_fails_when_the_session_falls_back(monkeypatch, tmp_path):
     class FellBack:
         def __init__(self, *args, **kwargs):
             pass
@@ -254,12 +267,12 @@ def test_ocr_device_check_fails_when_the_session_falls_back(monkeypatch):
 
     monkeypatch.setattr(onnxruntime, "InferenceSession", FellBack)
     monkeypatch.setattr(onnxruntime, "preload_dlls", lambda: None, raising=False)
-    problem = ocr.provider_problem("cuda")
+    problem = ocr.provider_problem("cuda", _stub_medium_models(tmp_path))
     assert "not CUDAExecutionProvider" in problem_text(problem), "a session that fell back to CPU fails the check"
 
 
 @budget(seconds=5.0)
-def test_ocr_device_check_session_sets_both_thread_counts(monkeypatch):
+def test_ocr_device_check_session_sets_both_thread_counts(monkeypatch, tmp_path):
     seen = []
 
     class Recorded:
@@ -270,7 +283,9 @@ def test_ocr_device_check_session_sets_both_thread_counts(monkeypatch):
             return ["CPUExecutionProvider"]
 
     monkeypatch.setattr(onnxruntime, "InferenceSession", Recorded)
-    assert ocr.provider_problem("cpu") is None, "the recorded session ran on the CPU provider"
+    assert ocr.provider_problem("cpu", _stub_medium_models(tmp_path)) is None, (
+        "the recorded session ran on the CPU provider"
+    )
     (options,) = seen
     threads = (options.intra_op_num_threads, options.inter_op_num_threads)
     assert threads == (1, 1), "explicit thread counts of 1: no affinity error per session in an LXC"
@@ -291,7 +306,7 @@ def fresh_engines(monkeypatch, reader, ko_reader=None):
     """Start the process's engines anew; every engine made reads with `reader`. Returns the list of devices made."""
     made = []
 
-    def new_reader(device):
+    def new_reader(device, _model_dir):
         made.append(device)
         return reader
 
@@ -304,17 +319,19 @@ def fresh_engines(monkeypatch, reader, ko_reader=None):
 
 
 @budget()
-def test_texts_come_back_in_input_order_when_reads_finish_out_of_order(monkeypatch):
-    def slow_first(im, _device):
+def test_texts_come_back_in_input_order_when_reads_finish_out_of_order(monkeypatch, tmp_path):
+    def slow_first(im, _device, _model_dir):
         time.sleep(0.01 * (5 - im.height))  # the first image's read ends last
         return f"unit {im.height}"
 
     monkeypatch.setattr(ocr, "text", slow_first)
-    assert ocr.texts(numbered(5), "cpu", 4) == [f"unit {i}" for i in range(1, 6)], "texts follow the images' order"
+    assert ocr.texts(numbered(5), "cpu", 4, tmp_path) == [f"unit {i}" for i in range(1, 6)], (
+        "texts follow the images' order"
+    )
 
 
 @budget()
-def test_engines_are_made_once_per_process_up_to_the_most_workers_asked(monkeypatch):
+def test_engines_are_made_once_per_process_up_to_the_most_workers_asked(monkeypatch, tmp_path):
     both = threading.Barrier(2, timeout=5)
 
     def read(_array):
@@ -322,14 +339,14 @@ def test_engines_are_made_once_per_process_up_to_the_most_workers_asked(monkeypa
         return ["x"]
 
     made = fresh_engines(monkeypatch, read)
-    assert ocr.texts(numbered(4), "cpu", 2) == ["x"] * 4
+    assert ocr.texts(numbered(4), "cpu", 2, tmp_path) == ["x"] * 4
     assert made == ["cpu", "cpu"], "2 workers read on 2 engines at once"
-    assert ocr.texts(numbered(4), "cpu", 2) == ["x"] * 4
+    assert ocr.texts(numbered(4), "cpu", 2, tmp_path) == ["x"] * 4
     assert made == ["cpu", "cpu"], "a later call reuses the process's engines"
 
 
 @budget()
-def test_more_workers_make_more_engines_while_one_is_idle(monkeypatch):
+def test_more_workers_make_more_engines_while_one_is_idle(monkeypatch, tmp_path):
     both = threading.Barrier(2, timeout=5)
     gate = []
 
@@ -347,20 +364,21 @@ def test_more_workers_make_more_engines_while_one_is_idle(monkeypatch):
     made = fresh_engines(monkeypatch, read)
     engines = {}
     monkeypatch.setattr(ocr, "_engines", engines)
-    assert ocr.texts(numbered(1), "cpu", 1) == ["x"], "1 engine made and left idle"
+    assert ocr.texts(numbered(1), "cpu", 1, tmp_path) == ["x"], "1 engine made and left idle"
+    key = ("cpu", Path(os.path.normpath(tmp_path.absolute())))
     slow = SlowQueue()
-    slow.put(engines["cpu"].idle.get())
-    engines["cpu"].idle = slow
+    slow.put(engines[key].idle.get())
+    engines[key].idle = slow
     gate.append(1)
-    assert ocr.texts(numbered(2), "cpu", 2) == ["x"] * 2
+    assert ocr.texts(numbered(2), "cpu", 2, tmp_path) == ["x"] * 2
     assert made == ["cpu", "cpu"], "the second engine is made beside the idle one"
 
 
 @budget()
-def test_an_interrupted_wait_cancels_the_reads_not_started(monkeypatch):
+def test_an_interrupted_wait_cancels_the_reads_not_started(monkeypatch, tmp_path):
     read = []
 
-    def slow(im, _device):
+    def slow(im, _device, _model_dir):
         read.append(im.height)
         time.sleep(0.02)
         return ""
@@ -371,12 +389,12 @@ def test_an_interrupted_wait_cancels_the_reads_not_started(monkeypatch):
     monkeypatch.setattr(ocr, "text", slow)
     monkeypatch.setattr(ocr, "wait", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        ocr.texts(numbered(20), "cpu", 1)
+        ocr.texts(numbered(20), "cpu", 1, tmp_path)
     assert len(read) < 20, f"reads not started are cancelled: {read}"
 
 
 @budget()
-def test_a_failed_read_returns_its_engine(monkeypatch):
+def test_a_failed_read_returns_its_engine(monkeypatch, tmp_path):
     calls = []
 
     def read(_array):
@@ -388,16 +406,16 @@ def test_a_failed_read_returns_its_engine(monkeypatch):
 
     made = fresh_engines(monkeypatch, read)
     with pytest.raises(RuntimeError, match="out of memory"):
-        ocr.text(Image.new("RGB", (10, 10)), "cpu")
-    assert ocr.text(Image.new("RGB", (10, 10)), "cpu") == "x", "the engine is free again after a failed read"
+        ocr.text(Image.new("RGB", (10, 10)), "cpu", tmp_path)
+    assert ocr.text(Image.new("RGB", (10, 10)), "cpu", tmp_path) == "x", "the engine is free again after a failed read"
     assert made == ["cpu"], "no engine is lost to a failed read"
 
 
 @budget()
-def test_a_failed_read_names_its_image_and_cancels_the_reads_not_started(monkeypatch):
+def test_a_failed_read_names_its_image_and_cancels_the_reads_not_started(monkeypatch, tmp_path):
     read = []
 
-    def fail_second(im, _device):
+    def fail_second(im, _device, _model_dir):
         read.append(im.height)
         if im.height == 2:
             msg = "bad tile"
@@ -407,16 +425,16 @@ def test_a_failed_read_names_its_image_and_cancels_the_reads_not_started(monkeyp
 
     monkeypatch.setattr(ocr, "text", fail_second)
     with pytest.raises(ocr.OcrError, match="image 1 failed: RuntimeError: bad tile") as e:
-        ocr.texts(numbered(20), "cpu", 2)
+        ocr.texts(numbered(20), "cpu", 2, tmp_path)
     assert e.value.index == 1, "the failed image's index"
     assert len(read) < 20, f"reads not started are cancelled: {read}"
 
 
 @budget()
 @pytest.mark.parametrize(("device", "workers"), [("cpu", 0), ("dml", 2)])
-def test_texts_refuse_workers_below_1_and_above_1_on_dml(device, workers):
+def test_texts_refuse_workers_below_1_and_above_1_on_dml(device, workers, tmp_path):
     with pytest.raises(ValueError, match="at least 1, and 1 on dml"):
-        ocr.texts([], device, workers)
+        ocr.texts([], device, workers, tmp_path)
 
 
 @budget(load="pure")
@@ -441,9 +459,11 @@ def test_texts_refuse_workers_below_1_and_above_1_on_dml(device, workers):
         "one-hiragana",
     ],
 )
-def test_text_korean_fallback_triggers_on_empty_symbol_and_hanzi_only(monkeypatch, primary, korean, want):
+def test_text_korean_fallback_triggers_on_empty_symbol_and_hanzi_only(monkeypatch, tmp_path, primary, korean, want):
     fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: list(korean))
-    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == want, "Korean fallback replaces trigger text with >= 2 Hangul"
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu", tmp_path) == want, (
+        "Korean fallback replaces trigger text with >= 2 Hangul"
+    )
 
 
 @budget(load="pure")
@@ -458,15 +478,15 @@ def test_text_korean_fallback_triggers_on_empty_symbol_and_hanzi_only(monkeypatc
     ],
     ids=["english", "three-ascii-in-token", "katakana", "hiragana", "two-kana"],
 )
-def test_text_korean_fallback_skips_kana_and_ascii_words(monkeypatch, primary):
+def test_text_korean_fallback_skips_kana_and_ascii_words(monkeypatch, tmp_path, primary):
     ko_called = []
     fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: ko_called.append(1) or [(0, 10, "원작")])
-    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == "\n".join(primary)
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu", tmp_path) == "\n".join(primary)
     assert ko_called == [], "Korean fallback must not run when primary has >= 2 Kana or 3 consecutive ASCII letters"
 
 
 @budget(load="pure")
-def test_text_korean_fallback_uses_line_width_only_for_thin_strips(monkeypatch):
+def test_text_korean_fallback_uses_line_width_only_for_thin_strips(monkeypatch, tmp_path):
     seen_shapes: list[tuple[int, int]] = []
 
     def ko_read(arr):
@@ -474,11 +494,11 @@ def test_text_korean_fallback_uses_line_width_only_for_thin_strips(monkeypatch):
         return [(0, 10, "원작작화")]
 
     fresh_engines(monkeypatch, lambda _arr: [], ko_read)
-    assert ocr.text(Image.new("RGB", (800, 38)), "cpu") == "원작작화"
+    assert ocr.text(Image.new("RGB", (800, 38)), "cpu", tmp_path) == "원작작화"
     assert seen_shapes == [(ocr.MIN_DET_PX, ocr.LINE_WIDTH)], "thin strips re-scale to LINE_WIDTH for Korean OCR"
 
     seen_shapes.clear()
-    assert ocr.text(Image.new("RGB", (800, 300)), "cpu") == "원작작화"
+    assert ocr.text(Image.new("RGB", (800, 300)), "cpu", tmp_path) == "원작작화"
     assert seen_shapes == [(375, ocr.WIDTH)], "taller strips reuse WIDTH tiles for Korean OCR"
 
 
@@ -493,13 +513,15 @@ def test_text_korean_fallback_uses_line_width_only_for_thin_strips(monkeypatch):
     ],
     ids=["chinese-zero-hangul", "hanzi-one-hangul", "empty-one-hangul", "empty-empty"],
 )
-def test_text_korean_fallback_keeps_primary_below_two_hangul(monkeypatch, primary, korean, want):
+def test_text_korean_fallback_keeps_primary_below_two_hangul(monkeypatch, tmp_path, primary, korean, want):
     fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: list(korean))
-    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == want, "fallback requires at least KOREAN_MIN_HANGUL syllables"
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu", tmp_path) == want, (
+        "fallback requires at least KOREAN_MIN_HANGUL syllables"
+    )
 
 
 @budget(load="pure")
-def test_text_korean_fallback_strips_nul_and_returns_engine_on_error(monkeypatch):
+def test_text_korean_fallback_strips_nul_and_returns_engine_on_error(monkeypatch, tmp_path):
     calls = []
 
     def flaky_ko(_arr):
@@ -513,15 +535,15 @@ def test_text_korean_fallback_strips_nul_and_returns_engine_on_error(monkeypatch
     fresh_engines(monkeypatch, lambda _arr: [])
     monkeypatch.setattr(ocr, "_new_line_reader", lambda dev: ko_made.append(dev) or flaky_ko)
     with pytest.raises(RuntimeError, match="ko boom"):
-        ocr.text(Image.new("RGB", (20, 20)), "cpu")
-    assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == "원작작화", (
+        ocr.text(Image.new("RGB", (20, 20)), "cpu", tmp_path)
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu", tmp_path) == "원작작화", (
         "NUL stripped and Korean engine returned after error"
     )
     assert ko_made == ["cpu"], "no Korean engine leaked on error"
 
 
 @budget()
-def test_texts_scales_korean_engine_pool_to_workers(monkeypatch):
+def test_texts_scales_korean_engine_pool_to_workers(monkeypatch, tmp_path):
     both = threading.Barrier(2, timeout=5)
     ko_made = []
 
@@ -531,7 +553,7 @@ def test_texts_scales_korean_engine_pool_to_workers(monkeypatch):
 
     fresh_engines(monkeypatch, lambda _arr: [])
     monkeypatch.setattr(ocr, "_new_line_reader", lambda dev: ko_made.append(dev) or ko_read)
-    assert ocr.texts(numbered(4), "cpu", 2) == ["원작작화"] * 4
+    assert ocr.texts(numbered(4), "cpu", 2, tmp_path) == ["원작작화"] * 4
     assert ko_made == ["cpu", "cpu"], "2 workers run Korean fallback on 2 engines concurrently"
 
 
@@ -539,15 +561,56 @@ def test_texts_scales_korean_engine_pool_to_workers(monkeypatch):
 def test_provider_problem_reports_missing_korean_model(monkeypatch, tmp_path):
     missing = tmp_path / "missing_korean.onnx"
     monkeypatch.setattr(ocr, "KOREAN_MODEL", missing)
-    assert "OCR Korean model missing" in problem_text(ocr.provider_problem("cpu"))
+    assert "OCR Korean model missing" in problem_text(ocr.provider_problem("cpu", _stub_medium_models(tmp_path)))
 
 
+@budget(load="pure")
+def test_provider_problem_reports_missing_medium_models(tmp_path):
+    det_only = tmp_path / "det_only"
+    det_only.mkdir()
+    (det_only / ocr.DET_MEDIUM_NAME).write_bytes(b"det")
+    assert "OCR rec model missing" in problem_text(ocr.provider_problem("cpu", det_only))
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert "OCR det model missing" in problem_text(ocr.provider_problem("cpu", empty))
+
+
+@budget(load="pure")
+def test_make_reader_fails_fast_when_model_missing(tmp_path):
+    with pytest.raises(FileNotFoundError, match="fetch_ocr_models"):
+        ocr.make_reader("cpu", det_model=tmp_path / "det.onnx", rec_model=tmp_path / "rec.onnx")
+
+
+@budget(load="pure")
+def test_text_with_reader_shares_fallback_pipeline(monkeypatch):
+    fresh_engines(monkeypatch, lambda _arr: ["unused"], lambda _arr: [(0, 10, "원작작화")])
+    assert ocr.text_with_reader(Image.new("RGB", (20, 20)), "cpu", lambda _chunks: []) == "원작작화"
+
+
+@budget(load="pure")
+def test_text_releases_primary_engine_before_korean_fallback(monkeypatch, tmp_path):
+    key = ("cpu", Path(os.path.normpath(tmp_path.absolute())))
+    idle_during_ko: list[int] = []
+
+    engines = {}
+
+    def ko_read(_arr):
+        idle_during_ko.append(engines[key].idle.qsize())
+        return [(0, 10, "원작작화")]
+
+    fresh_engines(monkeypatch, lambda _arr: [], ko_read)
+    monkeypatch.setattr(ocr, "_engines", engines)
+    assert ocr.text(Image.new("RGB", (20, 20)), "cpu", tmp_path) == "원작작화"
+    assert idle_during_ko == [1], "primary engine returned before Korean fallback acquires its engine"
+
+
+@pytest.mark.real_ocr
 @budget(load="fs", seconds=30.0)
 def test_cpu_ocr_reads_korean_credit_card():
     """Real CPU OCR falls back to the vendored Korean model on the pure-Korean top block of DC_CARD."""
     card = JUNK_FIX / "s5_2_real_head_c0003" / "strip.png"
     with Image.open(card) as im:
         crop = im.crop((0, 0, im.width, 320))
-        got = ocr.text(crop, "cpu")
+        got = ocr.text(crop, "cpu", ocr.MODELS_DIR)
     assert "총괄" in got, f"expected Korean staff credit role 총괄, got {got!r}"
     assert "유통" in got, f"expected Korean staff credit role 유통, got {got!r}"

@@ -557,9 +557,11 @@ def _semantic_fn(
     return _lookup
 
 
-def _make_ocr_fn(junk_cfg: Mapping[str, object]) -> Callable[[Sequence[Image.Image]], Sequence[str]]:
+def _make_ocr_fn(cfg: config.Config) -> Callable[[Sequence[Image.Image]], Sequence[str]]:
+    junk_cfg = cfg["junk"]
     device = str(junk_cfg["ocr_device"])
     workers = junk_cfg["ocr_workers"]
+    model_dir = ocr.models_dir(cfg)
     if type(workers) is not int:
         msg = f"junk.ocr_workers must be int, got {workers!r}"
         raise TypeError(msg)
@@ -568,7 +570,7 @@ def _make_ocr_fn(junk_cfg: Mapping[str, object]) -> Callable[[Sequence[Image.Ima
         if not ims:
             return []
         try:
-            return ocr.texts(ims, device, workers)
+            return ocr.texts(ims, device, workers, model_dir)
         except ocr.OcrError as e:
             msg = f"OCR failed: {type(e.cause).__name__}: {e.cause}"
             raise RuntimeError(msg) from e
@@ -585,7 +587,7 @@ def _run_options(
     with_semantic: bool,
 ) -> runner.RunOptions:
     junk_cfg = ctx.cfg["junk"]
-    ocr_fn = _make_ocr_fn(junk_cfg)
+    ocr_fn = _make_ocr_fn(ctx.cfg)
 
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None

@@ -658,7 +658,7 @@ def test_workflow_settings_refuse_convert_workers_below_1():
     ],
 )
 def test_ocr_device_check_refuses_workers_below_1_and_above_1_on_dml(monkeypatch, device, workers, problem):
-    monkeypatch.setattr(ocr, "provider_problem", lambda _device: None)  # dml loads only on a Windows GPU
+    monkeypatch.setattr(ocr, "provider_problem", lambda _device, _model_dir: None)  # dml loads only on a Windows GPU
     cfg: config.Config = {
         **base_cfg(),
         "junk": {**base_cfg()["junk"], "ocr_device": device, "ocr_workers": workers},
@@ -668,7 +668,7 @@ def test_ocr_device_check_refuses_workers_below_1_and_above_1_on_dml(monkeypatch
 
 @budget(load="pure", seconds=5.0)
 def test_ocr_device_check_passes_1_worker_on_dml(monkeypatch):
-    monkeypatch.setattr(ocr, "provider_problem", lambda _device: None)
+    monkeypatch.setattr(ocr, "provider_problem", lambda _device, _model_dir: None)
     cfg: config.Config = {**base_cfg(), "junk": {**base_cfg()["junk"], "ocr_device": "dml", "ocr_workers": 1}}
     assert preflight.ocr_device(cfg) is None, "dml reads serially on 1 engine"
 
