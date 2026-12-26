@@ -354,7 +354,7 @@ def _apply_queue(cfg: config.Config, conn: db.Connection, items: Sequence[QueueR
         return {"results": [], "ready": [], "ready_error": None, "warning": None}
     q_results: dict[int, dict[str, Json]] = {}
     try:
-        opened, refused = review.split_open(conn, [q.id for q in items])
+        opened, refused, _idx = review.split_open(conn, [q.id for q in items])
     except (errors.Refused, ValueError, db.Error) as e:
         return {
             "results": [{"id": q.id, "ok": False, "error": str(e)} for q in items],

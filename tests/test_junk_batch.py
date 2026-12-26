@@ -447,7 +447,7 @@ def test_decide_batch_tags_validation_and_split_open(site):
     assert d1 is not None
     assert d1.tags == ("bad-text", "hard")
 
-    opened, refused = review.split_open(conn, [c1, c2, 999999], "r1")
+    opened, refused, _idx = review.split_open(conn, [c1, c2, 999999], "r1")
     assert [r.id for r in opened] == [c2]
     assert set(refused) == {c1, 999999}
     assert "not open" in refused[c1]
@@ -839,3 +839,57 @@ def test_human_content_answer_keeps_unrelated_offers_and_decide_batch_normalizes
     cj = decision_store.get(conn, written[1])
     assert cj is not None
     assert cj.nature == "contains junk"
+
+
+@budget(load="db")
+def test_decide_decide_batch_and_refusal_read_index_once(site, monkeypatch):
+    """Multi-series decide, non-conflicting decide_batch, and get_open refusal each read decision_store.index once."""
+    cfg, conn = site
+    sigs_decide = (0x0000_0000_0000_FFFF, 0x0000_0000_FFFF_0000, 0x0000_FFFF_0000_0000)
+    sigs_batch = (0xFFFF_0000_0000_0000, 0x00FF_00FF_00FF_00FF, 0xFF00_FF00_FF00_FF00)
+    qids_decide = [Series(cfg, conn, f"A{i}").question(sigs_decide[i]) for i in range(3)]
+    qids_batch = [Series(cfg, conn, f"B{i}").question(sigs_batch[i]) for i in range(3)]
+    covered_qid = Series(cfg, conn, "Cov").question(0x0F0F_F0F0_0F0F_F0F0)
+    with db.transaction(conn):
+        covered_key = one(conn, "SELECT key_value FROM question WHERE id = %s", (covered_qid,))
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Cov",
+                nature="content",
+                determiner="human",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("signature", covered_key),),
+            ),
+        )
+
+    calls = 0
+    real_index = decision_store.index
+
+    def counting_index(c):
+        nonlocal calls
+        calls += 1
+        return real_index(c)
+
+    monkeypatch.setattr(decision_store, "index", counting_index)
+
+    review.decide(conn, qids_decide, "content", None, AT)
+    assert calls == 1, f"expected 1 index read for multi-series decide, got {calls}"
+
+    calls = 0
+    review.decide_batch(
+        conn,
+        [
+            review.BatchItem(qids_batch[0], "content"),
+            review.BatchItem(qids_batch[1], "junk"),
+            review.BatchItem(qids_batch[2], "content"),
+        ],
+        None,
+        AT,
+    )
+    assert calls == 1, f"expected 1 index read for non-conflicting multi-series decide_batch, got {calls}"
+
+    calls = 0
+    with pytest.raises(errors.Refused, match="not open"):
+        review.get_open(conn, covered_qid, None)
+    assert calls == 1, f"expected 1 index read on get_open refusal, got {calls}"
