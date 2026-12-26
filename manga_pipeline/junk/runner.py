@@ -40,6 +40,7 @@ from manga_pipeline.junk import (
 from manga_pipeline.replies import Json
 
 MAX_ROUNDS = 10  # D21: settled in Phase 6 test batch (max observed 3 across 428 chapters).
+INFILL_AUDIT_PAD = 160  # px surrounding page context around infill box (>= images.INPAINT_CONTEXT)
 _OVERLAY_ID_GAP = 1_000_000  # keeps resegment_range unit IDs strictly disjoint from overlay IDs.
 
 
@@ -825,6 +826,23 @@ def _clean_state(state: _LoopState) -> cleanup.CleanupResult:
     )
 
 
+def render_infill_audit_pair(im: Image.Image, box: images.Box, mask: str) -> tuple[Image.Image, Image.Image]:
+    """Return `(before, after)` RGB crops padded by `INFILL_AUDIT_PAD` px (clamped to page bounds).
+
+    Cropping before painting is byte-identical to full-page `images.paint_blank` because
+    `INFILL_AUDIT_PAD >= images.INPAINT_CONTEXT`, while avoiding a full-page RGB copy on tall strips.
+    """
+    x0, y0, x1, y1 = box
+    cx0 = max(0, x0 - INFILL_AUDIT_PAD)
+    cy0 = max(0, y0 - INFILL_AUDIT_PAD)
+    cx1 = min(im.width, x1 + INFILL_AUDIT_PAD)
+    cy1 = min(im.height, y1 + INFILL_AUDIT_PAD)
+    before = im.crop((cx0, cy0, cx1, cy1)).convert("RGB")
+    local_box = [x0 - cx0, y0 - cy0, x1 - cx0, y1 - cy0]
+    painted = images.paint_blank(np.asarray(before), local_box, [0, 0, 0], mask, flat=False)
+    return before, Image.fromarray(painted, "RGB")
+
+
 def _render_infill_audits(
     state: _LoopState,
     surviving_ops: Sequence[edit_mod.EditOp],
@@ -857,11 +875,7 @@ def _render_infill_audits(
         if im is None:
             im = strip.open_page(lp["path"])
             state.native_cache[lp["path"]] = im
-        x0, y0, x1, y1 = cand.box
-        before = im.crop((x0, y0, x1, y1)).convert("RGB")
-        # images.paint_blank returns a painted copy and does not mutate its input array.
-        painted = images.paint_blank(np.asarray(im.convert("RGB")), list(cand.box), [0, 0, 0], cand.mask, flat=False)
-        after = Image.fromarray(painted[y0:y1, x0:x1], "RGB")
+        before, after = render_infill_audit_pair(im, cand.box, cand.mask)
         rel = f"infill-audit/{opts.audit_folder_prefix}-{unit_no}"
         folder = opts.audit_scratch_dir / f"{opts.audit_folder_prefix}-{unit_no}"
         folder.mkdir(parents=True, exist_ok=True)
