@@ -225,6 +225,7 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
     # Verify images.paint_blank output was actually saved (after differs from before inside the mask).
     before_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "before.png").convert("RGB"))
     after_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "after.png").convert("RGB"))
+    assert before_arr.shape == p1_arr.shape == after_arr.shape, "audit crops include clamped surrounding context"
     assert not np.array_equal(before_arr, after_arr), "infill audit after.png must reflect painted pixels"
 
     # Removing page 0 suppresses the infill audit completely.
@@ -240,6 +241,48 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
     assert res_rm.status == "done"
     assert res_rm.dossier is not None
     assert res_rm.dossier.infill_audits == ()
+
+
+@budget(load="pure")
+def test_render_infill_audit_pair_pads_clamps_and_matches_full_page_inpaint():
+    rng = np.random.default_rng(7)
+    arr = rng.integers(30, 230, size=(520, 600, 3), dtype=np.uint8)
+    page = Image.fromarray(arr, "RGB")
+    pad = runner.INFILL_AUDIT_PAD
+    assert pad >= images.INPAINT_CONTEXT
+
+    cases = [
+        # interior box: full pad on all 4 sides
+        ((220, 200, 280, 240), (60 + 2 * pad, 40 + 2 * pad)),
+        # top-left edge box: clamped at (0, 0)
+        ((0, 0, 50, 40), (50 + pad, 40 + pad)),
+        # bottom-right edge box: clamped at (600, 520)
+        ((550, 480, 600, 520), (50 + pad, 40 + pad)),
+    ]
+    for box, want_size in cases:
+        x0, y0, x1, y1 = box
+        bw, bh = x1 - x0, y1 - y0
+        # Edge-touching mask so OpenCV Telea actually samples INPAINT_CONTEXT pixels outside `box`.
+        m = np.ones((bh, bw), dtype=bool)
+        mask = images.mask_text(m)
+        before, after = runner.render_infill_audit_pair(page, box, mask)
+        assert before.size == want_size
+        assert after.size == want_size
+
+        cx0 = max(0, x0 - pad)
+        cy0 = max(0, y0 - pad)
+        cx1 = min(page.width, x1 + pad)
+        cy1 = min(page.height, y1 + pad)
+        full_painted = images.paint_blank(arr, list(box), [0, 0, 0], mask, flat=False)
+        assert np.array_equal(np.asarray(before), arr[cy0:cy1, cx0:cx1])
+        assert np.array_equal(np.asarray(after), full_painted[cy0:cy1, cx0:cx1])
+
+        before_arr = np.asarray(before)
+        after_arr = np.asarray(after)
+        assert not np.array_equal(before_arr, after_arr)
+        outside = np.ones((before_arr.shape[0], before_arr.shape[1]), dtype=bool)
+        outside[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0] = False
+        assert np.array_equal(before_arr[outside], after_arr[outside])
 
 
 @budget(load="fs")

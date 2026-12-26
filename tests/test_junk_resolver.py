@@ -554,6 +554,48 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
         assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"
 
 
+@budget(load="db")
+def test_resolve_run_caps_batch_at_resolve_batch_below_review_batch(site, monkeypatch):
+    base_sig = images.signature(Image.fromarray(_banner_page()))
+    tiles, aspect = base_sig
+    distinct_sigs = [images.sig_to_str(((tiles[0] ^ (0xFF << (8 * k)), *tiles[1:]), aspect)) for k in range(1, 8)]
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid, pf_first, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
+        _seed_dossier_with_kept(conn, "Alpha", pf_first, "signature", distinct_sigs[0])
+        for k, esig in enumerate(distinct_sigs[1:], 2):
+            pf_cur = db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+                   VALUES (%s, %s, %s, 'confirmed', 'pipeline')
+                   RETURNING id""",
+                (sid, json.dumps(["", None, None, str(k), ""]), f"library/Alpha/ch{k}.cbz"),
+            )[0]
+            _seed_dossier_with_kept(conn, "Alpha", int(pf_cur), "signature", esig)
+
+    seen_calls: list[review_run.Call] = []
+    monkeypatch.setattr(
+        review_run,
+        "launch",
+        lambda call: (seen_calls.append(call), review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok"))[1],
+    )
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    run_cfg["junk"]["review_batch"] = 20
+    assert resolve_run.RESOLVE_BATCH == 5
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        assert len(seen_calls) == 1
+        assert seen_calls[0].manifest.count("series=Alpha") == resolve_run.RESOLVE_BATCH
+        attempts = conn.execute(
+            "SELECT result FROM resolver_attempt WHERE series_key = 'Alpha' AND method_version = %s",
+            (resolver_store.METHOD_VERSION,),
+        ).fetchall()
+        assert [str(r[0]) for r in attempts] == ["failed"] * resolve_run.RESOLVE_BATCH
+        remaining = resolver_store.worklist(conn, include_attempted=False)
+        assert len(remaining) == 2
+
+
 @budget(load="subprocess", seconds=10)
 def test_review_run_call_timeout_reads_patched_default_dynamically(tmp_path, monkeypatch):
     script = tmp_path / "sleep.py"

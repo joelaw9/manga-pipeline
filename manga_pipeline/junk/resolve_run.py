@@ -33,6 +33,7 @@ PROMPT = Path(__file__).with_name("resolve_prompt.md")
 SCRATCH = "junk-resolve"
 OWNER = "junk-resolve"
 RESOLVE_TIMEOUT_S = 3 * 3600  # under systemd TimeoutStartSec=4h; covers large-series pre-store checks (OP26)
+RESOLVE_BATCH = 5  # max worklist items per resolver session (each item takes multi-turn inspect/cut/blank calls)
 
 
 def child_env(
@@ -93,8 +94,8 @@ def _meta(
 
 
 def _select_batch(conn: db.Connection, cfg: config.Config) -> list[resolver_store.WorklistItem]:
-    """Select unattempted worklist items a series at a time, capped by `junk.review_batch` (D7.4)."""
-    batch = int(cfg["junk"]["review_batch"])
+    """Select unattempted worklist items a series at a time, capped by `min(junk.review_batch, RESOLVE_BATCH)`."""
+    batch = min(int(cfg["junk"]["review_batch"]), RESOLVE_BATCH)
     by_series: dict[str, list[resolver_store.WorklistItem]] = {}
     for item in resolver_store.worklist(conn, include_attempted=False):
         by_series.setdefault(item.series_key, []).append(item)
