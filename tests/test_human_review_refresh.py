@@ -204,3 +204,87 @@ def test_wording_sightings_match_realistic_unit_height_for_own_and_agreement(sit
     assert own_ans == refresh.Answer((own_id,), agreed=False)
     assert agree_ans is not None
     assert agree_ans.agreed is True
+
+
+@budget(load="db")
+def test_twins_indexed_matches_exact_sig_wording_and_newest_tiebreak(site):
+    """Indexed `twins` preserves exact precedence, newest `d.id` tie-breaks, guards, and split API parity."""
+    _cfg, conn = site
+    word_base = "support our translation team on discord today"
+    word_fuzzy = "support our translation team on discord toda!"
+    word_unnorm = "  Support Our Translation Team On Discord Today!  "
+    raw_sql = (
+        "INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)"
+        " VALUES (%s, %s, 'wording', %s, 100)"
+    )
+
+    def write_dec(series_key, keys, images) -> int:
+        did = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=series_key, nature="junk", determiner="human", decided_at=AT, keys=keys, images=images
+            ),
+        ).decision_id
+        assert did is not None
+        return did
+
+    def ks(kind, val, h=None):
+        return decision_store.KeySpec(kind, val, unit_height=h)
+
+    with db.transaction(conn):
+        assert refresh.match_twins(refresh.TwinInputs([], {})) == {}
+        for sk, keys, img in (
+            ("S", (ks("signature", key(FAR[0])),), "exact-folder"),
+            ("T", (ks("signature", key(FAR[0] ^ 1)),), "newer-fuzzy-folder"),
+            ("S", (ks("signature", key(FAR[1] ^ 1)),), "sig-older"),
+            ("T", (ks("signature", key(FAR[1] ^ 2)),), "sig-newest"),
+            ("S", (ks("signature", f"{FAR[0]:016x}:{FAR[1]:016x}|0.7"),), "multi-tile-folder"),
+            ("S", (ks("signature", key(0x1111_1111_1111_1111)), ks("wording", word_base, 300)), "word-oldest"),
+            ("T", (ks("signature", key(0x2222_2222_2222_2222)), ks("wording", word_base, 300)), "word-middle"),
+            ("U", (ks("signature", key(0x3333_3333_3333_3333)), ks("wording", word_base, 300)), "word-newest"),
+        ):
+            write_dec(sk, keys, img)
+        needs = {
+            name: write_dec(sk, keys, None)
+            for name, sk, keys in (
+                ("exact", "U", (ks("signature", key(FAR[0])),)),
+                ("near", "U", (ks("signature", key(FAR[1])),)),
+                ("multi", "U", (ks("signature", f"{FAR[0] ^ 1:016x}:{FAR[1]:016x}|0.7"),)),
+                ("miss", "U", (ks("signature", key(FAR[2])),)),
+                ("word_tie", "U", (ks("signature", key(0x4444_4444_4444_4444)), ks("wording", word_fuzzy, 100))),
+                (
+                    "word_miss",
+                    "U",
+                    (
+                        ks("signature", key(0x5555_5555_5555_5555)),
+                        ks("wording", "completely unrelated manga dialogue line here", 100),
+                    ),
+                ),
+            )
+        }
+        kept_bad = write_dec("S", (ks("signature", key(0x6666_6666_6666_6666)),), "unnorm-exact")
+        needs["unnorm"] = write_dec("T", (ks("signature", key(0x7777_7777_7777_7777)),), None)
+        needs["short"] = write_dec("U", (ks("signature", key(0x8888_8888_8888_8888)),), None)
+        for did, sk, text in (
+            (kept_bad, "S", word_unnorm),
+            (needs["unnorm"], "T", word_unnorm),
+            (needs["short"], "U", "tiny"),
+        ):
+            conn.execute(raw_sql, (did, sk, text))
+
+    with db.read_only_snapshot(_cfg) as ro:
+        rd = refresh.read(ro, None)
+        got_split = refresh.match_twins(refresh.read_twin_inputs(ro, rd.active))
+        got_wrap = refresh.twins(ro, rd.active)
+        assert refresh.twins(ro, []) == {}
+
+    assert got_split == got_wrap
+    expected = {
+        "exact": "exact-folder",
+        "near": "sig-newest",
+        "multi": "multi-tile-folder",
+        "word_tie": "word-newest",
+        "unnorm": "unnorm-exact",
+    }
+    assert {k: got_split[needs[k]] for k in expected} == expected
+    assert all(needs[k] not in got_split for k in ("miss", "word_miss", "short"))

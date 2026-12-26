@@ -35,6 +35,7 @@ fleet version not this program's; a marks.json, ml_scores.json or translations.j
 """
 
 import argparse
+import concurrent.futures
 import hmac
 import ipaddress
 import json
@@ -42,7 +43,7 @@ import logging
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -84,6 +85,7 @@ COOKIE = "review_token"
 COOKIE_AGE = 400 * 24 * 3600  # seconds: the longest a browser keeps a cookie
 INDEX = Path(__file__).with_name("index.html")
 TEXT_SHOWN = 120  # OCR text characters the list carries for search
+TEXT_READ_WORKERS = 16  # concurrent info.json reads over SMB during refresh
 TOP_SHOWN = 3  # series names the list carries per item
 PRECACHE_MAX = 50  # units 1 background recovery run takes
 # Folders the program empties, purges, scans or lists: paths.review must not be in one (plan B2 F6).
@@ -243,6 +245,24 @@ def _read_text(root: Path, folder: str) -> str:
     return ""
 
 
+def read_texts(root: Path, folders: Iterable[str], known: Mapping[str, str]) -> tuple[dict[str, str], int]:
+    """Return `(texts_by_folder, newly_read_count)` for unique `folders`, reading uncached folders in parallel."""
+    unique = list(dict.fromkeys(folders))
+    out = {f: known[f] for f in unique if f in known}
+    missing = [f for f in unique if f not in known]
+    if len(missing) == 1:
+        f = missing[0]
+        out[f] = _read_text(root, f)
+    elif missing:
+
+        def read_one(name: str) -> str:
+            return _read_text(root, name)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(TEXT_READ_WORKERS, len(missing))) as pool:
+            out.update(zip(missing, pool.map(read_one, missing), strict=True))
+    return out, len(missing)
+
+
 class Refresher:
     """The refresh thread: the map, its stats and the stale-code guard."""
 
@@ -306,18 +326,25 @@ class Refresher:
                     read = refresh.read(conn, None)
             state = self._state = refresh.full(read)
             log.info("refresh full pass: %d units in %.0fs", len(state.answers), time.monotonic() - started)
-        texts = {} if full_pass else dict(self.result.texts)
-        for row in read.active:
-            if row.images and row.images not in texts:
-                texts[row.images] = _read_text(self._root, row.images)
+        t_twins = time.monotonic()
         with db.read_only_snapshot(self.cfg) as conn:
-            twins = refresh.twins(conn, read.active)
-        for folder in twins.values():
-            if folder not in texts:
-                texts[folder] = _read_text(self._root, folder)
+            twin_inputs = refresh.read_twin_inputs(conn, read.active)
+        twins = refresh.match_twins(twin_inputs)
+        log.info("refresh twins: %d matched in %.1fs", len(twins), time.monotonic() - t_twins)
+        t_texts = time.monotonic()
+        needed = [*(row.images for row in read.active if row.images), *twins.values()]
+        known = {} if full_pass else self.result.texts
+        texts, read_count = read_texts(self._root, needed, known)
+        log.info(
+            "refresh texts: %d read (%d cached) in %.1fs",
+            read_count,
+            len(texts) - read_count,
+            time.monotonic() - t_texts,
+        )
         self._twins = twins
+        stats = refresh.stats(state, read.active, read.keys_by_decision, read.resolutions)
         self.result = Result(
-            stats=refresh.stats(state, read.active, read.keys_by_decision, read.resolutions),
+            stats=stats,
             resolutions=read.resolutions,
             texts=texts,
             twins=twins,
@@ -327,6 +354,7 @@ class Refresher:
             at=time.strftime("%Y-%m-%d %H:%M:%S"),
         )
         self._watch = watch
+        log.info("refresh done: %d active stats in %.1fs total", len(stats), time.monotonic() - started)
 
     def run(self) -> None:
         """Refresh on start and every `REFRESH_MIN` minutes until stale."""
