@@ -199,14 +199,44 @@ class Result:
     error: str = ""
 
 
+# LEGACY: isolated reader for pre-redesign `info.json` (`kind` / `reason` / `text`).
+def _read_legacy_info(dest: Path) -> tuple[str, str] | None:
+    """Return `(text, reason)` from a pre-redesign `info.json` (`kind` != cut/paint), else None."""
+    try:
+        raw: object = json.loads((dest / "info.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    data = cast("dict[object, object]", raw)
+    if "unit_kind" in data or data.get("kind") in (None, "cut", "paint"):
+        return None
+    text = data.get("text")
+    if not isinstance(text, str):
+        return None
+    reason = data.get("reason")
+    return text, reason if isinstance(reason, str) else ""
+
+
+def _read_info(dest: Path) -> tuple[str, str] | None:
+    """Return `(text, reason)` from a `QuestionInfo`, `DecidedInfo`, or legacy `info.json`, else None."""
+    try:
+        read = question_store.read_info(dest)
+    except OSError:
+        return None
+    except ValueError:
+        return _read_legacy_info(dest)
+    if "unit_kind" in read:
+        return read["text"], "; ".join(read["reasons"])
+    return "", read["command"]
+
+
 def _read_text(root: Path, folder: str) -> str:
     """Return the OCR text of a decision's kept images (info.json), '' when there is none or it is unreadable."""
     for base in (root / question_store.DECIDED, root):
-        try:
-            info = question_store.read_info(base / folder)
-        except (OSError, ValueError, AttributeError):
-            continue
-        return info["text"] if "unit_kind" in info else ""
+        got = _read_info(base / folder)
+        if got is not None:
+            return got[0]
     return ""
 
 
@@ -527,15 +557,14 @@ class App:
         folder = (active["images"] if active is not None else None) or self.refresher.result.twins.get(did)
         if folder:
             for base in (self._root / question_store.DECIDED, self._root):
-                try:
-                    read = question_store.read_info(base / str(folder))
-                except (OSError, ValueError):
-                    continue
-                if "text" in read:
-                    info = {"text": read["text"], "reason": "; ".join(read["reasons"])}
-                else:
-                    info = {"text": "", "reason": read["command"]}
-                break
+                got = _read_info(base / str(folder))
+                if got is not None:
+                    info = {"text": got[0], "reason": got[1]}
+                    break
+        if not info and (found := self._image_of(uid)) is not None:
+            got = _read_info(found.folder)
+            if got is not None:
+                info = {"text": got[0], "reason": got[1]}
         s = self.refresher.result.stats.get(did)
         return {
             "rows": [dict(zip(r.keys(), r, strict=True)) for r in rows],

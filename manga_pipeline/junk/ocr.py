@@ -36,7 +36,7 @@ from PIL import Image
 log = logging.getLogger(__name__)
 
 WIDTH = 1000  # px: a unit is scaled to this width before OCR (old junk_ocr.width)
-OCR_VERSION = "ppocr-v6-ko-v5-v1"  # stored on scan.ocr_version; bump when RapidOCR or the Korean model changes
+OCR_VERSION = "ppocr-v6-ko-v5-v2"  # stored on scan.ocr_version; bump when RapidOCR or the Korean model changes
 TILE_PX = 1800  # tile height at WIDTH ...
 TILE_OVERLAP = 150  # ... overlapping so a line cut by one tile is whole in the next
 MIN_OCR_PX = 10  # scaled height below which no legible text exists (skip without invoking RapidOCR)
@@ -65,6 +65,7 @@ type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 Korean engine: 
 KOREAN_MODEL = Path(__file__).resolve().parents[2] / "models" / "korean_PP-OCRv5_rec_mobile.onnx"
 LINE_WIDTH = 1500  # px: `lines` scales to this width (Korean credit lines read best there, plan junk-cut-credit-rows)
 KOREAN_MIN_HANGUL = 2  # minimum Hangul syllables required to adopt Korean fallback output
+KOREAN_MAX_KANA = 2  # minimum Kana count to treat primary OCR output as Japanese and skip Korean fallback
 HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{3,}")
@@ -244,8 +245,8 @@ def _pad_for_det(im: Image.Image) -> tuple[Image.Image, int]:
 
 
 def _needs_korean_fallback(text_: str) -> bool:
-    """Return whether primary OCR text lacks Kana and any 3 consecutive ASCII letters (eligible for Korean fallback)."""
-    return not _KANA_RE.search(text_) and not _ASCII_WORD_RE.search(text_)
+    """Return whether primary OCR text has fewer than KOREAN_MAX_KANA Kana and no 3 consecutive ASCII letters."""
+    return len(_KANA_RE.findall(text_)) < KOREAN_MAX_KANA and not _ASCII_WORD_RE.search(text_)
 
 
 def _read_korean(chunks: Sequence[NDArray[np.uint8]], device: str) -> str:
@@ -264,14 +265,16 @@ def text(im: Image.Image, device: str) -> str:
     Each engine it uses is held by no other read meanwhile. Slivers under MIN_OCR_PX tall after scaling
     cannot hold legible text and return "" without invoking RapidOCR; thin strips under MIN_DET_PX are vertically
     padded so RapidOCR's min-side preprocess and detector upscaling stay bounded. When the primary recognizer's text
-    contains no Kana and no 3 consecutive ASCII letters, the same tiles are read sequentially with the vendored Korean
-    recognizer and adopted iff it returns at least KOREAN_MIN_HANGUL Hangul syllables.
+    contains fewer than KOREAN_MAX_KANA Kana and no 3 consecutive ASCII letters, the image is read sequentially with
+    the vendored Korean recognizer (at LINE_WIDTH for thin strips under MIN_DET_PX tall at WIDTH, else reusing WIDTH
+    tiles) and adopted iff it returns at least KOREAN_MIN_HANGUL Hangul syllables.
     """
     _check_device(device)
-    im = scale(im)
-    if im.height < MIN_OCR_PX:
+    raw = im
+    scaled = scale(raw)
+    if scaled.height < MIN_OCR_PX:
         return ""
-    padded, _ = _pad_for_det(im)
+    padded, _ = _pad_for_det(scaled)
     chunks = [np.asarray(t) for t in tiles(padded)]
     t0 = time.perf_counter()
     read = _take(_engines, device, _new_reader)
@@ -284,15 +287,20 @@ def text(im: Image.Image, device: str) -> str:
     out = "\n".join(primary_lines).replace("\x00", "")
     used_ko = False
     if _needs_korean_fallback(out):
-        korean = _read_korean(chunks, device)
+        if scaled.height < MIN_DET_PX:
+            ko_padded, _ = _pad_for_det(scale(raw, LINE_WIDTH))
+            ko_chunks = [np.asarray(t) for t in tiles(ko_padded)]
+        else:
+            ko_chunks = chunks
+        korean = _read_korean(ko_chunks, device)
         if len(HANGUL_RE.findall(korean)) >= KOREAN_MIN_HANGUL:
             out = korean
             used_ko = True
     log.debug(
         "ocr %s %dx%d -> %d char(s)%s %.3fs",
         device,
-        im.width,
-        im.height,
+        scaled.width,
+        scaled.height,
         len(out),
         " (ko)" if used_ko else "",
         time.perf_counter() - t0,

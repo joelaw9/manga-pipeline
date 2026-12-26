@@ -664,3 +664,106 @@ def test_recover_calls_rescore_and_reports_rescore_error(site, monkeypatch):
     reply2, status2 = app.recover(uid, use_suwayomi=False, force=False)
     assert status2 == 200
     assert "onnx boom" in str(reply2["ml_error"])
+
+
+@budget(load="db", seconds=10)
+def test_legacy_info_json_read_by_dataset_item_and_translate(site, monkeypatch):
+    cfg, conn, app, _ = site
+    cand = config.abs_path(cfg["paths"]["candidates"])
+    legacy_dir = cand / question_store.DECIDED / "legacy-ko"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "unit.png").write_bytes(b"png")
+    (legacy_dir / "info.json").write_text(
+        json.dumps({"kind": "block", "text": "원작 김작가", "reason": "near"}), encoding="utf-8"
+    )
+    decide(conn, "T", KEY, "junk", images="legacy-ko")
+
+    cut_dir = cand / question_store.DECIDED / "d-cut-1"
+    cut_dir.mkdir(parents=True)
+    (cut_dir / "unit.png").write_bytes(b"png")
+    (cut_dir / "info.json").write_text(
+        json.dumps(
+            {
+                "kind": "cut",
+                "series": "U",
+                "command": "junk cut --file 1 0:100",
+                "chapter": 1,
+                "file": 1,
+                "page": 0,
+                "box": [0, 0, 100, 100],
+                "rows": [0, 100],
+            }
+        ),
+        encoding="utf-8",
+    )
+    decide(conn, "U", KEY, "junk", images="d-cut-1")
+
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    by_sk = {it["s"]: it for it in data["items"]}
+    assert by_sk["T"]["t"] == "원작 김작가"
+    assert by_sk["U"]["t"] == ""
+
+    _, item_t = api(app, f"/api/item/{by_sk['T']['u']}")
+    assert item_t["info"] == {"text": "원작 김작가", "reason": "near"}
+    _, item_u = api(app, f"/api/item/{by_sk['U']['u']}")
+    assert item_u["info"] == {"text": "", "reason": "junk cut --file 1 0:100"}
+
+    seen_stored: list[str] = []
+
+    def fake_translate(_store, _uid, stored, _image, *, force):
+        seen_stored.append(stored)
+        assert force is False
+        return {
+            "v": translate.VERSION,
+            "korean": stored,
+            "english": "Author Kim",
+            "lang": "ko",
+            "text_source": "ocr_notes",
+            "has_hangul": True,
+        }
+
+    monkeypatch.setattr(translate, "translate_unit", fake_translate)
+    status, tr = post_to(app, "/api/translate", {"unit": by_sk["T"]["u"]})
+    assert status == 200
+    assert tr["korean"] == "원작 김작가"
+    assert seen_stored == ["원작 김작가"]
+
+
+@budget(load="db", seconds=10)
+def test_bad_info_json_and_recovered_legacy_info(site):
+    cfg, conn, app, _ = site
+    cand = config.abs_path(cfg["paths"]["candidates"])
+    bad_dir = cand / question_store.DECIDED / "bad-json"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "info.json").write_text("{broken", encoding="utf-8")
+    bad_id = decide(conn, "T", TWIN, "content", images="bad-json")
+    list_dir = cand / question_store.DECIDED / "list-json"
+    list_dir.mkdir(parents=True)
+    (list_dir / "info.json").write_text("[]", encoding="utf-8")
+    list_id = decide(conn, "U", TWIN, "content", images="list-json")
+
+    # Recovered folder info.json is shown by /api/item/<uid> when the decision has images=None.
+    rec_did = decide(conn, "S", TWIN, "content", images=None)
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO sighting (series_key, identity, key_kind, key_value) VALUES ('S', 'c2', 'signature', %s)",
+            (TWIN,),
+        )
+    app.refresher.once()
+    _, data = api(app, "/api/dataset")
+    by_id = {it["id"]: it for it in data["items"]}
+    assert by_id[bad_id]["t"] == ""
+    assert by_id[list_id]["t"] == ""
+    assert api(app, f"/api/item/{by_id[bad_id]['u']}")[1]["info"] == {}
+    assert api(app, f"/api/item/{by_id[list_id]['u']}")[1]["info"] == {}
+
+    twin_item = by_id[rec_did]
+    rec_dir = server.check_folder(cfg) / recover.FOLDER / twin_item["u"]
+    rec_dir.mkdir(parents=True)
+    (rec_dir / "unit.png").write_bytes(b"png")
+    (rec_dir / "info.json").write_text(
+        json.dumps({"kind": "block", "text": "복구 텍스트", "reason": "recovered"}), encoding="utf-8"
+    )
+    _, item_rec = api(app, f"/api/item/{twin_item['u']}")
+    assert item_rec["info"] == {"text": "복구 텍스트", "reason": "recovered"}
