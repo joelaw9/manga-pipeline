@@ -28,6 +28,7 @@ from manga_pipeline import (
     library_copy,
     process,
     state,
+    strip,
     workflow,
 )
 from manga_pipeline import (
@@ -1980,3 +1981,150 @@ def test_page_aspects_are_the_stored_ones_else_computed_from_the_chapter_and_nev
         with db.transaction(conn):
             conn.execute("UPDATE series_conversion SET page_aspect = '[1.4]' WHERE series_id = %s", (series_id,))
         assert junk_stage.page_aspects(conn, series_id, sizes) == ([1.4], True), "stored ones win"
+
+
+def _run_pass1_counting_decodes(site, monkeypatch, cid):
+    real_open = strip.open_page
+    real_seg_canvas = segment.segment_canvas
+    seg_open_calls = 0
+    in_seg = False
+
+    def count_open(p):
+        nonlocal seg_open_calls
+        if in_seg:
+            seg_open_calls += 1
+        return real_open(p)
+
+    def wrap_seg_canvas(cv, *, on_page=None):
+        nonlocal in_seg
+        in_seg = True
+        try:
+            return real_seg_canvas(cv, on_page=on_page)
+        finally:
+            in_seg = False
+
+    monkeypatch.setattr(strip, "open_page", count_open)
+    monkeypatch.setattr(segment, "segment_canvas", wrap_seg_canvas)
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = site.world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        out1 = junk_stage.run(ctx, ch)
+        assert isinstance(out1, workflow.Ready)
+        with db.transaction(conn):
+            assert out1.record is not None
+            out1.record(conn)
+        return seg_open_calls, scan_store.load_scan(conn, cid)
+
+
+@budget(load="pool", seconds=30)
+def test_pass1_stores_v4_segment_and_pass2_and_predict_skip_resegment_and_decode(site, tmp_path, monkeypatch):
+    """Pass 1 writes v4 segment/logos/text_features (no unit_rows); Pass 2 & predict_scan skip resegment/decode."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, panels_cbz(["p1", "p2", "p3", "p4", "p5", "p6"]))
+    run_part(site.cfg, intake)
+    (cid,) = site.rows("SELECT id FROM chapter")[0]
+
+    seg_open_calls, sr = _run_pass1_counting_decodes(site, monkeypatch, cid)
+    assert seg_open_calls == 3, f"Pass 1 segment_canvas + collector must decode each page once, got {seg_open_calls}"
+    assert sr is not None
+    assert sr.segment_version == 4
+    assert {"segment", "logos", "text_features"}.issubset(sr.document)
+    assert "unit_rows" not in sr.document
+
+    # Now forbid segment_chapter, segment_canvas, and strip.open_page on both predict_scan and Pass 2.
+    def fail_segment(*_a, **_kw):
+        msg = "Pass 2 / predict_scan must not re-segment"
+        raise AssertionError(msg)
+
+    def fail_open(p):
+        msg = f"Pass 2 must not decode page {p} when tpls=0 and cached extras exist"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(segment, "segment_chapter", fail_segment)
+    monkeypatch.setattr(segment, "segment_canvas", fail_segment)
+    monkeypatch.setattr(strip, "open_page", fail_open)
+
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (ch["series_id"],))
+        sr = scan_store.load_scan(conn, cid)
+        assert sr is not None
+        pred = junk_stage.predict_scan(site.cfg, conn, junk_stage.PredictTarget(ch, series, sr, {}, tmp_path / "pred"))
+        assert pred.status == "done"
+
+        ctx = site.world.context(conn, "process")
+        out2 = junk_stage.run(ctx, ch)
+        assert isinstance(out2, junk_stage.Finished)
+
+
+@budget(load="pool", seconds=30)
+def test_pass2_template_added_after_pass1_filters_cached_logos(site, tmp_path, monkeypatch):
+    """A search template added between Pass 1 and Pass 2 runs badges.find fresh and suppresses cached_logos."""
+    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    site.download("Alpha", 2, jpeg_logo_cbz("p2"))
+    run_part(site.cfg, intake)
+    (cid,) = site.rows("SELECT id FROM chapter")[0]
+
+    # Pass 1: scans and saves 1 cached logo in scan.document["logos"].
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = site.world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        out1 = junk_stage.run(ctx, ch)
+        assert isinstance(out1, workflow.Ready)
+        with db.transaction(conn):
+            assert out1.record is not None
+            out1.record(conn)
+        sr = scan_store.load_scan(conn, cid)
+        assert sr is not None
+        cached_logos = sr.document.get("logos")
+        assert isinstance(cached_logos, list)
+        assert len(cached_logos) == 1
+
+        # Add a plain-ground search template covering that exact badge before Pass 2 runs.
+        logo = present(marks.measure_logo(2, Image.open(io.BytesIO(logo_page(at=(100, 400)))).convert("RGB")))
+        page_im = np.asarray(Image.open(io.BytesIO(logo_page(at=(100, 400)))).convert("RGB"))
+        r, g, b = logo["fill"]
+        badge = badges.make(page_im, logo["box"], page_im.shape[1], (r, g, b))
+        assert badge is not None
+        geom = json.dumps({"kind": "paint", "fill": logo["fill"], "shape": False, "infill": False})
+        with db.transaction(conn):
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="Alpha",
+                    nature="junk",
+                    determiner="human",
+                    decided_at=db.now(conn),
+                    keys=(decision_store.KeySpec("template", badges.search_key(badge)),),
+                    found_by="search",
+                    geometry=geom,
+                ),
+            )
+
+        def fail_segment(*_a, **_kw):
+            msg = "Pass 2 must not re-segment"
+            raise AssertionError(msg)
+
+        monkeypatch.setattr(segment, "segment_chapter", fail_segment)
+        monkeypatch.setattr(segment, "segment_canvas", fail_segment)
+
+        out2 = junk_stage.run(ctx, ch)
+        if isinstance(out2, workflow.Waiting):
+            with db.transaction(conn):
+                assert out2.record is not None
+                out2.record(conn)
+            q_kinds = [json.loads(r[0])["unit_kind"] for r in conn.execute("SELECT meta FROM question ORDER BY id")]
+            assert "spot" not in q_kinds, f"search template must suppress cached logo spot, got {q_kinds}"
+            series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (ch["series_id"],))
+            sr2 = scan_store.load_scan(conn, cid)
+            assert sr2 is not None
+            pred = junk_stage.predict_scan(
+                site.cfg, conn, junk_stage.PredictTarget(ch, series, sr2, {}, tmp_path / "pred_tpl")
+            )
+            assert pred.edit is not None
+            assert any(op["op"] == "blank" for op in pred.edit["ops"])
+        else:
+            assert isinstance(out2, junk_stage.Finished)
+            assert any(op["op"] == "blank" for op in out2.edit["ops"])

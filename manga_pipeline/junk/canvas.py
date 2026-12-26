@@ -11,6 +11,7 @@ chapters.
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
 
@@ -130,24 +131,36 @@ def check_rows(cv: Canvas, start: int, end: int) -> None:
         raise ValueError(msg)
 
 
-def build_canvas(
+class _Unset(Enum):
+    UNSET = 0
+
+
+_UNSET = _Unset.UNSET
+
+
+class CanvasSpec(NamedTuple):
+    """Layout, page-aspect candidates, and optional precomputed `split` for building a `Canvas`."""
+
+    layout: Layout
+    aspects: Sequence[float] | None = None
+    split: Split | _Unset | None = _UNSET
+
+
+def build_canvas_spec(
     paths: Sequence[str | Path],
     names: Sequence[str],
     sizes: Sequence[strip.Size],
-    *,
-    layout: Layout,
-    aspects: Sequence[float] | None = None,
+    spec: CanvasSpec,
 ) -> Canvas:
-    """Build a stacked Canvas over a chapter's non-cover pages.
+    """Build a stacked Canvas over a chapter's non-cover pages from a `CanvasSpec`.
 
-    Validates matching sequence lengths, known layout, and strictly positive page sizes. For `pages` layout, checks
-    whether the chapter is stitched or re-sliced (lazy decode via `strip.open_page`) and records `series_shape`.
+    When `spec.split` is provided (including `None`) on `pages` layout, skips `split_of` pixel decodes.
     """
     if not (len(paths) == len(names) == len(sizes)):
         msg = f"paths ({len(paths)}), names ({len(names)}), and sizes ({len(sizes)}) must have equal length"
         raise ValueError(msg)
-    if layout not in ("strip", "pages"):
-        msg = f"layout must be 'strip' or 'pages', got {layout!r}"
+    if spec.layout not in ("strip", "pages"):
+        msg = f"layout must be 'strip' or 'pages', got {spec.layout!r}"
         raise ValueError(msg)
     for idx, (w, h) in enumerate(sizes):
         if w <= 0 or h <= 0:
@@ -163,9 +176,12 @@ def build_canvas(
         for page_idx, path, lp in zip(content, cpaths, laid, strict=True)
     ]
 
-    if layout == "pages":
-        split = split_of(lambda k: strip.open_page(cpaths[k]), csizes, aspects) if csizes else None
-        page_shape: float | None = strip.series_shape(aspects)
+    if spec.layout == "pages":
+        if isinstance(spec.split, _Unset):
+            split = split_of(lambda k: strip.open_page(cpaths[k]), csizes, spec.aspects) if csizes else None
+        else:
+            split = spec.split
+        page_shape: float | None = strip.series_shape(spec.aspects)
     else:
         split = None
         page_shape = None
@@ -174,11 +190,27 @@ def build_canvas(
         width=width,
         height=height,
         pages=tuple(pages),
-        end_zones=_end_zones(pages, width, height, layout),
+        end_zones=_end_zones(pages, width, height, spec.layout),
         split=split,
-        layout=layout,
+        layout=spec.layout,
         page_shape=page_shape,
     )
+
+
+def build_canvas(
+    paths: Sequence[str | Path],
+    names: Sequence[str],
+    sizes: Sequence[strip.Size],
+    *,
+    layout: Layout,
+    aspects: Sequence[float] | None = None,
+) -> Canvas:
+    """Build a stacked Canvas over a chapter's non-cover pages.
+
+    Validates matching sequence lengths, known layout, and strictly positive page sizes. For `pages` layout, checks
+    whether the chapter is stitched or re-sliced (lazy decode via `strip.open_page`) and records `series_shape`.
+    """
+    return build_canvas_spec(paths, names, sizes, CanvasSpec(layout=layout, aspects=aspects))
 
 
 def to_page_spans(cv: Canvas, start: int, end: int) -> list[PageSpan]:

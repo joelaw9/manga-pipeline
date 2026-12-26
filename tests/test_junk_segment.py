@@ -586,3 +586,129 @@ def test_segment_tall_page_overlap_tie_break_and_body_resegment(tmp_path):
     )
     assert res_ov.cv.split is None, "companion normal page keeps split None for 1.98x page"
     assert res_ov.extra_splits == (398,), "overlapping break at canvas 398 emitted once"
+
+
+@budget(load="fs")
+def test_segment_round_trip_strip_pages_split_and_empty(tmp_path, monkeypatch):
+    """serialize_segment/deserialize_segment round-trips every field and resegment_range without decoding pages."""
+    rng = np.random.default_rng(42)
+    # 1. Strip layout with non-multiple-of-8 blank length (100 + 103 = 203 rows), void, gutter, lone junction.
+    p0 = tmp_path / "s0.png"
+    p1 = tmp_path / "s1.png"
+    a0 = np.full((100, 200, 3), 255, dtype=np.uint8)
+    a0[10:40] = _textured(rng, 30, 200, 5)
+    a0[46:95] = _textured(rng, 49, 200, 20)
+    a1 = np.full((103, 200, 3), 255, dtype=np.uint8)
+    a1[0:60] = _textured(rng, 60, 200, 40)
+    s0, s1 = _save(p0, a0), _save(p1, a1)
+    seg_strip = segment.segment_chapter([p0, p1], ["001.png", "002.png"], [s0, s1], layout="strip")
+    assert seg_strip.cv.height % 8 != 0
+
+    # 2. Pages layout unsplit with tall page extra_splits and page_end tags.
+    pt = tmp_path / "tall.png"
+    st = _save(pt, _band_break_page(rng, 260, 200, top_cut=None, bot_cut=200))
+    seg_pages = segment.segment_chapter([p0, pt], ["001.png", "002.png"], [s0, st], layout="pages", aspects=[1.0])
+    assert seg_pages.extra_splits == (300,)
+
+    # 3. Pages layout stitched (Split(None)) and synthetic resliced (Split(2)).
+    ps = tmp_path / "stitched.png"
+    ss = _save(ps, _textured(rng, 600, 200, 90))
+    seg_stitched = segment.segment_chapter([ps], ["001.png"], [ss], layout="pages", aspects=[1.0])
+    assert seg_stitched.cv.split == canvas.Split(None)
+    seg_resliced = segment.SegmentResult(
+        version=seg_stitched.version,
+        cv=canvas.build_canvas_spec([ps], ["001.png"], [ss], canvas.CanvasSpec("pages", [1.0], canvas.Split(2))),
+        canvas_seams=seg_stitched.canvas_seams,
+        units=seg_stitched.units,
+        extra_splits=seg_stitched.extra_splits,
+    )
+
+    # 4. Empty canvas (blank_len == 0).
+    seg_empty = segment.segment_chapter([p0], ["cover.png"], [s0], layout="strip")
+    assert seg_empty.canvas_seams.blank.size == 0
+
+    cases = [
+        (seg_strip, [p0, p1], ["001.png", "002.png"], [s0, s1], canvas.CanvasSpec("strip")),
+        (seg_pages, [p0, pt], ["001.png", "002.png"], [s0, st], canvas.CanvasSpec("pages", [1.0])),
+        (seg_stitched, [ps], ["001.png"], [ss], canvas.CanvasSpec("pages", [1.0])),
+        (seg_resliced, [ps], ["001.png"], [ss], canvas.CanvasSpec("pages", [1.0])),
+        (seg_empty, [p0], ["cover.png"], [s0], canvas.CanvasSpec("strip")),
+    ]
+    real_open = segment.strip.open_page
+
+    def fail_open(p):
+        msg = f"unexpected open_page during deserialize: {p}"
+        raise AssertionError(msg)
+
+    for orig, paths, names, sizes, spec in cases:
+        raw = segment.serialize_segment(orig)
+        monkeypatch.setattr(segment.strip, "open_page", fail_open)
+        rebuilt = segment.deserialize_segment(raw, paths, names, sizes, spec)
+        monkeypatch.setattr(segment.strip, "open_page", real_open)
+        assert rebuilt.version == segment.SEGMENT_VERSION
+        assert rebuilt.cv == orig.cv
+        assert np.array_equal(rebuilt.canvas_seams.blank, orig.canvas_seams.blank)
+        assert rebuilt.canvas_seams.void_min == orig.canvas_seams.void_min
+        assert rebuilt.canvas_seams.voids == orig.canvas_seams.voids
+        assert rebuilt.canvas_seams.gutters == orig.canvas_seams.gutters
+        assert rebuilt.canvas_seams.junctions == orig.canvas_seams.junctions
+        assert rebuilt.canvas_seams.agreed_junctions == orig.canvas_seams.agreed_junctions
+        assert rebuilt.units == orig.units
+        assert rebuilt.extra_splits == orig.extra_splits
+
+    # resegment_range parity on deserialized tall pages segment.
+    raw_pages = segment.serialize_segment(seg_pages)
+    rebuilt_pages = segment.deserialize_segment(
+        raw_pages, [p0, pt], ["001.png", "002.png"], [s0, st], canvas.CanvasSpec("pages", [1.0])
+    )
+    assert segment.resegment_range(
+        rebuilt_pages, (100, 360), next_id=99, taken=[(300, 310)]
+    ) == segment.resegment_range(seg_pages, (100, 360), next_id=99, taken=[(300, 310)])
+
+
+@budget(load="fs")
+def test_deserialize_segment_rejects_corrupt_inputs(tmp_path):
+    rng = np.random.default_rng(7)
+    p = tmp_path / "p.png"
+    s = _save(p, _textured(rng, 40, 40, 1))
+    seg = segment.segment_chapter([p], ["001.png"], [s], layout="pages", aspects=[1.0])
+    base = segment.serialize_segment(seg)
+    spec = canvas.CanvasSpec("pages", [1.0])
+
+    for bad in (None, [], "bad"):
+        with pytest.raises(ValueError, match="JSON object"):
+            segment.deserialize_segment(bad, [p], ["001.png"], [s], spec)
+
+    missing = dict(base)
+    del missing["units"]
+    with pytest.raises(ValueError, match="missing field"):
+        segment.deserialize_segment(missing, [p], ["001.png"], [s], spec)
+
+    wrong_ver = {**base, "version": 3}
+    with pytest.raises(ValueError, match="version"):
+        segment.deserialize_segment(wrong_ver, [p], ["001.png"], [s], spec)
+
+    bool_len = {**base, "blank_len": True}
+    with pytest.raises(ValueError, match="must be int"):
+        segment.deserialize_segment(bool_len, [p], ["001.png"], [s], spec)
+
+    bad_len = {**base, "blank_len": 12}
+    with pytest.raises(ValueError, match="blank_len"):
+        segment.deserialize_segment(bad_len, [p], ["001.png"], [s], spec)
+
+    bad_b64 = {**base, "blank_b64": "!!!not-base64!!!"}
+    with pytest.raises(ValueError, match="corrupt"):
+        segment.deserialize_segment(bad_b64, [p], ["001.png"], [s], spec)
+
+    bad_unit_rows = {**base, "units": [[0, "leaf", [0, 999], "sig", None, [], 0, None]]}
+    with pytest.raises(ValueError, match="out of bounds"):
+        segment.deserialize_segment(bad_unit_rows, [p], ["001.png"], [s], spec)
+
+    bad_leaf_page = {**base, "units": [[0, "leaf", [0, 40], "sig", None, [], 99, None]]}
+    with pytest.raises(ValueError, match="not in canvas"):
+        segment.deserialize_segment(bad_leaf_page, [p], ["001.png"], [s], spec)
+
+    empty_seg = segment.segment_chapter([p], ["cover.png"], [s], layout="strip")
+    empty_bad = {**segment.serialize_segment(empty_seg), "blank_b64": "AA=="}
+    with pytest.raises(ValueError, match="must be empty"):
+        segment.deserialize_segment(empty_bad, [p], ["cover.png"], [s], canvas.CanvasSpec("strip"))

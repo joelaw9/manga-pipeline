@@ -8,6 +8,9 @@ from scaled page crops without re-decoding pages (flushing at every settled agre
 of `page_end` blocks belongs in Propose/Determination, not Segment.
 """
 
+import base64
+import binascii
+import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -20,8 +23,9 @@ from PIL import Image
 
 from manga_pipeline import images, strip
 from manga_pipeline.junk import canvas, seams
+from manga_pipeline.replies import Json
 
-SEGMENT_VERSION = 3
+SEGMENT_VERSION = 4
 BAND_SEARCH = 0.12  # page-end block reach share of canvas page_th (matches page_units.BAND["band_search"])
 TALL_PAGE_WINDOW = 0.03  # +-3% of page_th around excess (D46 exception, phase1/whole_chapter_tall_funnel.json)
 
@@ -636,3 +640,268 @@ def resegment_range(
         cur_id += 1
     _assign_page_ends(cv, cs, blocks, taken=taken)
     return blocks
+
+
+_JUNCTION_LEN = 7
+_UNIT_TUPLE_LEN = 8
+_ROW_PAIR_LEN = 2
+
+
+def serialize_segment(seg: SegmentResult) -> dict[str, Json]:
+    """Serialize a `SegmentResult` (excluding local paths and derived unit fields) to compact JSON."""
+    cs = seg.canvas_seams
+    blank_len = int(cs.blank.size)
+    blank_b64 = (
+        "" if blank_len == 0 else base64.b64encode(zlib.compress(np.packbits(cs.blank).tobytes())).decode("ascii")
+    )
+    split_doc: Json = None if seg.cv.split is None else {"pages": seg.cv.split.pages}
+    return {
+        "version": seg.version,
+        "split": split_doc,
+        "void_min": int(cs.void_min),
+        "blank_len": blank_len,
+        "blank_b64": blank_b64,
+        "voids": [[a, b] for a, b in cs.voids],
+        "gutters": [[a, b] for a, b in cs.gutters],
+        "junctions": [
+            [
+                j["row"],
+                j["page_before"],
+                j["page_after"],
+                j["width_change"],
+                j["has_blank"],
+                j["has_break"],
+                j["agreed"],
+            ]
+            for j in cs.junctions
+        ],
+        "agreed_junctions": list(cs.agreed_junctions),
+        "extra_splits": list(seg.extra_splits),
+        "units": [
+            [
+                u["id"],
+                u["kind"],
+                [u["rows"][0], u["rows"][1]],
+                u["signature"],
+                u["parent"],
+                list(u["members"]),
+                u["page_index"],
+                u["page_end"],
+            ]
+            for u in seg.units
+        ],
+    }
+
+
+def _req_int(val: Json, label: str) -> int:
+    if type(val) is not int:
+        msg = f"segment.{label} must be int, got {val!r}"
+        raise ValueError(msg)
+    return val
+
+
+def _req_opt_int(val: Json, label: str) -> int | None:
+    if val is None:
+        return None
+    return _req_int(val, label)
+
+
+def _req_bool(val: Json, label: str) -> bool:
+    if type(val) is not bool:
+        msg = f"segment.{label} must be bool, got {val!r}"
+        raise ValueError(msg)
+    return val
+
+
+def _req_str(val: Json, label: str) -> str:
+    if not isinstance(val, str):
+        msg = f"segment.{label} must be str, got {val!r}"
+        raise ValueError(msg)
+    return val
+
+
+def _req_int_list(val: Json, label: str) -> list[int]:
+    if not isinstance(val, list):
+        msg = f"segment.{label} must be list, got {val!r}"
+        raise ValueError(msg)
+    return [_req_int(item, f"{label}[]") for item in val]
+
+
+def _req_pair_tuple(val: Json, label: str, max_height: int) -> tuple[tuple[int, int], ...]:
+    if not isinstance(val, list):
+        msg = f"segment.{label} must be list, got {val!r}"
+        raise ValueError(msg)
+    out: list[tuple[int, int]] = []
+    for item in val:
+        if not isinstance(item, list) or len(item) != _ROW_PAIR_LEN:
+            msg = f"segment.{label} item must be [start, end], got {item!r}"
+            raise ValueError(msg)
+        a = _req_int(item[0], f"{label}[0]")
+        b = _req_int(item[1], f"{label}[1]")
+        if not (0 <= a < b <= max_height):
+            msg = f"segment.{label} range [{a}, {b}) out of bounds for height {max_height}"
+            raise ValueError(msg)
+        out.append((a, b))
+    return tuple(out)
+
+
+def _parse_split(val: Json) -> canvas.Split | None:
+    if val is None:
+        return None
+    if not isinstance(val, dict) or "pages" not in val:
+        msg = f"segment.split must be null or {{'pages': int | null}}, got {val!r}"
+        raise ValueError(msg)
+    return canvas.Split(_req_opt_int(val["pages"], "split.pages"))
+
+
+def _parse_blank(raw_doc: dict[str, Json], cv_height: int) -> NDArray[np.bool_]:
+    blank_len = _req_int(raw_doc["blank_len"], "blank_len")
+    if blank_len != cv_height:
+        msg = f"segment.blank_len ({blank_len}) does not match canvas height ({cv_height})"
+        raise ValueError(msg)
+    blank_b64 = _req_str(raw_doc["blank_b64"], "blank_b64")
+    if blank_len == 0:
+        if blank_b64 != "":
+            msg = "segment.blank_b64 must be empty when blank_len is 0"
+            raise ValueError(msg)
+        return np.zeros(0, dtype=bool)
+    try:
+        packed = np.frombuffer(zlib.decompress(base64.b64decode(blank_b64, validate=True)), dtype=np.uint8)
+    except (binascii.Error, zlib.error, ValueError) as exc:
+        msg = f"segment.blank_b64 is corrupt: {exc}"
+        raise ValueError(msg) from exc
+    expected_bytes = (blank_len + 7) // 8
+    if packed.size != expected_bytes:
+        msg = f"segment.blank_b64 decoded {packed.size} bytes, expected {expected_bytes}"
+        raise ValueError(msg)
+    return np.unpackbits(packed)[:blank_len].astype(bool)
+
+
+def _parse_junctions(val: Json) -> tuple[seams.Junction, ...]:
+    if not isinstance(val, list):
+        msg = f"segment.junctions must be list, got {val!r}"
+        raise ValueError(msg)
+    out: list[seams.Junction] = []
+    for item in val:
+        if not isinstance(item, list) or len(item) != _JUNCTION_LEN:
+            msg = f"segment.junctions item must have {_JUNCTION_LEN} fields, got {item!r}"
+            raise ValueError(msg)
+        out.append(
+            {
+                "row": _req_int(item[0], "junction.row"),
+                "page_before": _req_int(item[1], "junction.page_before"),
+                "page_after": _req_int(item[2], "junction.page_after"),
+                "width_change": _req_bool(item[3], "junction.width_change"),
+                "has_blank": _req_bool(item[4], "junction.has_blank"),
+                "has_break": _req_bool(item[5], "junction.has_break"),
+                "agreed": _req_bool(item[6], "junction.agreed"),
+            }
+        )
+    return tuple(out)
+
+
+def _parse_unit(item: Json, cv: canvas.Canvas, cs: seams.CanvasSeams) -> Unit:
+    if not isinstance(item, list) or len(item) != _UNIT_TUPLE_LEN:
+        msg = f"segment.units item must have {_UNIT_TUPLE_LEN} fields, got {item!r}"
+        raise ValueError(msg)
+    uid = _req_int(item[0], "unit.id")
+    raw_kind = _req_str(item[1], "unit.kind")
+    if raw_kind not in ("block", "leaf"):
+        msg = f"segment.unit.kind must be 'block' or 'leaf', got {raw_kind!r}"
+        raise ValueError(msg)
+    kind: UnitKind = "block" if raw_kind == "block" else "leaf"
+    raw_rows = item[2]
+    if not isinstance(raw_rows, list) or len(raw_rows) != _ROW_PAIR_LEN:
+        msg = f"segment.unit.rows must be [r0, r1], got {raw_rows!r}"
+        raise ValueError(msg)
+    r0 = _req_int(raw_rows[0], "unit.rows[0]")
+    r1 = _req_int(raw_rows[1], "unit.rows[1]")
+    canvas.check_rows(cv, r0, r1)
+    sig = _req_str(item[3], "unit.signature")
+    parent = _req_opt_int(item[4], "unit.parent")
+    members = _req_int_list(item[5], "unit.members")
+    page_index = _req_opt_int(item[6], "unit.page_index")
+    raw_pe = item[7]
+    if raw_pe not in (None, "top", "bottom"):
+        msg = f"segment.unit.page_end must be null, 'top', or 'bottom', got {raw_pe!r}"
+        raise ValueError(msg)
+    page_end: PageEnd | None = "top" if raw_pe == "top" else ("bottom" if raw_pe == "bottom" else None)
+    if kind == "leaf":
+        if page_index is None:
+            msg = f"segment.unit {uid} leaf is missing page_index"
+            raise ValueError(msg)
+        lp = next((p for p in cv.pages if p["page"] == page_index), None)
+        if lp is None:
+            msg = f"segment.unit {uid} leaf page_index {page_index} not in canvas"
+            raise ValueError(msg)
+        pages: list[canvas.PageSpan] = [{"page": lp["page"], "y0": 0, "y1": lp["h"]}]
+    else:
+        pages = canvas.to_page_spans(cv, r0, r1)
+    return {
+        "id": uid,
+        "kind": kind,
+        "rows": (r0, r1),
+        "box": (0, r0, cv.width, r1),
+        "pages": pages,
+        "zone": canvas.zone_of(cv, r0, r1),
+        "ground": "own",
+        "signature": sig,
+        "parent": parent,
+        "members": members,
+        "page_index": page_index,
+        "page_end": page_end,
+        "seams": seams.canvas_seams_in(cs, r0, r1),
+    }
+
+
+def deserialize_segment(
+    raw: Json | None,
+    paths: Sequence[str | Path],
+    names: Sequence[str],
+    sizes: Sequence[strip.Size],
+    spec: canvas.CanvasSpec,
+) -> SegmentResult:
+    """Rebuild a `SegmentResult` from `serialize_segment` output without re-running `split_of` or `find_seams`."""
+    if not isinstance(raw, dict):
+        msg = f"segment must be a JSON object, got {type(raw).__name__}"
+        raise ValueError(msg)
+    required = (
+        "version",
+        "split",
+        "void_min",
+        "blank_len",
+        "blank_b64",
+        "voids",
+        "gutters",
+        "junctions",
+        "agreed_junctions",
+        "extra_splits",
+        "units",
+    )
+    missing = [k for k in required if k not in raw]
+    if missing:
+        msg = f"segment missing field(s): {', '.join(missing)}"
+        raise ValueError(msg)
+    version = _req_int(raw["version"], "version")
+    if version != SEGMENT_VERSION:
+        msg = f"segment version {version} does not match {SEGMENT_VERSION}"
+        raise ValueError(msg)
+    split = _parse_split(raw["split"])
+    cv = canvas.build_canvas_spec(paths, names, sizes, canvas.CanvasSpec(spec.layout, spec.aspects, split))
+    v_min = _req_int(raw["void_min"], "void_min")
+    if v_min < 1:
+        msg = f"segment.void_min must be >= 1, got {v_min}"
+        raise ValueError(msg)
+    blank = _parse_blank(raw, cv.height)
+    voids = _req_pair_tuple(raw["voids"], "voids", cv.height)
+    gutters = _req_pair_tuple(raw["gutters"], "gutters", cv.height)
+    junctions = _parse_junctions(raw["junctions"])
+    agreed = tuple(_req_int_list(raw["agreed_junctions"], "agreed_junctions"))
+    extra_splits = tuple(_req_int_list(raw["extra_splits"], "extra_splits"))
+    cs = seams.CanvasSeams(blank, v_min, voids, gutters, junctions, agreed)
+    raw_units = raw["units"]
+    if not isinstance(raw_units, list):
+        msg = f"segment.units must be list, got {raw_units!r}"
+        raise ValueError(msg)
+    units = tuple(_parse_unit(item, cv, cs) for item in raw_units)
+    return SegmentResult(version=version, cv=cv, canvas_seams=cs, units=units, extra_splits=extra_splits)
