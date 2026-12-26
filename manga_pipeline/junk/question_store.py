@@ -665,10 +665,8 @@ def render_strip_context(
     out.paste(strip_im, (_BAR_LANE, 0))
     draw = ImageDraw.Draw(out)
     x0 = (_BAR_LANE - _BAR_W) // 2
-    draw.rectangle(
-        (x0, pg.y(unit_rows[0]), x0 + _BAR_W - 1, max(pg.y(unit_rows[0]), pg.bottom(unit_rows[1]))),
-        fill=sheet_draw.RED,
-    )
+    y0, y1 = pg.span(unit_rows[0], unit_rows[1])
+    draw.rectangle((x0, y0, x0 + _BAR_W - 1, y1), fill=sheet_draw.RED)
     sheet_draw.removed_labels(draw, pg, labelled, _BAR_LANE + strip_im.width)
     return out
 

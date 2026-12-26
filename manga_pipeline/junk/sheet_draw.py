@@ -33,12 +33,18 @@ class SheetPage(NamedTuple):
     height: int
 
     def y(self, row: int) -> int:
-        """Return a strip row's y on the sheet (its last row for a row past the end)."""
-        return min(self.height - 1, round((row - self.a) * self.scale))
+        """Return a strip row's y on the sheet (clamped to ``[0, height - 1]``)."""
+        return max(0, min(self.height - 1, round((row - self.a) * self.scale)))
 
-    def bottom(self, end: int) -> int:
-        """Return the y of the last sheet row a range ending at strip row `end` covers (at most the last row)."""
-        return min(self.height - 1, round((min(end, self.b) - self.a) * self.scale) - 1)
+    def span(self, start: int, end: int) -> tuple[int, int]:
+        """Return inclusive sheet y bounds ``(top, bottom)`` for strip rows ``[start, end)``.
+
+        Clipped to ``[a, b)`` and clamped so ``0 <= top <= bottom <= height - 1`` even when
+        downscaling collapses a thin range to 0 sheet pixels.
+        """
+        top = self.y(max(self.a, start))
+        bottom = min(self.height - 1, round((min(end, self.b) - self.a) * self.scale) - 1)
+        return top, max(top, bottom)
 
     def last_text(self) -> int:
         """Return the lowest y a label's top may take and still show whole on the sheet."""
@@ -70,8 +76,8 @@ def removed_labels(
     """
     f, below = font(), 0
     for (x0, x1), label in ((r, t) for r, t in labelled if pg.shows(r)):
-        top = pg.y(max(x0, pg.a))
-        draw.line((left + BAR_X, top, left + BAR_X, max(top, pg.bottom(x1))), fill=GREY, width=3)
+        top, bottom = pg.span(x0, x1)
+        draw.line((left + BAR_X, top, left + BAR_X, bottom), fill=GREY, width=3)
         at, below = stacked(pg, top, below)
         draw.text((left + LABEL_X, at), label, fill=GREY, font=f)
 
