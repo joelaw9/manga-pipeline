@@ -427,8 +427,19 @@ def test_texts_refuse_workers_below_1_and_above_1_on_dml(device, workers):
         (["()"], [(0, 10, "저작권법의 보호를 받는")], "저작권법의 보호를 받는"),
         (["今"], [(0, 10, "원작봄한방울")], "원작봄한방울"),
         (["PD 召"], [(0, 10, "담당PD김예지")], "담당PD김예지"),
+        (["从且到", "ユ舎"], [(0, 10, "그림송범규")], "그림송범규"),
+        (["習0|回ヒ"], [(0, 10, "캡쳐 이미지는")], "캡쳐 이미지는"),
+        (["あ"], [(0, 10, "원작작화")], "원작작화"),
     ],
-    ids=["empty", "punctuation", "hanzi-only", "two-ascii-plus-hanzi"],
+    ids=[
+        "empty",
+        "punctuation",
+        "hanzi-only",
+        "two-ascii-plus-hanzi",
+        "one-katakana-yu",
+        "one-katakana-hi",
+        "one-hiragana",
+    ],
 )
 def test_text_korean_fallback_triggers_on_empty_symbol_and_hanzi_only(monkeypatch, primary, korean, want):
     fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: list(korean))
@@ -443,14 +454,32 @@ def test_text_korean_fallback_triggers_on_empty_symbol_and_hanzi_only(monkeypatc
         ["abc123"],
         ["ノロマ魔法"],
         ["第3話 こんにちは"],
+        ["アア"],
     ],
-    ids=["english", "three-ascii-in-token", "katakana", "hiragana"],
+    ids=["english", "three-ascii-in-token", "katakana", "hiragana", "two-kana"],
 )
 def test_text_korean_fallback_skips_kana_and_ascii_words(monkeypatch, primary):
     ko_called = []
     fresh_engines(monkeypatch, lambda _arr: list(primary), lambda _arr: ko_called.append(1) or [(0, 10, "원작")])
     assert ocr.text(Image.new("RGB", (20, 20)), "cpu") == "\n".join(primary)
-    assert ko_called == [], "Korean fallback must not run when primary has Kana or 3 consecutive ASCII letters"
+    assert ko_called == [], "Korean fallback must not run when primary has >= 2 Kana or 3 consecutive ASCII letters"
+
+
+@budget(load="pure")
+def test_text_korean_fallback_uses_line_width_only_for_thin_strips(monkeypatch):
+    seen_shapes: list[tuple[int, int]] = []
+
+    def ko_read(arr):
+        seen_shapes.append((arr.shape[0], arr.shape[1]))
+        return [(0, 10, "원작작화")]
+
+    fresh_engines(monkeypatch, lambda _arr: [], ko_read)
+    assert ocr.text(Image.new("RGB", (800, 38)), "cpu") == "원작작화"
+    assert seen_shapes == [(ocr.MIN_DET_PX, ocr.LINE_WIDTH)], "thin strips re-scale to LINE_WIDTH for Korean OCR"
+
+    seen_shapes.clear()
+    assert ocr.text(Image.new("RGB", (800, 300)), "cpu") == "원작작화"
+    assert seen_shapes == [(375, ocr.WIDTH)], "taller strips reuse WIDTH tiles for Korean OCR"
 
 
 @budget(load="pure")

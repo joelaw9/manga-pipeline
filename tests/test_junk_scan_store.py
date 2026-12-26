@@ -79,7 +79,7 @@ def _scan_row(
 
 @budget(load="db")
 def test_scan_roundtrip_validation_and_freshness(tmp_path):
-    assert ocr.OCR_VERSION == "ppocr-v6-ko-v5-v1"
+    assert ocr.OCR_VERSION == "ppocr-v6-ko-v5-v2"
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
         sid, cid = _seed_series_chapter(conn, layout="strip", digest="abc")
