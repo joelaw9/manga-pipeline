@@ -567,7 +567,7 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     calls = 0
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: mode.startswith("audit"))
 
-    def ocr_last(ims: Any, _device: str, _workers: int) -> list[str]:
+    def ocr_last(ims: Any, _device: str, _workers: int, _model_dir: Path) -> list[str]:
         nonlocal calls
         out: list[str] = []
         for _ in ims:
@@ -652,7 +652,7 @@ def test_the_gates_inputs_are_what_training_reads_back_from_info_json(tmp_path, 
     """
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     texts = iter([KEYWORD_TEXT])
-    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: [next(texts, "") for _ in ims])
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers, _model_dir: [next(texts, "") for _ in ims])
     site = Site(tmp_path, monkeypatch)
     bundle = _make_bundle(Path(site.cfg["paths"]["ml_models"]))
     monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)
@@ -1543,7 +1543,7 @@ def _seed_bank_row(
 @budget(load="pool", seconds=30)
 def test_semantic_clip_strip_candidate_never_auto_junks_and_records_cited(tmp_path, monkeypatch):
     """Semantic-only strip candidate cites bank decision in info.json and is held (never Auto-JUNK'd)."""
-    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])  # 0 OCR keywords
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers, _model_dir: ["" for _ in ims])  # 0 OCR keywords
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
     monkeypatch.setattr(ml_scorer, "MIN_BANK", 1)
@@ -1579,7 +1579,7 @@ def test_semantic_clip_own_series_protected_from_auto_keep_while_other_series_fp
     tmp_path, monkeypatch, own_series
 ):
     """own_semantic hits are held from Auto-KEEP (other-series head); other-series semantic-only FPs still Auto-KEEP."""
-    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers, _model_dir: ["" for _ in ims])
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
@@ -1613,7 +1613,7 @@ def test_semantic_clip_own_series_protected_from_auto_keep_while_other_series_fp
 @budget(load="pool", seconds=30)
 def test_semantic_clip_page_linear_probe_triggers_and_clean_chapters_skip_small_bank(tmp_path, monkeypatch):
     """Page linear probe triggers on unframed uncropped edge pages (never Auto-JUNK'd) and clean scans skip MIN_BANK."""
-    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: ["" for _ in ims])
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers, _model_dir: ["" for _ in ims])
     site = Site(tmp_path, monkeypatch)
     folder = _make_bundle(Path(site.cfg["paths"]["ml_models"]), model_id="clip_page")
     mpath = folder / ml_scorer.MANIFEST_NAME
@@ -1683,7 +1683,7 @@ def test_hybrid_ocr_plus_semantic_candidate_is_not_semantic_only_and_can_auto_ju
     """A hybrid OCR+semantic block has semantic_only=False and Auto-JUNKs, while pure semantic siblings stay held."""
     calls = 0
 
-    def ocr_first(ims: Any, _device: str, _workers: int) -> list[str]:
+    def ocr_first(ims: Any, _device: str, _workers: int, _model_dir: Path) -> list[str]:
         nonlocal calls
         out: list[str] = []
         for _ in ims:
@@ -1810,7 +1810,7 @@ def _plain_page(seed: int, height: int = 852) -> Image.Image:
 @budget(load="pool", seconds=60)
 @pytest.mark.parametrize("auto_junk", [True, False])
 def test_ml_never_auto_junks_a_page_that_holds_a_band(tmp_path, monkeypatch, auto_junk):
-    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers: [KEYWORD_TEXT for _ in ims])
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers, _model_dir: [KEYWORD_TEXT for _ in ims])
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))

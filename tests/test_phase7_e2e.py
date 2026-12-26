@@ -66,7 +66,7 @@ from tests.timing import budget
 @pytest.fixture
 def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Site:
     """Provide an isolated share, scratch folder, and test database."""
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     monkeypatch.setattr(ocr, "lines", lambda _im, _device: [])
     return Site(tmp_path, monkeypatch)
 

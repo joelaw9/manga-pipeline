@@ -335,7 +335,7 @@ def ocr_device(cfg: config.Config) -> str | None:
         problems.append(f"junk.ocr_workers must be at least 1, got {workers}")
     elif device == "dml" and workers > 1:
         problems.append(f"junk.ocr_workers must be 1 on dml (DirectML crashes on 2 sessions at once), got {workers}")
-    problem = ocr.provider_problem(device)
+    problem = ocr.provider_problem(device, ocr.models_dir(cfg))
     if problem:
         problems.append(problem)
     return "; ".join(problems) or None

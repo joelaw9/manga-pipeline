@@ -139,9 +139,10 @@ def test_the_scratch_config_holds_the_test_login_and_every_path_under_its_folder
     cfg = config.load(review_smoke.scratch_config(machine, folder), env={})
     assert dict(cfg["database"]) == {**review_smoke.LOGIN, "name": review_smoke.DATABASE}, "the test server only"
     assert cfg["junk"]["claude_model"] == "claude-sonnet-4-6", "claude_model is copied into scratch config"
-    paths = {k: str(v) for k, v in cfg["paths"].items() if k != "kavita_path_map"}
+    paths = {k: str(v) for k, v in cfg["paths"].items() if k not in {"kavita_path_map", "ml_models"}}
     assert paths, "it has paths"
     assert all(Path(v).is_relative_to(folder) for v in paths.values()), paths
+    assert cfg["paths"]["ml_models"] == config.abs_path(machine["paths"]["ml_models"]).as_posix()
     assert Path(cfg["logging"]["dir"]).is_relative_to(folder)
 
 

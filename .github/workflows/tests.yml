@@ -45,6 +45,13 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install --group dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            models/PP-OCRv6_det_medium.onnx
+            models/PP-OCRv6_rec_medium.onnx
+          key: ocr-models-v6-med-92078b73-eef44482
+      - run: python -m scripts.fetch_ocr_models --dir models
       # The tests' database server (SPEC "Tests"): the runner's own PostgreSQL 17, which ships stopped and disabled.
       # A throwaway server, so durability is off; mp_test logs in from the runner without a password.
       - name: PostgreSQL 17 for the tests
@@ -113,6 +120,13 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install --group dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            models/PP-OCRv6_det_medium.onnx
+            models/PP-OCRv6_rec_medium.onnx
+          key: ocr-models-v6-med-92078b73-eef44482
+      - run: python -m scripts.fetch_ocr_models --dir models
       # pg_isready runs over TCP: the image's init-time server listens on the Unix socket only, so a socket check can pass early.
       - name: PostgreSQL 17 for the tests
         run: |

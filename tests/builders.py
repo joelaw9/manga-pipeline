@@ -15,7 +15,7 @@ from manga_pipeline.metadata.records import SeriesRecords
 from manga_pipeline.replies import kavita
 from manga_pipeline.replies import sources as source_replies
 
-from tests import base_cfg, pg
+from tests import base_cfg, link_ocr_models, pg
 
 
 class WinOSError(OSError):
@@ -193,6 +193,7 @@ def site_cfg(tmp_path, *, built=True, **changes: Unpack[ConfigChanges]) -> confi
     for key in ("downloads/mangas", "library", "staging", "retention", "candidates", "covers"):
         (share / key).mkdir(parents=True, exist_ok=True)
     (tmp_path / "overrides").mkdir(exist_ok=True)
+    link_ocr_models(tmp_path / "ml-models")
     cfg: config.Config = {
         **base_cfg(),
         "database": changes.get("database") or pg.cfg_for(pg.current().database(tmp_path.resolve(), built))["database"],

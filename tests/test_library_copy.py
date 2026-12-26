@@ -1156,7 +1156,8 @@ def test_a_pipeline_file_without_a_stored_original_is_compared_as_measured_again
 
 @budget(load="db", seconds=10)
 def test_a_strip_copy_is_the_same_chapter_after_junk_and_takes_its_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")  # the real engine reads noise for seconds per block
+    # the real engine reads noise for seconds per block
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     world = CopyWorld(tmp_path, sources={"ranking": [BEST, "Src (EN)"], "download_timeout_hours": 24})
     world.kavita_series("Solo Leveling", layout="strip")
     world.manga_id = world.manga("Solo Leveling")

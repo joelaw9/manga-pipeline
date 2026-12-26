@@ -36,3 +36,7 @@ mutants/
 
 # per-machine image tools (config tools.*, relative = project root): binaries, never committed
 /tools/
+
+# Medium OCR ONNX models fetched into models/ for local pytest/CI (production reads <paths.ml_models>/ocr/)
+/models/PP-OCRv6_det_medium.onnx
+/models/PP-OCRv6_rec_medium.onnx

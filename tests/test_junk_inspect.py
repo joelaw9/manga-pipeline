@@ -23,7 +23,7 @@ from tests.world import cbz, logo_cbz
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     return Site(tmp_path, monkeypatch)
 
 

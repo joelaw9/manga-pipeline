@@ -21,7 +21,7 @@ from tests.world import credit_page, decide_junk
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     return make_world(tmp_path, monkeypatch)
 
 

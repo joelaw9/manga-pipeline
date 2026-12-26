@@ -332,7 +332,7 @@ class Recoverer:
             "ground": "own",
             "zone": "body",
             "reasons": [f"recovered for review ({source.kind})"],
-            "text": ocr.text(fitted.convert("RGB"), DEVICE),
+            "text": ocr.text(fitted.convert("RGB"), DEVICE, ocr.models_dir(self.cfg)),
             "wording": None,
             "unit_height": None,
             "chapters": 1,

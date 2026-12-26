@@ -24,7 +24,7 @@ BOX = ",".join(
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
-    monkeypatch.setattr(ocr, "text", lambda _im, _device: "")
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     s = Site(tmp_path, monkeypatch)
     s.download("Alpha", 2, inked_cbz(2, {1, 2}))
     run_part(s.cfg, intake)

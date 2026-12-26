@@ -203,7 +203,7 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> S
     def _ocr(ims: Sequence[Image.Image]) -> Sequence[str]:
         if not ims:
             return []
-        return ocr.texts(ims, junk_cfg["ocr_device"], junk_cfg["ocr_workers"])
+        return ocr.texts(ims, junk_cfg["ocr_device"], junk_cfg["ocr_workers"], ocr.models_dir(s.ctx.cfg))
 
     res = runner.run_chapter(
         seg,
