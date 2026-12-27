@@ -592,6 +592,17 @@ def _make_ocr_lines_fn(cfg: config.Config) -> subsplit.OcrLinesFn:
     return ocr_lines_fn
 
 
+def _make_ocr_boxes_fn(cfg: config.Config) -> Callable[[Image.Image], list[ocr.TextBox]]:
+    junk_cfg = cfg["junk"]
+    device = str(junk_cfg["ocr_device"])
+    model_dir = ocr.models_dir(cfg)
+
+    def ocr_boxes_fn(im: Image.Image) -> list[ocr.TextBox]:
+        return ocr.boxes(im, device, model_dir)
+
+    return ocr_boxes_fn
+
+
 def _make_staff_credits_fn(cfg: config.Config) -> subsplit.StaffCreditsFn:
     device = str(cfg["junk"]["ocr_device"])
 
@@ -649,14 +660,18 @@ def _run_options(
             def ml_retired_impl(sig: images.Signature) -> bool:
                 return decision_store.ml_retired_matching(ctx.conn, key, sig)
 
-            def has_open_question_impl(sig: str) -> bool:
-                return question_store.find_open(ctx.conn, key, "signature", sig) is not None
-
             ml_score_fn = ml_score_impl
             ml_retired_fn = ml_retired_impl
-            has_open_question_fn = has_open_question_impl
+
+    if with_semantic:
+
+        def has_open_question_impl(sig: str) -> bool:
+            return question_store.find_open(ctx.conn, key, "signature", sig) is not None
+
+        has_open_question_fn = has_open_question_impl
 
     ocr_lines_fn = _make_ocr_lines_fn(ctx.cfg) if with_semantic else None
+    ocr_boxes_fn = _make_ocr_boxes_fn(ctx.cfg) if with_semantic else None
     staff_credits_fn = _make_staff_credits_fn(ctx.cfg) if with_semantic else None
     inpaint_fn = inpaint.for_config(ctx.cfg) if with_semantic else None
     return runner.RunOptions(
@@ -686,6 +701,7 @@ def _run_options(
         ocr_lines_fn=ocr_lines_fn,
         staff_credits_fn=staff_credits_fn,
         inpaint_fn=inpaint_fn,
+        ocr_boxes_fn=ocr_boxes_fn,
     )
 
 

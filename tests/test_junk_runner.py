@@ -1478,3 +1478,151 @@ def test_an_undecided_piece_between_2_removed_mid_chapter_lines_stays(tmp_path: 
     assert _removed(res, (2000, 2020))
     assert _removed(res, (2045, 2065))
     assert not _removed(res, (2030, 2035)), "nobody judged the piece between the 2 lines"
+
+
+def _fake_inpaint_rgb(patch_rgb: np.ndarray, patch_mask: np.ndarray) -> np.ndarray:
+    out = patch_rgb.copy()
+    outside = patch_rgb[~patch_mask]
+    out[patch_mask] = np.round(outside.mean(axis=0)).astype(np.uint8) if outside.size else 0
+    return out
+
+
+def _stamp_words() -> ocr.WordLists:
+    return {
+        "keywords": ["read at", ".com", ".net", ".org", ".gg", ".io", ".me", "*scans"],
+        "weak": [".com", ".net", ".org", ".gg", ".io", ".me", "*scans"],
+        "paired": ["read at"],
+        "suppress": [],
+    }
+
+
+def _stamp_ev(text: str, height: int) -> propose.UnitEvidence:
+    return propose.UnitEvidence(
+        ocr_text=text,
+        wording=None,
+        unit_height=height,
+        text_hits=(".com",),
+        domain_hit=True,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+    )
+
+
+@budget(load="fs", seconds=1.5)
+@pytest.mark.parametrize("drop_ev", [False, True], ids=["with-ev", "body-ev-none"])
+def test_runner_ocr_stamps_reactive_resolves_contains_junk_and_audits(tmp_path: Path, *, drop_ev: bool):
+    """Reactive ocr_stamps resolves kept contains-junk units (even with ev=None) and emits null-decision audit rows."""
+    p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(1200, 600, seed=55))
+    seg = segment.segment_chapter([p1], [n1], [s1], layout="strip")
+    u = seg.units[0]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(40, "contains junk")], [(40, "signature", u["signature"], None)]), "s"
+    )
+    ev_map = {} if drop_ev else {u["id"]: _stamp_ev("asurascans.com", 1200)}
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence=ev_map,
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    scratch = tmp_path / "audit-scratch"
+    opts = _opts(write_nothing=False)._replace(
+        words=_stamp_words(),
+        audit_scratch_dir=scratch,
+        audit_folder_prefix="s1-1",
+        inpaint_fn=_fake_inpaint_rgb,
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert res.status == "done", res.reason
+    assert res.dossier is not None
+    assert res.edit is not None
+    assert any(op["op"] == "infill" for op in res.edit["ops"])
+    parents = [j for j in res.dossier.judged_units if j.nature == "contains junk"]
+    assert len(parents) == 1
+    assert parents[0].resolution is None
+    rules = [j for j in res.dossier.judged_units if j.determiner == "rule" and j.rule == "ocr_stamp:asura"]
+    assert len(rules) == 1
+    assert rules[0].decision_id is None
+    assert rules[0].resolution == "infilled"
+    assert len(res.dossier.infill_audits) == 1
+    assert res.dossier.infill_audits[0].decision_id is None
+
+
+@budget(load="fs", seconds=1.5)
+def test_runner_ocr_stamps_proactive_respects_ml_and_proposal_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Proactive ocr_stamps resolves tall unscored blocks and low-prob leaves, and skips gated proposals."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    # Tall strip block (>1600 px) — ML does not score it, proactive still resolves it cleanly.
+    p_tall, n_tall, s_tall = _save_page(tmp_path, "tall.png", _make_art(2400, 600, seed=61))
+    seg_tall = segment.segment_chapter([p_tall], [n_tall], [s_tall], layout="strip")
+    u_tall = seg_tall.units[0]
+    ev_tall = {u_tall["id"]: _stamp_ev("asurascans.com", 2400)}
+    scan_tall = runner.ScanChapterResult(
+        seg=seg_tall,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence=ev_tall,
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    base_opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    res_tall = runner.run_chapter(seg_tall, empty_dec, base_opts, scan=scan_tall)
+    assert res_tall.status == "done", res_tall.reason
+    assert res_tall.edit is not None
+    assert any(op["op"] == "infill" for op in res_tall.edit["ops"])
+
+    # When ocr_boxes_fn is None (junk sweep invariant), unit stays waiting with 0 ops.
+    res_none = runner.run_chapter(seg_tall, empty_dec, base_opts._replace(ocr_boxes_fn=None), scan=scan_tall)
+    assert res_none.status == "waiting"
+
+    # Scored leaf with prob >= 0.20 must NOT be resolved proactively.
+    res_hi = runner.run_chapter(
+        seg_tall,
+        empty_dec,
+        base_opts._replace(ml_score_fn=lambda _inp: ml_scorer.Score(0.95, "keep")),
+        scan=scan_tall,
+    )
+    # Note: tall non-page_end block (>1600) is unscored so test high prob on a <=1600 leaf.
+    assert res_hi.status == "done"
+    p_leaf, n_leaf, s_leaf = _save_page(tmp_path, "leaf.png", _make_art(1000, 600, seed=62))
+    seg_leaf = segment.segment_chapter([p_leaf], [n_leaf], [s_leaf], layout="pages")
+    u_leaf = seg_leaf.units[0]
+    scan_leaf = runner.ScanChapterResult(
+        seg=seg_leaf,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_leaf["id"]: _stamp_ev("asurascans.com", 1000)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    assert runner.run_chapter(seg_leaf, empty_dec, base_opts, scan=scan_leaf).status == "done"
+    assert (
+        runner.run_chapter(
+            seg_leaf,
+            empty_dec,
+            base_opts._replace(ml_score_fn=lambda _inp: ml_scorer.Score(0.50, "keep")),
+            scan=scan_leaf,
+        ).status
+        == "waiting"
+    )
+    assert (
+        runner.run_chapter(
+            seg_leaf,
+            empty_dec,
+            base_opts._replace(has_open_question_fn=lambda _sig: True),
+            scan=scan_leaf,
+        ).status
+        == "waiting"
+    )

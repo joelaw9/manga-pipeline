@@ -9,6 +9,7 @@ proportional mapping between canvas rows and native page coordinates (matching `
 chapters.
 """
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -17,7 +18,7 @@ from typing import Literal, NamedTuple, TypedDict
 
 from PIL import Image
 
-from manga_pipeline import strip
+from manga_pipeline import images, strip
 
 END_ZONE_PAGES = 3  # pages layout: first and last N content pages forming the end zones (halved when <= 6)
 STRIP_END_ZONE_PX = 8000  # strip layout: end zone depth from each end, normalized to 1,000 px width (Open Point 14)
@@ -66,6 +67,14 @@ class PageSpan(TypedDict):
     page: int
     y0: int
     y1: int
+
+
+class PageBox(NamedTuple):
+    """A canvas box projected onto 1 content page (`pos` in `cv.pages`, archive `page`, native `box`)."""
+
+    pos: int
+    page: int
+    box: images.Box
 
 
 class EndZones(NamedTuple):
@@ -230,6 +239,30 @@ def to_page_spans(cv: Canvas, start: int, end: int) -> list[PageSpan]:
         y1 = max(y0 + 1, min(p["h"], y1))
         spans.append({"page": p["page"], "y0": y0, "y1": y1})
     return spans
+
+
+def box_to_pages(cv: Canvas, box: images.Box, *, min_share: float = 0.2) -> list[PageBox]:
+    """Project a canvas box `(x0, y0, x1, y1)` onto native page boxes, dropping slivers under `min_share`."""
+    x0, y0, x1, y1 = box
+    box_h = y1 - y0
+    if box_h <= 0 or x1 <= x0 or cv.width <= 0:
+        return []
+    out: list[PageBox] = []
+    for pos, p in enumerate(cv.pages):
+        if p["th"] <= 0:
+            continue
+        a, b = max(y0, p["top"]), min(y1, p["top"] + p["th"])
+        if b <= a or (min_share > 0.0 and (b - a) < min_share * box_h):
+            continue
+        sx, sy = p["w"] / cv.width, p["h"] / p["th"]
+        native: images.Box = (
+            max(0, math.floor(x0 * sx)),
+            max(0, math.floor((a - p["top"]) * sy)),
+            min(p["w"], math.ceil(x1 * sx)),
+            min(p["h"], math.ceil((b - p["top"]) * sy)),
+        )
+        out.append(PageBox(pos, p["page"], native))
+    return out
 
 
 def merge_spans(spans: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
