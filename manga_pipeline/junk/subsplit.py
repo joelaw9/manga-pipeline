@@ -1,14 +1,17 @@
 """Proposal-time edge sub-splitting of glued junk banners (SPEC "Junk decisions", Questions & proposals).
 
-When deterministic rounds converge with undecided end-zone proposals still open, `find_subsplit` checks whether a
-strong horizontal edge seam (`gutter` or `break+border`) isolates a re-proposable junk signal strictly on the outer
-side of the seam (with no straddling OCR line, no junk signal in the remainder edge band, no Korean staff credit over
-the banner, and both sides remaining outside `zone == "body"`).
+When deterministic rounds converge with undecided end-zone proposals still open (or, on `pages` layout, prefilter-
+passing end-zone units and unresolved `contains junk` units), `find_subsplit` checks whether a strong horizontal edge
+seam (`gutter`, `break+border`, or on `pages` pure `border` >= `MIN_PURE_BORDER_SCORE`) isolates a re-proposable junk
+signal strictly on the outer side of the seam (with no straddling OCR line, no junk signal in the remainder edge band,
+no Korean staff credit over the banner, and both sides remaining outside `zone == "body"`).
 """
 
+import re
 from collections.abc import Callable, Sequence
 from typing import Literal, NamedTuple
 
+import numpy as np
 from PIL import Image
 
 from manga_pipeline import strip
@@ -28,11 +31,21 @@ KNOWN_HEIGHT_RATIO = 1.3  # unit must be >= 1.3x a stored junk wording's height 
 KNOWN_BANNER_TOLERANCE = 0.25  # banner height within +-25% of stored junk wording height
 MIN_UNIT_PX = 200  # px at ocr.WIDTH (1000): smaller units are never sub-split
 MIN_BANNER_PX = 30  # px at ocr.WIDTH: minimum isolated banner height
-MAX_BANNER_PX = 1200  # px at ocr.WIDTH: maximum isolated banner height
+MAX_BANNER_PX = 1200  # px at ocr.WIDTH: maximum isolated banner height on `strip`
 MIN_REMAINDER_PX = 80  # px at ocr.WIDTH: minimum remainder height
-MAX_BANNER_SHARE = 0.65  # banner may take at most 65% of the scanned unit's height
-EDGE_OCR_PX = 1400  # px at ocr.WIDTH: edge-band height read by primary OCR line detector
+MAX_BANNER_SHARE = 0.65  # banner may take at most 65% of the scanned unit's height on `strip`
+EDGE_OCR_PX = 1400  # px at ocr.WIDTH: edge-band height read by primary OCR line detector on `strip`
+PAGES_MAX_BANNER_PX = 1600  # px at ocr.WIDTH: maximum isolated banner height on `pages`
+PAGES_MAX_BANNER_SHARE = 0.88  # banner may take at most 88% of the scanned unit's height on `pages`
+PAGES_EDGE_OCR_PX = 1800  # px at ocr.WIDTH: edge-band height read by primary OCR line detector on `pages`
+PAGES_PURE_BANNER_MAX_PX = 250  # px at ocr.WIDTH: max stamp-only banner height on `pages`
+MIN_PURE_BORDER_SCORE = 0.60  # minimum `edges` border score accepted as a pure `border` seam on `pages`
+PLAIN_REMAINDER_MAX = 0.94  # reject textless remainders at or above this plain fraction on `pages`
 STRADDLE_PAD_PX = 2  # px tolerance on a line straddling the seam row
+MAX_COMPACT_STAMP_CHARS = 70  # max normalized length of a 1- or 2-line compact watermark stamp
+STAMP_LINE_GAP_MIN = -4  # px: min vertical gap between prefix line bottom and stamp line top
+STAMP_LINE_GAP_RATIO = 1.2  # max vertical gap as a multiple of max line height
+DEDUP_OVERLAP_RATIO = 0.5  # vertical overlap ratio to treat equal normalized lines as tile duplicates
 
 # Single-word keywords that frequently occur in story dialogue (Pass 1 keyword census: 30/64 strip/content hits).
 DIALOGUE_KEYWORDS: frozenset[str] = frozenset(
@@ -68,6 +81,27 @@ SAFE_URL_DOMAINS: frozenset[str] = frozenset(
     }
 )
 
+_DISCORD_HOSTS: tuple[str, ...] = ("discord.com", "discord.gg", "discordapp.com", "discordapp.net", "dsc.gg")
+_STAMP_PREFIX_ONLY_RE = re.compile(
+    r"^[\W_]*(?:please\s+)?(?:you\s+can\s+)?read"
+    r"(?:\s+(?:this\s+series|the\s+chapter))?(?:\s+(?:early|only))?(?:\s+(?:on|at))?:?[\W_]*$",
+    re.IGNORECASE,
+)
+_STAMP_1LINE_RE = re.compile(
+    r"^(?:[\W_]*(?:please\s+)?(?:you\s+can\s+)?(?:read\s+(?:this\s+series\s+|the\s+chapter\s+)?"
+    r"(?:early\s+|only\s+)?(?:on|at):?\s*)?"
+    r"(?:https?://)?(?:www\.)?[a-z0-9-]{2,}\.(?:com|net|org|io|ink|xyz|gg|me|to|top|site|co)(?:/\S*)?[\W_]*|"
+    r"[\W_]*(?:please\s+)?(?:read\s+(?:only\s+)?(?:on|at):?\s*)?[a-z0-9-]+\s+scans[\W_]*|"
+    r"[\W_]*(?:on|at)\s+[a-z0-9-]+\s+scans[\W_]*|"
+    r"[\W_]*[a-z0-9-]+scans[\W_]*)$",
+    re.IGNORECASE,
+)
+_STAMP_TARGET_DOMAIN_RE = re.compile(
+    r"(?<![a-z0-9-@])(?:https?://)?(?:www\.)?([a-z0-9-]{2,}\.(?:com|net|org|io|ink|xyz|gg|me|to|top|site|co))(?![a-z0-9-])",
+    re.IGNORECASE,
+)
+_STAMP_TARGET_SCANS_RE = re.compile(r"\b[a-z0-9-]+(?:\s+scans|scans)\b", re.IGNORECASE)
+
 type OcrLinesFn = Callable[[Image.Image], list[ocr.Line]]
 type StaffCreditsFn = Callable[
     [canvas.Canvas, tuple[int, int], dict[str, Image.Image]],
@@ -83,6 +117,8 @@ class SubsplitCandidate(NamedTuple):
     banner_rows: tuple[int, int]
     reason: str
     seam_kind: str
+    remainder_rows: tuple[int, int]
+    remainder_clean: bool
 
 
 class SubsplitContext(NamedTuple):
@@ -103,11 +139,18 @@ class _SeamCandidate(NamedTuple):
     split_row: int
     banner_rows: tuple[int, int]
     rem_rows: tuple[int, int]
+    seam_span: tuple[int, int]
     banner_nh: int
     seam_kind: str
     tier: int
     secondary_a: int
     secondary_b: float
+
+
+def _layout_caps(layout: str) -> tuple[int, float, int]:
+    if layout == "pages":
+        return PAGES_MAX_BANNER_PX, PAGES_MAX_BANNER_SHARE, PAGES_EDGE_OCR_PX
+    return MAX_BANNER_PX, MAX_BANNER_SHARE, EDGE_OCR_PX
 
 
 def strong_non_dialogue_keywords(text: str, words: ocr.WordLists) -> list[str]:
@@ -129,11 +172,104 @@ def has_non_safe_url(text: str) -> bool:
     return False
 
 
-def _passes_prefilter(
+def _has_weak_non_dialogue_hit(text: str, words: ocr.WordLists) -> bool:
+    weak_set = {ocr.normalize(w) for w in words["weak"]}
+    if not weak_set:
+        return False
+    hits = ocr.text_hits(text, ocr.MAX_WEAK_PX, words)
+    return any((nh := ocr.normalize(h)) in weak_set and nh not in DIALOGUE_KEYWORDS for h in hits)
+
+
+def _is_excluded_stamp_host(host: str) -> bool:
+    low = host.lower()
+    if any(low == d or low.endswith("." + d) for d in SAFE_URL_DOMAINS):
+        return True
+    if any(low == d or low.endswith("." + d) for d in _DISCORD_HOSTS):
+        return True
+    return low.startswith(("discord.", "dsc."))
+
+
+def _has_stamp_target(norm: str) -> bool:
+    if any(not _is_excluded_stamp_host(m.group(1)) for m in _STAMP_TARGET_DOMAIN_RE.finditer(norm)):
+        return True
+    return bool(_STAMP_TARGET_SCANS_RE.search(norm)) and "discord" not in norm
+
+
+def _is_compact_stamp_1line(norm: str) -> bool:
+    if not norm or len(norm) > MAX_COMPACT_STAMP_CHARS:
+        return False
+    if "discord" in norm or "dsc.gg" in norm:
+        return False
+    return bool(_STAMP_1LINE_RE.match(norm)) and _has_stamp_target(norm)
+
+
+def _dedup_lines(lines: Sequence[ocr.Line]) -> list[ocr.Line]:
+    kept: list[ocr.Line] = []
+    kept_norms: list[str] = []
+    for line in lines:
+        ltop, lbot, txt = line
+        norm = ocr.normalize(txt)
+        if not norm:
+            continue
+        is_dup = False
+        for (ktop, kbot, _), knorm in zip(kept, kept_norms, strict=True):
+            if knorm != norm:
+                continue
+            ov = min(lbot, kbot) - max(ltop, ktop)
+            min_h = max(1, min(lbot - ltop, kbot - ktop))
+            if ov > DEDUP_OVERLAP_RATIO * min_h:
+                is_dup = True
+                break
+        if not is_dup:
+            kept.append(line)
+            kept_norms.append(norm)
+    return kept
+
+
+def split_compact_stamps(lines: Sequence[ocr.Line]) -> tuple[list[ocr.Line], list[ocr.Line]]:
+    """Deduplicate tile-overlap lines and split compact 1- or 2-line corner watermarks from non-stamp lines."""
+    deduped = _dedup_lines(lines)
+    n = len(deduped)
+    norms = [ocr.normalize(txt) for _, _, txt in deduped]
+    is_stamp = [False] * n
+
+    # Pair any prefix line i with the closest unused domain/*scans line j inside the vertical gap window.
+    for i in range(n):
+        if is_stamp[i] or not _STAMP_PREFIX_ONLY_RE.match(norms[i]):
+            continue
+        itop, ibot, _ = deduped[i]
+        best_j: int | None = None
+        best_gap = float("inf")
+        for j in range(n):
+            if j == i or is_stamp[j] or not _has_stamp_target(norms[j]):
+                continue
+            jtop, jbot, _ = deduped[j]
+            gap = jtop - ibot
+            max_h = max(1, ibot - itop, jbot - jtop)
+            if not (STAMP_LINE_GAP_MIN <= gap <= max_h * STAMP_LINE_GAP_RATIO):
+                continue
+            if _is_compact_stamp_1line(f"{norms[i]} {norms[j]}") and abs(gap) < best_gap:
+                best_gap = abs(gap)
+                best_j = j
+        if best_j is not None:
+            is_stamp[i] = True
+            is_stamp[best_j] = True
+
+    for i in range(n):
+        if not is_stamp[i] and _is_compact_stamp_1line(norms[i]):
+            is_stamp[i] = True
+
+    stamps = [deduped[k] for k in range(n) if is_stamp[k]]
+    non_stamps = [deduped[k] for k in range(n) if not is_stamp[k]]
+    return stamps, non_stamps
+
+
+def passes_prefilter(
     ctx: SubsplitContext,
     unit_nh: int,
     ev: propose.UnitEvidence | None,
 ) -> tuple[bool, int | None]:
+    """Return `(qualifies, known_junk_height)` for whether `ev` warrants edge-seam inspection."""
     if unit_nh < MIN_UNIT_PX or ev is None or not ev.ocr_text or ocr.is_suppressed(ev.ocr_text, ctx.words):
         return False, None
     known_h = ctx.decisions.known_junk_wording_height(ev.wording) if ev.wording is not None else None
@@ -146,6 +282,8 @@ def _passes_prefilter(
         or has_non_safe_url(ev.ocr_text)
     ):
         return True, known_h
+    if ctx.cv.layout == "pages" and _has_weak_non_dialogue_hit(ev.ocr_text, ctx.words):
+        return True, known_h
     return False, known_h
 
 
@@ -157,48 +295,46 @@ def _seam_to_candidate(
 ) -> _SeamCandidate | None:
     kinds = seam["kinds"]
     is_gutter = "gutter" in kinds
-    if not is_gutter and not ("break" in kinds and "border" in kinds):
+    is_break_border = "break" in kinds and "border" in kinds
+    is_pure_border = cv.layout == "pages" and "border" in kinds and seam["score"] >= MIN_PURE_BORDER_SCORE
+    if not (is_gutter or is_break_border or is_pure_border):
         return None
     u0, u1 = scan_rows
     unit_h = u1 - u0
     if is_gutter:
         split_row = (seam["start"] + seam["end"]) // 2
-        if side == "top":
-            banner_rows = (u0, seam["start"])
-            rem_rows = (seam["end"], u1)
-        else:
-            banner_rows = (seam["end"], u1)
-            rem_rows = (u0, seam["start"])
+        seam_span = (seam["start"], seam["end"])
+        banner_rows = (u0, seam["start"]) if side == "top" else (seam["end"], u1)
+        rem_rows = (seam["end"], u1) if side == "top" else (u0, seam["start"])
         seam_kind = "gutter"
     else:
         split_row = seam["row"]
-        if side == "top":
-            banner_rows = (u0, split_row)
-            rem_rows = (split_row, u1)
-        else:
-            banner_rows = (split_row, u1)
-            rem_rows = (u0, split_row)
-        seam_kind = "break+border"
+        seam_span = (split_row, split_row)
+        banner_rows = (u0, split_row) if side == "top" else (split_row, u1)
+        rem_rows = (split_row, u1) if side == "top" else (u0, split_row)
+        seam_kind = "break+border" if is_break_border else "border"
     b_h = banner_rows[1] - banner_rows[0]
     r_h = rem_rows[1] - rem_rows[0]
     if b_h <= 0 or r_h <= 0:
         return None
+    max_banner_px, max_banner_share, _ = _layout_caps(cv.layout)
     banner_nh = propose.norm_height(b_h, cv.width)
     rem_nh = propose.norm_height(r_h, cv.width)
-    if not (MIN_BANNER_PX <= banner_nh <= MAX_BANNER_PX):
+    if not (MIN_BANNER_PX <= banner_nh <= max_banner_px):
         return None
-    if rem_nh < MIN_REMAINDER_PX or b_h / unit_h > MAX_BANNER_SHARE:
+    if rem_nh < MIN_REMAINDER_PX or b_h / unit_h > max_banner_share:
         return None
     if canvas.zone_of(cv, *banner_rows) == "body" or canvas.zone_of(cv, *rem_rows) == "body":
         return None
     rk = seams.strength(seam)
-    return _SeamCandidate(side, split_row, banner_rows, rem_rows, banner_nh, seam_kind, rk[0], rk[1], rk[2])
+    return _SeamCandidate(side, split_row, banner_rows, rem_rows, seam_span, banner_nh, seam_kind, rk[0], rk[1], rk[2])
 
 
 def _edge_seams(ctx: SubsplitContext, scan_rows: tuple[int, int]) -> list[_SeamCandidate]:
     u0, u1 = scan_rows
     unit_h = u1 - u0
-    max_banner_rows = min(round(MAX_BANNER_PX * ctx.cv.width / ocr.WIDTH), int(unit_h * MAX_BANNER_SHARE))
+    max_banner_px, max_banner_share, _ = _layout_caps(ctx.cv.layout)
+    max_banner_rows = min(round(max_banner_px * ctx.cv.width / ocr.WIDTH), int(unit_h * max_banner_share))
     pad = max(ctx.canvas_seams.void_min, 2 * strip.SEAM_ROWS, edges.SEP + 1)
     top_end = min(u1, u0 + max_banner_rows + pad)
     bot_start = max(u0, u1 - max_banner_rows - pad)
@@ -216,7 +352,9 @@ def _edge_seams(ctx: SubsplitContext, scan_rows: tuple[int, int]) -> list[_SeamC
         lit_side: Literal["top", "bottom"] = "top" if side == "top" else "bottom"
         gutter_spans = [(s["start"], s["end"]) for s in found if "gutter" in s["kinds"]]
         for s in found:
-            if "gutter" not in s["kinds"] and any(gs <= s["row"] <= ge for gs, ge in gutter_spans):
+            if "gutter" not in s["kinds"] and any(
+                (gs < s["row"] < ge if ctx.cv.layout == "pages" else gs <= s["row"] <= ge) for gs, ge in gutter_spans
+            ):
                 continue
             cand = _seam_to_candidate(ctx.cv, scan_rows, s, lit_side)
             if cand is None or (cand.side, cand.split_row) in seen:
@@ -231,8 +369,21 @@ def _read_band(ctx: SubsplitContext, lo: int, hi: int) -> list[ocr.Line]:
     return [(lo + a, lo + b, txt) for a, b, txt in ctx.ocr_lines_fn(im)]
 
 
+def _plain_frac(ctx: SubsplitContext, rows: tuple[int, int]) -> float:
+    im = canvas.render_rows(ctx.cv, rows[0], rows[1], ctx.render_cache)
+    return auto_rules.band_metrics(np.asarray(im.convert("RGB"), dtype=np.uint8))["plain_frac"]
+
+
 def _height_within_tol(banner_nh: int, known_h: int) -> bool:
     return known_h > 0 and abs(banner_nh - known_h) / known_h <= KNOWN_BANNER_TOLERANCE
+
+
+def _matches_known_wording(ctx: SubsplitContext, text: str, banner_nh: int) -> bool:
+    bw = keys.wording_key(text)
+    if bw is None:
+        return False
+    bkh = ctx.decisions.known_junk_wording_height(bw)
+    return bkh is not None and _height_within_tol(banner_nh, bkh)
 
 
 def _banner_reason(ctx: SubsplitContext, banner_text: str, banner_nh: int) -> str | None:
@@ -246,11 +397,61 @@ def _banner_reason(ctx: SubsplitContext, banner_text: str, banner_nh: int) -> st
         and bool(ocr.text_hits(banner_text, banner_nh, ctx.words))
     ):
         return "url_keyword"
-    bw = keys.wording_key(banner_text)
-    if (
-        bw is not None
-        and (bkh := ctx.decisions.known_junk_wording_height(bw)) is not None
-        and _height_within_tol(banner_nh, bkh)
+    if _matches_known_wording(ctx, banner_text, banner_nh):
+        return "known_wording"
+    return None
+
+
+def _has_paired_in_text(text: str, words: ocr.WordLists) -> bool:
+    paired_set = {ocr.normalize(p) for p in words["paired"]}
+    if not paired_set:
+        return False
+    unpaired: ocr.WordLists = {
+        "keywords": words["keywords"],
+        "weak": words["weak"],
+        "paired": [],
+        "suppress": words["suppress"],
+    }
+    return any(ocr.normalize(h) in paired_set for h in ocr.text_hits(text, ocr.MAX_WEAK_PX + 1, unpaired))
+
+
+def _pages_banner_reason(
+    ctx: SubsplitContext,
+    cand: _SeamCandidate,
+    banner_text: str,
+    b_non_stamps: Sequence[ocr.Line],
+) -> str | None:
+    if not b_non_stamps:
+        if cand.banner_nh > PAGES_PURE_BANNER_MAX_PX:
+            return None
+        if _plain_frac(ctx, cand.banner_rows) < auto_rules.BAND_JUNK_PLAIN_MIN:
+            return None
+        if strong_non_dialogue_keywords(banner_text, ctx.words):
+            return "strong_keyword"
+        if auto_rules.matches_junk_domain(banner_text, ctx.domains):
+            return "junk_domain"
+        has_url_or_scans = has_non_safe_url(banner_text) or any(
+            ocr.normalize(h) == "*scans" for h in ocr.text_hits(banner_text, ocr.MAX_WEAK_PX, ctx.words)
+        )
+        if (
+            cand.banner_nh <= ocr.MAX_WEAK_PX
+            and has_url_or_scans
+            and bool(ocr.text_hits(banner_text, cand.banner_nh, ctx.words))
+        ):
+            return "url_keyword"
+        if _matches_known_wording(ctx, banner_text, cand.banner_nh):
+            return "known_wording"
+        return None
+
+    non_stamp_text = "\n".join(txt for _, _, txt in b_non_stamps)
+    if strong_non_dialogue_keywords(non_stamp_text, ctx.words) or (
+        strong_non_dialogue_keywords(banner_text, ctx.words) and _has_paired_in_text(non_stamp_text, ctx.words)
+    ):
+        return "strong_keyword"
+    if auto_rules.matches_junk_domain(non_stamp_text, ctx.domains):
+        return "junk_domain"
+    if _matches_known_wording(ctx, non_stamp_text, cand.banner_nh) or _matches_known_wording(
+        ctx, banner_text, cand.banner_nh
     ):
         return "known_wording"
     return None
@@ -272,30 +473,54 @@ def _isolate_candidate(
     ctx: SubsplitContext,
     cand: _SeamCandidate,
     band_lines: Sequence[ocr.Line],
-) -> str | None:
-    if any(ltop + STRADDLE_PAD_PX < cand.split_row < lbot - STRADDLE_PAD_PX for ltop, lbot, _ in band_lines):
+    band_span: tuple[int, int],
+) -> tuple[str, bool] | None:
+    gs, ge = cand.seam_span
+    if any(ltop + STRADDLE_PAD_PX < gs and lbot - STRADDLE_PAD_PX > ge for ltop, lbot, _ in band_lines):
         return None
-    banner_lines: list[str] = []
-    rem_lines: list[str] = []
-    for ltop, lbot, txt in band_lines:
-        mid = (ltop + lbot) / 2
-        in_banner = mid < cand.split_row if cand.side == "top" else mid >= cand.split_row
-        if in_banner:
-            banner_lines.append(txt)
+    banner_tuples: list[ocr.Line] = []
+    rem_tuples: list[ocr.Line] = []
+    for line in band_lines:
+        mid = (line[0] + line[1]) / 2
+        if mid < cand.split_row if cand.side == "top" else mid >= cand.split_row:
+            banner_tuples.append(line)
         else:
-            rem_lines.append(txt)
-    if not banner_lines:
+            rem_tuples.append(line)
+    if not banner_tuples:
         return None
-    banner_text = "\n".join(banner_lines)
+    banner_text = "\n".join(txt for _, _, txt in banner_tuples)
     if ocr.is_suppressed(banner_text, ctx.words):
         return None
-    reason = _banner_reason(ctx, banner_text, cand.banner_nh)
+
+    if ctx.cv.layout != "pages":
+        reason = _banner_reason(ctx, banner_text, cand.banner_nh)
+        if reason is None:
+            return None
+        rem_lines = [txt for _, _, txt in rem_tuples]
+        rem_text = "\n".join(rem_lines)
+        if any(_text_has_junk_signal(ctx, txt) for txt in rem_lines) or (
+            rem_text and _text_has_junk_signal(ctx, rem_text)
+        ):
+            return None
+        return reason, False
+
+    _, b_non_stamps = split_compact_stamps(banner_tuples)
+    reason = _pages_banner_reason(ctx, cand, banner_text, b_non_stamps)
     if reason is None:
         return None
-    rem_text = "\n".join(rem_lines)
-    if any(_text_has_junk_signal(ctx, txt) for txt in rem_lines) or (rem_text and _text_has_junk_signal(ctx, rem_text)):
+    r_stamps, r_non_stamps = split_compact_stamps(rem_tuples)
+    r_non_stamp_lines = [txt for _, _, txt in r_non_stamps]
+    r_non_stamp_text = "\n".join(r_non_stamp_lines)
+    if any(_text_has_junk_signal(ctx, txt) for txt in r_non_stamp_lines) or (
+        r_non_stamp_text and _text_has_junk_signal(ctx, r_non_stamp_text)
+    ):
         return None
-    return reason
+    if not r_non_stamps:
+        if r_stamps or _plain_frac(ctx, cand.rem_rows) >= PLAIN_REMAINDER_MAX:
+            return None
+    band_lo, band_hi = band_span
+    remainder_clean = (not r_stamps) and (band_lo <= cand.rem_rows[0] and band_hi >= cand.rem_rows[1])
+    return reason, remainder_clean
 
 
 def _rank_key(
@@ -316,34 +541,49 @@ def find_subsplit(
     """Return the top-ranked verified edge banner split for `scan_rows`, or None."""
     u0, u1 = scan_rows
     unit_nh = propose.norm_height(u1 - u0, ctx.cv.width)
-    ok, known_h = _passes_prefilter(ctx, unit_nh, ev)
+    ok, known_h = passes_prefilter(ctx, unit_nh, ev)
     if not ok:
         return None
     candidates = _edge_seams(ctx, scan_rows)
     if not candidates:
         return None
 
-    ocr_band_rows = round(EDGE_OCR_PX * ctx.cv.width / ocr.WIDTH)
+    _, _, edge_ocr_px = _layout_caps(ctx.cv.layout)
+    ocr_band_rows = round(edge_ocr_px * ctx.cv.width / ocr.WIDTH)
     has_top = any(c.side == "top" for c in candidates)
     has_bot = any(c.side == "bottom" for c in candidates)
+    top_span = (u0, min(u1, u0 + ocr_band_rows))
+    bot_span = (max(u0, u1 - ocr_band_rows), u1)
     if u1 - u0 <= ocr_band_rows and has_top and has_bot:
         shared_lines = _read_band(ctx, u0, u1)
         top_lines = shared_lines
         bot_lines = shared_lines
+        top_span = (u0, u1)
+        bot_span = (u0, u1)
     else:
-        top_lines = _read_band(ctx, u0, min(u1, u0 + ocr_band_rows)) if has_top else []
-        bot_lines = _read_band(ctx, max(u0, u1 - ocr_band_rows), u1) if has_bot else []
+        top_lines = _read_band(ctx, *top_span) if has_top else []
+        bot_lines = _read_band(ctx, *bot_span) if has_bot else []
 
     passing: list[tuple[tuple[int, int, int, int, float, int], SubsplitCandidate]] = []
     for cand in candidates:
         lines_for_side = top_lines if cand.side == "top" else bot_lines
-        reason = _isolate_candidate(ctx, cand, lines_for_side)
-        if reason is None:
+        span_for_side = top_span if cand.side == "top" else bot_span
+        isolated = _isolate_candidate(ctx, cand, lines_for_side, span_for_side)
+        if isolated is None:
             continue
+        reason, remainder_clean = isolated
         passing.append(
             (
                 _rank_key(cand, known_h),
-                SubsplitCandidate(cand.split_row, cand.side, cand.banner_rows, reason, cand.seam_kind),
+                SubsplitCandidate(
+                    cand.split_row,
+                    cand.side,
+                    cand.banner_rows,
+                    reason,
+                    cand.seam_kind,
+                    cand.rem_rows,
+                    remainder_clean,
+                ),
             )
         )
     if not passing:
