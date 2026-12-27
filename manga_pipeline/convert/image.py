@@ -13,8 +13,9 @@ Gray, tinted and gray-mark pages encode 4:0:0 (scored against the gray version);
 chroma; a colour JPEG the plan marked jpeg_feed is fed to avifenc as is. The lossless path grays gray and gray-mark
 JPEG / PNG pages (a JPEG only when jpegtran can: jpeg_gray), and of a rendered chapter's PNGs only the gray ones; a
 lossless WebP passes through.
-Blanks (the plan's edits["blank"]: logos and badges) make a chapter render, so both its outcomes store them:
-blank_pages writes each blanked page as a PNG, which sources() puts in place of the page for the render.
+Blanks (the plan's edits["blank"]: logos and badges) and lifts (edits["lift"]: site marks) make a chapter render, so
+both its outcomes store them: paint_pages writes each such page as a PNG, which sources() puts in place of the page for
+the render.
 
 Work files go to the work folder the caller gives (inside the chapter's scratch folder), never elsewhere.
 """
@@ -33,7 +34,7 @@ import numpy as np
 from PIL import Image
 
 from manga_pipeline import archive, images, strip
-from manga_pipeline.convert import covers, pages, plan, tools, vship
+from manga_pipeline.convert import covers, pages, plan, site_marks, tools, vship
 
 AVIF_QUALITY = 80  # the uncalibrated quality, and the ceiling (SPEC "Calibration")
 RETRY_QUALITY = 90  # a page under the floor is encoded once more at this
@@ -501,8 +502,8 @@ def _run_all(pool: Executor, tasks: Sequence[LosslessJob]) -> list[LosslessPage]
 def reshape_kind(edits: plan.PlannedEdits) -> str:
     """Return a rendered chapter's reshape: restitch (a strip), split (stitched, re-sliced), rejoin (crops, joins).
 
-    blank when blanks alone render it; decode when no edit renders (rendered for a JPEG XL page: its pages decoded
-    whole).
+    blank when only blanks, with or without lifts, render it; lift when lifts alone do; decode when no edit renders
+    (rendered for a JPEG XL page: its pages decoded whole).
     """
     if not plan.edit_renders(edits):
         return "decode"
@@ -510,44 +511,46 @@ def reshape_kind(edits: plan.PlannedEdits) -> str:
         return "restitch"
     if edits["split"]:
         return "split"
-    return "rejoin" if edits["crop"] or edits["join"] else "blank"
+    if edits["crop"] or edits["join"]:
+        return "rejoin"
+    return "blank" if edits["blank"] else "lift"
 
 
-def blank_pages(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> dict[str, Path]:
-    """Apply the plan's blanks: {page name: its blanked PNG in out_dir}, alpha kept ({} when it has none).
+def paint_pages(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> dict[str, Path]:
+    """Apply the plan's lifts and blanks: {page name: its painted PNG in out_dir}, alpha kept ({} when it has none).
 
-    A page's entries are painted in the plan's order into 1 PNG.
+    A page's lifts, then its blanks in the plan's order, go into 1 PNG.
     """
-    by_page: dict[str, list[plan.PlannedBlank]] = {}
-    for b in chapter_plan.edits["blank"]:
-        by_page.setdefault(b["page"], []).append(b)
+    lifts, blanks = chapter_plan.edits["lift"], chapter_plan.edits["blank"]
     out: dict[str, Path] = {}
-    for name, entries in by_page.items():
+    for name in dict.fromkeys([one.page for one in lifts] + [b["page"] for b in blanks]):
         im, alpha = images.open_image(Path(x_dir) / name)
         a = np.asarray(im.convert("RGB"))
-        for b in entries:
+        for one in (one for one in lifts if one.page == name):
+            a = site_marks.lift(a, one)
+        for b in (b for b in blanks if b["page"] == name):
             a = images.paint_blank(a, b["box"], b["fill"], b["mask"], flat=b["flat"])
-        blanked = Image.fromarray(a)
+        painted = Image.fromarray(a)
         if alpha:
-            blanked.putalpha(im.getchannel("A"))
+            painted.putalpha(im.getchannel("A"))
         Path(out_dir).mkdir(parents=True, exist_ok=True)
         path = Path(out_dir) / (Path(name).stem + ".png")
-        images.save_png(blanked, path)
+        images.save_png(painted, path)
         out[name] = path
     return out
 
 
-def sources(chapter_plan: plan.ChapterPlan, x_dir: Path, blanked: Mapping[str, Path], out_dir: Path) -> Path:
+def sources(chapter_plan: plan.ChapterPlan, x_dir: Path, painted: Mapping[str, Path], out_dir: Path) -> Path:
     """Return the folder a render reads the pages from.
 
-    x_dir, or (with blanks) out_dir holding every kept page under its own name, a blanked one as its blanked PNG (pages
+    x_dir, or (with painted pages) out_dir holding every kept page under its own name, a painted one as its PNG (pages
     are decoded by content, not by extension).
     """
-    if not blanked:
+    if not painted:
         return Path(x_dir)
     Path(out_dir).mkdir(parents=True)
     for q in chapter_plan.kept():
-        shutil.copyfile(blanked.get(q["name"], Path(x_dir) / q["name"]), Path(out_dir) / q["name"])
+        shutil.copyfile(painted.get(q["name"], Path(x_dir) / q["name"]), Path(out_dir) / q["name"])
     return Path(out_dir)
 
 
@@ -561,18 +564,17 @@ def render(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> list[P
 class PageFiles:
     """A chapter's page sources.
 
-    Its extracted download, the plan's rendered PNGs (in order, made from the blanked sources; [] when it renders
-    nothing) and its blanked PNGs (blank_pages: {page name: blanked PNG}).
+    Its extracted download and the plan's rendered PNGs (in order, made from the painted sources; [] when it renders
+    nothing).
     """
 
     extracted: Path
     rendered: list[Path]
-    blanked: dict[str, Path]
 
     @classmethod
-    def of(cls, extracted: Path, rendered: Iterable[Path], blanked: Mapping[str, Path]) -> Self:
-        """Build the PageFiles of the folder, rendered paths and blanked mapping as the plan's steps give them."""
-        return cls(Path(extracted), [Path(p) for p in rendered], {name: Path(p) for name, p in blanked.items()})
+    def of(cls, extracted: Path, rendered: Iterable[Path]) -> Self:
+        """Build the PageFiles of the folder and rendered paths as the plan's steps give them."""
+        return cls(Path(extracted), [Path(p) for p in rendered])
 
     def original(self, name: str) -> Path:
         """Return the page as downloaded."""
@@ -696,7 +698,7 @@ class _Chapter:
         return _LosslessStood(o, self.encoder.lossless_pages(tasks), None)
 
     def rendered_lossless(self, o: plan.LastOutcome) -> _LosslessStood:
-        """Store the rendered pages (blanked where the plan blanks) on the lossless path, as PNGs."""
+        """Store the rendered pages (painted where the plan blanks or lifts) on the lossless path, as PNGs."""
         tasks: list[LosslessTask] = [
             {
                 "src": str(p),
@@ -820,7 +822,7 @@ def process_chapter(
         "edits": o["edits"],
         "gate": o["gate"],
         "quality": ch.quality,
-        "blanked": sorted(pages.blanked, key=archive.natural_key) if blanks_applied(o) else [],
+        "blanked": sorted({b["page"] for b in ch.edits["blank"]}, key=archive.natural_key) if blanks_applied(o) else [],
         "mean_score": round(sum(r["score"] for r in avif) / len(avif), 2) if avif else None,
         "min_score": min((r["score"] for r in avif), default=None),
         "gray": output_gray(ch, o, lossless_pages),
@@ -842,7 +844,7 @@ def replaced_by_cover(name: str, *, inserted: bool) -> bool:
 def blanks_applied(outcome: plan.Outcome) -> bool:
     """Return whether the outcome stores the plan's blanks: an AVIF one, or a rendered chapter's lossless one.
 
-    A plan with blanks renders (plan.edit_renders), so both its outcomes store them.
+    A plan with blanks or lifts renders (plan.edit_renders), so both its outcomes store them.
     """
     return outcome["outcome"] == "avif" or outcome["edits"] == "all"
 

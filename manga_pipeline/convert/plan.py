@@ -10,12 +10,13 @@ Inputs: the download's measured pages (images.measure_pages), the extracted page
 import itertools
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict, final
 
 from manga_pipeline import archive, db, edit, images, strip
 from manga_pipeline.convert import pages as page_reads
+from manga_pipeline.convert import site_marks
 from manga_pipeline.replies import Json
 
 RENDERED = "rendered-avif"
@@ -106,6 +107,7 @@ class PlannedEdits(TypedDict):
     split: StripSpec | None
     strip: StripSpec | None
     blank: list[PlannedBlank]
+    lift: list[site_marks.Lift]  # the site marks to take off (add_lifts), before the page's blanks
 
 
 # The "class" key (a keyword, so the functional syntax): a page class (images), the most colourful of its sources.
@@ -244,6 +246,7 @@ class ChapterPlan:
     pages: list[PlanPage]
     edits: PlannedEdits
     classes: dict[str, str]  # {page name: page class}
+    layout: SeriesLayout
     quality: dict[str, int] = field(default_factory=dict)  # {encode group: AVIF q}, set once calibration chose it
     render: list[RenderPage] = field(default_factory=list)  # rendered pages
 
@@ -546,7 +549,15 @@ def _edits_from_ops(
     if content and all(q["index"] in dropped for q in content):
         raise NeedsHuman(DROPS_EVERY_PAGE)
     drop_entries: list[Drop] = [{"page": by_index[i]["name"]} for i in sorted(dropped)]
-    out: PlannedEdits = {"drop": drop_entries, "crop": [], "join": [], "split": None, "strip": None, "blank": blanks}
+    out: PlannedEdits = {
+        "drop": drop_entries,
+        "crop": [],
+        "join": [],
+        "split": None,
+        "strip": None,
+        "blank": blanks,
+        "lift": [],
+    }
     if layout.kind == "strip":
         if content:
             out["strip"] = _strip_spec_from_ops(content, dropped, rows_by_page, files[0].parent)
@@ -781,6 +792,7 @@ def build(
         pages=entries,
         edits=_edits_from_ops(entries, ch_edit, layout, files),
         classes={q["name"]: p["colour_class"] for q, p in zip(entries, measured, strict=True)},
+        layout=layout,
     )
     if edit_renders(plan.edits) or any(q["format"] == images.JXL for q in plan.kept()):
         plan.render = render_pages(plan)  # a JPEG XL page renders: Kavita cannot show one, so none goes out as it is
@@ -788,11 +800,38 @@ def build(
 
 
 def edit_renders(edits: PlannedEdits) -> bool:
-    """Return whether a planned edit makes its chapter render: crops, joins, a split, a strip or a blank.
+    """Return whether a planned edit makes its chapter render: crops, joins, a split, a strip, a blank or a lift.
 
-    A blank renders so that every outcome stores its blanked pages (SPEC "Conversion").
+    A blank or a lift renders so that every outcome stores its painted pages (SPEC "Conversion").
     """
-    return bool(edits["crop"] or edits["join"] or edits["split"] or edits["strip"] or edits["blank"])
+    return any((edits["crop"], edits["join"], edits["split"], edits["strip"], edits["blank"], edits["lift"]))
+
+
+def add_lifts(plan: ChapterPlan, lifts: Sequence[site_marks.Lift]) -> tuple[ChapterPlan, list[PlannedBlank]]:
+    """Return the plan with the site marks' lifts, rendered, and the blanks taken out for them; as it is with no lift.
+
+    A blank with at least half its box in a lifted mark's box is taken out: it would paint over the art shown again.
+    """
+    if not lifts:
+        return plan, []
+    covered = [b for b in plan.edits["blank"] if any(_mostly_in(b, one) for one in lifts)]
+    edits: PlannedEdits = {
+        **plan.edits,
+        "blank": [b for b in plan.edits["blank"] if b not in covered],
+        "lift": list(lifts),
+    }
+    out = replace(plan, edits=edits)
+    out.render = plan.render or render_pages(out)
+    return out, covered
+
+
+def _mostly_in(blank: PlannedBlank, one: site_marks.Lift) -> bool:
+    """Return whether at least half the blank's box is in the lifted mark's box on its page."""
+    if blank["page"] != one.page:
+        return False
+    (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = blank["box"], one.box()
+    shared = max(0, min(ax1, bx1) - max(ax0, bx0)) * max(0, min(ay1, by1) - max(ay0, by0))
+    return 2 * shared >= (ax1 - ax0) * (ay1 - ay0)
 
 
 def reshaped(pages: Sequence[images.MeasuredPage], ch_edit: edit.Edit, page_aspect: list[float] | None) -> int:

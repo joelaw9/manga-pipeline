@@ -15,10 +15,11 @@ import functools
 import json
 import logging
 import shutil
+from collections import Counter
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 
 from manga_pipeline import (
     archive,
@@ -32,7 +33,7 @@ from manga_pipeline import (
     preflight,
     workflow,
 )
-from manga_pipeline.convert import calibrate, check, covers, image, notes, pages, plan, tools, vship
+from manga_pipeline.convert import calibrate, check, covers, image, notes, pages, plan, site_marks, tools, vship
 from manga_pipeline.junk import dossier_store
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,8 @@ class ConvertResult(TypedDict):
     dropped: list[str]
     reshape: image.Reshape | None
     blanked: list[str]
+    lifted: NotRequired[dict[str, int]]  # {page: site marks lifted}; none in a row of before site marks
+    marks_left: NotRequired[dict[str, int]]  # {page: site marks left}
     cover: ResultCover | None
     cover_skipped: str | None
     gray: bool
@@ -310,17 +313,18 @@ def _convert(
         chapter_plan = _plan(ctx, chapter, ch_edit, layout, x_dir)
     except (plan.NeedsHuman, edit.EditError) as e:
         return workflow.NeedsHuman(str(e))
-    rec, cover, calibrated = _encode(ctx, chapter, chapter_plan, _volume_cover(ctx, chapter, chapter_plan), scratch)
+    cover_file = _volume_cover(ctx, chapter, chapter_plan)
+    chapter_plan, rec, cover, calibrated, marks = _encode(ctx, chapter, chapter_plan, cover_file, scratch)
     staged = config.abs_path(ctx.cfg["paths"]["staging"]) / staged_name(ctx.conn, chapter)
     size = _write_staged(staged, rec, out_dir, chapter_plan, scratch)
-    result = _result(chapter_plan, rec, cover)
+    result = _result(chapter_plan, rec, cover, marks)
     chapter_notes = notes.notes(
         chapter_plan,
         rec,
         sizes=notes.Sizes(size, config.to_local(ctx.cfg, chapter["download_path"]).stat().st_size),
         odd_chroma=_odd_chroma(chapter_plan, x_dir) if rec["outcome"] == "avif" else [],  # only an AVIF re-encodes
         calibrated=calibrated,
-    )
+    ) + notes.site_marks(marks)
     output_pages = _output_pages(out_dir, rec)
     if result["cover_skipped"]:
         log.warning(
@@ -400,18 +404,56 @@ def _odd_chroma(chapter_plan: plan.ChapterPlan, x_dir: Path) -> list[str]:
     return [name for name in jpegs if images.odd_jpeg_chroma((x_dir / name).read_bytes())]
 
 
+def _lift_marks(
+    enc: image.Encoder, chapter_plan: plan.ChapterPlan, x_dir: Path
+) -> tuple[plan.ChapterPlan, notes.SiteMarks]:
+    """Return the plan with the site marks' lifts its own pages allow, and what was lifted and left.
+
+    A page series' kept pages but the cover-named are searched in the page workers; the plan is as it was when nothing
+    is lifted.
+    """
+    if chapter_plan.layout.kind != "pages":
+        return chapter_plan, notes.SiteMarks({}, {}, [])
+    names = [q["name"] for q in chapter_plan.kept() if not q["cover"]]
+    found = calibration_spread.results([enc.pool.submit(site_marks.find, x_dir / name) for name in names])
+    places = [place for page in found for place in page]
+    if not places:
+        return chapter_plan, notes.SiteMarks({}, {}, [])
+    lifts, left = enc.pool.submit(site_marks.solve, places).result()
+    chapter_plan, covered = plan.add_lifts(chapter_plan, lifts)
+    return chapter_plan, notes.SiteMarks(
+        dict(Counter(one.page for one in lifts)), dict(Counter(left)), sorted({b["page"] for b in covered})
+    )
+
+
+class _Encoded(NamedTuple):
+    """What _encode leaves: the plan with its lifts, the encode's record, the cover, calibration lines, the marks."""
+
+    chapter_plan: plan.ChapterPlan
+    rec: image.ChapterRecord
+    cover: _EncodedCover | None
+    calibrated: list[str]
+    marks: notes.SiteMarks
+
+
 def _encode(
-    ctx: workflow.Context, chapter: db.Row, chapter_plan: plan.ChapterPlan, cover_file: _CoverFile | None, scratch: Path
-) -> tuple[image.ChapterRecord, _EncodedCover | None, list[str]]:
+    ctx: workflow.Context,
+    chapter: db.Row,
+    chapter_plan: plan.ChapterPlan,
+    cover_file: _CoverFile | None,
+    scratch: Path,
+) -> _Encoded:
     """Execute the plan with the run's encoder.
 
-    Return image.process_chapter's record, the volume cover encoded and the lines of the calibration groups it fixed.
+    Return the plan with the site marks' lifts, image.process_chapter's record, the volume cover encoded, the lines of
+    the calibration groups it fixed and the site marks.
 
-    The volume cover's AVIF first, then the route, the calibration spread when due, the pages, the calibration samples
-    and the encode.
+    The site marks are searched first (a lift changes the plan's render), then the volume cover's AVIF, the route, the
+    calibration spread when due, the pages, the calibration samples and the encode.
     """
     work = scratch / "work"
     with encoder(ctx.cfg) as enc:
+        chapter_plan, marks = _lift_marks(enc, chapter_plan, scratch / EXTRACTED)
         # before the route: an AVIF cover that passed can make the chapter AVIF
         cover = None if cover_file is None else _cover(enc, cover_file, work / "cover")
         routed = _route(chapter, chapter_plan, None if cover is None else cover.cover)
@@ -421,13 +463,13 @@ def _encode(
         routed.quality, calibrated = _calibrate(ctx, chapter, prepared.units, encoder=enc, work=work)
         calibrated = list(dict.fromkeys(spread + calibrated))
         rec = image.process_chapter(
-            image.PageFiles.of(scratch / EXTRACTED, prepared.encoded, prepared.blanked),
+            image.PageFiles.of(scratch / EXTRACTED, prepared.encoded),
             scratch / OUTPUT,
             work_dir=work / "encode",
             encoder=enc,
             chapter_plan=routed,
         )
-        return rec, cover, calibrated
+        return _Encoded(chapter_plan, rec, cover, calibrated, marks)
 
 
 def _cover(enc: image.Encoder, cover_file: _CoverFile, work_dir: Path) -> _EncodedCover:
@@ -453,13 +495,12 @@ def _route(chapter: db.Row, chapter_plan: plan.ChapterPlan, cover: plan.VolumeCo
 
 @dataclass
 class _Pages:
-    """The page step's outputs: the blanked pages, the rendered PNGs and the calibration units.
+    """The page step's outputs: the rendered PNGs and the calibration units.
 
-    The blanked pages ({page name: PNG}), the rendered PNGs the encode reads ([] when the plan renders nothing) and the
-    calibration units of the pages the chapter samples ({} when it samples none).
+    The rendered PNGs the encode reads ([] when the plan renders nothing) and the calibration units of the pages the
+    chapter samples ({} when it samples none).
     """
 
-    blanked: dict[str, Path]
     encoded: list[Path]
     units: dict[str, list[calibrate.Unit]]
 
@@ -467,23 +508,23 @@ class _Pages:
 def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool) -> _Pages:
     """Make the pages the encode and the calibration read.
 
-    Blanks apply to both outcomes of the rendered chapter they make; calibration samples take the unblanked pages
-    (as the bulk converter), so a rendered chapter with blanks is rendered unblanked too when a group wants its samples
-    (sampling).
+    Blanks and lifts apply to both outcomes of the rendered chapter they make; calibration samples take the unpainted
+    pages (as the bulk converter), so a rendered chapter with either is rendered unpainted too when a group wants its
+    samples (sampling).
     """
     x_dir = scratch / EXTRACTED
     avif_first = chapter_plan.outcomes.avif is not None
-    blanked = image.blank_pages(chapter_plan, x_dir, scratch / "blank") if avif_first else {}
+    painted = image.paint_pages(chapter_plan, x_dir, scratch / "painted") if avif_first else {}
     rendered: list[Path]
     encoded: list[Path]
     rendered = encoded = []
     if chapter_plan.render:
-        if not blanked or sampling:
+        if not painted or sampling:
             rendered = encoded = image.render(chapter_plan, x_dir, scratch / "render")
-        if blanked:
-            sources = image.sources(chapter_plan, x_dir, blanked, scratch / "sources")
-            encoded = image.render(chapter_plan, sources, scratch / "render-blanked")
-    return _Pages(blanked, encoded, calibrate.units(chapter_plan, x_dir, rendered) if sampling else {})
+        if painted:
+            sources = image.sources(chapter_plan, x_dir, painted, scratch / "sources")
+            encoded = image.render(chapter_plan, sources, scratch / "render-painted")
+    return _Pages(encoded, calibrate.units(chapter_plan, x_dir, rendered) if sampling else {})
 
 
 def _write_staged(
@@ -503,8 +544,10 @@ def _write_staged(
         raise
 
 
-def _result(chapter_plan: plan.ChapterPlan, rec: image.ChapterRecord, cover: _EncodedCover | None) -> ConvertResult:
-    """Return the chapter's convert_result from the encode's record and the volume cover it was given."""
+def _result(
+    chapter_plan: plan.ChapterPlan, rec: image.ChapterRecord, cover: _EncodedCover | None, marks: notes.SiteMarks
+) -> ConvertResult:
+    """Return the chapter's convert_result from the encode's record, the volume cover it was given and its marks."""
     return {
         "route": rec["route"],
         "outcome": rec["outcome"],
@@ -516,6 +559,8 @@ def _result(chapter_plan: plan.ChapterPlan, rec: image.ChapterRecord, cover: _En
         "dropped": rec["dropped"],
         "reshape": rec.get("reshape"),
         "blanked": rec["blanked"],
+        "lifted": marks.lifted,
+        "marks_left": marks.left,
         "cover": None if rec["cover"] is None else {**rec["cover"], "volume": None if cover is None else cover.volume},
         "cover_skipped": _cover_skipped(chapter_plan, rec, cover),
         "gray": rec["gray"],

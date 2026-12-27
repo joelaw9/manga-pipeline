@@ -5,10 +5,10 @@ optimizer/image.py, optimizer/plan.py, optimizer/pipeline.py), each as 1 note.
 """
 
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
-from manga_pipeline import images
+from manga_pipeline import archive, images
 from manga_pipeline.convert import calibrate, image, plan
 
 PREFIX = "convert: "  # every note of convert's starts so; a retried convert replaces its own (workflow.replace_notes)
@@ -22,6 +22,17 @@ class Sizes(NamedTuple):
 
     staged: int
     download: int
+
+
+class SiteMarks(NamedTuple):
+    """A chapter's site marks: how many each page had lifted and left ({page: number}).
+
+    unpainted: the pages of the blanks not painted because they lay on a lifted one.
+    """
+
+    lifted: dict[str, int]
+    left: dict[str, int]
+    unpainted: list[str]
 
 
 def notes(
@@ -54,6 +65,24 @@ def notes(
         *calibrated,
     ]
     return [PREFIX + n for n in found]
+
+
+def site_marks(marks: SiteMarks) -> list[str]:
+    """Return the notes of the chapter's site marks, each starting with PREFIX ([] when it has none)."""
+    out = [
+        f"site marks {what}: {_per_page(pages)}"
+        for what, pages in (("lifted", marks.lifted), ("left", marks.left))
+        if pages
+    ]
+    if marks.unpainted:
+        out.append(f"blanks not painted over a lifted site mark: {', '.join(marks.unpainted)}")
+    return [PREFIX + n for n in out]
+
+
+def _per_page(pages: Mapping[str, int]) -> str:
+    """Return the pages in reading order, each with its number when it is over 1."""
+    names = sorted(pages, key=archive.natural_key)
+    return ", ".join(name if pages[name] == 1 else f"{name} ({pages[name]})" for name in names)
 
 
 def _rejected(rec: image.ChapterRecord) -> list[str]:

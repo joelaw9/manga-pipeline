@@ -329,6 +329,8 @@ def _tally_convert(
         flags["reshaped"] += 1
     if data["blanked"]:
         flags["blanked"] += 1
+    if data.get("lifted"):
+        flags["lifted"] += 1
     if data["dropped"]:
         flags["dropped_pages"] += len(data["dropped"])
     return data["bytes_in"], data["bytes_out"]

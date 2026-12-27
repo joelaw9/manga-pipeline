@@ -317,6 +317,7 @@ def _seed_report_db(conn: db.Connection) -> None:
             "cover_skipped": True,
             "reshape": False,
             "blanked": [1],
+            "lifted": {"003.jpg": 2},
             "dropped": [2, 3],
         }
     )
@@ -488,6 +489,7 @@ def test_report_db_and_cli_end_to_end(tmp_path, capsys):
     assert "avif_rejected=1, converted=1" in out
     assert "avif_rejected=1" in out
     assert "blanked=1" in out
+    assert "lifted=1" in out
     assert "cover_skipped=1" in out
     assert "dropped_pages=2" in out
     assert "reshaped=1" in out

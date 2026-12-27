@@ -22,12 +22,13 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, page_store, process, status, strip, workflow
-from manga_pipeline.convert import calibrate, check, covers, image, record_reader, vship
+from manga_pipeline.convert import calibrate, check, covers, image, record_reader, site_marks, vship
 from manga_pipeline.convert import pages as convert_pages
 from manga_pipeline.stages import convert
 
 from tests import base_cfg
 from tests import pages as fx
+from tests import site_marks_pages as sp
 from tests.builders import (
     WinFileNotFoundError,
     add_chapter,
@@ -858,6 +859,56 @@ def test_a_blanked_rendered_chapter_samples_its_unblanked_render_and_records_the
     assert (result["outcome"], result["blanked"]) == ("avif", ["002.jpg"])
 
 
+# ---------------------------------------------------------------- site marks
+
+SEARCHED: list[str] = []
+
+
+def _records_search(path):
+    SEARCHED.append(path.name)
+    return []
+
+
+@budget(30.0, load="pool")
+def test_site_marks_are_lifted_recorded_and_noted(site):
+    found = [(f"{i:03d}.png", png(Image.fromarray(one.page))) for i, one in enumerate(sp.stamped(8), 1)]
+    under = {
+        "op": "blank",
+        "page": 0,
+        "box": [sp.AT[0] + 20, sp.AT[1], sp.AT[0] + 60, sp.AT[1] + 20],
+        "fill": [255, 0, 0],
+        "cause": _U,
+    }
+    chapter_id = site.chapter(site.series(), found, edit={"version": 1, "ops": [under]})
+    result, out = staged_result(site, chapter_id)
+    assert result["lifted"] == {f"{i:03d}.png": 1 for i in range(1, 9)}
+    assert (result["marks_left"], result["blanked"], result["reshape"]["kind"]) == ({}, [], "lift")
+    assert len(out) == 8
+    notes = json.loads(chapter(site.conn, chapter_id)["notes"])
+    assert "convert: site marks lifted: " + ", ".join(f"{i:03d}.png" for i in range(1, 9)) in notes
+    assert "convert: blanks not painted over a lifted site mark: 001.png" in notes
+
+
+@budget(20.0, load="pool")
+def test_too_few_site_marks_are_left_and_the_chapter_is_not_rendered_for_them(site):
+    found = [(f"{i:03d}.png", png(Image.fromarray(one.page))) for i, one in enumerate(sp.stamped(2), 1)]
+    chapter_id = site.chapter(site.series(), found)
+    result, _ = staged_result(site, chapter_id)
+    assert (result["lifted"], result["marks_left"], result["reshape"]) == ({}, {"001.png": 1, "002.png": 1}, None)
+    assert "convert: site marks left: 001.png, 002.png" in json.loads(chapter(site.conn, chapter_id)["notes"])
+
+
+@budget(load="pool")
+@pytest.mark.parametrize(("layout", "searched"), [("pages", ["002.jpg"]), ("strip", [])])
+def test_only_a_page_series_kept_content_pages_are_searched_for_site_marks(site, monkeypatch, layout, searched):
+    SEARCHED.clear()
+    monkeypatch.setattr(site_marks, "find", _records_search)
+    members = [("000_cover.jpg", jpeg(colour(seed=5))), *pages(2)]
+    edit = {"version": 1, "ops": [{"op": "remove_page", "page": 1, "cause": _U}]}
+    staged_result(site, site.chapter(site.series(layout=layout), members, edit=edit))
+    assert searched == SEARCHED
+
+
 # ---------------------------------------------------------------- volume covers
 
 
@@ -1062,7 +1113,7 @@ def test_a_blanked_rendered_chapter_of_a_fixed_series_is_rendered_once(site, mon
         ],
     }
     result, _ = staged_result(site, site.chapter(series_id, pages(2), edit=edit))
-    assert renders == ["render-blanked"], "no group wants samples: 1 render"
+    assert renders == ["render-painted"], "no group wants samples: 1 render"
     assert result["blanked"] == ["002.jpg"], "no group wants samples: 1 render"
 
 
@@ -1089,9 +1140,9 @@ def test_a_blanked_rendered_chapter_rendered_twice_stages_the_blanked_render(sit
     real_render = image.render
     monkeypatch.setattr(image, "render", lambda p, src, out: renders.append(out.name) or real_render(p, src, out))
     result, _ = staged_result(site, site.chapter(site.series(), pages(2), edit=BLANKED_RENDER_EDIT))
-    assert renders == ["render", "render-blanked"], "an open group wants samples: the unblanked render is made too"
+    assert renders == ["render", "render-painted"], "an open group wants samples: the unblanked render is made too"
     assert encoded, "the staged pages are encoded from the blanked render"
-    assert set(encoded) == {"render-blanked"}, "the staged pages are encoded from the blanked render"
+    assert set(encoded) == {"render-painted"}, "the staged pages are encoded from the blanked render"
     assert result["blanked"] == ["002.jpg"]
 
 
