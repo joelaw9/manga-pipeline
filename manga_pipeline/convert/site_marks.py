@@ -61,8 +61,10 @@ REACH = 1.6  # px a place may move in 1 round
 EDGE = 25  # luma step that makes an edge of the stamp
 BRIGHT, BRIGHT_SEEN = 235, 3  # luma of art bright enough to read the rim from, and the stamps that must show it
 RIM = np.ones((5, 5), np.uint8)  # the rim: 2 px each side of the outline, where the stamp's edge fades
-PARTS, LETTERS = 6, 92  # the light of the letters is read in 6 parts side by side, at this percentile of each
-LIGHT_MIN = 174  # luma of a letter's light, 255 * (1 - THROUGH) = 179 (175-183 in the 18 groups measured): less is art
+LETTER, IN_LETTER = 235, 0.99  # luma of the picture's letters, and the share of a pixel that lies in one
+CELLS, CELL_MIN = (4, 6), 12  # the letters' light is read in 4 rows of 6 cells, those with this many px of letters
+CELL_AT = 75  # at this percentile
+LIGHT_MIN = 175  # a white letter's light is 255 * (1 - THROUGH) = 179 (the worst cell of 18 real groups: 176.6)
 FAR_OUT = 30  # levels outside 0-255 that make a lifted pixel out of range
 GROUP_OUT_MAX, MARK_OUT_MAX = 0.10, 0.15  # the share out of range of a group's median stamp, and of 1 stamp
 UNTOUCHED = 0.985  # a pixel letting more than this through is not lifted
@@ -296,6 +298,7 @@ class _Size:
     lumas: list[Gray]
     on_page: list[Mask]
     outline: Mask
+    letters: Mask
     at: Point = field(init=False)  # n x 2: where each stamp lies in its box, off the size's common place
 
     def __post_init__(self) -> None:
@@ -362,12 +365,17 @@ def _boxes(places: list[Place], ratio: float) -> _Size:
     fit = np.array([[ratio / 2, 0, offset], [0, ratio / 2, offset]], dtype=np.float32)
     shape = np.pad(stamp.outline, 1).astype(np.float32)
     outline = cv2.warpAffine(shape, fit, (w, h), flags=cv2.INTER_LINEAR) * 2 > 1
+    fit = np.array([[ratio, 0, MARGIN], [0, ratio, MARGIN]], dtype=np.float32)
+    letters = (
+        cv2.warpAffine((stamp.picture >= LETTER).astype(np.float32), fit, (w, h), flags=cv2.INTER_LINEAR) > IN_LETTER
+    )
     return _Size(
         places,
         corners,
         [_luma(p.crop)[box] for p, box in zip(places, boxes, strict=True)],
         [p.on_page[box] for p, box in zip(places, boxes, strict=True)],
         np.asarray(outline, dtype=bool),
+        np.asarray(letters, dtype=bool),
     )
 
 
@@ -533,19 +541,18 @@ def _grouped(size: _Size, members: list[int], start: Point) -> _Group:
     return _Group(list(members), at, _estimate(size, members, at))
 
 
-def _light_is_known(size: _Size, group: _Group, rim: Mask) -> bool:
-    """Tell whether the letters' light is as strong as white letters are, in every part of the stamp on a page.
+def _light_is_known(size: _Size, group: _Group) -> bool:
+    """Tell whether the letters' light is as strong as white letters are, in every cell of the stamp on a page.
 
     _estimate starts from white art. Where no page has it under the stamp, the light comes out too low and the lifted
     art too bright, all inside 0-255.
     """
-    letters = size.outline & ~rim & np.any([size.on_page[i] for i in group.members], axis=0)
-    parts = np.array_split(np.nonzero(size.outline.any(axis=0))[0], PARTS)
-    return all(
-        np.percentile(group.light[:, part][letters[:, part]], LETTERS) >= LIGHT_MIN
-        for part in parts
-        if letters[:, part].any()
-    )
+    usable = [cv2.erode(size.on_page[i].astype(np.uint8), _K3) > 0 for i in group.members]
+    letters = np.where(size.letters & np.any(usable, axis=0), group.light, np.nan)
+    ys, xs = (np.nonzero(size.outline.any(axis=axis))[0] for axis in (1, 0))
+    cells = [letters[np.ix_(y, x)] for y in np.array_split(ys, CELLS[0]) for x in np.array_split(xs, CELLS[1])]
+    read = [np.nanpercentile(cell, CELL_AT) for cell in cells if np.isfinite(cell).sum() >= CELL_MIN]
+    return bool(read) and min(read) >= LIGHT_MIN
 
 
 def _through(size: _Size, group: _Group) -> tuple[Gray, Mask]:
@@ -578,7 +585,7 @@ def _group_lifts(size: _Size, group: _Group) -> list[Lift | None]:
     group's median is out of range too much.
     """
     through, rim = _through(size, group)
-    if not _light_is_known(size, group, rim):
+    if not _light_is_known(size, group):
         return [None] * len(group.members)
     light = np.where(rim | ~size.outline, 0, group.light).astype(np.float32)
     edges = _edges(group.light, size.outline)

@@ -161,7 +161,7 @@ def test_a_stamp_with_nothing_of_it_on_the_page_is_left():
 
 @budget(15.0)
 @pytest.mark.parametrize("tone", [230, 170, 40])
-@pytest.mark.parametrize("white", ["nowhere", "left half", "top 5 px"])
+@pytest.mark.parametrize("white", ["nowhere", "left half", "top 5 px", "all but the lowest third"])
 def test_stamps_whose_letters_have_no_white_art_under_them_are_left(white, tone):
     pages = []
     for i in range(1, 9):
@@ -170,6 +170,8 @@ def test_stamps_whose_letters_have_no_white_art_under_them_are_left(white, tone)
             art[:, : sp.AT[0] + 81] = 255
         elif white == "top 5 px":
             art[: sp.AT[1] + 5] = 255
+        elif white == "all but the lowest third":
+            art[: sp.AT[1] + 22] = 255
         pages.append(sp.stamp(art))
     solution = site_marks.solve([sp.place(i, one) for i, one in enumerate(pages)])
     assert solution.lifts == [], "the light cannot be told from the art"
@@ -177,11 +179,12 @@ def test_stamps_whose_letters_have_no_white_art_under_them_are_left(white, tone)
 
 
 @budget(15.0)
-def test_stamps_the_pages_edge_cuts_are_lifted():
+@pytest.mark.parametrize("cut", [50, 55, 75, 105])
+def test_stamps_the_pages_edge_cuts_are_lifted(cut):
     pages, places = sp.stamped(8), []
     for i, one in enumerate(pages):
         page, on_page = one.page.copy(), np.ones(one.page.shape[:2], dtype=bool)
-        page[:, : sp.AT[0] + 50], on_page[:, : sp.AT[0] + 50] = 128, False  # the lightning and a letter are on no page
+        page[:, : sp.AT[0] + cut], on_page[:, : sp.AT[0] + cut] = 128, False
         places.append(dataclasses.replace(sp.place(i, one), crop=page, on_page=on_page))
     solution = site_marks.solve(places)
     assert solution.left == []
