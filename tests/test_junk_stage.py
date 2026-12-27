@@ -1122,6 +1122,26 @@ def test_a_wait_ends_when_the_block_of_its_own_page_is_decided(site, *, unsure, 
         assert q.id in {r.id for r in question_store.open_rows(conn)}, "the shared question stays listed"
 
 
+@budget(load="db", seconds=10)
+def test_confirm_lists_the_file_for_a_decision_stored_while_it_was_published(site):
+    site.download("Alpha", 2, cbz())
+    site.parts()
+    run_part(site.cfg, export)
+    assert site.chapters() == [("confirm", "waiting", "kavita_scan")], "fixture: published, not confirmed"
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        series_key, sig = db.one_row(
+            conn, "SELECT series_key, key_value FROM sighting WHERE key_kind = 'signature' ORDER BY key_value LIMIT 1"
+        )
+        write = decision_store.DecisionWrite(
+            series_key, "junk", "claude", db.now(conn), (decision_store.KeySpec("signature", sig),)
+        )
+        did = decision_store.upsert(conn, write).decision_id
+    site.world.kavita.run_scans()
+    run_part(site.cfg, export)
+    assert site.chapters() == [("confirm", "done", None)]
+    assert site.rows("SELECT decision_id FROM reach") == [(did,)]
+
+
 # ---------------------------------------------------------------- an override's layout change (SPEC "State")
 
 

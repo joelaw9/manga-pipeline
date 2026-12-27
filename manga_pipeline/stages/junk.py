@@ -1259,7 +1259,6 @@ def _decide_pass(
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
         paths, names, sizes, _ = extract(cbz, known, pages_dir)
-        decisions = decision_store.Decisions(ctx.conn, key)
         opts = _run_options(
             ctx,
             chapter,
@@ -1267,6 +1266,8 @@ def _decide_pass(
             _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=audit_scratch_dir),
             with_semantic=True,
         )
+        # After `opts`, whose `decided_at` the dossier keeps: `reach` looks back for the decisions stored since then.
+        decisions = decision_store.Decisions(ctx.conn, key)
         seg, scan_obj = _load_cached_scan(
             _CachedScanInput(scan_row, paths, names, sizes, aspects, decisions, modal_width=opts.modal_width)
         )
