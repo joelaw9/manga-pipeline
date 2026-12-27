@@ -1,9 +1,9 @@
 # The checks main's ruleset requires on every PR (.github/rulesets/main.json) are 2 aggregating jobs: tests (the static
-# job: lint, format, types, import contracts (lint-imports), dead code (vulture); and the full test suite on Windows in
-# shards) and tests-linux (the gitleaks history scan, and the full test suite on Linux in shards). A matrix leg reports
-# under its own name, so each aggregator passes only when every job it needs ended success. Each matrix list alone sets
-# the shard count: --shard reads it as strategy.job-total. The audit job (pip-audit: known vulnerabilities in the
-# installed packages) is not required, so an advisory-service outage blocks no merge; it also runs weekly, since
+# job: lint, format, types, import contracts (lint-imports), dead code (vulture), comments; and the full test suite on
+# Windows in shards) and tests-linux (the gitleaks history scan, and the full test suite on Linux in shards). A matrix
+# leg reports under its own name, so each aggregator passes only when every job it needs ended success. Each matrix list
+# alone sets the shard count: --shard reads it as strategy.job-total. The audit job (pip-audit: known vulnerabilities in
+# the installed packages) is not required, so an advisory-service outage blocks no merge; it also runs weekly, since
 # advisories land against pins already merged, and it alone runs on that schedule.
 name: tests
 on:
@@ -34,6 +34,7 @@ jobs:
       - run: python -m basedpyright --warnings --pythonplatform Linux
       - run: lint-imports --no-cache
       - run: python scripts/vulture_check.py
+      - run: python scripts/comment_check.py
   tests-windows:
     name: tests-windows
     if: github.event_name == 'pull_request'
