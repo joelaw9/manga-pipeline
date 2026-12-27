@@ -571,6 +571,18 @@ vm.runInContext(src, sandbox);
     return json.loads(proc.stdout)
 
 
+@budget(load="fs", seconds=5)
+def test_index_html_wires_gallery_flip_contains_junk():
+    """Verifies `index.html` uses shared `flipTargets`/`flipButtonsHtml` and removes legacy binary `flipTo`."""
+    script = _index_script()
+    assert 'const NATURES = ["content", "junk", "contains junk"];' in script
+    assert "function flipTargets(" in script
+    assert "function flipButtonsHtml(" in script
+    assert "flipButtonsHtml(item, rep, ids)" in script
+    assert "function selFlip(to)" in script
+    assert "function flipTo(" not in script
+
+
 @budget(load="subprocess", seconds=5)
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
 def test_gallery_cards_stage_flip_contains_junk_and_respect_guards():
@@ -670,15 +682,20 @@ const out = vm.runInContext(`(() => {
   actOn([3], "flip", "contains junk");
   const noopAct = STAGED.acts["3"] || null;
 
-  // Cluster mode: flipping cluster [5, 6] -> contains junk confirms once and stages both members.
+  // Cluster mode: rendered card button passes [5,6], confirms once, stages both members, and highlights button.
   UI.mode = "clusters";
   FILTERED = DATA.clusters;
+  renderGallery();
+  const clusterActionsBefore = cardActions(document.getElementById("app").innerHTML)[0];
   const confirmsBefore = __confirms.length;
   actOn([5, 6], "flip", "contains junk");
+  const clusterActionsAfter = cardActions(document.getElementById("app").innerHTML)[0];
   const clusterResult = {
     confirmed: __confirms.length - confirmsBefore,
     act5: STAGED.acts["5"] ? { ...STAGED.acts["5"] } : null,
     act6: STAGED.acts["6"] ? { ...STAGED.acts["6"] } : null,
+    actionsBefore: clusterActionsBefore,
+    actionsAfter: clusterActionsAfter,
   };
 
   // Focus view parity: actButtonsHtml uses the same flipTargets helper for all 3 verdicts.
@@ -743,13 +760,15 @@ process.stdout.write(JSON.stringify(out));
     assert "btn flip staged-active\" onclick=\"actOn([2], 'flip', 'content')\"" in str(switched["actions"])
     assert "btn flip\" onclick=\"actOn([2], 'flip', 'contains junk')\"" in str(switched["actions"])
 
-    # Pruning no-op flip and cluster confirmation.
+    # Pruning no-op flip and cluster confirmation + rendered cluster card actions.
     assert got["noopAct"] is None
-    assert got["clusterResult"] == {
-        "confirmed": 1,
-        "act5": {"flip": "contains junk"},
-        "act6": {"flip": "contains junk"},
-    }
+    cluster = got["clusterResult"]
+    assert isinstance(cluster, dict)
+    assert cluster["confirmed"] == 1
+    assert cluster["act5"] == {"flip": "contains junk"}
+    assert cluster["act6"] == {"flip": "contains junk"}
+    assert "btn flip\" onclick=\"actOn([5,6], 'flip', 'contains junk')\"" in str(cluster["actionsBefore"])
+    assert "btn flip staged-active\" onclick=\"actOn([5,6], 'flip', 'contains junk')\"" in str(cluster["actionsAfter"])
 
     # Focus view parity via shared flipTargets helper.
     focus = got["focusBtns"]
@@ -819,8 +838,10 @@ const out = vm.runInContext(`(() => {
     withSearch: barFor([2, 4]),
   };
 
-  // Guard refuses selFlip('contains junk') when selection contains an already-contains-junk item or search item.
+  // Guard refuses invalid target, already-contains-junk, and search selections without prompting confirm.
   const c0 = __confirms.length;
+  SELECTED = new Set([1]);
+  selFlip("bogus");
   SELECTED = new Set([1, 3]);
   selFlip("contains junk");
   SELECTED = new Set([1, 4]);
@@ -832,14 +853,38 @@ const out = vm.runInContext(`(() => {
   stageMark([1], "ok", "", false);
   SELECTED = new Set([1, 2]);
   selFlip("contains junk");
+  const afterBulkActs = { ...STAGED.acts };
+  const afterBulkMarks = { ...STAGED.marks };
+  const afterBulkSelected = [...SELECTED];
+
+  // Cluster mode bulk selection stages every cluster member decision id.
+  const d5 = dec(5, "junk");
+  const d6 = dec(6, "junk");
+  d5.cluster_id = 50;
+  d6.cluster_id = 50;
+  DATA.decisions["5"] = d5;
+  DATA.decisions["6"] = d6;
+  DATA.clusters = [
+    { cluster_id: 50, rep_id: 5, member_ids: [5, 6], verdict: "junk", kinds: ["signature"], deciders: ["claude"],
+      series_key: "S5", total_chapters: 2, total_series: 2, direct_chapters: 2, agreed_chapters: 0,
+      top_series: [], img_source: "own", ocr_text: "", ml: { status: "no_image", prob: null }, resolutions: {} },
+  ];
+  UI.mode = "clusters";
+  FILTERED = DATA.clusters;
+  SELECTED = new Set([50]);
+  const clusterBar = selBarHtml();
+  selFlip("contains junk");
 
   return {
     bars,
     guardConfirmed,
     guardStaged,
-    afterBulkActs: STAGED.acts,
-    afterBulkMarks: STAGED.marks,
-    afterBulkSelected: [...SELECTED],
+    afterBulkActs,
+    afterBulkMarks,
+    afterBulkSelected,
+    clusterBar,
+    clusterActs: { "5": STAGED.acts["5"] || null, "6": STAGED.acts["6"] || null },
+    clusterSelectedAfter: [...SELECTED],
   };
 })()`, sandbox);
 process.stdout.write(JSON.stringify(out));
@@ -881,3 +926,6 @@ process.stdout.write(JSON.stringify(out));
     assert got["afterBulkActs"] == {"1": {"flip": "contains junk"}, "2": {"flip": "contains junk"}}
     assert got["afterBulkMarks"] == {}
     assert got["afterBulkSelected"] == []
+    assert "selFlip('contains junk')" in str(got["clusterBar"])
+    assert got["clusterActs"] == {"5": {"flip": "contains junk"}, "6": {"flip": "contains junk"}}
+    assert got["clusterSelectedAfter"] == []

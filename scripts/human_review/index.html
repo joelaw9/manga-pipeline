@@ -1836,9 +1836,7 @@ function renderGallery() {
           <div class="g-actions" onclick="event.stopPropagation()">
             <button class="btn ok${STAGED.marks[rep.unit]?.mark === "ok" ? " staged-active" : ""}" onclick="stageMark(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
             <button class="btn flag${STAGED.marks[rep.unit]?.mark === "later" ? " staged-active" : ""}" onclick="stageMark(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
-            ${rep.found_by === "search" ? "" : flipTargets([item.verdict]).map(n =>
-              `<button class="btn flip${STAGED.acts[String(rep.id)]?.flip === n ? " staged-active" : ""}" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${n}')">Flip → ${n}</button>`
-            ).join("")}
+            ${rep.found_by === "search" ? "" : flipButtonsHtml(item, rep, ids)}
           </div>
         </div>`;
       }).join("")}
@@ -1863,6 +1861,14 @@ const NATURES = ["content", "junk", "contains junk"];
 function flipTargets(verdicts) {
   const present = new Set(verdicts);
   return NATURES.filter(n => !present.has(n));
+}
+
+function flipButtonsHtml(item, rep, ids, sep = "") {
+  const list = JSON.stringify(ids);
+  const stFlip = STAGED.acts[String(rep.id)]?.flip;
+  return flipTargets([item.verdict]).map(n =>
+    `<button class="btn flip${stFlip === n ? " staged-active" : ""}" onclick="actOn(${list}, 'flip', '${n}')">Flip → ${n}</button>`
+  ).join(sep);
 }
 
 // Flip all: the items of this gallery page with verdict `from` except search decisions (changed only by Undo).
@@ -2372,7 +2378,7 @@ function actButtonsHtml(item, rep, ids) {
   }
   const list = JSON.stringify(ids);
   const stAct = STAGED.acts[String(rep.id)] || {};
-  const flipBtns = flipTargets([item.verdict]).map(n => `<button class="btn flip${stAct.flip === n ? " staged-active" : ""}" onclick="actOn(${list}, 'flip', '${n}')">Flip → ${n}</button>`).join(" ");
+  const flipBtns = flipButtonsHtml(item, rep, ids, " ");
   const effNt = effectiveNoTrain(rep);
   const [nt, ntLabel] = effNt ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
   const effLbl = effectiveLabels(rep);
