@@ -616,6 +616,8 @@
     <option value="ml_prob_desc">Sort: ML P(junk) ↓</option>
     <option value="ml_prob_asc">Sort: ML P(junk) ↑</option>
     <option value="ml_uncertain">Sort: ML Most Uncertain</option>
+    <option value="decided_desc">Sort: Time (Newest) ↓</option>
+    <option value="decided_asc">Sort: Time (Oldest) ↑</option>
   </select>
   <select id="mlSel" title="Filter by ML verdict / uncertainty">
     <option value="all">ML: All</option>
@@ -968,6 +970,14 @@ function applyFilters(keepCurrentId = false) {
       const db = itemMl(b).prob !== null && itemMl(b).prob !== undefined ? Math.abs(itemMl(b).prob - 0.5) : 9;
       return (da - db) || (b.total_chapters - a.total_chapters);
     }
+    if (UI.sort === "decided_desc" || UI.sort === "decided_asc") {
+      const ta = a.decided_ms, tb = b.decided_ms;
+      const dir = UI.sort === "decided_desc" ? 1 : -1;
+      if (ta === null && tb === null) return dir * (itemKey(b) - itemKey(a));
+      if (ta === null) return 1;
+      if (tb === null) return -1;
+      return (dir * (tb - ta)) || (dir * (itemKey(b) - itemKey(a)));
+    }
     return (b[UI.sort] - a[UI.sort]) || (b.total_chapters - a.total_chapters) || (b.total_series - a.total_series);
   });
 
@@ -1015,7 +1025,7 @@ function updateHeaderStats() {
   `;
   document.getElementById("notice").textContent = r.done || r.error ? ""
     : "The first full refresh is running. Until it ends there are no chapter or series counts: "
-      + "the list is in decision-id order, not sorted by the chapter or series sorts (the ML sorts work on the scores made so far). This page reloads itself each minute until it ends.";
+      + "the list is in decision-id order, not sorted by the chapter or series sorts (the time sorts work immediately, and the ML sorts work on the scores made so far). This page reloads itself each minute until it ends.";
 }
 
 function resSummaryText(res) {
@@ -2624,6 +2634,11 @@ function renderKoBox(unit) {
   `;
 }
 
+function decidedMs(at) {
+  const t = Date.parse(at || "");
+  return Number.isFinite(t) ? t : null;
+}
+
 // The list payload (/api/dataset, short keys) as this page reads it: decisions by id, clusters, marks by id.
 function adapt(raw) {
   const decisions = {};
@@ -2631,7 +2646,7 @@ function adapt(raw) {
   for (const it of raw.items) {
     const d = {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
-      series_key: it.s, decided_at: it.at, source: it.src,
+      series_key: it.s, decided_at: it.at, decided_ms: decidedMs(it.at), source: it.src,
       has_chain: false, credit: false, bundle: false, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
@@ -2646,12 +2661,14 @@ function adapt(raw) {
   const rank = { own: 0, twin: 1, recovered: 2, none: 3 };
   const clusters = Object.entries(groups).map(([cid, ms]) => {
     const rep = ms.reduce((a, b) => ((rank[a.img_source] - rank[b.img_source]) || (b.total_chapters - a.total_chapters) || (a.id - b.id)) > 0 ? b : a);
+    let maxMs = null;
+    for (const m of ms) if (m.decided_ms !== null && (maxMs === null || m.decided_ms > maxMs)) maxMs = m.decided_ms;
     const mergedRes = {};
     for (const m of ms) for (const [rk, rv] of Object.entries(m.resolutions || {})) mergedRes[rk] = (mergedRes[rk] || 0) + rv;
     return {
       cluster_id: Number(cid), rep_id: rep.id, member_ids: ms.map(m => m.id).sort((a, b) => a - b),
       verdict: rep.verdict, kinds: [...new Set(ms.map(m => m.kind))].sort(), deciders: [...new Set(ms.map(m => m.decider))].sort(),
-      series_key: rep.series_key,
+      series_key: rep.series_key, decided_ms: maxMs,
       total_chapters: rep.cluster_chapters, total_series: rep.cluster_series,
       direct_chapters: ms.reduce((n, m) => n + m.direct_chapters, 0), agreed_chapters: ms.reduce((n, m) => n + m.agreed_chapters, 0),
       top_series: rep.top_series,

@@ -1252,3 +1252,126 @@ console.log(JSON.stringify({
     assert got["timersInFocus"] == 0, "focus view must not schedule gallery preload"
     assert got["countInFocusAfterStale"] == got["countInFocusBeforeStale"]
     assert got["timersOnLastPage"] == 0, "last gallery page has no next page to preload"
+
+
+@budget(load="subprocess", seconds=5)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_sort_by_time_individual_clusters_missing_and_hash():
+    class _SortOptionParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._in_sort = False
+            self.values: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            if tag == "select" and attr_map.get("id") == "sortSel":
+                self._in_sort = True
+            elif self._in_sort and tag == "option" and attr_map.get("value") is not None:
+                self.values.append(str(attr_map["value"]))
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "select":
+                self._in_sort = False
+
+    html = server.INDEX.read_text(encoding="utf-8")
+    assert '<option value="decided_desc">Sort: Time (Newest) ↓</option>' in html
+    assert '<option value="decided_asc">Sort: Time (Oldest) ↑</option>' in html
+    opt_parser = _SortOptionParser()
+    opt_parser.feed(html)
+    sort_values = opt_parser.values
+    assert "decided_desc" in sort_values
+    assert "decided_asc" in sort_values
+
+    # Confirm the real inline script handles individual/cluster ordering, timezone offsets, ties, nulls, and hash.
+    driver = (
+        f"const validSortValues = new Set({json.dumps(sort_values)});\n"
+        r"""
+const origGetEl = sandbox.document.getElementById;
+sandbox.document.getElementById = (id) => {
+  const el = origGetEl(id);
+  if (id === "sortSel" && !el.__validated) {
+    el.__validated = true;
+    let cur = "";
+    Object.defineProperty(el, "value", {
+      get: () => cur,
+      set: (v) => { if (validSortValues.has(v)) cur = v; },
+    });
+  }
+  return el;
+};
+const out = vm.runInContext(`(() => {
+  const base = {
+    s: "Alpha", k: "signature", v: "junk", d: "human", tg: [], wb: null, t: "", p: false,
+    ml: { status: "pending", ml_verdict: null, prob: null, lin_prob: null },
+    res: {}, tc: 1, ts: 1, dc: 1, ac: 0, cc: 1, cs: 1,
+  };
+  DATA = adapt({
+    database_id: "db1",
+    items: [
+      // Cluster 10: rep is id=10 (own image, older), member id=11 (twin, newest overall).
+      { ...base, id: 10, u: "u10", cl: 10, img: "own", tc: 50, cc: 50, at: "2026-12-01T10:00:00+00:00" },
+      { ...base, id: 11, u: "u11", cl: 10, img: "twin", tc: 1, cc: 50, at: "2026-12-03T12:00:00+00:00" },
+      // Same UTC instant via offset (+02:00): id=21 vs id=20 test deterministic tie-break by id.
+      { ...base, id: 20, u: "u20", cl: 20, img: "own", at: "2026-12-02T10:00:00+00:00" },
+      { ...base, id: 21, u: "u21", cl: 21, img: "own", at: "2026-12-02T12:00:00+02:00" },
+      // Missing/invalid timestamps must sink to the bottom in BOTH directions.
+      { ...base, id: 30, u: "u30", cl: 30, img: "own", at: "" },
+      { ...base, id: 31, u: "u31", cl: 31, img: "own", at: "not-a-date" },
+    ],
+    marks: {},
+    refresh: { done: true, at: "", error: "" },
+    ml_meta: { off: true, done: true },
+    recovered_eligible_count: 0,
+    subjects: [], origins: [], tags: [],
+  });
+  STATE = statesOf(DATA);
+
+  UI.view = "gallery";
+  UI.mode = "individual";
+  UI.sort = "decided_desc";
+  applyFilters(false);
+  const indDesc = FILTERED.map(x => x.id);
+
+  UI.sort = "decided_asc";
+  applyFilters(false);
+  const indAsc = FILTERED.map(x => x.id);
+
+  UI.mode = "clusters";
+  UI.sort = "decided_desc";
+  applyFilters(false);
+  const clDesc = FILTERED.map(x => x.cluster_id);
+
+  UI.sort = "decided_asc";
+  applyFilters(false);
+  const clAsc = FILTERED.map(x => x.cluster_id);
+
+  location.hash = "#sort=decided_desc";
+  readHash();
+  const hashDescUi = UI.sort;
+  const hashDescOut = hashOf();
+
+  location.hash = "#sort=decided_asc";
+  readHash();
+  const hashAscUi = UI.sort;
+  const hashAscOut = hashOf();
+
+  location.hash = "#sort=bogus";
+  readHash();
+  const hashBogusUi = UI.sort;
+
+  return { indDesc, indAsc, clDesc, clAsc, hashDescUi, hashDescOut, hashAscUi, hashAscOut, hashBogusUi };
+})()`, sandbox);
+console.log(JSON.stringify(out));
+"""
+    )
+    got = _run_index_js(driver)
+    assert got["indDesc"] == [11, 21, 20, 10, 31, 30]
+    assert got["indAsc"] == [10, 20, 21, 11, 30, 31]
+    assert got["clDesc"] == [10, 21, 20, 31, 30]
+    assert got["clAsc"] == [20, 21, 10, 30, 31]
+    assert got["hashDescUi"] == "decided_desc"
+    assert "sort=decided_desc" in str(got["hashDescOut"])
+    assert got["hashAscUi"] == "decided_asc"
+    assert "sort=decided_asc" in str(got["hashAscOut"])
+    assert got["hashBogusUi"] == "total_chapters"
