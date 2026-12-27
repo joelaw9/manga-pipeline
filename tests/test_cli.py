@@ -190,6 +190,7 @@ SPEC = {
             "Claude settings",
             "scratch space",
             "OCR device",
+            "junk word lists",
         ],
     ),
     "junk resolve-record": (set(), None, []),

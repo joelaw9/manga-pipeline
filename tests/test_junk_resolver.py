@@ -22,6 +22,7 @@ from manga_pipeline.junk import (
     decision_store,
     dossier_store,
     inspect_pages,
+    locate,
     marks,
     ocr,
     question_store,
@@ -33,6 +34,8 @@ from manga_pipeline.junk import (
 from tests.builders import config_file
 from tests.test_junk_stage import Site
 from tests.timing import budget
+
+NOWHERE = locate.Found((), 0, is_strip=False, reason="no text")
 
 
 def _cbz_bytes(arrays):
@@ -541,6 +544,7 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
         assert "q-outside" not in seen_calls[0].manifest
         assert seen_calls[0].manifest.count("series=Alpha") == 1
         assert seen_calls[0].manifest.count("series=Gamma") == 2
+        assert seen_calls[0].manifest.count("  place: not found (its file is not on this machine)") == 3
 
     with closing(db.connect(run_cfg)) as conn, db.transaction(conn):
         conn.execute("DELETE FROM resolver_attempt")
@@ -548,6 +552,17 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
     def _boom(_cfg, _name):
         svc = "share"
         raise workflow.Unreachable(svc, "down")
+
+    def _ocr_down(*_args):
+        msg = "OCR engine failed"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as patch, closing(db.connect(run_cfg)) as conn:
+        patch.setattr(locate, "locate", _ocr_down)
+        with pytest.raises(RuntimeError):
+            resolve_run.run(run_cfg, conn)
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "error: RuntimeError: OCR engine failed"
+        assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0, "no attempt is used up"
 
     monkeypatch.setattr(question_store, "kept_images", _boom)
     with closing(db.connect(run_cfg)) as conn:
@@ -713,7 +728,7 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
                 )
             )
 
-    manifest = resolve_run._build_manifest(site.cfg, items)  # noqa: SLF001
+    manifest = resolve_run._build_manifest(site.cfg, items, [NOWHERE] * len(items))  # noqa: SLF001
     blocks = manifest.split("item ")[1:]
     assert len(blocks) == 8
     assert "  target: unit=block zone=first page=0 rows=100:420 canvas_height=320" in blocks[0]
@@ -739,4 +754,4 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
 
     monkeypatch.setattr(Path, "read_bytes", _boom_read)
     with pytest.raises(workflow.Unreachable, match="share"):
-        resolve_run._build_manifest(site.cfg, [items[0]])  # noqa: SLF001
+        resolve_run._build_manifest(site.cfg, [items[0]], [NOWHERE])  # noqa: SLF001

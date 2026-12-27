@@ -309,7 +309,7 @@ def fresh_engines(monkeypatch, reader, ko_reader=None):
 
     def new_reader(device, _model_dir):
         made.append(device)
-        return lambda arr: [(0, 1, t) for t in reader(arr)]
+        return lambda arr: [((0, 0, 1, 1), line) for line in reader(arr)]
 
     ko = ko_reader if ko_reader is not None else (lambda _arr: [])
     monkeypatch.setattr(ocr, "_engines", {})
@@ -619,7 +619,7 @@ def test_primary_lines_projects_padded_and_tiled_rows_and_strips_nul(monkeypatch
     thin_im = Image.new("RGB", (1000, 50))
     engines = {}
     monkeypatch.setattr(ocr, "_engines", engines)
-    monkeypatch.setattr(ocr, "_new_reader", lambda _d, _m: lambda _arr: [(49, 69, "TOP\x00")])
+    monkeypatch.setattr(ocr, "_new_reader", lambda _d, _m: lambda _arr: [((0, 49, 1000, 69), "TOP\x00")])
     monkeypatch.setattr(ocr, "_line_engines", {})
     monkeypatch.setattr(ocr, "_new_line_reader", lambda _d: lambda _arr: [])
     got_thin = ocr.primary_lines(thin_im, "cpu", tmp_path)
@@ -636,7 +636,7 @@ def test_primary_lines_projects_padded_and_tiled_rows_and_strips_nul(monkeypatch
     def tile_reader(_arr):
         nonlocal seen_tiles
         seen_tiles += 1
-        return [(10, 30, "T1")] if seen_tiles == 1 else [(20, 40, "T2")]
+        return [((0, 10, 100, 30), "T1")] if seen_tiles == 1 else [((0, 20, 100, 40), "T2")]
 
     monkeypatch.setattr(ocr, "_engines", {})
     monkeypatch.setattr(ocr, "_new_reader", lambda _d, _m: tile_reader)
@@ -653,7 +653,7 @@ def test_primary_lines_reuses_pool_and_releases_before_korean_fallback(monkeypat
 
     def new_reader(device, _model_dir):
         made.append(device)
-        return lambda _arr: [(0, 10, "")]
+        return lambda _arr: [((0, 0, 1000, 10), "")]
 
     engines = {}
     monkeypatch.setattr(ocr, "_engines", engines)

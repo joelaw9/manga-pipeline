@@ -213,7 +213,8 @@ def _tpl_matches(a: str, b: str) -> bool:
         return False
 
 
-def _keys_match(key_kind: str, a: str, b: str) -> bool:
+def keys_match(key_kind: str, a: str, b: str) -> bool:
+    """Return whether 2 keys of 1 kind are equal or near."""
     if a == b:
         return True
     if key_kind == "signature":
@@ -255,7 +256,7 @@ def _cluster_units(units: Sequence[_RawUnit]) -> list[list[_RawUnit]]:
         hit_indices = [
             idx
             for idx, keys_set in enumerate(cluster_keys)
-            if any(_keys_match(u.key_kind, k, u.key_value) for k in keys_set)
+            if any(keys_match(u.key_kind, k, u.key_value) for k in keys_set)
         ]
         if not hit_indices:
             idx = len(clusters)
@@ -353,7 +354,7 @@ def worklist(
 ) -> list[WorklistItem]:
     """Return near-key-grouped worklist items from current dossiers' `kept` judged units.
 
-    Matches `resolver_attempt` rows in Python via `_keys_match` (never exact `md5` SQL joins) so near signatures,
+    Matches `resolver_attempt` rows in Python via `keys_match` (never exact `md5` SQL joins) so near signatures,
     similar wordings, and spot template variants share their attempt status.
     """
     raw = _load_kept_units(conn, series_key)
@@ -370,7 +371,7 @@ def worklist(
         for group in _cluster_units(bucket):
             member_keys = tuple(dict.fromkeys(u.key_value for u in group))
             matched = [
-                att for att in bucket_attempts if any(_keys_match(kkind, att.key_value, mk) for mk in member_keys)
+                att for att in bucket_attempts if any(keys_match(kkind, att.key_value, mk) for mk in member_keys)
             ]
             last_att = matched[0] if matched else None
             attempted_current = any(att.method_version == METHOD_VERSION for att in matched)
@@ -483,7 +484,7 @@ def clear_attempt(
         deleted = 0
         for row in rows:
             rk, rv = str(row[0]), str(row[1])
-            if rv == key_value or _keys_match(rk, rv, key_value):
+            if rv == key_value or keys_match(rk, rv, key_value):
                 cur = conn.execute(
                     """DELETE FROM resolver_attempt
                        WHERE series_key = %s AND key_kind = %s

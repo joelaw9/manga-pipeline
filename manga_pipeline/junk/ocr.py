@@ -60,8 +60,12 @@ PARAMS: dict[str, dict[str, str | int | bool]] = {
     "dml": {**_QUIET, "EngineConfig.onnxruntime.use_dml": True},
     "cuda": {**_QUIET, "EngineConfig.onnxruntime.use_cuda": True},
 }
+type TextBox = tuple[tuple[int, int, int, int], str]  # a text line: its box (x0, y0, x1, y1; ends exclusive), its text
+type Reader = Callable[[NDArray[np.uint8]], list[TextBox]]  # 1 engine: a tile's text lines
+
+
 type Line = tuple[int, int, str]  # a text line: its top and bottom row (bottom exclusive) and its text
-type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 OCR engine: a tile's lines with their rows
+type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 Korean engine: a tile's lines with their rows
 # Repo models dir holding vendored korean_PP-OCRv5_rec_mobile.onnx (and CI-cached medium weights for tests).
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 OCR_SUBDIR = "ocr"  # production medium ONNX weights live under <paths.ml_models>/ocr/
@@ -87,7 +91,7 @@ class _Engines[R]:
     cap: int = 1
 
 
-_engines: dict[tuple[str, Path], _Engines[LineReader]] = {}
+_engines: dict[tuple[str, Path], _Engines[Reader]] = {}
 _line_engines: dict[str, _Engines[LineReader]] = {}  # Korean engines (`lines` and `text` fallback; cap scales in texts)
 _making = threading.Lock()  # guards both pools and makes 1 engine at a time
 
@@ -168,7 +172,7 @@ def provider_problem(device: str, model_dir: Path) -> str | None:
     return None
 
 
-def _extract_lines(result: object) -> list[Line]:
+def _extract_boxes(result: object) -> list[TextBox]:
     from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
 
     if not isinstance(result, RapidOCROutput):  # detection, classification and recognition all run
@@ -177,13 +181,21 @@ def _extract_lines(result: object) -> list[Line]:
     if result.boxes is None or result.txts is None:
         return []
     return [
-        (int(min(y for _, y in box)), int(max(y for _, y in box)) + 1, txt)
+        (
+            (
+                int(min(x for x, _ in box)),
+                int(min(y for _, y in box)),
+                int(max(x for x, _ in box)) + 1,
+                int(max(y for _, y in box)) + 1,
+            ),
+            txt,
+        )
         for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
     ]
 
 
-def make_reader(device: str, *, det_model: Path, rec_model: Path) -> LineReader:
-    """Return a primary OCR line reader loading explicit `PP-OCRv6` medium `det_model` and `rec_model` paths offline."""
+def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
+    """Return a primary OCR reader loading explicit `PP-OCRv6` medium `det_model` and `rec_model` paths offline."""
     _check_device(device)
     for path in (det_model, rec_model):
         if not path.is_file():
@@ -206,13 +218,13 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> LineReader:
         }
     )
 
-    def read(array: NDArray[np.uint8]) -> list[Line]:
-        return _extract_lines(engine(array))
+    def read(array: NDArray[np.uint8]) -> list[TextBox]:
+        return _extract_boxes(engine(array))
 
     return read
 
 
-def _new_reader(device: str, model_dir: Path) -> LineReader:
+def _new_reader(device: str, model_dir: Path) -> Reader:
     """Return a line reader of 1 tile using `model_dir`'s `PP-OCRv6` medium weights."""
     return make_reader(device, det_model=model_dir / DET_MEDIUM_NAME, rec_model=model_dir / REC_MEDIUM_NAME)
 
@@ -238,7 +250,7 @@ def _new_line_reader(device: str) -> LineReader:
     )
 
     def read(array: NDArray[np.uint8]) -> list[Line]:
-        return _extract_lines(engine(array))
+        return [(top, bottom, txt) for (_, top, _, bottom), txt in _extract_boxes(engine(array))]
 
     return read
 
@@ -364,20 +376,45 @@ def text(im: Image.Image, device: str, model_dir: Path) -> str:
     for thin strips under MIN_DET_PX tall at WIDTH; taller strips reuse WIDTH tiles) and adopted iff it returns at
     least KOREAN_MIN_HANGUL Hangul syllables.
     """
+    return text_with_reader(
+        im, device, lambda chunks: [txt for tile in _read_primary(chunks, device, model_dir) for _, txt in tile]
+    )
 
-    def read_primary(chunks: Sequence[NDArray[np.uint8]]) -> list[str]:
-        # Lexical normalization avoids an SMB GetFinalPathNameByHandleW round-trip per image.
-        key = (device, Path(os.path.normpath(model_dir.absolute())))
-        read = _take(_engines, key, lambda: _new_reader(device, model_dir))
-        try:
-            lines_: list[str] = []
-            for chunk in chunks:
-                lines_ += [txt for _, _, txt in read(chunk)]
-        finally:
-            _engines[key].idle.put(read)
-        return lines_
 
-    return text_with_reader(im, device, read_primary)
+def _read_primary(chunks: Sequence[NDArray[np.uint8]], device: str, model_dir: Path) -> list[list[TextBox]]:
+    """Read tiles with 1 pooled primary engine: each tile's lines, boxes in the tile's pixels."""
+    # Lexical normalization avoids an SMB GetFinalPathNameByHandleW round-trip per image.
+    key = (device, Path(os.path.normpath(model_dir.absolute())))
+    read = _take(_engines, key, lambda: _new_reader(device, model_dir))
+    try:
+        return [read(chunk) for chunk in chunks]
+    finally:
+        _engines[key].idle.put(read)
+
+
+def boxes(im: Image.Image, device: str, model_dir: Path) -> list[TextBox]:
+    """Return the text lines the primary recognizer reads in im, each with its box in im's own pixels.
+
+    im is scaled, padded and tiled as `text` does; a line in a tile overlap may come back twice.
+    """
+    _check_device(device)
+    scaled = scale(im)
+    if scaled.height < MIN_OCR_PX:
+        return []
+    padded, top_pad = _pad_for_det(scaled)
+    sx, sy = im.width / scaled.width, im.height / scaled.height
+    out: list[TextBox] = []
+    tiles_ = _read_primary([np.asarray(t) for t in tiles(padded)], device, model_dir)
+    for n, tile in enumerate(tiles_):
+        shift = n * (TILE_PX - TILE_OVERLAP) - top_pad
+        for (x0, y0, x1, y1), txt in tile:
+            top = min(im.height, max(0, round((y0 + shift) * sy)))
+            bottom = min(im.height, max(top, round((y1 + shift) * sy)))
+            left = min(im.width - 1, max(0, round(x0 * sx)))
+            right = min(im.width, max(left + 1, round(x1 * sx)))
+            if bottom > top:
+                out.append(((left, top, right, bottom), txt.replace("\0", "")))
+    return out
 
 
 def primary_lines(im: Image.Image, device: str, model_dir: Path) -> list[Line]:
@@ -386,26 +423,7 @@ def primary_lines(im: Image.Image, device: str, model_dir: Path) -> list[Line]:
     Scales to `WIDTH`, skips slivers `< MIN_OCR_PX`, pads via `_pad_for_det`, tiles, and projects box rows to `im`'s
     pixels (NUL-stripped). Releases the primary engine before invoking Korean fallback (DirectML safety).
     """
-    _check_device(device)
-    scaled = scale(im)
-    if scaled.height < MIN_OCR_PX:
-        return []
-    ratio = im.height / scaled.height
-    padded, top_pad = _pad_for_det(scaled)
-    key = (device, Path(os.path.normpath(model_dir.absolute())))
-    read = _take(_engines, key, lambda: _new_reader(device, model_dir))
-    out: list[Line] = []
-    try:
-        y = 0
-        for t in tiles(padded):
-            for top, bottom, txt in read(np.asarray(t)):
-                a = min(im.height, max(0, round((y + top - top_pad) * ratio)))
-                b = min(im.height, max(a, round((y + bottom - top_pad) * ratio)))
-                if b > a:
-                    out.append((a, b, txt.replace("\0", "")))
-            y += TILE_PX - TILE_OVERLAP
-    finally:
-        _engines[key].idle.put(read)
+    out: list[Line] = [(top, bottom, txt) for (_, top, _, bottom), txt in boxes(im, device, model_dir)]
     joined = "\n".join(txt for _, _, txt in out)
     if _needs_korean_fallback(joined):
         ko_lines = lines(im, device)

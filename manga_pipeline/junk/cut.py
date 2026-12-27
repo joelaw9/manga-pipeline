@@ -210,13 +210,13 @@ def _chapter_cbz(cfg: config.Config, row: db.Row) -> Path | None:
         return retention.find(cfg, path, row["content_digest"])
 
 
-def _published_cbz(cfg: config.Config, row: db.Row) -> Path | None:
+def published_cbz(cfg: config.Config, row: db.Row) -> Path | None:
     """Return a confirmed published file's `original` when usable and present, else `library_path`, else None."""
     with workflow.share_errors():
         return _usable_local(cfg, row["original"]) or _usable_local(cfg, row["library_path"])
 
 
-class _CbzPages(NamedTuple):
+class CbzPages(NamedTuple):
     """A chapter/file's content pages read into memory (raw bytes) with archive indexes, sizes, and optional digest."""
 
     indexes: list[int]
@@ -227,7 +227,7 @@ class _CbzPages(NamedTuple):
     digest: str | None = None
 
 
-def _read_cbz(cbz: Path, *, need_digest: bool = False) -> _CbzPages | None:
+def read_cbz(cbz: Path, *, need_digest: bool = False) -> CbzPages | None:
     """Read a CBZ's content page bytes and sizes (plus full archive digest only when `need_digest=True`)."""
     try:
         with zipfile.ZipFile(cbz) as z:
@@ -254,7 +254,7 @@ def _read_cbz(cbz: Path, *, need_digest: bool = False) -> _CbzPages | None:
     if not content or (need_digest and digest is None):
         return None
     width, _, _ = strip.strip_layout(sizes)
-    return _CbzPages(content, names, raws, sizes, width, digest)
+    return CbzPages(content, names, raws, sizes, width, digest)
 
 
 def _range_covered(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
@@ -348,7 +348,7 @@ def require_written(target_id: int, res: decision_store.UpsertResult, *, is_file
     return res.decision_id
 
 
-def _extract_to(work: Path, tag: str, pages: _CbzPages) -> tuple[list[Path], list[str], list[strip.Size]]:
+def extract_to(work: Path, tag: str, pages: CbzPages) -> tuple[list[Path], list[str], list[strip.Size]]:
     """Write content pages under `work/x/<tag>/` so `canvas.build_canvas` / `segment_chapter` can open them lazily."""
     folder = work / "x" / tag
     folder.mkdir(parents=True, exist_ok=True)
@@ -368,10 +368,10 @@ def _extract_to(work: Path, tag: str, pages: _CbzPages) -> tuple[list[Path], lis
 def _build_extracted_canvas(
     work: Path,
     tag: str,
-    pages: _CbzPages,
+    pages: CbzPages,
     layout: canvas.Layout,
 ) -> tuple[canvas.Canvas, list[Path], list[str], list[strip.Size]]:
-    paths, names, sizes = _extract_to(work, tag, pages)
+    paths, names, sizes = extract_to(work, tag, pages)
     cv = canvas.build_canvas(paths, names, sizes, layout=layout)
     # Remap CanvasPage["page"] back to archive indexes (not content-list indexes).
     remapped: tuple[canvas.CanvasPage, ...] = tuple(
@@ -465,11 +465,11 @@ def resolve_target_cbz(
 ) -> Path | None:
     """Resolve local CBZ path for a chapter (download/retention, else pub fallback) or published file."""
     if is_file:
-        return _published_cbz(cfg, target)
+        return published_cbz(cfg, target)
     cbz = _chapter_cbz(cfg, target)
     if cbz is not None:
         return cbz
-    return None if pub_fallback is None else _published_cbz(cfg, pub_fallback)
+    return None if pub_fallback is None else published_cbz(cfg, pub_fallback)
 
 
 def check_target_state(
@@ -561,7 +561,8 @@ def _resolve_seams_target(
     return ch, ser, layout, fb, args[1] if len(args) == SEAM_ARGS_MAX else None
 
 
-def _draw_ruler(draw: ImageDraw.ImageDraw, pg: sheet_draw.SheetPage, y_offset: int = 0) -> None:
+def draw_ruler(draw: ImageDraw.ImageDraw, pg: sheet_draw.SheetPage, y_offset: int = 0) -> None:
+    """Draw a sheet's row numbers, every RULER_STEP rows, in its left RULER_W px."""
     font = sheet_draw.font()
     first = (pg.a // RULER_STEP) * RULER_STEP
     for row in range(first, pg.b + 1, RULER_STEP):
@@ -599,7 +600,7 @@ def _draw_pages_seam_sheet(
     sheet = Image.new("RGB", (RULER_W + sw + 260, sh), WHITE)
     sheet.paste(scaled, (RULER_W, 0))
     draw = ImageDraw.Draw(sheet)
-    _draw_ruler(draw, pg)
+    draw_ruler(draw, pg)
 
     label = target_label(target_id, is_file=is_file)
     tag = target_tag(target_id, is_file=is_file)
@@ -737,7 +738,7 @@ def _draw_strip_seam_sheet(
     sheet = Image.new("RGB", (RULER_W + sw + 240, sh), WHITE)
     sheet.paste(strip_im, (RULER_W, 0))
     draw = ImageDraw.Draw(sheet)
-    _draw_ruler(draw, pg)
+    draw_ruler(draw, pg)
 
     lines = [f"{t_label} strip rows {a}:{b} (canvas width {cv.width}):"]
     if ctx.dossier_mismatch:
@@ -829,7 +830,7 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
     if cbz is None:
         msg = f"{label}: no readable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
-    pages = _read_cbz(cbz, need_digest=True)
+    pages = read_cbz(cbz, need_digest=True)
     if pages is None or pages.digest is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
@@ -1014,11 +1015,6 @@ def load_proposal_cache(
     return [i for i in ids if type(i) is int]
 
 
-def read_cbz(cbz: Path) -> _CbzPages | None:
-    """Read a CBZ's content page bytes and sizes; return None for unreadable archives (share errors still raise)."""
-    return _read_cbz(cbz)
-
-
 def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.Row], list[db.Row]]:
     """Return `(open_chapters, confirmed_published_files)` for `series_id`, ordered by id."""
     open_rows = conn.execute(
@@ -1096,7 +1092,7 @@ def scan_series_cbzs(
             stage2_failures.append(violation)
 
     for row in pub_rows:
-        cbz = _published_cbz(cfg, row)
+        cbz = published_cbz(cfg, row)
         if cbz is None:
             skipped.append(f"published file {row['id']} (unavailable)")
             continue
@@ -1173,7 +1169,7 @@ def _scan_one_cbz(
     badge: badges.Badge,
     pads: tuple[int, int],
 ) -> tuple[int, int, str | None] | None:
-    pages = _read_cbz(cbz)
+    pages = read_cbz(cbz)
     if pages is None:
         return None
     pad_top, pad_bottom = propose_lookup.scale_cut_pads(pads[0], pads[1], pages.width, badge.width)
@@ -1279,7 +1275,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
     if cbz is None:
         msg = f"{label}: no usable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
-    pages = _read_cbz(cbz, need_digest=True)
+    pages = read_cbz(cbz, need_digest=True)
     if pages is None or pages.digest is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
