@@ -48,6 +48,8 @@ A command by hand runs from the checkout (the program is not packaged) with the 
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m manga_pipeline.cli status )
 ```
 
+`junk resolve` by hand also takes the unit's `--set junk.ocr_device=cpu`: beside `process`, its OCR models do not fit the GPU.
+
 ## Deploy or change a shared setting
 
 1. On the LXC, `systemctl stop manga-pipeline-review` (the human review tool: it takes no lock, so `state pause` does not stop it). Then `state pause` on any machine (by hand, as above, `state pause` in place of `status`): it pauses every timer's and task's run and returns once none is still running, printing how many it waits for each minute. Manual commands keep working. Timers and tasks stay enabled.
