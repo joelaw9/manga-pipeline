@@ -60,18 +60,23 @@ class Series:
                 (self.chapter, self.series_id, self.name, AT),
             )
 
-    def question(self, tile, unit_kind="block", size=(200, 100), key_kind="signature", block=None):
-        """Add an open question of this series with images, of a page whose sole block is `block`; return its id."""
+    def question(self, tile, unit_kind="block", size=(200, 100), *, block=None, wording=None):
+        """Add an open question of this series with images; return its id.
+
+        `block` is the sole block of the page asked about, `wording` its text key and height.
+        """
         k = key(tile)
         folder_name = f"{self.name}-{unit_kind}-{tile:x}"
         extra = [] if block is None else [["signature", key(block), None]]
+        if wording is not None:
+            extra.append(["wording", *wording])
         meta = json.dumps({"unit_kind": unit_kind, "extra_keys": extra})
         with db.transaction(self.conn):
             qid = one(
                 self.conn,
                 """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at, meta)
-                VALUES (%s, %s, %s, '["recurs"]', %s, %s, %s) RETURNING id""",
-                (self.name, key_kind, k, folder_name, AT, meta),
+                VALUES (%s, 'signature', %s, '["recurs"]', %s, %s, %s) RETURNING id""",
+                (self.name, k, folder_name, AT, meta),
             )
             self.conn.execute(
                 """UPDATE scan SET questions = (questions::jsonb || to_jsonb(%s::bigint))::text
@@ -270,12 +275,13 @@ def test_content_on_a_page_leaves_its_blocks_contains_junk_in_force(site, review
     cfg, conn = site
     a = Series(cfg, conn, "A")
     review.decide(conn, [a.question(FAR[2])], "contains junk", None, AT)
-    page = a.question(FAR[0], unit_kind="leaf", block=FAR[2] ^ flip)
+    text = "read this at the site"
+    page = a.question(FAR[0], unit_kind="leaf", block=FAR[2] ^ flip, wording=(text, 1500))
     listed(cfg, conn)
     review.decide(conn, [page], "content", review_id, AT)
     now = decision_store.Decisions(conn, "A")
     for tile in (FAR[2], FAR[2] ^ 1):
-        hit = present(now.decide_unit("block", sig=images.sig_from_str(key(tile))))
+        hit = present(now.decide_unit("block", sig=images.sig_from_str(key(tile)), wording=text, unit_height=1400))
         assert (hit.row.nature, hit.row.determiner) == ("contains junk", "human")
     hit = present(now.decide_unit("leaf", sig=images.sig_from_str(key(FAR[0]))))
     assert hit.row.nature == "content"
@@ -346,10 +352,13 @@ def _spot(seed, shade=0):
 def test_a_spot_question_is_covered_by_its_content_decision_before_its_junk_one(site):
     cfg, conn = site
     a = Series(cfg, conn, "A")
-    qid = a.question(FAR[0], unit_kind="spot", key_kind="template")
+    qid = a.question(FAR[0], unit_kind="spot")
     meta = {"unit_kind": "spot", "found_by": "spot", "spot_reps": [_spot(0), _spot(2)]}
     with db.transaction(conn):
-        conn.execute("UPDATE question SET key_value = %s, meta = %s WHERE id = %s", (_spot(0), json.dumps(meta), qid))
+        conn.execute(
+            "UPDATE question SET key_kind = 'template', key_value = %s, meta = %s WHERE id = %s",
+            (_spot(0), json.dumps(meta), qid),
+        )
         ids = [
             decision_store.upsert(
                 conn,
@@ -357,7 +366,7 @@ def test_a_spot_question_is_covered_by_its_content_decision_before_its_junk_one(
                     "A", nature, "human", AT, (decision_store.KeySpec("template", key_),), found_by="spot"
                 ),
             ).decision_id
-            for nature, key_ in (("junk", _spot(0, shade=1)), ("content", _spot(2, shade=1)))
+            for nature, key_ in (("junk", _spot(0)), ("content", _spot(2, shade=1)))
         ]
     with pytest.raises(errors.Refused, match=rf"decision {ids[1]} \(content\)"):
         review.get_open(conn, qid, None)

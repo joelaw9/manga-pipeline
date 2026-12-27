@@ -196,18 +196,11 @@ def format_listing(
     return out
 
 
-def _covered_reason(
-    conn: db.Connection,
-    row: question_store.QuestionRow,
-    decisions: decision_store.Decisions,
-) -> str:
+def _covered_reason(row: question_store.QuestionRow, decisions: decision_store.Decisions) -> str:
     if row.closed_at is not None:
         return f"closed at {row.closed_at}"
     if (hit := question_store.question_match(decisions, row)) is not None:
         return f"decided by decision {hit.row.id} ({hit.row.nature})"
-    for k in _lookup_unit_keys(row):
-        if (existing := decision_store.active_on(conn, row.series_key, k.key_kind, k.key_value)) is not None:
-            return f"decided by decision {existing.id} ({existing.nature})"
     return "no chapter waits on it"
 
 
@@ -228,7 +221,7 @@ def _get_open(
     offer_state = question_store.active_d18_offers(conn, [row.id]).get(row.id) if row.offered and row.unsure else None
     decisions = decision_store.Decisions.of_index(idx, row.series_key)
     if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
-        msg = f"junk question {question_id} is not open: {_covered_reason(conn, row, decisions)}"
+        msg = f"junk question {question_id} is not open: {_covered_reason(row, decisions)}"
         raise Refused(msg)
     if review_id and (row.review_id != review_id or row.review_open != 1):
         msg = f"junk question {question_id} was not listed by this review"
@@ -374,9 +367,10 @@ def _record_one(
     keys = _keys_for(row, nature)
     decisions = decision_store.Decisions.of_index(opts.pre_index, row.series_key)
     if nature == "content":
-        # The page is to be kept; its block still has the mark a decision found on it.
+        # The page is to be kept; its block, whose text is the page's, still has the mark a decision found on it.
         marked = {k.key_value for k in _sole_block_keys(decisions, row, "contains junk")}
-        keys = tuple(k for k in keys if k.key_value not in marked)
+        if marked:
+            keys = tuple(k for k in keys if k.key_kind != "wording" and k.key_value not in marked)
     act_id = opts.act_id
     if act_id is None and (supersede or _would_supersede(conn, row.series_key, keys, determiner, supersede=supersede)):
         cmd = f"junk decide {row.id} {nature.replace(' ', '-')}"
