@@ -6,7 +6,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/manga-pipeline
-ExecStart=/opt/manga-pipeline/.venv/bin/python -m manga_pipeline.cli --scheduled junk resolve
+# OCR on the CPU, in its `junk cut` calls too: beside process, its models do not fit the GPU
+ExecStart=/opt/manga-pipeline/.venv/bin/python -m manga_pipeline.cli --scheduled --set junk.ocr_device=cpu junk resolve
 EnvironmentFile=/etc/manga-pipeline/pipeline.env
 Environment=HOME=/root
 SuccessExitStatus=3
