@@ -38,8 +38,7 @@ WORDS: ocr.WordLists = {
 }
 
 
-def _textured(rng: np.random.Generator, h: int, w: int, seed_bias: int = 0) -> np.ndarray:
-    del rng
+def _textured(h: int, w: int, seed_bias: int = 0) -> np.ndarray:
     rows = np.arange(h, dtype=np.int32)[:, None]
     cols = np.arange(w, dtype=np.int32)[None, :]
     base = ((rows * 17 + cols * 7 + seed_bias * 23) % 140 + 50).astype(np.uint8)
@@ -148,8 +147,7 @@ def test_strong_non_dialogue_keywords_and_safe_url_matching():
 
 @budget(load="fs")
 def test_prefilter_and_no_seam_skip_with_zero_ocr_calls(tmp_path):
-    rng = np.random.default_rng(1)
-    arr = _textured(rng, 600, 1000)
+    arr = _textured(600, 1000)
     arr[200:220] = 255  # white gutter
     seg = _make_strip(tmp_path, arr)
     calls = 0
@@ -172,7 +170,7 @@ def test_prefilter_and_no_seam_skip_with_zero_ocr_calls(tmp_path):
     assert calls == 0, "pre-filter rejections must not call ocr_lines_fn"
 
     # Qualifying text but no strong edge seam -> 0 OCR calls.
-    solid = _textured(rng, 600, 1000)
+    solid = _textured(600, 1000)
     seg_no_seam = _make_strip(tmp_path, solid)
     assert subsplit.find_subsplit(_ctx(seg_no_seam, ocr_spy), (0, 600), _ev("join our discord", 600)) is None
     assert calls == 0, "units with no strong edge seam must not call ocr_lines_fn"
@@ -182,7 +180,7 @@ def test_prefilter_and_no_seam_skip_with_zero_ocr_calls(tmp_path):
 def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
     rng = np.random.default_rng(2)
     # Top gutter at [180, 204) -> split_row 192.
-    arr_top = _textured(rng, 800, 1000)
+    arr_top = _textured(800, 1000)
     arr_top[180:204] = 255
     seg_top = _make_strip(tmp_path, arr_top)
     got_top = subsplit.find_subsplit(
@@ -193,7 +191,7 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
     assert got_top == subsplit.SubsplitCandidate(192, "top", (0, 180), "strong_keyword", "gutter")
 
     # Bottom gutter at [596, 620) -> split_row 608.
-    arr_bot = _textured(rng, 800, 1000)
+    arr_bot = _textured(800, 1000)
     arr_bot[596:620] = 255
     seg_bot = _make_strip(tmp_path, arr_bot)
     got_bot = subsplit.find_subsplit(
@@ -220,9 +218,8 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
 
 @budget(load="fs")
 def test_banner_url_reproposability_and_gutter_pad_past_max_banner(tmp_path):
-    rng = np.random.default_rng(3)
     # 1180 px banner + 30 px gutter [1180, 1210) inside a 2600 px strip (tests pad >= void_min).
-    arr_pad = _textured(rng, 1300, 500)
+    arr_pad = _textured(1300, 500)
     arr_pad[590:605] = 255
     seg_pad = _make_strip(tmp_path, arr_pad)
     got_pad = subsplit.find_subsplit(
@@ -234,7 +231,7 @@ def test_banner_url_reproposability_and_gutter_pad_past_max_banner(tmp_path):
     assert got_pad.split_row == 597
 
     # 850 px weak-TLD banner (> MAX_WEAK_PX) rejected on banner check.
-    arr_tall = _textured(rng, 1000, 500)
+    arr_tall = _textured(1000, 500)
     arr_tall[425:438] = 255
     seg_tall = _make_strip(tmp_path, arr_tall)
     assert (
@@ -247,7 +244,7 @@ def test_banner_url_reproposability_and_gutter_pad_past_max_banner(tmp_path):
     )
 
     # 200 px unlisted TLD (.to / .site) non-PURE_JUNK_DOMAINS rejected; listed weak TLD (.org) <= 800 px passes.
-    arr_200 = _textured(rng, 450, 500)
+    arr_200 = _textured(450, 500)
     arr_200[100:113] = 255
     seg_200 = _make_strip(tmp_path, arr_200)
     assert (
@@ -277,8 +274,7 @@ def test_banner_url_reproposability_and_gutter_pad_past_max_banner(tmp_path):
 
 @budget(load="fs")
 def test_isolation_guards_ranking_known_wording_and_lazy_staff_credits(tmp_path):
-    rng = np.random.default_rng(4)
-    arr = _textured(rng, 450, 500)
+    arr = _textured(450, 500)
     arr[75:87] = 255  # top seam 81 (norm 162)
     arr[175:187] = 255  # deeper seam 181 (norm 362)
     seg = _make_strip(tmp_path, arr)
@@ -286,7 +282,7 @@ def test_isolation_guards_ranking_known_wording_and_lazy_staff_credits(tmp_path)
     dec = _decisions(wordings=[("s1", w_known, 340)])
 
     # Straddling line rejects seam 96 (and if only seam, returns None).
-    arr_one = _textured(rng, 400, 500)
+    arr_one = _textured(400, 500)
     arr_one[90:102] = 255
     seg_one = _make_strip(tmp_path, arr_one, "one.png")
     assert (
@@ -335,9 +331,8 @@ def test_isolation_guards_ranking_known_wording_and_lazy_staff_credits(tmp_path)
 
 @budget(load="fs")
 def test_short_unit_single_ocr_call_and_body_zone_rejected_before_ocr(tmp_path):
-    rng = np.random.default_rng(5)
     # Unit <= EDGE_OCR_PX (1400) with seams on both ends calls ocr_lines_fn ONCE.
-    arr = _textured(rng, 1000, 1000)
+    arr = _textured(1000, 1000)
     arr[200:224] = 255
     arr[776:800] = 255
     seg = _make_strip(tmp_path, arr)
@@ -355,7 +350,7 @@ def test_short_unit_single_ocr_call_and_body_zone_rejected_before_ocr(tmp_path):
 
     # Straddling end-zone strip where banner/remainder falls into zone == "body" -> rejected BEFORE OCR.
     # Use width=200 (1/5 scale -> 4000 px tall == 20000 px at WIDTH=1000; first_end=1600).
-    tall_arr = _textured(rng, 4000, 200)
+    tall_arr = _textured(4000, 200)
     tall_arr[1620:1625] = 255
     seg_tall = _make_strip(tmp_path, tall_arr)
     body_calls = 0

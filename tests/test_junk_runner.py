@@ -1189,8 +1189,8 @@ def test_runner_subsplit_skips_body_straddle_and_decided_cj(tmp_path: Path):
     assert res_cj.status == "done"
     assert calls == 0
 
-    # Straddling strip block [0, 2000) (width=100 -> first_end=800, last_start=1200) with inner seam at 806:
-    # rem_rows [808, 2000) is outside body, whereas a body-only block [850, 1150) separated by voids is zone='body'.
+    # Body-only block [850, 1150) separated by voids (width=100 -> first_end=800, last_start=1200) is zone='body'.
+    # Propose it via Hamming-7 near match (undecided!) so _subsplit_target's zone == 'body' guard is truly exercised.
     body_arr = _make_art(2200, 100, seed=21)
     body_arr[820:850] = 255
     body_arr[950:954] = 255  # gutter inside body block [850, 1150)
@@ -1198,21 +1198,28 @@ def test_runner_subsplit_skips_body_straddle_and_decided_cj(tmp_path: Path):
     pb, nb, sb = _save_page(tmp_path, "body.png", body_arr)
     seg_body = segment.segment_chapter([pb], [nb], [sb], layout="strip")
     body_u = next(u for u in seg_body.units if u["zone"] == "body")
+    tiles, aspect = images.sig_from_str(body_u["signature"])
+    near_tiles = (tiles[0] ^ 0x7F, *tiles[1:])
+    near_sig = images.sig_to_str((near_tiles, aspect))
     dec_near = decision_store.Decisions.of_index(
         decision_store.Index(
             [_dec_row(11, "junk")],
-            [(11, "signature", body_u["signature"], None)],
+            [(11, "signature", near_sig, None)],
         ),
         "s",
     )
+    bh = body_u["rows"][1] - body_u["rows"][0]
     res_body = runner.run_chapter(
         seg_body,
         dec_near,
         _opts(write_nothing=False)._replace(
-            words=words, ocr_fn=lambda ims: ["discord" for _ in ims], ocr_lines_fn=ocr_lines_spy
+            words=words,
+            ocr_fn=lambda ims: ["discord" if im.height == bh else "" for im in ims],
+            ocr_lines_fn=ocr_lines_spy,
         ),
     )
-    assert res_body.status in ("done", "waiting")
+    assert res_body.status == "waiting"
+    assert any(q.rows == body_u["rows"] for q in res_body.questions)
     assert calls == 0
 
 
@@ -1350,3 +1357,59 @@ def test_runner_subsplit_unsignable_child_keeps_original_and_no_oscillation(tmp_
     assert calls == 1
     assert len(res.questions) == 1
     assert res.questions[0].rows == orig_rows
+
+
+@budget(load="fs", seconds=1.0)
+def test_runner_subsplit_lone_junction_block_dedups_and_blocks_false_margined_leaf(tmp_path: Path):
+    # Finding #1: lone_junction multi-page block (0, 1000) overlaps leaf 0 (0, 500) and leaf 1 (500, 1000).
+    # Realistic OCR returning "discord story" on block 2 (h=1000) must NOT leave a glued (0, 1000) question.
+    a0 = _make_art(500, 500, seed=41)
+    a0[90:102] = 255
+    a1 = _make_art(500, 500, seed=42)
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    p1, n1, s1 = _save_page(tmp_path, "002.png", a1)
+    seg = segment.segment_chapter([p0, p1], [n0, n1], [s0, s1], layout="pages", aspects=(1.0,))
+    assert any(u["kind"] == "block" and u["rows"] == (0, 1000) for u in seg.units)
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+
+    def _ocr_realistic(ims: Sequence[Image.Image]) -> list[str]:
+        out: list[str] = []
+        for im in ims:
+            if im.height < 120:
+                out.append("discord")
+            elif im.height in (500, 1000):
+                arr_im = np.asarray(im.convert("RGB"))
+                has_top = int(arr_im[45, 250, 0]) == int(a0[45, 250, 0])
+                out.append("discord story" if has_top else "story")
+            else:
+                out.append("story")
+        return out
+
+    res = runner.run_chapter(
+        seg,
+        dec,
+        _opts(write_nothing=False)._replace(
+            words=words,
+            ocr_fn=_ocr_realistic,
+            ocr_lines_fn=lambda _im: [(20, 40, "discord"), (200, 220, "story")],
+        ),
+    )
+    assert res.status == "waiting"
+    assert [(q.unit_kind, q.rows) for q in res.questions] == [("block", (0, 90))]
+
+    # Finding #2: splitting a lone_junction block with a 350 px top banner on page 0 (0.70 of leaf 0, 0.35 of block 2)
+    # attaches c1=(0, 350) to leaf 0 while c2=(362, 1000) overlaps leaf 0 with parent=None.
+    # find_margined_leaves must NOT classify leaf 0 as a margined leaf.
+    b0 = _make_art(500, 500, seed=43)
+    b0[350:362] = 255
+    b1 = _make_art(500, 500, seed=44)
+    q0, m0, t0 = _save_page(tmp_path, "b01.png", b0)
+    q1, m1, t1 = _save_page(tmp_path, "b02.png", b1)
+    seg2 = segment.segment_chapter([q0, q1], [m0, m1], [t0, t1], layout="pages", aspects=(1.0,))
+    leaf0 = next(u for u in seg2.units if u["kind"] == "leaf" and u["page_index"] == 0)
+    split_children = segment.resegment_range(segment.with_extra_splits(seg2, [356]), (0, 1000), next_id=10)
+    assert any(c["rows"] == (0, 350) and c["parent"] == leaf0["id"] for c in split_children)
+    assert any(c["rows"] == (362, 1000) and c["parent"] is None for c in split_children)
+    units_after = [u for u in seg2.units if u["rows"] != (0, 1000)] + split_children
+    assert leaf0["id"] not in propose_lookup.find_margined_leaves(units_after)

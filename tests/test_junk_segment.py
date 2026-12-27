@@ -720,32 +720,30 @@ def test_resegment_range_unions_explicit_extra_splits(tmp_path):
     rng = np.random.default_rng(11)
     p0 = tmp_path / "001.png"
     pt = tmp_path / "002.png"
-    s0 = _save(p0, _textured(rng, 100, 100, 1))
-    # Tall page (260 px vs page_th=100) with a clean white band around row 160 so tall_page_splits emits split at ~160.
-    tall = _textured(rng, 260, 100, 2)
-    tall[150:170] = 255
-    st = _save(pt, tall)
+    s0 = _save(p0, _textured(rng, 200, 200, 1))
+    # Tall page (260x200 vs page_th=200 -> unsplit) with a bottom band break at local row 200 (canvas 400).
+    st = _save(pt, _band_break_page(rng, 260, 200, top_cut=None, bot_cut=200))
     seg = segment.segment_chapter([p0, pt], ["001.png", "002.png"], [s0, st], layout="pages", aspects=[1.0])
+    assert seg.cv.split is None
+    assert seg.extra_splits == (400,)
     before_extra = seg.extra_splits
     before_units = tuple((u["id"], tuple(u["members"])) for u in seg.units)
 
-    # Split childless leaf p0 at row 50 while keeping tall-page splits on pt.
-    split_leaf = segment.resegment_range(segment.with_extra_splits(seg, [50]), (0, 100), next_id=100)
-    assert [u["rows"] for u in split_leaf] == [(0, 50), (50, 100)]
+    # Split childless leaf p0 at row 100 while keeping tall-page splits on pt.
+    split_leaf = segment.resegment_range(segment.with_extra_splits(seg, [100]), (0, 200), next_id=100)
+    assert [u["rows"] for u in split_leaf] == [(0, 100), (100, 200)]
     leaf_pages = {u["page_index"]: u["id"] for u in seg.units if u["kind"] == "leaf"}
     assert all(u["parent"] == leaf_pages.get(0) for u in split_leaf)
 
-    # Explicit extra_splits on pt unions with result.extra_splits (does not drop existing tall-page split).
-    orig_pt = segment.resegment_range(seg, (100, 360), next_id=200)
-    unioned_pt = segment.resegment_range(segment.with_extra_splits(seg, [200]), (100, 360), next_id=200)
+    # Explicit extra_splits on pt unions with result.extra_splits (does not drop existing tall-page split 400).
+    orig_pt = segment.resegment_range(seg, (200, 460), next_id=200)
+    unioned_pt = segment.resegment_range(segment.with_extra_splits(seg, [300]), (200, 460), next_id=200)
     orig_bounds = [u["rows"] for u in orig_pt]
     union_bounds = [u["rows"] for u in unioned_pt]
-    assert len(union_bounds) >= len(orig_bounds)
-    assert any(r[1] == 200 for r in union_bounds)
-    assert any(r[0] == 200 for r in union_bounds)
-    if seg.extra_splits:
-        for es in seg.extra_splits:
-            if 100 < es < 360:
-                assert any(r[0] <= es <= r[1] and (r[0] == es or r[1] == es) for r in union_bounds)
+    assert len(union_bounds) > len(orig_bounds)
+    assert [r for r in union_bounds if r[1] == 300]
+    assert [r for r in union_bounds if r[0] == 300]
+    assert any(r[1] == 400 for r in union_bounds)
+    assert any(r[0] == 400 for r in union_bounds)
     assert seg.extra_splits == before_extra
     assert tuple((u["id"], tuple(u["members"])) for u in seg.units) == before_units

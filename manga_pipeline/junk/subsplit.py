@@ -33,8 +33,6 @@ MIN_REMAINDER_PX = 80  # px at ocr.WIDTH: minimum remainder height
 MAX_BANNER_SHARE = 0.65  # banner may take at most 65% of the scanned unit's height
 EDGE_OCR_PX = 1400  # px at ocr.WIDTH: edge-band height read by primary OCR line detector
 STRADDLE_PAD_PX = 2  # px tolerance on a line straddling the seam row
-_GUTTER_TIER = 4
-_BREAK_BORDER_TIER = 3
 
 # Single-word keywords that frequently occur in story dialogue (Pass 1 keyword census: 30/64 strip/content hits).
 DIALOGUE_KEYWORDS: frozenset[str] = frozenset(
@@ -172,7 +170,6 @@ def _seam_to_candidate(
             banner_rows = (seam["end"], u1)
             rem_rows = (u0, seam["start"])
         seam_kind = "gutter"
-        tier = _GUTTER_TIER
     else:
         split_row = seam["row"]
         if side == "top":
@@ -182,7 +179,6 @@ def _seam_to_candidate(
             banner_rows = (split_row, u1)
             rem_rows = (u0, split_row)
         seam_kind = "break+border"
-        tier = _BREAK_BORDER_TIER
     b_h = banner_rows[1] - banner_rows[0]
     r_h = rem_rows[1] - rem_rows[0]
     if b_h <= 0 or r_h <= 0:
@@ -196,7 +192,7 @@ def _seam_to_candidate(
     if canvas.zone_of(cv, *banner_rows) == "body" or canvas.zone_of(cv, *rem_rows) == "body":
         return None
     rk = seams.strength(seam)
-    return _SeamCandidate(side, split_row, banner_rows, rem_rows, banner_nh, seam_kind, tier, rk[1], rk[2])
+    return _SeamCandidate(side, split_row, banner_rows, rem_rows, banner_nh, seam_kind, rk[0], rk[1], rk[2])
 
 
 def _edge_seams(ctx: SubsplitContext, scan_rows: tuple[int, int]) -> list[_SeamCandidate]:
@@ -268,6 +264,7 @@ def _text_has_junk_signal(ctx: SubsplitContext, text: str) -> bool:
     ):
         return True
     rw = keys.wording_key(text)
+    # Omit height tolerance on remainder rejection: refuse splitting if it resembles known junk at any height.
     return rw is not None and ctx.decisions.known_junk_wording_height(rw) is not None
 
 

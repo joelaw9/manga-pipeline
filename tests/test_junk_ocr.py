@@ -654,15 +654,10 @@ def test_primary_lines_reuses_pool_and_releases_before_korean_fallback(monkeypat
         made.append(device)
         return lambda _arr: [(0, 10, "")]
 
-    def ko_read(_arr):
-        idle_during_ko.append(engines[key].idle.qsize())
-        return [(10, 30, "원작작화")]
-
     engines = {}
     monkeypatch.setattr(ocr, "_engines", engines)
     monkeypatch.setattr(ocr, "_new_reader", new_reader)
     monkeypatch.setattr(ocr, "_line_engines", {})
-    monkeypatch.setattr(ocr, "_new_line_reader", lambda _d: ko_read)
 
     im = Image.new("RGB", (1000, 200))
     # `ocr.lines` scales 1000x200 up to LINE_WIDTH=1500 (1500x300), so (15, 30) projects back to (10, 20).

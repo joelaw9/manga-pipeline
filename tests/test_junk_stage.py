@@ -2138,7 +2138,7 @@ def test_pass2_template_added_after_pass1_filters_cached_logos(site, tmp_path, m
 def test_run_options_wires_subsplit_callbacks_independent_of_emb_ver(tmp_path, monkeypatch):
     """Pass 2 wires sub-split hooks even with `ml_model == ''`; Pass 1 and `predict_scan` leave them None."""
     site = Site(tmp_path, monkeypatch)
-    site.download("Alpha", 1, cbz(2))
+    site.download("Alpha", 1, cbz(2, credit=True))
     seen_pass1: list[runner.RunOptions] = []
     seen_pass2: list[runner.RunOptions] = []
     orig_scan = runner.scan_chapter
@@ -2162,13 +2162,15 @@ def test_run_options_wires_subsplit_callbacks_independent_of_emb_ver(tmp_path, m
     assert seen_pass2[-1].ocr_lines_fn is not None
     assert seen_pass2[-1].staff_credits_fn is not None
 
+    before_predict = len(seen_pass2)
     with closing(db.connect(site.cfg)) as conn:
         ch = db.one_row(conn, "SELECT * FROM chapter")
         series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (ch["series_id"],))
         sr = scan_store.load_scan(conn, ch["id"])
-        if sr is not None:
-            junk_stage.predict_scan(
-                site.cfg, conn, junk_stage.PredictTarget(ch, series, sr, {}, tmp_path / "pred_subsplit")
-            )
-            assert seen_pass2[-1].ocr_lines_fn is None
-            assert seen_pass2[-1].staff_credits_fn is None
+        assert sr is not None
+        junk_stage.predict_scan(
+            site.cfg, conn, junk_stage.PredictTarget(ch, series, sr, {}, tmp_path / "pred_subsplit")
+        )
+    assert len(seen_pass2) == before_predict + 1
+    assert seen_pass2[-1].ocr_lines_fn is None
+    assert seen_pass2[-1].staff_credits_fn is None

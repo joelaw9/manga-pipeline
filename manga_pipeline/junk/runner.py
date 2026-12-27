@@ -1543,7 +1543,8 @@ def _commit_subsplit(
     split_row: int,
     children: Sequence[segment.Unit],
 ) -> None:
-    state.extra_splits.append(split_row)
+    if split_row not in state.extra_splits:
+        state.extra_splits.append(split_row)
     retire_id = target.retire_id
     if retire_id is not None:
         state.retired_ids.add(retire_id)
@@ -1554,6 +1555,8 @@ def _commit_subsplit(
                 unit["members"] = [m for m in unit["members"] if m != retire_id]
         if target.unit_kind == "leaf":
             state.margined_leaves.pop(target.uid, None)
+        for leaf_id in [lid for lid, sole_id in state.margined_leaves.items() if sole_id == retire_id]:
+            state.margined_leaves.pop(leaf_id, None)
     for child in children:
         work.next_id = max(work.next_id, child["id"] + 1)
         work.out_units.append(child)
@@ -1590,13 +1593,12 @@ def _try_subsplit_unit(
     existing_rows = {
         unit["rows"] for unit in work.out_units if unit["kind"] == "block" and unit["id"] != target.retire_id
     }
-    if (
-        len(children) < _MIN_SPLIT_CHILDREN
-        or any(c["zone"] == "body" for c in children)
-        or any(c["rows"] in existing_rows for c in children)
-    ):
+    if len(children) < _MIN_SPLIT_CHILDREN or any(c["zone"] == "body" for c in children):
         return
-    _commit_subsplit(state, work, target, cand.split_row, children)
+    if target.retire_id is None and any(c["rows"] in existing_rows for c in children):
+        return
+    new_children = [c for c in children if c["rows"] not in existing_rows]
+    _commit_subsplit(state, work, target, cand.split_row, new_children)
 
 
 def _maybe_subsplit(state: _LoopState) -> bool:
