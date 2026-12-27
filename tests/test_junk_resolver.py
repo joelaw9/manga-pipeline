@@ -323,13 +323,104 @@ def test_file_fallback_resolver_sheets_guards_and_determiner(site, tmp_path, mon
         assert info["chapter"] is None
         assert info.get("file") == pf_id
 
-        # blank --file --apply-if-clean works too (defaulting determiner='claude' without --resolves).
+        # blank --file --apply-if-clean without --infill records immediately in 1 call.
         b_act, _ = blank.apply_if_clean(
             site.cfg,
             conn,
             blank.parse(f"{pf_id}:1", "20,20,60,60", None, None, blank.BlankOptions(is_file=True)),
         )
         assert b_act is not None
+
+
+def _setup_preview_gate(site, monkeypatch, tmp_path):
+    banner = _badge_page()
+    data = _cbz_bytes([banner])
+    sig_str = images.sig_to_str(images.signature(Image.fromarray(banner)))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key="PrevGate", cbz_data=data)
+        dec_claude = _seed_decision(conn, "PrevGate", sig_str, nature="contains junk", determiner="claude")
+        _seed_dossier_with_kept(conn, "PrevGate", pf_id, "signature", sig_str, chapter_id=None, decision_id=dec_claude)
+    resolve_id = "res-prev-gate"
+    resolve_dir = tmp_path / "resolve_pg"
+    resolve_dir.mkdir()
+    resolver_store.write_scope(
+        resolve_dir,
+        resolve_id,
+        ["PrevGate"],
+        [resolver_store.ScopeItem(1, "PrevGate", "signature", sig_str, dec_claude)],
+    )
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, resolve_id)
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+    scan_calls: list[int] = []
+    real_scan = cut.read_cbz
+
+    def _spy_scan(cbz):
+        scan_calls.append(1)
+        return real_scan(cbz)
+
+    monkeypatch.setattr(cut, "read_cbz", _spy_scan)
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda patch_rgb, _mask: patch_rgb.copy())
+    return pf_id, dec_claude, resolve_dir, scan_calls
+
+
+@budget(load="db", seconds=20)
+def test_resolver_infill_preview_first_gate(site, monkeypatch, tmp_path):
+    """Inside junk resolve, blank --infill --apply-if-clean previews on call 1 and records on call 2."""
+    pf_id, dec_claude, resolve_dir, scan_calls = _setup_preview_gate(site, monkeypatch, tmp_path)
+    args = blank.parse(
+        f"{pf_id}:0",
+        "20,20,60,60",
+        None,
+        None,
+        blank.BlankOptions(infill=True, resolves=dec_claude, is_file=True),
+    )
+
+    with closing(db.connect(site.cfg)) as conn:
+        # Call 1: writes preview sheet + marker, records 0 decisions, never mentions --record.
+        act1, out1 = blank.apply_if_clean(site.cfg, conn, args)
+        assert act1 is None
+        assert any("matches: " in line for line in out1)
+        assert all("--record" not in line for line in out1)
+        assert db.one_row(conn, "SELECT count(*) FROM decision WHERE found_by = 'search'")[0] == 0
+        digest = next(line.split()[1] for line in out1 if line.startswith("digest: "))
+        marker = resolve_dir / f"infill-preview-{digest}.ok"
+        assert marker.is_file()
+
+        # State change between calls invalidates digest and forces a fresh preview.
+        real_state = blank.state
+        monkeypatch.setattr(blank, "state", lambda _c, _k: [-1])
+        act_stale, out_stale = blank.apply_if_clean(site.cfg, conn, args)
+        assert act_stale is None
+        assert next(line.split()[1] for line in out_stale if line.startswith("digest: ")) != digest
+        monkeypatch.setattr(blank, "state", real_state)
+
+        # Call 2 with original state + cache hit: 0 extra cut.read_cbz scans, records, and unlinks marker.
+        scan_calls.clear()
+        act2, out2 = blank.apply_if_clean(site.cfg, conn, args)
+        assert act2 is not None
+        assert scan_calls == []
+        assert not marker.exists()
+        assert any("paint decision" in line and "recorded" in line for line in out2)
+        row = db.one_row(conn, "SELECT id, geometry FROM decision WHERE found_by = 'search'")
+        assert json.loads(row["geometry"]) == {
+            "kind": "paint",
+            "fill": None,
+            "shape": True,
+            "infill": True,
+            "solid": True,
+        }
+
+        # Cache-miss fallback on call 2 still works when proposal cache is absent.
+        with db.transaction(conn):
+            ret_act = decision_store.new_act(conn, "retire for cache-miss test", db.now(conn))
+            decision_store.retire(conn, [int(row["id"])], act_id=ret_act)
+        monkeypatch.setattr(cut, "load_proposal_cache", lambda *_a, **_kw: None)
+        marker.write_text("ok\n", encoding="utf-8")
+        scan_calls.clear()
+        act3, _ = blank.apply_if_clean(site.cfg, conn, args)
+        assert act3 is not None
+        assert scan_calls, "cache miss falls back to _run_paint_check"
+        assert not marker.exists()
 
 
 @budget(load="db")

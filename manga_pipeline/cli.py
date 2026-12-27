@@ -1538,7 +1538,10 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
     blank_.add_argument(
         "--solid",
         action="store_true",
-        help="paint the full grown box/polygon mask without luma-agreement holes (requires --infill or --fill)",
+        help=(
+            "paint the full grown box/polygon mask without luma-agreement holes"
+            " (--infill always implies solid; --solid is for --fill or synonym with --infill)"
+        ),
     )
     blank_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this paint resolves")
     blank_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
