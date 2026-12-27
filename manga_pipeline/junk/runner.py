@@ -1593,6 +1593,7 @@ def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
         domains=state.opts.domains,
         taken_ranges=merged_taken,
         existing_overlays=existing_boxes,
+        native_cache=state.native_cache,
     )
     by_id = {u["id"]: u for u in state.active_units}
 
