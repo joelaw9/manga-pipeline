@@ -1,8 +1,7 @@
 """A series' naming override file (SPEC "Publishing"): checked, and the volume its ranges or starts give a chapter.
 
-The file is `<paths.naming_overrides>/<series rules key>.yaml`, read and checked as the bulk converter accepts it
-(`volumes` ranges, `series_group`, `layout`), plus the pipeline's own `volume_starts` (each volume's first chapter,
-unpadded: YAML reads `010` as octal 8).
+The file is `<paths.naming_overrides>/<series rules key>.yaml`: `volumes` ranges, `series_group`, `layout`, and
+`volume_starts` (each volume's first chapter, unpadded: YAML reads `010` as octal 8), among its keys (Overrides).
 The volume bases' names. Volumes themselves are resolved by metadata/naming.py.
 """
 
@@ -28,20 +27,20 @@ class VolumeError(ValueError):
 
 
 class OverrideError(VolumeError):
-    """The series' override file is missing or not one the bulk converter would accept: a person must fix it."""
+    """The series' override file is missing or does not pass override_file's checks: a person must fix it."""
 
 
 class Overrides(TypedDict, total=False):
     """A series' override file as override_file checks it.
 
-    A key the bulk converter reads that the pipeline does not is kept, unchecked and untyped. volumes {volume: chapter
-    range}, or null: a volume a whole number (an int, or a text of digits), a range a text or a number YAML read
-    ("1-53", "54", "94-", "-53", 54); volume_starts {volume: first chapter}, or null (check_starts; not with volumes);
-    series_group a name or a non-empty list of names; layout "strip" or "pages" in any case and spacing, or null; name
-    the series' name, a non-empty text (SPEC "Retroactive updates", Series names); join_parts true or false (SPEC
-    "Retroactive updates", Split chapters); source_titles true or false (SPEC "Publishing": false, its chapters take
-    no title from its platform list or MangaDex); not_duplicates true or false (SPEC "Metadata": true, exempts the
-    series from the Duplicate Kavita tag). list_titles, its former name, is refused.
+    A key the pipeline does not read is kept, unchecked and untyped. volumes {volume: chapter range}, or null: a volume
+    a whole number (an int, or a text of digits), a range a text or a number YAML read ("1-53", "54", "94-", "-53", 54);
+    volume_starts {volume: first chapter}, or null (check_starts; not with volumes); series_group a name or a non-empty
+    list of names; layout "strip" or "pages" in any case and spacing, or null; name the series' name, a non-empty text
+    (SPEC "Retroactive updates", Series names); join_parts true or false (SPEC "Retroactive updates", Split chapters);
+    source_titles true or false (SPEC "Publishing": false, its chapters take no title from its platform list or
+    MangaDex); not_duplicates true or false (SPEC "Metadata": true, exempts the series from the Duplicate Kavita tag).
+    list_titles (source_titles is the key) is refused.
     """
 
     volumes: dict[int | str, str | int | float] | None
@@ -55,7 +54,7 @@ class Overrides(TypedDict, total=False):
 
 
 def layout(data: Overrides) -> str | None:
-    """Return `layout:` of an overrides mapping as the bulk converter reads it (case-folded, trimmed).
+    """Return `layout:` of an overrides mapping, case-folded and trimmed.
 
     "strip", "pages" or None. ValueError for any other value.
     """
@@ -327,7 +326,7 @@ def override_volume(overrides: Overrides, num: float) -> int | float | None:
     """Return the volume the override file gives chapter number num, or None.
 
     volume_starts: the volume with the highest start at or below num. volumes: the volume whose range holds num, the
-    last such one, as the bulk converter's loop leaves it.
+    last such one.
     """
     starts = overrides.get("volume_starts")
     if starts is not None:

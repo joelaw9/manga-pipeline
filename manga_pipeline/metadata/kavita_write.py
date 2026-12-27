@@ -1,15 +1,15 @@
-"""Series fields to Kavita (SPEC "Metadata", decisions D7.10, D7.11, D7.22): written through its API when they change.
+"""Series fields to Kavita (SPEC "Metadata"): written through its API when they change.
 
 Export writes a series' fields through the Kavita API, locked, when the data, the tag rules or the field merge they
 come from changed; writes only the fields that differ; uploads its cover when it changed.
 
-A locked Kavita field is overwritten only when it holds the value the pipeline last wrote, or, for a field the
-pipeline never wrote, a value the old metadata tool wrote (`series_import`). Any other locked value is a person's
-edit: kept, and reported once. Each field is recorded as soon as Kavita accepts it (a list after its add step too),
-so a write that fails partway never makes the pipeline's own value look like a person's.
+A locked Kavita field is overwritten only when it holds the value the pipeline last wrote, or, for a field the pipeline
+never wrote, a value `series_import` records. Any other locked value is a person's edit: kept, and reported once. Each
+field is recorded as soon as Kavita accepts it (a list after its add step too), so a write that fails partway never
+makes the pipeline's own value look like a person's.
 
 Kavita fails an update that changes genres and tags together, or removes and adds several entries of one list, so each
-list has its own updates: add, then prune (the old tool's set_list). Lists are compared by Kavita's own name key.
+list has its own updates: add, then prune. Lists are compared by Kavita's own name key.
 """
 
 import hashlib
@@ -38,7 +38,7 @@ LISTS: dict[str, tuple[Literal["genres", "tags"], Literal["genresLocked", "tagsL
     "tags": ("tags", "tagsLocked"),
 }
 # People are only added: Kavita keeps the people its scans read from the files whatever a metadata update sends
-# (seen on Kavita 0.9.1, 2026-11-15), so a list never matches the sources' exactly and is never guarded or pruned.
+# (seen on Kavita 0.9.1), so a list never matches the sources' exactly and is never guarded or pruned.
 # (Kavita's people key, its lock key, the field's names), in the order written; each entry {id, name}
 PEOPLE: tuple[
     tuple[
@@ -51,7 +51,7 @@ PEOPLE: tuple[
     ("writers", "writerLocked", lambda f: f.writers),
     ("pencillers", "pencillerLocked", lambda f: f.pencillers),
 )
-IMPORTED = {"summary": "summary", "genres": "genres", "tags": "tags"}  # our field: the old tool's `fields` name
+IMPORTED = {"summary": "summary", "genres": "genres", "tags": "tags"}  # our field: its name in series_import.fields
 COVER = "cover"  # the name a kept hand-uploaded cover is reported under
 
 
@@ -328,7 +328,7 @@ def _write_lists(
 
 
 class _Guard:
-    """D7.22: whether a field may be written over Kavita's value; a person's locked edit is reported once."""
+    """Whether a field may be written over Kavita's value; a person's locked edit is reported once."""
 
     def __init__(self, series: db.Row, state: _State, imported: db.Row | None) -> None:
         self.series, self.state, self.imported = series, state, imported
@@ -345,22 +345,22 @@ class _Guard:
         return False
 
     def _ours(self, name: str, current: _Value | None) -> bool:
-        """Whether a locked value is one the pipeline wrote (or, for a field it never wrote, the old tool)."""
+        """Whether a locked value is one the pipeline wrote; for a field it never wrote, one series_import records."""
         written = self.state["written"]
         if name in written:
             return written[name] == current
         if self.imported is None:
             return False
-        if name == "status":  # the old tool's state file cannot tell its status lock from a person's
+        if name == "status":  # series_import does not tell an imported status lock from a person's
             return bool(self.imported["fields"]) or (
                 self.imported["status"] is not None and self.imported["status"] == current
             )
         return IMPORTED.get(name) in (self.imported["fields"] or [])
 
     def held_cover(self) -> str | None:
-        """Return the sha256 of the cover Kavita holds from the pipeline, or before its first upload from the old tool.
+        """Return the sha256 of the cover Kavita holds from the pipeline, or before its first upload the one imported.
 
-        None: neither.
+        The imported one is series_import's. None: neither.
         """
         return self.state["cover"] or (self.imported["cover_sha256"] if self.imported else None)
 
@@ -485,7 +485,7 @@ def links_and_ids(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesFields
 def _cover(ctx: workflow.Context, kid: int, guard: _Guard, record: Callable[[], None]) -> str | None:
     """Upload the series' cover when Kavita does not hold it from the pipeline; return the sha256 Kavita now holds.
 
-    A cover uploaded to Kavita before the pipeline's first upload, and not by the old tool, is a person's: kept.
+    A cover uploaded to Kavita before the pipeline's first upload, and not series_import's, is a person's: kept.
     (Kavita names every upload alike, so a person's upload after the pipeline's is not told apart.)
     """
     series, state = guard.series, guard.state

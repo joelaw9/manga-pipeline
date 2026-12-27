@@ -1,13 +1,10 @@
 """A new chapter's name next to its series' published chapters (SPEC "Publishing").
 
-Its volume, number, title, kind and whether it opens a covered volume. The bulk converter's settled path, ported: its
-optimizer/naming.py `_main_volumes` with a recorded basis (`_Sources`, `_gap_fill`), `_side_stories`, `season_ends` /
-`season_volumes`, `_cover_confirmed`; covers.py `volume_cover_targets`; sources/episodes.py's season-marker reading;
-sources/mangadex.py `volume_map`. Pure: the caller loads the rows, the override mapping and the stored MangaDex
-aggregate.
+Its volume, number, title, kind and whether it opens a covered volume. Pure: the caller loads the rows, the override
+mapping and the stored MangaDex aggregate.
 
-Season markers are read from free-form chapter titles by the bulk converter's patterns, kept as they were so a new
-chapter gets the volume the converter would give it (flat text heuristics, not a structured format).
+Season markers are read from free-form chapter titles by flat text heuristics, not a structured format. The patterns
+are frozen: the volumes of the published chapters come from them, and a new chapter's must agree.
 """
 
 import dataclasses
@@ -317,7 +314,7 @@ def _past_finale[K: Hashable](
 ) -> set[int]:
     """Return the open main rows of a platform-basis series that its stored list puts past the main-story finale.
 
-    seasons: _basis_list. They are side stories, as the bulk converter named them (SPEC "Publishing").
+    seasons: _basis_list. They are side stories (SPEC "Publishing").
     """
     if seasons is None:
         return set()
@@ -332,9 +329,8 @@ def choose[K: Hashable](  # noqa: PLR0911  # 1 priority chain
 ) -> str:
     """Choose a new series' volume basis (SPEC "Publishing"), once, over its chapters known then.
 
-    The bulk converter's order for a series it meets first (`_main_volumes` with no record). Platform seasons (the
-    stored platform list's season ranges) come after season markers. MangaDex is the basis only when it volumes half or
-    more of the main chapters.
+    Platform seasons (the stored platform list's season ranges) come after season markers. MangaDex is the basis only
+    when it volumes half or more of the main chapters.
     """
     override = overrides or {}
     main = [i for i, r in enumerate(rows) if r.kind == names.MAIN]
@@ -446,8 +442,8 @@ class _Sources:
         """Return [(source, {row index: volume})] that fill a basis's gaps, in order.
 
         For a filename or MangaDex basis the override first, then (filename only) MangaDex. A `none` basis takes the
-        override only (user 2026-11-15: an override file written after a series' bulk run re-volumed its chapters, and
-        its new chapters follow it; the bulk converter's own append gave them none).
+        override only: an override file written after the series' baseline gives its chapters volumes, and its new
+        chapters follow it.
         """
         if basis not in (*FILL_PRIMARIES, NONE):
             return []
@@ -649,8 +645,8 @@ def season_volumes[K: Hashable](rows: Sequence[Row[K]], main: list[int]) -> dict
 
     Volumes 1, 2, 3... in season order (a season without a marker leaves no number out); after the last end, the next.
     The settled chapters' recorded season-marker volumes count as ends too (each volume but the highest ends at its
-    highest chapter): the bulk converter read markers its record does not keep (a download's ComicInfo Title), so the
-    record's volumes are where those ends survive. The highest recorded volume stays open until a marker closes it.
+    highest chapter): a record keeps no marker that came from a download's ComicInfo Title, so its volumes are where
+    those ends survive. The highest recorded volume stays open until a marker closes it.
     """
     recorded: dict[float, float] = {}
     for i in main:
@@ -753,8 +749,7 @@ def _side_stories[K: Hashable](
     settled side number, in (source volume, number, date, order) order; titled "Side Story <n>: <title>", or "Side Story
     <n>" when the side marker and a bare chapter label leave no title. An untitled one takes the platform special's
     title for n when the list has as many specials as the series has side stories, published and open
-    (platforms.side_titles); a chapter past the main-story finale (past) takes its own main episode's title first, as
-    the bulk converter named it.
+    (platforms.side_titles); a chapter past the main-story finale (past) takes its own main episode's title first.
     """
     special_titles = platforms.side_titles(platform, len(side))
     episode_titles = platforms.chapter_titles(platform)
@@ -780,7 +775,7 @@ def _side_stories[K: Hashable](
     return out
 
 
-# --- numbering and volume gaps (A5)
+# --- numbering and volume gaps
 
 MAX_GAP_SHOWN = 15
 MAX_MD_ORDER_SHOWN = 3
@@ -887,7 +882,7 @@ def series_gaps(
     *,
     max_gaps: int = MAX_GAP_SHOWN,
 ) -> list[str]:
-    """Return A5 volume and numbering gaps for 1 series' confirmed published main chapters.
+    """Return the volume and numbering gaps for 1 series' confirmed published main chapters.
 
     Checks: (1) unvolumed chapters among volumed ones, (2) MangaDex volumes out of order, (3) earlier seasons without
     a marker, (4) missing integer main chapter numbers (grouped by (season, volume) when numbering restarts).

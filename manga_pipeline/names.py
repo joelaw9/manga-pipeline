@@ -1,10 +1,7 @@
 """Chapter names (SPEC "Bad downloads", "Publishing"): the name parser, a chapter's identity, a published file's name.
 
-The parser is the bulk converter's optimizer/structure.py name part, copied (its series-level structure pass is not);
-the published name, title and volume text are its optimizer/naming.py rules, copied.
-
-A chapter name is free text written by scanlators, not a structured format: the patterns below are the heuristics the
-bulk converter settled on over its library.
+A chapter name is free text written by scanlators, not a structured format: the patterns below are heuristics fitted to
+the library's names.
 """
 
 import json
@@ -86,8 +83,8 @@ MONTHS = {
     m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)
 }
 ADULT_AGE = 18  # a rating tag from this age up is uncensored
-DATE_STEPS = (0.5, 0.25, 0.1, 0.05, 0.01)  # decimal slots tried for an unnumbered chapter placed by date (R8)
-PLACED_NOTE = "unnumbered download placed "  # prefix of R8 placement note on chapter.notes
+DATE_STEPS = (0.5, 0.25, 0.1, 0.05, 0.01)  # decimal slots tried for an unnumbered chapter placed by date
+PLACED_NOTE = "unnumbered download placed "  # prefix of the date-placement note on chapter.notes
 # A name body's match (_match): its season tag, the other leading tags, the shape matched and the match.
 type NameMatch = tuple[str | None, str, str, re.Match[str]]
 
@@ -361,7 +358,7 @@ def _date_slot(lo: float | None, hi: float | None, used: set[float], *, open_end
 
 
 def place_by_date(existing: Sequence[tuple[float, str | None]], date: str) -> str | None:
-    """Return a free chapter number for an unnumbered story chapter by its ComicInfo ISO date (SPEC "Validation", R8).
+    """Return a free chapter number for an unnumbered story chapter by its ComicInfo ISO date (SPEC "Validation").
 
     existing: [(chapter number, ISO date or None)] of the series' main chapters. Placed at the next integer after the
     last chapter when dated after every dated chapter; else after the last chapter dated on or before `date`,
@@ -448,10 +445,10 @@ def read_identity(text: str) -> list[str | None]:
     return json.loads(text)
 
 
-# --- the bulk converter's naming of a published file (its optimizer/naming.py), copied: SPEC "Publishing"
+# --- the naming of a published file: SPEC "Publishing"
 
-# Title markers stripped from a chapter title: the bulk converter's config naming.strip_title_markers, then its
-# STATUS_MARKERS ("(END)", "{END}", "[End of Season 1]", "(Season 2 Finale)").
+# Markers stripped from a chapter title ("[END]", "(S2 END)", "[Season 2]", "(END)", "{END}", "[End of Season 1]",
+# "(Season 2 Finale)").
 TITLE_MARKERS = (
     r"\[END\]",
     r"\[End\s+of\s+Main\s+Story\]",
@@ -510,7 +507,7 @@ def clean_marker_title(title: str) -> str:
 
 
 def chapter_title(item: Item, ci_title: str | None) -> str:
-    """Return a chapter's title as the bulk converter gives it; "" for none.
+    """Return a chapter's title; "" for none.
 
     Its ComicInfo Title (which keeps characters the file name lost) without a leading label of its own number, else the
     file name's title; markers stripped.

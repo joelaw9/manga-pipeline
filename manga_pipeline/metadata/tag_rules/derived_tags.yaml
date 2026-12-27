@@ -2,13 +2,12 @@
 # user-voted categories), MangaBaka genres and status ("Status: Cancelled"), plus
 # MangaUpdates categories and genres for series with sparse MangaBaka entries.
 # Rule terms and series terms both go through the same conversion (plural markers
-# dropped, case ignored, then consolidation.csv), so list any source's name for a
-# term once; add other sources' synonyms to consolidation.csv, not here. An entry applies when any of its rules matches.
+# dropped, case ignored, then consolidation.csv), so a term is listed once, under any
+# source's name; other sources' synonyms are in consolidation.csv. An entry applies when any of its rules matches.
 # In a rule, every group under "all" needs at least one of its terms, and none
 # of the "none" terms may be present. "kind" is tag (default) or genre.
 # Only multi-condition rules live here. A tag that just needs one term present
-# (any synonym, any weight) goes in promote_tags.txt instead.
-# The script adds these and removes them again only if it added them.
+# (any synonym, any weight) is in promote_tags.txt instead.
 
 - tag: Wuxia
   kind: genre

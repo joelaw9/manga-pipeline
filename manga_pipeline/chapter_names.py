@@ -3,7 +3,7 @@
 Loads the series' published files and open chapters as the resolver's rows (metadata/naming.py), with its override file
 and stored MangaDex aggregate, and resolves them.
 Every caller that needs a new chapter's volume goes through here: comicinfo, the library-copy check, validate's
-mislabel check and the volume-cover supply (D7.21).
+mislabel check and the volume-cover supply.
 """
 
 import dataclasses
@@ -199,7 +199,7 @@ def _open(
                 src_volume=item.volume if item.volume is not None else fields.get("Volume"),
                 volume=None,
                 volume_source=None,
-                # the bulk converter's marker title: the ComicInfo Title without its own-number label, else the name's
+                # the title with its markers: the ComicInfo Title without its own-number label, else the name's
                 marker_title=names.title_from_comicinfo(fields.get("Title") or "", number) or item.title,
                 title=names.chapter_title(item, fields.get("Title")),
                 date=names.ci_date(fields),
@@ -249,10 +249,9 @@ def download_volume(
 def same_chapter(ours: Callable[[], float | None], theirs: str | None, theirs_source: str | None) -> bool:
     """Return whether a published file of a download's key (season, side label, number) is the same chapter.
 
-    SPEC "Library copies", D7.21, user 2026-11-15: 2 volumes that both come from the files, the download's own (ours: a
-    callable giving it, read only when compared) and a published file's from its file name, must not differ; a volume a
-    source or rule assigned (MangaDex, an override, seasons) never splits a chapter, since a source may move a chapter
-    between volumes later.
+    SPEC "Library copies": 2 volumes that both come from the files, the download's own (ours: a callable giving it, read
+    only when compared) and a published file's from its file name, must not differ; a volume a source or rule assigned
+    (MangaDex, an override, seasons) never splits a chapter, since a source may move a chapter between volumes.
     """
     volume = names.to_volume(theirs)
     if volume is None or theirs_source != naming.FILENAME:
