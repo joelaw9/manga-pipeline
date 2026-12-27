@@ -771,3 +771,43 @@ def test_cut_refuses_already_removed_rows_and_anchor_before_two_stage_check(site
         conn.execute("UPDATE dossier SET content_digest = 'mismatch' WHERE id = %s", (did,))
     cut.propose(site.cfg, cut.parse(f"{pf_id}:0", "100:180", resolves=resolves_id, is_file=True))
     assert stage2_calls == 3
+
+
+@budget(load="db", seconds=30)
+def test_seams_strip_skips_removed_zero_height_sliver_page_and_default_read_skips_cover(site, tmp_path):
+    """Strip seam sheet skips a removed `th == 0` sliver page instead of crashing; default `read_cbz` omits digest."""
+    sliver = np.full((1, 1600, 3), 255, np.uint8)  # at modal width 400: round(1 * 400 / 1600) == 0
+    body_a = np.full((600, 400, 3), 250, np.uint8)
+    body_b = np.full((600, 400, 3), 250, np.uint8)
+    pf_id, _ = _setup_wash_file(
+        site,
+        "SliverStrip",
+        "strip",
+        [sliver, body_a, body_b],
+        [
+            {"op": "remove_page", "page": 0, "cause": {"kind": "cleanup", "reason": "blank_end"}},
+            {
+                "op": "remove_rows",
+                "page": 1,
+                "rows": [50, 150],
+                "cause": {"kind": "unit", "unit": 0, "decision": 1, "rule": None},
+            },
+        ],
+    )
+    lines = cut.seams_sheet(site.cfg, [str(pf_id), "0:300"], is_file=True)
+    assert any("  already removed 50:150 (100 px)" in ln for ln in lines), lines
+
+    # Default read_cbz(cbz) skips cover member reads and digest hashing.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("cover.png", b"not-a-valid-image-cover")
+        img = io.BytesIO()
+        Image.fromarray(body_a).save(img, format="PNG")
+        z.writestr("001.png", img.getvalue())
+    cbz = tmp_path / "with_cover.cbz"
+    cbz.write_bytes(buf.getvalue())
+    pages = cut.read_cbz(cbz)
+    assert pages is not None
+    assert pages.digest is None
+    assert pages.indexes == [0]
+    assert pages.names[pages.indexes[0]] == "001.png"

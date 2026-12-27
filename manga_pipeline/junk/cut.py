@@ -21,6 +21,7 @@ import uuid
 import zipfile
 from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import NamedTuple
 
 import numpy as np
@@ -216,54 +217,44 @@ def _published_cbz(cfg: config.Config, row: db.Row) -> Path | None:
 
 
 class _CbzPages(NamedTuple):
-    """A chapter/file's content pages read into memory (raw bytes) with archive indexes, native sizes, and digest."""
+    """A chapter/file's content pages read into memory (raw bytes) with archive indexes, sizes, and optional digest."""
 
     indexes: list[int]
     names: list[str]
     raws: list[bytes]
     sizes: list[strip.Size]
     width: int
-    digest: str
+    digest: str | None = None
 
 
-def _read_cbz(cbz: Path) -> _CbzPages | None:
-    """Read a CBZ's content page bytes, sizes, and pages digest in 1 pass; return None for unreadable archives."""
+def _read_cbz(cbz: Path, *, need_digest: bool = False) -> _CbzPages | None:
+    """Read a CBZ's content page bytes and sizes (plus full archive digest only when `need_digest=True`)."""
     try:
         with zipfile.ZipFile(cbz) as z:
             names = archive.archive_pages(z.namelist())
             content = strip.content_indexes(names)
-            content_set = set(content)
-            raws: list[bytes] = []
-            sha1s: list[str] = []
-            for i, name in enumerate(names):
-                data = z.read(name)
-                sha1s.append(archive.sha1(data))
-                if i in content_set:
-                    raws.append(data)
+            if need_digest:
+                content_set = set(content)
+                raws: list[bytes] = []
+                sha1s: list[str] = []
+                for i, name in enumerate(names):
+                    data = z.read(name)
+                    sha1s.append(archive.sha1(data))
+                    if i in content_set:
+                        raws.append(data)
+                digest = archive.sha1s_digest(sha1s)
+            else:
+                raws = [z.read(names[i]) for i in content]
+                digest = None
             sizes = [images.dimensions(r) or images.open_flat(r)[0].size for r in raws]
     except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         return None
-    digest = archive.sha1s_digest(sha1s)
-    if not content or digest is None:
+    if not content or (need_digest and digest is None):
         return None
     width, _, _ = strip.strip_layout(sizes)
     return _CbzPages(content, names, raws, sizes, width, digest)
-
-
-def _merge_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    if not spans:
-        return []
-    ordered = sorted(spans)
-    merged: list[tuple[int, int]] = [ordered[0]]
-    for a, b in ordered[1:]:
-        last_a, last_b = merged[-1]
-        if a <= last_b:
-            merged[-1] = (last_a, max(last_b, b))
-        else:
-            merged.append((a, b))
-    return merged
 
 
 def _range_covered(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
@@ -323,7 +314,7 @@ def _dossier_removed_by_page(
             span = _op_removed_span(op, page_heights)
             if span is not None:
                 raw.setdefault(span[0], []).append(span[1])
-    return {p: _merge_spans(spans) for p, spans in raw.items()}, False
+    return {p: list(canvas.merge_spans(spans)) for p, spans in raw.items()}, False
 
 
 class _DossierRefusalCtx(NamedTuple):
@@ -585,7 +576,7 @@ class _PagesSheetCtx(NamedTuple):
     dest: Path
     target_id: int
     is_file: bool = False
-    removed_by_page: Mapping[int, Sequence[tuple[int, int]]] = {}
+    removed_by_page: Mapping[int, Sequence[tuple[int, int]]] = MappingProxyType({})
     dossier_mismatch: bool = False
 
 
@@ -664,7 +655,7 @@ class _StripSheetCtx(NamedTuple):
     target_id: int
     page_indexes: Sequence[int]
     is_file: bool = False
-    removed_by_page: Mapping[int, Sequence[tuple[int, int]]] = {}
+    removed_by_page: Mapping[int, Sequence[tuple[int, int]]] = MappingProxyType({})
     dossier_mismatch: bool = False
 
 
@@ -730,8 +721,16 @@ def _draw_strip_seam_sheet(
     sw = max(1, round(cv.width * scale))
     strip_im = canvas.render_rows(cv, a, b).resize((sw, sh))
     pg = sheet_draw.SheetPage(a, b, scale, sh)
-    canvas_removed = _merge_spans(
-        [canvas.from_page_span(cv, p_idx, y0, y1) for p_idx, spans in ctx.removed_by_page.items() for y0, y1 in spans]
+    visible_pages = {p["page"] for p in cv.pages if p["th"] > 0}
+    canvas_removed = list(
+        canvas.merge_spans(
+            [
+                canvas.from_page_span(cv, p_idx, y0, y1)
+                for p_idx, spans in ctx.removed_by_page.items()
+                if p_idx in visible_pages
+                for y0, y1 in spans
+            ]
+        )
     )
     if canvas_removed:
         sheet_draw.washed(strip_im, pg, canvas_removed)
@@ -830,8 +829,8 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
     if cbz is None:
         msg = f"{label}: no readable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
-    pages = _read_cbz(cbz)
-    if pages is None:
+    pages = _read_cbz(cbz, need_digest=True)
+    if pages is None or pages.digest is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
     with workspace(cfg) as work:
@@ -1280,8 +1279,8 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
     if cbz is None:
         msg = f"{label}: no usable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
-    pages = _read_cbz(cbz)
-    if pages is None:
+    pages = _read_cbz(cbz, need_digest=True)
+    if pages is None or pages.digest is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
     content_digest = db_digest if db_digest is not None else pages.digest

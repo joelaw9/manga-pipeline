@@ -1369,19 +1369,28 @@ def test_page_end_scope_subtracts_multi_block_taken_and_gap_interval(tmp_path):
 
 @budget(load="fs")
 def test_page_end_scope_preserves_own_junk_leaf_not_self_collapsed_and_handles_no_leaf_middle_page(tmp_path):
-    """Inherited junk child does not collapse its leaf; middle page without a leaf excludes own junk block."""
-    sizes = [(800, 1400)] + [(800, 1138)] * 2 + [(800, 1400)] + [(800, 1138)] * 4
+    """Inherited junk child does not collapse its leaf; sole middle page without a leaf excludes own junk block."""
+    # 7 pages: first=(0,1,2), sole mid=(3), last=(4,5,6). If page 3 leaks into mid, edge leaves (1138 px) turn short!
+    sizes = [(800, 1400)] + [(800, 1138)] * 2 + [(800, 1400)] + [(800, 1138)] * 3
     cv = _pages_cv(tmp_path, sizes, name="noleaf")
     p3_top = cv.pages[3]["top"]
     # Leaf 0 is own-junk on tall page 0 (1400 px); child block 10 inherits from_parent=0.
-    leaf0 = _unit(0, "leaf", (0, 1400), _sig(100), zone="first", page=0)
-    child10 = _unit(10, "block", (0, 1400), _sig(101), zone="first", page=0, parent=0)
-    # Normal edge leaves 1, 2, 5, 6, 7; middle page 3 has NO leaf, only an own-decided junk block 30.
+    sig_leaf0 = _sig(0x3333_3333_3333_3333)
+    sig_mid = _sig(0x5555_5555_5555_5555)
+    leaf0 = _unit(0, "leaf", (0, 1400), sig_leaf0, zone="first", page=0)
+    child10 = _unit(10, "block", (0, 1400), _sig(0x7777_7777_7777_7777), zone="first", page=0, parent=0)
+    # Normal edge leaves 1, 2, 4, 5, 6; sole middle page 3 has NO leaf, only an own-decided junk block 30.
     other_leaves = [
-        _unit(i, "leaf", (cv.pages[i]["top"], cv.pages[i]["top"] + cv.pages[i]["th"]), _sig(100 + i), page=i)
-        for i in (1, 2, 5, 6, 7)
+        _unit(
+            i,
+            "leaf",
+            (cv.pages[i]["top"], cv.pages[i]["top"] + cv.pages[i]["th"]),
+            _sig(0x0F0F_0F0F_0F0F_0F0F ^ (0xFF << (8 * i))),
+            page=i,
+        )
+        for i in (1, 2, 4, 5, 6)
     ]
-    mid_junk = _unit(30, "block", (p3_top, p3_top + 260), _sig(130), zone="body", page=3)
+    mid_junk = _unit(30, "block", (p3_top, p3_top + 260), sig_mid, zone="body", page=3)
     units = [leaf0, child10, *other_leaves, mid_junk]
     dec_row = DecisionRow(
         id=90,
@@ -1402,12 +1411,19 @@ def test_page_end_scope_preserves_own_junk_leaf_not_self_collapsed_and_handles_n
         geometry=None,
     )
     dec = decision_store.Decisions.of_index(
-        decision_store.index_of([dec_row], [(90, "signature", _sig(100), None), (90, "signature", _sig(130), None)]),
+        decision_store.index_of([dec_row], [(90, "signature", sig_leaf0, None), (90, "signature", sig_mid, None)]),
         "s1",
     )
-    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, series_aspects=[1.423]))
-    # Page 3 excluded from mid -> normal edge leaves (1138 px) must NOT be flagged short!
+    opts = propose.ProposeOptions(words=WORDS, series_aspects=[1.423])
+    res = propose.run(cv, units, dec, opts)
+    # Page 3 excluded from sole mid -> normal edge leaves (1138 px) must NOT be flagged short!
     assert not any("shape_outlier" in p.reasons for p in res.proposals.values()), res.proposals
+    assert 0 in res.lookup.judgements
+    assert 30 in res.lookup.judgements
+    _, scope = propose._page_end_scope(cv, units, res.lookup.judgements, opts)  # noqa: SLF001
+    assert 0 not in scope.dropped
+    assert scope.mid_exclude is not None
+    assert 3 in scope.mid_exclude
 
 
 @budget(load="fs")

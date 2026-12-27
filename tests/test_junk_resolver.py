@@ -617,7 +617,7 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
     """Manifest emits `target:` hints for QuestionInfo/DecidedInfo/legacy info.json and propagates share errors."""
     base_sig = images.signature(Image.fromarray(_banner_page()))
     tiles, aspect = base_sig
-    sigs = [images.sig_to_str(((tiles[0] ^ (0xFF << (8 * k)), *tiles[1:]), aspect)) for k in range(1, 8)]
+    sigs = [images.sig_to_str(((tiles[0] ^ (0xFF << (8 * k)), *tiles[1:]), aspect)) for k in range(1, 9)]
     decided_root = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED
 
     def _make_decided(name: str, payload: str | None) -> None:
@@ -634,7 +634,7 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
         json.dumps(
             {
                 "unit_kind": "block",
-                "zone": "head",
+                "zone": "first",
                 "position": {"chapter": 10, "page": 0, "rows": [100, 420], "box": None, "height": 320},
             }
         ),
@@ -645,14 +645,14 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
         json.dumps(
             {
                 "unit_kind": "leaf",
-                "zone": "tail",
+                "zone": "last",
                 "position": {"chapter": 10, "page": 5, "rows": [0, 1200], "box": None, "height": 1200},
             }
         ),
     )
-    # 3: DecidedInfo
+    # 3: DecidedInfo same-chapter
     _make_decided("d-decided", json.dumps({"kind": "cut", "chapter": 10, "page": 2, "rows": [50, 200]}))
-    # 4: legacy info.json (also exercises malformed rows=[1, 2, 3] skipped)
+    # 4: legacy info.json
     _make_decided("d-legacy", json.dumps({"kind": "block", "position": {"where": "head", "rows": [0, 300]}}))
     # 5: missing info.json
     _make_decided("d-missing", None)
@@ -660,6 +660,8 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
     _make_decided("d-corrupt", "{not json")
     # 7: malformed rows (length != 2) must omit rows=
     _make_decided("d-bad-rows", json.dumps({"kind": "block", "page": 1, "rows": [1, 2, 3]}))
+    # 8: DecidedInfo cross-chapter (must mark approximate and use page_rows=)
+    _make_decided("d-decided-cross", json.dumps({"kind": "cut", "chapter": 10, "page": 2, "rows": [50, 200]}))
 
     cases = [
         ("d-q-same", 10),
@@ -669,6 +671,7 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
         ("d-missing", 10),
         ("d-corrupt", 10),
         ("d-bad-rows", 10),
+        ("d-decided-cross", 20),
     ]
     items: list[resolver_store.WorklistItem] = []
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
@@ -712,18 +715,20 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
 
     manifest = resolve_run._build_manifest(site.cfg, items)  # noqa: SLF001
     blocks = manifest.split("item ")[1:]
-    assert len(blocks) == 7
-    assert "  target: unit=block zone=head page=0 rows=100:420 canvas_height=320" in blocks[0]
+    assert len(blocks) == 8
+    assert "  target: unit=block zone=first page=0 rows=100:420 canvas_height=320" in blocks[0]
     assert "approximate" not in blocks[0]
     assert (
-        "  target: unit=leaf zone=tail page=5 rows=0:1200 canvas_height=1200 (origin chapter; approximate)" in blocks[1]
+        "  target: unit=leaf zone=last page=5 rows=0:1200 canvas_height=1200 (origin chapter; approximate)" in blocks[1]
     )
-    assert "  target: cut page=2 rows=50:200" in blocks[2]
+    assert "  target: cut page=2 page_rows=50:200" in blocks[2]
+    assert "approximate" not in blocks[2]
     assert "  target: block head rows=0:300" in blocks[3]
     assert "  target:" not in blocks[4]
     assert "  target:" not in blocks[5]
     assert "  target: block page=1" in blocks[6]
     assert "rows=" not in blocks[6]
+    assert "  target: cut page=2 page_rows=50:200 (origin chapter; approximate)" in blocks[7]
 
     orig_read_bytes = Path.read_bytes
 

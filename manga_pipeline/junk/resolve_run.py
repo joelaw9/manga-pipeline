@@ -26,7 +26,6 @@ import yaml
 
 from manga_pipeline import config, db, errors, workflow
 from manga_pipeline.junk import question_store, resolver_store, review_run
-from manga_pipeline.replies import Json
 
 log = logging.getLogger(__name__)
 
@@ -124,49 +123,48 @@ def _decided_image_dir(cfg: config.Config, name: str | None) -> Path | None:
     return dec_dir if dec_dir.is_relative_to(allowed_root) else None
 
 
-_ROW_PAIR_LEN = 2
-
-
-def _is_int(value: Json) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _format_hint_parts(data: dict[str, Json], sample_chapter_id: int | None) -> list[str]:
-    pos = data.get("position")
-    src = pos if isinstance(pos, dict) else data
+def _format_hint(hint: question_store.InfoHint, sample_chapter_id: int | None, sample_file_id: int) -> str | None:
     parts: list[str] = []
-    if isinstance(unit_kind := data.get("unit_kind"), str):
-        parts.append(f"unit={unit_kind}")
-    elif isinstance(kind := data.get("kind"), str):
-        parts.append(kind)
-    if isinstance(zone := data.get("zone"), str):
-        parts.append(f"zone={zone}")
-    elif isinstance(pos, dict) and isinstance(where := pos.get("where"), str):
-        parts.append(where)
-    if _is_int(page := src.get("page")):
-        parts.append(f"page={page}")
-    rows = src.get("rows")
-    if isinstance(rows, list) and len(rows) == _ROW_PAIR_LEN and all(_is_int(v) for v in rows):
-        parts.append(f"rows={rows[0]}:{rows[1]}")
-    if _is_int(height := src.get("height")):
-        parts.append(f"canvas_height={height}")
-    if parts and isinstance(pos, dict) and _is_int(orig_ch := pos.get("chapter")) and orig_ch != sample_chapter_id:
+    if hint.unit_kind is not None:
+        parts.append(f"unit={hint.unit_kind}")
+    elif hint.kind is not None:
+        parts.append(hint.kind)
+    if hint.zone is not None:
+        parts.append(f"zone={hint.zone}")
+    elif hint.where is not None:
+        parts.append(hint.where)
+    if hint.page is not None:
+        parts.append(f"page={hint.page}")
+    if hint.rows is not None:
+        label = "page_rows" if hint.is_decided else "rows"
+        parts.append(f"{label}={hint.rows[0]}:{hint.rows[1]}")
+    if hint.canvas_height is not None:
+        parts.append(f"canvas_height={hint.canvas_height}")
+    if not parts:
+        return None
+    cross_chapter = hint.origin_chapter is not None and hint.origin_chapter != sample_chapter_id
+    cross_file = (
+        hint.is_decided
+        and hint.origin_chapter is None
+        and hint.origin_file is not None
+        and hint.origin_file != sample_file_id
+    )
+    if cross_chapter or cross_file:
         parts.append("(origin chapter; approximate)")
-    return parts
+    return " ".join(parts)
 
 
-def _read_target_hint(dec_dir: Path, sample_chapter_id: int | None) -> str | None:
+def _read_target_hint(dec_dir: Path, sample_chapter_id: int | None, sample_file_id: int) -> str | None:
     """Return a concise target hint read from `dec_dir/info.json`, or None when missing/unparseable."""
     try:
-        data = question_store.read_info(dec_dir, allow_legacy=True)
+        hint = question_store.read_info(dec_dir, hint=True)
     except OSError as e:
         if errors.is_share_error(e):
             raise
         return None
     except ValueError:
         return None
-    parts = _format_hint_parts(data, sample_chapter_id)
-    return " ".join(parts) if parts else None
+    return _format_hint(hint, sample_chapter_id, sample_file_id)
 
 
 def _build_manifest(cfg: config.Config, items: Sequence[resolver_store.WorklistItem]) -> str:
@@ -186,7 +184,7 @@ def _build_manifest(cfg: config.Config, items: Sequence[resolver_store.WorklistI
             if (dec_dir := _decided_image_dir(cfg, it.decision_images)) is not None:
                 lines.append(f"  decided_unit: {dec_dir / 'unit.png'}")
                 lines.append(f"  decided_context: {dec_dir / 'context.png'}")
-                if (target := _read_target_hint(dec_dir, it.sample_chapter_id)) is not None:
+                if (target := _read_target_hint(dec_dir, it.sample_chapter_id, it.sample_file_id)) is not None:
                     lines.append(f"  target: {target}")
     return "\n".join(lines)
 

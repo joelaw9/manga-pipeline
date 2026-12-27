@@ -154,6 +154,21 @@ class ActiveOfferState(NamedTuple):
     latest_offered_at: str
 
 
+class InfoHint(NamedTuple):
+    """Typed target hint parsed from `<paths.candidates>/decided/<name>/info.json` (supports legacy shape)."""
+
+    unit_kind: str | None
+    kind: str | None
+    zone: str | None
+    where: str | None
+    page: int | None
+    rows: tuple[int, int] | None
+    canvas_height: int | None
+    origin_chapter: int | None
+    origin_file: int | None
+    is_decided: bool
+
+
 def _key_md5(value: str) -> str:
     return hashlib.md5(value.encode("utf-8"), usedforsecurity=False).hexdigest()
 
@@ -877,23 +892,59 @@ def _parse_question_info(raw: dict[str, Json], path: Path) -> QuestionInfo:
     }
 
 
-@overload
-def read_info(dest: Path, *, allow_legacy: Literal[False] = False) -> QuestionInfo | DecidedInfo: ...
+def _int_or_none(value: Json) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _row_pair_or_none(value: Json) -> tuple[int, int] | None:
+    pair_len = 2
+    if isinstance(value, list) and len(value) == pair_len:
+        a, b = _int_or_none(value[0]), _int_or_none(value[1])
+        if a is not None and b is not None:
+            return (a, b)
+    return None
+
+
+def _parse_info_hint(raw: dict[str, Json]) -> InfoHint:
+    pos = raw.get("position")
+    pos_dict = pos if isinstance(pos, dict) else None
+    src = pos_dict if pos_dict is not None else raw
+    unit_kind = raw.get("unit_kind")
+    kind = raw.get("kind")
+    zone = raw.get("zone")
+    where = pos_dict.get("where") if pos_dict is not None else None
+    is_decided = pos_dict is None and kind in ("cut", "paint")
+    return InfoHint(
+        unit_kind=unit_kind if isinstance(unit_kind, str) else None,
+        kind=kind if isinstance(kind, str) else None,
+        zone=zone if isinstance(zone, str) else None,
+        where=where if isinstance(where, str) else None,
+        page=_int_or_none(src.get("page")),
+        rows=_row_pair_or_none(src.get("rows")),
+        canvas_height=_int_or_none(src.get("height")),
+        origin_chapter=_int_or_none(pos_dict.get("chapter") if pos_dict is not None else raw.get("chapter")),
+        origin_file=_int_or_none(raw.get("file")) if pos_dict is None else None,
+        is_decided=is_decided,
+    )
 
 
 @overload
-def read_info(dest: Path, *, allow_legacy: Literal[True]) -> dict[str, Json]: ...
+def read_info(dest: Path, *, hint: Literal[False] = False) -> QuestionInfo | DecidedInfo: ...
 
 
-def read_info(dest: Path, *, allow_legacy: bool = False) -> QuestionInfo | DecidedInfo | dict[str, Json]:
-    """Read `<dest>/info.json`, validating `QuestionInfo`/`DecidedInfo` unless `allow_legacy=True`."""
+@overload
+def read_info(dest: Path, *, hint: Literal[True]) -> InfoHint: ...
+
+
+def read_info(dest: Path, *, hint: bool = False) -> QuestionInfo | DecidedInfo | InfoHint:
+    """Read `<dest>/info.json`, validating `QuestionInfo`/`DecidedInfo` or returning a typed `InfoHint`."""
     path = dest / "info.json"
     raw: Json = json.loads(path.read_bytes())
     if not isinstance(raw, dict):
         msg = f"{path}: expected a JSON object, got {type(raw).__name__}"
         raise ValueError(msg)
-    if allow_legacy:
-        return raw
+    if hint:
+        return _parse_info_hint(raw)
     if "position" in raw and "unit_kind" in raw:
         return _parse_question_info(raw, path)
     if raw.get("kind") in ("cut", "paint"):

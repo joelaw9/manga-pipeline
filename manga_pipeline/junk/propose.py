@@ -303,16 +303,6 @@ def _lone_junction_pages(
     return out
 
 
-def _merge_spans(spans: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
-    merged: list[tuple[int, int]] = []
-    for a, b in sorted((s, e) for s, e in spans if s < e):
-        if merged and a <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
-    return tuple(merged)
-
-
 def _edge_trim_bounds(
     p_top: int,
     p_end: int,
@@ -371,7 +361,7 @@ def _page_junk_spans(
         u0, u1 = u["rows"]
         if u1 > p_top and u0 < p_end:
             raw.append((max(p_top, u0), min(p_end, u1)))
-    return _merge_spans(raw)
+    return canvas.merge_spans(raw)
 
 
 def _clamp_cropped_sizes(
@@ -779,9 +769,10 @@ def _mask_overlay_box(
 def _masked_taken_for(ctx: _EvidenceContext, u: segment.Unit) -> tuple[tuple[int, int], ...]:
     """Return merged rows of `opts.masked_taken` overlapping `u`, skipping self-masking of removed junk units."""
     r0, r1 = u["rows"]
-    merged = _merge_spans([(max(r0, a), min(r1, b)) for a, b in ctx.opts.masked_taken if b > r0 and a < r1])
+    merged = canvas.merge_spans([(max(r0, a), min(r1, b)) for a, b in ctx.opts.masked_taken if b > r0 and a < r1])
     if not merged:
         return ()
+    # Because spans are filtered and clamped to [r0, r1), sibling spans outside u cannot appear in merged.
     j = ctx.lookup.judgements.get(u["id"]) or (ctx.opts.prior_judgements or {}).get(u["id"])
     if j is not None and j.nature == "junk" and merged == ((r0, r1),):
         return ()
