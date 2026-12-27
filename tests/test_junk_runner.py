@@ -1,6 +1,7 @@
 """Unit tests for Phase 4.2 `runner.py` (2-pass scan + multi-round loop)."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -830,3 +831,164 @@ def test_waiting_question_inherits_semantic_fields_from_margined_leaf_block_when
     assert q.cited == (88,)
     assert q.semantic_own_series is True
     assert q.semantic_reasons == ("CLIP similarity to decision 88 (s)",)
+
+
+@budget(load="fs", seconds=2)
+def test_runner_round2_keeps_retired_junk_child_masked_on_pages_leaf(tmp_path: Path):
+    """Round 2 keeps a retired junk child block masked on its pages leaf so removed banner text is not re-read."""
+    arr = np.full((780, 400, 3), 255, dtype=np.uint8)
+    # Top junk block [10, 110) textured bright red (signable banner) separated by a >= 20 px white void.
+    banner = _make_art(100, 360, seed=55)
+    banner[:, :, 0] = 220
+    banner[:, :, 1] = np.minimum(banner[:, :, 1], 40)
+    banner[:, :, 2] = np.minimum(banner[:, :, 2], 40)
+    arr[10:110, 20:380] = banner
+    # Bottom story art [180, 760) -> after removing top banner + blank gap, [600, 670] covers 600 (1.5 aspect).
+    arr[180:760, 20:380] = _make_art(580, 360, seed=77)
+    p1, n1, s1 = _save_page(tmp_path, "001.png", arr)
+    seg = segment.segment_chapter([p1], [n1], [s1], layout="pages", aspects=(1.5,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    blocks = sorted((u for u in seg.units if u["kind"] == "block"), key=lambda u: u["rows"][0])
+    assert len(blocks) == 2
+    top_blk = blocks[0]
+    junk_row = decision_store.DecisionRow(
+        id=501,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index([junk_row], [(501, "signature", top_blk["signature"], None)]),
+        "s",
+    )
+    words: ocr.WordLists = {"keywords": ["read at"], "weak": [], "paired": [], "suppress": []}
+    seen_top_red: list[float] = []
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        out: list[str] = []
+        for im in ims:
+            rgb = np.asarray(im.convert("RGB"))
+            if rgb.shape[0] == leaf["rows"][1] - leaf["rows"][0]:
+                top = rgb[10:110, 20:380]
+                red_frac = float(((top[:, :, 0] > 180) & (top[:, :, 1] < 60)).mean())
+                seen_top_red.append(red_frac)
+                out.append("read at example.com" if red_frac > 0.1 else "clean story")
+            else:
+                red_frac = float(((rgb[:, :, 0] > 180) & (rgb[:, :, 1] < 60)).mean())
+                out.append("read at example.com" if red_frac > 0.1 else "clean story")
+        return out
+
+    opts = _opts()._replace(words=words, ocr_fn=_ocr, write_nothing=False)
+    res = runner.run_chapter(seg, dec, opts)
+    assert seen_top_red, "leaf OCR should have run"
+    assert all(r < 0.01 for r in seen_top_red), f"Round 2 leaf OCR saw unmasked removed banner pixels: {seen_top_red}"
+    assert res.status == "done", f"expected done (no spurious leaf proposal), got {res.status} ({res.reason})"
+
+
+@budget(load="fs")
+def test_runner_round2_does_not_self_mask_already_removed_junk_leaf(tmp_path: Path):
+    """A junk leaf removed in Round 1 is not self-masked in Round 2 (keeps own-wording judgement and avoids re-OCR)."""
+    p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(300, 300, seed=91))
+    p2, n2, s2 = _save_page(tmp_path, "002.png", _make_art(300, 300, seed=92))
+    seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages", aspects=(1.0,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
+    leaf_kept = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 1)
+    wording = "subscribe to our discord server for daily updates"
+    own_wording_row = decision_store.DecisionRow(
+        id=601,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    agree_sig_row = decision_store.DecisionRow(
+        id=602,
+        series_key="other-series",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    keep_row = decision_store.DecisionRow(
+        id=603,
+        series_key="s",
+        nature="content",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [own_wording_row, agree_sig_row, keep_row],
+            [
+                (601, "wording", wording, 1000),
+                (602, "signature", leaf["signature"], None),
+                (603, "signature", leaf_kept["signature"], None),
+            ],
+        ),
+        "s",
+    )
+    leaf_ocr_calls = 0
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        nonlocal leaf_ocr_calls
+        out: list[str] = []
+        for im in ims:
+            if im.height == 300:
+                leaf_ocr_calls += 1
+            arr_im = np.asarray(im.convert("RGB"))
+            is_blank = bool((arr_im.max() - arr_im.min()) < 5)
+            out.append("" if is_blank else wording)
+        return out
+
+    opts = _opts()._replace(ocr_fn=_ocr, write_nothing=False)
+    res = runner.run_chapter(seg, dec, opts)
+    assert res.status == "done"
+    assert res.rounds == 2
+    assert res.dossier is not None
+    leaf_ju = next(ju for ju in res.dossier.judged_units if ju.key_kind == "wording" and ju.key_value == wording)
+    assert leaf_ju.decision_id == 601, f"expected own-wording decision 601, got {leaf_ju}"
+    assert leaf_ocr_calls == 1, f"removed junk leaf must reuse Round 1 cached evidence (got {leaf_ocr_calls} OCR calls)"

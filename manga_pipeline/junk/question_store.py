@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Container, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple, NotRequired, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict, overload
 
 from PIL import Image, ImageDraw
 
@@ -877,13 +877,23 @@ def _parse_question_info(raw: dict[str, Json], path: Path) -> QuestionInfo:
     }
 
 
-def read_info(dest: Path) -> QuestionInfo | DecidedInfo:
-    """Read and validate `<dest>/info.json` (either a `QuestionInfo` or `DecidedInfo` snapshot)."""
+@overload
+def read_info(dest: Path, *, allow_legacy: Literal[False] = False) -> QuestionInfo | DecidedInfo: ...
+
+
+@overload
+def read_info(dest: Path, *, allow_legacy: Literal[True]) -> dict[str, Json]: ...
+
+
+def read_info(dest: Path, *, allow_legacy: bool = False) -> QuestionInfo | DecidedInfo | dict[str, Json]:
+    """Read `<dest>/info.json`, validating `QuestionInfo`/`DecidedInfo` unless `allow_legacy=True`."""
     path = dest / "info.json"
     raw: Json = json.loads(path.read_bytes())
     if not isinstance(raw, dict):
         msg = f"{path}: expected a JSON object, got {type(raw).__name__}"
         raise ValueError(msg)
+    if allow_legacy:
+        return raw
     if "position" in raw and "unit_kind" in raw:
         return _parse_question_info(raw, path)
     if raw.get("kind") in ("cut", "paint"):

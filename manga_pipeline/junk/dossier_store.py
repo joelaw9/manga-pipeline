@@ -312,6 +312,13 @@ def save_dossier(conn: db.Connection, draft: DossierDraft) -> int:
     return dossier_id
 
 
+def by_id(conn: db.Connection, dossier_id: int) -> DossierRow | None:
+    """Return the `DossierRow` with `id == dossier_id`, or None."""
+    query = sql.SQL("SELECT {cols} FROM dossier WHERE id = %s").format(cols=_DOSSIER_COLS)
+    row = conn.execute(query, (dossier_id,)).fetchone()
+    return None if row is None else _row_to_dossier(row)
+
+
 def latest_for_chapter(conn: db.Connection, chapter_id: int) -> DossierRow | None:
     """Return the newest `DossierRow` naming `chapter_id`, or None."""
     query = sql.SQL("SELECT {cols} FROM dossier WHERE chapter_id = %s ORDER BY id DESC LIMIT 1").format(

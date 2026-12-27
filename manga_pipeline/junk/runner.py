@@ -1279,6 +1279,7 @@ def _run_round(state: _LoopState) -> bool:
         current_identity=opts.current_identity,
         known_repeating=state.known_repeating,
         taken_ranges=state.non_repeating_taken,
+        masked_taken=state.all_taken,
         modal_width=opts.modal_width,
         series_aspects=opts.series_aspects,
         lone_junction_pages=state.lone_pages,

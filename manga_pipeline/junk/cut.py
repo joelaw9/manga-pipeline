@@ -19,7 +19,7 @@ import shutil
 import time
 import uuid
 import zipfile
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -32,6 +32,7 @@ from manga_pipeline.junk import (
     canvas,
     cleanup,
     decision_store,
+    dossier_store,
     groups,
     outcome,
     propose_lookup,
@@ -215,31 +216,136 @@ def _published_cbz(cfg: config.Config, row: db.Row) -> Path | None:
 
 
 class _CbzPages(NamedTuple):
-    """A chapter/file's content pages read into memory (raw bytes) with their archive indexes and native sizes."""
+    """A chapter/file's content pages read into memory (raw bytes) with archive indexes, native sizes, and digest."""
 
     indexes: list[int]
     names: list[str]
     raws: list[bytes]
     sizes: list[strip.Size]
     width: int
+    digest: str
 
 
 def _read_cbz(cbz: Path) -> _CbzPages | None:
-    """Read a CBZ's content page bytes and sizes; return None for unreadable archives (share errors still raise)."""
+    """Read a CBZ's content page bytes, sizes, and pages digest in 1 pass; return None for unreadable archives."""
     try:
         with zipfile.ZipFile(cbz) as z:
             names = archive.archive_pages(z.namelist())
             content = strip.content_indexes(names)
-            raws = [z.read(names[i]) for i in content]
+            content_set = set(content)
+            raws: list[bytes] = []
+            sha1s: list[str] = []
+            for i, name in enumerate(names):
+                data = z.read(name)
+                sha1s.append(archive.sha1(data))
+                if i in content_set:
+                    raws.append(data)
             sizes = [images.dimensions(r) or images.open_flat(r)[0].size for r in raws]
     except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
         return None
-    if not content:
+    digest = archive.sha1s_digest(sha1s)
+    if not content or digest is None:
         return None
     width, _, _ = strip.strip_layout(sizes)
-    return _CbzPages(content, names, raws, sizes, width)
+    return _CbzPages(content, names, raws, sizes, width, digest)
+
+
+def _merge_spans(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for a, b in ordered[1:]:
+        last_a, last_b = merged[-1]
+        if a <= last_b:
+            merged[-1] = (last_a, max(last_b, b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def _range_covered(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    return any(r0 <= start and end <= r1 for r0, r1 in spans)
+
+
+def _load_dossier(
+    conn: db.Connection,
+    target: db.Row,
+    pub_fallback: db.Row | None,
+    *,
+    is_file: bool,
+) -> tuple[str, Json] | None:
+    dossier_id = target["junk_dossier"] if is_file else (pub_fallback["junk_dossier"] if pub_fallback else None)
+    if dossier_id is None:
+        return None
+    row = dossier_store.by_id(conn, int(dossier_id))
+    if row is None:
+        return None
+    return row.content_digest, row.document
+
+
+def _op_removed_span(op: Json, page_heights: Mapping[int, int]) -> tuple[int, tuple[int, int]] | None:
+    if not isinstance(op, dict):
+        return None
+    page = op.get("page")
+    if not (isinstance(page, int) and not isinstance(page, bool) and page in page_heights):
+        return None
+    h = page_heights[page]
+    kind = op.get("op")
+    if kind == "remove_page":
+        return (page, (0, h)) if h > 0 else None
+    if kind == "remove_rows":
+        rows = op.get("rows")
+        if isinstance(rows, list) and len(rows) == RANGE_PARTS:
+            r0, r1 = rows[0], rows[1]
+            if isinstance(r0, int) and not isinstance(r0, bool) and isinstance(r1, int) and not isinstance(r1, bool):
+                y0, y1 = max(0, r0), min(h, r1)
+                return (page, (y0, y1)) if y1 > y0 else None
+    return None
+
+
+def _dossier_removed_by_page(
+    dossier_digest: str,
+    dossier_doc: Json,
+    actual_digest: str,
+    page_heights: Mapping[int, int],
+) -> tuple[dict[int, list[tuple[int, int]]], bool]:
+    """Return `(removed_spans_by_page, mismatch)` from a dossier's `remove_page`/`remove_rows` ops."""
+    if dossier_digest != actual_digest:
+        return {}, True
+    edit_doc = dossier_doc.get("edit") if isinstance(dossier_doc, dict) else None
+    ops = edit_doc.get("ops") if isinstance(edit_doc, dict) else None
+    raw: dict[int, list[tuple[int, int]]] = {}
+    if isinstance(ops, list):
+        for op in ops:
+            span = _op_removed_span(op, page_heights)
+            if span is not None:
+                raw.setdefault(span[0], []).append(span[1])
+    return {p: _merge_spans(spans) for p, spans in raw.items()}, False
+
+
+class _DossierRefusalCtx(NamedTuple):
+    dossier: tuple[str, Json]
+    actual_digest: str
+    cv: canvas.Canvas
+    page: int
+    span: tuple[int, int]
+    anchor: tuple[int, int]
+
+
+def _check_dossier_removed(args: CutArgs, ctx: _DossierRefusalCtx | None) -> None:
+    if ctx is None or (args.resolves is None and resolver_store.active_resolve() is None):
+        return
+    page_heights = {p["page"]: p["h"] for p in ctx.cv.pages}
+    removed_by_page, _ = _dossier_removed_by_page(ctx.dossier[0], ctx.dossier[1], ctx.actual_digest, page_heights)
+    page_removed = removed_by_page.get(ctx.page, ())
+    y0, y1 = ctx.span
+    if _range_covered(y0, y1, page_removed) or _range_covered(ctx.anchor[0], ctx.anchor[1], page_removed):
+        label = target_label(args.chapter, is_file=args.is_file)
+        msg = f"{label} page {ctx.page}: rows {y0}:{y1} are already removed in this file's current dossier"
+        raise workflow.Refused(msg)
 
 
 def require_written(target_id: int, res: decision_store.UpsertResult, *, is_file: bool = False) -> int:
@@ -479,6 +585,8 @@ class _PagesSheetCtx(NamedTuple):
     dest: Path
     target_id: int
     is_file: bool = False
+    removed_by_page: Mapping[int, Sequence[tuple[int, int]]] = {}
+    dossier_mismatch: bool = False
 
 
 def _draw_pages_seam_sheet(
@@ -494,6 +602,9 @@ def _draw_pages_seam_sheet(
     sw = max(1, round(im.width * scale))
     scaled = im.resize((sw, sh))
     pg = sheet_draw.SheetPage(0, lp["h"], scale, sh)
+    removed = ctx.removed_by_page.get(lp["page"], ())
+    if removed:
+        sheet_draw.washed(scaled, pg, list(removed))
     sheet = Image.new("RGB", (RULER_W + sw + 260, sh), WHITE)
     sheet.paste(scaled, (RULER_W, 0))
     draw = ImageDraw.Draw(sheet)
@@ -502,6 +613,9 @@ def _draw_pages_seam_sheet(
     label = target_label(target_id, is_file=is_file)
     tag = target_tag(target_id, is_file=is_file)
     lines = [f"{label} page {lp['page']} ({lp['w']}x{lp['h']} px, native rows):"]
+    if ctx.dossier_mismatch:
+        lines.append("note: opened archive differs from junk_dossier; already-removed overlay skipped")
+    lines.extend(f"  already removed {y0}:{y1} ({y1 - y0} px)" for y0, y1 in removed)
     top, th, h = lp["top"], lp["th"], lp["h"]
     if th > 0:
         clipped_voids = [
@@ -550,6 +664,8 @@ class _StripSheetCtx(NamedTuple):
     target_id: int
     page_indexes: Sequence[int]
     is_file: bool = False
+    removed_by_page: Mapping[int, Sequence[tuple[int, int]]] = {}
+    dossier_mismatch: bool = False
 
 
 def _draw_strip_markers(
@@ -614,12 +730,20 @@ def _draw_strip_seam_sheet(
     sw = max(1, round(cv.width * scale))
     strip_im = canvas.render_rows(cv, a, b).resize((sw, sh))
     pg = sheet_draw.SheetPage(a, b, scale, sh)
+    canvas_removed = _merge_spans(
+        [canvas.from_page_span(cv, p_idx, y0, y1) for p_idx, spans in ctx.removed_by_page.items() for y0, y1 in spans]
+    )
+    if canvas_removed:
+        sheet_draw.washed(strip_im, pg, canvas_removed)
     sheet = Image.new("RGB", (RULER_W + sw + 240, sh), WHITE)
     sheet.paste(strip_im, (RULER_W, 0))
     draw = ImageDraw.Draw(sheet)
     _draw_ruler(draw, pg)
 
     lines = [f"{t_label} strip rows {a}:{b} (canvas width {cv.width}):"]
+    if ctx.dossier_mismatch:
+        lines.append("note: opened archive differs from junk_dossier; already-removed overlay skipped")
+    lines.extend(f"  already removed {r0}:{r1} ({r1 - r0} px)" for r0, r1 in canvas_removed if r1 > a and r0 < b)
     lines.extend(_draw_strip_markers(draw, pg, sw, seg, ctx.page_indexes))
     lines.extend(
         f"  unit {u['id']} ({u['kind']}) {u['rows'][0]}:{u['rows'][1]}"
@@ -700,6 +824,7 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
     """Draw seam sheets for a question, chapter, published file, page, or strip window (`junk cut --seams`)."""
     with db.read_only_snapshot(cfg) as conn:
         target, _, layout, pub_fallback, spec = _resolve_seams_target(conn, args, is_file=is_file)
+        dossier = _load_dossier(conn, target, pub_fallback, is_file=is_file)
     label = target_label(int(target["id"]), is_file=is_file)
     cbz = resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
     if cbz is None:
@@ -714,12 +839,33 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
         cv, paths, names, sizes = _build_extracted_canvas(
             work, target_tag(int(target["id"]), is_file=is_file), pages, layout
         )
+        page_heights = {p["page"]: p["h"] for p in cv.pages}
+        removed_by_page, mismatch = (
+            _dossier_removed_by_page(dossier[0], dossier[1], pages.digest, page_heights)
+            if dossier is not None
+            else ({}, False)
+        )
         if layout == "pages":
             cs = seams.find_seams(cv)
-            return _seams_pages(_PagesSheetCtx(dest, int(target["id"]), is_file=is_file), spec, cv, cs)
+            pages_ctx = _PagesSheetCtx(
+                dest,
+                int(target["id"]),
+                is_file=is_file,
+                removed_by_page=removed_by_page,
+                dossier_mismatch=mismatch,
+            )
+            return _seams_pages(pages_ctx, spec, cv, cs)
         seg = segment.segment_chapter(paths, names, sizes, layout=layout)
         seg = segment.SegmentResult(seg.version, cv, seg.canvas_seams, seg.units, seg.extra_splits)
-        ctx = _StripSheetCtx(cfg, dest, int(target["id"]), pages.indexes, is_file=is_file)
+        ctx = _StripSheetCtx(
+            cfg,
+            dest,
+            int(target["id"]),
+            pages.indexes,
+            is_file=is_file,
+            removed_by_page=removed_by_page,
+            dossier_mismatch=mismatch,
+        )
         return _seams_strip(ctx, spec, seg)
 
 
@@ -1124,16 +1270,12 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
         open_rows, pub_rows = load_series_chapters(conn, inp.series["id"]) if run_check else ([], [])
+        dossier = _load_dossier(conn, inp.chapter, inp.pub_fallback, is_file=args.is_file)
         db_digest: str | None = (
             str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
         )
-        if args.is_file and inp.chapter["junk_dossier"] is not None:
-            drow = conn.execute(
-                "SELECT content_digest FROM dossier WHERE id = %s",
-                (inp.chapter["junk_dossier"],),
-            ).fetchone()
-            if drow is not None and drow[0]:
-                db_digest = str(drow[0])
+        if args.is_file and dossier is not None:
+            db_digest = dossier[0]
     cbz = resolve_target_cbz(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
     if cbz is None:
         msg = f"{label}: no usable download, retention original, or published file on this machine"
@@ -1142,8 +1284,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
     if pages is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
-    with workflow.share_errors():
-        content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz) or "")
+    content_digest = db_digest if db_digest is not None else pages.digest
     with workspace(cfg) as work:
         cv, _, _, _ = _build_extracted_canvas(work, target_tag(args.chapter, is_file=args.is_file), pages, inp.layout)
         lp, y0, y1, nbox = _map_cut(cv, args)
@@ -1165,6 +1306,12 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
             msg = f"{label}: cut refused ({why})"
             raise workflow.Refused(msg)
         _check_cut_overlap(args, inp, rgb, pages.width, own)
+        refusal_ctx = (
+            _DossierRefusalCtx(dossier, pages.digest, cv, lp["page"], (y0, y1), (own.tight[1], own.tight[3]))
+            if dossier is not None
+            else None
+        )
+        _check_dossier_removed(args, refusal_ctx)
         summary = (
             _run_two_stage_check(cfg, open_rows, pub_rows, inp.layout, (badge, (pad_top, pad_bottom)))
             if run_check

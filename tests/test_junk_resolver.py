@@ -1,6 +1,7 @@
 """PR 7.3 tests: `resolver_store`, `resolve_run`, `--file` geometry fallback, and resolver guards."""
 
 import copy
+import errno
 import io
 import json
 import os
@@ -609,3 +610,128 @@ def test_review_run_call_timeout_reads_patched_default_dynamically(tmp_path, mon
     assert call.timeout_s is None
     outcome = review_run.launch(call)
     assert "killed after 1 s" in outcome.status
+
+
+@budget(load="db")
+def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missing_and_share_errors(site, monkeypatch):
+    """Manifest emits `target:` hints for QuestionInfo/DecidedInfo/legacy info.json and propagates share errors."""
+    base_sig = images.signature(Image.fromarray(_banner_page()))
+    tiles, aspect = base_sig
+    sigs = [images.sig_to_str(((tiles[0] ^ (0xFF << (8 * k)), *tiles[1:]), aspect)) for k in range(1, 8)]
+    decided_root = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED
+
+    def _make_decided(name: str, payload: str | None) -> None:
+        d = decided_root / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "unit.png").write_bytes(b"png")
+        (d / "context.png").write_bytes(b"png")
+        if payload is not None:
+            (d / "info.json").write_text(payload, encoding="utf-8")
+
+    # 1: QuestionInfo same-chapter
+    _make_decided(
+        "d-q-same",
+        json.dumps(
+            {
+                "unit_kind": "block",
+                "zone": "head",
+                "position": {"chapter": 10, "page": 0, "rows": [100, 420], "box": None, "height": 320},
+            }
+        ),
+    )
+    # 2: QuestionInfo cross-chapter
+    _make_decided(
+        "d-q-cross",
+        json.dumps(
+            {
+                "unit_kind": "leaf",
+                "zone": "tail",
+                "position": {"chapter": 10, "page": 5, "rows": [0, 1200], "box": None, "height": 1200},
+            }
+        ),
+    )
+    # 3: DecidedInfo
+    _make_decided("d-decided", json.dumps({"kind": "cut", "chapter": 10, "page": 2, "rows": [50, 200]}))
+    # 4: legacy info.json (also exercises malformed rows=[1, 2, 3] skipped)
+    _make_decided("d-legacy", json.dumps({"kind": "block", "position": {"where": "head", "rows": [0, 300]}}))
+    # 5: missing info.json
+    _make_decided("d-missing", None)
+    # 6: corrupt info.json
+    _make_decided("d-corrupt", "{not json")
+    # 7: malformed rows (length != 2) must omit rows=
+    _make_decided("d-bad-rows", json.dumps({"kind": "block", "page": 1, "rows": [1, 2, 3]}))
+
+    cases = [
+        ("d-q-same", 10),
+        ("d-q-cross", 20),
+        ("d-decided", 10),
+        ("d-legacy", 10),
+        ("d-missing", 10),
+        ("d-corrupt", 10),
+        ("d-bad-rows", 10),
+    ]
+    items: list[resolver_store.WorklistItem] = []
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid, pf_first, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
+        for idx, (folder_name, sample_ch) in enumerate(cases):
+            pf_id = pf_first
+            if idx > 0:
+                pf_id = int(
+                    db.one_row(
+                        conn,
+                        """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+                           VALUES (%s, %s, %s, 'confirmed', 'pipeline') RETURNING id""",
+                        (sid, json.dumps(["", None, None, str(idx + 1), ""]), f"library/Alpha/ch{idx + 1}.cbz"),
+                    )[0]
+                )
+            did = _seed_decision(conn, "Alpha", sigs[idx], nature="contains junk", determiner="claude")
+            items.append(
+                resolver_store.WorklistItem(
+                    series_id=sid,
+                    series_key="Alpha",
+                    series_name="Alpha",
+                    key_kind="signature",
+                    key_value=sigs[idx],
+                    member_keys=(sigs[idx],),
+                    nature="contains junk",
+                    determiner="claude",
+                    decision_id=did,
+                    rule=None,
+                    note=None,
+                    decision_images=folder_name,
+                    file_ids=(pf_id,),
+                    sample_file_id=pf_id,
+                    sample_chapter_id=sample_ch,
+                    sample_dossier_id=1,
+                    sample_unit_no=0,
+                    unit_count=1,
+                    last_attempt=None,
+                    attempted_current=False,
+                )
+            )
+
+    manifest = resolve_run._build_manifest(site.cfg, items)  # noqa: SLF001
+    blocks = manifest.split("item ")[1:]
+    assert len(blocks) == 7
+    assert "  target: unit=block zone=head page=0 rows=100:420 canvas_height=320" in blocks[0]
+    assert "approximate" not in blocks[0]
+    assert (
+        "  target: unit=leaf zone=tail page=5 rows=0:1200 canvas_height=1200 (origin chapter; approximate)" in blocks[1]
+    )
+    assert "  target: cut page=2 rows=50:200" in blocks[2]
+    assert "  target: block head rows=0:300" in blocks[3]
+    assert "  target:" not in blocks[4]
+    assert "  target:" not in blocks[5]
+    assert "  target: block page=1" in blocks[6]
+    assert "rows=" not in blocks[6]
+
+    orig_read_bytes = Path.read_bytes
+
+    def _boom_read(self: Path) -> bytes:
+        if self.name == "info.json":
+            raise OSError(errno.EIO, "share dropped")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _boom_read)
+    with pytest.raises(workflow.Unreachable, match="share"):
+        resolve_run._build_manifest(site.cfg, [items[0]])  # noqa: SLF001

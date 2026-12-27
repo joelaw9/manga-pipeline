@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Sequence
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -1259,3 +1260,251 @@ def test_batched_ocr_single_call_spot_guard_and_errors(tmp_path):
             dec,
             propose.ProposeOptions(words=WORDS, ocr_fn=lambda ims: ["ok", "ok", "bad\x00spot"][: len(ims)]),
         )
+
+
+def _pages_cv(tmp_path: Path, page_sizes: Sequence[strip.Size], *, name: str = "pg") -> canvas.Canvas:
+    """Build a pages Canvas from literal (w, h) sizes with 1 placeholder PNG per distinct size."""
+    paths: dict[strip.Size, str] = {}
+    pages: list[canvas.CanvasPage] = []
+    top = 0
+    for i, (w, h) in enumerate(page_sizes):
+        if (w, h) not in paths:
+            paths[w, h] = _blank_page(tmp_path, f"{name}_{w}x{h}.png", w, h)
+        pages.append({"page": i, "w": w, "h": h, "top": top, "th": h, "path": paths[w, h]})
+        top += h
+    first_end = pages[min(2, len(pages) - 1)]["top"] + pages[min(2, len(pages) - 1)]["th"]
+    last_start = pages[max(0, len(pages) - 3)]["top"]
+    ez = canvas.EndZones(
+        first_end,
+        last_start,
+        tuple(range(min(3, len(pages)))),
+        tuple(range(max(0, len(pages) - 3), len(pages))),
+    )
+    return canvas.Canvas(page_sizes[0][0], top, tuple(pages), ez, None, "pages", 1.423)
+
+
+@budget(load="fs", seconds=4)
+def test_page_end_scope_subtracts_multi_block_taken_and_gap_interval(tmp_path):
+    """Multi-block removed banners clamp [min_h, max_h] to target height; unremoved/empty/spread/margin behave."""
+    sizes = [(800, 2479)] + [(800, 1138)] * 6 + [(800, 1138)]
+    cv = _pages_cv(tmp_path, sizes, name="mb")
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+    units = [
+        _unit(i, "leaf", (cv.pages[i]["top"], cv.pages[i]["top"] + cv.pages[i]["th"]), _sig(10 + i), page=i)
+        for i in (0, 1, 2, 5, 6, 7)
+    ]
+    blank = np.zeros(cv.height, dtype=bool)
+    blank[0:142] = True
+    blank[256:390] = True
+    blank[472:569] = True
+    blank[1305:1382] = True
+    # Case 1: 3 top removed blocks [142:256, 390:472, 569:1305] + trailing blank 1305:1382
+    # -> [min_h=1097, max_h=1174] overlaps allowed [1104, 1172] -> NO shape_outlier on leaf 0!
+    taken_ok = ((142, 256), (390, 472), (569, 1305))
+    res_ok = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(words=WORDS, blank_rows=blank, masked_taken=taken_ok, series_aspects=[1.423]),
+    )
+    assert 0 not in res_ok.proposals or "shape_outlier" not in res_ok.proposals[0].reasons, res_ok.proposals
+
+    # Case 2: only first block [142:256] removed -> remaining height [2089, 2223] still >> 1172 -> shape_outlier!
+    res_still_tall = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(words=WORDS, blank_rows=blank, masked_taken=((142, 256),), series_aspects=[1.423]),
+    )
+    assert 0 in res_still_tall.proposals
+    assert "shape_outlier" in res_still_tall.proposals[0].reasons
+
+    # Case 3: untouched top margin (leading blanks) with ONLY a bottom junk block must NOT eat the top margin.
+    sizes_bot = [(800, 1400)] + [(800, 1138)] * 7
+    cv_bot = _pages_cv(tmp_path, sizes_bot, name="bot")
+    units_bot = [
+        _unit(i, "leaf", (cv_bot.pages[i]["top"], cv_bot.pages[i]["top"] + cv_bot.pages[i]["th"]), _sig(20 + i), page=i)
+        for i in (0, 1, 2, 5, 6, 7)
+    ]
+    blank_bot = np.zeros(cv_bot.height, dtype=bool)
+    blank_bot[0:200] = True  # untouched top margin — MUST NOT be subtracted!
+    res_bot = propose.run(
+        cv_bot,
+        units_bot,
+        dec,
+        propose.ProposeOptions(words=WORDS, blank_rows=blank_bot, masked_taken=((1300, 1400),), series_aspects=[1.423]),
+    )
+    assert 0 in res_bot.proposals
+    assert "shape_outlier" in res_bot.proposals[0].reasons
+
+    # Case 4: fully emptied undecided leaf (all non-blank rows removed) -> dropped, NOT flagged "short"!
+    blank_empty = np.zeros(cv.height, dtype=bool)
+    blank_empty[0:2479] = True
+    blank_empty[100:200] = False
+    res_empty = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(words=WORDS, blank_rows=blank_empty, masked_taken=((100, 200),), series_aspects=[1.423]),
+    )
+    assert 0 not in res_empty.proposals or "shape_outlier" not in res_empty.proposals[0].reasons, res_empty.proposals
+
+    # Case 5: double-page spread (w=1600, modal_w=800) with top banner and large blank margin clamps to target_a / 2.
+    sizes_sp = [(1600, 1500)] + [(800, 1138)] * 7
+    cv_sp = _pages_cv(tmp_path, sizes_sp, name="sp")
+    units_sp = [
+        _unit(i, "leaf", (cv_sp.pages[i]["top"], cv_sp.pages[i]["top"] + cv_sp.pages[i]["th"]), _sig(30 + i), page=i)
+        for i in (0, 1, 2, 5, 6, 7)
+    ]
+    blank_sp = np.zeros(cv_sp.height, dtype=bool)
+    blank_sp[100:390] = True  # [min_h=1110, max_h=1400]; spread target is 1600 * 1.423 / 2 = 1138
+    res_sp = propose.run(
+        cv_sp,
+        units_sp,
+        dec,
+        propose.ProposeOptions(words=WORDS, blank_rows=blank_sp, masked_taken=((0, 100),), series_aspects=[1.423]),
+    )
+    assert 0 not in res_sp.proposals or "shape_outlier" not in res_sp.proposals[0].reasons, res_sp.proposals
+
+
+@budget(load="fs")
+def test_page_end_scope_preserves_own_junk_leaf_not_self_collapsed_and_handles_no_leaf_middle_page(tmp_path):
+    """Inherited junk child does not collapse its leaf; middle page without a leaf excludes own junk block."""
+    sizes = [(800, 1400)] + [(800, 1138)] * 2 + [(800, 1400)] + [(800, 1138)] * 4
+    cv = _pages_cv(tmp_path, sizes, name="noleaf")
+    p3_top = cv.pages[3]["top"]
+    # Leaf 0 is own-junk on tall page 0 (1400 px); child block 10 inherits from_parent=0.
+    leaf0 = _unit(0, "leaf", (0, 1400), _sig(100), zone="first", page=0)
+    child10 = _unit(10, "block", (0, 1400), _sig(101), zone="first", page=0, parent=0)
+    # Normal edge leaves 1, 2, 5, 6, 7; middle page 3 has NO leaf, only an own-decided junk block 30.
+    other_leaves = [
+        _unit(i, "leaf", (cv.pages[i]["top"], cv.pages[i]["top"] + cv.pages[i]["th"]), _sig(100 + i), page=i)
+        for i in (1, 2, 5, 6, 7)
+    ]
+    mid_junk = _unit(30, "block", (p3_top, p3_top + 260), _sig(130), zone="body", page=3)
+    units = [leaf0, child10, *other_leaves, mid_junk]
+    dec_row = DecisionRow(
+        id=90,
+        series_key="s1",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([dec_row], [(90, "signature", _sig(100), None), (90, "signature", _sig(130), None)]),
+        "s1",
+    )
+    res = propose.run(cv, units, dec, propose.ProposeOptions(words=WORDS, series_aspects=[1.423]))
+    # Page 3 excluded from mid -> normal edge leaves (1138 px) must NOT be flagged short!
+    assert not any("shape_outlier" in p.reasons for p in res.proposals.values()), res.proposals
+
+
+@budget(load="fs")
+def test_evidence_cache_default_masked_taken_misses_when_taken_non_empty(tmp_path):
+    """Pass-1 cached UnitEvidence (default masked_taken=()) misses cache and re-masks when masked_taken overlaps."""
+    arr = np.full((300, 200, 3), 255, dtype=np.uint8)
+    arr[10:90, 10:190] = (220, 20, 20)
+    arr[120:280, 10:190] = (20, 20, 20)
+    path = tmp_path / "cache_taken.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 200, 300, layout="pages")
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+    units = [_unit(0, "leaf", (0, 300), _sig(400), zone="first", page=0)]
+    stale_ev = propose.UnitEvidence(
+        ocr_text="stale banner text",
+        wording="stale banner text",
+        unit_height=300,
+        text_hits=("read at",),
+        domain_hit=False,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+        masked_ids=frozenset(),
+    )
+    seen_red: list[float] = []
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        for im in ims:
+            rgb = np.asarray(im.convert("RGB"))[0:100, :]
+            seen_red.append(float(((rgb[:, :, 0] > 180) & (rgb[:, :, 1] < 60)).mean()))
+        return ["clean" for _ in ims]
+
+    res = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(words=WORDS, ocr_fn=_ocr, evidence_cache={0: stale_ev}, masked_taken=((0, 100),)),
+    )
+    assert seen_red, "expected re-OCR with [0, 100) masked"
+    assert all(r < 0.01 for r in seen_red), f"expected re-OCR with [0, 100) masked, got {seen_red}"
+    assert res.evidence[0].masked_taken == ((0, 100),)
+    assert res.evidence[0].ocr_text == "clean"
+
+
+@budget(load="fs")
+def test_prior_judgement_junk_unit_is_not_self_masked_by_masked_taken(tmp_path):
+    """A junk unit known only via prior_judgements (no current lookup hit) is not self-masked by masked_taken."""
+    arr = np.full((300, 200, 3), 255, dtype=np.uint8)
+    arr[10:290, 10:190] = (220, 20, 20)
+    path = tmp_path / "prior_junk.png"
+    Image.fromarray(arr, "RGB").save(path)
+    cv = _canvas_from(str(path), 200, 300, layout="pages")
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+    units = [_unit(0, "leaf", (0, 300), _sig(401), zone="first", page=0)]
+    prior_j = propose_lookup.Judgement(
+        nature="junk",
+        determiner="human",
+        decision_id=999,
+        key_kind="wording",
+        matched_by="own",
+    )
+    stale_ev = propose.UnitEvidence(
+        ocr_text="prior wording junk",
+        wording="prior wording junk",
+        unit_height=300,
+        text_hits=(),
+        domain_hit=False,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+        masked_ids=frozenset(),
+        masked_taken=(),
+    )
+    ocr_calls = 0
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        nonlocal ocr_calls
+        ocr_calls += len(ims)
+        return ["should not run" for _ in ims]
+
+    res = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(
+            words=WORDS,
+            ocr_fn=_ocr,
+            evidence_cache={0: stale_ev},
+            masked_taken=((0, 300),),
+            prior_judgements={0: prior_j},
+        ),
+    )
+    assert ocr_calls == 0, "prior-judgements-only junk leaf must not be self-masked or re-OCR'd"
+    assert res.evidence[0].masked_taken == ()
