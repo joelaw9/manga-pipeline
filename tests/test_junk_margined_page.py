@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import images
-from manga_pipeline.junk import badges, decision_store, ml_scorer, ocr, propose_lookup, runner, segment
+from manga_pipeline.junk import badges, decision_store, ml_scorer, ocr, offer, propose_lookup, runner, segment
 
 from tests.timing import budget
 
@@ -285,3 +285,58 @@ def test_a_line_ml_keeps_between_2_ads_of_a_strip_stays(tmp_path: Path):
     assert res.status == "done"
     assert (line["signature"], "acted") in [(p.key_value, p.outcome) for p in res.ml_predictions]
     assert not _touched(res, 1, 7760, 7790)
+
+
+# ---------------------------------------------------------------- a person's offer
+
+
+def _offer(region: offer.OfferRegion, at: str = LATER) -> dict[str, tuple[offer.OfferRow, ...]]:
+    return {"offers": (offer.OfferRow(1, 1, None, "d", LAST, region, at),)}
+
+
+@budget(load="fs", seconds=2)
+@pytest.mark.parametrize("ml", [None, "keep", "junk"])
+def test_an_offer_on_a_pages_only_block_is_asked_whatever_the_model_says(tmp_path: Path, ml: str | None):
+    seg, leaf, block = _margined(tmp_path)
+    y0, y1 = (y - 2 * 1500 for y in _last_page(seg)[1][0]["rows"])
+    res = _run(seg, _decisions(), ml, **_offer(offer.OfferRegion("rows", y0, y1)))
+    assert [(q.key_value, q.offered) for q in res.questions] == [(leaf, True)], f"asked as the page of block {block}"
+    assert res.status == "waiting"
+    assert not _touched(res, LAST, y0, y1)
+
+
+@budget(load="fs", seconds=2)
+def test_a_whole_page_offer_over_a_block_that_contains_junk_is_asked(tmp_path: Path):
+    seg, leaf, block = _margined(tmp_path)
+    res = _run(seg, _decisions((1, "contains junk", block)), "junk", **_offer(offer.WHOLE_PAGE))
+    assert [(q.key_value, q.offered) for q in res.questions] == [(leaf, True)]
+    assert not _touched(res, LAST, 0, 1500)
+
+
+@budget(load="fs", seconds=2)
+def test_a_whole_page_offer_over_a_content_block_goes_back_to_the_person(tmp_path: Path):
+    """The page is `content` by its block's older decision, so the newer offer conflicts with it."""
+    seg, _, block = _margined(tmp_path)
+    res = _run(seg, _decisions((1, "content", block)), "junk", **_offer(offer.WHOLE_PAGE))
+    assert (res.status, [r.decision_id for r in res.refused_offers]) == ("needs_human", [1])
+
+
+# ---------------------------------------------------------------- what a page takes from its block
+
+
+@budget(load="fs", seconds=2)
+def test_a_page_takes_only_a_content_decision_and_only_from_its_sole_block(tmp_path: Path):
+    def natures(seg: segment.SegmentResult, *keys: Key) -> dict[int, str]:
+        found = propose_lookup.lookup_units(seg.units, propose_lookup.PageScanExtras((), (), (), {}), _decisions(*keys))
+        return {uid: j.nature for uid, j in found.items()}
+
+    seg, leaf_sig, block_sig = _margined(tmp_path)
+    leaf, (block,) = _last_page(seg)
+    assert natures(seg, (1, "content", block_sig)) == {block["id"]: "content", leaf["id"]: "content"}
+    assert natures(seg, (1, "junk", block_sig)) == {block["id"]: "junk"}
+    assert natures(seg, (1, "contains junk", block_sig)) == {block["id"]: "contains junk"}
+    own = natures(seg, (1, "content", block_sig), (2, "contains junk", leaf_sig))
+    assert own[leaf["id"]] == "contains junk", "its own decision wins"
+    seg = _segment(tmp_path, [*FULL, _page(AD_1, AD_2)])
+    leaf, blocks = _last_page(seg)
+    assert leaf["id"] not in natures(seg, (1, "content", blocks[0]["signature"])), "2 blocks: neither speaks for it"

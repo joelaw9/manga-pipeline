@@ -1326,12 +1326,22 @@ def _maybe_run_ml(state: _LoopState) -> bool:
         _note_ml_prediction(state.ml_predictions, p)
     for uid in suppressed:
         state.final_proposals.pop(uid, None)
-        state.ml_kept_ids.add(uid)
-        # A margined leaf is asked about in its sole block's place, e.g. for the line between 2 cut ads.
-        if (block_id := state.margined_leaves.get(uid)) is not None:
-            state.ml_kept_ids.add(block_id)
+    # A margined leaf is asked about in its sole block's place, e.g. for the line between 2 cut ads.
+    state.ml_kept_ids |= suppressed | {b for leaf, b in state.margined_leaves.items() if leaf in suppressed}
     _flush_held_keeps(state)
     return False
+
+
+def _lift_offers(state: _LoopState, lookup: propose_lookup.LookupResult) -> None:
+    """Move an offer on the sole block of an undecided margined leaf to the leaf, which is asked about in its place."""
+    for leaf_id, block_id in lookup.margined_leaves.items():
+        offered = state.offered_by_id.get(block_id)
+        if offered is None or leaf_id in lookup.judgements or block_id in lookup.judgements:
+            continue
+        del state.offered_by_id[block_id]
+        own = state.offered_by_id.get(leaf_id)
+        if own is None or offered.offered_at > own.offered_at:
+            state.offered_by_id[leaf_id] = offered
 
 
 def _drop_leaves_of_junk_blocks(state: _LoopState, det: determine.DetermineResult) -> None:
@@ -1372,6 +1382,7 @@ def _run_round(state: _LoopState) -> bool:
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     state.margined_leaves.update(p_res.lookup.margined_leaves)
     state.last_members_of = dict(p_res.lookup.members_of)
+    _lift_offers(state, p_res.lookup)
     det = determine.apply_rules(
         state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
     )
@@ -1709,7 +1720,7 @@ def _subsplit_leaf_target(
     if uid in work.live_margined:
         sole_id = work.live_margined[uid]
         sole = work.by_id.get(sole_id)
-        if sole is None or sole_id in state.offered_by_id or sole_id in state.all_judgements:
+        if sole is None or sole_id in state.all_judgements:
             return None
         ev = state.evidence_cache.get(sole_id) or state.evidence_cache.get(uid)
         return _SubsplitTarget(uid, "leaf", sole["rows"], ev, sole_id)
